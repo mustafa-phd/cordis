@@ -48,6 +48,28 @@ interface HttpRequestMeta {
   url: string
 }
 
+const PROXY_DISPATCHER_CACHE_LIMIT = 64
+
+let nextProxyRegistrationId = 0
+
+interface ProxyRegistration {
+  id: number
+  factory: (url: URL) => Dispatcher
+}
+
+interface ProxyCacheEntry {
+  registration: ProxyRegistration
+  scheme: string
+  dispatcher: Dispatcher
+}
+
+function closeDispatcher(dispatcher: Dispatcher | undefined) {
+  if (typeof dispatcher?.close !== 'function') return
+  try {
+    Promise.resolve(dispatcher.close()).catch(() => {})
+  } catch {}
+}
+
 function sanitizeUrl(url: string | URL): string {
   if (typeof url === 'string') {
     try {
@@ -405,10 +427,15 @@ export class Http extends Service<Http.Intercept> {
   })
 
   private _decoders: Dict = Object.create(null)
-  private _proxies: Dict<(url: URL) => Dispatcher> = Object.create(null)
+  private _proxies: Dict<ProxyRegistration> = Object.create(null)
+  private _proxyCache = new Map<string, ProxyCacheEntry>()
 
   constructor(ctx: Context, private config: Http.Config = {}) {
     super(ctx, 'std:http')
+
+    this.ctx.effect(() => () => {
+      this._clearProxyCache()
+    }, 'ctx.std.http.proxyCache')
 
     this.decoder('json', (raw) => raw.json())
     this.decoder('text', (raw) => raw.text())
@@ -486,12 +513,23 @@ export class Http extends Service<Http.Intercept> {
    */
   proxy(name: readonly string[], factory: (url: URL) => Dispatcher) {
     return this.ctx.effect(() => {
+      const registration: ProxyRegistration = {
+        id: ++nextProxyRegistrationId,
+        factory,
+      }
       for (const key of name) {
-        this._proxies[key] = factory
+        const prev = this._proxies[key]
+        if (prev && prev !== registration) {
+          this._evictProxyEntries(prev, key)
+        }
+        this._proxies[key] = registration
       }
       return () => {
+        this._evictProxyEntries(registration)
         for (const key of name) {
-          delete this._proxies[key]
+          if (this._proxies[key] === registration) {
+            delete this._proxies[key]
+          }
         }
       }
     }, 'ctx.std.http.proxy()')
@@ -617,12 +655,51 @@ export class Http extends Service<Http.Intercept> {
     }
   }
 
+  private _evictProxyEntries(registration: ProxyRegistration, scheme?: string) {
+    for (const [key, entry] of this._proxyCache) {
+      if (entry.registration !== registration) continue
+      if (scheme !== undefined && entry.scheme !== scheme) continue
+      this._proxyCache.delete(key)
+      closeDispatcher(entry.dispatcher)
+    }
+  }
+
+  private _clearProxyCache() {
+    for (const [key, entry] of this._proxyCache) {
+      this._proxyCache.delete(key)
+      closeDispatcher(entry.dispatcher)
+    }
+  }
+
+  private _evictOverflowProxyDispatchers() {
+    while (this._proxyCache.size > PROXY_DISPATCHER_CACHE_LIMIT) {
+      const oldestKey = this._proxyCache.keys().next().value
+      if (oldestKey === undefined) break
+      const oldest = this._proxyCache.get(oldestKey)!
+      this._proxyCache.delete(oldestKey)
+      closeDispatcher(oldest.dispatcher)
+    }
+  }
+
   private _resolveDispatcher(url: URL, config: Http.Config) {
     if (!config.proxyAgent || bypassProxy(url, config.noProxy)) return
     const proxyURL = new URL(config.proxyAgent)
-    const factory = this._proxies[proxyURL.protocol.slice(0, -1)]
-    if (!factory) throw new Error(`Cannot resolve proxy agent ${proxyURL}`)
-    return factory(proxyURL)
+    const scheme = proxyURL.protocol.slice(0, -1)
+    const registration = this._proxies[scheme]
+    if (!registration) throw new Error(`Cannot resolve proxy agent ${proxyURL}`)
+    const cacheKey = `${registration.id}:${proxyURL.href}`
+    const cached = this._proxyCache.get(cacheKey)
+    if (cached) {
+      this._proxyCache.delete(cacheKey)
+      this._proxyCache.set(cacheKey, cached)
+      return cached.dispatcher
+    }
+    const dispatcher = registration.factory(proxyURL)
+    if (this._proxies[scheme] === registration) {
+      this._proxyCache.set(cacheKey, { registration, scheme, dispatcher })
+      this._evictOverflowProxyDispatchers()
+    }
+    return dispatcher
   }
 
   private async _decode(response: Response) {
