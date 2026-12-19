@@ -529,4 +529,140 @@ export function apply(ctx) {
       if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
     }
   }, 10000)
+
+  it('restarts on hmr/restart in supervised mode even when daemon.enabled is false', async () => {
+    const logFile = join(dir, 'supervised-boots.log')
+    const countFile = join(dir, 'supervised-count.txt')
+    writeFileSync(countFile, '0')
+    writeFileSync(
+      join(dir, 'supervised-restart-plugin.mjs'),
+      `
+import { appendFileSync, readFileSync, writeFileSync } from 'node:fs'
+
+export function apply(ctx) {
+  const count = Number(readFileSync(${JSON.stringify(countFile)}, 'utf8')) + 1
+  writeFileSync(${JSON.stringify(countFile)}, String(count))
+  appendFileSync(${JSON.stringify(logFile)}, 'boot-' + count + '\\n')
+  setTimeout(() => {
+    if (count === 1) {
+      const handled = ctx.bail('hmr/restart', [{ urls: ['file:///host.ts'], reason: 'host-module' }])
+      if (!handled) process.exit(99)
+    } else {
+      process.exit(0)
+    }
+  }, 50)
+}
+`,
+    )
+    const options: Config = {
+      baseUrl: pathToFileURL(dir + '/').href,
+      path: './cordis.yml',
+      daemon: { enabled: false },
+      prelude: [{ name: './supervised-restart-plugin.mjs' }],
+    }
+
+    const spawned: ChildProcess[] = []
+    let restarts = 0
+    try {
+      const exitCode = await new Promise<number | null>((resolve) => {
+        const first = createWorker(options, {
+          onRestart: (next) => {
+            restarts += 1
+            spawned.push(next)
+          },
+          onExit: (code) => resolve(code),
+        })
+        spawned.push(first)
+      })
+      expect(restarts).toBe(1)
+      expect(exitCode).toBe(0)
+      expect(readFileSync(logFile, 'utf8').trim().split('\n')).toEqual(['boot-1', 'boot-2'])
+    } finally {
+      for (const proc of spawned) proc.kill()
+    }
+  }, 15000)
+
+  it('forwards parent SIGINT cleanly in supervised mode so both worker and supervisor exit with no orphan', async () => {
+    const disposedFile = join(dir, 'supervised-sigint-disposed.txt')
+    const pidFile = join(dir, 'worker-pid.txt')
+    writeFileSync(
+      join(dir, 'supervised-sigint-plugin.mjs'),
+      `
+import { writeFileSync } from 'node:fs'
+
+export function apply(ctx) {
+  writeFileSync(${JSON.stringify(pidFile)}, String(process.pid))
+  ctx.effect(() => {
+    return async () => {
+      await new Promise((r) => setTimeout(r, 20))
+      writeFileSync(${JSON.stringify(disposedFile)}, 'disposed')
+    }
+  })
+  const timer = setInterval(() => {}, 1000)
+  ctx.effect(() => () => clearInterval(timer))
+}
+`,
+    )
+    const supervisorScript = join(dir, 'supervisor.mjs')
+    const indexUrl = new URL('../src/index.ts', import.meta.url).href
+    writeFileSync(
+      supervisorScript,
+      `
+import { createWorker } from ${JSON.stringify(indexUrl)}
+const child = createWorker(${JSON.stringify({
+        baseUrl: pathToFileURL(dir + '/').href,
+        path: './cordis.yml',
+        daemon: { enabled: false },
+        prelude: [{ name: './supervised-sigint-plugin.mjs' }],
+      })})
+child.on('message', (msg) => {
+  if (msg?.type === 'start') process.send?.({ type: 'ready' })
+})
+`,
+    )
+
+    const parent = fork(supervisorScript, [], {
+      execArgv: ['--import', 'tsx'],
+      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+    })
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const timeout = setTimeout(
+          () => reject(new Error('timed out waiting for supervisor')),
+          8000,
+        )
+        parent.on('message', (msg: any) => {
+          if (msg?.type === 'ready') {
+            clearTimeout(timeout)
+            resolve()
+          }
+        })
+        parent.on('exit', (code, signal) => {
+          clearTimeout(timeout)
+          reject(new Error(`supervisor exited early (code=${code}, signal=${signal})`))
+        })
+      })
+
+      const workerPid = Number(readFileSync(pidFile, 'utf8'))
+      parent.kill('SIGINT')
+
+      const [code] = await new Promise<[number | null, NodeJS.Signals | null]>((resolve) =>
+        parent.once('exit', (c, s) => resolve([c, s])),
+      )
+      expect(code).toBe(0)
+      expect(existsSync(disposedFile)).toBe(true)
+      expect(readFileSync(disposedFile, 'utf8')).toBe('disposed')
+
+      // Worker process must not be left running as an orphan
+      let alive = true
+      try {
+        process.kill(workerPid, 0)
+      } catch {
+        alive = false
+      }
+      expect(alive).toBe(false)
+    } finally {
+      if (parent.exitCode === null && parent.signalCode === null) parent.kill('SIGKILL')
+    }
+  }, 15000)
 })

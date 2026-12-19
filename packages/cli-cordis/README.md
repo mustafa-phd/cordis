@@ -54,9 +54,10 @@ await ctx.std.cli.executeArgv()
 
 Start a Cordis application from the configured entry path, optionally overriding `config.path` with `[url]`.
 
-| Option         | Description                                                                                                                                                           |
-| -------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `-d, --daemon` | Run the application in a supervised child worker process (defaults to `config.daemon.enabled`). When disabled, the application loads directly in the current process. |
+| Option         | Description                                                                                                                                                                                                      |
+| -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `-d, --daemon` | Run the application in daemon mode with IPC heartbeats and optional `autoRestart` (defaults to `config.daemon.enabled`).                                                                                         |
+| `--in-process` | Run directly in the current process without spawning a supervised worker. When `--expose-internals` is absent from `process.execArgv`, `cordis run` spawns a supervised worker by default unless this is passed. |
 
 Examples:
 

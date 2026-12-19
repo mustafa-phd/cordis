@@ -562,5 +562,81 @@ export const apply = ctx => ctx.on('hmr-watch/shadow', () => value)
       await new Promise((resolve) => setTimeout(resolve, 120))
       expect(onRestart).toHaveBeenCalledTimes(1)
     })
+
+    it('defaults watch.restartOnSkip to true and emits hmr/restart on HostModule without explicit option', async () => {
+      await setup()
+      const onRestart = vi.fn(() => true)
+      ctx.on('hmr/restart', onRestart)
+
+      const hostPath = await load('host-default-restart.ts', component('host-default', 'v1'))
+      ctx.std.hmr['hostModules'].add(pathToFileURL(hostPath).href)
+
+      const reloaded = nextReload()
+      writeFileSync(hostPath, component('host-default', 'v2'))
+      change(hostPath)
+      await reloaded
+
+      await vi.waitFor(() => expect(onRestart).toHaveBeenCalledTimes(1))
+      expect(onRestart).toHaveBeenCalledWith([
+        { urls: [pathToFileURL(hostPath).href], reason: Hmr.SkipReason.HostModule },
+      ])
+    })
+
+    it('does not emit hmr/restart when watch.restartOnSkip is false and logs guidance', async () => {
+      await setup({ restartOnSkip: false })
+      const onRestart = vi.fn(() => true)
+      ctx.on('hmr/restart', onRestart)
+
+      const warnings: string[] = []
+      ctx.get('std:logger')!.exporter({
+        export(message) {
+          if (message.type === 'warn') warnings.push(format(...message.args))
+        },
+      })
+
+      const hostPath = await load('host-disabled-restart.ts', component('host-disabled', 'v1'))
+      ctx.std.hmr['hostModules'].add(pathToFileURL(hostPath).href)
+
+      const reloaded = nextReload()
+      writeFileSync(hostPath, component('host-disabled', 'v2'))
+      change(hostPath)
+      await reloaded
+
+      await vi.waitFor(() => {
+        expect(
+          warnings.some(
+            (w) => w.includes('host-disabled-restart.ts') && w.includes('watch.restartOnSkip'),
+          ),
+        ).to.equal(true)
+      })
+      expect(onRestart).not.toHaveBeenCalled()
+    })
+
+    it('includes AmbiguousImport and AmbiguousExport when watch.restartOnSkip is true', async () => {
+      await setup({ restartOnSkip: true })
+      const onRestart = vi.fn(() => true)
+      ctx.on('hmr/restart', onRestart)
+
+      const filePath = resolve(fixtureDir, 'ambiguous.ts')
+      writeFileSync(filePath, 'export const x = 1\n')
+      reconcile.mockResolvedValueOnce({
+        settled: [],
+        aborted: [],
+        skipped: [
+          { urls: [pathToFileURL(filePath).href], reason: Hmr.SkipReason.AmbiguousImport },
+          { urls: [pathToFileURL(filePath).href], reason: Hmr.SkipReason.AmbiguousExport },
+        ],
+      })
+
+      const reloaded = nextReload()
+      change(filePath)
+      await reloaded
+
+      await vi.waitFor(() => expect(onRestart).toHaveBeenCalledTimes(1))
+      expect(onRestart).toHaveBeenCalledWith([
+        { urls: [pathToFileURL(filePath).href], reason: Hmr.SkipReason.AmbiguousImport },
+        { urls: [pathToFileURL(filePath).href], reason: Hmr.SkipReason.AmbiguousExport },
+      ])
+    })
   })
 })
