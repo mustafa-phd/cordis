@@ -1,13 +1,31 @@
 import { Context } from 'cordis'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import * as fs from 'node:fs/promises'
 import * as http from 'node:http'
+import * as os from 'node:os'
+import * as path from 'node:path'
+import { pathToFileURL } from 'node:url'
 import Fs from '@cordisjs/fs'
 import MemoryFs from '@cordisjs/fs-memory'
+import NodeFs from '@cordisjs/fs-node'
 import Server from '@cordisjs/server'
 import Static from '../src/index.ts'
 
 function sleep(ms = 0) {
   return new Promise<void>((resolve) => setTimeout(resolve, ms))
+}
+
+function rawGet(port: number, requestPath: string) {
+  return new Promise<{ status: number; body: string }>((resolve, reject) => {
+    http.get({ host: '127.0.0.1', port, path: requestPath }, (res) => {
+      const chunks: Buffer[] = []
+      res.on('data', (chunk) => chunks.push(chunk))
+      res.on('end', () => resolve({
+        status: res.statusCode ?? 0,
+        body: Buffer.concat(chunks).toString('utf8'),
+      }))
+    }).on('error', reject)
+  })
 }
 
 const site: MemoryFs.Tree = {
@@ -244,6 +262,94 @@ describe('@cordisjs/server-static', () => {
       const res2 = await fetch(`${url}/hello.html`)
       expect(res2.status).to.equal(200)
     })
+
+    for (const backend of ['MemoryFs', 'NodeFs'] as const) {
+      describe(`path normalization (${backend})`, () => {
+        let tempDir: string | undefined
+
+        async function setupBackend(config: Partial<Static.Config>, files: Record<string, string>) {
+          if (backend === 'MemoryFs') {
+            return setup(config, { files })
+          }
+          tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'cordis-static-'))
+          for (const [relative, content] of Object.entries(files)) {
+            const fullPath = path.join(tempDir, relative)
+            await fs.mkdir(path.dirname(fullPath), { recursive: true })
+            await fs.writeFile(fullPath, content)
+          }
+          const nodeCtx = new Context()
+          await nodeCtx.use(Fs, { baseUrl: pathToFileURL(tempDir + path.sep).href })
+          await nodeCtx.use(NodeFs)
+          await nodeCtx.use(Server, { host: '127.0.0.1', port: 0 })
+          await nodeCtx.use(Static, {
+            root: pathToFileURL(tempDir + path.sep).href,
+            ...config,
+          } as Static.Config)
+          return { ctx: nodeCtx, url: nodeCtx.std.server.publicUrl }
+        }
+
+        afterEach(async () => {
+          if (tempDir) {
+            const dir = tempDir
+            tempDir = undefined
+            await fs.rm(dir, { recursive: true, force: true })
+          }
+        })
+
+        it('should block excluded files requested with duplicate slashes, dot-segment collapse, and percent-encoded slashes', async () => {
+          ({ ctx, url } = await setupBackend(
+            { exclude: ['**/.*', 'sub/**', 'blocked-root.txt', 'private/*'] },
+            {
+              '.secret': 'sensitive data\n',
+              'blocked-root.txt': 'blocked root\n',
+              'private/blocked-nested.txt': 'blocked nested\n',
+              'sub/index.html': '<h1>Sub Index</h1>\n',
+              'public.txt': 'public content\n',
+              'my file #1.txt': 'encoded filename\n',
+            },
+          ))
+          const port = ctx.std.server.port
+
+          // Normal allowed files and encoded filenames continue to work
+          const pub = await rawGet(port, '/public.txt')
+          expect(pub.status).to.equal(200)
+          expect(pub.body).to.equal('public content\n')
+
+          const encoded = await rawGet(port, '/my%20file%20%231.txt')
+          expect(encoded.status).to.equal(200)
+          expect(encoded.body).to.equal('encoded filename\n')
+
+          // Direct excluded paths
+          expect((await rawGet(port, '/blocked-root.txt')).status).to.equal(404)
+          expect((await rawGet(port, '/private/blocked-nested.txt')).status).to.equal(404)
+          expect((await rawGet(port, '/.secret')).status).to.equal(404)
+          expect((await rawGet(port, '/sub/index.html')).status).to.equal(404)
+
+          // Raw double slashes
+          expect((await rawGet(port, '/sub//index.html')).status).to.equal(404)
+          expect((await rawGet(port, '/private//blocked-nested.txt')).status).to.equal(404)
+          expect((await rawGet(port, '/sub//')).status).to.equal(404)
+
+          // Dot-segment collapse producing duplicate slashes
+          expect((await rawGet(port, '/x/..//.secret')).status).to.equal(404)
+          expect((await rawGet(port, '/x/..//blocked-root.txt')).status).to.equal(404)
+
+          // Percent-encoded slashes
+          expect((await rawGet(port, '/sub%2F%2Findex.html')).status).to.equal(404)
+          expect((await rawGet(port, '/x/..%2F%2F.secret')).status).to.equal(404)
+        })
+
+        it('should preserve trailing slash for directory index requests with duplicate slashes', async () => {
+          ({ ctx, url } = await setupBackend(
+            {},
+            { 'sub/index.html': '<h1>Sub Index</h1>\n' },
+          ))
+          const res = await rawGet(ctx.std.server.port, '/sub//')
+          expect(res.status).to.equal(200)
+          expect(res.body).to.equal('<h1>Sub Index</h1>\n')
+        })
+      })
+    }
   })
 
   describe('disposition', () => {
