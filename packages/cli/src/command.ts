@@ -1,7 +1,8 @@
 import { Context, Service } from 'cordis'
-import { camelize, defineProperty, Dict } from 'cosmokit'
+import { camelize, defineProperty, Dict, hyphenate } from 'cosmokit'
 import { Param, ResolveTypeInit, TypeInit, Types } from './index.ts'
 import { Input } from './parser.ts'
+import { findClosestMatch } from './suggest.ts'
 
 export interface CommandConfig {
   unknownNegative?: 'option' | 'string'
@@ -77,7 +78,7 @@ export type ParseOption<
     : C extends '<'
       ? { [P in K]: ParseOptionType<S, '>', T> }
       : C extends '['
-        ? { [P in K]?: ParseOptionType<S, ']', T> }
+        ? { [P in K]?: ParseOptionType<S, ']', T> | boolean }
         : TakeUntil<S, ' ' | ',', C> extends [infer P extends string, infer R extends string, any?]
           ? ParseOption<R, T, K | camelize<P>>
           : never
@@ -103,6 +104,8 @@ export type ParseArgument<S extends string, A extends any[] = []> = S extends `$
 export class CliSyntaxError extends Error {
   /** Name of the command being parsed or resolved when the error occurred. */
   command = ''
+  /** Raw offending token associated with the syntax error, if any. */
+  token?: string
 }
 
 Object.defineProperty(CliSyntaxError.prototype, 'name', {
@@ -202,7 +205,9 @@ export class Command<A extends any[] = any[], O extends {} = {}> {
       if (!param) {
         throw new TypeError('option with type requires argument')
       }
-      Object.assign(param, this.ctx.std.cli['parseType'](type))
+      const resolvedType = this.ctx.std.cli['parseType'](type)
+      const paramName = param.name
+      Object.assign(param, resolvedType, { name: paramName, type: resolvedType.name })
     }
     const option: Option = {
       ...rest,
@@ -270,7 +275,11 @@ export class Command<A extends any[] = any[], O extends {} = {}> {
       //    or the token matches a known option name
       let { content, quotes } = input.next()
       if (isParam(content, quotes)) {
-        if (!param) throw new CliSyntaxError('too many arguments')
+        if (!param) {
+          const error = new CliSyntaxError('too many arguments')
+          error.token = content
+          throw error
+        }
         args.push(param.parse(content))
         continue
       }
@@ -287,29 +296,44 @@ export class Command<A extends any[] = any[], O extends {} = {}> {
         if (content.charCodeAt(j) === 61) break
       }
 
-      const name = content.slice(i, j)
-      names = i > 1 ? [camelize(name)] : name
+      const rawName = content.slice(i, j)
+      const hasEquals = j < content.length
+      names = i > 1 ? [camelize(rawName)] : rawName
       content = content.slice(++j)
 
-      // peak parameter from next token
+      // peek parameter from next token
       quotes = undefined
-      if (!content) {
+      let hasValue = hasEquals
+      if (!hasEquals) {
         option = this._optionDict[names[names.length - 1]]
         if (option) {
           if (option.param?.greedy) {
             content = input.drain()
+            hasValue = true
           } else if (option.param) {
-            if (input.isEmpty()) {
-              throw new CliSyntaxError(`option "${option.source}" requires a value`)
+            if (option.param.required) {
+              if (input.isEmpty()) {
+                throw new CliSyntaxError(`option "${option.source}" requires a value`)
+              }
+              const token = input.next()
+              content = token.content
+              quotes = token.quotes
+              hasValue = true
+            } else if (!input.isEmpty()) {
+              const token = input.next()
+              if (isParam(token.content, token.quotes)) {
+                content = token.content
+                quotes = token.quotes
+                hasValue = true
+              } else {
+                input.unshift(token)
+              }
             }
-            const token = input.next()
-            content = token.content
-            quotes = token.quotes
           }
         } else if (
           i > 1 &&
-          name.startsWith('no-') &&
-          (option = this._optionDict[camelize(name.slice(3))])
+          rawName.startsWith('no-') &&
+          (option = this._optionDict[camelize(rawName.slice(3))])
         ) {
           // explicit set undefined to skip default
           _options[option.source] = undefined
@@ -319,6 +343,7 @@ export class Command<A extends any[] = any[], O extends {} = {}> {
           if (isParam(token.content, token.quotes)) {
             content = token.content
             quotes = token.quotes
+            hasValue = true
           } else {
             input.unshift(token)
           }
@@ -329,18 +354,40 @@ export class Command<A extends any[] = any[], O extends {} = {}> {
       for (let j = 0; j < names.length; j++) {
         const name = names[j]
         const option = this._optionDict[name]
-        const _content = j === names.length - 1 ? content : ''
+        const isLast = j === names.length - 1
+        const _content = isLast ? content : ''
         if (option) {
-          const value = option.param ? option.param.parse(_content) : true
+          let value: any
+          if (!option.param) {
+            value = true
+          } else if (isLast && hasValue) {
+            value = option.param.parse(_content)
+          } else if (!option.param.required) {
+            value = true
+          } else {
+            throw new CliSyntaxError(`option "${option.source}" requires a value`)
+          }
           if (option.param?.variadic) {
             ;(_options[option.source] ??= []).push(value)
           } else {
             _options[option.source] = value
           }
         } else if (this.config.unknownOption === 'allow') {
-          options[name] = j === names.length - 1 || quotes ? _content : true
+          options[name] = isLast || quotes ? _content : true
         } else {
-          throw new CliSyntaxError(`unknown option: "${name}"`)
+          const displayFlag = i > 1 ? `--${rawName}` : `-${name}`
+          const candidates = this.getOptionFlagCandidates()
+          const suggestion =
+            i > 1
+              ? findClosestMatch(
+                  rawName,
+                  candidates.filter((c) => c.startsWith('--')).map((c) => c.slice(2)),
+                )
+              : undefined
+          const hint = suggestion ? `. Did you mean "--${suggestion}"?` : ''
+          const error = new CliSyntaxError(`unknown option: "${displayFlag}"${hint}`)
+          error.token = displayFlag
+          throw error
         }
       }
     }
@@ -386,5 +433,20 @@ export class Command<A extends any[] = any[], O extends {} = {}> {
   /** Invoke this command's action handler with parsed `argv`. */
   async execute(argv: Argv<A, O>) {
     return this._action?.(argv, ...argv.args)
+  }
+
+  private getOptionFlagCandidates(): string[] {
+    const flags = new Set<string>(['--help'])
+    for (const option of this._optionList) {
+      if (option.hidden) continue
+      for (const name of option.names) {
+        if (name.length > 1) {
+          flags.add(`--${hyphenate(name)}`)
+        } else {
+          flags.add(`-${name}`)
+        }
+      }
+    }
+    return [...flags]
   }
 }

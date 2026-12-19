@@ -979,4 +979,96 @@ export function apply() {
       for (const proc of spawned) proc.kill('SIGKILL')
     }
   }, 15000)
+
+  it('filters log output according to config.logLevel', async () => {
+    const outputFile = join(dir, 'logged.json')
+    writeFileSync(
+      join(dir, 'log-level-plugin.mjs'),
+      `
+import { writeFileSync } from 'node:fs'
+
+export const inject = ['std:logger']
+
+export function apply(ctx) {
+  const received = []
+  ctx['std:logger'].exporter({
+    export(message) {
+      if (message.name === 'probe') {
+        received.push(message.type)
+      }
+    },
+  })
+  const logger = ctx['std:logger']('probe')
+  logger.error('e')
+  logger.warn('w')
+  logger.info('i')
+  logger.debug('d')
+  writeFileSync(${JSON.stringify(outputFile)}, JSON.stringify(received))
+  setTimeout(() => process.exit(0), 30)
+}
+`,
+    )
+    const main = fileURLToPath(new URL('../src/worker/main.ts', import.meta.url))
+
+    for (const [logLevel, expected] of [
+      ['error', ['error']],
+      ['warn', ['error', 'warn']],
+      ['debug', ['error', 'warn', 'info', 'debug']],
+    ] as const) {
+      const options: Config = {
+        baseUrl: pathToFileURL(dir + '/').href,
+        path: './cordis.yml',
+        logLevel,
+        prelude: [{ name: './log-level-plugin.mjs' }],
+      }
+      const child = fork(main, [], {
+        execArgv: ['--import', 'tsx'],
+        env: { ...process.env, CORDIS_LOADER_OPTIONS: JSON.stringify(options) },
+        stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+      })
+      try {
+        const code = await new Promise((resolve) => child.on('exit', resolve))
+        expect(code).toBe(0)
+        expect(JSON.parse(readFileSync(outputFile, 'utf8'))).toEqual([...expected])
+      } finally {
+        if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
+      }
+    }
+  }, 15000)
+
+  it('activates HMR watch mode when config.watch is enabled with --expose-internals', async () => {
+    const hmrStateFile = join(dir, 'hmr-active.txt')
+    writeFileSync(
+      join(dir, 'watch-probe-plugin.mjs'),
+      `
+import { writeFileSync } from 'node:fs'
+
+export function apply(ctx) {
+  setTimeout(() => {
+    writeFileSync(${JSON.stringify(hmrStateFile)}, String(Boolean(ctx.get('std:hmr'))))
+    process.exit(0)
+  }, 100)
+}
+`,
+    )
+    const main = fileURLToPath(new URL('../src/worker/main.ts', import.meta.url))
+    const options: Config = {
+      baseUrl: pathToFileURL(dir + '/').href,
+      path: './cordis.yml',
+      watch: true,
+      prelude: [{ name: './watch-probe-plugin.mjs' }],
+    }
+    const child = fork(main, [], {
+      execArgv: ['--expose-internals', '--import', 'tsx'],
+      env: { ...process.env, CORDIS_LOADER_OPTIONS: JSON.stringify(options) },
+      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+    })
+    try {
+      const code = await new Promise((resolve) => child.on('exit', resolve))
+      expect(code).toBe(0)
+      expect(readFileSync(hmrStateFile, 'utf8')).toBe('true')
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
+    }
+  }, 15000)
 })

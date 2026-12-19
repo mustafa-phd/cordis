@@ -1,6 +1,6 @@
-import { beforeAll, describe, expect, it } from 'vitest'
+import { beforeAll, describe, expect, it, vi } from 'vitest'
 import { Context } from 'cordis'
-import { Cli, Input } from '@cordisjs/cli'
+import { Cli, CliSyntaxError, Input } from '@cordisjs/cli'
 
 const ctx = new Context()
 
@@ -38,11 +38,12 @@ describe('cli-help', () => {
       cmd.dispose()
     })
 
-    it('should report unknown command', async () => {
+    it('should throw CliSyntaxError for unknown command', async () => {
       const input = new Input.String('help nonexistent')
-      const result = await ctx.std.cli.execute(input)
-      expect(result).to.include('Error:')
-      expect(result).to.include('not found')
+      await expect(ctx.std.cli.execute(input)).rejects.toThrow(CliSyntaxError)
+      await expect(ctx.std.cli.execute(new Input.String('help nonexistent'))).rejects.toThrow(
+        /command "nonexistent" not found/,
+      )
     })
 
     it('should show usage hint in list', async () => {
@@ -169,7 +170,7 @@ describe('subcommands', () => {
     build.dispose()
   })
 
-  it('should report full path when nested subcommand is not found', async () => {
+  it('should throw CliSyntaxError with full path when nested subcommand is not found', async () => {
     const parent = ctx.std.cli.command('pkg', 'Package manager')
     const build = ctx.std.cli.command('pkg.build', 'Build packages')
 
@@ -177,10 +178,14 @@ describe('subcommands', () => {
       new Input.String('help pkg missing'),
       new Input.Argv(['help', 'pkg', 'missing']),
     ]) {
-      const result = await ctx.std.cli.execute(input)
-      expect(result).to.include('Error:')
-      expect(result).to.include('command "pkg missing" not found')
+      await expect(ctx.std.cli.execute(input)).rejects.toThrow(CliSyntaxError)
     }
+    await expect(ctx.std.cli.execute(new Input.String('help pkg missing'))).rejects.toThrow(
+      /command "pkg missing" not found/,
+    )
+    await expect(ctx.std.cli.execute(new Input.String('help pkg bulid'))).rejects.toThrow(
+      /command "pkg bulid" not found\. Did you mean "pkg build"\?/,
+    )
 
     parent.dispose()
     build.dispose()
@@ -451,5 +456,70 @@ describe('help formatter regressions', () => {
     expect(rootHelpOutput).to.include('Root description')
     expect(rootCommandsSection).to.not.include('Root description')
     expect(rootCommandsSection).to.include('run')
+  })
+
+  it('should include -h, --help, option defaults, and parameter types in showCommandHelp', async () => {
+    const localCtx = new Context()
+    await localCtx.use(Cli)
+
+    const cmd = localCtx.std.cli.command('serve <host> <port:posint>', 'Start server')
+    cmd.option('-p, --port <port>', 'Port number', { type: 'number', default: 3000 })
+    cmd.option('--log-level <level>', 'Log verbosity', {
+      type: ['error', 'warn', 'info', 'debug'] as const,
+      default: 'info',
+    })
+    cmd.option('-w, --watch', 'Watch files', { default: false })
+
+    const output = stripAnsi(
+      (await localCtx.std.cli.execute(new Input.String('serve --help'))) || '',
+    )
+    expect(output).to.include('<host>')
+    expect(output).to.include('<port:posint>')
+    expect(output).to.include('-p, --port <port:number>')
+    expect(output).to.include('(default: 3000)')
+    expect(output).to.include('--log-level <level:error|warn|info|debug>')
+    expect(output).to.include('(default: "info")')
+    expect(output).to.include('(default: false)')
+    expect(output).to.include('-h, --help')
+    expect(output).to.include('Show help')
+
+    await localCtx.fiber.dispose()
+  })
+
+  it('should throw CliSyntaxError and exit 1 on unknown help target via help and --help', async () => {
+    const localCtx = new Context()
+    await localCtx.use(Cli)
+    localCtx.std.cli.command('run', 'Run app')
+
+    await expect(localCtx.std.cli.execute(new Input.String('rnu --help'))).rejects.toThrow(
+      /command "rnu" not found\. Did you mean "run"\?/,
+    )
+
+    const origArgv = process.argv
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {})
+    const exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never)
+    try {
+      for (const argv of [
+        ['node', 'cli', 'help', 'nonexistent'],
+        ['node', 'cli', 'nonexistent', '--help'],
+      ]) {
+        errorSpy.mockClear()
+        logSpy.mockClear()
+        exitSpy.mockClear()
+        process.argv = argv
+        await localCtx.std.cli.executeArgv()
+        expect(logSpy).not.toHaveBeenCalled()
+        expect(errorSpy).toHaveBeenCalledTimes(1)
+        expect(String(errorSpy.mock.calls[0][0])).to.include('command "nonexistent" not found')
+        expect(exitSpy).toHaveBeenCalledWith(1)
+      }
+    } finally {
+      process.argv = origArgv
+      errorSpy.mockRestore()
+      logSpy.mockRestore()
+      exitSpy.mockRestore()
+      await localCtx.fiber.dispose()
+    }
   })
 })

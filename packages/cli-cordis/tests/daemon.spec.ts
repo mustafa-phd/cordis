@@ -87,13 +87,13 @@ describe('cli-cordis daemon supervision', () => {
 
       const forkOptions = mockFork.mock.calls[0][2] as ForkOptions
       const passedConfig = JSON.parse(forkOptions.env!.CORDIS_LOADER_OPTIONS!) as Config
-      expect(passedConfig.daemon.enabled).toBe(true)
-      expect(passedConfig.daemon.autoRestart).toBe(true)
-      expect(passedConfig.daemon.heartbeatTimeout).toBe(5000)
+      expect(passedConfig.daemon?.enabled).toBe(true)
+      expect(passedConfig.daemon?.autoRestart).toBe(true)
+      expect(passedConfig.daemon?.heartbeatTimeout).toBe(5000)
 
       // Original config and config.daemon must remain untouched
       expect(config.daemon).toBe(originalDaemon)
-      expect(config.daemon.enabled).toBe(false)
+      expect(config.daemon?.enabled).toBe(false)
 
       await cli.dispose()
     })
@@ -115,13 +115,13 @@ describe('cli-cordis daemon supervision', () => {
       expect(mockStart).toHaveBeenCalledTimes(1)
 
       const passedConfig = mockStart.mock.calls[0][0] as Config
-      expect(passedConfig.daemon.enabled).toBe(false)
-      expect(passedConfig.daemon.autoRestart).toBe(true)
+      expect(passedConfig.daemon?.enabled).toBe(false)
+      expect(passedConfig.daemon?.autoRestart).toBe(true)
       expect(passedConfig.daemon).not.toBe(originalDaemon)
 
       // Original config and config.daemon must remain untouched
       expect(config.daemon).toBe(originalDaemon)
-      expect(config.daemon.enabled).toBe(true)
+      expect(config.daemon?.enabled).toBe(true)
 
       await cli.dispose()
     })
@@ -173,7 +173,7 @@ describe('cli-cordis daemon supervision', () => {
 
         expect(startMessage.type).toBe('start')
         expect(startMessage.body?.enabled).toBe(true)
-        expect(config.daemon.enabled).toBe(false)
+        expect(config.daemon?.enabled).toBe(false)
       } finally {
         if (spawned && spawned.exitCode === null && spawned.signalCode === null) {
           spawned.kill('SIGKILL')
@@ -223,7 +223,7 @@ describe('cli-cordis daemon supervision', () => {
           .listeners('disconnect')
           .filter((fn) => !beforeListeners.get('disconnect')!.includes(fn))
         expect(addedDisconnect).toHaveLength(0)
-        expect(config.daemon.enabled).toBe(true)
+        expect(config.daemon?.enabled).toBe(true)
       } finally {
         for (const ev of trackedEvents) {
           for (const fn of process.listeners(ev)) {
@@ -441,7 +441,7 @@ describe('cli-cordis daemon supervision', () => {
       expect(forkOptions.execArgv).toContain('--expose-internals')
       expect(forkOptions.env?.CORDIS_SUPERVISED).toBe('1')
       const passedConfig = JSON.parse(forkOptions.env!.CORDIS_LOADER_OPTIONS!) as Config
-      expect(passedConfig.daemon.enabled).toBe(false)
+      expect(passedConfig.daemon?.enabled).toBe(false)
 
       // Clean up child listeners
       child.emit('exit', 0, null)
@@ -505,7 +505,7 @@ describe('cli-cordis daemon supervision', () => {
       expect(mockFork).not.toHaveBeenCalled()
       expect(mockStart).toHaveBeenCalledTimes(1)
       const passedConfig = mockStart.mock.calls[0][0] as Config
-      expect(passedConfig.daemon.enabled).toBe(false)
+      expect(passedConfig.daemon?.enabled).toBe(false)
       expect(warnSpy).toHaveBeenCalledTimes(1)
       expect(String(warnSpy.mock.calls[0][0])).toContain('--expose-internals')
       expect(String(warnSpy.mock.calls[0][0])).toContain('--in-process')
@@ -800,5 +800,114 @@ describe('cli-cordis daemon supervision', () => {
         await cli.dispose()
       },
     )
+  })
+
+  describe('optional daemon config and dev flags (--watch, --inspect, --log-level)', () => {
+    let warnSpy: ReturnType<typeof vi.spyOn>
+
+    beforeEach(() => {
+      warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    })
+
+    afterEach(() => {
+      warnSpy.mockRestore()
+    })
+
+    it('succeeds when config.daemon is omitted', async () => {
+      mockStart.mockResolvedValue(undefined)
+
+      const config: Config = {
+        baseUrl: 'file:///tmp/test/',
+        path: './cordis.yml',
+      }
+
+      const cli = await setupCli(config)
+      await cli.execute('run --in-process')
+
+      expect(mockStart).toHaveBeenCalledTimes(1)
+      const passedConfig = mockStart.mock.calls[0][0] as Config
+      expect(passedConfig.daemon?.enabled).toBe(false)
+
+      await cli.dispose()
+    })
+
+    it('passes --watch, --inspect, and --log-level into supervised worker config and execArgv', async () => {
+      const child = new FakeChildProcess()
+      mockFork.mockReturnValue(child as unknown as ChildProcess)
+
+      const config: Config = {
+        baseUrl: 'file:///tmp/test/',
+        path: './cordis.yml',
+      }
+
+      const cli = await setupCli(config)
+      await cli.execute('run --watch --inspect --log-level debug')
+
+      expect(mockFork).toHaveBeenCalledTimes(1)
+      const forkOptions = mockFork.mock.calls[0][2] as ForkOptions
+      expect(forkOptions.execArgv).toContain('--inspect')
+      expect(forkOptions.execArgv).toContain('--expose-internals')
+      const passedConfig = JSON.parse(forkOptions.env!.CORDIS_LOADER_OPTIONS!) as Config
+      expect(passedConfig.watch).toBe(true)
+      expect(passedConfig.logLevel).toBe('debug')
+      expect(config.execArgv).toBeUndefined()
+
+      child.emit('exit', 0, null)
+      await cli.dispose()
+    })
+
+    it('forwards --inspect=<address> when an address is provided', async () => {
+      const child = new FakeChildProcess()
+      mockFork.mockReturnValue(child as unknown as ChildProcess)
+
+      const config: Config = {
+        baseUrl: 'file:///tmp/test/',
+        path: './cordis.yml',
+      }
+
+      const cli = await setupCli(config)
+      await cli.execute('run --inspect 127.0.0.1:9230')
+
+      expect(mockFork).toHaveBeenCalledTimes(1)
+      const forkOptions = mockFork.mock.calls[0][2] as ForkOptions
+      expect(forkOptions.execArgv).toContain('--inspect=127.0.0.1:9230')
+
+      child.emit('exit', 0, null)
+      await cli.dispose()
+    })
+
+    it('warns when --inspect is combined with --in-process', async () => {
+      mockStart.mockResolvedValue(undefined)
+
+      const config: Config = {
+        baseUrl: 'file:///tmp/test/',
+        path: './cordis.yml',
+      }
+
+      const cli = await setupCli(config)
+      await cli.execute('run --in-process --inspect')
+
+      expect(mockFork).not.toHaveBeenCalled()
+      expect(mockStart).toHaveBeenCalledTimes(1)
+      expect(
+        warnSpy.mock.calls.some((call: unknown[]) => String(call[0]).includes('--inspect')),
+      ).toBe(true)
+
+      await cli.dispose()
+    })
+
+    it('rejects invalid --log-level values with CliSyntaxError', async () => {
+      const config: Config = {
+        baseUrl: 'file:///tmp/test/',
+        path: './cordis.yml',
+      }
+
+      const cli = await setupCli(config)
+      await expect(cli.execute('run --log-level trace')).rejects.toThrow(
+        /expected one of: error, warn, info, debug/,
+      )
+
+      await cli.dispose()
+    })
   })
 })

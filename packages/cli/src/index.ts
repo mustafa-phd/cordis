@@ -2,6 +2,7 @@ import { Context, Service } from 'cordis'
 import { Dict, hyphenate, Time } from 'cosmokit'
 import { CliSyntaxError, Command, CommandConfig, ParseArgument } from './command.ts'
 import { Input } from './parser.ts'
+import { findClosestMatch } from './suggest.ts'
 import help from './help.ts'
 import kleur from 'kleur'
 
@@ -82,6 +83,7 @@ export type ParamKind = 'argument' | 'option'
 export interface Param extends Type {
   kind: ParamKind
   name: string
+  type?: string
   variadic: boolean
   required: boolean
 }
@@ -200,13 +202,13 @@ export class Cli extends Service {
         if (type.test(source)) return source
         throw new CliSyntaxError(`invalid value: "${source}" (expected to match ${type})`)
       }
-      return { parse }
+      return { name: String(type), parse }
     } else if (isArray(type)) {
       const parse = (source: string) => {
         if (type.includes(source)) return source
         throw new CliSyntaxError(`invalid value: "${source}" (expected one of: ${type.join(', ')})`)
       }
-      return { parse }
+      return { name: type.join('|'), parse }
     }
     return type ?? { parse: (source) => source }
   }
@@ -222,8 +224,10 @@ export class Cli extends Service {
         variadic = true
       }
       const [name, rawType] = rawName.split(':')
+      const resolvedType = this.parseType(rawType)
       args.push({
-        ...this.parseType(rawType),
+        ...resolvedType,
+        type: resolvedType.name,
         name,
         kind,
         variadic,
@@ -282,7 +286,11 @@ export class Cli extends Service {
 
     if (!resolved) {
       if (input.isEmpty()) throw new CliSyntaxError('no command provided')
-      throw new CliSyntaxError(`command "${input.next().content}" not found`)
+      const unknown = input.next().content
+      const candidates = this.getSubcommandNames('')
+      const suggestion = findClosestMatch(unknown, candidates)
+      const hint = suggestion ? `. Did you mean "${suggestion}"?` : ''
+      throw new CliSyntaxError(`command "${unknown}" not found${hint}`)
     }
 
     try {
@@ -293,19 +301,36 @@ export class Cli extends Service {
         // If "too many arguments" and command has subcommands,
         // it's likely a typo'd subcommand name
         if (error.message === 'too many arguments') {
-          const prefix = name ? name + '.' : ''
-          for (const cmd of this._commands) {
-            const cmdName = Object.keys(cmd['_aliases'])[0]
-            if (cmdName !== undefined && cmdName.startsWith(prefix) && cmdName !== name) {
-              error.message = `unknown command`
-              break
-            }
+          const candidates = this.getSubcommandNames(name)
+          if (candidates.length > 0) {
+            const token = error.token
+            const suggestion = token ? findClosestMatch(token, candidates) : undefined
+            const hint = suggestion ? `. Did you mean "${suggestion}"?` : ''
+            error.message = token ? `unknown command "${token}"${hint}` : `unknown command`
           }
         }
         error.command ||= name
       }
       throw error
     }
+  }
+
+  private getSubcommandNames(parentName: string): string[] {
+    const prefix = parentName ? parentName + '.' : ''
+    const names = new Set<string>()
+    for (const cmd of this._commands) {
+      if (cmd.config.hidden) continue
+      for (const alias of Object.keys(cmd['_aliases'])) {
+        if (!alias || alias.startsWith('.')) continue
+        if (parentName === '') {
+          if (!alias.includes('.')) names.add(alias)
+        } else if (alias.startsWith(prefix)) {
+          const rest = alias.slice(prefix.length)
+          if (rest && !rest.includes('.')) names.add(rest)
+        }
+      }
+    }
+    return [...names]
   }
 
   /**
