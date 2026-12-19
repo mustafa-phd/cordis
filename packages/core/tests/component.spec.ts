@@ -1,4 +1,4 @@
-import { Component, Context, FiberState, Service } from '../src/index.ts'
+import { Component, Context, FiberState, isConstructor, Service } from '../src/index.ts'
 import { describe, expect, it } from 'vitest'
 import { mock } from 'node:test'
 import { inspect } from 'util'
@@ -204,5 +204,114 @@ describe('Component', () => {
     await fiber.dispose()
     expect(start.mock.calls).to.have.length(1)
     expect(stop.mock.calls).to.have.length(1)
+  })
+
+  it('isConstructor distinguishes ES classes from regular functions', () => {
+    class Base {}
+    const Expr = class {}
+    class MyService extends Service {
+      constructor(ctx: Context) {
+        super(ctx, 'test')
+      }
+    }
+    const Proxied = new Proxy(Base, {})
+
+    function regular() {}
+    const funcExpr = function () {}
+    const arrow = () => {}
+    async function asyncFn() {}
+    const asyncArrow = async () => {}
+    function* genFn() {}
+    async function* asyncGenFn() {}
+    const shorthand = { apply() {} }
+    const mocked = mock.fn()
+
+    expect(isConstructor(Base)).toBe(true)
+    expect(isConstructor(Expr)).toBe(true)
+    expect(isConstructor(MyService)).toBe(true)
+    expect(isConstructor(Proxied)).toBe(true)
+
+    expect(isConstructor(regular)).toBe(false)
+    expect(isConstructor(funcExpr)).toBe(false)
+    expect(isConstructor(arrow)).toBe(false)
+    expect(isConstructor(asyncFn)).toBe(false)
+    expect(isConstructor(asyncArrow)).toBe(false)
+    expect(isConstructor(genFn)).toBe(false)
+    expect(isConstructor(asyncGenFn)).toBe(false)
+    expect(isConstructor(regular.bind(null))).toBe(false)
+    expect(isConstructor(Base.bind(null))).toBe(false)
+    expect(isConstructor(shorthand.apply)).toBe(false)
+    expect(isConstructor(mocked)).toBe(false)
+    expect(isConstructor(null)).toBe(false)
+    expect(isConstructor(undefined)).toBe(false)
+    expect(isConstructor({})).toBe(false)
+    expect(isConstructor(42)).toBe(false)
+  })
+
+  it('invokes regular function components without new and resolves to undefined', async () => {
+    const root = new Context()
+    let calledWithNew: unknown = 'unset'
+    function myPlugin(ctx: Context, config: { value: number }) {
+      calledWithNew = new.target
+      expect(config).to.deep.equal({ value: 42 })
+    }
+
+    const result = await root.use(myPlugin, { value: 42 })
+    expect(calledWithNew).toBeUndefined()
+    expect(result).toBeUndefined()
+  })
+
+  it('invokes mock.fn() as a plain function and collects returned cleanup', async () => {
+    const root = new Context()
+    const cleanup = mock.fn()
+    const callback = mock.fn((ctx: Context, config: { ok: boolean }) => cleanup)
+    const fiber = root.use(callback, { ok: true })
+    const result = await fiber
+
+    expect(result).toBeUndefined()
+    expect(callback.mock.calls).to.have.length(1)
+    expect(callback.mock.calls[0].arguments[1]).to.deep.equal({ ok: true })
+    expect(cleanup.mock.calls).to.have.length(0)
+
+    await fiber.dispose()
+    expect(cleanup.mock.calls).to.have.length(1)
+  })
+
+  it('instantiates Proxy-wrapped ES classes and Service subclasses with new', async () => {
+    const root = new Context()
+    const cleanup = mock.fn()
+
+    class ProxiedClass {
+      [Service.init]() {
+        return cleanup
+      }
+      value = 123
+    }
+    const Proxied = new Proxy(ProxiedClass, {})
+
+    const fiber1 = root.use(Proxied)
+    const instance1 = await fiber1
+    expect(instance1).to.be.instanceOf(ProxiedClass)
+    expect(instance1.value).toBe(123)
+    expect(cleanup.mock.calls).to.have.length(0)
+    await fiber1.dispose()
+    expect(cleanup.mock.calls).to.have.length(1)
+
+    const serviceCleanup = mock.fn()
+    class CustomService extends Service {
+      constructor(ctx: Context) {
+        super(ctx, 'custom')
+      }
+      [Service.init]() {
+        return serviceCleanup
+      }
+    }
+
+    const fiber2 = root.use(CustomService)
+    const instance2 = await fiber2
+    expect(instance2).to.be.instanceOf(CustomService)
+    expect(serviceCleanup.mock.calls).to.have.length(0)
+    await fiber2.dispose()
+    expect(serviceCleanup.mock.calls).to.have.length(1)
   })
 })
