@@ -1071,4 +1071,79 @@ export function apply(ctx) {
       if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
     }
   }, 15000)
+
+  it('logs a startup warning naming blocked pending components, missing services, and typo hints', async () => {
+    const warnFile = join(dir, 'pending-warnings.json')
+    writeFileSync(
+      join(dir, 'capture-logger.mjs'),
+      `
+import { writeFileSync } from 'node:fs'
+
+export const inject = ['std:logger']
+
+export function apply(ctx) {
+  const warnings = []
+  ctx['std:logger'].exporter({
+    export(message) {
+      if (message.type === 'warn') {
+        warnings.push(message.args.join(' '))
+        writeFileSync(${JSON.stringify(warnFile)}, JSON.stringify(warnings))
+      }
+    },
+  })
+}
+`,
+    )
+    writeFileSync(
+      join(dir, 'provider.mjs'),
+      `export const name = 'DatabaseProvider'\nexport function apply(ctx) { ctx.provide('database', { ok: true }) }\n`,
+    )
+    writeFileSync(
+      join(dir, 'blocked-consumer.mjs'),
+      `export const name = 'BlockedConsumer'\nexport const inject = ['databse']\nexport function apply() {}\n`,
+    )
+    writeFileSync(
+      join(dir, 'exit-after-boot.mjs'),
+      `export function apply() { setTimeout(() => process.exit(0), 50) }\n`,
+    )
+    writeFileSync(
+      join(dir, 'cordis.yml'),
+      [
+        '- id: db',
+        '  name: ./provider.mjs',
+        '- id: consumer',
+        '  name: ./blocked-consumer.mjs',
+        '- id: exit',
+        '  name: ./exit-after-boot.mjs',
+        '',
+      ].join('\n'),
+    )
+
+    const main = fileURLToPath(new URL('../src/worker/main.ts', import.meta.url))
+    const options: Config = {
+      baseUrl: pathToFileURL(dir + '/').href,
+      path: './cordis.yml',
+      daemon: { enabled: false },
+      prelude: [{ name: './capture-logger.mjs' }],
+    }
+    const child = fork(main, [], {
+      execArgv: ['--import', 'tsx'],
+      env: { ...process.env, CORDIS_LOADER_OPTIONS: JSON.stringify(options) },
+      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+    })
+    try {
+      const code = await new Promise((resolve) => child.on('exit', resolve))
+      expect(code).toBe(0)
+      expect(existsSync(warnFile)).toBe(true)
+      const warnings: string[] = JSON.parse(readFileSync(warnFile, 'utf8'))
+      const pendingWarnings = warnings.filter((w) => w.includes('component(s) still pending'))
+      // Ensure summary is logged exactly once (no duplicate logging)
+      expect(pendingWarnings).toHaveLength(1)
+      expect(pendingWarnings[0]).toContain('BlockedConsumer')
+      expect(pendingWarnings[0]).toContain('databse')
+      expect(pendingWarnings[0]).toContain('did you mean "database"?')
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
+    }
+  }, 15000)
 })

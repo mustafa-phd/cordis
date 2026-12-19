@@ -103,11 +103,12 @@ export async function start(config: Config) {
         await hosted.use(Spec, item)
       }
     }
-    await appCtx.use(Include, {
+    const include = await appCtx.use(Include, {
       path: config.path,
       logger: true,
       watch: Boolean(config.watch),
     })
+    await include.settle().catch(() => {})
     if (config.watch && !appCtx.get('std:hmr' as any)) {
       try {
         const hmrSpecifier = '@cordisjs/hmr'

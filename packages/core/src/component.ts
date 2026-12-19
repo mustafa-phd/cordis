@@ -2,6 +2,11 @@ import { Awaitable, defineProperty, Dict } from 'cosmokit'
 import { StandardSchemaV1 } from '@standard-schema/spec'
 import { Context } from './context.ts'
 import { EventEmitter } from './events.ts'
+import {
+  collectPendingDiagnostic,
+  collectPendingDiagnostics,
+  PendingDiagnostic,
+} from './diagnostics.ts'
 import { Fiber, FiberState } from './fiber.ts'
 import { buildStack, getTraceable, isObject, isTraceable, symbols, withProps } from './utils.ts'
 
@@ -113,6 +118,8 @@ export namespace Component {
     Config?: StandardSchemaV1<any, T>
     /** Services required before the component activates, as an array of service names or a map from service name to interception metadata. */
     inject?: Inject
+    /** Optional service name(s) declared as provided by this component, used for pending dependency diagnostics. */
+    provide?: string | readonly string[]
   }
 
   export interface Transform<S, T> {
@@ -146,6 +153,8 @@ export namespace Component {
     callback: globalThis.Function
     /** Standard Schema validator applied to each fiber's configuration. */
     Config?: StandardSchemaV1
+    /** Optional declared service name(s) provided by this component, used for pending dependency diagnostics. */
+    provide?: readonly string[]
   }
 
   export type Parameters<P> = P extends (ctx: Context, ...args: infer R) => any
@@ -306,11 +315,17 @@ export class ComponentRegistry {
   private _create(callback: Function, component: Component) {
     let name = component.name
     if (name === 'apply') name = undefined
+    const provide = component.provide
+      ? Array.isArray(component.provide)
+        ? [...component.provide]
+        : [component.provide as string]
+      : undefined
     const runtime: Component.Runtime = {
       name,
       callback,
       fibers: new Set(),
       Config: component.Config,
+      ...(provide ? { provide } : {}),
     }
     this._internal.set(callback, runtime)
     return runtime
@@ -419,6 +434,23 @@ export class ComponentRegistry {
    */
   forEach(callback: (value: Component.Runtime, key: Function) => void) {
     return this._internal.forEach(callback)
+  }
+
+  /**
+   * Return read-only diagnostic records for all live fibers currently in {@link FiberState.PENDING},
+   * including component names, missing services, typo suggestions, and realm-aware dependency cycles.
+   * @experimental
+   */
+  getPendingDiagnostics(): PendingDiagnostic[] {
+    return collectPendingDiagnostics(this)
+  }
+
+  /**
+   * Return a read-only diagnostic record for `fiber` if it is currently in {@link FiberState.PENDING}.
+   * @experimental
+   */
+  getPendingDiagnostic(fiber: Fiber): PendingDiagnostic | undefined {
+    return collectPendingDiagnostic(this, fiber)
   }
 
   /**
