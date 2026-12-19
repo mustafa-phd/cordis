@@ -1,7 +1,7 @@
 import { Context, Fiber } from 'cordis'
 import type { StandardSchemaV1 } from '@standard-schema/spec'
 import { deepEqual } from 'cosmokit'
-import { isRawValue, Spec, SpecConfig, validateSpecConfig } from '@cordisjs/spec'
+import { diffGroupViaWasm, isRawValue, Spec, SpecConfig, validateSpecConfig } from '@cordisjs/spec'
 
 const kGroup = Symbol.for('cordis.group')
 
@@ -83,9 +83,33 @@ export class Group {
   }
 
   private _update(next: SpecConfig[]) {
-    const prev = new Map(this.config.map((decl) => [decl.id!, decl]))
+    const prevList = this.config
     this.config = next
     this._revision++
+
+    const actions = diffGroupViaWasm(prevList, next)
+    if (actions) {
+      for (const action of actions) {
+        if (action.type === 'create') {
+          this._children.set(action.id, this._create(action.config))
+        } else if (action.type === 'update') {
+          this._children.get(action.id)?.update(action.config)
+        } else {
+          const fiber = this._children.get(action.id)
+          if (!fiber) continue
+          this._children.delete(action.id)
+          fiber.dispose()
+          // a repeated `dispose()` returns nothing, while `settle()` waits for the unload in either case
+          const task = fiber.then(undefined)
+          const remove = () => this._dying.delete(task)
+          this._dying.add(task)
+          task.then(remove, remove)
+        }
+      }
+      return
+    }
+
+    const prev = new Map(prevList.map((decl) => [decl.id!, decl]))
     const ids = new Set<string>()
     for (const decl of next) {
       ids.add(decl.id!)

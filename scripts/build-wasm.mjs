@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process'
-import { mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { basename, join, resolve } from 'node:path'
 
 const rootDir = resolve(import.meta.dirname, '..')
@@ -23,6 +23,7 @@ run('cargo', ['build', '--workspace', '--target', 'wasm32-unknown-unknown', '--r
 
 const wasmFiles = readdirSync(releaseDir)
   .filter((entry) => entry.endsWith('.wasm'))
+  .filter((entry) => readFileSync(join(releaseDir, entry)).includes('__wbindgen'))
   .sort()
 
 if (wasmFiles.length === 0) {

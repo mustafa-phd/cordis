@@ -1,5 +1,6 @@
 import { deepEqual, Dict } from 'cosmokit'
 import { isRawValue, SpecConfig } from '@cordisjs/spec'
+import { applyJournalViaWasm } from './wasm-bridge.ts'
 
 /** The name of the component by which an entry is a group. */
 export const GROUP_NAME = '@cordisjs/group'
@@ -196,12 +197,17 @@ export function place(
 export function applyJournal(
   data: SpecConfig[],
   journal: Journal,
-  filter: (id: string, key: string | null) => boolean = () => true,
+  filter?: (id: string, key: string | null) => boolean,
   warn: (format: string, ...args: any[]) => void = () => {},
 ) {
+  if (!filter) {
+    const viaWasm = applyJournalViaWasm(data, journal, warn)
+    if (viaWasm) return viaWasm
+  }
+  const effectiveFilter = filter ?? (() => true)
   const index = flatten(data)
   for (const [id, record] of journal) {
-    if (!filter(id, null)) continue
+    if (!effectiveFilter(id, null)) continue
     if (record.kind === 'remove') {
       detach(data, id, index)
       continue
@@ -209,7 +215,7 @@ export function applyJournal(
     const flat = index.get(id)
     if (!flat) {
       const options = { id } as SpecConfig
-      applyChanges(options, record.changes, (key) => filter(id, key))
+      applyChanges(options, record.changes, (key) => effectiveFilter(id, key))
       const parent = record.parent ?? null
       if (!place(data, options, parent, record.position, index)) {
         warn('cannot place entry %C: group %C not found', id, parent)
@@ -217,7 +223,7 @@ export function applyJournal(
       continue
     }
     const oldMembers = members(flat.options)
-    applyChanges(flat.options, record.changes, (key) => filter(id, key))
+    applyChanges(flat.options, record.changes, (key) => effectiveFilter(id, key))
     const newMembers = members(flat.options)
     if (oldMembers !== newMembers) {
       if (oldMembers) unindexList(oldMembers, index)

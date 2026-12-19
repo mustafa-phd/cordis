@@ -1,0 +1,264 @@
+use serde::{Deserialize, Serialize};
+
+use crate::group::{diff_group, GroupAction};
+use crate::isolate::{plan_isolate, IsolatePlan, IsolateSnapshot};
+use crate::journal::{apply_journal, flatten, reconcile, Conflict, Journal};
+use crate::patch::{apply_patches, route_journal, PatchIndex, PatchOptions, RouteResult};
+use crate::value::{ConfigValue, DiagnosticWarning, PathSegment, SourceLocation};
+use crate::yaml::{parse_yaml, seek_expr, ParsedDocument, YamlError};
+
+/// Opaque handle returned by a host after importing a plugin/component module.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModuleHandle {
+    pub id: String,
+    pub resolved_specifier: String,
+}
+
+/// Structured error returned across the `SpecHostBoundary`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostError {
+    pub code: String,
+    pub message: String,
+    pub location: Option<SourceLocation>,
+}
+
+impl HostError {
+    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+            location: None,
+        }
+    }
+
+    pub fn with_location(mut self, location: SourceLocation) -> Self {
+        self.location = Some(location);
+        self
+    }
+}
+
+/// Narrow host adapter trait separating pure Rust config state transitions from
+/// runtime-specific behaviors (JS `!!js` evaluation, dynamic ESM/CJS module loading,
+/// live `Context` isolate prototype rewiring, and group fiber lifecycle execution).
+///
+/// The JS runtime implements this boundary over WASM + `serde`, while future
+/// native-only runtimes can implement it directly in Rust with a sandboxed DSL
+/// and static plugin registry without modifying `cordis-config-core`.
+pub trait SpecHostBoundary {
+    /// Evaluate a `!!js` expression node against the host's live evaluation context.
+    fn evaluate_expr(
+        &mut self,
+        expr: &str,
+        path: &[PathSegment],
+        location: Option<&SourceLocation>,
+    ) -> Result<ConfigValue, HostError>;
+
+    /// Resolve and import a dynamic plugin/component module relative to `base_url`.
+    fn import_module(
+        &mut self,
+        specifier: &str,
+        base_url: Option<&str>,
+    ) -> Result<ModuleHandle, HostError>;
+
+    /// Execute keyed group lifecycle actions (`Create`, `Update`, `Remove`).
+    fn apply_group_actions(&mut self, actions: &[GroupAction]) -> Result<(), HostError>;
+
+    /// Apply an isolation map update plan to the host's live service registry.
+    fn apply_isolate_plan(&mut self, plan: &IsolatePlan) -> Result<(), HostError>;
+
+    /// Report a non-fatal diagnostic warning emitted by patching or journaling.
+    fn report_warning(&mut self, warning: &DiagnosticWarning);
+}
+
+/// Result of loading and reconciling a config document through [`ConfigEngine`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApplySnapshotResult {
+    pub effective_tree: Vec<ConfigValue>,
+    pub group_actions: Vec<GroupAction>,
+    pub conflicts: Vec<Conflict>,
+    pub warnings: Vec<DiagnosticWarning>,
+}
+
+/// Stateful pure-Rust configuration engine that coordinates YAML parsing,
+/// patching, 3-way journal reconciliation, group diffing, and isolate planning,
+/// delegating dynamic operations to a [`SpecHostBoundary`].
+#[derive(Debug, Default)]
+pub struct ConfigEngine {
+    filename: String,
+    content: Option<String>,
+    document: Option<ParsedDocument>,
+    base_data: Vec<ConfigValue>,
+    effective_tree: Vec<ConfigValue>,
+    patches: Vec<PatchOptions>,
+    patch_index: PatchIndex,
+    journal: Journal,
+}
+
+impl ConfigEngine {
+    pub fn new(filename: impl Into<String>) -> Self {
+        Self {
+            filename: filename.into(),
+            ..Self::default()
+        }
+    }
+
+    pub fn filename(&self) -> &str {
+        &self.filename
+    }
+
+    pub fn effective_tree(&self) -> &[ConfigValue] {
+        &self.effective_tree
+    }
+
+    pub fn journal(&self) -> &Journal {
+        &self.journal
+    }
+
+    pub fn journal_mut(&mut self) -> &mut Journal {
+        &mut self.journal
+    }
+
+    pub fn patch_index(&self) -> &PatchIndex {
+        &self.patch_index
+    }
+
+    pub fn set_patches(&mut self, patches: Vec<PatchOptions>) {
+        self.patches = patches;
+    }
+
+    /// Parse a YAML/JSON config file, reconcile pending journal changes against it,
+    /// apply patches and journal, diff the root group, and dispatch group actions
+    /// through `host`.
+    pub fn load_and_reconcile<H: SpecHostBoundary>(
+        &mut self,
+        content: &str,
+        host: &mut H,
+    ) -> Result<ApplySnapshotResult, Vec<YamlError>> {
+        let doc = parse_yaml(content);
+        if !doc.errors.is_empty() {
+            return Err(doc.errors);
+        }
+        let next_data = match &doc.value {
+            ConfigValue::Array(items) => items.clone(),
+            _ => {
+                return Err(vec![YamlError {
+                    message: "config file must be a top-level array".to_string(),
+                    range: doc
+                        .root
+                        .as_ref()
+                        .map(|n| n.range())
+                        .unwrap_or(crate::yaml::Utf16Range { start: 0, end: 0 }),
+                }]);
+            }
+        };
+
+        let patch_res = apply_patches(&next_data, &self.patches);
+        let mut warnings = patch_res.warnings;
+        let index = patch_res.index;
+
+        let conflicts = if self.content.is_some() {
+            let base_flat = flatten(&self.base_data);
+            let next_flat = flatten(&next_data);
+            reconcile(&mut self.journal, &base_flat, &next_flat, |id, key| {
+                index.file_owned(id, key)
+            })
+        } else {
+            Vec::new()
+        };
+
+        let mut next_tree = patch_res.data;
+        warnings.extend(apply_journal(&mut next_tree, &self.journal, |_, _| true));
+
+        for w in &warnings {
+            host.report_warning(w);
+        }
+
+        let group_actions = diff_group(&self.effective_tree, &next_tree);
+        if !group_actions.is_empty() {
+            let _ = host.apply_group_actions(&group_actions);
+        }
+
+        self.content = Some(content.to_string());
+        self.document = Some(doc);
+        self.base_data = next_data;
+        self.effective_tree = next_tree.clone();
+        self.patch_index = index;
+
+        Ok(ApplySnapshotResult {
+            effective_tree: next_tree,
+            group_actions,
+            conflicts,
+            warnings,
+        })
+    }
+
+    /// Interpolate a `ConfigValue` tree, delegating `!!js` expressions to `host`
+    /// with source locations resolved from the parsed syntax tree and skipping `!!raw`.
+    pub fn interpolate_value<H: SpecHostBoundary>(
+        &self,
+        value: &ConfigValue,
+        path: &[PathSegment],
+        host: &mut H,
+    ) -> Result<ConfigValue, HostError> {
+        match value {
+            ConfigValue::RawValue(inner) => Ok((**inner).clone()),
+            ConfigValue::JsExpr(expr) => {
+                let location = self.locate_expr(path, expr, 0);
+                host.evaluate_expr(expr, path, location.as_ref())
+            }
+            ConfigValue::Array(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for (i, item) in items.iter().enumerate() {
+                    let mut child_path = path.to_vec();
+                    child_path.push(PathSegment::Index(i));
+                    out.push(self.interpolate_value(item, &child_path, host)?);
+                }
+                Ok(ConfigValue::Array(out))
+            }
+            ConfigValue::Object(entries) => {
+                let mut out = Vec::with_capacity(entries.len());
+                for (k, v) in entries {
+                    let mut child_path = path.to_vec();
+                    child_path.push(PathSegment::Key(k.clone()));
+                    out.push((k.clone(), self.interpolate_value(v, &child_path, host)?));
+                }
+                Ok(ConfigValue::Object(out))
+            }
+            other => Ok(other.clone()),
+        }
+    }
+
+    /// Resolve a `SourceLocation` for an expression at `path` and UTF-16 `offset`.
+    pub fn locate_expr(
+        &self,
+        path: &[PathSegment],
+        expr: &str,
+        offset: usize,
+    ) -> Option<SourceLocation> {
+        let content = self.content.as_deref()?;
+        let doc = self.document.as_ref()?;
+        let pos = seek_expr(content, doc, path, expr, offset)?;
+        let (line, column) = doc.lines.line_pos(pos);
+        Some(SourceLocation {
+            filename: self.filename.clone(),
+            line,
+            column,
+        })
+    }
+
+    /// Route pending journal entries to file data and patches.
+    pub fn route_pending_journal(&self) -> RouteResult {
+        route_journal(&self.journal, &self.base_data, &self.patches)
+    }
+
+    /// Compute and dispatch an isolation update plan through `host`.
+    pub fn apply_isolate<H: SpecHostBoundary>(
+        &self,
+        snapshot: &IsolateSnapshot,
+        host: &mut H,
+    ) -> Result<IsolatePlan, HostError> {
+        let plan = plan_isolate(snapshot);
+        host.apply_isolate_plan(&plan)?;
+        Ok(plan)
+    }
+}
