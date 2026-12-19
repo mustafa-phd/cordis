@@ -724,6 +724,19 @@ export class Fs extends Service<Fs.Intercept> {
   }
 
   /**
+   * Return the canonical location that `path` designates with every symbolic
+   * link resolved by the mounted provider, or the resolved URL as-is when the
+   * provider does not implement `realpath()`.
+   */
+  async realpath(path: Path): Promise<URL> {
+    const url = this.resolve(path)
+    const { provider } = this._route(url)
+    if (!provider.realpath) return url
+    const { url: resolved } = await provider.realpath(url)
+    return resolved
+  }
+
+  /**
    * Copy a file, or with `recursive` a directory with every entry below it,
    * also between two mounts. The parent of `dest` is not created. The
    * permission bits of a file are copied where both providers have them;
