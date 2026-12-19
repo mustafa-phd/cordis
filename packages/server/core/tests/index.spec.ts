@@ -1,9 +1,9 @@
 import { Context, ValidationError } from 'cordis'
 import { EventEmitter } from 'node:events'
 import * as http from 'node:http'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { WebSocket } from 'ws'
-import Server from '../src/index.ts'
+import Server, { DEFAULT_BODY_LIMIT, HttpError, Request } from '../src/index.ts'
 import { listen } from '../src/listen.ts'
 
 function sleep(ms = 0) {
@@ -299,7 +299,7 @@ describe('@cordisjs/server', () => {
 
       const res = await fetch(`${url}/only-get`, { method: 'POST' })
       expect(res.status).to.equal(405)
-      expect(res.headers.get('allow')).to.equal('get')
+      expect(res.headers.get('allow')).to.equal('GET')
     })
 
     it('should treat all() as wildcard method in Allow header', async () => {
@@ -325,8 +325,7 @@ describe('@cordisjs/server', () => {
       const res = await fetch(`${url}/resource`, { method: 'OPTIONS' })
       expect(res.status).to.equal(204)
       const allow = res.headers.get('allow')
-      expect(allow).to.include('get')
-      expect(allow).to.include('post')
+      expect(allow).to.equal('GET, POST')
     })
 
     it('should allow setting custom status code', async () => {
@@ -1330,6 +1329,480 @@ describe('@cordisjs/server', () => {
         expect(reRoute.pattern.prefix).to.equal('/api')
         expect(reRoute.pattern.regexp).to.be.instanceOf(RegExp)
       }
+    })
+  })
+
+  describe('bodyLimit enforcement', () => {
+    function sendChunked(
+      targetUrl: string,
+      chunks: string[],
+    ): Promise<{ statusCode: number; body: string }> {
+      const { hostname, port, pathname } = new URL(targetUrl)
+      return new Promise((resolve, reject) => {
+        const req = http.request(
+          {
+            hostname,
+            port,
+            path: pathname,
+            method: 'POST',
+            headers: { 'transfer-encoding': 'chunked' },
+          },
+          (res) => {
+            const out: Buffer[] = []
+            res.on('data', (chunk) => out.push(Buffer.from(chunk)))
+            res.on('end', () =>
+              resolve({
+                statusCode: res.statusCode!,
+                body: Buffer.concat(out).toString('utf8'),
+              }),
+            )
+          },
+        )
+        req.on('error', (err: NodeJS.ErrnoException) => {
+          // Ignore ECONNRESET/EPIPE if server already sent 413 and closed while we were writing
+          if (err.code === 'ECONNRESET' || err.code === 'EPIPE') return
+          reject(err)
+        })
+        for (const chunk of chunks) {
+          req.write(chunk)
+        }
+        req.end()
+      })
+    }
+
+    it('should default bodyLimit to 1 MiB (1048576 bytes)', () => {
+      expect(DEFAULT_BODY_LIMIT).to.equal(1048576)
+      const parsed = Server.Config({ host: '127.0.0.1', port: 3000 })
+      expect(parsed.bodyLimit).to.equal(1048576)
+    })
+
+    it('should reject requests whose Content-Length exceeds bodyLimit with 413', async () => {
+      ;({ ctx, url } = await setup({ bodyLimit: 16 }))
+      ctx.std.server.post('/limited', async (req, res) => {
+        res.text(await req.text())
+      })
+      await sleep()
+
+      const ok = await fetch(`${url}/limited`, {
+        method: 'POST',
+        body: '0123456789abcdef', // 16 bytes
+      })
+      expect(ok.status).to.equal(200)
+      expect(await ok.text()).to.equal('0123456789abcdef')
+
+      const tooLarge = await fetch(`${url}/limited`, {
+        method: 'POST',
+        body: '0123456789abcdef!', // 17 bytes
+      })
+      expect(tooLarge.status).to.equal(413)
+      const body = await tooLarge.json()
+      expect(body).to.deep.equal({
+        status: 413,
+        message: 'Payload Too Large',
+        code: 'PAYLOAD_TOO_LARGE',
+      })
+    })
+
+    it('should reject chunked streamed bodies exceeding bodyLimit with 413 and abort remaining stream reads', async () => {
+      ;({ ctx, url } = await setup({ bodyLimit: 10 }))
+      ctx.std.server.post('/chunked', async (req, res) => {
+        res.text(await req.text())
+      })
+      await sleep()
+
+      const res = await sendChunked(`${url}/chunked`, ['12345', '67890', 'overflow'])
+      expect(res.statusCode).to.equal(413)
+      expect(JSON.parse(res.body)).to.deep.equal({
+        status: 413,
+        message: 'Payload Too Large',
+        code: 'PAYLOAD_TOO_LARGE',
+      })
+    })
+
+    it('should abort remaining pulls on the underlying ReadableStream when bodyLimit is exceeded', async () => {
+      let pulls = 0
+      let cancelled = false
+      const stream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          pulls += 1
+          controller.enqueue(new Uint8Array(8))
+          if (pulls >= 10) controller.close()
+        },
+        cancel() {
+          cancelled = true
+        },
+      })
+      const req = new Request({
+        url: '/upload',
+        method: 'POST',
+        body: stream,
+        bodyLimit: 10,
+      })
+
+      let caught: unknown
+      try {
+        await req.bytes()
+      } catch (err) {
+        caught = err
+      }
+      expect(HttpError.is(caught)).to.equal(true)
+      expect((caught as HttpError).status).to.equal(413)
+      expect(cancelled).to.equal(true)
+      expect(pulls).to.be.lessThan(10)
+    })
+
+    it('should enforce bodyLimit across arrayBuffer, blob, bytes, formData, text, and json', async () => {
+      ;({ ctx, url } = await setup({ bodyLimit: 16 }))
+      ctx.std.server.post('/arrayBuffer', async (req, res) => {
+        res.text(String((await req.arrayBuffer()).byteLength))
+      })
+      ctx.std.server.post('/blob', async (req, res) => {
+        res.text(String((await req.blob()).size))
+      })
+      ctx.std.server.post('/bytes', async (req, res) => {
+        res.text(String((await req.bytes()).byteLength))
+      })
+      ctx.std.server.post('/formData', async (req, res) => {
+        const data = await req.formData()
+        res.text(String(data.get('k')))
+      })
+      ctx.std.server.post('/text', async (req, res) => {
+        res.text(await req.text())
+      })
+      ctx.std.server.post('/json', async (req, res) => {
+        res.json(await req.json())
+      })
+      await sleep()
+
+      const bigText = 'x'.repeat(32)
+      for (const ep of ['/arrayBuffer', '/blob', '/bytes', '/text']) {
+        const res = await fetch(`${url}${ep}`, { method: 'POST', body: bigText })
+        expect(res.status, ep).to.equal(413)
+      }
+
+      const bigJsonRes = await fetch(`${url}/json`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ key: 'value-exceeding-16-bytes' }),
+      })
+      expect(bigJsonRes.status).to.equal(413)
+
+      const form = new FormData()
+      form.append('k', 'value-exceeding-16-bytes')
+      const bigFormRes = await fetch(`${url}/formData`, {
+        method: 'POST',
+        body: form,
+      })
+      expect(bigFormRes.status).to.equal(413)
+    })
+
+    it('should allow per-route bodyLimit override in Route.Options', async () => {
+      ;({ ctx, url } = await setup({ bodyLimit: 10 }))
+      ctx.std.server.post('/default', async (req, res) => {
+        res.text(await req.text())
+      })
+      ctx.std.server.post(
+        '/large',
+        async (req, res) => {
+          res.text(await req.text())
+        },
+        { bodyLimit: 64 },
+      )
+      await sleep()
+
+      const payload = 'a'.repeat(32)
+      const resDefault = await fetch(`${url}/default`, { method: 'POST', body: payload })
+      expect(resDefault.status).to.equal(413)
+
+      const resLarge = await fetch(`${url}/large`, { method: 'POST', body: payload })
+      expect(resLarge.status).to.equal(200)
+      expect(await resLarge.text()).to.equal(payload)
+    })
+
+    it('should allow opting out of bodyLimit with 0 or Infinity', async () => {
+      ;({ ctx, url } = await setup({ bodyLimit: 0 }))
+      ctx.std.server.post('/unlimited-zero', async (req, res) => {
+        res.text(String((await req.bytes()).byteLength))
+      })
+      await sleep()
+
+      const big = 'z'.repeat(2048)
+      const res0 = await fetch(`${url}/unlimited-zero`, { method: 'POST', body: big })
+      expect(res0.status).to.equal(200)
+      expect(await res0.text()).to.equal('2048')
+
+      await ctx.fiber.dispose()
+      await sleep()
+
+      ;({ ctx, url } = await setup({ bodyLimit: 10 }))
+      ctx.std.server.post(
+        '/unlimited-route',
+        async (req, res) => {
+          res.text(String((await req.bytes()).byteLength))
+        },
+        { bodyLimit: Infinity },
+      )
+      await sleep()
+
+      const resInf = await fetch(`${url}/unlimited-route`, { method: 'POST', body: big })
+      expect(resInf.status).to.equal(200)
+      expect(await resInf.text()).to.equal('2048')
+
+      await ctx.fiber.dispose()
+      await sleep()
+
+      ;({ ctx, url } = await setup({ bodyLimit: Infinity }))
+      ctx.std.server.post('/unlimited-server-inf', async (req, res) => {
+        res.text(String((await req.bytes()).byteLength))
+      })
+      await sleep()
+
+      const resServerInf = await fetch(`${url}/unlimited-server-inf`, { method: 'POST', body: big })
+      expect(resServerInf.status).to.equal(200)
+      expect(await resServerInf.text()).to.equal('2048')
+    })
+  })
+
+  describe('HttpError, JSON parse errors, and server/error cascade', () => {
+    let errorLogs: unknown[]
+
+    beforeEach(async () => {
+      ;({ ctx, url } = await setup())
+      errorLogs = []
+      const fakeLogger = Object.assign(() => fakeLogger, {
+        debug: () => {},
+        info: () => {},
+        warn: () => {},
+        error: (...args: unknown[]) => {
+          errorLogs.push(args)
+        },
+      })
+      ctx.provide('std:logger', fakeLogger as any)
+    })
+
+    it('should return 400 with structured JSON on malformed or empty JSON body without logging an error', async () => {
+      const schemaValidate = vi.fn(() => ({ value: 'ok' }))
+      const schema = {
+        '~standard': {
+          version: 1 as const,
+          vendor: 'test',
+          validate: schemaValidate,
+          types: { input: '' as string, output: '' as string },
+        },
+      }
+      ctx.std.server.post('/parse', async (req, res) => {
+        res.json(await req.json(schema))
+      })
+      await sleep()
+
+      const malformed = await fetch(`${url}/parse`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: '{invalid',
+      })
+      expect(malformed.status).to.equal(400)
+      expect(malformed.headers.get('content-type')).to.match(/application\/json/)
+      expect(await malformed.json()).to.deep.equal({
+        status: 400,
+        message: 'Invalid JSON body',
+        code: 'INVALID_JSON',
+      })
+
+      const empty = await fetch(`${url}/parse`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: '',
+      })
+      expect(empty.status).to.equal(400)
+      expect(await empty.json()).to.deep.equal({
+        status: 400,
+        message: 'Invalid JSON body',
+        code: 'INVALID_JSON',
+      })
+
+      expect(schemaValidate).not.toHaveBeenCalled()
+      expect(errorLogs).to.have.length(0)
+    })
+
+    it('should serialize HttpError with status, message, code, details, and headers', async () => {
+      ctx.std.server.get('/not-found', async () => {
+        throw new HttpError(404, 'User not found', {
+          code: 'USER_NOT_FOUND',
+          details: { id: '42' },
+          headers: { 'x-error-id': 'err-42' },
+        })
+      })
+      ctx.std.server.get('/rate-limited', async () => {
+        throw new HttpError(429, undefined, {
+          headers: { 'retry-after': '60' },
+        })
+      })
+      ctx.std.server.get('/upstream-503', async () => {
+        throw new HttpError(503, 'Maintenance')
+      })
+      await sleep()
+
+      const res404 = await fetch(`${url}/not-found`)
+      expect(res404.status).to.equal(404)
+      expect(res404.headers.get('x-error-id')).to.equal('err-42')
+      expect(await res404.json()).to.deep.equal({
+        status: 404,
+        message: 'User not found',
+        code: 'USER_NOT_FOUND',
+        details: { id: '42' },
+      })
+
+      const res429 = await fetch(`${url}/rate-limited`)
+      expect(res429.status).to.equal(429)
+      expect(res429.headers.get('retry-after')).to.equal('60')
+      expect(await res429.json()).to.deep.equal({
+        status: 429,
+        message: 'Too Many Requests',
+      })
+
+      // 4xx errors must not log at error level
+      expect(errorLogs).to.have.length(0)
+
+      // 5xx HttpError logs at error level
+      const res503 = await fetch(`${url}/upstream-503`)
+      expect(res503.status).to.equal(503)
+      expect(await res503.json()).to.deep.equal({
+        status: 503,
+        message: 'Maintenance',
+      })
+      expect(errorLogs).to.have.length(1)
+    })
+
+    it('should return 500 JSON without leaking stack traces or internal messages for unexpected errors', async () => {
+      ctx.std.server.get('/boom', async () => {
+        throw new Error('secret database password leaked')
+      })
+      await sleep()
+
+      const res = await fetch(`${url}/boom`)
+      expect(res.status).to.equal(500)
+      expect(res.headers.get('content-type')).to.match(/application\/json/)
+      const text = await res.text()
+      expect(text).not.to.include('secret database password')
+      expect(text).not.to.include('Error:')
+      expect(JSON.parse(text)).to.deep.equal({
+        status: 500,
+        message: 'Internal Server Error',
+      })
+      expect(errorLogs).to.have.length(1)
+    })
+
+    it('should support server/error cascade listeners and dispose them with their fiber', async () => {
+      ctx.std.server.get('/fail', async () => {
+        throw new HttpError(403, 'Denied', { code: 'DENIED' })
+      })
+
+      const plugin = ctx.use((subCtx) => {
+        subCtx.on('server/error', async (error, req, res) => {
+          res.status = HttpError.is(error) ? error.status : 500
+          res.headers.set('x-custom-error-handler', 'true')
+          res.json({
+            handledBy: 'plugin',
+            path: req.path,
+            code: HttpError.is(error) ? error.code : 'UNKNOWN',
+          })
+        })
+      })
+      await plugin
+      await sleep()
+
+      const custom = await fetch(`${url}/fail`)
+      expect(custom.status).to.equal(403)
+      expect(custom.headers.get('x-custom-error-handler')).to.equal('true')
+      expect(await custom.json()).to.deep.equal({
+        handledBy: 'plugin',
+        path: '/fail',
+        code: 'DENIED',
+      })
+
+      await plugin.dispose()
+      await sleep()
+
+      const fallback = await fetch(`${url}/fail`)
+      expect(fallback.status).to.equal(403)
+      expect(fallback.headers.get('x-custom-error-handler')).to.equal(null)
+      expect(await fallback.json()).to.deep.equal({
+        status: 403,
+        message: 'Denied',
+        code: 'DENIED',
+      })
+    })
+
+    it('should allow server/error listener to observe and delegate to next()', async () => {
+      const observed: unknown[] = []
+      ctx.on('server/error', async (error, _req, _res, next) => {
+        observed.push(error)
+        await next()
+      })
+      ctx.std.server.get('/observe', async () => {
+        throw new HttpError(409, 'Conflict')
+      })
+      await sleep()
+
+      const res = await fetch(`${url}/observe`)
+      expect(res.status).to.equal(409)
+      expect(await res.json()).to.deep.equal({
+        status: 409,
+        message: 'Conflict',
+      })
+      expect(observed).to.have.length(1)
+      expect(HttpError.is(observed[0])).to.equal(true)
+    })
+
+    it('should not overwrite headers or body when res.claimed is already true', async () => {
+      ctx.std.server.get('/claimed-http-error', async (_req, res) => {
+        res.status = 202
+        res.headers.set('x-preserved', 'yes')
+        res.text('already written')
+        throw new HttpError(400, 'Too late')
+      })
+      await sleep()
+
+      const res = await fetch(`${url}/claimed-http-error`)
+      expect(res.status).to.equal(202)
+      expect(res.headers.get('x-preserved')).to.equal('yes')
+      expect(await res.text()).to.equal('already written')
+    })
+  })
+
+  describe('multiple Set-Cookie headers', () => {
+    beforeEach(async () => {
+      ;({ ctx, url } = await setup())
+    })
+
+    it('should preserve multiple Set-Cookie headers set via res.headers.append', async () => {
+      ctx.std.server.get('/cookies', async (_req, res) => {
+        res.headers.append('set-cookie', 'session=abc; Path=/; HttpOnly')
+        res.headers.append('set-cookie', 'csrf=xyz; Path=/; SameSite=Strict')
+        res.text('ok')
+      })
+      await sleep()
+
+      const res = await fetch(`${url}/cookies`)
+      expect(res.status).to.equal(200)
+      expect(res.headers.getSetCookie()).to.deep.equal([
+        'session=abc; Path=/; HttpOnly',
+        'csrf=xyz; Path=/; SameSite=Strict',
+      ])
+    })
+
+    it('should preserve multiple Set-Cookie headers from a returned Web Response', async () => {
+      ctx.std.server.get('/cookies-response', async () => {
+        const headers = new Headers({ 'content-type': 'text/plain' })
+        headers.append('set-cookie', 'a=1; Path=/')
+        headers.append('set-cookie', 'b=2; Path=/')
+        return new Response('ok', { status: 200, headers })
+      })
+      await sleep()
+
+      const res = await fetch(`${url}/cookies-response`)
+      expect(res.status).to.equal(200)
+      expect(res.headers.getSetCookie()).to.deep.equal(['a=1; Path=/', 'b=2; Path=/'])
     })
   })
 })

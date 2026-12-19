@@ -4,11 +4,13 @@ import { Awaitable, defineProperty, Dict, trimSlash } from 'cosmokit'
 import type { ExtractParams } from 'path-to-regexp-typed'
 import z from 'schemastery'
 import { Request, Response } from './body.ts'
+import { DEFAULT_BODY_LIMIT, HttpError } from './error.ts'
 import { createNodeServerTransport, ServerTransport } from './node.ts'
 import { CompiledRoute, compileRoute, RoutePattern } from './route.ts'
 import type { ServerWebSocket } from './websocket.ts'
 
 export * from './body.ts'
+export * from './error.ts'
 export type { RegExpRoutePattern, RoutePattern, StringRoutePattern } from './route.ts'
 export type { ServerWebSocket, ServerWebSocketEventMap } from './websocket.ts'
 
@@ -52,6 +54,18 @@ declare module 'cordis' {
       next: () => Promise<globalThis.Response | void>,
     ): Promise<globalThis.Response | void>
     /**
+     * Dispatched when an HTTP request handler or middleware throws an error; the default error handler runs at the end of the chain.
+     * @experimental
+     * @dispatch cascade
+     */
+    'server/error'(
+      this: Server,
+      error: unknown,
+      req: Request,
+      res: Response,
+      next: () => Promise<void>,
+    ): Promise<void>
+    /**
      * Dispatched for each incoming HTTP upgrade request with a well-formed path before WebSocket route matching.
      * @experimental
      * @dispatch cascade
@@ -69,7 +83,10 @@ export namespace Route {
    * Extensible per-route options merged with matching `std:server` intercept overrides.
    * @experimental
    */
-  export interface Options {}
+  export interface Options {
+    /** Maximum incoming request body size in bytes for this route, overriding `Server.Config.bodyLimit`. Set to `0` or `Infinity` to disable the limit. */
+    bodyLimit?: number
+  }
 }
 
 // The server accepts paths whose percent escapes are well-formed and encode valid UTF-8.
@@ -277,6 +294,7 @@ class Server extends Service<Server.Intercept> {
 
     this._transport = createNodeServerTransport({
       onRequest: async (req, res, onFinish) => {
+        req._setBodyLimit(this.config.bodyLimit ?? DEFAULT_BODY_LIMIT)
         this.ctx.get('std:logger')?.('server:request').debug('%C %s', req.method, req.url)
         onFinish((status, statusText) => {
           this.ctx
@@ -290,16 +308,12 @@ class Server extends Service<Server.Intercept> {
             res.status = 400
           }
         } catch (error) {
-          if (ValidationError.is(error)) {
-            if (!res.claimed) {
-              res.status = 422
-              res.json({ issues: error.issues })
-            }
-          } else {
-            this.ctx.get('std:logger')?.error(error)
-            if (!res.claimed) {
-              res.status = 500
-            }
+          try {
+            await this.ctx.cascade(this, 'server/error', error, req, res, async () => {
+              this._handleError(error, res)
+            })
+          } catch (handlerError) {
+            this._handleError(handlerError, res)
           }
         }
       },
@@ -384,6 +398,9 @@ class Server extends Service<Server.Intercept> {
           const params = route.check(req)
           if (!params) continue
           const matched = Object.assign(Object.create(req), { params })
+          if (route.options.bodyLimit !== undefined) {
+            matched._setBodyLimit(route.options.bodyLimit)
+          }
           return this.ctx.cascade(this, 'server/route-request', matched, res, route, () => {
             return route['callback'](matched, res, () => runRoute(i + 1))
           })
@@ -396,7 +413,7 @@ class Server extends Service<Server.Intercept> {
         res.status = response.status
         res.statusText = response.statusText
         for (const [key, value] of response.headers) {
-          res.headers.set(key, value)
+          res.headers.append(key, value)
         }
       }
 
@@ -409,7 +426,7 @@ class Server extends Service<Server.Intercept> {
           asterisk = true
           break
         }
-        methods.add(route.method)
+        methods.add(route.method.toUpperCase())
       }
       if (!methods.size && !asterisk) {
         res.status = 404
@@ -426,6 +443,36 @@ class Server extends Service<Server.Intercept> {
 
     if (config.publicUrl) {
       config.publicUrl = trimSlash(config.publicUrl)
+    }
+  }
+
+  private _handleError(error: unknown, res: Response) {
+    if (ValidationError.is(error)) {
+      if (!res.claimed) {
+        res.status = 422
+        res.json({ issues: error.issues })
+      }
+      return
+    }
+    if (HttpError.is(error)) {
+      if (error.status >= 500) {
+        this.ctx.get('std:logger')?.error(error)
+      }
+      if (!res.claimed) {
+        res.status = error.status
+        if (error.headers) {
+          for (const [key, value] of error.headers) {
+            res.headers.append(key, value)
+          }
+        }
+        res.json(error.toJSON())
+      }
+      return
+    }
+    this.ctx.get('std:logger')?.error(error)
+    if (!res.claimed) {
+      res.status = 500
+      res.json({ status: 500, message: 'Internal Server Error' })
     }
   }
 
@@ -497,6 +544,8 @@ namespace Server {
     maxPort?: number
     /** External base URL exposed by `publicUrl`. Defaults to the bound listen address. */
     publicUrl?: string
+    /** Maximum incoming request body size in bytes. Set to `0` or `Infinity` to disable the limit. Defaults to `1048576` (1 MiB). */
+    bodyLimit?: number
   }
 
   /** Configuration schema for the `Server` service. */
@@ -519,6 +568,13 @@ namespace Server {
       .role('link')
       .description(
         'The public URL of the server. Defaults to the URL of the address that the server listens on.',
+      ),
+    bodyLimit: z
+      .number()
+      .min(0)
+      .default(DEFAULT_BODY_LIMIT)
+      .description(
+        'The maximum incoming request body size in bytes. Set to `0` or `Infinity` to disable the limit.',
       ),
   })
 }
