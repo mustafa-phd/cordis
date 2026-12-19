@@ -70,19 +70,25 @@ class PackageManager extends Service {
    * Apply dependency changes to `package.json` and run the package manager install.
    * Concurrent calls are serialized, and failures restore `package.json`, lockfiles and `node_modules`.
    */
-  install(changes: DependencyChanges | [string, string | null][], options: PackageManager.InstallOptions = {}) {
+  install(
+    changes: DependencyChanges | [string, string | null][],
+    options: PackageManager.InstallOptions = {},
+  ) {
     const entries = normalizeChanges(changes)
     const task = this._queue.then(() => this._install(entries, options))
     this._queue = task.catch(() => {})
     return task
   }
 
-  private async _install(changes: [string, string | null][], options: PackageManager.InstallOptions): Promise<PackageManager.InstallResult> {
+  private async _install(
+    changes: [string, string | null][],
+    options: PackageManager.InstallOptions,
+  ): Promise<PackageManager.InstallResult> {
     options.signal?.throwIfAborted()
     const root = this.root
     const env = createEnv()
     const { info: agent, adapter, readState } = await detectAgent(root, env)
-    if (!adapter.lockfiles.some(file => existsSync(resolve(root, file)))) {
+    if (!adapter.lockfiles.some((file) => existsSync(resolve(root, file)))) {
       throw new Error(`${root} has no lockfile, expected ${adapter.lockfiles.join(' or ')}`)
     }
 
@@ -90,7 +96,11 @@ class PackageManager extends Service {
     const original = await readFile(manifestPath, 'utf8')
     const manifest = JSON.parse(original)
     const before = await readState()
-    const backup = await FileBackup.create(['package.json', ...adapter.lockfiles, ...adapter.restoredFiles].map(file => resolve(root, file)))
+    const backup = await FileBackup.create(
+      ['package.json', ...adapter.lockfiles, ...adapter.restoredFiles].map((file) =>
+        resolve(root, file),
+      ),
+    )
     options.signal?.throwIfAborted()
 
     const runOptions = {
@@ -103,10 +113,12 @@ class PackageManager extends Service {
         try {
           options.onOutput(chunk)
         } catch (callbackError) {
-          this.ctx.get('std:logger')?.warn(
-            'install onOutput callback failed: %s',
-            callbackError instanceof Error ? callbackError.message : String(callbackError),
-          )
+          this.ctx
+            .get('std:logger')
+            ?.warn(
+              'install onOutput callback failed: %s',
+              callbackError instanceof Error ? callbackError.message : String(callbackError),
+            )
         }
       },
     }
@@ -115,13 +127,15 @@ class PackageManager extends Service {
       await writeFile(manifestPath, stringifyManifest(applyChanges(manifest, changes), original))
       await run(agent.executable, adapter.installArgs, { ...runOptions, signal: options.signal })
       const diff = diffState(root, before, await readState())
-      this.ctx.get('std:logger')?.info(
-        'installed dependencies with %s (added: %d, removed: %d, updated: %d)',
-        agent.spec,
-        diff.added.length,
-        diff.removed.length,
-        diff.updated.length,
-      )
+      this.ctx
+        .get('std:logger')
+        ?.info(
+          'installed dependencies with %s (added: %d, removed: %d, updated: %d)',
+          agent.spec,
+          diff.added.length,
+          diff.removed.length,
+          diff.updated.length,
+        )
       return { agent, ...diff }
     } catch (error) {
       this.ctx.get('std:logger')?.warn('installation with %s failed, rolling back', agent.spec)
@@ -131,7 +145,10 @@ class PackageManager extends Service {
         await run(agent.executable, adapter.recoverArgs, runOptions)
       } catch (recoverError) {
         this.ctx.get('std:logger')?.warn('rollback failed for %s', root)
-        throw new AggregateError([error, recoverError], 'installation failed, and node_modules could not be restored from the lockfile')
+        throw new AggregateError(
+          [error, recoverError],
+          'installation failed, and node_modules could not be restored from the lockfile',
+        )
       }
       this.ctx.get('std:logger')?.warn('rollback completed for %s', root)
       throw error
@@ -154,7 +171,13 @@ namespace PackageManager {
    * @experimental
    */
   export const Config: z<Config> = z.object({
-    timeout: z.natural().role('ms').default(600000).description('Terminate the agent after it produces no output for this long, in milliseconds.'),
+    timeout: z
+      .natural()
+      .role('ms')
+      .default(600000)
+      .description(
+        'Terminate the agent after it produces no output for this long, in milliseconds.',
+      ),
   })
 
   export interface InstallOptions {

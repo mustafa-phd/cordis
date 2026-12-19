@@ -63,21 +63,19 @@ export interface Types {
   datetime: Date
 }
 
-export type TypeInit =
-  | RegExp
-  | keyof Types
-  | readonly string[]
-  | Type.Parse
-  | Type
-  | undefined
+export type TypeInit = RegExp | keyof Types | readonly string[] | Type.Parse | Type | undefined
 
-export type ResolveTypeInit<T extends TypeInit> =
-  | T extends RegExp ? string
-  : T extends readonly (infer T)[] ? T
-  : T extends Type.Parse<infer T> ? T
-  : T extends Type<infer T> ? T
-  : T extends undefined ? string // default type
-  : never
+export type ResolveTypeInit<T extends TypeInit> = T extends RegExp
+  ? string
+  : T extends readonly (infer T)[]
+    ? T
+    : T extends Type.Parse<infer T>
+      ? T
+      : T extends Type<infer T>
+        ? T
+        : T extends undefined
+          ? string // default type
+          : never
 
 export type ParamKind = 'argument' | 'option'
 
@@ -107,33 +105,49 @@ export class Cli extends Service {
   ) {
     super(ctx, 'std:cli')
 
-    this.define('string', source => source)
-    this.define('text', source => source, { greedy: true })
+    this.define('string', (source) => source)
+    this.define('text', (source) => source, { greedy: true })
     this.define('boolean', () => true)
 
-    this.define('number', (source) => {
-      const value = +source
-      if (Number.isFinite(value)) return value
-      throw new CliSyntaxError(`invalid number: "${source}"`)
-    }, { numeric: true })
+    this.define(
+      'number',
+      (source) => {
+        const value = +source
+        if (Number.isFinite(value)) return value
+        throw new CliSyntaxError(`invalid number: "${source}"`)
+      },
+      { numeric: true },
+    )
 
-    this.define('integer', (source) => {
-      const value = +source
-      if (value * 0 === 0 && Math.floor(value) === value) return value
-      throw new CliSyntaxError(`invalid integer: "${source}"`)
-    }, { numeric: true })
+    this.define(
+      'integer',
+      (source) => {
+        const value = +source
+        if (value * 0 === 0 && Math.floor(value) === value) return value
+        throw new CliSyntaxError(`invalid integer: "${source}"`)
+      },
+      { numeric: true },
+    )
 
-    this.define('posint', (source) => {
-      const value = +source
-      if (value * 0 === 0 && Math.floor(value) === value && value > 0) return value
-      throw new CliSyntaxError(`invalid positive integer: "${source}"`)
-    }, { numeric: true })
+    this.define(
+      'posint',
+      (source) => {
+        const value = +source
+        if (value * 0 === 0 && Math.floor(value) === value && value > 0) return value
+        throw new CliSyntaxError(`invalid positive integer: "${source}"`)
+      },
+      { numeric: true },
+    )
 
-    this.define('natural', (source) => {
-      const value = +source
-      if (value * 0 === 0 && Math.floor(value) === value && value >= 0) return value
-      throw new CliSyntaxError(`invalid natural number: "${source}"`)
-    }, { numeric: true })
+    this.define(
+      'natural',
+      (source) => {
+        const value = +source
+        if (value * 0 === 0 && Math.floor(value) === value && value >= 0) return value
+        throw new CliSyntaxError(`invalid natural number: "${source}"`)
+      },
+      { numeric: true },
+    )
 
     this.define('date', (source) => {
       const timestamp = Time.parseDate(source)
@@ -143,20 +157,31 @@ export class Cli extends Service {
 
     help.apply(ctx)
 
-    const host = (ctx as any)[Symbol.for('cordis.spec.host')] as { settle?: () => Promise<void> } | undefined
+    const host = (ctx as any)[Symbol.for('cordis.spec.host')] as
+      | { settle?: () => Promise<void> }
+      | undefined
     if (host?.settle) {
       ctx.effect(() => {
         let active = true
-        host.settle!().then(() => {
-          if (active) return this.executeArgv()
-        }, () => {})
-        return () => { active = false }
+        host.settle!().then(
+          () => {
+            if (active) return this.executeArgv()
+          },
+          () => {},
+        )
+        return () => {
+          active = false
+        }
       })
     }
   }
 
   /** Register a named parameter type for command arguments and options. */
-  define<K extends keyof Types>(name: K, parse: Type.Parse<Types[K]>, options?: Omit<Type<Types[K]>, 'parse'>) {
+  define<K extends keyof Types>(
+    name: K,
+    parse: Type.Parse<Types[K]>,
+    options?: Omit<Type<Types[K]>, 'parse'>,
+  ) {
     return this.ctx.effect(() => {
       this._builtin[name] = { name, ...options, parse }
       return () => delete this._builtin[name]
@@ -183,7 +208,7 @@ export class Cli extends Service {
       }
       return { parse }
     }
-    return type ?? { parse: source => source }
+    return type ?? { parse: (source) => source }
   }
 
   private parseParams(source: string, kind: ParamKind): Param[] {
@@ -213,9 +238,13 @@ export class Cli extends Service {
    * @param source - command path followed by `<required>` / `[optional]` argument definitions.
    */
   command<S extends string>(source: S, config?: CommandConfig): Command<ParseArgument<S>>
-  command<S extends string>(source: S, desc: string, config?: CommandConfig): Command<ParseArgument<S>>
+  command<S extends string>(
+    source: S,
+    desc: string,
+    config?: CommandConfig,
+  ): Command<ParseArgument<S>>
   command(source: string, ...args: [CommandConfig?] | [string, CommandConfig?]) {
-    const desc = typeof args[0] === 'string' ? args.shift() as string : ''
+    const desc = typeof args[0] === 'string' ? (args.shift() as string) : ''
     const config = (args[0] || {}) as CommandConfig
     const [path] = source.split(/(?=[\s<[])/, 1)
     source = source.slice(path.length).trimStart()
@@ -258,7 +287,7 @@ export class Cli extends Service {
 
     try {
       const argv = resolved.parse(input, args, options)
-      return await resolved.execute(argv) as string | undefined
+      return (await resolved.execute(argv)) as string | undefined
     } catch (error: any) {
       if (error instanceof CliSyntaxError) {
         // If "too many arguments" and command has subcommands,

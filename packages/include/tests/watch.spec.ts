@@ -59,7 +59,7 @@ describe('Include watch', () => {
 
     // and the writes of the include itself do not start a feedback loop
     const calls = refresh.mock.calls.length
-    await new Promise(resolve => setTimeout(resolve, 50))
+    await new Promise((resolve) => setTimeout(resolve, 50))
     expect(refresh.mock.calls.length).toBe(calls)
     expect(await app.text()).toBe(external)
   }, 10000)

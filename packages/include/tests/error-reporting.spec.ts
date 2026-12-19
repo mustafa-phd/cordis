@@ -40,7 +40,11 @@ describe('Include error reporting fallback', () => {
     setImporter(initialImporter)
   })
 
-  async function setupWithoutLogger(name: string, data: any[] | string, options: { withLogger?: boolean; patches?: any[] } = {}) {
+  async function setupWithoutLogger(
+    name: string,
+    data: any[] | string,
+    options: { withLogger?: boolean; patches?: any[] } = {},
+  ) {
     setImporter(async (specifier, parent, attributes) => {
       if (specifier === '@cordisjs/group') return { default: Group }
       if (specifier === '@cordisjs/include') return { default: Include }
@@ -51,7 +55,7 @@ describe('Include error reporting fallback', () => {
     const messages: Message[] = []
     if (options.withLogger) {
       await ctx.use(Logger)
-      ctx.get('std:logger')!.exporter({ export: msg => messages.push(msg) })
+      ctx.get('std:logger')!.exporter({ export: (msg) => messages.push(msg) })
     }
     await ctx.use(Fs, { baseUrl: new URL('.', import.meta.url).href })
     const fsFiber = await ctx.use(ReadOnlyFs, {
@@ -60,11 +64,18 @@ describe('Include error reporting fallback', () => {
     })
     const fsProvider = fsFiber as unknown as ReadOnlyFs
 
-    const current = fiber = ctx[Context.components].use(Include, {
-      path: `./fixtures/${name}`,
-      patches: options.patches,
-    }, { getStack: () => [] })
-    await current.then(() => {}, () => {})
+    const current = (fiber = ctx[Context.components].use(
+      Include,
+      {
+        path: `./fixtures/${name}`,
+        patches: options.patches,
+      },
+      { getStack: () => [] },
+    ))
+    await current.then(
+      () => {},
+      () => {},
+    )
 
     const include = () => current.ctx[Spec.hostKey] as Include
     const file = (path = name) => ctx.std.fs.file(new URL(path, fixtures))
@@ -135,7 +146,9 @@ describe('Include error reporting fallback', () => {
     await app.settle()
 
     expect(consoleWarn).toHaveBeenCalledTimes(1)
-    expect(String(consoleWarn.mock.calls[0][1])).toContain('is read-only, 1 pending change(s) kept in memory')
+    expect(String(consoleWarn.mock.calls[0][1])).toContain(
+      'is read-only, 1 pending change(s) kept in memory',
+    )
     expect(String(consoleWarn.mock.calls[0][1])).not.toContain('%C')
     expect(String(consoleWarn.mock.calls[0][1])).not.toContain('%d')
 
@@ -147,7 +160,9 @@ describe('Include error reporting fallback', () => {
     await (app.include() as any).flush()
 
     expect(consoleWarn).toHaveBeenCalledTimes(1)
-    expect(String(consoleWarn.mock.calls[0][1])).toContain('is missing, 1 pending change(s) kept in memory')
+    expect(String(consoleWarn.mock.calls[0][1])).toContain(
+      'is missing, 1 pending change(s) kept in memory',
+    )
     expect(String(consoleWarn.mock.calls[0][1])).not.toContain('%C')
     expect(String(consoleWarn.mock.calls[0][1])).not.toContain('%d')
   })
@@ -177,13 +192,15 @@ describe('Include error reporting fallback', () => {
     const consoleWarn = vi.spyOn(console, 'warn').mockImplementation(() => {})
     // oxlint-disable-next-line no-console
     const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
-    const app = await setupWithoutLogger('with-logger.yml', [component('a', 1)], { withLogger: true })
+    const app = await setupWithoutLogger('with-logger.yml', [component('a', 1)], {
+      withLogger: true,
+    })
 
     app.fsProvider.readOnly = true
     app.include().update('a', { config: { tag: 'a', value: 2 } })
     await app.settle()
 
-    expect(app.messages.some(m => m.type === 'warn')).toBe(true)
+    expect(app.messages.some((m) => m.type === 'warn')).toBe(true)
     expect(consoleWarn).not.toHaveBeenCalled()
     expect(consoleError).not.toHaveBeenCalled()
 

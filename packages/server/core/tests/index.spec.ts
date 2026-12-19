@@ -1,9 +1,9 @@
 import { Context, ValidationError } from 'cordis'
 import { EventEmitter } from 'node:events'
 import * as http from 'node:http'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { WebSocket } from 'ws'
-import Server from '../src/index.ts'
+import Server, { DEFAULT_BODY_LIMIT, HttpError, Request } from '../src/index.ts'
 import { listen } from '../src/listen.ts'
 
 function sleep(ms = 0) {
@@ -44,13 +44,13 @@ describe('@cordisjs/server', () => {
 
   describe('basic server lifecycle', () => {
     it('should start and listen', async () => {
-      ({ ctx, url } = await setup())
+      ;({ ctx, url } = await setup())
       const res = await fetch(`${url}/`)
       expect(res.status).to.equal(404)
     })
 
     it('should fallback to next port if configured port is in use', async () => {
-      ({ ctx, url } = await setup({ port: 30010, maxPort: 30020 }))
+      ;({ ctx, url } = await setup({ port: 30010, maxPort: 30020 }))
       const port1 = ctx.std.server.port
 
       const ctx2 = new Context()
@@ -61,7 +61,7 @@ describe('@cordisjs/server', () => {
     })
 
     it('should include host, port, error code, and cause when single port is in use', async () => {
-      ({ ctx, url } = await setup())
+      ;({ ctx, url } = await setup())
       const occupiedPort = ctx.std.server.port
 
       const ctx2 = new Context()
@@ -82,7 +82,7 @@ describe('@cordisjs/server', () => {
     })
 
     it('should include host, port range, error code, and cause when all ports in range are in use', async () => {
-      ({ ctx, url } = await setup({ port: 30030, maxPort: 30040 }))
+      ;({ ctx, url } = await setup({ port: 30030, maxPort: 30040 }))
       const port1 = ctx.std.server.port
 
       const ctx2 = new Context()
@@ -133,7 +133,7 @@ describe('@cordisjs/server', () => {
 
   describe('HTTP routing', () => {
     beforeEach(async () => {
-      ({ ctx, url } = await setup())
+      ;({ ctx, url } = await setup())
     })
 
     it('should handle GET route', async () => {
@@ -283,7 +283,7 @@ describe('@cordisjs/server', () => {
 
   describe('status codes', () => {
     beforeEach(async () => {
-      ({ ctx, url } = await setup())
+      ;({ ctx, url } = await setup())
     })
 
     it('should return 404 for unmatched path', async () => {
@@ -299,7 +299,7 @@ describe('@cordisjs/server', () => {
 
       const res = await fetch(`${url}/only-get`, { method: 'POST' })
       expect(res.status).to.equal(405)
-      expect(res.headers.get('allow')).to.equal('get')
+      expect(res.headers.get('allow')).to.equal('GET')
     })
 
     it('should treat all() as wildcard method in Allow header', async () => {
@@ -325,8 +325,7 @@ describe('@cordisjs/server', () => {
       const res = await fetch(`${url}/resource`, { method: 'OPTIONS' })
       expect(res.status).to.equal(204)
       const allow = res.headers.get('allow')
-      expect(allow).to.include('get')
-      expect(allow).to.include('post')
+      expect(allow).to.equal('GET, POST')
     })
 
     it('should allow setting custom status code', async () => {
@@ -377,7 +376,7 @@ describe('@cordisjs/server', () => {
 
   describe('middleware (use)', () => {
     beforeEach(async () => {
-      ({ ctx, url } = await setup())
+      ;({ ctx, url } = await setup())
     })
 
     it('should run middleware before routes', async () => {
@@ -435,7 +434,7 @@ describe('@cordisjs/server', () => {
 
   describe('request body parsing', () => {
     beforeEach(async () => {
-      ({ ctx, url } = await setup())
+      ;({ ctx, url } = await setup())
     })
 
     it('should parse JSON body', async () => {
@@ -471,7 +470,7 @@ describe('@cordisjs/server', () => {
 
   describe('request body validation', () => {
     beforeEach(async () => {
-      ({ ctx, url } = await setup())
+      ;({ ctx, url } = await setup())
     })
 
     const stringSchema = {
@@ -560,7 +559,7 @@ describe('@cordisjs/server', () => {
 
   describe('response form data', () => {
     beforeEach(async () => {
-      ({ ctx, url } = await setup())
+      ;({ ctx, url } = await setup())
     })
 
     it('should serialize a form data body with the boundary of its content type', async () => {
@@ -634,13 +633,15 @@ describe('@cordisjs/server', () => {
       const file = (await res.formData()).get('file')
       expect(file).to.be.instanceOf(File)
       expect((file as File).name).to.equal('')
-      expect(new Uint8Array(await (file as File).arrayBuffer())).to.deep.equal(new Uint8Array([0xff]))
+      expect(new Uint8Array(await (file as File).arrayBuffer())).to.deep.equal(
+        new Uint8Array([0xff]),
+      )
     })
   })
 
   describe('response headers', () => {
     beforeEach(async () => {
-      ({ ctx, url } = await setup())
+      ;({ ctx, url } = await setup())
     })
 
     it('should set custom response headers', async () => {
@@ -655,7 +656,9 @@ describe('@cordisjs/server', () => {
     })
 
     it('should auto-derive content-type from res.text()', async () => {
-      ctx.std.server.get('/t', async (req, res, next) => { res.text('hi') })
+      ctx.std.server.get('/t', async (req, res, next) => {
+        res.text('hi')
+      })
       await sleep()
 
       const res = await fetch(`${url}/t`)
@@ -664,7 +667,9 @@ describe('@cordisjs/server', () => {
     })
 
     it('should set content-type application/json for res.json()', async () => {
-      ctx.std.server.get('/j', async (req, res, next) => { res.json({ a: 1 }) })
+      ctx.std.server.get('/j', async (req, res, next) => {
+        res.json({ a: 1 })
+      })
       await sleep()
 
       const res = await fetch(`${url}/j`)
@@ -710,7 +715,7 @@ describe('@cordisjs/server', () => {
 
   describe('stream body concurrent reads', () => {
     beforeEach(async () => {
-      ({ ctx, url } = await setup())
+      ;({ ctx, url } = await setup())
     })
 
     function makeStream(chunks: string[]) {
@@ -773,7 +778,7 @@ describe('@cordisjs/server', () => {
 
   describe('route disposal', () => {
     beforeEach(async () => {
-      ({ ctx, url } = await setup())
+      ;({ ctx, url } = await setup())
     })
 
     it('should remove route on dispose', async () => {
@@ -795,31 +800,31 @@ describe('@cordisjs/server', () => {
 
   describe('publicUrl', () => {
     it('should compute publicUrl from host and port', async () => {
-      ({ ctx } = await setup())
+      ;({ ctx } = await setup())
       expect(ctx.std.server.publicUrl).to.match(/^http:\/\/127\.0\.0\.1:\d+$/)
     })
 
     it('should resolve wildcard host to 127.0.0.1', async () => {
-      ({ ctx } = await setup({ host: '0.0.0.0' }))
+      ;({ ctx } = await setup({ host: '0.0.0.0' }))
       expect(ctx.std.server.publicUrl).to.match(/^http:\/\/127\.0\.0\.1:\d+$/)
     })
 
     it('should bracket an IPv6 host', async () => {
-      ({ ctx } = await setup())
+      ;({ ctx } = await setup())
       ctx.std.server.host = '::1'
       ctx.std.server.port = 8080
       expect(ctx.std.server.publicUrl).to.equal('http://[::1]:8080')
     })
 
     it('should prefer config.publicUrl when set', async () => {
-      ({ ctx } = await setup({ publicUrl: 'https://example.com/' }))
+      ;({ ctx } = await setup({ publicUrl: 'https://example.com/' }))
       expect(ctx.std.server.publicUrl).to.equal('https://example.com')
     })
   })
 
   describe('error handling', () => {
     beforeEach(async () => {
-      ({ ctx, url } = await setup())
+      ;({ ctx, url } = await setup())
     })
 
     it('should return 500 when route throws', async () => {
@@ -857,7 +862,7 @@ describe('@cordisjs/server', () => {
 
   describe('WebSocket routing', () => {
     beforeEach(async () => {
-      ({ ctx, url } = await setup())
+      ;({ ctx, url } = await setup())
     })
 
     function connect(path: string) {
@@ -869,7 +874,9 @@ describe('@cordisjs/server', () => {
       })
     }
 
-    function connectRaw(path: string): Promise<{ statusCode: number; headers: http.IncomingHttpHeaders; body: string }> {
+    function connectRaw(
+      path: string,
+    ): Promise<{ statusCode: number; headers: http.IncomingHttpHeaders; body: string }> {
       const wsUrl = url.replace('http', 'ws') + path
       return new Promise((resolve, reject) => {
         const ws = new WebSocket(wsUrl)
@@ -1081,7 +1088,9 @@ describe('@cordisjs/server', () => {
       await sleep()
 
       const ws = await connect('/ws')
-      const reply = new Promise<string>((resolve) => ws.on('message', (data) => resolve(data.toString())))
+      const reply = new Promise<string>((resolve) =>
+        ws.on('message', (data) => resolve(data.toString())),
+      )
       ws.send('ping')
       expect(await reply).to.equal('ping')
       ws.close()
@@ -1090,7 +1099,7 @@ describe('@cordisjs/server', () => {
 
   describe('intercept path prefix', () => {
     beforeEach(async () => {
-      ({ ctx, url } = await setup())
+      ;({ ctx, url } = await setup())
     })
 
     it('should scope route under intercept path', async () => {
@@ -1111,7 +1120,7 @@ describe('@cordisjs/server', () => {
 
   describe('Route.Options and server/route-request', () => {
     beforeEach(async () => {
-      ({ ctx, url } = await setup())
+      ;({ ctx, url } = await setup())
     })
 
     it('should expose per-route options to server/route-request listeners', async () => {
@@ -1120,9 +1129,13 @@ describe('@cordisjs/server', () => {
         seen.push((route.options as any).tag)
         return next()
       })
-      ctx.std.server.get('/opts', async (req, res) => {
-        res.body = 'ok'
-      }, { tag: 'hello' } as any)
+      ctx.std.server.get(
+        '/opts',
+        async (req, res) => {
+          res.body = 'ok'
+        },
+        { tag: 'hello' } as any,
+      )
       await sleep()
 
       const res = await fetch(`${url}/opts`)
@@ -1158,9 +1171,13 @@ describe('@cordisjs/server', () => {
         captured = route.options
         return next()
       })
-      scoped.std.server.get('/items', async (req, res) => {
-        res.body = 'ok'
-      }, { tags: ['a', 'b'] } as any)
+      scoped.std.server.get(
+        '/items',
+        async (req, res) => {
+          res.body = 'ok'
+        },
+        { tags: ['a', 'b'] } as any,
+      )
       await sleep()
 
       await fetch(`${url}/items`)
@@ -1176,9 +1193,13 @@ describe('@cordisjs/server', () => {
         captured = route.options
         return next()
       })
-      scoped.std.server.get('/scalar', async (req, res) => {
-        res.body = 'ok'
-      }, { mode: 'lax' } as any)
+      scoped.std.server.get(
+        '/scalar',
+        async (req, res) => {
+          res.body = 'ok'
+        },
+        { mode: 'lax' } as any,
+      )
       await sleep()
 
       await fetch(`${url}/scalar`)
@@ -1194,9 +1215,13 @@ describe('@cordisjs/server', () => {
         captured = route.options
         return next()
       })
-      scoped.std.server.get('/mix', async (req, res) => {
-        res.body = 'ok'
-      }, { a: 1 } as any)
+      scoped.std.server.get(
+        '/mix',
+        async (req, res) => {
+          res.body = 'ok'
+        },
+        { a: 1 } as any,
+      )
       await sleep()
 
       await fetch(`${url}/mix`)
@@ -1212,8 +1237,12 @@ describe('@cordisjs/server', () => {
         seen.push({ method: route.method, options: route.options })
         return next()
       })
-      scoped.std.server.get('/same', async (req, res) => { res.body = 'g' })
-      scoped.std.server.post('/same', async (req, res) => { res.body = 'p' })
+      scoped.std.server.get('/same', async (req, res) => {
+        res.body = 'g'
+      })
+      scoped.std.server.post('/same', async (req, res) => {
+        res.body = 'p'
+      })
       await sleep()
 
       await fetch(`${url}/same`)
@@ -1226,7 +1255,7 @@ describe('@cordisjs/server', () => {
 
   describe('Request.accepts() header-only negotiation', () => {
     beforeEach(async () => {
-      ({ ctx, url } = await setup())
+      ;({ ctx, url } = await setup())
     })
 
     it('negotiates media types, quality weights, specificity, wildcards, and extensions', async () => {
@@ -1281,7 +1310,7 @@ describe('@cordisjs/server', () => {
 
   describe('Route.pattern separation', () => {
     beforeEach(async () => {
-      ({ ctx, url } = await setup())
+      ;({ ctx, url } = await setup())
     })
 
     it('distinguishes portable string route patterns from raw RegExp routes', () => {
@@ -1300,6 +1329,480 @@ describe('@cordisjs/server', () => {
         expect(reRoute.pattern.prefix).to.equal('/api')
         expect(reRoute.pattern.regexp).to.be.instanceOf(RegExp)
       }
+    })
+  })
+
+  describe('bodyLimit enforcement', () => {
+    function sendChunked(
+      targetUrl: string,
+      chunks: string[],
+    ): Promise<{ statusCode: number; body: string }> {
+      const { hostname, port, pathname } = new URL(targetUrl)
+      return new Promise((resolve, reject) => {
+        const req = http.request(
+          {
+            hostname,
+            port,
+            path: pathname,
+            method: 'POST',
+            headers: { 'transfer-encoding': 'chunked' },
+          },
+          (res) => {
+            const out: Buffer[] = []
+            res.on('data', (chunk) => out.push(Buffer.from(chunk)))
+            res.on('end', () =>
+              resolve({
+                statusCode: res.statusCode!,
+                body: Buffer.concat(out).toString('utf8'),
+              }),
+            )
+          },
+        )
+        req.on('error', (err: NodeJS.ErrnoException) => {
+          // Ignore ECONNRESET/EPIPE if server already sent 413 and closed while we were writing
+          if (err.code === 'ECONNRESET' || err.code === 'EPIPE') return
+          reject(err)
+        })
+        for (const chunk of chunks) {
+          req.write(chunk)
+        }
+        req.end()
+      })
+    }
+
+    it('should default bodyLimit to 1 MiB (1048576 bytes)', () => {
+      expect(DEFAULT_BODY_LIMIT).to.equal(1048576)
+      const parsed = Server.Config({ host: '127.0.0.1', port: 3000 })
+      expect(parsed.bodyLimit).to.equal(1048576)
+    })
+
+    it('should reject requests whose Content-Length exceeds bodyLimit with 413', async () => {
+      ;({ ctx, url } = await setup({ bodyLimit: 16 }))
+      ctx.std.server.post('/limited', async (req, res) => {
+        res.text(await req.text())
+      })
+      await sleep()
+
+      const ok = await fetch(`${url}/limited`, {
+        method: 'POST',
+        body: '0123456789abcdef', // 16 bytes
+      })
+      expect(ok.status).to.equal(200)
+      expect(await ok.text()).to.equal('0123456789abcdef')
+
+      const tooLarge = await fetch(`${url}/limited`, {
+        method: 'POST',
+        body: '0123456789abcdef!', // 17 bytes
+      })
+      expect(tooLarge.status).to.equal(413)
+      const body = await tooLarge.json()
+      expect(body).to.deep.equal({
+        status: 413,
+        message: 'Payload Too Large',
+        code: 'PAYLOAD_TOO_LARGE',
+      })
+    })
+
+    it('should reject chunked streamed bodies exceeding bodyLimit with 413 and abort remaining stream reads', async () => {
+      ;({ ctx, url } = await setup({ bodyLimit: 10 }))
+      ctx.std.server.post('/chunked', async (req, res) => {
+        res.text(await req.text())
+      })
+      await sleep()
+
+      const res = await sendChunked(`${url}/chunked`, ['12345', '67890', 'overflow'])
+      expect(res.statusCode).to.equal(413)
+      expect(JSON.parse(res.body)).to.deep.equal({
+        status: 413,
+        message: 'Payload Too Large',
+        code: 'PAYLOAD_TOO_LARGE',
+      })
+    })
+
+    it('should abort remaining pulls on the underlying ReadableStream when bodyLimit is exceeded', async () => {
+      let pulls = 0
+      let cancelled = false
+      const stream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          pulls += 1
+          controller.enqueue(new Uint8Array(8))
+          if (pulls >= 10) controller.close()
+        },
+        cancel() {
+          cancelled = true
+        },
+      })
+      const req = new Request({
+        url: '/upload',
+        method: 'POST',
+        body: stream,
+        bodyLimit: 10,
+      })
+
+      let caught: unknown
+      try {
+        await req.bytes()
+      } catch (err) {
+        caught = err
+      }
+      expect(HttpError.is(caught)).to.equal(true)
+      expect((caught as HttpError).status).to.equal(413)
+      expect(cancelled).to.equal(true)
+      expect(pulls).to.be.lessThan(10)
+    })
+
+    it('should enforce bodyLimit across arrayBuffer, blob, bytes, formData, text, and json', async () => {
+      ;({ ctx, url } = await setup({ bodyLimit: 16 }))
+      ctx.std.server.post('/arrayBuffer', async (req, res) => {
+        res.text(String((await req.arrayBuffer()).byteLength))
+      })
+      ctx.std.server.post('/blob', async (req, res) => {
+        res.text(String((await req.blob()).size))
+      })
+      ctx.std.server.post('/bytes', async (req, res) => {
+        res.text(String((await req.bytes()).byteLength))
+      })
+      ctx.std.server.post('/formData', async (req, res) => {
+        const data = await req.formData()
+        res.text(String(data.get('k')))
+      })
+      ctx.std.server.post('/text', async (req, res) => {
+        res.text(await req.text())
+      })
+      ctx.std.server.post('/json', async (req, res) => {
+        res.json(await req.json())
+      })
+      await sleep()
+
+      const bigText = 'x'.repeat(32)
+      for (const ep of ['/arrayBuffer', '/blob', '/bytes', '/text']) {
+        const res = await fetch(`${url}${ep}`, { method: 'POST', body: bigText })
+        expect(res.status, ep).to.equal(413)
+      }
+
+      const bigJsonRes = await fetch(`${url}/json`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ key: 'value-exceeding-16-bytes' }),
+      })
+      expect(bigJsonRes.status).to.equal(413)
+
+      const form = new FormData()
+      form.append('k', 'value-exceeding-16-bytes')
+      const bigFormRes = await fetch(`${url}/formData`, {
+        method: 'POST',
+        body: form,
+      })
+      expect(bigFormRes.status).to.equal(413)
+    })
+
+    it('should allow per-route bodyLimit override in Route.Options', async () => {
+      ;({ ctx, url } = await setup({ bodyLimit: 10 }))
+      ctx.std.server.post('/default', async (req, res) => {
+        res.text(await req.text())
+      })
+      ctx.std.server.post(
+        '/large',
+        async (req, res) => {
+          res.text(await req.text())
+        },
+        { bodyLimit: 64 },
+      )
+      await sleep()
+
+      const payload = 'a'.repeat(32)
+      const resDefault = await fetch(`${url}/default`, { method: 'POST', body: payload })
+      expect(resDefault.status).to.equal(413)
+
+      const resLarge = await fetch(`${url}/large`, { method: 'POST', body: payload })
+      expect(resLarge.status).to.equal(200)
+      expect(await resLarge.text()).to.equal(payload)
+    })
+
+    it('should allow opting out of bodyLimit with 0 or Infinity', async () => {
+      ;({ ctx, url } = await setup({ bodyLimit: 0 }))
+      ctx.std.server.post('/unlimited-zero', async (req, res) => {
+        res.text(String((await req.bytes()).byteLength))
+      })
+      await sleep()
+
+      const big = 'z'.repeat(2048)
+      const res0 = await fetch(`${url}/unlimited-zero`, { method: 'POST', body: big })
+      expect(res0.status).to.equal(200)
+      expect(await res0.text()).to.equal('2048')
+
+      await ctx.fiber.dispose()
+      await sleep()
+
+      ;({ ctx, url } = await setup({ bodyLimit: 10 }))
+      ctx.std.server.post(
+        '/unlimited-route',
+        async (req, res) => {
+          res.text(String((await req.bytes()).byteLength))
+        },
+        { bodyLimit: Infinity },
+      )
+      await sleep()
+
+      const resInf = await fetch(`${url}/unlimited-route`, { method: 'POST', body: big })
+      expect(resInf.status).to.equal(200)
+      expect(await resInf.text()).to.equal('2048')
+
+      await ctx.fiber.dispose()
+      await sleep()
+
+      ;({ ctx, url } = await setup({ bodyLimit: Infinity }))
+      ctx.std.server.post('/unlimited-server-inf', async (req, res) => {
+        res.text(String((await req.bytes()).byteLength))
+      })
+      await sleep()
+
+      const resServerInf = await fetch(`${url}/unlimited-server-inf`, { method: 'POST', body: big })
+      expect(resServerInf.status).to.equal(200)
+      expect(await resServerInf.text()).to.equal('2048')
+    })
+  })
+
+  describe('HttpError, JSON parse errors, and server/error cascade', () => {
+    let errorLogs: unknown[]
+
+    beforeEach(async () => {
+      ;({ ctx, url } = await setup())
+      errorLogs = []
+      const fakeLogger = Object.assign(() => fakeLogger, {
+        debug: () => {},
+        info: () => {},
+        warn: () => {},
+        error: (...args: unknown[]) => {
+          errorLogs.push(args)
+        },
+      })
+      ctx.provide('std:logger', fakeLogger as any)
+    })
+
+    it('should return 400 with structured JSON on malformed or empty JSON body without logging an error', async () => {
+      const schemaValidate = vi.fn(() => ({ value: 'ok' }))
+      const schema = {
+        '~standard': {
+          version: 1 as const,
+          vendor: 'test',
+          validate: schemaValidate,
+          types: { input: '' as string, output: '' as string },
+        },
+      }
+      ctx.std.server.post('/parse', async (req, res) => {
+        res.json(await req.json(schema))
+      })
+      await sleep()
+
+      const malformed = await fetch(`${url}/parse`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: '{invalid',
+      })
+      expect(malformed.status).to.equal(400)
+      expect(malformed.headers.get('content-type')).to.match(/application\/json/)
+      expect(await malformed.json()).to.deep.equal({
+        status: 400,
+        message: 'Invalid JSON body',
+        code: 'INVALID_JSON',
+      })
+
+      const empty = await fetch(`${url}/parse`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: '',
+      })
+      expect(empty.status).to.equal(400)
+      expect(await empty.json()).to.deep.equal({
+        status: 400,
+        message: 'Invalid JSON body',
+        code: 'INVALID_JSON',
+      })
+
+      expect(schemaValidate).not.toHaveBeenCalled()
+      expect(errorLogs).to.have.length(0)
+    })
+
+    it('should serialize HttpError with status, message, code, details, and headers', async () => {
+      ctx.std.server.get('/not-found', async () => {
+        throw new HttpError(404, 'User not found', {
+          code: 'USER_NOT_FOUND',
+          details: { id: '42' },
+          headers: { 'x-error-id': 'err-42' },
+        })
+      })
+      ctx.std.server.get('/rate-limited', async () => {
+        throw new HttpError(429, undefined, {
+          headers: { 'retry-after': '60' },
+        })
+      })
+      ctx.std.server.get('/upstream-503', async () => {
+        throw new HttpError(503, 'Maintenance')
+      })
+      await sleep()
+
+      const res404 = await fetch(`${url}/not-found`)
+      expect(res404.status).to.equal(404)
+      expect(res404.headers.get('x-error-id')).to.equal('err-42')
+      expect(await res404.json()).to.deep.equal({
+        status: 404,
+        message: 'User not found',
+        code: 'USER_NOT_FOUND',
+        details: { id: '42' },
+      })
+
+      const res429 = await fetch(`${url}/rate-limited`)
+      expect(res429.status).to.equal(429)
+      expect(res429.headers.get('retry-after')).to.equal('60')
+      expect(await res429.json()).to.deep.equal({
+        status: 429,
+        message: 'Too Many Requests',
+      })
+
+      // 4xx errors must not log at error level
+      expect(errorLogs).to.have.length(0)
+
+      // 5xx HttpError logs at error level
+      const res503 = await fetch(`${url}/upstream-503`)
+      expect(res503.status).to.equal(503)
+      expect(await res503.json()).to.deep.equal({
+        status: 503,
+        message: 'Maintenance',
+      })
+      expect(errorLogs).to.have.length(1)
+    })
+
+    it('should return 500 JSON without leaking stack traces or internal messages for unexpected errors', async () => {
+      ctx.std.server.get('/boom', async () => {
+        throw new Error('secret database password leaked')
+      })
+      await sleep()
+
+      const res = await fetch(`${url}/boom`)
+      expect(res.status).to.equal(500)
+      expect(res.headers.get('content-type')).to.match(/application\/json/)
+      const text = await res.text()
+      expect(text).not.to.include('secret database password')
+      expect(text).not.to.include('Error:')
+      expect(JSON.parse(text)).to.deep.equal({
+        status: 500,
+        message: 'Internal Server Error',
+      })
+      expect(errorLogs).to.have.length(1)
+    })
+
+    it('should support server/error cascade listeners and dispose them with their fiber', async () => {
+      ctx.std.server.get('/fail', async () => {
+        throw new HttpError(403, 'Denied', { code: 'DENIED' })
+      })
+
+      const plugin = ctx.use((subCtx) => {
+        subCtx.on('server/error', async (error, req, res) => {
+          res.status = HttpError.is(error) ? error.status : 500
+          res.headers.set('x-custom-error-handler', 'true')
+          res.json({
+            handledBy: 'plugin',
+            path: req.path,
+            code: HttpError.is(error) ? error.code : 'UNKNOWN',
+          })
+        })
+      })
+      await plugin
+      await sleep()
+
+      const custom = await fetch(`${url}/fail`)
+      expect(custom.status).to.equal(403)
+      expect(custom.headers.get('x-custom-error-handler')).to.equal('true')
+      expect(await custom.json()).to.deep.equal({
+        handledBy: 'plugin',
+        path: '/fail',
+        code: 'DENIED',
+      })
+
+      await plugin.dispose()
+      await sleep()
+
+      const fallback = await fetch(`${url}/fail`)
+      expect(fallback.status).to.equal(403)
+      expect(fallback.headers.get('x-custom-error-handler')).to.equal(null)
+      expect(await fallback.json()).to.deep.equal({
+        status: 403,
+        message: 'Denied',
+        code: 'DENIED',
+      })
+    })
+
+    it('should allow server/error listener to observe and delegate to next()', async () => {
+      const observed: unknown[] = []
+      ctx.on('server/error', async (error, _req, _res, next) => {
+        observed.push(error)
+        await next()
+      })
+      ctx.std.server.get('/observe', async () => {
+        throw new HttpError(409, 'Conflict')
+      })
+      await sleep()
+
+      const res = await fetch(`${url}/observe`)
+      expect(res.status).to.equal(409)
+      expect(await res.json()).to.deep.equal({
+        status: 409,
+        message: 'Conflict',
+      })
+      expect(observed).to.have.length(1)
+      expect(HttpError.is(observed[0])).to.equal(true)
+    })
+
+    it('should not overwrite headers or body when res.claimed is already true', async () => {
+      ctx.std.server.get('/claimed-http-error', async (_req, res) => {
+        res.status = 202
+        res.headers.set('x-preserved', 'yes')
+        res.text('already written')
+        throw new HttpError(400, 'Too late')
+      })
+      await sleep()
+
+      const res = await fetch(`${url}/claimed-http-error`)
+      expect(res.status).to.equal(202)
+      expect(res.headers.get('x-preserved')).to.equal('yes')
+      expect(await res.text()).to.equal('already written')
+    })
+  })
+
+  describe('multiple Set-Cookie headers', () => {
+    beforeEach(async () => {
+      ;({ ctx, url } = await setup())
+    })
+
+    it('should preserve multiple Set-Cookie headers set via res.headers.append', async () => {
+      ctx.std.server.get('/cookies', async (_req, res) => {
+        res.headers.append('set-cookie', 'session=abc; Path=/; HttpOnly')
+        res.headers.append('set-cookie', 'csrf=xyz; Path=/; SameSite=Strict')
+        res.text('ok')
+      })
+      await sleep()
+
+      const res = await fetch(`${url}/cookies`)
+      expect(res.status).to.equal(200)
+      expect(res.headers.getSetCookie()).to.deep.equal([
+        'session=abc; Path=/; HttpOnly',
+        'csrf=xyz; Path=/; SameSite=Strict',
+      ])
+    })
+
+    it('should preserve multiple Set-Cookie headers from a returned Web Response', async () => {
+      ctx.std.server.get('/cookies-response', async () => {
+        const headers = new Headers({ 'content-type': 'text/plain' })
+        headers.append('set-cookie', 'a=1; Path=/')
+        headers.append('set-cookie', 'b=2; Path=/')
+        return new Response('ok', { status: 200, headers })
+      })
+      await sleep()
+
+      const res = await fetch(`${url}/cookies-response`)
+      expect(res.status).to.equal(200)
+      expect(res.headers.getSetCookie()).to.deep.equal(['a=1; Path=/', 'b=2; Path=/'])
     })
   })
 })

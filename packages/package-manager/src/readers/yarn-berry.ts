@@ -29,7 +29,13 @@ export async function readYarnBerryHoistedState(root: string): Promise<InstallSt
   const data: Record<string, NodeModulesStateEntry> = parse(text) ?? {}
   const locate = await createLocator(root)
   const { readName } = createManifestReader()
-  const entries: { location: string, ident: string, version: string | undefined, locator: string, local: boolean }[] = []
+  const entries: {
+    location: string
+    ident: string
+    version: string | undefined
+    locator: string
+    local: boolean
+  }[] = []
   for (const [locator, entry] of Object.entries(data)) {
     if (locator === '__metadata') continue
     const [ident, raw] = splitName(locator)
@@ -43,14 +49,17 @@ export async function readYarnBerryHoistedState(root: string): Promise<InstallSt
       entries.push({ location, ident, version, locator, local })
     }
   }
-  const resolved = await mapConcurrent(entries, async ({ location, ident, version, locator, local }): Promise<[string, PackageState]> => {
-    // the ident of a local package is that of its dependency, which may be an alias
-    const [name, realpath] = await Promise.all([
-      local ? readName(resolve(root, location)) : undefined,
-      locate(location, local),
-    ])
-    return [location, { name: name ?? ident, version, resolution: locator, local, realpath }]
-  })
+  const resolved = await mapConcurrent(
+    entries,
+    async ({ location, ident, version, locator, local }): Promise<[string, PackageState]> => {
+      // the ident of a local package is that of its dependency, which may be an alias
+      const [name, realpath] = await Promise.all([
+        local ? readName(resolve(root, location)) : undefined,
+        locate(location, local),
+      ])
+      return [location, { name: name ?? ident, version, resolution: locator, local, realpath }]
+    },
+  )
   for (const [location, pkg] of resolved) {
     state.set(location, pkg)
   }
@@ -114,11 +123,17 @@ function readPnpmLinkerData(data: YarnInstallState, installStatePath: string) {
   if (installer) {
     const paths = new Map<string, YarnPackagePaths>()
     for (const [locatorHash, location] of installer.pathByLocator) {
-      paths.set(locatorHash, { packageLocation: location, dependenciesLocation: `${location}/node_modules` })
+      paths.set(locatorHash, {
+        packageLocation: location,
+        dependenciesLocation: `${location}/node_modules`,
+      })
     }
     return { paths, linksStoreEntries: false }
   }
-  const keys = [...data.linkersCustomData?.keys() ?? [], ...data.installersCustomData?.keys() ?? []].join(', ') || 'none'
+  const keys =
+    [...(data.linkersCustomData?.keys() ?? []), ...(data.installersCustomData?.keys() ?? [])].join(
+      ', ',
+    ) || 'none'
   throw new Error(`${installStatePath} has no data of a supported pnpm linker, found ${keys}`)
 }
 
@@ -143,7 +158,10 @@ function stringifyIdent(ident: YarnIdent) {
  * only for `SOFT` packages, and the manifest is read for every package whose
  * reference is not `npm:`.
  */
-export async function readYarnBerryIsolatedState(root: string, installStatePath: string): Promise<InstallState> {
+export async function readYarnBerryIsolatedState(
+  root: string,
+  installStatePath: string,
+): Promise<InstallState> {
   const realRoot = await realpath(root).catch(() => resolve(root))
   const { state, add } = createIsolatedState(realRoot)
   let buffer: Buffer
@@ -157,7 +175,10 @@ export async function readYarnBerryIsolatedState(root: string, installStatePath:
   try {
     data = deserialize(gunzipSync(buffer))
   } catch (cause) {
-    throw new Error(`${installStatePath} cannot be read, it may be written by a newer version of Node.js`, { cause })
+    throw new Error(
+      `${installStatePath} cannot be read, it may be written by a newer version of Node.js`,
+      { cause },
+    )
   }
   const { paths, linksStoreEntries } = readPnpmLinkerData(data, installStatePath)
   const packages = data.storedPackages
@@ -167,23 +188,29 @@ export async function readYarnBerryIsolatedState(root: string, installStatePath:
   const { readName } = createManifestReader()
 
   const isWorkspace = (pkg: YarnPackage) => devirtualize(pkg.reference).startsWith('workspace:')
-  const locationOf = (pkg: YarnPackage) => fromPortablePath(paths.get(pkg.locatorHash)!.packageLocation)
+  const locationOf = (pkg: YarnPackage) =>
+    fromPortablePath(paths.get(pkg.locatorHash)!.packageLocation)
 
   const targets = new Map<string, Promise<Target>>()
   const getTarget = (pkg: YarnPackage) => {
     let target = targets.get(pkg.locatorHash)
     if (!target) {
-      targets.set(pkg.locatorHash, target = (async () => {
-        const local = pkg.linkType === 'SOFT'
-        const location = locationOf(pkg)
-        // Node resolves the real directory of a local package, e.g. a `portal:`
-        // to a symlinked directory, through every link, while a package in the
-        // store is a real directory.
-        const realDir = local ? await realpath(location).catch(() => location) : location
-        // a dependency on a local directory, whose ident is that of the dependency, which may be an alias
-        const name = devirtualize(pkg.reference).startsWith('npm:') ? stringifyIdent(pkg) : await readName(realDir) ?? stringifyIdent(pkg)
-        return { name, version: pkg.version ?? undefined, realpath: realDir, local }
-      })())
+      targets.set(
+        pkg.locatorHash,
+        (target = (async () => {
+          const local = pkg.linkType === 'SOFT'
+          const location = locationOf(pkg)
+          // Node resolves the real directory of a local package, e.g. a `portal:`
+          // to a symlinked directory, through every link, while a package in the
+          // store is a real directory.
+          const realDir = local ? await realpath(location).catch(() => location) : location
+          // a dependency on a local directory, whose ident is that of the dependency, which may be an alias
+          const name = devirtualize(pkg.reference).startsWith('npm:')
+            ? stringifyIdent(pkg)
+            : ((await readName(realDir)) ?? stringifyIdent(pkg))
+          return { name, version: pkg.version ?? undefined, realpath: realDir, local }
+        })()),
+      )
     }
     return target
   }
@@ -197,7 +224,7 @@ export async function readYarnBerryIsolatedState(root: string, installStatePath:
     return join((await getTarget(pkg)).realpath, relative(locationOf(pkg), dependenciesLocation))
   }
 
-  const accessible: { pkg: YarnPackage, dependenciesLocation: string }[] = []
+  const accessible: { pkg: YarnPackage; dependenciesLocation: string }[] = []
   for (const locatorHash of data.accessibleLocators ?? []) {
     const pkg = packages.get(locatorHash)
     const location = paths.get(locatorHash)
@@ -216,7 +243,9 @@ export async function readYarnBerryIsolatedState(root: string, installStatePath:
       if (!dependency) continue
       // yarn links the workspace instead of its virtual instance
       if (dependency.reference.startsWith('virtual:') && isWorkspace(dependency)) {
-        dependency = byReference.get(`${dependency.identHash}#${devirtualize(dependency.reference)}`)
+        dependency = byReference.get(
+          `${dependency.identHash}#${devirtualize(dependency.reference)}`,
+        )
       }
       if (!dependency || !paths.has(dependency.locatorHash)) continue
       if (descriptor.identHash === pkg.identHash) linksItself = true
@@ -231,10 +260,12 @@ export async function readYarnBerryIsolatedState(root: string, installStatePath:
         entries.push([undefined, getTarget(pkg)])
       }
     }
-    return Promise.all(entries.map(async ([path, targetPromise]) => {
-      const target = await targetPromise
-      return [path ?? target.realpath, target] as const
-    }))
+    return Promise.all(
+      entries.map(async ([path, targetPromise]) => {
+        const target = await targetPromise
+        return [path ?? target.realpath, target] as const
+      }),
+    )
   })
 
   for (const entries of resolved) {

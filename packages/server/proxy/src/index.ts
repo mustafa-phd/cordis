@@ -15,29 +15,54 @@ namespace Proxy {
   }
 }
 
-const headerName = z.string().pattern(/^[!#$%&'*+.^_`|~\w-]+$/).required()
+const headerName = z
+  .string()
+  .pattern(/^[!#$%&'*+.^_`|~\w-]+$/)
+  .required()
 
 const Config: z<Proxy.Config> = z.object({
-  target: z.string()
+  target: z
+    .string()
     .pattern(/^(?:https?:(?:\/\/[^/?#]+(?:\/[^?#]*)?\/)?)?$/i)
     .required()
-    .description('The prefix of the forwarded URLs: a URL ending with `/`, a scheme such as `https:`, or the empty string for every HTTP URL. A request is forwarded to the prefix followed by its path under the routes, such as `https://example.com/api/` with `/users` to `https://example.com/api/users`.'),
-  isolateOrigin: z.boolean().default(false).description('Filter the incoming Cookie header, remove Set-Cookie and Clear-Site-Data from upstream responses, and sandbox upstream documents.'),
-  requestHeaders: z.dict(headerName, headerName).description('Maps each upstream request header to its sole incoming source. Source headers are consumed. A missing source omits the upstream header. Names are case-insensitive. Headers reserved by the proxy cannot be mapped.'),
+    .description(
+      'The prefix of the forwarded URLs: a URL ending with `/`, a scheme such as `https:`, or the empty string for every HTTP URL. A request is forwarded to the prefix followed by its path under the routes, such as `https://example.com/api/` with `/users` to `https://example.com/api/users`.',
+    ),
+  isolateOrigin: z
+    .boolean()
+    .default(false)
+    .description(
+      'Filter the incoming Cookie header, remove Set-Cookie and Clear-Site-Data from upstream responses, and sandbox upstream documents.',
+    ),
+  requestHeaders: z
+    .dict(headerName, headerName)
+    .description(
+      'Maps each upstream request header to its sole incoming source. Source headers are consumed. A missing source omits the upstream header. Names are case-insensitive. Headers reserved by the proxy cannot be mapped.',
+    ),
 })
 
 const schemeRegExp = /^[a-z][a-z\d+.-]*:$/i
 
 const hopByHopHeaders = [
-  'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'proxy-connection',
-  'te', 'trailer', 'transfer-encoding', 'upgrade',
+  'connection',
+  'keep-alive',
+  'proxy-authenticate',
+  'proxy-authorization',
+  'proxy-connection',
+  'te',
+  'trailer',
+  'transfer-encoding',
+  'upgrade',
 ]
 // The upstream client supplies its own Host and handles the request body.
 const reservedRequestHeaders = new Set([...hopByHopHeaders, 'host', 'expect'])
 const wsHandshakeHeaders = [
   ...reservedRequestHeaders,
-  'sec-websocket-key', 'sec-websocket-version', 'sec-websocket-extensions',
-  'sec-websocket-accept', 'content-length',
+  'sec-websocket-key',
+  'sec-websocket-version',
+  'sec-websocket-extensions',
+  'sec-websocket-accept',
+  'content-length',
 ]
 // Undici decodes the body, so its upstream encoding and length no longer describe it.
 const reservedResponseHeaders = [...hopByHopHeaders, 'content-encoding', 'content-length']
@@ -70,24 +95,28 @@ function createPolicy({ target, isolateOrigin = false, requestHeaders }: Proxy.C
     contains = () => true
   } else if (schemeRegExp.test(target)) {
     const protocol = target.toLowerCase()
-    contains = url => url.protocol === protocol
+    contains = (url) => url.protocol === protocol
   } else {
     const decode = (url: URL) => new URL(url.origin + url.pathname.replace(/%2f|%5c/gi, '/')).href
     const base = new URL(target)
     const decoded = decode(base)
-    contains = url => url.href.startsWith(base.href) && decode(url).startsWith(decoded)
+    contains = (url) => url.href.startsWith(base.href) && decode(url).startsWith(decoded)
   }
 
   const headerSources = new Map<string, string>()
   for (const [name, source] of Object.entries(requestHeaders ?? {})) {
     const output = name.toLowerCase()
     const input = source.toLowerCase()
-    const reserved = [output, input].find(field => reservedRequestHeaders.has(field))
+    const reserved = [output, input].find((field) => reservedRequestHeaders.has(field))
     if (reserved) {
-      throw new TypeError(`Invalid requestHeaders mapping "${name}" from "${source}": "${reserved}" is reserved by the proxy.`)
+      throw new TypeError(
+        `Invalid requestHeaders mapping "${name}" from "${source}": "${reserved}" is reserved by the proxy.`,
+      )
     }
     if (input === 'cookie' && isolateOrigin) {
-      throw new TypeError(`Invalid requestHeaders mapping "${name}" from "${source}": isolateOrigin filters the incoming Cookie header.`)
+      throw new TypeError(
+        `Invalid requestHeaders mapping "${name}" from "${source}": isolateOrigin filters the incoming Cookie header.`,
+      )
     }
     headerSources.set(output, input)
   }
@@ -129,7 +158,11 @@ const Proxy = Component.define({
 
     const bodyMethods = new Set(['POST', 'PUT', 'PATCH'])
 
-    function forwardRequestHeaders(incoming: Headers, policy: Policy, reserved: Iterable<string> = reservedRequestHeaders) {
+    function forwardRequestHeaders(
+      incoming: Headers,
+      policy: Policy,
+      reserved: Iterable<string> = reservedRequestHeaders,
+    ) {
       const blocked = blockedHeaders(incoming, reserved)
       const headers = new Headers()
       for (const [name, value] of incoming) {
@@ -144,20 +177,20 @@ const Proxy = Component.define({
       return headers
     }
 
-    ctx.std.server.all('{/*path}', async (req, res, next) => {
+    ctx.std.server.all('{/*path}', async (req) => {
       const policy = currentPolicy
       const url = locate(req, ['http:', 'https:'], policy)
       if (!url) return new Response(null, { status: 400, statusText: 'Bad Request' })
       ctx.get('std:logger')?.debug('%s %s -> %s', req.method, req.url, url.href)
       let response: Response
       try {
-        response = await ctx.std.http(url.href, {
+        response = (await ctx.std.http(url.href, {
           method: req.method as any,
           headers: forwardRequestHeaders(req.headers, policy),
           data: bodyMethods.has(req.method) ? req.body : undefined,
           // a redirect is the upstream's answer, which the caller follows by itself
           redirect: 'manual',
-        }) as unknown as Response
+        })) as unknown as Response
       } catch (error) {
         if (HttpError.is(error)) {
           ctx.get('std:logger')?.warn(error)
@@ -203,12 +236,19 @@ const Proxy = Component.define({
 
       // WebSocket.close() spec: only 1000 or 3000-4999 are allowed from user code;
       // 1001-1015 are protocol-reserved and throw InvalidAccessError.
-      const sanitizeCode = (code: number) => (code === 1000 || (code >= 3000 && code < 5000)) ? code : 1000
+      const sanitizeCode = (code: number) =>
+        code === 1000 || (code >= 3000 && code < 5000) ? code : 1000
 
       try {
         await new Promise<void>((resolve, reject) => {
-          const onOpen = () => { cleanup(); resolve() }
-          const onError = () => { cleanup(); reject(new Error('upstream WebSocket error')) }
+          const onOpen = () => {
+            cleanup()
+            resolve()
+          }
+          const onError = () => {
+            cleanup()
+            reject(new Error('upstream WebSocket error'))
+          }
           const onClose = (e: CloseEvent) => {
             cleanup()
             reject(new Error(`upstream closed before open (code ${e.code})`))

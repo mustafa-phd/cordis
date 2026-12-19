@@ -4,11 +4,15 @@ import { valueMap } from 'cosmokit'
 const WRAPPER = '<cordis:evaluate>'
 
 // eslint-disable-next-line no-new-func
-const wrapper = new Function('ctx', 'expr', `
+const wrapper = new Function(
+  'ctx',
+  'expr',
+  `
   with (ctx) {
     return eval(expr)
   }
-//# sourceURL=${WRAPPER}`) as ((ctx: object, expr: string) => any)
+//# sourceURL=${WRAPPER}`,
+) as (ctx: object, expr: string) => any
 
 let counter = 0
 
@@ -78,18 +82,24 @@ export function interpolate(
   if (isRawValue(value)) {
     return value.__rawValue
   } else if (isJsExpr(value)) {
-    const trace = getLocation ? {
-      label: path.map(String).join('.'),
-      locate: (offset: number) => getLocation(path, offset),
-      getStack: getStack ?? (() => []),
-    } : undefined
+    const trace = getLocation
+      ? {
+          label: path.map(String).join('.'),
+          locate: (offset: number) => getLocation(path, offset),
+          getStack: getStack ?? (() => []),
+        }
+      : undefined
     return evaluate(ctx, value.__jsExpr, trace)
   } else if (!value || typeof value !== 'object') {
     return value
   } else if (Array.isArray(value)) {
-    return value.map((item, index) => interpolate(ctx, item, [...path, index], getLocation, getStack))
+    return value.map((item, index) =>
+      interpolate(ctx, item, [...path, index], getLocation, getStack),
+    )
   } else {
-    return valueMap(value, (item, key) => interpolate(ctx, item, [...path, key], getLocation, getStack))
+    return valueMap(value, (item, key) =>
+      interpolate(ctx, item, [...path, key], getLocation, getStack),
+    )
   }
 }
 
@@ -119,13 +129,15 @@ function traceEvaluation(error: any, expr: string, marker: string, trace: ExprTr
   if (!outer.length && !start) return
 
   const lines: string[] = error.stack.split('\n')
-  const head = lines.findIndex(line => parseFrame(line))
+  const head = lines.findIndex((line) => parseFrame(line))
   if (head === -1) return
   let last = -1
   for (let i = head; i < lines.length; i++) {
     if (parseFrame(lines[i])?.file === marker) last = i
   }
-  const cut = lines.findIndex((line, index) => index >= head && index > last && parseFrame(line)?.file === WRAPPER)
+  const cut = lines.findIndex(
+    (line, index) => index >= head && index > last && parseFrame(line)?.file === WRAPPER,
+  )
   // the stack may be cut short by `Error.stackTraceLimit`
   if (cut === -1) return
 
@@ -134,14 +146,19 @@ function traceEvaluation(error: any, expr: string, marker: string, trace: ExprTr
     if (frame?.file !== marker) return line
     const offset = toOffset(expr, frame.line, frame.column)
     const location = offset === undefined ? undefined : trace.locate(offset)
-    const where = location ? formatLocation(location) : `${frame.file}:${frame.line}:${frame.column}`
+    const where = location
+      ? formatLocation(location)
+      : `${frame.file}:${frame.line}:${frame.column}`
     // V8 names both the expression and its anonymous functions `eval`
-    const name = head + index === cut - 1 ? trace.label : frame.name === 'eval' ? undefined : frame.name
+    const name =
+      head + index === cut - 1 ? trace.label : frame.name === 'eval' ? undefined : frame.name
     return name ? `${frame.prefix}${name} (${where})` : `${frame.prefix}${where}`
   })
   // a syntax error has no frame of its own
   if (last !== cut - 1) {
-    frames.push(start ? `    at ${trace.label} (${formatLocation(start)})` : `    at ${trace.label}`)
+    frames.push(
+      start ? `    at ${trace.label} (${formatLocation(start)})` : `    at ${trace.label}`,
+    )
   }
   try {
     error.stack = [...lines.slice(0, head), ...frames, ...outer].join('\n')
@@ -175,7 +192,11 @@ export type Locate = (path: PropertyKey[]) => SourceLocation | undefined
 
 export function formatIssues(title: string, issues: readonly Issue[], locate?: Locate) {
   const lines = issues.map(({ message, path }) => {
-    return formatIssue(message, locate?.(path), path.length ? path.map(String).join('.') : undefined)
+    return formatIssue(
+      message,
+      locate?.(path),
+      path.length ? path.map(String).join('.') : undefined,
+    )
   })
   return `${title}:\n${lines.join('\n')}`
 }

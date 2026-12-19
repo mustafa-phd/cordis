@@ -7,6 +7,7 @@ declare global {
 export const name = 'gate-component'
 
 // not a `function`, which would be constructed as a class
-export const apply = () => new Promise<void>((resolve) => {
-  globalThis.openGateComponent = resolve
-})
+export const apply = () =>
+  new Promise<void>((resolve) => {
+    globalThis.openGateComponent = resolve
+  })

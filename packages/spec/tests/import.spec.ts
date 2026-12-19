@@ -3,7 +3,13 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { getImporter, importModule, ModuleNotFoundError, setImporter, unwrapExports } from '../src/import.ts'
+import {
+  getImporter,
+  importModule,
+  ModuleNotFoundError,
+  setImporter,
+  unwrapExports,
+} from '../src/import.ts'
 
 describe('importModule()', () => {
   const baseUrl = new URL('./fixtures/', import.meta.url).href
@@ -13,7 +19,7 @@ describe('importModule()', () => {
 
   afterEach(async () => {
     setImporter(initialImporter)
-    await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true })))
+    await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })))
   })
 
   function setup(message: string) {
@@ -23,20 +29,26 @@ describe('importModule()', () => {
   }
 
   it('keeps the hints of Node after the first line', async () => {
-    setup([
-      `Cannot find module '/app/component' imported from ${fileURLToPath(baseUrl)}`,
-      'Did you mean to import "./component.js"?',
-    ].join('\n'))
+    setup(
+      [
+        `Cannot find module '/app/component' imported from ${fileURLToPath(baseUrl)}`,
+        'Did you mean to import "./component.js"?',
+      ].join('\n'),
+    )
 
-    const error = await importModule('./component', baseUrl, frames).catch(error => error)
+    const error = await importModule('./component', baseUrl, frames).catch((error) => error)
     expect(error).toBeInstanceOf(ModuleNotFoundError)
     expect(error.specifier).toBe('./component')
-    expect(error.message).toBe(`Cannot find module '/app/component'\nDid you mean to import "./component.js"?`)
-    expect(error.stack).toBe([
-      `ModuleNotFoundError: Cannot find module '/app/component'`,
-      'Did you mean to import "./component.js"?',
-      '    at a (/app/components.yml:1:3)',
-    ].join('\n'))
+    expect(error.message).toBe(
+      `Cannot find module '/app/component'\nDid you mean to import "./component.js"?`,
+    )
+    expect(error.stack).toBe(
+      [
+        `ModuleNotFoundError: Cannot find module '/app/component'`,
+        'Did you mean to import "./component.js"?',
+        '    at a (/app/components.yml:1:3)',
+      ].join('\n'),
+    )
   })
 
   it('leaves a module imported by another one to Node', async () => {
@@ -46,7 +58,7 @@ describe('importModule()', () => {
     ].join('\n')
     setup(message)
 
-    const error = await importModule('./component', baseUrl, frames).catch(error => error)
+    const error = await importModule('./component', baseUrl, frames).catch((error) => error)
     expect(error).not.toBeInstanceOf(ModuleNotFoundError)
     expect(error.message).toBe(message)
   })
@@ -66,15 +78,21 @@ describe('importModule()', () => {
       if (mode === 'internal' && !initialImporter) ctx.skip()
       const root = await mkdtemp(join(tmpdir(), 'cordis-spec-cwd-'))
       roots.push(root)
-      await writeFile(join(root, 'package.json'), JSON.stringify({ name: 'cwd-fixture', type: 'module' }))
+      await writeFile(
+        join(root, 'package.json'),
+        JSON.stringify({ name: 'cwd-fixture', type: 'module' }),
+      )
       await writeFile(join(root, 'local.mjs'), 'export const tag = "local"\n')
       const dep = join(root, 'node_modules', 'fixture-cwd-dep')
       await mkdir(dep, { recursive: true })
-      await writeFile(join(dep, 'package.json'), JSON.stringify({
-        name: 'fixture-cwd-dep',
-        type: 'module',
-        exports: { '.': { import: './index.js' } },
-      }))
+      await writeFile(
+        join(dep, 'package.json'),
+        JSON.stringify({
+          name: 'fixture-cwd-dep',
+          type: 'module',
+          exports: { '.': { import: './index.js' } },
+        }),
+      )
       await writeFile(join(dep, 'index.js'), 'export const tag = "cwd-dep"\n')
 
       const prev = process.cwd()
@@ -84,9 +102,15 @@ describe('importModule()', () => {
         expect((await importModule('./local.mjs')).tag).toBe('local')
         // without the importer, a bare name is resolved from this package instead
         if (mode === 'internal') expect((await importModule('fixture-cwd-dep')).tag).toBe('cwd-dep')
-        const bare = await importModule('cordis-nonexistent-bare-pkg', undefined, frames).catch(error => error)
+        const bare = await importModule('cordis-nonexistent-bare-pkg', undefined, frames).catch(
+          (error) => error,
+        )
         expect(bare).toBeInstanceOf(ModuleNotFoundError)
-        const rel = await importModule('./cordis-nonexistent-relative.mjs', undefined, frames).catch(error => error)
+        const rel = await importModule(
+          './cordis-nonexistent-relative.mjs',
+          undefined,
+          frames,
+        ).catch((error) => error)
         expect(rel).toBeInstanceOf(ModuleNotFoundError)
       } finally {
         process.chdir(prev)

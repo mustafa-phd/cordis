@@ -2,8 +2,10 @@ import { Service, ValidationError } from 'cordis'
 import { defineProperty } from 'cosmokit'
 import type { StandardSchemaV1 } from '@standard-schema/spec'
 import { negotiateAccept } from './accept.ts'
+import { HttpError } from './error.ts'
 
-const escapeFormData = (value: string) => value.replace(/\n/g, '%0A').replace(/\r/g, '%0D').replace(/"/g, '%22')
+const escapeFormData = (value: string) =>
+  value.replace(/\n/g, '%0A').replace(/\r/g, '%0D').replace(/"/g, '%22')
 const normalizeLinefeeds = (value: string) => value.replace(/\r?\n|\r/g, '\r\n')
 
 /**
@@ -20,7 +22,11 @@ function encodeFormData(data: FormData) {
       parts.push(`${prefix}\r\n\r\n${normalizeLinefeeds(value)}\r\n`)
     } else {
       // a file entry always has a filename parameter, which may be empty
-      parts.push(`${prefix}; filename="${escapeFormData(value.name)}"\r\nContent-Type: ${value.type || 'application/octet-stream'}\r\n\r\n`, value, '\r\n')
+      parts.push(
+        `${prefix}; filename="${escapeFormData(value.name)}"\r\nContent-Type: ${value.type || 'application/octet-stream'}\r\n\r\n`,
+        value,
+        '\r\n',
+      )
     }
   }
   parts.push(`--${boundary}--\r\n`)
@@ -32,6 +38,7 @@ export interface ServerRequestInit {
   method: string
   headers?: HeadersInit
   body?: BodyInit | null
+  bodyLimit?: number
 }
 
 // oxlint-disable-next-line typescript/no-unsafe-declaration-merging
@@ -66,6 +73,7 @@ export class Request {
   readonly headers: Headers
 
   private _bodyImpl: globalThis.Response
+  private _bodyLimit?: number
 
   constructor(init: ServerRequestInit) {
     defineProperty(this, Service.tracker, { associate: 'std:server:request' })
@@ -74,9 +82,15 @@ export class Request {
     this.path = this.url.split('?')[0]
     this.query = new URLSearchParams(this.url.slice(this.path.length))
     this.headers = init.headers instanceof Headers ? init.headers : new Headers(init.headers)
+    this._bodyLimit = init.bodyLimit
     this._bodyImpl = new globalThis.Response(init.body ?? null, {
       headers: this.headers,
     })
+  }
+
+  /** @internal */
+  _setBodyLimit(limit: number | undefined) {
+    this._bodyLimit = limit
   }
 
   /** Return the media types accepted by the request `Accept` header, ordered by preference. */
@@ -106,16 +120,68 @@ export class Request {
     return this._bodyImpl.bodyUsed
   }
 
+  private async _resolveBodyImpl(): Promise<globalThis.Response> {
+    const limit = this._bodyLimit
+    if (typeof limit !== 'number' || limit <= 0 || !Number.isFinite(limit)) {
+      return this._bodyImpl
+    }
+    const contentLengthHeader = this.headers.get('content-length')
+    if (contentLengthHeader !== null) {
+      const contentLength = Number(contentLengthHeader)
+      if (Number.isFinite(contentLength) && contentLength > limit) {
+        const err = new HttpError(413, 'Payload Too Large', { code: 'PAYLOAD_TOO_LARGE' })
+        await this._bodyImpl.body?.cancel(err).catch(() => {})
+        throw err
+      }
+    }
+    const stream = this._bodyImpl.body
+    if (!stream) return this._bodyImpl
+    const reader = stream.getReader()
+    let total = 0
+    const limited = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        try {
+          const { done, value } = await reader.read()
+          if (done) {
+            controller.close()
+            return
+          }
+          total += value.byteLength
+          if (total > limit) {
+            const err = new HttpError(413, 'Payload Too Large', { code: 'PAYLOAD_TOO_LARGE' })
+            await reader.cancel(err).catch(() => {})
+            controller.error(err)
+            return
+          }
+          controller.enqueue(value)
+        } catch (err) {
+          controller.error(err)
+        }
+      },
+      async cancel(reason) {
+        await reader.cancel(reason).catch(() => {})
+      },
+    })
+    return new globalThis.Response(limited, { headers: this.headers })
+  }
+
   static {
     for (const method of ['arrayBuffer', 'blob', 'bytes', 'formData', 'text'] as const) {
-      this.prototype[method] = function (this: Request) {
-        return this._bodyImpl[method]()
+      this.prototype[method] = async function (this: Request) {
+        const impl = await this._resolveBodyImpl()
+        return impl[method]()
       } as any
     }
   }
 
   async json(schema?: StandardSchemaV1): Promise<any> {
-    const data = await this._bodyImpl.json()
+    const text = await this.text()
+    let data: any
+    try {
+      data = JSON.parse(text)
+    } catch (cause) {
+      throw new HttpError(400, 'Invalid JSON body', { code: 'INVALID_JSON', cause })
+    }
     if (!schema) return data
     const result = await schema['~standard'].validate(data)
     if (result.issues) throw new ValidationError(result.issues, 'invalid request body')

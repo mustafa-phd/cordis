@@ -79,7 +79,7 @@ describe('Include write', () => {
 
     expect(renames.calls).toBe(1)
     expect(await app.text()).toBe(text)
-    expect(app.logs('warn').some(line => line.includes('failed to write'))).toBe(true)
+    expect(app.logs('warn').some((line) => line.includes('failed to write'))).toBe(true)
     expect(app.config('a').value).toBe(2)
 
     await app.dispose()
@@ -97,7 +97,7 @@ describe('Include write', () => {
 
     expect(renames.calls).toBe(11)
     expect(await app.text()).toBe(text)
-    expect(app.logs('warn').some(line => line.includes('failed to write'))).toBe(true)
+    expect(app.logs('warn').some((line) => line.includes('failed to write'))).toBe(true)
     expect(app.config('a').value).toBe(2)
 
     // the lock clears; the journal goes out with the dispose flush

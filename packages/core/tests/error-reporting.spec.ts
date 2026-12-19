@@ -16,7 +16,10 @@ describe('Error reporting and console fallback', () => {
     const fiber = root.use(function broken() {
       throw reason
     })
-    await fiber.then(() => {}, () => {})
+    await fiber.then(
+      () => {},
+      () => {},
+    )
 
     expect(consoleError).toHaveBeenCalledTimes(1)
     expect(consoleError.mock.calls[0][0]).toBe('[cordis:broken]')
@@ -136,9 +139,15 @@ describe('Error reporting and console fallback', () => {
     spy.mockRestore()
 
     const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'console')
-    Object.defineProperty(globalThis, 'console', { value: undefined, configurable: true, writable: true })
+    Object.defineProperty(globalThis, 'console', {
+      value: undefined,
+      configurable: true,
+      writable: true,
+    })
     try {
-      expect(() => root[Context.components].reportError(new Error('boom without console'))).not.toThrow()
+      expect(() =>
+        root[Context.components].reportError(new Error('boom without console')),
+      ).not.toThrow()
     } finally {
       if (descriptor) Object.defineProperty(globalThis, 'console', descriptor)
     }

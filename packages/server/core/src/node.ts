@@ -7,8 +7,15 @@ import { listen, ListenOptions } from './listen.ts'
 import type { ServerWebSocket, ServerWebSocketEventMap } from './websocket.ts'
 
 const upgradeHopByHopHeaders = new Set([
-  'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'proxy-connection',
-  'te', 'trailer', 'transfer-encoding', 'upgrade',
+  'connection',
+  'keep-alive',
+  'proxy-authenticate',
+  'proxy-authorization',
+  'proxy-connection',
+  'te',
+  'trailer',
+  'transfer-encoding',
+  'upgrade',
 ])
 
 /**
@@ -23,7 +30,11 @@ export interface ServerUpgradeContext {
 }
 
 export interface ServerTransportHandlers {
-  onRequest(req: Request, res: Response, onFinish: (listener: (status: number, statusText: string) => void) => void): Promise<void>
+  onRequest(
+    req: Request,
+    res: Response,
+    onFinish: (listener: (status: number, statusText: string) => void) => void,
+  ): Promise<void>
   onUpgrade(req: Request, upgrade: ServerUpgradeContext): Promise<void>
 }
 
@@ -74,11 +85,14 @@ class NodeServerWebSocket implements ServerWebSocket {
     if (typeof data === 'string') {
       this.raw.send(data, { binary: false })
     } else if (data instanceof Blob) {
-      data.arrayBuffer().then((buffer) => {
-        if (this.raw.readyState === WsWebSocket.OPEN) {
-          this.raw.send(buffer, { binary: true })
-        }
-      }, () => {})
+      data.arrayBuffer().then(
+        (buffer) => {
+          if (this.raw.readyState === WsWebSocket.OPEN) {
+            this.raw.send(buffer, { binary: true })
+          }
+        },
+        () => {},
+      )
     } else {
       this.raw.send(data, { binary: true })
     }
@@ -105,10 +119,23 @@ class NodeServerWebSocket implements ServerWebSocket {
   }
 }
 
+function toOutgoingHeaders(headers: Headers): http.OutgoingHttpHeaders {
+  const result: http.OutgoingHttpHeaders = {}
+  for (const [key, value] of headers) {
+    if (key === 'set-cookie') continue
+    result[key] = value
+  }
+  const setCookies = headers.getSetCookie()
+  if (setCookies.length > 0) {
+    result['set-cookie'] = setCookies
+  }
+  return result
+}
+
 function flushResponse(res: Response, raw: http.ServerResponse) {
   if (raw.headersSent) return
   const payload = res._readPayload()
-  raw.writeHead(payload.status, payload.statusText || undefined, Object.fromEntries(payload.headers))
+  raw.writeHead(payload.status, payload.statusText || undefined, toOutgoingHeaders(payload.headers))
   if (isNullable(payload.bodyInit)) {
     raw.end()
     return
@@ -128,13 +155,19 @@ async function writeUpgradeResponse(socket: Duplex, response: globalThis.Respons
   if (socket.destroyed || !socket.writable) return
 
   const status = response.status
-  const statusText = (response.statusText || http.STATUS_CODES[status] || '').replace(/[\r\n]+/g, '')
+  const statusText = (response.statusText || http.STATUS_CODES[status] || '').replace(
+    /[\r\n]+/g,
+    '',
+  )
   const lines = [`HTTP/1.1 ${status}${statusText ? ` ${statusText}` : ''}`]
 
   const blocked = new Set(upgradeHopByHopHeaders)
   blocked.add('content-length')
   for (const field of response.headers.get('connection')?.split(',') ?? []) {
-    const normalized = field.replace(/[\r\n]+/g, '').trim().toLowerCase()
+    const normalized = field
+      .replace(/[\r\n]+/g, '')
+      .trim()
+      .toLowerCase()
     if (normalized) blocked.add(normalized)
   }
 
@@ -210,7 +243,7 @@ export function createNodeServerTransport(handlers: ServerTransportHandlers): Se
     },
     close() {
       return new Promise<void>((resolve, reject) => {
-        httpServer.close((err) => err ? reject(err) : resolve())
+        httpServer.close((err) => (err ? reject(err) : resolve()))
       })
     },
   }

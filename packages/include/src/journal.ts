@@ -46,7 +46,10 @@ export function diffOptions(legacy: SpecConfig, options: SpecConfig) {
 }
 
 /** Fold a later record into an earlier one for the same entry. */
-export function mergeRecords(older: JournalRecord | undefined, newer: JournalRecord): JournalRecord | undefined {
+export function mergeRecords(
+  older: JournalRecord | undefined,
+  newer: JournalRecord,
+): JournalRecord | undefined {
   if (!older) return newer
   if (newer.kind === 'remove') {
     // an entry created and removed before ever being written leaves no trace
@@ -84,7 +87,11 @@ export interface FlatEntry {
 }
 
 /** Index every entry, members included, by id. */
-export function flatten(data: SpecConfig[], parent: string | null = null, result = new Map<string, FlatEntry>()) {
+export function flatten(
+  data: SpecConfig[],
+  parent: string | null = null,
+  result = new Map<string, FlatEntry>(),
+) {
   data.forEach((options, position) => {
     if (options?.id) result.set(options.id, { parent, position, options, list: data })
     const list = members(options)
@@ -104,7 +111,11 @@ export function findEntry(list: SpecConfig[], id: string): PropertyKey[] | undef
   }
 }
 
-export function applyChanges(options: SpecConfig, changes: Dict, filter?: (key: string) => boolean) {
+export function applyChanges(
+  options: SpecConfig,
+  changes: Dict,
+  filter?: (key: string) => boolean,
+) {
   for (const [key, value] of Object.entries(changes)) {
     if (filter && !filter(key)) continue
     if (value === undefined) {
@@ -146,7 +157,8 @@ export function indexSubtree(
 export function detach(data: SpecConfig[], id: string, index?: Map<string, FlatEntry>) {
   const flat = (index ?? flatten(data)).get(id)
   if (!flat) return
-  const pos = flat.list[flat.position] === flat.options ? flat.position : flat.list.indexOf(flat.options)
+  const pos =
+    flat.list[flat.position] === flat.options ? flat.position : flat.list.indexOf(flat.options)
   if (pos !== -1) flat.list.splice(pos, 1)
   if (index) unindexSubtree(flat.options, index)
   return flat.options
@@ -197,7 +209,7 @@ export function applyJournal(
     const flat = index.get(id)
     if (!flat) {
       const options = { id } as SpecConfig
-      applyChanges(options, record.changes, key => filter(id, key))
+      applyChanges(options, record.changes, (key) => filter(id, key))
       const parent = record.parent ?? null
       if (!place(data, options, parent, record.position, index)) {
         warn('cannot place entry %C: group %C not found', id, parent)
@@ -205,7 +217,7 @@ export function applyJournal(
       continue
     }
     const oldMembers = members(flat.options)
-    applyChanges(flat.options, record.changes, key => filter(id, key))
+    applyChanges(flat.options, record.changes, (key) => filter(id, key))
     const newMembers = members(flat.options)
     if (oldMembers !== newMembers) {
       if (oldMembers) unindexList(oldMembers, index)
@@ -213,11 +225,18 @@ export function applyJournal(
     }
     if (record.parent !== undefined && flat.parent !== record.parent) {
       const oldParent = flat.parent
-      const oldPosition = flat.list[flat.position] === flat.options ? flat.position : flat.list.indexOf(flat.options)
+      const oldPosition =
+        flat.list[flat.position] === flat.options ? flat.position : flat.list.indexOf(flat.options)
       detach(data, id, index)
       if (!place(data, flat.options, record.parent, record.position, index)) {
         warn('cannot transfer entry %C: group %C not found', id, record.parent)
-        place(data, flat.options, oldParent, oldPosition === -1 ? flat.position : oldPosition, index)
+        place(
+          data,
+          flat.options,
+          oldParent,
+          oldPosition === -1 ? flat.position : oldPosition,
+          index,
+        )
       }
     }
   }
@@ -252,7 +271,10 @@ export function reconcile(
       if (!t) {
         journal.delete(id)
       } else if (!b || !deepEqual(t.options, b.options)) {
-        conflicts.push({ id, reason: b ? 'modified in file, removed at runtime' : 'added in file, removed at runtime' })
+        conflicts.push({
+          id,
+          reason: b ? 'modified in file, removed at runtime' : 'added in file, removed at runtime',
+        })
         journal.delete(id)
       }
       continue

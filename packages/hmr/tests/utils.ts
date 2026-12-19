@@ -9,8 +9,12 @@ import { afterAll, beforeAll } from 'vitest'
 /** Node 22.23.3+, 24.16+ and 26.1+ pass the ESM realpath cache to `fs.realpathSync`. */
 export const realpathESM = (() => {
   const [major, minor, patch] = process.versions.node.split('.').map(Number)
-  return major > 26 || major === 26 && minor >= 1 || major === 24 && minor >= 16
-    || major === 22 && (minor > 23 || minor === 23 && patch >= 3)
+  return (
+    major > 26 ||
+    (major === 26 && minor >= 1) ||
+    (major === 24 && minor >= 16) ||
+    (major === 22 && (minor > 23 || (minor === 23 && patch >= 3)))
+  )
 })()
 
 interface RunOptions {
@@ -45,7 +49,9 @@ export function useFixtures(name: string) {
      */
     runESM(name: string, body: string, options: RunOptions = {}) {
       const { preamble = '', library = fixtures.bundle, activate = true } = options
-      const script = fixtures.fixture(`${name}.mjs`, `
+      const script = fixtures.fixture(
+        `${name}.mjs`,
+        `
         import { rmSync } from 'node:fs'
         ${preamble}
         import { activate, getResolutionSupport, invalidateResolution, ModuleCaches, ModuleLoader } from ${JSON.stringify(pathToFileURL(library).href)}
@@ -54,7 +60,8 @@ export function useFixtures(name: string) {
         const importModule = (specifier, parentURL) => loader.import(specifier, parentURL, {})
         ${activate ? 'activate()' : ''}
         console.log(JSON.stringify(await (async () => { ${body} })()))
-      `)
+      `,
+      )
       const output = execFileSync(process.execPath, ['--expose-internals', script], {
         encoding: 'utf8',
         env: { ...process.env, NODE_OPTIONS: '' },

@@ -42,11 +42,11 @@ describe('Logger', () => {
     ctx['std:logger'].info('two')
     ctx['std:logger'].info('three')
     expect(ctx['std:logger']['buffer']).toBe(buffer)
-    expect(buffer.map(message => message.args[0])).toEqual(['two', 'three'])
+    expect(buffer.map((message) => message.args[0])).toEqual(['two', 'three'])
 
     ctx['std:logger']['bufferSize'] = 1
     ctx['std:logger'].info('four')
-    expect(buffer.map(message => message.args[0])).toEqual(['four'])
+    expect(buffer.map((message) => message.args[0])).toEqual(['four'])
 
     ctx['std:logger']['bufferSize'] = 0
     ctx['std:logger'].info('five')
@@ -58,8 +58,8 @@ describe('Logger', () => {
     ctx['std:logger']['exporters'].clear()
     const first: Message[] = []
     const second: Message[] = []
-    const disposeFirst = ctx['std:logger'].exporter({ export: message => first.push(message) })
-    const disposeSecond = ctx['std:logger'].exporter({ export: message => second.push(message) })
+    const disposeFirst = ctx['std:logger'].exporter({ export: (message) => first.push(message) })
+    const disposeSecond = ctx['std:logger'].exporter({ export: (message) => second.push(message) })
 
     disposeFirst()
     ctx['std:logger'].info('test')
@@ -74,19 +74,19 @@ describe('Logger', () => {
   it('uses fiber name when called from outside any service', async () => {
     const { ctx, captured } = await setup()
     ctx['std:logger'].debug('hello')
-    expect(captured.map(m => m.name)).toEqual(['root'])
+    expect(captured.map((m) => m.name)).toEqual(['root'])
   })
 
   it('honours explicit name argument', async () => {
     const { ctx, captured } = await setup()
     ctx['std:logger']('custom').debug('hello')
-    expect(captured.map(m => m.name)).toEqual(['custom'])
+    expect(captured.map((m) => m.name)).toEqual(['custom'])
   })
 
   it('honours intercept name', async () => {
     const { ctx, captured } = await setup()
     ctx.intercept('std:logger', { name: 'intercepted' })['std:logger'].debug('hello')
-    expect(captured.map(m => m.name)).toEqual(['intercepted'])
+    expect(captured.map((m) => m.name)).toEqual(['intercepted'])
   })
 
   it('uses service name when called from inside a Service method (regression)', async () => {
@@ -94,7 +94,9 @@ describe('Logger', () => {
 
     class FooService extends Service {
       static name = 'foo:driver'
-      constructor(ctx: Context) { super(ctx, 'foo') }
+      constructor(ctx: Context) {
+        super(ctx, 'foo')
+      }
       action() {
         this.ctx.get('std:logger')!.debug('from action')
       }
@@ -103,8 +105,8 @@ describe('Logger', () => {
     await ctx.use(FooService)
     ctx.foo.action()
     await sleep()
-    expect(captured.map(m => m.name)).toContain('foo:driver')
-    expect(captured.map(m => m.name)).not.toContain('root')
+    expect(captured.map((m) => m.name)).toContain('foo:driver')
+    expect(captured.map((m) => m.name)).not.toContain('root')
   })
 
   it('still lets outer caller intercept override the service-derived name', async () => {
@@ -112,7 +114,9 @@ describe('Logger', () => {
 
     class FooService extends Service {
       static name = 'foo:driver'
-      constructor(ctx: Context) { super(ctx, 'foo') }
+      constructor(ctx: Context) {
+        super(ctx, 'foo')
+      }
       action() {
         this.ctx.get('std:logger')!.debug('from action')
       }
@@ -121,8 +125,8 @@ describe('Logger', () => {
     await ctx.use(FooService)
     ctx.intercept('std:logger', { name: 'caller-override' }).foo.action()
     await sleep()
-    expect(captured.map(m => m.name)).toContain('caller-override')
-    expect(captured.map(m => m.name)).not.toContain('foo:driver')
+    expect(captured.map((m) => m.name)).toContain('caller-override')
+    expect(captured.map((m) => m.name)).not.toContain('foo:driver')
   })
 
   it('uses the innermost service name and restores the outer service', async () => {
@@ -130,7 +134,9 @@ describe('Logger', () => {
 
     class BarService extends Service {
       static name = 'bar:driver'
-      constructor(ctx: Context) { super(ctx, 'bar') }
+      constructor(ctx: Context) {
+        super(ctx, 'bar')
+      }
       action() {
         this.ctx.get('std:logger')!.debug('from bar')
       }
@@ -139,7 +145,9 @@ describe('Logger', () => {
     class FooService extends Service {
       static name = 'foo:driver'
       static inject = ['bar']
-      constructor(ctx: Context) { super(ctx, 'foo') }
+      constructor(ctx: Context) {
+        super(ctx, 'foo')
+      }
       action() {
         this.ctx.bar.action()
         this.ctx.get('std:logger')!.debug('from foo')
@@ -148,9 +156,9 @@ describe('Logger', () => {
 
     await ctx.use(BarService)
     await ctx.use(FooService)
-    await ctx.inject(['foo'], ctx => ctx.foo.action())
+    await ctx.inject(['foo'], (ctx) => ctx.foo.action())
 
-    expect(captured.map(m => [m.name, m.args[0]])).toEqual([
+    expect(captured.map((m) => [m.name, m.args[0]])).toEqual([
       ['bar:driver', 'from bar'],
       ['foo:driver', 'from foo'],
     ])
@@ -161,7 +169,9 @@ describe('Logger', () => {
 
     class FooService extends Service {
       static name = 'foo:driver'
-      constructor(ctx: Context) { super(ctx, 'foo') }
+      constructor(ctx: Context) {
+        super(ctx, 'foo')
+      }
       async [Service.init]() {
         this.ctx.get('std:logger')!.debug('from init')
       }
@@ -169,7 +179,7 @@ describe('Logger', () => {
 
     await ctx.use(FooService)
     await sleep()
-    expect(captured.map(m => m.name)).toContain('foo:driver')
+    expect(captured.map((m) => m.name)).toContain('foo:driver')
   })
 
   it('logs the errors that the component registry reports in its isolation realm', async () => {
@@ -177,18 +187,23 @@ describe('Logger', () => {
     const isolated = ctx.isolate('std:logger')
     await isolated.use(LoggerService)
     const others: Message[] = []
-    isolated['std:logger'].exporter({ levels: { default: 3 }, export: message => others.push(message) })
+    isolated['std:logger'].exporter({
+      levels: { default: 3 },
+      export: (message) => others.push(message),
+    })
 
     const error = new Error('cleanup')
     const fiber = ctx.use(function fooBar(ctx: Context) {
-      ctx.effect(() => () => { throw error })
+      ctx.effect(() => () => {
+        throw error
+      })
     })
     await fiber
     await fiber.dispose()
-    const messages = captured.filter(message => message.type === 'error')
-    expect(messages.map(message => [message.name, message.args[0]])).toEqual([['foo-bar', error]])
+    const messages = captured.filter((message) => message.type === 'error')
+    expect(messages.map((message) => [message.name, message.args[0]])).toEqual([['foo-bar', error]])
     expect(messages[0].fiber?.deref()).toBe(fiber)
-    expect(others.filter(message => message.type === 'error')).toEqual([])
+    expect(others.filter((message) => message.type === 'error')).toEqual([])
   })
 
   it('ignores an aggregate error whose errors array is empty', async () => {
@@ -209,10 +224,13 @@ describe('Logger', () => {
   it('does not flatten a plain error carrying errors or suppressed fields', async () => {
     const { ctx, captured } = await setup()
     const withErrors = Object.assign(new Error('plain1'), { errors: [new Error('a')] })
-    const withSuppressed = Object.assign(new Error('plain2'), { error: new Error('b'), suppressed: new Error('c') })
+    const withSuppressed = Object.assign(new Error('plain2'), {
+      error: new Error('b'),
+      suppressed: new Error('c'),
+    })
     ctx['std:logger'].warn(withErrors)
     ctx['std:logger'].warn(withSuppressed)
-    expect(captured.map(m => m.args[0])).toEqual([withErrors, withSuppressed])
+    expect(captured.map((m) => m.args[0])).toEqual([withErrors, withSuppressed])
   })
 
   it('flattens a suppressed error chain in occurrence order', async () => {
@@ -221,7 +239,7 @@ describe('Logger', () => {
     const e2 = new Error('second')
     const e3 = new Error('third')
     ctx['std:logger'].warn(new SuppressedError(e3, new SuppressedError(e2, e1)))
-    expect(captured.map(m => m.args[0])).toEqual([e1, e2, e3])
+    expect(captured.map((m) => m.args[0])).toEqual([e1, e2, e3])
   })
 
   it('logs every error of a cyclic suppressed error once', async () => {
@@ -230,7 +248,7 @@ describe('Logger', () => {
     const err = new SuppressedError(a, undefined)
     err.suppressed = err
     expect(() => ctx['std:logger'].warn(err)).not.toThrow()
-    expect(captured.map(m => m.args[0])).toEqual([a])
+    expect(captured.map((m) => m.args[0])).toEqual([a])
   })
 
   it('logs every error of a cyclic cause chain once', async () => {
@@ -239,17 +257,21 @@ describe('Logger', () => {
     const b = new Error('b', { cause: a })
     ;(a as any).cause = b
     expect(() => ctx['std:logger'].warn(a)).not.toThrow()
-    expect(captured.map(m => m.args[0])).toEqual([b, a])
+    expect(captured.map((m) => m.args[0])).toEqual([b, a])
   })
 
   it('expands the other errors when one cannot be inspected', async () => {
     const { ctx, captured } = await setup()
     const broken = new Error('broken')
-    Object.defineProperty(broken, 'cause', { get() { throw new Error('broken cause') } })
+    Object.defineProperty(broken, 'cause', {
+      get() {
+        throw new Error('broken cause')
+      },
+    })
     const outer = new Error('outer', { cause: broken })
     const sibling = new Error('sibling')
     ctx['std:logger'].warn(new AggregateError([outer, sibling]))
-    expect(captured.map(m => m.args[0])).toEqual([broken, outer, sibling])
+    expect(captured.map((m) => m.args[0])).toEqual([broken, outer, sibling])
   })
 
   it('logs a single value that cannot be inspected as itself', async () => {
@@ -258,7 +280,7 @@ describe('Logger', () => {
     revoke()
     expect(() => ctx['std:logger'].error(proxy)).not.toThrow()
     // a revoked proxy cannot be compared structurally
-    expect(captured.map(m => m.args[0] === proxy)).toEqual([true])
+    expect(captured.map((m) => m.args[0] === proxy)).toEqual([true])
   })
 
   it('logs a cause shared by aggregated errors once', async () => {
@@ -267,7 +289,7 @@ describe('Logger', () => {
     const x = new Error('x', { cause })
     const y = new Error('y', { cause })
     ctx['std:logger'].warn(new AggregateError([x, y]))
-    expect(captured.map(m => m.args[0])).toEqual([cause, x, y])
+    expect(captured.map((m) => m.args[0])).toEqual([cause, x, y])
   })
 
   describe('exporter failures', () => {
@@ -285,7 +307,10 @@ describe('Logger', () => {
 
     function capture(ctx: Context) {
       const captured: Message[] = []
-      ctx['std:logger'].exporter({ levels: { default: 3 }, export: message => captured.push(message) })
+      ctx['std:logger'].exporter({
+        levels: { default: 3 },
+        export: (message) => captured.push(message),
+      })
       return captured
     }
 
@@ -293,22 +318,22 @@ describe('Logger', () => {
 
     it('reports a failure to every exporter after the message', async () => {
       const ctx = await create()
-      const received = failing(ctx, message => message.args[0] === 'bad')
+      const received = failing(ctx, (message) => message.args[0] === 'bad')
       const captured = capture(ctx)
 
       expect(() => ctx['std:logger'].info('bad')).not.toThrow()
-      expect(captured.map(m => [m.name, m.type, String(m.args[0])])).toEqual([
+      expect(captured.map((m) => [m.name, m.type, String(m.args[0])])).toEqual([
         ['root', 'info', 'bad'],
         ['logger', 'error', 'Error: cannot export bad'],
       ])
-      expect(received.map(m => String(m.args[0]))).toEqual(['Error: cannot export bad'])
+      expect(received.map((m) => String(m.args[0]))).toEqual(['Error: cannot export bad'])
     })
 
     it('reports a persistent failure once until the exporter delivers a message', async () => {
       const ctx = await create()
       let broken = true
       // the exporter cannot deliver ordinary messages, but can deliver reports
-      failing(ctx, message => broken && !isReport(message))
+      failing(ctx, (message) => broken && !isReport(message))
       const captured = capture(ctx)
 
       ctx['std:logger'].info('one')
@@ -338,7 +363,9 @@ describe('Logger', () => {
       ctx['std:logger'].info('bad')
       await sleep()
       ctx['std:logger'].info('worse')
-      expect(captured.filter(isReport).map(m => String(m.args[0]))).toEqual(['Error: cannot export bad'])
+      expect(captured.filter(isReport).map((m) => String(m.args[0]))).toEqual([
+        'Error: cannot export bad',
+      ])
     })
 
     it('reports failures that settle after a later delivery once', async () => {
@@ -398,7 +425,9 @@ describe('Logger', () => {
         ctx['std:logger'].info('one')
         ctx['std:logger'].info('two')
         await sleep()
-        expect(captured.filter(isReport).map(m => String(m.args[0]))).toEqual(['Error: cannot export one'])
+        expect(captured.filter(isReport).map((m) => String(m.args[0]))).toEqual([
+          'Error: cannot export one',
+        ])
         expect(unhandled).not.toHaveBeenCalled()
       } finally {
         process.off('unhandledRejection', unhandled)
@@ -408,13 +437,15 @@ describe('Logger', () => {
     it('isolates an exporter whose levels cannot be read', async () => {
       const ctx = await create()
       ctx['std:logger'].exporter({
-        get levels(): Record<string, number> { throw new Error('broken levels') },
+        get levels(): Record<string, number> {
+          throw new Error('broken levels')
+        },
         export() {},
       })
       const captured = capture(ctx)
 
       ctx['std:logger'].info('message')
-      expect(captured.map(m => String(m.args[0]))).toEqual(['message', 'Error: broken levels'])
+      expect(captured.map((m) => String(m.args[0]))).toEqual(['message', 'Error: broken levels'])
     })
   })
 
@@ -426,20 +457,34 @@ describe('Logger', () => {
       const value: any = { id: 1n, shared: { a: 1 } }
       value.self = value
       value.other = value.shared
-      expect(format('%o', value)).toBe('{"id":"1n","shared":{"a":1},"self":"[Circular]","other":{"a":1}}')
+      expect(format('%o', value)).toBe(
+        '{"id":"1n","shared":{"a":1},"self":"[Circular]","other":{"a":1}}',
+      )
     })
 
     it('does not throw on unformattable values', async () => {
-      const broken = { toJSON() { throw new Error('broken') } }
+      const broken = {
+        toJSON() {
+          throw new Error('broken')
+        },
+      }
       expect(format('%o', broken)).toBe('[object Object]')
       expect(format('value', broken, Symbol('foo'))).toBe('value [object Object] Symbol(foo)')
       // neither the formatter nor `String()` can format an object without a prototype
-      const value = Object.create(null, { toJSON: { value() { throw new Error('broken') } } })
+      const value = Object.create(null, {
+        toJSON: {
+          value() {
+            throw new Error('broken')
+          },
+        },
+      })
       expect(format('%o', value)).toBe('[unformattable]')
     })
 
     it('does not reveal a value whose custom formatter throws', async () => {
-      const broken = () => { throw new Error('broken') }
+      const broken = () => {
+        throw new Error('broken')
+      }
       const exporter: Exporter = { formatters: { x: broken, o: broken }, export() {} }
       const format = (...args: any[]) => Logger.format(exporter, { args } as Message)
       expect(format('secret=%x', 'value')).toBe('secret=[unformattable]')
@@ -510,13 +555,15 @@ describe('Logger', () => {
       const ctx = await create()
       const initialSn = ctx['std:logger']._snMessage
       ctx['std:logger'].exporter({
-        get levels(): Record<string, number> { throw new Error('broken levels') },
+        get levels(): Record<string, number> {
+          throw new Error('broken levels')
+        },
         export() {},
       })
       const first: Message[] = []
       const second: Message[] = []
-      ctx['std:logger'].exporter({ levels: { default: 3 }, export: msg => first.push(msg) })
-      ctx['std:logger'].exporter({ levels: { default: 3 }, export: msg => second.push(msg) })
+      ctx['std:logger'].exporter({ levels: { default: 3 }, export: (msg) => first.push(msg) })
+      ctx['std:logger'].exporter({ levels: { default: 3 }, export: (msg) => second.push(msg) })
 
       ctx['std:logger']('shared').debug('hello')
       expect(first).toHaveLength(2)
@@ -530,7 +577,7 @@ describe('Logger', () => {
 
       // consecutive failure from the throwing levels getter is deduplicated
       ctx['std:logger']('shared').debug('hello again')
-      expect(first.filter(m => m.name === 'logger')).toHaveLength(1)
+      expect(first.filter((m) => m.name === 'logger')).toHaveLength(1)
     })
   })
 
@@ -542,7 +589,7 @@ describe('Logger', () => {
         const root = new Context()
         await root.use(LoggerService)
         const captured: Message[] = []
-        root['std:logger'].exporter({ export: msg => captured.push(msg) })
+        root['std:logger'].exporter({ export: (msg) => captured.push(msg) })
 
         const reason = new Error('in-realm error')
         root[Context.components].reportError(reason)
@@ -564,7 +611,7 @@ describe('Logger', () => {
         const isolated = root.isolate('std:logger')
         await isolated.use(LoggerService)
         const captured: Message[] = []
-        isolated.get('std:logger')!.exporter({ export: msg => captured.push(msg) })
+        isolated.get('std:logger')!.exporter({ export: (msg) => captured.push(msg) })
 
         const rootError = new Error('root error without logger')
         root[Context.components].reportError(rootError)
@@ -584,14 +631,17 @@ describe('Logger', () => {
         const root = new Context()
         await root.use(LoggerService)
         const captured: Message[] = []
-        root['std:logger'].exporter({ export: msg => captured.push(msg) })
+        root['std:logger'].exporter({ export: (msg) => captured.push(msg) })
 
         const isolated = root.isolate('std:logger')
         const isolatedError = new Error('isolated error without logger')
         const fiber = isolated.use(function isolatedComp() {
           throw isolatedError
         })
-        await fiber.then(() => {}, () => {})
+        await fiber.then(
+          () => {},
+          () => {},
+        )
 
         expect(captured).toHaveLength(0)
         expect(consoleError).toHaveBeenCalledTimes(1)

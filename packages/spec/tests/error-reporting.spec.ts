@@ -14,10 +14,9 @@ describe('Spec error reporting fallback', () => {
     root = new Context()
     await root.use(Fs, { baseUrl: 'file:///app/' })
     setImporter(async (specifier) => {
-      throw Object.assign(
-        new Error(`Cannot find module '${specifier}'`),
-        { code: 'ERR_MODULE_NOT_FOUND' },
-      )
+      throw Object.assign(new Error(`Cannot find module '${specifier}'`), {
+        code: 'ERR_MODULE_NOT_FOUND',
+      })
     })
   })
 
@@ -58,14 +57,20 @@ describe('Spec error reporting fallback', () => {
       name: 'ignored',
       inject: { __jsExpr: '123' } as any,
     })
-    await badInject.then(() => {}, () => {})
+    await badInject.then(
+      () => {},
+      () => {},
+    )
 
     // 2. disabled expression error (SpecRuntime._fail)
     const badDisabled = root.extend({ [Spec.hostKey]: host }).use(Spec, {
       name: 'ignored',
       disabled: { __jsExpr: '(() => { throw new Error("expr boom") })()' } as any,
     })
-    await badDisabled.then(() => {}, () => {})
+    await badDisabled.then(
+      () => {},
+      () => {},
+    )
 
     // 3. host callback error (callHost)
     callHost(host, host.report, 'apply', root.fiber, badDisabled.ctx[Spec.key]!)
@@ -82,13 +87,13 @@ describe('Spec error reporting fallback', () => {
     const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
     await root.use(Logger)
     const messages: Message[] = []
-    root.get('std:logger')!.exporter({ export: msg => messages.push(msg) })
+    root.get('std:logger')!.exporter({ export: (msg) => messages.push(msg) })
 
     const host: SpecHost = { ctx: root }
     const fiber = root.extend({ [Spec.hostKey]: host }).use(Spec, { name: 'missing-with-logger' })
     await expect(fiber).rejects.toThrow('missing-with-logger')
 
-    expect(messages.filter(m => m.type === 'error')).toHaveLength(1)
+    expect(messages.filter((m) => m.type === 'error')).toHaveLength(1)
     expect(consoleError).not.toHaveBeenCalled()
   })
 
@@ -98,6 +103,9 @@ describe('Spec error reporting fallback', () => {
     reportWarn(root, new Error('expected service foo to be implemented'))
 
     expect(consoleWarn).toHaveBeenCalledTimes(1)
-    expect(consoleWarn).toHaveBeenCalledWith('[cordis:root]', 'expected service foo to be implemented')
+    expect(consoleWarn).toHaveBeenCalledWith(
+      '[cordis:root]',
+      'expected service foo to be implemented',
+    )
   })
 })

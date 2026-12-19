@@ -6,17 +6,20 @@ describe('Include parse', () => {
 
   // a 1.1 directive would read these as `true`, 511, 5 and a merge
   it('resolves scalars by the core schema whatever version the file declares', async () => {
-    const app = await setup('tmp-parse-scalars.yml', [
-      '%YAML 1.1',
-      '---',
-      '- id: a',
-      '  name: ./config-component',
-      '  config:',
-      '    tag: a',
-      '    value: [yes, 0777, 0b101]',
-      '    <<: { merged: true }',
-      '',
-    ].join('\n'))
+    const app = await setup(
+      'tmp-parse-scalars.yml',
+      [
+        '%YAML 1.1',
+        '---',
+        '- id: a',
+        '  name: ./config-component',
+        '  config:',
+        '    tag: a',
+        '    value: [yes, 0777, 0b101]',
+        '    <<: { merged: true }',
+        '',
+      ].join('\n'),
+    )
 
     const config = app.config('a')
     expect(config.value).toEqual(['yes', 777, '0b101'])
@@ -24,7 +27,10 @@ describe('Include parse', () => {
   }, 10000)
 
   it('writes expressions back with their tag', async () => {
-    const app = await setup('tmp-parse-expr.yml', '- id: a\n  name: ./config-component\n  config:\n    tag: a\n    value: !!js "\'#\' + 1"\n')
+    const app = await setup(
+      'tmp-parse-expr.yml',
+      '- id: a\n  name: ./config-component\n  config:\n    tag: a\n    value: !!js "\'#\' + 1"\n',
+    )
     expect(app.config('a').value).toBe('#1')
 
     app.update('a', { config: { tag: 'a', value: { __jsExpr: "'#' + 2" } } })

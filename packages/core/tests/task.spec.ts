@@ -65,7 +65,7 @@ describe('Fiber tasks', () => {
       timeline.push('aborted')
       running = fiber.isRunning
       try {
-        fiber.task(() => called = true)
+        fiber.task(() => (called = true))
       } catch (reason) {
         error = reason
       }
@@ -109,9 +109,12 @@ describe('Fiber tasks', () => {
 
   it('keeps the signal during an in-place update', async () => {
     const root = new Context()
-    const fiber = root.plugin((ctx, _config: { value: number }) => {
-      ctx.fiber.on('update', () => {})
-    }, { value: 1 })
+    const fiber = root.plugin(
+      (ctx, _config: { value: number }) => {
+        ctx.fiber.on('update', () => {})
+      },
+      { value: 1 },
+    )
     await fiber
     const signal = fiber.signal
     await fiber.update({ value: 2 })
@@ -127,7 +130,7 @@ describe('Fiber tasks', () => {
     const fiber = root.plugin((ctx) => {
       ctx.on(event, () => {
         try {
-          ctx.fiber.task(() => called = true)
+          ctx.fiber.task(() => (called = true))
         } catch (error) {
           errors.push(error)
         }
@@ -144,7 +147,9 @@ describe('Fiber tasks', () => {
     expect(fiber.signal.aborted).toBe(true)
     gate.resolve()
     await disposing
-    expect(() => fiber.task(() => {})).to.throw(FiberError).with.property('code', 'NOT_RUNNING')
+    expect(() => fiber.task(() => {}))
+      .to.throw(FiberError)
+      .with.property('code', 'NOT_RUNNING')
     expect(fiber.signal.aborted).toBe(true)
   })
 
@@ -174,9 +179,11 @@ describe('Fiber tasks', () => {
     await fiber
     await expect(fiber.task(() => 1)).resolves.toBe(1)
     await expect(fiber.task(async () => 2)).resolves.toBe(2)
-    expect(() => fiber.task(() => {
-      throw new Error('sync')
-    })).toThrow('sync')
+    expect(() =>
+      fiber.task(() => {
+        throw new Error('sync')
+      }),
+    ).toThrow('sync')
     const failure = fiber.task(async () => {
       await sleep()
       throw new Error('async')
