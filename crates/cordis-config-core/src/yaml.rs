@@ -1,0 +1,1456 @@
+use std::collections::{HashMap, HashSet};
+
+use saphyr_parser::{Event, Parser, ScalarStyle, Span};
+use serde::{Deserialize, Serialize};
+
+use crate::value::{ConfigValue, PathSegment};
+
+/// Scalar presentation style tracked in the syntax tree for `seek_expr`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum YamlScalarStyle {
+    Plain,
+    SingleQuoted,
+    DoubleQuoted,
+    BlockLiteral,
+    BlockFolded,
+}
+
+impl From<ScalarStyle> for YamlScalarStyle {
+    fn from(style: ScalarStyle) -> Self {
+        match style {
+            ScalarStyle::Plain => YamlScalarStyle::Plain,
+            ScalarStyle::SingleQuoted => YamlScalarStyle::SingleQuoted,
+            ScalarStyle::DoubleQuoted => YamlScalarStyle::DoubleQuoted,
+            ScalarStyle::Literal => YamlScalarStyle::BlockLiteral,
+            ScalarStyle::Folded => YamlScalarStyle::BlockFolded,
+        }
+    }
+}
+
+/// Source range in UTF-16 code unit offsets `[start, end)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Utf16Range {
+    pub start: usize,
+    pub end: usize,
+}
+
+/// Parse or alias error with UTF-16 source range.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct YamlError {
+    pub message: String,
+    pub range: Utf16Range,
+}
+
+/// A syntax tree node preserving source ranges, anchors, aliases, and scalar styles.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum YamlNode {
+    Scalar {
+        value: ConfigValue,
+        raw_text: String,
+        style: YamlScalarStyle,
+        anchor: Option<String>,
+        range: Utf16Range,
+    },
+    Seq {
+        items: Vec<YamlNode>,
+        raw: bool,
+        anchor: Option<String>,
+        range: Utf16Range,
+    },
+    Map {
+        entries: Vec<(YamlNode, YamlNode)>,
+        raw: bool,
+        anchor: Option<String>,
+        range: Utf16Range,
+    },
+    Alias {
+        name: String,
+        range: Utf16Range,
+    },
+}
+
+impl YamlNode {
+    pub fn range(&self) -> Utf16Range {
+        match self {
+            YamlNode::Scalar { range, .. }
+            | YamlNode::Seq { range, .. }
+            | YamlNode::Map { range, .. }
+            | YamlNode::Alias { range, .. } => *range,
+        }
+    }
+
+    pub fn anchor(&self) -> Option<&str> {
+        match self {
+            YamlNode::Scalar { anchor, .. }
+            | YamlNode::Seq { anchor, .. }
+            | YamlNode::Map { anchor, .. } => anchor.as_deref(),
+            YamlNode::Alias { .. } => None,
+        }
+    }
+
+    pub fn scalar_key_string(&self) -> String {
+        match self {
+            YamlNode::Scalar {
+                value, raw_text, ..
+            } => match value {
+                ConfigValue::String(s) => s.clone(),
+                ConfigValue::Int(i) => i.to_string(),
+                ConfigValue::Float(f) => f.to_string(),
+                ConfigValue::Bool(b) => b.to_string(),
+                ConfigValue::Null => "null".to_string(),
+                _ => raw_text.clone(),
+            },
+            _ => String::new(),
+        }
+    }
+}
+
+/// Line-start index in UTF-16 code units, matching `yaml`'s `LineCounter`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LineCounter {
+    /// UTF-16 offset of the start of each 1-based line.
+    pub line_starts: Vec<usize>,
+}
+
+impl LineCounter {
+    pub fn new(content: &str) -> Self {
+        let mut line_starts = vec![0usize];
+        let mut utf16_offset = 0usize;
+        for ch in content.chars() {
+            utf16_offset += ch.len_utf16();
+            if ch == '\n' {
+                line_starts.push(utf16_offset);
+            }
+        }
+        Self { line_starts }
+    }
+
+    /// Convert a UTF-16 offset into 1-based `(line, column)`.
+    pub fn line_pos(&self, utf16_offset: usize) -> (usize, usize) {
+        let idx = match self.line_starts.binary_search(&utf16_offset) {
+            Ok(i) => i,
+            Err(i) => i.saturating_sub(1),
+        };
+        let line = idx + 1;
+        let col = utf16_offset.saturating_sub(self.line_starts[idx]) + 1;
+        (line, col)
+    }
+}
+
+/// Parsed YAML/JSON document with syntax tree, resolved value, line counter, and diagnostics.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ParsedDocument {
+    pub root: Option<YamlNode>,
+    pub value: ConfigValue,
+    pub lines: LineCounter,
+    pub errors: Vec<YamlError>,
+}
+
+/// Helper to convert char index -> UTF-16 code unit offset and UTF-8 byte offset.
+struct OffsetIndex {
+    char_to_utf16: Vec<usize>,
+    char_to_byte: Vec<usize>,
+}
+
+impl OffsetIndex {
+    fn new(content: &str) -> Self {
+        let mut char_to_utf16 = Vec::new();
+        let mut char_to_byte = Vec::new();
+        let mut utf16 = 0usize;
+        for (byte_idx, ch) in content.char_indices() {
+            char_to_utf16.push(utf16);
+            char_to_byte.push(byte_idx);
+            utf16 += ch.len_utf16();
+        }
+        char_to_utf16.push(utf16);
+        char_to_byte.push(content.len());
+        Self {
+            char_to_utf16,
+            char_to_byte,
+        }
+    }
+
+    fn utf16_of_char(&self, char_idx: usize) -> usize {
+        self.char_to_utf16
+            .get(char_idx)
+            .copied()
+            .unwrap_or_else(|| *self.char_to_utf16.last().unwrap_or(&0))
+    }
+
+    fn byte_of_char(&self, char_idx: usize) -> usize {
+        self.char_to_byte
+            .get(char_idx)
+            .copied()
+            .unwrap_or_else(|| *self.char_to_byte.last().unwrap_or(&0))
+    }
+
+    fn utf16_range(&self, span: Span) -> Utf16Range {
+        Utf16Range {
+            start: self.utf16_of_char(span.start.index()),
+            end: self.utf16_of_char(span.end.index()),
+        }
+    }
+
+    fn slice_span<'a>(&self, content: &'a str, span: Span) -> &'a str {
+        let start = self.byte_of_char(span.start.index());
+        let end = self.byte_of_char(span.end.index()).max(start);
+        &content[start..end]
+    }
+}
+
+/// Extract anchor names (`&name`) and alias names (`*name`) in document order from spans.
+fn extract_sigil_name(slice: &str, sigil: char) -> Option<String> {
+    let idx = slice.find(sigil)?;
+    let rest = &slice[idx + sigil.len_utf8()..];
+    let name: String = rest
+        .chars()
+        .take_while(|c| !c.is_whitespace() && !matches!(c, ',' | '[' | ']' | '{' | '}'))
+        .collect();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name)
+    }
+}
+
+/// Extract the anchor name that immediately precedes or is inside `span` in `content`.
+fn find_anchor_name(content: &str, offsets: &OffsetIndex, span: Span) -> Option<String> {
+    let slice = offsets.slice_span(content, span);
+    if let Some(name) = extract_sigil_name(slice, '&') {
+        return Some(name);
+    }
+    // Look backwards from `span.start` across whitespace, newlines, and tags (`!...`) for `&name`.
+    let start_byte = offsets.byte_of_char(span.start.index());
+    let mut prefix = content[..start_byte].trim_end();
+    // Skip any preceding tag token like `!!raw` or `!tag`
+    while let Some(last_ws) = prefix.rfind(|c: char| c.is_whitespace()) {
+        let tok = &prefix[last_ws + 1..];
+        if tok.starts_with('&') {
+            return extract_sigil_name(tok, '&');
+        }
+        if tok.starts_with('!') {
+            prefix = prefix[..last_ws].trim_end();
+            continue;
+        }
+        break;
+    }
+    if prefix.starts_with('&') {
+        return extract_sigil_name(prefix, '&');
+    }
+    if let Some(pos) = prefix.rfind('&') {
+        let candidate = &prefix[pos..];
+        if !candidate.contains('\n') || candidate.split_whitespace().count() <= 2 {
+            return extract_sigil_name(candidate, '&');
+        }
+    }
+    None
+}
+
+/// Normalize a scalar's UTF-16 range so quoted scalars span from their opening quote
+/// through their closing quote (inclusive of the closing quote, exclusive of trailing chars).
+fn normalize_scalar_range(
+    content: &str,
+    offsets: &OffsetIndex,
+    span: Span,
+    style: YamlScalarStyle,
+) -> Utf16Range {
+    let mut range = offsets.utf16_range(span);
+    if matches!(
+        style,
+        YamlScalarStyle::DoubleQuoted | YamlScalarStyle::SingleQuoted
+    ) {
+        let quote = if style == YamlScalarStyle::DoubleQuoted {
+            '"'
+        } else {
+            '\''
+        };
+        let start_byte = offsets.byte_of_char(span.start.index());
+        let tail = &content[start_byte..];
+        if let Some(first_q) = tail.find(quote) {
+            let mut chars = tail[first_q..].char_indices();
+            let _ = chars.next(); // skip opening quote
+            let mut end_rel = None;
+            while let Some((idx, ch)) = chars.next() {
+                if style == YamlScalarStyle::DoubleQuoted && ch == '\\' {
+                    let _ = chars.next();
+                    continue;
+                }
+                if style == YamlScalarStyle::SingleQuoted && ch == '\'' {
+                    if let Some(&(_, '\'')) = chars.clone().peekable().peek() {
+                        let _ = chars.next();
+                        continue;
+                    }
+                    end_rel = Some(first_q + idx + ch.len_utf8());
+                    break;
+                }
+                if ch == quote {
+                    end_rel = Some(first_q + idx + ch.len_utf8());
+                    break;
+                }
+            }
+            if let Some(end_r) = end_rel {
+                let start_utf16 = content[..start_byte + first_q].encode_utf16().count();
+                let end_utf16 = content[..start_byte + end_r].encode_utf16().count();
+                range = Utf16Range {
+                    start: start_utf16,
+                    end: end_utf16,
+                };
+            }
+        }
+    }
+    range
+}
+
+/// Lexical fallback scan for unresolved aliases when `saphyr-parser` aborts early
+/// on the first unknown anchor, matching `unresolvedAliases()` diagnostics.
+fn scan_unresolved_aliases_lexically(content: &str) -> Vec<YamlError> {
+    let mut seen_anchors = HashSet::new();
+    let mut unresolved: Vec<(String, Utf16Range)> = Vec::new();
+
+    let mut chars = content.char_indices().peekable();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut in_comment = false;
+    let mut utf16_pos = 0usize;
+
+    while let Some((byte_idx, ch)) = chars.next() {
+        let ch_utf16 = ch.len_utf16();
+        if in_comment {
+            if ch == '\n' {
+                in_comment = false;
+            }
+            utf16_pos += ch_utf16;
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                if let Some(&(_, '\'')) = chars.peek() {
+                    let (_, next_c) = chars.next().unwrap();
+                    utf16_pos += ch_utf16 + next_c.len_utf16();
+                    continue;
+                }
+                in_single = false;
+            }
+            utf16_pos += ch_utf16;
+            continue;
+        }
+        if in_double {
+            if ch == '\\' {
+                if let Some((_, next_c)) = chars.next() {
+                    utf16_pos += ch_utf16 + next_c.len_utf16();
+                    continue;
+                }
+            } else if ch == '"' {
+                in_double = false;
+            }
+            utf16_pos += ch_utf16;
+            continue;
+        }
+
+        match ch {
+            '\'' => in_single = true,
+            '"' => in_double = true,
+            '#' => {
+                let prev = content[..byte_idx].chars().next_back();
+                if prev.is_none() || prev.is_some_and(char::is_whitespace) {
+                    in_comment = true;
+                }
+            }
+            '&' | '*' => {
+                let prev = content[..byte_idx].chars().next_back();
+                let at_boundary = prev.is_none()
+                    || prev
+                        .is_some_and(|c| c.is_whitespace() || matches!(c, '[' | '{' | ',' | ':'));
+                if at_boundary {
+                    let start_utf16 = utf16_pos;
+                    let mut name = String::new();
+                    let mut end_utf16 = utf16_pos + ch_utf16;
+                    while let Some(&(_, next_c)) = chars.peek() {
+                        if next_c.is_whitespace()
+                            || matches!(next_c, ',' | '[' | ']' | '{' | '}' | ':')
+                        {
+                            break;
+                        }
+                        name.push(next_c);
+                        end_utf16 += next_c.len_utf16();
+                        chars.next();
+                    }
+                    if !name.is_empty() {
+                        if ch == '&' {
+                            seen_anchors.insert(name);
+                        } else if !seen_anchors.contains(&name) {
+                            unresolved.push((
+                                name,
+                                Utf16Range {
+                                    start: start_utf16,
+                                    end: end_utf16,
+                                },
+                            ));
+                        }
+                    }
+                    utf16_pos = end_utf16;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        utf16_pos += ch_utf16;
+    }
+
+    unresolved
+        .into_iter()
+        .map(|(name, range)| {
+            let message = if seen_anchors.contains(&name) {
+                format!("Alias *{name} must follow its anchor")
+            } else {
+                format!("Unresolved alias: *{name}")
+            };
+            YamlError { message, range }
+        })
+        .collect()
+}
+
+/// Resolve a plain scalar using YAML 1.2 core schema (ignoring YAML 1.1 extensions).
+pub fn resolve_core_scalar(text: &str) -> ConfigValue {
+    match text {
+        "" | "null" | "Null" | "NULL" | "~" => return ConfigValue::Null,
+        "true" | "True" | "TRUE" => return ConfigValue::Bool(true),
+        "false" | "False" | "FALSE" => return ConfigValue::Bool(false),
+        ".inf" | ".Inf" | ".INF" | "+.inf" | "+.Inf" | "+.INF" => {
+            return ConfigValue::Float(f64::INFINITY);
+        }
+        "-.inf" | "-.Inf" | "-.INF" => return ConfigValue::Float(f64::NEG_INFINITY),
+        ".nan" | ".NaN" | ".NAN" => return ConfigValue::Float(f64::NAN),
+        _ => {}
+    }
+
+    // YAML 1.2 core schema integers: decimal, 0o octal, 0x hex (no 0b binary, no leading-0 octal).
+    if let Some(oct) = text.strip_prefix("0o") {
+        if !oct.is_empty() && oct.chars().all(|c| ('0'..='7').contains(&c)) {
+            if let Ok(v) = i64::from_str_radix(oct, 8) {
+                return ConfigValue::Int(v);
+            }
+        }
+    } else if let Some(hex) = text.strip_prefix("0x") {
+        if !hex.is_empty() && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            if let Ok(v) = i64::from_str_radix(hex, 16) {
+                return ConfigValue::Int(v);
+            }
+        }
+    } else if is_yaml12_decimal_int(text) {
+        if let Ok(v) = text.parse::<i64>() {
+            return ConfigValue::Int(v);
+        }
+        if let Ok(v) = text.parse::<f64>() {
+            return ConfigValue::Float(v);
+        }
+    } else if is_yaml12_float(text) {
+        if let Ok(v) = text.parse::<f64>() {
+            return ConfigValue::Float(v);
+        }
+    }
+
+    ConfigValue::String(text.to_string())
+}
+
+fn is_yaml12_decimal_int(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    let start = if matches!(bytes[0], b'+' | b'-') {
+        1
+    } else {
+        0
+    };
+    start < bytes.len() && bytes[start..].iter().all(|b| b.is_ascii_digit())
+}
+
+fn is_yaml12_float(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    let mut i = if matches!(bytes[0], b'+' | b'-') {
+        1
+    } else {
+        0
+    };
+    let mut has_digits_before = false;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        has_digits_before = true;
+        i += 1;
+    }
+    let mut has_dot = false;
+    let mut has_digits_after = false;
+    if i < bytes.len() && bytes[i] == b'.' {
+        has_dot = true;
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            has_digits_after = true;
+            i += 1;
+        }
+    }
+    if !has_digits_before && !has_digits_after {
+        return false;
+    }
+    let mut has_exp = false;
+    if i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
+        has_exp = true;
+        i += 1;
+        if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
+            i += 1;
+        }
+        let exp_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == exp_start {
+            return false;
+        }
+    }
+    i == bytes.len() && (has_dot || has_exp)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TagKind {
+    None,
+    Js,
+    Raw,
+    Str,
+    Int,
+    Float,
+    Bool,
+    Null,
+    Seq,
+    Map,
+    Unknown,
+}
+
+fn classify_tag(tag: Option<&saphyr_parser::Tag>) -> TagKind {
+    let Some(tag) = tag else {
+        return TagKind::None;
+    };
+    if tag.handle == "tag:yaml.org,2002:" {
+        match tag.suffix.as_str() {
+            "js" => TagKind::Js,
+            "raw" => TagKind::Raw,
+            "str" => TagKind::Str,
+            "int" => TagKind::Int,
+            "float" => TagKind::Float,
+            "bool" => TagKind::Bool,
+            "null" => TagKind::Null,
+            "seq" => TagKind::Seq,
+            "map" => TagKind::Map,
+            _ => TagKind::Unknown,
+        }
+    } else {
+        TagKind::Unknown
+    }
+}
+
+enum ContainerFrame {
+    Seq {
+        items: Vec<YamlNode>,
+        raw: bool,
+        anchor: Option<String>,
+        start: usize,
+    },
+    Map {
+        entries: Vec<(YamlNode, YamlNode)>,
+        pending_key: Option<YamlNode>,
+        raw: bool,
+        anchor: Option<String>,
+        start: usize,
+    },
+}
+
+/// Parse YAML (or JSON as YAML 1.2) into a `ParsedDocument` with source ranges,
+/// custom `!!js` / `!!raw` tags, and unresolved alias diagnostics.
+pub fn parse_yaml(content: &str) -> ParsedDocument {
+    let lines = LineCounter::new(content);
+    let offsets = OffsetIndex::new(content);
+    let mut errors: Vec<YamlError> = Vec::new();
+    let mut stack: Vec<ContainerFrame> = Vec::new();
+    let mut root: Option<YamlNode> = None;
+    let mut anchor_id_to_name: HashMap<usize, String> = HashMap::new();
+
+    let push_node =
+        |node: YamlNode, stack: &mut Vec<ContainerFrame>, root: &mut Option<YamlNode>| {
+            if let Some(frame) = stack.last_mut() {
+                match frame {
+                    ContainerFrame::Seq { items, .. } => items.push(node),
+                    ContainerFrame::Map {
+                        entries,
+                        pending_key,
+                        ..
+                    } => {
+                        if let Some(key) = pending_key.take() {
+                            entries.push((key, node));
+                        } else {
+                            *pending_key = Some(node);
+                        }
+                    }
+                }
+            } else {
+                *root = Some(node);
+            }
+        };
+
+    let mut parser = Parser::new_from_str(content);
+    for item in parser.by_ref() {
+        let (event, span) = match item {
+            Ok(pair) => pair,
+            Err(err) => {
+                if err.info().contains("unknown anchor") {
+                    let alias_errors = scan_unresolved_aliases_lexically(content);
+                    if !alias_errors.is_empty() {
+                        errors.extend(alias_errors);
+                        break;
+                    }
+                }
+                let marker = err.marker();
+                let pos = offsets.utf16_of_char(marker.index());
+                errors.push(YamlError {
+                    message: err.info().to_string(),
+                    range: Utf16Range {
+                        start: pos,
+                        end: pos,
+                    },
+                });
+                break;
+            }
+        };
+
+        let range = offsets.utf16_range(span);
+        match event {
+            Event::Nothing
+            | Event::StreamStart
+            | Event::StreamEnd
+            | Event::DocumentStart(_)
+            | Event::DocumentEnd => {}
+            Event::Alias(anchor_id) => {
+                let name = extract_sigil_name(offsets.slice_span(content, span), '*')
+                    .or_else(|| anchor_id_to_name.get(&anchor_id).cloned())
+                    .unwrap_or_else(|| format!("anchor_{anchor_id}"));
+                push_node(YamlNode::Alias { name, range }, &mut stack, &mut root);
+            }
+            Event::Scalar(text, style, anchor_id, tag) => {
+                let yaml_style: YamlScalarStyle = style.into();
+                let range = normalize_scalar_range(content, &offsets, span, yaml_style);
+                let anchor = if anchor_id != 0 {
+                    let name = find_anchor_name(content, &offsets, span)
+                        .unwrap_or_else(|| format!("anchor_{anchor_id}"));
+                    anchor_id_to_name.insert(anchor_id, name.clone());
+                    Some(name)
+                } else {
+                    None
+                };
+
+                let tag_kind = classify_tag(tag.as_deref());
+                if tag_kind == TagKind::Unknown {
+                    let tag_str = tag
+                        .as_ref()
+                        .map(|t| format!("{}{}", t.handle, t.suffix))
+                        .unwrap_or_default();
+                    errors.push(YamlError {
+                        message: format!("Unresolved tag: {tag_str}"),
+                        range,
+                    });
+                }
+
+                let raw_text = text.into_owned();
+                let value = match tag_kind {
+                    TagKind::Js => ConfigValue::JsExpr(raw_text.clone()),
+                    TagKind::Raw => {
+                        ConfigValue::RawValue(Box::new(ConfigValue::String(raw_text.clone())))
+                    }
+                    TagKind::Str => ConfigValue::String(raw_text.clone()),
+                    TagKind::Null => ConfigValue::Null,
+                    TagKind::Bool => match raw_text.as_str() {
+                        "true" | "True" | "TRUE" => ConfigValue::Bool(true),
+                        "false" | "False" | "FALSE" => ConfigValue::Bool(false),
+                        _ => ConfigValue::String(raw_text.clone()),
+                    },
+                    TagKind::Int | TagKind::Float => resolve_core_scalar(&raw_text),
+                    TagKind::None => {
+                        if style == ScalarStyle::Plain {
+                            resolve_core_scalar(&raw_text)
+                        } else {
+                            ConfigValue::String(raw_text.clone())
+                        }
+                    }
+                    TagKind::Seq | TagKind::Map | TagKind::Unknown => {
+                        ConfigValue::String(raw_text.clone())
+                    }
+                };
+
+                push_node(
+                    YamlNode::Scalar {
+                        value,
+                        raw_text,
+                        style: style.into(),
+                        anchor,
+                        range,
+                    },
+                    &mut stack,
+                    &mut root,
+                );
+            }
+            Event::SequenceStart(anchor_id, tag) => {
+                let anchor = if anchor_id != 0 {
+                    let name = find_anchor_name(content, &offsets, span)
+                        .unwrap_or_else(|| format!("anchor_{anchor_id}"));
+                    anchor_id_to_name.insert(anchor_id, name.clone());
+                    Some(name)
+                } else {
+                    None
+                };
+                let tag_kind = classify_tag(tag.as_deref());
+                if tag_kind == TagKind::Unknown {
+                    let tag_str = tag
+                        .as_ref()
+                        .map(|t| format!("{}{}", t.handle, t.suffix))
+                        .unwrap_or_default();
+                    errors.push(YamlError {
+                        message: format!("Unresolved tag: {tag_str}"),
+                        range,
+                    });
+                }
+                stack.push(ContainerFrame::Seq {
+                    items: Vec::new(),
+                    raw: tag_kind == TagKind::Raw,
+                    anchor,
+                    start: range.start,
+                });
+            }
+            Event::SequenceEnd => {
+                if let Some(ContainerFrame::Seq {
+                    items,
+                    raw,
+                    anchor,
+                    start,
+                }) = stack.pop()
+                {
+                    let node = YamlNode::Seq {
+                        items,
+                        raw,
+                        anchor,
+                        range: Utf16Range {
+                            start,
+                            end: range.end.max(start),
+                        },
+                    };
+                    push_node(node, &mut stack, &mut root);
+                }
+            }
+            Event::MappingStart(anchor_id, tag) => {
+                let anchor = if anchor_id != 0 {
+                    let name = find_anchor_name(content, &offsets, span)
+                        .unwrap_or_else(|| format!("anchor_{anchor_id}"));
+                    anchor_id_to_name.insert(anchor_id, name.clone());
+                    Some(name)
+                } else {
+                    None
+                };
+                let tag_kind = classify_tag(tag.as_deref());
+                if tag_kind == TagKind::Unknown {
+                    let tag_str = tag
+                        .as_ref()
+                        .map(|t| format!("{}{}", t.handle, t.suffix))
+                        .unwrap_or_default();
+                    errors.push(YamlError {
+                        message: format!("Unresolved tag: {tag_str}"),
+                        range,
+                    });
+                }
+                stack.push(ContainerFrame::Map {
+                    entries: Vec::new(),
+                    pending_key: None,
+                    raw: tag_kind == TagKind::Raw,
+                    anchor,
+                    start: range.start,
+                });
+            }
+            Event::MappingEnd => {
+                if let Some(ContainerFrame::Map {
+                    entries,
+                    raw,
+                    anchor,
+                    start,
+                    ..
+                }) = stack.pop()
+                {
+                    let node = YamlNode::Map {
+                        entries,
+                        raw,
+                        anchor,
+                        range: Utf16Range {
+                            start,
+                            end: range.end.max(start),
+                        },
+                    };
+                    push_node(node, &mut stack, &mut root);
+                }
+            }
+        }
+    }
+
+    if let Some(ref root_node) = root {
+        errors.extend(unresolved_aliases(root_node));
+    }
+
+    let value = match &root {
+        Some(node) if errors.is_empty() => {
+            let mut anchors = HashMap::new();
+            eval_node(node, &mut anchors)
+        }
+        _ => ConfigValue::Null,
+    };
+
+    ParsedDocument {
+        root,
+        value,
+        lines,
+        errors,
+    }
+}
+
+/// Detect aliases that have no preceding anchor in document order, matching
+/// `unresolvedAliases()` in `packages/include/src/yaml.ts`.
+pub fn unresolved_aliases(root: &YamlNode) -> Vec<YamlError> {
+    let mut seen_anchors = HashSet::new();
+    let mut unresolved: Vec<(String, Utf16Range)> = Vec::new();
+    collect_alias_issues(root, &mut seen_anchors, &mut unresolved);
+
+    unresolved
+        .into_iter()
+        .map(|(name, range)| {
+            let message = if seen_anchors.contains(&name) {
+                format!("Alias *{name} must follow its anchor")
+            } else {
+                format!("Unresolved alias: *{name}")
+            };
+            YamlError { message, range }
+        })
+        .collect()
+}
+
+fn collect_alias_issues(
+    node: &YamlNode,
+    seen_anchors: &mut HashSet<String>,
+    unresolved: &mut Vec<(String, Utf16Range)>,
+) {
+    if let Some(anchor) = node.anchor() {
+        seen_anchors.insert(anchor.to_string());
+    }
+    match node {
+        YamlNode::Alias { name, range } => {
+            if !seen_anchors.contains(name) {
+                unresolved.push((name.clone(), *range));
+            }
+        }
+        YamlNode::Scalar { .. } => {}
+        YamlNode::Seq { items, .. } => {
+            for item in items {
+                collect_alias_issues(item, seen_anchors, unresolved);
+            }
+        }
+        YamlNode::Map { entries, .. } => {
+            for (k, v) in entries {
+                collect_alias_issues(k, seen_anchors, unresolved);
+                collect_alias_issues(v, seen_anchors, unresolved);
+            }
+        }
+    }
+}
+
+fn eval_node(node: &YamlNode, anchors: &mut HashMap<String, ConfigValue>) -> ConfigValue {
+    let result = match node {
+        YamlNode::Scalar { value, .. } => value.clone(),
+        YamlNode::Seq { items, raw, .. } => {
+            let evaluated: Vec<ConfigValue> = items.iter().map(|i| eval_node(i, anchors)).collect();
+            let seq = ConfigValue::Array(evaluated);
+            if *raw {
+                ConfigValue::RawValue(Box::new(seq))
+            } else {
+                seq
+            }
+        }
+        YamlNode::Map { entries, raw, .. } => {
+            let evaluated: Vec<(String, ConfigValue)> = entries
+                .iter()
+                .map(|(k, v)| (k.scalar_key_string(), eval_node(v, anchors)))
+                .collect();
+            let map = ConfigValue::Object(evaluated);
+            if *raw {
+                ConfigValue::RawValue(Box::new(map))
+            } else {
+                map
+            }
+        }
+        YamlNode::Alias { name, .. } => anchors.get(name).cloned().unwrap_or(ConfigValue::Null),
+    };
+    if let Some(anchor) = node.anchor() {
+        anchors.insert(anchor.to_string(), result.clone());
+    }
+    result
+}
+
+fn build_anchor_map<'a>(node: &'a YamlNode, map: &mut HashMap<&'a str, &'a YamlNode>) {
+    if let Some(anchor) = node.anchor() {
+        map.insert(anchor, node);
+    }
+    match node {
+        YamlNode::Seq { items, .. } => {
+            for item in items {
+                build_anchor_map(item, map);
+            }
+        }
+        YamlNode::Map { entries, .. } => {
+            for (k, v) in entries {
+                build_anchor_map(k, map);
+                build_anchor_map(v, map);
+            }
+        }
+        YamlNode::Scalar { .. } | YamlNode::Alias { .. } => {}
+    }
+}
+
+fn resolve_alias<'a>(
+    mut node: &'a YamlNode,
+    anchors: &HashMap<&'a str, &'a YamlNode>,
+) -> &'a YamlNode {
+    let mut hops = 0;
+    while let YamlNode::Alias { name, .. } = node {
+        if hops >= 64 {
+            break;
+        }
+        hops += 1;
+        if let Some(target) = anchors.get(name.as_str()) {
+            node = target;
+        } else {
+            break;
+        }
+    }
+    node
+}
+
+struct WalkResult<'a> {
+    node: Option<&'a YamlNode>,
+    anchor: Option<Utf16Range>,
+    complete: bool,
+}
+
+fn walk<'a>(root: &'a YamlNode, path: &[PathSegment]) -> WalkResult<'a> {
+    let mut anchors = HashMap::new();
+    build_anchor_map(root, &mut anchors);
+
+    let mut node: &'a YamlNode = root;
+    let mut anchor = Some(node.range());
+    let mut complete = true;
+
+    for seg in path {
+        node = resolve_alias(node, &anchors);
+        let key_str = seg.as_str_key();
+        if let YamlNode::Map { entries, .. } = node {
+            if key_str != "__rawValue"
+                && entries.len() == 1
+                && entries[0].0.scalar_key_string() == "__rawValue"
+            {
+                node = resolve_alias(&entries[0].1, &anchors);
+            }
+        }
+        match node {
+            YamlNode::Map { entries, .. } => {
+                if let Some((k, v)) = entries
+                    .iter()
+                    .find(|(k, _)| k.scalar_key_string() == key_str)
+                {
+                    node = v;
+                    anchor = Some(k.range());
+                } else {
+                    complete = false;
+                    break;
+                }
+            }
+            YamlNode::Seq { items, .. } => {
+                let idx = match seg {
+                    PathSegment::Index(i) => Some(*i),
+                    PathSegment::Key(k) => k.parse::<usize>().ok(),
+                };
+                if let Some(item) = idx.and_then(|i| items.get(i)) {
+                    node = item;
+                    anchor = Some(item.range());
+                } else {
+                    complete = false;
+                    break;
+                }
+            }
+            _ => {
+                complete = false;
+                break;
+            }
+        }
+    }
+
+    node = resolve_alias(node, &anchors);
+    if matches!(node, YamlNode::Scalar { .. }) {
+        anchor = Some(node.range());
+    }
+
+    WalkResult {
+        node: Some(node),
+        anchor,
+        complete,
+    }
+}
+
+/// Locate the UTF-16 range of `path` in `doc`, matching `seek()` in `packages/include/src/yaml.ts`.
+pub fn seek(doc: &ParsedDocument, path: &[PathSegment]) -> Option<Utf16Range> {
+    let root = doc.root.as_ref()?;
+    walk(root, path).anchor
+}
+
+fn is_blank(ch: char) -> bool {
+    matches!(ch, ' ' | '\t' | '\n' | '\r')
+}
+
+fn decode_yaml_escape(next: char) -> Option<char> {
+    match next {
+        '0' => Some('\0'),
+        'a' => Some('\x07'),
+        'b' => Some('\x08'),
+        't' | '\t' => Some('\t'),
+        'n' => Some('\n'),
+        'v' => Some('\x0b'),
+        'f' => Some('\x0c'),
+        'r' => Some('\r'),
+        'e' => Some('\x1b'),
+        ' ' => Some(' '),
+        '"' => Some('"'),
+        '/' => Some('/'),
+        '\\' => Some('\\'),
+        'N' => Some('\u{0085}'),
+        '_' => Some('\u{00a0}'),
+        'L' => Some('\u{2028}'),
+        'P' => Some('\u{2029}'),
+        _ => None,
+    }
+}
+
+/// Scan the UTF-16 offsets of each non-blank UTF-16 code unit in a scalar token,
+/// matching `scanScalar()` in `packages/include/src/yaml.ts`.
+pub fn scan_scalar_utf16(content: &str, range: Utf16Range, style: YamlScalarStyle) -> Vec<usize> {
+    let units_utf16: Vec<u16> = content.encode_utf16().collect();
+    let start = range.start.min(units_utf16.len());
+    let end = range.end.min(units_utf16.len());
+    let mut units = Vec::new();
+    let mut index = start;
+    let mut stop = end;
+
+    match style {
+        YamlScalarStyle::BlockLiteral | YamlScalarStyle::BlockFolded => {
+            if start < stop && matches!(units_utf16[start] as u8, b'|' | b'>') {
+                let nl = units_utf16[start..stop]
+                    .iter()
+                    .position(|&u| u == b'\n' as u16);
+                match nl {
+                    Some(pos) => index = start + pos,
+                    None => return units,
+                }
+            }
+        }
+        YamlScalarStyle::DoubleQuoted | YamlScalarStyle::SingleQuoted => {
+            if stop >= start + 2 {
+                index += 1;
+                stop -= 1;
+            }
+        }
+        YamlScalarStyle::Plain => {}
+    }
+
+    while index < stop {
+        let code = units_utf16[index];
+        let ch = char::from_u32(code as u32);
+        if style == YamlScalarStyle::DoubleQuoted && code == b'\\' as u16 && index + 1 < stop {
+            let next_code = units_utf16[index + 1];
+            let next_ch = char::from_u32(next_code as u32).unwrap_or('\0');
+            let hex_len = match next_ch {
+                'x' => Some(2usize),
+                'u' => Some(4usize),
+                'U' => Some(8usize),
+                _ => None,
+            };
+            let decoded: Option<char> = if let Some(len) = hex_len {
+                if index + 2 + len <= stop {
+                    let hex_str: String = units_utf16[index + 2..index + 2 + len]
+                        .iter()
+                        .filter_map(|&u| char::from_u32(u as u32))
+                        .collect();
+                    u32::from_str_radix(&hex_str, 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                } else {
+                    None
+                }
+            } else {
+                decode_yaml_escape(next_ch)
+            };
+
+            if let Some(decoded_ch) = decoded {
+                let mut buf = [0u16; 2];
+                for u in decoded_ch.encode_utf16(&mut buf).iter().copied() {
+                    if char::from_u32(u as u32).is_none_or(|c| !is_blank(c)) {
+                        units.push(index);
+                    }
+                }
+            }
+            index += 2 + hex_len.unwrap_or(0);
+        } else if style == YamlScalarStyle::SingleQuoted
+            && code == b'\'' as u16
+            && index + 1 < stop
+            && units_utf16[index + 1] == b'\'' as u16
+        {
+            units.push(index);
+            index += 2;
+        } else {
+            if ch.is_none_or(|c| !is_blank(c)) {
+                units.push(index);
+            }
+            index += 1;
+        }
+    }
+
+    units
+}
+
+/// The UTF-16 offset of the `offset`-th UTF-16 code unit of the expression `expr`
+/// written at `path`, matching `seekExpr()` in `packages/include/src/yaml.ts`.
+pub fn seek_expr(
+    content: &str,
+    doc: &ParsedDocument,
+    path: &[PathSegment],
+    expr: &str,
+    offset: usize,
+) -> Option<usize> {
+    let root = doc.root.as_ref()?;
+    let WalkResult {
+        mut node, complete, ..
+    } = walk(root, path);
+    if !complete {
+        return None;
+    }
+    if let Some(YamlNode::Map { entries, .. }) = node {
+        if let Some((_, v)) = entries
+            .iter()
+            .find(|(k, _)| k.scalar_key_string() == "__jsExpr")
+        {
+            if matches!(v, YamlNode::Scalar { .. }) {
+                node = Some(v);
+            }
+        }
+    }
+    let Some(YamlNode::Scalar {
+        value,
+        raw_text,
+        style,
+        range,
+        ..
+    }) = node
+    else {
+        return None;
+    };
+
+    let expr_text = match value {
+        ConfigValue::JsExpr(s) => s.as_str(),
+        ConfigValue::String(s) => s.as_str(),
+        _ => raw_text.as_str(),
+    };
+    if expr_text != expr {
+        return None;
+    }
+
+    let mut rank = 0usize;
+    let mut total = 0usize;
+    for (idx, code) in expr_text.encode_utf16().enumerate() {
+        if char::from_u32(code as u32).is_some_and(is_blank) {
+            continue;
+        }
+        if idx < offset {
+            rank += 1;
+        }
+        total += 1;
+    }
+
+    let units = scan_scalar_utf16(content, *range, *style);
+    if units.len() != total || rank >= total {
+        return Some(range.start);
+    }
+    Some(units[rank])
+}
+
+/// Serialize a `ConfigValue` into YAML with `!!js` and `!!raw` tags and single-quote
+/// preference, matching `dumpYaml()` in `packages/include/src/yaml.ts`.
+pub fn dump_yaml(value: &ConfigValue) -> String {
+    let mut out = String::new();
+    write_yaml_value(value, 0, &mut out);
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
+fn needs_quotes(s: &str) -> bool {
+    if s.is_empty() {
+        return true;
+    }
+    if matches!(
+        s,
+        "null"
+            | "Null"
+            | "NULL"
+            | "~"
+            | "true"
+            | "True"
+            | "TRUE"
+            | "false"
+            | "False"
+            | "FALSE"
+            | ".inf"
+            | ".Inf"
+            | ".INF"
+            | "+.inf"
+            | "+.Inf"
+            | "+.INF"
+            | "-.inf"
+            | "-.Inf"
+            | "-.INF"
+            | ".nan"
+            | ".NaN"
+            | ".NAN"
+    ) {
+        return true;
+    }
+    if is_yaml12_decimal_int(s) || is_yaml12_float(s) || s.starts_with("0x") || s.starts_with("0o")
+    {
+        return true;
+    }
+    if s.starts_with(' ') || s.ends_with(' ') || s.starts_with('\t') || s.ends_with('\t') {
+        return true;
+    }
+    let first = s.chars().next().unwrap_or(' ');
+    if matches!(
+        first,
+        '@' | '`'
+            | '!'
+            | '&'
+            | '*'
+            | '?'
+            | ':'
+            | '-'
+            | '['
+            | ']'
+            | '{'
+            | '}'
+            | '#'
+            | ','
+            | '|'
+            | '>'
+            | '\''
+            | '"'
+            | '%'
+    ) {
+        return true;
+    }
+    s.chars()
+        .any(|c| matches!(c, '\n' | '\r' | '\t' | '\0'..='\x1f') || c == '#')
+        || s.contains(": ")
+        || s.ends_with(':')
+}
+
+fn format_yaml_string(s: &str) -> String {
+    if !needs_quotes(s) {
+        return s.to_string();
+    }
+    let has_control = s.chars().any(|c| matches!(c, '\0'..='\x1f' | '\x7f'));
+    if !has_control && !s.contains('\'') {
+        return format!("'{s}'");
+    }
+    if !has_control && !s.contains('"') {
+        return format!("\"{s}\"");
+    }
+    // Fall back to double-quoted escaped string.
+    let mut escaped = String::with_capacity(s.len() + 2);
+    escaped.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => escaped.push_str("\\\\"),
+            '"' => escaped.push_str("\\\""),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            '\0' => escaped.push_str("\\0"),
+            c if (c as u32) < 0x20 => {
+                escaped.push_str(&format!("\\x{:02x}", c as u32));
+            }
+            c => escaped.push(c),
+        }
+    }
+    escaped.push('"');
+    escaped
+}
+
+fn format_yaml_key(key: &str) -> String {
+    format_yaml_string(key)
+}
+
+fn write_indent(indent: usize, out: &mut String) {
+    for _ in 0..indent {
+        out.push(' ');
+    }
+}
+
+fn is_inline_scalar(value: &ConfigValue) -> bool {
+    match value {
+        ConfigValue::Null
+        | ConfigValue::Bool(_)
+        | ConfigValue::Int(_)
+        | ConfigValue::Float(_)
+        | ConfigValue::String(_)
+        | ConfigValue::JsExpr(_)
+        | ConfigValue::Opaque(_) => true,
+        ConfigValue::Array(items) => items.is_empty(),
+        ConfigValue::Object(entries) => entries.is_empty(),
+        ConfigValue::RawValue(inner) => is_inline_scalar(inner),
+    }
+}
+
+fn write_yaml_value(value: &ConfigValue, indent: usize, out: &mut String) {
+    match value {
+        ConfigValue::Null => out.push_str("null"),
+        ConfigValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        ConfigValue::Int(i) => out.push_str(&i.to_string()),
+        ConfigValue::Float(f) => {
+            if f.is_nan() {
+                out.push_str(".nan");
+            } else if f.is_infinite() {
+                out.push_str(if f.is_sign_negative() {
+                    "-.inf"
+                } else {
+                    ".inf"
+                });
+            } else {
+                out.push_str(&f.to_string());
+            }
+        }
+        ConfigValue::String(s) => out.push_str(&format_yaml_string(s)),
+        ConfigValue::JsExpr(expr) => {
+            out.push_str("!!js ");
+            out.push_str(&format_yaml_string(expr));
+        }
+        ConfigValue::Opaque(id) => {
+            out.push_str(&format!("'<opaque:{id}>'"));
+        }
+        ConfigValue::RawValue(inner) => match inner.as_ref() {
+            ConfigValue::Array(items) if !items.is_empty() => {
+                out.push_str("!!raw\n");
+                write_yaml_seq(items, indent, out);
+            }
+            ConfigValue::Object(entries) if !entries.is_empty() => {
+                out.push_str("!!raw\n");
+                write_yaml_map(entries, indent, out);
+            }
+            other => {
+                out.push_str("!!raw ");
+                write_yaml_value(other, indent, out);
+            }
+        },
+        ConfigValue::Array(items) => {
+            if items.is_empty() {
+                out.push_str("[]");
+            } else {
+                write_yaml_seq(items, indent, out);
+            }
+        }
+        ConfigValue::Object(entries) => {
+            if entries.is_empty() {
+                out.push_str("{}");
+            } else {
+                write_yaml_map(entries, indent, out);
+            }
+        }
+    }
+}
+
+fn write_yaml_seq(items: &[ConfigValue], indent: usize, out: &mut String) {
+    for (idx, item) in items.iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        write_indent(indent, out);
+        match item {
+            ConfigValue::Object(entries) if !entries.is_empty() => {
+                out.push_str("- ");
+                write_yaml_map_after_dash(entries, indent + 2, out);
+            }
+            ConfigValue::Array(sub) if !sub.is_empty() => {
+                out.push_str("-\n");
+                write_yaml_seq(sub, indent + 2, out);
+            }
+            ConfigValue::RawValue(inner)
+                if matches!(inner.as_ref(), ConfigValue::Array(a) if !a.is_empty())
+                    || matches!(inner.as_ref(), ConfigValue::Object(o) if !o.is_empty()) =>
+            {
+                out.push_str("- ");
+                write_yaml_value(item, indent + 2, out);
+            }
+            _ => {
+                out.push_str("- ");
+                write_yaml_value(item, indent + 2, out);
+            }
+        }
+    }
+}
+
+fn write_yaml_map_after_dash(entries: &[(String, ConfigValue)], indent: usize, out: &mut String) {
+    for (idx, (key, val)) in entries.iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+            write_indent(indent, out);
+        }
+        write_yaml_map_entry(key, val, indent, out);
+    }
+}
+
+fn write_yaml_map(entries: &[(String, ConfigValue)], indent: usize, out: &mut String) {
+    for (idx, (key, val)) in entries.iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        write_indent(indent, out);
+        write_yaml_map_entry(key, val, indent, out);
+    }
+}
+
+fn write_yaml_map_entry(key: &str, val: &ConfigValue, indent: usize, out: &mut String) {
+    out.push_str(&format_yaml_key(key));
+    out.push(':');
+    match val {
+        ConfigValue::RawValue(inner)
+            if matches!(inner.as_ref(), ConfigValue::Array(a) if !a.is_empty())
+                || matches!(inner.as_ref(), ConfigValue::Object(o) if !o.is_empty()) =>
+        {
+            out.push(' ');
+            write_yaml_value(val, indent + 2, out);
+        }
+        _ if is_inline_scalar(val) => {
+            out.push(' ');
+            write_yaml_value(val, indent + 2, out);
+        }
+        _ => {
+            out.push('\n');
+            write_yaml_value(val, indent + 2, out);
+        }
+    }
+}

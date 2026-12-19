@@ -22,6 +22,7 @@ import {
 } from 'yaml'
 import { stringifyString } from 'yaml/util'
 import { isJsExpr, isRawValue } from '@cordisjs/spec'
+import { dumpYamlViaWasm, seekExprViaWasm } from './wasm-bridge.ts'
 
 const RAW = 'tag:yaml.org,2002:raw'
 
@@ -96,7 +97,7 @@ export const yamlOptions: SchemaOptions = {
 }
 
 export function dumpYaml(data: unknown) {
-  return stringify(data, { ...yamlOptions, singleQuote: true })
+  return dumpYamlViaWasm(data) ?? stringify(data, { ...yamlOptions, singleQuote: true })
 }
 
 /** JSON is parsed as YAML too, for node ranges and line positions. */
@@ -268,6 +269,8 @@ export function seekExpr(
   expr: string,
   offset: number,
 ) {
+  const viaWasm = seekExprViaWasm(content, path, expr, offset)
+  if (viaWasm.handled) return viaWasm.value
   const { complete, ...rest } = walk(document, path)
   let { node } = rest
   // JSON has no tags

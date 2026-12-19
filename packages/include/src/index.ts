@@ -30,6 +30,7 @@ import {
   reconcile,
 } from './journal.ts'
 import { applyPatches, embeddedList, PatchIndex, PatchOptions, routeJournal } from './patch.ts'
+import { reconcileViaWasm } from './wasm-bridge.ts'
 import { dumpYaml, parseSyntax, seek, seekExpr, Syntax, unresolvedAliases } from './yaml.ts'
 
 export type { PatchOptions } from './patch.ts'
@@ -1093,12 +1094,11 @@ export class Include implements SpecHost {
     if (treeIssues.length) throw fail(treeIssues)
 
     if (this.cache) {
-      const conflicts = reconcile(
-        this.journal,
-        flatten(this.cache.data),
-        flatten(data),
-        (id, key) => index.fileOwned(id, key),
-      )
+      const conflicts =
+        reconcileViaWasm(this.journal, this.cache.data, data, index) ??
+        reconcile(this.journal, flatten(this.cache.data), flatten(data), (id, key) =>
+          index.fileOwned(id, key),
+        )
       for (const { id, reason } of conflicts) {
         this._reportFormattedError(
           'config conflict in %C: entry %C %s; file wins',

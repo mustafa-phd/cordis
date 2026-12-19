@@ -11,6 +11,7 @@ import {
   place,
   unindexList,
 } from './journal.ts'
+import { applyPatchesViaWasm, routeJournalViaWasm } from './wasm-bridge.ts'
 
 export interface PatchOptions {
   /** The id of the target entry. */
@@ -102,6 +103,8 @@ export function applyPatches(
   patches: PatchOptions[],
   warn: Warn = () => {},
 ): PatchResult {
+  const viaWasm = applyPatchesViaWasm(data, patches, warn)
+  if (viaWasm) return viaWasm
   data = structuredClone(data)
   const entries = new Map<string, SpecConfig>()
   const owners = new Map<string, EntryOwner.File | EntryOwner.Embedded>()
@@ -237,6 +240,8 @@ export function routeJournal(
   patches: PatchOptions[],
   warn: Warn,
 ) {
+  const viaWasm = routeJournalViaWasm(journal, data, patches, warn)
+  if (viaWasm !== undefined) return viaWasm
   let { data: tree, index } = applyPatches(data, patches)
   let dataIndex = flatten(data)
   let treeIndex = flatten(tree)
