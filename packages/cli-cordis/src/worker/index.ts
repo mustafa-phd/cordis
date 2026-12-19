@@ -9,6 +9,15 @@ import daemon, { createShutdown, DaemonConfig, sendIpc, shutdownKey } from './da
 
 export type { DaemonConfig }
 
+export type LogLevelName = 'error' | 'warn' | 'info' | 'debug'
+
+const LOG_LEVELS: Record<LogLevelName, number> = {
+  error: 0,
+  warn: 1,
+  info: 2,
+  debug: 3,
+}
+
 export interface Config {
   /** Base URL used to initialize the filesystem service. */
   baseUrl?: string
@@ -17,11 +26,15 @@ export interface Config {
   /** Entry configuration path passed to `@cordisjs/include`. */
   path: string
   /** Daemon supervision options. */
-  daemon: DaemonConfig
+  daemon?: DaemonConfig
   /** Spec components loaded before the entry configuration. */
   prelude?: SpecConfig[]
   /** Maximum time in milliseconds to wait for `exit` listeners and fiber disposal before forcing exit. Defaults to `10000`. */
   exitTimeout?: number
+  /** Enable file watching and hot reloading via `@cordisjs/hmr` and `@cordisjs/include`. */
+  watch?: boolean
+  /** Minimum log verbosity level (`error`, `warn`, `info`, or `debug`). */
+  logLevel?: LogLevelName
 }
 
 /**
@@ -34,6 +47,10 @@ export async function start(config: Config) {
   const ctx = new Context()
   await ctx.use(Logger)
 
+  const numericLogLevel = config.logLevel ? LOG_LEVELS[config.logLevel] : undefined
+  const appCtx =
+    numericLogLevel !== undefined ? ctx.intercept('std:logger', { level: numericLogLevel }) : ctx
+
   // Output to stdio is best-effort. A write error, such as EPIPE after the
   // reader has gone, would otherwise become an uncaught exception, whose log
   // entry is written to the same stream and raises the next one.
@@ -42,11 +59,12 @@ export async function start(config: Config) {
 
   const exitTimeout = config.exitTimeout ?? config.daemon?.exitTimeout ?? 10000
   const supervised = Boolean(config.daemon?.enabled || process.env.CORDIS_SUPERVISED === '1')
-  const controller = createShutdown(ctx, exitTimeout)
+  const controller = createShutdown(appCtx, exitTimeout)
+  ;(appCtx as any)[shutdownKey] = controller
   ;(ctx as any)[shutdownKey] = controller
 
   process.on('uncaughtException', (error) => {
-    ctx.get('std:logger')?.error(error)
+    appCtx.get('std:logger')?.error(error)
     if (controller.exiting) {
       process.exit(1)
       return
@@ -56,7 +74,7 @@ export async function start(config: Config) {
   })
 
   process.on('unhandledRejection', (error) => {
-    ctx.get('std:logger')?.warn(error)
+    appCtx.get('std:logger')?.warn(error)
   })
 
   function handleSignal(signal: NodeJS.Signals) {
@@ -64,7 +82,7 @@ export async function start(config: Config) {
     if (supervised) {
       // the parent process must not restart a worker that is exiting on request,
       // regardless of the exit code produced by the cleanup
-      sendIpc(ctx, { type: 'exit' })
+      sendIpc(appCtx, { type: 'exit' })
     }
     if (controller.exiting) {
       process.exit(1)
@@ -77,22 +95,34 @@ export async function start(config: Config) {
   process.on('SIGTERM', handleSignal)
 
   try {
-    await ctx.use(Fs, { baseUrl: config.baseUrl })
-    await ctx.use(NodeFs)
+    await appCtx.use(Fs, { baseUrl: config.baseUrl })
+    await appCtx.use(NodeFs)
     if (config.prelude?.length) {
-      const hosted = ctx.extend({ [Spec.hostKey]: { ctx } })
+      const hosted = appCtx.extend({ [Spec.hostKey]: { ctx: appCtx } })
       for (const item of config.prelude) {
         await hosted.use(Spec, item)
       }
     }
-    await ctx.use(Include, {
+    await appCtx.use(Include, {
       path: config.path,
       logger: true,
+      watch: Boolean(config.watch),
     })
+    if (config.watch && !appCtx.get('std:hmr' as any)) {
+      try {
+        const hmrSpecifier = '@cordisjs/hmr'
+        const mod = await import(hmrSpecifier)
+        const Hmr = mod.default ?? mod
+        await appCtx.use(Hmr, { watch: { enabled: true } })
+      } catch (error) {
+        const message = `cli-cordis: unable to enable @cordisjs/hmr (${error instanceof Error ? error.message : String(error)}); watching config file only`
+        appCtx.get('std:logger')?.warn(message)
+      }
+    }
     // Load the daemon after startup so it announces `start` only on success;
     // the parent does not restart a worker that exits before `start`.
     if (supervised) {
-      await ctx.use(daemon, config.daemon?.enabled ? config.daemon : { exitTimeout })
+      await appCtx.use(daemon, config.daemon?.enabled ? config.daemon : { exitTimeout })
     }
   } catch (error) {
     process.off('SIGINT', handleSignal)

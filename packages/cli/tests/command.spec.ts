@@ -190,6 +190,8 @@ describe('Command Options', () => {
     cmd.option('-p, --port <port>', { type: 'number' })
     const opt = cmd['_optionDict']['port']!
     expect(opt.param!.numeric).toBe(true)
+    expect(opt.param!.name).to.equal('port')
+    expect(opt.param!.type).to.equal('number')
   })
 
   it('should reject duplicate options', () => {
@@ -380,6 +382,46 @@ describe('Command Parsing', () => {
       expect(() => cmd.parse(new Input.String('--port'))).to.throw(
         CliSyntaxError,
         /requires a value/,
+      )
+      cmd.dispose()
+    })
+
+    it('should parse optional-value option with and without value', () => {
+      const cmd = ctx.std.cli.command('opt-parse-optional')
+      cmd.option('--inspect [address]')
+      cmd.option('-w, --watch')
+
+      expect(cmd.parse(new Input.String('--inspect')).options['inspect']).toBe(true)
+      expect(cmd.parse(new Input.String('--inspect --watch')).options).to.deep.equal({
+        inspect: true,
+        watch: true,
+        w: true,
+      })
+      expect(cmd.parse(new Input.String('--inspect 127.0.0.1:9229')).options['inspect']).to.equal(
+        '127.0.0.1:9229',
+      )
+      expect(cmd.parse(new Input.String('--inspect=0.0.0.0:9229')).options['inspect']).to.equal(
+        '0.0.0.0:9229',
+      )
+      cmd.dispose()
+    })
+
+    it('should include closest-match suggestion for unknown option typos', () => {
+      const cmd = ctx.std.cli.command('opt-parse-suggest')
+      cmd.option('-w, --watch')
+      cmd.option('--log-level <level>', { default: 'info' })
+
+      expect(() => cmd.parse(new Input.String('--watc'))).to.throw(
+        CliSyntaxError,
+        /unknown option: "--watc"\. Did you mean "--watch"\?/,
+      )
+      expect(() => cmd.parse(new Input.String('--log-levl debug'))).to.throw(
+        CliSyntaxError,
+        /unknown option: "--log-levl"\. Did you mean "--log-level"\?/,
+      )
+      expect(() => cmd.parse(new Input.String('--completely-unrelated'))).to.throw(
+        CliSyntaxError,
+        /^unknown option: "--completely-unrelated"$/,
       )
       cmd.dispose()
     })
@@ -804,5 +846,50 @@ describe('host settle', () => {
 
     await f1.dispose()
     await f2.dispose()
+  })
+})
+
+describe('Typo suggestions and token preservation', () => {
+  it('should suggest closest top-level command when unknown command is mistyped', async () => {
+    const localCtx = new Context()
+    await localCtx.use(Cli)
+    localCtx.std.cli.command('deploy', 'Deploy app')
+    localCtx.std.cli.command('build', 'Build app')
+
+    await expect(localCtx.std.cli.execute(new Input.String('deply'))).rejects.toThrow(
+      /command "deply" not found\. Did you mean "deploy"\?/,
+    )
+    await expect(localCtx.std.cli.execute(new Input.String('zzzzzz'))).rejects.toThrow(
+      /^command "zzzzzz" not found$/,
+    )
+    await localCtx.fiber.dispose()
+  })
+
+  it('should preserve mistyped subcommand token and suggest closest subcommand', async () => {
+    const localCtx = new Context()
+    await localCtx.use(Cli)
+    localCtx.std.cli.command('pkg', 'Package manager')
+    localCtx.std.cli.command('pkg.build', 'Build packages')
+    localCtx.std.cli.command('pkg.test', 'Test packages')
+
+    await expect(localCtx.std.cli.execute(new Input.String('pkg bulid'))).rejects.toThrow(
+      /unknown command "bulid"\. Did you mean "build"\?/,
+    )
+    await expect(localCtx.std.cli.execute(new Input.String('pkg zzzzzz'))).rejects.toThrow(
+      /^unknown command "zzzzzz"$/,
+    )
+    await localCtx.fiber.dispose()
+  })
+
+  it('should preserve mistyped subcommand token and suggest closest command when root command exists', async () => {
+    const localCtx = new Context()
+    await localCtx.use(Cli)
+    localCtx.std.cli.command('', 'Root app')
+    localCtx.std.cli.command('run', 'Start app')
+
+    await expect(localCtx.std.cli.execute(new Input.String('rnu'))).rejects.toThrow(
+      /unknown command "rnu"\. Did you mean "run"\?/,
+    )
+    await localCtx.fiber.dispose()
   })
 })

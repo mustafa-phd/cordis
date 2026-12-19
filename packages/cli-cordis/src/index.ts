@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url'
 import { Component } from 'cordis'
 import type {} from '@cordisjs/cli'
 import type {} from '@cordisjs/fs'
-import type { Config } from './worker/index.ts'
+import type { Config, LogLevelName } from './worker/index.ts'
 import kleur from 'kleur'
 
 interface Event {
@@ -39,11 +39,13 @@ function resolveExitCode(code: number | null, signal: NodeJS.Signals | null): nu
   return 1
 }
 
+const LOG_LEVEL_CHOICES = ['error', 'warn', 'info', 'debug'] as const
+
 /** Component that registers the root `--version` option and `run` command on `ctx.std.cli`. */
 const CliCordis = Component.define({
   name: 'cli-cordis',
   inject: ['std:cli', 'std:fs'],
-  apply(ctx, config: Config) {
+  apply(ctx, config: Config = { path: './cordis.yml' }) {
     ctx.std.cli
       .command('', 'Meta-framework of spatiotemporal composability')
       .option('-v, --version', 'Show version')
@@ -58,12 +60,39 @@ const CliCordis = Component.define({
     ctx.std.cli
       .command('run [url]', 'Start a Cordis application')
       .option('-d, --daemon', 'Run as daemon', { default: config.daemon?.enabled })
+      .option('-w, --watch', 'Watch files and enable hot reloading', { default: config.watch })
+      .option('--inspect [address]', 'Enable Node.js inspector in the worker')
+      .option('--log-level <level>', 'Set log verbosity level', {
+        type: LOG_LEVEL_CHOICES,
+        default: config.logLevel ?? 'info',
+      })
       .option('--in-process', 'Run directly in the current process without spawning a worker')
       .action(async ({ args, options }) => {
         const inProcess = Boolean(options.inProcess)
         const daemonEnabled = !inProcess && Boolean(options.daemon)
+        const watchEnabled = Boolean(options.watch)
+        const inspectFlag =
+          typeof options.inspect === 'string' && options.inspect.length > 0
+            ? `--inspect=${options.inspect}`
+            : options.inspect
+              ? '--inspect'
+              : undefined
+
+        const execArgv = [...(config.execArgv || [])]
+        if (inspectFlag && !inProcess) {
+          const hasInspect = execArgv.some(
+            (arg) => arg === '--inspect' || arg.startsWith('--inspect='),
+          )
+          if (!hasInspect) {
+            execArgv.push(inspectFlag)
+          }
+        }
+
         const workerConfig: Config = {
           ...config,
+          execArgv: execArgv.length ? execArgv : config.execArgv,
+          watch: watchEnabled || undefined,
+          logLevel: (options.logLevel as LogLevelName | undefined) ?? config.logLevel,
           daemon: {
             ...config.daemon,
             enabled: daemonEnabled,
@@ -75,11 +104,20 @@ const CliCordis = Component.define({
         }
 
         const hasExposeInternals = process.execArgv.includes('--expose-internals')
-        const shouldSupervise = !inProcess && (daemonEnabled || !hasExposeInternals)
+        const shouldSupervise =
+          !inProcess && (daemonEnabled || !hasExposeInternals || Boolean(inspectFlag))
 
         if (shouldSupervise) {
           createWorker(workerConfig)
         } else {
+          if (inProcess && inspectFlag) {
+            // eslint-disable-next-line no-console
+            console.warn(
+              kleur.yellow(
+                'cli-cordis: --inspect has no effect with --in-process; pass --inspect directly to Node.js or omit --in-process',
+              ),
+            )
+          }
           if (inProcess && !hasExposeInternals) {
             // eslint-disable-next-line no-console
             console.warn(
