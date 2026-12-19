@@ -29,11 +29,24 @@ export interface DaemonConfig {
   heartbeatTimeout?: number
   /** Maximum time in milliseconds to wait for `exit` listeners and fiber disposal before forcing exit. */
   exitTimeout?: number
+  /** Initial delay in milliseconds before restarting a crashed worker. Defaults to `1000`. */
+  restartDelay?: number
+  /** Maximum backoff delay in milliseconds between crash restarts. Defaults to `30000`. */
+  maxRestartDelay?: number
+  /** Multiplier applied to the restart delay after each consecutive crash. Defaults to `2`. */
+  backoffMultiplier?: number
+  /** Maximum number of crash restarts allowed within `crashWindow` before the daemon exits. Defaults to `5`. */
+  maxRestarts?: number
+  /** Sliding window in milliseconds used to count crash restarts against `maxRestarts`. Defaults to `60000`. */
+  crashWindow?: number
+  /** Minimum uptime in milliseconds after `start` before a worker is considered stable and backoff/crash state resets. Defaults to `30000`. */
+  stabilityThreshold?: number
 }
 
 export interface ShutdownController {
   readonly exiting: boolean
   shutdown(signal: NodeJS.Signals, reason: string, code?: number): void
+  onShutdown(callback: () => void): () => void
 }
 
 export const shutdownKey = Symbol('cli-cordis.shutdown')
@@ -53,14 +66,27 @@ export function sendIpc(ctx: Context, message: any) {
 
 export function createShutdown(ctx: Context, exitTimeout = 10000): ShutdownController {
   let exiting = false
+  const hooks = new Set<() => void>()
 
   return {
     get exiting() {
       return exiting
     },
+    onShutdown(callback: () => void) {
+      hooks.add(callback)
+      return () => {
+        hooks.delete(callback)
+      }
+    },
     shutdown(signal: NodeJS.Signals, reason: string, code?: number) {
       if (exiting) return
       exiting = true
+      for (const hook of hooks) {
+        try {
+          hook()
+        } catch {}
+      }
+      hooks.clear()
       if (code !== undefined) process.exitCode = code
       // an `exit` listener or fiber disposer that never settles must not keep the worker alive
       const timer = setTimeout(() => process.exit(code ?? 1), exitTimeout)
@@ -136,10 +162,20 @@ export default Component.define({
 
     sendIpc(ctx, { type: 'start', body: config })
     if (config.heartbeatInterval) {
-      const timer = setInterval(() => {
+      let timer: NodeJS.Timeout | undefined = setInterval(() => {
         sendIpc(ctx, { type: 'heartbeat' })
       }, config.heartbeatInterval)
-      yield () => clearInterval(timer)
+      const stopHeartbeat = () => {
+        if (timer) {
+          clearInterval(timer)
+          timer = undefined
+        }
+      }
+      const disposeHook = controller.onShutdown(stopHeartbeat)
+      yield () => {
+        disposeHook()
+        stopHeartbeat()
+      }
     }
   },
 })

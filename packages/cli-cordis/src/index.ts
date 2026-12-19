@@ -106,95 +106,187 @@ export interface SuperviseOptions {
 }
 
 export function createWorker(config: Config, options: SuperviseOptions = {}): ChildProcess {
-  let timer: NodeJS.Timeout | undefined
-  let started = false
-  let exiting = false
+  const restartDelay = Math.max(0, config.daemon?.restartDelay ?? 1000)
+  const maxRestartDelay = Math.max(restartDelay, config.daemon?.maxRestartDelay ?? 30000)
+  const backoffMultiplier = Math.max(1, config.daemon?.backoffMultiplier ?? 2)
+  const maxRestarts = Math.max(0, config.daemon?.maxRestarts ?? 5)
+  const crashWindow = Math.max(0, config.daemon?.crashWindow ?? 60000)
+  const stabilityThreshold = Math.max(0, config.daemon?.stabilityThreshold ?? 30000)
 
-  function clearHeartbeatTimer() {
-    if (timer) {
-      clearTimeout(timer)
-      timer = undefined
-    }
-  }
+  const crashTimestamps: number[] = []
+  let restartTimer: NodeJS.Timeout | undefined
 
-  process.env.CORDIS_SHARED ??= JSON.stringify({
-    startTime: Date.now(),
-  })
-
-  const execArgv = [...process.execArgv, ...(config.execArgv || [])]
-  if (!execArgv.includes('--expose-internals')) {
-    execArgv.push('--expose-internals')
-  }
-
-  const filename = fileURLToPath(import.meta.url)
-  const child = fork(resolve(filename, `../worker/main${extname(filename)}`), [], {
-    execArgv,
-    env: {
-      ...process.env,
-      CORDIS_SUPERVISED: '1',
-      CORDIS_LOADER_OPTIONS: JSON.stringify(config),
-    },
-  })
-
-  function forwardSignal(signal: NodeJS.Signals) {
-    const alreadyExiting = exiting
-    exiting = true
-    if (child.exitCode !== null || child.signalCode !== null) return
-    if (!alreadyExiting && started && child.connected && typeof child.send === 'function') {
-      child.send({ type: 'exit', signal }, () => {})
+  function exitSupervisor(
+    code: number | null,
+    signal: NodeJS.Signals | null,
+    ensureNonZero = false,
+  ) {
+    if (options.onExit) {
+      options.onExit(code, signal)
     } else {
-      child.kill(signal)
+      const resolved = resolveExitCode(code, signal)
+      process.exit(ensureNonZero && resolved === 0 ? 1 : resolved)
     }
   }
 
-  process.on('SIGINT', forwardSignal)
-  process.on('SIGTERM', forwardSignal)
+  function spawn(): ChildProcess {
+    let timer: NodeJS.Timeout | undefined
+    let started = false
+    let startedAt: number | undefined
+    let exiting = false
+    let heartbeatTimedOut = false
 
-  child.on('message', (message: Event) => {
-    if (message.type === 'start') {
-      started = true
-      clearHeartbeatTimer()
-      if (config.daemon?.enabled && config.daemon?.heartbeatTimeout) {
-        timer = setTimeout(() => {
-          // eslint-disable-next-line no-console
-          console.log(kleur.red('daemon: heartbeat timeout'))
-          child.kill('SIGKILL')
-        }, config.daemon.heartbeatTimeout)
+    function clearHeartbeatTimer() {
+      if (timer) {
+        clearTimeout(timer)
+        timer = undefined
       }
-    } else if (message.type === 'shared') {
-      process.env.CORDIS_SHARED = message.body
-    } else if (message.type === 'heartbeat') {
-      timer?.refresh()
-    } else if (message.type === 'exit') {
+    }
+
+    process.env.CORDIS_SHARED ??= JSON.stringify({
+      startTime: Date.now(),
+    })
+
+    const execArgv = [...process.execArgv, ...(config.execArgv || [])]
+    if (!execArgv.includes('--expose-internals')) {
+      execArgv.push('--expose-internals')
+    }
+
+    const filename = fileURLToPath(import.meta.url)
+    const child = fork(resolve(filename, `../worker/main${extname(filename)}`), [], {
+      execArgv,
+      env: {
+        ...process.env,
+        CORDIS_SUPERVISED: '1',
+        CORDIS_LOADER_OPTIONS: JSON.stringify(config),
+      },
+    })
+
+    function forwardSignal(signal: NodeJS.Signals) {
+      const alreadyExiting = exiting
       exiting = true
+      if (child.exitCode !== null || child.signalCode !== null) return
+      if (!alreadyExiting && started && child.connected && typeof child.send === 'function') {
+        child.send({ type: 'exit', signal }, () => {})
+      } else {
+        child.kill(signal)
+      }
     }
-  })
 
-  function shouldExit(code: number | null, signal: NodeJS.Signals | null) {
-    if (!started) return true
-    if (exiting) return true
-    if (code === 0) return true
-    if (signal && signals.includes(signal)) return true
-    if (code === 51) return false
-    if (code === 52) return true
-    return !(config.daemon?.enabled && config.daemon?.autoRestart)
+    process.on('SIGINT', forwardSignal)
+    process.on('SIGTERM', forwardSignal)
+
+    child.on('message', (message: Event) => {
+      if (message.type === 'start') {
+        started = true
+        startedAt ??= Date.now()
+        clearHeartbeatTimer()
+        if (config.daemon?.enabled && config.daemon?.heartbeatTimeout) {
+          timer = setTimeout(() => {
+            heartbeatTimedOut = true
+            // eslint-disable-next-line no-console
+            console.log(kleur.red('daemon: heartbeat timeout'))
+            child.kill('SIGKILL')
+          }, config.daemon.heartbeatTimeout)
+        }
+      } else if (message.type === 'shared') {
+        process.env.CORDIS_SHARED = message.body
+      } else if (message.type === 'heartbeat') {
+        timer?.refresh()
+      } else if (message.type === 'exit') {
+        exiting = true
+      }
+    })
+
+    function shouldExit(code: number | null, signal: NodeJS.Signals | null) {
+      if (!started) return true
+      if (exiting) return true
+      if (code === 0) return true
+      if (heartbeatTimedOut && signal === 'SIGKILL') {
+        return !(config.daemon?.enabled && config.daemon?.autoRestart)
+      }
+      if (signal && signals.includes(signal)) return true
+      if (code === 51) return false
+      if (code === 52) return true
+      return !(config.daemon?.enabled && config.daemon?.autoRestart)
+    }
+
+    child.on('exit', (code, signal) => {
+      clearHeartbeatTimer()
+      process.off('SIGINT', forwardSignal)
+      process.off('SIGTERM', forwardSignal)
+      if (shouldExit(code, signal)) {
+        exitSupervisor(code, signal)
+        return
+      }
+
+      const now = Date.now()
+      if (startedAt !== undefined && now - startedAt >= stabilityThreshold) {
+        crashTimestamps.length = 0
+      }
+
+      // Exit code 51 is an intentional reload and must restart immediately without backoff.
+      if (code === 51) {
+        const next = spawn()
+        options.onRestart?.(next)
+        return
+      }
+
+      // Prune crash timestamps outside the sliding window.
+      while (crashTimestamps.length > 0 && now - crashTimestamps[0] > crashWindow) {
+        crashTimestamps.shift()
+      }
+      crashTimestamps.push(now)
+
+      if (crashTimestamps.length > maxRestarts) {
+        // eslint-disable-next-line no-console
+        console.error(
+          kleur.red(
+            `daemon: worker crashed ${crashTimestamps.length} times within ${crashWindow}ms (limit: ${maxRestarts}), stopping supervisor`,
+          ),
+        )
+        exitSupervisor(code, signal, true)
+        return
+      }
+
+      const delay = Math.min(
+        restartDelay * backoffMultiplier ** (crashTimestamps.length - 1),
+        maxRestartDelay,
+      )
+
+      if (delay <= 0) {
+        const next = spawn()
+        options.onRestart?.(next)
+        return
+      }
+
+      function cancelPendingRestart(sig: NodeJS.Signals) {
+        if (restartTimer) {
+          clearTimeout(restartTimer)
+          restartTimer = undefined
+        }
+        process.off('SIGINT', cancelSigint)
+        process.off('SIGTERM', cancelSigterm)
+        exitSupervisor(null, sig)
+      }
+
+      const cancelSigint = () => cancelPendingRestart('SIGINT')
+      const cancelSigterm = () => cancelPendingRestart('SIGTERM')
+
+      process.on('SIGINT', cancelSigint)
+      process.on('SIGTERM', cancelSigterm)
+
+      restartTimer = setTimeout(() => {
+        restartTimer = undefined
+        process.off('SIGINT', cancelSigint)
+        process.off('SIGTERM', cancelSigterm)
+        const next = spawn()
+        options.onRestart?.(next)
+      }, delay)
+    })
+
+    return child
   }
 
-  child.on('exit', (code, signal) => {
-    clearHeartbeatTimer()
-    process.off('SIGINT', forwardSignal)
-    process.off('SIGTERM', forwardSignal)
-    if (shouldExit(code, signal)) {
-      if (options.onExit) {
-        options.onExit(code, signal)
-      } else {
-        process.exit(resolveExitCode(code, signal))
-      }
-      return
-    }
-    const next = createWorker(config, options)
-    options.onRestart?.(next)
-  })
-
-  return child
+  return spawn()
 }
