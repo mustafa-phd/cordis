@@ -58,8 +58,10 @@ const CliCordis = Component.define({
     ctx.std.cli
       .command('run [url]', 'Start a Cordis application')
       .option('-d, --daemon', 'Run as daemon', { default: config.daemon?.enabled })
+      .option('--in-process', 'Run directly in the current process without spawning a worker')
       .action(async ({ args, options }) => {
-        const daemonEnabled = Boolean(options.daemon)
+        const inProcess = Boolean(options.inProcess)
+        const daemonEnabled = !inProcess && Boolean(options.daemon)
         const workerConfig: Config = {
           ...config,
           daemon: {
@@ -72,9 +74,20 @@ const CliCordis = Component.define({
           workerConfig.path = args[0]
         }
 
-        if (daemonEnabled) {
+        const hasExposeInternals = process.execArgv.includes('--expose-internals')
+        const shouldSupervise = !inProcess && (daemonEnabled || !hasExposeInternals)
+
+        if (shouldSupervise) {
           createWorker(workerConfig)
         } else {
+          if (inProcess && !hasExposeInternals) {
+            // eslint-disable-next-line no-console
+            console.warn(
+              kleur.yellow(
+                'cli-cordis: running in-process without --expose-internals; @cordisjs/hmr requires either default supervised mode (omit --in-process) or passing --expose-internals to Node.js',
+              ),
+            )
+          }
           // Direct mode: load in the same process
           const { start } = await import('./worker/index.ts')
           await start(workerConfig)
@@ -104,24 +117,44 @@ export function createWorker(config: Config, options: SuperviseOptions = {}): Ch
     }
   }
 
-  process.env.CORDIS_SHARED = JSON.stringify({
+  process.env.CORDIS_SHARED ??= JSON.stringify({
     startTime: Date.now(),
   })
 
+  const execArgv = [...process.execArgv, ...(config.execArgv || [])]
+  if (!execArgv.includes('--expose-internals')) {
+    execArgv.push('--expose-internals')
+  }
+
   const filename = fileURLToPath(import.meta.url)
   const child = fork(resolve(filename, `../worker/main${extname(filename)}`), [], {
-    execArgv: [...process.execArgv, ...(config.execArgv || []), '--expose-internals'],
+    execArgv,
     env: {
       ...process.env,
+      CORDIS_SUPERVISED: '1',
       CORDIS_LOADER_OPTIONS: JSON.stringify(config),
     },
   })
+
+  function forwardSignal(signal: NodeJS.Signals) {
+    const alreadyExiting = exiting
+    exiting = true
+    if (child.exitCode !== null || child.signalCode !== null) return
+    if (!alreadyExiting && started && child.connected && typeof child.send === 'function') {
+      child.send({ type: 'exit', signal }, () => {})
+    } else {
+      child.kill(signal)
+    }
+  }
+
+  process.on('SIGINT', forwardSignal)
+  process.on('SIGTERM', forwardSignal)
 
   child.on('message', (message: Event) => {
     if (message.type === 'start') {
       started = true
       clearHeartbeatTimer()
-      if (config.daemon?.heartbeatTimeout) {
+      if (config.daemon?.enabled && config.daemon?.heartbeatTimeout) {
         timer = setTimeout(() => {
           // eslint-disable-next-line no-console
           console.log(kleur.red('daemon: heartbeat timeout'))
@@ -144,11 +177,13 @@ export function createWorker(config: Config, options: SuperviseOptions = {}): Ch
     if (signal && signals.includes(signal)) return true
     if (code === 51) return false
     if (code === 52) return true
-    return !config.daemon?.autoRestart
+    return !(config.daemon?.enabled && config.daemon?.autoRestart)
   }
 
   child.on('exit', (code, signal) => {
     clearHeartbeatTimer()
+    process.off('SIGINT', forwardSignal)
+    process.off('SIGTERM', forwardSignal)
     if (shouldExit(code, signal)) {
       if (options.onExit) {
         options.onExit(code, signal)

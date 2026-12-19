@@ -396,4 +396,120 @@ describe('cli-cordis daemon supervision', () => {
       await cli.dispose()
     })
   })
+
+  describe('default supervised bootstrap and --in-process opt-out', () => {
+    let originalExecArgv: string[]
+    let originalShared: string | undefined
+    let warnSpy: ReturnType<typeof vi.spyOn>
+
+    beforeEach(() => {
+      originalExecArgv = [...process.execArgv]
+      originalShared = process.env.CORDIS_SHARED
+      delete process.env.CORDIS_SHARED
+      warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    })
+
+    afterEach(() => {
+      process.execArgv.splice(0, process.execArgv.length, ...originalExecArgv)
+      if (originalShared === undefined) {
+        delete process.env.CORDIS_SHARED
+      } else {
+        process.env.CORDIS_SHARED = originalShared
+      }
+      warnSpy.mockRestore()
+    })
+
+    it('spawns a supervised worker with --expose-internals by default when --expose-internals is absent', async () => {
+      process.execArgv.splice(0, process.execArgv.length, '--import', 'tsx')
+      const child = new FakeChildProcess()
+      mockFork.mockReturnValue(child as unknown as ChildProcess)
+
+      const config: Config = {
+        baseUrl: 'file:///tmp/test/',
+        path: './cordis.yml',
+        daemon: { enabled: false, autoRestart: true, heartbeatTimeout: 1000 },
+      }
+
+      const cli = await setupCli(config)
+      await cli.execute('run')
+
+      expect(mockFork).toHaveBeenCalledTimes(1)
+      expect(mockStart).not.toHaveBeenCalled()
+
+      const forkOptions = mockFork.mock.calls[0][2] as ForkOptions
+      expect(forkOptions.execArgv).toContain('--expose-internals')
+      expect(forkOptions.env?.CORDIS_SUPERVISED).toBe('1')
+      const passedConfig = JSON.parse(forkOptions.env!.CORDIS_LOADER_OPTIONS!) as Config
+      expect(passedConfig.daemon.enabled).toBe(false)
+
+      // Clean up child listeners
+      child.emit('exit', 0, null)
+      await cli.dispose()
+    })
+
+    it('restarts on exit code 51 and preserves CORDIS_SHARED in supervised-only mode without arming heartbeats or autoRestart', async () => {
+      vi.useFakeTimers()
+      process.execArgv.splice(0, process.execArgv.length)
+
+      const worker1 = new FakeChildProcess()
+      const worker2 = new FakeChildProcess()
+      mockFork
+        .mockReturnValueOnce(worker1 as unknown as ChildProcess)
+        .mockReturnValueOnce(worker2 as unknown as ChildProcess)
+
+      const config: Config = {
+        baseUrl: 'file:///tmp/test/',
+        path: './cordis.yml',
+        daemon: { enabled: false, autoRestart: true, heartbeatTimeout: 500 },
+      }
+
+      const cli = await setupCli(config)
+      await cli.execute('run')
+
+      worker1.emit('message', { type: 'start' })
+      worker1.emit('message', { type: 'shared', body: JSON.stringify({ marker: 'kept' }) })
+
+      // Heartbeat timeout is NOT armed when daemon.enabled is false
+      vi.advanceTimersByTime(2000)
+      expect(worker1.kill).not.toHaveBeenCalled()
+
+      // Exit code 51 restarts cleanly and preserves CORDIS_SHARED
+      worker1.emit('exit', 51, null)
+      expect(mockFork).toHaveBeenCalledTimes(2)
+      const secondEnv = (mockFork.mock.calls[1][2] as ForkOptions).env!
+      expect(secondEnv.CORDIS_SHARED).toBe(JSON.stringify({ marker: 'kept' }))
+
+      // Ordinary crash (exit code 1) does NOT auto-restart when daemon.enabled is false
+      worker2.emit('message', { type: 'start' })
+      worker2.emit('exit', 1, null)
+      expect(mockFork).toHaveBeenCalledTimes(2)
+      expect(exitSpy).toHaveBeenCalledWith(1)
+
+      await cli.dispose()
+    })
+
+    it('runs in-process with --in-process even without --expose-internals and logs a diagnostic hint', async () => {
+      process.execArgv.splice(0, process.execArgv.length)
+      mockStart.mockResolvedValue(undefined)
+
+      const config: Config = {
+        baseUrl: 'file:///tmp/test/',
+        path: './cordis.yml',
+        daemon: { enabled: true },
+      }
+
+      const cli = await setupCli(config)
+      await cli.execute('run --in-process')
+
+      expect(mockFork).not.toHaveBeenCalled()
+      expect(mockStart).toHaveBeenCalledTimes(1)
+      const passedConfig = mockStart.mock.calls[0][0] as Config
+      expect(passedConfig.daemon.enabled).toBe(false)
+      expect(warnSpy).toHaveBeenCalledTimes(1)
+      expect(String(warnSpy.mock.calls[0][0])).toContain('--expose-internals')
+      expect(String(warnSpy.mock.calls[0][0])).toContain('--in-process')
+
+      await cli.dispose()
+    })
+  })
 })

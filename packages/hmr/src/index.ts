@@ -194,7 +194,7 @@ class Hmr extends Service {
     const loader = ModuleLoader.fromInternal()
     if (!loader) {
       throw new Error(
-        'loader internals are unavailable, pass --expose-internals or install node-addon-require-builtin',
+        'loader internals are unavailable; run under `cordis run` (default supervised mode) or pass `--expose-internals` to Node.js',
       )
     }
     this._loader = loader
@@ -208,13 +208,15 @@ class Hmr extends Service {
   }
 
   private _restartReasons(): Set<Hmr.SkipReason> {
-    const policy = this.config.restartOnSkip
+    const policy = this.config.restartOnSkip ?? this.config.watch?.restartOnSkip ?? true
     if (!policy) return new Set()
     if (policy === true) {
       return new Set([
         Hmr.SkipReason.WasmModule,
         Hmr.SkipReason.HostModule,
         Hmr.SkipReason.NativeAddon,
+        Hmr.SkipReason.AmbiguousImport,
+        Hmr.SkipReason.AmbiguousExport,
       ])
     }
     return new Set(policy)
@@ -287,7 +289,7 @@ class Hmr extends Service {
               .get('std:logger')
               ?.warn(
                 [
-                  'skipped changes require a restart, but no daemon supervisor is active (restart manually or enable daemon mode):',
+                  'skipped changes require a manual restart because no supervisor is active (run with `cordis run` without `--in-process` or enable daemon mode for automatic restarts):',
                   ...formatSkipped(skipped),
                 ].join('\n'),
               )
@@ -295,9 +297,10 @@ class Hmr extends Service {
             this.ctx
               .get('std:logger')
               ?.warn(
-                ['skipped changes, which apply after a restart:', ...formatSkipped(skipped)].join(
-                  '\n',
-                ),
+                [
+                  'skipped changes require a manual restart (set `watch.restartOnSkip: true` under a supervisor to restart automatically):',
+                  ...formatSkipped(skipped),
+                ].join('\n'),
               )
           }
         }
@@ -898,19 +901,33 @@ namespace Hmr {
     debounce: number
     /** Additional glob patterns relative to `ctx.std.fs.baseUrl` for compiled `.wasm` plugin/crate artifacts (such as `.wasm` files or Cargo output directories). */
     wasmFiles?: string[]
+    /**
+     * Request a process restart when watched changes are skipped.
+     * - `true` (default): request a restart for all skipped reasons (`WasmModule`, `HostModule`, `NativeAddon`, `AmbiguousImport`, `AmbiguousExport`).
+     * - `false`: only log a warning.
+     * - `SkipReason[]`: request a restart for the specified skip reasons.
+     */
+    restartOnSkip?: boolean | SkipReason[]
   }
 
   export interface Config {
     /** File-watching options. */
     watch: WatchConfig
     /**
-     * Request a process restart when watched changes are skipped.
-     * - `false` (default): only log a warning.
-     * - `true`: request a restart for `SkipReason.WasmModule`, `SkipReason.HostModule`, and `SkipReason.NativeAddon`.
-     * - `SkipReason[]`: request a restart for the specified skip reasons.
+     * Top-level alias for `watch.restartOnSkip`. When set, takes precedence over `watch.restartOnSkip`.
      */
     restartOnSkip?: boolean | SkipReason[]
   }
+
+  const skipReasonSchema = z.union([
+    z.const(SkipReason.HostModule),
+    z.const(SkipReason.NativeAddon),
+    z.const(SkipReason.WasmModule),
+    z.const(SkipReason.AmbiguousImport),
+    z.const(SkipReason.AmbiguousExport),
+  ])
+
+  const restartOnSkipSchema = z.union([z.boolean(), z.array(skipReasonSchema)])
 
   /** Configuration schema for `Hmr`. */
   export const Config: z<Config> = z.object({
@@ -939,25 +956,16 @@ namespace Hmr {
           .description(
             'Additional glob patterns relative to `ctx.std.fs.baseUrl` for compiled `.wasm` plugin/crate artifacts (e.g. `.wasm` files or Cargo output directories).',
           ),
+        restartOnSkip: restartOnSkipSchema
+          .default(true)
+          .description(
+            'Request a process restart when watched changes are skipped (`true` enables all skip reasons; `false` logs a warning only).',
+          ),
       })
       .description('Watch'),
-    restartOnSkip: z
-      .union([
-        z.boolean(),
-        z.array(
-          z.union([
-            z.const(SkipReason.HostModule),
-            z.const(SkipReason.NativeAddon),
-            z.const(SkipReason.WasmModule),
-            z.const(SkipReason.AmbiguousImport),
-            z.const(SkipReason.AmbiguousExport),
-          ]),
-        ),
-      ])
-      .default(false)
-      .description(
-        'Request a process restart when watched changes are skipped (`true` enables `wasm-module`, `host-module`, and `native-addon`).',
-      ),
+    restartOnSkip: restartOnSkipSchema.description(
+      'Optional top-level override for `watch.restartOnSkip`.',
+    ),
   })
 
   /**

@@ -104,6 +104,13 @@ export default Component.define({
       controller.shutdown('SIGHUP', 'parent process disconnected')
     }
 
+    function handleMessage(message: any) {
+      if (message?.type === 'exit') {
+        const signal: NodeJS.Signals = message.signal || 'SIGTERM'
+        controller.shutdown(signal, `terminated by ${signal}`)
+      }
+    }
+
     ctx.on('daemon/restart', (reason) => restart(reason))
     ctx.on('hmr/restart' as any, (skipped?: readonly { reason?: string }[]) => {
       const reasons = [...new Set(skipped?.map((item) => item.reason).filter(Boolean))]
@@ -114,7 +121,11 @@ export default Component.define({
     })
 
     process.on('disconnect', handleDisconnect)
-    yield () => process.off('disconnect', handleDisconnect)
+    process.on('message', handleMessage)
+    yield () => {
+      process.off('disconnect', handleDisconnect)
+      process.off('message', handleMessage)
+    }
 
     // `disconnect` is not emitted again for a channel that closed before the
     // listener was registered, such as during module loading or preloading

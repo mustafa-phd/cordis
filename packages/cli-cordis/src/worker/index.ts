@@ -50,12 +50,13 @@ export async function start(config: Config) {
   })
 
   const exitTimeout = config.exitTimeout ?? config.daemon?.exitTimeout ?? 10000
+  const supervised = Boolean(config.daemon?.enabled || process.env.CORDIS_SUPERVISED === '1')
   const controller = createShutdown(ctx, exitTimeout)
   ;(ctx as any)[shutdownKey] = controller
 
   function handleSignal(signal: NodeJS.Signals) {
     process.stderr.write('\x1b[2K\r')
-    if (config.daemon?.enabled) {
+    if (supervised) {
       // the parent process must not restart a worker that is exiting on request,
       // regardless of the exit code produced by the cleanup
       sendIpc(ctx, { type: 'exit' })
@@ -85,8 +86,8 @@ export async function start(config: Config) {
     })
     // Load the daemon after startup so it announces `start` only on success;
     // the parent does not restart a worker that exits before `start`.
-    if (config.daemon?.enabled) {
-      await ctx.use(daemon, config.daemon)
+    if (supervised) {
+      await ctx.use(daemon, config.daemon?.enabled ? config.daemon : { exitTimeout })
     }
   } catch (error) {
     process.off('SIGINT', handleSignal)
