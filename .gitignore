@@ -36,5 +36,4 @@ report.*.json
 *.njsproj
 *.sln
 
-AGENTS.md
 CLAUDE.md
