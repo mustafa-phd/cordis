@@ -33,7 +33,13 @@ const CliCordis = Component.define({
       .command('run [url]', 'Start a Cordis application')
       .option('-d, --daemon', 'Run as daemon', { default: config.daemon.enabled })
       .action(async ({ args, options }) => {
-        const workerConfig: Config = { ...config }
+        const workerConfig: Config = {
+          ...config,
+          daemon: {
+            ...config.daemon,
+            enabled: Boolean(options.daemon),
+          },
+        }
         workerConfig.baseUrl ??= ctx.std.fs.baseUrl?.href
         if (args[0]) {
           workerConfig.path = args[0]
@@ -52,9 +58,14 @@ const CliCordis = Component.define({
 
 export default CliCordis
 
-let child: ChildProcess
+export interface SuperviseOptions {
+  /** Called instead of `process.exit()` when supervision stops. */
+  onExit?: (code: number | null, signal: NodeJS.Signals | null) => void
+  /** Called whenever a fresh worker process is spawned after a restartable exit. */
+  onRestart?: (child: ChildProcess) => void
+}
 
-function createWorker(config: Config) {
+export function createWorker(config: Config, options: SuperviseOptions = {}): ChildProcess {
   let timer: 0 | NodeJS.Timeout | undefined
   let started = false
   let exiting = false
@@ -64,7 +75,7 @@ function createWorker(config: Config) {
   })
 
   const filename = fileURLToPath(import.meta.url)
-  child = fork(resolve(filename, `../worker/main${extname(filename)}`), [], {
+  const worker = fork(resolve(filename, `../worker/main${extname(filename)}`), [], {
     execArgv: [
       ...process.execArgv,
       ...config.execArgv || [],
@@ -76,13 +87,13 @@ function createWorker(config: Config) {
     },
   })
 
-  child.on('message', (message: Event) => {
+  worker.on('message', (message: Event) => {
     if (message.type === 'start') {
       started = true
       timer = config.daemon?.heartbeatTimeout && setTimeout(() => {
         // eslint-disable-next-line no-console
         console.log(kleur.red('daemon: heartbeat timeout'))
-        child.kill('SIGKILL')
+        worker.kill('SIGKILL')
       }, config.daemon?.heartbeatTimeout)
     } else if (message.type === 'shared') {
       process.env.CORDIS_SHARED = message.body
@@ -108,10 +119,19 @@ function createWorker(config: Config) {
     return !config.daemon?.autoRestart
   }
 
-  child.on('exit', (code, signal) => {
+  worker.on('exit', (code, signal) => {
+    if (timer) clearTimeout(timer)
     if (shouldExit(code!, signal!)) {
-      process.exit(code!)
+      if (options.onExit) {
+        options.onExit(code, signal)
+      } else {
+        process.exit(code!)
+      }
+      return
     }
-    createWorker(config)
+    const next = createWorker(config, options)
+    options.onRestart?.(next)
   })
+
+  return worker
 }
