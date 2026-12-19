@@ -98,7 +98,7 @@ export class Group {
       this._children.delete(id)
       fiber.dispose()
       // a repeated `dispose()` returns nothing, while `settle()` waits for the unload in either case
-      const task = fiber.then()
+      const task = fiber.then(undefined)
       const remove = () => this._dying.delete(task)
       this._dying.add(task)
       task.then(remove, remove)
@@ -106,6 +106,7 @@ export class Group {
   }
 
   private _create(decl: SpecConfig) {
+    // oxlint-disable-next-line typescript/no-this-alias
     const group = this
     const id = decl.id!
     return this.ctx[Context.components].use(Spec, decl, {

@@ -13,6 +13,7 @@ export type Namespace<C, N extends string> = {
   [K in keyof C as K extends `${N}:${infer R}` ? R extends `${string}:${string}` ? never : R : never]: C[K]
 }
 
+// oxlint-disable-next-line typescript/no-unsafe-declaration-merging
 export interface Context {
   /** The root context of the application, shared by all child contexts. */
   [symbols.root]: this

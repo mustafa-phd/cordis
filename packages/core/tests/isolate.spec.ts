@@ -1,5 +1,5 @@
 import { Context, Service } from '../src/index.ts'
-import { expect, describe, it } from 'vitest'
+import { describe, expect, it } from 'vitest'
 import { mock } from 'node:test'
 import { captureErrors, event, sleep } from './utils.ts'
 
@@ -9,10 +9,10 @@ describe('Isolation', () => {
     await root.use(async (ctx) => {
       const isolated = ctx.isolate('foo')
       isolated.provide('foo', {})
-      expect(isolated.foo).to.be.ok
+      expect(isolated.foo).toBeTruthy()
       expect(() => ctx.foo).to.throw('cannot get property "foo" without inject')
       await isolated.use((ctx) => {
-        expect(ctx.foo).to.be.ok
+        expect(ctx.foo).toBeTruthy()
       })
       await ctx.use((ctx) => {
         expect(() => ctx.foo).to.throw('cannot get property "foo" without inject')
@@ -72,30 +72,30 @@ describe('Isolation', () => {
 
     const dispose0 = root.provide('foo', { bar: 100 })
     expect(root.foo).to.have.property('bar', 100)
-    expect(ctx1.foo).to.be.undefined
-    expect(ctx2.foo).to.be.undefined
+    expect(ctx1.foo).toBeUndefined()
+    expect(ctx2.foo).toBeUndefined()
     await sleep()
     expect(callback.mock.calls).to.have.length(1)
     expect(dispose.mock.calls).to.have.length(0)
 
-    const dispose1 = ctx1.provide('foo', { bar: 200 })
+    ctx1.provide('foo', { bar: 200 })
     expect(root.foo).to.have.property('bar', 100)
     expect(ctx1.foo).to.have.property('bar', 200)
-    expect(ctx2.foo).to.be.undefined
+    expect(ctx2.foo).toBeUndefined()
     await sleep()
     expect(callback.mock.calls).to.have.length(2)
     expect(dispose.mock.calls).to.have.length(0)
 
     dispose0()
-    expect(root.foo).to.be.undefined
+    expect(root.foo).toBeUndefined()
     expect(ctx1.foo).to.have.property('bar', 200)
-    expect(ctx2.foo).to.be.undefined
+    expect(ctx2.foo).toBeUndefined()
     await sleep()
     expect(callback.mock.calls).to.have.length(2)
     expect(dispose.mock.calls).to.have.length(1)
 
-    const dispose2 = ctx2.provide('foo', { bar: 300 })
-    expect(root.foo).to.be.undefined
+    ctx2.provide('foo', { bar: 300 })
+    expect(root.foo).toBeUndefined()
     expect(ctx1.foo).to.have.property('bar', 200)
     expect(ctx2.foo).to.have.property('bar', 300)
     await sleep()
@@ -124,10 +124,10 @@ describe('Isolation', () => {
     await sleep()
     expect(callback.mock.calls).to.have.length(0)
 
-    const dispose0 = root.provide('foo', { bar: 100 })
+    root.provide('foo', { bar: 100 })
     expect(root.foo).to.have.property('bar', 100)
-    expect(ctx1.foo).to.be.undefined
-    expect(ctx2.foo).to.be.undefined
+    expect(ctx1.foo).toBeUndefined()
+    expect(ctx2.foo).toBeUndefined()
     await sleep()
     expect(callback.mock.calls).to.have.length(1)
     expect(dispose.mock.calls).to.have.length(0)
@@ -142,8 +142,8 @@ describe('Isolation', () => {
     
     dispose12()
     expect(root.foo).to.have.property('bar', 100)
-    expect(ctx1.foo).to.be.undefined
-    expect(ctx2.foo).to.be.undefined
+    expect(ctx1.foo).toBeUndefined()
+    expect(ctx2.foo).toBeUndefined()
     await sleep()
     expect(callback.mock.calls).to.have.length(3)
     expect(dispose.mock.calls).to.have.length(2)

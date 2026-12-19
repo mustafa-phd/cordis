@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { harness } from './utils.ts'
+import { dump, harness, parse } from './utils.ts'
 
 describe('Include parse', () => {
   const { setup } = harness()
@@ -37,4 +37,38 @@ describe('Include parse', () => {
     await app.settle()
     expect(app.config('a').value).toBe('#2')
   }, 10000)
+
+  it('round-trips raw sequences, raw maps, and their aliased anchors', () => {
+    const source = [
+      'seq: &seq !!raw',
+      '  - 1',
+      '  - nested: true',
+      'seqAlias: *seq',
+      'map: &map !!raw',
+      '  a: 1',
+      '  b: [2, 3]',
+      'mapAlias: *map',
+      '',
+    ].join('\n')
+
+    const parsed = parse(source)
+    expect(parsed.seq).toEqual({ __rawValue: [1, { nested: true }] })
+    expect(parsed.seqAlias).toBe(parsed.seq)
+    expect(parsed.map).toEqual({ __rawValue: { a: 1, b: [2, 3] } })
+    expect(parsed.mapAlias).toBe(parsed.map)
+
+    const dumped = dump({
+      seq: parsed.seq,
+      map: parsed.map,
+      empty: { __rawValue: null },
+    })
+    expect(dumped).toContain('seq: !!raw')
+    expect(dumped).toContain('map: !!raw')
+    expect(dumped).toContain('empty: !!raw null')
+    expect(parse(dumped)).toEqual({
+      seq: { __rawValue: [1, { nested: true }] },
+      map: { __rawValue: { a: 1, b: [2, 3] } },
+      empty: { __rawValue: 'null' },
+    })
+  })
 })

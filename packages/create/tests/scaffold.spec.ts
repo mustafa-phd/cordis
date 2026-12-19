@@ -64,13 +64,13 @@ async function runCli(registry: string, args: string[] = [], options: { timeout?
       } : {}),
     })
 
-    const { stdout, stderr, code } = await new Promise<{ stdout: string; stderr: string; code: number }>((done) => {
+    const { stdout, stderr, code } = await new Promise<{ stdout: string; stderr: string; code: number }>((resolve) => {
       execFile(process.execPath, ['--import', tsx, entry, 'myapp', '--yes', ...args], {
         cwd,
         env,
       }, (error, stdout, stderr) => {
         const code = (error as any)?.code
-        done({ stdout, stderr, code: typeof code === 'number' ? code : 0 })
+        resolve({ stdout, stderr, code: typeof code === 'number' ? code : 0 })
       })
     })
     let packageJson: any
@@ -95,7 +95,7 @@ async function runRawCli(args: string[], options: { registry?: string; stdin?: s
       ...(options.registry ? { npm_config_registry: options.registry } : {}),
       npm_config_user_agent: 'npm/10.0.0 node/v22.0.0',
     })
-    const { stdout, stderr, code } = await new Promise<{ stdout: string; stderr: string; code: number }>((done) => {
+    const { stdout, stderr, code } = await new Promise<{ stdout: string; stderr: string; code: number }>((resolve) => {
       const child = spawn(process.execPath, ['--import', tsx, bin, ...args], {
         cwd,
         env,
@@ -106,7 +106,7 @@ async function runRawCli(args: string[], options: { registry?: string; stdin?: s
       child.stdout.on('data', (chunk) => { stdout += chunk })
       child.stderr.on('data', (chunk) => { stderr += chunk })
       child.on('close', (exitCode) => {
-        done({ stdout, stderr, code: exitCode ?? 0 })
+        resolve({ stdout, stderr, code: exitCode ?? 0 })
       })
       if (options.stdin === null) {
         child.stdin.end()
@@ -143,11 +143,11 @@ async function startRegistry(routes: Record<string, (res: ServerResponse) => voi
       res.end('not found')
     }
   })
-  await new Promise<void>((ready) => server.listen(0, '127.0.0.1', ready))
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
   const url = `http://127.0.0.1:${(server.address() as { port: number }).port}`
   onTestFinished(async () => {
     server.closeAllConnections()
-    await new Promise<void>((done) => server.close(() => done()))
+    await new Promise<void>((resolve) => server.close(() => resolve()))
   })
   return url
 }
@@ -161,11 +161,11 @@ async function archive(files: Record<string, string>) {
       await writeFile(filename, content)
     }
     const chunks: Buffer[] = []
-    await new Promise<void>((done, fail) => {
+    await new Promise<void>((resolve, reject) => {
       tar.c({ gzip: true, cwd: source }, ['package'])
         .on('data', (chunk: Buffer) => chunks.push(chunk))
-        .on('end', done)
-        .on('error', fail)
+        .on('end', resolve)
+        .on('error', reject)
     })
     return Buffer.concat(chunks)
   } finally {

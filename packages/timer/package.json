@@ -39,8 +39,5 @@
   },
   "peerDependencies": {
     "cordis": "^4.0.0-rc.15"
-  },
-  "dependencies": {
-    "cosmokit": "^1.8.1"
   }
 }

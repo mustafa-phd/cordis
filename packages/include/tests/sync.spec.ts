@@ -1,4 +1,4 @@
-import { expect, describe, it, afterEach, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AccessMode, FsError, WriteOptions } from '@cordisjs/fs'
 import MemoryFs from '@cordisjs/fs-memory'
 import type { PatchOptions } from '../src/index.ts'

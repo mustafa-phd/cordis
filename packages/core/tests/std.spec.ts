@@ -1,5 +1,5 @@
 import { Context, Inject, type Namespace, Service, symbols } from '../src/index.ts'
-import { expect, describe, it } from 'vitest'
+import { describe, expect, it } from 'vitest'
 
 class Foo extends Service<Foo.Config> {
   constructor(ctx: Context) {
@@ -44,7 +44,7 @@ describe('Standard namespace', () => {
     expect(a.bar).to.equal(1)
     expect(b.bar).to.equal(2)
     const target = Reflect.get(a, symbols.original)
-    expect(target).to.be.ok
+    expect(target).toBeTruthy()
     expect(Reflect.get(b, symbols.original)).to.equal(target)
   })
 

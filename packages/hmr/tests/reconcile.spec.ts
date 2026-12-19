@@ -44,7 +44,7 @@ function fixture(name: string, content: string) {
 describe('Hmr.reconcile', () => {
   let ctx: Context
   let fiber: Fiber | undefined
-  let specs: Fiber[] = []
+  const specs: Fiber[] = []
   // at most one HMR instance is active at a time
   let hmr: Fiber | undefined
 
@@ -105,7 +105,7 @@ describe('Hmr.reconcile', () => {
       spy.mockRestore()
     }
     expect(fiber.state).to.equal(FiberState.FAILED)
-    expect(ctx.get('std:hmr')).to.be.undefined
+    expect(ctx.get('std:hmr')).toBeUndefined()
   })
 
   it('starts one instance at a time in a thread', async () => {
@@ -318,7 +318,7 @@ export function apply(ctx: Context) {
     const { spec: instance } = await mount({ name: './__reconcile__/scoped.ts', inject: ['reconcileScope'] })
     const outer = instance['_outerFiber']!
     const inner = instance['_innerFiber']!
-    expect(outer).to.be.ok
+    expect(outer).toBeTruthy()
     expect(ctx.bail('reconcile/scoped' as any)).to.equal('v1')
 
     writeFileSync(path, component('scoped', 'v2'))
@@ -549,7 +549,7 @@ export function apply(ctx, config) {
 
     expect(result.aborted).to.have.length(1)
     // the running instance is not disposed
-    expect(stats.invalidDisposed).to.be.undefined
+    expect(stats.invalidDisposed).toBeUndefined()
     expect(ctx.bail('reconcile/invalid' as any)).to.equal('v1')
   })
 

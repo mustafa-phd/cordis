@@ -74,7 +74,6 @@ __metadata:
     "@cordisjs/fs-node": "npm:^1.0.0-rc.0"
     "@cordisjs/include": "npm:^2.0.0-rc.2"
     "@cordisjs/logger": "npm:^1.0.0-rc.0"
-    "@cordisjs/logger-console": "npm:^2.0.0-rc.0"
     "@cordisjs/spec": "npm:^1.0.0-rc.0"
     cordis: "npm:^4.0.0-rc.15"
     cosmokit: "npm:^1.8.1"
@@ -161,7 +160,6 @@ __metadata:
     "@cordisjs/logger": "npm:^1.0.0-rc.0"
     chokidar: "npm:^4.0.3"
     cordis: "npm:^4.0.0-rc.15"
-    cosmokit: "npm:^1.8.1"
   peerDependencies:
     "@cordisjs/fs": ^2.0.0-rc.2
     cordis: ^4.0.0-rc.15
@@ -243,7 +241,6 @@ __metadata:
   dependencies:
     "@cordisjs/fetch-file": "npm:^1.0.3"
     "@cordisjs/logger": "npm:^1.0.0-rc.0"
-    "@cordisjs/logger-console": "npm:^2.0.0-rc.0"
     cordis: "npm:^4.0.0-rc.15"
     cosmokit: "npm:^1.8.1"
     schemastery: "npm:^3.18.0"
@@ -322,7 +319,6 @@ __metadata:
   resolution: "@cordisjs/server-acl@workspace:packages/server/acl"
   dependencies:
     "@cordisjs/logger": "npm:^1.0.0-rc.0"
-    "@cordisjs/logger-console": "npm:^2.0.0-rc.0"
     "@cordisjs/server": "npm:^2.0.0-rc.1"
     "@types/ws": "npm:^8.18.1"
     cordis: "npm:^4.0.0-rc.15"
@@ -372,7 +368,6 @@ __metadata:
     "@cordisjs/fs": "npm:^2.0.0-rc.2"
     "@cordisjs/fs-memory": "npm:^1.0.0-rc.0"
     "@cordisjs/logger": "npm:^1.0.0-rc.0"
-    "@cordisjs/logger-console": "npm:^2.0.0-rc.0"
     "@cordisjs/server": "npm:^2.0.0-rc.1"
     "@types/mime-types": "npm:^2.1.4"
     cordis: "npm:^4.0.0-rc.15"
@@ -393,7 +388,6 @@ __metadata:
   resolution: "@cordisjs/server@workspace:packages/server/core"
   dependencies:
     "@cordisjs/logger": "npm:^1.0.0-rc.0"
-    "@cordisjs/logger-console": "npm:^2.0.0-rc.0"
     "@standard-schema/spec": "npm:^1.1.0"
     "@types/accepts": "npm:^1.3.7"
     "@types/ws": "npm:^8.18.1"
@@ -433,7 +427,6 @@ __metadata:
   resolution: "@cordisjs/timer@workspace:packages/timer"
   dependencies:
     cordis: "npm:^4.0.0-rc.15"
-    cosmokit: "npm:^1.8.1"
   peerDependencies:
     cordis: ^4.0.0-rc.15
   languageName: unknown

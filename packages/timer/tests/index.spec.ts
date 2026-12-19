@@ -76,8 +76,8 @@ describe('ctx.std.timer', () => {
       const callback = mock.fn()
       const iterator = ctx.interval(1000)
       async function iterate() {
-        for await (const _ of iterator) {
-          callback()
+        for await (const value of iterator) {
+          callback(value)
         }
       }
       const resolve = mock.fn()
@@ -144,8 +144,8 @@ describe('ctx.std.timer', () => {
       const callback = mock.fn()
       const iterator = ctx.interval(1000)
       async function iterate() {
-        for await (const _ of iterator) {
-          callback()
+        for await (const value of iterator) {
+          callback(value)
         }
       }
       const resolve = mock.fn()
@@ -168,9 +168,9 @@ describe('ctx.std.timer', () => {
       const iterator = ctx.interval(1000)
       async function iterate() {
         let i = 0
-        for await (const _ of iterator) {
+        for await (const value of iterator) {
           if (++i > 2) break
-          callback()
+          callback(value)
         }
       }
       const resolve = mock.fn()
@@ -192,9 +192,9 @@ describe('ctx.std.timer', () => {
       const iterator = ctx.interval(1000)
       async function iterate() {
         let i = 0
-        for await (const _ of iterator) {
+        for await (const value of iterator) {
           if (++i > 2) throw new Error('test')
-          callback()
+          callback(value)
         }
       }
       const resolve = mock.fn()
@@ -222,8 +222,8 @@ describe('ctx.std.timer', () => {
       })
       await fiber
       async function iterate() {
-        for await (const _ of iterator) {
-          callback()
+        for await (const value of iterator) {
+          callback(value)
         }
       }
       const resolve = mock.fn()

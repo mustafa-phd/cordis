@@ -32,11 +32,21 @@ jobs:
             echo "No Cargo.toml found; skipping Rust checks."
           fi
 
+      - name: Read Rust toolchain
+        id: rust-toolchain
+        if: steps.detect.outputs.has_cargo == 'true'
+        shell: bash
+        run: |
+          if [ -f rust-toolchain.toml ]; then
+            CHANNEL=$(awk -F'"' '/^channel[[:space:]]*=/{print $2; exit}' rust-toolchain.toml)
+          fi
+          echo "channel=${CHANNEL:-stable}" >> "$GITHUB_OUTPUT"
+
       - name: Install Rust toolchain
         if: steps.detect.outputs.has_cargo == 'true'
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
-          toolchain: stable
+          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
           components: rustfmt, clippy
 
       - name: Rust Cache

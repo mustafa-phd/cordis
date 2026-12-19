@@ -1,6 +1,6 @@
 import { pathToFileURL } from 'node:url'
 import { describe, expect, it } from 'vitest'
-import { fixture, harness, component } from './utils.ts'
+import { component, fixture, harness } from './utils.ts'
 
 describe('Include path', () => {
   const { setup } = harness()

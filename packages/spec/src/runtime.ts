@@ -232,6 +232,7 @@ export class SpecRuntime {
   }
 
   private _start(component: Component) {
+    // oxlint-disable-next-line typescript/no-this-alias
     const self = this
     const spec = this.spec
     const evalCtx = this.ctx

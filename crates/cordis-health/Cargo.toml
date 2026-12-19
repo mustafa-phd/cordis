@@ -1,0 +1,16 @@
+[package]
+name = "cordis-health"
+description = "Starter WebAssembly health-check crate for the Cordis Cargo workspace"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+postcard = { workspace = true }
+serde = { workspace = true }
+serde-wasm-bindgen = { workspace = true }
+wasm-bindgen = { workspace = true }

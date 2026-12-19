@@ -73,7 +73,7 @@ export function apply(ctx) {
     writeFileSync(${JSON.stringify(marker)}, signal)
   })
   setTimeout(() => {
-    const handled = ctx.bail('hmr/restart', [{ urls: ['file:///addon.node'], reason: 'native-addon' }])
+    const handled = ctx.bail('hmr/restart', [{ urls: ['file:///plugin.wasm'], reason: 'wasm-module' }])
     if (!handled) process.exit(99)
   }, 50)
 }
@@ -108,7 +108,7 @@ export function apply(ctx) {
 export function apply(ctx) {
   ctx.on('exit', () => new Promise(r => setTimeout(r, 10000)))
   setTimeout(() => {
-    ctx.bail('hmr/restart', [{ urls: ['file:///addon.node'], reason: 'native-addon' }])
+    ctx.bail('hmr/restart', [{ urls: ['file:///plugin.wasm'], reason: 'wasm-module' }])
   }, 50)
 }
 `)
@@ -141,7 +141,7 @@ import { writeFileSync } from 'node:fs'
 
 export function apply(ctx) {
   setTimeout(() => {
-    const handled = ctx.bail('hmr/restart', [{ urls: ['file:///addon.node'], reason: 'native-addon' }])
+    const handled = ctx.bail('hmr/restart', [{ urls: ['file:///plugin.wasm'], reason: 'wasm-module' }])
     writeFileSync(${JSON.stringify(resultFile)}, String(handled))
     process.exit(0)
   }, 50)
@@ -181,7 +181,7 @@ export function apply(ctx) {
   appendFileSync(${JSON.stringify(logFile)}, 'boot-' + count + '\\n')
   setTimeout(() => {
     if (count === 1) {
-      ctx.bail('hmr/restart', [{ urls: ['file:///addon.node'], reason: 'native-addon' }])
+      ctx.bail('hmr/restart', [{ urls: ['file:///plugin.wasm'], reason: 'wasm-module' }])
     } else {
       process.exit(52)
     }
@@ -216,25 +216,23 @@ export function apply(ctx) {
     }
   }, 15000)
 
-  it('halts the restart loop when a broken .node addon fails during start() after restart', async () => {
+  it('halts the restart loop when a broken .wasm plugin fails during start() after restart', async () => {
     const stateFile = join(dir, 'state.txt')
-    const brokenAddon = join(dir, 'broken.node')
+    const brokenWasm = join(dir, 'broken.wasm')
     writeFileSync(stateFile, 'ok')
-    writeFileSync(join(dir, 'broken-addon-plugin.mjs'), `
-import { createRequire } from 'node:module'
+    writeFileSync(join(dir, 'broken-wasm-plugin.mjs'), `
 import { readFileSync, writeFileSync } from 'node:fs'
 
 export function apply(ctx) {
   const state = readFileSync(${JSON.stringify(stateFile)}, 'utf8')
   if (state === 'broken') {
-    const require = createRequire(import.meta.url)
-    require(${JSON.stringify(brokenAddon)})
+    new WebAssembly.Module(readFileSync(${JSON.stringify(brokenWasm)}))
     return
   }
   setTimeout(() => {
-    writeFileSync(${JSON.stringify(brokenAddon)}, 'corrupt native binary')
+    writeFileSync(${JSON.stringify(brokenWasm)}, 'corrupt wasm binary')
     writeFileSync(${JSON.stringify(stateFile)}, 'broken')
-    ctx.bail('hmr/restart', [{ urls: ['file:///broken.node'], reason: 'native-addon' }])
+    ctx.bail('hmr/restart', [{ urls: ['file:///broken.wasm'], reason: 'wasm-module' }])
   }, 50)
 }
 `)
@@ -242,7 +240,7 @@ export function apply(ctx) {
       baseUrl: pathToFileURL(dir + '/').href,
       path: './cordis.yml',
       daemon: { enabled: true },
-      prelude: [{ name: './broken-addon-plugin.mjs' }],
+      prelude: [{ name: './broken-wasm-plugin.mjs' }],
     }
 
     const spawned: ChildProcess[] = []

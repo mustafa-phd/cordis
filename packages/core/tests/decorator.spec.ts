@@ -1,6 +1,5 @@
-import { Context, Service } from 'cordis'
-import { Inject } from '../src/index.ts'
-import { expect, describe, it } from 'vitest'
+import { Context, Inject, Service } from '../src/index.ts'
+import { describe, expect, it } from 'vitest'
 import { mock } from 'node:test'
 
 describe('Decorator', () => {

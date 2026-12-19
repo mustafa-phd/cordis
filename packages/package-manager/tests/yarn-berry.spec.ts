@@ -28,6 +28,61 @@ describe('node-modules linker', () => {
     expect(state.get('node_modules/bar')).to.include({ name: 'bar', version: '1.2.3', local: false })
     expect(diffState(dir, state, state).updated.map(change => change.name)).to.deep.equal(['foo'])
   })
+
+  it('resolves scoped, nested, and symlinked packages in original order while short-circuiting readName for non-local packages', async () => {
+    const dir = createProject({
+      'node_modules/@scope/pkg-a/dummy.txt': 'ok',
+      'node_modules/@scope/pkg-a/node_modules/nested/dummy.txt': 'ok',
+      'packages/local-pkg/package.json': { name: '@local/actual-name', version: '0.1.0' },
+      'node_modules/.yarn-state.yml': [
+        '__metadata:',
+        '  version: 1',
+        '"root@workspace:.":',
+        '  locations:',
+        '    - ""',
+        '"@scope/pkg-a@npm:1.0.0":',
+        '  locations:',
+        '    - "node_modules/@scope/pkg-a"',
+        '"nested@npm:2.0.0":',
+        '  locations:',
+        '    - "node_modules/@scope/pkg-a/node_modules/nested"',
+        '"aliased@portal:packages/local-pkg":',
+        '  locations:',
+        '    - "node_modules/aliased"',
+        '',
+      ].join('\n'),
+    })
+    // Make non-local package.json a directory so reading it would throw EISDIR if not short-circuited
+    mkdirSync(join(dir, 'node_modules/@scope/pkg-a/package.json'), { recursive: true })
+    symlinkSync(join(dir, 'packages/local-pkg'), join(dir, 'node_modules/aliased'), 'junction')
+
+    const state = await readYarnBerryHoistedState(dir)
+    const realRoot = realpathSync(dir)
+
+    expect([...state.entries()]).to.deep.equal([
+      ['node_modules/@scope/pkg-a', {
+        name: '@scope/pkg-a',
+        version: '1.0.0',
+        resolution: '@scope/pkg-a@npm:1.0.0',
+        local: false,
+        realpath: join(realRoot, 'node_modules/@scope/pkg-a'),
+      }],
+      ['node_modules/@scope/pkg-a/node_modules/nested', {
+        name: 'nested',
+        version: '2.0.0',
+        resolution: 'nested@npm:2.0.0',
+        local: false,
+        realpath: join(realRoot, 'node_modules/@scope/pkg-a/node_modules/nested'),
+      }],
+      ['node_modules/aliased', {
+        name: '@local/actual-name',
+        version: undefined,
+        resolution: 'aliased@portal:packages/local-pkg',
+        local: true,
+        realpath: join(realRoot, 'packages/local-pkg'),
+      }],
+    ])
+  })
 })
 
 describe.each([

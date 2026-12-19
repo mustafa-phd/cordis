@@ -49,7 +49,7 @@ class PackageManager extends Service {
     super(ctx, 'std:packageManager')
   }
 
-  async* [Service.init]() {
+  async [Service.init]() {
     // Node.js has a working directory, so `baseUrl` is set
     const start = fileURLToPath(this.ctx.std.fs.baseUrl!)
     let root = await realpath(start)

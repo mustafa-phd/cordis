@@ -10,6 +10,7 @@ import { Cli, Input } from '@cordisjs/cli'
 import Fs from '@cordisjs/fs'
 import NodeFs from '@cordisjs/fs-node'
 import type { Config } from '../src/worker/index.ts'
+import CliCordis from '../src/index.ts'
 
 const { mockFork, mockStart } = vi.hoisted(() => ({
   mockFork: vi.fn(),
@@ -31,8 +32,6 @@ vi.mock('../src/worker/index.ts', async (importOriginal) => {
     start: mockStart,
   }
 })
-
-import CliCordis from '../src/index.ts'
 
 class FakeChildProcess extends EventEmitter {
   kill = vi.fn(() => true)

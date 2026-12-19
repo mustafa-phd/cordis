@@ -307,6 +307,7 @@ describe('Traceable caller', () => {
   it('exposes the caller to callable services', async () => {
     let outerOrigin: Context
 
+    // oxlint-disable-next-line typescript/no-unsafe-declaration-merging
     interface Callable {
       (): Context
     }

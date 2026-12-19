@@ -16,12 +16,13 @@ function sleep(ms = 0) {
 }
 
 function rawGet(port: number, requestPath: string) {
-  return new Promise<{ status: number; body: string }>((resolve, reject) => {
+  return new Promise<{ status: number; headers: http.IncomingHttpHeaders; body: string }>((resolve, reject) => {
     http.get({ host: '127.0.0.1', port, path: requestPath }, (res) => {
       const chunks: Buffer[] = []
       res.on('data', (chunk) => chunks.push(chunk))
       res.on('end', () => resolve({
         status: res.statusCode ?? 0,
+        headers: res.headers,
         body: Buffer.concat(chunks).toString('utf8'),
       }))
     }).on('error', reject)
@@ -178,6 +179,82 @@ describe('@cordisjs/server-static', () => {
       const res = await fetch(`${url}/sub`, { redirect: 'manual' })
       expect(res.status).to.not.equal(301)
     })
+
+    it('should not emit a protocol-relative Location for encoded traversal requests', async () => {
+      const requestUrl = `${url}//example.invalid/..%2fsub`
+      const res = await fetch(requestUrl, { redirect: 'manual' })
+      expect(res.status).to.equal(301)
+      const loc = res.headers.get('location')
+      expect(loc).to.equal('/sub/')
+      expect(loc?.startsWith('//')).to.equal(false)
+      expect(loc?.startsWith('/\\')).to.equal(false)
+      const resolved = new URL(loc!, requestUrl)
+      expect(resolved.origin).to.equal(new URL(url).origin)
+    })
+
+    it('should not emit a protocol-relative Location for raw double-slash traversal requests', async () => {
+      const res = await rawGet(ctx.std.server.port, '//example.invalid/../sub')
+      expect(res.status).to.equal(301)
+      expect(res.headers.location).to.equal('/sub/')
+      expect(res.headers.location?.startsWith('//')).to.equal(false)
+      expect(res.headers.location?.startsWith('/\\')).to.equal(false)
+    })
+
+    it('should preserve the mounted route prefix in directory redirects', async () => {
+      await ctx.fiber.dispose()
+      const prefixedCtx = new Context()
+      await prefixedCtx.use(Fs, { baseUrl: 'memory:///' })
+      await prefixedCtx.use(MemoryFs, { files: { site } })
+      await prefixedCtx.use(Server, { host: '127.0.0.1', port: 0 })
+      await prefixedCtx.intercept('std:server', { path: '/prefix' }).use(Static, {
+        root: 'memory:///site/',
+      } as Static.Config)
+      ctx = prefixedCtx
+      url = prefixedCtx.std.server.publicUrl
+
+      const res = await fetch(`${url}/prefix/sub`, { redirect: 'manual' })
+      expect(res.status).to.equal(301)
+      expect(res.headers.get('location')).to.equal('/prefix/sub/')
+
+      const traversal = await fetch(`${url}/prefix//example.invalid/..%2fsub`, { redirect: 'manual' })
+      expect(traversal.status).to.equal(301)
+      expect(traversal.headers.get('location')).to.equal('/prefix/sub/')
+    })
+
+    it('should normalize duplicate and trailing slashes in mounted route prefixes', async () => {
+      await ctx.fiber.dispose()
+      const prefixedCtx = new Context()
+      await prefixedCtx.use(Fs, { baseUrl: 'memory:///' })
+      await prefixedCtx.use(MemoryFs, { files: { site } })
+      await prefixedCtx.use(Server, { host: '127.0.0.1', port: 0 })
+      await prefixedCtx.intercept('std:server', { path: '//prefix/' }).use(Static, {
+        root: 'memory:///site/',
+      } as Static.Config)
+      ctx = prefixedCtx
+
+      const res = await rawGet(prefixedCtx.std.server.port, '//prefix//sub')
+      expect(res.status).to.equal(301)
+      expect(res.headers.location).to.equal('/prefix/sub/')
+    })
+
+    it('should preserve percent-encoding for directory names with spaces or non-ASCII characters', async () => {
+      await ctx.fiber.dispose()
+      ;({ ctx, url } = await setup({}, {
+        files: {
+          ...site,
+          'my dir/index.html': '<h1>Space Dir</h1>\n',
+          '目录/index.html': '<h1>Unicode Dir</h1>\n',
+        },
+      }))
+
+      const spaceRes = await fetch(`${url}/my%20dir`, { redirect: 'manual' })
+      expect(spaceRes.status).to.equal(301)
+      expect(spaceRes.headers.get('location')).to.equal('/my%20dir/')
+
+      const unicodeRes = await fetch(`${url}/${encodeURIComponent('目录')}`, { redirect: 'manual' })
+      expect(unicodeRes.status).to.equal(301)
+      expect(unicodeRes.headers.get('location')).to.equal(`/${encodeURIComponent('目录')}/`)
+    })
   })
 
   describe('path traversal protection', () => {
@@ -192,6 +269,134 @@ describe('@cordisjs/server-static', () => {
         http.get({ host: '127.0.0.1', port, path: '/..%2F..%2F..%2Fetc/passwd' }, resolve)
       })
       expect(res.statusCode).to.equal(403)
+    })
+  })
+
+  describe('symlink containment (NodeFs)', () => {
+    let baseDir: string | undefined
+
+    async function setupNodeStatic(rootDir: string, config: Partial<Static.Config> = {}) {
+      const nodeCtx = new Context()
+      const rootUrl = pathToFileURL(rootDir + path.sep).href
+      await nodeCtx.use(Fs, { baseUrl: rootUrl })
+      await nodeCtx.use(NodeFs)
+      await nodeCtx.use(Server, { host: '127.0.0.1', port: 0 })
+      await nodeCtx.use(Static, {
+        root: rootUrl,
+        ...config,
+      } as Static.Config)
+      ctx = nodeCtx
+      url = nodeCtx.std.server.publicUrl
+      return { ctx: nodeCtx, url }
+    }
+
+    beforeEach(async () => {
+      baseDir = await fs.mkdtemp(path.join(os.tmpdir(), 'cordis-static-symlink-'))
+    })
+
+    afterEach(async () => {
+      if (baseDir) {
+        const dir = baseDir
+        baseDir = undefined
+        await fs.rm(dir, { recursive: true, force: true })
+      }
+    })
+
+    it('should block file symlinks outside root, directory symlinks outside root, and symlinks to excluded files while serving in-root symlinks', async () => {
+      const rootDir = path.join(baseDir!, 'root')
+      const outsideDir = path.join(baseDir!, 'outside-dir')
+      await fs.mkdir(path.join(rootDir, 'private'), { recursive: true })
+      await fs.mkdir(outsideDir, { recursive: true })
+
+      await fs.writeFile(path.join(baseDir!, 'outside-marker.txt'), 'OUTSIDE FILE\n')
+      await fs.writeFile(path.join(outsideDir, 'nested-marker.txt'), 'OUTSIDE NESTED\n')
+      await fs.writeFile(path.join(outsideDir, 'index.html'), '<h1>Outside Index</h1>\n')
+      await fs.writeFile(path.join(rootDir, '.secret'), 'TOP SECRET\n')
+      await fs.writeFile(path.join(rootDir, 'private', 'hidden.txt'), 'PRIVATE SECRET\n')
+      await fs.writeFile(path.join(rootDir, 'public.txt'), 'PUBLIC CONTENT\n')
+
+      await fs.symlink('../outside-marker.txt', path.join(rootDir, 'link-outside.txt'))
+      await fs.symlink('../outside-dir', path.join(rootDir, 'dir-link'))
+      await fs.symlink('.secret', path.join(rootDir, 'public-alias.txt'))
+      await fs.symlink('private', path.join(rootDir, 'private-link'))
+      await fs.symlink('public.txt', path.join(rootDir, 'in-root-link.txt'))
+
+      await setupNodeStatic(rootDir, { exclude: ['**/.*', 'private/**'] })
+
+      const fileEscape = await fetch(`${url}/link-outside.txt`)
+      expect(fileEscape.status).to.be.oneOf([403, 404])
+      expect(await fileEscape.text()).to.equal('')
+
+      const dirEscapeFile = await fetch(`${url}/dir-link/nested-marker.txt`)
+      expect(dirEscapeFile.status).to.be.oneOf([403, 404])
+      expect(await dirEscapeFile.text()).to.equal('')
+
+      const dirEscapeIndex = await fetch(`${url}/dir-link/`)
+      expect(dirEscapeIndex.status).to.be.oneOf([403, 404])
+      expect(await dirEscapeIndex.text()).to.equal('')
+
+      const dirEscapeNoSlash = await fetch(`${url}/dir-link`, { redirect: 'manual' })
+      expect(dirEscapeNoSlash.status).to.be.oneOf([403, 404])
+
+      const excludeFileBypass = await fetch(`${url}/public-alias.txt`)
+      expect(excludeFileBypass.status).to.equal(404)
+      expect(await excludeFileBypass.text()).to.equal('')
+
+      const excludeDirBypass = await fetch(`${url}/private-link/hidden.txt`)
+      expect(excludeDirBypass.status).to.equal(404)
+      expect(await excludeDirBypass.text()).to.equal('')
+
+      const inRootLink = await fetch(`${url}/in-root-link.txt`)
+      expect(inRootLink.status).to.equal(200)
+      expect(await inRootLink.text()).to.equal('PUBLIC CONTENT\n')
+    })
+
+    it('should serve files when root itself sits beneath a symlinked parent directory', async () => {
+      const realParent = path.join(baseDir!, 'real-parent')
+      const linkParent = path.join(baseDir!, 'link-parent')
+      const realRoot = path.join(realParent, 'site')
+      await fs.mkdir(realRoot, { recursive: true })
+      await fs.writeFile(path.join(realRoot, 'hello.txt'), 'HELLO FROM SYMLINKED ROOT\n')
+      await fs.writeFile(path.join(realParent, 'outside.txt'), 'OUTSIDE\n')
+      await fs.symlink('../outside.txt', path.join(realRoot, 'escape.txt'))
+      await fs.symlink(realParent, linkParent)
+
+      await setupNodeStatic(path.join(linkParent, 'site'))
+
+      const ok = await fetch(`${url}/hello.txt`)
+      expect(ok.status).to.equal(200)
+      expect(await ok.text()).to.equal('HELLO FROM SYMLINKED ROOT\n')
+
+      const escaped = await fetch(`${url}/escape.txt`)
+      expect(escaped.status).to.be.oneOf([403, 404])
+    })
+
+    it('should return 404 for dangling and cyclic symlinks', async () => {
+      const rootDir = path.join(baseDir!, 'root')
+      await fs.mkdir(rootDir, { recursive: true })
+      await fs.symlink('missing-target.txt', path.join(rootDir, 'dangling-local.txt'))
+      await fs.symlink('missing-dir/target.txt', path.join(rootDir, 'dangling-deep.txt'))
+      await fs.symlink('cycle-b.txt', path.join(rootDir, 'cycle-a.txt'))
+      await fs.symlink('cycle-a.txt', path.join(rootDir, 'cycle-b.txt'))
+
+      await setupNodeStatic(rootDir)
+
+      expect((await fetch(`${url}/dangling-local.txt`)).status).to.equal(404)
+      expect((await fetch(`${url}/dangling-deep.txt`)).status).to.equal(404)
+      expect((await fetch(`${url}/cycle-a.txt`)).status).to.equal(404)
+    })
+
+    it('should enforce canonical root containment on errorPages lookups', async () => {
+      const rootDir = path.join(baseDir!, 'root')
+      await fs.mkdir(path.join(rootDir, 'errors'), { recursive: true })
+      await fs.writeFile(path.join(baseDir!, 'outside-404.html'), '<h1>LEAKED ERROR PAGE</h1>\n')
+      await fs.symlink('../../outside-404.html', path.join(rootDir, 'errors', '404.html'))
+
+      await setupNodeStatic(rootDir, { errorPages: { 404: 'errors/404.html' } })
+
+      const res = await fetch(`${url}/does-not-exist`)
+      expect(res.status).to.equal(404)
+      expect(await res.text()).to.equal('')
     })
   })
 
@@ -401,17 +606,31 @@ describe('@cordisjs/server-static', () => {
 
     // the number of streams that are neither closed, errored nor cancelled
     let active = 0
+    // the number of provider.read() calls made
+    let reads = 0
 
-    // serves `files` in chunks of `chunkSize` bytes, and counts the active streams
-    async function setupChunked(files: MemoryFs.Tree, chunkSize: number) {
+    // serves `files` in chunks of `chunkSize` bytes, and counts reads and active streams
+    async function setupChunked(
+      files: MemoryFs.Tree,
+      chunkSize: number,
+      options: { failAtChunk?: number } = {},
+    ) {
       active = 0
+      reads = 0
       class ChunkedFs extends MemoryFs {
         async read(url: URL) {
+          reads++
           const reader = (await super.read(url)).stream.getReader()
           let rest: Uint8Array = new Uint8Array()
+          let chunkIndex = 0
           active++
           const stream = new ReadableStream<Uint8Array>({
             async pull(controller) {
+              if (options.failAtChunk !== undefined && chunkIndex === options.failAtChunk) {
+                active--
+                await reader.cancel().catch(() => {})
+                throw new Error('simulated mid-stream read error')
+              }
               if (!rest.byteLength) {
                 const result = await reader.read().catch((error) => {
                   active--
@@ -423,6 +642,7 @@ describe('@cordisjs/server-static', () => {
                 }
                 rest = result.value
               }
+              chunkIndex++
               controller.enqueue(rest.subarray(0, chunkSize))
               rest = rest.subarray(chunkSize)
             },
@@ -437,22 +657,115 @@ describe('@cordisjs/server-static', () => {
       ;({ ctx, url } = await setup({}, { files, Provider: ChunkedFs }))
     }
 
-    it('should detect the type of content split into small chunks', async () => {
+    it('should open a text file only once', async () => {
+      await setupChunked({ 'hello.html': '<h1>Hello</h1>\n', 'noext': 'plain text\n' }, 8)
+      const htmlRes = await fetch(`${url}/hello.html`)
+      expect(htmlRes.status).to.equal(200)
+      expect(htmlRes.headers.get('content-type')).to.equal('text/html; charset=utf-8')
+      expect(await htmlRes.text()).to.equal('<h1>Hello</h1>\n')
+      expect(reads).to.equal(1)
+      expect(active).to.equal(0)
+
+      reads = 0
+      const noextRes = await fetch(`${url}/noext`)
+      expect(noextRes.status).to.equal(200)
+      expect(noextRes.headers.get('content-type')).to.equal('application/octet-stream')
+      expect(await noextRes.text()).to.equal('plain text\n')
+      expect(reads).to.equal(1)
+      expect(active).to.equal(0)
+    })
+
+    it('should detect the type of content split into small chunks with a single read', async () => {
       await setupChunked({ image: png }, 8)
       const res = await fetch(`${url}/image`)
       expect(res.status).to.equal(200)
       expect(res.headers.get('content-type')).to.equal('image/png')
       expect(Buffer.from(await res.arrayBuffer())).to.deep.equal(png)
+      expect(reads).to.equal(1)
       expect(active).to.equal(0)
     })
 
-    it('should detect the type of content beyond the first chunk', async () => {
+    it('should detect the type of content beyond the first chunk with a single read', async () => {
       const archive = zip('data.bin', 192 * 1024)
       await setupChunked({ archive }, 64 * 1024)
       const res = await fetch(`${url}/archive`)
       expect(res.status).to.equal(200)
       expect(res.headers.get('content-type')).to.equal('application/zip')
-      expect((await res.arrayBuffer()).byteLength).to.equal(archive.length)
+      const body = Buffer.from(await res.arrayBuffer())
+      expect(body.byteLength).to.equal(archive.length)
+      expect(body.equals(archive)).to.equal(true)
+      expect(reads).to.equal(1)
+      expect(active).to.equal(0)
+    })
+
+    it('should serve empty files with a single read and no stream leaks', async () => {
+      await setupChunked({ 'empty.txt': '', 'empty': '' }, 64)
+      const txtRes = await fetch(`${url}/empty.txt`)
+      expect(txtRes.status).to.equal(200)
+      expect(txtRes.headers.get('content-type')).to.equal('text/plain; charset=utf-8')
+      expect(await txtRes.text()).to.equal('')
+      expect(reads).to.equal(1)
+      expect(active).to.equal(0)
+
+      reads = 0
+      const rawRes = await fetch(`${url}/empty`)
+      expect(rawRes.status).to.equal(200)
+      expect(rawRes.headers.get('content-type')).to.equal('application/octet-stream')
+      expect(await rawRes.text()).to.equal('')
+      expect(reads).to.equal(1)
+      expect(active).to.equal(0)
+    })
+
+    it('should enforce the probe buffer cap and still replay all bytes from a single read', async () => {
+      const largeArchive = zip('big.bin', 1200 * 1024)
+      await setupChunked({ 'large.zip': largeArchive, 'large': largeArchive }, 64 * 1024)
+
+      const namedRes = await fetch(`${url}/large.zip`)
+      expect(namedRes.status).to.equal(200)
+      expect(namedRes.headers.get('content-type')).to.equal('application/zip')
+      const namedBody = Buffer.from(await namedRes.arrayBuffer())
+      expect(namedBody.equals(largeArchive)).to.equal(true)
+      expect(reads).to.equal(1)
+      expect(active).to.equal(0)
+
+      reads = 0
+      const unnamedRes = await fetch(`${url}/large`)
+      expect(unnamedRes.status).to.equal(200)
+      expect(unnamedRes.headers.get('content-type')).to.equal('application/octet-stream')
+      const unnamedBody = Buffer.from(await unnamedRes.arrayBuffer())
+      expect(unnamedBody.equals(largeArchive)).to.equal(true)
+      expect(reads).to.equal(1)
+      expect(active).to.equal(0)
+    })
+
+    it('should surface mid-stream probe errors without leaking active streams', async () => {
+      await setupChunked({ image: png, 'ok.txt': 'ok' }, 8, { failAtChunk: 2 })
+      await expect(fetch(`${url}/image`).then((res) => res.arrayBuffer())).rejects.toThrow()
+      await sleep(20)
+      expect(reads).to.equal(1)
+      expect(active).to.equal(0)
+    })
+
+    it('should cancel the underlying reader on early client cancellation', async () => {
+      const payload = Buffer.alloc(2 * 1024 * 1024, 0x61)
+      await setupChunked({ 'big.bin': payload }, 16 * 1024)
+      const port = ctx.std.server.port
+      await new Promise<void>((resolve, reject) => {
+        const req = http.get({ host: '127.0.0.1', port, path: '/big.bin' }, (res) => {
+          expect(res.statusCode).to.equal(200)
+          res.destroy()
+          req.destroy()
+          resolve()
+        })
+        req.on('error', (err: NodeJS.ErrnoException) => {
+          if (err.code === 'ECONNRESET') resolve()
+          else reject(err)
+        })
+      })
+      for (let i = 0; i < 20 && active > 0; i++) {
+        await sleep(10)
+      }
+      expect(reads).to.equal(1)
       expect(active).to.equal(0)
     })
   })

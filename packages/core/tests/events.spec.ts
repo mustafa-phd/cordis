@@ -1,5 +1,5 @@
 import { Context, EventEmitter, Events, Service, symbols } from '../src/index.ts'
-import { expect, describe, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { mock } from 'node:test'
 import { captureErrors, event, Filter, Session } from './utils.ts'
 
@@ -17,6 +17,7 @@ interface TickEvents {
   each(value: number): void
 }
 
+// oxlint-disable-next-line typescript/no-unsafe-declaration-merging
 class Ticker extends Service {
   items: number[] = []
   events: EventEmitter<TickEvents>
@@ -47,6 +48,7 @@ declare module '../src/index.ts' {
   }
 }
 
+// oxlint-disable-next-line typescript/no-unsafe-declaration-merging
 class Plain {
   events: EventEmitter<TickEvents>
 
@@ -144,7 +146,7 @@ describe('Events', () => {
       dispose()
       root.emit(name)
       expect(callback.mock.calls, name).to.have.length(1)
-      expect(Reflect.has(root[Context.events]['_hooks'], name), name).to.be.false
+      expect(Reflect.has(root[Context.events]['_hooks'], name), name).toBe(false)
     }
   })
 
@@ -154,9 +156,9 @@ describe('Events', () => {
     const second = root.on(event, () => {})
 
     first()
-    expect(Reflect.has(root[Context.events]['_hooks'], event)).to.be.true
+    expect(Reflect.has(root[Context.events]['_hooks'], event)).toBe(true)
     second()
-    expect(Reflect.has(root[Context.events]['_hooks'], event)).to.be.false
+    expect(Reflect.has(root[Context.events]['_hooks'], event)).toBe(false)
   })
 
   it('ctx.on()', async () => {
@@ -235,7 +237,7 @@ describe('Events', () => {
 
   it.each(['emit', 'emitAsync', 'bail', 'bailAsync'] as const)('%s skips listeners removed during dispatch', async (mode) => {
     const { root } = setup()
-    let dispose!: () => void
+    let dispose = () => {}
     root.on(event, () => { dispose() })
     const removed = mock.fn()
     dispose = root.on(event, removed)
@@ -260,8 +262,8 @@ describe('Events', () => {
 
   it('skips a listener disposed by an earlier component during dispatch', async () => {
     const { root } = setup()
-    let child!: ReturnType<Context['use']>
-    root.on(event, async () => { await child.dispose() })
+    let child: ReturnType<Context['use']> | undefined = undefined
+    root.on(event, async () => { await child!.dispose() })
     const removed = mock.fn()
     child = root.use((ctx: Context) => { ctx.on(event, removed) })
     await child
@@ -272,7 +274,7 @@ describe('Events', () => {
 
   it('cascade continues past a removed listener', () => {
     const { root } = setup()
-    let dispose!: () => void
+    let dispose = () => {}
     root.on('test/cascade', (value, next) => {
       dispose()
       return value + next()
@@ -348,7 +350,7 @@ describe('Events', () => {
     expect(error).to.be.instanceof(AggregateError)
     expect(error.message).to.equal('one or more listeners of event "custom-event" failed')
     expect(error.errors.map((e: Error) => e.message)).to.have.members(['test', 'async'])
-    expect(settled).to.be.true
+    expect(settled).toBe(true)
     dispose()
   })
 
@@ -607,8 +609,8 @@ describe('EventEmitter', () => {
       const root = new Context()
       await root.use(Ticker)
       expect(typeof root.ticker.on).to.equal('function')
-      expect('once' in root.ticker).to.be.false
-      expect('emit' in root.ticker).to.be.false
+      expect('once' in root.ticker).toBe(false)
+      expect('emit' in root.ticker).toBe(false)
     })
 
     it('rejects a method that the prototype already defines', () => {
@@ -801,7 +803,7 @@ describe('EventEmitter', () => {
   describe('prototype forwarding and lazy tracing', () => {
     it('defines core event methods on Context.prototype', () => {
       for (const method of ['on', 'once', 'emit', 'emitAsync', 'bail', 'bailAsync', 'cascade', 'parallel', 'serial', 'waterfall'] as const) {
-        expect(Object.hasOwn(Context.prototype, method), method).to.be.true
+        expect(Object.hasOwn(Context.prototype, method), method).toBe(true)
         expect(typeof Context.prototype[method], method).to.equal('function')
       }
     })
@@ -875,19 +877,19 @@ describe('EventEmitter', () => {
       await root.use((ctx) => { useSite = ctx })
 
       const shadowed = useSite.extend({ [symbols.shadow]: defSite })
-      expect(Object.hasOwn(shadowed, symbols.shadow)).to.be.true
+      expect(Object.hasOwn(shadowed, symbols.shadow)).toBe(true)
 
       let receivedArg: any
-      let receivedThis: any
+      const receivedThis: any[] = []
       root.on('trace/shadow' as any, function (this: any, ctx: any) {
-        receivedThis = this
+        receivedThis.push(this)
         receivedArg = ctx
       })
 
       ;(root as any).emit(shadowed, 'trace/shadow', shadowed)
       expect(receivedArg).to.equal(useSite)
-      expect(receivedThis).to.equal(useSite)
-      expect(Object.hasOwn(receivedArg, symbols.shadow)).to.be.false
+      expect(receivedThis).to.deep.equal([useSite])
+      expect(Object.hasOwn(receivedArg, symbols.shadow)).toBe(false)
     })
 
     it('traces arguments during EventEmitter.Options.register replay for on() and once()', async () => {
@@ -992,9 +994,7 @@ describe('EventEmitter', () => {
       }
 
       const OrigProxy = globalThis.Proxy
-      const origMap = Array.prototype.map
       let proxyCount = 0
-      let mapCount = 0
 
       globalThis.Proxy = new OrigProxy(OrigProxy, {
         construct(target, args, newTarget) {
@@ -1002,10 +1002,7 @@ describe('EventEmitter', () => {
           return Reflect.construct(target, args, newTarget)
         },
       })
-      Array.prototype.map = (function (this: any[], ...args: any[]) {
-        mapCount++
-        return origMap.apply(this, args as any)
-      }) as typeof Array.prototype.map
+      const mapSpy = vi.spyOn(Array.prototype, 'map')
 
       try {
         ;(root as any).emit('empty-untracked')
@@ -1014,12 +1011,12 @@ describe('EventEmitter', () => {
         ;(root as any).cascade('empty-cascade', 1, () => 42)
       } finally {
         globalThis.Proxy = OrigProxy
-        Array.prototype.map = origMap
+        mapSpy.mockRestore()
       }
 
       expect(sum).to.equal(60)
       expect(proxyCount).to.equal(0)
-      expect(mapCount).to.equal(0)
+      expect(mapSpy).not.toHaveBeenCalled()
     })
   })
 })
