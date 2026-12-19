@@ -3,7 +3,7 @@ import { StandardSchemaV1 } from '@standard-schema/spec'
 import { Context } from './context.ts'
 import { EventEmitter } from './events.ts'
 import { Fiber, FiberState } from './fiber.ts'
-import { buildStack, isObject, symbols, withProps } from './utils.ts'
+import { buildStack, getTraceable, isObject, isTraceable, symbols, withProps } from './utils.ts'
 
 function isApplicable(object: Component) {
   return object && typeof object === 'object' && typeof object.apply === 'function'
@@ -232,11 +232,16 @@ export class ComponentRegistry {
   // which would report a failure of a listener as another `error` event.
   /** @internal */
   _reportError(fiber: Fiber, error: unknown) {
-    const [, hooks] = this._events['_resolve'](['error'])
+    const hooks = this._events['_hooks']['error']
+    if (!hooks) return
+    const fiberTraceable = isTraceable(fiber)
+    const errorTraceable = isTraceable(error)
     for (const hook of hooks) {
       if (hook.removed) continue
       try {
-        const result: unknown = hook.callback(fiber, error)
+        const tracedFiber = fiberTraceable ? getTraceable(hook.ctx, fiber) : fiber
+        const tracedError = errorTraceable ? getTraceable(hook.ctx, error) : error
+        const result: unknown = hook.callback(tracedFiber, tracedError)
         if (isObject(result)) Promise.resolve(result).catch(() => {})
       } catch {}
     }

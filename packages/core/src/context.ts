@@ -1,8 +1,8 @@
-import { Dict } from 'cosmokit'
-import { EventEmitter, Events, forwardInternal } from './events.ts'
+import { defineProperty, Dict } from 'cosmokit'
+import { EventEmitter, EventOptions, Events, forwardInternal } from './events.ts'
 import { ServiceRegistry } from './reflect.ts'
 import { ComponentRegistry, InjectKey } from './component.ts'
-import { getTraceable, symbols } from './utils.ts'
+import { getTraceable, getUseSite, symbols } from './utils.ts'
 import { Fiber } from './fiber.ts'
 
 /**
@@ -82,6 +82,41 @@ export class Context {
   static {
     Context.is[Symbol.toPrimitive] = () => Symbol.for('cordis.is')
     Context.prototype[Context.is as any] = true
+
+    const getEvents = (ctx: Context): EventEmitter<Events> => {
+      return ((ctx as any)[symbols.original] ?? ctx)[symbols.events]
+    }
+
+    defineProperty(Context.prototype, 'on', function on(this: Context, name: keyof any, listener: any, options?: EventOptions) {
+      return getEvents(this)._on(getUseSite(this), name, listener, options)
+    })
+    defineProperty(Context.prototype, 'once', function once(this: Context, name: keyof any, listener: any, options?: EventOptions) {
+      return getEvents(this)._once(getUseSite(this), name, listener, options)
+    })
+    defineProperty(Context.prototype, 'emit', function emit(this: Context) {
+      return getEvents(this)._emit(arguments)
+    })
+    defineProperty(Context.prototype, 'emitAsync', function emitAsync(this: Context) {
+      return getEvents(this)._emitAsync(arguments)
+    })
+    defineProperty(Context.prototype, 'bail', function bail(this: Context) {
+      return getEvents(this)._bail(arguments)
+    })
+    defineProperty(Context.prototype, 'bailAsync', function bailAsync(this: Context) {
+      return getEvents(this)._bailAsync(arguments)
+    })
+    defineProperty(Context.prototype, 'cascade', function cascade(this: Context) {
+      return getEvents(this)._cascade(arguments)
+    })
+    defineProperty(Context.prototype, 'parallel', function parallel(this: Context) {
+      return getEvents(this)._emitAsync(arguments)
+    })
+    defineProperty(Context.prototype, 'serial', function serial(this: Context) {
+      return getEvents(this)._bailAsync(arguments)
+    })
+    defineProperty(Context.prototype, 'waterfall', function waterfall(this: Context) {
+      return getEvents(this)._cascade(arguments)
+    })
   }
 
   /** Create a root context. */
