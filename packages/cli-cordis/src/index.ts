@@ -1,4 +1,4 @@
-import { fork } from 'node:child_process'
+import { ChildProcess, fork } from 'node:child_process'
 import { createRequire } from 'node:module'
 import os from 'node:os'
 import { extname, resolve } from 'node:path'
@@ -76,7 +76,14 @@ const CliCordis = Component.define({
 
 export default CliCordis
 
-function createWorker(config: Config) {
+export interface SuperviseOptions {
+  /** Called instead of `process.exit()` when supervision stops. */
+  onExit?: (code: number | null, signal: NodeJS.Signals | null) => void
+  /** Called whenever a fresh worker process is spawned after a restartable exit. */
+  onRestart?: (child: ChildProcess) => void
+}
+
+export function createWorker(config: Config, options: SuperviseOptions = {}): ChildProcess {
   let timer: NodeJS.Timeout | undefined
   let started = false
   let exiting = false
@@ -138,9 +145,16 @@ function createWorker(config: Config) {
   child.on('exit', (code, signal) => {
     clearHeartbeatTimer()
     if (shouldExit(code, signal)) {
-      process.exit(resolveExitCode(code, signal))
+      if (options.onExit) {
+        options.onExit(code, signal)
+      } else {
+        process.exit(resolveExitCode(code, signal))
+      }
       return
     }
-    createWorker(config)
+    const next = createWorker(config, options)
+    options.onRestart?.(next)
   })
+
+  return child
 }
