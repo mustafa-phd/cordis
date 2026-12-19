@@ -19,49 +19,45 @@ const JsExpr: ScalarTag = {
 }
 
 // an alias of an anchored node resolves to what `onCreate` receives, so it receives the wrapper
-class RawSeq extends YAMLSeq {
-  toJSON(_?: unknown, ctx?: any): any {
-    const result: any = {}
-    ctx?.onCreate?.(result)
-    result.__rawValue = super.toJSON(_, ctx)
-    return result
+function createRawCollectionTag(
+  collection: CollectionTag['collection'],
+  Base: typeof YAMLSeq | typeof YAMLMap,
+  identify: (value: unknown) => boolean,
+): CollectionTag {
+  class RawCollection extends (Base as typeof YAMLSeq) {
+    toJSON(_?: unknown, ctx?: any): any {
+      const result: any = {}
+      ctx?.onCreate?.(result)
+      result.__rawValue = super.toJSON(_, ctx)
+      return result
+    }
+  }
+
+  return {
+    tag: RAW,
+    collection,
+    default: false,
+    nodeClass: RawCollection,
+    identify,
+    createNode: (schema: Schema, value: any, ctx: any) => {
+      const node = Base.from(schema, value.__rawValue, ctx)
+      return Object.assign(new RawCollection(schema), node, { tag: RAW })
+    },
+    resolve: (node: any) => Object.assign(new RawCollection(), node),
   }
 }
 
-class RawMap extends YAMLMap {
-  toJSON(_?: unknown, ctx?: any): any {
-    const result: any = {}
-    ctx?.onCreate?.(result)
-    result.__rawValue = super.toJSON(_, ctx)
-    return result
-  }
-}
+const RawSeqTag = createRawCollectionTag(
+  'seq',
+  YAMLSeq,
+  value => isRawValue(value) && Array.isArray(value.__rawValue),
+)
 
-const RawSeqTag: CollectionTag = {
-  tag: RAW,
-  collection: 'seq',
-  default: false,
-  nodeClass: RawSeq,
-  identify: value => isRawValue(value) && Array.isArray(value.__rawValue),
-  createNode: (schema: Schema, value: any, ctx: any) => {
-    const node = YAMLSeq.from(schema, value.__rawValue, ctx)
-    return Object.assign(new RawSeq(schema), node, { tag: RAW })
-  },
-  resolve: (seq: any) => Object.assign(new RawSeq(), seq),
-}
-
-const RawMapTag: CollectionTag = {
-  tag: RAW,
-  collection: 'map',
-  default: false,
-  nodeClass: RawMap,
-  identify: value => isRawValue(value) && !!value.__rawValue && typeof value.__rawValue === 'object' && !Array.isArray(value.__rawValue),
-  createNode: (schema: Schema, value: any, ctx: any) => {
-    const node = YAMLMap.from(schema, value.__rawValue, ctx)
-    return Object.assign(new RawMap(schema), node, { tag: RAW })
-  },
-  resolve: (map: any) => Object.assign(new RawMap(), map),
-}
+const RawMapTag = createRawCollectionTag(
+  'map',
+  YAMLMap,
+  value => isRawValue(value) && !!value.__rawValue && typeof value.__rawValue === 'object' && !Array.isArray(value.__rawValue),
+)
 
 const RawScalarTag: ScalarTag = {
   tag: RAW,
