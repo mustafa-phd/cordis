@@ -3,39 +3,11 @@ import { readdir, readlink } from 'node:fs/promises'
 import { posix, resolve } from 'node:path'
 import { createLocator, readText } from '../files.ts'
 import { InstallState, nameOf, PackageState, splitName } from '../state.ts'
-
-/**
- * A string of a yarn classic lockfile. Yarn quotes a string that does not
- * start with a letter or that contains whitespace, a comma, a colon, a quote,
- * a bracket or a backslash with `JSON.stringify()`, so that an unquoted string
- * starts with a letter and contains none of them.
- */
-const LOCKFILE_STRING = /"(?:[^"\\]|\\.)*"|[^\s",:[\]\\]+/g
-
-function unquote(value: string) {
-  if (!value.startsWith('"')) return value
-  try {
-    return JSON.parse(value) as string
-  } catch {
-    // a pattern that cannot be read is not found, so that its version is unknown
-    return value
-  }
-}
+import { requirePackageManagerWasm } from '../wasm.ts'
 
 /** the version of each pattern of `yarn.lock` */
 function parseLockVersions(text: string) {
-  const versions = new Map<string, string>()
-  let patterns: string[] = []
-  for (const line of text.split(/\r?\n/)) {
-    if (!line.trim() || line.startsWith('#')) continue
-    if (!/^\s/.test(line)) {
-      patterns = (line.match(LOCKFILE_STRING) ?? []).map(unquote)
-      continue
-    }
-    const capture = /^ {2}version (.+)$/.exec(line)
-    if (capture) for (const pattern of patterns) versions.set(pattern, unquote(capture[1].trim()))
-  }
-  return versions
+  return new Map(Object.entries(requirePackageManagerWasm().parse_lock_versions_wasm(text)))
 }
 
 /** the fields of `node_modules/.yarn-integrity` that the reader uses */
