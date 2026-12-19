@@ -1,0 +1,135 @@
+//! Yarn Classic (`yarn.lock` v1) pattern-to-version parser.
+
+use std::collections::BTreeMap;
+
+fn unquote(value: &str) -> String {
+    if !value.starts_with('"') {
+        return value.to_string();
+    }
+    serde_json::from_str::<String>(value).unwrap_or_else(|_| value.to_string())
+}
+
+/// Extracts all tokens matching `/"(?:[^"\\]|\\.)*"|[^\s",:[\]\\]+/g`.
+fn match_lockfile_strings(line: &str) -> Vec<&str> {
+    let mut tokens = Vec::new();
+    let bytes = line.as_bytes();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let ch = line[i..].chars().next().unwrap();
+        if ch == '"' {
+            let start = i;
+            i += 1;
+            let mut closed = false;
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'\\' => {
+                        i += 1;
+                        if i < bytes.len() {
+                            let escaped = line[i..].chars().next().unwrap();
+                            i += escaped.len_utf8();
+                        }
+                    }
+                    b'"' => {
+                        i += 1;
+                        closed = true;
+                        break;
+                    }
+                    _ => {
+                        let c = line[i..].chars().next().unwrap();
+                        i += c.len_utf8();
+                    }
+                }
+            }
+            if closed {
+                tokens.push(&line[start..i]);
+            } else {
+                // Unterminated quote: match nothing for the opening `"` and advance past it
+                i = start + 1;
+            }
+        } else if ch.is_whitespace() || matches!(ch, ',' | ':' | '[' | ']' | '\\') {
+            i += ch.len_utf8();
+        } else {
+            let start = i;
+            while i < bytes.len() {
+                let c = line[i..].chars().next().unwrap();
+                if c.is_whitespace() || matches!(c, '"' | ',' | ':' | '[' | ']' | '\\') {
+                    break;
+                }
+                i += c.len_utf8();
+            }
+            tokens.push(&line[start..i]);
+        }
+    }
+
+    tokens
+}
+
+/// Returns the version of each pattern in a Yarn Classic `yarn.lock`.
+pub fn parse_lock_versions(text: &str) -> BTreeMap<String, String> {
+    let mut versions = BTreeMap::new();
+    let mut patterns: Vec<String> = Vec::new();
+
+    for line in text.split('\n') {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if line.trim().is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let starts_with_ws = line.chars().next().is_some_and(char::is_whitespace);
+        if !starts_with_ws {
+            patterns = match_lockfile_strings(line)
+                .into_iter()
+                .map(unquote)
+                .collect();
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("  version ") {
+            if !rest.is_empty() {
+                let version = unquote(rest.trim());
+                for pattern in &patterns {
+                    versions.insert(pattern.clone(), version.clone());
+                }
+            }
+        }
+    }
+
+    versions
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_quoted_and_unquoted_patterns_and_versions() {
+        let lock = [
+            "# yarn lockfile v1",
+            "",
+            "\"alpha@https://example.com/alpha,one.tgz\", \"alpha@~1.0.0\":",
+            "  version \"1.0.0\"",
+            "  resolved \"https://example.com/alpha,one.tgz#sha1-a\"",
+            "",
+            "beta@^2.0.0:",
+            "  version \"2.0.0\"",
+            "  resolved \"https://registry.example/beta/-/beta-2.0.0.tgz#sha1-b\"",
+            "",
+        ]
+        .join("\r\n");
+
+        let versions = parse_lock_versions(&lock);
+        assert_eq!(
+            versions.get("alpha@https://example.com/alpha,one.tgz"),
+            Some(&"1.0.0".to_string())
+        );
+        assert_eq!(versions.get("alpha@~1.0.0"), Some(&"1.0.0".to_string()));
+        assert_eq!(versions.get("beta@^2.0.0"), Some(&"2.0.0".to_string()));
+        assert_eq!(versions.len(), 3);
+    }
+
+    #[test]
+    fn handles_unquoted_version_and_invalid_json_quote() {
+        let lock = "\"bad\\escape\":\n  version 1.2.3\n";
+        let versions = parse_lock_versions(lock);
+        assert_eq!(versions.get("\"bad\\escape\""), Some(&"1.2.3".to_string()));
+    }
+}

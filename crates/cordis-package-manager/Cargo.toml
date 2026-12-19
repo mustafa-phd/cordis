@@ -1,0 +1,19 @@
+[package]
+name = "cordis-package-manager"
+description = "Pure-logic Rust + WASM core for @cordisjs/package-manager (semver comparison, manifest editing and formatting, pnpm path escaping and SHA-256 hashing, state diffing, and yarn classic lockfile parsing)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
+sha2 = "0.10"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+serde-wasm-bindgen = { workspace = true }
+wasm-bindgen = { workspace = true }

@@ -1,4 +1,5 @@
 import { relative, resolve, sep } from 'node:path'
+import { RawPackageChange, requirePackageManagerWasm } from './wasm.ts'
 
 /** A package installed at a location. */
 export interface PackageState {
@@ -35,15 +36,12 @@ export type InstallState = Map<string, PackageState>
 
 /** Split a specifier `<name>@<rest>`, whose name may be scoped. */
 export function splitName(spec: string): [string, string] {
-  const index = spec.indexOf('@', spec.startsWith('@') ? 1 : 0)
-  if (index <= 0) return [spec, '']
-  return [spec.slice(0, index), spec.slice(index + 1)]
+  return requirePackageManagerWasm().split_name_wasm(spec)
 }
 
 /** the dependency name of a location, i.e. the path below its last `node_modules` folder */
 export function nameOf(location: string) {
-  const index = location.lastIndexOf('node_modules/')
-  return index < 0 ? location : location.slice(index + 'node_modules/'.length)
+  return requirePackageManagerWasm().name_of_wasm(location)
 }
 
 /** The package that a location resolves to in an isolated layout. */
@@ -95,25 +93,19 @@ export interface StateDiff {
 }
 
 export function diffState(root: string, before: InstallState, after: InstallState): StateDiff {
-  const diff: StateDiff = { added: [], removed: [], updated: [] }
-  const locations = [...new Set([...before.keys(), ...after.keys()])].sort()
-  for (const location of locations) {
-    const change: PackageChange = {
-      name: nameOf(location),
-      path: resolve(root, location),
-      before: before.get(location),
-      after: after.get(location),
-    }
-    if (!change.before) {
-      diff.added.push(change)
-    } else if (!change.after) {
-      diff.removed.push(change)
-    } else if (change.after.local || change.before.resolution !== change.after.resolution) {
-      diff.updated.push(change)
-    } else if (change.before.realpath !== change.after.realpath) {
-      // the same content at another real directory, e.g. below a replaced link
-      diff.updated.push(change)
-    }
+  const raw = requirePackageManagerWasm().diff_state_wasm({
+    before: [...before.entries()],
+    after: [...after.entries()],
+  })
+  const toChange = (entry: RawPackageChange): PackageChange => ({
+    name: entry.name,
+    path: resolve(root, entry.location),
+    before: entry.before,
+    after: entry.after,
+  })
+  return {
+    added: raw.added.map(toChange),
+    removed: raw.removed.map(toChange),
+    updated: raw.updated.map(toChange),
   }
-  return diff
 }
