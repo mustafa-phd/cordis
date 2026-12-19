@@ -1,7 +1,10 @@
 import { describe, expect, it } from 'vitest'
 import { mock } from 'node:test'
-import { types } from 'node:util'
 import { Context, FiberState, Service, symbols } from '../src/index.ts'
+
+function isNativeError(error: unknown): error is Error {
+  return error instanceof Error && Object.prototype.toString.call(error) === '[object Error]'
+}
 
 describe('Reflect', () => {
   it('Context.is()', () => {
@@ -76,7 +79,7 @@ describe('Reflect', () => {
         ['setBar', setBar],
       ] as const) {
         const error = capture(() => callback(ctx))
-        expect(types.isNativeError(error)).to.equal(true)
+        expect(isNativeError(error)).toBe(true)
         expect(error.stack!.split('\n')[1]).to.match(new RegExp(`^\\s+at ${name} `))
       }
     })
@@ -88,7 +91,7 @@ describe('Reflect', () => {
     }
 
     const error = capture(getFoo)
-    expect(types.isNativeError(error)).to.equal(true)
+    expect(isNativeError(error)).toBe(true)
     expect(error.message).to.equal('cannot get required service "foo" in inactive context')
     expect(error.stack!.split('\n')[1]).to.match(/^\s+at getFoo /)
   })
@@ -219,7 +222,7 @@ describe('Reflect', () => {
     } catch (error) {
       caught = error as Error
     }
-    expect(types.isNativeError(caught)).to.equal(true)
+    expect(isNativeError(caught)).toBe(true)
     expect(caught!.message).to.equal('cannot get property "bar" without inject')
     expect(caught!.stack!.split('\n')[1]).to.match(/^\s+at readBar /)
 
