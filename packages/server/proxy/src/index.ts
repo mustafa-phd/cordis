@@ -232,8 +232,7 @@ const Proxy = Component.define({
 
       // Both sockets have opened, so forwarding never calls send() on a connecting socket.
       downstream.addEventListener('message', ({ data }) => {
-        // With binaryType set to 'arraybuffer', ws delivers strings or ArrayBuffers.
-        upstream.send(data as string | ArrayBuffer)
+        upstream.send(data)
       })
 
       downstream.addEventListener('close', ({ code, reason }) => {
