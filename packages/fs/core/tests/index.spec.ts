@@ -493,6 +493,25 @@ describe('Fs', () => {
       expect(await code(ctx.std.fs.readlink('mem://link'))).to.equal('NotSupported')
     })
 
+    it('resolves `realpath()` through the provider when implemented and falls back to the resolved URL otherwise', async () => {
+      const ctx = await setup('mem://bucket/dir/')
+      expect(await code(ctx.std.fs.realpath('link'))).to.equal('NoProvider')
+
+      const disposeFallback = ctx.std.fs.mount('mem:', {})
+      expect((await ctx.std.fs.realpath('link')).href).to.equal('mem://bucket/dir/link')
+      await disposeFallback()
+
+      const calls: string[] = []
+      ctx.std.fs.mount('mem:', {
+        async realpath(url) {
+          calls.push(url.href)
+          return { url: new URL('mem://real/target.txt') }
+        },
+      })
+      expect((await ctx.std.fs.realpath('link')).href).to.equal('mem://real/target.txt')
+      expect(calls).to.deep.equal(['mem://bucket/dir/link'])
+    })
+
     it('resolves `exists()` to `false` only for `NotFound` and `NotADirectory`', async () => {
       const ctx = await setup()
       ctx.std.fs.mount('mem:', {
