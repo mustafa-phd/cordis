@@ -3,24 +3,23 @@ import { defineConfig } from 'oxlint'
 export default defineConfig({
   plugins: ['typescript', 'import', 'node', 'promise'],
   categories: {
-    correctness: 'off',
+    correctness: 'error',
   },
   env: {
     node: true,
     es2024: true,
   },
-  ignorePatterns: ['**/tests/**', '**/*.js', '**/*.mjs'],
   rules: {
     'no-alert': 'error',
     'no-console': 'error',
     'no-debugger': 'error',
-    'sort-imports': ['warn', { ignoreCase: true, ignoreDeclarationSort: true, ignoreMemberSort: false, allowSeparatedGroups: false }],
+    'sort-imports': ['error', { ignoreCase: true, ignoreDeclarationSort: true, ignoreMemberSort: false, allowSeparatedGroups: false }],
     'typescript/array-type': 'error',
     'default-param-last': 'error',
     'no-unused-vars': ['error', { args: 'none', caughtErrors: 'none' }],
     'no-dupe-class-members': 'error',
-    'no-var': 'warn',
-    'object-shorthand': ['warn', 'properties'],
+    'no-var': 'error',
+    'object-shorthand': ['error', 'properties'],
     'accessor-pairs': ['error', { setWithoutGet: true, enforceForClassMembers: true, getWithoutSet: false }],
     'constructor-super': 'error',
     curly: ['error', 'multi-line'],
@@ -110,6 +109,12 @@ export default defineConfig({
   overrides: [
     {
       files: ['packages/create/**'],
+      rules: {
+        'no-console': 'off',
+      },
+    },
+    {
+      files: ['.github/scripts/**', 'scripts/**'],
       rules: {
         'no-console': 'off',
       },

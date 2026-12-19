@@ -210,24 +210,23 @@ export class Spec {
     isolate.spec = this._specRealm
     this.ctx = ctx.extend({ [Context.isolate]: isolate })
 
-    const self = this
     // The disposers of an effect iterator are drained serially in reverse order,
     // so the `spec` service is withdrawn after the inner fiber has unloaded.
-    ctx.effect(function* () {
-      yield self.ctx[Context.services].provide('spec', self)
+    ctx.effect(function* (this: Spec) {
+      yield this.ctx[Context.services].provide('spec', this)
       // on the context of the spec fiber, so that `fiber.ctx[Spec.key]` reads it
-      ctx[Spec.key] = self
+      ctx[Spec.key] = this
       // before the first evaluation, whose errors the host may locate
-      callHost(host, host.attach, self)
+      callHost(host, host.attach, this)
       yield () => {
-        if (ctx[Spec.key] === self) delete ctx[Spec.key]
-        self._failure = undefined
-        self._stop()
-        const task = self._innerFiber?.settle().then(noop) ?? Promise.resolve()
-        callHost(host, host.detach, self, task)
+        if (ctx[Spec.key] === this) delete ctx[Spec.key]
+        this._failure = undefined
+        this._stop()
+        const task = this._innerFiber?.settle().then(noop) ?? Promise.resolve()
+        callHost(host, host.detach, this, task)
         return task
       }
-    }, 'spec')
+    }.bind(this), 'spec')
 
     ctx.fiber.on('update', (next: SpecConfig) => {
       this._update(next)

@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from 'vitest'
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Context } from 'cordis'
 import { Cli, CliSyntaxError, Command, Input } from '@cordisjs/cli'
 
@@ -17,20 +17,20 @@ describe('CLI Service', () => {
 
     it('should have text type (greedy)', () => {
       const type = ctx.std.cli['_builtin']['text']!
-      expect(type.greedy).to.be.true
+      expect(type.greedy).toBe(true)
       expect(type.parse('hello world')).to.equal('hello world')
     })
 
     it('should have boolean type', () => {
       const type = ctx.std.cli['_builtin']['boolean']!
-      expect(type.parse('')).to.be.true
+      expect(type.parse('')).toBe(true)
     })
 
     it('should have number type', () => {
       const type = ctx.std.cli['_builtin']['number']!
       expect(type.parse('42')).to.equal(42)
       expect(type.parse('-3.14')).to.equal(-3.14)
-      expect(type.numeric).to.be.true
+      expect(type.numeric).toBe(true)
       expect(() => type.parse('abc')).to.throw()
     })
 
@@ -79,7 +79,7 @@ describe('CLI Service', () => {
       expect(ctx.std.cli['_builtin']['string']!.parse('hello')).to.equal('HELLO')
       dispose()
       // after dispose, string type should be removed
-      expect(ctx.std.cli['_builtin']['string']).to.be.undefined
+      expect(ctx.std.cli['_builtin']['string']).toBeUndefined()
     })
   })
 
@@ -115,13 +115,13 @@ describe('CLI Service', () => {
 describe('Command Registration', () => {
   it('should register a command', () => {
     const cmd = ctx.std.cli.command('test-reg-1')
-    expect(ctx.std.cli['_aliases']['test-reg-1']).to.exist
+    expect(ctx.std.cli['_aliases']['test-reg-1']).toBeDefined()
     cmd.dispose()
   })
 
   it('should hyphenate command name', () => {
     const cmd = ctx.std.cli.command('fooBar')
-    expect(ctx.std.cli['_aliases']['foo-bar']).to.exist
+    expect(ctx.std.cli['_aliases']['foo-bar']).toBeDefined()
     cmd.dispose()
   })
 
@@ -129,23 +129,23 @@ describe('Command Registration', () => {
     const cmd = ctx.std.cli.command('greet <name> [greeting]')
     expect(cmd['_arguments']).to.have.length(2)
     expect(cmd['_arguments'][0].name).to.equal('name')
-    expect(cmd['_arguments'][0].required).to.be.true
+    expect(cmd['_arguments'][0].required).toBe(true)
     expect(cmd['_arguments'][1].name).to.equal('greeting')
-    expect(cmd['_arguments'][1].required).to.be.false
+    expect(cmd['_arguments'][1].required).toBe(false)
     cmd.dispose()
   })
 
   it('should register variadic arguments', () => {
     const cmd = ctx.std.cli.command('echo [...messages]')
     expect(cmd['_arguments']).to.have.length(1)
-    expect(cmd['_arguments'][0].variadic).to.be.true
+    expect(cmd['_arguments'][0].variadic).toBe(true)
     cmd.dispose()
   })
 
   it('should register typed arguments', () => {
     const cmd = ctx.std.cli.command('add <a:number> <b:number>')
     expect(cmd['_arguments']).to.have.length(2)
-    expect(cmd['_arguments'][0].numeric).to.be.true
+    expect(cmd['_arguments'][0].numeric).toBe(true)
     cmd.dispose()
   })
 })
@@ -163,27 +163,27 @@ describe('Command Options', () => {
 
   it('should register boolean option', () => {
     cmd.option('-v, --verbose')
-    expect(cmd['_optionDict']['verbose']).to.exist
-    expect(cmd['_optionDict']['v']).to.exist
+    expect(cmd['_optionDict']['verbose']).toBeDefined()
+    expect(cmd['_optionDict']['v']).toBeDefined()
   })
 
   it('should register option with argument', () => {
     cmd.option('-o, --output <path>')
     const opt = cmd['_optionDict']['output']!
-    expect(opt.param).to.exist
+    expect(opt.param).toBeDefined()
     expect(opt.param!.name).to.equal('path')
   })
 
   it('should register typed option', () => {
     cmd.option('-n, --count <n:number>')
     const opt = cmd['_optionDict']['count']!
-    expect(opt.param!.numeric).to.be.true
+    expect(opt.param!.numeric).toBe(true)
   })
 
   it('should register option with explicit type', () => {
     cmd.option('-p, --port <port>', { type: 'number' })
     const opt = cmd['_optionDict']['port']!
-    expect(opt.param!.numeric).to.be.true
+    expect(opt.param!.numeric).toBe(true)
   })
 
   it('should reject duplicate options', () => {
@@ -266,7 +266,7 @@ describe('Command Parsing', () => {
       cmd.option('--verbose')
       const input = new Input.String('--verbose')
       const { options } = cmd.parse(input)
-      expect(options['verbose']).to.be.true
+      expect(options['verbose']).toBe(true)
       cmd.dispose()
     })
 
@@ -275,7 +275,7 @@ describe('Command Parsing', () => {
       cmd.option('-v, --verbose')
       const input = new Input.String('-v')
       const { options } = cmd.parse(input)
-      expect(options['verbose']).to.be.true
+      expect(options['verbose']).toBe(true)
       cmd.dispose()
     })
 
@@ -321,7 +321,7 @@ describe('Command Parsing', () => {
       cmd.option('-b, --beta <val:number>')
       const input = new Input.String('-ab 42')
       const { options } = cmd.parse(input)
-      expect(options['alpha']).to.be.true
+      expect(options['alpha']).toBe(true)
       expect(options['beta']).to.equal(42)
       cmd.dispose()
     })
@@ -332,7 +332,7 @@ describe('Command Parsing', () => {
       cmd.option('-b, --beta <val:number>')
       const input = new Input.String('-ab=42')
       const { options } = cmd.parse(input)
-      expect(options['alpha']).to.be.true
+      expect(options['alpha']).toBe(true)
       expect(options['beta']).to.equal(42)
       cmd.dispose()
     })
@@ -391,7 +391,7 @@ describe('Command Parsing', () => {
       cmd.option('-d, --daemon')
       const input = new Input.String('--no-daemon')
       const { options } = cmd.parse(input)
-      expect(options['daemon']).to.be.undefined
+      expect(options['daemon']).toBeUndefined()
       cmd.dispose()
     })
 
@@ -400,7 +400,7 @@ describe('Command Parsing', () => {
       cmd.option('-d, --daemon', { default: true })
       const input = new Input.String('--no-daemon')
       const { options } = cmd.parse(input)
-      expect(options['daemon']).to.be.undefined
+      expect(options['daemon']).toBeUndefined()
       cmd.dispose()
     })
 
@@ -409,7 +409,7 @@ describe('Command Parsing', () => {
       cmd.option('--auto-restart')
       const input = new Input.String('--no-auto-restart')
       const { options } = cmd.parse(input)
-      expect(options['autoRestart']).to.be.undefined
+      expect(options['autoRestart']).toBeUndefined()
       cmd.dispose()
     })
 
@@ -419,8 +419,8 @@ describe('Command Parsing', () => {
       cmd.option('--color')
       const input = new Input.String('--no-color')
       const { options } = cmd.parse(input)
-      expect(options['noColor']).to.be.true
-      expect(options['color']).to.be.undefined
+      expect(options['noColor']).toBe(true)
+      expect(options['color']).toBeUndefined()
       cmd.dispose()
     })
   })
@@ -432,7 +432,7 @@ describe('Command Parsing', () => {
       const input = new Input.String('foo.txt -v')
       const { args, options } = cmd.parse(input)
       expect(args).to.deep.equal(['foo.txt'])
-      expect(options['verbose']).to.be.true
+      expect(options['verbose']).toBe(true)
       cmd.dispose()
     })
 
@@ -442,7 +442,7 @@ describe('Command Parsing', () => {
       const input = new Input.String('-v foo.txt')
       const { args, options } = cmd.parse(input)
       expect(args).to.deep.equal(['foo.txt'])
-      expect(options['verbose']).to.be.true
+      expect(options['verbose']).toBe(true)
       cmd.dispose()
     })
 
@@ -460,8 +460,8 @@ describe('Command Aliases', () => {
   it('should register aliases', () => {
     const cmd = ctx.std.cli.command('install-test')
     cmd.alias('i-test', {})
-    expect(ctx.std.cli['_aliases']['i-test']).to.exist
-    expect(ctx.std.cli['_aliases']['install-test']).to.exist
+    expect(ctx.std.cli['_aliases']['i-test']).toBeDefined()
+    expect(ctx.std.cli['_aliases']['install-test']).toBeDefined()
     cmd.dispose()
   })
 
@@ -475,18 +475,18 @@ describe('Command Aliases', () => {
   it('dot-prefixed aliases should not register globally', () => {
     const cmd = ctx.std.cli.command('alias-test-3')
     cmd.alias('.hidden', {})
-    expect(ctx.std.cli['_aliases']['.hidden']).to.be.undefined
-    expect(cmd['_aliases']['.hidden']).to.exist
+    expect(ctx.std.cli['_aliases']['.hidden']).toBeUndefined()
+    expect(cmd['_aliases']['.hidden']).toBeDefined()
     cmd.dispose()
   })
 
   it('should clean up aliases on dispose', () => {
     const cmd = ctx.std.cli.command('alias-test-4')
     cmd.alias('at4', {})
-    expect(ctx.std.cli['_aliases']['at4']).to.exist
+    expect(ctx.std.cli['_aliases']['at4']).toBeDefined()
     cmd.dispose()
-    expect(ctx.std.cli['_aliases']['at4']).to.be.undefined
-    expect(ctx.std.cli['_aliases']['alias-test-4']).to.be.undefined
+    expect(ctx.std.cli['_aliases']['at4']).toBeUndefined()
+    expect(ctx.std.cli['_aliases']['alias-test-4']).toBeUndefined()
   })
 })
 
@@ -535,14 +535,14 @@ describe('Command Execution', () => {
     const cmd = ctx.std.cli.command('exec-noop')
     const input = new Input.String('exec-noop')
     const result = await ctx.std.cli.execute(input)
-    expect(result).to.be.undefined
+    expect(result).toBeUndefined()
     cmd.dispose()
   })
 
   it('should support async actions', async () => {
     const cmd = ctx.std.cli.command('exec-async')
     cmd.action(async () => {
-      await new Promise(r => setTimeout(r, 10))
+      await new Promise(resolve => setTimeout(resolve, 10))
       return 'done'
     })
     const input = new Input.String('exec-async')
@@ -638,11 +638,11 @@ describe('Command Dispose', () => {
   it('should remove command and aliases on dispose', () => {
     const cmd = ctx.std.cli.command('dispose-1')
     cmd.alias('d1', {})
-    expect(ctx.std.cli['_aliases']['dispose-1']).to.exist
-    expect(ctx.std.cli['_aliases']['d1']).to.exist
+    expect(ctx.std.cli['_aliases']['dispose-1']).toBeDefined()
+    expect(ctx.std.cli['_aliases']['d1']).toBeDefined()
     cmd.dispose()
-    expect(ctx.std.cli['_aliases']['dispose-1']).to.be.undefined
-    expect(ctx.std.cli['_aliases']['d1']).to.be.undefined
+    expect(ctx.std.cli['_aliases']['dispose-1']).toBeUndefined()
+    expect(ctx.std.cli['_aliases']['d1']).toBeUndefined()
   })
 })
 

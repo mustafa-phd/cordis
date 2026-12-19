@@ -311,7 +311,7 @@ class Hmr extends Service {
     }
   }
 
-  async* [Service.init]() {
+  async [Service.init]() {
     // Collect host modules: framework modules reachable from the main entry.
     // process.argv[1] is undefined in REPL, node -e, and some packed binaries.
     // It may be a link, such as a bin shim, while module URLs are real paths.
@@ -354,13 +354,16 @@ class Hmr extends Service {
     if (current && current === this._current) {
       return Promise.reject(new Error('cannot start a transaction inside another transaction'))
     }
-    const task = this._queue.then(() => {
+    const task = (async () => {
+      await this._queue
       const id = Symbol('transaction')
       this._current = id
-      return this._storage.run(id, () => this._reconcile(callback)).finally(() => {
+      try {
+        return await this._storage.run(id, () => this._reconcile(callback))
+      } finally {
         this._current = undefined
-      })
-    })
+      }
+    })()
     // only the order matters, so the result is not kept alive
     this._queue = task.then(() => {}, () => {})
     return task

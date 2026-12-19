@@ -37,7 +37,7 @@ declare module 'cordis' {
 // it never got fixed so we have to do this
 const isArray = Array.isArray as (arg: any) => arg is readonly any[]
 
-const BRACKET_REGEXP = /<([^<>]+)>|\[([^\[\]]+)\]/g
+const BRACKET_REGEXP = /<([^<>]+)>|\[([^[\]]+)\]/g
 
 export interface Type<T = any> {
   name?: string
@@ -217,7 +217,7 @@ export class Cli extends Service {
   command(source: string, ...args: [CommandConfig?] | [string, CommandConfig?]) {
     const desc = typeof args[0] === 'string' ? args.shift() as string : ''
     const config = (args[0] || {}) as CommandConfig
-    const [path] = source.split(/(?=[\s<\[])/, 1)
+    const [path] = source.split(/(?=[\s<[])/, 1)
     source = source.slice(path.length).trimStart()
     const command = new Command(this.ctx, hyphenate(path), source, desc, config)
     command['_arguments'] = this.parseParams(source, 'argument')

@@ -520,7 +520,7 @@ describe('HttpError', () => {
         return new Response(null, { status: 401, statusText: 'Unauthorized' })
       }
       if (reqUrl.searchParams.get('mode') === 'timeout') {
-        return new Promise<Response>((_, reject) => {
+        return new Promise<Response>((_resolve, reject) => {
           init.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true })
         })
       }

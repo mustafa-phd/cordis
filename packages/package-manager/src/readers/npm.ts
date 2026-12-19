@@ -1,5 +1,5 @@
 import { resolve } from 'node:path'
-import { createLocator, createManifestReader, readText } from '../files.ts'
+import { createLocator, createManifestReader, mapConcurrent, readText } from '../files.ts'
 import { InstallState, nameOf, PackageState } from '../state.ts'
 
 /** an entry of `packages` in the hidden lockfile `node_modules/.package-lock.json` */
@@ -37,16 +37,27 @@ export async function readNpmState(root: string): Promise<InstallState> {
     return { resolution: `${own} ${outer.resolution}`, local: local || outer.local }
   }
 
-  for (const [location, entry] of Object.entries(packages)) {
-    if (!location.includes('node_modules/')) continue
+  const entries = Object.entries(packages).filter(([location]) => location.includes('node_modules/'))
+  const resolved = await mapConcurrent(entries, async ([location, entry]): Promise<[string, PackageState]> => {
     if (entry.link) {
       // the name is recorded by the target entry, if it differs from the directory name
-      const name = packages[entry.resolved!]?.name ?? await readName(resolve(root, entry.resolved!)) ?? nameOf(location)
-      state.set(location, { name, resolution: `link:${entry.resolved}`, local: true, realpath: await locate(location, true) })
-      continue
+      const targetName = packages[entry.resolved!]?.name
+      const [name, realpath] = await Promise.all([
+        targetName != null ? targetName : readName(resolve(root, entry.resolved!)),
+        locate(location, true),
+      ])
+      return [location, { name: name ?? nameOf(location), resolution: `link:${entry.resolved}`, local: true, realpath }]
     }
     const identity = identify(location)
-    state.set(location, { name: entry.name ?? nameOf(location), version: entry.version, ...identity, realpath: await locate(location, identity.local) })
+    return [location, {
+      name: entry.name ?? nameOf(location),
+      version: entry.version,
+      ...identity,
+      realpath: await locate(location, identity.local),
+    }]
+  })
+  for (const [location, pkg] of resolved) {
+    state.set(location, pkg)
   }
   return state
 }

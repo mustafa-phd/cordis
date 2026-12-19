@@ -6,9 +6,8 @@ import Logger from '@cordisjs/logger'
 import LoggerConsole from '@cordisjs/logger-console'
 import { cpSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
-import { expect, describe, it, beforeAll, afterAll, afterEach, beforeEach } from 'vitest'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import Hmr from '../src/index.ts'
 import { ModuleLoader } from '../src/runtime/index.ts'
 
 const testDir = dirname(fileURLToPath(import.meta.url))
@@ -163,7 +162,7 @@ describe('HMR', () => {
 
     afterAll(async () => {
       fiber?.dispose()
-      await new Promise(r => setTimeout(r, 200))
+      await new Promise(resolve => setTimeout(resolve, 200))
     })
 
     it('should keep a single nested entry when its host reloads too', async () => {
@@ -227,7 +226,7 @@ describe('HMR', () => {
 
     afterAll(async () => {
       fiber?.dispose()
-      await new Promise(r => setTimeout(r, 500))
+      await new Promise(resolve => setTimeout(resolve, 500))
     })
 
     it('should not start the new instance before the old one released', async () => {
@@ -278,7 +277,7 @@ describe('HMR', () => {
 
     afterAll(async () => {
       fiber?.dispose()
-      await new Promise(r => setTimeout(r, 200))
+      await new Promise(resolve => setTimeout(resolve, 200))
     })
 
     it('should rebuild every fiber, each keeping its own config', async () => {

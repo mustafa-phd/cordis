@@ -575,7 +575,7 @@ describe('Include source locations', () => {
 
       const [stack] = app.stacks()
       expect(stack).toMatch(/^SyntaxError: .+\n {4}at JSON\.parse \(<anonymous>\)\n/)
-      expect(stack).toMatch(new RegExp(`\n {4}at disabled \\(.+\\)\n {4}at a \\(.+\\)$`))
+      expect(stack).toMatch(/\n {4}at disabled \(.+\)\n {4}at a \(.+\)$/)
       expect(stack).toContain(`    at disabled (${app.at('parse(')})`)
       expect(stack).not.toContain('<cordis:')
     }, 10000)

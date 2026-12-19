@@ -18,10 +18,10 @@ describe('runtime utils', () => {
 
   describe('isBuiltin', () => {
     it('identifies node: URLs', () => {
-      expect(isBuiltin('node:fs')).to.be.true
-      expect(isBuiltin('node:path')).to.be.true
-      expect(isBuiltin('file:///tmp/index.mjs')).to.be.false
-      expect(isBuiltin('fs')).to.be.false
+      expect(isBuiltin('node:fs')).toBe(true)
+      expect(isBuiltin('node:path')).toBe(true)
+      expect(isBuiltin('file:///tmp/index.mjs')).toBe(false)
+      expect(isBuiltin('fs')).toBe(false)
     })
   })
 
@@ -32,14 +32,14 @@ describe('runtime utils', () => {
     })
 
     it('returns undefined for non-file URLs', () => {
-      expect(toPath('node:fs')).to.be.undefined
-      expect(toPath('data:text/javascript,export default 1')).to.be.undefined
+      expect(toPath('node:fs')).toBeUndefined()
+      expect(toPath('data:text/javascript,export default 1')).toBeUndefined()
     })
 
     it('returns undefined for malformed file URLs instead of throwing', () => {
-      expect(toPath('file://%ZZ')).to.be.undefined
-      expect(toPath('file:///foo%2Fbar')).to.be.undefined
-      expect(toPath('file://host/path')).to.be.undefined
+      expect(toPath('file://%ZZ')).toBeUndefined()
+      expect(toPath('file:///foo%2Fbar')).toBeUndefined()
+      expect(toPath('file://host/path')).toBeUndefined()
     })
   })
 
@@ -62,11 +62,11 @@ describe('runtime utils', () => {
     it('matches roots and nested paths along whole segments', () => {
       const root = join(dir, 'pkg')
       const roots = new Set([root])
-      expect(within(roots, root)).to.be.true
-      expect(within(roots, join(root, 'src', 'index.mjs'))).to.be.true
-      expect(within(roots, join(dir, 'pkg-other', 'index.mjs'))).to.be.false
-      expect(within(roots, dir)).to.be.false
-      expect(within(roots, undefined)).to.be.false
+      expect(within(roots, root)).toBe(true)
+      expect(within(roots, join(root, 'src', 'index.mjs'))).toBe(true)
+      expect(within(roots, join(dir, 'pkg-other', 'index.mjs'))).toBe(false)
+      expect(within(roots, dir)).toBe(false)
+      expect(within(roots, undefined)).toBe(false)
     })
   })
 })

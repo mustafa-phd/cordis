@@ -308,7 +308,7 @@ describe('Fs', () => {
 
     it('takes only absolute URLs as locations without a base URL', async () => {
       const { root } = await startWithoutCwd()
-      expect(root.std.fs.baseUrl).to.be.undefined
+      expect(root.std.fs.baseUrl).toBeUndefined()
       expect(root.std.fs.resolve('mem://bucket/a.txt').href).to.equal('mem://bucket/a.txt')
       for (const path of ['a.txt', ['a.txt']]) {
         expect(() => root.std.fs.resolve(path)).to.throw(FsError).with.property('code', 'InvalidPath')
@@ -441,7 +441,10 @@ describe('Fs', () => {
       await ctx.std.fs.remove('b.txt', { recursive: true })
       await ctx.std.fs.stat('a.txt')
       await ctx.std.fs.stat('a.txt', { follow: false })
-      for await (const _ of ctx.std.fs.readdir('.')) {}
+      const readdir = ctx.std.fs.readdir('.')[Symbol.asyncIterator]()
+      while (!(await readdir.next()).done) {
+        // drain readdir
+      }
       await ctx.std.fs.mkdir('sub')
       await ctx.std.fs.mkdir('sub', { recursive: true })
       await ctx.std.fs.symlink('../a.txt', 'link')
@@ -493,6 +496,25 @@ describe('Fs', () => {
       expect(await code(ctx.std.fs.readlink('mem://link'))).to.equal('NotSupported')
     })
 
+    it('resolves `realpath()` through the provider when implemented and falls back to the resolved URL otherwise', async () => {
+      const ctx = await setup('mem://bucket/dir/')
+      expect(await code(ctx.std.fs.realpath('link'))).to.equal('NoProvider')
+
+      const disposeFallback = ctx.std.fs.mount('mem:', {})
+      expect((await ctx.std.fs.realpath('link')).href).to.equal('mem://bucket/dir/link')
+      await disposeFallback()
+
+      const calls: string[] = []
+      ctx.std.fs.mount('mem:', {
+        async realpath(url) {
+          calls.push(url.href)
+          return { url: new URL('mem://real/target.txt') }
+        },
+      })
+      expect((await ctx.std.fs.realpath('link')).href).to.equal('mem://real/target.txt')
+      expect(calls).to.deep.equal(['mem://bucket/dir/link'])
+    })
+
     it('resolves `exists()` to `false` only for `NotFound` and `NotADirectory`', async () => {
       const ctx = await setup()
       ctx.std.fs.mount('mem:', {
@@ -502,9 +524,9 @@ describe('Fs', () => {
           return { type: 'directory', size: 0, mtime: new Date(0) }
         },
       })
-      expect(await ctx.std.fs.exists('mem:///')).to.be.true
-      expect(await ctx.std.fs.exists('mem:///NotFound')).to.be.false
-      expect(await ctx.std.fs.exists('mem:///NotADirectory')).to.be.false
+      expect(await ctx.std.fs.exists('mem:///')).toBe(true)
+      expect(await ctx.std.fs.exists('mem:///NotFound')).toBe(false)
+      expect(await ctx.std.fs.exists('mem:///NotADirectory')).toBe(false)
       expect(await code(ctx.std.fs.exists('mem:///PermissionDenied'))).to.equal('PermissionDenied')
     })
 
@@ -691,8 +713,12 @@ describe('Fs', () => {
     it('throws a failure from the iteration', async () => {
       const ctx = await setup()
       ctx.std.fs.mount('mem:', {
-        async* readdir(url) {
-          throw new FsError('NotFound', url, 'NotFound')
+        readdir(url) {
+          return {
+            [Symbol.asyncIterator]: () => ({
+              next: () => Promise.reject(new FsError('NotFound', url, 'NotFound')),
+            }),
+          }
         },
       })
       const iterable = ctx.std.fs.dir('mem://bucket/dir').list()
@@ -885,7 +911,8 @@ describe('Fs', () => {
     it('does not open the source for a destination that cannot be written', async () => {
       const ctx = await setup()
       const source = tree({ '/a.txt': 'foo' })
-      const { write: _, ...target } = tree({}).provider
+      const target = { ...tree({}).provider }
+      delete target.write
       ctx.std.fs.mount('mem:', source.provider)
       ctx.std.fs.mount('other:', target)
       expect(await code(ctx.std.fs.copy('mem:///a.txt', 'other:///b.txt'))).to.equal('NotSupported')
