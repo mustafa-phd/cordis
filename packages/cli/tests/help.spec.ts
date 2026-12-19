@@ -361,3 +361,84 @@ describe('no such command for subcommand-bearing commands', () => {
     cmd.dispose()
   })
 })
+
+const stripAnsi = (text: string) => text.replace(/\x1b\[[0-9;]*m/g, '')
+
+describe('help formatter regressions', () => {
+  it('should align two-column padding for command lists, options, and subcommands', async () => {
+    const localCtx = new Context()
+    await localCtx.use(Cli)
+
+    const shortCmd = localCtx.std.cli.command('go', 'Short command')
+    const longCmd = localCtx.std.cli.command('very-long-command', 'Long command')
+    longCmd.option('-a', 'Short option')
+    longCmd.option('--very-long-option <val>', 'Long option')
+    longCmd.option('--no-desc')
+    localCtx.std.cli.command('very-long-command.a', 'Short sub')
+    localCtx.std.cli.command('very-long-command.longer-sub', 'Long sub')
+
+    const listResult = stripAnsi(await localCtx.std.cli.execute(new Input.String('help')) || '')
+    const listLines = listResult.split('\n')
+    const goLine = listLines.find(line => line.includes('Short command'))!
+    const longLine = listLines.find(line => line.includes('Long command'))!
+    expect(goLine).to.equal('  go                   Short command')
+    expect(longLine).to.equal('  very-long-command    Long command')
+    expect(goLine.indexOf('Short command')).to.equal(longLine.indexOf('Long command'))
+
+    const cmdHelp = stripAnsi(await localCtx.std.cli.execute(new Input.String('help very-long-command')) || '')
+    const cmdLines = cmdHelp.split('\n')
+    const shortOptLine = cmdLines.find(line => line.includes('Short option'))!
+    const longOptLine = cmdLines.find(line => line.includes('Long option'))!
+    const noDescOptLine = cmdLines.find(line => line.includes('--no-desc'))!
+    expect(shortOptLine).to.equal('  -a                          Short option')
+    expect(longOptLine).to.equal('  --very-long-option <val>    Long option')
+    expect(shortOptLine.indexOf('Short option')).to.equal(longOptLine.indexOf('Long option'))
+    expect(noDescOptLine).to.equal('  --no-desc')
+
+    const shortSubLine = cmdLines.find(line => line.includes('Short sub'))!
+    const longSubLine = cmdLines.find(line => line.includes('Long sub'))!
+    expect(shortSubLine).to.equal('  a             Short sub')
+    expect(longSubLine).to.equal('  longer-sub    Long sub')
+    expect(shortSubLine.indexOf('Short sub')).to.equal(longSubLine.indexOf('Long sub'))
+
+    shortCmd.dispose()
+    longCmd.dispose()
+  })
+
+  it('should omit empty displayName in cli/error usage line to match showCommandHelp', async () => {
+    const localCtx = new Context()
+    await localCtx.use(Cli)
+
+    const root = localCtx.std.cli.command('', 'Root app')
+    root.option('-v, --version', 'Show version')
+    localCtx.std.cli.command('build', 'Build project')
+
+    const errorOutput = localCtx.cascade('cli/error', '', () => 'Error: unknown option')
+    const helpOutput = await localCtx.std.cli.execute(new Input.String('--help')) || ''
+
+    const errorUsageLine = errorOutput.split('\n').find(line => stripAnsi(line).startsWith('Usage:'))!
+    const helpUsageLine = helpOutput.split('\n').find(line => stripAnsi(line).startsWith('Usage:'))!
+
+    expect(stripAnsi(errorUsageLine)).to.equal('Usage: [OPTIONS] [COMMAND]')
+    expect(errorUsageLine).to.equal(helpUsageLine)
+  })
+
+  it('should include root command in showCommandList but exclude it from getSubcommands', async () => {
+    const localCtx = new Context()
+    await localCtx.use(Cli)
+
+    localCtx.std.cli.command('', 'Root description')
+    localCtx.std.cli.command('run', 'Run task')
+
+    const listOutput = stripAnsi(await localCtx.std.cli.execute(new Input.String('help')) || '')
+    const listCommandsSection = listOutput.slice(listOutput.indexOf('Commands:'))
+    expect(listCommandsSection).to.include('Root description')
+    expect(listCommandsSection).to.include('run')
+
+    const rootHelpOutput = stripAnsi(await localCtx.std.cli.execute(new Input.String('--help')) || '')
+    const rootCommandsSection = rootHelpOutput.slice(rootHelpOutput.indexOf('Commands:'))
+    expect(rootHelpOutput).to.include('Root description')
+    expect(rootCommandsSection).to.not.include('Root description')
+    expect(rootCommandsSection).to.include('run')
+  })
+})
