@@ -107,9 +107,50 @@ const Static = Component.define({
       if (url.href.startsWith(root.href)) return url
     }
 
-    // the canonical path of a location relative to the root, which the exclude patterns match
-    function relativePath(url: URL) {
-      return collapseSlashes(decodeURIComponent(url.pathname.slice(root.pathname.length)).replace(/^\/+/, ''))
+    // the canonical path of a location relative to `base`, which the exclude patterns match
+    function relativePath(url: URL, base = root) {
+      if (url.href + '/' === base.href) return ''
+      return collapseSlashes(decodeURIComponent(url.pathname.slice(base.pathname.length)).replace(/^\/+/, ''))
+    }
+
+    // whether `candidate` is `base` (with or without a trailing slash) or lies below it
+    function isWithinRoot(candidate: URL, base: URL) {
+      return candidate.href.startsWith(base.href) || candidate.href + '/' === base.href
+    }
+
+    // resolves `root` to its canonical directory URL with a trailing slash
+    async function resolveCanonicalRoot() {
+      const canonical = new URL(await ctx.std.fs.realpath(root))
+      canonical.pathname = collapseSlashes(canonical.pathname)
+      if (!canonical.pathname.endsWith('/')) canonical.pathname += '/'
+      return canonical
+    }
+
+    // Resolves `url` to its canonical location and enforces canonical root
+    // containment (and `config.exclude` when `checkExclude` is true).
+    async function resolveTarget(
+      url: URL,
+      getCanonicalRoot: () => Promise<URL>,
+      checkExclude: boolean,
+    ): Promise<URL | FsError | undefined> {
+      let canonicalRoot: URL
+      let canonical: URL
+      try {
+        canonicalRoot = await getCanonicalRoot()
+        canonical = new URL(await ctx.std.fs.realpath(url))
+      } catch (error) {
+        if (!(error instanceof FsError)) throw error
+        if (getStatus(error)[0] === 500) ctx.get('std:logger')?.warn(error)
+        return error
+      }
+      canonical.pathname = collapseSlashes(canonical.pathname)
+      if (!isWithinRoot(canonical, canonicalRoot)) {
+        return new FsError('PermissionDenied', url, `canonical path ${canonical.href} escapes root ${canonicalRoot.href}`)
+      }
+      if (checkExclude && isExcluded(relativePath(canonical, canonicalRoot))) {
+        return undefined
+      }
+      return canonical
     }
 
     // The MIME type of the content of a file. The detection reads a stream of its
@@ -178,17 +219,22 @@ const Static = Component.define({
     // A file and its alternatives with the configured extensions, which apply to
     // a missing file but not to a directory. The error is that of the file
     // itself, and absent if it is excluded.
-    async function tryFile(url: URL): Promise<Response | FsError | undefined> {
+    async function tryFile(
+      url: URL,
+      getCanonicalRoot: () => Promise<URL>,
+    ): Promise<Response | FsError | undefined> {
       let result: Response | FsError | undefined
       if (!isExcluded(relativePath(url))) {
-        result = await read(url, config.disposition)
+        const target = await resolveTarget(url, getCanonicalRoot, true)
+        result = target instanceof URL ? await read(target, config.disposition) : target
         if (result instanceof Response) return result
         if (result?.code === 'IsADirectory') return result
       }
       for (const ext of config.extensions) {
         const candidate = new URL(url.href + encodeURIComponent(ext))
         if (isExcluded(relativePath(candidate))) continue
-        const response = await read(candidate, config.disposition)
+        const target = await resolveTarget(candidate, getCanonicalRoot, true)
+        const response = target instanceof URL ? await read(target, config.disposition) : undefined
         if (response instanceof Response) return response
       }
       return result
@@ -196,6 +242,8 @@ const Static = Component.define({
 
     const route = ctx.std.server.get('{/*path}', async (req, res, next) => {
       const url = locate(req.params.path?.replace(/^\/+/, '') ?? '')
+      let canonicalRootPromise: Promise<URL> | undefined
+      const getCanonicalRoot = () => (canonicalRootPromise ??= resolveCanonicalRoot())
       let status: number, statusText: string
       if (!url) {
         status = 403
@@ -204,11 +252,11 @@ const Static = Component.define({
         ;[status, statusText] = getStatus()
         for (const index of config.index) {
           const location = locate(index, url)
-          const response = location && await tryFile(location)
+          const response = location && await tryFile(location, getCanonicalRoot)
           if (response instanceof Response) return response
         }
       } else {
-        const result = await tryFile(url)
+        const result = await tryFile(url, getCanonicalRoot)
         if (result instanceof Response) return result
         ;[status, statusText] = getStatus(result)
         if (result?.code === 'IsADirectory' && config.redirect && !req.path.endsWith('/')) {
@@ -223,7 +271,9 @@ const Static = Component.define({
       if (status === 404 && config.fallthrough) return next()
       const errorPagePath = config.errorPages[status]
       if (errorPagePath) {
-        const errorPage = await read(new URL(encodePath(errorPagePath), root))
+        const errorPageLocation = locate(errorPagePath)
+        const errorPageTarget = errorPageLocation && await resolveTarget(errorPageLocation, getCanonicalRoot, false)
+        const errorPage = errorPageTarget instanceof URL ? await read(errorPageTarget) : undefined
         if (errorPage instanceof Response) {
           return new Response(errorPage.body, {
             status,

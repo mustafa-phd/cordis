@@ -272,6 +272,134 @@ describe('@cordisjs/server-static', () => {
     })
   })
 
+  describe('symlink containment (NodeFs)', () => {
+    let baseDir: string | undefined
+
+    async function setupNodeStatic(rootDir: string, config: Partial<Static.Config> = {}) {
+      const nodeCtx = new Context()
+      const rootUrl = pathToFileURL(rootDir + path.sep).href
+      await nodeCtx.use(Fs, { baseUrl: rootUrl })
+      await nodeCtx.use(NodeFs)
+      await nodeCtx.use(Server, { host: '127.0.0.1', port: 0 })
+      await nodeCtx.use(Static, {
+        root: rootUrl,
+        ...config,
+      } as Static.Config)
+      ctx = nodeCtx
+      url = nodeCtx.std.server.publicUrl
+      return { ctx: nodeCtx, url }
+    }
+
+    beforeEach(async () => {
+      baseDir = await fs.mkdtemp(path.join(os.tmpdir(), 'cordis-static-symlink-'))
+    })
+
+    afterEach(async () => {
+      if (baseDir) {
+        const dir = baseDir
+        baseDir = undefined
+        await fs.rm(dir, { recursive: true, force: true })
+      }
+    })
+
+    it('should block file symlinks outside root, directory symlinks outside root, and symlinks to excluded files while serving in-root symlinks', async () => {
+      const rootDir = path.join(baseDir!, 'root')
+      const outsideDir = path.join(baseDir!, 'outside-dir')
+      await fs.mkdir(path.join(rootDir, 'private'), { recursive: true })
+      await fs.mkdir(outsideDir, { recursive: true })
+
+      await fs.writeFile(path.join(baseDir!, 'outside-marker.txt'), 'OUTSIDE FILE\n')
+      await fs.writeFile(path.join(outsideDir, 'nested-marker.txt'), 'OUTSIDE NESTED\n')
+      await fs.writeFile(path.join(outsideDir, 'index.html'), '<h1>Outside Index</h1>\n')
+      await fs.writeFile(path.join(rootDir, '.secret'), 'TOP SECRET\n')
+      await fs.writeFile(path.join(rootDir, 'private', 'hidden.txt'), 'PRIVATE SECRET\n')
+      await fs.writeFile(path.join(rootDir, 'public.txt'), 'PUBLIC CONTENT\n')
+
+      await fs.symlink('../outside-marker.txt', path.join(rootDir, 'link-outside.txt'))
+      await fs.symlink('../outside-dir', path.join(rootDir, 'dir-link'))
+      await fs.symlink('.secret', path.join(rootDir, 'public-alias.txt'))
+      await fs.symlink('private', path.join(rootDir, 'private-link'))
+      await fs.symlink('public.txt', path.join(rootDir, 'in-root-link.txt'))
+
+      await setupNodeStatic(rootDir, { exclude: ['**/.*', 'private/**'] })
+
+      const fileEscape = await fetch(`${url}/link-outside.txt`)
+      expect(fileEscape.status).to.be.oneOf([403, 404])
+      expect(await fileEscape.text()).to.equal('')
+
+      const dirEscapeFile = await fetch(`${url}/dir-link/nested-marker.txt`)
+      expect(dirEscapeFile.status).to.be.oneOf([403, 404])
+      expect(await dirEscapeFile.text()).to.equal('')
+
+      const dirEscapeIndex = await fetch(`${url}/dir-link/`)
+      expect(dirEscapeIndex.status).to.be.oneOf([403, 404])
+      expect(await dirEscapeIndex.text()).to.equal('')
+
+      const dirEscapeNoSlash = await fetch(`${url}/dir-link`, { redirect: 'manual' })
+      expect(dirEscapeNoSlash.status).to.be.oneOf([403, 404])
+
+      const excludeFileBypass = await fetch(`${url}/public-alias.txt`)
+      expect(excludeFileBypass.status).to.equal(404)
+      expect(await excludeFileBypass.text()).to.equal('')
+
+      const excludeDirBypass = await fetch(`${url}/private-link/hidden.txt`)
+      expect(excludeDirBypass.status).to.equal(404)
+      expect(await excludeDirBypass.text()).to.equal('')
+
+      const inRootLink = await fetch(`${url}/in-root-link.txt`)
+      expect(inRootLink.status).to.equal(200)
+      expect(await inRootLink.text()).to.equal('PUBLIC CONTENT\n')
+    })
+
+    it('should serve files when root itself sits beneath a symlinked parent directory', async () => {
+      const realParent = path.join(baseDir!, 'real-parent')
+      const linkParent = path.join(baseDir!, 'link-parent')
+      const realRoot = path.join(realParent, 'site')
+      await fs.mkdir(realRoot, { recursive: true })
+      await fs.writeFile(path.join(realRoot, 'hello.txt'), 'HELLO FROM SYMLINKED ROOT\n')
+      await fs.writeFile(path.join(realParent, 'outside.txt'), 'OUTSIDE\n')
+      await fs.symlink('../outside.txt', path.join(realRoot, 'escape.txt'))
+      await fs.symlink(realParent, linkParent)
+
+      await setupNodeStatic(path.join(linkParent, 'site'))
+
+      const ok = await fetch(`${url}/hello.txt`)
+      expect(ok.status).to.equal(200)
+      expect(await ok.text()).to.equal('HELLO FROM SYMLINKED ROOT\n')
+
+      const escaped = await fetch(`${url}/escape.txt`)
+      expect(escaped.status).to.be.oneOf([403, 404])
+    })
+
+    it('should return 404 for dangling and cyclic symlinks', async () => {
+      const rootDir = path.join(baseDir!, 'root')
+      await fs.mkdir(rootDir, { recursive: true })
+      await fs.symlink('missing-target.txt', path.join(rootDir, 'dangling-local.txt'))
+      await fs.symlink('missing-dir/target.txt', path.join(rootDir, 'dangling-deep.txt'))
+      await fs.symlink('cycle-b.txt', path.join(rootDir, 'cycle-a.txt'))
+      await fs.symlink('cycle-a.txt', path.join(rootDir, 'cycle-b.txt'))
+
+      await setupNodeStatic(rootDir)
+
+      expect((await fetch(`${url}/dangling-local.txt`)).status).to.equal(404)
+      expect((await fetch(`${url}/dangling-deep.txt`)).status).to.equal(404)
+      expect((await fetch(`${url}/cycle-a.txt`)).status).to.equal(404)
+    })
+
+    it('should enforce canonical root containment on errorPages lookups', async () => {
+      const rootDir = path.join(baseDir!, 'root')
+      await fs.mkdir(path.join(rootDir, 'errors'), { recursive: true })
+      await fs.writeFile(path.join(baseDir!, 'outside-404.html'), '<h1>LEAKED ERROR PAGE</h1>\n')
+      await fs.symlink('../../outside-404.html', path.join(rootDir, 'errors', '404.html'))
+
+      await setupNodeStatic(rootDir, { errorPages: { 404: 'errors/404.html' } })
+
+      const res = await fetch(`${url}/does-not-exist`)
+      expect(res.status).to.equal(404)
+      expect(await res.text()).to.equal('')
+    })
+  })
+
   describe('fallthrough', () => {
     it('should not fallthrough by default', async () => {
       ({ ctx, url } = await setup())
