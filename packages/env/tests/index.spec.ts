@@ -81,6 +81,7 @@ describe('env', () => {
   it('expands a reference to a variable declared before', async () => {
     const ctx = await setup({
       // the referenced variable sorts after the one that references it
+      // oxlint-disable-next-line no-template-curly-in-string
       '.env': 'CORDIS_ENV_Z_HOST=localhost\nCORDIS_ENV_A_URL=http://${CORDIS_ENV_Z_HOST}/\n',
     })
     await settle(ctx.use(Env))
@@ -89,6 +90,7 @@ describe('env', () => {
 
   it('expands a reference to a variable of the process environment', async () => {
     const ctx = await setup({
+      // oxlint-disable-next-line no-template-curly-in-string
       '.env': 'CORDIS_ENV_URL=http://${CORDIS_ENV_HOST}/\n',
     })
     stub('CORDIS_ENV_HOST', 'localhost')
@@ -184,6 +186,6 @@ describe('env', () => {
     fibers.push(fiber)
     await fiber.then(undefined, () => {})
     expect(fiber.state).to.equal(FiberState.FAILED)
-    expect(ctx.get('std:env')).to.be.undefined
+    expect(ctx.get('std:env')).toBeUndefined()
   })
 })

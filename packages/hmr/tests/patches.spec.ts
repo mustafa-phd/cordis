@@ -1,4 +1,4 @@
-import { copyFileSync, mkdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
+import { copyFileSync, mkdirSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { createRequire, registerHooks } from 'node:module'
 import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -51,7 +51,8 @@ describe('manifests', () => {
     ]
     const read = (path: string) => {
       try {
-        const { pjsonPath, ...result } = reader.read(path)
+        const result = { ...reader.read(path) }
+        delete result.pjsonPath
         return { result }
       } catch (error: any) {
         return { error: error.code }
@@ -248,7 +249,7 @@ describe('manifests', () => {
       return { recorded, after: recorded.map(request => lazy(request) === builtin) }
     `, { activate: false })
     expect(result.recorded).to.include.members(['virtual:alias', 'path'])
-    expect(result.after.every(Boolean)).to.be.true
+    expect(result.after.every(Boolean)).toBe(true)
   })
 
   // `node:test` can only be required with the scheme

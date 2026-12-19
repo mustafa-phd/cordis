@@ -33,16 +33,11 @@ let instance: MemoryFs
 
 class ReadWriteVersionedFs extends MemoryFs {
   readonly capabilities: FsProvider.Capabilities = { range: 'signed', exclusive: true, conditional: { read: true, write: true } }
-
-  constructor(ctx: Context, config?: MemoryFs.Config) {
-    super(ctx, config)
-    instance = this
-  }
 }
 
 conformance('MemoryFs with conditional reads and writes alone', {
   async setup(ctx) {
-    await ctx.use(ReadWriteVersionedFs)
+    instance = await ctx.use(ReadWriteVersionedFs)
     return new URL('memory://conformance/')
   },
   async version(ctx, url) {

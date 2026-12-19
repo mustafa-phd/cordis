@@ -279,6 +279,7 @@ function captureESM(loader: ModuleLoader) {
   const registered = Array.isArray(hooks) ? hooks.splice(0) : []
   let resolveCache: Map<unknown, unknown> | undefined
   prototype.get = function (this: Map<unknown, unknown>, ...args: unknown[]) {
+    // oxlint-disable-next-line typescript/no-this-alias
     resolveCache ??= this
     return get.apply(this, args)
   }

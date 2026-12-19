@@ -2,7 +2,7 @@ import MemoryFs from '@cordisjs/fs-memory'
 import { Watcher } from '@cordisjs/fs'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { fileURLToPath } from 'node:url'
-import { harness, component, dump } from './utils.ts'
+import { component, dump, harness } from './utils.ts'
 
 // records the watches that it serves
 class WatchedFs extends MemoryFs {

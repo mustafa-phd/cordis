@@ -59,14 +59,13 @@ export abstract class Service<out T = never> {
     protected ctx: Context,
     name: string,
   ) {
-    let self = this
     const tracker: Tracker = {
       associate: name,
       property: 'ctx',
     }
-    if (self[symbols.invoke]) {
-      self = createCallable(name, joinPrototype(Object.getPrototypeOf(this), Function.prototype), tracker)
-    }
+    const self = this[symbols.invoke]
+      ? createCallable(name, joinPrototype(Object.getPrototypeOf(this), Function.prototype), tracker)
+      : this
     self.ctx = ctx
     self.name = name
     defineProperty(self, symbols.tracker, tracker)

@@ -1029,6 +1029,7 @@ export namespace FsProvider {
   }
 }
 
+// oxlint-disable-next-line typescript/no-unsafe-declaration-merging
 export interface BaseFs extends FsProvider {}
 
 /** A provider that mounts itself at `config.mount`. */

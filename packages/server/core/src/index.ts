@@ -130,16 +130,15 @@ export class WsRoute extends Route {
     options: Route.Options = {},
   ) {
     super(server, 'WS', path, options)
-    const self = this
-    this.dispose = server['ctx'].effect(function* () {
-      server.wsRoutes.add(self)
-      yield () => server.wsRoutes.delete(self)
+    this.dispose = server['ctx'].effect(function* (this: WsRoute) {
+      server.wsRoutes.add(this)
+      yield () => server.wsRoutes.delete(this)
       yield () => {
-        for (const socket of self.clients) {
+        for (const socket of this.clients) {
           socket.close()
         }
       }
-    }, `ctx.std.server.ws(${typeof path === 'string' ? JSON.stringify(path) : path})`)
+    }.bind(this), `ctx.std.server.ws(${typeof path === 'string' ? JSON.stringify(path) : path})`)
   }
 }
 
@@ -180,6 +179,7 @@ function formatHost(host: string) {
   return host.includes(':') ? `[${host}]` : host
 }
 
+// oxlint-disable-next-line typescript/no-unsafe-declaration-merging
 interface Server extends Record<typeof Server.methods[number], RouteImpl> {}
 
 /** HTTP and WebSocket server service supporting route registration, middleware and path-prefix intercepts. */

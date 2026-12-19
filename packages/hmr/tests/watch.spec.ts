@@ -57,7 +57,7 @@ function change(filename: string) {
 describe('Hmr with fs', () => {
   let ctx: Context
   let fiber: Fiber | undefined
-  let specs: Fiber[] = []
+  const specs: Fiber[] = []
   // at most one HMR instance is active at a time
   let hmr: Fiber | undefined
   let reconcile: MockInstance<Hmr['reconcile']>
@@ -172,7 +172,7 @@ describe('Hmr with fs', () => {
     expect(result.settled).to.have.length(2)
     expect(ctx.bail('hmr-watch/a' as any)).to.equal('v2')
     expect(ctx.bail('hmr-watch/b' as any)).to.equal('v2')
-    await new Promise(r => setTimeout(r, 100))
+    await new Promise(resolve => setTimeout(resolve, 100))
     expect(reconcile).toHaveBeenCalledTimes(1)
   })
 
@@ -226,7 +226,7 @@ ${body}
 
     // the first batch holds while importing the component, and then fails
     let release!: () => void
-    const gate = (globalThis as any).__hmrWatchGate = { entered: false, hold: new Promise<void>(r => release = r) }
+    const gate = (globalThis as any).__hmrWatchGate = { entered: false, hold: new Promise<void>(resolve => release = resolve) }
     writeFileSync(dep, `export const value = 'v2'\n`)
     writeFileSync(path, dependent(`const gate = (globalThis as any).__hmrWatchGate
 gate.entered = true
@@ -241,7 +241,7 @@ export const apply = 'not a function'`))
     writeFileSync(path, valid)
     const second = nextReload(1)
     change(path)
-    await new Promise(r => setTimeout(r, 150))
+    await new Promise(resolve => setTimeout(resolve, 150))
     release()
 
     expect((await first).aborted).to.have.length(1)
@@ -401,7 +401,7 @@ export const apply = ctx => ctx.on('hmr-watch/shadow', () => value)
 
       // further changes after a restart has been accepted do not trigger duplicate restarts
       change(wasmPlugin)
-      await new Promise(r => setTimeout(r, 120))
+      await new Promise(resolve => setTimeout(resolve, 120))
       expect(onRestart).toHaveBeenCalledTimes(1)
     })
 
@@ -448,7 +448,7 @@ export const apply = ctx => ctx.on('hmr-watch/shadow', () => value)
       writeFileSync(hostPath, component('host-filtered', 'v2'))
       change(hostPath)
       await reloaded
-      await new Promise(r => setTimeout(r, 80))
+      await new Promise(resolve => setTimeout(resolve, 80))
 
       expect(onRestart).not.toHaveBeenCalled()
     })
@@ -491,7 +491,7 @@ export const apply = ctx => ctx.on('hmr-watch/shadow', () => value)
       change(depInfo)
       change(nativeArtifact)
       await first
-      await new Promise(r => setTimeout(r, 100))
+      await new Promise(resolve => setTimeout(resolve, 100))
       expect(onRestart).not.toHaveBeenCalled()
 
       // Multiple rapid partial writes to a .wasm artifact coalesce into one restart
@@ -499,10 +499,10 @@ export const apply = ctx => ctx.on('hmr-watch/shadow', () => value)
       writeFileSync(wasmOut, 'part1')
       const second = nextReload()
       change(wasmOut)
-      await new Promise(r => setTimeout(r, 20))
+      await new Promise(resolve => setTimeout(resolve, 20))
       writeFileSync(wasmOut, 'part1-part2')
       change(wasmOut)
-      await new Promise(r => setTimeout(r, 20))
+      await new Promise(resolve => setTimeout(resolve, 20))
       writeFileSync(wasmOut, new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]))
       change(wasmOut)
       await second
@@ -511,7 +511,7 @@ export const apply = ctx => ctx.on('hmr-watch/shadow', () => value)
       expect(onRestart).toHaveBeenCalledWith([
         { urls: [pathToFileURL(wasmOut).href], reason: Hmr.SkipReason.WasmModule },
       ])
-      await new Promise(r => setTimeout(r, 120))
+      await new Promise(resolve => setTimeout(resolve, 120))
       expect(onRestart).toHaveBeenCalledTimes(1)
     })
   })

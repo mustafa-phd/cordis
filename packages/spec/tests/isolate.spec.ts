@@ -155,8 +155,8 @@ describe('Spec: isolate', () => {
 
       // the provider and the injectors of the group move to realm `x` through two declarations,
       // without awaiting in between
-      void provider.update({ name: 'bar', isolate: { bar: 'x' } })
-      void group.update({ name: 'group', config: children, isolate: { bar: 'x' } })
+      provider.update({ name: 'bar', isolate: { bar: 'x' } })
+      group.update({ name: 'group', config: children, isolate: { bar: 'x' } })
       await sleep()
       expect([...active]).toEqual(['group'])
     })
@@ -375,7 +375,7 @@ describe('Spec: isolate', () => {
       const worker = mock.fn()
       modules.worker = worker
       const decl = { name: 'worker', disabled: { __jsExpr: 'bar.off' }, inject: ['bar'] }
-      const { spec: spec } = await mount({ ...decl, isolate: { bar: 'alpha' } })
+      const { spec } = await mount({ ...decl, isolate: { bar: 'alpha' } })
       await sleep()
       expect(worker.mock.calls).toHaveLength(1)
 

@@ -1,4 +1,4 @@
-import { expect, describe, it } from 'vitest'
+import { describe, expect, it } from 'vitest'
 import { applyJournal, Journal } from '../src/journal.ts'
 import { PatchOptions, routeJournal } from '../src/patch.ts'
 import { component, group, harness } from './utils.ts'
@@ -31,7 +31,7 @@ describe('Include patches', () => {
       ],
     })
     // inner component should be disabled
-    expect(app.ctx.bail('test/get-value')).to.be.undefined
+    expect(app.ctx.bail('test/get-value')).toBeUndefined()
   }, 10000)
 
   it('should override config via patch', async () => {
@@ -49,7 +49,7 @@ describe('Include patches', () => {
         { id: 'inner', name: 'wrong-name', disabled: true },
       ],
     })
-    expect(app.logs('warn').some(line => line.includes('name mismatch'))).to.be.true
+    expect(app.logs('warn').some(line => line.includes('name mismatch'))).toBe(true)
     // Component should still be active (patch was skipped due to name mismatch)
     expect(app.ctx.bail('test/get-value')).to.equal('default')
   }, 10000)
@@ -60,7 +60,7 @@ describe('Include patches', () => {
         { id: 'inner', name: '', disabled: true },
       ],
     })
-    expect(app.logs('warn').some(line => line.includes('name mismatch'))).to.be.true
+    expect(app.logs('warn').some(line => line.includes('name mismatch'))).toBe(true)
     expect(app.ctx.bail('test/get-value')).to.equal('default')
   }, 10000)
 
@@ -70,7 +70,7 @@ describe('Include patches', () => {
         { id: 'nonexistent', disabled: true },
       ],
     })
-    expect(app.logs('warn').some(line => line.includes('nonexistent'))).to.be.true
+    expect(app.logs('warn').some(line => line.includes('nonexistent'))).toBe(true)
     // Should still work, patch just gets warned and ignored
     expect(app.ctx.bail('test/get-value')).to.equal('default')
   }, 10000)
@@ -115,10 +115,10 @@ describe('Include patches', () => {
         },
       ],
     })
-    expect(app.logs('warn').some(line => line.includes('not a group'))).to.be.true
+    expect(app.logs('warn').some(line => line.includes('not a group'))).toBe(true)
     expect(app.ctx.bail('test/get-value')).to.equal('default')
     // extra component should NOT be loaded (timer is not a group)
-    expect(app.ctx.bail('test/get-extra')).to.be.undefined
+    expect(app.ctx.bail('test/get-extra')).toBeUndefined()
   }, 10000)
 
   it('should apply multiple patches', async () => {
@@ -133,7 +133,7 @@ describe('Include patches', () => {
       ],
     })
     // inner disabled, extra loaded
-    expect(app.ctx.bail('test/get-value')).to.be.undefined
+    expect(app.ctx.bail('test/get-value')).toBeUndefined()
     expect(app.ctx.bail('test/get-extra')).to.equal('extra')
   }, 10000)
 
@@ -146,7 +146,7 @@ describe('Include patches', () => {
     })
     expect(app.ctx.bail('test/get-value')).to.equal('default')
     // inserted rows are indexed as they land, so the second patch finds `added`
-    expect(app.ctx.bail('test/get-extra')).to.be.undefined
+    expect(app.ctx.bail('test/get-extra')).toBeUndefined()
   }, 10000)
 
   it('should validate name consistency (matching name is ok)', async () => {
@@ -156,7 +156,7 @@ describe('Include patches', () => {
       ],
     })
     // Name matches, so patch should apply and inner should be disabled
-    expect(app.ctx.bail('test/get-value')).to.be.undefined
+    expect(app.ctx.bail('test/get-value')).toBeUndefined()
   }, 10000)
 })
 

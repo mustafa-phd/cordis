@@ -1,5 +1,5 @@
-import { Context, Fiber, FiberState, Component } from '../src/index.ts'
-import { expect, describe, it } from 'vitest'
+import { Context, Fiber, FiberState } from '../src/index.ts'
+import { describe, expect, it } from 'vitest'
 import { mock } from 'node:test'
 import { captureErrors, schema, sleep } from './utils.ts'
 
