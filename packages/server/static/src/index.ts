@@ -86,6 +86,137 @@ function getStatus(error?: FsError): [status: number, statusText: string] {
   }
 }
 
+// Maximum bytes buffered while probing MIME type from the first open stream.
+const MAX_PROBE_BYTES = 1024 * 1024
+
+interface StreamProbeResult {
+  mime?: string
+  buffered: (Uint8Array | undefined)[]
+  eof: boolean
+  hasError: boolean
+  error?: unknown
+}
+
+// Sniffs the MIME type from an already-opened stream reader without opening a
+// second file stream. Pulled chunks are buffered up to `maxProbeBytes` for
+// replay into the HTTP response body, and `reader` is intentionally kept open.
+async function probeStreamMime(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  firstChunk: Uint8Array,
+  maxProbeBytes = MAX_PROBE_BYTES,
+): Promise<StreamProbeResult> {
+  const buffered: (Uint8Array | undefined)[] = [firstChunk]
+  let bufferedBytes = firstChunk.byteLength
+  let eof = false
+  let hasError = false
+  let streamError: unknown
+  let firstFed = false
+  let cancelled = false
+  let pendingRead: Promise<void> | undefined
+
+  const probe = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (!firstFed) {
+        firstFed = true
+        controller.enqueue(firstChunk)
+        return
+      }
+      if (bufferedBytes >= maxProbeBytes) {
+        controller.close()
+        return
+      }
+      const task = (async () => {
+        let result: ReadableStreamReadResult<Uint8Array>
+        try {
+          result = await reader.read()
+        } catch (error) {
+          hasError = true
+          streamError = error
+          if (!cancelled) controller.error(error)
+          return
+        }
+        if (result.done) {
+          eof = true
+          if (!cancelled) controller.close()
+          return
+        }
+        buffered.push(result.value)
+        bufferedBytes += result.value.byteLength
+        if (!cancelled) controller.enqueue(result.value)
+      })()
+      pendingRead = task
+      return task
+    },
+    cancel() {
+      cancelled = true
+    },
+  }, { highWaterMark: 0 })
+
+  let mime: string | undefined
+  try {
+    mime = (await fileTypeFromStream(probe))?.mime
+  } catch {
+    mime = undefined
+  } finally {
+    await pendingRead
+  }
+
+  return { mime, buffered, eof, hasError, error: streamError }
+}
+
+// Builds a response body stream that replays buffered probe chunks in order
+// before surfacing any recorded probe error, EOF, or live chunks from `reader`.
+function createReplayStream(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  probe: StreamProbeResult,
+): ReadableStream<Uint8Array> {
+  const { buffered } = probe
+  let index = 0
+  let { eof, hasError, error: streamError } = probe
+
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      if (index < buffered.length) {
+        const chunk = buffered[index]!
+        buffered[index++] = undefined
+        controller.enqueue(chunk)
+        if (index === buffered.length && eof && !hasError) {
+          controller.close()
+        }
+        return
+      }
+      if (hasError) {
+        controller.error(streamError)
+        return
+      }
+      if (eof) {
+        controller.close()
+        return
+      }
+      try {
+        const { done, value } = await reader.read()
+        if (done) {
+          eof = true
+          controller.close()
+          return
+        }
+        controller.enqueue(value)
+      } catch (error) {
+        hasError = true
+        streamError = error
+        controller.error(error)
+      }
+    },
+    cancel(reason) {
+      buffered.length = 0
+      index = 0
+      if (!eof && !hasError) {
+        return reader.cancel(reason)
+      }
+    },
+  })
+}
+
 /** Serve static files from `std:fs` over `std:server`. */
 const Static = Component.define({
   name: 'server:static',
@@ -153,28 +284,6 @@ const Static = Component.define({
       return canonical
     }
 
-    // The MIME type of the content of a file. The detection reads a stream of its
-    // own, so that it may read beyond any chunk, and the reader is cancelled once
-    // the detection ends. A failed detection leaves the type to the file name.
-    async function detectType(url: URL) {
-      let reader: ReadableStreamDefaultReader<Uint8Array> | undefined
-      try {
-        const source = reader = ctx.std.fs.file(url).stream().getReader()
-        const probe = new ReadableStream<Uint8Array>({
-          async pull(controller) {
-            const { done, value } = await source.read()
-            if (done) return controller.close()
-            controller.enqueue(value)
-          },
-        })
-        return (await fileTypeFromStream(probe))?.mime
-      } catch {
-        return undefined
-      } finally {
-        await reader?.cancel().catch(() => {})
-      }
-    }
-
     // The response of a file, or the error that prevents reading it. The status is
     // known only after the first chunk, since a provider reports a failure through
     // the stream. `disposition` sets the content disposition when it is given.
@@ -189,22 +298,20 @@ const Static = Component.define({
         if (getStatus(error)[0] === 500) ctx.get('std:logger')?.warn(error)
         return error
       }
-      const body = new ReadableStream<Uint8Array>({
-        start(controller) {
-          if (first.done) return controller.close()
-          controller.enqueue(first.value)
-        },
-        async pull(controller) {
-          const { done, value } = await reader.read()
-          if (done) return controller.close()
-          controller.enqueue(value)
-        },
-        cancel(reason) {
-          return reader.cancel(reason)
-        },
-      })
+      let mime: string | undefined
+      let body: ReadableStream<Uint8Array>
+      if (first.done) {
+        body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.close()
+          },
+        })
+      } else {
+        const probe = await probeStreamMime(reader, first.value)
+        mime = probe.mime
+        body = createReplayStream(reader, probe)
+      }
       const filename = decodeURIComponent(url.pathname.slice(url.pathname.lastIndexOf('/') + 1))
-      const mime = first.done ? undefined : await detectType(url)
       const headers = new Headers({
         'content-type': mime || contentType(filename) || 'application/octet-stream',
       })
