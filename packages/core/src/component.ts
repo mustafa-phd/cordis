@@ -448,8 +448,11 @@ export class ComponentRegistry {
     options: Fiber.Options | undefined,
   ): Fiber<Component.Instance<P>>
   plugin(component: Component, config?: any, options: Fiber.Options = {}) {
-    const getStack = options.getStack ?? buildStack()
-    return this.use(component, config, { ...options, getStack })
+    return this.use(
+      component,
+      config,
+      options.getStack ? options : { ...options, getStack: buildStack() },
+    )
   }
 
   /**
@@ -469,7 +472,6 @@ export class ComponentRegistry {
     options: Fiber.Options | undefined,
   ): Fiber<Component.Instance<P>>
   use(component: Component, config?: any, options: Fiber.Options = {}) {
-    const getStack = options.getStack ?? buildStack()
     // check if it's a valid component
     const forwarded = this._forward(component)
     if (!forwarded) {
@@ -482,9 +484,12 @@ export class ComponentRegistry {
 
     const [callback, target] = forwarded
     const runtime = this._internal.get(callback) ?? this._create(callback, target)
-    return new Fiber(this.ctx, config, Inject.resolve(target.inject), runtime, {
-      ...options,
-      getStack,
-    })
+    return new Fiber(
+      this.ctx,
+      config,
+      Inject.resolve(target.inject),
+      runtime,
+      options.getStack ? options : { ...options, getStack: buildStack() },
+    )
   }
 }
