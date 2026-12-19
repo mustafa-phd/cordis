@@ -114,31 +114,31 @@ export class Cli extends Service {
     this.define('number', (source) => {
       const value = +source
       if (Number.isFinite(value)) return value
-      throw new Error('internal.invalid-number')
+      throw new CliSyntaxError(`invalid number: "${source}"`)
     }, { numeric: true })
 
     this.define('integer', (source) => {
       const value = +source
       if (value * 0 === 0 && Math.floor(value) === value) return value
-      throw new Error('internal.invalid-integer')
+      throw new CliSyntaxError(`invalid integer: "${source}"`)
     }, { numeric: true })
 
     this.define('posint', (source) => {
       const value = +source
       if (value * 0 === 0 && Math.floor(value) === value && value > 0) return value
-      throw new Error('internal.invalid-posint')
+      throw new CliSyntaxError(`invalid positive integer: "${source}"`)
     }, { numeric: true })
 
     this.define('natural', (source) => {
       const value = +source
       if (value * 0 === 0 && Math.floor(value) === value && value >= 0) return value
-      throw new Error('internal.invalid-natural')
+      throw new CliSyntaxError(`invalid natural number: "${source}"`)
     }, { numeric: true })
 
     this.define('date', (source) => {
       const timestamp = Time.parseDate(source)
       if (+timestamp) return timestamp
-      throw new Error('internal.invalid-date')
+      throw new CliSyntaxError(`invalid date: "${source}"`)
     })
 
     help.apply(ctx)
@@ -165,21 +165,21 @@ export class Cli extends Service {
 
   private parseType(type: any): Type {
     if (typeof type === 'string') {
-      type = this._builtin[type]
-      if (!type) throw new Error(`unknown type "${type}"`)
-      return type
+      const resolved = this._builtin[type]
+      if (!resolved) throw new Error(`unknown type "${type}"`)
+      return resolved
     } else if (typeof type === 'function') {
       return { parse: type }
     } else if (type instanceof RegExp) {
       const parse = (source: string) => {
         if (type.test(source)) return source
-        throw new Error()
+        throw new CliSyntaxError(`invalid value: "${source}" (expected to match ${type})`)
       }
       return { parse }
     } else if (isArray(type)) {
       const parse = (source: string) => {
         if (type.includes(source)) return source
-        throw new Error()
+        throw new CliSyntaxError(`invalid value: "${source}" (expected one of: ${type.join(', ')})`)
       }
       return { parse }
     }
