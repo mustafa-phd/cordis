@@ -86,7 +86,10 @@ describe('@cordisjs/server-proxy', () => {
         })
         return new Response(null, { headers })
       })
-      upstream.std.server.get('/api/headers', async req => new Response(req.headers.get('authorization'), { headers }))
+      upstream.std.server.get(
+        '/api/headers',
+        async (req) => new Response(req.headers.get('authorization'), { headers }),
+      )
 
       const url = proxyUrl + '/headers'
       const initial = await fetch(url)
@@ -262,15 +265,12 @@ describe('@cordisjs/server-proxy', () => {
       scoped = undefined
     })
 
-    it.each([
-      '',
-      'http:',
-      'HTTPS:',
-      'https://example.com/',
-      'https://example.com/api/v1/',
-    ])('accepts %j', (target) => {
-      expect(() => Proxy.Config({ target })).not.to.throw()
-    })
+    it.each(['', 'http:', 'HTTPS:', 'https://example.com/', 'https://example.com/api/v1/'])(
+      'accepts %j',
+      (target) => {
+        expect(() => Proxy.Config({ target })).not.to.throw()
+      },
+    )
 
     it.each([
       'https://example.com',
@@ -383,10 +383,12 @@ describe('@cordisjs/server-proxy', () => {
       // fetch() removes dot segments, so the request is sent through `node:http`
       scoped = await createProxy(upstreamUrl + '/api/v1/')
       const status = await new Promise<number>((resolve, reject) => {
-        http.get(scoped!.std.server.publicUrl + '/', { path }, (res) => {
-          res.resume()
-          resolve(res.statusCode!)
-        }).on('error', reject)
+        http
+          .get(scoped!.std.server.publicUrl + '/', { path }, (res) => {
+            res.resume()
+            resolve(res.statusCode!)
+          })
+          .on('error', reject)
       })
       expect(status).to.equal(400)
       expect(reached).to.equal(false)
@@ -399,7 +401,9 @@ describe('@cordisjs/server-proxy', () => {
       await sleep()
 
       scoped = await createProxy('http:')
-      const res = await fetch(`${scoped.std.server.publicUrl}/${upstreamUrl.slice(7)}/hello?key=value`)
+      const res = await fetch(
+        `${scoped.std.server.publicUrl}/${upstreamUrl.slice(7)}/hello?key=value`,
+      )
       expect(res.status).to.equal(200)
       expect(await res.text()).to.equal('value')
     })
@@ -416,11 +420,14 @@ describe('@cordisjs/server-proxy', () => {
       expect(await res.text()).to.equal('value')
     })
 
-    it.each(['file:///etc/hosts', 'data:,secret', 'not-a-url'])('rejects %s for the empty string', async (url) => {
-      scoped = await createProxy('')
-      const res = await fetch(`${scoped.std.server.publicUrl}/${url}`)
-      expect(res.status).to.equal(400)
-    })
+    it.each(['file:///etc/hosts', 'data:,secret', 'not-a-url'])(
+      'rejects %s for the empty string',
+      async (url) => {
+        scoped = await createProxy('')
+        const res = await fetch(`${scoped.std.server.publicUrl}/${url}`)
+        expect(res.status).to.equal(400)
+      },
+    )
 
     it.each([
       ['an HTTP URL', (url: string) => url],
@@ -437,7 +444,7 @@ describe('@cordisjs/server-proxy', () => {
       const socket = new WebSocket(`${base}/${toUrl(upstreamUrl)}/echo`)
       const message = await new Promise<string>((resolve, reject) => {
         socket.addEventListener('open', () => socket.send('hello'))
-        socket.addEventListener('message', event => resolve(event.data))
+        socket.addEventListener('message', (event) => resolve(event.data))
         socket.addEventListener('error', () => reject(new Error('WebSocket error')))
       })
       socket.close()
@@ -447,7 +454,10 @@ describe('@cordisjs/server-proxy', () => {
     async function echoCookie(isolateOrigin?: boolean) {
       upstream.std.server.get('/hello', async (req) => {
         return new Response(req.headers.get('cookie') ?? '', {
-          headers: [['set-cookie', 'a=1'], ['clear-site-data', '"cookies"']],
+          headers: [
+            ['set-cookie', 'a=1'],
+            ['clear-site-data', '"cookies"'],
+          ],
         })
       })
       await sleep()
@@ -476,19 +486,26 @@ describe('@cordisjs/server-proxy', () => {
       upstream.std.server.get('/headers', async (req, res) => {
         res.json(Object.fromEntries(req.headers))
       })
-      scoped = await createProxy('', { isolateOrigin: true, requestHeaders: {
-        Authorization: 'X-Upstream-Auth',
-        cookie: 'x-upstream-cookie',
-      } })
+      scoped = await createProxy('', {
+        isolateOrigin: true,
+        requestHeaders: {
+          Authorization: 'X-Upstream-Auth',
+          cookie: 'x-upstream-cookie',
+        },
+      })
       const url = scoped.std.server.publicUrl + '/' + upstreamUrl + '/headers'
       const incoming = { authorization: 'site', cookie: 'site=1', 'x-other': 'ok' }
-      const explicit = await fetch(url, { headers: {
-        ...incoming, 'x-upstream-auth': 'api', 'X-Upstream-Cookie': 'api=1',
-      } }).then(res => res.json())
+      const explicit = await fetch(url, {
+        headers: {
+          ...incoming,
+          'x-upstream-auth': 'api',
+          'X-Upstream-Cookie': 'api=1',
+        },
+      }).then((res) => res.json())
       expect(explicit).to.include({ authorization: 'api', cookie: 'api=1', 'x-other': 'ok' })
       expect(explicit).not.to.have.property('x-upstream-auth')
       expect(explicit).not.to.have.property('x-upstream-cookie')
-      const implicit = await fetch(url, { headers: incoming }).then(res => res.json())
+      const implicit = await fetch(url, { headers: incoming }).then((res) => res.json())
       expect(implicit).not.to.have.property('authorization')
       expect(implicit).not.to.have.property('cookie')
     })
@@ -497,10 +514,17 @@ describe('@cordisjs/server-proxy', () => {
       ['Proxy-Authorization', 'X-Explicit', false, /proxy-authorization/i],
       ['X-Explicit', 'Proxy-Authorization', false, /proxy-authorization/i],
       ['X-Explicit', 'Cookie', true, /cookie/i],
-    ] as const)('rejects the mapping of %s from %s at load time', async (name, source, isolateOrigin, error) => {
-      const fiber = proxy.use(Proxy, { target: '', isolateOrigin, requestHeaders: { [name]: source } })
-      await expect(fiber).rejects.toThrow(error)
-    })
+    ] as const)(
+      'rejects the mapping of %s from %s at load time',
+      async (name, source, isolateOrigin, error) => {
+        const fiber = proxy.use(Proxy, {
+          target: '',
+          isolateOrigin,
+          requestHeaders: { [name]: source },
+        })
+        await expect(fiber).rejects.toThrow(error)
+      },
+    )
 
     it('keeps proxy credentials and fields named by Connection on the incoming hop', async () => {
       upstream.std.server.get('/headers', async (req, res) => {
@@ -510,11 +534,22 @@ describe('@cordisjs/server-proxy', () => {
 
       // fetch() refuses to set `connection`, so the request is sent through `node:http`
       const response = await new Promise<http.IncomingMessage>((resolve, reject) => {
-        http.get(`${proxyUrl}/headers`, { headers: {
-          authorization: 'api', 'proxy-authorization': 'proxy', connection: 'X-Local', 'x-local': 'local',
-        } }, resolve).on('error', reject)
+        http
+          .get(
+            `${proxyUrl}/headers`,
+            {
+              headers: {
+                authorization: 'api',
+                'proxy-authorization': 'proxy',
+                connection: 'X-Local',
+                'x-local': 'local',
+              },
+            },
+            resolve,
+          )
+          .on('error', reject)
       })
-      const headers = await json(response) as Record<string, string>
+      const headers = (await json(response)) as Record<string, string>
       expect(headers.authorization).to.equal('api')
       expect(headers).not.to.have.property('proxy-authorization')
       expect(headers).not.to.have.property('x-local')
@@ -523,39 +558,57 @@ describe('@cordisjs/server-proxy', () => {
     it.each([
       ['by default', {}, 'site', 'site=1'],
       ['with isolateOrigin', { isolateOrigin: true }, 'site', undefined],
-      ['through requestHeaders', { requestHeaders: { authorization: 'x-auth', cookie: 'x-cookie' } }, 'api', 'api=1'],
-    ] as const)('forwards the credentials of a WebSocket %s', async (_, options, authorization, cookie) => {
-      let received: Record<string, string>
-      upstream.std.server.ws('/echo', async (req, accept) => {
-        received = Object.fromEntries(req.headers)
-        await accept()
-      })
-      await sleep()
+      [
+        'through requestHeaders',
+        { requestHeaders: { authorization: 'x-auth', cookie: 'x-cookie' } },
+        'api',
+        'api=1',
+      ],
+    ] as const)(
+      'forwards the credentials of a WebSocket %s',
+      async (_, options, authorization, cookie) => {
+        let received: Record<string, string>
+        upstream.std.server.ws('/echo', async (req, accept) => {
+          received = Object.fromEntries(req.headers)
+          await accept()
+        })
+        await sleep()
 
-      scoped = await createProxy(upstreamUrl + '/', options)
-      const base = scoped.std.server.publicUrl.replace(/^http/, 'ws')
-      const { WebSocket } = await import('undici')
-      const socket = new WebSocket(`${base}/echo`, { headers: {
-        authorization: 'site', cookie: 'site=1', 'proxy-authorization': 'proxy', 'x-auth': 'api', 'x-cookie': 'api=1',
-      } })
-      await new Promise<void>((resolve, reject) => {
-        socket.addEventListener('open', () => resolve())
-        socket.addEventListener('error', () => reject(new Error('WebSocket error')))
-      })
-      socket.close()
-      expect(received!.authorization).to.equal(authorization)
-      expect(received!.cookie).to.equal(cookie)
-      expect(received!).not.to.have.property('proxy-authorization')
-    })
+        scoped = await createProxy(upstreamUrl + '/', options)
+        const base = scoped.std.server.publicUrl.replace(/^http/, 'ws')
+        const { WebSocket } = await import('undici')
+        const socket = new WebSocket(`${base}/echo`, {
+          headers: {
+            authorization: 'site',
+            cookie: 'site=1',
+            'proxy-authorization': 'proxy',
+            'x-auth': 'api',
+            'x-cookie': 'api=1',
+          },
+        })
+        await new Promise<void>((resolve, reject) => {
+          socket.addEventListener('open', () => resolve())
+          socket.addEventListener('error', () => reject(new Error('WebSocket error')))
+        })
+        socket.close()
+        expect(received!.authorization).to.equal(authorization)
+        expect(received!.cookie).to.equal(cookie)
+        expect(received!).not.to.have.property('proxy-authorization')
+      },
+    )
   })
 
   describe('redirects', () => {
     it('passes an upstream redirect through to the caller', async () => {
-      upstream.std.server.get('/old', async () => new Response(null, {
-        status: 302,
-        statusText: 'Found',
-        headers: { location: '/new' },
-      }))
+      upstream.std.server.get(
+        '/old',
+        async () =>
+          new Response(null, {
+            status: 302,
+            statusText: 'Found',
+            headers: { location: '/new' },
+          }),
+      )
       upstream.std.server.get('/new', async (req, res) => {
         res.body = 'new content'
       })
@@ -568,11 +621,15 @@ describe('@cordisjs/server-proxy', () => {
     })
 
     it('passes a redirect of a request with a body through to the caller', async () => {
-      upstream.std.server.post('/old', async () => new Response(null, {
-        status: 307,
-        statusText: 'Temporary Redirect',
-        headers: { location: '/new' },
-      }))
+      upstream.std.server.post(
+        '/old',
+        async () =>
+          new Response(null, {
+            status: 307,
+            statusText: 'Temporary Redirect',
+            headers: { location: '/new' },
+          }),
+      )
       upstream.std.server.post('/new', async (req, res) => {
         res.body = 'new content'
       })
@@ -597,7 +654,10 @@ describe('@cordisjs/server-proxy', () => {
       scoped = undefined
     })
 
-    function upgradeRequest(baseUrl: string, path: string): Promise<{ statusCode: number; body: string }> {
+    function upgradeRequest(
+      baseUrl: string,
+      path: string,
+    ): Promise<{ statusCode: number; body: string }> {
       const { hostname, port } = new URL(baseUrl)
       return new Promise((resolve, reject) => {
         const req = http.request({
@@ -614,10 +674,12 @@ describe('@cordisjs/server-proxy', () => {
         req.on('response', (res) => {
           const chunks: Buffer[] = []
           res.on('data', (chunk) => chunks.push(Buffer.from(chunk)))
-          res.on('end', () => resolve({
-            statusCode: res.statusCode!,
-            body: Buffer.concat(chunks).toString('utf8'),
-          }))
+          res.on('end', () =>
+            resolve({
+              statusCode: res.statusCode!,
+              body: Buffer.concat(chunks).toString('utf8'),
+            }),
+          )
         })
         req.on('upgrade', (_res, socket) => {
           socket.destroy()

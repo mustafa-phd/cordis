@@ -8,7 +8,8 @@ export default Component.define({
   apply(ctx) {
     const cli = ctx.std.cli
 
-    cli.command('help [...command:string]', 'Print help for a command')
+    cli
+      .command('help [...command:string]', 'Print help for a command')
       .option('-H, --show-hidden')
       .action(({ args, options }) => {
         const showHidden = !!(options as any).showHidden
@@ -32,7 +33,7 @@ export default Component.define({
         if (root) {
           const subs = getSubcommands(cli, '')
           if (subs.length > 0) {
-            const hasRequiredArgs = root['_arguments'].some(a => a.required)
+            const hasRequiredArgs = root['_arguments'].some((a) => a.required)
             if (!hasRequiredArgs) {
               return showCommandHelp(cli, root, '')
             }
@@ -41,13 +42,18 @@ export default Component.define({
         return showCommandList(cli)
       }
 
-      const hasHelp = tokens.some(token => !token.quotes && (token.content === '-h' || token.content === '--help'))
+      const hasHelp = tokens.some(
+        (token) => !token.quotes && (token.content === '-h' || token.content === '--help'),
+      )
 
       if (hasHelp) {
-        const nonHelp = tokens.filter(t => t.content !== '-h' && t.content !== '--help')
+        const nonHelp = tokens.filter((t) => t.content !== '-h' && t.content !== '--help')
         if (nonHelp.length) {
-          const resolved = resolveCommandName(cli, nonHelp[0].content,
-            nonHelp.slice(1).map(t => t.content))
+          const resolved = resolveCommandName(
+            cli,
+            nonHelp[0].content,
+            nonHelp.slice(1).map((t) => t.content),
+          )
           if (resolved) return showCommandHelp(cli, resolved.command, resolved.name)
         }
         // bare --help: show root help if root exists, otherwise command list
@@ -69,10 +75,17 @@ export default Component.define({
       const resolved = resolveCommandName(cli, parts[0], parts.slice(1))
       if (resolved) {
         const displayName = getDisplayName(cli, command)
-        const optionList = Array.from(resolved.command['_optionList']).filter(opt => !opt.hidden)
+        const optionList = Array.from(resolved.command['_optionList']).filter((opt) => !opt.hidden)
         const hasOptions = optionList.length > 0
         const subcommands = getSubcommands(cli, resolved.name)
-        output += '\n\n' + formatUsageLine(displayName, hasOptions, subcommands.length > 0, resolved.command['_arguments'])
+        output +=
+          '\n\n' +
+          formatUsageLine(
+            displayName,
+            hasOptions,
+            subcommands.length > 0,
+            resolved.command['_arguments'],
+          )
       }
       output += '\n\n' + 'For more information, try ' + kleur.bold().cyan("'--help'") + '.'
       return output
@@ -80,7 +93,12 @@ export default Component.define({
   },
 })
 
-function resolveCommandName(cli: Cli, first: string, rest: string[], exact = false): { command: Command; name: string } | null {
+function resolveCommandName(
+  cli: Cli,
+  first: string,
+  rest: string[],
+  exact = false,
+): { command: Command; name: string } | null {
   let command = cli['_aliases'][first]
   if (!command) return null
   let name = first
@@ -127,7 +145,11 @@ function listCommands(
   return commands.sort((a, b) => a.name.localeCompare(b.name))
 }
 
-function getSubcommands(cli: Cli, parentName: string, showHidden = false): { command: Command; name: string }[] {
+function getSubcommands(
+  cli: Cli,
+  parentName: string,
+  showHidden = false,
+): { command: Command; name: string }[] {
   return listCommands(cli, parentName, showHidden, false)
 }
 
@@ -143,12 +165,21 @@ function showCommandList(cli: Cli, showHidden = false): string {
   }
 
   lines.push(kleur.bold().green('Commands:'))
-  lines.push(...formatColumns(commands.map(({ name, command }) => ({
-    label: name,
-    description: command.description,
-  }))))
+  lines.push(
+    ...formatColumns(
+      commands.map(({ name, command }) => ({
+        label: name,
+        description: command.description,
+      })),
+    ),
+  )
 
-  lines.push('', 'See ' + kleur.bold().cyan("'<command> --help'") + ' for more information on a specific command.')
+  lines.push(
+    '',
+    'See ' +
+      kleur.bold().cyan("'<command> --help'") +
+      ' for more information on a specific command.',
+  )
   return lines.join('\n')
 }
 
@@ -160,8 +191,7 @@ function getDisplayName(cli: Cli, name: string): string {
 
 function showCommandHelp(cli: Cli, command: Command, name: string, showHidden = false): string {
   const displayName = getDisplayName(cli, name)
-  const optionList = Array.from(command['_optionList'])
-    .filter(opt => showHidden || !opt.hidden)
+  const optionList = Array.from(command['_optionList']).filter((opt) => showHidden || !opt.hidden)
   const hasOptions = optionList.length > 0
   const subcommands = getSubcommands(cli, name, showHidden)
 
@@ -172,7 +202,9 @@ function showCommandHelp(cli: Cli, command: Command, name: string, showHidden = 
   }
 
   // Usage
-  lines.push(formatUsageLine(displayName, hasOptions, subcommands.length > 0, command['_arguments']))
+  lines.push(
+    formatUsageLine(displayName, hasOptions, subcommands.length > 0, command['_arguments']),
+  )
 
   // Arguments
   if (command['_arguments'].length > 0) {
@@ -185,20 +217,28 @@ function showCommandHelp(cli: Cli, command: Command, name: string, showHidden = 
   // Options
   if (hasOptions) {
     lines.push('', kleur.bold().green('Options:'))
-    lines.push(...formatColumns(optionList.map(option => ({
-      label: option.source,
-      description: option.description,
-    }))))
+    lines.push(
+      ...formatColumns(
+        optionList.map((option) => ({
+          label: option.source,
+          description: option.description,
+        })),
+      ),
+    )
   }
 
   // Subcommands
   if (subcommands.length) {
     lines.push('', kleur.bold().green('Commands:'))
     const stripLen = name ? name.length + 1 : 0
-    lines.push(...formatColumns(subcommands.map(sub => ({
-      label: sub.name.slice(stripLen),
-      description: sub.command.description,
-    }))))
+    lines.push(
+      ...formatColumns(
+        subcommands.map((sub) => ({
+          label: sub.name.slice(stripLen),
+          description: sub.command.description,
+        })),
+      ),
+    )
   }
 
   // Aliases
@@ -226,7 +266,7 @@ function formatUsageLine(
 
 function formatColumns(items: { label: string; description?: string }[]): string[] {
   if (!items.length) return []
-  const maxLen = Math.max(...items.map(item => item.label.length))
+  const maxLen = Math.max(...items.map((item) => item.label.length))
   return items.map(({ label, description }) => {
     const pad = ' '.repeat(Math.max(2, maxLen - label.length + 4))
     const desc = description ? pad + description : ''

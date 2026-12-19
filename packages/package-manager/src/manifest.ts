@@ -38,13 +38,15 @@ function isSorted(keys: string[]) {
  * every field of `FIELDS`. A field whose keys were sorted stays sorted.
  */
 export function applyChanges(manifest: any, changes: [string, string | null][]) {
-  const sorted = new Set(FIELDS.filter(field => manifest[field] && isSorted(Object.keys(manifest[field]))))
+  const sorted = new Set(
+    FIELDS.filter((field) => manifest[field] && isSorted(Object.keys(manifest[field]))),
+  )
   for (const [name, spec] of changes) {
     if (spec === null) {
       for (const field of FIELDS) delete manifest[field]?.[name]
       continue
     }
-    const fields = FIELDS.filter(field => manifest[field] && Object.hasOwn(manifest[field], name))
+    const fields = FIELDS.filter((field) => manifest[field] && Object.hasOwn(manifest[field], name))
     if (!fields.length) {
       manifest.dependencies ??= {}
       fields.push('dependencies')

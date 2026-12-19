@@ -6,7 +6,12 @@ import { appendSlice } from './slice.ts'
 import { checkVersion } from './version.ts'
 
 /** The data accepted by `FileRef.write()`. A string is encoded as UTF-8. */
-export type WriteSource = string | ArrayBuffer | ArrayBufferView<ArrayBuffer> | Blob | ReadableStream<Uint8Array>
+export type WriteSource =
+  | string
+  | ArrayBuffer
+  | ArrayBufferView<ArrayBuffer>
+  | Blob
+  | ReadableStream<Uint8Array>
 
 /** The options of a read, as a provider receives them. */
 export interface ReadOptions {
@@ -87,7 +92,11 @@ export class EntryRef {
 /** A reference to a file, or to a range of its content. Creating it performs no I/O. */
 export class FileRef extends EntryRef {
   // `_slices` is absent for a reference not created by `slice()`
-  constructor(fs: Fs, url: URL, private _slices?: readonly ReadOptions[]) {
+  constructor(
+    fs: Fs,
+    url: URL,
+    private _slices?: readonly ReadOptions[],
+  ) {
     super(fs, url)
   }
 
@@ -137,7 +146,9 @@ export class FileRef extends EntryRef {
     // a chunk that spans its whole buffer is returned without a copy
     if (chunks.length === 1) {
       const { buffer, byteOffset } = chunks[0]
-      if (buffer instanceof ArrayBuffer && byteOffset === 0 && buffer.byteLength === length) return new Uint8Array(buffer)
+      if (buffer instanceof ArrayBuffer && byteOffset === 0 && buffer.byteLength === length) {
+        return new Uint8Array(buffer)
+      }
     }
     const result = new Uint8Array(length)
     let offset = 0
@@ -213,7 +224,11 @@ export class DirRef extends EntryRef {
     url = new URL(url)
     assertLocation(url)
     if (!isHierarchical(url)) {
-      throw new FsError('InvalidPath', url, `expected a location with a hierarchical path, got ${url.href}`)
+      throw new FsError(
+        'InvalidPath',
+        url,
+        `expected a location with a hierarchical path, got ${url.href}`,
+      )
     }
     if (!url.pathname.endsWith('/')) url.pathname += '/'
     super(fs, url)

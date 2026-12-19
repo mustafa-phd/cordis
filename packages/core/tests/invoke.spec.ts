@@ -11,7 +11,10 @@ describe('Functional Service', () => {
     }
 
     class Foo extends Service {
-      constructor(ctx: Context, public config: Config) {
+      constructor(
+        ctx: Context,
+        public config: Config,
+      ) {
         super(ctx, 'foo')
       }
 

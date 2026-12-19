@@ -7,11 +7,23 @@ import { internalBinding, requireInternal } from './internal.ts'
 import { canonical, within } from './utils.ts'
 
 /** A manifest as serialized by Node's `modules` binding: name, main, type, imports, exports, path. */
-type Manifest = [string | undefined, string | undefined, string, string | undefined, string | undefined, string]
+type Manifest = [
+  string | undefined,
+  string | undefined,
+  string,
+  string | undefined,
+  string | undefined,
+  string,
+]
 
 /** The methods of `internalBinding('modules')` that read manifests through Node's native cache. */
 interface Binding {
-  readPackageJSON(path: string, isESM?: boolean, base?: string, specifier?: string): Manifest | undefined
+  readPackageJSON(
+    path: string,
+    isESM?: boolean,
+    base?: string,
+    specifier?: string,
+  ): Manifest | undefined
   /** absent on Node 24.9–24.13 and 25.0–25.4, where the reader looks the manifest up itself */
   getNearestParentPackageJSON?(checkPath: string): Manifest | undefined
   getPackageScopeConfig(url: string): Manifest | string
@@ -41,11 +53,20 @@ interface Resolution {
 }
 
 /** `resolveForCJSWithHooks` of `internal/modules/cjs/loader`: the resolution of `Module._load`, through synchronous resolve hooks. */
-type ResolveForCJSWithHooks = (request: string, parent: Module, isMain?: boolean, options?: object) => Resolution
+type ResolveForCJSWithHooks = (
+  request: string,
+  parent: Module,
+  isMain?: boolean,
+  options?: object,
+) => Resolution
 
 /** An entry of `resolveHooks` of `internal/modules/customization_hooks`; the last entry runs first. */
 interface ResolveHook {
-  resolve(specifier: string, context: { parentURL?: string }, next: (specifier: string, context: object) => unknown): unknown
+  resolve(
+    specifier: string,
+    context: { parentURL?: string },
+    next: (specifier: string, context: object) => unknown,
+  ): unknown
 }
 
 export interface ManifestState {
@@ -94,7 +115,9 @@ export function activate() {
   }
   const paths = new Set(previous?.paths ?? [])
   if (previous && !previous.dispose()) {
-    throw new Error('the methods replaced by an earlier HMR cannot be restored, restart the process to use this one')
+    throw new Error(
+      'the methods replaced by an earlier HMR cannot be restored, restart the process to use this one',
+    )
   }
   const installed = setup(paths)
   const patches: Patches = installed
@@ -125,16 +148,18 @@ function setup(paths: Set<string>) {
   if (typeof binding.getPackageScopeConfig !== 'function') return
   if (typeof reader?.getNearestParentPackageJSON !== 'function') return
   // exported wherever `module.registerHooks` exists; `Module._resolveFilename` is complete before that
-  const resolveForCJSWithHooks: ResolveForCJSWithHooks | undefined = requireInternal('internal/modules/cjs/loader')?.resolveForCJSWithHooks
+  const resolveForCJSWithHooks: ResolveForCJSWithHooks | undefined = requireInternal(
+    'internal/modules/cjs/loader',
+  )?.resolveForCJSWithHooks
   const hooks: unknown = requireInternal('internal/modules/customization_hooks')?.resolveHooks
-  const resolveHooks = Array.isArray(hooks) ? hooks as ResolveHook[] : undefined
+  const resolveHooks = Array.isArray(hooks) ? (hooks as ResolveHook[]) : undefined
   // The options of `_load` are absent or `{ shouldSkipModuleHooks: true }`. The last parameter of
   // `resolveForCJSWithHooks` is, depending on the version of Node:
   // - absent, e.g. on Node 22.22, 23 and 24.12;
   // - a flag tested for truthiness, on Node 22.23;
   // - options that are destructured, on Node 24.15+ and 26.
   // Each of them reads the options themselves as skipping the hooks, and `false` as not skipping them.
-  const resolveOptions = (options: any) => options?.shouldSkipModuleHooks ? options : false
+  const resolveOptions = (options: any) => (options?.shouldSkipModuleHooks ? options : false)
   const state: ManifestState = { paths, cache: new Map(), directories: new Map() }
   const original = {
     readPackageJSON: binding.readPackageJSON,
@@ -146,7 +171,8 @@ function setup(paths: Set<string>) {
   }
   // Node 22 reports a missing manifest as `undefined`, Node 24+ as an object;
   // a lookup that starts in a `node_modules` directory finds none
-  const absent = original.reader(join(parse(process.cwd()).root, 'node_modules', 'package.json')) !== undefined
+  const absent =
+    original.reader(join(parse(process.cwd()).root, 'node_modules', 'package.json')) !== undefined
 
   const readPackageJSON = (path: string, isESM?: boolean, base?: string, specifier?: string) => {
     return isInvalidated(state, path)
@@ -156,7 +182,7 @@ function setup(paths: Set<string>) {
 
   /** The manifest found by a lookup through `manifests`, or `kDefer` if none of them is invalidated. */
   const find = (manifests: string[], specifier?: string) => {
-    const invalidated = manifests.map(path => isInvalidated(state, path))
+    const invalidated = manifests.map((path) => isInvalidated(state, path))
     if (!invalidated.includes(true)) return kDefer
     for (const [index, path] of manifests.entries()) {
       const manifest = invalidated[index]
@@ -177,7 +203,7 @@ function setup(paths: Set<string>) {
     if (!url.startsWith('file:')) return original.getPackageScopeConfig(url)
     const { manifests, last } = scope(url)
     const manifest = find(manifests, url)
-    return manifest === kDefer ? original.getPackageScopeConfig(url) : manifest ?? last
+    return manifest === kDefer ? original.getPackageScopeConfig(url) : (manifest ?? last)
   }
 
   const getPackageType = (url: string) => {
@@ -198,12 +224,20 @@ function setup(paths: Set<string>) {
    * resolve hook answers with the result of the first resolution, so that
    * hooks run once and `format` is kept.
    */
-  const loadAs = function (this: unknown, key: string, result: Resolution, parent: Module | undefined, isMain: boolean | undefined, args: unknown[]) {
+  const loadAs = function (
+    this: unknown,
+    key: string,
+    result: Resolution,
+    parent: Module | undefined,
+    isMain: boolean | undefined,
+    args: unknown[],
+  ) {
     const { url, format, parentURL } = result
     const hook: ResolveHook = {
-      resolve: (specifier, context, next) => specifier === key && context.parentURL === parentURL
-        ? { url, format, shortCircuit: true }
-        : next(specifier, context),
+      resolve: (specifier, context, next) =>
+        specifier === key && context.parentURL === parentURL
+          ? { url, format, shortCircuit: true }
+          : next(specifier, context),
     }
     resolveHooks!.push(hook)
     try {
@@ -215,7 +249,14 @@ function setup(paths: Set<string>) {
   }
 
   /** Call the native `_load` with `key`, which `Module._resolveFilename` resolves to `filename` meanwhile. */
-  const loadAsFile = function (this: unknown, key: string, filename: string, parent: Module, isMain: boolean | undefined, args: unknown[]) {
+  const loadAsFile = function (
+    this: unknown,
+    key: string,
+    filename: string,
+    parent: Module,
+    isMain: boolean | undefined,
+    args: unknown[],
+  ) {
     const resolveFilename = (Module as any)._resolveFilename
     let active = true
     const replacement = function (this: unknown, request: string, ...rest: unknown[]) {
@@ -227,7 +268,9 @@ function setup(paths: Set<string>) {
     } finally {
       active = false
       // a replacement installed meanwhile may call this one, which then forwards every request
-      if ((Module as any)._resolveFilename === replacement) (Module as any)._resolveFilename = resolveFilename
+      if ((Module as any)._resolveFilename === replacement) {
+        ;(Module as any)._resolveFilename = resolveFilename
+      }
     }
   }
 
@@ -246,7 +289,10 @@ function setup(paths: Set<string>) {
       restored = true
       Object.defineProperty(parent, 'path', descriptor)
     }
-    Object.defineProperty(parent, 'path', { configurable: true, get: () => (restore(), `\0${descriptor.value}`) })
+    Object.defineProperty(parent, 'path', {
+      configurable: true,
+      get: () => (restore(), `\0${descriptor.value}`),
+    })
     try {
       return load()
     } finally {
@@ -274,10 +320,16 @@ function setup(paths: Set<string>) {
     // native `_load` load the builtin before it looks up `Module._cache`, and
     // a builtin that requires the scheme, such as `node:test`, loads only so.
     // It is recorded under a parent path that only these requests use.
-    if (builtin !== undefined && target.startsWith('node:') && (request === target || !isBuiltin(builtin))) {
-      return inBucket(parent, () => hooked
-        ? loadAs.call(this, target, result, parent, isMain, args)
-        : original.load.call(this, target, parent, isMain, ...args))
+    if (
+      builtin !== undefined &&
+      target.startsWith('node:') &&
+      (request === target || !isBuiltin(builtin))
+    ) {
+      return inBucket(parent, () =>
+        hooked
+          ? loadAs.call(this, target, result, parent, isMain, args)
+          : original.load.call(this, target, parent, isMain, ...args),
+      )
     }
     const key = `\0${target}`
     return hooked
@@ -286,10 +338,16 @@ function setup(paths: Set<string>) {
   }
 
   const restores: (() => boolean)[] = []
-  const dispose = () => [...restores].reverse().map(restore => restore()).every(Boolean)
+  const dispose = () =>
+    [...restores]
+      .reverse()
+      .map((restore) => restore())
+      .every(Boolean)
   try {
     install(restores, binding, 'readPackageJSON', readPackageJSON)
-    if (original.getNearestParentPackageJSON) install(restores, binding, 'getNearestParentPackageJSON', getNearestParentPackageJSON)
+    if (original.getNearestParentPackageJSON) {
+      install(restores, binding, 'getNearestParentPackageJSON', getNearestParentPackageJSON)
+    }
     install(restores, binding, 'getPackageScopeConfig', getPackageScopeConfig)
     if (original.getPackageType) install(restores, binding, 'getPackageType', getPackageType)
     install(restores, reader, 'getNearestParentPackageJSON', getNearestParentPackageJSONFromReader)
@@ -307,7 +365,12 @@ function setup(paths: Set<string>) {
  * appended to `restores` before this returns, so that a partial installation
  * can be rolled back.
  */
-function install<T extends object, K extends keyof T>(restores: (() => boolean)[], target: T, key: K, replacement: T[K]) {
+function install<T extends object, K extends keyof T>(
+  restores: (() => boolean)[],
+  target: T,
+  key: K,
+  replacement: T[K],
+) {
   const original = target[key]
   target[key] = replacement
   restores.push(() => {
@@ -384,7 +447,7 @@ function parseManifest(path: string, context?: ErrorContext): Manifest | undefin
   }
   if (!isUtf8(buffer)) fail()
   let text = buffer.toString('utf8')
-  if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1)
+  if (text.charCodeAt(0) === 0xfeff) text = text.slice(1)
   let json: any
   try {
     json = JSON.parse(text)
@@ -392,7 +455,8 @@ function parseManifest(path: string, context?: ErrorContext): Manifest | undefin
     fail()
   }
   if (!json || typeof json !== 'object' || Array.isArray(json)) fail()
-  const isString = (value: unknown): value is string => typeof value === 'string' && value.isWellFormed()
+  const isString = (value: unknown): value is string =>
+    typeof value === 'string' && value.isWellFormed()
   if ('name' in json && !isString(json.name)) fail()
   if ('type' in json && !isString(json.type)) fail()
   // an object or an array is passed on as its JSON text
@@ -412,12 +476,13 @@ function parseManifest(path: string, context?: ErrorContext): Manifest | undefin
 
 /** Deserialize a manifest as the reader does. */
 function deserialize([name, main, type, imports, exports, path]: Manifest): PackageJSON {
-  const parse = (value?: string) => value?.[0] === '[' || value?.[0] === '{' ? JSON.parse(value) : value
+  const parse = (value?: string) =>
+    value?.[0] === '[' || value?.[0] === '{' ? JSON.parse(value) : value
   return {
     data: {
       __proto__: null,
-      ...name !== undefined && { name },
-      ...main !== undefined && { main },
+      ...(name !== undefined && { name }),
+      ...(main !== undefined && { main }),
       type,
       exports: parse(exports),
       imports: parse(imports),

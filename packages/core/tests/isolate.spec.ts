@@ -139,7 +139,7 @@ describe('Isolation', () => {
     await sleep()
     expect(callback.mock.calls).to.have.length(3)
     expect(dispose.mock.calls).to.have.length(0)
-    
+
     dispose12()
     expect(root.foo).to.have.property('bar', 100)
     expect(ctx1.foo).toBeUndefined()

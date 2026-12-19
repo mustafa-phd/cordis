@@ -6,7 +6,12 @@ import { ConsoleExporter as Base } from './shared.js'
 export * from './shared.js'
 
 const inspectFormatter: Formatter = (value, target) => {
-  return inspect(value, { colors: !!target.colors, depth: Infinity, compact: true, breakLength: Infinity })
+  return inspect(value, {
+    colors: !!target.colors,
+    depth: Infinity,
+    compact: true,
+    breakLength: Infinity,
+  })
 }
 
 /** Node.js console log exporter with `node:util` object inspection and automatic color detection. */

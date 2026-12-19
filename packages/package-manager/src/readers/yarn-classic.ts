@@ -84,7 +84,12 @@ export async function readYarnClassicState(root: string): Promise<InstallState> 
     const manifest = JSON.parse(manifestText)
     const key = nameOf(location)
     if (dirent.isSymbolicLink()) {
-      state.set(location, { name: manifest.name ?? key, resolution: `link:${await readlink(dir)}`, local: true, realpath: await locate(location, true) })
+      state.set(location, {
+        name: manifest.name ?? key,
+        resolution: `link:${await readlink(dir)}`,
+        local: true,
+        realpath: await locate(location, true),
+      })
       return
     }
     // A bundled package is not resolved from the lockfile, whose entries of
@@ -92,13 +97,24 @@ export async function readYarnClassicState(root: string): Promise<InstallState> 
     let identity: Pick<PackageState, 'resolution' | 'local'>
     const outer = bundler(key)
     if (outer) {
-      identity = { resolution: `${key}@${manifest.version} ${outer.resolution}`, local: outer.local }
+      identity = {
+        resolution: `${key}@${manifest.version} ${outer.resolution}`,
+        local: outer.local,
+      }
     } else {
       const byVersion = resolved.get(key)
-      const sources = [...new Set([...byVersion?.get(manifest.version) ?? [], ...byVersion?.get(undefined) ?? []])].sort()
+      const sources = [
+        ...new Set([
+          ...(byVersion?.get(manifest.version) ?? []),
+          ...(byVersion?.get(undefined) ?? []),
+        ]),
+      ].sort()
       // The install state does not record which of several sources of a
       // version is installed at a location, so that its content is unknown.
-      identity = { resolution: [manifest.version, ...sources].join(' '), local: localNames.has(key) || sources.length > 1 }
+      identity = {
+        resolution: [manifest.version, ...sources].join(' '),
+        local: localNames.has(key) || sources.length > 1,
+      }
     }
     state.set(location, {
       name: manifest.name ?? key,
@@ -108,9 +124,15 @@ export async function readYarnClassicState(root: string): Promise<InstallState> 
     })
     // Every package below a bundled one comes with the same bundler.
     const bundled = manifest.bundleDependencies ?? manifest.bundledDependencies
-    await walk(posix.join(location, 'node_modules'), outer
-      ? () => outer
-      : name => bundled === true || Array.isArray(bundled) && bundled.includes(name) ? identity : undefined)
+    await walk(
+      posix.join(location, 'node_modules'),
+      outer
+        ? () => outer
+        : (name) =>
+            bundled === true || (Array.isArray(bundled) && bundled.includes(name))
+              ? identity
+              : undefined,
+    )
   }
 
   const walk = async (folder: string, bundler: Bundler = () => undefined) => {
@@ -120,16 +142,22 @@ export async function readYarnClassicState(root: string): Promise<InstallState> 
     } catch {
       return
     }
-    await Promise.all(dirents.map(async (dirent) => {
-      if (dirent.name.startsWith('.')) return
-      const location = posix.join(folder, dirent.name)
-      if (!dirent.name.startsWith('@')) return visit(location, dirent, bundler)
-      const scoped = await readdir(resolve(root, location), { withFileTypes: true }).catch(() => [])
-      await Promise.all(scoped.map(dirent => visit(posix.join(location, dirent.name), dirent, bundler)))
-    }))
+    await Promise.all(
+      dirents.map(async (dirent) => {
+        if (dirent.name.startsWith('.')) return
+        const location = posix.join(folder, dirent.name)
+        if (!dirent.name.startsWith('@')) return visit(location, dirent, bundler)
+        const scoped = await readdir(resolve(root, location), { withFileTypes: true }).catch(
+          () => [],
+        )
+        await Promise.all(
+          scoped.map((dirent) => visit(posix.join(location, dirent.name), dirent, bundler)),
+        )
+      }),
+    )
   }
 
   const folders = new Set<string>(integrity.modulesFolders ?? ['node_modules'])
-  await Promise.all([...folders].map(folder => walk(folder.replace(/\\/g, '/'))))
+  await Promise.all([...folders].map((folder) => walk(folder.replace(/\\/g, '/'))))
   return state
 }

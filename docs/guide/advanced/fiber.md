@@ -10,15 +10,15 @@ Every call to `ctx.use()` returns a `Fiber`, which represents one live instantia
 
 A fiber operates as a state machine with seven `FiberState` values:
 
-| State | Settled | `isRunning` | `isReady` | Meaning |
-| --- | --- | --- | --- | --- |
-| `PENDING` | Yes | No | No | Waiting for required services in `inject` to become ready. |
-| `LOADING` | No | Yes<sup>[[1]](#is-running)</sup> | No | Executing the component and its initialization effect. |
-| `ACTIVE` | Yes | Yes<sup>[[1]](#is-running)</sup> | Yes | Loaded and providing its services. |
-| `UPDATING` | No | Yes<sup>[[1]](#is-running)</sup> | Yes | Applying a configuration update while continuing to provide its services. |
-| `UNLOADING` | No | No | No | Waiting for dependent fibers and active tasks, and then reverting registered effects. |
-| `FAILED` | Yes | No | No | Loading or updating failed. |
-| `DISPOSED` | Yes | No | No | Permanently disposed. |
+| State       | Settled | `isRunning`                      | `isReady` | Meaning                                                                               |
+| ----------- | ------- | -------------------------------- | --------- | ------------------------------------------------------------------------------------- |
+| `PENDING`   | Yes     | No                               | No        | Waiting for required services in `inject` to become ready.                            |
+| `LOADING`   | No      | Yes<sup>[[1]](#is-running)</sup> | No        | Executing the component and its initialization effect.                                |
+| `ACTIVE`    | Yes     | Yes<sup>[[1]](#is-running)</sup> | Yes       | Loaded and providing its services.                                                    |
+| `UPDATING`  | No      | Yes<sup>[[1]](#is-running)</sup> | Yes       | Applying a configuration update while continuing to provide its services.             |
+| `UNLOADING` | No      | No                               | No        | Waiting for dependent fibers and active tasks, and then reverting registered effects. |
+| `FAILED`    | Yes     | No                               | No        | Loading or updating failed.                                                           |
+| `DISPOSED`  | Yes     | No                               | No        | Permanently disposed.                                                                 |
 
 ::: footnote
 1. <span id="is-running"/>`isRunning` is `true` in these states only if `fiber.dispose()` has not been called.
@@ -100,12 +100,12 @@ const instance = await fiber
 
 Use `await fiber.settle()` instead to wait for the fiber to settle and inspect the returned snapshot, which includes the data associated with that state. The table below compares the two operations across the settled states:
 
-| State | `await fiber` | `await fiber.settle()` |
-| --- | --- | --- |
-| `ACTIVE` | Resolves to the class instance or `undefined` for a non-class component | `{ state, value }` |
-| `PENDING` | Rejects with a `FiberError` with code `PENDING` and the missing services in `missing` | `{ state, missing }` |
-| `FAILED` | Rejects with the original failure reason | `{ state, reason }` |
-| `DISPOSED` | Rejects with a `FiberError` with code `DISPOSED` | `{ state }` |
+| State      | `await fiber`                                                                         | `await fiber.settle()` |
+| ---------- | ------------------------------------------------------------------------------------- | ---------------------- |
+| `ACTIVE`   | Resolves to the class instance or `undefined` for a non-class component               | `{ state, value }`     |
+| `PENDING`  | Rejects with a `FiberError` with code `PENDING` and the missing services in `missing` | `{ state, missing }`   |
+| `FAILED`   | Rejects with the original failure reason                                              | `{ state, reason }`    |
+| `DISPOSED` | Rejects with a `FiberError` with code `DISPOSED`                                      | `{ state }`            |
 
 If the class instance is thenable, `await fiber` unwraps it, while the snapshot retains the instance itself in `value`.
 
@@ -152,8 +152,12 @@ Components that can reconcile configuration changes without unloading can listen
 ```ts twoslash
 import type { Request } from '@cordisjs/server'
 import { Component } from 'cordis'
-interface ProxyConfig { target: string }
-interface Policy { target: string }
+interface ProxyConfig {
+  target: string
+}
+interface Policy {
+  target: string
+}
 declare function createPolicy(config: ProxyConfig): Policy
 declare function forward(req: Request, policy: Policy): Promise<Response>
 // ---cut---

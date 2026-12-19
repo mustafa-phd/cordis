@@ -1,10 +1,30 @@
 {
   "name": "@cordisjs/logger",
-  "description": "Logger service for Cordis",
   "version": "1.0.0-rc.0",
   "private": true,
-  "sideEffects": false,
+  "description": "Logger service for Cordis",
+  "keywords": [
+    "component",
+    "cordis",
+    "logger",
+    "service"
+  ],
+  "homepage": "https://github.com/cordiverse/cordis",
+  "bugs": {
+    "url": "https://github.com/cordiverse/cordis/issues"
+  },
+  "license": "MIT",
+  "author": "Shigma <shigma10826@gmail.com>",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/cordiverse/cordis.git",
+    "directory": "packages/logger"
+  },
+  "files": [
+    "lib"
+  ],
   "type": "module",
+  "sideEffects": false,
   "main": "lib/index.js",
   "types": "lib/index.d.ts",
   "exports": {
@@ -15,33 +35,13 @@
     "./src/*": "./src/*",
     "./package.json": "./package.json"
   },
-  "files": [
-    "lib"
-  ],
-  "author": "Shigma <shigma10826@gmail.com>",
-  "license": "MIT",
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/cordiverse/cordis.git",
-    "directory": "packages/logger"
+  "dependencies": {
+    "cosmokit": "^1.8.1"
   },
-  "bugs": {
-    "url": "https://github.com/cordiverse/cordis/issues"
-  },
-  "homepage": "https://github.com/cordiverse/cordis",
-  "keywords": [
-    "cordis",
-    "logger",
-    "service",
-    "component"
-  ],
   "devDependencies": {
     "cordis": "^4.0.0-rc.15"
   },
   "peerDependencies": {
     "cordis": "^4.0.0-rc.15"
-  },
-  "dependencies": {
-    "cosmokit": "^1.8.1"
   }
 }

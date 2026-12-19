@@ -7,18 +7,22 @@ export type Env = Record<string, string | undefined>
 
 function getPathKey(env: Env) {
   if (process.platform !== 'win32') return 'PATH'
-  return Object.keys(env).find(key => key.toUpperCase() === 'PATH') ?? 'Path'
+  return Object.keys(env).find((key) => key.toUpperCase() === 'PATH') ?? 'Path'
 }
 
 function isBerryBin(dir: string) {
   if (!/^xfs-[0-9a-f]+$/.test(basename(dir))) return false
-  return ['yarn', 'node'].every(name => existsSync(join(dir, name)) || existsSync(join(dir, `${name}.cmd`)))
+  return ['yarn', 'node'].every(
+    (name) => existsSync(join(dir, name)) || existsSync(join(dir, `${name}.cmd`)),
+  )
 }
 
 export function createEnv(base: Env = process.env): Env {
   const env: Env = { ...base }
   for (const key of Object.keys(env)) {
-    if (/^npm_(package_|lifecycle_|config_user_agent$|execpath$|node_execpath$|command$)/.test(key)) {
+    if (
+      /^npm_(package_|lifecycle_|config_user_agent$|execpath$|node_execpath$|command$)/.test(key)
+    ) {
       delete env[key]
     }
   }
@@ -29,7 +33,7 @@ export function createEnv(base: Env = process.env): Env {
   const pathKey = getPathKey(env)
   env[pathKey] = env[pathKey]
     ?.split(delimiter)
-    .filter(dir => dir !== berryBin && !isBerryBin(dir))
+    .filter((dir) => dir !== berryBin && !isBerryBin(dir))
     .join(delimiter)
   // Corepack would otherwise wait for a confirmation to download the declared version.
   env.COREPACK_ENABLE_DOWNLOAD_PROMPT = '0'
@@ -48,9 +52,10 @@ function isExecutable(file: string) {
 
 export function which(command: string, env: Env) {
   const dirs = env[getPathKey(env)]?.split(delimiter) ?? []
-  const exts = process.platform === 'win32'
-    ? (env.PATHEXT ?? '.COM;.EXE;.BAT;.CMD').split(';').filter(Boolean)
-    : ['']
+  const exts =
+    process.platform === 'win32'
+      ? (env.PATHEXT ?? '.COM;.EXE;.BAT;.CMD').split(';').filter(Boolean)
+      : ['']
   for (const dir of dirs) {
     if (!dir) continue
     for (const ext of exts) {
@@ -77,7 +82,11 @@ export interface RunResult {
 }
 
 export class RunError extends Error {
-  constructor(message: string, public output: string, public code?: number | null) {
+  constructor(
+    message: string,
+    public output: string,
+    public code?: number | null,
+  ) {
     super(message)
   }
 }
@@ -198,7 +207,9 @@ export function run(file: string, args: string[], options: RunOptions): Promise<
       }
       if (code === 0) return resolve({ stdout, output })
       const status = code === null ? `signal ${signalName}` : `code ${code}`
-      reject(new RunError(`${file} ${args.join(' ')} exited with ${status}\n${output}`, output, code))
+      reject(
+        new RunError(`${file} ${args.join(' ')} exited with ${status}\n${output}`, output, code),
+      )
     })
   })
 }

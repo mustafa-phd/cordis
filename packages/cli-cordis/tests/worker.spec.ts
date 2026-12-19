@@ -14,7 +14,10 @@ describe('worker', () => {
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), 'cli-cordis-'))
     // the spec fiber of the prelude loads, while its component fails
-    writeFileSync(join(dir, 'failing.mjs'), `export function apply() { throw new Error('prelude failure') }\n`)
+    writeFileSync(
+      join(dir, 'failing.mjs'),
+      `export function apply() { throw new Error('prelude failure') }\n`,
+    )
     writeFileSync(join(dir, 'cordis.yml'), '[]\n')
     config = {
       baseUrl: pathToFileURL(dir + '/').href,
@@ -31,7 +34,7 @@ describe('worker', () => {
   it('rejects start() when a declaration of the prelude fails', async () => {
     // `start()` installs process listeners, which are removed afterwards
     const events = ['uncaughtException', 'unhandledRejection'] as const
-    const listeners = events.map(event => process.listeners(event))
+    const listeners = events.map((event) => process.listeners(event))
     try {
       await expect(start(config)).rejects.toThrow('prelude failure')
     } finally {
@@ -52,9 +55,9 @@ describe('worker', () => {
       stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
     })
     const messages: unknown[] = []
-    child.on('message', message => messages.push(message))
+    child.on('message', (message) => messages.push(message))
     try {
-      const code = await new Promise(resolve => child.on('exit', resolve))
+      const code = await new Promise((resolve) => child.on('exit', resolve))
       expect(code).not.toBe(0)
       expect(messages).not.toContainEqual(expect.objectContaining({ type: 'start' }))
     } finally {
@@ -64,7 +67,9 @@ describe('worker', () => {
 
   it('flushes exit listeners and exits with code 51 when hmr/restart is dispatched in daemon mode', async () => {
     const marker = join(dir, 'exit-flushed.txt')
-    writeFileSync(join(dir, 'restart-plugin.mjs'), `
+    writeFileSync(
+      join(dir, 'restart-plugin.mjs'),
+      `
 import { writeFileSync } from 'node:fs'
 
 export function apply(ctx) {
@@ -77,7 +82,8 @@ export function apply(ctx) {
     if (!handled) process.exit(99)
   }, 50)
 }
-`)
+`,
+    )
     const main = fileURLToPath(new URL('../src/worker/main.ts', import.meta.url))
     const options: Config = {
       baseUrl: pathToFileURL(dir + '/').href,
@@ -91,9 +97,9 @@ export function apply(ctx) {
       stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
     })
     const messages: unknown[] = []
-    child.on('message', message => messages.push(message))
+    child.on('message', (message) => messages.push(message))
     try {
-      const code = await new Promise(resolve => child.on('exit', resolve))
+      const code = await new Promise((resolve) => child.on('exit', resolve))
       expect(messages).toContainEqual(expect.objectContaining({ type: 'start' }))
       expect(code).toBe(51)
       expect(existsSync(marker)).toBe(true)
@@ -104,14 +110,17 @@ export function apply(ctx) {
   }, 10000)
 
   it('forces exit with code 51 after exitTimeout when an exit listener hangs', async () => {
-    writeFileSync(join(dir, 'hanging-exit.mjs'), `
+    writeFileSync(
+      join(dir, 'hanging-exit.mjs'),
+      `
 export function apply(ctx) {
   ctx.on('exit', () => new Promise(r => setTimeout(r, 10000)))
   setTimeout(() => {
     ctx.bail('hmr/restart', [{ urls: ['file:///plugin.wasm'], reason: 'wasm-module' }])
   }, 50)
 }
-`)
+`,
+    )
     const main = fileURLToPath(new URL('../src/worker/main.ts', import.meta.url))
     const options: Config = {
       baseUrl: pathToFileURL(dir + '/').href,
@@ -126,7 +135,7 @@ export function apply(ctx) {
     })
     try {
       const startedAt = Date.now()
-      const code = await new Promise(resolve => child.on('exit', resolve))
+      const code = await new Promise((resolve) => child.on('exit', resolve))
       expect(code).toBe(51)
       expect(Date.now() - startedAt).toBeLessThan(5000)
     } finally {
@@ -136,7 +145,9 @@ export function apply(ctx) {
 
   it('does not exit on hmr/restart in direct mode (daemon disabled)', async () => {
     const resultFile = join(dir, 'direct-result.txt')
-    writeFileSync(join(dir, 'direct-plugin.mjs'), `
+    writeFileSync(
+      join(dir, 'direct-plugin.mjs'),
+      `
 import { writeFileSync } from 'node:fs'
 
 export function apply(ctx) {
@@ -146,7 +157,8 @@ export function apply(ctx) {
     process.exit(0)
   }, 50)
 }
-`)
+`,
+    )
     const main = fileURLToPath(new URL('../src/worker/main.ts', import.meta.url))
     const options: Config = {
       baseUrl: pathToFileURL(dir + '/').href,
@@ -160,7 +172,7 @@ export function apply(ctx) {
       stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
     })
     try {
-      const code = await new Promise(resolve => child.on('exit', resolve))
+      const code = await new Promise((resolve) => child.on('exit', resolve))
       expect(code).toBe(0)
       expect(readFileSync(resultFile, 'utf8')).toBe('undefined')
     } finally {
@@ -172,7 +184,9 @@ export function apply(ctx) {
     const logFile = join(dir, 'boots.log')
     const countFile = join(dir, 'boot-count.txt')
     writeFileSync(countFile, '0')
-    writeFileSync(join(dir, 'respawn-plugin.mjs'), `
+    writeFileSync(
+      join(dir, 'respawn-plugin.mjs'),
+      `
 import { appendFileSync, readFileSync, writeFileSync } from 'node:fs'
 
 export function apply(ctx) {
@@ -187,7 +201,8 @@ export function apply(ctx) {
     }
   }, 50)
 }
-`)
+`,
+    )
     const options: Config = {
       baseUrl: pathToFileURL(dir + '/').href,
       path: './cordis.yml',
@@ -204,7 +219,7 @@ export function apply(ctx) {
             restarts += 1
             spawned.push(next)
           },
-          onExit: code => resolve(code),
+          onExit: (code) => resolve(code),
         })
         spawned.push(first)
       })
@@ -220,7 +235,9 @@ export function apply(ctx) {
     const stateFile = join(dir, 'state.txt')
     const brokenWasm = join(dir, 'broken.wasm')
     writeFileSync(stateFile, 'ok')
-    writeFileSync(join(dir, 'broken-wasm-plugin.mjs'), `
+    writeFileSync(
+      join(dir, 'broken-wasm-plugin.mjs'),
+      `
 import { readFileSync, writeFileSync } from 'node:fs'
 
 export function apply(ctx) {
@@ -235,7 +252,8 @@ export function apply(ctx) {
     ctx.bail('hmr/restart', [{ urls: ['file:///broken.wasm'], reason: 'wasm-module' }])
   }, 50)
 }
-`)
+`,
+    )
     const options: Config = {
       baseUrl: pathToFileURL(dir + '/').href,
       path: './cordis.yml',
@@ -252,7 +270,7 @@ export function apply(ctx) {
             restarts += 1
             spawned.push(next)
           },
-          onExit: code => resolve(code),
+          onExit: (code) => resolve(code),
         })
         spawned.push(first)
       })

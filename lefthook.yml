@@ -1,0 +1,11 @@
+pre-commit:
+  parallel: true
+  commands:
+    format:
+      run: yarn oxfmt --check --no-error-on-unmatched-pattern {staged_files}
+    lint:
+      glob: '*.{js,mjs,cjs,ts,mts,cts,jsx,tsx}'
+      run: yarn oxlint --deny-warnings {staged_files}
+    rust-fmt:
+      glob: '*.rs'
+      run: cargo fmt -- --check {staged_files}

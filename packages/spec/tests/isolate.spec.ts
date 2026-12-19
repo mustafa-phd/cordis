@@ -27,14 +27,19 @@ describe('Spec: isolate', () => {
     setImporter(async (specifier, parentURL) => {
       imported.push({ specifier, parentURL })
       if (specifier in modules) return { default: modules[specifier] }
-      throw Object.assign(new Error(`Cannot find module '${specifier}'`), { code: 'ERR_MODULE_NOT_FOUND' })
+      throw Object.assign(new Error(`Cannot find module '${specifier}'`), {
+        code: 'ERR_MODULE_NOT_FOUND',
+      })
     })
 
     dispose = mock.fn()
-    foo = Object.assign(mock.fn((ctx: Context) => {
-      values.push((ctx as any).bar.value)
-      return dispose
-    }), { inject: ['bar'] })
+    foo = Object.assign(
+      mock.fn((ctx: Context) => {
+        values.push((ctx as any).bar.value)
+        return dispose
+      }),
+      { inject: ['bar'] },
+    )
     modules.foo = foo
     modules.bar = (ctx: Context, config: any = {}) => {
       ctx.provide('bar', config)
@@ -61,10 +66,15 @@ describe('Spec: isolate', () => {
   }
 
   async function sleep() {
-    await new Promise(resolve => setTimeout(resolve, 0))
+    await new Promise((resolve) => setTimeout(resolve, 0))
     // a failure of a declaration is asserted by the test itself
-    for (const spec of specs) await spec.then(() => {}, () => {})
-    await new Promise(resolve => setTimeout(resolve, 0))
+    for (const spec of specs) {
+      await spec.then(
+        () => {},
+        () => {},
+      )
+    }
+    await new Promise((resolve) => setTimeout(resolve, 0))
   }
 
   function resetCalls() {
@@ -143,10 +153,13 @@ describe('Spec: isolate', () => {
 
     it('computes each change of isolate from the registry left by the previous one', async () => {
       const active = new Set<string>()
-      modules.tagged = Object.assign((_ctx: Context, config: { tag: string }) => {
-        active.add(config.tag)
-        return () => active.delete(config.tag)
-      }, { inject: ['bar'] })
+      modules.tagged = Object.assign(
+        (_ctx: Context, config: { tag: string }) => {
+          active.add(config.tag)
+          return () => active.delete(config.tag)
+        },
+        { inject: ['bar'] },
+      )
       const children = [{ name: 'tagged', config: { tag: 'group' } }]
       const { spec: group } = await mount({ name: 'group', config: children })
       await mount({ name: 'tagged', config: { tag: 'top' } })
@@ -190,14 +203,13 @@ describe('Spec: isolate', () => {
     it('keeps the injectors of nested realms when an outer realm changes', async () => {
       const { spec: outer } = await mount({
         name: 'group',
-        config: [{
-          name: 'group',
-          isolate: { bar: 'custom' },
-          config: [
-            { name: 'bar', config: { value: 'custom' } },
-            { name: 'foo' },
-          ],
-        }],
+        config: [
+          {
+            name: 'group',
+            isolate: { bar: 'custom' },
+            config: [{ name: 'bar', config: { value: 'custom' } }, { name: 'foo' }],
+          },
+        ],
       })
       await mount({ name: 'foo', isolate: { bar: 'custom' } })
       await sleep()
@@ -256,16 +268,21 @@ describe('Spec: isolate', () => {
         const value = { tag: config.tag }
         provided.push(value)
         ctx.provide('svc', value)
-        return () => { timeline.push(`closed: ${config.tag}`) }
+        return () => {
+          timeline.push(`closed: ${config.tag}`)
+        }
       }
       const seen: any[] = []
-      modules.consumer = Object.assign((ctx: Context) => {
-        seen.push((ctx as any).svc)
-        return async () => {
-          await gate.promise
-          timeline.push(`read: ${(ctx as any).svc.tag}`)
-        }
-      }, { inject: ['svc'] })
+      modules.consumer = Object.assign(
+        (ctx: Context) => {
+          seen.push((ctx as any).svc)
+          return async () => {
+            await gate.promise
+            timeline.push(`read: ${(ctx as any).svc.tag}`)
+          }
+        },
+        { inject: ['svc'] },
+      )
 
       const { spec: provider } = await mount({ name: 'provider', config: { tag: 't' } })
       await sleep()
@@ -277,8 +294,13 @@ describe('Spec: isolate', () => {
       expect(seen).toHaveLength(1)
       expect(seen[0]).toBe(provided[0])
 
-      const task = provider.update({ name: 'provider', config: { tag: 't' }, isolate: { svc: 'B' }, disabled: true })
-      await new Promise(resolve => setTimeout(resolve, 0))
+      const task = provider.update({
+        name: 'provider',
+        config: { tag: 't' },
+        isolate: { svc: 'B' },
+        disabled: true,
+      })
+      await new Promise((resolve) => setTimeout(resolve, 0))
       expect(timeline).toEqual([])
       gate.resolve()
       await task
@@ -299,7 +321,8 @@ describe('Spec: isolate', () => {
         if (name === 'svc') outside.push(value?.tag)
       })
       // the symbol of a global realm is shared with the loader
-      root.isolate('svc', Symbol.for('cordis.isolate.svc@A'))[Context.services].on('service', (name, value) => {
+      const isolated = root.isolate('svc', Symbol.for('cordis.isolate.svc@A'))
+      isolated[Context.services].on('service', (name, value) => {
         if (name === 'svc') inside.push(value?.tag)
       })
       await provider.update({ name: 'provider', isolate: { svc: 'A' } })
@@ -336,15 +359,17 @@ describe('Spec: isolate', () => {
         seen.push((ctx as any).dep.read())
       }
       root.provide('env', { ns: 'n1' })
-      await root.use(class Dep extends Service {
-        constructor(ctx: Context) {
-          super(ctx, 'dep')
-        }
+      await root.use(
+        class Dep extends Service {
+          constructor(ctx: Context) {
+            super(ctx, 'dep')
+          }
 
-        read() {
-          return this[Service.resolveIntercept]()
-        }
-      })
+          read() {
+            return this[Service.resolveIntercept]()
+          }
+        },
+      )
 
       const specs: Spec[] = []
       await root.inject(['env'], (ctx) => {
@@ -370,8 +395,16 @@ describe('Spec: isolate', () => {
       modules.provider = (ctx: Context, config: any) => {
         ctx.provide('bar', config)
       }
-      await mount({ name: 'provider', isolate: { bar: 'alpha' }, config: { value: 'alpha', off: false } })
-      await mount({ name: 'provider', isolate: { bar: 'beta' }, config: { value: 'beta', off: true } })
+      await mount({
+        name: 'provider',
+        isolate: { bar: 'alpha' },
+        config: { value: 'alpha', off: false },
+      })
+      await mount({
+        name: 'provider',
+        isolate: { bar: 'beta' },
+        config: { value: 'beta', off: true },
+      })
       const worker = mock.fn()
       modules.worker = worker
       const decl = { name: 'worker', disabled: { __jsExpr: 'bar.off' }, inject: ['bar'] }

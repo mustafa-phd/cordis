@@ -1,4 +1,15 @@
-import { AccessMode, createFilter, FsError, FsProvider, ReadOptions, ReadResult, Stats, Watcher, WriteOptions, WriteResult } from '@cordisjs/fs'
+import {
+  AccessMode,
+  createFilter,
+  FsError,
+  FsProvider,
+  ReadOptions,
+  ReadResult,
+  Stats,
+  Watcher,
+  WriteOptions,
+  WriteResult,
+} from '@cordisjs/fs'
 import { Context } from 'cordis'
 
 interface File {
@@ -45,7 +56,11 @@ function locate(url: URL): Location {
   const { href, protocol, pathname } = url
   // a URL with an opaque path, such as `memory:a.txt`, names no hierarchy
   if (!pathname.startsWith('/') && !href.startsWith(protocol + '//')) {
-    throw new FsError('InvalidPath', url, `expected a URL with a hierarchical path, got ${JSON.stringify(href)}`)
+    throw new FsError(
+      'InvalidPath',
+      url,
+      `expected a URL with a hierarchical path, got ${JSON.stringify(href)}`,
+    )
   }
   return {
     url,
@@ -98,9 +113,14 @@ function toScope(mount: string): Scope {
   try {
     const { href } = new URL(mount)
     const prefix = href.endsWith('/') ? href : href + '/'
-    return { base: new URL(prefix), contains: url => url.href.startsWith(prefix) || url.href + '/' === prefix }
+    return {
+      base: new URL(prefix),
+      contains: (url) => url.href.startsWith(prefix) || url.href + '/' === prefix,
+    }
   } catch (error) {
-    throw new TypeError(`expected a scheme or a URL as the mount, got ${JSON.stringify(mount)}`, { cause: error })
+    throw new TypeError(`expected a scheme or a URL as the mount, got ${JSON.stringify(mount)}`, {
+      cause: error,
+    })
   }
 }
 
@@ -168,7 +188,10 @@ class MemoryFs implements FsProvider {
   private _revision = 0
   private _subscriptions = new Set<Subscription>()
 
-  constructor(private ctx: Context, config: MemoryFs.Config = {}) {
+  constructor(
+    private ctx: Context,
+    config: MemoryFs.Config = {},
+  ) {
     const mount = config.mount ?? 'memory:'
     const scope = toScope(mount)
     this._populate(config.files ?? {}, scope, scope.base)
@@ -188,7 +211,9 @@ class MemoryFs implements FsProvider {
         throw new TypeError(message, { cause: error })
       }
       if (!scope.contains(url)) {
-        throw new TypeError(`expected a location of the mount, got ${JSON.stringify(key)} at ${url.href}`)
+        throw new TypeError(
+          `expected a location of the mount, got ${JSON.stringify(key)} at ${url.href}`,
+        )
       }
       if (typeof value === 'string' || value instanceof Uint8Array) {
         const location = locate(url)
@@ -201,7 +226,9 @@ class MemoryFs implements FsProvider {
         if (!url.pathname.endsWith('/')) url.pathname += '/'
         const location = locate(url)
         const { parent, name, entry } = this._lookup(location, true)
-        if (entry?.type === 'file') throw new FsError('NotADirectory', url, `expected a directory at ${url.href}`)
+        if (entry?.type === 'file') {
+          throw new FsError('NotADirectory', url, `expected a directory at ${url.href}`)
+        }
         if (!entry) parent!.children.set(name!, createDirectory())
         this._populate(value, scope, url)
       }
@@ -233,7 +260,9 @@ class MemoryFs implements FsProvider {
         place(directory, name, entry)
       }
       if (!entry) throw new FsError('NotFound', url, `no such file or directory: ${url.href}`)
-      if (entry.type === 'file') throw new FsError('NotADirectory', url, `not a directory: ${url.href}`)
+      if (entry.type === 'file') {
+        throw new FsError('NotADirectory', url, `not a directory: ${url.href}`)
+      }
       directory = entry
     }
     const name = names[names.length - 1]
@@ -258,7 +287,9 @@ class MemoryFs implements FsProvider {
     if (!parent || entry?.type === 'directory') {
       throw new FsError('IsADirectory', url, `is a directory: ${url.href}`)
     }
-    if (exclusive && entry) throw new FsError('AlreadyExists', url, `file already exists: ${url.href}`)
+    if (exclusive && entry) {
+      throw new FsError('AlreadyExists', url, `file already exists: ${url.href}`)
+    }
     return { parent, name: name! }
   }
 
@@ -266,8 +297,16 @@ class MemoryFs implements FsProvider {
   private _match(location: Location, entry: Entry | undefined, ifMatch: string) {
     const { url } = location
     if (entry?.type !== 'file' || entry.version !== ifMatch) {
-      const found = !entry ? 'no entry' : entry.type === 'file' ? `version ${JSON.stringify(entry.version)}` : `a ${entry.type}`
-      throw new FsError('VersionMismatch', url, `expected a file of version ${JSON.stringify(ifMatch)} at ${url.href}, found ${found}`)
+      const found = !entry
+        ? 'no entry'
+        : entry.type === 'file'
+          ? `version ${JSON.stringify(entry.version)}`
+          : `a ${entry.type}`
+      throw new FsError(
+        'VersionMismatch',
+        url,
+        `expected a file of version ${JSON.stringify(ifMatch)} at ${url.href}, found ${found}`,
+      )
     }
   }
 
@@ -277,7 +316,9 @@ class MemoryFs implements FsProvider {
     if (location.directory) throw new FsError('IsADirectory', url, `is a directory: ${url.href}`)
     const { entry } = this._find(location)
     if (ifMatch !== undefined) this._match(location, entry, ifMatch)
-    if (entry.type === 'directory') throw new FsError('IsADirectory', url, `is a directory: ${url.href}`)
+    if (entry.type === 'directory') {
+      throw new FsError('IsADirectory', url, `is a directory: ${url.href}`)
+    }
     // A typed array slice also copies the bytes, so the reader cannot modify the stored content.
     const bytes = entry.content.slice(start, end)
     const stream = new ReadableStream<Uint8Array>({
@@ -289,7 +330,11 @@ class MemoryFs implements FsProvider {
     return this.capabilities.conditional?.read ? { stream, version: entry.version } : { stream }
   }
 
-  async write(url: URL, body: ReadableStream<Uint8Array>, { exclusive, ifMatch }: WriteOptions): Promise<WriteResult> {
+  async write(
+    url: URL,
+    body: ReadableStream<Uint8Array>,
+    { exclusive, ifMatch }: WriteOptions,
+  ): Promise<WriteResult> {
     const location = locate(url)
     if (location.directory) throw new FsError('IsADirectory', url, `is a directory: ${url.href}`)
     // checked before and after `body` is consumed, as the entries may have changed meanwhile
@@ -324,9 +369,13 @@ class MemoryFs implements FsProvider {
     const from = locate(src)
     const to = locate(dest)
     const source = this._find(from)
-    if (!source.parent) throw new FsError('PermissionDenied', src, `cannot rename the root ${src.href}`)
+    if (!source.parent) {
+      throw new FsError('PermissionDenied', src, `cannot rename the root ${src.href}`)
+    }
     const target = this._lookup(to)
-    if (!target.parent) throw new FsError('PermissionDenied', dest, `cannot replace the root ${dest.href}`)
+    if (!target.parent) {
+      throw new FsError('PermissionDenied', dest, `cannot replace the root ${dest.href}`)
+    }
     if (to.directory && source.entry.type !== 'directory') {
       throw new FsError('NotADirectory', dest, `not a directory: ${dest.href}`)
     }
@@ -375,10 +424,12 @@ class MemoryFs implements FsProvider {
     return stats
   }
 
-  async* readdir(url: URL) {
+  async *readdir(url: URL) {
     const location = locate(url)
     const { entry } = this._find(location)
-    if (entry.type !== 'directory') throw new FsError('NotADirectory', url, `not a directory: ${url.href}`)
+    if (entry.type !== 'directory') {
+      throw new FsError('NotADirectory', url, `not a directory: ${url.href}`)
+    }
     // the entries at the start of the iteration
     for (const [name, child] of [...entry.children]) {
       yield { name, type: child.type }
@@ -395,7 +446,9 @@ class MemoryFs implements FsProvider {
     }
     // `_lookup()` creates the missing parent directories
     const { parent, name, entry } = this._lookup(location, true)
-    if (entry?.type === 'file') throw new FsError('AlreadyExists', url, `file already exists: ${url.href}`)
+    if (entry?.type === 'file') {
+      throw new FsError('AlreadyExists', url, `file already exists: ${url.href}`)
+    }
     if (!entry) place(parent!, name!, createDirectory())
   }
 
@@ -405,7 +458,9 @@ class MemoryFs implements FsProvider {
     if (from.directory) throw new FsError('IsADirectory', src, `is a directory: ${src.href}`)
     if (to.directory) throw new FsError('IsADirectory', dest, `is a directory: ${dest.href}`)
     const { entry } = this._find(from)
-    if (entry.type === 'directory') throw new FsError('IsADirectory', src, `is a directory: ${src.href}`)
+    if (entry.type === 'directory') {
+      throw new FsError('IsADirectory', src, `is a directory: ${src.href}`)
+    }
     const { parent, name } = this._target(to, options.exclusive)
     // the content is never modified, so it is shared
     place(parent, name, this._createFile(entry.content))
@@ -452,7 +507,7 @@ class MemoryFs implements FsProvider {
           continue
         }
       }
-      watcher.emit('change', url ??= this.ctx.std.fs.resolve(names, new URL(root + '/')))
+      watcher.emit('change', (url ??= this.ctx.std.fs.resolve(names, new URL(root + '/'))))
     }
   }
 }

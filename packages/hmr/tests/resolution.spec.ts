@@ -3,18 +3,30 @@ import { createRequire, registerHooks } from 'node:module'
 import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { describe, expect, it } from 'vitest'
-import { activate, invalidateResolution, ModuleCaches, ModuleLoader, restoreResolutions } from '../src/runtime/index.ts'
+import {
+  activate,
+  invalidateResolution,
+  ModuleCaches,
+  ModuleLoader,
+  restoreResolutions,
+} from '../src/runtime/index.ts'
 import { realpathESM, useFixtures } from './utils.ts'
 
 const loader = ModuleLoader.fromInternal()!
 activate()
 const modules = new ModuleCaches(loader)
-const importModule = (specifier: string, parentURL: string) => loader.import(specifier, parentURL, {})
+const importModule = (specifier: string, parentURL: string) =>
+  loader.import(specifier, parentURL, {})
 const fixtures = useFixtures('resolution')
 const { fixture, runESM } = fixtures
 
 /** Install `foo` nested below `<name>` and hoisted; `<name>/index.<ext>` re-exports it. */
-function install(name: string, ext: string, importer: string, exporter: (version: number) => string) {
+function install(
+  name: string,
+  ext: string,
+  importer: string,
+  exporter: (version: number) => string,
+) {
   const pkg = JSON.stringify({ name: 'foo', main: `index.${ext}` })
   fixture('node_modules/foo/package.json', pkg)
   fixture(`node_modules/foo/index.${ext}`, exporter(2))
@@ -51,7 +63,12 @@ function link(name: string, ext: string, importer: string, exporter: (version: n
 
 describe('invalidateResolution', () => {
   async function moveESM(name: string) {
-    const { path, root } = install(name, 'mjs', `export { version } from 'foo'`, version => `export const version = ${version}`)
+    const { path, root } = install(
+      name,
+      'mjs',
+      `export { version } from 'foo'`,
+      (version) => `export const version = ${version}`,
+    )
     const url = pathToFileURL(path).href
     const before = (await importModule(url, import.meta.url)).version
     modules.evict([url, pathToFileURL(join(root, 'index.mjs')).href])
@@ -72,24 +89,32 @@ describe('invalidateResolution', () => {
     expect(await moveESM('esm')).to.deep.equal({ before: 1, after: 2 })
   })
 
-  it.runIf(typeof registerHooks === 'function')('resolves an ESM import to the hoisted copy under a synchronous hook that short-circuits file URLs', async () => {
-    const hooks = registerHooks({
-      resolve: (specifier, context, nextResolve) => specifier.startsWith('file:')
-        ? { url: specifier, shortCircuit: true }
-        : nextResolve(specifier, context),
-    })
-    try {
-      expect(await moveESM('esm-hooks')).to.deep.equal({ before: 1, after: 2 })
-    } finally {
-      hooks.deregister()
-    }
-  })
+  it.runIf(typeof registerHooks === 'function')(
+    'resolves an ESM import to the hoisted copy under a synchronous hook that short-circuits file URLs',
+    async () => {
+      const hooks = registerHooks({
+        resolve: (specifier, context, nextResolve) =>
+          specifier.startsWith('file:')
+            ? { url: specifier, shortCircuit: true }
+            : nextResolve(specifier, context),
+      })
+      try {
+        expect(await moveESM('esm-hooks')).to.deep.equal({ before: 1, after: 2 })
+      } finally {
+        hooks.deregister()
+      }
+    },
+  )
 
   it('resolves a later ESM import of a package import after only the manifest changes', async () => {
     // the targets lie outside the package, so that only the importer is below the root
-    const manifest = (target: string) => JSON.stringify({ name: 'imports', type: 'module', imports: { '#dep': target } })
+    const manifest = (target: string) =>
+      JSON.stringify({ name: 'imports', type: 'module', imports: { '#dep': target } })
     for (const version of [1, 2]) {
-      fixture(`node_modules/imports-${version}/package.json`, JSON.stringify({ name: `imports-${version}`, type: 'module', exports: './index.mjs' }))
+      fixture(
+        `node_modules/imports-${version}/package.json`,
+        JSON.stringify({ name: `imports-${version}`, type: 'module', exports: './index.mjs' }),
+      )
       fixture(`node_modules/imports-${version}/index.mjs`, `export const version = ${version}`)
     }
     const path = fixture('imports/package.json', manifest('imports-1'))
@@ -102,15 +127,19 @@ describe('invalidateResolution', () => {
   })
 
   it('resolves a later ESM import after only the manifest changes, keeping the static bindings', async () => {
-    const manifest = (entry: string) => JSON.stringify({ name: 'quux', type: 'module', exports: `./${entry}.mjs` })
+    const manifest = (entry: string) =>
+      JSON.stringify({ name: 'quux', type: 'module', exports: `./${entry}.mjs` })
     const path = fixture('later/node_modules/quux/package.json', manifest('a'))
     fixture('later/node_modules/quux/a.mjs', 'export const version = 1')
     fixture('later/node_modules/quux/b.mjs', 'export const version = 2')
-    const importer = fixture('later/importer.mjs', `
+    const importer = fixture(
+      'later/importer.mjs',
+      `
       export { version } from 'quux'
       export const load = () => import('quux')
       export const where = () => import.meta.resolve('quux')
-    `)
+    `,
+    )
     const namespace = await importModule(pathToFileURL(importer).href, import.meta.url)
     expect(namespace.version).to.equal(1)
     fixture('later/node_modules/quux/package.json', manifest('b'))
@@ -122,7 +151,10 @@ describe('invalidateResolution', () => {
 
   it.runIf(realpathESM)('keeps resolving the version that another importer links', async () => {
     for (const version of [1, 2]) {
-      fixture(`versions/store/bar@${version}/package.json`, JSON.stringify({ name: 'bar', type: 'module', exports: './index.mjs' }))
+      fixture(
+        `versions/store/bar@${version}/package.json`,
+        JSON.stringify({ name: 'bar', type: 'module', exports: './index.mjs' }),
+      )
       fixture(`versions/store/bar@${version}/index.mjs`, `export const version = ${version}`)
     }
     const previous = join(fixtures.dir, 'versions/store/bar@1')
@@ -133,9 +165,11 @@ describe('invalidateResolution', () => {
       const lazy = fixture(`versions/${name}/lazy.mjs`, `export const load = () => import('bar')`)
       return { location, lazy }
     })
-    const [a, b] = await Promise.all(importers.map(async ({ lazy }) => {
-      return (await importModule(pathToFileURL(lazy).href, import.meta.url)).load
-    }))
+    const [a, b] = await Promise.all(
+      importers.map(async ({ lazy }) => {
+        return (await importModule(pathToFileURL(lazy).href, import.meta.url)).load
+      }),
+    )
     expect((await a()).version).to.equal(1)
     expect((await b()).version).to.equal(1)
 
@@ -160,7 +194,12 @@ describe('invalidateResolution', () => {
   })
 
   it('resolves a CommonJS require to the hoisted copy after the nested one is removed', () => {
-    const { path, root } = install('cjs', 'cjs', `module.exports = require('foo')`, version => `exports.version = ${version}`)
+    const { path, root } = install(
+      'cjs',
+      'cjs',
+      `module.exports = require('foo')`,
+      (version) => `exports.version = ${version}`,
+    )
     const require = createRequire(import.meta.url)
     expect(require(path)).to.have.property('version', 1)
     modules.evict([pathToFileURL(path).href, pathToFileURL(join(root, 'index.cjs')).href])
@@ -170,18 +209,35 @@ describe('invalidateResolution', () => {
   })
 
   it('reports realpath support where Node passes the ESM realpath cache to fs.realpathSync', () => {
-    expect(runESM('support', 'return getResolutionSupport()')).to.deep.equal({ realpath: realpathESM })
+    expect(runESM('support', 'return getResolutionSupport()')).to.deep.equal({
+      realpath: realpathESM,
+    })
   })
 
-  it.runIf(typeof registerHooks === 'function')('reports realpath support under a synchronous hook that short-circuits file URLs', () => {
-    expect(runESM('support-hooks', 'return getResolutionSupport()', { preamble: shortCircuit })).to.deep.equal({ realpath: realpathESM })
-  })
+  it.runIf(typeof registerHooks === 'function')(
+    'reports realpath support under a synchronous hook that short-circuits file URLs',
+    () => {
+      expect(
+        runESM('support-hooks', 'return getResolutionSupport()', { preamble: shortCircuit }),
+      ).to.deep.equal({ realpath: realpathESM })
+    },
+  )
 
-  it.runIf(realpathESM)('resolves an ESM import through a retargeted link after the runtime itself is removed', () => {
-    const { path, location, previous, next } = link('esm-removed', 'mjs', `export { version } from 'bar'`, version => `export const version = ${version}`)
-    const library = join(fixtures.dir, 'esm-removed/runtime.mjs')
-    copyFileSync(fixtures.bundle, library)
-    expect(runESM('esm-removed', `
+  it.runIf(realpathESM)(
+    'resolves an ESM import through a retargeted link after the runtime itself is removed',
+    () => {
+      const { path, location, previous, next } = link(
+        'esm-removed',
+        'mjs',
+        `export { version } from 'bar'`,
+        (version) => `export const version = ${version}`,
+      )
+      const library = join(fixtures.dir, 'esm-removed/runtime.mjs')
+      copyFileSync(fixtures.bundle, library)
+      expect(
+        runESM(
+          'esm-removed',
+          `
       const { symlinkSync, unlinkSync } = await import('node:fs')
       const url = ${JSON.stringify(pathToFileURL(path).href)}
       const before = (await importModule(url, import.meta.url)).version
@@ -192,23 +248,40 @@ describe('invalidateResolution', () => {
       invalidateResolution([${JSON.stringify(previous)}])
       const after = (await importModule(url, import.meta.url)).version
       return { before, after }
-    `, { library })).to.deep.equal({ before: 1, after: 2 })
-  })
+    `,
+          { library },
+        ),
+      ).to.deep.equal({ before: 1, after: 2 })
+    },
+  )
 
   it('retries a probe that failed', () => {
-    expect(runESM('support-retry', `
+    expect(
+      runESM(
+        'support-retry',
+        `
       const { default: Module } = await import('node:module')
       const { _findPath } = Module
       Module._findPath = () => { throw new Error('probe') }
       const failed = getResolutionSupport()
       Module._findPath = _findPath
       return { failed, retried: getResolutionSupport() }
-    `)).to.deep.equal({ failed: { realpath: false }, retried: { realpath: realpathESM } })
+    `,
+      ),
+    ).to.deep.equal({ failed: { realpath: false }, retried: { realpath: realpathESM } })
   })
 
   it('resolves a CommonJS require through a retargeted link when the ESM probe fails', () => {
-    const { path, location, previous, next } = link('cjs-esm-failed', 'cjs', `module.exports = require('bar')`, version => `exports.version = ${version}`)
-    expect(runESM('cjs-esm-failed', `
+    const { path, location, previous, next } = link(
+      'cjs-esm-failed',
+      'cjs',
+      `module.exports = require('bar')`,
+      (version) => `exports.version = ${version}`,
+    )
+    expect(
+      runESM(
+        'cjs-esm-failed',
+        `
       const { createRequire } = await import('node:module')
       const { symlinkSync, unlinkSync } = await import('node:fs')
       const require = createRequire(import.meta.url)
@@ -225,17 +298,22 @@ describe('invalidateResolution', () => {
         delete loader.resolveSync
       }
       return { before, after: require(path).version }
-    `)).to.deep.equal({ before: 1, after: 2 })
+    `,
+      ),
+    ).to.deep.equal({ before: 1, after: 2 })
   })
 
   it('preserves parsed import attributes and empty-attribute requests on invalidation', async () => {
     const data = fixture('attrs/data.json', JSON.stringify({ value: 1 }))
     const dep = fixture('attrs/dep.mjs', 'export const value = 2')
-    const importer = fixture('attrs/importer.mjs', `
+    const importer = fixture(
+      'attrs/importer.mjs',
+      `
       import data from './data.json' with { type: 'json' }
       import { value } from './dep.mjs'
       export const sum = data.value + value
-    `)
+    `,
+    )
     const importerURL = pathToFileURL(importer).href
     const dataURL = pathToFileURL(data).href
     const depURL = pathToFileURL(dep).href
@@ -251,24 +329,32 @@ describe('invalidateResolution', () => {
     expect(removedData[0].attributes).to.deep.equal({ type: 'json' })
 
     const removedDep = invalidateResolution([importer])
-    expect(removedDep.some(r => r.specifier === './dep.mjs' && r.url === depURL && Object.keys(r.attributes).length === 0)).to.equal(true)
-    expect(removedDep.some(r => r.specifier === './data.json')).to.equal(false)
+    expect(
+      removedDep.some(
+        (r) =>
+          r.specifier === './dep.mjs' && r.url === depURL && Object.keys(r.attributes).length === 0,
+      ),
+    ).to.equal(true)
+    expect(removedDep.some((r) => r.specifier === './data.json')).to.equal(false)
   })
 
   it('invalidates percent-encoded and non-canonical file URLs accurately', async () => {
     const target = fixture('encoded dir/sub [1]/target.mjs', 'export const value = 1')
     const sibling = fixture('encoded dir/sub [1]/sibling.mjs', 'export const value = 2')
-    const importer = fixture('encoded dir/sub [1]/importer.mjs', `
+    const importer = fixture(
+      'encoded dir/sub [1]/importer.mjs',
+      `
       import { value as a } from './target.mjs'
       import { value as b } from './sibling.mjs'
       export const sum = a + b
-    `)
+    `,
+    )
     const importerURL = pathToFileURL(importer).href
     const targetURL = pathToFileURL(target).href
     expect((await importModule(importerURL, import.meta.url)).sum).to.equal(3)
 
     const removed = invalidateResolution([target])
-    expect(removed.map(r => r.url)).to.deep.equal([targetURL])
+    expect(removed.map((r) => r.url)).to.deep.equal([targetURL])
     expect(removed[0].specifier).to.equal('./target.mjs')
     expect(removed[0].attributes).to.deep.equal({})
 
@@ -277,16 +363,41 @@ describe('invalidateResolution', () => {
     const dotURL = targetURL.replace('/target.mjs', '/./target.mjs')
     const pctURL = targetURL.replace('target.mjs', '%74arget.mjs')
     restoreResolutions([
-      { specifier: './q.mjs', attributes: {}, parentURL: importerURL, url: queryURL, key: './q.mjs::', result: { url: queryURL } },
-      { specifier: './d.mjs', attributes: {}, parentURL: importerURL, url: dotURL, key: './d.mjs::', result: { url: dotURL } },
-      { specifier: './p.mjs', attributes: {}, parentURL: importerURL, url: pctURL, key: './p.mjs::', result: { url: pctURL } },
+      {
+        specifier: './q.mjs',
+        attributes: {},
+        parentURL: importerURL,
+        url: queryURL,
+        key: './q.mjs::',
+        result: { url: queryURL },
+      },
+      {
+        specifier: './d.mjs',
+        attributes: {},
+        parentURL: importerURL,
+        url: dotURL,
+        key: './d.mjs::',
+        result: { url: dotURL },
+      },
+      {
+        specifier: './p.mjs',
+        attributes: {},
+        parentURL: importerURL,
+        url: pctURL,
+        key: './p.mjs::',
+        result: { url: pctURL },
+      },
     ])
     const removedNonCanonical = invalidateResolution([target])
-    expect(removedNonCanonical.map(r => r.specifier).sort()).to.deep.equal(['./d.mjs', './p.mjs', './q.mjs'])
+    expect(removedNonCanonical.map((r) => r.specifier).sort()).to.deep.equal([
+      './d.mjs',
+      './p.mjs',
+      './q.mjs',
+    ])
 
     // Sibling remained cached until invalidated
     const removedSibling = invalidateResolution([sibling])
-    expect(removedSibling.map(r => r.specifier)).to.deep.equal(['./sibling.mjs'])
+    expect(removedSibling.map((r) => r.specifier)).to.deep.equal(['./sibling.mjs'])
   })
 
   it('evicts unreadable result URLs without returning them in removed resolutions', () => {
@@ -295,31 +406,48 @@ describe('invalidateResolution', () => {
     const parentURL = pathToFileURL(parent).href
     const badResult = { url: undefined }
     restoreResolutions([
-      { specifier: './bad.mjs', attributes: {}, parentURL, url: '', key: './bad.mjs::', result: badResult },
+      {
+        specifier: './bad.mjs',
+        attributes: {},
+        parentURL,
+        url: '',
+        key: './bad.mjs::',
+        result: badResult,
+      },
     ])
 
     // Unreadable entries are evicted on any invalidation, and omitted from returned Resolution[]
     const removed = invalidateResolution([unrelated])
-    expect(removed.some(r => r.key === './bad.mjs::')).to.equal(false)
+    expect(removed.some((r) => r.key === './bad.mjs::')).to.equal(false)
 
     // Entry is gone from ResolveCache
     const removedParent = invalidateResolution([parent])
-    expect(removedParent.some(r => r.key === './bad.mjs::')).to.equal(false)
+    expect(removedParent.some((r) => r.key === './bad.mjs::')).to.equal(false)
   })
 
   it('handles package.json root normalization and scoped node_modules shadowing', async () => {
-    const pkg = JSON.stringify({ name: '@scope/pkg', type: 'module', exports: { '.': './index.mjs', './sub': './sub.mjs' } })
+    const pkg = JSON.stringify({
+      name: '@scope/pkg',
+      type: 'module',
+      exports: { '.': './index.mjs', './sub': './sub.mjs' },
+    })
     fixture('scoped/node_modules/@scope/pkg/package.json', pkg)
     fixture('scoped/node_modules/@scope/pkg/index.mjs', 'export const version = 1')
     fixture('scoped/node_modules/@scope/pkg/sub.mjs', 'export const sub = 1')
-    const appPkg = fixture('scoped/app/package.json', JSON.stringify({ name: 'app', type: 'module' }))
+    const appPkg = fixture(
+      'scoped/app/package.json',
+      JSON.stringify({ name: 'app', type: 'module' }),
+    )
     const helper = fixture('scoped/app/helper.mjs', 'export const h = 1')
-    const lazy = fixture('scoped/app/lazy.mjs', `
+    const lazy = fixture(
+      'scoped/app/lazy.mjs',
+      `
       import { h } from './helper.mjs'
       export { h }
       export const loadMain = () => import('@scope/pkg')
       export const loadSub = () => import('@scope/pkg/sub')
-    `)
+    `,
+    )
     const lazyURL = pathToFileURL(lazy).href
     const ns = await importModule(lazyURL, import.meta.url)
     expect(ns.h).to.equal(1)
@@ -332,23 +460,33 @@ describe('invalidateResolution', () => {
     fixture('scoped/app/node_modules/@scope/pkg/index.mjs', 'export const version = 2')
     fixture('scoped/app/node_modules/@scope/pkg/sub.mjs', 'export const sub = 2')
     const shadowed = invalidateResolution([nestedRoot])
-    expect(shadowed.map(r => r.specifier).sort()).to.deep.equal(['@scope/pkg', '@scope/pkg/sub'])
+    expect(shadowed.map((r) => r.specifier).sort()).to.deep.equal(['@scope/pkg', '@scope/pkg/sub'])
     expect((await ns.loadMain()).version).to.equal(2)
     expect((await ns.loadSub()).sub).to.equal(2)
 
     // Invalidating app's package.json normalizes to scoped/app and evicts remaining edges from lazy.mjs
     const manifestRemoved = invalidateResolution([appPkg])
-    expect(manifestRemoved.some(r => r.parentURL === lazyURL && r.specifier === './helper.mjs' && r.url === pathToFileURL(helper).href)).to.equal(true)
+    expect(
+      manifestRemoved.some(
+        (r) =>
+          r.parentURL === lazyURL &&
+          r.specifier === './helper.mjs' &&
+          r.url === pathToFileURL(helper).href,
+      ),
+    ).to.equal(true)
   })
 
   it('round-trips removed resolutions cleanly via restoreResolutions', async () => {
     const dep = fixture('restore/dep.mjs', 'export const version = 1')
     const data = fixture('restore/data.json', JSON.stringify({ ok: true }))
-    const importer = fixture('restore/importer.mjs', `
+    const importer = fixture(
+      'restore/importer.mjs',
+      `
       import { version } from './dep.mjs'
       import data from './data.json' with { type: 'json' }
       export { version, data }
-    `)
+    `,
+    )
     const importerURL = pathToFileURL(importer).href
     const ns = await importModule(importerURL, import.meta.url)
     expect(ns.version).to.equal(1)

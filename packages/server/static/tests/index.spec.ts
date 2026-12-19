@@ -16,17 +16,23 @@ function sleep(ms = 0) {
 }
 
 function rawGet(port: number, requestPath: string) {
-  return new Promise<{ status: number; headers: http.IncomingHttpHeaders; body: string }>((resolve, reject) => {
-    http.get({ host: '127.0.0.1', port, path: requestPath }, (res) => {
-      const chunks: Buffer[] = []
-      res.on('data', (chunk) => chunks.push(chunk))
-      res.on('end', () => resolve({
-        status: res.statusCode ?? 0,
-        headers: res.headers,
-        body: Buffer.concat(chunks).toString('utf8'),
-      }))
-    }).on('error', reject)
-  })
+  return new Promise<{ status: number; headers: http.IncomingHttpHeaders; body: string }>(
+    (resolve, reject) => {
+      http
+        .get({ host: '127.0.0.1', port, path: requestPath }, (res) => {
+          const chunks: Buffer[] = []
+          res.on('data', (chunk) => chunks.push(chunk))
+          res.on('end', () =>
+            resolve({
+              status: res.statusCode ?? 0,
+              headers: res.headers,
+              body: Buffer.concat(chunks).toString('utf8'),
+            }),
+          )
+        })
+        .on('error', reject)
+    },
+  )
 }
 
 const site: MemoryFs.Tree = {
@@ -34,8 +40,8 @@ const site: MemoryFs.Tree = {
   'errors/404.html': '<h1>Not Found</h1>\n',
   'hello.html': '<h1>Hello</h1>\n',
   'index.html': '<h1>Index</h1>\n',
-  'noext': 'plain text\n',
-  'page': '<h1>Page without extension</h1>\n',
+  noext: 'plain text\n',
+  page: '<h1>Page without extension</h1>\n',
   'page.html': '<h1>Page with extension</h1>\n',
   'sub/index.html': '<h1>Sub Index</h1>\n',
 }
@@ -46,7 +52,10 @@ interface Options {
   Provider?: typeof MemoryFs
 }
 
-async function setup(config: Partial<Static.Config> = {}, { files = site, Provider = MemoryFs }: Options = {}) {
+async function setup(
+  config: Partial<Static.Config> = {},
+  { files = site, Provider = MemoryFs }: Options = {},
+) {
   const ctx = new Context()
   await ctx.use(Fs, { baseUrl: 'memory:///' })
   await ctx.use(Provider, { files: { site: files } })
@@ -72,14 +81,14 @@ describe('@cordisjs/server-static', () => {
 
   describe('root', () => {
     it('should resolve a relative root against the base URL of fs', async () => {
-      ({ ctx, url } = await setup({ root: 'site' }))
+      ;({ ctx, url } = await setup({ root: 'site' }))
       const res = await fetch(`${url}/hello.html`)
       expect(res.status).to.equal(200)
       expect(await res.text()).to.equal('<h1>Hello</h1>\n')
     })
 
     it('should take a root without a trailing slash as a directory', async () => {
-      ({ ctx, url } = await setup({ root: 'memory:///site' }))
+      ;({ ctx, url } = await setup({ root: 'memory:///site' }))
       const res = await fetch(`${url}/sub/`)
       expect(res.status).to.equal(200)
       expect(await res.text()).to.equal('<h1>Sub Index</h1>\n')
@@ -88,7 +97,7 @@ describe('@cordisjs/server-static', () => {
 
   describe('serving files', () => {
     beforeEach(async () => {
-      ({ ctx, url } = await setup())
+      ;({ ctx, url } = await setup())
     })
 
     it('should serve an existing file', async () => {
@@ -96,7 +105,6 @@ describe('@cordisjs/server-static', () => {
       expect(res.status).to.equal(200)
       expect(await res.text()).to.equal('<h1>Hello</h1>\n')
     })
-
 
     it('should return 404 for missing file', async () => {
       const res = await fetch(`${url}/nonexistent.html`)
@@ -112,33 +120,39 @@ describe('@cordisjs/server-static', () => {
 
   describe('extension fallback', () => {
     it('should not try extensions by default', async () => {
-      ({ ctx, url } = await setup())
+      ;({ ctx, url } = await setup())
       const res = await fetch(`${url}/hello`)
       expect(res.status).to.equal(404)
     })
 
     it('should try .html extension when configured', async () => {
-      ({ ctx, url } = await setup({ extensions: ['.html'] }))
+      ;({ ctx, url } = await setup({ extensions: ['.html'] }))
       const res = await fetch(`${url}/hello`)
       expect(res.status).to.equal(200)
       expect(await res.text()).to.equal('<h1>Hello</h1>\n')
     })
 
     it('should redirect a directory before trying an extension that is a file', async () => {
-      ({ ctx, url } = await setup({ extensions: ['.html'] }, { files: { ...site, 'sub.html': 'SUB FILE' } }))
+      ;({ ctx, url } = await setup(
+        { extensions: ['.html'] },
+        { files: { ...site, 'sub.html': 'SUB FILE' } },
+      ))
       const res = await fetch(`${url}/sub`, { redirect: 'manual' })
       expect(res.status).to.equal(301)
       expect(res.headers.get('location')).to.equal('/sub/')
     })
 
     it('should not try extensions for a directory when redirect is disabled', async () => {
-      ({ ctx, url } = await setup({ extensions: ['.html'], redirect: false }, { files: { ...site, 'sub.html': 'SUB FILE' } }))
+      ;({ ctx, url } = await setup(
+        { extensions: ['.html'], redirect: false },
+        { files: { ...site, 'sub.html': 'SUB FILE' } },
+      ))
       const res = await fetch(`${url}/sub`, { redirect: 'manual' })
       expect(res.status).to.equal(404)
     })
 
     it('should prefer exact file over extension fallback', async () => {
-      ({ ctx, url } = await setup({ extensions: ['.html'] }))
+      ;({ ctx, url } = await setup({ extensions: ['.html'] }))
       const res = await fetch(`${url}/page`)
       expect(res.status).to.equal(200)
       expect(await res.text()).to.equal('<h1>Page without extension</h1>\n')
@@ -147,7 +161,7 @@ describe('@cordisjs/server-static', () => {
 
   describe('index files', () => {
     beforeEach(async () => {
-      ({ ctx, url } = await setup())
+      ;({ ctx, url } = await setup())
     })
 
     it('should serve index file for root', async () => {
@@ -165,7 +179,7 @@ describe('@cordisjs/server-static', () => {
 
   describe('directory redirect', () => {
     beforeEach(async () => {
-      ({ ctx, url } = await setup())
+      ;({ ctx, url } = await setup())
     })
 
     it('should redirect directory without trailing slash', async () => {
@@ -175,7 +189,7 @@ describe('@cordisjs/server-static', () => {
     })
 
     it('should not redirect when redirect is disabled', async () => {
-      ({ ctx, url } = await setup({ redirect: false }))
+      ;({ ctx, url } = await setup({ redirect: false }))
       const res = await fetch(`${url}/sub`, { redirect: 'manual' })
       expect(res.status).to.not.equal(301)
     })
@@ -216,7 +230,9 @@ describe('@cordisjs/server-static', () => {
       expect(res.status).to.equal(301)
       expect(res.headers.get('location')).to.equal('/prefix/sub/')
 
-      const traversal = await fetch(`${url}/prefix//example.invalid/..%2fsub`, { redirect: 'manual' })
+      const traversal = await fetch(`${url}/prefix//example.invalid/..%2fsub`, {
+        redirect: 'manual',
+      })
       expect(traversal.status).to.equal(301)
       expect(traversal.headers.get('location')).to.equal('/prefix/sub/')
     })
@@ -239,13 +255,16 @@ describe('@cordisjs/server-static', () => {
 
     it('should preserve percent-encoding for directory names with spaces or non-ASCII characters', async () => {
       await ctx.fiber.dispose()
-      ;({ ctx, url } = await setup({}, {
-        files: {
-          ...site,
-          'my dir/index.html': '<h1>Space Dir</h1>\n',
-          '目录/index.html': '<h1>Unicode Dir</h1>\n',
+      ;({ ctx, url } = await setup(
+        {},
+        {
+          files: {
+            ...site,
+            'my dir/index.html': '<h1>Space Dir</h1>\n',
+            '目录/index.html': '<h1>Unicode Dir</h1>\n',
+          },
         },
-      }))
+      ))
 
       const spaceRes = await fetch(`${url}/my%20dir`, { redirect: 'manual' })
       expect(spaceRes.status).to.equal(301)
@@ -259,7 +278,7 @@ describe('@cordisjs/server-static', () => {
 
   describe('path traversal protection', () => {
     beforeEach(async () => {
-      ({ ctx, url } = await setup())
+      ;({ ctx, url } = await setup())
     })
 
     it('should return 403 for path traversal', async () => {
@@ -402,13 +421,13 @@ describe('@cordisjs/server-static', () => {
 
   describe('fallthrough', () => {
     it('should not fallthrough by default', async () => {
-      ({ ctx, url } = await setup())
+      ;({ ctx, url } = await setup())
       const res = await fetch(`${url}/missing`)
       expect(res.status).to.equal(404)
     })
 
     it('should fallthrough when enabled', async () => {
-      ({ ctx, url } = await setup({ fallthrough: true }))
+      ;({ ctx, url } = await setup({ fallthrough: true }))
       ctx.std.server.get('{/*path}', async (req, res, next) => {
         res.body = 'fallback'
       })
@@ -422,7 +441,7 @@ describe('@cordisjs/server-static', () => {
 
   describe('error pages', () => {
     beforeEach(async () => {
-      ({ ctx, url } = await setup({ errorPages: { 404: 'errors/404.html' } }))
+      ;({ ctx, url } = await setup({ errorPages: { 404: 'errors/404.html' } }))
     })
 
     it('should serve custom error page with original status', async () => {
@@ -432,7 +451,10 @@ describe('@cordisjs/server-static', () => {
     })
 
     it('should display the error page regardless of disposition', async () => {
-      ({ ctx, url } = await setup({ disposition: 'attachment', errorPages: { 404: 'errors/404.html' } }))
+      ;({ ctx, url } = await setup({
+        disposition: 'attachment',
+        errorPages: { 404: 'errors/404.html' },
+      }))
       const res = await fetch(`${url}/nonexistent`)
       expect(res.status).to.equal(404)
       expect(res.headers.get('content-disposition')).to.equal(null)
@@ -441,19 +463,19 @@ describe('@cordisjs/server-static', () => {
 
   describe('exclude', () => {
     it('should block files matching exclude pattern', async () => {
-      ({ ctx, url } = await setup({ exclude: ['**/.*'] }))
+      ;({ ctx, url } = await setup({ exclude: ['**/.*'] }))
       const res = await fetch(`${url}/.secret`)
       expect(res.status).to.equal(404)
     })
 
     it('should serve files not matching exclude pattern', async () => {
-      ({ ctx, url } = await setup({ exclude: ['**/.*'] }))
+      ;({ ctx, url } = await setup({ exclude: ['**/.*'] }))
       const res = await fetch(`${url}/hello.html`)
       expect(res.status).to.equal(200)
     })
 
     it('should support multiple exclude patterns', async () => {
-      ({ ctx, url } = await setup({ exclude: ['*.html', 'noext'] }))
+      ;({ ctx, url } = await setup({ exclude: ['*.html', 'noext'] }))
       const res1 = await fetch(`${url}/hello.html`)
       expect(res1.status).to.equal(404)
       const res2 = await fetch(`${url}/noext`)
@@ -461,7 +483,7 @@ describe('@cordisjs/server-static', () => {
     })
 
     it('should match exclude patterns against paths separated by slashes', async () => {
-      ({ ctx, url } = await setup({ exclude: ['sub/**'] }))
+      ;({ ctx, url } = await setup({ exclude: ['sub/**'] }))
       const res1 = await fetch(`${url}/sub/index.html`)
       expect(res1.status).to.equal(404)
       const res2 = await fetch(`${url}/hello.html`)
@@ -502,7 +524,7 @@ describe('@cordisjs/server-static', () => {
         })
 
         it('should block excluded files requested with duplicate slashes, dot-segment collapse, and percent-encoded slashes', async () => {
-          ({ ctx, url } = await setupBackend(
+          ;({ ctx, url } = await setupBackend(
             { exclude: ['**/.*', 'sub/**', 'blocked-root.txt', 'private/*'] },
             {
               '.secret': 'sensitive data\n',
@@ -545,10 +567,7 @@ describe('@cordisjs/server-static', () => {
         })
 
         it('should preserve trailing slash for directory index requests with duplicate slashes', async () => {
-          ({ ctx, url } = await setupBackend(
-            {},
-            { 'sub/index.html': '<h1>Sub Index</h1>\n' },
-          ))
+          ;({ ctx, url } = await setupBackend({}, { 'sub/index.html': '<h1>Sub Index</h1>\n' }))
           const res = await rawGet(ctx.std.server.port, '/sub//')
           expect(res.status).to.equal(200)
           expect(res.body).to.equal('<h1>Sub Index</h1>\n')
@@ -559,7 +578,7 @@ describe('@cordisjs/server-static', () => {
 
   describe('disposition', () => {
     it('should set an attachment disposition', async () => {
-      ({ ctx, url } = await setup({ disposition: 'attachment' }))
+      ;({ ctx, url } = await setup({ disposition: 'attachment' }))
       const res = await fetch(`${url}/hello.html`)
       expect(res.status).to.equal(200)
       const disposition = res.headers.get('content-disposition')
@@ -567,7 +586,7 @@ describe('@cordisjs/server-static', () => {
     })
 
     it('should set an inline disposition', async () => {
-      ({ ctx, url } = await setup({ disposition: 'inline' }))
+      ;({ ctx, url } = await setup({ disposition: 'inline' }))
       const res = await fetch(`${url}/hello.html`)
       expect(res.status).to.equal(200)
       const disposition = res.headers.get('content-disposition')
@@ -577,7 +596,10 @@ describe('@cordisjs/server-static', () => {
 
   describe('content type', () => {
     // a 1x1 PNG image
-    const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==', 'base64')
+    const png = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==',
+      'base64',
+    )
 
     // a ZIP archive with one stored entry of `size` bytes
     function zip(name: string, size: number) {
@@ -768,6 +790,427 @@ describe('@cordisjs/server-static', () => {
       }
       expect(reads).to.equal(1)
       expect(active).to.equal(0)
+    })
+  })
+
+  describe('caching and conditional requests', () => {
+    it('should emit ETag, Last-Modified, Cache-Control, Content-Length, and Accept-Ranges by default', async () => {
+      ;({ ctx, url } = await setup())
+      const res = await fetch(`${url}/hello.html`)
+      expect(res.status).to.equal(200)
+      const body = await res.text()
+      expect(body).to.equal('<h1>Hello</h1>\n')
+      expect(res.headers.get('etag')).to.match(/^W\/".+"$/)
+      expect(res.headers.get('last-modified')).to.be.a('string')
+      expect(Number.isNaN(Date.parse(res.headers.get('last-modified')!))).to.equal(false)
+      expect(res.headers.get('cache-control')).to.equal('public, max-age=0')
+      expect(res.headers.get('content-length')).to.equal(String(Buffer.byteLength(body)))
+      expect(res.headers.get('accept-ranges')).to.equal('bytes')
+    })
+
+    it('should format Cache-Control with maxAge and immutable and allow disabling headers', async () => {
+      ;({ ctx, url } = await setup({ maxAge: 31536000, immutable: true }))
+      const res1 = await fetch(`${url}/hello.html`)
+      expect(res1.status).to.equal(200)
+      expect(res1.headers.get('cache-control')).to.equal('public, max-age=31536000, immutable')
+
+      await ctx.fiber.dispose()
+      ;({ ctx, url } = await setup({
+        etag: false,
+        lastModified: false,
+        cacheControl: false,
+        acceptRanges: false,
+      }))
+      const res2 = await fetch(`${url}/hello.html`)
+      expect(res2.status).to.equal(200)
+      expect(res2.headers.get('etag')).to.equal(null)
+      expect(res2.headers.get('last-modified')).to.equal(null)
+      expect(res2.headers.get('cache-control')).to.equal(null)
+      expect(res2.headers.get('accept-ranges')).to.equal(null)
+      expect(res2.headers.get('content-length')).to.equal('15')
+    })
+
+    it('should derive weak ETag from size and mtime when Stats.version is absent', async () => {
+      class NoVersionFs extends MemoryFs {
+        async stat(target: URL, options: { follow: boolean }) {
+          const stats = await super.stat(target, options)
+          delete stats.version
+          return stats
+        }
+      }
+      ;({ ctx, url } = await setup({}, { Provider: NoVersionFs }))
+      const res = await fetch(`${url}/hello.html`)
+      expect(res.status).to.equal(200)
+      const etag = res.headers.get('etag')
+      expect(etag).to.match(/^W\/"[0-9a-f]+-[0-9a-f]+"$/)
+
+      const notModified = await fetch(`${url}/hello.html`, {
+        headers: { 'if-none-match': etag! },
+      })
+      expect(notModified.status).to.equal(304)
+      expect(await notModified.text()).to.equal('')
+    })
+
+    it('should return 304 Not Modified with zero stream opens on matching If-None-Match or fresh If-Modified-Since', async () => {
+      let reads = 0
+      class CountingFs extends MemoryFs {
+        async read(target: URL, options?: Parameters<MemoryFs['read']>[1]) {
+          reads++
+          return super.read(target, options)
+        }
+      }
+      ;({ ctx, url } = await setup({ maxAge: 60 }, { Provider: CountingFs }))
+
+      const first = await fetch(`${url}/hello.html`)
+      expect(first.status).to.equal(200)
+      expect(await first.text()).to.equal('<h1>Hello</h1>\n')
+      expect(reads).to.equal(1)
+
+      const etag = first.headers.get('etag')!
+      const lastModified = first.headers.get('last-modified')!
+      const strongEtag = etag.replace(/^W\//, '')
+
+      // Exact weak ETag match
+      reads = 0
+      const matchWeak = await fetch(`${url}/hello.html`, {
+        headers: { 'if-none-match': etag },
+      })
+      expect(matchWeak.status).to.equal(304)
+      expect(matchWeak.headers.get('etag')).to.equal(etag)
+      expect(matchWeak.headers.get('last-modified')).to.equal(lastModified)
+      expect(matchWeak.headers.get('cache-control')).to.equal('public, max-age=60')
+      expect(await matchWeak.text()).to.equal('')
+      expect(reads).to.equal(0)
+
+      // Weak comparison against strong ETag in a comma-separated list
+      reads = 0
+      const matchList = await fetch(`${url}/hello.html`, {
+        headers: { 'if-none-match': `"other", ${strongEtag}` },
+      })
+      expect(matchList.status).to.equal(304)
+      expect(reads).to.equal(0)
+
+      // Wildcard If-None-Match
+      reads = 0
+      const matchStar = await fetch(`${url}/hello.html`, {
+        headers: { 'if-none-match': '*' },
+      })
+      expect(matchStar.status).to.equal(304)
+      expect(reads).to.equal(0)
+
+      // Non-matching If-None-Match must ignore fresh If-Modified-Since per RFC 9110
+      reads = 0
+      const mismatchEtag = await fetch(`${url}/hello.html`, {
+        headers: {
+          'if-none-match': 'W/"stale"',
+          'if-modified-since': lastModified,
+        },
+      })
+      expect(mismatchEtag.status).to.equal(200)
+      expect(await mismatchEtag.text()).to.equal('<h1>Hello</h1>\n')
+      expect(reads).to.equal(1)
+
+      // Fresh If-Modified-Since without If-None-Match
+      reads = 0
+      const freshMtime = await fetch(`${url}/hello.html`, {
+        headers: { 'if-modified-since': lastModified },
+      })
+      expect(freshMtime.status).to.equal(304)
+      expect(await freshMtime.text()).to.equal('')
+      expect(reads).to.equal(0)
+
+      // Stale If-Modified-Since returns 200
+      reads = 0
+      const staleMtime = await fetch(`${url}/hello.html`, {
+        headers: { 'if-modified-since': 'Thu, 01 Jan 1970 00:00:00 GMT' },
+      })
+      expect(staleMtime.status).to.equal(200)
+      expect(await staleMtime.text()).to.equal('<h1>Hello</h1>\n')
+      expect(reads).to.equal(1)
+    })
+  })
+
+  describe('range requests', () => {
+    const content = '0123456789abcdef'
+
+    it('should serve single byte ranges with 206 Partial Content and Content-Range', async () => {
+      ;({ ctx, url } = await setup({}, { files: { 'data.txt': content, 'empty.txt': '' } }))
+
+      // Explicit start-end
+      const r1 = await fetch(`${url}/data.txt`, { headers: { range: 'bytes=2-5' } })
+      expect(r1.status).to.equal(206)
+      expect(r1.headers.get('content-range')).to.equal('bytes 2-5/16')
+      expect(r1.headers.get('content-length')).to.equal('4')
+      expect(r1.headers.get('accept-ranges')).to.equal('bytes')
+      expect(await r1.text()).to.equal('2345')
+
+      // Open-ended start-
+      const r2 = await fetch(`${url}/data.txt`, { headers: { range: 'bytes=12-' } })
+      expect(r2.status).to.equal(206)
+      expect(r2.headers.get('content-range')).to.equal('bytes 12-15/16')
+      expect(r2.headers.get('content-length')).to.equal('4')
+      expect(await r2.text()).to.equal('cdef')
+
+      // Suffix -length
+      const r3 = await fetch(`${url}/data.txt`, { headers: { range: 'bytes=-4' } })
+      expect(r3.status).to.equal(206)
+      expect(r3.headers.get('content-range')).to.equal('bytes 12-15/16')
+      expect(r3.headers.get('content-length')).to.equal('4')
+      expect(await r3.text()).to.equal('cdef')
+
+      // End clamped past EOF
+      const r4 = await fetch(`${url}/data.txt`, { headers: { range: 'bytes=10-999' } })
+      expect(r4.status).to.equal(206)
+      expect(r4.headers.get('content-range')).to.equal('bytes 10-15/16')
+      expect(r4.headers.get('content-length')).to.equal('6')
+      expect(await r4.text()).to.equal('abcdef')
+    })
+
+    it('should return 416 Range Not Satisfiable with zero stream opens for invalid or out-of-bounds ranges', async () => {
+      let reads = 0
+      class CountingFs extends MemoryFs {
+        async read(target: URL, options?: Parameters<MemoryFs['read']>[1]) {
+          reads++
+          return super.read(target, options)
+        }
+      }
+      ;({ ctx, url } = await setup(
+        {},
+        { files: { 'data.txt': content, 'empty.txt': '' }, Provider: CountingFs },
+      ))
+
+      for (const range of ['bytes=16-20', 'bytes=10-5', 'bytes=-0', 'bytes=-', 'bytes=abc-def']) {
+        reads = 0
+        const res = await fetch(`${url}/data.txt`, { headers: { range } })
+        expect(res.status).to.equal(416)
+        expect(res.headers.get('content-range')).to.equal('bytes */16')
+        expect(await res.text()).to.equal('')
+        expect(reads).to.equal(0)
+      }
+
+      // Any range on an empty file is unsatisfiable
+      reads = 0
+      const emptyRange = await fetch(`${url}/empty.txt`, { headers: { range: 'bytes=0-0' } })
+      expect(emptyRange.status).to.equal(416)
+      expect(emptyRange.headers.get('content-range')).to.equal('bytes */0')
+      expect(reads).to.equal(0)
+    })
+
+    it('should fall back to 200 OK for multi-range, non-bytes units, or when acceptRanges is disabled', async () => {
+      ;({ ctx, url } = await setup({}, { files: { 'data.txt': content } }))
+
+      const multi = await fetch(`${url}/data.txt`, { headers: { range: 'bytes=0-2, 4-6' } })
+      expect(multi.status).to.equal(200)
+      expect(await multi.text()).to.equal(content)
+
+      const otherUnit = await fetch(`${url}/data.txt`, { headers: { range: 'items=0-2' } })
+      expect(otherUnit.status).to.equal(200)
+      expect(await otherUnit.text()).to.equal(content)
+
+      await ctx.fiber.dispose()
+      ;({ ctx, url } = await setup({ acceptRanges: false }, { files: { 'data.txt': content } }))
+      const disabled = await fetch(`${url}/data.txt`, { headers: { range: 'bytes=0-3' } })
+      expect(disabled.status).to.equal(200)
+      expect(disabled.headers.get('accept-ranges')).to.equal(null)
+      expect(await disabled.text()).to.equal(content)
+    })
+  })
+
+  describe('HEAD requests', () => {
+    const png = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==',
+      'base64',
+    )
+
+    it('should return matching headers with empty body and zero reads for known extensions', async () => {
+      let reads = 0
+      class CountingFs extends MemoryFs {
+        async read(target: URL, options?: Parameters<MemoryFs['read']>[1]) {
+          reads++
+          return super.read(target, options)
+        }
+      }
+      ;({ ctx, url } = await setup(
+        { errorPages: { 404: 'errors/404.html' } },
+        { files: { ...site, image: png }, Provider: CountingFs },
+      ))
+
+      // Compare GET vs HEAD headers for an existing file
+      const getRes = await fetch(`${url}/hello.html`)
+      const getBody = await getRes.text()
+      expect(reads).to.equal(1)
+
+      reads = 0
+      const headRes = await fetch(`${url}/hello.html`, { method: 'HEAD' })
+      expect(headRes.status).to.equal(200)
+      expect(await headRes.text()).to.equal('')
+      expect(reads).to.equal(0)
+      expect(headRes.headers.get('content-type')).to.equal(getRes.headers.get('content-type'))
+      expect(headRes.headers.get('content-length')).to.equal(String(Buffer.byteLength(getBody)))
+      expect(headRes.headers.get('etag')).to.equal(getRes.headers.get('etag'))
+      expect(headRes.headers.get('last-modified')).to.equal(getRes.headers.get('last-modified'))
+      expect(headRes.headers.get('cache-control')).to.equal(getRes.headers.get('cache-control'))
+      expect(headRes.headers.get('accept-ranges')).to.equal(getRes.headers.get('accept-ranges'))
+
+      // Conditional HEAD -> 304
+      reads = 0
+      const head304 = await fetch(`${url}/hello.html`, {
+        method: 'HEAD',
+        headers: { 'if-none-match': headRes.headers.get('etag')! },
+      })
+      expect(head304.status).to.equal(304)
+      expect(await head304.text()).to.equal('')
+      expect(reads).to.equal(0)
+
+      // Range HEAD -> 206
+      reads = 0
+      const head206 = await fetch(`${url}/hello.html`, {
+        method: 'HEAD',
+        headers: { range: 'bytes=0-3' },
+      })
+      expect(head206.status).to.equal(206)
+      expect(head206.headers.get('content-range')).to.equal('bytes 0-3/15')
+      expect(head206.headers.get('content-length')).to.equal('4')
+      expect(await head206.text()).to.equal('')
+      expect(reads).to.equal(0)
+
+      // Directory redirect HEAD -> 301
+      const head301 = await fetch(`${url}/sub`, { method: 'HEAD', redirect: 'manual' })
+      expect(head301.status).to.equal(301)
+      expect(head301.headers.get('location')).to.equal('/sub/')
+      expect(await head301.text()).to.equal('')
+
+      // Missing file HEAD -> 404 with errorPage headers and empty body
+      const head404 = await fetch(`${url}/missing`, { method: 'HEAD' })
+      expect(head404.status).to.equal(404)
+      expect(head404.headers.get('content-type')).to.equal('text/html; charset=utf-8')
+      expect(await head404.text()).to.equal('')
+
+      // Extensionless binary file HEAD sniffs content-type to match GET
+      reads = 0
+      const headPng = await fetch(`${url}/image`, { method: 'HEAD' })
+      expect(headPng.status).to.equal(200)
+      expect(headPng.headers.get('content-type')).to.equal('image/png')
+      expect(headPng.headers.get('content-length')).to.equal(String(png.length))
+      expect(await headPng.text()).to.equal('')
+      expect(reads).to.equal(1)
+    })
+  })
+
+  describe('SPA fallback', () => {
+    it('should serve spaFallback with 200 OK for missing navigation routes on GET and HEAD', async () => {
+      ;({ ctx, url } = await setup({ spaFallback: 'index.html' }))
+
+      const deepGet = await fetch(`${url}/dashboard/settings`)
+      expect(deepGet.status).to.equal(200)
+      expect(deepGet.headers.get('content-type')).to.equal('text/html; charset=utf-8')
+      expect(await deepGet.text()).to.equal('<h1>Index</h1>\n')
+
+      const deepHead = await fetch(`${url}/dashboard/settings`, { method: 'HEAD' })
+      expect(deepHead.status).to.equal(200)
+      expect(deepHead.headers.get('content-type')).to.equal('text/html; charset=utf-8')
+      expect(deepHead.headers.get('content-length')).to.equal('15')
+      expect(await deepHead.text()).to.equal('')
+
+      // Existing files are still served normally
+      const existing = await fetch(`${url}/hello.html`)
+      expect(existing.status).to.equal(200)
+      expect(await existing.text()).to.equal('<h1>Hello</h1>\n')
+    })
+
+    it('should preserve 404, errorPages, fallthrough, and exclude for non-SPA or excluded paths', async () => {
+      ;({ ctx, url } = await setup({
+        spaFallback: 'index.html',
+        exclude: ['**/.*', 'private/**'],
+        errorPages: { 404: 'errors/404.html' },
+      }))
+
+      // Excluded paths must not receive SPA fallback
+      const excludedSecret = await fetch(`${url}/.secret`)
+      expect(excludedSecret.status).to.equal(404)
+      expect(await excludedSecret.text()).to.equal('<h1>Not Found</h1>\n')
+
+      const excludedMissing = await fetch(`${url}/private/dashboard`)
+      expect(excludedMissing.status).to.equal(404)
+      expect(await excludedMissing.text()).to.equal('<h1>Not Found</h1>\n')
+
+      // Missing non-HTML asset extensions return 404
+      const missingAsset = await fetch(`${url}/assets/chunk.js`)
+      expect(missingAsset.status).to.equal(404)
+
+      // API requests not accepting text/html return 404
+      const apiReq = await fetch(`${url}/api/users`, {
+        headers: { accept: 'application/json' },
+      })
+      expect(apiReq.status).to.equal(404)
+
+      // With fallthrough enabled, non-SPA routes fall through to the next handler
+      await ctx.fiber.dispose()
+      ;({ ctx, url } = await setup({
+        spaFallback: 'index.html',
+        fallthrough: true,
+      }))
+      ctx.std.server.get('/api/users', async () => {
+        return new Response(JSON.stringify({ ok: true }), {
+          headers: { 'content-type': 'application/json' },
+        })
+      })
+      await sleep()
+
+      const apiRes = await fetch(`${url}/api/users`, {
+        headers: { accept: 'application/json' },
+      })
+      expect(apiRes.status).to.equal(200)
+      expect(await apiRes.json()).to.deep.equal({ ok: true })
+
+      const spaRes = await fetch(`${url}/app/profile`, {
+        headers: { accept: 'text/html' },
+      })
+      expect(spaRes.status).to.equal(200)
+      expect(await spaRes.text()).to.equal('<h1>Index</h1>\n')
+    })
+
+    it('should enforce root containment and exclude rules on the spaFallback target itself', async () => {
+      ;({ ctx, url } = await setup({ spaFallback: '../outside.html' }))
+      const escaped = await fetch(`${url}/dashboard`)
+      expect(escaped.status).to.equal(404)
+
+      await ctx.fiber.dispose()
+      ;({ ctx, url } = await setup({
+        spaFallback: '.secret',
+        exclude: ['**/.*'],
+      }))
+      const excludedTarget = await fetch(`${url}/dashboard`)
+      expect(excludedTarget.status).to.equal(404)
+      expect(await excludedTarget.text()).to.equal('')
+
+      // Symlink escape on spaFallback target (NodeFs)
+      await ctx.fiber.dispose()
+      const baseDir = await fs.mkdtemp(path.join(os.tmpdir(), 'cordis-static-spa-'))
+      try {
+        const rootDir = path.join(baseDir, 'root')
+        await fs.mkdir(rootDir, { recursive: true })
+        await fs.writeFile(path.join(baseDir, 'outside.html'), '<h1>OUTSIDE</h1>\n')
+        await fs.symlink('../outside.html', path.join(rootDir, 'index.html'))
+        const nodeCtx = new Context()
+        const rootUrl = pathToFileURL(rootDir + path.sep).href
+        await nodeCtx.use(Fs, { baseUrl: rootUrl })
+        await nodeCtx.use(NodeFs)
+        await nodeCtx.use(Server, { host: '127.0.0.1', port: 0 })
+        await nodeCtx.use(Static, {
+          root: rootUrl,
+          spaFallback: 'index.html',
+        } as Static.Config)
+        ctx = nodeCtx
+        url = nodeCtx.std.server.publicUrl
+
+        const res = await fetch(`${url}/dashboard`)
+        expect(res.status).to.equal(404)
+        expect(await res.text()).to.equal('')
+      } finally {
+        await ctx.fiber.dispose()
+        await fs.rm(baseDir, { recursive: true, force: true })
+      }
     })
   })
 })
