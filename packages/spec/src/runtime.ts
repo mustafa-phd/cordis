@@ -19,13 +19,37 @@ function isThenable(value: unknown): value is PromiseLike<unknown> {
   return !!value && (typeof value === 'object' || typeof value === 'function') && typeof (value as PromiseLike<unknown>).then === 'function'
 }
 
+/** Report an error through `std:logger` when available, otherwise through the core error-reporting pipeline. */
+export function reportError(ctx: Context, error: unknown) {
+  const logger = ctx.get('std:logger')
+  if (logger) {
+    logger.error(error)
+  } else {
+    ctx[Context.components].reportError(error)
+  }
+}
+
+/** Report a non-fatal warning through `std:logger` when available, otherwise through `console.warn`. */
+export function reportWarn(ctx: Context, message: unknown) {
+  const logger = ctx.get('std:logger')
+  if (logger) {
+    logger.warn(message)
+  } else {
+    try {
+      const label = ctx.fiber?.name ? `[cordis:${ctx.fiber.name}]` : '[cordis]'
+      // oxlint-disable-next-line no-console
+      globalThis.console?.warn?.(label, message instanceof Error ? message.message : message)
+    } catch {}
+  }
+}
+
 /** Call a method of `host`, logging a thrown error or a rejection without waiting for it. */
 export function callHost<A extends any[]>(host: SpecHost, method: ((this: SpecHost, ...args: A) => unknown) | undefined, ...args: A) {
   try {
     const result = method?.apply(host, args)
-    if (isThenable(result)) Promise.resolve(result).catch(error => host.ctx.get('std:logger')?.error(error))
+    if (isThenable(result)) Promise.resolve(result).catch(error => reportError(host.ctx, error))
   } catch (error) {
-    host.ctx.get('std:logger')?.error(error)
+    reportError(host.ctx, error)
   }
 }
 
@@ -101,7 +125,7 @@ export class SpecRuntime {
     fiber!.update(config).catch((error) => {
       this._pendingConfigs.delete(config)
       if (!UpdateSupersededError.is(error)) {
-        this.spec.host.ctx.get('std:logger')?.error(error)
+        reportError(this.spec.host.ctx, error)
       }
     })
   }
@@ -160,7 +184,7 @@ export class SpecRuntime {
   }
 
   private _fail(error: unknown) {
-    this.spec.host.ctx.get('std:logger')?.error(error)
+    reportError(this.spec.host.ctx, error)
     this._failure = { error }
   }
 

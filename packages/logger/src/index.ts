@@ -440,8 +440,10 @@ export class LoggerService extends Service<LoggerService.Intercept> {
     })
 
     ctx[Context.components].on('error', (fiber, error) => {
-      if (fiber.ctx[Context.isolate]['std:logger'] !== ctx[Context.isolate]['std:logger']) return
-      fiber.ctx.get('std:logger')?.error(error)
+      if (fiber.ctx[Context.isolate]['std:logger'] !== ctx[Context.isolate]['std:logger']) return false
+      const logger = fiber.ctx.get('std:logger')
+      if (!logger) return false
+      logger.error(error)
     })
   }
 
