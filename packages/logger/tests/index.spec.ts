@@ -446,4 +446,91 @@ describe('Logger', () => {
       expect(format('secret', { value: 1 })).toBe('secret [unformattable]')
     })
   })
+
+  describe('dispatch overhead and lazy allocation', () => {
+    it('leaves _snMessage unchanged and skips Date.now and WeakRef when all exporters suppress the call', async () => {
+      const ctx = await create()
+      const initialSn = ctx['std:logger']._snMessage
+      const dateNowSpy = vi.spyOn(Date, 'now')
+      const OriginalWeakRef = globalThis.WeakRef
+      let weakRefCount = 0
+      globalThis.WeakRef = class TrackingWeakRef<T extends WeakKey> extends OriginalWeakRef<T> {
+        constructor(target: T) {
+          super(target)
+          weakRefCount++
+        }
+      } as typeof WeakRef
+
+      try {
+        ctx['std:logger'].debug('suppressed direct')
+        ctx['std:logger']('server:request').debug('suppressed named')
+        const cached = ctx['std:logger']('server:request')
+        cached.debug('suppressed cached')
+
+        expect(ctx['std:logger']._snMessage).toBe(initialSn)
+        expect(dateNowSpy).not.toHaveBeenCalled()
+        expect(weakRefCount).toBe(0)
+
+        ctx['std:logger'].info('accepted')
+        expect(ctx['std:logger']._snMessage).toBe(initialSn + 1)
+        expect(dateNowSpy).toHaveBeenCalledTimes(1)
+        expect(weakRefCount).toBe(1)
+      } finally {
+        globalThis.WeakRef = OriginalWeakRef
+        dateNowSpy.mockRestore()
+      }
+    })
+
+    it('exposes severity methods on Logger.prototype instead of per-instance closures', async () => {
+      const ctx = await create()
+      const a = ctx['std:logger']('a')
+      const b = ctx['std:logger']('b')
+
+      for (const type of ['error', 'warn', 'info', 'debug'] as const) {
+        expect(Object.hasOwn(a, type)).toBe(false)
+        expect(a[type]).toBe(Logger.prototype[type])
+        expect(a[type]).toBe(b[type])
+      }
+    })
+
+    it('unwraps LoggerService via symbols.original for internal dispatch state', async () => {
+      const ctx = await create()
+      const proxied = ctx['std:logger']
+      const raw = (proxied as any)[core.symbols.original]
+      expect(raw).toBeDefined()
+      expect(raw).not.toBe(proxied)
+
+      const invoked = proxied('a')
+      const manual = new Logger({ name: 'manual' }, proxied)
+      expect(invoked['service']).toBe(raw)
+      expect(manual['service']).toBe(raw)
+    })
+
+    it('shares lazily allocated sn, ts, and fiber across throwing and accepting exporters while deduplicating failures', async () => {
+      const ctx = await create()
+      const initialSn = ctx['std:logger']._snMessage
+      ctx['std:logger'].exporter({
+        get levels(): Record<string, number> { throw new Error('broken levels') },
+        export() {},
+      })
+      const first: Message[] = []
+      const second: Message[] = []
+      ctx['std:logger'].exporter({ levels: { default: 3 }, export: msg => first.push(msg) })
+      ctx['std:logger'].exporter({ levels: { default: 3 }, export: msg => second.push(msg) })
+
+      ctx['std:logger']('shared').debug('hello')
+      expect(first).toHaveLength(2)
+      expect(second).toHaveLength(2)
+      expect(first[0].sn).toBe(initialSn + 1)
+      expect(second[0].sn).toBe(first[0].sn)
+      expect(second[0].ts).toBe(first[0].ts)
+      expect(second[0].fiber).toBe(first[0].fiber)
+      expect(String(first[1].args[0])).toBe('Error: broken levels')
+      expect(first[1].sn).toBe(initialSn + 2)
+
+      // consecutive failure from the throwing levels getter is deduplicated
+      ctx['std:logger']('shared').debug('hello again')
+      expect(first.filter(m => m.name === 'logger')).toHaveLength(1)
+    })
+  })
 })

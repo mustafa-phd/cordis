@@ -1,6 +1,6 @@
 import { Component, Service } from 'cordis'
 import type {} from '@cordisjs/logger'
-import type {} from '@cordisjs/http'
+import { HttpError } from '@cordisjs/http'
 import type { Request } from '@cordisjs/server'
 import z from 'schemastery'
 
@@ -149,13 +149,25 @@ const Proxy = Component.define({
       const url = locate(req, ['http:', 'https:'], policy)
       if (!url) return new Response(null, { status: 400, statusText: 'Bad Request' })
       ctx.get('std:logger')?.debug('%s %s -> %s', req.method, req.url, url.href)
-      const response = await ctx.std.http(url.href, {
-        method: req.method as any,
-        headers: forwardRequestHeaders(req.headers, policy),
-        data: bodyMethods.has(req.method) ? req.body : undefined,
-        // a redirect is the upstream's answer, which the caller follows by itself
-        redirect: 'manual',
-      }) as unknown as Response
+      let response: Response
+      try {
+        response = await ctx.std.http(url.href, {
+          method: req.method as any,
+          headers: forwardRequestHeaders(req.headers, policy),
+          data: bodyMethods.has(req.method) ? req.body : undefined,
+          // a redirect is the upstream's answer, which the caller follows by itself
+          redirect: 'manual',
+        }) as unknown as Response
+      } catch (error) {
+        if (HttpError.is(error)) {
+          ctx.get('std:logger')?.warn(error)
+          if (error.code === 'TIMEOUT') {
+            return new Response(null, { status: 504, statusText: 'Gateway Timeout' })
+          }
+          return new Response(null, { status: 502, statusText: 'Bad Gateway' })
+        }
+        throw error
+      }
       const blocked = blockedHeaders(response.headers, reservedResponseHeaders)
       const headers = new Headers()
       for (const [name, value] of response.headers) {
@@ -180,7 +192,7 @@ const Proxy = Component.define({
       const wsUrl = locate(req, ['http:', 'https:', 'ws:', 'wss:'], policy)
       if (!wsUrl) {
         ctx.get('std:logger')?.debug('WS %s is outside the target', req.url)
-        return
+        return new Response(null, { status: 400, statusText: 'Bad Request' })
       }
       wsUrl.protocol = wsUrl.protocol.replace(/^http/, 'ws')
       ctx.get('std:logger')?.debug('WS %s -> %s', req.url, wsUrl.href)
@@ -212,7 +224,7 @@ const Proxy = Component.define({
         })
       } catch (error) {
         ctx.get('std:logger')?.warn(error)
-        return
+        return new Response(null, { status: 502, statusText: 'Bad Gateway' })
       }
 
       const downstream = await accept()

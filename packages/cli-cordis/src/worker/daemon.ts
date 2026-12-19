@@ -3,11 +3,18 @@ import { Component } from 'cordis'
 declare module 'cordis' {
   interface Events {
     /**
-     * Dispatched before the daemon worker exits in response to a termination signal or parent IPC disconnect.
+     * Dispatched before the daemon worker exits in response to a termination signal, restart request, or parent IPC disconnect.
      * @experimental
      * @dispatch emitAsync
      */
     'exit'(signal: NodeJS.Signals): Promise<void>
+    /**
+     * Request a graceful worker restart (exit code `51`).
+     * Returning `true` indicates that the daemon supervisor accepted the restart request.
+     * @experimental
+     * @dispatch bail
+     */
+    'daemon/restart'(reason?: string): boolean | void
   }
 }
 
@@ -42,13 +49,24 @@ export default Component.define({
       })
     }
 
-    function exit(signal: NodeJS.Signals, reason: string) {
+    function exit(signal: NodeJS.Signals, reason: string, code?: number) {
       if (exiting) return
       exiting = true
+      if (code !== undefined) process.exitCode = code
       // an `exit` listener that never settles must not keep the worker alive
-      setTimeout(() => process.exit(1), config.exitTimeout ?? 10000).unref()
+      setTimeout(() => process.exit(code ?? 1), config.exitTimeout ?? 10000).unref()
       ctx.get('std:logger')?.info(reason)
-      ctx.emitAsync('exit', signal).finally(() => process.exit())
+      ctx.emitAsync('exit', signal)
+        .catch(error => ctx.get('std:logger')?.warn(error))
+        .finally(() => process.exit(code))
+    }
+
+    function restart(reason = 'restart requested') {
+      // Never exit with code 51 without an active supervisor IPC channel.
+      if (!process.send || !process.connected) return false
+      if (exiting) return true
+      exit('SIGTERM', reason, 51)
+      return true
     }
 
     function handleSignal(signal: NodeJS.Signals) {
@@ -63,6 +81,13 @@ export default Component.define({
     function handleDisconnect() {
       exit('SIGHUP', 'parent process disconnected')
     }
+
+    ctx.on('daemon/restart', reason => restart(reason))
+    ctx.on('hmr/restart' as any, (skipped?: readonly { reason?: string }[]) => {
+      const reasons = [...new Set(skipped?.map(item => item.reason).filter(Boolean))]
+      const detail = reasons.length ? `hmr restart (${reasons.join(', ')})` : 'hmr restart requested'
+      return restart(detail)
+    })
 
     process.on('SIGINT', handleSignal)
     yield () => process.off('SIGINT', handleSignal)

@@ -1,5 +1,8 @@
 lib
 dist
+/target/
+/wasm/
+crates/*/pkg/
 
 /external
 /docs/.release
@@ -36,5 +39,4 @@ report.*.json
 *.njsproj
 *.sln
 
-AGENTS.md
 CLAUDE.md

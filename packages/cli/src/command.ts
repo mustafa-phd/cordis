@@ -282,6 +282,9 @@ export class Command<A extends any[] = any[], O extends {} = {}> {
           if (option.param?.greedy) {
             content = input.drain()
           } else if (option.param) {
+            if (input.isEmpty()) {
+              throw new CliSyntaxError(`option "${option.source}" requires a value`)
+            }
             const token = input.next()
             content = token.content
             quotes = token.quotes

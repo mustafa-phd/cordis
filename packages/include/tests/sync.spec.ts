@@ -466,4 +466,59 @@ describe('Include sync', () => {
 
     expect((await app.read())[0].config.value).toBe(2)
   }, 10000)
+
+  it('coalesces a synchronous batch of creates, updates, transfers, and removes with active patches', async () => {
+    const inner = 'tmp-sync-batch-mixed-inner.yml'
+    const app = await nest(
+      'tmp-sync-batch-mixed-outer.yml',
+      inner,
+      dump([
+        component('a', 1),
+        component('b', 1),
+        component('c', 1),
+        group('g1', [component('d', 1)]),
+        group('g2', []),
+      ]),
+      [
+        { id: 'a', config: { tag: 'a', value: 10 } },
+        { insert: [component('p', 1)] },
+      ],
+    )
+    const inc = app.inc()
+    const applySpy = vi.spyOn(inc as any, '_scheduleApply')
+
+    // synchronous batch mixing file-owned and patch-owned creates, updates, transfers, and removes
+    inc.update('a', { config: { tag: 'a', value: 20 }, disabled: false })
+    inc.update('b', { config: { tag: 'b', value: 2 } }, 'g2')
+    inc.remove('c')
+    inc.create(component('e', 5), 'g1')
+    inc.update('e', { config: { tag: 'e', value: 6 } })
+    inc.update('p', { config: { tag: 'p', value: 2 } }, 'g2')
+    inc.update('d', {}, null)
+
+    // coalesced: _scheduleApply has not run synchronously during the batch
+    expect(applySpy).toHaveBeenCalledTimes(0)
+
+    await app.settle()
+
+    expect(app.logs('error')).toEqual([])
+    expect(app.config('a').value).toBe(20)
+    expect(app.config('b').value).toBe(2)
+    expect(app.config('c')).toBeUndefined()
+    expect(app.config('d').value).toBe(1)
+    expect(app.config('e').value).toBe(6)
+    expect(app.config('p').value).toBe(2)
+
+    expect(await app.read(inner)).toEqual([
+      component('a', 1, { disabled: false }),
+      group('g1', [component('e', 6)]),
+      group('g2', [component('b', 2), component('p', 2)]),
+      component('d', 1),
+    ])
+    const [entry] = await app.read()
+    expect(entry.config.patches).toEqual(raw([
+      { id: 'a', config: { tag: 'a', value: 20 } },
+      { insert: [] },
+    ]))
+  }, 10000)
 })

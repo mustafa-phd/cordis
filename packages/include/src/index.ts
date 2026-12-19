@@ -9,7 +9,7 @@ import { LineCounter, YAMLError } from 'yaml'
 import { isJsExpr, isRawValue, SourceLocation, Spec, SpecConfig, SpecHost, validateSpecConfig } from '@cordisjs/spec'
 import { Group } from '@cordisjs/group'
 import {
-  applyJournal, diffOptions, findEntry, FlatEntry, flatten, GROUP_NAME, Journal, members, merge, reconcile,
+  applyChanges, applyJournal, diffOptions, findEntry, FlatEntry, flatten, GROUP_NAME, Journal, members, merge, reconcile,
 } from './journal.ts'
 import { applyPatches, embeddedList, PatchIndex, PatchOptions, routeJournal } from './patch.ts'
 import { dumpYaml, parseSyntax, seek, seekExpr, Syntax, unresolvedAliases } from './yaml.ts'
@@ -221,6 +221,13 @@ interface Route {
   path: PropertyKey[]
 }
 
+/** Minimal indexed view of an entry used for synchronous lookups and validation. */
+interface EntryState {
+  parent: string | null
+  position: number
+  options: SpecConfig
+}
+
 export namespace Include {
   export interface Config {
     /** Path to the YAML or JSON configuration file, resolved against `ctx.std.fs.baseUrl`. */
@@ -258,8 +265,14 @@ export class Include implements SpecHost {
   private journal: Journal = new Map()
   /** Changes that are being written; merged into `cache` on success, and back into `journal` on failure. */
   private _writing?: Journal
-  /** The last accepted effective tree, with its owner index and the patches it is built from. */
-  private _applied?: { tree: SpecConfig[]; index: PatchIndex; patches: PatchOptions[] }
+  /** The last accepted effective tree, with its flat index, owner index and the patches it is built from. */
+  private _applied?: { tree: SpecConfig[]; flat: Map<string, FlatEntry>; index: PatchIndex; patches: PatchOptions[] }
+  /** Pending synchronous mutations layered over `_applied.flat` before the coalesced apply runs. */
+  private _overlay = new Map<string, EntryState | undefined>()
+  /** Parent group id -> child ids currently tracked in `_overlay`. */
+  private _overlayChildren = new Map<string, Set<string>>()
+  /** Whether a coalesced microtask apply has been scheduled. */
+  private _pendingApply = false
 
   private dirtyRead = false
   private dirtyWrite = false
@@ -294,7 +307,11 @@ export class Include implements SpecHost {
       if (config.path !== this.config.path || !config.watch !== !this.config.watch) return next()
       this.config = config
       const patches = config.patches ?? []
-      if (!deepEqual(patches, this._applied?.patches ?? [])) this._scheduleApply(patches)
+      if (!deepEqual(patches, this._applied?.patches ?? [])) {
+        if (!this._scheduleApply(patches)) this._flushApply()
+      } else {
+        this._flushApply()
+      }
     })
 
     if (config.watch) {
@@ -328,6 +345,8 @@ export class Include implements SpecHost {
 
   private async stop() {
     this._disposed = true
+    this._pendingApply = false
+    this._clearOverlay()
     // the last attempt for the changes that a failed write left in the journal
     if (this.journal.size) {
       this.dirtyWrite = true
@@ -380,9 +399,12 @@ export class Include implements SpecHost {
   commit(spec: Spec, patch: Partial<SpecConfig>) {
     const id = spec.config.id
     if (!id || this._specs.get(id) !== spec) return
-    const flat = this._flatten().get(id)
+    const flat = this._lookup(id)
     if (!flat) return
     merge(this.journal, id, { kind: 'upsert', created: false, parent: undefined, position: flat.position, changes: patch })
+    const options = { ...flat.options }
+    applyChanges(options, patch)
+    this._overlayUpsert(id, flat, options, flat.parent, flat.position)
     this._commit()
   }
 
@@ -408,7 +430,9 @@ export class Include implements SpecHost {
    */
   async settle(): Promise<void> {
     while (true) {
+      this._flushApply()
       await this.flush()
+      if (this._pendingApply) continue
       const root = this._rootFiber
       if (root?.inertia) {
         await root.inertia
@@ -421,7 +445,7 @@ export class Include implements SpecHost {
       const revision = this._revision
       const specs = [...this._specs.values()]
       const results = await Promise.allSettled(specs)
-      if (this._draining || root?.inertia || this._dying.size || this._revision !== revision) continue
+      if (this._pendingApply || this._draining || root?.inertia || this._dying.size || this._revision !== revision) continue
       const current = [...this._specs.values()]
       if (current.length !== specs.length || current.some(spec => !specs.includes(spec) || spec.inertia)) continue
       const errors = results.flatMap(result => result.status === 'rejected' ? [result.reason] : [])
@@ -444,6 +468,7 @@ export class Include implements SpecHost {
     const options = { ...config, id } as SpecConfig
     this._validate(options, parent, true)
     merge(this.journal, id, { kind: 'upsert', created: true, parent, position, changes: omit(options, ['id']) })
+    this._overlayUpsert(id, undefined, options, parent, position)
     this._commit()
     return id
   }
@@ -453,70 +478,178 @@ export class Include implements SpecHost {
    * `position`), reconcile the runtime tree and schedule a file write.
    */
   update(id: string, patch: Omit<Partial<SpecConfig>, 'id'>, parent?: string | null, position = Infinity) {
-    const flat = this._flatten().get(id)
+    const flat = this._lookup(id)
     if (!flat) throw new Error(`cannot resolve declaration ${id}`)
     const options = mergeOptions(flat.options, patch)
-    this._validate(options, parent === undefined ? flat.parent : parent, false)
+    const nextParent = parent === undefined ? flat.parent : parent
+    const nextPosition = parent === undefined ? flat.position : position
+    this._validate(options, nextParent, false)
     merge(this.journal, id, {
       kind: 'upsert',
       created: false,
       parent,
-      position: parent === undefined ? flat.position : position,
+      position: nextPosition,
       changes: diffOptions(flat.options, options),
     })
+    this._overlayUpsert(id, flat, options, nextParent, nextPosition)
     this._commit()
   }
 
   /** Remove the declaration with the given `id`, reconcile the runtime tree and schedule a file write. */
   remove(id: string) {
-    if (!this._flatten().has(id)) throw new Error(`cannot resolve declaration ${id}`)
+    const flat = this._lookup(id)
+    if (!flat) throw new Error(`cannot resolve declaration ${id}`)
     merge(this.journal, id, { kind: 'remove' })
+    this._overlayDelete(id, flat.options)
     this._commit()
   }
 
   private _commit() {
-    this._scheduleApply()
+    if (!this._pendingApply) {
+      this._pendingApply = true
+      queueMicrotask(() => this._flushApply())
+    }
     this.dirtyWrite = true
     this._drain()
   }
 
-  private _flatten() {
-    return flatten(this._applied?.tree ?? [])
+  private _flushApply() {
+    if (!this._pendingApply) return
+    this._pendingApply = false
+    this._scheduleApply()
+  }
+
+  private _lookup(id: string): EntryState | undefined {
+    if (this._overlay.has(id)) return this._overlay.get(id)
+    return this._applied?.flat.get(id)
+  }
+
+  private _overlayLink(id: string, parent: string | null) {
+    if (parent === null) return
+    let children = this._overlayChildren.get(parent)
+    if (!children) this._overlayChildren.set(parent, children = new Set())
+    children.add(id)
+  }
+
+  private _overlayUnlink(id: string, parent: string | null) {
+    if (parent === null) return
+    const children = this._overlayChildren.get(parent)
+    if (!children) return
+    children.delete(id)
+    if (!children.size) this._overlayChildren.delete(parent)
+  }
+
+  private _overlaySetSubtree(options: SpecConfig, parent: string | null, position: number) {
+    if (options?.id) {
+      const prev = this._overlay.get(options.id)
+      if (prev) this._overlayUnlink(options.id, prev.parent)
+      this._overlay.set(options.id, { parent, position, options })
+      this._overlayLink(options.id, parent)
+    }
+    const list = members(options)
+    if (list) {
+      const groupId = options.id ?? null
+      list.forEach((child, index) => this._overlaySetSubtree(child, groupId, index))
+    }
+  }
+
+  private _overlayUpsert(
+    id: string,
+    previous: EntryState | undefined,
+    options: SpecConfig,
+    parent: string | null,
+    position: number,
+  ) {
+    const oldMembers = previous ? members(previous.options) : undefined
+    const newMembers = members(options)
+    if (previous && oldMembers !== newMembers) {
+      this._overlayDeleteChildren(id, oldMembers)
+    }
+    const prevOverlay = this._overlay.get(id)
+    if (prevOverlay) this._overlayUnlink(id, prevOverlay.parent)
+    const cloned = previous && oldMembers && oldMembers === newMembers
+      ? { ...options }
+      : structuredClone(options)
+    this._overlay.set(id, { parent, position, options: cloned })
+    this._overlayLink(id, parent)
+    if (!previous || oldMembers !== newMembers) {
+      const clonedMembers = members(cloned)
+      if (clonedMembers) {
+        clonedMembers.forEach((child, index) => this._overlaySetSubtree(child, id, index))
+      }
+    }
+  }
+
+  private _overlayDeleteChildren(groupId: string, list: SpecConfig[] | undefined) {
+    if (list) {
+      for (const child of list) {
+        if (child?.id) {
+          this._overlayDelete(child.id, child)
+        } else {
+          const nested = members(child)
+          if (nested) this._overlayDeleteChildren('', nested)
+        }
+      }
+    }
+    const tracked = this._overlayChildren.get(groupId)
+    if (tracked) {
+      for (const childId of [...tracked]) {
+        const entry = this._overlay.get(childId)
+        this._overlayDelete(childId, entry?.options)
+      }
+      this._overlayChildren.delete(groupId)
+    }
+  }
+
+  private _overlayDelete(id: string, options?: SpecConfig) {
+    const prev = this._overlay.get(id)
+    if (prev) this._overlayUnlink(id, prev.parent)
+    const base = this._applied?.flat.get(id)
+    if (base) {
+      this._overlay.set(id, undefined)
+    } else {
+      this._overlay.delete(id)
+    }
+    const list = members(options ?? prev?.options ?? base?.options as SpecConfig)
+    this._overlayDeleteChildren(id, list)
+  }
+
+  private _clearOverlay() {
+    this._overlay.clear()
+    this._overlayChildren.clear()
   }
 
   private _generateId() {
-    const flat = this._flatten()
     let id: string
     do {
       id = Math.floor(Math.random() * 2 ** 32).toString(16).padStart(8, '0')
-    } while (flat.has(id) || this.journal.has(id))
+    } while (this._lookup(id) || this.journal.has(id))
     return id
   }
 
   private _validate(options: SpecConfig, parent: string | null, created: boolean) {
-    const flat = this._flatten()
     const issues = validateTree([options]).map(({ message, path }) => ({ message, path: path.slice(1) }))
     if (!issues.length) {
       for (const id of flatten([options]).keys()) {
-        const existing = flat.get(id)
+        const existing = this._lookup(id)
         if (!existing) continue
         // the entry itself, and the members that stay in it
-        if (!created && (id === options.id || this._isWithin(flat, id, options.id!))) continue
+        if (!created && (id === options.id || this._isWithin(id, options.id!))) continue
         issues.push({ message: `duplicate id "${id}"`, path: [...findEntry([options], id)!.slice(1), 'id'] })
       }
     }
     if (issues.length) throw new ValidationError(issues)
     if (parent === null) return
-    const group = flat.get(parent)
+    const group = this._lookup(parent)
     if (!group || !members(group.options)) throw new Error(`cannot resolve group ${parent}`)
-    if (!created && (parent === options.id || this._isWithin(flat, parent, options.id!))) {
+    if (!created && (parent === options.id || this._isWithin(parent, options.id!))) {
       throw new Error(`cannot transfer ${options.id} into itself`)
     }
   }
 
   /** Whether the entry `id` is a member of `ancestor`, directly or not. */
-  private _isWithin(flat: Map<string, FlatEntry>, id: string, ancestor: string) {
-    for (let parent = flat.get(id)?.parent; parent; parent = flat.get(parent)?.parent) {
+  private _isWithin(id: string, ancestor: string) {
+    for (let parent = this._lookup(id)?.parent; parent; parent = this._lookup(parent)?.parent) {
       if (parent === ancestor) return true
     }
     return false
@@ -543,7 +676,9 @@ export class Include implements SpecHost {
     if (this._writing) applyJournal(data, this._writing, undefined, this.warn)
     const tree = applyJournal(data, this.journal, undefined, this.warn)
     if (patches && this._logIssues(this._checkTree(tree, index, 'patches', this.cache, input))) return false
-    this._applied = { tree, index, patches: input }
+    this._applied = { tree, flat: flatten(tree), index, patches: input }
+    this._pendingApply = false
+    this._clearOverlay()
     this._revision++
     this._rootFiber.update(tree)
     return true
@@ -684,7 +819,10 @@ export class Include implements SpecHost {
     } catch (error) {
       throw new ConfigFileError('read', this.filename, error)
     }
-    if (content === this.cache?.content) return
+    if (content === this.cache?.content) {
+      this._flushApply()
+      return
+    }
 
     let data: any
     let syntax: Syntax | undefined
@@ -813,7 +951,11 @@ export class Include implements SpecHost {
           this.dirtyWrite = true
         }
       }
-      if (this._scheduleApply(patches)) this._persistPatches(patches)
+      if (this._scheduleApply(patches)) {
+        this._persistPatches(patches)
+      } else {
+        this._flushApply()
+      }
     }
 
     // nothing for the file itself

@@ -3,7 +3,7 @@ import { createRequire, registerHooks } from 'node:module'
 import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { describe, expect, it } from 'vitest'
-import { activate, invalidateResolution, ModuleCaches, ModuleLoader } from '../src/runtime/index.ts'
+import { activate, invalidateResolution, ModuleCaches, ModuleLoader, restoreResolutions } from '../src/runtime/index.ts'
 import { realpathESM, useFixtures } from './utils.ts'
 
 const loader = ModuleLoader.fromInternal()!
@@ -226,5 +226,140 @@ describe('invalidateResolution', () => {
       }
       return { before, after: require(path).version }
     `)).to.deep.equal({ before: 1, after: 2 })
+  })
+
+  it('preserves parsed import attributes and empty-attribute requests on invalidation', async () => {
+    const data = fixture('attrs/data.json', JSON.stringify({ value: 1 }))
+    const dep = fixture('attrs/dep.mjs', 'export const value = 2')
+    const importer = fixture('attrs/importer.mjs', `
+      import data from './data.json' with { type: 'json' }
+      import { value } from './dep.mjs'
+      export const sum = data.value + value
+    `)
+    const importerURL = pathToFileURL(importer).href
+    const dataURL = pathToFileURL(data).href
+    const depURL = pathToFileURL(dep).href
+    expect((await importModule(importerURL, import.meta.url)).sum).to.equal(3)
+
+    const removedData = invalidateResolution([data])
+    expect(removedData).to.have.lengthOf(1)
+    expect(removedData[0]).to.include({
+      specifier: './data.json',
+      parentURL: importerURL,
+      url: dataURL,
+    })
+    expect(removedData[0].attributes).to.deep.equal({ type: 'json' })
+
+    const removedDep = invalidateResolution([importer])
+    expect(removedDep.some(r => r.specifier === './dep.mjs' && r.url === depURL && Object.keys(r.attributes).length === 0)).to.equal(true)
+    expect(removedDep.some(r => r.specifier === './data.json')).to.equal(false)
+  })
+
+  it('invalidates percent-encoded and non-canonical file URLs accurately', async () => {
+    const target = fixture('encoded dir/sub [1]/target.mjs', 'export const value = 1')
+    const sibling = fixture('encoded dir/sub [1]/sibling.mjs', 'export const value = 2')
+    const importer = fixture('encoded dir/sub [1]/importer.mjs', `
+      import { value as a } from './target.mjs'
+      import { value as b } from './sibling.mjs'
+      export const sum = a + b
+    `)
+    const importerURL = pathToFileURL(importer).href
+    const targetURL = pathToFileURL(target).href
+    expect((await importModule(importerURL, import.meta.url)).sum).to.equal(3)
+
+    const removed = invalidateResolution([target])
+    expect(removed.map(r => r.url)).to.deep.equal([targetURL])
+    expect(removed[0].specifier).to.equal('./target.mjs')
+    expect(removed[0].attributes).to.deep.equal({})
+
+    // Also verify non-canonical file URLs (query string, dot segment, percent-encoded ASCII)
+    const queryURL = `${targetURL}?v=1`
+    const dotURL = targetURL.replace('/target.mjs', '/./target.mjs')
+    const pctURL = targetURL.replace('target.mjs', '%74arget.mjs')
+    restoreResolutions([
+      { specifier: './q.mjs', attributes: {}, parentURL: importerURL, url: queryURL, key: './q.mjs::', result: { url: queryURL } },
+      { specifier: './d.mjs', attributes: {}, parentURL: importerURL, url: dotURL, key: './d.mjs::', result: { url: dotURL } },
+      { specifier: './p.mjs', attributes: {}, parentURL: importerURL, url: pctURL, key: './p.mjs::', result: { url: pctURL } },
+    ])
+    const removedNonCanonical = invalidateResolution([target])
+    expect(removedNonCanonical.map(r => r.specifier).sort()).to.deep.equal(['./d.mjs', './p.mjs', './q.mjs'])
+
+    // Sibling remained cached until invalidated
+    const removedSibling = invalidateResolution([sibling])
+    expect(removedSibling.map(r => r.specifier)).to.deep.equal(['./sibling.mjs'])
+  })
+
+  it('evicts unreadable result URLs without returning them in removed resolutions', () => {
+    const parent = fixture('unreadable/parent.mjs', 'export const ok = true')
+    const unrelated = fixture('unreadable/other.mjs', 'export const ok = true')
+    const parentURL = pathToFileURL(parent).href
+    const badResult = { url: undefined }
+    restoreResolutions([
+      { specifier: './bad.mjs', attributes: {}, parentURL, url: '', key: './bad.mjs::', result: badResult },
+    ])
+
+    // Unreadable entries are evicted on any invalidation, and omitted from returned Resolution[]
+    const removed = invalidateResolution([unrelated])
+    expect(removed.some(r => r.key === './bad.mjs::')).to.equal(false)
+
+    // Entry is gone from ResolveCache
+    const removedParent = invalidateResolution([parent])
+    expect(removedParent.some(r => r.key === './bad.mjs::')).to.equal(false)
+  })
+
+  it('handles package.json root normalization and scoped node_modules shadowing', async () => {
+    const pkg = JSON.stringify({ name: '@scope/pkg', type: 'module', exports: { '.': './index.mjs', './sub': './sub.mjs' } })
+    fixture('scoped/node_modules/@scope/pkg/package.json', pkg)
+    fixture('scoped/node_modules/@scope/pkg/index.mjs', 'export const version = 1')
+    fixture('scoped/node_modules/@scope/pkg/sub.mjs', 'export const sub = 1')
+    const appPkg = fixture('scoped/app/package.json', JSON.stringify({ name: 'app', type: 'module' }))
+    const helper = fixture('scoped/app/helper.mjs', 'export const h = 1')
+    const lazy = fixture('scoped/app/lazy.mjs', `
+      import { h } from './helper.mjs'
+      export { h }
+      export const loadMain = () => import('@scope/pkg')
+      export const loadSub = () => import('@scope/pkg/sub')
+    `)
+    const lazyURL = pathToFileURL(lazy).href
+    const ns = await importModule(lazyURL, import.meta.url)
+    expect(ns.h).to.equal(1)
+    expect((await ns.loadMain()).version).to.equal(1)
+    expect((await ns.loadSub()).sub).to.equal(1)
+
+    // Adding a shadowing scoped package under scoped/app/node_modules/@scope/pkg
+    const nestedRoot = join(fixtures.dir, 'scoped/app/node_modules/@scope/pkg')
+    fixture('scoped/app/node_modules/@scope/pkg/package.json', pkg)
+    fixture('scoped/app/node_modules/@scope/pkg/index.mjs', 'export const version = 2')
+    fixture('scoped/app/node_modules/@scope/pkg/sub.mjs', 'export const sub = 2')
+    const shadowed = invalidateResolution([nestedRoot])
+    expect(shadowed.map(r => r.specifier).sort()).to.deep.equal(['@scope/pkg', '@scope/pkg/sub'])
+    expect((await ns.loadMain()).version).to.equal(2)
+    expect((await ns.loadSub()).sub).to.equal(2)
+
+    // Invalidating app's package.json normalizes to scoped/app and evicts remaining edges from lazy.mjs
+    const manifestRemoved = invalidateResolution([appPkg])
+    expect(manifestRemoved.some(r => r.parentURL === lazyURL && r.specifier === './helper.mjs' && r.url === pathToFileURL(helper).href)).to.equal(true)
+  })
+
+  it('round-trips removed resolutions cleanly via restoreResolutions', async () => {
+    const dep = fixture('restore/dep.mjs', 'export const version = 1')
+    const data = fixture('restore/data.json', JSON.stringify({ ok: true }))
+    const importer = fixture('restore/importer.mjs', `
+      import { version } from './dep.mjs'
+      import data from './data.json' with { type: 'json' }
+      export { version, data }
+    `)
+    const importerURL = pathToFileURL(importer).href
+    const ns = await importModule(importerURL, import.meta.url)
+    expect(ns.version).to.equal(1)
+    expect(ns.data).to.deep.equal({ ok: true })
+
+    const first = invalidateResolution([dep, data])
+    expect(first).to.have.lengthOf(2)
+    expect(invalidateResolution([dep, data])).to.deep.equal([])
+
+    restoreResolutions(first)
+    const second = invalidateResolution([dep, data])
+    expect(second).to.deep.equal(first)
   })
 })

@@ -1,7 +1,9 @@
 import { Context } from 'cordis'
 import { LoggerService, Message } from '@cordisjs/logger'
 import { ConsoleExporter } from '@cordisjs/logger-console'
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { ConsoleExporter as BrowserConsoleExporter } from '../src/browser.js'
+import { Time } from 'cosmokit'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 
 describe('logger-console', () => {
   let ctx: Context
@@ -64,5 +66,127 @@ describe('logger-console', () => {
       '      test  [I]  message\n',
       '                 message +0ms\n',
     ].join(''))
+  })
+})
+
+describe('logger-console stream routing and timestamps', () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+    vi.useRealTimers()
+  })
+
+  it('routes severities to console.error, console.warn, and console.log in Node.js', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {})
+    const debugSpy = vi.spyOn(console, 'debug').mockImplementation(() => {})
+
+    const ctx = new Context()
+    await ctx.use(LoggerService)
+    new ConsoleExporter(ctx, { colors: 0, showTime: '', levels: { default: 3 } })
+
+    const logger = ctx['std:logger']('node')
+    logger.error('err msg')
+    logger.warn('warn msg')
+    logger.info('info msg')
+    logger.debug('debug msg')
+
+    expect(errorSpy).toHaveBeenCalledTimes(1)
+    expect(errorSpy).toHaveBeenCalledWith('[E] node err msg')
+    expect(warnSpy).toHaveBeenCalledTimes(1)
+    expect(warnSpy).toHaveBeenCalledWith('[W] node warn msg')
+    expect(logSpy).toHaveBeenCalledTimes(2)
+    expect(logSpy).toHaveBeenNthCalledWith(1, '[I] node info msg')
+    expect(logSpy).toHaveBeenNthCalledWith(2, '[D] node debug msg')
+    expect(debugSpy).not.toHaveBeenCalled()
+  })
+
+  it('formats showTime from message.ts rather than current wall-clock time', async () => {
+    const now = new Date(2026, 5, 15, 12, 0, 0).getTime()
+    const olderTs = new Date(2024, 0, 2, 3, 4, 5).getTime()
+    vi.useFakeTimers({ now })
+
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {})
+
+    const ctx = new Context()
+    await ctx.use(LoggerService)
+    const exporter = new ConsoleExporter(ctx, { colors: 0, showTime: 'yyyy-MM-dd hh:mm:ss ' })
+
+    const message: Message = {
+      sn: 1,
+      ts: olderTs,
+      name: 'clock',
+      type: 'info',
+      level: 2,
+      args: ['delayed'],
+    }
+
+    const expectedTime = Time.template('yyyy-MM-dd hh:mm:ss ', new Date(olderTs))
+    expect(exporter.render(message)).toBe(`${expectedTime}[I] clock delayed`)
+
+    exporter.export(message)
+    expect(logSpy).toHaveBeenCalledWith(`${expectedTime}[I] clock delayed`)
+  })
+})
+
+describe('logger-console browser exporter', () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+    vi.useRealTimers()
+  })
+
+  it('resolves %C without ANSI escapes and routes severities', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {})
+    const debugSpy = vi.spyOn(console, 'debug').mockImplementation(() => {})
+
+    const ctx = new Context()
+    await ctx.use(LoggerService)
+    const exporter = new BrowserConsoleExporter(ctx, { showTime: '', levels: { default: 3 } })
+
+    expect(exporter.colors).toBe(false)
+
+    const logger = ctx['std:logger']('http')
+    logger.info('listening at %C', 'http://localhost:8080')
+    logger.warn('retrying %C', 'GET /status')
+    logger.error('failed %C', 'POST /items')
+    logger.debug('trace %C', 'req-1')
+
+    expect(logSpy).toHaveBeenNthCalledWith(1, '[I] http listening at http://localhost:8080')
+    expect(warnSpy).toHaveBeenCalledWith('[W] http retrying GET /status')
+    expect(errorSpy).toHaveBeenCalledWith('[E] http failed POST /items')
+    expect(logSpy).toHaveBeenNthCalledWith(2, '[D] http trace req-1')
+    expect(debugSpy).not.toHaveBeenCalled()
+
+    for (const spy of [logSpy, warnSpy, errorSpy]) {
+      for (const [output] of spy.mock.calls) {
+        expect(output).not.toContain('%C')
+        expect(output).not.toContain('\u001b[')
+      }
+    }
+  })
+
+  it('honors showTime, showDiff, label, maxLength, and custom formatters', async () => {
+    const t0 = new Date(2025, 2, 10, 9, 8, 7).getTime()
+    vi.useFakeTimers({ now: t0 })
+
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {})
+
+    const ctx = new Context()
+    await ctx.use(LoggerService)
+    const exporter = new BrowserConsoleExporter(ctx, {
+      showTime: 'yyyy-MM-dd hh:mm:ss ',
+      showDiff: true,
+      label: { align: 'right', width: 6, margin: 2 },
+      maxLength: 10,
+    })
+    exporter.formatters.x = (value) => `[${value}]`
+
+    vi.advanceTimersByTime(15)
+    ctx['std:logger']('srv').info('%x 1234567890', 'ok')
+
+    const expectedTime = Time.template('yyyy-MM-dd hh:mm:ss ', new Date(t0 + 15))
+    expect(logSpy).toHaveBeenCalledWith(`${expectedTime}   srv  [I]  [ok] 12345... +15ms`)
   })
 })

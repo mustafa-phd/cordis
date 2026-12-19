@@ -20,7 +20,11 @@
     "test": "yarn yakumo vitest --import tsx",
     "test:text": "shx rm -rf coverage && yarn test --coverage --coverage.reporter text",
     "test:json": "shx rm -rf coverage && yarn test --coverage --coverage.reporter json",
-    "test:html": "shx rm -rf coverage && yarn test --coverage --coverage.reporter html"
+    "test:html": "shx rm -rf coverage && yarn test --coverage --coverage.reporter html",
+    "rust:fmt": "cargo fmt --all -- --check",
+    "rust:clippy": "cargo clippy --workspace --all-targets -- -D warnings",
+    "rust:test": "cargo test --workspace",
+    "wasm:build": "node scripts/build-wasm.mjs"
   },
   "devDependencies": {
     "@cordisjs/unyaml": "^3.0.0",

@@ -15,6 +15,7 @@ import { diffState, StateDiff } from './state.ts'
 
 export type { AgentInfo, AgentKind, AgentLayout, AgentName } from './agent.ts'
 export type { DependencyChanges } from './manifest.ts'
+export { RunError } from './process.ts'
 export type { InstallState, PackageChange, PackageState, StateDiff } from './state.ts'
 
 declare module 'cordis' {
@@ -96,20 +97,43 @@ class PackageManager extends Service {
       cwd: root,
       env,
       timeout: this.config.timeout,
-      onOutput: (chunk: string) => this.ctx.get('std:logger')?.debug(chunk.trimEnd()),
+      onOutput: (chunk: string) => {
+        this.ctx.get('std:logger')?.debug(chunk.trimEnd())
+        if (!options.onOutput) return
+        try {
+          options.onOutput(chunk)
+        } catch (callbackError) {
+          this.ctx.get('std:logger')?.warn(
+            'install onOutput callback failed: %s',
+            callbackError instanceof Error ? callbackError.message : String(callbackError),
+          )
+        }
+      },
     }
+    this.ctx.get('std:logger')?.info('installing dependencies with %s in %s', agent.spec, root)
     try {
       await writeFile(manifestPath, stringifyManifest(applyChanges(manifest, changes), original))
       await run(agent.executable, adapter.installArgs, { ...runOptions, signal: options.signal })
-      return { agent, ...diffState(root, before, await readState()) }
+      const diff = diffState(root, before, await readState())
+      this.ctx.get('std:logger')?.info(
+        'installed dependencies with %s (added: %d, removed: %d, updated: %d)',
+        agent.spec,
+        diff.added.length,
+        diff.removed.length,
+        diff.updated.length,
+      )
+      return { agent, ...diff }
     } catch (error) {
+      this.ctx.get('std:logger')?.warn('installation with %s failed, rolling back', agent.spec)
       try {
         await backup.restore()
         // not cancellable, since it restores the state before the call
         await run(agent.executable, adapter.recoverArgs, runOptions)
       } catch (recoverError) {
+        this.ctx.get('std:logger')?.warn('rollback failed for %s', root)
         throw new AggregateError([error, recoverError], 'installation failed, and node_modules could not be restored from the lockfile')
       }
+      this.ctx.get('std:logger')?.warn('rollback completed for %s', root)
       throw error
     }
   }
@@ -136,6 +160,8 @@ namespace PackageManager {
   export interface InstallOptions {
     /** Abort signal to cancel installation before or during package manager execution. */
     signal?: AbortSignal
+    /** Callback invoked with each UTF-8 output chunk emitted by the package manager subprocess. */
+    onOutput?: (chunk: string) => void
   }
 
   export interface InstallResult extends StateDiff {

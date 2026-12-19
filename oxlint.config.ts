@@ -114,7 +114,7 @@ export default defineConfig({
       },
     },
     {
-      files: ['.github/scripts/**'],
+      files: ['.github/scripts/**', 'scripts/**'],
       rules: {
         'no-console': 'off',
       },

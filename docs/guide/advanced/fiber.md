@@ -24,9 +24,9 @@ A fiber operates as a state machine with seven `FiberState` values:
 1. <span id="is-running"/>`isRunning` is `true` in these states only if `fiber.dispose()` has not been called.
 :::
 
-The diagram below illustrates the transitions between these states. `DISPOSED` is omitted: calling `fiber.dispose()` transitions `PENDING` and `FAILED` directly to `DISPOSED`, and transitions any other state to `DISPOSED` through `UNLOADING`.
+The diagram below illustrates the transitions between these states, followed by a text list of all transitions. `DISPOSED` is omitted: calling `fiber.dispose()` transitions `PENDING` and `FAILED` directly to `DISPOSED`, and transitions any other state to `DISPOSED` through `UNLOADING`.
 
-<svg viewBox="0 0 680 220" role="img" aria-label="Fiber lifecycle state transitions" style="width: 100%; max-width: 680px; height: auto; display: block; margin: 1.5rem auto;">
+<svg viewBox="0 0 680 220" role="img" aria-label="Fiber lifecycle state transitions" aria-describedby="fiber-lifecycle-transitions" style="width: 100%; max-width: 680px; height: auto; display: block; margin: 1.5rem auto;">
   <defs>
     <marker id="fiber-arrow" viewBox="0 0 8 8" refX="2" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto-start-reverse">
       <path d="M 0 1 L 8 4 L 0 7 z" fill="var(--vp-c-text-2)" />
@@ -60,6 +60,24 @@ The diagram below illustrates the transitions between these states. `DISPOSED` i
     <text x="340" y="184" fill="var(--vp-c-text-1)">UNLOADING</text>
   </g>
 </svg>
+
+<div id="fiber-lifecycle-transitions">
+
+Solid borders mark settled states (`PENDING`, `FAILED`, `ACTIVE`), and dashed borders mark inertial states (`LOADING`, `UPDATING`, `UNLOADING`). State transitions shown in the diagram:
+
+- `PENDING` to `LOADING`
+- `FAILED` to `LOADING`
+- `FAILED` to `PENDING`
+- `LOADING` to `ACTIVE`
+- `LOADING` to `UPDATING`
+- `LOADING` to and from `UNLOADING`
+- `UPDATING` to and from `ACTIVE`
+- `ACTIVE` to `UNLOADING`
+- `UPDATING` to `UNLOADING`
+- `UNLOADING` to `PENDING`
+- `UNLOADING` to `FAILED`
+
+</div>
 
 ### Settled and Inertial States
 

@@ -283,7 +283,7 @@ export class Fiber<T = unknown> implements PromiseLike<T> {
   private _committed: Readonly<Dict<Impl>> | undefined
 
   // Provided services
-  private readonly _provisions = new Set<Impl>()
+  private readonly _provisions: Dict<Impl[]> = Object.create(null)
   private _release: (() => void) | undefined
 
   // Effects and tasks
@@ -679,7 +679,11 @@ export class Fiber<T = unknown> implements PromiseLike<T> {
     this._callback(() => this.ctx[symbols.components]['_events'].emit('status', this, oldState))
 
     if (wasReady === this.isReady) return
-    for (const impl of this._provisions) {
+    const provisions: Impl[] = []
+    for (const name in this._provisions) {
+      provisions.push(...this._provisions[name])
+    }
+    for (const impl of provisions) {
       if (this.ctx[symbols.services].store[impl.isolate] !== impl) continue
       this.ctx.isolate(impl.name, impl.isolate)[symbols.services].notify([impl.name])
     }
@@ -743,7 +747,7 @@ export class Fiber<T = unknown> implements PromiseLike<T> {
     // Dependents are notified when this fiber leaves ACTIVE, but may still
     // access its services during their own teardown, so the effects of this
     // fiber are only disposed after every dependent has unloaded.
-    while ([...this._provisions].some(impl => impl.dependents.size)) {
+    while (this._hasProvisionDependents()) {
       await new Promise<void>((resolve) => this._release = resolve)
     }
     this._release = undefined
@@ -1188,6 +1192,31 @@ export class Fiber<T = unknown> implements PromiseLike<T> {
     } catch (error) {
       this._reportError(error)
     }
+  }
+
+  /** @internal */
+  _addProvision(impl: Impl) {
+    (this._provisions[impl.name] ??= []).push(impl)
+  }
+
+  /** @internal */
+  _removeProvision(impl: Impl) {
+    const list = this._provisions[impl.name]
+    if (!list) return
+    const index = list.indexOf(impl)
+    if (index >= 0) {
+      list.splice(index, 1)
+      if (!list.length) delete this._provisions[impl.name]
+    }
+  }
+
+  private _hasProvisionDependents() {
+    for (const name in this._provisions) {
+      for (const impl of this._provisions[name]) {
+        if (impl.dependents.size) return true
+      }
+    }
+    return false
   }
 
   private _reportError(error: unknown) {

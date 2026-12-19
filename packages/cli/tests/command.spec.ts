@@ -1,6 +1,6 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Context } from 'cordis'
-import { Cli, Command, Input } from '@cordisjs/cli'
+import { Cli, CliSyntaxError, Command, Input } from '@cordisjs/cli'
 
 const ctx = new Context()
 
@@ -60,6 +60,16 @@ describe('CLI Service', () => {
       const type = ctx.std.cli['_builtin']['date']!
       const result = type.parse('2026-01-01')
       expect(result).to.be.instanceOf(Date)
+      expect(() => type.parse('not-a-date')).to.throw(CliSyntaxError, /invalid date/)
+    })
+
+    it('should throw CliSyntaxError with descriptive messages on invalid values', () => {
+      const builtin = ctx.std.cli['_builtin']
+      expect(() => builtin['number']!.parse('abc')).to.throw(CliSyntaxError, /invalid number/)
+      expect(() => builtin['integer']!.parse('3.14')).to.throw(CliSyntaxError, /invalid integer/)
+      expect(() => builtin['posint']!.parse('0')).to.throw(CliSyntaxError, /invalid positive integer/)
+      expect(() => builtin['natural']!.parse('-1')).to.throw(CliSyntaxError, /invalid natural number/)
+      expect(() => builtin['date']!.parse('invalid')).to.throw(CliSyntaxError, /invalid date/)
     })
   })
 
@@ -77,13 +87,17 @@ describe('CLI Service', () => {
     it('should handle regex type', () => {
       const type = ctx.std.cli['parseType'](/^\d+$/)
       expect(type.parse('123')).to.equal('123')
-      expect(() => type.parse('abc')).to.throw()
+      expect(() => type.parse('abc')).to.throw(CliSyntaxError, /invalid value/)
     })
 
     it('should handle array type (enum)', () => {
       const type = ctx.std.cli['parseType'](['foo', 'bar', 'baz'] as const)
       expect(type.parse('foo')).to.equal('foo')
-      expect(() => type.parse('qux')).to.throw()
+      expect(() => type.parse('qux')).to.throw(CliSyntaxError, /expected one of: foo, bar, baz/)
+    })
+
+    it('should report the requested name for unknown types', () => {
+      expect(() => ctx.std.cli.command('demo <x:bogus>')).to.throw('unknown type "bogus"')
     })
 
     it('should handle function type', () => {
@@ -346,6 +360,14 @@ describe('Command Parsing', () => {
       cmd.dispose()
     })
 
+    it('should throw CliSyntaxError on trailing valued option without value', () => {
+      const cmd = ctx.std.cli.command('opt-parse-trailing')
+      cmd.option('--port <port:number>')
+      expect(() => cmd.parse(new Input.Argv(['--port']))).to.throw(CliSyntaxError, /requires a value/)
+      expect(() => cmd.parse(new Input.String('--port'))).to.throw(CliSyntaxError, /requires a value/)
+      cmd.dispose()
+    })
+
     it('should parse greedy option', () => {
       const cmd = ctx.std.cli.command('opt-parse-12')
       cmd.option('--message <msg:text>')
@@ -536,6 +558,67 @@ describe('Command Execution', () => {
     const result = await ctx.std.cli.execute(input)
     expect(result).to.equal('hello')
     cmd.dispose()
+  })
+
+  it('should preserve greedy text argument via Input.Argv and Input.String with cli-help active', async () => {
+    const cmd = ctx.std.cli.command('exec-greedy <msg:text>')
+    cmd.action((argv) => argv.args[0] as string)
+    expect(await ctx.std.cli.execute(new Input.Argv(['exec-greedy', 'hello', 'world', 'again']))).to.equal('hello world again')
+    expect(await ctx.std.cli.execute(new Input.String('exec-greedy hello world again'))).to.equal('hello world again')
+    cmd.dispose()
+  })
+
+  it('should preserve greedy text option via Input.Argv and Input.String with cli-help active', async () => {
+    const cmd = ctx.std.cli.command('exec-greedy-opt')
+    cmd.option('-m, --message <msg:text>')
+    cmd.action((argv) => argv.options['message'] as string)
+    expect(await ctx.std.cli.execute(new Input.Argv(['exec-greedy-opt', '--message', 'one', 'two', 'three']))).to.equal('one two three')
+    expect(await ctx.std.cli.execute(new Input.String('exec-greedy-opt --message one two three'))).to.equal('one two three')
+    cmd.dispose()
+  })
+
+  it('should format type validation CliSyntaxError in executeArgv without stack trace', async () => {
+    const cmd = ctx.std.cli.command('exec-argv-num <count:number>')
+    cmd.action((argv) => String(argv.args[0]))
+    const origArgv = process.argv
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never)
+    try {
+      process.argv = ['node', 'cli', 'exec-argv-num', 'not-a-num']
+      await ctx.std.cli.executeArgv()
+      expect(exitSpy).toHaveBeenCalledWith(1)
+      expect(errorSpy).toHaveBeenCalledTimes(1)
+      const output = errorSpy.mock.calls[0][0]
+      expect(output).to.be.a('string')
+      expect(output).to.include('invalid number')
+      expect(output).to.include('Usage:')
+      expect(output).to.include('--help')
+    } finally {
+      process.argv = origArgv
+      errorSpy.mockRestore()
+      exitSpy.mockRestore()
+      cmd.dispose()
+    }
+  })
+
+  it('should print raw error for runtime exceptions thrown inside action handlers', async () => {
+    const boom = new Error('runtime boom')
+    const cmd = ctx.std.cli.command('exec-argv-crash')
+    cmd.action(() => { throw boom })
+    const origArgv = process.argv
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never)
+    try {
+      process.argv = ['node', 'cli', 'exec-argv-crash']
+      await ctx.std.cli.executeArgv()
+      expect(exitSpy).toHaveBeenCalledWith(1)
+      expect(errorSpy).toHaveBeenCalledWith(boom)
+    } finally {
+      process.argv = origArgv
+      errorSpy.mockRestore()
+      exitSpy.mockRestore()
+      cmd.dispose()
+    }
   })
 
   it('should pass spread args to action', async () => {
