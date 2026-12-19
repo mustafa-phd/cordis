@@ -1,5 +1,9 @@
 import { expect, describe, it } from 'vitest'
-import { harness } from './utils.ts'
+import { applyJournal, Journal } from '../src/journal.ts'
+import { PatchOptions, routeJournal } from '../src/patch.ts'
+import { component, group, harness } from './utils.ts'
+
+const raw = (value: any) => ({ __rawValue: value })
 
 const base = [
   '- id: timer',
@@ -154,4 +158,58 @@ describe('Include patches', () => {
     // Name matches, so patch should apply and inner should be disabled
     expect(app.ctx.bail('test/get-value')).to.be.undefined
   }, 10000)
+})
+
+describe('routeJournal and applyJournal indexing', () => {
+  it('reindexes when creating, removing, or transferring a patch-referenced entry or embedded group member', () => {
+    // 1. Creating a patch-referenced group enables a waiting patch insert targeting that group
+    const data1: any[] = []
+    const patches1: PatchOptions[] = [
+      { id: 'g', insert: [component('inserted', 1)] },
+    ]
+    const journal1: Journal = new Map([
+      ['g', { kind: 'upsert', created: true, parent: null, position: Infinity, changes: { name: '@cordisjs/group', config: raw([]) } }],
+      ['inserted', { kind: 'upsert', created: false, parent: undefined, position: 0, changes: { config: { tag: 'inserted', value: 2 } } }],
+    ])
+    const patched1 = routeJournal(journal1, data1, patches1, () => {})
+    expect(patched1).toBe(true)
+    expect(data1).toEqual([group('g', [])])
+    expect(patches1).toEqual([{ id: 'g', insert: [component('inserted', 2)] }])
+
+    // 2. Removing a file-owned group containing a patch-referenced entry reindexes so the patch no longer owns it
+    const data2: any[] = [group('g', [component('x', 1)])]
+    const patches2: PatchOptions[] = [{ id: 'x', disabled: true }]
+    const journal2: Journal = new Map([
+      ['g', { kind: 'remove' }],
+      ['y', { kind: 'upsert', created: true, parent: null, position: Infinity, changes: { name: './config-component', config: { tag: 'y', value: 1 } } }],
+    ])
+    const patched2 = routeJournal(journal2, data2, patches2, () => {})
+    expect(patched2).toBe(false)
+    expect(data2).toEqual([component('y', 1)])
+
+    // 3. Transferring an embedded group into the file reindexes its members so subsequent edits hit the file
+    const data3: any[] = [group('h', [])]
+    const patches3: PatchOptions[] = [
+      { insert: [group('g', [component('m', 1)])] },
+    ]
+    const journal3: Journal = new Map([
+      ['g', { kind: 'upsert', created: false, parent: 'h', position: Infinity, changes: {} }],
+      ['m', { kind: 'upsert', created: false, parent: undefined, position: 0, changes: { config: { tag: 'm', value: 9 } } }],
+    ])
+    const patched3 = routeJournal(journal3, data3, patches3, () => {})
+    expect(patched3).toBe(true)
+    expect(data3).toEqual([group('h', [group('g', [component('m', 9)])])])
+    expect(patches3).toEqual([{ insert: [] }])
+  })
+
+  it('keeps the index consistent across group config replacement in applyJournal', () => {
+    const data: any[] = [group('g', [component('old', 1)])]
+    const journal: Journal = new Map([
+      ['g', { kind: 'upsert', created: false, parent: undefined, position: 0, changes: { config: raw([component('fresh', 1)]) } }],
+      ['fresh', { kind: 'upsert', created: false, parent: undefined, position: 0, changes: { config: { tag: 'fresh', value: 42 } } }],
+      ['old', { kind: 'remove' }],
+    ])
+    applyJournal(data, journal)
+    expect(data).toEqual([group('g', [component('fresh', 42)])])
+  })
 })
