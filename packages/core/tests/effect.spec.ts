@@ -897,4 +897,98 @@ describe('Effects', () => {
       expect(seq).to.deep.equal(['2-start', '2-end', '1-start', '1-end'])
     }),
   )
+
+  it('named function component returning synchronous cleanup runs cleanup on dispose', async () => {
+    const root = new Context()
+    const cleanup = mock.fn()
+    function plugin(ctx: Context) {
+      return cleanup
+    }
+    const fiber = root.use(plugin)
+    const result = await fiber
+    expect(result).toBeUndefined()
+    expect(cleanup.mock.calls).to.have.length(0)
+    await fiber.dispose()
+    expect(cleanup.mock.calls).to.have.length(1)
+  })
+
+  it(
+    'named function component returning asynchronous cleanup awaits cleanup on dispose',
+    withTimers(async (root) => {
+      const seq: string[] = []
+      function plugin(ctx: Context) {
+        return async () => {
+          seq.push('cleanup-start')
+          await sleep(50)
+          seq.push('cleanup-end')
+        }
+      }
+      const fiber = root.use(plugin)
+      await fiber
+      expect(seq).to.deep.equal([])
+      const unloading = fiber.dispose().then(() => {
+        seq.push('disposed')
+      })
+      await vi.advanceTimersByTimeAsync(50)
+      await unloading
+      expect(seq).to.deep.equal(['cleanup-start', 'cleanup-end', 'disposed'])
+    }),
+  )
+
+  it(
+    'named function component returning a Promise delays activation and collects resolved cleanup',
+    withTimers(async (root) => {
+      const seq: string[] = []
+      function plugin(ctx: Context) {
+        return sleep(50).then(() => {
+          seq.push('ready')
+          return () => {
+            seq.push('cleanup')
+          }
+        })
+      }
+      const fiber = root.use(plugin)
+      const activated = Promise.resolve(fiber).then((value) => {
+        seq.push('active')
+        return value
+      })
+      await vi.advanceTimersByTimeAsync(25)
+      expect(seq).to.deep.equal([])
+      await vi.advanceTimersByTimeAsync(25)
+      expect(await activated).toBeUndefined()
+      expect(seq).to.deep.equal(['ready', 'active'])
+      await fiber.dispose()
+      expect(seq).to.deep.equal(['ready', 'active', 'cleanup'])
+    }),
+  )
+
+  it('function expression component collects returned cleanup on dispose', async () => {
+    const root = new Context()
+    const cleanup = mock.fn()
+    const plugin = function (ctx: Context) {
+      return cleanup
+    }
+    const fiber = root.use(plugin)
+    expect(await fiber).toBeUndefined()
+    expect(cleanup.mock.calls).to.have.length(0)
+    await fiber.dispose()
+    expect(cleanup.mock.calls).to.have.length(1)
+  })
+
+  it('object component with non-shorthand apply function runs returned cleanup on dispose', async () => {
+    const root = new Context()
+    const cleanup = mock.fn()
+    const plugin = {
+      name: 'non-shorthand-apply',
+      apply: function (ctx: Context, config: { flag: boolean }) {
+        expect(config.flag).toBe(true)
+        return cleanup
+      },
+    }
+    const fiber = root.use(plugin, { flag: true })
+    expect(await fiber).toBeUndefined()
+    expect(cleanup.mock.calls).to.have.length(0)
+    await fiber.dispose()
+    expect(cleanup.mock.calls).to.have.length(1)
+  })
 })
