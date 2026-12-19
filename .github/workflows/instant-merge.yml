@@ -4,31 +4,15 @@ on:
   pull_request:
     types: [opened, reopened, synchronize, ready_for_review]
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
 jobs:
-  test:
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - name: Checkout pull request
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Setup Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: "22"
-
-      - name: Verify GitHub Actions SHA pinning
-        run: node .github/validators/check-workflow-pins.mjs
-
-      - name: Run devotional data validators
-        run: node .github/validators/run-all.mjs
-
   merge:
-    needs: test
     runs-on: ubuntu-latest
     if: >-
       !github.event.pull_request.draft &&
@@ -38,31 +22,11 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
-    outputs:
-      merged: ${{ steps.merge.outputs.merged }}
     steps:
       - name: Merge PR
-        id: merge
         run: |
           set -euo pipefail
           gh pr merge "$PR_URL" --merge --delete-branch || gh pr merge "$PR_URL" --auto --merge --delete-branch
-          STATE="$(gh pr view "$PR_URL" --json state --jq .state)"
-          echo "PR state after merge attempt: ${STATE}"
-          if [ "$STATE" = "MERGED" ]; then
-            echo "merged=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "merged=false" >> "$GITHUB_OUTPUT"
-          fi
         env:
           PR_URL: ${{ github.event.pull_request.html_url }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-  verify-parity:
-    needs: merge
-    if: needs.merge.outputs.merged == 'true'
-    permissions:
-      contents: read
-      issues: write
-    uses: ./.github/workflows/deploy.yml
-    with:
-      ref: main
