@@ -1,8 +1,16 @@
 import { Context, Fiber } from 'cordis'
 import Logger from '@cordisjs/logger'
 import {
-  closeSync, constants, watch as fsWatch, mkdirSync, mkdtempSync, openSync, renameSync,
-  rmSync, symlinkSync, writeFileSync,
+  closeSync,
+  constants,
+  watch as fsWatch,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
 } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
@@ -23,7 +31,7 @@ async function touch(paths: string | string[], condFn: () => any) {
   for (let i = 0; !condFn(); i++) {
     if (i >= 80) throw new Error('touch timed out')
     for (const path of [paths].flat()) writeFileSync(path, `v${i}`)
-    await new Promise(resolve => setTimeout(resolve, 100))
+    await new Promise((resolve) => setTimeout(resolve, 100))
   }
 }
 
@@ -50,13 +58,15 @@ async function probeNativeWatch() {
     rmSync(directory, { recursive: true, force: true })
   }
   let started = false
-  watcher.on('change', () => { started = true })
+  watcher.on('change', () => {
+    started = true
+  })
   try {
     for (let i = 0; ; i++) {
       if (started) break
       if (i >= 200) throw new Error('native watch did not start')
       writeFileSync(join(directory, `marker-${i}`), '')
-      await new Promise(resolve => setTimeout(resolve, 10))
+      await new Promise((resolve) => setTimeout(resolve, 10))
     }
   } catch (error) {
     stop()
@@ -67,10 +77,18 @@ async function probeNativeWatch() {
 
 // An absolute local path is watched as its file URL, and a change is reported
 // as a local path. Resolves once the initial scan is done.
-async function watch(ctx: Context, path: string | URL, listener: (filename: string) => void, options?: WatchOptions) {
-  const watcher = ctx.std.fs.watch(typeof path === 'string' && isAbsolute(path) ? pathToFileURL(path) : path, options)
-  watcher.on('change', url => listener(fileURLToPath(url)))
-  await new Promise<void>(resolve => watcher.on('ready', resolve))
+async function watch(
+  ctx: Context,
+  path: string | URL,
+  listener: (filename: string) => void,
+  options?: WatchOptions,
+) {
+  const watcher = ctx.std.fs.watch(
+    typeof path === 'string' && isAbsolute(path) ? pathToFileURL(path) : path,
+    options,
+  )
+  watcher.on('change', (url) => listener(fileURLToPath(url)))
+  await new Promise<void>((resolve) => watcher.on('ready', resolve))
   return watcher
 }
 
@@ -99,7 +117,9 @@ describe('Fs', () => {
     await fiber
     await root.use(NodeFs)
     let ctx!: Context
-    await root.inject(['std:fs'], (inner) => { ctx = inner })
+    await root.inject(['std:fs'], (inner) => {
+      ctx = inner
+    })
     return ctx
   }
 
@@ -108,7 +128,9 @@ describe('Fs', () => {
       const path = write('base with spaces # %/relative.txt')
       const ctx = await setup()
       const seen: string[] = []
-      await watch(ctx, '__fixtures__/base with spaces # %/relative.txt', (filename) => { seen.push(filename) })
+      await watch(ctx, '__fixtures__/base with spaces # %/relative.txt', (filename) => {
+        seen.push(filename)
+      })
 
       await touch(path, () => seen.length)
       expect([...new Set(seen)]).to.deep.equal([path])
@@ -118,7 +140,9 @@ describe('Fs', () => {
       const path = write('base with spaces # %/url.txt')
       const ctx = await setup()
       const seen: string[] = []
-      await watch(ctx, pathToFileURL(path).href, (filename) => { seen.push(filename) })
+      await watch(ctx, pathToFileURL(path).href, (filename) => {
+        seen.push(filename)
+      })
 
       await touch(path, () => seen.length)
       expect([...new Set(seen)]).to.deep.equal([path])
@@ -128,38 +152,63 @@ describe('Fs', () => {
     it.each([
       ['string', (path: string) => pathToFileURL(path).href + '/'],
       ['object', (path: string) => new URL(pathToFileURL(path).href + '/')],
-    ])('accepts a directory URL with a trailing slash as a %s', async (kind, toUrl) => {
-      const path = write(`url-dir-${kind}/file.txt`)
-      const ctx = await setup()
-      const seen: string[] = []
-      await watch(ctx, toUrl(dirname(path)), (filename) => { seen.push(filename) }, {
-        filter: path => path === 'file.txt',
-      })
+    ])(
+      'accepts a directory URL with a trailing slash as a %s',
+      async (kind, toUrl) => {
+        const path = write(`url-dir-${kind}/file.txt`)
+        const ctx = await setup()
+        const seen: string[] = []
+        await watch(
+          ctx,
+          toUrl(dirname(path)),
+          (filename) => {
+            seen.push(filename)
+          },
+          {
+            filter: (path) => path === 'file.txt',
+          },
+        )
 
-      await touch(path, () => seen.length)
-      expect([...new Set(seen)]).to.deep.equal([path])
-    }, 15000)
+        await touch(path, () => seen.length)
+        expect([...new Set(seen)]).to.deep.equal([path])
+      },
+      15000,
+    )
 
-    it.runIf(process.platform === 'win32')('matches paths that differ in case on Windows', async () => {
-      const path = write('case.txt')
-      const ctx = await setup()
-      let calls = 0
-      // drive letter and directories alike
-      const dir = dirname(path).replace(/[a-z]/gi, c => c === c.toUpperCase() ? c.toLowerCase() : c.toUpperCase())
-      await watch(ctx, resolve(dir, basename(path)), () => { calls++ })
+    it.runIf(process.platform === 'win32')(
+      'matches paths that differ in case on Windows',
+      async () => {
+        const path = write('case.txt')
+        const ctx = await setup()
+        let calls = 0
+        // drive letter and directories alike
+        const dir = dirname(path).replace(/[a-z]/gi, (c) =>
+          c === c.toUpperCase() ? c.toLowerCase() : c.toUpperCase(),
+        )
+        await watch(ctx, resolve(dir, basename(path)), () => {
+          calls++
+        })
 
-      await touch(path, () => calls > 0)
-    }, 15000)
+        await touch(path, () => calls > 0)
+      },
+      15000,
+    )
 
     // The provider checks the path synchronously, before it starts a watch:
     // without the guard these start a recursive watch on a real volume.
-    it.runIf(process.platform === 'win32')('rejects a file URL that resolves to a drive-relative path', async () => {
-      const ctx = await setup()
-      for (const input of ['file:C:', 'file:/C:', 'file:/../C:', 'file:.\\C:']) {
-        expect(() => ctx.std.fs.watch(new URL(input)), `${input} resolved to a drive-relative path`)
-          .to.throw(/drive-relative form/)
-      }
-    }, 15000)
+    it.runIf(process.platform === 'win32')(
+      'rejects a file URL that resolves to a drive-relative path',
+      async () => {
+        const ctx = await setup()
+        for (const input of ['file:C:', 'file:/C:', 'file:/../C:', 'file:.\\C:']) {
+          expect(
+            () => ctx.std.fs.watch(new URL(input)),
+            `${input} resolved to a drive-relative path`,
+          ).to.throw(/drive-relative form/)
+        }
+      },
+      15000,
+    )
   })
 
   describe('watch', () => {
@@ -169,13 +218,15 @@ describe('Fs', () => {
       const sibling = write('atomic/sibling.yml')
       const ctx = await setup()
       const seen: string[] = []
-      await watch(ctx, path, (filename) => { seen.push(filename) })
+      await watch(ctx, path, (filename) => {
+        seen.push(filename)
+      })
 
       for (const value of ['v1', 'v2']) {
         writeFileSync(path + '.tmp', value)
         renameSync(path + '.tmp', path)
       }
-      await new Promise(resolve => setTimeout(resolve, 500))
+      await new Promise((resolve) => setTimeout(resolve, 500))
       seen.length = 0
 
       await touch([path, sibling], () => seen.length)
@@ -186,7 +237,9 @@ describe('Fs', () => {
       const path = write('dir/nested/file.txt')
       const ctx = await setup()
       const seen: string[] = []
-      await watch(ctx, resolve(fixture, 'dir'), (filename) => { seen.push(filename) })
+      await watch(ctx, resolve(fixture, 'dir'), (filename) => {
+        seen.push(filename)
+      })
 
       await touch(path, () => seen.length)
       expect([...new Set(seen)]).to.deep.equal([path])
@@ -196,14 +249,16 @@ describe('Fs', () => {
       const path = write('atomic-dir/a.txt')
       const ctx = await setup()
       const seen: string[] = []
-      await watch(ctx, resolve(fixture, 'atomic-dir'), (filename) => { seen.push(filename) })
+      await watch(ctx, resolve(fixture, 'atomic-dir'), (filename) => {
+        seen.push(filename)
+      })
 
       for (let i = 0; !seen.length; i++) {
         if (i >= 80) throw new Error('write timed out')
         await ctx.std.fs.file(pathToFileURL(path)).write(`v${i}`, { atomic: true })
-        await new Promise(resolve => setTimeout(resolve, 100))
+        await new Promise((resolve) => setTimeout(resolve, 100))
       }
-      await new Promise(resolve => setTimeout(resolve, 200))
+      await new Promise((resolve) => setTimeout(resolve, 200))
       expect([...new Set(seen)]).to.deep.equal([path])
     }, 15000)
 
@@ -213,13 +268,22 @@ describe('Fs', () => {
       const ctx = await setup()
       const fromDir: string[] = []
       const fromFile: string[] = []
-      await watch(ctx, resolve(fixture, 'filtered'), (filename) => { fromDir.push(filename) }, {
-        filter: path => !path.startsWith('.'),
+      await watch(
+        ctx,
+        resolve(fixture, 'filtered'),
+        (filename) => {
+          fromDir.push(filename)
+        },
+        {
+          filter: (path) => !path.startsWith('.'),
+        },
+      )
+      await watch(ctx, claimed, (filename) => {
+        fromFile.push(filename)
       })
-      await watch(ctx, claimed, (filename) => { fromFile.push(filename) })
 
       await touch([claimed, kept], () => fromDir.length && fromFile.length)
-      await new Promise(resolve => setTimeout(resolve, 200))
+      await new Promise((resolve) => setTimeout(resolve, 200))
       expect([...new Set(fromDir)]).to.deep.equal([kept])
       expect([...new Set(fromFile)]).to.deep.equal([claimed])
     }, 15000)
@@ -229,16 +293,28 @@ describe('Fs', () => {
       const ctx = await setup()
       const tested: [string, boolean][] = []
       const seen: string[] = []
-      await watch(ctx, resolve(fixture, 'relative'), (filename) => { seen.push(filename) }, {
-        filter: (path, isDirectory) => {
-          tested.push([path, isDirectory])
-          return true
+      await watch(
+        ctx,
+        resolve(fixture, 'relative'),
+        (filename) => {
+          seen.push(filename)
         },
-      })
+        {
+          filter: (path, isDirectory) => {
+            tested.push([path, isDirectory])
+            return true
+          },
+        },
+      )
 
       await touch(path, () => seen.length)
-      expect(tested).to.deep.include.members([['nested', true], ['nested/file.txt', false]])
-      expect(tested.filter(([path]) => !path || isAbsolute(path) || path.includes('\\'))).to.deep.equal([])
+      expect(tested).to.deep.include.members([
+        ['nested', true],
+        ['nested/file.txt', false],
+      ])
+      expect(
+        tested.filter(([path]) => !path || isAbsolute(path) || path.includes('\\')),
+      ).to.deep.equal([])
     }, 15000)
 
     it('treats a symbolic link to a directory as a directory', async () => {
@@ -249,9 +325,16 @@ describe('Fs', () => {
       symlinkSync(dirname(target), link, 'junction')
       const ctx = await setup()
       const seen: string[] = []
-      await watch(ctx, dirname(link), (filename) => { seen.push(filename) }, {
-        filter: ['linked/**/*.ts'],
-      })
+      await watch(
+        ctx,
+        dirname(link),
+        (filename) => {
+          seen.push(filename)
+        },
+        {
+          filter: ['linked/**/*.ts'],
+        },
+      )
 
       await touch(target, () => seen.length)
       expect([...new Set(seen)]).to.deep.equal([resolve(link, 'file.ts')])
@@ -262,9 +345,16 @@ describe('Fs', () => {
       const link = write('relinked/root/linked')
       const ctx = await setup()
       const seen: string[] = []
-      await watch(ctx, dirname(link), (filename) => { seen.push(filename) }, {
-        filter: ['linked/**/*.ts'],
-      })
+      await watch(
+        ctx,
+        dirname(link),
+        (filename) => {
+          seen.push(filename)
+        },
+        {
+          filter: ['linked/**/*.ts'],
+        },
+      )
 
       // The replacement is the only change after which the watcher finds the
       // symbolic link, so it waits for the native watch to start first.
@@ -302,14 +392,19 @@ describe('Fs', () => {
         const control = write('fifo/control.txt')
         const ctx = await setup()
         const seen: string[] = []
-        await watch(ctx, resolve(fixture, 'fifo'), (filename) => { seen.push(filename) })
+        await watch(ctx, resolve(fixture, 'fifo'), (filename) => {
+          seen.push(filename)
+        })
 
         // a file created after a FIFO is found by a scan that also finds the FIFO
         const late = fifo('fifo/late')
         const later = write('fifo/later.txt')
         await touch(later, () => seen.includes(later))
 
-        await touch([early, late, control], () => seen.filter(path => path === control).length >= 3)
+        await touch(
+          [early, late, control],
+          () => seen.filter((path) => path === control).length >= 3,
+        )
         expect(seen).to.not.include(early)
         expect(seen).to.not.include(late)
       }, 20000)
@@ -320,8 +415,12 @@ describe('Fs', () => {
         const ctx = await setup()
         const seen: string[] = []
         const controls: string[] = []
-        await watch(ctx, path, (filename) => { seen.push(filename) })
-        await watch(ctx, control, (filename) => { controls.push(filename) })
+        await watch(ctx, path, (filename) => {
+          seen.push(filename)
+        })
+        await watch(ctx, control, (filename) => {
+          controls.push(filename)
+        })
 
         await touch([path, control], () => controls.length >= 3)
         expect(seen).to.deep.equal([])
@@ -337,9 +436,16 @@ describe('Fs', () => {
       const path = write('.root/file.txt')
       const ctx = await setup()
       const seen: string[] = []
-      await watch(ctx, resolve(fixture, '.root'), (filename) => { seen.push(filename) }, {
-        filter: ['.', '!**/.*'],
-      })
+      await watch(
+        ctx,
+        resolve(fixture, '.root'),
+        (filename) => {
+          seen.push(filename)
+        },
+        {
+          filter: ['.', '!**/.*'],
+        },
+      )
 
       await touch(path, () => seen.length)
       expect([...new Set(seen)]).to.deep.equal([path])
@@ -349,7 +455,14 @@ describe('Fs', () => {
       const path = write('.parent/.file')
       const ctx = await setup()
       const seen: string[] = []
-      await watch(ctx, path, (filename) => { seen.push(filename) }, { filter: [] })
+      await watch(
+        ctx,
+        path,
+        (filename) => {
+          seen.push(filename)
+        },
+        { filter: [] },
+      )
 
       await touch(path, () => seen.length)
       expect([...new Set(seen)]).to.deep.equal([path])
@@ -359,8 +472,12 @@ describe('Fs', () => {
       const path = write('shared.txt')
       const ctx = await setup()
       const seen: string[] = []
-      await watch(ctx, path, () => { seen.push('a') })
-      await watch(ctx, path, () => { seen.push('b') })
+      await watch(ctx, path, () => {
+        seen.push('a')
+      })
+      await watch(ctx, path, () => {
+        seen.push('b')
+      })
 
       await touch(path, () => seen.length >= 2)
       expect([...new Set(seen)].sort()).to.deep.equal(['a', 'b'])
@@ -371,8 +488,12 @@ describe('Fs', () => {
       const ctx = await setup()
       let calls = 0
       let others = 0
-      const watcher = await watch(ctx, path, () => { calls++ })
-      await watch(ctx, path, () => { others++ })
+      const watcher = await watch(ctx, path, () => {
+        calls++
+      })
+      await watch(ctx, path, () => {
+        others++
+      })
       await watcher.dispose()
       // The OS may still report the write above while the watch is live, so
       // only the calls after disposal count.
@@ -390,11 +511,15 @@ describe('Fs', () => {
       const inner = ctx.use({
         inject: ['std:fs'],
         apply: (ctx: Context) => {
-          ctx.std.fs.watch(pathToFileURL(path)).on('change', () => { calls++ })
+          ctx.std.fs.watch(pathToFileURL(path)).on('change', () => {
+            calls++
+          })
         },
       })
       await inner
-      await watch(ctx, path, () => { others++ })
+      await watch(ctx, path, () => {
+        others++
+      })
       await inner.dispose()
       const before = calls
 
@@ -407,7 +532,9 @@ describe('Fs', () => {
       const ctx = await setup()
       const watcher = await watch(ctx, path, () => {})
       let called = false
-      watcher.on('ready', () => { called = true })
+      watcher.on('ready', () => {
+        called = true
+      })
 
       expect(called).to.equal(false)
       await vi.waitFor(() => expect(called).to.equal(true))
@@ -419,11 +546,13 @@ describe('Fs', () => {
       const watcher = ctx.std.fs.watch(pathToFileURL(path))
       let calls = 0
       watcher.on('ready', () => {
-        watcher.on('ready', () => { calls++ })
+        watcher.on('ready', () => {
+          calls++
+        })
       })
 
       await vi.waitFor(() => expect(calls).to.equal(1))
-      await new Promise(resolve => setTimeout(resolve, 50))
+      await new Promise((resolve) => setTimeout(resolve, 50))
       expect(calls).to.equal(1)
     })
 
@@ -432,10 +561,16 @@ describe('Fs', () => {
       const ctx = await setup()
       const watcher = ctx.std.fs.watch(pathToFileURL(path))
       let calls = 0
-      watcher.on('ready', () => { remove() })
-      const remove = watcher.on('ready', () => { calls++ })
+      watcher.on('ready', () => {
+        remove()
+      })
+      const remove = watcher.on('ready', () => {
+        calls++
+      })
       let others = 0
-      watcher.on('ready', () => { others++ })
+      watcher.on('ready', () => {
+        others++
+      })
 
       await vi.waitFor(() => expect(others).to.equal(1))
       expect(calls).to.equal(0)
@@ -446,12 +581,14 @@ describe('Fs', () => {
       const ctx = await setup()
       const watcher = await watch(ctx, path, () => {})
       let calls = 0
-      const listener = () => { calls++ }
+      const listener = () => {
+        calls++
+      }
       watcher.on('ready', listener)()
       watcher.on('ready', listener)
 
       await vi.waitFor(() => expect(calls).to.equal(1))
-      await new Promise(resolve => setTimeout(resolve, 50))
+      await new Promise((resolve) => setTimeout(resolve, 50))
       expect(calls).to.equal(1)
     })
 
@@ -460,7 +597,9 @@ describe('Fs', () => {
       const ctx = await setup()
       const watcher = ctx.std.fs.watch(pathToFileURL(path))
       let calls = 0
-      const listener = () => { calls++ }
+      const listener = () => {
+        calls++
+      }
       watcher.on('ready', () => {
         remove()
         watcher.on('ready', listener)
@@ -468,7 +607,7 @@ describe('Fs', () => {
       const remove = watcher.on('ready', listener)
 
       await vi.waitFor(() => expect(calls).to.equal(1))
-      await new Promise(resolve => setTimeout(resolve, 50))
+      await new Promise((resolve) => setTimeout(resolve, 50))
       expect(calls).to.equal(1)
     })
 
@@ -508,7 +647,9 @@ describe('Fs', () => {
         const ctx = await setupWithWarnings()
         const { watcher, internal } = await watchInternal(ctx, write('error/passed.txt'))
         const errors: unknown[] = []
-        watcher.on('error', (error) => { errors.push(error) })
+        watcher.on('error', (error) => {
+          errors.push(error)
+        })
 
         const error = new Error('EPERM')
         internal.emit('error', error)
@@ -521,8 +662,12 @@ describe('Fs', () => {
         const ctx = await setupWithWarnings()
         const error = new Error('listener')
         const errors: unknown[] = []
-        const watcher = await watch(ctx, path, () => { throw error })
-        watcher.on('error', (error) => { errors.push(error) })
+        const watcher = await watch(ctx, path, () => {
+          throw error
+        })
+        watcher.on('error', (error) => {
+          errors.push(error)
+        })
 
         await touch(path, () => errors.length)
         expect([...new Set(errors)]).to.deep.equal([error])
@@ -532,7 +677,9 @@ describe('Fs', () => {
         const ctx = await setupWithWarnings()
         const { watcher, internal } = await watchInternal(ctx, write('error/nested.txt'))
         const error = new Error('error listener')
-        watcher.on('error', () => { throw error })
+        watcher.on('error', () => {
+          throw error
+        })
 
         internal.emit('error', new Error('EPERM'))
         await vi.waitFor(() => expect(warnings).to.include(error))
@@ -542,10 +689,16 @@ describe('Fs', () => {
         const ctx = await setupWithWarnings()
         const { watcher, internal } = await watchInternal(ctx, write('error/removed.txt'))
         const errors: unknown[] = []
-        watcher.on('error', () => { remove() })
-        const remove = watcher.on('error', (error) => { errors.push(error) })
+        watcher.on('error', () => {
+          remove()
+        })
+        const remove = watcher.on('error', (error) => {
+          errors.push(error)
+        })
         let others = 0
-        watcher.on('error', () => { others++ })
+        watcher.on('error', () => {
+          others++
+        })
 
         internal.emit('error', new Error('EPERM'))
         await vi.waitFor(() => expect(others).to.equal(1))

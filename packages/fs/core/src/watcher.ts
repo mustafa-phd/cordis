@@ -126,7 +126,7 @@ export class Watcher {
   }
 
   private _call(listener: (...args: any[]) => Awaitable<void>, args: any[]) {
-    (async () => listener(...args))().catch(error => this._error(error))
+    ;(async () => listener(...args))().catch((error) => this._error(error))
   }
 
   private _error(error: unknown) {
@@ -134,9 +134,13 @@ export class Watcher {
     const hooks = this._hooks.error
     if (!hooks.size) return this.ctx.get('std:logger')?.warn(error)
     for (const hook of [...hooks]) {
-      if (hook.removed) continue
-      // an error of an error listener is not dispatched again
-      (async () => hook.listener(error))().catch(error => this.ctx.get('std:logger')?.warn(error))
+      if (hook.removed) {
+        continue
+        // an error of an error listener is not dispatched again
+      }
+      ;(async () => hook.listener(error))().catch((error) =>
+        this.ctx.get('std:logger')?.warn(error),
+      )
     }
   }
 }

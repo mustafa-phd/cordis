@@ -64,7 +64,9 @@ describe('parseEventStream()', () => {
   })
 
   it('reports the last valid reconnection time', async () => {
-    expect(await collect(['data: a\n\nretry: 1000\ndata: b\n\nretry: 1s\ndata: c\n\n'])).to.deep.equal([
+    expect(
+      await collect(['data: a\n\nretry: 1000\ndata: b\n\nretry: 1s\ndata: c\n\n']),
+    ).to.deep.equal([
       { event: 'message', data: 'a', id: '' },
       { event: 'message', data: 'b', id: '', retry: 1000 },
       { event: 'message', data: 'c', id: '', retry: 1000 },
@@ -93,7 +95,7 @@ describe('responseType: event-stream', () => {
 
   beforeEach(async () => {
     let onClose!: () => void
-    closed = new Promise((resolve) => onClose = resolve)
+    closed = new Promise((resolve) => (onClose = resolve))
     server = createServer((req, res) => {
       res.writeHead(200, { 'content-type': 'text/event-stream' })
       res.write('data: first\n\n')
@@ -119,21 +121,24 @@ describe('responseType: event-stream', () => {
     await closed
   })
 
-  it.each([undefined, 5000])('aborts response body reading via caller signal (timeout=%s)', async (timeout) => {
-    const controller = new AbortController()
-    const stream = await ctx.std.http.get(url, {
-      responseType: 'event-stream',
-      signal: controller.signal,
-      timeout,
-    })
-    const reader = stream.getReader()
-    expect((await reader.read()).value).to.deep.equal({ event: 'message', data: 'first', id: '' })
-    const reason = new Error('caller abort')
-    const next = reader.read()
-    controller.abort(reason)
-    await expect(next).rejects.toThrow('caller abort')
-    await closed
-  })
+  it.each([undefined, 5000])(
+    'aborts response body reading via caller signal (timeout=%s)',
+    async (timeout) => {
+      const controller = new AbortController()
+      const stream = await ctx.std.http.get(url, {
+        responseType: 'event-stream',
+        signal: controller.signal,
+        timeout,
+      })
+      const reader = stream.getReader()
+      expect((await reader.read()).value).to.deep.equal({ event: 'message', data: 'first', id: '' })
+      const reason = new Error('caller abort')
+      const next = reader.read()
+      controller.abort(reason)
+      await expect(next).rejects.toThrow('caller abort')
+      await closed
+    },
+  )
 })
 
 describe('method', () => {
@@ -300,7 +305,9 @@ describe('headers', () => {
     expect(receivedHeaders[0].authorization).to.equal('Bearer new')
     expect(receivedHeaders[0]['x-default']).to.equal('default')
 
-    await ctx.std.http.get(url, { headers: new Headers({ authorization: 'Bearer headers-obj', 'X-Extra': '2' }) })
+    await ctx.std.http.get(url, {
+      headers: new Headers({ authorization: 'Bearer headers-obj', 'X-Extra': '2' }),
+    })
     expect(receivedHeaders[1].authorization).to.equal('Bearer headers-obj')
     expect(receivedHeaders[1]['x-default']).to.equal('default')
     expect(receivedHeaders[1]['x-extra']).to.equal('2')
@@ -335,7 +342,9 @@ describe('headers', () => {
 
   it('validates headers against both Http.Config and instance http.Config schemas', () => {
     expect(Http.Config({ headers: { 'X-App': 'demo' } }).headers).to.deep.equal({ 'X-App': 'demo' })
-    expect(ctx.std.http.Config({ headers: { 'X-App': 'demo' } }).headers).to.deep.equal({ 'X-App': 'demo' })
+    expect(ctx.std.http.Config({ headers: { 'X-App': 'demo' } }).headers).to.deep.equal({
+      'X-App': 'demo',
+    })
     expect(() => Http.Config({ headers: { 'X-App': 123 as any } })).to.throw()
     expect(() => ctx.std.http.Config({ headers: { 'X-App': 123 as any } })).to.throw()
   })
@@ -403,7 +412,9 @@ describe('HttpError', () => {
     expect(HttpError.is(postErr)).to.equal(true)
     expect((postErr as HttpError).method).to.equal('POST')
     expect((postErr as HttpError).status).to.equal(500)
-    expect((postErr as HttpError).message).to.equal(`POST ${target} failed with status 500 Internal Server Error`)
+    expect((postErr as HttpError).message).to.equal(
+      `POST ${target} failed with status 500 Internal Server Error`,
+    )
 
     let headErr: unknown
     try {
@@ -468,7 +479,9 @@ describe('HttpError', () => {
     expect(error.method).to.equal('POST')
     expect(error.url).to.equal('data:text/plain,hello')
     expect(error.status).to.equal(405)
-    expect(error.message).to.equal('POST data:text/plain,hello failed with status 405 Method Not Allowed')
+    expect(error.message).to.equal(
+      'POST data:text/plain,hello failed with status 405 Method Not Allowed',
+    )
   })
 
   it('formats timeout errors with method, url, and timeout duration', async () => {
@@ -531,7 +544,10 @@ describe('HttpError', () => {
     for (const mode of ['status', 'timeout', 'transport'] as const) {
       let caught: unknown
       try {
-        await ctx.std.http.get(`${authedUrl}?mode=${mode}`, mode === 'timeout' ? { timeout: 30 } : undefined)
+        await ctx.std.http.get(
+          `${authedUrl}?mode=${mode}`,
+          mode === 'timeout' ? { timeout: 30 } : undefined,
+        )
       } catch (error) {
         caught = error
       }
@@ -612,7 +628,9 @@ describe('Config schema', () => {
   it('keeps shared field descriptions and definitions synchronized', () => {
     const sharedKeys = ['headers', 'timeout', 'keepAlive', 'proxyAgent', 'noProxy'] as const
     for (const key of sharedKeys) {
-      expect(ctx.std.http.Config.dict![key].meta.description).to.equal(Http.Config.dict![key].meta.description)
+      expect(ctx.std.http.Config.dict![key].meta.description).to.equal(
+        Http.Config.dict![key].meta.description,
+      )
       expect(ctx.std.http.Config.dict![key].toJSON()).to.deep.equal(Http.Config.dict![key].toJSON())
     }
     expect(ctx.std.http.Config.dict!.baseUrl.meta.description).to.equal(

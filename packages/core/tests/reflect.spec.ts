@@ -17,14 +17,14 @@ describe('Reflect', () => {
       expect(() => ctx['prototype']).to.not.throw()
       expect(() => ctx.constructor).to.not.throw()
       expect(() => ctx.bar).to.throw('cannot get property "bar" without inject')
-      expect(() => ctx.bar = 0).to.throw('cannot set property "bar" without provide')
+      expect(() => (ctx.bar = 0)).to.throw('cannot set property "bar" without provide')
     })
 
     await root.use((ctx) => {
-      expect(() => ctx.foo = 0).to.throw('cannot set property "foo" without provide')
+      expect(() => (ctx.foo = 0)).to.throw('cannot set property "foo" without provide')
       expect(() => ctx.provide('foo')).to.not.throw()
       expect(() => ctx.provide('foo')).to.throw('service "foo" has been registered at <root>')
-      expect(() => ctx.foo = 0).to.not.throw()
+      expect(() => (ctx.foo = 0)).to.not.throw()
     })
   })
 
@@ -71,7 +71,10 @@ describe('Reflect', () => {
     }
 
     const fiber = root.inject(['foo'], (ctx) => {
-      for (const [name, callback] of [['getBar', getBar], ['setBar', setBar]] as const) {
+      for (const [name, callback] of [
+        ['getBar', getBar],
+        ['setBar', setBar],
+      ] as const) {
         const error = capture(() => callback(ctx))
         expect(types.isNativeError(error)).to.equal(true)
         expect(error.stack!.split('\n')[1]).to.match(new RegExp(`^\\s+at ${name} `))
@@ -115,7 +118,7 @@ describe('Reflect', () => {
 
     root.provide('foo', {})
     await fiber1
-    expect(apply.mock.calls.map(call => call.arguments[1].id)).to.deep.equal([1])
+    expect(apply.mock.calls.map((call) => call.arguments[1].id)).to.deep.equal([1])
     expect(fiber2.state).to.equal(FiberState.DISPOSED)
     await root.fiber.dispose()
   })
@@ -166,21 +169,27 @@ describe('Reflect', () => {
     expect(root.foo.ping(0)).to.equal(1)
 
     let value: any
-    expect(countProxies(() => {
-      value = childCtx.foo
-    })).to.equal(0)
+    expect(
+      countProxies(() => {
+        value = childCtx.foo
+      }),
+    ).to.equal(0)
     expect(value).to.be.instanceof(Foo)
 
     let pingResult: number
-    expect(countProxies(() => {
-      pingResult = childCtx.foo.ping(1)
-    })).to.equal(0)
+    expect(
+      countProxies(() => {
+        pingResult = childCtx.foo.ping(1)
+      }),
+    ).to.equal(0)
     expect(pingResult!).to.equal(2)
 
     let rootValue: any
-    expect(countProxies(() => {
-      rootValue = root.foo
-    })).to.equal(0)
+    expect(
+      countProxies(() => {
+        rootValue = root.foo
+      }),
+    ).to.equal(0)
     expect(rootValue).to.be.instanceof(Foo)
 
     // get interceptor still runs when registered
@@ -196,9 +205,11 @@ describe('Reflect', () => {
     dispose()
 
     // after disposing the hook, warm calls return to 0 proxy allocations
-    expect(countProxies(() => {
-      pingResult = childCtx.foo.ping(3)
-    })).to.equal(0)
+    expect(
+      countProxies(() => {
+        pingResult = childCtx.foo.ping(3)
+      }),
+    ).to.equal(0)
     expect(pingResult!).to.equal(4)
 
     // failed access still throws a native Error with caller stack frame
@@ -315,9 +326,24 @@ describe('Reflect', () => {
 
   it('guards provide() and accessor() against shadowing Context.prototype event methods', () => {
     const root = new Context()
-    for (const method of ['on', 'once', 'emit', 'emitAsync', 'bail', 'bailAsync', 'cascade', 'parallel', 'serial', 'waterfall']) {
-      expect(() => root.provide(method, {}), method).to.throw(`property "${method}" is already declared on Context.prototype`)
-      expect(() => root[Context.services].accessor(method, { get: () => null }), method).to.throw(`property "${method}" is already declared on Context.prototype`)
+    for (const method of [
+      'on',
+      'once',
+      'emit',
+      'emitAsync',
+      'bail',
+      'bailAsync',
+      'cascade',
+      'parallel',
+      'serial',
+      'waterfall',
+    ]) {
+      expect(() => root.provide(method, {}), method).to.throw(
+        `property "${method}" is already declared on Context.prototype`,
+      )
+      expect(() => root[Context.services].accessor(method, { get: () => null }), method).to.throw(
+        `property "${method}" is already declared on Context.prototype`,
+      )
     }
   })
 })

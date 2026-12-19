@@ -7,7 +7,7 @@ declare module 'cordis' {
      * @experimental
      * @dispatch emitAsync
      */
-    'exit'(signal: NodeJS.Signals): Promise<void>
+    exit(signal: NodeJS.Signals): Promise<void>
     /**
      * Request a graceful worker restart (exit code `51`).
      * Returning `true` indicates that the daemon supervisor accepted the restart request.
@@ -36,7 +36,7 @@ const closedErrors = ['EPIPE', 'ECONNRESET', 'ERR_IPC_CHANNEL_CLOSED']
 
 export default Component.define({
   name: 'daemon',
-  * apply(ctx, config: DaemonConfig = {}) {
+  *apply(ctx, config: DaemonConfig = {}) {
     let exiting = false
 
     // `process.send` is undefined when the worker is not forked with an IPC channel
@@ -56,8 +56,9 @@ export default Component.define({
       // an `exit` listener that never settles must not keep the worker alive
       setTimeout(() => process.exit(code ?? 1), config.exitTimeout ?? 10000).unref()
       ctx.get('std:logger')?.info(reason)
-      ctx.emitAsync('exit', signal)
-        .catch(error => ctx.get('std:logger')?.warn(error))
+      ctx
+        .emitAsync('exit', signal)
+        .catch((error) => ctx.get('std:logger')?.warn(error))
         .finally(() => process.exit(code))
     }
 
@@ -82,10 +83,12 @@ export default Component.define({
       exit('SIGHUP', 'parent process disconnected')
     }
 
-    ctx.on('daemon/restart', reason => restart(reason))
+    ctx.on('daemon/restart', (reason) => restart(reason))
     ctx.on('hmr/restart' as any, (skipped?: readonly { reason?: string }[]) => {
-      const reasons = [...new Set(skipped?.map(item => item.reason).filter(Boolean))]
-      const detail = reasons.length ? `hmr restart (${reasons.join(', ')})` : 'hmr restart requested'
+      const reasons = [...new Set(skipped?.map((item) => item.reason).filter(Boolean))]
+      const detail = reasons.length
+        ? `hmr restart (${reasons.join(', ')})`
+        : 'hmr restart requested'
       return restart(detail)
     })
 

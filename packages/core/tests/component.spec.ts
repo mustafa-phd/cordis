@@ -85,11 +85,13 @@ describe('Component', () => {
       },
     })
 
-    await root.use(class Qux {
-      constructor(ctx: Context) {
-        expect(inspect(ctx)).to.equal('Context <Qux>')
-      }
-    })
+    await root.use(
+      class Qux {
+        constructor(ctx: Context) {
+          expect(inspect(ctx)).to.equal('Context <Qux>')
+        }
+      },
+    )
   })
 
   it('ctx[Context.components]', () => {

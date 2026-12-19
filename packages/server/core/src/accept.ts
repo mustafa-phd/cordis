@@ -122,9 +122,7 @@ function parseMediaType(str: string, i: number): MediaSpec | null {
     const kvps = splitParameters(match[3]).map(splitKeyValuePair)
     for (const [rawKey, val] of kvps) {
       const key = rawKey.toLowerCase()
-      const value = val && val[0] === '"' && val[val.length - 1] === '"'
-        ? val.slice(1, -1)
-        : val
+      const value = val && val[0] === '"' && val[val.length - 1] === '"' ? val.slice(1, -1) : val
       if (key === 'q') {
         q = value !== undefined ? parseFloat(value) : NaN
         break
@@ -167,7 +165,13 @@ function specify(type: string, spec: MediaSpec, index: number): Priority | null 
 
   const keys = Object.keys(spec.params)
   if (keys.length > 0) {
-    if (keys.every((k) => spec.params[k] === '*' || (spec.params[k] || '').toLowerCase() === (p.params[k] || '').toLowerCase())) {
+    if (
+      keys.every(
+        (k) =>
+          spec.params[k] === '*' ||
+          (spec.params[k] || '').toLowerCase() === (p.params[k] || '').toLowerCase(),
+      )
+    ) {
       s |= 1
     } else {
       return null
@@ -181,15 +185,21 @@ function getMediaTypePriority(type: string, accepted: MediaSpec[], index: number
   let priority: Priority = { o: -1, q: 0, s: 0, i: index }
   for (const spec of accepted) {
     const matched = specify(type, spec, index)
-    if (matched && (priority.s - matched.s || priority.q - matched.q || priority.o - matched.o) < 0) {
+    if (
+      matched &&
+      (priority.s - matched.s || priority.q - matched.q || priority.o - matched.o) < 0
+    ) {
       priority = matched
     }
   }
   return priority
 }
 
-function compareSpecs(a: { q: number, s?: number, o?: number, i: number }, b: { q: number, s?: number, o?: number, i: number }) {
-  return (b.q - a.q) || ((b.s ?? 0) - (a.s ?? 0)) || ((a.o ?? 0) - (b.o ?? 0)) || (a.i - b.i) || 0
+function compareSpecs(
+  a: { q: number; s?: number; o?: number; i: number },
+  b: { q: number; s?: number; o?: number; i: number },
+) {
+  return b.q - a.q || (b.s ?? 0) - (a.s ?? 0) || (a.o ?? 0) - (b.o ?? 0) || a.i - b.i || 0
 }
 
 function extToMime(type: string): string | false {
@@ -217,7 +227,10 @@ function preferredMediaTypes(accept: string | null, provided?: string[]) {
 
 export function negotiateAccept(headers: Headers): string[]
 export function negotiateAccept(headers: Headers, types: readonly string[]): string | false
-export function negotiateAccept(headers: Headers, types?: readonly string[]): string[] | string | false {
+export function negotiateAccept(
+  headers: Headers,
+  types?: readonly string[],
+): string[] | string | false {
   const accept = headers.get('accept')
 
   if (!types || types.length === 0) {

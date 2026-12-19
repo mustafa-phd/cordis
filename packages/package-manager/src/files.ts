@@ -78,7 +78,12 @@ export function createManifestReader() {
   const readManifest = (dir: string) => {
     let manifest = manifests.get(dir)
     if (!manifest) {
-      manifests.set(dir, manifest = readText(resolve(dir, 'package.json')).then(text => text ? parseManifest(text) : undefined))
+      manifests.set(
+        dir,
+        (manifest = readText(resolve(dir, 'package.json')).then((text) =>
+          text ? parseManifest(text) : undefined,
+        )),
+      )
     }
     return manifest
   }
@@ -98,7 +103,9 @@ export async function mapConcurrent<T, R>(
   concurrency = DEFAULT_CONCURRENCY,
 ): Promise<R[]> {
   if (!items.length) return []
-  const limit = Number.isFinite(concurrency) ? Math.max(1, Math.floor(concurrency)) : DEFAULT_CONCURRENCY
+  const limit = Number.isFinite(concurrency)
+    ? Math.max(1, Math.floor(concurrency))
+    : DEFAULT_CONCURRENCY
   const results: R[] = []
   let next = 0
   let failed = false
@@ -135,7 +142,7 @@ export async function createLocator(root: string) {
     if (local) return realpath(path).catch(() => fallback)
     const parent = dirname(path)
     let real = parents.get(parent)
-    if (!real) parents.set(parent, real = realpath(parent).catch(() => dirname(fallback)))
+    if (!real) parents.set(parent, (real = realpath(parent).catch(() => dirname(fallback))))
     return join(await real, basename(path))
   }
 }

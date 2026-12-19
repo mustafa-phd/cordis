@@ -127,7 +127,8 @@ describe('cli-cordis daemon supervision', () => {
     })
 
     it('forks a real worker that announces start when run -d overrides config.daemon.enabled = false', async () => {
-      const actualChildProcess = await vi.importActual<typeof import('node:child_process')>('node:child_process')
+      const actualChildProcess =
+        await vi.importActual<typeof import('node:child_process')>('node:child_process')
       const dir = mkdtempSync(join(tmpdir(), 'cli-cordis-daemon-'))
       writeFileSync(join(dir, 'cordis.yml'), '[]\n')
 
@@ -138,7 +139,7 @@ describe('cli-cordis daemon supervision', () => {
           ...options,
           stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
         })
-        spawned.on('message', msg => messages.push(msg))
+        spawned.on('message', (msg) => messages.push(msg))
         return spawned
       })
 
@@ -154,7 +155,10 @@ describe('cli-cordis daemon supervision', () => {
         expect(spawned).toBeDefined()
 
         const startMessage = await new Promise<any>((resolve, reject) => {
-          const timeout = setTimeout(() => reject(new Error('timed out waiting for start IPC message')), 8000)
+          const timeout = setTimeout(
+            () => reject(new Error('timed out waiting for start IPC message')),
+            8000,
+          )
           spawned!.on('message', (msg: any) => {
             if (msg?.type === 'start') {
               clearTimeout(timeout)
@@ -173,7 +177,7 @@ describe('cli-cordis daemon supervision', () => {
       } finally {
         if (spawned && spawned.exitCode === null && spawned.signalCode === null) {
           spawned.kill('SIGKILL')
-          await new Promise(resolve => spawned!.once('exit', resolve))
+          await new Promise((resolve) => spawned!.once('exit', resolve))
         }
         await cli.dispose()
         rmSync(dir, { recursive: true, force: true })
@@ -181,7 +185,8 @@ describe('cli-cordis daemon supervision', () => {
     }, 10000)
 
     it('skips daemon.ts in direct mode when run --no-daemon overrides config.daemon.enabled = true', async () => {
-      const actualWorker = await vi.importActual<typeof import('../src/worker/index.ts')>('../src/worker/index.ts')
+      const actualWorker =
+        await vi.importActual<typeof import('../src/worker/index.ts')>('../src/worker/index.ts')
       const dir = mkdtempSync(join(tmpdir(), 'cli-cordis-direct-'))
       writeFileSync(join(dir, 'cordis.yml'), '[]\n')
 
@@ -193,8 +198,16 @@ describe('cli-cordis daemon supervision', () => {
         daemon: { enabled: true },
       }
 
-      const trackedEvents = ['SIGINT', 'SIGTERM', 'disconnect', 'uncaughtException', 'unhandledRejection'] as const
-      const beforeListeners = new Map<string, Function[]>(trackedEvents.map(ev => [ev, [...process.listeners(ev)]]))
+      const trackedEvents = [
+        'SIGINT',
+        'SIGTERM',
+        'disconnect',
+        'uncaughtException',
+        'unhandledRejection',
+      ] as const
+      const beforeListeners = new Map<string, Function[]>(
+        trackedEvents.map((ev) => [ev, [...process.listeners(ev)]]),
+      )
 
       const cli = await setupCli(config)
       try {
@@ -202,7 +215,7 @@ describe('cli-cordis daemon supervision', () => {
 
         // daemon.ts registers SIGINT, SIGTERM, and disconnect listeners; none should be added
         for (const ev of ['SIGINT', 'SIGTERM', 'disconnect'] as const) {
-          const added = process.listeners(ev).filter(fn => !beforeListeners.get(ev)!.includes(fn))
+          const added = process.listeners(ev).filter((fn) => !beforeListeners.get(ev)!.includes(fn))
           expect(added).toHaveLength(0)
         }
         expect(config.daemon.enabled).toBe(true)

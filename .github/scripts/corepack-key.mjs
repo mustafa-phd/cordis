@@ -6,10 +6,14 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 
 // the location that Corepack resolves
-const home = process.env.COREPACK_HOME ?? join(
-  process.env.XDG_CACHE_HOME ?? process.env.LOCALAPPDATA ?? join(homedir(), process.platform === 'win32' ? 'AppData/Local' : '.cache'),
-  'node/corepack',
-)
+const home =
+  process.env.COREPACK_HOME ??
+  join(
+    process.env.XDG_CACHE_HOME ??
+      process.env.LOCALAPPDATA ??
+      join(homedir(), process.platform === 'win32' ? 'AppData/Local' : '.cache'),
+    'node/corepack',
+  )
 
 // only a completed download contains `.corepack`
 const versions = []

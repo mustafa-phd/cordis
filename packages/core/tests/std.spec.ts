@@ -27,7 +27,7 @@ declare module '../src/index.ts' {
     'std:bar': number
     'std:receiver': () => unknown
     tools: Namespace<this, 'tools'>
-    'tools:counter': { value: number, read(): number }
+    'tools:counter': { value: number; read(): number }
     'tools:read': () => number
   }
 }
@@ -50,7 +50,9 @@ describe('Standard namespace', () => {
 
   it('forwards a function value with its ordinary call receiver', () => {
     const root = new Context()
-    function receiver(this: unknown) { return this }
+    function receiver(this: unknown) {
+      return this
+    }
     root.provide('std:receiver', receiver)
     const std = root.std
     expect(std.receiver).to.equal(receiver)
@@ -60,18 +62,25 @@ describe('Standard namespace', () => {
 
   it('exposes services and mixins in a plugin namespace', async () => {
     const root = new Context()
-    const plugin = root.use(ctx => {
+    const plugin = root.use((ctx) => {
       ctx[Context.services].namespace('tools')
       ctx[Context.services].mixin('tools:counter', { read: 'tools:read' })
     })
     await plugin
-    const counter = { value: 42, read() { return this.value } }
-    await root.use(ctx => { ctx.provide('tools:counter', counter) })
-    await root.inject(['tools:counter'], ctx => {
+    const counter = {
+      value: 42,
+      read() {
+        return this.value
+      },
+    }
+    await root.use((ctx) => {
+      ctx.provide('tools:counter', counter)
+    })
+    await root.inject(['tools:counter'], (ctx) => {
       expect(ctx.tools.counter).to.equal(counter)
       expect(ctx.tools.read()).to.equal(42)
     })
-    await root.use(ctx => {
+    await root.use((ctx) => {
       expect(() => ctx.tools.read()).to.throw('cannot get property "tools:counter" without inject')
     })
     await plugin.dispose()
@@ -103,7 +112,7 @@ describe('Standard namespace', () => {
     expect(root.get('std:bar')).to.equal(1)
     await root.inject(['std:bar'], (ctx) => {
       expect(ctx.std.bar).to.equal(1)
-      expect(() => ctx.std.bar = 2).to.throw('cannot set property "std:bar" in multiple fibers')
+      expect(() => (ctx.std.bar = 2)).to.throw('cannot set property "std:bar" in multiple fibers')
     })
   })
 
@@ -152,7 +161,9 @@ describe('Standard namespace', () => {
       expect((ctx.std.foo as any).qux).to.equal(1)
     })
     await root.inject(['std:foo'], (ctx) => {
-      expect(() => (ctx.std.foo as any).qux).to.throw('cannot get property "std:foo:qux" without inject')
+      expect(() => (ctx.std.foo as any).qux).to.throw(
+        'cannot get property "std:foo:qux" without inject',
+      )
     })
   })
 
@@ -177,7 +188,7 @@ describe('Standard namespace', () => {
   it('reserved name', async () => {
     const root = new Context()
     await root.use((ctx) => {
-      expect(() => ctx.std = {} as any).to.throw(TypeError)
+      expect(() => (ctx.std = {} as any)).to.throw(TypeError)
     })
     expect(() => root.provide('std')).to.throw('property "std" is already declared as accessor')
   })

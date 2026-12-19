@@ -31,8 +31,8 @@ export function watchPath(watcher: Watcher, filename: string) {
       return !keep(relative(root, path).split(sep).join('/'), stats.isDirectory())
     },
   })
-  instance.on('error', error => watcher.emit('error', error))
-  instance.on('change', path => watcher.emit('change', pathToFileURL(resolve(path))))
+  instance.on('error', (error) => watcher.emit('error', error))
+  instance.on('change', (path) => watcher.emit('change', pathToFileURL(resolve(path))))
   instance.once('ready', () => watcher.emit('ready'))
   // `close()` removes the listeners at once.
   return () => instance.close()

@@ -19,7 +19,9 @@ export interface ServerSentEvent {
  * blank line that ends it is received; an unterminated event at the end of
  * the body is discarded. Cancelling the result cancels the body.
  */
-export function parseEventStream(body: ReadableStream<Uint8Array> | null): ReadableStream<ServerSentEvent> {
+export function parseEventStream(
+  body: ReadableStream<Uint8Array> | null,
+): ReadableStream<ServerSentEvent> {
   if (!body) return new ReadableStream({ start: (controller) => controller.close() })
 
   // the pieces of the line that has not ended yet
@@ -32,10 +34,18 @@ export function parseEventStream(body: ReadableStream<Uint8Array> | null): Reada
   let id = ''
   let retry: number | undefined
 
-  function processLine(line: string, controller: TransformStreamDefaultController<ServerSentEvent>) {
+  function processLine(
+    line: string,
+    controller: TransformStreamDefaultController<ServerSentEvent>,
+  ) {
     if (!line) {
       if (hasData) {
-        controller.enqueue({ event: event || 'message', data, id, ...retry === undefined ? {} : { retry } })
+        controller.enqueue({
+          event: event || 'message',
+          data,
+          id,
+          ...(retry === undefined ? {} : { retry }),
+        })
       }
       event = ''
       data = ''
@@ -62,22 +72,24 @@ export function parseEventStream(body: ReadableStream<Uint8Array> | null): Reada
   // removes a leading byte order mark, and keeps an incomplete character for the next chunk
   const decoder = new TextDecoder()
 
-  return body.pipeThrough(new TransformStream<Uint8Array, ServerSentEvent>({
-    transform(bytes, controller) {
-      let chunk = decoder.decode(bytes, { stream: true })
-      if (!chunk) return
-      if (skipLF && chunk.startsWith('\n')) chunk = chunk.slice(1)
-      skipLF = false
-      // only the new chunk is scanned, so that a line received in many chunks is scanned once
-      let start = 0
-      for (const match of chunk.matchAll(/\r\n|\r|\n/g)) {
-        pending.push(chunk.slice(start, match.index))
-        processLine(pending.join(''), controller)
-        pending = []
-        start = match.index + match[0].length
-      }
-      if (start < chunk.length) pending.push(chunk.slice(start))
-      skipLF = chunk.endsWith('\r')
-    },
-  }))
+  return body.pipeThrough(
+    new TransformStream<Uint8Array, ServerSentEvent>({
+      transform(bytes, controller) {
+        let chunk = decoder.decode(bytes, { stream: true })
+        if (!chunk) return
+        if (skipLF && chunk.startsWith('\n')) chunk = chunk.slice(1)
+        skipLF = false
+        // only the new chunk is scanned, so that a line received in many chunks is scanned once
+        let start = 0
+        for (const match of chunk.matchAll(/\r\n|\r|\n/g)) {
+          pending.push(chunk.slice(start, match.index))
+          processLine(pending.join(''), controller)
+          pending = []
+          start = match.index + match[0].length
+        }
+        if (start < chunk.length) pending.push(chunk.slice(start))
+        skipLF = chunk.endsWith('\r')
+      },
+    }),
+  )
 }

@@ -68,12 +68,15 @@ class Plain {
 // the contexts of the listeners of `name`, as passed to `[Context.filter]`
 function getContexts(events: EventEmitter<any>, name: string) {
   const contexts: Context[] = []
-  events.emit({
-    [Context.filter]: (ctx: Context) => {
-      contexts.push(ctx)
-      return false
+  events.emit(
+    {
+      [Context.filter]: (ctx: Context) => {
+        contexts.push(ctx)
+        return false
+      },
     },
-  }, name)
+    name,
+  )
   return contexts
 }
 
@@ -100,7 +103,7 @@ describe('Events', () => {
     expect(emitter.bail(sym, 2)).to.equal(2)
     expect(await emitter.bailAsync(sym, 3)).to.equal(3)
     await emitter.emitAsync(sym, 4)
-    expect(callback.mock.calls.map(call => call.arguments[0])).to.deep.equal([1, 2, 3, 4])
+    expect(callback.mock.calls.map((call) => call.arguments[0])).to.deep.equal([1, 2, 3, 4])
 
     dispose()
     emitter.emit(sym, 5)
@@ -116,7 +119,7 @@ describe('Events', () => {
     await root.parallel('test/value', 1)
     expect(await root.serial('test/value', 2)).to.equal(2)
     expect(root.waterfall('test/cascade', 1, () => 2)).to.equal(3)
-    expect(callback.mock.calls.map(call => call.arguments[0])).to.deep.equal([1, 2])
+    expect(callback.mock.calls.map((call) => call.arguments[0])).to.deep.equal([1, 2])
   })
 
   it('supports symbol event names with once()', () => {
@@ -178,7 +181,13 @@ describe('Events', () => {
     const { root } = setup()
     const order: string[] = []
     const listen = (name: string, prepend?: boolean) => {
-      return root.on(event, () => { order.push(name) }, { prepend })
+      return root.on(
+        event,
+        () => {
+          order.push(name)
+        },
+        { prepend },
+      )
     }
     listen('a')
     const dispose = listen('b', true)
@@ -235,37 +244,51 @@ describe('Events', () => {
     expect(callback.mock.calls).to.have.length(1)
   })
 
-  it.each(['emit', 'emitAsync', 'bail', 'bailAsync'] as const)('%s skips listeners removed during dispatch', async (mode) => {
-    const { root } = setup()
-    let dispose = () => {}
-    root.on(event, () => { dispose() })
-    const removed = mock.fn()
-    dispose = root.on(event, removed)
-    const remaining = mock.fn()
-    root.on(event, remaining)
+  it.each(['emit', 'emitAsync', 'bail', 'bailAsync'] as const)(
+    '%s skips listeners removed during dispatch',
+    async (mode) => {
+      const { root } = setup()
+      let dispose = () => {}
+      root.on(event, () => {
+        dispose()
+      })
+      const removed = mock.fn()
+      dispose = root.on(event, removed)
+      const remaining = mock.fn()
+      root.on(event, remaining)
 
-    await (root[mode] as (name: typeof event) => unknown)(event)
-    expect(removed.mock.calls).to.have.length(0)
-    expect(remaining.mock.calls).to.have.length(1)
-  })
+      await (root[mode] as (name: typeof event) => unknown)(event)
+      expect(removed.mock.calls).to.have.length(0)
+      expect(remaining.mock.calls).to.have.length(1)
+    },
+  )
 
-  it.each(['emit', 'emitAsync', 'bail', 'bailAsync'] as const)('%s defers added listeners until the next dispatch', async (mode) => {
-    const { root } = setup()
-    const added = mock.fn()
-    root.on(event, () => { root.on(event, added) })
+  it.each(['emit', 'emitAsync', 'bail', 'bailAsync'] as const)(
+    '%s defers added listeners until the next dispatch',
+    async (mode) => {
+      const { root } = setup()
+      const added = mock.fn()
+      root.on(event, () => {
+        root.on(event, added)
+      })
 
-    await (root[mode] as (name: typeof event) => unknown)(event)
-    expect(added.mock.calls).to.have.length(0)
-    await (root[mode] as (name: typeof event) => unknown)(event)
-    expect(added.mock.calls).to.have.length(1)
-  })
+      await (root[mode] as (name: typeof event) => unknown)(event)
+      expect(added.mock.calls).to.have.length(0)
+      await (root[mode] as (name: typeof event) => unknown)(event)
+      expect(added.mock.calls).to.have.length(1)
+    },
+  )
 
   it('skips a listener disposed by an earlier component during dispatch', async () => {
     const { root } = setup()
     let child: ReturnType<Context['use']> | undefined = undefined
-    root.on(event, async () => { await child!.dispose() })
+    root.on(event, async () => {
+      await child!.dispose()
+    })
     const removed = mock.fn()
-    child = root.use((ctx: Context) => { ctx.on(event, removed) })
+    child = root.use((ctx: Context) => {
+      ctx.on(event, removed)
+    })
     await child
 
     await root.bailAsync(event)
@@ -339,14 +362,14 @@ describe('Events', () => {
     // a rejecting listener must not short-circuit the others
     let settled = false
     const dispose = root.on(event, async () => {
-      await new Promise(resolve => setTimeout(resolve, 0))
+      await new Promise((resolve) => setTimeout(resolve, 0))
       settled = true
       throw new Error('async')
     })
     callback.mock.mockImplementation(() => {
       throw new Error('test')
     })
-    const error = await root.emitAsync(event).catch(e => e)
+    const error = await root.emitAsync(event).catch((e) => e)
     expect(error).to.be.instanceof(AggregateError)
     expect(error.message).to.equal('one or more listeners of event "custom-event" failed')
     expect(error.errors.map((e: Error) => e.message)).to.have.members(['test', 'async'])
@@ -361,7 +384,7 @@ describe('Events', () => {
     emitter.on(sym, () => {
       throw new Error('test')
     })
-    const error = await emitter.emitAsync(sym).catch(e => e)
+    const error = await emitter.emitAsync(sym).catch((e) => e)
     expect(error).to.be.instanceof(AggregateError)
     expect(error.message).to.equal('one or more listeners of event Symbol(emitAsync) failed')
   })
@@ -421,8 +444,8 @@ describe('Events', () => {
     process.on('unhandledRejection', unhandled)
     try {
       expect(() => root.emit(event)).to.not.throw()
-      await new Promise(resolve => setTimeout(resolve, 0))
-      expect(errors.map(e => e.error)).to.deep.equal([reason])
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      expect(errors.map((e) => e.error)).to.deep.equal([reason])
       expect(errors[0].fiber).to.equal(fiber)
       expect(unhandled.mock.calls).to.have.length(0)
     } finally {
@@ -447,8 +470,8 @@ describe('Events', () => {
     process.on('unhandledRejection', unhandled)
     try {
       root.emit(event)
-      await new Promise(resolve => setTimeout(resolve, 0))
-      expect(errors.map(e => e.error)).to.deep.equal([reason])
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      expect(errors.map((e) => e.error)).to.deep.equal([reason])
       expect(unhandled.mock.calls).to.have.length(0)
     } finally {
       process.off('unhandledRejection', unhandled)
@@ -565,10 +588,12 @@ describe('Events', () => {
       return next()
     })
 
-    expect(() => root.cascade('test/cascade', 1, () => {
-      calls.push('terminal')
-      return outerNext()
-    })).to.throw('next() called multiple times')
+    expect(() =>
+      root.cascade('test/cascade', 1, () => {
+        calls.push('terminal')
+        return outerNext()
+      }),
+    ).to.throw('next() called multiple times')
     expect(calls).to.deep.equal(['first', 'second', 'terminal'])
   })
 
@@ -591,7 +616,7 @@ describe('Events', () => {
     const callback = mock.fn<Events['test/async-cascade']>(async (value, next) => {
       const result = await next()
       if (value === 1) {
-        return result + await root.cascade('test/async-cascade', 2, terminal)
+        return result + (await root.cascade('test/async-cascade', 2, terminal))
       }
       return result
     })
@@ -704,33 +729,35 @@ describe('EventEmitter', () => {
         },
       })
       const calls: number[] = []
-      root.ticker.on('tick', value => calls.push(value))
+      root.ticker.on('tick', (value) => calls.push(value))
       root.ticker.tick(1)
       expect(calls).to.deep.equal([10])
     })
 
     it('runs after the default registration', async () => {
       const root = new Context()
-      await root.use(class extends Ticker {
-        constructor(ctx: Context) {
-          super(ctx, {
-            register: (name, listener, options, next) => {
-              const dispose = next()
-              if (name !== 'each') return dispose
-              try {
-                for (const item of this.items) listener(item)
-                return dispose
-              } catch (error) {
-                dispose()
-                throw error
-              }
-            },
-          })
-          this.items.push(1, 2)
-        }
-      })
+      await root.use(
+        class extends Ticker {
+          constructor(ctx: Context) {
+            super(ctx, {
+              register: (name, listener, options, next) => {
+                const dispose = next()
+                if (name !== 'each') return dispose
+                try {
+                  for (const item of this.items) listener(item)
+                  return dispose
+                } catch (error) {
+                  dispose()
+                  throw error
+                }
+              },
+            })
+            this.items.push(1, 2)
+          }
+        },
+      )
       const calls: number[] = []
-      root.ticker.on('each', value => calls.push(value))
+      root.ticker.on('each', (value) => calls.push(value))
       root.ticker.events.emit('each', 3)
       expect(calls).to.deep.equal([1, 2, 3])
     })
@@ -749,7 +776,7 @@ describe('EventEmitter', () => {
         })
       })
       const calls: number[] = []
-      plain.once('tick', value => calls.push(value))
+      plain.once('tick', (value) => calls.push(value))
       plain.tick(3)
       expect(calls).to.deep.equal([1])
     })
@@ -761,7 +788,7 @@ describe('EventEmitter', () => {
         register: () => disposer,
       })
       const calls: number[] = []
-      expect(root.ticker.on('tick', value => calls.push(value))).to.equal(disposer)
+      expect(root.ticker.on('tick', (value) => calls.push(value))).to.equal(disposer)
       root.ticker.tick(1)
       expect(calls).to.deep.equal([])
     })
@@ -792,7 +819,13 @@ describe('EventEmitter', () => {
     it('keeps the global option of a forwarded listener', async () => {
       const root = new Context()
       const names: string[] = []
-      root.on('internal/service', (name) => { names.push(name) }, { global: true })
+      root.on(
+        'internal/service',
+        (name) => {
+          names.push(name)
+        },
+        { global: true },
+      )
       await root.isolate('foo').use((ctx) => {
         ctx.provide('foo', {})
       })
@@ -802,7 +835,18 @@ describe('EventEmitter', () => {
 
   describe('prototype forwarding and lazy tracing', () => {
     it('defines core event methods on Context.prototype', () => {
-      for (const method of ['on', 'once', 'emit', 'emitAsync', 'bail', 'bailAsync', 'cascade', 'parallel', 'serial', 'waterfall'] as const) {
+      for (const method of [
+        'on',
+        'once',
+        'emit',
+        'emitAsync',
+        'bail',
+        'bailAsync',
+        'cascade',
+        'parallel',
+        'serial',
+        'waterfall',
+      ] as const) {
         expect(Object.hasOwn(Context.prototype, method), method).toBe(true)
         expect(typeof Context.prototype[method], method).to.equal('function')
       }
@@ -824,15 +868,27 @@ describe('EventEmitter', () => {
 
       let ctx1!: Context
       let ctx2!: Context
-      await root.use((ctx) => { ctx1 = ctx })
-      await root.use((ctx) => { ctx2 = ctx })
+      await root.use((ctx) => {
+        ctx1 = ctx
+      })
+      await root.use((ctx) => {
+        ctx2 = ctx
+      })
 
       const seenArg: Context[] = []
       const seenThis: Context[] = []
-      ctx1.on('trace/arg' as any, (w: Widget) => { seenArg.push(w['ctx']) })
-      ctx2.on('trace/arg' as any, (w: Widget) => { seenArg.push(w['ctx']) })
-      ctx1.on('trace/this' as any, function (this: Widget) { seenThis.push(this['ctx']) })
-      ctx2.on('trace/this' as any, function (this: Widget) { seenThis.push(this['ctx']) })
+      ctx1.on('trace/arg' as any, (w: Widget) => {
+        seenArg.push(w['ctx'])
+      })
+      ctx2.on('trace/arg' as any, (w: Widget) => {
+        seenArg.push(w['ctx'])
+      })
+      ctx1.on('trace/this' as any, function (this: Widget) {
+        seenThis.push(this['ctx'])
+      })
+      ctx2.on('trace/this' as any, function (this: Widget) {
+        seenThis.push(this['ctx'])
+      })
 
       // emit
       ;(root as any).emit('trace/arg', root['widget'])
@@ -873,8 +929,12 @@ describe('EventEmitter', () => {
       const root = new Context()
       let defSite!: Context
       let useSite!: Context
-      await root.use((ctx) => { defSite = ctx })
-      await root.use((ctx) => { useSite = ctx })
+      await root.use((ctx) => {
+        defSite = ctx
+      })
+      await root.use((ctx) => {
+        useSite = ctx
+      })
 
       const shadowed = useSite.extend({ [symbols.shadow]: defSite })
       expect(Object.hasOwn(shadowed, symbols.shadow)).toBe(true)
@@ -905,14 +965,17 @@ describe('EventEmitter', () => {
       let sub1!: Context
       let sub2!: Context
 
-      const emitter = new EventEmitter<{ replay(this: Widget, w: Widget, ctx: Context): void }>(root, {
-        register(name, listener, options, next) {
-          const dispose = next()
-          const shadowed = sub1.extend({ [symbols.shadow]: root })
-          listener.call(root['widget'], root['widget'], shadowed)
-          return dispose
+      const emitter = new EventEmitter<{ replay(this: Widget, w: Widget, ctx: Context): void }>(
+        root,
+        {
+          register(name, listener, options, next) {
+            const dispose = next()
+            const shadowed = sub1.extend({ [symbols.shadow]: root })
+            listener.call(root['widget'], root['widget'], shadowed)
+            return dispose
+          },
         },
-      })
+      )
 
       class Host extends Service {
         events: EventEmitter<{ replay(this: Widget, w: Widget, ctx: Context): void }>
@@ -926,8 +989,12 @@ describe('EventEmitter', () => {
       }
 
       await root.use(Host)
-      await root.inject(['host'], (ctx) => { sub1 = ctx })
-      await root.inject(['host'], (ctx) => { sub2 = ctx })
+      await root.inject(['host'], (ctx) => {
+        sub1 = ctx
+      })
+      await root.inject(['host'], (ctx) => {
+        sub2 = ctx
+      })
 
       const observed: { thisCtx: Context; argCtx: Context; shadow: Context }[] = []
       ;(sub1 as any).host.on('replay', function (this: Widget, w: Widget, ctx: Context) {
@@ -970,12 +1037,16 @@ describe('EventEmitter', () => {
     it('defers prepended listeners added during dispatch until the next dispatch', () => {
       const root = new Context()
       const order: string[] = []
-      const prepended = () => { order.push('prepended') }
+      const prepended = () => {
+        order.push('prepended')
+      }
       root.on(event, () => {
         order.push('first')
         if (order.length === 1) root.on(event, prepended, { prepend: true })
       })
-      root.on(event, () => { order.push('second') })
+      root.on(event, () => {
+        order.push('second')
+      })
 
       root.emit(event)
       expect(order).to.deep.equal(['first', 'second'])
@@ -990,7 +1061,9 @@ describe('EventEmitter', () => {
       const plain = { a: 1 }
       let sum = 0
       for (let i = 0; i < 10; i++) {
-        root.on('untracked' as any, (x: number, y: { a: number }) => { sum += x + y.a })
+        root.on('untracked' as any, (x: number, y: { a: number }) => {
+          sum += x + y.a
+        })
       }
 
       const OrigProxy = globalThis.Proxy

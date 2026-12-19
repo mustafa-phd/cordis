@@ -62,10 +62,7 @@ describe('logger-console', () => {
   it('label style', () => {
     exporter.label = { align: 'right', width: 10, margin: 2 }
     ctx['std:logger']('test').info('message\nmessage')
-    expect(data).toBe([
-      '      test  [I]  message\n',
-      '                 message +0ms\n',
-    ].join(''))
+    expect(data).toBe(['      test  [I]  message\n', '                 message +0ms\n'].join(''))
   })
 })
 

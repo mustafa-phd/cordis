@@ -2,7 +2,8 @@ import { describe, expect, it } from 'vitest'
 import { harness } from './utils.ts'
 
 const INNER = '- id: inner\n  name: ./test-component\n'
-const INNER_EXTRA = '- id: inner\n  name: ./test-component\n- id: extra\n  name: ./extra-component\n'
+const INNER_EXTRA =
+  '- id: inner\n  name: ./test-component\n- id: extra\n  name: ./extra-component\n'
 const NOT_AN_ARRAY = 'inner: ./test-component\n'
 const UNPARSABLE = '- {\n'
 
@@ -11,9 +12,7 @@ describe('Include reload', () => {
 
   it('re-applies patches on every reload', async () => {
     const app = await setup('tmp-reload-patches.yml', INNER, {
-      patches: [
-        { id: 'inner', disabled: true },
-      ],
+      patches: [{ id: 'inner', disabled: true }],
     })
     expect(app.ctx.bail('test/get-value')).toBeUndefined()
 
@@ -40,9 +39,7 @@ describe('Include reload', () => {
 
   it('reverts an entry when its patch is removed', async () => {
     const app = await setup('tmp-reload-revert.yml', INNER, {
-      patches: [
-        { id: 'inner', disabled: true },
-      ],
+      patches: [{ id: 'inner', disabled: true }],
     })
     expect(app.ctx.bail('test/get-value')).toBeUndefined()
 
@@ -60,7 +57,9 @@ describe('Include reload', () => {
     await app.write(NOT_AN_ARRAY)
     // refresh resolves on a bad file; the include reports it itself
     await app.settle()
-    expect(app.logs('warn').some(line => line.includes('failed to validate config file'))).toBe(true)
+    expect(app.logs('warn').some((line) => line.includes('failed to validate config file'))).toBe(
+      true,
+    )
     expect(app.ctx.bail('test/get-value')).to.equal('default')
 
     // the cache still holds the last good file, so the next good file reads
@@ -73,9 +72,7 @@ describe('Include reload', () => {
 
   it('never overwrites an existing but unparsable file with initial', async () => {
     const app = await setup('tmp-reload-initial.yml', UNPARSABLE, {
-      initial: [
-        { id: 'extra', name: './extra-component' },
-      ],
+      initial: [{ id: 'extra', name: './extra-component' }],
     })
 
     // only a missing file falls back to `initial`; a file we failed to parse

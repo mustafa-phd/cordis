@@ -2,9 +2,7 @@
   "extends": "./tsconfig",
   "compilerOptions": {
     "noEmit": true,
-    "composite": false,
+    "composite": false
   },
-  "include": [
-    "**/*",
-  ],
+  "include": ["**/*"]
 }

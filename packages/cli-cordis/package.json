@@ -2,13 +2,28 @@
   "name": "@cordisjs/cli-cordis",
   "version": "2.0.0-rc.2",
   "description": "Commands for running Cordis applications",
-  "main": "lib/index.js",
-  "types": "lib/index.d.ts",
+  "homepage": "https://github.com/cordiverse/cordis",
+  "bugs": {
+    "url": "https://github.com/cordiverse/cordis/issues"
+  },
+  "license": "MIT",
+  "author": "Shigma <shigma10826@gmail.com>",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/cordiverse/cordis.git",
+    "directory": "packages/cli-cordis"
+  },
+  "files": [
+    "lib",
+    "src"
+  ],
+  "type": "module",
   "sideEffects": [
     "./lib/worker/main.js",
     "./src/worker/main.ts"
   ],
-  "type": "module",
+  "main": "lib/index.js",
+  "types": "lib/index.d.ts",
   "exports": {
     ".": {
       "types": "./lib/index.d.ts",
@@ -22,29 +37,9 @@
     "./src/*": "./src/*",
     "./package.json": "./package.json"
   },
-  "files": [
-    "lib",
-    "src"
-  ],
-  "author": "Shigma <shigma10826@gmail.com>",
-  "license": "MIT",
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/cordiverse/cordis.git",
-    "directory": "packages/cli-cordis"
-  },
-  "bugs": {
-    "url": "https://github.com/cordiverse/cordis/issues"
-  },
-  "homepage": "https://github.com/cordiverse/cordis",
-  "peerDependencies": {
-    "@cordisjs/cli": "^5.0.0-rc.1",
-    "@cordisjs/fs": "^2.0.0-rc.2",
-    "@cordisjs/fs-node": "^1.0.0-rc.0",
-    "@cordisjs/include": "^2.0.0-rc.2",
-    "@cordisjs/logger": "^1.0.0-rc.0",
-    "@cordisjs/spec": "^1.0.0-rc.0",
-    "cordis": "^4.0.0-rc.15"
+  "dependencies": {
+    "cosmokit": "^1.8.1",
+    "kleur": "^4.1.5"
   },
   "devDependencies": {
     "@cordisjs/cli": "^5.0.0-rc.1",
@@ -55,8 +50,13 @@
     "@cordisjs/spec": "^1.0.0-rc.0",
     "cordis": "^4.0.0-rc.15"
   },
-  "dependencies": {
-    "cosmokit": "^1.8.1",
-    "kleur": "^4.1.5"
+  "peerDependencies": {
+    "@cordisjs/cli": "^5.0.0-rc.1",
+    "@cordisjs/fs": "^2.0.0-rc.2",
+    "@cordisjs/fs-node": "^1.0.0-rc.0",
+    "@cordisjs/include": "^2.0.0-rc.2",
+    "@cordisjs/logger": "^1.0.0-rc.0",
+    "@cordisjs/spec": "^1.0.0-rc.0",
+    "cordis": "^4.0.0-rc.15"
   }
 }

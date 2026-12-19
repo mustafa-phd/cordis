@@ -161,7 +161,7 @@ interface ExporterState {
 
 function getState(states: WeakMap<Exporter, ExporterState>, exporter: Exporter): ExporterState {
   let state = states.get(exporter)
-  if (!state) states.set(exporter, state = { success: 0 })
+  if (!state) states.set(exporter, (state = { success: 0 }))
   return state
 }
 
@@ -196,7 +196,17 @@ function rejectExporter(
 function reportError(service: LoggerService, error: any) {
   const fiber = service['ctx'].fiber
   for (const value of expandError(error)) {
-    dispatch(service, 'error', LoggerLevel.ERROR, [value], true, 'logger', undefined, undefined, fiber)
+    dispatch(
+      service,
+      'error',
+      LoggerLevel.ERROR,
+      [value],
+      true,
+      'logger',
+      undefined,
+      undefined,
+      fiber,
+    )
   }
 }
 
@@ -230,7 +240,16 @@ function dispatch(
         if (fiber && !meta?.fiber) fiberRef = new WeakRef(fiber)
       }
       const message: Message = meta
-        ? { sn, ts: ts!, type, level, name, ...(fiberRef ? { fiber: fiberRef } : undefined), ...meta, args }
+        ? {
+            sn,
+            ts: ts!,
+            type,
+            level,
+            name,
+            ...(fiberRef ? { fiber: fiberRef } : undefined),
+            ...meta,
+            args,
+          }
         : fiberRef
           ? { sn, ts: ts!, type, level, name, fiber: fiberRef, args }
           : { sn, ts: ts!, type, level, name, args }
@@ -254,7 +273,7 @@ function dispatch(
         if (fiber && !meta?.fiber) fiberRef = new WeakRef(fiber)
       }
       if (rejectExporter(states, exporter, sn, report)) {
-        (errors ??= []).push(error)
+        ;(errors ??= []).push(error)
       }
     }
   }
@@ -301,7 +320,7 @@ export class Logger {
   static code(name: string, level?: false | number) {
     let hash = 0
     for (let i = 0; i < name.length; i++) {
-      hash = ((hash << 3) - hash) + name.charCodeAt(i) + 13
+      hash = (hash << 3) - hash + name.charCodeAt(i) + 13
       hash |= 0
     }
     const colors = !level ? [] : level >= 2 ? c256 : c16
@@ -346,14 +365,20 @@ export class Logger {
     }
 
     const { maxLength = 10240 } = exporter
-    return format.split(/\r?\n/g).map(line => {
-      return line.slice(0, maxLength) + (line.length > maxLength ? '...' : '')
-    }).join('\n')
+    return format
+      .split(/\r?\n/g)
+      .map((line) => {
+        return line.slice(0, maxLength) + (line.length > maxLength ? '...' : '')
+      })
+      .join('\n')
   }
 
   private _fiber?: Fiber
 
-  constructor(options: LoggerOptions, private service: LoggerService) {
+  constructor(
+    options: LoggerOptions,
+    private service: LoggerService,
+  ) {
     this.service = (service as any)[symbols.original] ?? service
     this.name = options.name
     this.meta = options.meta
@@ -361,7 +386,16 @@ export class Logger {
   }
 
   error(...args: [format: any, ...param: any[]]) {
-    log(this.service, 'error', LoggerLevel.ERROR, args, this.name, this.level, this.meta, this._fiber)
+    log(
+      this.service,
+      'error',
+      LoggerLevel.ERROR,
+      args,
+      this.name,
+      this.level,
+      this.meta,
+      this._fiber,
+    )
   }
 
   warn(...args: [format: any, ...param: any[]]) {
@@ -373,7 +407,16 @@ export class Logger {
   }
 
   debug(...args: [format: any, ...param: any[]]) {
-    log(this.service, 'debug', LoggerLevel.DEBUG, args, this.name, this.level, this.meta, this._fiber)
+    log(
+      this.service,
+      'debug',
+      LoggerLevel.DEBUG,
+      args,
+      this.name,
+      this.level,
+      this.meta,
+      this._fiber,
+    )
   }
 }
 
@@ -381,11 +424,10 @@ export class Logger {
 const c16 = [6, 2, 3, 4, 5, 1]
 /** ANSI 256-color palette indices used for logger name coloring. */
 const c256 = [
-  20, 21, 26, 27, 32, 33, 38, 39, 40, 41, 42, 43, 44, 45, 56, 57, 62,
-  63, 68, 69, 74, 75, 76, 77, 78, 79, 80, 81, 92, 93, 98, 99, 112, 113,
-  129, 134, 135, 148, 149, 160, 161, 162, 163, 164, 165, 166, 167, 168,
-  169, 170, 171, 172, 173, 178, 179, 184, 185, 196, 197, 198, 199, 200,
-  201, 202, 203, 204, 205, 206, 207, 208, 209, 214, 215, 220, 221,
+  20, 21, 26, 27, 32, 33, 38, 39, 40, 41, 42, 43, 44, 45, 56, 57, 62, 63, 68, 69, 74, 75, 76, 77,
+  78, 79, 80, 81, 92, 93, 98, 99, 112, 113, 129, 134, 135, 148, 149, 160, 161, 162, 163, 164, 165,
+  166, 167, 168, 169, 170, 171, 172, 173, 178, 179, 184, 185, 196, 197, 198, 199, 200, 201, 202,
+  203, 204, 205, 206, 207, 208, 209, 214, 215, 220, 221,
 ]
 
 export namespace LoggerService {
@@ -464,10 +506,13 @@ export class LoggerService extends Service<LoggerService.Intercept> {
     name ??= config.name
     name ??= hyphenate(fiber.name)
     const service: LoggerService = (this as any)[symbols.original] ?? this
-    const logger = new Logger({
-      name,
-      level: config.level,
-    }, service)
+    const logger = new Logger(
+      {
+        name,
+        level: config.level,
+      },
+      service,
+    )
     logger['_fiber'] = fiber
     return logger
   }

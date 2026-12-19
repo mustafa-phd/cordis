@@ -7,11 +7,18 @@ This repository is incrementally migrating components to Rust alongside the exis
 Matches `.github/workflows/build.yml`:
 
 ```bash
+yarn format:check
 yarn lint
 yarn build core
 yarn build
 yarn typecheck
 yarn test
+```
+
+To auto-format files before committing:
+
+```bash
+yarn format
 ```
 
 ## Rust Verification

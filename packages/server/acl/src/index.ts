@@ -32,7 +32,10 @@ function matchHost(pattern: string, host: string): boolean {
   return pattern === host
 }
 
-function isAllowed(allowed: boolean | string[] | undefined, hostHeader: string | null | undefined): boolean {
+function isAllowed(
+  allowed: boolean | string[] | undefined,
+  hostHeader: string | null | undefined,
+): boolean {
   if (allowed === undefined || allowed === true) return true
   const host = stripPort(hostHeader ?? '')
   if (LOOPBACK_HOSTS.has(host)) return true
@@ -48,10 +51,11 @@ namespace Acl {
 }
 
 const Config: z<Acl.Config> = z.object({
-  allowedHosts: z.union([
-    z.boolean(),
-    z.array(String),
-  ]).description('The hosts allowed to access the routes. `true` allows any host, and `false` allows the loopback hosts only. A list allows the loopback hosts and the listed ones, where an entry such as `.example.com` matches the domain and its subdomains. The `allowedHosts` option of a route overrides it.'),
+  allowedHosts: z
+    .union([z.boolean(), z.array(String)])
+    .description(
+      'The hosts allowed to access the routes. `true` allows any host, and `false` allows the loopback hosts only. A list allows the loopback hosts and the listed ones, where an entry such as `.example.com` matches the domain and its subdomains. The `allowedHosts` option of a route overrides it.',
+    ),
 })
 
 /** Enforce `Host` header access control lists on `std:server` routes. */

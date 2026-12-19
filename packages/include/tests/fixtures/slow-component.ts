@@ -9,7 +9,10 @@ declare global {
 export const name = 'slow-component'
 
 export const apply = (ctx: Context) => {
-  ctx.effect(() => () => new Promise<void>((resolve) => {
-    globalThis.releaseSlowComponent = resolve
-  }))
+  ctx.effect(
+    () => () =>
+      new Promise<void>((resolve) => {
+        globalThis.releaseSlowComponent = resolve
+      }),
+  )
 }

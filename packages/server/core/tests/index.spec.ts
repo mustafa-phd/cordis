@@ -44,13 +44,13 @@ describe('@cordisjs/server', () => {
 
   describe('basic server lifecycle', () => {
     it('should start and listen', async () => {
-      ({ ctx, url } = await setup())
+      ;({ ctx, url } = await setup())
       const res = await fetch(`${url}/`)
       expect(res.status).to.equal(404)
     })
 
     it('should fallback to next port if configured port is in use', async () => {
-      ({ ctx, url } = await setup({ port: 30010, maxPort: 30020 }))
+      ;({ ctx, url } = await setup({ port: 30010, maxPort: 30020 }))
       const port1 = ctx.std.server.port
 
       const ctx2 = new Context()
@@ -61,7 +61,7 @@ describe('@cordisjs/server', () => {
     })
 
     it('should include host, port, error code, and cause when single port is in use', async () => {
-      ({ ctx, url } = await setup())
+      ;({ ctx, url } = await setup())
       const occupiedPort = ctx.std.server.port
 
       const ctx2 = new Context()
@@ -82,7 +82,7 @@ describe('@cordisjs/server', () => {
     })
 
     it('should include host, port range, error code, and cause when all ports in range are in use', async () => {
-      ({ ctx, url } = await setup({ port: 30030, maxPort: 30040 }))
+      ;({ ctx, url } = await setup({ port: 30030, maxPort: 30040 }))
       const port1 = ctx.std.server.port
 
       const ctx2 = new Context()
@@ -133,7 +133,7 @@ describe('@cordisjs/server', () => {
 
   describe('HTTP routing', () => {
     beforeEach(async () => {
-      ({ ctx, url } = await setup())
+      ;({ ctx, url } = await setup())
     })
 
     it('should handle GET route', async () => {
@@ -283,7 +283,7 @@ describe('@cordisjs/server', () => {
 
   describe('status codes', () => {
     beforeEach(async () => {
-      ({ ctx, url } = await setup())
+      ;({ ctx, url } = await setup())
     })
 
     it('should return 404 for unmatched path', async () => {
@@ -377,7 +377,7 @@ describe('@cordisjs/server', () => {
 
   describe('middleware (use)', () => {
     beforeEach(async () => {
-      ({ ctx, url } = await setup())
+      ;({ ctx, url } = await setup())
     })
 
     it('should run middleware before routes', async () => {
@@ -435,7 +435,7 @@ describe('@cordisjs/server', () => {
 
   describe('request body parsing', () => {
     beforeEach(async () => {
-      ({ ctx, url } = await setup())
+      ;({ ctx, url } = await setup())
     })
 
     it('should parse JSON body', async () => {
@@ -471,7 +471,7 @@ describe('@cordisjs/server', () => {
 
   describe('request body validation', () => {
     beforeEach(async () => {
-      ({ ctx, url } = await setup())
+      ;({ ctx, url } = await setup())
     })
 
     const stringSchema = {
@@ -560,7 +560,7 @@ describe('@cordisjs/server', () => {
 
   describe('response form data', () => {
     beforeEach(async () => {
-      ({ ctx, url } = await setup())
+      ;({ ctx, url } = await setup())
     })
 
     it('should serialize a form data body with the boundary of its content type', async () => {
@@ -634,13 +634,15 @@ describe('@cordisjs/server', () => {
       const file = (await res.formData()).get('file')
       expect(file).to.be.instanceOf(File)
       expect((file as File).name).to.equal('')
-      expect(new Uint8Array(await (file as File).arrayBuffer())).to.deep.equal(new Uint8Array([0xff]))
+      expect(new Uint8Array(await (file as File).arrayBuffer())).to.deep.equal(
+        new Uint8Array([0xff]),
+      )
     })
   })
 
   describe('response headers', () => {
     beforeEach(async () => {
-      ({ ctx, url } = await setup())
+      ;({ ctx, url } = await setup())
     })
 
     it('should set custom response headers', async () => {
@@ -655,7 +657,9 @@ describe('@cordisjs/server', () => {
     })
 
     it('should auto-derive content-type from res.text()', async () => {
-      ctx.std.server.get('/t', async (req, res, next) => { res.text('hi') })
+      ctx.std.server.get('/t', async (req, res, next) => {
+        res.text('hi')
+      })
       await sleep()
 
       const res = await fetch(`${url}/t`)
@@ -664,7 +668,9 @@ describe('@cordisjs/server', () => {
     })
 
     it('should set content-type application/json for res.json()', async () => {
-      ctx.std.server.get('/j', async (req, res, next) => { res.json({ a: 1 }) })
+      ctx.std.server.get('/j', async (req, res, next) => {
+        res.json({ a: 1 })
+      })
       await sleep()
 
       const res = await fetch(`${url}/j`)
@@ -710,7 +716,7 @@ describe('@cordisjs/server', () => {
 
   describe('stream body concurrent reads', () => {
     beforeEach(async () => {
-      ({ ctx, url } = await setup())
+      ;({ ctx, url } = await setup())
     })
 
     function makeStream(chunks: string[]) {
@@ -773,7 +779,7 @@ describe('@cordisjs/server', () => {
 
   describe('route disposal', () => {
     beforeEach(async () => {
-      ({ ctx, url } = await setup())
+      ;({ ctx, url } = await setup())
     })
 
     it('should remove route on dispose', async () => {
@@ -795,31 +801,31 @@ describe('@cordisjs/server', () => {
 
   describe('publicUrl', () => {
     it('should compute publicUrl from host and port', async () => {
-      ({ ctx } = await setup())
+      ;({ ctx } = await setup())
       expect(ctx.std.server.publicUrl).to.match(/^http:\/\/127\.0\.0\.1:\d+$/)
     })
 
     it('should resolve wildcard host to 127.0.0.1', async () => {
-      ({ ctx } = await setup({ host: '0.0.0.0' }))
+      ;({ ctx } = await setup({ host: '0.0.0.0' }))
       expect(ctx.std.server.publicUrl).to.match(/^http:\/\/127\.0\.0\.1:\d+$/)
     })
 
     it('should bracket an IPv6 host', async () => {
-      ({ ctx } = await setup())
+      ;({ ctx } = await setup())
       ctx.std.server.host = '::1'
       ctx.std.server.port = 8080
       expect(ctx.std.server.publicUrl).to.equal('http://[::1]:8080')
     })
 
     it('should prefer config.publicUrl when set', async () => {
-      ({ ctx } = await setup({ publicUrl: 'https://example.com/' }))
+      ;({ ctx } = await setup({ publicUrl: 'https://example.com/' }))
       expect(ctx.std.server.publicUrl).to.equal('https://example.com')
     })
   })
 
   describe('error handling', () => {
     beforeEach(async () => {
-      ({ ctx, url } = await setup())
+      ;({ ctx, url } = await setup())
     })
 
     it('should return 500 when route throws', async () => {
@@ -857,7 +863,7 @@ describe('@cordisjs/server', () => {
 
   describe('WebSocket routing', () => {
     beforeEach(async () => {
-      ({ ctx, url } = await setup())
+      ;({ ctx, url } = await setup())
     })
 
     function connect(path: string) {
@@ -869,7 +875,9 @@ describe('@cordisjs/server', () => {
       })
     }
 
-    function connectRaw(path: string): Promise<{ statusCode: number; headers: http.IncomingHttpHeaders; body: string }> {
+    function connectRaw(
+      path: string,
+    ): Promise<{ statusCode: number; headers: http.IncomingHttpHeaders; body: string }> {
       const wsUrl = url.replace('http', 'ws') + path
       return new Promise((resolve, reject) => {
         const ws = new WebSocket(wsUrl)
@@ -1081,7 +1089,9 @@ describe('@cordisjs/server', () => {
       await sleep()
 
       const ws = await connect('/ws')
-      const reply = new Promise<string>((resolve) => ws.on('message', (data) => resolve(data.toString())))
+      const reply = new Promise<string>((resolve) =>
+        ws.on('message', (data) => resolve(data.toString())),
+      )
       ws.send('ping')
       expect(await reply).to.equal('ping')
       ws.close()
@@ -1090,7 +1100,7 @@ describe('@cordisjs/server', () => {
 
   describe('intercept path prefix', () => {
     beforeEach(async () => {
-      ({ ctx, url } = await setup())
+      ;({ ctx, url } = await setup())
     })
 
     it('should scope route under intercept path', async () => {
@@ -1111,7 +1121,7 @@ describe('@cordisjs/server', () => {
 
   describe('Route.Options and server/route-request', () => {
     beforeEach(async () => {
-      ({ ctx, url } = await setup())
+      ;({ ctx, url } = await setup())
     })
 
     it('should expose per-route options to server/route-request listeners', async () => {
@@ -1120,9 +1130,13 @@ describe('@cordisjs/server', () => {
         seen.push((route.options as any).tag)
         return next()
       })
-      ctx.std.server.get('/opts', async (req, res) => {
-        res.body = 'ok'
-      }, { tag: 'hello' } as any)
+      ctx.std.server.get(
+        '/opts',
+        async (req, res) => {
+          res.body = 'ok'
+        },
+        { tag: 'hello' } as any,
+      )
       await sleep()
 
       const res = await fetch(`${url}/opts`)
@@ -1158,9 +1172,13 @@ describe('@cordisjs/server', () => {
         captured = route.options
         return next()
       })
-      scoped.std.server.get('/items', async (req, res) => {
-        res.body = 'ok'
-      }, { tags: ['a', 'b'] } as any)
+      scoped.std.server.get(
+        '/items',
+        async (req, res) => {
+          res.body = 'ok'
+        },
+        { tags: ['a', 'b'] } as any,
+      )
       await sleep()
 
       await fetch(`${url}/items`)
@@ -1176,9 +1194,13 @@ describe('@cordisjs/server', () => {
         captured = route.options
         return next()
       })
-      scoped.std.server.get('/scalar', async (req, res) => {
-        res.body = 'ok'
-      }, { mode: 'lax' } as any)
+      scoped.std.server.get(
+        '/scalar',
+        async (req, res) => {
+          res.body = 'ok'
+        },
+        { mode: 'lax' } as any,
+      )
       await sleep()
 
       await fetch(`${url}/scalar`)
@@ -1194,9 +1216,13 @@ describe('@cordisjs/server', () => {
         captured = route.options
         return next()
       })
-      scoped.std.server.get('/mix', async (req, res) => {
-        res.body = 'ok'
-      }, { a: 1 } as any)
+      scoped.std.server.get(
+        '/mix',
+        async (req, res) => {
+          res.body = 'ok'
+        },
+        { a: 1 } as any,
+      )
       await sleep()
 
       await fetch(`${url}/mix`)
@@ -1212,8 +1238,12 @@ describe('@cordisjs/server', () => {
         seen.push({ method: route.method, options: route.options })
         return next()
       })
-      scoped.std.server.get('/same', async (req, res) => { res.body = 'g' })
-      scoped.std.server.post('/same', async (req, res) => { res.body = 'p' })
+      scoped.std.server.get('/same', async (req, res) => {
+        res.body = 'g'
+      })
+      scoped.std.server.post('/same', async (req, res) => {
+        res.body = 'p'
+      })
       await sleep()
 
       await fetch(`${url}/same`)
@@ -1226,7 +1256,7 @@ describe('@cordisjs/server', () => {
 
   describe('Request.accepts() header-only negotiation', () => {
     beforeEach(async () => {
-      ({ ctx, url } = await setup())
+      ;({ ctx, url } = await setup())
     })
 
     it('negotiates media types, quality weights, specificity, wildcards, and extensions', async () => {
@@ -1281,7 +1311,7 @@ describe('@cordisjs/server', () => {
 
   describe('Route.pattern separation', () => {
     beforeEach(async () => {
-      ({ ctx, url } = await setup())
+      ;({ ctx, url } = await setup())
     })
 
     it('distinguishes portable string route patterns from raw RegExp routes', () => {

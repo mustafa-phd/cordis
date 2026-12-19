@@ -138,9 +138,15 @@ import { Context } from 'cordis'
 declare const ctx: Context
 // ---cut---
 const dispose = ctx.effect(function* () {
-  yield () => { throw new Error('first') }
-  yield () => { throw new Error('second') }
-  yield () => { throw new Error('third') }
+  yield () => {
+    throw new Error('first')
+  }
+  yield () => {
+    throw new Error('second')
+  }
+  yield () => {
+    throw new Error('third')
+  }
 })
 
 try {
