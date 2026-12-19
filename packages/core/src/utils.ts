@@ -368,23 +368,56 @@ function handleError(info: StackInfo, reason: any, getStack: () => string[]): ne
   throw reason
 }
 
+/** @internal */
+export function spliceErrorStack(reason: unknown, getStack: () => string[], ...frames: string[]) {
+  if (typeof (reason as any)?.stack !== 'string') return
+  const lines: string[] = (reason as any).stack.split('\n')
+  let index = -1
+  for (const frame of frames) {
+    const syncMarker = `    at ${frame} (`
+    const asyncMarker = `    at async ${frame} (`
+    index = lines.findIndex((line) => line.startsWith(syncMarker) || line.startsWith(asyncMarker))
+    if (index !== -1) break
+  }
+  if (index === -1) return
+  while (index > 0) {
+    if (!lines[index - 1].endsWith(' (<anonymous>)')) break
+    index -= 1
+  }
+  lines.splice(index, Infinity, ...getStack())
+  ;(reason as any).stack = lines.join('\n')
+}
+
 /**
  * Run `callback` and splice outer stack frames from `getStack` into any
  * synchronous or asynchronous error carrying a `stack` property.
  * @experimental
  */
-export function composeError<T>(callback: (info: StackInfo) => T, getStack = buildStack()): T {
-  const info: StackInfo = { offset: 1, error: new Error() }
+export function composeError<T>(callback: (info: StackInfo) => T, getStack?: () => string[]): T {
+  let error: Error | undefined
+  const info: StackInfo = {
+    offset: 1,
+    get error() {
+      return (error ??= new Error())
+    },
+    set error(value: Error) {
+      error = value
+    },
+  }
 
   try {
     const result: any = callback(info)
     if (isObject(result) && 'then' in result) {
-      return (result as any).then(undefined, (reason) => handleError(info, reason, getStack)) as T
+      const outer = getStack ?? buildStack()
+      error ??= new Error()
+      return (result as any).then(undefined, (reason: any) => handleError(info, reason, outer)) as T
     } else {
       return result
     }
   } catch (reason: any) {
-    handleError(info, reason, getStack)
+    const outer = getStack ?? buildStack()
+    error ??= new Error()
+    handleError(info, reason, outer)
   }
 }
 

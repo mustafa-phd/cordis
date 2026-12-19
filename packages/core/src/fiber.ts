@@ -4,11 +4,11 @@ import { EventEmitter } from './events.ts'
 import { Component, Inject } from './component.ts'
 import {
   buildStack,
-  composeError,
   formatError,
   getTraceable,
   isConstructor,
   isObject,
+  spliceErrorStack,
   SuppressedError,
   symbols,
   ValidationError,
@@ -53,6 +53,10 @@ interface EffectNode {
 interface EffectRunner<T> {
   epoch: T
   execute: (config?: any) => any
+  getStack?: () => string[]
+}
+
+interface FiberRunner extends EffectRunner<number> {
   getStack: () => string[]
 }
 
@@ -273,7 +277,7 @@ export class Fiber<T = unknown> implements PromiseLike<T> {
   private _state = FiberState.PENDING
   private _inertia: Promise<void> | undefined
   private _failure: { reason: unknown } | undefined
-  private _runner: EffectRunner<number>
+  private _runner: FiberRunner
   private _instance: T | undefined
 
   // Configuration
@@ -782,22 +786,31 @@ export class Fiber<T = unknown> implements PromiseLike<T> {
     // Effects that depend on one another use an effect iterator or a service.
     const disposables = [...this._disposables].reverse()
     this._disposables.clear()
-    await Promise.all(
-      disposables.map(async (dispose) => {
-        try {
-          await composeError(async (info) => {
-            // force async stack trace
-            await Promise.resolve()
-            info.error = new Error()
-            await dispose()
-          }, this._runner.getStack)
-        } catch (reason) {
-          this._reportError(formatError(reason, this._runner.getStack))
+    let pending: Promise<void>[] | undefined
+    for (const dispose of disposables) {
+      try {
+        const result = dispose()
+        if (isObject(result) && 'then' in result) {
+          pending ??= []
+          pending.push(this._awaitDispose(result as PromiseLike<unknown>))
         }
-      }),
-    )
+      } catch (reason) {
+        spliceErrorStack(reason, this._runner.getStack, 'Fiber._unload')
+        this._reportError(formatError(reason, this._runner.getStack))
+      }
+    }
+    if (pending) await Promise.all(pending)
     this._commit(undefined)
     this._advanceInactive()
+  }
+
+  private async _awaitDispose(task: PromiseLike<unknown>) {
+    try {
+      await task
+    } catch (reason) {
+      spliceErrorStack(reason, this._runner.getStack, 'Fiber._awaitDispose', 'Fiber._unload')
+      this._reportError(formatError(reason, this._runner.getStack))
+    }
   }
 
   /** Dispatch an accepted update to the current execution. */
@@ -1030,7 +1043,6 @@ export class Fiber<T = unknown> implements PromiseLike<T> {
     const runner: EffectRunner<boolean> = {
       execute: setup,
       epoch: true,
-      getStack: buildStack(),
     }
 
     let task: void | Promise<void>
@@ -1139,14 +1151,15 @@ export class Fiber<T = unknown> implements PromiseLike<T> {
     ...args: [] | [any]
   ) {
     const oldEpoch = runner.epoch
-    return composeError((info) => {
-      const safeCollect = (dispose: void | Disposable) => {
-        if (typeof dispose === 'function') {
-          collect(dispose)
-        } else if (!isNullable(dispose)) {
-          throw new TypeError('Invalid effect')
-        }
+    const safeCollect = (dispose: void | Disposable) => {
+      if (typeof dispose === 'function') {
+        collect(dispose)
+      } else if (!isNullable(dispose)) {
+        throw new TypeError('Invalid effect')
       }
+    }
+
+    try {
       const effect: Effect = runner.execute.call(this, ...args)
       if (typeof effect === 'function') {
         return collect(effect)
@@ -1155,9 +1168,9 @@ export class Fiber<T = unknown> implements PromiseLike<T> {
       } else if (!isObject(effect)) {
         throw new TypeError('Invalid effect')
       } else if ('then' in effect) {
-        return effect.then(safeCollect)
+        const getStack = (runner.getStack ??= buildStack(1))
+        return this._awaitEffect(effect as PromiseLike<void | Disposable>, safeCollect, getStack)
       } else if (Symbol.iterator in effect) {
-        info.error = new Error()
         const iter = effect[Symbol.iterator]()
         while (true) {
           const result = iter.next()
@@ -1165,28 +1178,59 @@ export class Fiber<T = unknown> implements PromiseLike<T> {
           if (result.done) return
         }
       } else if (Symbol.asyncIterator in effect) {
+        const getStack = (runner.getStack ??= buildStack(1))
         const iter = effect[Symbol.asyncIterator]()
-        return (async () => {
-          // force async stack trace
-          await Promise.resolve()
-          info.error = new Error()
-          let done = false
-          try {
-            while (runner.epoch === oldEpoch) {
-              const result = await iter.next()
-              done = !!result.done
-              safeCollect(result.value)
-              if (done) return
-            }
-          } finally {
-            // close the iterator so that its finally blocks run
-            if (!done) await iter.return?.()
-          }
-        })()
+        return this._executeAsyncIterator(runner, oldEpoch, iter, safeCollect, getStack)
       } else {
         throw new TypeError('Invalid effect')
       }
-    }, runner.getStack)
+    } catch (reason) {
+      if (runner.getStack) {
+        spliceErrorStack(reason, runner.getStack, 'Fiber._execute')
+      }
+      throw reason
+    }
+  }
+
+  private async _awaitEffect(
+    effect: PromiseLike<void | Disposable>,
+    safeCollect: (dispose: void | Disposable) => void,
+    getStack: () => string[],
+  ) {
+    try {
+      safeCollect(await effect)
+    } catch (reason) {
+      spliceErrorStack(reason, getStack, 'Fiber._awaitEffect', 'Fiber._execute')
+      throw reason
+    }
+  }
+
+  private async _executeAsyncIterator<T>(
+    runner: EffectRunner<T>,
+    oldEpoch: T,
+    iter: AsyncIterator<Disposable, void, void>,
+    safeCollect: (dispose: void | Disposable) => void,
+    getStack: () => string[],
+  ) {
+    // force async stack trace
+    await Promise.resolve()
+    let done = false
+    try {
+      try {
+        while (runner.epoch === oldEpoch) {
+          const result = await iter.next()
+          done = !!result.done
+          safeCollect(result.value)
+          if (done) return
+        }
+      } finally {
+        // close the iterator so that its finally blocks run
+        if (!done) await iter.return?.()
+      }
+    } catch (reason) {
+      spliceErrorStack(reason, getStack, 'Fiber._executeAsyncIterator', 'Fiber._execute')
+      throw reason
+    }
   }
 
   private _registerEffect(dispose: Disposable, children: Disposable[], label?: string): EffectNode {

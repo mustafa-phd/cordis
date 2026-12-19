@@ -1,5 +1,5 @@
 import * as core from '../src/index.ts'
-import { Context, Service } from '../src/index.ts'
+import { composeError, Context, Service } from '../src/index.ts'
 import { describe, expect, it, vi } from 'vitest'
 import { mock } from 'node:test'
 import { sleep, withTimers } from './utils.ts'
@@ -990,5 +990,265 @@ describe('Effects', () => {
     expect(cleanup.mock.calls).to.have.length(0)
     await fiber.dispose()
     expect(cleanup.mock.calls).to.have.length(1)
+  })
+})
+
+describe('Deferred stack capture and sync fast paths', () => {
+  async function countErrors<T>(
+    callback: () => Promise<T> | T,
+  ): Promise<{ count: number; result: T }> {
+    let count = 0
+    const OrigError = globalThis.Error
+    globalThis.Error = new Proxy(OrigError, {
+      construct(target, args, newTarget) {
+        count++
+        return Reflect.construct(target, args, newTarget === globalThis.Error ? target : newTarget)
+      },
+      apply(target, thisArg, args) {
+        count++
+        return Reflect.apply(target, thisArg, args)
+      },
+    })
+    try {
+      const result = await callback()
+      return { count, result }
+    } finally {
+      globalThis.Error = OrigError
+    }
+  }
+
+  it('performs zero Error allocations on sync Fiber.effect, ctx.on, composeError, and Fiber._unload', async () => {
+    const root = new Context()
+    const child = root.use(() => {})
+    await child
+
+    const order: string[] = []
+    const { count } = await countErrors(async () => {
+      child.effect(() => () => {
+        order.push('fn')
+      })
+      child.effect(() => undefined as any)
+      child.effect(function* () {
+        yield () => {
+          order.push('gen-1')
+        }
+        yield () => {
+          order.push('gen-2')
+        }
+      })
+      child.ctx.on('custom-sync-event' as any, () => {})
+      expect(composeError(() => 'ok')).toBe('ok')
+      expect(
+        composeError(
+          () => 'ok',
+          () => ['    at custom (/app/x.yml:1:1)'],
+        ),
+      ).toBe('ok')
+      await child.dispose()
+    })
+
+    expect(count).toBe(0)
+    expect(order).toEqual(['gen-2', 'gen-1', 'fn'])
+  })
+
+  it('captures at most one stack in use()/plugin() and zero when custom options.getStack is provided', async () => {
+    const root = new Context()
+    const customStack = () => ['    at custom (/app/main.yml:1:1)']
+
+    const useDefault = await countErrors(async () => {
+      const f = root.use(() => () => {})
+      await f
+      await f.dispose()
+    })
+    expect(useDefault.count).toBe(1)
+
+    const pluginDefault = await countErrors(async () => {
+      const f = root.plugin(() => () => {})
+      await f
+      await f.dispose()
+    })
+    expect(pluginDefault.count).toBe(1)
+
+    const useCustom = await countErrors(async () => {
+      const f = root.use(() => () => {}, undefined, { getStack: customStack })
+      await f
+      await f.dispose()
+    })
+    expect(useCustom.count).toBe(0)
+
+    const pluginCustom = await countErrors(async () => {
+      const f = root.plugin(() => () => {}, undefined, { getStack: customStack })
+      await f
+      await f.dispose()
+    })
+    expect(pluginCustom.count).toBe(0)
+  })
+
+  it('preserves live caller stack on sync effect error and splices caller stack on delayed async effect rejection', async () => {
+    const root = new Context()
+    root[Context.components].on('error', () => {})
+
+    function registerSyncFailingEffect() {
+      root.effect(() => {
+        throw new Error('sync effect boom')
+      })
+    }
+    let syncErr: Error | undefined
+    try {
+      registerSyncFailingEffect()
+    } catch (error) {
+      syncErr = error as Error
+    }
+    expect(syncErr?.message).toBe('sync effect boom')
+    expect(syncErr?.stack).toContain('registerSyncFailingEffect')
+
+    function registerAsyncFailingEffect() {
+      return root.effect(async () => {
+        await sleep(1)
+        throw new Error('async effect boom')
+      })
+    }
+    let asyncErr: Error | undefined
+    try {
+      await registerAsyncFailingEffect()
+    } catch (error) {
+      asyncErr = error as Error
+    }
+    expect(asyncErr?.message).toBe('async effect boom')
+    expect(asyncErr?.stack).toContain('registerAsyncFailingEffect')
+
+    function registerAsyncIterFailingEffect() {
+      return root.effect(async function* () {
+        await sleep(1)
+        yield () => {}
+        throw new Error('async iter boom')
+      })
+    }
+    let iterErr: Error | undefined
+    try {
+      await registerAsyncIterFailingEffect()
+    } catch (error) {
+      iterErr = error as Error
+    }
+    expect(iterErr?.message).toBe('async iter boom')
+    expect(iterErr?.stack).toContain('registerAsyncIterFailingEffect')
+  })
+
+  it('splices custom options.getStack on sync/async component load and sync/async disposal errors', async () => {
+    const root = new Context()
+    const reported: Error[] = []
+    root[Context.components].on('error', (_fiber, error) => {
+      reported.push(error as Error)
+    })
+
+    const syncLoad = root.use(
+      () => {
+        throw new Error('sync load failed')
+      },
+      undefined,
+      { getStack: () => ['    at syncLoadSpec (/app/spec.yml:10:3)'] },
+    )
+    await expect(syncLoad).rejects.toThrow('sync load failed')
+    expect(reported.at(-1)?.stack).toContain('    at syncLoadSpec (/app/spec.yml:10:3)')
+
+    const asyncLoad = root.use(
+      async () => {
+        await sleep(1)
+        throw new Error('async load failed')
+      },
+      undefined,
+      { getStack: () => ['    at asyncLoadSpec (/app/spec.yml:20:3)'] },
+    )
+    await expect(asyncLoad).rejects.toThrow('async load failed')
+    expect(reported.at(-1)?.stack).toContain('    at asyncLoadSpec (/app/spec.yml:20:3)')
+
+    const syncDispose = root.use(
+      () => () => {
+        throw new Error('sync dispose failed')
+      },
+      undefined,
+      { getStack: () => ['    at syncDisposeSpec (/app/spec.yml:30:3)'] },
+    )
+    await syncDispose
+    await syncDispose.dispose()
+    expect(reported.at(-1)?.stack).toContain('    at syncDisposeSpec (/app/spec.yml:30:3)')
+
+    const asyncDispose = root.use(
+      () => async () => {
+        await sleep(1)
+        throw new Error('async dispose failed')
+      },
+      undefined,
+      { getStack: () => ['    at asyncDisposeSpec (/app/spec.yml:40:3)'] },
+    )
+    await asyncDispose
+    await asyncDispose.dispose()
+    expect(reported.at(-1)?.stack).toContain('    at asyncDisposeSpec (/app/spec.yml:40:3)')
+  })
+
+  it('runs mixed sync and async disposables concurrently during unload without breaking error isolation', async () => {
+    const root = new Context()
+    const reported: unknown[] = []
+    root[Context.components].on('error', (_fiber, error) => {
+      reported.push(error)
+    })
+
+    const seq: string[] = []
+    const gate = Promise.withResolvers<void>()
+    const fiber = root.use((ctx) => {
+      ctx.effect(() => () => {
+        seq.push('sync-1')
+      })
+      ctx.effect(() => async () => {
+        seq.push('async-start')
+        await gate.promise
+        seq.push('async-end')
+      })
+      ctx.effect(() => () => {
+        seq.push('sync-throw')
+        throw new Error('sync boom')
+      })
+    })
+    await fiber
+
+    const unloading = fiber.dispose()
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(seq).toEqual(['sync-throw', 'async-start', 'sync-1'])
+    gate.resolve()
+    await unloading
+    expect(seq).toEqual(['sync-throw', 'async-start', 'sync-1', 'async-end'])
+    expect(reported).toHaveLength(1)
+    expect((reported[0] as Error).message).toBe('sync boom')
+  })
+
+  it('preserves composeError stack splicing and info.offset on sync and async errors', async () => {
+    const frames = ['    at outerFrame (/app/outer.ts:5:2)']
+    let syncErr: Error | undefined
+    try {
+      composeError(
+        () => {
+          throw new Error('compose sync')
+        },
+        () => frames,
+      )
+    } catch (error) {
+      syncErr = error as Error
+    }
+    expect(syncErr?.stack).toContain('    at outerFrame (/app/outer.ts:5:2)')
+
+    let asyncErr: Error | undefined
+    try {
+      await composeError(
+        async (info) => {
+          info.offset += 0
+          throw new Error('compose async')
+        },
+        () => frames,
+      )
+    } catch (error) {
+      asyncErr = error as Error
+    }
+    expect(asyncErr?.stack).toContain('    at outerFrame (/app/outer.ts:5:2)')
   })
 })
