@@ -81,8 +81,9 @@ export class ConsoleExporter implements Exporter {
   }
 
   export(message: Message) {
+    const method = message.type === 'error' ? 'error' : message.type === 'warn' ? 'warn' : 'log'
     // eslint-disable-next-line no-console
-    console.log(this.render(message))
+    console[method](this.render(message))
   }
 
   /** Format a log `message` into a single console output string. */
@@ -92,7 +93,7 @@ export class ConsoleExporter implements Exporter {
     let indent = 3 + space.length, output = ''
     if (this.showTime) {
       indent += this.showTime.length
-      output += Logger.color(this, 8, Time.template(this.showTime))
+      output += Logger.color(this, 8, Time.template(this.showTime, new Date(message.ts)))
     }
     const code = Logger.code(message.name, this.colors)
     const label = Logger.color(this, code, message.name, ';1')
