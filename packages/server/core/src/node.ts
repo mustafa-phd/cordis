@@ -105,10 +105,23 @@ class NodeServerWebSocket implements ServerWebSocket {
   }
 }
 
+function toOutgoingHeaders(headers: Headers): http.OutgoingHttpHeaders {
+  const result: http.OutgoingHttpHeaders = {}
+  for (const [key, value] of headers) {
+    if (key === 'set-cookie') continue
+    result[key] = value
+  }
+  const setCookies = headers.getSetCookie()
+  if (setCookies.length > 0) {
+    result['set-cookie'] = setCookies
+  }
+  return result
+}
+
 function flushResponse(res: Response, raw: http.ServerResponse) {
   if (raw.headersSent) return
   const payload = res._readPayload()
-  raw.writeHead(payload.status, payload.statusText || undefined, Object.fromEntries(payload.headers))
+  raw.writeHead(payload.status, payload.statusText || undefined, toOutgoingHeaders(payload.headers))
   if (isNullable(payload.bodyInit)) {
     raw.end()
     return
