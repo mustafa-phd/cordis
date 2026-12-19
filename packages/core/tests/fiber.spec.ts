@@ -1,5 +1,5 @@
 import { Context, FiberError, FiberState, Service, UpdateSupersededError } from '../src/index.ts'
-import { expect, describe, it, vi } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { mock } from 'node:test'
 import { setImmediate } from 'node:timers/promises'
 import { captureErrors, event, sleep } from './utils.ts'
@@ -236,7 +236,7 @@ describe('fiber.restart()', () => {
 
     await started.promise
     fiber.restart()
-    const settled = fiber.then()
+    const settled = fiber.then(undefined)
     release.resolve()
     await settled
 
@@ -581,7 +581,7 @@ describe('fiber.then()', () => {
     const root = new Context()
     const fiber = root.use(Thenable)
     await expect(fiber).rejects.toThrow('adopted')
-    await expect(fiber.then()).rejects.toThrow('adopted')
+    await expect(fiber.then(undefined)).rejects.toThrow('adopted')
     expect(fiber.state).to.equal(FiberState.ACTIVE)
   })
 })

@@ -1,6 +1,6 @@
 import * as core from '../src/index.ts'
 import { Context, Service } from '../src/index.ts'
-import { expect, describe, it, vi } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { mock } from 'node:test'
 import { sleep, withTimers } from './utils.ts'
 
@@ -414,10 +414,10 @@ describe('Effects', () => {
     const e3 = new Error('third')
     const e4 = new Error('fourth')
     const dispose = root.effect(function* () {
-      yield async function (this: unknown) { expect(this).to.be.undefined; await sleep(50); seq.push(1); throw e1 }
-      yield function (this: unknown) { expect(this).to.be.undefined; seq.push(2) }
-      yield async function (this: unknown) { expect(this).to.be.undefined; await sleep(50); seq.push(3); throw e3 }
-      yield function (this: unknown) { expect(this).to.be.undefined; seq.push(4); throw e4 }
+      yield async function (this: unknown) { expect(this).toBeUndefined(); await sleep(50); seq.push(1); throw e1 }
+      yield function (this: unknown) { expect(this).toBeUndefined(); seq.push(2) }
+      yield async function (this: unknown) { expect(this).toBeUndefined(); await sleep(50); seq.push(3); throw e3 }
+      yield function (this: unknown) { expect(this).toBeUndefined(); seq.push(4); throw e4 }
     })
     const caught = Promise.resolve(dispose()).then(() => {}, (reason) => reason)
     await vi.advanceTimersByTimeAsync(100)
@@ -528,7 +528,6 @@ describe('Effects', () => {
     expect(() => {
       root.effect(() => {
         throw new Error('test')
-        return () => seq.push(1)
       })
     }).to.throw('test')
     expect(seq).to.deep.equal([])
@@ -541,7 +540,6 @@ describe('Effects', () => {
       root.effect(function* () {
         yield () => seq.push(1)
         throw new Error('test')
-        yield () => seq.push(2)
       })
     }).to.throw('test')
     expect(seq).to.deep.equal([1])
@@ -552,7 +550,6 @@ describe('Effects', () => {
     const seq: number[] = []
     const dispose = root.effect(async () => {
       throw new Error('test')
-      return () => seq.push(1)
     })
     expect(seq).to.deep.equal([])
     await expect(Promise.resolve(dispose)).rejects.toThrow()
@@ -565,7 +562,6 @@ describe('Effects', () => {
     const dispose = root.effect(async function* () {
       yield () => seq.push(1)
       throw new Error('test')
-      yield () => seq.push(2)
     })
     expect(seq).to.deep.equal([])
     let caught: unknown

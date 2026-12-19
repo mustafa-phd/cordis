@@ -1,7 +1,7 @@
-import { expect, describe, it, afterEach } from 'vitest'
+import { afterEach, describe, expect, it } from 'vitest'
 import { FsError } from '@cordisjs/fs'
 import MemoryFs from '@cordisjs/fs-memory'
-import { harness, component, dump } from './utils.ts'
+import { component, dump, harness } from './utils.ts'
 
 /**
  * Failure injection for `rename`. Every scheduled failure rejects with the

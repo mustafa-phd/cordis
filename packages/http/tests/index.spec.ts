@@ -2,7 +2,7 @@ import { Context, FiberError } from 'cordis'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { createServer, Server } from 'node:http'
 import { AddressInfo } from 'node:net'
-import Http, { parseEventStream, ServerSentEvent } from '../src/index.ts'
+import Http, { HttpError, parseEventStream, ServerSentEvent } from '../src/index.ts'
 
 function encode(chunks: string[]) {
   const encoder = new TextEncoder()
@@ -337,5 +337,241 @@ describe('headers', () => {
     expect(ctx.std.http.Config({ headers: { 'X-App': 'demo' } }).headers).to.deep.equal({ 'X-App': 'demo' })
     expect(() => Http.Config({ headers: { 'X-App': 123 as any } })).to.throw()
     expect(() => ctx.std.http.Config({ headers: { 'X-App': 123 as any } })).to.throw()
+  })
+})
+
+describe('HttpError', () => {
+  let ctx: Context
+  let server: Server
+  let url: string
+
+  beforeEach(async () => {
+    server = createServer((req, res) => {
+      if (req.url === '/not-found') {
+        res.writeHead(404, 'Not Found')
+        res.end()
+      } else if (req.url === '/server-error') {
+        res.writeHead(500, 'Internal Server Error')
+        res.end()
+      } else if (req.url === '/slow') {
+        // intentionally keep open until aborted
+      } else {
+        res.writeHead(200)
+        res.end()
+      }
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+    ctx = new Context()
+    await ctx.use(Http)
+  })
+
+  afterEach(async () => {
+    await ctx.fiber.dispose()
+    server.closeAllConnections()
+    await new Promise((resolve) => server.close(resolve))
+  })
+
+  it('formats HTTP/1.1 status errors with method, url, status, and statusText', async () => {
+    const target = `${url}/not-found`
+    let caught: unknown
+    try {
+      await ctx.std.http.get(target)
+    } catch (error) {
+      caught = error
+    }
+    expect(HttpError.is(caught)).to.equal(true)
+    const error = caught as HttpError
+    expect(error.code).to.equal('STATUS_ERROR')
+    expect(error.method).to.equal('GET')
+    expect(error.url).to.equal(target)
+    expect(error.status).to.equal(404)
+    expect(error.response).to.be.instanceOf(Response)
+    expect(error.timeout).to.equal(undefined)
+    expect(error.message).to.equal(`GET ${target} failed with status 404 Not Found`)
+  })
+
+  it('populates normalized method across shorthand methods including post and head', async () => {
+    const target = `${url}/server-error`
+    let postErr: unknown
+    try {
+      await ctx.std.http.post(target, { ok: false })
+    } catch (error) {
+      postErr = error
+    }
+    expect(HttpError.is(postErr)).to.equal(true)
+    expect((postErr as HttpError).method).to.equal('POST')
+    expect((postErr as HttpError).status).to.equal(500)
+    expect((postErr as HttpError).message).to.equal(`POST ${target} failed with status 500 Internal Server Error`)
+
+    let headErr: unknown
+    try {
+      await ctx.std.http.head(target, { validateStatus: (status) => status < 400 })
+    } catch (error) {
+      headErr = error
+    }
+    expect(HttpError.is(headErr)).to.equal(true)
+    expect((headErr as HttpError).method).to.equal('HEAD')
+    expect((headErr as HttpError).url).to.equal(target)
+    expect((headErr as HttpError).status).to.equal(500)
+  })
+
+  it('formats HTTP/2 status errors with empty statusText without trailing whitespace', async () => {
+    ctx.on('http/fetch', async (reqUrl, init, config, next) => {
+      if (reqUrl.pathname === '/h2-empty') {
+        return new Response(null, { status: 502, statusText: '' })
+      }
+      if (reqUrl.pathname === '/h2-spaces') {
+        return new Response(null, { status: 503, statusText: '   ' })
+      }
+      return next()
+    })
+
+    const target1 = `${url}/h2-empty`
+    let err1: unknown
+    try {
+      await ctx.std.http.get(target1)
+    } catch (error) {
+      err1 = error
+    }
+    expect(HttpError.is(err1)).to.equal(true)
+    expect((err1 as HttpError).code).to.equal('STATUS_ERROR')
+    expect((err1 as HttpError).method).to.equal('GET')
+    expect((err1 as HttpError).url).to.equal(target1)
+    expect((err1 as HttpError).status).to.equal(502)
+    expect((err1 as HttpError).response?.url).to.equal('')
+    expect((err1 as HttpError).message).to.equal(`GET ${target1} failed with status 502`)
+    expect((err1 as HttpError).message).to.equal((err1 as HttpError).message.trimEnd())
+
+    const target2 = `${url}/h2-spaces`
+    let err2: unknown
+    try {
+      await ctx.std.http.delete(target2)
+    } catch (error) {
+      err2 = error
+    }
+    expect(HttpError.is(err2)).to.equal(true)
+    expect((err2 as HttpError).message).to.equal(`DELETE ${target2} failed with status 503`)
+  })
+
+  it('reports resolved method and url for synthetic data: error responses', async () => {
+    let caught: unknown
+    try {
+      await ctx.std.http.post('data:text/plain,hello', 'body')
+    } catch (error) {
+      caught = error
+    }
+    expect(HttpError.is(caught)).to.equal(true)
+    const error = caught as HttpError
+    expect(error.code).to.equal('STATUS_ERROR')
+    expect(error.method).to.equal('POST')
+    expect(error.url).to.equal('data:text/plain,hello')
+    expect(error.status).to.equal(405)
+    expect(error.message).to.equal('POST data:text/plain,hello failed with status 405 Method Not Allowed')
+  })
+
+  it('formats timeout errors with method, url, and timeout duration', async () => {
+    const target = `${url}/slow`
+    let caught: unknown
+    try {
+      await ctx.std.http.get(target, { timeout: 50 })
+    } catch (error) {
+      caught = error
+    }
+    expect(HttpError.is(caught)).to.equal(true)
+    const error = caught as HttpError
+    expect(error.code).to.equal('TIMEOUT')
+    expect(error.method).to.equal('GET')
+    expect(error.url).to.equal(target)
+    expect(error.timeout).to.equal(50)
+    expect(error.status).to.equal(undefined)
+    expect(error.message).to.equal(`GET ${target} timed out after 50ms`)
+  })
+
+  it('formats transport failures with method, url, and preserved cause', async () => {
+    const rootCause = new Error('ECONNREFUSED')
+    ctx.on('http/fetch', async () => {
+      throw rootCause
+    })
+
+    const target = `${url}/unreachable`
+    let caught: unknown
+    try {
+      await ctx.std.http.put(target, { a: 1 })
+    } catch (error) {
+      caught = error
+    }
+    expect(HttpError.is(caught)).to.equal(true)
+    const error = caught as HttpError
+    expect(error.code).to.equal(undefined)
+    expect(error.method).to.equal('PUT')
+    expect(error.url).to.equal(target)
+    expect(error.cause).to.equal(rootCause)
+    expect(error.message).to.equal(`PUT ${target} failed`)
+  })
+
+  it('strips embedded URL credentials from error messages and metadata', async () => {
+    const port = (server.address() as AddressInfo).port
+    const authedUrl = `http://alice:super-secret@127.0.0.1:${port}/secret`
+    const sanitizedUrl = `http://127.0.0.1:${port}/secret`
+
+    ctx.on('http/fetch', async (reqUrl, init) => {
+      if (reqUrl.searchParams.get('mode') === 'status') {
+        return new Response(null, { status: 401, statusText: 'Unauthorized' })
+      }
+      if (reqUrl.searchParams.get('mode') === 'timeout') {
+        return new Promise<Response>((_resolve, reject) => {
+          init.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true })
+        })
+      }
+      throw new Error('network down')
+    })
+
+    for (const mode of ['status', 'timeout', 'transport'] as const) {
+      let caught: unknown
+      try {
+        await ctx.std.http.get(`${authedUrl}?mode=${mode}`, mode === 'timeout' ? { timeout: 30 } : undefined)
+      } catch (error) {
+        caught = error
+      }
+      expect(HttpError.is(caught)).to.equal(true)
+      const error = caught as HttpError
+      expect(error.url).to.equal(`${sanitizedUrl}?mode=${mode}`)
+      expect(error.message).to.include(`${sanitizedUrl}?mode=${mode}`)
+      expect(error.message).to.not.include('alice')
+      expect(error.message).to.not.include('super-secret')
+    }
+  })
+
+  it('preserves backward-compatible HttpError construction and HttpError.is()', () => {
+    const response = new Response(null, { status: 418, statusText: "I'm a teapot" })
+    const legacy = new HttpError("I'm a teapot", 'STATUS_ERROR', response)
+    expect(HttpError.is(legacy)).to.equal(true)
+    expect(legacy).to.be.instanceOf(HttpError)
+    expect(legacy).to.be.instanceOf(Error)
+    expect(legacy.name).to.equal('HttpError')
+    expect(legacy.message).to.equal("I'm a teapot")
+    expect(legacy.code).to.equal('STATUS_ERROR')
+    expect(legacy.response).to.equal(response)
+    expect(legacy.status).to.equal(418)
+    expect(legacy.method).to.equal(undefined)
+    expect(legacy.url).to.equal(undefined)
+    expect(legacy.timeout).to.equal(undefined)
+
+    const cause = new Error('boom')
+    const structured = new HttpError('custom failure', undefined, undefined, {
+      method: 'PATCH',
+      url: 'https://user:pass@example.com/resource',
+      cause,
+    })
+    expect(HttpError.is(structured)).to.equal(true)
+    expect(structured.method).to.equal('PATCH')
+    expect(structured.url).to.equal('https://example.com/resource')
+    expect(structured.cause).to.equal(cause)
+
+    const foreign = { [Symbol.for('cordis.http.error')]: true }
+    expect(HttpError.is(foreign)).to.equal(true)
+    expect(HttpError.is(new Error('plain'))).to.equal(false)
+    expect(HttpError.is(null)).to.equal(false)
   })
 })

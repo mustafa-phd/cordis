@@ -1,5 +1,5 @@
 import { Component, Context, FiberState, Service } from '../src/index.ts'
-import { expect, describe, it } from 'vitest'
+import { describe, expect, it } from 'vitest'
 import { mock } from 'node:test'
 import { inspect } from 'util'
 import { event, getHookSnapshot } from './utils.ts'

@@ -72,12 +72,7 @@ export default Component.define({
         const optionList = Array.from(resolved.command['_optionList']).filter(opt => !opt.hidden)
         const hasOptions = optionList.length > 0
         const subcommands = getSubcommands(cli, resolved.name)
-        const argParts = resolved.command['_arguments'].map(formatArg)
-        const usageParts = [kleur.bold().cyan(displayName)]
-        if (hasOptions) usageParts.push(kleur.cyan('[OPTIONS]'))
-        if (subcommands.length) usageParts.push(kleur.cyan('[COMMAND]'))
-        usageParts.push(...argParts)
-        output += '\n\n' + kleur.bold().green('Usage:') + ' ' + usageParts.join(' ')
+        output += '\n\n' + formatUsageLine(displayName, hasOptions, subcommands.length > 0, resolved.command['_arguments'])
       }
       output += '\n\n' + 'For more information, try ' + kleur.bold().cyan("'--help'") + '.'
       return output
@@ -101,49 +96,43 @@ function resolveCommandName(cli: Cli, first: string, rest: string[], exact = fal
   return { command, name }
 }
 
-function getSubcommands(cli: Cli, parentName: string, showHidden = false): { command: Command; name: string }[] {
-  const subs: { command: Command; name: string }[] = []
+function listCommands(
+  cli: Cli,
+  parentName: string,
+  showHidden = false,
+  includeRoot = false,
+): { command: Command; name: string }[] {
+  const commands: { command: Command; name: string }[] = []
   const seen = new Set<Command>()
-  if (parentName === '') {
-    // Root command: direct children are all top-level commands (no dots in name)
-    for (const cmd of cli['_commands']) {
-      if (seen.has(cmd)) continue
-      const name = Object.keys(cmd['_aliases'])[0]
-      if (name === undefined || name === '') continue // skip root itself
-      if (name.includes('.')) continue // skip nested
-      if (!showHidden && cmd.config.hidden) continue
-      seen.add(cmd)
-      subs.push({ command: cmd, name })
+  const prefix = parentName ? parentName + '.' : ''
+
+  for (const cmd of cli['_commands']) {
+    if (seen.has(cmd)) continue
+    const name = Object.keys(cmd['_aliases'])[0]
+    if (name === undefined) continue
+    if (!showHidden && cmd.config.hidden) continue
+
+    if (parentName === '') {
+      if (!includeRoot && name === '') continue
+      if (name.includes('.')) continue
+    } else {
+      if (!name.startsWith(prefix)) continue
+      if (name.slice(prefix.length).includes('.')) continue
     }
-  } else {
-    const prefix = parentName + '.'
-    for (const cmd of cli['_commands']) {
-      if (seen.has(cmd)) continue
-      const name = Object.keys(cmd['_aliases'])[0]
-      if (!name?.startsWith(prefix)) continue
-      const rest = name.slice(prefix.length)
-      if (rest.includes('.')) continue
-      if (!showHidden && cmd.config.hidden) continue
-      seen.add(cmd)
-      subs.push({ command: cmd, name })
-    }
+
+    seen.add(cmd)
+    commands.push({ command: cmd, name })
   }
-  return subs.sort((a, b) => a.name.localeCompare(b.name))
+
+  return commands.sort((a, b) => a.name.localeCompare(b.name))
+}
+
+function getSubcommands(cli: Cli, parentName: string, showHidden = false): { command: Command; name: string }[] {
+  return listCommands(cli, parentName, showHidden, false)
 }
 
 function showCommandList(cli: Cli, showHidden = false): string {
-  const commands = Array.from(cli['_commands'])
-    .filter((cmd) => {
-      const name = Object.keys(cmd['_aliases'])[0] || ''
-      if (name.includes('.')) return false // only top-level
-      if (!showHidden && cmd.config.hidden) return false
-      return Object.keys(cmd['_aliases']).length > 0
-    })
-    .sort((a, b) => {
-      const nameA = Object.keys(a['_aliases'])[0] || ''
-      const nameB = Object.keys(b['_aliases'])[0] || ''
-      return nameA.localeCompare(nameB)
-    })
+  const commands = listCommands(cli, '', showHidden, true)
 
   const prefix = cli.config.name ? cli.config.name + ' ' : ''
   const lines: string[] = [kleur.bold().green('Usage:') + ` ${prefix}<COMMAND> [OPTIONS]`, '']
@@ -154,17 +143,10 @@ function showCommandList(cli: Cli, showHidden = false): string {
   }
 
   lines.push(kleur.bold().green('Commands:'))
-  const entries = commands.map(cmd => {
-    const name = Object.keys(cmd['_aliases'])[0] || ''
-    return { name, desc: cmd.description }
-  })
-  const maxLen = Math.max(...entries.map(e => e.name.length))
-
-  for (const entry of entries) {
-    const pad = ' '.repeat(Math.max(2, maxLen - entry.name.length + 4))
-    const desc = entry.desc ? pad + entry.desc : ''
-    lines.push('  ' + kleur.bold().cyan(entry.name) + desc)
-  }
+  lines.push(...formatColumns(commands.map(({ name, command }) => ({
+    label: name,
+    description: command.description,
+  }))))
 
   lines.push('', 'See ' + kleur.bold().cyan("'<command> --help'") + ' for more information on a specific command.')
   return lines.join('\n')
@@ -178,7 +160,6 @@ function getDisplayName(cli: Cli, name: string): string {
 
 function showCommandHelp(cli: Cli, command: Command, name: string, showHidden = false): string {
   const displayName = getDisplayName(cli, name)
-  const argParts = command['_arguments'].map(formatArg)
   const optionList = Array.from(command['_optionList'])
     .filter(opt => showHidden || !opt.hidden)
   const hasOptions = optionList.length > 0
@@ -191,12 +172,7 @@ function showCommandHelp(cli: Cli, command: Command, name: string, showHidden = 
   }
 
   // Usage
-  const usageParts: string[] = []
-  if (displayName) usageParts.push(kleur.bold().cyan(displayName))
-  if (hasOptions) usageParts.push(kleur.cyan('[OPTIONS]'))
-  if (subcommands.length) usageParts.push(kleur.cyan('[COMMAND]'))
-  usageParts.push(...argParts)
-  lines.push(kleur.bold().green('Usage:') + ' ' + usageParts.join(' '))
+  lines.push(formatUsageLine(displayName, hasOptions, subcommands.length > 0, command['_arguments']))
 
   // Arguments
   if (command['_arguments'].length > 0) {
@@ -209,25 +185,20 @@ function showCommandHelp(cli: Cli, command: Command, name: string, showHidden = 
   // Options
   if (hasOptions) {
     lines.push('', kleur.bold().green('Options:'))
-    const maxLen = Math.max(...optionList.map(o => o.source.length))
-    for (const option of optionList) {
-      const pad = ' '.repeat(Math.max(2, maxLen - option.source.length + 4))
-      const desc = option.description ? pad + option.description : ''
-      lines.push('  ' + kleur.bold().cyan(option.source) + desc)
-    }
+    lines.push(...formatColumns(optionList.map(option => ({
+      label: option.source,
+      description: option.description,
+    }))))
   }
 
   // Subcommands
   if (subcommands.length) {
     lines.push('', kleur.bold().green('Commands:'))
     const stripLen = name ? name.length + 1 : 0
-    const maxLen = Math.max(...subcommands.map(s => s.name.slice(stripLen).length))
-    for (const sub of subcommands) {
-      const subName = sub.name.slice(stripLen)
-      const pad = ' '.repeat(Math.max(2, maxLen - subName.length + 4))
-      const desc = sub.command.description ? pad + sub.command.description : ''
-      lines.push('  ' + kleur.bold().cyan(subName) + desc)
-    }
+    lines.push(...formatColumns(subcommands.map(sub => ({
+      label: sub.name.slice(stripLen),
+      description: sub.command.description,
+    }))))
   }
 
   // Aliases
@@ -237,6 +208,30 @@ function showCommandHelp(cli: Cli, command: Command, name: string, showHidden = 
   }
 
   return lines.join('\n')
+}
+
+function formatUsageLine(
+  displayName: string,
+  hasOptions: boolean,
+  hasSubcommands: boolean,
+  args: { name: string; required: boolean; variadic: boolean }[],
+): string {
+  const usageParts: string[] = []
+  if (displayName) usageParts.push(kleur.bold().cyan(displayName))
+  if (hasOptions) usageParts.push(kleur.cyan('[OPTIONS]'))
+  if (hasSubcommands) usageParts.push(kleur.cyan('[COMMAND]'))
+  usageParts.push(...args.map(formatArg))
+  return kleur.bold().green('Usage:') + ' ' + usageParts.join(' ')
+}
+
+function formatColumns(items: { label: string; description?: string }[]): string[] {
+  if (!items.length) return []
+  const maxLen = Math.max(...items.map(item => item.label.length))
+  return items.map(({ label, description }) => {
+    const pad = ' '.repeat(Math.max(2, maxLen - label.length + 4))
+    const desc = description ? pad + description : ''
+    return '  ' + kleur.bold().cyan(label) + desc
+  })
 }
 
 function formatArg(arg: { name: string; required: boolean; variadic: boolean }): string {

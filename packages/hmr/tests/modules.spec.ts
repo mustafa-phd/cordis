@@ -41,9 +41,9 @@ describe('ModuleCaches', () => {
     await importModule(esm, import.meta.url)
     createRequire(import.meta.url)(fileURLToPath(cjs))
     expect(modules.urls()).to.include(esm).and.include(cjs)
-    expect(modules.has(esm)).to.be.true
-    expect(modules.has(cjs)).to.be.true
-    expect(modules.has(fixture('list-unloaded.mjs', ''))).to.be.false
+    expect(modules.has(esm)).toBe(true)
+    expect(modules.has(cjs)).toBe(true)
+    expect(modules.has(fixture('list-unloaded.mjs', ''))).toBe(false)
   })
 
   it('reports static imports and CommonJS children as edges', async () => {
@@ -62,8 +62,8 @@ describe('ModuleCaches', () => {
     await importModule(ok, import.meta.url)
     await expect(importModule(broken, import.meta.url)).rejects.toThrow('broken')
     expect(modules.namespace(ok)).to.have.property('value', 1)
-    expect(modules.namespace(broken)).to.be.undefined
-    expect(modules.namespace(fixture('namespace-unloaded.mjs', ''))).to.be.undefined
+    expect(modules.namespace(broken)).toBeUndefined()
+    expect(modules.namespace(fixture('namespace-unloaded.mjs', ''))).toBeUndefined()
   })
 
   it('does not read the namespace of a module that is instantiated but not evaluated', async () => {
@@ -72,7 +72,7 @@ describe('ModuleCaches', () => {
     const skipped = fixture('namespace-skipped.mjs', `export { value } from './namespace-skipped-dep.mjs'`)
     const root = fixture('namespace-skipped-root.mjs', `import './namespace-skipped-before.mjs'\nimport './namespace-skipped.mjs'`)
     await expect(importModule(root, import.meta.url)).rejects.toThrow('before')
-    expect(modules.namespace(skipped)).to.be.undefined
+    expect(modules.namespace(skipped)).toBeUndefined()
   })
 
   it('reads the exports of a CommonJS module that has finished loading only', () => {
@@ -80,9 +80,9 @@ describe('ModuleCaches', () => {
     const url = fixture('exports.cjs', 'exports.value = 1\nglobalThis.__hmrReadExports()')
     ;(globalThis as any).__hmrReadExports = () => early = modules.exports(url)
     createRequire(import.meta.url)(fileURLToPath(url))
-    expect(early).to.be.undefined
+    expect(early).toBeUndefined()
     expect(modules.exports(url)).to.have.property('value', 1)
-    expect(modules.exports(fixture('exports-unloaded.cjs', ''))).to.be.undefined
+    expect(modules.exports(fixture('exports-unloaded.cjs', ''))).toBeUndefined()
   })
 
   it('evaluates an evicted module again on its next import', async () => {
@@ -91,8 +91,8 @@ describe('ModuleCaches', () => {
     await importModule(url, import.meta.url)
     await importModule(cjs, import.meta.url)
     modules.evict([url, cjs])
-    expect(modules.has(url)).to.be.false
-    expect(modules.has(cjs)).to.be.false
+    expect(modules.has(url)).toBe(false)
+    expect(modules.has(cjs)).toBe(false)
     await importModule(url, import.meta.url)
     await importModule(cjs, import.meta.url)
     expect(counts.evict).to.equal(2)
@@ -114,7 +114,7 @@ describe('ModuleCaches', () => {
     const backup = modules.evict([url])
     await importModule(url, import.meta.url)
     backup.restore([url])
-    expect(modules.has(url)).to.be.false
+    expect(modules.has(url)).toBe(false)
   })
 
   it('lets a module that failed to load be imported again after a sweep', async () => {

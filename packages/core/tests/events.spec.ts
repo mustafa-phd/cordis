@@ -1,5 +1,5 @@
 import { Context, EventEmitter, Events, Service } from '../src/index.ts'
-import { expect, describe, it } from 'vitest'
+import { describe, expect, it } from 'vitest'
 import { mock } from 'node:test'
 import { captureErrors, event, Filter, Session } from './utils.ts'
 
@@ -17,6 +17,7 @@ interface TickEvents {
   each(value: number): void
 }
 
+// oxlint-disable-next-line typescript/no-unsafe-declaration-merging
 class Ticker extends Service {
   items: number[] = []
   events: EventEmitter<TickEvents>
@@ -47,6 +48,7 @@ declare module '../src/index.ts' {
   }
 }
 
+// oxlint-disable-next-line typescript/no-unsafe-declaration-merging
 class Plain {
   events: EventEmitter<TickEvents>
 
@@ -144,7 +146,7 @@ describe('Events', () => {
       dispose()
       root.emit(name)
       expect(callback.mock.calls, name).to.have.length(1)
-      expect(Reflect.has(root[Context.events]['_hooks'], name), name).to.be.false
+      expect(Reflect.has(root[Context.events]['_hooks'], name), name).toBe(false)
     }
   })
 
@@ -154,9 +156,9 @@ describe('Events', () => {
     const second = root.on(event, () => {})
 
     first()
-    expect(Reflect.has(root[Context.events]['_hooks'], event)).to.be.true
+    expect(Reflect.has(root[Context.events]['_hooks'], event)).toBe(true)
     second()
-    expect(Reflect.has(root[Context.events]['_hooks'], event)).to.be.false
+    expect(Reflect.has(root[Context.events]['_hooks'], event)).toBe(false)
   })
 
   it('ctx.on()', async () => {
@@ -235,7 +237,7 @@ describe('Events', () => {
 
   it.each(['emit', 'emitAsync', 'bail', 'bailAsync'] as const)('%s skips listeners removed during dispatch', async (mode) => {
     const { root } = setup()
-    let dispose!: () => void
+    let dispose = () => {}
     root.on(event, () => { dispose() })
     const removed = mock.fn()
     dispose = root.on(event, removed)
@@ -260,8 +262,8 @@ describe('Events', () => {
 
   it('skips a listener disposed by an earlier component during dispatch', async () => {
     const { root } = setup()
-    let child!: ReturnType<Context['use']>
-    root.on(event, async () => { await child.dispose() })
+    let child: ReturnType<Context['use']> | undefined = undefined
+    root.on(event, async () => { await child!.dispose() })
     const removed = mock.fn()
     child = root.use((ctx: Context) => { ctx.on(event, removed) })
     await child
@@ -272,7 +274,7 @@ describe('Events', () => {
 
   it('cascade continues past a removed listener', () => {
     const { root } = setup()
-    let dispose!: () => void
+    let dispose = () => {}
     root.on('test/cascade', (value, next) => {
       dispose()
       return value + next()
@@ -348,7 +350,7 @@ describe('Events', () => {
     expect(error).to.be.instanceof(AggregateError)
     expect(error.message).to.equal('one or more listeners of event "custom-event" failed')
     expect(error.errors.map((e: Error) => e.message)).to.have.members(['test', 'async'])
-    expect(settled).to.be.true
+    expect(settled).toBe(true)
     dispose()
   })
 
@@ -607,8 +609,8 @@ describe('EventEmitter', () => {
       const root = new Context()
       await root.use(Ticker)
       expect(typeof root.ticker.on).to.equal('function')
-      expect('once' in root.ticker).to.be.false
-      expect('emit' in root.ticker).to.be.false
+      expect('once' in root.ticker).toBe(false)
+      expect('emit' in root.ticker).toBe(false)
     })
 
     it('rejects a method that the prototype already defines', () => {

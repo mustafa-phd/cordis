@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Context, Fiber, FiberError, FiberState, Service, UpdateSupersededError, ValidationError } from 'cordis'
 import Logger, { LoggerLevel, Message } from '@cordisjs/logger'
 import Fs from '@cordisjs/fs'
-import { Spec, SpecHost, SpecConfig, validateSpecConfig } from '../src/index.ts'
+import { Spec, SpecConfig, SpecHost, validateSpecConfig } from '../src/index.ts'
 import { getImporter, setImporter } from '../src/import.ts'
 
 describe('Spec', () => {
@@ -73,7 +73,7 @@ describe('Spec', () => {
       report(type, fiber, spec) {
         if (type === 'apply') innerFibers.set(spec, fiber)
         if (type === 'unload' && innerFibers.get(spec) === fiber) innerFibers.delete(spec)
-        return host?.report?.call(host, type, fiber, spec)
+        return host?.report?.(type, fiber, spec)
       },
     }
     return ctx.extend({ [Spec.hostKey]: recorder })[Context.components].use(Spec, config, options)
@@ -601,7 +601,7 @@ describe('Spec', () => {
 
       const { spec } = await mount(root, { name: 'a' })
       await enteredA.promise
-      const settling = spec.then()
+      const settling = spec.then(undefined)
 
       // switch to b while a is stalled: existing waiter must finish without waiting for gateA
       await spec.update({ name: 'b' })
@@ -758,7 +758,7 @@ describe('Spec', () => {
 
       // component self-disposal
       hold = true
-      void inner.dispose()
+      inner.dispose()
       await disposing.promise
       expect(innerOf(spec)).toBeUndefined()
       expect(spec.config.disabled).toBe(true)
@@ -1042,7 +1042,7 @@ describe('Spec', () => {
       expect(fiber.state).toBe(FiberState.UNLOADING)
 
       // child self-disposes while parent is paused waiting for service dependents
-      void inner.dispose()
+      inner.dispose()
       await childEntered.promise
 
       // releasing the dependent must not finish parent disposal until the child teardown finishes
@@ -1305,7 +1305,7 @@ describe('Spec', () => {
       // the outer fiber has applied, which imports `a`, but has not finished loading
       root.provide('dep', {})
       await entered.promise
-      void spec.update({ name: 'b', inject: ['dep'] })
+      spec.update({ name: 'b', inject: ['dep'] })
       gate.resolve()
       await sleep()
       await spec
@@ -1341,7 +1341,7 @@ describe('Spec', () => {
 
         let released = false
         if (action === 'loss') {
-          void Promise.resolve(disposeDep()).then(() => { released = true })
+          Promise.resolve(disposeDep()).then(() => { released = true })
         } else {
           await spec.update({ name: 'worker', disabled: { __jsExpr: 'true' }, inject: ['dep', 'other'] })
         }

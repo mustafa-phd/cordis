@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest'
+import { describe, expect, it } from 'vitest'
 import { Input, Token } from '@cordisjs/cli'
 
 describe('Input.String', () => {
@@ -8,24 +8,24 @@ describe('Input.String', () => {
       expect(input.next()).to.deep.include({ content: 'foo' })
       expect(input.next()).to.deep.include({ content: 'bar' })
       expect(input.next()).to.deep.include({ content: 'baz' })
-      expect(input.isEmpty()).to.be.true
+      expect(input.isEmpty()).toBe(true)
     })
 
     it('should handle leading whitespace', () => {
       const input = new Input.String('  foo')
       expect(input.next()).to.deep.include({ content: 'foo' })
-      expect(input.isEmpty()).to.be.true
+      expect(input.isEmpty()).toBe(true)
     })
 
     it('should handle empty string', () => {
       const input = new Input.String('')
-      expect(input.isEmpty()).to.be.true
+      expect(input.isEmpty()).toBe(true)
     })
 
     it('should handle single token', () => {
       const input = new Input.String('hello')
       expect(input.next()).to.deep.include({ content: 'hello' })
-      expect(input.isEmpty()).to.be.true
+      expect(input.isEmpty()).toBe(true)
     })
   })
 
@@ -62,7 +62,7 @@ describe('Input.String', () => {
     it('unquoted tokens should have no quotes property', () => {
       const input = new Input.String('foo')
       const token = input.next()
-      expect(token.quotes).to.be.undefined
+      expect(token.quotes).toBeUndefined()
     })
   })
 
@@ -71,7 +71,7 @@ describe('Input.String', () => {
       const input = new Input.String('foo bar baz')
       input.next() // consume 'foo'
       expect(input.drain()).to.equal('bar baz')
-      expect(input.isEmpty()).to.be.true
+      expect(input.isEmpty()).toBe(true)
     })
 
     it('should include buffered tokens in drain', () => {
@@ -98,7 +98,7 @@ describe('Input.String', () => {
       }
       expect(input.next().content).to.equal('a')
       expect(input.drain()).to.equal('b c d')
-      expect(input.isEmpty()).to.be.true
+      expect(input.isEmpty()).toBe(true)
     })
 
     it('should drain buffered tokens before remaining input in original order', () => {
@@ -108,7 +108,7 @@ describe('Input.String', () => {
       input.unshift(b)
       input.unshift(a)
       expect(input.drain()).to.equal('a b c d')
-      expect(input.isEmpty()).to.be.true
+      expect(input.isEmpty()).toBe(true)
     })
   })
 
@@ -127,7 +127,7 @@ describe('Input.String', () => {
       input.next() // consume 'a'
       const b = input.next()
       input.unshift(b)
-      expect(input.isEmpty()).to.be.false
+      expect(input.isEmpty()).toBe(false)
       expect(input.next().content).to.equal('b')
     })
   })
@@ -139,7 +139,7 @@ describe('Input.Argv', () => {
     expect(input.next()).to.deep.include({ content: 'foo' })
     expect(input.next()).to.deep.include({ content: 'bar' })
     expect(input.next()).to.deep.include({ content: 'baz' })
-    expect(input.isEmpty()).to.be.true
+    expect(input.isEmpty()).toBe(true)
   })
 
   it('should drain remaining args', () => {
@@ -150,7 +150,7 @@ describe('Input.Argv', () => {
 
   it('should handle empty argv', () => {
     const input = new Input.Argv([])
-    expect(input.isEmpty()).to.be.true
+    expect(input.isEmpty()).toBe(true)
   })
 
   it('should support unshift', () => {
@@ -169,7 +169,7 @@ describe('Input.Argv', () => {
     }
     expect(input.next().content).to.equal('cmd')
     expect(input.drain()).to.equal('hello world')
-    expect(input.isEmpty()).to.be.true
+    expect(input.isEmpty()).toBe(true)
   })
 
   it('should drain buffered tokens before remaining argv tokens in original order', () => {
@@ -179,6 +179,6 @@ describe('Input.Argv', () => {
     input.unshift(b)
     input.unshift(a)
     expect(input.drain()).to.equal('a b c d')
-    expect(input.isEmpty()).to.be.true
+    expect(input.isEmpty()).toBe(true)
   })
 })

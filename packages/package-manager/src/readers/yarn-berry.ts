@@ -3,8 +3,8 @@ import { join, relative, resolve } from 'node:path'
 import { deserialize } from 'node:v8'
 import { gunzipSync } from 'node:zlib'
 import { parse } from 'yaml'
-import { createLocator, createManifestReader, readText, realpath } from '../files.ts'
-import { createIsolatedState, InstallState, splitName, Target } from '../state.ts'
+import { createLocator, createManifestReader, mapConcurrent, readText, realpath } from '../files.ts'
+import { createIsolatedState, InstallState, PackageState, splitName, Target } from '../state.ts'
 
 /**
  * The versions of yarn whose pnpm linker is supported, `[min, max)`. Yarn
@@ -29,6 +29,7 @@ export async function readYarnBerryHoistedState(root: string): Promise<InstallSt
   const data: Record<string, NodeModulesStateEntry> = parse(text) ?? {}
   const locate = await createLocator(root)
   const { readName } = createManifestReader()
+  const entries: { location: string, ident: string, version: string | undefined, locator: string, local: boolean }[] = []
   for (const [locator, entry] of Object.entries(data)) {
     if (locator === '__metadata') continue
     const [ident, raw] = splitName(locator)
@@ -39,10 +40,19 @@ export async function readYarnBerryHoistedState(root: string): Promise<InstallSt
     for (const location of entry?.locations ?? []) {
       // the root workspace
       if (!location) continue
-      // the ident of a local package is that of its dependency, which may be an alias
-      const name = local ? await readName(resolve(root, location)) ?? ident : ident
-      state.set(location, { name, version, resolution: locator, local, realpath: await locate(location, local) })
+      entries.push({ location, ident, version, locator, local })
     }
+  }
+  const resolved = await mapConcurrent(entries, async ({ location, ident, version, locator, local }): Promise<[string, PackageState]> => {
+    // the ident of a local package is that of its dependency, which may be an alias
+    const [name, realpath] = await Promise.all([
+      local ? readName(resolve(root, location)) : undefined,
+      locate(location, local),
+    ])
+    return [location, { name: name ?? ident, version, resolution: locator, local, realpath }]
+  })
+  for (const [location, pkg] of resolved) {
+    state.set(location, pkg)
   }
   return state
 }
@@ -187,18 +197,19 @@ export async function readYarnBerryIsolatedState(root: string, installStatePath:
     return join((await getTarget(pkg)).realpath, relative(locationOf(pkg), dependenciesLocation))
   }
 
-  const tasks: Promise<void>[] = []
-  const addLink = (location: string, pkg: YarnPackage) => {
-    tasks.push(getTarget(pkg).then(target => add(location, target)))
-  }
-
+  const accessible: { pkg: YarnPackage, dependenciesLocation: string }[] = []
   for (const locatorHash of data.accessibleLocators ?? []) {
     const pkg = packages.get(locatorHash)
     const location = paths.get(locatorHash)
     if (!pkg || !location?.dependenciesLocation) continue
     // the dependencies of a workspace are linked from the workspace itself
     if (pkg.reference.startsWith('virtual:') && isWorkspace(pkg)) continue
-    const folder = await getDependenciesFolder(pkg, fromPortablePath(location.dependenciesLocation))
+    accessible.push({ pkg, dependenciesLocation: fromPortablePath(location.dependenciesLocation) })
+  }
+
+  const resolved = await mapConcurrent(accessible, async ({ pkg, dependenciesLocation }) => {
+    const folder = await getDependenciesFolder(pkg, dependenciesLocation)
+    const entries: [string | undefined, Promise<Target>][] = []
     let linksItself = false
     for (const descriptor of pkg.dependencies.values()) {
       let dependency = packages.get(resolutions.get(descriptor.descriptorHash)!)
@@ -209,18 +220,27 @@ export async function readYarnBerryIsolatedState(root: string, installStatePath:
       }
       if (!dependency || !paths.has(dependency.locatorHash)) continue
       if (descriptor.identHash === pkg.identHash) linksItself = true
-      addLink(join(folder, stringifyIdent(descriptor)), dependency)
+      entries.push([join(folder, stringifyIdent(descriptor)), getTarget(dependency)])
     }
-    if (isWorkspace(pkg)) continue
-    if (linksStoreEntries) {
-      // a package in the store is linked into its own `node_modules` folder
-      if (!linksItself) addLink(join(folder, stringifyIdent(pkg)), pkg)
-    } else if (pkg.linkType === 'HARD') {
-      // a package in the store is a `node_modules` entry itself
-      tasks.push(getTarget(pkg).then(target => add(target.realpath, target)))
+    if (!isWorkspace(pkg)) {
+      if (linksStoreEntries) {
+        // a package in the store is linked into its own `node_modules` folder
+        if (!linksItself) entries.push([join(folder, stringifyIdent(pkg)), getTarget(pkg)])
+      } else if (pkg.linkType === 'HARD') {
+        // a package in the store is a `node_modules` entry itself
+        entries.push([undefined, getTarget(pkg)])
+      }
+    }
+    return Promise.all(entries.map(async ([path, targetPromise]) => {
+      const target = await targetPromise
+      return [path ?? target.realpath, target] as const
+    }))
+  })
+
+  for (const entries of resolved) {
+    for (const [path, target] of entries) {
+      add(path, target)
     }
   }
-
-  await Promise.all(tasks)
   return state
 }

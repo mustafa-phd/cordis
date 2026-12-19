@@ -76,8 +76,8 @@ describe('Fiber: config validation', () => {
     ]
     const error = new ValidationError(issues)
     expect(error.issues).to.equal(issues)
-    expect(ValidationError.is(error)).to.be.true
-    expect(ValidationError.is(new TypeError())).to.be.false
+    expect(ValidationError.is(error)).toBe(true)
+    expect(ValidationError.is(new TypeError())).toBe(false)
     expect(error.message).to.equal('invalid config:\n  - not a number (at items.0)\n  - required')
   })
 
@@ -224,7 +224,7 @@ describe('Fiber: concurrent updates', () => {
       apply(_ctx: Context, value: number) { applied.push(value) },
     }, 0)
     expect(fiber.state).toBe(FiberState.LOADING)
-    const loading = fiber.then()
+    const loading = fiber.then(undefined)
     await fiber.update(1)
     await loading
     first.reject(new Error('obsolete'))
@@ -430,7 +430,7 @@ describe('Fiber: concurrent updates', () => {
     await started.promise
     // a restart supersedes the load that is about to fail
     fiber.restart()
-    const settled = fiber.then()
+    const settled = fiber.then(undefined)
     release.resolve()
     await settled
 
@@ -616,7 +616,7 @@ describe('Fiber: update failures and recovery', () => {
     expect(settled.mock.calls).to.have.length(0)
     // the retry is a load, so the fiber is not available yet
     expect(fiber.state).to.equal(FiberState.LOADING)
-    expect(root.get('foo')).to.be.undefined
+    expect(root.get('foo')).toBeUndefined()
 
     release.resolve()
     await task
@@ -743,7 +743,7 @@ describe('Fiber: updates and disposal', () => {
     disposing.then(() => { done = true })
     await new Promise(resolve => setTimeout(resolve, 10))
     // the update chain is part of inertia, so disposal waits for it
-    expect(done).to.be.false
+    expect(done).toBe(false)
 
     release.resolve()
     await Promise.all([updating, disposing])

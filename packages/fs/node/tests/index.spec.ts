@@ -85,7 +85,7 @@ describe('NodeFs', () => {
       const before = count()
       await ctx.std.fs.file(url('a.txt')).stream().cancel()
       // an opening left behind by the cancellation would complete meanwhile
-      await new Promise(r => setTimeout(r, 100))
+      await new Promise(resolve => setTimeout(resolve, 100))
       expect(count()).to.equal(before)
     })
 
@@ -293,7 +293,7 @@ describe('NodeFs', () => {
         symlinkSync(name + '/../dest', path(name + '-link'))
         await rejects(ctx.std.fs.file(url(name + '-link')).write('data', { atomic: true }), error)
       }
-      expect(existsSync(path('dest'))).to.be.false
+      expect(existsSync(path('dest'))).toBe(false)
     })
 
     it.skipIf(process.platform === 'win32')('writes a new read-only file atomically, with explicit or default permissions', async () => {
@@ -426,7 +426,7 @@ describe('NodeFs', () => {
       await rejects(provider.copy(url('src'), url('link'), { exclusive: true }), 'AlreadyExists')
       await rejects(provider.write(url('link'), new Blob(['data']).stream(), { exclusive: true, atomic: false }), 'AlreadyExists')
       expect(await ctx.std.fs.readlink(url('link'))).to.equal('missing')
-      expect(existsSync(path('missing'))).to.be.false
+      expect(existsSync(path('missing'))).toBe(false)
     })
 
     // `a/` and `b/` are two mounts of the same disk, between which a copy is a read and a write
@@ -464,9 +464,9 @@ describe('NodeFs', () => {
       symlinkSync('missing/', path('slash'))
       await ctx.std.fs.copy(url('a.txt'), url('link'), { exclusive: true })
       expect(readFileSync(path('real/created.txt'), 'utf8')).to.equal('foo')
-      expect(existsSync(path('created.txt'))).to.be.false
+      expect(existsSync(path('created.txt'))).toBe(false)
       expect(await ctx.std.fs.copy(url('a.txt'), url('slash'), { exclusive: true }).catch(error => error)).to.be.instanceOf(FsError)
-      expect(existsSync(path('missing'))).to.be.false
+      expect(existsSync(path('missing'))).toBe(false)
     })
 
     // as above
@@ -510,7 +510,7 @@ describe('NodeFs', () => {
       writeFileSync(path('a.txt'), '')
       await rejects(ctx.std.fs.file('file://host/a.txt').text(), 'InvalidPath')
       await rejects(ctx.std.fs.rename(url('a.txt'), 'file://host/b.txt'), 'InvalidPath')
-      expect(existsSync(path('a.txt'))).to.be.true
+      expect(existsSync(path('a.txt'))).toBe(true)
       expect(() => ctx.std.fs.watch('file://host/a.txt')).to.throw(FsError).with.property('code', 'InvalidPath')
     })
   })
@@ -523,8 +523,9 @@ describe('NodeFs', () => {
       writeFileSync(Buffer.concat([Buffer.from(fixture), Buffer.from(sep), name]), 'secret')
       let error: unknown
       try {
-        for await (const entry of ctx.std.fs.dir(pathToFileURL(fixture)).list()) {
-          void entry
+        const list = ctx.std.fs.dir(pathToFileURL(fixture)).list()[Symbol.asyncIterator]()
+        while (!(await list.next()).done) {
+          // drain until invalid UTF-8 entry fails
         }
       } catch (reason) {
         error = reason

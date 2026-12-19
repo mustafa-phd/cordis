@@ -50,6 +50,25 @@ function collapseSlashes(path: string) {
   return path.replace(/\/{2,}/g, '/')
 }
 
+// normalizes a mounted route prefix to '' or a single-leading-slash path without trailing slashes
+function normalizeRoutePrefix(prefix: string) {
+  const collapsed = collapseSlashes(prefix).replace(/\/+$/, '')
+  if (!collapsed) return ''
+  return collapsed.startsWith('/') ? collapsed : '/' + collapsed
+}
+
+// builds a root-relative directory redirect Location from a route prefix and an already-encoded relative path
+function buildRedirectLocation(prefix: string, relativePathname: string) {
+  const normalizedPrefix = normalizeRoutePrefix(prefix)
+  const normalizedRelative = collapseSlashes(relativePathname).replace(/^\/+/, '').replace(/\/+$/, '')
+  const raw = normalizedRelative ? `${normalizedPrefix}/${normalizedRelative}/` : `${normalizedPrefix}/`
+  const location = collapseSlashes(raw.replace(/\\/g, '%5C')).replace(/^\/+/, '/')
+  if (!location.startsWith('/') || location.startsWith('//') || location.startsWith('/\\')) {
+    return '/'
+  }
+  return location
+}
+
 // The status of a location that cannot be served. A location that is excluded
 // or that names no readable file has no error.
 function getStatus(error?: FsError): [status: number, statusText: string] {
@@ -65,6 +84,137 @@ function getStatus(error?: FsError): [status: number, statusText: string] {
     default:
       return [500, 'Internal Server Error']
   }
+}
+
+// Maximum bytes buffered while probing MIME type from the first open stream.
+const MAX_PROBE_BYTES = 1024 * 1024
+
+interface StreamProbeResult {
+  mime?: string
+  buffered: (Uint8Array | undefined)[]
+  eof: boolean
+  hasError: boolean
+  error?: unknown
+}
+
+// Sniffs the MIME type from an already-opened stream reader without opening a
+// second file stream. Pulled chunks are buffered up to `maxProbeBytes` for
+// replay into the HTTP response body, and `reader` is intentionally kept open.
+async function probeStreamMime(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  firstChunk: Uint8Array,
+  maxProbeBytes = MAX_PROBE_BYTES,
+): Promise<StreamProbeResult> {
+  const buffered: (Uint8Array | undefined)[] = [firstChunk]
+  let bufferedBytes = firstChunk.byteLength
+  let eof = false
+  let hasError = false
+  let streamError: unknown
+  let firstFed = false
+  let cancelled = false
+  let pendingRead: Promise<void> | undefined
+
+  const probe = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (!firstFed) {
+        firstFed = true
+        controller.enqueue(firstChunk)
+        return
+      }
+      if (bufferedBytes >= maxProbeBytes) {
+        controller.close()
+        return
+      }
+      const task = (async () => {
+        let result: ReadableStreamReadResult<Uint8Array>
+        try {
+          result = await reader.read()
+        } catch (error) {
+          hasError = true
+          streamError = error
+          if (!cancelled) controller.error(error)
+          return
+        }
+        if (result.done) {
+          eof = true
+          if (!cancelled) controller.close()
+          return
+        }
+        buffered.push(result.value)
+        bufferedBytes += result.value.byteLength
+        if (!cancelled) controller.enqueue(result.value)
+      })()
+      pendingRead = task
+      return task
+    },
+    cancel() {
+      cancelled = true
+    },
+  }, { highWaterMark: 0 })
+
+  let mime: string | undefined
+  try {
+    mime = (await fileTypeFromStream(probe))?.mime
+  } catch {
+    mime = undefined
+  } finally {
+    await pendingRead
+  }
+
+  return { mime, buffered, eof, hasError, error: streamError }
+}
+
+// Builds a response body stream that replays buffered probe chunks in order
+// before surfacing any recorded probe error, EOF, or live chunks from `reader`.
+function createReplayStream(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  probe: StreamProbeResult,
+): ReadableStream<Uint8Array> {
+  const { buffered } = probe
+  let index = 0
+  let { eof, hasError, error: streamError } = probe
+
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      if (index < buffered.length) {
+        const chunk = buffered[index]!
+        buffered[index++] = undefined
+        controller.enqueue(chunk)
+        if (index === buffered.length && eof && !hasError) {
+          controller.close()
+        }
+        return
+      }
+      if (hasError) {
+        controller.error(streamError)
+        return
+      }
+      if (eof) {
+        controller.close()
+        return
+      }
+      try {
+        const { done, value } = await reader.read()
+        if (done) {
+          eof = true
+          controller.close()
+          return
+        }
+        controller.enqueue(value)
+      } catch (error) {
+        hasError = true
+        streamError = error
+        controller.error(error)
+      }
+    },
+    cancel(reason) {
+      buffered.length = 0
+      index = 0
+      if (!eof && !hasError) {
+        return reader.cancel(reason)
+      }
+    },
+  })
 }
 
 /** Serve static files from `std:fs` over `std:server`. */
@@ -88,31 +238,50 @@ const Static = Component.define({
       if (url.href.startsWith(root.href)) return url
     }
 
-    // the canonical path of a location relative to the root, which the exclude patterns match
-    function relativePath(url: URL) {
-      return collapseSlashes(decodeURIComponent(url.pathname.slice(root.pathname.length)).replace(/^\/+/, ''))
+    // the canonical path of a location relative to `base`, which the exclude patterns match
+    function relativePath(url: URL, base = root) {
+      if (url.href + '/' === base.href) return ''
+      return collapseSlashes(decodeURIComponent(url.pathname.slice(base.pathname.length)).replace(/^\/+/, ''))
     }
 
-    // The MIME type of the content of a file. The detection reads a stream of its
-    // own, so that it may read beyond any chunk, and the reader is cancelled once
-    // the detection ends. A failed detection leaves the type to the file name.
-    async function detectType(url: URL) {
-      let reader: ReadableStreamDefaultReader<Uint8Array> | undefined
+    // whether `candidate` is `base` (with or without a trailing slash) or lies below it
+    function isWithinRoot(candidate: URL, base: URL) {
+      return candidate.href.startsWith(base.href) || candidate.href + '/' === base.href
+    }
+
+    // resolves `root` to its canonical directory URL with a trailing slash
+    async function resolveCanonicalRoot() {
+      const canonical = new URL(await ctx.std.fs.realpath(root))
+      canonical.pathname = collapseSlashes(canonical.pathname)
+      if (!canonical.pathname.endsWith('/')) canonical.pathname += '/'
+      return canonical
+    }
+
+    // Resolves `url` to its canonical location and enforces canonical root
+    // containment (and `config.exclude` when `checkExclude` is true).
+    async function resolveTarget(
+      url: URL,
+      getCanonicalRoot: () => Promise<URL>,
+      checkExclude: boolean,
+    ): Promise<URL | FsError | undefined> {
+      let canonicalRoot: URL
+      let canonical: URL
       try {
-        const source = reader = ctx.std.fs.file(url).stream().getReader()
-        const probe = new ReadableStream<Uint8Array>({
-          async pull(controller) {
-            const { done, value } = await source.read()
-            if (done) return controller.close()
-            controller.enqueue(value)
-          },
-        })
-        return (await fileTypeFromStream(probe))?.mime
-      } catch {
-        return undefined
-      } finally {
-        await reader?.cancel().catch(() => {})
+        canonicalRoot = await getCanonicalRoot()
+        canonical = new URL(await ctx.std.fs.realpath(url))
+      } catch (error) {
+        if (!(error instanceof FsError)) throw error
+        if (getStatus(error)[0] === 500) ctx.get('std:logger')?.warn(error)
+        return error
       }
+      canonical.pathname = collapseSlashes(canonical.pathname)
+      if (!isWithinRoot(canonical, canonicalRoot)) {
+        return new FsError('PermissionDenied', url, `canonical path ${canonical.href} escapes root ${canonicalRoot.href}`)
+      }
+      if (checkExclude && isExcluded(relativePath(canonical, canonicalRoot))) {
+        return undefined
+      }
+      return canonical
     }
 
     // The response of a file, or the error that prevents reading it. The status is
@@ -129,22 +298,20 @@ const Static = Component.define({
         if (getStatus(error)[0] === 500) ctx.get('std:logger')?.warn(error)
         return error
       }
-      const body = new ReadableStream<Uint8Array>({
-        start(controller) {
-          if (first.done) return controller.close()
-          controller.enqueue(first.value)
-        },
-        async pull(controller) {
-          const { done, value } = await reader.read()
-          if (done) return controller.close()
-          controller.enqueue(value)
-        },
-        cancel(reason) {
-          return reader.cancel(reason)
-        },
-      })
+      let mime: string | undefined
+      let body: ReadableStream<Uint8Array>
+      if (first.done) {
+        body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.close()
+          },
+        })
+      } else {
+        const probe = await probeStreamMime(reader, first.value)
+        mime = probe.mime
+        body = createReplayStream(reader, probe)
+      }
       const filename = decodeURIComponent(url.pathname.slice(url.pathname.lastIndexOf('/') + 1))
-      const mime = first.done ? undefined : await detectType(url)
       const headers = new Headers({
         'content-type': mime || contentType(filename) || 'application/octet-stream',
       })
@@ -159,24 +326,31 @@ const Static = Component.define({
     // A file and its alternatives with the configured extensions, which apply to
     // a missing file but not to a directory. The error is that of the file
     // itself, and absent if it is excluded.
-    async function tryFile(url: URL): Promise<Response | FsError | undefined> {
+    async function tryFile(
+      url: URL,
+      getCanonicalRoot: () => Promise<URL>,
+    ): Promise<Response | FsError | undefined> {
       let result: Response | FsError | undefined
       if (!isExcluded(relativePath(url))) {
-        result = await read(url, config.disposition)
+        const target = await resolveTarget(url, getCanonicalRoot, true)
+        result = target instanceof URL ? await read(target, config.disposition) : target
         if (result instanceof Response) return result
         if (result?.code === 'IsADirectory') return result
       }
       for (const ext of config.extensions) {
         const candidate = new URL(url.href + encodeURIComponent(ext))
         if (isExcluded(relativePath(candidate))) continue
-        const response = await read(candidate, config.disposition)
+        const target = await resolveTarget(candidate, getCanonicalRoot, true)
+        const response = target instanceof URL ? await read(target, config.disposition) : undefined
         if (response instanceof Response) return response
       }
       return result
     }
 
-    ctx.std.server.get('{/*path}', async (req, res, next) => {
+    const route = ctx.std.server.get('{/*path}', async (req, res, next) => {
       const url = locate(req.params.path?.replace(/^\/+/, '') ?? '')
+      let canonicalRootPromise: Promise<URL> | undefined
+      const getCanonicalRoot = () => (canonicalRootPromise ??= resolveCanonicalRoot())
       let status: number, statusText: string
       if (!url) {
         status = 403
@@ -185,25 +359,28 @@ const Static = Component.define({
         ;[status, statusText] = getStatus()
         for (const index of config.index) {
           const location = locate(index, url)
-          const response = location && await tryFile(location)
+          const response = location && await tryFile(location, getCanonicalRoot)
           if (response instanceof Response) return response
         }
       } else {
-        const result = await tryFile(url)
+        const result = await tryFile(url, getCanonicalRoot)
         if (result instanceof Response) return result
         ;[status, statusText] = getStatus(result)
         if (result?.code === 'IsADirectory' && config.redirect && !req.path.endsWith('/')) {
+          const location = buildRedirectLocation(route.config.path ?? '', url.pathname.slice(root.pathname.length))
           return new Response(null, {
             status: 301,
             statusText: 'Moved Permanently',
-            headers: { Location: req.path + '/' },
+            headers: { Location: location },
           })
         }
       }
       if (status === 404 && config.fallthrough) return next()
       const errorPagePath = config.errorPages[status]
       if (errorPagePath) {
-        const errorPage = await read(new URL(encodePath(errorPagePath), root))
+        const errorPageLocation = locate(errorPagePath)
+        const errorPageTarget = errorPageLocation && await resolveTarget(errorPageLocation, getCanonicalRoot, false)
+        const errorPage = errorPageTarget instanceof URL ? await read(errorPageTarget) : undefined
         if (errorPage instanceof Response) {
           return new Response(errorPage.body, {
             status,

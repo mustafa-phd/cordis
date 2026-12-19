@@ -3,7 +3,7 @@ import { LoggerService, Message } from '@cordisjs/logger'
 import { ConsoleExporter } from '@cordisjs/logger-console'
 import { ConsoleExporter as BrowserConsoleExporter } from '../src/browser.js'
 import { Time } from 'cosmokit'
-import { expect, describe, it, beforeAll, afterAll, beforeEach, afterEach, vi } from 'vitest'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 
 describe('logger-console', () => {
   let ctx: Context
