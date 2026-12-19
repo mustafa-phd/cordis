@@ -86,6 +86,12 @@ export function invalidateResolution(paths: Iterable<string>): Resolution[] {
   return resolve ? removeResolutions(resolve, list) : []
 }
 
+const ATTRIBUTE_PAIR = /"(?:[^"\\]|\\.)*""(?:[^"\\]|\\.)*"/
+const ATTRIBUTES_FORMAT = new RegExp(`^(?:${ATTRIBUTE_PAIR.source}(?:,${ATTRIBUTE_PAIR.source})*)?$`)
+const ATTRIBUTE_PAIR_MATCH = /("(?:[^"\\]|\\.)*")("(?:[^"\\]|\\.)*")/g
+const NON_BARE_SPECIFIER = /^(?:[./#]|[a-z][a-z\d+.-]*:)/i
+const NON_CANONICAL_FILE_URL = /[^A-Za-z0-9\-._!$&'()*+,;=:@/]|\/(?:\.\.?\/|\.\.?$)/
+
 /**
  * Remove the entries that a change below `paths` can affect. The resolve
  * cache maps a parent URL to an object from a serialized request to a
@@ -105,24 +111,40 @@ function removeResolutions(cache: Map<unknown, unknown>, paths: string[]) {
     if (!dirs) locations.set(location.name, dirs = new Set())
     dirs.add(location.dir)
   }
-  const affects = (parentURL: unknown, request: { specifier: string } | undefined, url: unknown) => {
-    // a result that cannot be read is removed
-    if (typeof url !== 'string' || within(roots, toPath(url))) return true
-    const parent = typeof parentURL === 'string' ? toPath(parentURL) : undefined
-    if (within(roots, parent)) return true
-    const dirs = request && locations.get(packageName(request.specifier)!)
-    return !!dirs && within(dirs, parent)
-  }
+  const rootMatcher = createRootMatcher(roots)
+  const locationMatchers = locations.size > 0
+    ? [...locations].map(([name, dirs]) => [name, createRootMatcher(dirs)] as const)
+    : undefined
   const removed: Resolution[] = []
-  for (const [parentURL, imports] of [...Map.prototype.entries.call(cache)] as [unknown, Record<string, any>][]) {
-    for (const key of Object.keys(imports)) {
-      const url: unknown = imports[key]?.url
-      const request = parseKey(key)
-      if (!affects(parentURL, request, url)) continue
+  for (const [parentURL, imports] of Map.prototype.entries.call(cache) as IterableIterator<[unknown, Record<string, any>]>) {
+    const parentIsString = typeof parentURL === 'string'
+    const parentAffected = parentIsString && rootMatcher(parentURL)
+    let activePackages: Set<string> | undefined
+    if (!parentAffected && locationMatchers && parentIsString) {
+      for (let i = 0; i < locationMatchers.length; i++) {
+        const [name, matcher] = locationMatchers[i]
+        if (matcher(parentURL)) {
+          (activePackages ??= new Set()).add(name)
+        }
+      }
+    }
+    for (const key in imports) {
+      if (!Object.hasOwn(imports, key)) continue
       const result = imports[key]
+      const url: unknown = result?.url
+      let request: ReturnType<typeof parseKey>
+      if (!parentAffected && (typeof url === 'string' && !rootMatcher(url))) {
+        if (!activePackages) continue
+        request = parseKey(key)
+        const name = request && packageName(request.specifier)
+        if (!name || !activePackages.has(name)) continue
+      }
       delete imports[key]
-      if (request && typeof url === 'string' && typeof parentURL === 'string') {
-        removed.push({ ...request, parentURL, url, key, result })
+      if (typeof url === 'string' && parentIsString) {
+        request ??= parseKey(key)
+        if (request) {
+          removed.push({ ...request, parentURL, url, key, result })
+        }
       }
     }
   }
@@ -149,13 +171,14 @@ export function restoreResolutions(resolutions: Iterable<Resolution>) {
  * are sorted pairs of JSON strings joined by commas.
  */
 function parseKey(key: string) {
-  const pair = /"(?:[^"\\]|\\.)*""(?:[^"\\]|\\.)*"/
-  const format = new RegExp(`^(?:${pair.source}(?:,${pair.source})*)?$`)
-  for (let index = key.lastIndexOf('::'); index !== -1; index = key.lastIndexOf('::', index - 1)) {
+  if (key.endsWith('::')) {
+    return { specifier: key.slice(0, -2), attributes: {} as Record<string, string> }
+  }
+  for (let index = key.lastIndexOf('::'); index !== -1; index = index > 0 ? key.lastIndexOf('::', index - 1) : -1) {
     const serialized = key.slice(index + 2)
-    if (!format.test(serialized)) continue
+    if (!ATTRIBUTES_FORMAT.test(serialized)) continue
     const attributes: Record<string, string> = {}
-    for (const [, name, value] of serialized.matchAll(/("(?:[^"\\]|\\.)*")("(?:[^"\\]|\\.)*")/g)) {
+    for (const [, name, value] of serialized.matchAll(ATTRIBUTE_PAIR_MATCH)) {
       attributes[JSON.parse(name)] = JSON.parse(value)
     }
     return { specifier: key.slice(0, index), attributes }
@@ -177,9 +200,35 @@ export function locatePackage(path: string) {
 
 /** The package name of a bare specifier. */
 function packageName(specifier: string) {
-  if (/^(?:[./#]|[a-z][a-z\d+.-]*:)/i.test(specifier)) return
+  if (NON_BARE_SPECIFIER.test(specifier)) return
   const [scope, name] = specifier.split('/', 2)
   return scope.startsWith('@') ? name && `${scope}/${name}` : scope
+}
+
+function isCanonicalFileURL(url: string) {
+  return url.startsWith('file:///')
+    && !url.endsWith('/')
+    && !NON_CANONICAL_FILE_URL.test(url)
+    && !url.includes('//', 8)
+}
+
+function createRootMatcher(roots: Set<string>) {
+  const exact = new Set<string>()
+  const prefixes: string[] = []
+  for (const root of roots) {
+    const href = pathToFileURL(root).href
+    exact.add(href)
+    prefixes.push(href.endsWith('/') ? href : `${href}/`)
+  }
+  return (url: string) => {
+    if (!url.startsWith('file:')) return false
+    if (!isCanonicalFileURL(url)) return within(roots, toPath(url))
+    if (exact.has(url)) return true
+    for (let i = 0; i < prefixes.length; i++) {
+      if (url.startsWith(prefixes[i])) return true
+    }
+    return false
+  }
 }
 
 function toPath(url: string) {
