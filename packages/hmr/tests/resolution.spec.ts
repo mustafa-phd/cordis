@@ -3,7 +3,7 @@ import { createRequire, registerHooks } from 'node:module'
 import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { describe, expect, it } from 'vitest'
-import { activate, getResolutionSupport, invalidateResolution, ModuleCaches, ModuleLoader } from '../src/runtime/index.ts'
+import { activate, invalidateResolution, ModuleCaches, ModuleLoader } from '../src/runtime/index.ts'
 import { realpathESM, useFixtures } from './utils.ts'
 
 const loader = ModuleLoader.fromInternal()!

@@ -454,15 +454,14 @@ export class ServiceRegistry {
   /** @hidden */
   mixin(source: any, mixins: readonly string[] | Dict<string>): Disposable<Promise<void>>
   mixin(source: any, mixins: readonly string[] | Dict<string>) {
-    const self = this
-    return this.ctx.fiber.effect(function* () {
+    return this.ctx.fiber.effect(function* (this: ServiceRegistry) {
       const entries = Array.isArray(mixins) ? mixins.map(key => [key, key]) : Object.entries(mixins)
       const getTarget = (ctx: Context, error: Error) => {
         // TODO enhance error message
         return ctx[source]
       }
       for (const [key, value] of entries) {
-        yield self.accessor(value, {
+        yield this.accessor(value, {
           get(receiver, error) {
             const service = getTarget(this, error)
             if (isNullable(service)) return service
@@ -478,7 +477,7 @@ export class ServiceRegistry {
           },
         })
       }
-    }, `ctx.mixin(${typeof source === 'symbol' ? source.toString() : JSON.stringify(source)})`)
+    }.bind(this), `ctx.mixin(${typeof source === 'symbol' ? source.toString() : JSON.stringify(source)})`)
   }
 
   private trace<T>(value: T) {

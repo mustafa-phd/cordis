@@ -129,31 +129,29 @@ export class Command<A extends any[] = any[], O extends {} = {}> {
       property: 'ctx',
     })
     this.description = desc
-    const self = this
-    this.dispose = ctx.effect(function* () {
+    this.dispose = ctx.effect(function* (this: Command) {
       const commands = ctx.std.cli['_commands']
-      commands.add(self)
-      yield () => commands.delete(self)
-      self._aliases[name] = {}
-      ctx.std.cli['_aliases'][name] = self
+      commands.add(this)
+      yield () => commands.delete(this)
+      this._aliases[name] = {}
+      ctx.std.cli['_aliases'][name] = this
       yield () => {
-        for (const name in self._aliases) {
+        for (const name in this._aliases) {
           delete ctx.std.cli['_aliases'][name]
         }
       }
-    })
+    }.bind(this))
   }
 
   /** Register an alias for this command with optional preset arguments and options. */
   alias(name: string, alias: CommandAlias) {
-    const self = this
-    return this.ctx.effect(function* () {
-      self._aliases[name] = alias
-      yield () => delete self._aliases[name]
+    return this.ctx.effect(function* (this: Command) {
+      this._aliases[name] = alias
+      yield () => delete this._aliases[name]
       if (name.startsWith('.')) return
-      self.ctx.std.cli['_aliases'][name] = self
-      yield () => delete self.ctx.std.cli['_aliases'][name]
-    })
+      this.ctx.std.cli['_aliases'][name] = this
+      yield () => delete this.ctx.std.cli['_aliases'][name]
+    }.bind(this))
   }
 
   /**
@@ -177,7 +175,7 @@ export class Command<A extends any[] = any[], O extends {} = {}> {
     let def = source.trimStart()
     let cap: RegExpExecArray | null
     const names: string[] = []
-    while ((cap = /^(-+)([^\s,<\[]+)[,\s]*/.exec(def))) {
+    while ((cap = /^(-+)([^\s,<[]+)[,\s]*/.exec(def))) {
       if (cap[2].length > 1 && cap[1] === '-') {
         throw new TypeError('invalid option name')
       }
@@ -206,19 +204,18 @@ export class Command<A extends any[] = any[], O extends {} = {}> {
     if (conflicts.length) {
       throw new TypeError(`duplicate option: ${conflicts.join(', ')}`)
     }
-    const self = this
-    this.ctx.effect(function* () {
-      self._optionList.add(option)
-      yield () => self._optionList.delete(option)
+    this.ctx.effect(function* (this: Command) {
+      this._optionList.add(option)
+      yield () => this._optionList.delete(option)
       for (const name of names) {
-        self._optionDict[name] = option
+        this._optionDict[name] = option
       }
       yield () => {
         for (const name of names) {
-          delete self._optionDict[name]
+          delete this._optionDict[name]
         }
       }
-    })
+    }.bind(this))
     return this
   }
 
@@ -230,12 +227,11 @@ export class Command<A extends any[] = any[], O extends {} = {}> {
     let variadic: Param | undefined
     let option: Option | undefined
     let names: string | string[]
-    let quotes: [string, string] | undefined
     const _options: Dict = Object.create(null)
 
-    const isParam = (content: string) => {
+    const isParam = (content: string, quotes?: [string, string]) => {
       return content[0] !== '-'
-        || quotes
+        || Boolean(quotes)
         || (+content) * 0 === 0 && this.config.unknownNegative !== 'option' && !this._optionDict[content.slice(1)]
     }
 
@@ -256,7 +252,7 @@ export class Command<A extends any[] = any[], O extends {} = {}> {
       // 3. numeric tokens, unless `unknownNegative` reserves negatives for options
       //    or the token matches a known option name
       let { content, quotes } = input.next()
-      if (isParam(content)) {
+      if (isParam(content, quotes)) {
         if (!param) throw new CliSyntaxError('too many arguments')
         args.push(param.parse(content))
         continue
@@ -300,7 +296,7 @@ export class Command<A extends any[] = any[], O extends {} = {}> {
           continue
         } else if (!input.isEmpty() && this.config.unknownOption === 'allow') {
           const token = input.next()
-          if (isParam(token.content)) {
+          if (isParam(token.content, token.quotes)) {
             content = token.content
             quotes = token.quotes
           } else {

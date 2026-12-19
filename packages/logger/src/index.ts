@@ -110,6 +110,7 @@ export interface LoggerOptions {
   level?: number
 }
 
+// oxlint-disable-next-line typescript/no-unsafe-declaration-merging
 export interface Logger extends LoggerOptions {}
 export interface Logger extends Record<LoggerType, LoggerMethod> {}
 

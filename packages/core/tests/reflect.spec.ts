@@ -1,8 +1,7 @@
-import { expect, describe, it } from 'vitest'
+import { describe, expect, it } from 'vitest'
 import { mock } from 'node:test'
 import { types } from 'node:util'
 import { Context, FiberState } from '../src/index.ts'
-import { captureErrors } from './utils.ts'
 
 describe('Reflect', () => {
   it('Context.is()', () => {
@@ -36,11 +35,11 @@ describe('Reflect', () => {
     root.set('foo', { bar: 1 })
 
     // foo is a service
-    expect(root.get('foo')).to.be.ok
+    expect(root.get('foo')).toBeTruthy()
     // bar is a mixin
-    expect(root.get('bar')).to.be.undefined
+    expect(root.get('bar')).toBeUndefined()
     // baz is a property
-    expect(root.extend({ baz: 1 }).get('baz')).to.be.undefined
+    expect(root.extend({ baz: 1 }).get('baz')).toBeUndefined()
 
     root.inject(['foo'], (ctx) => {
       ctx.extend({ baz: 2 }).use((ctx) => {
@@ -97,7 +96,7 @@ describe('Reflect', () => {
     root.set('foo', { bar: 1 })
     const fiber = root.inject(['foo'], () => {})
     await fiber
-    expect(fiber.ctx.foo).to.be.ok
+    expect(fiber.ctx.foo).toBeTruthy()
     await fiber.dispose()
     expect(() => fiber.ctx.foo).to.throw('cannot get required service "foo" in inactive context')
   })

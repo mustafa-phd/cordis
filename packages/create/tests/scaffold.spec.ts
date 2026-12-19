@@ -63,13 +63,13 @@ async function runCli(registry: string, args: string[] = [], options: { timeout?
       } : {}),
     })
 
-    const { stdout, stderr, code } = await new Promise<{ stdout: string; stderr: string; code: number }>((done) => {
+    const { stdout, stderr, code } = await new Promise<{ stdout: string; stderr: string; code: number }>((resolve) => {
       execFile(process.execPath, ['--import', tsx, entry, 'myapp', '--yes', ...args], {
         cwd,
         env,
       }, (error, stdout, stderr) => {
         const code = (error as any)?.code
-        done({ stdout, stderr, code: typeof code === 'number' ? code : 0 })
+        resolve({ stdout, stderr, code: typeof code === 'number' ? code : 0 })
       })
     })
     let packageJson: any
@@ -101,11 +101,11 @@ async function startRegistry(routes: Record<string, (res: ServerResponse) => voi
       res.end('not found')
     }
   })
-  await new Promise<void>((ready) => server.listen(0, '127.0.0.1', ready))
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
   const url = `http://127.0.0.1:${(server.address() as { port: number }).port}`
   onTestFinished(async () => {
     server.closeAllConnections()
-    await new Promise<void>((done) => server.close(() => done()))
+    await new Promise<void>((resolve) => server.close(() => resolve()))
   })
   return url
 }
@@ -119,11 +119,11 @@ async function archive(files: Record<string, string>) {
       await writeFile(filename, content)
     }
     const chunks: Buffer[] = []
-    await new Promise<void>((done, fail) => {
+    await new Promise<void>((resolve, reject) => {
       tar.c({ gzip: true, cwd: source }, ['package'])
         .on('data', (chunk: Buffer) => chunks.push(chunk))
-        .on('end', done)
-        .on('error', fail)
+        .on('end', resolve)
+        .on('error', reject)
     })
     return Buffer.concat(chunks)
   } finally {

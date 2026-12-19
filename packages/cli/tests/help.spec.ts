@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll } from 'vitest'
+import { beforeAll, describe, expect, it } from 'vitest'
 import { Context } from 'cordis'
 import { Cli, Input } from '@cordisjs/cli'
 
@@ -11,7 +11,7 @@ beforeAll(async () => {
 describe('cli-help', () => {
   describe('help command', () => {
     it('should register help command', () => {
-      expect(ctx.std.cli['_aliases']['help']).to.exist
+      expect(ctx.std.cli['_aliases']['help']).toBeDefined()
     })
 
     it('should list available commands', async () => {
@@ -61,7 +61,7 @@ describe('cli-help', () => {
 
       const input = new Input.String('help-cmd -h')
       const result = await ctx.std.cli.execute(input)
-      expect(actionCalled).to.be.false
+      expect(actionCalled).toBe(false)
       expect(result).to.be.a('string')
       expect(result).to.include('help-cmd')
       expect(result).to.include('<file>')

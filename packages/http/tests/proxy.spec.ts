@@ -29,39 +29,39 @@ describe('noProxy', () => {
 
   it('matches a host and its subdomains', async () => {
     for (const entry of ['example.com', '.example.com', '*.example.com']) {
-      expect(await isProxied('http://example.com/', [entry])).to.be.false
-      expect(await isProxied('http://sub.example.com/', [entry])).to.be.false
-      expect(await isProxied('http://notexample.com/', [entry])).to.be.true
+      expect(await isProxied('http://example.com/', [entry])).toBe(false)
+      expect(await isProxied('http://sub.example.com/', [entry])).toBe(false)
+      expect(await isProxied('http://notexample.com/', [entry])).toBe(true)
     }
-    expect(await isProxied('http://EXAMPLE.com/', ['example.COM'])).to.be.false
-    expect(await isProxied('http://example.com./', ['example.com'])).to.be.false
-    expect(await isProxied('http://example.com/', ['example.com.'])).to.be.false
+    expect(await isProxied('http://EXAMPLE.com/', ['example.COM'])).toBe(false)
+    expect(await isProxied('http://example.com./', ['example.com'])).toBe(false)
+    expect(await isProxied('http://example.com/', ['example.com.'])).toBe(false)
   })
 
   it('ignores an entry that is not a host with an optional port', async () => {
     for (const entry of ['example.com:443/', 'example.com/path', 'example.com\\path', 'user@example.com', 'example.com?', 'exam\nple.com', 'example.com:']) {
-      expect(await isProxied('https://example.com:8443/', [entry])).to.be.true
+      expect(await isProxied('https://example.com:8443/', [entry])).toBe(true)
     }
-    expect(await isProxied('https://example.com/', ['example.com:443/', 'example.com'])).to.be.false
+    expect(await isProxied('https://example.com/', ['example.com:443/', 'example.com'])).toBe(false)
   })
 
   it('matches a port, including the default port of the protocol', async () => {
-    expect(await isProxied('http://localhost:8080/', ['localhost:8080'])).to.be.false
-    expect(await isProxied('http://localhost/', ['localhost:8080'])).to.be.true
-    expect(await isProxied('http://localhost/', ['localhost:80'])).to.be.false
-    expect(await isProxied('https://localhost/', ['localhost:443'])).to.be.false
-    expect(await isProxied('https://localhost/', ['localhost:80'])).to.be.true
+    expect(await isProxied('http://localhost:8080/', ['localhost:8080'])).toBe(false)
+    expect(await isProxied('http://localhost/', ['localhost:8080'])).toBe(true)
+    expect(await isProxied('http://localhost/', ['localhost:80'])).toBe(false)
+    expect(await isProxied('https://localhost/', ['localhost:443'])).toBe(false)
+    expect(await isProxied('https://localhost/', ['localhost:80'])).toBe(true)
   })
 
   it('matches an IPv6 address with or without brackets', async () => {
-    expect(await isProxied('http://[::1]:8080/', ['::1'])).to.be.false
-    expect(await isProxied('http://[::1]:8080/', ['[0:0::1]'])).to.be.false
-    expect(await isProxied('http://[::1]:8080/', ['[::1]:8080'])).to.be.false
-    expect(await isProxied('http://[::1]:8080/', ['[::1]:80'])).to.be.true
+    expect(await isProxied('http://[::1]:8080/', ['::1'])).toBe(false)
+    expect(await isProxied('http://[::1]:8080/', ['[0:0::1]'])).toBe(false)
+    expect(await isProxied('http://[::1]:8080/', ['[::1]:8080'])).toBe(false)
+    expect(await isProxied('http://[::1]:8080/', ['[::1]:80'])).toBe(true)
   })
 
   it('matches every host with *', async () => {
-    expect(await isProxied('http://example.com/', ['*'])).to.be.false
+    expect(await isProxied('http://example.com/', ['*'])).toBe(false)
   })
 
   it('applies to WebSocket connections', async () => {

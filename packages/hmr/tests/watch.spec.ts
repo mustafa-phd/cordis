@@ -57,7 +57,7 @@ function change(filename: string) {
 describe('Hmr with fs', () => {
   let ctx: Context
   let fiber: Fiber | undefined
-  let specs: Fiber[] = []
+  const specs: Fiber[] = []
   // at most one HMR instance is active at a time
   let hmr: Fiber | undefined
   let reconcile: MockInstance<Hmr['reconcile']>
@@ -168,7 +168,7 @@ describe('Hmr with fs', () => {
     expect(result.settled).to.have.length(2)
     expect(ctx.bail('hmr-watch/a' as any)).to.equal('v2')
     expect(ctx.bail('hmr-watch/b' as any)).to.equal('v2')
-    await new Promise(r => setTimeout(r, 100))
+    await new Promise(resolve => setTimeout(resolve, 100))
     expect(reconcile).toHaveBeenCalledTimes(1)
   })
 
@@ -222,7 +222,7 @@ ${body}
 
     // the first batch holds while importing the component, and then fails
     let release!: () => void
-    const gate = (globalThis as any).__hmrWatchGate = { entered: false, hold: new Promise<void>(r => release = r) }
+    const gate = (globalThis as any).__hmrWatchGate = { entered: false, hold: new Promise<void>(resolve => release = resolve) }
     writeFileSync(dep, `export const value = 'v2'\n`)
     writeFileSync(path, dependent(`const gate = (globalThis as any).__hmrWatchGate
 gate.entered = true
@@ -237,7 +237,7 @@ export const apply = 'not a function'`))
     writeFileSync(path, valid)
     const second = nextReload(1)
     change(path)
-    await new Promise(r => setTimeout(r, 150))
+    await new Promise(resolve => setTimeout(resolve, 150))
     release()
 
     expect((await first).aborted).to.have.length(1)

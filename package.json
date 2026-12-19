@@ -12,7 +12,7 @@
   ],
   "license": "MIT",
   "scripts": {
-    "lint": "oxlint",
+    "lint": "oxlint --deny-warnings",
     "yakumo": "node --expose-internals --import tsx --import @cordisjs/unyaml node_modules/yakumo/lib/cli.js",
     "postinstall": "yarn yakumo postinstall",
     "build": "yarn yakumo esbuild && yarn yakumo tsc",

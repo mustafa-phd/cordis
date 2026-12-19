@@ -29,6 +29,7 @@ function encodeFormData(data: FormData) {
   return new Blob(parts, { type: `multipart/form-data; boundary=${boundary}` })
 }
 
+// oxlint-disable-next-line typescript/no-unsafe-declaration-merging
 export interface Request {
   /** Read the request body as an `ArrayBuffer`. */
   arrayBuffer(): Promise<ArrayBuffer>
@@ -127,6 +128,7 @@ export class Request {
   }
 }
 
+// oxlint-disable-next-line typescript/no-unsafe-declaration-merging
 export interface Response {
   /** Read the current response body as an `ArrayBuffer`. */
   arrayBuffer(): Promise<ArrayBuffer>

@@ -1,8 +1,8 @@
 import { Context, Fiber } from 'cordis'
 import Logger from '@cordisjs/logger'
 import {
-  closeSync, constants, mkdirSync, mkdtempSync, openSync, renameSync, rmSync,
-  symlinkSync, watch as fsWatch, writeFileSync,
+  closeSync, constants, watch as fsWatch, mkdirSync, mkdtempSync, openSync, renameSync,
+  rmSync, symlinkSync, writeFileSync,
 } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
@@ -16,21 +16,6 @@ import NodeFs from '../src/index.ts'
 const testDir = dirname(fileURLToPath(import.meta.url))
 const fixture = resolve(testDir, '__fixtures__')
 
-function waitFor(condFn: () => any, timeout = 8000, interval = 50): Promise<void> {
-  return new Promise<void>((resolve, reject) => {
-    const check = setInterval(() => {
-      if (!condFn()) return
-      clearInterval(check)
-      clearTimeout(timer)
-      resolve()
-    }, interval)
-    const timer = setTimeout(() => {
-      clearInterval(check)
-      reject(new Error('waitFor timed out'))
-    }, timeout)
-  })
-}
-
 // The OS may not deliver events until a while after the watch is set up,
 // especially for the first watch in a process, so the file is written until
 // the change is seen.
@@ -38,7 +23,7 @@ async function touch(paths: string | string[], condFn: () => any) {
   for (let i = 0; !condFn(); i++) {
     if (i >= 80) throw new Error('touch timed out')
     for (const path of [paths].flat()) writeFileSync(path, `v${i}`)
-    await new Promise(r => setTimeout(r, 100))
+    await new Promise(resolve => setTimeout(resolve, 100))
   }
 }
 
@@ -67,10 +52,11 @@ async function probeNativeWatch() {
   let started = false
   watcher.on('change', () => { started = true })
   try {
-    for (let i = 0; !started; i++) {
+    for (let i = 0; ; i++) {
+      if (started) break
       if (i >= 200) throw new Error('native watch did not start')
       writeFileSync(join(directory, `marker-${i}`), '')
-      await new Promise(r => setTimeout(r, 10))
+      await new Promise(resolve => setTimeout(resolve, 10))
     }
   } catch (error) {
     stop()
@@ -189,7 +175,7 @@ describe('Fs', () => {
         writeFileSync(path + '.tmp', value)
         renameSync(path + '.tmp', path)
       }
-      await new Promise(r => setTimeout(r, 500))
+      await new Promise(resolve => setTimeout(resolve, 500))
       seen.length = 0
 
       await touch([path, sibling], () => seen.length)
@@ -215,9 +201,9 @@ describe('Fs', () => {
       for (let i = 0; !seen.length; i++) {
         if (i >= 80) throw new Error('write timed out')
         await ctx.std.fs.file(pathToFileURL(path)).write(`v${i}`, { atomic: true })
-        await new Promise(r => setTimeout(r, 100))
+        await new Promise(resolve => setTimeout(resolve, 100))
       }
-      await new Promise(r => setTimeout(r, 200))
+      await new Promise(resolve => setTimeout(resolve, 200))
       expect([...new Set(seen)]).to.deep.equal([path])
     }, 15000)
 
@@ -233,7 +219,7 @@ describe('Fs', () => {
       await watch(ctx, claimed, (filename) => { fromFile.push(filename) })
 
       await touch([claimed, kept], () => fromDir.length && fromFile.length)
-      await new Promise(r => setTimeout(r, 200))
+      await new Promise(resolve => setTimeout(resolve, 200))
       expect([...new Set(fromDir)]).to.deep.equal([kept])
       expect([...new Set(fromFile)]).to.deep.equal([claimed])
     }, 15000)
@@ -437,7 +423,7 @@ describe('Fs', () => {
       })
 
       await vi.waitFor(() => expect(calls).to.equal(1))
-      await new Promise(r => setTimeout(r, 50))
+      await new Promise(resolve => setTimeout(resolve, 50))
       expect(calls).to.equal(1)
     })
 
@@ -465,7 +451,7 @@ describe('Fs', () => {
       watcher.on('ready', listener)
 
       await vi.waitFor(() => expect(calls).to.equal(1))
-      await new Promise(r => setTimeout(r, 50))
+      await new Promise(resolve => setTimeout(resolve, 50))
       expect(calls).to.equal(1)
     })
 
@@ -482,7 +468,7 @@ describe('Fs', () => {
       const remove = watcher.on('ready', listener)
 
       await vi.waitFor(() => expect(calls).to.equal(1))
-      await new Promise(r => setTimeout(r, 50))
+      await new Promise(resolve => setTimeout(resolve, 50))
       expect(calls).to.equal(1)
     })
 

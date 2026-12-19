@@ -1,7 +1,7 @@
 import { Context } from 'cordis'
 import { LoggerService, Message } from '@cordisjs/logger'
 import { ConsoleExporter } from '@cordisjs/logger-console'
-import { expect, describe, it, beforeAll, afterAll, beforeEach, vi } from 'vitest'
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 
 describe('logger-console', () => {
   let ctx: Context

@@ -415,11 +415,12 @@ export class Fiber<T = unknown> implements PromiseLike<T> {
    * @hidden
    */
   get name() {
-    let fiber: Fiber = this
-    do {
+    if (this.runtime?.name) return this.runtime.name
+    let fiber: Fiber = this.parent.fiber
+    while (fiber !== fiber.parent.fiber) {
       if (fiber.runtime?.name) return fiber.runtime.name
       fiber = fiber.parent.fiber
-    } while (fiber !== fiber.parent.fiber)
+    }
     return 'root'
   }
 
