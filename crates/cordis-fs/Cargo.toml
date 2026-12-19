@@ -1,0 +1,19 @@
+[package]
+name = "cordis-fs"
+description = "Trait-based virtual filesystem core, path normalization, range slicing, atomic writes, conditional versioning, and watcher routing for Cordis"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+futures-util = { workspace = true }
+postcard = { workspace = true }
+serde = { workspace = true }
+url = { version = "2", features = ["serde"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tokio = { workspace = true, features = ["time"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
