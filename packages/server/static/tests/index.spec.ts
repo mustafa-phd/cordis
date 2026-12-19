@@ -16,12 +16,13 @@ function sleep(ms = 0) {
 }
 
 function rawGet(port: number, requestPath: string) {
-  return new Promise<{ status: number; body: string }>((resolve, reject) => {
+  return new Promise<{ status: number; headers: http.IncomingHttpHeaders; body: string }>((resolve, reject) => {
     http.get({ host: '127.0.0.1', port, path: requestPath }, (res) => {
       const chunks: Buffer[] = []
       res.on('data', (chunk) => chunks.push(chunk))
       res.on('end', () => resolve({
         status: res.statusCode ?? 0,
+        headers: res.headers,
         body: Buffer.concat(chunks).toString('utf8'),
       }))
     }).on('error', reject)
@@ -177,6 +178,82 @@ describe('@cordisjs/server-static', () => {
       ({ ctx, url } = await setup({ redirect: false }))
       const res = await fetch(`${url}/sub`, { redirect: 'manual' })
       expect(res.status).to.not.equal(301)
+    })
+
+    it('should not emit a protocol-relative Location for encoded traversal requests', async () => {
+      const requestUrl = `${url}//example.invalid/..%2fsub`
+      const res = await fetch(requestUrl, { redirect: 'manual' })
+      expect(res.status).to.equal(301)
+      const loc = res.headers.get('location')
+      expect(loc).to.equal('/sub/')
+      expect(loc?.startsWith('//')).to.equal(false)
+      expect(loc?.startsWith('/\\')).to.equal(false)
+      const resolved = new URL(loc!, requestUrl)
+      expect(resolved.origin).to.equal(new URL(url).origin)
+    })
+
+    it('should not emit a protocol-relative Location for raw double-slash traversal requests', async () => {
+      const res = await rawGet(ctx.std.server.port, '//example.invalid/../sub')
+      expect(res.status).to.equal(301)
+      expect(res.headers.location).to.equal('/sub/')
+      expect(res.headers.location?.startsWith('//')).to.equal(false)
+      expect(res.headers.location?.startsWith('/\\')).to.equal(false)
+    })
+
+    it('should preserve the mounted route prefix in directory redirects', async () => {
+      await ctx.fiber.dispose()
+      const prefixedCtx = new Context()
+      await prefixedCtx.use(Fs, { baseUrl: 'memory:///' })
+      await prefixedCtx.use(MemoryFs, { files: { site } })
+      await prefixedCtx.use(Server, { host: '127.0.0.1', port: 0 })
+      await prefixedCtx.intercept('std:server', { path: '/prefix' }).use(Static, {
+        root: 'memory:///site/',
+      } as Static.Config)
+      ctx = prefixedCtx
+      url = prefixedCtx.std.server.publicUrl
+
+      const res = await fetch(`${url}/prefix/sub`, { redirect: 'manual' })
+      expect(res.status).to.equal(301)
+      expect(res.headers.get('location')).to.equal('/prefix/sub/')
+
+      const traversal = await fetch(`${url}/prefix//example.invalid/..%2fsub`, { redirect: 'manual' })
+      expect(traversal.status).to.equal(301)
+      expect(traversal.headers.get('location')).to.equal('/prefix/sub/')
+    })
+
+    it('should normalize duplicate and trailing slashes in mounted route prefixes', async () => {
+      await ctx.fiber.dispose()
+      const prefixedCtx = new Context()
+      await prefixedCtx.use(Fs, { baseUrl: 'memory:///' })
+      await prefixedCtx.use(MemoryFs, { files: { site } })
+      await prefixedCtx.use(Server, { host: '127.0.0.1', port: 0 })
+      await prefixedCtx.intercept('std:server', { path: '//prefix/' }).use(Static, {
+        root: 'memory:///site/',
+      } as Static.Config)
+      ctx = prefixedCtx
+
+      const res = await rawGet(prefixedCtx.std.server.port, '//prefix//sub')
+      expect(res.status).to.equal(301)
+      expect(res.headers.location).to.equal('/prefix/sub/')
+    })
+
+    it('should preserve percent-encoding for directory names with spaces or non-ASCII characters', async () => {
+      await ctx.fiber.dispose()
+      ;({ ctx, url } = await setup({}, {
+        files: {
+          ...site,
+          'my dir/index.html': '<h1>Space Dir</h1>\n',
+          '目录/index.html': '<h1>Unicode Dir</h1>\n',
+        },
+      }))
+
+      const spaceRes = await fetch(`${url}/my%20dir`, { redirect: 'manual' })
+      expect(spaceRes.status).to.equal(301)
+      expect(spaceRes.headers.get('location')).to.equal('/my%20dir/')
+
+      const unicodeRes = await fetch(`${url}/${encodeURIComponent('目录')}`, { redirect: 'manual' })
+      expect(unicodeRes.status).to.equal(301)
+      expect(unicodeRes.headers.get('location')).to.equal(`/${encodeURIComponent('目录')}/`)
     })
   })
 
