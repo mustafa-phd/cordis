@@ -1,15 +1,7 @@
 import { createRequire } from 'node:module'
-import { fileURLToPath, pathToFileURL } from 'node:url'
+import { pathToFileURL } from 'node:url'
 import { getModuleJobs, ModuleJob, ModuleLoader, ModuleStatus } from './internal.ts'
-
-// a builtin has no file and no dependencies to follow
-function isBuiltin(url: string) {
-  return url.startsWith('node:')
-}
-
-function toPath(url: string) {
-  if (url.startsWith('file:')) return fileURLToPath(url)
-}
+import { isBuiltin, toPath } from './utils.ts'
 
 // whether a linked job has an uninstantiated module that fails to instantiate
 function failsToInstantiate(job: ModuleJob) {

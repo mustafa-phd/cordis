@@ -2,11 +2,10 @@ import { Component, Context, Fiber, Service } from 'cordis'
 import type {} from '@cordisjs/logger'
 import type {} from '@cordisjs/fs'
 import { AsyncLocalStorage } from 'node:async_hooks'
-import { realpathSync } from 'node:fs'
 import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 import { handleError } from './error.ts'
 import {
-  activate, invalidateResolution, locatePackage, ModuleCaches, ModuleLoader, Resolution, resolveRequest, restoreResolutions,
+  activate, canonical, invalidateResolution, isBuiltin, locatePackage, ModuleCaches, ModuleLoader, Resolution, resolveRequest, restoreResolutions, toPath,
 } from './runtime/index.ts'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import z from 'schemastery'
@@ -33,11 +32,6 @@ declare module 'cordis' {
 
 // A specifier that is a URL, e.g. `file:` or `data:`.
 const scheme = /^[a-z][a-z\d+.-]*:/i
-
-// a builtin has no file and no dependencies to follow
-function isBuiltin(url: string) {
-  return url.startsWith('node:')
-}
 
 // A native addon cannot be loaded again in the same process: requiring its
 // file once more returns the library that is already loaded.
@@ -153,18 +147,6 @@ function unwrapExports(exports: any) {
   // https://esbuild.github.io/content-types/#default-interop
   if (!exports.__esModule) return exports
   return exports.default ?? exports
-}
-
-function toPath(url: string) {
-  if (url.startsWith('file:')) return fileURLToPath(url)
-}
-
-function canonical(path: string) {
-  try {
-    return realpathSync(path)
-  } catch {
-    return path
-  }
 }
 
 /** Service that watches module files and reconciles changed Cordis components in place through transactional module-cache updates. */
@@ -334,10 +316,7 @@ class Hmr extends Service {
     // process.argv[1] is undefined in REPL, node -e, and some packed binaries.
     // It may be a link, such as a bin shim, while module URLs are real paths.
     if (process.argv[1]) {
-      let main = resolve(process.argv[1])
-      try {
-        main = realpathSync(main)
-      } catch {}
+      const main = canonical(resolve(process.argv[1]))
       const mainUrl = pathToFileURL(main).href
       if (this._modules.has(mainUrl)) {
         this.hostModules = await closure([mainUrl], url => this._modules.edges(url))
