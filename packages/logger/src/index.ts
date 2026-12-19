@@ -153,6 +153,135 @@ function* expandError(value: any, visited = new Set<Error>()) {
   yield value
 }
 
+interface ExporterState {
+  success: number
+  reported?: number
+}
+
+function getState(states: WeakMap<Exporter, ExporterState>, exporter: Exporter): ExporterState {
+  let state = states.get(exporter)
+  if (!state) states.set(exporter, state = { success: 0 })
+  return state
+}
+
+function resolveExporter(
+  states: WeakMap<Exporter, ExporterState>,
+  exporter: Exporter,
+  sn: number,
+  report: boolean,
+) {
+  if (report) return
+  const state = getState(states, exporter)
+  state.success = Math.max(state.success, sn)
+}
+
+// Consecutive failures of an exporter are reported once: a later failure is reported only if the exporter
+// has delivered an ordinary message since the reported one. Messages are ordered by `sn`, not by when an
+// asynchronous export settles, and a failure that settles late is merged into the reported one.
+function rejectExporter(
+  states: WeakMap<Exporter, ExporterState>,
+  exporter: Exporter,
+  sn: number,
+  report: boolean,
+) {
+  if (report) return false
+  const state = getState(states, exporter)
+  const { success, reported } = state
+  if (reported !== undefined && !(reported < success && success < sn)) return false
+  state.reported = sn
+  return true
+}
+
+function reportError(service: LoggerService, error: any) {
+  const fiber = service['ctx'].fiber
+  for (const value of expandError(error)) {
+    dispatch(service, 'error', LoggerLevel.ERROR, [value], true, 'logger', undefined, undefined, fiber)
+  }
+}
+
+// Deliver a message to every exporter. A failure of one exporter does not affect the others,
+// and is reported after the message has been delivered to all exporters. A failed report is dropped.
+function dispatch(
+  service: LoggerService,
+  type: LoggerType,
+  level: number,
+  args: any[],
+  report: boolean,
+  name: string,
+  loggerLevel: number | undefined,
+  meta: Partial<Message> | undefined,
+  fiber: Fiber | undefined,
+) {
+  const states = service._states
+  let sn: number | undefined
+  let ts: number | undefined
+  let fiberRef: WeakRef<Fiber> | undefined
+  let errors: any[] | undefined
+
+  for (const exporter of service['exporters'].values()) {
+    try {
+      const levels = exporter.levels
+      const targetLevel = levels?.[name] ?? levels?.default ?? loggerLevel ?? LoggerLevel.INFO
+      if (targetLevel < level) continue
+      if (sn === undefined) {
+        sn = ++service._snMessage
+        ts = Date.now()
+        if (fiber && !meta?.fiber) fiberRef = new WeakRef(fiber)
+      }
+      const message: Message = meta
+        ? { sn, ts: ts!, type, level, name, ...(fiberRef ? { fiber: fiberRef } : undefined), ...meta, args }
+        : fiberRef
+          ? { sn, ts: ts!, type, level, name, fiber: fiberRef, args }
+          : { sn, ts: ts!, type, level, name, args }
+      const result: unknown = exporter.export(message)
+      // a non-thenable object also settles asynchronously, which is harmless since messages are ordered by `sn`
+      if (isObject(result)) {
+        const messageSn = sn
+        Promise.resolve(result).then(
+          () => resolveExporter(states, exporter, messageSn, report),
+          (error) => {
+            if (rejectExporter(states, exporter, messageSn, report)) reportError(service, error)
+          },
+        )
+      } else {
+        resolveExporter(states, exporter, sn, report)
+      }
+    } catch (error) {
+      if (sn === undefined) {
+        sn = ++service._snMessage
+        ts = Date.now()
+        if (fiber && !meta?.fiber) fiberRef = new WeakRef(fiber)
+      }
+      if (rejectExporter(states, exporter, sn, report)) {
+        (errors ??= []).push(error)
+      }
+    }
+  }
+  if (errors) {
+    for (const error of errors) reportError(service, error)
+  }
+}
+
+function log(
+  service: LoggerService,
+  type: LoggerType,
+  level: number,
+  args: any[],
+  name: string,
+  loggerLevel: number | undefined,
+  meta: Partial<Message> | undefined,
+  fiber: Fiber | undefined,
+) {
+  // `expandError()` decides whether a single object is an error, since the check itself may throw
+  if (args.length === 1 && isObject(args[0])) {
+    for (const value of expandError(args[0])) {
+      dispatch(service, type, level, [value], false, name, loggerLevel, meta, fiber)
+    }
+  } else {
+    dispatch(service, type, level, args, false, name, loggerLevel, meta, fiber)
+  }
+}
+
 /** Named logging facade exposing `error`, `warn`, `info` and `debug` methods. */
 export class Logger {
   /**
@@ -221,82 +350,29 @@ export class Logger {
     }).join('\n')
   }
 
+  private _fiber?: Fiber
+
   constructor(options: LoggerOptions, private service: LoggerService) {
-    Object.assign(this, options)
-    this.error = this._method('error', LoggerLevel.ERROR)
-    this.info = this._method('info', LoggerLevel.INFO)
-    this.warn = this._method('warn', LoggerLevel.WARN)
-    this.debug = this._method('debug', LoggerLevel.DEBUG)
+    this.service = (service as any)[symbols.original] ?? service
+    this.name = options.name
+    this.meta = options.meta
+    this.level = options.level
   }
 
-  private _method(type: LoggerType, level: number): LoggerMethod {
-    return (...args: any[]) => {
-      // `expandError()` decides whether a single object is an error, since the check itself may throw
-      if (args.length === 1 && isObject(args[0])) {
-        for (const value of expandError(args[0])) {
-          this._dispatch(type, level, [value], false)
-        }
-      } else {
-        this._dispatch(type, level, args, false)
-      }
-    }
+  error(...args: [format: any, ...param: any[]]) {
+    log(this.service, 'error', LoggerLevel.ERROR, args, this.name, this.level, this.meta, this._fiber)
   }
 
-  // Deliver a message to every exporter. A failure of one exporter does not affect the others,
-  // and is reported after the message has been delivered to all exporters. A failed report is dropped.
-  private _dispatch(type: LoggerType, level: number, args: any[], report: boolean) {
-    const service = this.service
-    const states = service._states
-    const sn = ++service._snMessage
-    const ts = Date.now()
-    const getState = (exporter: Exporter) => {
-      let state = states.get(exporter)
-      if (!state) states.set(exporter, state = { success: 0 })
-      return state
-    }
-    const resolve = (exporter: Exporter) => {
-      if (report) return
-      const state = getState(exporter)
-      state.success = Math.max(state.success, sn)
-    }
-    // Consecutive failures of an exporter are reported once: a later failure is reported only if the exporter
-    // has delivered an ordinary message since the reported one. Messages are ordered by `sn`, not by when an
-    // asynchronous export settles, and a failure that settles late is merged into the reported one.
-    const reject = (exporter: Exporter) => {
-      if (report) return false
-      const state = getState(exporter)
-      const { success, reported } = state
-      if (reported !== undefined && !(reported < success && success < sn)) return false
-      state.reported = sn
-      return true
-    }
-    const errors: any[] = []
-    for (const exporter of service['exporters'].values()) {
-      try {
-        const targetLevel = exporter.levels?.[this.name] ?? exporter.levels?.default ?? this.level ?? LoggerLevel.INFO
-        if (targetLevel < level) continue
-        const message: Message = { sn, ts, type, level, name: this.name, ...this.meta, args }
-        const result: unknown = exporter.export(message)
-        // a non-thenable object also settles asynchronously, which is harmless since messages are ordered by `sn`
-        if (isObject(result)) {
-          Promise.resolve(result).then(() => resolve(exporter), (error) => {
-            if (reject(exporter)) this._report(error)
-          })
-        } else {
-          resolve(exporter)
-        }
-      } catch (error) {
-        if (reject(exporter)) errors.push(error)
-      }
-    }
-    for (const error of errors) this._report(error)
+  warn(...args: [format: any, ...param: any[]]) {
+    log(this.service, 'warn', LoggerLevel.WARN, args, this.name, this.level, this.meta, this._fiber)
   }
 
-  private _report(error: any) {
-    const logger = this.service('logger')
-    for (const value of expandError(error)) {
-      logger._dispatch('error', LoggerLevel.ERROR, [value], true)
-    }
+  info(...args: [format: any, ...param: any[]]) {
+    log(this.service, 'info', LoggerLevel.INFO, args, this.name, this.level, this.meta, this._fiber)
+  }
+
+  debug(...args: [format: any, ...param: any[]]) {
+    log(this.service, 'debug', LoggerLevel.DEBUG, args, this.name, this.level, this.meta, this._fiber)
   }
 }
 
@@ -386,17 +462,29 @@ export class LoggerService extends Service<LoggerService.Intercept> {
     const fiber = (caller ?? this.ctx).fiber
     name ??= config.name
     name ??= hyphenate(fiber.name)
-    return new Logger({
+    const service: LoggerService = (this as any)[symbols.original] ?? this
+    const logger = new Logger({
       name,
       level: config.level,
-      meta: { fiber: new WeakRef(fiber) },
-    }, this)
+    }, service)
+    logger['_fiber'] = fiber
+    return logger
   }
 
   static {
-    for (const type of ['error', 'info', 'warn', 'debug'] as const) {
+    for (const [type, level] of [
+      ['error', LoggerLevel.ERROR],
+      ['info', LoggerLevel.INFO],
+      ['warn', LoggerLevel.WARN],
+      ['debug', LoggerLevel.DEBUG],
+    ] as const) {
       ;(LoggerService.prototype as any)[type] = function (this: LoggerService, ...args: any[]) {
-        return (this as any)()[type](...args)
+        const caller = (this as any)[symbols.caller] as Context | undefined
+        const config = this[Service.resolveIntercept]()
+        const fiber = (caller ?? this.ctx).fiber
+        const name = config.name ?? hyphenate(fiber.name)
+        const service: LoggerService = (this as any)[symbols.original] ?? this
+        log(service, type, level, args, name, config.level, undefined, fiber)
       }
     }
   }

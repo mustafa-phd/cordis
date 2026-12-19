@@ -85,11 +85,15 @@ describe('Hmr with fs', () => {
     reconcile.mockRestore()
   })
 
-  async function setup(config: Partial<Hmr.WatchConfig> = {}, baseUrl = new URL('.', import.meta.url).href) {
+  async function setup(
+    config: Partial<Hmr.WatchConfig> = {},
+    baseUrl = new URL('.', import.meta.url).href,
+    extra: Partial<Omit<Hmr.Config, 'watch'>> = {},
+  ) {
     ctx = new Context()
     await ctx.use(Logger)
     await ctx.use(FakeFs, { baseUrl })
-    hmr = ctx.use(Hmr, { watch: { enabled: true, debounce: 50, ...config } } as Hmr.Config)
+    hmr = ctx.use(Hmr, { watch: { enabled: true, debounce: 50, ...config }, ...extra } as Hmr.Config)
     await hmr
   }
 
@@ -356,5 +360,159 @@ export const apply = ctx => ctx.on('hmr-watch/shadow', () => value)
       writeFileSync(path, component('disk', 'v2'))
       expect(ctx.bail('hmr-watch/disk' as any)).to.equal('v2')
     }, { timeout: 5000, interval: 200 })
+  })
+
+  describe('restartOnSkip and wasm plugins', () => {
+    it('reloads JS/TS components in place without emitting hmr/restart when restartOnSkip is enabled', async () => {
+      await setup({}, undefined, { restartOnSkip: true })
+      const onRestart = vi.fn(() => true)
+      ctx.on('hmr/restart', onRestart)
+
+      const path = await load('js-no-restart.ts', component('js-no-restart', 'v1'))
+      const reloaded = nextReload()
+      writeFileSync(path, component('js-no-restart', 'v2'))
+      change(path)
+      await reloaded
+
+      expect(ctx.bail('hmr-watch/js-no-restart' as any)).to.equal('v2')
+      expect(onRestart).not.toHaveBeenCalled()
+    })
+
+    it('emits hmr/restart when a watched .wasm plugin changes and restartOnSkip is enabled', async () => {
+      const wasmDir = resolve(fixtureDir, 'plugins/wasm')
+      mkdirSync(wasmDir, { recursive: true })
+      await setup({ wasmFiles: ['__watch__/plugins/wasm'] }, undefined, {
+        restartOnSkip: [Hmr.SkipReason.WasmModule],
+      })
+      const onRestart = vi.fn(() => true)
+      ctx.on('hmr/restart', onRestart)
+
+      const wasmPlugin = resolve(wasmDir, 'plugin.wasm')
+      writeFileSync(wasmPlugin, new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]))
+
+      const reloaded = nextReload()
+      change(wasmPlugin)
+      await reloaded
+
+      await vi.waitFor(() => expect(onRestart).toHaveBeenCalledTimes(1))
+      expect(onRestart).toHaveBeenCalledWith([
+        { urls: [pathToFileURL(wasmPlugin).href], reason: Hmr.SkipReason.WasmModule },
+      ])
+
+      // further changes after a restart has been accepted do not trigger duplicate restarts
+      change(wasmPlugin)
+      await new Promise(r => setTimeout(r, 120))
+      expect(onRestart).toHaveBeenCalledTimes(1)
+    })
+
+    it('logs a direct-mode warning and keeps running when no daemon handles hmr/restart', async () => {
+      const wasmDir = resolve(fixtureDir, 'direct-wasm')
+      mkdirSync(wasmDir, { recursive: true })
+      await setup({ wasmFiles: ['__watch__/direct-wasm'] }, undefined, { restartOnSkip: true })
+      const warnings: string[] = []
+      ctx.get('std:logger')!.exporter({
+        export(message) {
+          if (message.type === 'warn') warnings.push(format(...message.args))
+        },
+      })
+
+      const wasmPlugin = resolve(wasmDir, 'direct-plugin.wasm')
+      writeFileSync(wasmPlugin, new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]))
+      const jsPath = await load('direct-js.ts', component('direct-js', 'v1'))
+
+      const first = nextReload()
+      change(wasmPlugin)
+      await first
+
+      await vi.waitFor(() => {
+        expect(warnings.some(w => w.includes('direct-plugin.wasm') && w.includes('daemon'))).to.equal(true)
+      })
+
+      // process remains alive and subsequent JS edits still hot-reload
+      const second = nextReload()
+      writeFileSync(jsPath, component('direct-js', 'v2'))
+      change(jsPath)
+      await second
+      expect(ctx.bail('hmr-watch/direct-js' as any)).to.equal('v2')
+    })
+
+    it('respects restartOnSkip filtering for HostModule vs WasmModule', async () => {
+      await setup({}, undefined, { restartOnSkip: [Hmr.SkipReason.WasmModule] })
+      const onRestart = vi.fn(() => true)
+      ctx.on('hmr/restart', onRestart)
+
+      const hostPath = await load('host-filtered.ts', component('host-filtered', 'v1'))
+      ctx.std.hmr['hostModules'].add(pathToFileURL(hostPath).href)
+
+      const reloaded = nextReload()
+      writeFileSync(hostPath, component('host-filtered', 'v2'))
+      change(hostPath)
+      await reloaded
+      await new Promise(r => setTimeout(r, 80))
+
+      expect(onRestart).not.toHaveBeenCalled()
+    })
+
+    it('emits hmr/restart for HostModule when restartOnSkip is true', async () => {
+      await setup({}, undefined, { restartOnSkip: true })
+      const onRestart = vi.fn(() => true)
+      ctx.on('hmr/restart', onRestart)
+
+      const hostPath = await load('host-restart.ts', component('host-restart', 'v1'))
+      ctx.std.hmr['hostModules'].add(pathToFileURL(hostPath).href)
+
+      const reloaded = nextReload()
+      writeFileSync(hostPath, component('host-restart', 'v2'))
+      change(hostPath)
+      await reloaded
+
+      await vi.waitFor(() => expect(onRestart).toHaveBeenCalledTimes(1))
+      expect(onRestart).toHaveBeenCalledWith([
+        { urls: [pathToFileURL(hostPath).href], reason: Hmr.SkipReason.HostModule },
+      ])
+    })
+
+    it('watches wasmFiles, ignores non-.wasm artifacts, and debounces partial .wasm writes', async () => {
+      const wasmDir = resolve(fixtureDir, 'target/wasm32-wasip2/release')
+      mkdirSync(wasmDir, { recursive: true })
+      await setup({ files: [], wasmFiles: ['__watch__/target/wasm32-wasip2/release'], debounce: 60 }, undefined, { restartOnSkip: true })
+
+      expect(FakeFs.watches.map(({ options }) => options?.filter)).to.deep.equal([['__watch__/target/wasm32-wasip2/release']])
+
+      const onRestart = vi.fn(() => true)
+      ctx.on('hmr/restart', onRestart)
+
+      // Non-.wasm build artifacts (e.g. .d / .rlib / .node) must not trigger a restart
+      const depInfo = resolve(wasmDir, 'my_plugin.d')
+      const nativeArtifact = resolve(wasmDir, 'ignored.node')
+      writeFileSync(depInfo, 'my_plugin.wasm: src/lib.rs\n')
+      writeFileSync(nativeArtifact, 'ignored')
+      const first = nextReload()
+      change(depInfo)
+      change(nativeArtifact)
+      await first
+      await new Promise(r => setTimeout(r, 100))
+      expect(onRestart).not.toHaveBeenCalled()
+
+      // Multiple rapid partial writes to a .wasm artifact coalesce into one restart
+      const wasmOut = resolve(wasmDir, 'my_plugin.wasm')
+      writeFileSync(wasmOut, 'part1')
+      const second = nextReload()
+      change(wasmOut)
+      await new Promise(r => setTimeout(r, 20))
+      writeFileSync(wasmOut, 'part1-part2')
+      change(wasmOut)
+      await new Promise(r => setTimeout(r, 20))
+      writeFileSync(wasmOut, new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]))
+      change(wasmOut)
+      await second
+
+      await vi.waitFor(() => expect(onRestart).toHaveBeenCalledTimes(1))
+      expect(onRestart).toHaveBeenCalledWith([
+        { urls: [pathToFileURL(wasmOut).href], reason: Hmr.SkipReason.WasmModule },
+      ])
+      await new Promise(r => setTimeout(r, 120))
+      expect(onRestart).toHaveBeenCalledTimes(1)
+    })
   })
 })

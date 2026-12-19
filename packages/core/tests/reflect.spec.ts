@@ -1,7 +1,7 @@
 import { expect, describe, it } from 'vitest'
 import { mock } from 'node:test'
 import { types } from 'node:util'
-import { Context, FiberState } from '../src/index.ts'
+import { Context, FiberState, Service, symbols } from '../src/index.ts'
 import { captureErrors } from './utils.ts'
 
 describe('Reflect', () => {
@@ -119,5 +119,198 @@ describe('Reflect', () => {
     expect(apply.mock.calls.map(call => call.arguments[1].id)).to.deep.equal([1])
     expect(fiber2.state).to.equal(FiberState.DISPOSED)
     await root.fiber.dispose()
+  })
+
+  it('reuses cached proxies on warm calls while preserving get hooks and stack frames', async () => {
+    class Foo extends Service {
+      constructor(ctx: Context) {
+        super(ctx, 'foo')
+      }
+
+      ping(n: number) {
+        return n + 1
+      }
+    }
+
+    function countProxies(fn: () => void) {
+      const OrigProxy = globalThis.Proxy
+      let count = 0
+      globalThis.Proxy = new OrigProxy(OrigProxy, {
+        construct(target, args, newTarget) {
+          count++
+          return Reflect.construct(target, args, newTarget)
+        },
+      })
+      try {
+        fn()
+      } finally {
+        globalThis.Proxy = OrigProxy
+      }
+      return count
+    }
+
+    function readBar(ctx: Context) {
+      return ctx.bar
+    }
+
+    const root = new Context()
+    await root.use(Foo)
+
+    let childCtx!: Context
+    const fiber = root.inject(['foo'], (ctx) => {
+      childCtx = ctx
+    })
+    await fiber
+
+    // warm caches
+    expect(childCtx.foo.ping(0)).to.equal(1)
+    expect(root.foo.ping(0)).to.equal(1)
+
+    let value: any
+    expect(countProxies(() => {
+      value = childCtx.foo
+    })).to.equal(0)
+    expect(value).to.be.instanceof(Foo)
+
+    let pingResult: number
+    expect(countProxies(() => {
+      pingResult = childCtx.foo.ping(1)
+    })).to.equal(0)
+    expect(pingResult!).to.equal(2)
+
+    let rootValue: any
+    expect(countProxies(() => {
+      rootValue = root.foo
+    })).to.equal(0)
+    expect(rootValue).to.be.instanceof(Foo)
+
+    // get interceptor still runs when registered
+    const calls: string[] = []
+    const dispose = root[Context.services].on('get', (ctx, name, error, next) => {
+      calls.push(name)
+      if (name === 'intercepted') return 'ok'
+      return next()
+    })
+    expect(childCtx['intercepted']).to.equal('ok')
+    expect(childCtx.foo.ping(2)).to.equal(3)
+    expect(calls).to.deep.equal(['intercepted', 'foo'])
+    dispose()
+
+    // after disposing the hook, warm calls return to 0 proxy allocations
+    expect(countProxies(() => {
+      pingResult = childCtx.foo.ping(3)
+    })).to.equal(0)
+    expect(pingResult!).to.equal(4)
+
+    // failed access still throws a native Error with caller stack frame
+    let caught: Error | undefined
+    try {
+      readBar(childCtx)
+    } catch (error) {
+      caught = error as Error
+    }
+    expect(types.isNativeError(caught)).to.equal(true)
+    expect(caught!.message).to.equal('cannot get property "bar" without inject')
+    expect(caught!.stack!.split('\n')[1]).to.match(/^\s+at readBar /)
+
+    // disposing fiber still invalidates access
+    await fiber.dispose()
+    expect(() => fiber.ctx.foo).to.throw('cannot get required service "foo" in inactive context')
+  })
+
+  it('invalidates cached shadow when service.ctx changes', async () => {
+    class Foo extends Service {
+      constructor(ctx: Context) {
+        super(ctx, 'foo')
+      }
+
+      getShadow() {
+        return this.ctx[symbols.shadow] as Context
+      }
+    }
+
+    const root = new Context()
+    let rawFoo!: Foo
+    await root.use((ctx) => {
+      rawFoo = new Foo(ctx)
+    })
+
+    let childCtx!: Context
+    await root.inject(['foo'], (ctx) => {
+      childCtx = ctx
+    })
+
+    const initialShadow = childCtx.foo.getShadow()
+    expect(initialShadow).to.equal((rawFoo as any).ctx)
+
+    const replacementCtx = root.extend({ marker: 'replaced' })
+    ;(rawFoo as any).ctx = replacementCtx
+    expect(childCtx.foo.getShadow()).to.equal(replacementCtx)
+  })
+
+  it('preserves Service[Service.extend] and late-registered associate properties', async () => {
+    class Foo extends Service {
+      tag = 'base'
+
+      constructor(ctx: Context) {
+        super(ctx, 'foo')
+      }
+
+      derive(tag: string) {
+        return this[Service.extend]({ tag })
+      }
+
+      inspect() {
+        return {
+          tag: this.tag,
+          caller: (this as any)[symbols.caller] as Context,
+        }
+      }
+    }
+
+    class FooBar extends Service {
+      constructor(ctx: Context) {
+        super(ctx, 'foo:bar')
+      }
+
+      hello() {
+        return 'late-bar'
+      }
+    }
+
+    const root = new Context()
+    await root.use(Foo)
+
+    let childCtx!: Context
+    await root.inject(['foo'], (ctx) => {
+      childCtx = ctx
+    })
+
+    // warm cache before Service.extend and before foo:bar exists
+    expect(childCtx.foo.inspect().tag).to.equal('base')
+    expect(childCtx.foo.bar).to.be.undefined
+    expect(root.foo.bar).to.be.undefined
+
+    // Service[Service.extend] returns a distinct extended instance
+    const derived = childCtx.foo.derive('derived')
+    expect(derived.inspect().tag).to.equal('derived')
+    expect(childCtx.foo.inspect().tag).to.equal('base')
+
+    // register foo:bar after first access to foo
+    await root.use(FooBar)
+    expect(root.foo.bar.hello()).to.equal('late-bar')
+    expect(() => childCtx.foo.bar).to.throw('cannot get property "foo:bar" without inject')
+  })
+
+  it('handles special property checks accurately', async () => {
+    const root = new Context()
+    await root.use((ctx) => {
+      for (const prop of ['0', '42', '-1', 'NaN', '_private', 'prototype', 'then']) {
+        expect(() => ctx[prop], prop).to.not.throw()
+      }
+      for (const prop of ['1a', '-', 'NaNx', 'bar', '']) {
+        expect(() => ctx[prop], prop).to.throw(`cannot get property "${prop}" without inject`)
+      }
+    })
   })
 })

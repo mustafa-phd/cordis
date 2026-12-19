@@ -588,4 +588,105 @@ describe('@cordisjs/server-proxy', () => {
       expect(await res.text()).to.equal('')
     })
   })
+
+  describe('error handling', () => {
+    let scoped: Context | undefined
+
+    afterEach(async () => {
+      await scoped?.fiber.dispose()
+      scoped = undefined
+    })
+
+    function upgradeRequest(baseUrl: string, path: string): Promise<{ statusCode: number; body: string }> {
+      const { hostname, port } = new URL(baseUrl)
+      return new Promise((resolve, reject) => {
+        const req = http.request({
+          hostname,
+          port,
+          path,
+          headers: {
+            connection: 'Upgrade',
+            upgrade: 'websocket',
+            'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==',
+            'sec-websocket-version': '13',
+          },
+        })
+        req.on('response', (res) => {
+          const chunks: Buffer[] = []
+          res.on('data', (chunk) => chunks.push(Buffer.from(chunk)))
+          res.on('end', () => resolve({
+            statusCode: res.statusCode!,
+            body: Buffer.concat(chunks).toString('utf8'),
+          }))
+        })
+        req.on('upgrade', (_res, socket) => {
+          socket.destroy()
+          resolve({ statusCode: 101, body: '' })
+        })
+        req.on('error', reject)
+        req.end()
+      })
+    }
+
+    it('returns 504 Gateway Timeout when HTTP upstream times out', async () => {
+      upstream.std.server.get('/slow', async () => {
+        await sleep(300)
+        return new Response('late')
+      })
+      await sleep()
+
+      scoped = new Context().intercept('std:logger', { level: 3 })
+      await scoped.use(Logger)
+      await scoped.use(LoggerConsole)
+      await scoped.use(Server, { host: '127.0.0.1', port: 0 })
+      await scoped.use(HTTP, { timeout: 50 })
+      await scoped.use(Proxy, { target: upstreamUrl + '/' })
+
+      const res = await fetch(`${scoped.std.server.publicUrl}/slow`)
+      expect(res.status).to.equal(504)
+      const body = await res.text()
+      expect(body).to.equal('')
+      expect(body).not.to.include(upstreamUrl)
+    })
+
+    it('returns 502 Bad Gateway when HTTP upstream is unreachable', async () => {
+      const dead = new Context()
+      await dead.use(Server, { host: '127.0.0.1', port: 0 })
+      const deadUrl = dead.std.server.publicUrl
+      await dead.fiber.dispose()
+      await sleep()
+
+      scoped = new Context().intercept('std:logger', { level: 3 })
+      await scoped.use(Logger)
+      await scoped.use(LoggerConsole)
+      await scoped.use(Server, { host: '127.0.0.1', port: 0 })
+      await scoped.use(HTTP)
+      await scoped.use(Proxy, { target: deadUrl + '/' })
+
+      const res = await fetch(`${scoped.std.server.publicUrl}/unreachable`)
+      expect(res.status).to.equal(502)
+      const body = await res.text()
+      expect(body).to.equal('')
+      expect(body).not.to.include(deadUrl)
+    })
+
+    it('returns 400 Bad Request for invalid WebSocket targets', async () => {
+      scoped = new Context().intercept('std:logger', { level: 3 })
+      await scoped.use(Logger)
+      await scoped.use(LoggerConsole)
+      await scoped.use(Server, { host: '127.0.0.1', port: 0 })
+      await scoped.use(HTTP)
+      await scoped.use(Proxy, { target: '' })
+
+      const res = await upgradeRequest(scoped.std.server.publicUrl, '/not-a-url')
+      expect(res.statusCode).to.equal(400)
+    })
+
+    it('returns 502 Bad Gateway when WebSocket upstream handshake fails', async () => {
+      const res = await upgradeRequest(proxyUrl, '/missing-ws-endpoint')
+      expect(res.statusCode).to.equal(502)
+      expect(res.body).to.equal('')
+      expect(res.body).not.to.include(upstreamUrl)
+    })
+  })
 })

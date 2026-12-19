@@ -1,6 +1,8 @@
 import { Dict } from 'cosmokit'
 import { isRawValue, SpecConfig } from '@cordisjs/spec'
-import { applyChanges, detach, flatten, Journal, members } from './journal.ts'
+import {
+  applyChanges, detach, FlatEntry, flatten, indexSubtree, Journal, members, place, unindexList,
+} from './journal.ts'
 
 export interface PatchOptions {
   /** The id of the target entry. */
@@ -160,6 +162,47 @@ export function applyPatches(data: SpecConfig[], patches: PatchOptions[], warn: 
   return { data, index: new PatchIndex(owners, keys) }
 }
 
+function buildEmbeddedIndexes(patches: PatchOptions[]) {
+  const indexes = new Map<SpecConfig[], Map<string, FlatEntry>>()
+  for (const patch of patches) {
+    if (Array.isArray(patch.insert)) {
+      indexes.set(patch.insert, flatten(patch.insert))
+    }
+    if (isRawValue(patch.config) && Array.isArray(patch.config.__rawValue)) {
+      indexes.set(patch.config.__rawValue as SpecConfig[], flatten(patch.config.__rawValue as SpecConfig[]))
+    }
+  }
+  return indexes
+}
+
+function collectPatchReferencedIds(
+  patches: PatchOptions[],
+  embeddedIndexes: Map<SpecConfig[], Map<string, FlatEntry>>,
+) {
+  const ids = new Set<string>()
+  for (const patch of patches) {
+    if (patch.id) ids.add(patch.id)
+  }
+  for (const flat of embeddedIndexes.values()) {
+    for (const id of flat.keys()) ids.add(id)
+  }
+  return ids
+}
+
+function subtreeTouches(options: SpecConfig | undefined, ids: Set<string>): boolean {
+  if (!options) return false
+  if (options.id && ids.has(options.id)) return true
+  const list = members(options)
+  return list ? listTouches(list, ids) : false
+}
+
+function listTouches(list: SpecConfig[], ids: Set<string>): boolean {
+  for (const options of list) {
+    if (subtreeTouches(options, ids)) return true
+  }
+  return false
+}
+
 /**
  * Route a journal to its owners: file-owned changes are applied to `data`,
  * patch-owned ones to `patches`. Both are mutated in place, so pass clones.
@@ -167,17 +210,26 @@ export function applyPatches(data: SpecConfig[], patches: PatchOptions[], warn: 
  */
 export function routeJournal(journal: Journal, data: SpecConfig[], patches: PatchOptions[], warn: Warn) {
   let { data: tree, index } = applyPatches(data, patches)
+  let dataIndex = flatten(data)
+  let treeIndex = flatten(tree)
+  let embeddedIndexes = buildEmbeddedIndexes(patches)
+  let patchReferencedIds = collectPatchReferencedIds(patches, embeddedIndexes)
   let patched = false
 
-  // entries that are transferred, created or removed change the owners of later records
+  // entries that are transferred, created or removed can change the owners of later records
   const reindex = () => {
     ({ data: tree, index } = applyPatches(data, patches))
+    dataIndex = flatten(data)
+    treeIndex = flatten(tree)
+    embeddedIndexes = buildEmbeddedIndexes(patches)
+    patchReferencedIds = collectPatchReferencedIds(patches, embeddedIndexes)
   }
 
-  // the list an entry is written in, and the group its top level belongs to
+  // the list an entry is written in, its index, and the group its top level belongs to
   const container = (owner: EntryOwner.File | EntryOwner.Embedded) => {
-    if (owner.type === 'file') return { list: data, parent: null }
-    return { list: embeddedList(patches, owner) ?? [], parent: patches[owner.index].id ?? null }
+    if (owner.type === 'file') return { list: data, parent: null, index: dataIndex }
+    const list = embeddedList(patches, owner) ?? []
+    return { list, parent: patches[owner.index].id ?? null, index: embeddedIndexes.get(list) ?? flatten(list) }
   }
 
   // the list holding the members of a group, when a patch supplies them
@@ -188,7 +240,7 @@ export function routeJournal(journal: Journal, data: SpecConfig[], patches: Patc
       const config = patches[owner.index].config
       return isRawValue(config) && Array.isArray(config.__rawValue) ? config.__rawValue as SpecConfig[] : undefined
     }
-    const found = flatten(container(owner).list).get(parent)
+    const found = container(owner).index.get(parent)
     return found && members(found.options)
   }
 
@@ -196,17 +248,19 @@ export function routeJournal(journal: Journal, data: SpecConfig[], patches: Patc
   const destination = (parent: string | null) => {
     if (parent === null) return { list: data, embedded: false }
     // as in `applyJournal()`, the parent is a group of the patched tree
-    if (!members(flatten(tree).get(parent)?.options as SpecConfig)) return
+    if (!members(treeIndex.get(parent)?.options as SpecConfig)) return
     const list = children(parent)
     if (list) return { list, embedded: true }
-    const found = flatten(data).get(parent)
+    const found = dataIndex.get(parent)
     const own = found && members(found.options)
     return own && { list: own, embedded: false }
   }
 
   const insert = (target: { list: SpecConfig[]; embedded: boolean }, options: SpecConfig, position: number) => {
-    target.list.splice(Math.min(position, target.list.length), 0, options)
+    const pos = Math.min(position, target.list.length)
+    target.list.splice(pos, 0, options)
     patched ||= target.embedded
+    return pos
   }
 
   // apply the changes of a record to the entry and to the patches that own its keys
@@ -218,40 +272,81 @@ export function routeJournal(journal: Journal, data: SpecConfig[], patches: Patc
       ;(patchChanges[keyOwner.index] ??= {})[key] = changes[key]
       return false
     })
+    let patchConfigChanged = false
     for (const [i, changes] of Object.entries(patchChanges)) {
-      applyChanges(patches[i as any] as any, changes)
+      const targetPatch = patches[i as any]
+      const hadRawConfig = isRawValue(targetPatch.config) && Array.isArray(targetPatch.config.__rawValue)
+      applyChanges(targetPatch as any, changes)
+      const hasRawConfig = isRawValue(targetPatch.config) && Array.isArray(targetPatch.config.__rawValue)
+      if ('config' in changes && (hadRawConfig || hasRawConfig)) patchConfigChanged = true
       patched = true
     }
+    return patchConfigChanged
   }
 
   for (const [id, record] of journal) {
     const owner = index.entry(id)
-    const { list, parent: base } = container(owner)
+    const { list, parent: base, index: containerIndex } = container(owner)
     const embedded = owner.type === 'embedded'
 
     if (record.kind === 'remove') {
-      detach(list, id)
+      const removed = detach(list, id, containerIndex)
       patched ||= embedded
-      reindex()
+      if (embedded || subtreeTouches(removed, patchReferencedIds)) {
+        reindex()
+      } else {
+        detach(tree, id, treeIndex)
+      }
       continue
     }
 
-    const current = flatten(list).get(id)
+    const current = containerIndex.get(id)
     if (!current) {
       const options = { id } as SpecConfig
       applyChanges(options, record.changes)
-      const target = destination(record.parent ?? null)
+      const parent = record.parent ?? null
+      const target = destination(parent)
       if (target) {
-        insert(target, options, record.position)
+        const pos = insert(target, options, record.position)
+        if (target.embedded || subtreeTouches(options, patchReferencedIds) || (parent !== null && patchReferencedIds.has(parent))) {
+          reindex()
+        } else {
+          indexSubtree(options, parent, pos, target.list, dataIndex)
+          place(tree, structuredClone(options), parent, record.position, treeIndex)
+        }
       } else {
-        warn('cannot place entry %C: group %C not found', id, record.parent ?? null)
+        warn('cannot place entry %C: group %C not found', id, parent)
       }
-      reindex()
       continue
     }
 
-    applyRecord(current.options, id, record.changes)
+    const oldMembers = members(current.options)
+    const patchConfigChanged = applyRecord(current.options, id, record.changes)
+    const newMembers = members(current.options)
     patched ||= embedded
+
+    if (patchConfigChanged || (patchReferencedIds.has(id) && 'name' in record.changes)) {
+      reindex()
+    } else if (oldMembers !== newMembers) {
+      if (oldMembers) unindexList(oldMembers, containerIndex)
+      if (newMembers) flatten(newMembers, id, containerIndex)
+      const touchesPatch = embedded
+        || patchReferencedIds.has(id)
+        || (oldMembers ? listTouches(oldMembers, patchReferencedIds) : false)
+        || (newMembers ? listTouches(newMembers, patchReferencedIds) : false)
+      if (touchesPatch) {
+        reindex()
+      } else {
+        const treeEntry = treeIndex.get(id)
+        if (treeEntry) {
+          const oldTreeMembers = members(treeEntry.options)
+          if (oldTreeMembers) unindexList(oldTreeMembers, treeIndex)
+          applyChanges(treeEntry.options, record.changes)
+          const newTreeMembers = members(treeEntry.options)
+          if (newTreeMembers) flatten(newTreeMembers, id, treeIndex)
+        }
+      }
+    }
 
     // an entry at the top of a patch list belongs to the group the patch targets
     if (record.parent !== undefined && (current.parent ?? base) !== record.parent) {
@@ -261,9 +356,24 @@ export function routeJournal(journal: Journal, data: SpecConfig[], patches: Patc
         warn('cannot transfer entry %C: group %C not found', id, record.parent)
         continue
       }
-      detach(list, id)
-      insert(target, current.options, record.position)
-      reindex()
+      const oldParent = current.parent ?? base
+      const currentOwner = index.entry(id)
+      const currentContainer = container(currentOwner)
+      detach(currentContainer.list, id, currentContainer.index)
+      const pos = insert(target, current.options, record.position)
+      const touchesPatch = embedded
+        || currentOwner.type === 'embedded'
+        || target.embedded
+        || subtreeTouches(current.options, patchReferencedIds)
+        || (record.parent !== null && patchReferencedIds.has(record.parent))
+        || (oldParent !== null && patchReferencedIds.has(oldParent))
+      if (touchesPatch) {
+        reindex()
+      } else {
+        indexSubtree(current.options, record.parent, pos, target.list, dataIndex)
+        const treeEntry = detach(tree, id, treeIndex)
+        if (treeEntry) place(tree, treeEntry, record.parent, record.position, treeIndex)
+      }
     }
   }
 

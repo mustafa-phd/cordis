@@ -1,6 +1,6 @@
 import { Keys, pathToRegexp } from 'path-to-regexp-typed'
 
-/** Portable string route pattern that can be compiled natively by non-JS routers (e.g. Rust `hyper`). */
+/** Portable string route pattern that can be compiled natively by non-JS routers (e.g. Rust `ntex`). */
 export interface StringRoutePattern {
   readonly kind: 'pattern'
   readonly prefix: string

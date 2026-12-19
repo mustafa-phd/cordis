@@ -1,15 +1,24 @@
 import { isNullable } from 'cosmokit'
 import * as http from 'node:http'
-import { Readable } from 'node:stream'
+import { type Duplex, Readable } from 'node:stream'
 import { WebSocketServer, WebSocket as WsWebSocket } from 'ws'
 import { Request, Response } from './body.ts'
 import { listen, ListenOptions } from './listen.ts'
 import type { ServerWebSocket, ServerWebSocketEventMap } from './websocket.ts'
 
+const upgradeHopByHopHeaders = new Set([
+  'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'proxy-connection',
+  'te', 'trailer', 'transfer-encoding', 'upgrade',
+])
+
+/**
+ * Runtime-neutral WebSocket upgrade boundary.
+ * Either accepts the upgrade into a `ServerWebSocket` or responds with an HTTP `Response` rejection,
+ * compatible with both Node.js `http`/`ws` and a Rust `ntex` + `tokio` backend.
+ */
 export interface ServerUpgradeContext {
   accept(): Promise<ServerWebSocket>
-  reject(status: number, statusText: string): void
-  destroy(): void
+  respond(response: globalThis.Response): Promise<void>
   readonly destroyed: boolean
 }
 
@@ -18,6 +27,10 @@ export interface ServerTransportHandlers {
   onUpgrade(req: Request, upgrade: ServerUpgradeContext): Promise<void>
 }
 
+/**
+ * Runtime-neutral HTTP and WebSocket server transport boundary.
+ * Implemented with `node:http`/`ws` on Node.js and designed to be swappable with a Rust `ntex` + `tokio` backend.
+ */
 export interface ServerTransport {
   listen(options: ListenOptions): Promise<number>
   close(): Promise<void>
@@ -104,6 +117,40 @@ function flushResponse(res: Response, raw: http.ServerResponse) {
   Readable.fromWeb(body).pipe(raw, { end: true })
 }
 
+async function writeUpgradeResponse(socket: Duplex, response: globalThis.Response) {
+  if (socket.destroyed || !socket.writable) return
+  const body = response.body ? await response.text() : ''
+  if (socket.destroyed || !socket.writable) return
+
+  const status = response.status
+  const statusText = (response.statusText || http.STATUS_CODES[status] || '').replace(/[\r\n]+/g, '')
+  const lines = [`HTTP/1.1 ${status}${statusText ? ` ${statusText}` : ''}`]
+
+  const blocked = new Set(upgradeHopByHopHeaders)
+  blocked.add('content-length')
+  for (const field of response.headers.get('connection')?.split(',') ?? []) {
+    const normalized = field.replace(/[\r\n]+/g, '').trim().toLowerCase()
+    if (normalized) blocked.add(normalized)
+  }
+
+  for (const [rawName, rawValue] of response.headers) {
+    const name = rawName.replace(/[\r\n]+/g, '').trim()
+    if (!name || blocked.has(name.toLowerCase())) continue
+    const value = rawValue.replace(/[\r\n]+/g, '')
+    lines.push(`${name}: ${value}`)
+  }
+
+  const bodyBuffer = body ? Buffer.from(body) : null
+  lines.push(`content-length: ${bodyBuffer ? bodyBuffer.byteLength : 0}`)
+  lines.push('connection: close')
+
+  const head = Buffer.from(lines.join('\r\n') + '\r\n\r\n')
+  const payload = bodyBuffer ? Buffer.concat([head, bodyBuffer]) : head
+  socket.end(payload, () => {
+    socket.destroy()
+  })
+}
+
 export function createNodeServerTransport(handlers: ServerTransportHandlers): ServerTransport {
   const httpServer = http.createServer()
   const wsServer = new WebSocketServer({ noServer: true })
@@ -145,14 +192,8 @@ export function createNodeServerTransport(handlers: ServerTransportHandlers): Se
           })
         })
       },
-      reject(status, statusText) {
-        if (!socket.destroyed) {
-          socket.write(`HTTP/1.1 ${status} ${statusText}\r\n\r\n`)
-          socket.destroy()
-        }
-      },
-      destroy() {
-        if (!socket.destroyed) socket.destroy()
+      respond(response) {
+        return writeUpgradeResponse(socket, response)
       },
     }
     await handlers.onUpgrade(req, upgrade)

@@ -45,6 +45,11 @@ function encodePath(path: string) {
   return path.split('/').map(encodeURIComponent).join('/')
 }
 
+// collapses consecutive slashes while preserving a leading or single trailing slash
+function collapseSlashes(path: string) {
+  return path.replace(/\/{2,}/g, '/')
+}
+
 // The status of a location that cannot be served. A location that is excluded
 // or that names no readable file has no error.
 function getStatus(error?: FsError): [status: number, statusText: string] {
@@ -71,18 +76,21 @@ const Static = Component.define({
     // the root as a base URL of `ctx.std.fs`, which names the directory that contains every location served
     // set by the intercept, which fails on a path without an outer base URL
     const root = ctx.intercept('std:fs', { baseUrl: config.root }).std.fs.baseUrl!
+    root.pathname = collapseSlashes(root.pathname)
     const isExcluded = config.exclude.length ? picomatch(config.exclude, { dot: true }) : () => false
 
     // The location of a path under the root, or `undefined` outside of it. The
-    // URL parser removes the dot segments, so the containment holds on every platform.
+    // URL parser removes dot segments, and collapsing consecutive slashes ensures
+    // every returned URL is canonical before containment, exclude checks, and reads.
     function locate(path: string, base = root) {
       const url = new URL(encodePath(path), base)
+      url.pathname = collapseSlashes(url.pathname)
       if (url.href.startsWith(root.href)) return url
     }
 
-    // the path of a location relative to the root, which the exclude patterns match
+    // the canonical path of a location relative to the root, which the exclude patterns match
     function relativePath(url: URL) {
-      return decodeURIComponent(url.pathname.slice(root.pathname.length))
+      return collapseSlashes(decodeURIComponent(url.pathname.slice(root.pathname.length)).replace(/^\/+/, ''))
     }
 
     // The MIME type of the content of a file. The detection reads a stream of its

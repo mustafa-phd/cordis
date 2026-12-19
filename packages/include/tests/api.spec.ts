@@ -135,6 +135,34 @@ describe('Include', () => {
       await app.settle()
       await vi.waitFor(() => expect(app.config('x')?.value).toBe(2))
     }, 10000)
+
+    it('compacts the journal and clears the pending overlay when removing a newly created entry in the same tick', async () => {
+      const app = await setup('tmp-api-same-tick-remove.yml', [component('a', 1), group('g', [])])
+      const include = app.include()
+      const text = await app.text()
+
+      const id = include.create({ id: 'temp', name: './config-component', config: { tag: 'temp', value: 1 } }, 'g')
+      include.update(id, { config: { tag: 'temp', value: 2 } })
+      include.remove(id)
+
+      expect(include['journal'].size).toBe(0)
+      expect(include['_overlay'].size).toBe(0)
+      expect(include['_overlayChildren'].size).toBe(0)
+      expect(() => include.update(id, {})).toThrow(/cannot resolve declaration temp/)
+
+      // a failed validation in the same tick leaves journal and overlay untouched
+      const created = include.create(component('keep', 10))
+      expect(() => include.create(component('keep', 20))).toThrow(/duplicate id "keep"/)
+      expect(() => include.update('keep', { disabled: 'yes' } as any)).toThrow(ValidationError)
+      expect(include['journal'].has(created)).toBe(true)
+      expect(include['_overlay'].has(created)).toBe(true)
+
+      await app.settle()
+      expect(app.config('temp')).toBeUndefined()
+      expect(app.config('keep').value).toBe(10)
+      expect(await app.read()).toEqual([component('a', 1), group('g', []), component('keep', 10)])
+      expect(text).not.toContain('temp')
+    }, 10000)
   })
 
   describe('write-back', () => {

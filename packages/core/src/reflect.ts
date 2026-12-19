@@ -26,20 +26,20 @@ function createAccessError(message: string): Error {
   return error
 }
 
-const RESERVED_WORDS = ['prototype', 'then']
-
-// symbol-keyed properties whose values are traced like string-keyed ones
-const INTERNAL_SERVICES: (string | symbol)[] = [symbols.events, symbols.services, symbols.components]
-
 // - is a symbol
 // - is a reserved word (prototype, then)
 // - round-trips through `parseInt` (0, 1, 2, ... and `NaN`)
 // - starts with `_`
 function isSpecialProperty(prop: string | symbol): prop is symbol {
-  return typeof prop === 'symbol'
-    || RESERVED_WORDS.includes(prop)
-    || parseInt(prop).toString() === prop
-    || prop.startsWith('_')
+  if (typeof prop === 'symbol') return true
+  if (prop.length === 0) return false
+  const code = prop.charCodeAt(0)
+  if (code === 95 /* _ */) return true
+  if (prop === 'prototype' || prop === 'then' || prop === 'NaN') return true
+  if ((code >= 48 && code <= 57) || code === 45 /* - */) {
+    return parseInt(prop).toString() === prop
+  }
+  return false
 }
 
 class NamespaceHandler implements ProxyHandler<object> {
@@ -121,11 +121,13 @@ export function locate(ctx: Context, name: string): { fiber?: Fiber; impl?: Impl
   let table = ctx[symbols.isolate]
   let fiber = ctx.fiber
   while (true) {
-    let impl: Impl | undefined
-    for (const provision of fiber['_provisions']) {
-      if (provision.name === name && provision.ctx[symbols.isolate][name] === key) impl = provision
+    const provisions = fiber['_provisions'][name]
+    if (provisions) {
+      for (let i = provisions.length - 1; i >= 0; i--) {
+        const provision = provisions[i]
+        if (provision.ctx[symbols.isolate][name] === key) return { impl: provision }
+      }
     }
-    if (impl) return { impl }
     while (table !== fiber.ctx[symbols.isolate]) {
       if (!table || Object.hasOwn(table, name)) return
       table = Object.getPrototypeOf(table)
@@ -177,8 +179,12 @@ export class ServiceRegistry {
    */
   static _handler: ProxyHandler<Context> = {
     get: (target, prop, ctx: Context) => {
-      if (INTERNAL_SERVICES.includes(prop)) {
-        return getTraceable(ctx, Reflect.get(target, prop, ctx))
+      if (typeof prop === 'symbol') {
+        if (prop === symbols.original) return target
+        if (prop === symbols.events || prop === symbols.services || prop === symbols.components) {
+          return getTraceable(ctx, Reflect.get(target, prop, ctx))
+        }
+        return Reflect.get(target, prop, ctx)
       }
       if (isSpecialProperty(prop)) {
         return Reflect.get(target, prop, ctx)
@@ -187,18 +193,35 @@ export class ServiceRegistry {
         return getTraceable(ctx, Reflect.get(target, prop, ctx))
       }
 
-      const error = createAccessError(`cannot get property "${prop}" without inject`)
-
-      try {
-        const def = target[symbols.services].props[prop]
-        if (def?.type === 'accessor') {
+      const services = target[symbols.services]
+      const def = services.props[prop]
+      if (def?.type === 'accessor') {
+        const error = createAccessError(`cannot get property "${prop}" without inject`)
+        try {
           return def.get.call(ctx, ctx[symbols.receiver], error)
+        } catch (e: any) {
+          throw e === error ? enhanceAccessError(e) : e
         }
+      }
 
-        // a fiber-less def site cannot declare `inject` at all, so it keeps the unchecked root access.
-        const defSite = (ctx[symbols.shadow] as Context | undefined) ?? ctx
-        if (!defSite.fiber.runtime) return getTraceable(ctx, ctx[symbols.services]._getImpl(prop, false)?.value)
-        return target[symbols.services]['_events'].cascade('get', ctx, prop, error, () => {
+      // a fiber-less def site cannot declare `inject` at all, so it keeps the unchecked root access.
+      const defSite = (ctx[symbols.shadow] as Context | undefined) ?? ctx
+      if (!defSite.fiber.runtime) {
+        return getTraceable(ctx, services._getImpl(prop, false, ctx)?.value)
+      }
+
+      if (!services['_events']._hasHooks('get')) {
+        const result = locate(defSite, prop)
+        if (!result) {
+          throw enhanceAccessError(createAccessError(`cannot get property "${prop}" without inject`))
+        }
+        if (result.impl) return getTraceable(ctx, result.impl.value)
+        throw enhanceAccessError(createAccessError(`cannot get required service "${prop}" in inactive context`))
+      }
+
+      const error = createAccessError(`cannot get property "${prop}" without inject`)
+      try {
+        return services['_events'].cascade('get', ctx, prop, error, () => {
           const result = locate(defSite, prop)
           if (!result) throw error
           if (result.impl) return getTraceable(ctx, result.impl.value)
@@ -299,8 +322,8 @@ export class ServiceRegistry {
   }
 
   /** Look up the `Impl` record for `name` in the current isolation realm. */
-  private _getImpl(name: string, strict = true) {
-    const key = this.ctx[symbols.isolate][name]
+  private _getImpl(name: string, strict = true, ctx: Context = this.ctx) {
+    const key = ctx[symbols.isolate][name]
     const impl = key && this.store[key]
     if (!impl) return
     if (strict && !impl.ctx.fiber.isReady) return
@@ -356,7 +379,7 @@ export class ServiceRegistry {
         throw new Error(`service "${name}" has been registered at <${this.store[key].ctx.fiber.name}>`)
       }
       this.store[key] = impl
-      this.ctx.fiber['_provisions'].add(impl)
+      this.ctx.fiber._addProvision(impl)
       if (this.ctx.fiber.isReady) {
         this.notify([name])
       }
@@ -371,7 +394,7 @@ export class ServiceRegistry {
         })
         impl.release = undefined
         // ensure self access before dependencies cleanup
-        this.ctx.fiber['_provisions'].delete(impl)
+        this.ctx.fiber._removeProvision(impl)
       }
     }, `ctx.provide(${JSON.stringify(name)})`)
   }

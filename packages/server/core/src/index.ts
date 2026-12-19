@@ -45,7 +45,7 @@ declare module 'cordis' {
      * @experimental
      * @dispatch cascade
      */
-    'server/upgrade'(this: Server, req: Request, next: () => Promise<void>): Promise<void>
+    'server/upgrade'(this: Server, req: Request, next: () => Promise<globalThis.Response | void>): Promise<globalThis.Response | void>
   }
 }
 
@@ -115,7 +115,7 @@ export abstract class Route {
   }
 }
 
-export type WsHandler<P = any> = (req: Request & { params: P }, accept: () => Promise<ServerWebSocket>) => Awaitable<void>
+export type WsHandler<P = any> = (req: Request & { params: P }, accept: () => Promise<ServerWebSocket>) => Awaitable<globalThis.Response | void>
 
 /** Registered WebSocket route tracking its active client connections. */
 export class WsRoute extends Route {
@@ -249,50 +249,69 @@ class Server extends Service<Server.Intercept> {
       },
       onUpgrade: async (req, upgrade) => {
         if (!isEncoded(req.path)) {
-          upgrade.reject(400, 'Bad Request')
+          await upgrade.respond(new globalThis.Response(null, { status: 400 }))
           return
         }
         this.ctx.get('std:logger')?.('server:ws').debug('upgrade %s', req.path)
-        await this.ctx.cascade(this, 'server/upgrade', req, async () => {
-          for (const route of this.wsRoutes) {
-            const params = route.check(req)
-            if (!params) continue
-            const matched = Object.assign(Object.create(req), { params })
-            let connection: ServerWebSocket | undefined
-            const accept = async () => {
-              const ws = await upgrade.accept()
-              connection = ws
-              route.clients.add(ws)
-              ws.addEventListener('close', () => {
-                route.clients.delete(ws)
-                this.ctx.get('std:logger')?.('server:ws').debug('close %s', req.path)
-              })
-              this.ctx.get('std:logger')?.('server:ws').debug('accept %s', req.path)
-              return ws
-            }
-            if (!route['handle']) {
-              await accept()
+        let connection: ServerWebSocket | undefined
+        let fallbackResponse: globalThis.Response | undefined
+        try {
+          const response = await this.ctx.cascade(this, 'server/upgrade', req, async () => {
+            for (const route of this.wsRoutes) {
+              const params = route.check(req)
+              if (!params) continue
+              const matched = Object.assign(Object.create(req), { params })
+              const accept = async () => {
+                const ws = await upgrade.accept()
+                connection = ws
+                route.clients.add(ws)
+                ws.addEventListener('close', () => {
+                  route.clients.delete(ws)
+                  this.ctx.get('std:logger')?.('server:ws').debug('close %s', req.path)
+                })
+                this.ctx.get('std:logger')?.('server:ws').debug('accept %s', req.path)
+                return ws
+              }
+              if (!route['handle']) {
+                await accept()
+                return
+              }
+              const result = await route['handle'](matched, accept)
+              if (result) {
+                fallbackResponse = result
+                return result
+              }
+              if (!connection && !upgrade.destroyed) {
+                this.ctx.get('std:logger')?.('server:ws').warn('ws handler for %s did not call accept()', req.path)
+                fallbackResponse = new globalThis.Response(null, { status: 500 })
+                return fallbackResponse
+              }
               return
             }
-            try {
-              await route['handle'](matched, accept)
-            } catch (error) {
-              this.ctx.get('std:logger')?.error(error)
-              if (connection) {
-                connection.close()
-              } else if (!upgrade.destroyed) {
-                upgrade.reject(500, 'Internal Server Error')
-              }
-            }
-            if (!connection && !upgrade.destroyed) {
-              this.ctx.get('std:logger')?.('server:ws').warn('ws handler for %s did not call accept()', req.path)
-              upgrade.destroy()
-            }
-            return
+            this.ctx.get('std:logger')?.('server:ws').debug('refuse %s', req.path)
+            fallbackResponse = new globalThis.Response(null, { status: 404 })
+            return fallbackResponse
+          })
+          const finalResponse = response ?? fallbackResponse
+          if (!connection && !upgrade.destroyed) {
+            await upgrade.respond(finalResponse ?? new globalThis.Response(null, { status: 500 }))
           }
-          this.ctx.get('std:logger')?.('server:ws').debug('refuse %s', req.path)
-          upgrade.reject(404, 'Not Found')
-        })
+        } catch (error) {
+          if (ValidationError.is(error)) {
+            if (connection) {
+              connection.close()
+            } else if (!upgrade.destroyed) {
+              await upgrade.respond(globalThis.Response.json({ issues: error.issues }, { status: 422 }))
+            }
+          } else {
+            this.ctx.get('std:logger')?.error(error)
+            if (connection) {
+              connection.close()
+            } else if (!upgrade.destroyed) {
+              await upgrade.respond(new globalThis.Response(null, { status: 500 }))
+            }
+          }
+        }
       },
     })
 

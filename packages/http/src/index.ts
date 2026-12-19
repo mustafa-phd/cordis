@@ -269,15 +269,34 @@ function normalizeMethod(method: string) {
 // we don't use `raw.ok` because it may be a 3xx redirect
 const validateStatus = (status: number) => status < 400
 
-function mergeConfig(target: Http.Config, source?: Http.Config): Http.Config {
-  return {
-    ...target,
-    ...source,
-    headers: {
-      ...target?.headers,
-      ...source?.headers,
-    },
+function mergeHeaders(...sources: (Dict | Headers | undefined)[]): Dict {
+  const result: Dict = {}
+  const keys = new Map<string, string>()
+  for (const source of sources) {
+    if (!source) continue
+    const entries: Iterable<[string, any]> = typeof (source as any)[Symbol.iterator] === 'function'
+      ? source as Iterable<[string, any]>
+      : Object.entries(source)
+    for (const [key, value] of entries) {
+      const lower = key.toLowerCase()
+      const prev = keys.get(lower)
+      if (prev !== undefined) {
+        delete result[prev]
+        keys.delete(lower)
+      }
+      if (!isNullable(value)) {
+        result[key] = value
+        keys.set(lower, key)
+      }
+    }
   }
+  return result
+}
+
+function mergeConfig<T extends Http.Config>(...configs: (T | undefined)[]): T {
+  const result = Object.assign({}, ...configs) as T
+  result.headers = mergeHeaders(...configs.map((config) => config?.headers))
+  return result
 }
 
 /** Callable HTTP and WebSocket client service supporting interceptable defaults, response decoders and custom proxy agents. */
@@ -300,6 +319,7 @@ export class Http extends Service<Http.Intercept> {
 
   /** Configuration schema for the `Http` service. */
   static Config: z<Http.Config> = z.object({
+    headers: z.dict(z.string()).description('Default request headers merged into outgoing requests.'),
     timeout: z.natural().role('ms').description('The time to wait for a response before the request is aborted, in milliseconds.'),
     keepAlive: z.boolean().description('Set the `keepalive` option of `fetch()`, which allows the request to outlive the context that sends it.'),
     proxyAgent: z.string().description('The URL of the proxy server, such as `http://127.0.0.1:7890`. Its protocol requires a proxy agent registered through `ctx.std.http.proxy()`.'),
@@ -309,6 +329,7 @@ export class Http extends Service<Http.Intercept> {
   /** Schema for `std:http` intercept configuration. */
   Config: z<Http.Config> = z.object({
     baseUrl: z.string().description('The base URL against which relative request URLs are resolved.'),
+    headers: z.dict(z.string()).description('Default request headers merged into outgoing requests.'),
     timeout: z.natural().role('ms').description('The time to wait for a response before the request is aborted, in milliseconds.'),
     keepAlive: z.boolean().description('Set the `keepalive` option of `fetch()`, which allows the request to outlive the context that sends it.'),
     proxyAgent: z.string().description('The URL of the proxy server, such as `http://127.0.0.1:7890`. Its protocol requires a proxy agent registered through `ctx.std.http.proxy()`.'),
@@ -412,8 +433,12 @@ export class Http extends Service<Http.Intercept> {
     })
   }
 
+  [Service.mergeIntercept](...values: Http.Intercept[]): Http.Intercept {
+    return mergeConfig(this.config, ...values)
+  }
+
   private resolveConfig(init?: Http.RequestConfig): Http.RequestConfig {
-    return { ...this.config, ...this[Service.resolveIntercept](), ...init }
+    return mergeConfig<Http.RequestConfig>(this[Service.resolveIntercept](), init)
   }
 
   private resolveURL(url: string | URL, config: Http.RequestConfig, isWebSocket = false) {

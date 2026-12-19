@@ -1,8 +1,10 @@
-import { Context } from 'cordis'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { Context, ValidationError } from 'cordis'
+import { EventEmitter } from 'node:events'
 import * as http from 'node:http'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { WebSocket } from 'ws'
 import Server from '../src/index.ts'
+import { listen } from '../src/listen.ts'
 
 function sleep(ms = 0) {
   return new Promise<void>((resolve) => setTimeout(resolve, ms))
@@ -56,6 +58,76 @@ describe('@cordisjs/server', () => {
       expect(ctx2.std.server.port).to.equal(port1 + 1)
       await ctx2.fiber.dispose()
       await sleep()
+    })
+
+    it('should include host, port, error code, and cause when single port is in use', async () => {
+      ({ ctx, url } = await setup())
+      const occupiedPort = ctx.std.server.port
+
+      const ctx2 = new Context()
+      let caught: unknown
+      try {
+        await ctx2.use(Server, { host: '127.0.0.1', port: occupiedPort })
+      } catch (err) {
+        caught = err
+      } finally {
+        await ctx2.fiber.dispose()
+      }
+      expect(caught).to.be.instanceOf(Error)
+      const error = caught as Error
+      expect(error.message).to.include('127.0.0.1')
+      expect(error.message).to.include(`${occupiedPort}`)
+      expect(error.message).to.include('EADDRINUSE')
+      expect((error.cause as NodeJS.ErrnoException)?.code).to.equal('EADDRINUSE')
+    })
+
+    it('should include host, port range, error code, and cause when all ports in range are in use', async () => {
+      ({ ctx, url } = await setup({ port: 30030, maxPort: 30040 }))
+      const port1 = ctx.std.server.port
+
+      const ctx2 = new Context()
+      await ctx2.use(Server, { host: '127.0.0.1', port: port1 + 1, maxPort: port1 + 1 })
+
+      const ctx3 = new Context()
+      let caught: unknown
+      try {
+        await ctx3.use(Server, { host: '127.0.0.1', port: port1, maxPort: port1 + 1 })
+      } catch (err) {
+        caught = err
+      } finally {
+        await ctx3.fiber.dispose()
+        await ctx2.fiber.dispose()
+        await sleep()
+      }
+      expect(caught).to.be.instanceOf(Error)
+      const error = caught as Error
+      expect(error.message).to.include('127.0.0.1')
+      expect(error.message).to.include(`${port1}-${port1 + 1}`)
+      expect(error.message).to.include('EADDRINUSE')
+      expect((error.cause as NodeJS.ErrnoException)?.code).to.equal('EADDRINUSE')
+    })
+
+    it('should include host, port range, EACCES code, and cause on permission error', async () => {
+      const fakeServer = Object.assign(new EventEmitter(), {
+        listen() {
+          queueMicrotask(() => {
+            const err = Object.assign(new Error('permission denied'), { code: 'EACCES' })
+            fakeServer.emit('error', err)
+          })
+        },
+      })
+      let caught: unknown
+      try {
+        await listen(fakeServer as any, { host: '0.0.0.0', port: 80, maxPort: 81 })
+      } catch (err) {
+        caught = err
+      }
+      expect(caught).to.be.instanceOf(Error)
+      const error = caught as Error
+      expect(error.message).to.include('0.0.0.0')
+      expect(error.message).to.include('80-81')
+      expect(error.message).to.include('EACCES')
+      expect((error.cause as NodeJS.ErrnoException)?.code).to.equal('EACCES')
     })
   })
 
@@ -797,17 +869,24 @@ describe('@cordisjs/server', () => {
       })
     }
 
-    function connectRaw(path: string): Promise<{ statusCode: number }> {
+    function connectRaw(path: string): Promise<{ statusCode: number; headers: http.IncomingHttpHeaders; body: string }> {
       const wsUrl = url.replace('http', 'ws') + path
       return new Promise((resolve, reject) => {
         const ws = new WebSocket(wsUrl)
         ws.on('open', () => {
           ws.close()
-          resolve({ statusCode: 101 })
+          resolve({ statusCode: 101, headers: {}, body: '' })
         })
         ws.on('unexpected-response', (_req, res) => {
-          res.resume()
-          resolve({ statusCode: res.statusCode! })
+          const chunks: Buffer[] = []
+          res.on('data', (chunk) => chunks.push(Buffer.from(chunk)))
+          res.on('end', () => {
+            resolve({
+              statusCode: res.statusCode!,
+              headers: res.headers,
+              body: Buffer.concat(chunks).toString('utf8'),
+            })
+          })
         })
         ws.on('error', reject)
       })
@@ -903,6 +982,109 @@ describe('@cordisjs/server', () => {
         ws.on('open', () => resolve('open'))
       })
       expect(result).to.not.equal('open')
+    })
+
+    it('should return 500 when ws handler does not call accept() or return Response', async () => {
+      ctx.std.server.ws('/ws', async () => {
+        // intentionally neither accepting nor returning a Response
+      })
+      await sleep()
+
+      const { statusCode } = await connectRaw('/ws')
+      expect(statusCode).to.equal(500)
+    })
+
+    it('should send Response status, headers, and body from ws handler and omit hop-by-hop headers', async () => {
+      ctx.std.server.ws('/ws', async () => {
+        return new Response('forbidden reason', {
+          status: 403,
+          headers: {
+            'x-reason': 'denied',
+            'keep-alive': 'timeout=5',
+            connection: 'x-hop-only',
+            'x-hop-only': 'secret',
+          },
+        })
+      })
+      await sleep()
+
+      const res = await connectRaw('/ws')
+      expect(res.statusCode).to.equal(403)
+      expect(res.headers['x-reason']).to.equal('denied')
+      expect(res.headers['keep-alive']).to.equal(undefined)
+      expect(res.headers['x-hop-only']).to.equal(undefined)
+      expect(res.body).to.equal('forbidden reason')
+    })
+
+    it('should allow server/upgrade listener to reject with a Response', async () => {
+      ctx.on('server/upgrade', async () => {
+        return new Response('unauthorized', {
+          status: 401,
+          headers: { 'www-authenticate': 'Bearer' },
+        })
+      })
+      ctx.std.server.ws('/ws')
+      await sleep()
+
+      const res = await connectRaw('/ws')
+      expect(res.statusCode).to.equal(401)
+      expect(res.headers['www-authenticate']).to.equal('Bearer')
+      expect(res.body).to.equal('unauthorized')
+    })
+
+    it('should return 500 when server/upgrade listener throws', async () => {
+      ctx.on('server/upgrade', async () => {
+        throw new Error('upgrade middleware failure')
+      })
+      ctx.std.server.ws('/ws')
+      await sleep()
+
+      const { statusCode } = await connectRaw('/ws')
+      expect(statusCode).to.equal(500)
+    })
+
+    it('should return 422 with issues when server/upgrade listener throws ValidationError', async () => {
+      ctx.on('server/upgrade', async () => {
+        throw new ValidationError([{ message: 'invalid upgrade parameter' }])
+      })
+      ctx.std.server.ws('/ws')
+      await sleep()
+
+      const res = await connectRaw('/ws')
+      expect(res.statusCode).to.equal(422)
+      expect(res.headers['content-type']).to.match(/application\/json/)
+      expect(JSON.parse(res.body)).to.deep.equal({
+        issues: [{ message: 'invalid upgrade parameter' }],
+      })
+    })
+
+    it('should preserve ws handler Response when legacy server/upgrade listener ignores next() return value', async () => {
+      ctx.on('server/upgrade', async (_req, next) => {
+        await next()
+      })
+      ctx.std.server.ws('/ws', async () => {
+        return new Response('rejected', { status: 418 })
+      })
+      await sleep()
+
+      const res = await connectRaw('/ws')
+      expect(res.statusCode).to.equal(418)
+      expect(res.body).to.equal('rejected')
+    })
+
+    it('should not write to socket when ws handler returns a Response after calling accept()', async () => {
+      ctx.std.server.ws('/ws', async (_req, accept) => {
+        const ws = await accept()
+        ws.addEventListener('message', ({ data }) => ws.send(data))
+        return new Response('too late', { status: 400 })
+      })
+      await sleep()
+
+      const ws = await connect('/ws')
+      const reply = new Promise<string>((resolve) => ws.on('message', (data) => resolve(data.toString())))
+      ws.send('ping')
+      expect(await reply).to.equal('ping')
+      ws.close()
     })
   })
 

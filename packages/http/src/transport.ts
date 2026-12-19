@@ -4,6 +4,10 @@ import * as net from 'node:net'
 import type { buildConnector, Dispatcher, WebSocketInit as UndiciWebSocketInit } from 'undici'
 import type { Http } from './index.ts'
 
+/**
+ * Runtime-neutral HTTP and WebSocket client transport boundary.
+ * Implemented with `undici` on Node.js and designed to be swappable with a Rust `ntex` + `tokio` backend.
+ */
 export interface HttpTransport {
   fetch(url: URL, init: Http.FetchInit): Promise<Response>
   websocket(url: URL, init: Http.WebSocketInit): WebSocket

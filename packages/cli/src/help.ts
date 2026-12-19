@@ -8,14 +8,14 @@ export default Component.define({
   apply(ctx) {
     const cli = ctx.std.cli
 
-    cli.command('help [command:string]', 'Print help for a command')
+    cli.command('help [...command:string]', 'Print help for a command')
       .option('-H, --show-hidden')
       .action(({ args, options }) => {
         const showHidden = !!(options as any).showHidden
-        const target = args[0] as string | undefined
-        if (!target) return showCommandList(cli, showHidden)
         const parts = args as string[]
-        const resolved = resolveCommandName(cli, parts[0], parts.slice(1))
+        if (!parts.length) return showCommandList(cli, showHidden)
+        const target = parts.join(' ')
+        const resolved = resolveCommandName(cli, parts[0], parts.slice(1), true)
         if (!resolved) return kleur.bold().red('Error:') + ` command "${target}" not found`
         return showCommandHelp(cli, resolved.command, resolved.name, showHidden)
       })
@@ -85,13 +85,16 @@ export default Component.define({
   },
 })
 
-function resolveCommandName(cli: Cli, first: string, rest: string[]): { command: Command; name: string } | null {
+function resolveCommandName(cli: Cli, first: string, rest: string[], exact = false): { command: Command; name: string } | null {
   let command = cli['_aliases'][first]
   if (!command) return null
   let name = first
   for (const part of rest) {
     const sub = cli['_aliases'][`${name}.${part}`]
-    if (!sub) break
+    if (!sub) {
+      if (exact) return null
+      break
+    }
     command = sub
     name = `${name}.${part}`
   }
