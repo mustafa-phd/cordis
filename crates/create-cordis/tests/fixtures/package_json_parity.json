@@ -1,0 +1,25 @@
+[
+  {
+    "name": "default scaffold updates name and keeps dev fields",
+    "input": "{\n  \"name\": \"@cordisjs/boilerplate\",\n  \"version\": \"1.0.0\",\n  \"workspaces\": [\"packages/*\"],\n  \"devDependencies\": { \"typescript\": \"^5.9.0\" }\n}\n",
+    "project": "my-cordis-app",
+    "prod": false,
+    "expected": {
+      "name": "my-cordis-app",
+      "version": "1.0.0",
+      "workspaces": ["packages/*"],
+      "devDependencies": { "typescript": "^5.9.0" }
+    }
+  },
+  {
+    "name": "prod flag strips workspaces and devDependencies",
+    "input": "{\n  \"name\": \"@cordisjs/boilerplate\",\n  \"version\": \"1.0.0\",\n  \"workspaces\": [\"packages/*\"],\n  \"dependencies\": { \"cordis\": \"^4.0.0\" },\n  \"devDependencies\": { \"typescript\": \"^5.9.0\" }\n}\n",
+    "project": "prod-app",
+    "prod": true,
+    "expected": {
+      "name": "prod-app",
+      "version": "1.0.0",
+      "dependencies": { "cordis": "^4.0.0" }
+    }
+  }
+]
