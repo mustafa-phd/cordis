@@ -177,7 +177,7 @@ const Proxy = Component.define({
       return headers
     }
 
-    ctx.std.server.all('{/*path}', async (req, res, next) => {
+    ctx.std.server.all('{/*path}', async (req) => {
       const policy = currentPolicy
       const url = locate(req, ['http:', 'https:'], policy)
       if (!url) return new Response(null, { status: 400, statusText: 'Bad Request' })

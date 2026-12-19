@@ -139,6 +139,12 @@ export function getPropertyDescriptor(target: any, prop: string | symbol) {
 }
 
 /** @internal */
+export function isTraceable(value: any): boolean {
+  if (!isObject(value)) return false
+  return Object.hasOwn(value, symbols.shadow) || !!value[symbols.tracker]
+}
+
+/** @internal */
 export function getTraceable<T>(ctx: Context, value: T): T {
   if (!isObject(value)) return value
   if (Object.hasOwn(value, symbols.shadow)) {

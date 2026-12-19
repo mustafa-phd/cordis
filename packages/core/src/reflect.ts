@@ -258,6 +258,10 @@ export class ServiceRegistry {
           return def.set.call(ctx, value, ctx[symbols.receiver], error)
         }
 
+        if (!target[symbols.services]['_events']._hasHooks('set')) {
+          return ctx[symbols.services].set(prop, value)
+        }
+
         return target[symbols.services]['_events'].cascade('set', ctx, prop, value, error, () => {
           return ctx[symbols.services].set(prop, value)
         })
@@ -302,18 +306,6 @@ export class ServiceRegistry {
     this.mixin(symbols.services, ['get', 'set', 'provide'])
     this.mixin('fiber', ['runtime', 'effect'])
     this.mixin(symbols.components, ['inject', 'use', 'plugin'])
-    this.mixin(symbols.events, [
-      'on',
-      'once',
-      'emit',
-      'emitAsync',
-      'bail',
-      'bailAsync',
-      'cascade',
-      'parallel',
-      'serial',
-      'waterfall',
-    ])
   }
 
   /**
@@ -388,6 +380,9 @@ export class ServiceRegistry {
   provide(name: string, value?: any, check?: () => boolean) {
     return this.ctx.fiber.effect(
       () => {
+        if (name in Context.prototype) {
+          throw new Error(`property "${name}" is already declared on Context.prototype`)
+        }
         if (!this.props[name]) {
           this.props[name] ??= { type: 'service' }
         } else if (this.props[name].type !== 'service') {
@@ -483,6 +478,9 @@ export class ServiceRegistry {
   accessor(name: string, options: Omit<Property.Accessor, 'type'>) {
     return this.ctx.fiber.effect(
       () => {
+        if (name in Context.prototype) {
+          throw new Error(`property "${name}" is already declared on Context.prototype`)
+        }
         if (name in this.props) {
           throw new Error(`property "${name}" is already declared as ${this.props[name].type}`)
         }
@@ -531,22 +529,22 @@ export class ServiceRegistry {
         const entries = Array.isArray(mixins)
           ? mixins.map((key) => [key, key])
           : Object.entries(mixins)
-        const getTarget = (ctx: Context, error: Error) => {
+        const getTarget = (ctx: Context) => {
           // TODO enhance error message
           return ctx[source]
         }
         for (const [key, value] of entries) {
           yield this.accessor(value, {
-            get(receiver, error) {
-              const service = getTarget(this, error)
+            get(receiver) {
+              const service = getTarget(this)
               if (isNullable(service)) return service
               const mixin = receiver ? withProps(receiver, service) : service
               const value = Reflect.get(service, key, mixin)
               if (typeof value !== 'function') return value
-              return value.bind(mixin ?? service)
+              return value.bind(mixin)
             },
-            set(value, receiver, error) {
-              const service = getTarget(this, error)
+            set(value, receiver) {
+              const service = getTarget(this)
               const mixin = receiver ? withProps(receiver, service) : service
               return Reflect.set(service, key, value, mixin)
             },
@@ -555,29 +553,5 @@ export class ServiceRegistry {
       }.bind(this),
       `ctx.mixin(${typeof source === 'symbol' ? source.toString() : JSON.stringify(source)})`,
     )
-  }
-
-  private trace<T>(value: T) {
-    return getTraceable(this.ctx, value)
-  }
-
-  /** @internal */
-  _bind<T extends Function>(callback: T) {
-    return new Proxy(callback, {
-      apply: (target, thisArg, args) => {
-        return Reflect.apply(
-          target,
-          this.trace(thisArg),
-          args.map((arg) => this.trace(arg)),
-        )
-      },
-      construct: (target, args, newTarget) => {
-        return Reflect.construct(
-          target,
-          args.map((arg) => this.trace(arg)),
-          newTarget,
-        )
-      },
-    })
   }
 }

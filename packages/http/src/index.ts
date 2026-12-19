@@ -603,7 +603,7 @@ export class Http extends Service<Http.Intercept> {
   private resolveURL(url: string | URL, config: Http.RequestConfig, isWebSocket = false) {
     try {
       url = new URL(url, config.baseUrl)
-    } catch (error) {
+    } catch {
       // prettify the error message
       throw new TypeError(`Invalid URL: ${url}`)
     }
