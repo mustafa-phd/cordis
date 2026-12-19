@@ -335,5 +335,36 @@ describe('@cordisjs/http-socks', () => {
         },
       ])
     })
+
+    it('reuses a cached SOCKS5 dispatcher across 20 requests and closes it on plugin disposal', async () => {
+      await startSocks()
+      const localCtx = new Context()
+      await localCtx.use(Http)
+      const socksFiber = localCtx.use(HttpSocks)
+      await socksFiber
+
+      try {
+        for (let i = 0; i < 20; i++) {
+          const text = await localCtx.std.http.get(`http://127.0.0.1:${targetPort}/${i}`, {
+            proxyAgent: `socks5://127.0.0.1:${socksPort}`,
+          })
+          expect(text).to.equal('proxied-ok')
+        }
+        const beforeDispose = observed.length
+        expect(beforeDispose).to.be.greaterThan(0)
+        expect(beforeDispose).to.be.lessThanOrEqual(2)
+
+        await socksFiber.dispose()
+        await localCtx.use(HttpSocks)
+
+        const text = await localCtx.std.http.get(`http://127.0.0.1:${targetPort}/after-dispose`, {
+          proxyAgent: `socks5://127.0.0.1:${socksPort}`,
+        })
+        expect(text).to.equal('proxied-ok')
+        expect(observed.length).to.be.greaterThan(beforeDispose)
+      } finally {
+        await localCtx.fiber.dispose()
+      }
+    })
   })
 })

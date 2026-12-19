@@ -628,17 +628,31 @@ describe('@cordisjs/server-static', () => {
 
     // the number of streams that are neither closed, errored nor cancelled
     let active = 0
+    // the number of provider.read() calls made
+    let reads = 0
 
-    // serves `files` in chunks of `chunkSize` bytes, and counts the active streams
-    async function setupChunked(files: MemoryFs.Tree, chunkSize: number) {
+    // serves `files` in chunks of `chunkSize` bytes, and counts reads and active streams
+    async function setupChunked(
+      files: MemoryFs.Tree,
+      chunkSize: number,
+      options: { failAtChunk?: number } = {},
+    ) {
       active = 0
+      reads = 0
       class ChunkedFs extends MemoryFs {
         async read(url: URL) {
+          reads++
           const reader = (await super.read(url)).stream.getReader()
           let rest: Uint8Array = new Uint8Array()
+          let chunkIndex = 0
           active++
           const stream = new ReadableStream<Uint8Array>({
             async pull(controller) {
+              if (options.failAtChunk !== undefined && chunkIndex === options.failAtChunk) {
+                active--
+                await reader.cancel().catch(() => {})
+                throw new Error('simulated mid-stream read error')
+              }
               if (!rest.byteLength) {
                 const result = await reader.read().catch((error) => {
                   active--
@@ -650,6 +664,7 @@ describe('@cordisjs/server-static', () => {
                 }
                 rest = result.value
               }
+              chunkIndex++
               controller.enqueue(rest.subarray(0, chunkSize))
               rest = rest.subarray(chunkSize)
             },
@@ -664,22 +679,116 @@ describe('@cordisjs/server-static', () => {
       ;({ ctx, url } = await setup({}, { files, Provider: ChunkedFs }))
     }
 
-    it('should detect the type of content split into small chunks', async () => {
+    it('should open a text file only once', async () => {
+      await setupChunked({ 'hello.html': '<h1>Hello</h1>\n', 'noext': 'plain text\n' }, 8)
+      const htmlRes = await fetch(`${url}/hello.html`)
+      expect(htmlRes.status).to.equal(200)
+      expect(htmlRes.headers.get('content-type')).to.equal('text/html; charset=utf-8')
+      expect(await htmlRes.text()).to.equal('<h1>Hello</h1>\n')
+      expect(reads).to.equal(1)
+      expect(active).to.equal(0)
+
+      reads = 0
+      const noextRes = await fetch(`${url}/noext`)
+      expect(noextRes.status).to.equal(200)
+      expect(noextRes.headers.get('content-type')).to.equal('application/octet-stream')
+      expect(await noextRes.text()).to.equal('plain text\n')
+      expect(reads).to.equal(1)
+      expect(active).to.equal(0)
+    })
+
+    it('should detect the type of content split into small chunks with a single read', async () => {
       await setupChunked({ image: png }, 8)
       const res = await fetch(`${url}/image`)
       expect(res.status).to.equal(200)
       expect(res.headers.get('content-type')).to.equal('image/png')
       expect(Buffer.from(await res.arrayBuffer())).to.deep.equal(png)
+      expect(reads).to.equal(1)
       expect(active).to.equal(0)
     })
 
-    it('should detect the type of content beyond the first chunk', async () => {
+    it('should detect the type of content beyond the first chunk with a single read', async () => {
       const archive = zip('data.bin', 192 * 1024)
       await setupChunked({ archive }, 64 * 1024)
       const res = await fetch(`${url}/archive`)
       expect(res.status).to.equal(200)
       expect(res.headers.get('content-type')).to.equal('application/zip')
-      expect((await res.arrayBuffer()).byteLength).to.equal(archive.length)
+      const body = Buffer.from(await res.arrayBuffer())
+      expect(body.byteLength).to.equal(archive.length)
+      expect(body.equals(archive)).to.equal(true)
+      expect(reads).to.equal(1)
+      expect(active).to.equal(0)
+    })
+
+    it('should serve empty files with a single read and no stream leaks', async () => {
+      await setupChunked({ 'empty.txt': '', 'empty': '' }, 64)
+      const txtRes = await fetch(`${url}/empty.txt`)
+      expect(txtRes.status).to.equal(200)
+      expect(txtRes.headers.get('content-type')).to.equal('text/plain; charset=utf-8')
+      expect(await txtRes.text()).to.equal('')
+      expect(reads).to.equal(1)
+      expect(active).to.equal(0)
+
+      reads = 0
+      const rawRes = await fetch(`${url}/empty`)
+      expect(rawRes.status).to.equal(200)
+      expect(rawRes.headers.get('content-type')).to.equal('application/octet-stream')
+      expect(await rawRes.text()).to.equal('')
+      expect(reads).to.equal(1)
+      expect(active).to.equal(0)
+    })
+
+    it('should enforce the probe buffer cap and still replay all bytes from a single read', async () => {
+      const largeArchive = zip('big.bin', 1200 * 1024)
+      await setupChunked({ 'large.zip': largeArchive, 'large': largeArchive }, 64 * 1024)
+
+      const namedRes = await fetch(`${url}/large.zip`)
+      expect(namedRes.status).to.equal(200)
+      expect(namedRes.headers.get('content-type')).to.equal('application/zip')
+      const namedBody = Buffer.from(await namedRes.arrayBuffer())
+      expect(namedBody.equals(largeArchive)).to.equal(true)
+      expect(reads).to.equal(1)
+      expect(active).to.equal(0)
+
+      reads = 0
+      const unnamedRes = await fetch(`${url}/large`)
+      expect(unnamedRes.status).to.equal(200)
+      expect(unnamedRes.headers.get('content-type')).to.equal('application/octet-stream')
+      const unnamedBody = Buffer.from(await unnamedRes.arrayBuffer())
+      expect(unnamedBody.equals(largeArchive)).to.equal(true)
+      expect(reads).to.equal(1)
+      expect(active).to.equal(0)
+    })
+
+    it('should surface mid-stream probe errors without leaking active streams', async () => {
+      await setupChunked({ image: png, 'ok.txt': 'ok' }, 8, { failAtChunk: 2 })
+      await expect(fetch(`${url}/image`).then((res) => res.arrayBuffer())).rejects.toThrow()
+      await sleep(20)
+      expect(reads).to.equal(1)
+      expect(active).to.equal(0)
+    })
+
+    it('should cancel the underlying reader on early client cancellation', async () => {
+      const payload = Buffer.alloc(2 * 1024 * 1024, 0x61)
+      await setupChunked({ 'big.bin': payload }, 16 * 1024)
+      const port = ctx.std.server.port
+      await new Promise<void>((resolve, reject) => {
+        const req = http.get({ host: '127.0.0.1', port, path: '/big.bin' }, (res) => {
+          expect(res.statusCode).to.equal(200)
+          res.destroy()
+          req.destroy()
+          resolve()
+        })
+        req.on('error', (err: NodeJS.ErrnoException) => {
+          if (err.code === 'ECONNRESET') resolve()
+          else reject(err)
+        })
+      })
+      for (let i = 0; i < 20; i++) {
+        if (active <= 0) break
+        await sleep(10)
+      }
+      expect(reads).to.equal(1)
       expect(active).to.equal(0)
     })
   })

@@ -6,7 +6,7 @@ import z from 'schemastery'
 import { parseEventStream } from './event-stream.ts'
 import type { ServerSentEvent } from './event-stream.ts'
 import { createNodeHttpTransport } from './transport.ts'
-import type { HttpTransport } from './transport.ts'
+import type { HttpProxyScope, HttpTransport } from './transport.ts'
 
 export * from './event-stream.ts'
 
@@ -58,6 +58,13 @@ const kHttpMeta = Symbol.for('cordis.http.meta')
 interface HttpRequestMeta {
   method: string
   url: string
+}
+
+let nextProxyRegistrationId = 0
+
+interface ProxyRegistration {
+  id: number
+  resolver: Http.ProxyResolver
 }
 
 function sanitizeUrl(url: string | URL): string {
@@ -480,7 +487,7 @@ export class Http extends Service<Http.Intercept> {
   })
 
   private _decoders: Dict = Object.create(null)
-  private _proxies: Dict<Http.ProxyResolver> = Object.create(null)
+  private _proxies: Dict<ProxyRegistration> = Object.create(null)
   private _transport: HttpTransport
 
   constructor(
@@ -489,6 +496,13 @@ export class Http extends Service<Http.Intercept> {
   ) {
     super(ctx, 'std:http')
     this._transport = createNodeHttpTransport()
+
+    this.ctx.effect(
+      () => () => {
+        this._transport.close?.()
+      },
+      'ctx.std.http.transport',
+    )
 
     this.decoder('json', (raw) => raw.json())
     this.decoder('text', (raw) => raw.text())
@@ -569,12 +583,23 @@ export class Http extends Service<Http.Intercept> {
    */
   proxy(name: readonly string[], resolver: Http.ProxyResolver) {
     return this.ctx.effect(() => {
+      const registration: ProxyRegistration = {
+        id: ++nextProxyRegistrationId,
+        resolver,
+      }
       for (const key of name) {
-        this._proxies[key] = resolver
+        const prev = this._proxies[key]
+        if (prev && prev !== registration) {
+          this._transport.evictProxy?.(prev.id, key)
+        }
+        this._proxies[key] = registration
       }
       return () => {
+        this._transport.evictProxy?.(registration.id)
         for (const key of name) {
-          delete this._proxies[key]
+          if (this._proxies[key] === registration) {
+            delete this._proxies[key]
+          }
         }
       }
     }, 'ctx.std.http.proxy()')
@@ -678,13 +703,15 @@ export class Http extends Service<Http.Intercept> {
         init.duplex = 'half'
       }
 
-      const proxy = this._resolveProxy(url, config)
-      if (proxy) init.proxy = proxy
+      const resolvedProxy = this._resolveProxy(url, config)
+      if (resolvedProxy) init.proxy = resolvedProxy.proxy
 
       const response = await this.ctx
         .cascade(this, 'http/fetch', url, init, config, () => {
           this.ctx.get('std:logger')?.('http:request').debug('%C %s', method, url.href)
-          return this._transport.fetch(url, init)
+          const scope =
+            resolvedProxy && init.proxy === resolvedProxy.proxy ? resolvedProxy.scope : undefined
+          return this._transport.fetch(url, init, scope)
         })
         .catch((cause) => {
           this.ctx
@@ -709,12 +736,19 @@ export class Http extends Service<Http.Intercept> {
     }
   }
 
-  private _resolveProxy(url: URL, config: Http.Config): Http.ProxyDescriptor | undefined {
+  private _resolveProxy(
+    url: URL,
+    config: Http.Config,
+  ): { proxy: Http.ProxyDescriptor; scope: HttpProxyScope } | undefined {
     if (!config.proxyAgent || bypassProxy(url, config.noProxy)) return
     const proxyURL = new URL(config.proxyAgent)
-    const resolver = this._proxies[proxyURL.protocol.slice(0, -1)]
-    if (!resolver) throw new Error(`Cannot resolve proxy agent ${proxyURL}`)
-    return resolver(proxyURL)
+    const scheme = proxyURL.protocol.slice(0, -1)
+    const registration = this._proxies[scheme]
+    if (!registration) throw new Error(`Cannot resolve proxy agent ${proxyURL}`)
+    return {
+      proxy: registration.resolver(proxyURL),
+      scope: { registrationId: registration.id, scheme },
+    }
   }
 
   private async _decode(response: Response) {
@@ -768,14 +802,16 @@ export class Http extends Service<Http.Intercept> {
       headers,
     }
 
-    const proxy = this._resolveProxy(url, config)
-    if (proxy) init.proxy = proxy
+    const resolvedProxy = this._resolveProxy(url, config)
+    if (resolvedProxy) init.proxy = resolvedProxy.proxy
 
     let socket!: WebSocket
     const dispose = this.ctx.effect(() => {
       socket = this.ctx.cascade(this, 'http/websocket', url, init, config, () => {
         this.ctx.get('std:logger')?.('http:ws').debug('connect %s', url.href)
-        return this._transport.websocket(url, init)
+        const scope =
+          resolvedProxy && init.proxy === resolvedProxy.proxy ? resolvedProxy.scope : undefined
+        return this._transport.websocket(url, init, scope)
       })
       return () => socket.close(1000, 'context disposed')
     }, 'new WebSocket()')

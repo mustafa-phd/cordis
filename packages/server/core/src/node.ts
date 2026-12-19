@@ -132,7 +132,12 @@ function flushResponse(res: Response, raw: http.ServerResponse) {
     return
   }
   const body = new globalThis.Response(payload.bodyInit).body! as any
-  Readable.fromWeb(body).pipe(raw, { end: true })
+  const stream = Readable.fromWeb(body)
+  stream.on('error', () => raw.destroy())
+  raw.on('close', () => {
+    if (!raw.writableEnded) stream.destroy()
+  })
+  stream.pipe(raw, { end: true })
 }
 
 async function writeUpgradeResponse(socket: Duplex, response: globalThis.Response) {
