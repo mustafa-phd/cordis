@@ -17,59 +17,69 @@ describe('Include source locations', () => {
 
   async function start(name: string, source: string, files?: MemoryFs.Tree) {
     const app = await setup(name, source, {}, { files })
-    const stacks = () => app.messages
-      .filter(message => message.type === 'error')
-      .map(message => message.args[0].stack as string)
+    const stacks = () =>
+      app.messages
+        .filter((message) => message.type === 'error')
+        .map((message) => message.args[0].stack as string)
     return { ...app, stacks, at: (needle: string) => at(app.filename, source, needle) }
   }
 
   it('points a validation issue at the value in the file', async () => {
-    const app = await start('tmp-location-value.yml', [
-      '- id: a',
-      '  name: ./schema-component',
-      '  config:',
-      '    port: "80"',
-      '',
-    ].join('\n'))
+    const app = await start(
+      'tmp-location-value.yml',
+      ['- id: a', '  name: ./schema-component', '  config:', '    port: "80"', ''].join('\n'),
+    )
 
     const [stack] = app.stacks()
-    expect(stack).toContain([
-      'ValidationError: invalid config:',
-      `  - port must be a number (at port, ${app.at('"80"')})`,
-      `    at a (${app.filename}:1:3)`,
-    ].join('\n'))
+    expect(stack).toContain(
+      [
+        'ValidationError: invalid config:',
+        `  - port must be a number (at port, ${app.at('"80"')})`,
+        `    at a (${app.filename}:1:3)`,
+      ].join('\n'),
+    )
   }, 10000)
 
   it('points a missing value at the key that should hold it', async () => {
-    const app = await start('tmp-location-missing.yml', [
-      '- id: a',
-      '  name: ./schema-component',
-      '  config:',
-      '    hosts: [localhost, 1]',
-      '- id: b',
-      '  name: ./schema-component',
-      '',
-    ].join('\n'))
+    const app = await start(
+      'tmp-location-missing.yml',
+      [
+        '- id: a',
+        '  name: ./schema-component',
+        '  config:',
+        '    hosts: [localhost, 1]',
+        '- id: b',
+        '  name: ./schema-component',
+        '',
+      ].join('\n'),
+    )
 
     const stacks = app.stacks()
-    expect(stacks.find(stack => stack.includes('at a ('))).toContain([
-      `  - port must be a number (at port, ${app.at('config:')})`,
-      `  - host must be a string (at hosts.1, ${app.at('1]')})`,
-    ].join('\n'))
-    expect(stacks.find(stack => stack.includes('at b ('))).toContain(`  - config is required (at ${app.at('id: b')})`)
+    expect(stacks.find((stack) => stack.includes('at a ('))).toContain(
+      [
+        `  - port must be a number (at port, ${app.at('config:')})`,
+        `  - host must be a string (at hosts.1, ${app.at('1]')})`,
+      ].join('\n'),
+    )
+    expect(stacks.find((stack) => stack.includes('at b ('))).toContain(
+      `  - config is required (at ${app.at('id: b')})`,
+    )
   }, 10000)
 
   it('locates entries nested in groups', async () => {
-    const app = await start('tmp-location-group.yml', [
-      '- id: g',
-      '  name: \'@cordisjs/group\'',
-      '  config: !!raw',
-      '    - id: a',
-      '      name: ./schema-component',
-      '      config:',
-      '        port: !!js "\'80\'"',
-      '',
-    ].join('\n'))
+    const app = await start(
+      'tmp-location-group.yml',
+      [
+        '- id: g',
+        "  name: '@cordisjs/group'",
+        '  config: !!raw',
+        '    - id: a',
+        '      name: ./schema-component',
+        '      config:',
+        '        port: !!js "\'80\'"',
+        '',
+      ].join('\n'),
+    )
 
     const [stack] = app.stacks()
     expect(stack).toContain(`  - port must be a number (at port, ${app.at('"\'80\'"')})`)
@@ -77,115 +87,145 @@ describe('Include source locations', () => {
   }, 10000)
 
   it('locates patched values in the file that declares the patch', async () => {
-    const app = await start('tmp-location-outer.yml', [
-      '- id: inc',
-      '  name: \'@cordisjs/include\'',
-      '  config:',
-      '    path: ./tmp-location-inner.yml',
-      '    patches: !!raw',
-      '      - id: a',
-      '        config: { port: "80" }',
-      '      - insert:',
-      '          - id: b',
-      '            name: ./schema-component',
-      '            config: { port: 80, hosts: [1] }',
-      '',
-    ].join('\n'), {
-      'tmp-location-inner.yml': '- id: a\n  name: ./schema-component\n  config:\n    port: 80\n',
-    })
+    const app = await start(
+      'tmp-location-outer.yml',
+      [
+        '- id: inc',
+        "  name: '@cordisjs/include'",
+        '  config:',
+        '    path: ./tmp-location-inner.yml',
+        '    patches: !!raw',
+        '      - id: a',
+        '        config: { port: "80" }',
+        '      - insert:',
+        '          - id: b',
+        '            name: ./schema-component',
+        '            config: { port: 80, hosts: [1] }',
+        '',
+      ].join('\n'),
+      {
+        'tmp-location-inner.yml': '- id: a\n  name: ./schema-component\n  config:\n    port: 80\n',
+      },
+    )
 
     const stacks = app.stacks()
-    expect(stacks.find(stack => stack.includes('at a ('))).toContain(`(at port, ${app.at('"80"')})`)
-    expect(stacks.find(stack => stack.includes('at b ('))).toContain(`(at hosts.0, ${app.at('1]')})`)
+    expect(stacks.find((stack) => stack.includes('at a ('))).toContain(
+      `(at port, ${app.at('"80"')})`,
+    )
+    expect(stacks.find((stack) => stack.includes('at b ('))).toContain(
+      `(at hosts.0, ${app.at('1]')})`,
+    )
   }, 10000)
 
   it('locates overrides of inserted entries in the override', async () => {
-    const app = await start('tmp-location-insert-outer.yml', [
-      '- id: inc',
-      '  name: \'@cordisjs/include\'',
-      '  config:',
-      '    path: ./tmp-location-insert-inner.yml',
-      '    patches: !!raw',
-      '      - insert:',
-      '          - id: a',
-      '            name: ./schema-component',
-      '            config: { port: 80 }',
-      '      - id: a',
-      '        config: { port: "80" }',
-      '',
-    ].join('\n'), { 'tmp-location-insert-inner.yml': '[]\n' })
+    const app = await start(
+      'tmp-location-insert-outer.yml',
+      [
+        '- id: inc',
+        "  name: '@cordisjs/include'",
+        '  config:',
+        '    path: ./tmp-location-insert-inner.yml',
+        '    patches: !!raw',
+        '      - insert:',
+        '          - id: a',
+        '            name: ./schema-component',
+        '            config: { port: 80 }',
+        '      - id: a',
+        '        config: { port: "80" }',
+        '',
+      ].join('\n'),
+      { 'tmp-location-insert-inner.yml': '[]\n' },
+    )
 
     expect(app.stacks()).toEqual([expect.stringContaining(`(at port, ${app.at('"80"')})`)])
   }, 10000)
 
   describe('aliases', () => {
     it('locates a config value at its anchor', async () => {
-      const app = await start('tmp-location-alias-config.yml', [
-        '- id: a',
-        '  name: ./schema-component',
-        '  config: &c',
-        '    port: &p "80"',
-        '- id: b',
-        '  name: ./schema-component',
-        '  config: *c',
-        '- id: c',
-        '  name: ./schema-component',
-        '  config:',
-        '    port: *p',
-        '',
-      ].join('\n'))
+      const app = await start(
+        'tmp-location-alias-config.yml',
+        [
+          '- id: a',
+          '  name: ./schema-component',
+          '  config: &c',
+          '    port: &p "80"',
+          '- id: b',
+          '  name: ./schema-component',
+          '  config: *c',
+          '- id: c',
+          '  name: ./schema-component',
+          '  config:',
+          '    port: *p',
+          '',
+        ].join('\n'),
+      )
 
       const stacks = app.stacks()
       expect(stacks).toHaveLength(3)
       for (const id of ['a', 'b', 'c']) {
-        expect(stacks.find(stack => stack.includes(`at ${id} (`))).toContain(`(at port, ${app.at('"80"')})`)
+        expect(stacks.find((stack) => stack.includes(`at ${id} (`))).toContain(
+          `(at port, ${app.at('"80"')})`,
+        )
       }
     }, 10000)
 
     it('points a missing value under an alias at the key that holds it', async () => {
-      const app = await start('tmp-location-alias-missing.yml', [
-        '- id: a',
-        '  name: ./test-component',
-        '  intercept: &c {}',
-        '- id: b',
-        '  name: ./schema-component',
-        '  config: *c',
-        '',
-      ].join('\n'))
+      const app = await start(
+        'tmp-location-alias-missing.yml',
+        [
+          '- id: a',
+          '  name: ./test-component',
+          '  intercept: &c {}',
+          '- id: b',
+          '  name: ./schema-component',
+          '  config: *c',
+          '',
+        ].join('\n'),
+      )
 
       expect(app.stacks()).toEqual([expect.stringContaining(`(at port, ${app.at('config: *c')})`)])
     }, 10000)
 
     it('locates an entry option at its anchor', async () => {
-      const app = await start('tmp-location-alias-fields.yml', [
-        '- id: a',
-        '  name: ./test-component',
-        '  intercept: { x: &g 1 }',
-        '- id: b',
-        '  name: ./test-component',
-        '  disabled: *g',
-        '',
-      ].join('\n'))
+      const app = await start(
+        'tmp-location-alias-fields.yml',
+        [
+          '- id: a',
+          '  name: ./test-component',
+          '  intercept: { x: &g 1 }',
+          '- id: b',
+          '  name: ./test-component',
+          '  disabled: *g',
+          '',
+        ].join('\n'),
+      )
 
-      expect(app.logs('error')).toEqual([expect.stringContaining(`  - disabled must be a boolean (at ${app.at('1 }')})`)])
+      expect(app.logs('error')).toEqual([
+        expect.stringContaining(`  - disabled must be a boolean (at ${app.at('1 }')})`),
+      ])
     }, 10000)
 
     it('locates an expression at its anchor', async () => {
-      const app = await start('tmp-location-alias-expr.yml', [
-        '- id: a',
-        '  name: ./test-component',
-        '  intercept: { x: &x !!js "1 + foo" }',
-        '- id: b',
-        '  name: ./test-component',
-        '  disabled: *x',
-        '',
-      ].join('\n'))
+      const app = await start(
+        'tmp-location-alias-expr.yml',
+        [
+          '- id: a',
+          '  name: ./test-component',
+          '  intercept: { x: &x !!js "1 + foo" }',
+          '- id: b',
+          '  name: ./test-component',
+          '  disabled: *x',
+          '',
+        ].join('\n'),
+      )
 
-      expect(app.stacks().find(stack => stack.includes('at b ('))).toBe([
-        'ReferenceError: foo is not defined',
-        `    at disabled (${app.at('foo')})`,
-        `    at b (${app.filename}:4:3)`,
-      ].join('\n'))
+      expect(app.stacks().find((stack) => stack.includes('at b ('))).toBe(
+        [
+          'ReferenceError: foo is not defined',
+          `    at disabled (${app.at('foo')})`,
+          `    at b (${app.filename}:4:3)`,
+        ].join('\n'),
+      )
     }, 10000)
 
     it('points aliases without a preceding anchor at the alias', async () => {
@@ -209,28 +249,36 @@ describe('Include source locations', () => {
       expect(rest).toEqual([])
       expect(message).toContain(`failed to parse config file ${app.filename}`)
       // an alias followed by its anchor is told apart by naming the anchor
-      expect(message).toMatch(new RegExp(`\\*missing\\b.*\\(at ${escape(at(app.filename, source, '*missing'))}\\)`))
-      expect(message).toMatch(new RegExp(`\\*later\\b.*anchor.*\\(at ${escape(at(app.filename, source, '*later'))}\\)`))
+      expect(message).toMatch(
+        new RegExp(`\\*missing\\b.*\\(at ${escape(at(app.filename, source, '*missing'))}\\)`),
+      )
+      expect(message).toMatch(
+        new RegExp(`\\*later\\b.*anchor.*\\(at ${escape(at(app.filename, source, '*later'))}\\)`),
+      )
     }, 10000)
   })
 
   it('locates entries of a group config replaced by a patch', async () => {
     const inner = fixture('tmp-location-group-inner.yml')
-    const app = await start('tmp-location-group-outer.yml', [
-      '- id: inc',
-      '  name: \'@cordisjs/include\'',
-      '  config:',
-      '    path: ./tmp-location-group-inner.yml',
-      '    patches: !!raw',
-      '      - id: g',
-      '        config: !!raw',
-      '          - id: a',
-      '            name: ./schema-component',
-      '            config: { port: "80" }',
-      '',
-    ].join('\n'), {
-      'tmp-location-group-inner.yml': '- id: g\n  name: \'@cordisjs/group\'\n  config: !!raw []\n',
-    })
+    const app = await start(
+      'tmp-location-group-outer.yml',
+      [
+        '- id: inc',
+        "  name: '@cordisjs/include'",
+        '  config:',
+        '    path: ./tmp-location-group-inner.yml',
+        '    patches: !!raw',
+        '      - id: g',
+        '        config: !!raw',
+        '          - id: a',
+        '            name: ./schema-component',
+        '            config: { port: "80" }',
+        '',
+      ].join('\n'),
+      {
+        'tmp-location-group-inner.yml': "- id: g\n  name: '@cordisjs/group'\n  config: !!raw []\n",
+      },
+    )
 
     const [stack] = app.stacks()
     expect(stack).toContain(`(at port, ${app.at('"80"')})`)
@@ -239,19 +287,24 @@ describe('Include source locations', () => {
 
   it('ignores patches that do not apply', async () => {
     const inner = fixture('tmp-location-skip-inner.yml')
-    const app = await start('tmp-location-skip-outer.yml', [
-      '- id: inc',
-      '  name: \'@cordisjs/include\'',
-      '  config:',
-      '    path: ./tmp-location-skip-inner.yml',
-      '    patches: !!raw',
-      '      - id: a',
-      '        name: ./other-component',
-      '        config: { port: 80 }',
-      '',
-    ].join('\n'), {
-      'tmp-location-skip-inner.yml': '- id: a\n  name: ./schema-component\n  config: { port: "80" }\n',
-    })
+    const app = await start(
+      'tmp-location-skip-outer.yml',
+      [
+        '- id: inc',
+        "  name: '@cordisjs/include'",
+        '  config:',
+        '    path: ./tmp-location-skip-inner.yml',
+        '    patches: !!raw',
+        '      - id: a',
+        '        name: ./other-component',
+        '        config: { port: 80 }',
+        '',
+      ].join('\n'),
+      {
+        'tmp-location-skip-inner.yml':
+          '- id: a\n  name: ./schema-component\n  config: { port: "80" }\n',
+      },
+    )
 
     expect(app.stacks()).toEqual([expect.stringContaining(`(at port, ${inner}:3:19)`)])
   }, 10000)
@@ -260,84 +313,111 @@ describe('Include source locations', () => {
     const inner = fixture('tmp-location-nested-inner.yml')
     const middle = fixture('tmp-location-nested-middle.yml')
     // the outer patch replaces the whole config of `inc`, its patches included
-    const app = await start('tmp-location-nested-outer.yml', [
-      '- id: mid',
-      '  name: \'@cordisjs/include\'',
-      '  config:',
-      '    path: ./tmp-location-nested-middle.yml',
-      '    patches: !!raw',
-      '      - id: inc',
-      '        config:',
-      '          path: ./tmp-location-nested-inner.yml',
-      '          patches: !!raw',
-      '            - id: a',
-      '              config: { port: "outer" }',
-      '',
-    ].join('\n'), {
-      'tmp-location-nested-inner.yml': '- id: a\n  name: ./schema-component\n  config: { port: 80 }\n',
-      'tmp-location-nested-middle.yml': [
-        '- id: inc',
-        '  name: \'@cordisjs/include\'',
+    const app = await start(
+      'tmp-location-nested-outer.yml',
+      [
+        '- id: mid',
+        "  name: '@cordisjs/include'",
         '  config:',
-        '    path: ./tmp-location-nested-inner.yml',
+        '    path: ./tmp-location-nested-middle.yml',
         '    patches: !!raw',
-        '      - id: a',
-        '        config: { port: "middle" }',
+        '      - id: inc',
+        '        config:',
+        '          path: ./tmp-location-nested-inner.yml',
+        '          patches: !!raw',
+        '            - id: a',
+        '              config: { port: "outer" }',
         '',
       ].join('\n'),
-    })
+      {
+        'tmp-location-nested-inner.yml':
+          '- id: a\n  name: ./schema-component\n  config: { port: 80 }\n',
+        'tmp-location-nested-middle.yml': [
+          '- id: inc',
+          "  name: '@cordisjs/include'",
+          '  config:',
+          '    path: ./tmp-location-nested-inner.yml',
+          '    patches: !!raw',
+          '      - id: a',
+          '        config: { port: "middle" }',
+          '',
+        ].join('\n'),
+      },
+    )
 
     const [stack] = app.stacks()
     expect(stack).toContain(`(at port, ${app.at('"outer"')})`)
-    expect(stack).toContain([
-      `    at a (${inner}:1:3)`,
-      `    at inc (${middle}:1:3)`,
-      `    at mid (${app.filename}:1:3)`,
-    ].join('\n'))
+    expect(stack).toContain(
+      [
+        `    at a (${inner}:1:3)`,
+        `    at inc (${middle}:1:3)`,
+        `    at mid (${app.filename}:1:3)`,
+      ].join('\n'),
+    )
   }, 10000)
 
   it('leaves a config passed at runtime unlocated', async () => {
-    const app = await start('tmp-location-runtime.yml', '- id: a\n  name: ./schema-component\n  config:\n    port: 80\n')
+    const app = await start(
+      'tmp-location-runtime.yml',
+      '- id: a\n  name: ./schema-component\n  config:\n    port: 80\n',
+    )
     const fiber = app.include().resolve('a')!['_innerFiber']!
-    await expect(fiber.update({ port: 'runtime' })).rejects.toThrow(/^invalid config:\n {2}- port must be a number \(at port\)$/)
+    await expect(fiber.update({ port: 'runtime' })).rejects.toThrow(
+      /^invalid config:\n {2}- port must be a number \(at port\)$/,
+    )
   }, 10000)
 
   describe('entry fields', () => {
     it('rejects a file with invalid fields, pointing at their values', async () => {
-      const app = await start('tmp-location-fields.yml', [
-        '- id: a',
-        '  name: ./test-component',
-        '  disabled: "no"',
-        '  inject: [foo, 1]',
-        '- id: b',
-        '  disabled: false',
-        '',
-      ].join('\n'))
+      const app = await start(
+        'tmp-location-fields.yml',
+        [
+          '- id: a',
+          '  name: ./test-component',
+          '  disabled: "no"',
+          '  inject: [foo, 1]',
+          '- id: b',
+          '  disabled: false',
+          '',
+        ].join('\n'),
+      )
 
-      expect(app.logs('error')).toEqual([expect.stringContaining([
-        `  - disabled must be a boolean (at ${app.at('"no"')})`,
-        `  - inject.1 must be a string (at ${app.at('1]')})`,
-        // a missing field falls back to the entry
-        `  - name is required (at ${app.at('id: b')})`,
-      ].join('\n'))])
+      expect(app.logs('error')).toEqual([
+        expect.stringContaining(
+          [
+            `  - disabled must be a boolean (at ${app.at('"no"')})`,
+            `  - inject.1 must be a string (at ${app.at('1]')})`,
+            // a missing field falls back to the entry
+            `  - name is required (at ${app.at('id: b')})`,
+          ].join('\n'),
+        ),
+      ])
       expect(app.include().resolve('a')).toBeUndefined()
     }, 10000)
 
     it('rejects an expression for a field other than disabled', async () => {
-      const app = await start('tmp-location-expr.yml', [
-        '- id: a',
-        '  name: ./test-component',
-        '  disabled: !!js "false"',
-        '- id: b',
-        '  name: !!js "\'./test-component\'"',
-        '',
-      ].join('\n'))
+      const app = await start(
+        'tmp-location-expr.yml',
+        [
+          '- id: a',
+          '  name: ./test-component',
+          '  disabled: !!js "false"',
+          '- id: b',
+          '  name: !!js "\'./test-component\'"',
+          '',
+        ].join('\n'),
+      )
 
-      expect(app.logs('error')).toEqual([expect.stringContaining(`  - name must be a string (at ${app.at('"\'./')})`)])
+      expect(app.logs('error')).toEqual([
+        expect.stringContaining(`  - name must be a string (at ${app.at('"\'./')})`),
+      ])
     }, 10000)
 
     it('accepts an expression for disabled', async () => {
-      const app = await start('tmp-location-expr-disabled.yml', '- id: a\n  name: ./test-component\n  disabled: !!js "false"\n')
+      const app = await start(
+        'tmp-location-expr-disabled.yml',
+        '- id: a\n  name: ./test-component\n  disabled: !!js "false"\n',
+      )
       expect(app.logs('error')).toEqual([])
       expect(app.include().resolve('a')!['_innerFiber']).toBeTruthy()
     }, 10000)
@@ -350,7 +430,9 @@ describe('Include source locations', () => {
       const invalid = '- id: a\n  name: ./test-component\n  disabled: 1\n'
       await app.write(invalid)
       await app.settle()
-      expect(app.logs('warn')).toEqual([expect.stringContaining(`(at ${at(app.filename, invalid, '1\n')})`)])
+      expect(app.logs('warn')).toEqual([
+        expect.stringContaining(`(at ${at(app.filename, invalid, '1\n')})`),
+      ])
       expect(app.include().resolve('a')!['_innerFiber']).toBe(fiber)
       expect(fiber.state).not.toBe(FiberState.DISPOSED)
       expect(await app.text()).toBe(invalid)
@@ -362,28 +444,38 @@ describe('Include source locations', () => {
     }, 10000)
 
     it('locates entries nested in groups', async () => {
-      const app = await start('tmp-location-fields-group.yml', [
-        '- id: g',
-        '  name: \'@cordisjs/group\'',
-        '  config: !!raw',
-        '    - id: a',
-        '      name: [./test-component]',
-        '',
-      ].join('\n'))
+      const app = await start(
+        'tmp-location-fields-group.yml',
+        [
+          '- id: g',
+          "  name: '@cordisjs/group'",
+          '  config: !!raw',
+          '    - id: a',
+          '      name: [./test-component]',
+          '',
+        ].join('\n'),
+      )
 
-      expect(app.logs('error')).toEqual([expect.stringContaining(`  - name must be a string (at ${app.at('name: [')})`)])
+      expect(app.logs('error')).toEqual([
+        expect.stringContaining(`  - name must be a string (at ${app.at('name: [')})`),
+      ])
     }, 10000)
 
     it('locates an entry without an id', async () => {
-      const app = await start('tmp-location-anonymous.yml', [
-        '- id: g',
-        '  name: \'@cordisjs/group\'',
-        '  config: !!raw',
-        '    - name: ./test-component',
-        '',
-      ].join('\n'))
+      const app = await start(
+        'tmp-location-anonymous.yml',
+        [
+          '- id: g',
+          "  name: '@cordisjs/group'",
+          '  config: !!raw',
+          '    - name: ./test-component',
+          '',
+        ].join('\n'),
+      )
 
-      expect(app.logs('error')).toEqual([expect.stringContaining(`  - id is required (at ${app.at('name: ./')})`)])
+      expect(app.logs('error')).toEqual([
+        expect.stringContaining(`  - id is required (at ${app.at('name: ./')})`),
+      ])
     }, 10000)
 
     it('rejects a file with an entry that is not an object', async () => {
@@ -394,24 +486,31 @@ describe('Include source locations', () => {
         '  name: ./test-component',
         '- ./test-component',
         '- id: g',
-        '  name: \'@cordisjs/group\'',
+        "  name: '@cordisjs/group'",
         '  config: !!raw [null]',
         '',
       ].join('\n')
       await app.write(invalid)
       await app.settle()
 
-      expect(app.logs('warn')).toEqual([expect.stringContaining([
-        `  - entry must be an object (at ${app.filename}:3:3)`,
-        `  - entry must be an object (at ${at(app.filename, invalid, 'null')})`,
-      ].join('\n'))])
+      expect(app.logs('warn')).toEqual([
+        expect.stringContaining(
+          [
+            `  - entry must be an object (at ${app.filename}:3:3)`,
+            `  - entry must be an object (at ${at(app.filename, invalid, 'null')})`,
+          ].join('\n'),
+        ),
+      ])
       // the previous tree stays as it was
       expect(app.include().resolve('a')!['_innerFiber']!.state).not.toBe(FiberState.DISPOSED)
       expect(app.include().resolve('g')).toBeUndefined()
     }, 10000)
 
     it('leaves invalid options passed at runtime unlocated', async () => {
-      const app = await start('tmp-location-fields-runtime.yml', '- id: a\n  name: ./test-component\n')
+      const app = await start(
+        'tmp-location-fields-runtime.yml',
+        '- id: a\n  name: ./test-component\n',
+      )
       expect(() => app.update('a', { disabled: 'yes' })).toThrow(
         /^invalid config:\n {2}- disabled must be a boolean \(at disabled\)$/,
       )
@@ -420,33 +519,42 @@ describe('Include source locations', () => {
 
   describe('component import', () => {
     it('points a component that cannot be found at its name', async () => {
-      const app = await start('tmp-location-import.yml', [
-        '- id: a',
-        '  name: ./missing-component',
-        '- id: b',
-        '  name: missing-package',
-        '',
-      ].join('\n'))
+      const app = await start(
+        'tmp-location-import.yml',
+        ['- id: a', '  name: ./missing-component', '- id: b', '  name: missing-package', ''].join(
+          '\n',
+        ),
+      )
 
       const stacks = app.stacks()
       expect(stacks).toHaveLength(2)
-      const a = stacks.find(stack => stack.includes('at a ('))!
+      const a = stacks.find((stack) => stack.includes('at a ('))!
       // the parent of the importer and Node's resolver frames are dropped
       // a Windows path holds backslashes, so the location is not part of the pattern
-      expect(a).toMatch(/^ModuleNotFoundError: Cannot find module '\S+missing-component' \(at name, /)
-      expect(a).toContain(`missing-component' (at name, ${app.at('./missing')})\n    at a (${app.filename}:1:3)`)
+      expect(a).toMatch(
+        /^ModuleNotFoundError: Cannot find module '\S+missing-component' \(at name, /,
+      )
+      expect(a).toContain(
+        `missing-component' (at name, ${app.at('./missing')})\n    at a (${app.filename}:1:3)`,
+      )
       expect(a).not.toContain('imported from')
       expect(a).not.toContain('node:internal')
-      const b = stacks.find(stack => stack.includes('at b ('))!
-      expect(b).toBe([
-        `ModuleNotFoundError: Cannot find package 'missing-package' (at name, ${app.at('missing-package')})`,
-        `    at b (${app.filename}:3:3)`,
-      ].join('\n'))
-      const errors = app.messages.filter(message => message.type === 'error').map(message => message.args[0])
-      expect(errors.map(error => [error.code, error.specifier])).toEqual(expect.arrayContaining([
-        ['ERR_MODULE_NOT_FOUND', './missing-component'],
-        ['ERR_MODULE_NOT_FOUND', 'missing-package'],
-      ]))
+      const b = stacks.find((stack) => stack.includes('at b ('))!
+      expect(b).toBe(
+        [
+          `ModuleNotFoundError: Cannot find package 'missing-package' (at name, ${app.at('missing-package')})`,
+          `    at b (${app.filename}:3:3)`,
+        ].join('\n'),
+      )
+      const errors = app.messages
+        .filter((message) => message.type === 'error')
+        .map((message) => message.args[0])
+      expect(errors.map((error) => [error.code, error.specifier])).toEqual(
+        expect.arrayContaining([
+          ['ERR_MODULE_NOT_FOUND', './missing-component'],
+          ['ERR_MODULE_NOT_FOUND', 'missing-package'],
+        ]),
+      )
     }, 10000)
 
     it('leaves a module the component imports to the component', async () => {
@@ -454,7 +562,9 @@ describe('Include source locations', () => {
 
       const [stack] = app.stacks()
       // Node's own error rather than a `ModuleNotFoundError`; whether its header carries the code depends on the hooks in effect
-      expect(stack).toMatch(/^Error(?: \[ERR_MODULE_NOT_FOUND\])?: Cannot find package 'missing-dependency' imported from .+missing-dep-component\.ts\n/)
+      expect(stack).toMatch(
+        /^Error(?: \[ERR_MODULE_NOT_FOUND\])?: Cannot find package 'missing-dependency' imported from .+missing-dep-component\.ts\n/,
+      )
       expect(stack).not.toContain('(at name')
     }, 10000)
 
@@ -477,9 +587,13 @@ describe('Include source locations', () => {
 
         await vi.waitFor(() => expect(app.stacks()).toHaveLength(3))
         const stacks = app.stacks()
-        expect(stacks.find(stack => stack.includes('at a ('))).toContain(`(at name, ${at(app.filename, source, './missing-component')})`)
-        expect(stacks.find(stack => stack.includes('at b ('))).toContain(`(at name, ${at(app.filename, source, 'missing-package')})`)
-        const dependency = stacks.find(stack => stack.includes('missing-dependency'))
+        expect(stacks.find((stack) => stack.includes('at a ('))).toContain(
+          `(at name, ${at(app.filename, source, './missing-component')})`,
+        )
+        expect(stacks.find((stack) => stack.includes('at b ('))).toContain(
+          `(at name, ${at(app.filename, source, 'missing-package')})`,
+        )
+        const dependency = stacks.find((stack) => stack.includes('missing-dependency'))
         expect(dependency).toMatch(/^Error(?: \[ERR_MODULE_NOT_FOUND\])?: /)
         expect(dependency).not.toContain('(at name')
       } finally {
@@ -495,7 +609,6 @@ describe('Include source locations', () => {
       expect(stack).toContain('throw-component.ts')
       expect(stack).not.toContain('(at name')
     }, 10000)
-
   })
 
   describe('expressions', () => {
@@ -504,74 +617,92 @@ describe('Include source locations', () => {
       ['disabled', '  disabled: !!js "1 + foo"', 'disabled'],
       ['intercept', '  intercept:\n    x: { await: !!js "1 + foo" }', 'intercept.x.await'],
       ['config', '  config:\n    port: !!js "1 + foo"', 'config.port'],
-    ])('points a failure in %s at the expression', async (field, lines, label) => {
-      const app = await start(`tmp-location-expr-${field}.yml`, [
-        '- id: a',
-        '  name: ./schema-component',
-        lines,
-        '',
-      ].join('\n'))
+    ])(
+      'points a failure in %s at the expression',
+      async (field, lines, label) => {
+        const app = await start(
+          `tmp-location-expr-${field}.yml`,
+          ['- id: a', '  name: ./schema-component', lines, ''].join('\n'),
+        )
 
-      expect(app.stacks()).toEqual([[
-        'ReferenceError: foo is not defined',
-        `    at ${label} (${app.at('foo')})`,
-        `    at a (${app.filename}:1:3)`,
-      ].join('\n')])
-    }, 10000)
+        expect(app.stacks()).toEqual([
+          [
+            'ReferenceError: foo is not defined',
+            `    at ${label} (${app.at('foo')})`,
+            `    at a (${app.filename}:1:3)`,
+          ].join('\n'),
+        ])
+      },
+      10000,
+    )
 
     it('maps positions across lines and escapes', async () => {
-      const app = await start('tmp-location-expr-block.yml', [
-        '- id: a',
-        '  name: ./test-component',
-        '  disabled: !!js |',
-        '    [1].map(function check() {',
-        '      throw new Error("boom")',
-        '    })',
-        '- id: b',
-        '  name: ./test-component',
-        '  disabled: !!js "\\"it\'s\\" + \\u0020 foo"',
-        '- id: c',
-        '  name: ./test-component',
-        '  disabled: !!js \'"it\'\'s" + bar\'',
-        '',
-      ].join('\n'))
+      const app = await start(
+        'tmp-location-expr-block.yml',
+        [
+          '- id: a',
+          '  name: ./test-component',
+          '  disabled: !!js |',
+          '    [1].map(function check() {',
+          '      throw new Error("boom")',
+          '    })',
+          '- id: b',
+          '  name: ./test-component',
+          '  disabled: !!js "\\"it\'s\\" + \\u0020 foo"',
+          '- id: c',
+          '  name: ./test-component',
+          "  disabled: !!js '\"it''s\" + bar'",
+          '',
+        ].join('\n'),
+      )
 
       const stacks = app.stacks()
       expect(stacks).toHaveLength(3)
-      expect(stacks.find(stack => stack.includes('at a ('))).toBe([
-        'Error: boom',
-        `    at check (${app.at('new Error')})`,
-        '    at Array.map (<anonymous>)',
-        `    at disabled (${app.at('map(')})`,
-        `    at a (${app.filename}:1:3)`,
-      ].join('\n'))
-      expect(stacks.find(stack => stack.includes('at b ('))).toContain(`    at disabled (${app.at('foo')})\n`)
-      expect(stacks.find(stack => stack.includes('at c ('))).toContain(`    at disabled (${app.at('bar')})\n`)
+      expect(stacks.find((stack) => stack.includes('at a ('))).toBe(
+        [
+          'Error: boom',
+          `    at check (${app.at('new Error')})`,
+          '    at Array.map (<anonymous>)',
+          `    at disabled (${app.at('map(')})`,
+          `    at a (${app.filename}:1:3)`,
+        ].join('\n'),
+      )
+      expect(stacks.find((stack) => stack.includes('at b ('))).toContain(
+        `    at disabled (${app.at('foo')})\n`,
+      )
+      expect(stacks.find((stack) => stack.includes('at c ('))).toContain(
+        `    at disabled (${app.at('bar')})\n`,
+      )
     }, 10000)
 
     it('names the anonymous functions of an expression by their location', async () => {
-      const app = await start('tmp-location-expr-arrow.yml', [
-        '- id: a',
-        '  name: ./test-component',
-        '  disabled: !!js "(() => { throw new Error(\'boom\') })()"',
-        '',
-      ].join('\n'))
+      const app = await start(
+        'tmp-location-expr-arrow.yml',
+        [
+          '- id: a',
+          '  name: ./test-component',
+          '  disabled: !!js "(() => { throw new Error(\'boom\') })()"',
+          '',
+        ].join('\n'),
+      )
 
-      expect(app.stacks()).toEqual([[
-        'Error: boom',
-        `    at ${app.at('new Error')}`,
-        `    at disabled (${app.at('()"')})`,
-        `    at a (${app.filename}:1:3)`,
-      ].join('\n')])
+      expect(app.stacks()).toEqual([
+        [
+          'Error: boom',
+          `    at ${app.at('new Error')}`,
+          `    at disabled (${app.at('()"')})`,
+          `    at a (${app.filename}:1:3)`,
+        ].join('\n'),
+      ])
     }, 10000)
 
     it('keeps the frames of what the expression calls', async () => {
-      const app = await start('tmp-location-expr-call.yml', [
-        '- id: a',
-        '  name: ./test-component',
-        '  disabled: !!js "JSON.parse(\'{\')"',
-        '',
-      ].join('\n'))
+      const app = await start(
+        'tmp-location-expr-call.yml',
+        ['- id: a', '  name: ./test-component', '  disabled: !!js "JSON.parse(\'{\')"', ''].join(
+          '\n',
+        ),
+      )
 
       const [stack] = app.stacks()
       expect(stack).toMatch(/^SyntaxError: .+\n {4}at JSON\.parse \(<anonymous>\)\n/)
@@ -581,80 +712,105 @@ describe('Include source locations', () => {
     }, 10000)
 
     it('points an expression that does not parse at its start', async () => {
-      const app = await start('tmp-location-expr-syntax.yml', [
-        '- id: a',
-        '  name: ./test-component',
-        '  disabled: !!js "foo bar"',
-        '',
-      ].join('\n'))
+      const app = await start(
+        'tmp-location-expr-syntax.yml',
+        ['- id: a', '  name: ./test-component', '  disabled: !!js "foo bar"', ''].join('\n'),
+      )
 
-      expect(app.stacks()).toEqual([[
-        'SyntaxError: Unexpected identifier \'bar\'',
-        `    at disabled (${app.at('foo bar')})`,
-        `    at a (${app.filename}:1:3)`,
-      ].join('\n')])
+      expect(app.stacks()).toEqual([
+        [
+          "SyntaxError: Unexpected identifier 'bar'",
+          `    at disabled (${app.at('foo bar')})`,
+          `    at a (${app.filename}:1:3)`,
+        ].join('\n'),
+      ])
     }, 10000)
 
     it('locates entries nested in groups', async () => {
-      const app = await start('tmp-location-expr-group.yml', [
-        '- id: g',
-        '  name: \'@cordisjs/group\'',
-        '  config: !!raw',
-        '    - id: a',
-        '      name: ./test-component',
-        '      disabled: !!js "foo"',
-        '',
-      ].join('\n'))
+      const app = await start(
+        'tmp-location-expr-group.yml',
+        [
+          '- id: g',
+          "  name: '@cordisjs/group'",
+          '  config: !!raw',
+          '    - id: a',
+          '      name: ./test-component',
+          '      disabled: !!js "foo"',
+          '',
+        ].join('\n'),
+      )
 
-      expect(app.stacks()).toEqual([[
-        'ReferenceError: foo is not defined',
-        `    at disabled (${app.at('foo')})`,
-        `    at a (${app.filename}:4:7)`,
-        `    at g (${app.filename}:1:3)`,
-      ].join('\n')])
+      expect(app.stacks()).toEqual([
+        [
+          'ReferenceError: foo is not defined',
+          `    at disabled (${app.at('foo')})`,
+          `    at a (${app.filename}:4:7)`,
+          `    at g (${app.filename}:1:3)`,
+        ].join('\n'),
+      ])
     }, 10000)
 
     it('locates an expression written as an object in JSON', async () => {
-      const app = await start('tmp-location-expr.json', JSON.stringify([
-        { id: 'a', name: './test-component', disabled: { __jsExpr: '1 + foo' } },
-      ], null, 2))
+      const app = await start(
+        'tmp-location-expr.json',
+        JSON.stringify(
+          [{ id: 'a', name: './test-component', disabled: { __jsExpr: '1 + foo' } }],
+          null,
+          2,
+        ),
+      )
 
-      expect(app.stacks()).toEqual([[
-        'ReferenceError: foo is not defined',
-        `    at disabled (${app.at('foo')})`,
-        `    at a (${app.at('{\n    "id"')})`,
-      ].join('\n')])
+      expect(app.stacks()).toEqual([
+        [
+          'ReferenceError: foo is not defined',
+          `    at disabled (${app.at('foo')})`,
+          `    at a (${app.at('{\n    "id"')})`,
+        ].join('\n'),
+      ])
     }, 10000)
 
     it('points a failure on update at the new expression', async () => {
-      const app = await start('tmp-location-expr-update.yml', '- id: a\n  name: ./schema-component\n  config:\n    port: 80\n')
+      const app = await start(
+        'tmp-location-expr-update.yml',
+        '- id: a\n  name: ./schema-component\n  config:\n    port: 80\n',
+      )
       const fiber = app.include().resolve('a')!['_innerFiber']!
       const source = '- id: a\n  name: ./schema-component\n  config:\n    port: !!js "1 + foo"\n'
       await app.write(source)
       await app.settle()
 
-      expect(app.stacks()).toEqual([[
-        'ReferenceError: foo is not defined',
-        `    at config.port (${at(app.filename, source, 'foo')})`,
-        `    at a (${app.filename}:1:3)`,
-      ].join('\n')])
+      expect(app.stacks()).toEqual([
+        [
+          'ReferenceError: foo is not defined',
+          `    at config.port (${at(app.filename, source, 'foo')})`,
+          `    at a (${app.filename}:1:3)`,
+        ].join('\n'),
+      ])
       // the update is rejected, and the component keeps running
       expect(app.include().resolve('a')!['_innerFiber']).toBe(fiber)
       expect(fiber.state).not.toBe(FiberState.DISPOSED)
     }, 10000)
 
     it('leaves an expression changed at runtime unlocated', async () => {
-      const app = await start('tmp-location-expr-runtime.yml', '- id: a\n  name: ./test-component\n')
+      const app = await start(
+        'tmp-location-expr-runtime.yml',
+        '- id: a\n  name: ./test-component\n',
+      )
       app.update('a', { disabled: { __jsExpr: 'foo' } })
       await app.settle()
 
-      expect(app.stacks()).toEqual([expect.stringMatching(new RegExp([
-        '^ReferenceError: foo is not defined',
-        ' {4}at disabled \\(<cordis:expression#\\d+>:1:1\\)',
-        ` {4}at a \\(${app.filename.replace(/[\\.]/g, '\\$&')}:1:3\\)$`,
-      ].join('\n')))])
+      expect(app.stacks()).toEqual([
+        expect.stringMatching(
+          new RegExp(
+            [
+              '^ReferenceError: foo is not defined',
+              ' {4}at disabled \\(<cordis:expression#\\d+>:1:1\\)',
+              ` {4}at a \\(${app.filename.replace(/[\\.]/g, '\\$&')}:1:3\\)$`,
+            ].join('\n'),
+          ),
+        ),
+      ])
     }, 10000)
-
   })
   it('points parse errors at the source', async () => {
     const app = await start('tmp-location-parse.yml', '[]\n')
@@ -662,23 +818,26 @@ describe('Include source locations', () => {
     await app.write(source)
     await app.settle()
 
-    expect(app.logs('warn')).toEqual([expect.stringContaining(
-      `  - Unresolved tag: !foo (at ${at(app.filename, source, '!foo')})`,
-    )])
+    expect(app.logs('warn')).toEqual([
+      expect.stringContaining(`  - Unresolved tag: !foo (at ${at(app.filename, source, '!foo')})`),
+    ])
   }, 10000)
 
   describe('JSON', () => {
     it('points a validation issue at the value in the file', async () => {
-      const app = await start('tmp-location-value.json', JSON.stringify([
-        { id: 'a', name: './schema-component', config: { port: '80' } },
-      ], null, 2))
+      const app = await start(
+        'tmp-location-value.json',
+        JSON.stringify([{ id: 'a', name: './schema-component', config: { port: '80' } }], null, 2),
+      )
 
       const [stack] = app.stacks()
-      expect(stack).toContain([
-        'ValidationError: invalid config:',
-        `  - port must be a number (at port, ${app.at('"80"')})`,
-        `    at a (${app.at('{\n    "id"')})`,
-      ].join('\n'))
+      expect(stack).toContain(
+        [
+          'ValidationError: invalid config:',
+          `  - port must be a number (at port, ${app.at('"80"')})`,
+          `    at a (${app.at('{\n    "id"')})`,
+        ].join('\n'),
+      )
     }, 10000)
 
     it('points syntax errors at the source', async () => {
@@ -706,9 +865,11 @@ describe('Include source locations', () => {
       await app.write(source)
       await app.settle()
 
-      expect(app.logs('warn')).toEqual([expect.stringContaining(
-        `  - config file must be a top-level array (at ${at(app.filename, source, '{')})`,
-      )])
+      expect(app.logs('warn')).toEqual([
+        expect.stringContaining(
+          `  - config file must be a top-level array (at ${at(app.filename, source, '{')})`,
+        ),
+      ])
     }, 10000)
   })
 })

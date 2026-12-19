@@ -1,20 +1,21 @@
 {
   "name": "@root/cordis",
-  "private": true,
-  "type": "module",
   "version": "0.0.0",
-  "packageManager": "yarn@4.14.1",
+  "private": true,
+  "license": "MIT",
   "workspaces": [
     "external/*",
     "packages/*",
     "packages/fs/*",
     "packages/server/*"
   ],
-  "license": "MIT",
+  "type": "module",
   "scripts": {
+    "format": "oxfmt",
+    "format:check": "oxfmt --check",
     "lint": "oxlint --deny-warnings",
     "yakumo": "node --expose-internals --import tsx --import @cordisjs/unyaml node_modules/yakumo/lib/cli.js",
-    "postinstall": "yarn yakumo postinstall",
+    "postinstall": "yarn yakumo postinstall && node -e \"import('node:child_process').then(({ spawnSync }) => { if (process.env.CI) process.exit(0); const res = spawnSync('lefthook', ['install'], { stdio: 'inherit', shell: process.platform === 'win32' }); process.exit(res.status ?? 1) })\"",
     "build": "yarn yakumo esbuild && yarn yakumo tsc",
     "typecheck": "node -e \"import('node:fs').then(async ({ globSync }) => { const { spawnSync } = await import('node:child_process'); const files = globSync('packages/**/tests/tsconfig.json').sort(); const res = spawnSync(process.execPath, ['node_modules/typescript/bin/tsc', '-b', ...files], { stdio: 'inherit' }); process.exit(res.status ?? 1) })\"",
     "test": "yarn yakumo vitest --import tsx",
@@ -31,6 +32,8 @@
     "@types/node": "^25.3.5",
     "@vitest/coverage-v8": "^4.1.5",
     "esbuild": "^0.28.0",
+    "lefthook": "^2.3.3",
+    "oxfmt": "^0.83.0",
     "oxlint": "^1.93.0",
     "semver": "^7.8.6",
     "shx": "^0.4.0",
@@ -42,5 +45,6 @@
     "yakumo-esbuild": "^5.0.0",
     "yakumo-tsc": "^5.0.0",
     "yakumo-vitest": "^3.0.0"
-  }
+  },
+  "packageManager": "yarn@4.14.1"
 }

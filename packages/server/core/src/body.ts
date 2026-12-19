@@ -4,7 +4,8 @@ import type { StandardSchemaV1 } from '@standard-schema/spec'
 import { negotiateAccept } from './accept.ts'
 import { HttpError } from './error.ts'
 
-const escapeFormData = (value: string) => value.replace(/\n/g, '%0A').replace(/\r/g, '%0D').replace(/"/g, '%22')
+const escapeFormData = (value: string) =>
+  value.replace(/\n/g, '%0A').replace(/\r/g, '%0D').replace(/"/g, '%22')
 const normalizeLinefeeds = (value: string) => value.replace(/\r?\n|\r/g, '\r\n')
 
 /**
@@ -21,7 +22,11 @@ function encodeFormData(data: FormData) {
       parts.push(`${prefix}\r\n\r\n${normalizeLinefeeds(value)}\r\n`)
     } else {
       // a file entry always has a filename parameter, which may be empty
-      parts.push(`${prefix}; filename="${escapeFormData(value.name)}"\r\nContent-Type: ${value.type || 'application/octet-stream'}\r\n\r\n`, value, '\r\n')
+      parts.push(
+        `${prefix}; filename="${escapeFormData(value.name)}"\r\nContent-Type: ${value.type || 'application/octet-stream'}\r\n\r\n`,
+        value,
+        '\r\n',
+      )
     }
   }
   parts.push(`--${boundary}--\r\n`)

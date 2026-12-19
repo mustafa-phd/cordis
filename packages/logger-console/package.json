@@ -1,9 +1,29 @@
 {
   "name": "@cordisjs/logger-console",
-  "description": "Console logger exporter for Cordis",
   "version": "2.0.0-rc.0",
-  "sideEffects": false,
+  "description": "Console logger exporter for Cordis",
+  "keywords": [
+    "component",
+    "console",
+    "cordis",
+    "logger"
+  ],
+  "homepage": "https://github.com/cordiverse/cordis",
+  "bugs": {
+    "url": "https://github.com/cordiverse/cordis/issues"
+  },
+  "license": "MIT",
+  "author": "Shigma <shigma10826@gmail.com>",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/cordiverse/cordis.git",
+    "directory": "packages/logger-console"
+  },
+  "files": [
+    "lib"
+  ],
   "type": "module",
+  "sideEffects": false,
   "main": "lib/index.js",
   "types": "lib/shared.d.ts",
   "exports": {
@@ -14,26 +34,11 @@
     },
     "./package.json": "./package.json"
   },
-  "files": [
-    "lib"
-  ],
-  "author": "Shigma <shigma10826@gmail.com>",
-  "license": "MIT",
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/cordiverse/cordis.git",
-    "directory": "packages/logger-console"
+  "dependencies": {
+    "cosmokit": "^1.8.1",
+    "schemastery": "^3.18.0",
+    "supports-color": "^9.4.0"
   },
-  "bugs": {
-    "url": "https://github.com/cordiverse/cordis/issues"
-  },
-  "homepage": "https://github.com/cordiverse/cordis",
-  "keywords": [
-    "cordis",
-    "logger",
-    "console",
-    "component"
-  ],
   "devDependencies": {
     "@cordisjs/logger": "^1.0.0-rc.0",
     "cordis": "^4.0.0-rc.15"
@@ -41,10 +46,5 @@
   "peerDependencies": {
     "@cordisjs/logger": "^1.0.0-rc.0",
     "cordis": "^4.0.0-rc.15"
-  },
-  "dependencies": {
-    "cosmokit": "^1.8.1",
-    "schemastery": "^3.18.0",
-    "supports-color": "^9.4.0"
   }
 }

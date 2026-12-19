@@ -31,9 +31,9 @@ Registering `Cli` also enables built-in help handling (`help [command]` and `-h`
 
 ### `Cli.Config`
 
-| Property | Type | Description |
-| --- | --- | --- |
-| `name` | `string` | Optional executable name displayed in usage and help output. |
+| Property | Type     | Description                                                  |
+| -------- | -------- | ------------------------------------------------------------ |
+| `name`   | `string` | Optional executable name displayed in usage and help output. |
 
 ## Defining Commands and Options
 
@@ -55,16 +55,16 @@ Subcommands are declared with dot-separated paths (e.g. `command('db.migrate', .
 
 `@cordisjs/cli` registers the following built-in parameter types on startup:
 
-| Type | Parsed Type | Behavior |
-| --- | --- | --- |
-| `string` | `string` | Accepts any single token (default when no type is specified). |
-| `text` | `string` | Greedy: consumes all remaining input tokens. |
-| `boolean` | `boolean` | Evaluates to `true`. |
-| `number` | `number` | Parses a finite number. |
-| `integer` | `number` | Parses an integer. |
-| `posint` | `number` | Parses a positive integer (`> 0`). |
-| `natural` | `number` | Parses a non-negative integer (`>= 0`). |
-| `date` | `Date` | Parses a date using `Time.parseDate()`. |
+| Type      | Parsed Type | Behavior                                                      |
+| --------- | ----------- | ------------------------------------------------------------- |
+| `string`  | `string`    | Accepts any single token (default when no type is specified). |
+| `text`    | `string`    | Greedy: consumes all remaining input tokens.                  |
+| `boolean` | `boolean`   | Evaluates to `true`.                                          |
+| `number`  | `number`    | Parses a finite number.                                       |
+| `integer` | `number`    | Parses an integer.                                            |
+| `posint`  | `number`    | Parses a positive integer (`> 0`).                            |
+| `natural` | `number`    | Parses a non-negative integer (`>= 0`).                       |
+| `date`    | `Date`      | Parses a date using `Time.parseDate()`.                       |
 
 Register custom named types with `ctx.std.cli.define(name, parse, options?)`. The call is backed by `ctx.effect()` and returns a disposer function:
 
@@ -75,11 +75,15 @@ declare module '@cordisjs/cli' {
   }
 }
 
-ctx.std.cli.define('port', (source) => {
-  const value = Number(source)
-  if (Number.isInteger(value) && value >= 1 && value <= 65535) return value
-  throw new Error('invalid port')
-}, { numeric: true })
+ctx.std.cli.define(
+  'port',
+  (source) => {
+    const value = Number(source)
+    if (Number.isInteger(value) && value >= 1 && value <= 65535) return value
+    throw new Error('invalid port')
+  },
+  { numeric: true },
+)
 ```
 
 ## Executing Commands

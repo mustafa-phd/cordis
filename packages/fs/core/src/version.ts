@@ -4,7 +4,9 @@ import { FsError } from './error.ts'
 /** Checks a version given to a conditional operation before any I/O. */
 export function checkVersion(value: unknown): asserts value is string | undefined {
   if (value !== undefined && typeof value !== 'string') {
-    throw new TypeError(`expected \`ifMatch\` as a string, got ${value === null ? 'null' : typeof value}`)
+    throw new TypeError(
+      `expected \`ifMatch\` as a string, got ${value === null ? 'null' : typeof value}`,
+    )
   }
 }
 
@@ -17,15 +19,31 @@ export function checkVersion(value: unknown): asserts value is string | undefine
  */
 export function matchVersion(url: URL, stats: Stats | undefined, ifMatch: string, prefix: string) {
   if (!stats) {
-    throw new FsError('VersionMismatch', url, `expected a file of version ${JSON.stringify(ifMatch)} at ${url.href}, found no entry`)
+    throw new FsError(
+      'VersionMismatch',
+      url,
+      `expected a file of version ${JSON.stringify(ifMatch)} at ${url.href}, found no entry`,
+    )
   }
   if (stats.type !== 'file') {
-    throw new FsError('VersionMismatch', url, `expected a file of version ${JSON.stringify(ifMatch)} at ${url.href}, found a ${stats.type}`)
+    throw new FsError(
+      'VersionMismatch',
+      url,
+      `expected a file of version ${JSON.stringify(ifMatch)} at ${url.href}, found a ${stats.type}`,
+    )
   }
   if (typeof stats.version !== 'string') {
-    throw new FsError('Unknown', url, `the provider mounted at ${prefix} reports no version of the file at ${url.href}`)
+    throw new FsError(
+      'Unknown',
+      url,
+      `the provider mounted at ${prefix} reports no version of the file at ${url.href}`,
+    )
   }
   if (stats.version !== ifMatch) {
-    throw new FsError('VersionMismatch', url, `expected a file of version ${JSON.stringify(ifMatch)} at ${url.href}, found version ${JSON.stringify(stats.version)}`)
+    throw new FsError(
+      'VersionMismatch',
+      url,
+      `expected a file of version ${JSON.stringify(ifMatch)} at ${url.href}, found version ${JSON.stringify(stats.version)}`,
+    )
   }
 }

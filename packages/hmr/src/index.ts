@@ -5,7 +5,17 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 import { handleError } from './error.ts'
 import {
-  activate, canonical, invalidateResolution, isBuiltin, locatePackage, ModuleCaches, ModuleLoader, Resolution, resolveRequest, restoreResolutions, toPath,
+  activate,
+  canonical,
+  invalidateResolution,
+  isBuiltin,
+  locatePackage,
+  ModuleCaches,
+  ModuleLoader,
+  Resolution,
+  resolveRequest,
+  restoreResolutions,
+  toPath,
 } from './runtime/index.ts'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import z from 'schemastery'
@@ -58,7 +68,7 @@ async function closure(
   const traverse = async (url: string) => {
     if (result.has(url) || isBuiltin(url) || stop(url)) return
     result.add(url)
-    await Promise.all([...await edges(url)].map(traverse))
+    await Promise.all([...(await edges(url))].map(traverse))
   }
   await Promise.all([...roots].map(traverse))
   return result
@@ -183,7 +193,9 @@ class Hmr extends Service {
     super(ctx, 'std:hmr')
     const loader = ModuleLoader.fromInternal()
     if (!loader) {
-      throw new Error('loader internals are unavailable, pass --expose-internals or install node-addon-require-builtin')
+      throw new Error(
+        'loader internals are unavailable, pass --expose-internals or install node-addon-require-builtin',
+      )
     }
     this._loader = loader
     this._modules = new ModuleCaches(loader)
@@ -199,7 +211,11 @@ class Hmr extends Service {
     const policy = this.config.restartOnSkip
     if (!policy) return new Set()
     if (policy === true) {
-      return new Set([Hmr.SkipReason.WasmModule, Hmr.SkipReason.HostModule, Hmr.SkipReason.NativeAddon])
+      return new Set([
+        Hmr.SkipReason.WasmModule,
+        Hmr.SkipReason.HostModule,
+        Hmr.SkipReason.NativeAddon,
+      ])
     }
     return new Set(policy)
   }
@@ -248,37 +264,49 @@ class Hmr extends Service {
         if (skipped.length) {
           const restartReasons = this._restartReasons()
           const restartable = skipped.filter(({ reason }) => restartReasons.has(reason))
-          const formatSkipped = (items: Hmr.Skip[]) => items.flatMap(({ urls, reason }) => {
-            return urls.map(url => `- ${this._relative(url)} (${reason})`)
-          })
+          const formatSkipped = (items: Hmr.Skip[]) =>
+            items.flatMap(({ urls, reason }) => {
+              return urls.map((url) => `- ${this._relative(url)} (${reason})`)
+            })
           if (restartable.length) {
             const handled = this.ctx.bail('hmr/restart', restartable)
             if (handled) {
               restarting = true
               clearTimeout(timer)
-              this.ctx.get('std:logger')?.info([
-                'restarting process due to skipped changes:',
-                ...formatSkipped(restartable),
-              ].join('\n'))
+              this.ctx
+                .get('std:logger')
+                ?.info(
+                  [
+                    'restarting process due to skipped changes:',
+                    ...formatSkipped(restartable),
+                  ].join('\n'),
+                )
               return
             }
-            this.ctx.get('std:logger')?.warn([
-              'skipped changes require a restart, but no daemon supervisor is active (restart manually or enable daemon mode):',
-              ...formatSkipped(skipped),
-            ].join('\n'))
+            this.ctx
+              .get('std:logger')
+              ?.warn(
+                [
+                  'skipped changes require a restart, but no daemon supervisor is active (restart manually or enable daemon mode):',
+                  ...formatSkipped(skipped),
+                ].join('\n'),
+              )
           } else {
-            this.ctx.get('std:logger')?.warn([
-              'skipped changes, which apply after a restart:',
-              ...formatSkipped(skipped),
-            ].join('\n'))
+            this.ctx
+              .get('std:logger')
+              ?.warn(
+                ['skipped changes, which apply after a restart:', ...formatSkipped(skipped)].join(
+                  '\n',
+                ),
+              )
           }
         }
         // An aborted unit has been logged by the transaction itself. The next
         // batch may only repair a module that the unit newly imports, so the
         // files that changed the unit are retained.
-        const paths = result.aborted.flatMap(({ urls }) => urls.flatMap(url => toPath(url) ?? []))
+        const paths = result.aborted.flatMap(({ urls }) => urls.flatMap((url) => toPath(url) ?? []))
         for (const file of batch) {
-          if (paths.some(path => covers(file, path))) retained.add(file)
+          if (paths.some((path) => covers(file, path))) retained.add(file)
         }
       } catch (error) {
         this.ctx.get('std:logger')?.warn(error)
@@ -297,17 +325,21 @@ class Hmr extends Service {
         wasmStashed.add(path)
       }
       clearTimeout(timer)
-      timer = setTimeout(() => flushing = flushing.then(flush), debounce)
+      timer = setTimeout(() => (flushing = flushing.then(flush)), debounce)
     }
 
     if (files.length) {
       this.ctx.get('std:logger')?.info('watching %o in %s', files, this.baseDir)
-      ctx.std.fs.watch(pathToFileURL(this.baseDir), { filter: files }).on('change', url => enqueue(url))
+      ctx.std.fs
+        .watch(pathToFileURL(this.baseDir), { filter: files })
+        .on('change', (url) => enqueue(url))
     }
 
     if (wasmFiles.length) {
       this.ctx.get('std:logger')?.info('watching wasm outputs %o in %s', wasmFiles, this.baseDir)
-      ctx.std.fs.watch(pathToFileURL(this.baseDir), { filter: wasmFiles }).on('change', url => enqueue(url, true))
+      ctx.std.fs
+        .watch(pathToFileURL(this.baseDir), { filter: wasmFiles })
+        .on('change', (url) => enqueue(url, true))
     }
   }
 
@@ -319,7 +351,7 @@ class Hmr extends Service {
       const main = canonical(resolve(process.argv[1]))
       const mainUrl = pathToFileURL(main).href
       if (this._modules.has(mainUrl)) {
-        this.hostModules = await closure([mainUrl], url => this._modules.edges(url))
+        this.hostModules = await closure([mainUrl], (url) => this._modules.edges(url))
       }
     }
   }
@@ -365,7 +397,10 @@ class Hmr extends Service {
       }
     })()
     // only the order matters, so the result is not kept alive
-    this._queue = task.then(() => {}, () => {})
+    this._queue = task.then(
+      () => {},
+      () => {},
+    )
     return task
   }
 
@@ -387,16 +422,16 @@ class Hmr extends Service {
    */
   private async _analyze(changed: Set<string>) {
     const caches = this._modules
-    const urls = [...caches.urls()].filter(url => !isBuiltin(url))
+    const urls = [...caches.urls()].filter((url) => !isBuiltin(url))
     const edges = new Map<string, Set<string>>()
-    await Promise.all(urls.map(async url => edges.set(url, await caches.edges(url))))
+    await Promise.all(urls.map(async (url) => edges.set(url, await caches.edges(url))))
 
     const importers = new Map<string, string[]>()
     for (const [url, children] of edges) {
       if (this.hostModules.has(url)) continue
       for (const child of children) {
         let list = importers.get(child)
-        if (!list) importers.set(child, list = [])
+        if (!list) importers.set(child, (list = []))
         list.push(url)
       }
     }
@@ -407,7 +442,7 @@ class Hmr extends Service {
       const url = queue.pop()!
       if (accepted.has(url)) continue
       accepted.add(url)
-      queue.push(...importers.get(url) ?? [])
+      queue.push(...(importers.get(url) ?? []))
     }
 
     const declined = new Set(this.hostModules)
@@ -432,9 +467,13 @@ class Hmr extends Service {
     edges: (url: string) => Promise<Iterable<string>>,
     retained: Set<string>,
   ) {
-    const reaches = await Promise.all(attempts.map(attempt => {
-      return closure([...attempt.stale.urls, ...attempt.imported], edges, url => retained.has(url))
-    }))
+    const reaches = await Promise.all(
+      attempts.map((attempt) => {
+        return closure([...attempt.stale.urls, ...attempt.imported], edges, (url) =>
+          retained.has(url),
+        )
+      }),
+    )
     const parents = attempts.map((_, index) => index)
     const find = (index: number) => {
       while (parents[index] !== index) index = parents[index] = parents[parents[index]]
@@ -456,7 +495,7 @@ class Hmr extends Service {
     attempts.forEach((attempt, index) => {
       const root = find(index)
       let unit = units.get(root)
-      if (!unit) units.set(root, unit = { attempts: [], modules: new Set() })
+      if (!unit) units.set(root, (unit = { attempts: [], modules: new Set() }))
       unit.attempts.push(attempt)
       for (const url of [...attempt.stale.modules, ...reaches[index]]) {
         if (evicted.has(url)) unit.modules.add(url)
@@ -474,7 +513,10 @@ class Hmr extends Service {
     const candidates = new Map<string, Component>()
     for (const url of this._modules.urls()) {
       if (declined.has(url) || isBuiltin(url)) continue
-      for (const exports of [() => this._modules.namespace(url), () => this._modules.exports(url)]) {
+      for (const exports of [
+        () => this._modules.namespace(url),
+        () => this._modules.exports(url),
+      ]) {
         let component: Component | undefined
         try {
           // reading a binding that has not been initialized throws
@@ -506,7 +548,7 @@ class Hmr extends Service {
       return resolution.url === url && !evicted.has(resolution.parentURL) && isRequest(resolution)
     })
     if (!sources.length) return { url }
-    const targets = new Set(sources.map(source => resolveRequest(this._loader, source)))
+    const targets = new Set(sources.map((source) => resolveRequest(this._loader, source)))
     if (targets.size > 1) {
       throw new SkipError(Hmr.SkipReason.AmbiguousImport)
     }
@@ -542,7 +584,7 @@ class Hmr extends Service {
       if (target !== url) moved.add(links ? parentURL : url)
     }
 
-    const locations = [...roots].flatMap(root => locatePackage(root) ?? [])
+    const locations = [...roots].flatMap((root) => locatePackage(root) ?? [])
     if (!locations.length) return moved
     for (const url of this._modules.urls()) {
       const path = toPath(url)
@@ -586,12 +628,18 @@ class Hmr extends Service {
       }
     }
     for (const root of roots) {
-      if (!used.has(root)) this.ctx.get('std:logger')?.debug('skip %C (no loaded module)', relative(this.baseDir, root))
+      if (!used.has(root)) {
+        this.ctx
+          .get('std:logger')
+          ?.debug('skip %C (no loaded module)', relative(this.baseDir, root))
+      }
     }
     return matched
   }
 
-  private async _reconcile(callback: () => Iterable<string> | Promise<Iterable<string>>): Promise<Hmr.Result> {
+  private async _reconcile(
+    callback: () => Iterable<string> | Promise<Iterable<string>>,
+  ): Promise<Hmr.Result> {
     const result: Hmr.Result = { settled: [], aborted: [], skipped: [] }
     const roots = new Set<string>()
     for (const root of await callback()) {
@@ -611,7 +659,7 @@ class Hmr extends Service {
 
     const matched = this._match(roots)
     const changed = new Set<string>()
-    for (const url of new Set([...matched, ...await this._moved(roots, matched, removed)])) {
+    for (const url of new Set([...matched, ...(await this._moved(roots, matched, removed))])) {
       if (this.hostModules.has(url)) {
         result.skipped.push({ urls: [url], reason: Hmr.SkipReason.HostModule })
       } else if (isNativeAddon(url)) {
@@ -633,7 +681,7 @@ class Hmr extends Service {
     for (const [url, component] of this._discover(declined)) {
       const runtime = this.ctx[Context.components].get(component)!
       let exported = exporters.get(runtime)
-      if (!exported) exporters.set(runtime, exported = new Map())
+      if (!exported) exporters.set(runtime, (exported = new Map()))
       exported.set(url, component)
     }
 
@@ -651,8 +699,8 @@ class Hmr extends Service {
       for (const url of urls) {
         closures.set(url, await closure([url], oldEdges, stop))
       }
-      const modules = new Set([...closures.values()].flatMap(closure => [...closure]))
-      if (![...modules].some(url => accepted.has(url))) continue
+      const modules = new Set([...closures.values()].flatMap((closure) => [...closure]))
+      if (![...modules].some((url) => accepted.has(url))) continue
       for (const url of modules) {
         evicted.add(url)
         owned.add(url)
@@ -661,7 +709,9 @@ class Hmr extends Service {
       // The replacement is taken from a module that no other module of the
       // component imports. Stage 1 imports the other such modules too and checks
       // that they export the same component.
-      const outermost = urls.filter(url => !urls.some(other => other !== url && closures.get(other)!.has(url)))
+      const outermost = urls.filter(
+        (url) => !urls.some((other) => other !== url && closures.get(other)!.has(url)),
+      )
       const url = outermost[0] ?? urls[0]
       staleComponents.push({
         url,
@@ -673,7 +723,9 @@ class Hmr extends Service {
     }
 
     for (const url of changed) {
-      if (!owned.has(url)) this.ctx.get('std:logger')?.debug('evict %C (no dependent component)', this._relative(url))
+      if (!owned.has(url)) {
+        this.ctx.get('std:logger')?.debug('evict %C (no dependent component)', this._relative(url))
+      }
     }
 
     const backup = caches.evict(evicted)
@@ -695,9 +747,11 @@ class Hmr extends Service {
         const { url: target, source } = this._locate(url, removed, evicted)
         attempt.imported.push(target)
         // through the request, which records it in the resolve cache again
-        return unwrapExports(await (source
-          ? this._loader.import(source.specifier, source.parentURL, source.attributes)
-          : this._loader.import(url, import.meta.url, {})))
+        return unwrapExports(
+          await (source
+            ? this._loader.import(source.specifier, source.parentURL, source.attributes)
+            : this._loader.import(url, import.meta.url, {})),
+        )
       }
       try {
         // Import the other entries of the component too, so that their failures
@@ -709,10 +763,12 @@ class Hmr extends Service {
         }
         const exports = await load(stale.url)
         if (!this.ctx[Context.components].resolve(exports)) {
-          throw new Error(`invalid component at ${this._relative(stale.url)}, `
-            + `expect function or object with an "apply" method, received ${typeof exports}`)
+          throw new Error(
+            `invalid component at ${this._relative(stale.url)}, ` +
+              `expect function or object with an "apply" method, received ${typeof exports}`,
+          )
         }
-        if (others.some(other => other !== exports)) {
+        if (others.some((other) => other !== exports)) {
           throw new SkipError(Hmr.SkipReason.AmbiguousExport)
         }
         attempt.replacement = exports
@@ -735,7 +791,7 @@ class Hmr extends Service {
     const newGraph = new Map<string, Promise<Set<string>>>()
     const newEdges = (url: string) => {
       let edges = newGraph.get(url)
-      if (!edges) newGraph.set(url, edges = caches.edges(url))
+      if (!edges) newGraph.set(url, (edges = caches.edges(url)))
       return edges
     }
 
@@ -743,9 +799,11 @@ class Hmr extends Service {
     // attempt cannot be applied in place. Both are kept: their modules are
     // restored alike.
     const units = await this._partition(attempts, evicted, newEdges, retained)
-    const aborted = units.filter(unit => unit.attempts.some(attempt => attempt.failed))
-    const skipped = units.filter(unit => !aborted.includes(unit) && unit.attempts.some(attempt => attempt.skip))
-    const committed = units.filter(unit => !aborted.includes(unit) && !skipped.includes(unit))
+    const aborted = units.filter((unit) => unit.attempts.some((attempt) => attempt.failed))
+    const skipped = units.filter(
+      (unit) => !aborted.includes(unit) && unit.attempts.some((attempt) => attempt.skip),
+    )
+    const committed = units.filter((unit) => !aborted.includes(unit) && !skipped.includes(unit))
     const kept = [...aborted, ...skipped]
 
     // An evicted module outside every unit is restored with the kept units it
@@ -753,10 +811,10 @@ class Hmr extends Service {
     // they restore. If it also reaches a committed unit, neither version is
     // consistent with the caches, and it is left evicted.
     const unowned = new Set(evicted)
-    for (const unit of units) unit.modules.forEach(url => unowned.delete(url))
+    for (const unit of units) unit.modules.forEach((url) => unowned.delete(url))
     for (const url of unowned) {
-      const reached = await closure([url], oldEdges, url => !evicted.has(url))
-      const overlaps = (unit: ReconcileUnit) => [...unit.modules].some(url => reached.has(url))
+      const reached = await closure([url], oldEdges, (url) => !evicted.has(url))
+      const overlaps = (unit: ReconcileUnit) => [...unit.modules].some((url) => reached.has(url))
       if (committed.some(overlaps)) continue
       for (const unit of kept.filter(overlaps)) unit.modules.add(url)
     }
@@ -767,27 +825,33 @@ class Hmr extends Service {
     // - is kept otherwise, also if a kept unit loaded it, so that a committed
     //   unit that imported it shares its instance with later imports.
     // A job of it that failed is removed by the sweep of the next transaction.
-    const restored = new Set(kept.flatMap(unit => [...unit.modules]))
-    for (const url of attempts.flatMap(attempt => attempt.loaded)) {
-      const reached = await closure([url], newEdges, url => retained.has(url))
-      if ([...reached].some(url => restored.has(url))) caches.evict([url])
+    const restored = new Set(kept.flatMap((unit) => [...unit.modules]))
+    for (const url of attempts.flatMap((attempt) => attempt.loaded)) {
+      const reached = await closure([url], newEdges, (url) => retained.has(url))
+      if ([...reached].some((url) => restored.has(url))) caches.evict([url])
     }
     backup.restore(restored)
     // The resolutions to and from the restored modules are restored too, so
     // that the resolve cache records the requests that loaded them, e.g. the
     // import of a component entry. A replaced parent resolves its imports again
     // by itself.
-    const replaced = new Set([...evicted].filter(url => !restored.has(url)))
-    restoreResolutions(removed.filter(({ parentURL, url }) => {
-      return (restored.has(url) || restored.has(parentURL)) && !replaced.has(url) && !replaced.has(parentURL)
-    }))
+    const replaced = new Set([...evicted].filter((url) => !restored.has(url)))
+    restoreResolutions(
+      removed.filter(({ parentURL, url }) => {
+        return (
+          (restored.has(url) || restored.has(parentURL)) &&
+          !replaced.has(url) &&
+          !replaced.has(parentURL)
+        )
+      }),
+    )
 
     for (const unit of aborted) {
-      const failure = unit.attempts.find(attempt => attempt.failed)!
+      const failure = unit.attempts.find((attempt) => attempt.failed)!
       result.aborted.push({ urls: [...unit.modules], error: failure.error })
     }
     for (const unit of skipped) {
-      const skip = unit.attempts.find(attempt => attempt.skip)!
+      const skip = unit.attempts.find((attempt) => attempt.skip)!
       result.skipped.push({ urls: [...unit.modules], reason: skip.skip! })
     }
 
@@ -796,7 +860,7 @@ class Hmr extends Service {
     // case the replacement only forwards a later registration of it.
     // Waiting is left to stage 3, so that no component is delayed behind another.
     const fibers: Fiber[] = []
-    const applied = new Set(committed.flatMap(unit => unit.attempts))
+    const applied = new Set(committed.flatMap((unit) => unit.attempts))
     for (const attempt of attempts) {
       if (!applied.has(attempt)) continue
       const { url, component } = attempt.stale
@@ -816,9 +880,9 @@ class Hmr extends Service {
     // No rollback: a component that fails to apply is left FAILED, exactly as it
     // would be on a cold start, and has already been logged by its fiber. It
     // keeps its parent and config, so the next change to the file retries it.
-    await Promise.all(fibers.map(fiber => fiber.settle()))
+    await Promise.all(fibers.map((fiber) => fiber.settle()))
     // a fiber below another restarted fiber may have been disposed by it
-    result.settled = fibers.filter(fiber => fiber.runtime!.fibers.has(fiber))
+    result.settled = fibers.filter((fiber) => fiber.runtime!.fibers.has(fiber))
 
     return result
   }
@@ -850,26 +914,50 @@ namespace Hmr {
 
   /** Configuration schema for `Hmr`. */
   export const Config: z<Config> = z.object({
-    watch: z.object({
-      enabled: z.boolean().default(false).description('Reload on file changes. Requires the `std:fs` service.'),
-      files: z.array(String).role('table').default([
-        '.',
-        '!**/node_modules',
-        '!**/.*',
-      ]).description('Files to watch, in glob patterns relative to `ctx.std.fs.baseUrl`, as `filter` of `ctx.std.fs.watch()`.'),
-      debounce: z.natural().role('ms').default(100).description('Debounce changes before reloading, in milliseconds.'),
-      wasmFiles: z.array(String).role('table').default([]).description('Additional glob patterns relative to `ctx.std.fs.baseUrl` for compiled `.wasm` plugin/crate artifacts (e.g. `.wasm` files or Cargo output directories).'),
-    }).description('Watch'),
-    restartOnSkip: z.union([
-      z.boolean(),
-      z.array(z.union([
-        z.const(SkipReason.HostModule),
-        z.const(SkipReason.NativeAddon),
-        z.const(SkipReason.WasmModule),
-        z.const(SkipReason.AmbiguousImport),
-        z.const(SkipReason.AmbiguousExport),
-      ])),
-    ]).default(false).description('Request a process restart when watched changes are skipped (`true` enables `wasm-module`, `host-module`, and `native-addon`).'),
+    watch: z
+      .object({
+        enabled: z
+          .boolean()
+          .default(false)
+          .description('Reload on file changes. Requires the `std:fs` service.'),
+        files: z
+          .array(String)
+          .role('table')
+          .default(['.', '!**/node_modules', '!**/.*'])
+          .description(
+            'Files to watch, in glob patterns relative to `ctx.std.fs.baseUrl`, as `filter` of `ctx.std.fs.watch()`.',
+          ),
+        debounce: z
+          .natural()
+          .role('ms')
+          .default(100)
+          .description('Debounce changes before reloading, in milliseconds.'),
+        wasmFiles: z
+          .array(String)
+          .role('table')
+          .default([])
+          .description(
+            'Additional glob patterns relative to `ctx.std.fs.baseUrl` for compiled `.wasm` plugin/crate artifacts (e.g. `.wasm` files or Cargo output directories).',
+          ),
+      })
+      .description('Watch'),
+    restartOnSkip: z
+      .union([
+        z.boolean(),
+        z.array(
+          z.union([
+            z.const(SkipReason.HostModule),
+            z.const(SkipReason.NativeAddon),
+            z.const(SkipReason.WasmModule),
+            z.const(SkipReason.AmbiguousImport),
+            z.const(SkipReason.AmbiguousExport),
+          ]),
+        ),
+      ])
+      .default(false)
+      .description(
+        'Request a process restart when watched changes are skipped (`true` enables `wasm-module`, `host-module`, and `native-addon`).',
+      ),
   })
 
   /**

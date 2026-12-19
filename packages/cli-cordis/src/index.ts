@@ -15,8 +15,17 @@ interface Event {
 }
 
 const signals: NodeJS.Signals[] = [
-  'SIGABRT', 'SIGBREAK', 'SIGBUS', 'SIGFPE', 'SIGHUP',
-  'SIGILL', 'SIGINT', 'SIGKILL', 'SIGSEGV', 'SIGSTOP', 'SIGTERM',
+  'SIGABRT',
+  'SIGBREAK',
+  'SIGBUS',
+  'SIGFPE',
+  'SIGHUP',
+  'SIGILL',
+  'SIGINT',
+  'SIGKILL',
+  'SIGSEGV',
+  'SIGSTOP',
+  'SIGTERM',
 ]
 
 function resolveExitCode(code: number | null, signal: NodeJS.Signals | null): number {
@@ -101,11 +110,7 @@ export function createWorker(config: Config, options: SuperviseOptions = {}): Ch
 
   const filename = fileURLToPath(import.meta.url)
   const child = fork(resolve(filename, `../worker/main${extname(filename)}`), [], {
-    execArgv: [
-      ...process.execArgv,
-      ...config.execArgv || [],
-      '--expose-internals',
-    ],
+    execArgv: [...process.execArgv, ...(config.execArgv || []), '--expose-internals'],
     env: {
       ...process.env,
       CORDIS_LOADER_OPTIONS: JSON.stringify(config),

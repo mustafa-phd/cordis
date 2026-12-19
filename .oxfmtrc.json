@@ -1,0 +1,19 @@
+{
+  "$schema": "./node_modules/oxfmt/configuration_schema.json",
+  "tabWidth": 2,
+  "useTabs": false,
+  "endOfLine": "lf",
+  "singleQuote": true,
+  "quoteProps": "preserve",
+  "semi": false,
+  "ignorePatterns": [
+    "lib",
+    "dist",
+    "coverage",
+    "target",
+    "wasm",
+    "crates/*/pkg",
+    "node_modules",
+    "yarn.lock"
+  ]
+}

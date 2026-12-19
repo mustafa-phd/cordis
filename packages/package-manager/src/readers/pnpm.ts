@@ -1,10 +1,23 @@
 import { readlink } from 'node:fs/promises'
 import { isAbsolute, join, posix, relative, resolve, sep } from 'node:path'
 import { parse } from 'yaml'
-import { createLocator, createManifestReader, createRootSpelling, isWithin, mapConcurrent, readText, realpath } from '../files.ts'
+import {
+  createLocator,
+  createManifestReader,
+  createRootSpelling,
+  isWithin,
+  mapConcurrent,
+  readText,
+  realpath,
+} from '../files.ts'
 import { createIsolatedState, InstallState, PackageState, splitName, Target } from '../state.ts'
 import { compareVersions, isInRange } from '../version.ts'
-import { createDepPathToFilename, mayBeFileDirectory, parseDepPath, refToRelative } from './pnpm-path.ts'
+import {
+  createDepPathToFilename,
+  mayBeFileDirectory,
+  parseDepPath,
+  refToRelative,
+} from './pnpm-path.ts'
 
 /** the versions of pnpm whose isolated layout is supported, `[min, max)` */
 export const PNPM_ISOLATED_VERSIONS = ['10.0.0', '12.0.0'] as const
@@ -36,10 +49,16 @@ type PnpmDependencyField = 'dependencies' | 'devDependencies' | 'optionalDepende
 
 /** the fields of the current lockfile `node_modules/.pnpm/lock.yaml` that the readers use */
 interface PnpmLockfile {
-  importers?: Record<string, Partial<Record<PnpmDependencyField, Record<string, PnpmImporterDependency>>>>
+  importers?: Record<
+    string,
+    Partial<Record<PnpmDependencyField, Record<string, PnpmImporterDependency>>>
+  >
   packages?: Record<string, { resolution?: { type?: string } }>
   /** the dependencies of each installed dependency path */
-  snapshots?: Record<string, Partial<Record<'dependencies' | 'optionalDependencies', Record<string, string>>>>
+  snapshots?: Record<
+    string,
+    Partial<Record<'dependencies' | 'optionalDependencies', Record<string, string>>>
+  >
 }
 
 /** the fields of `node_modules/.pnpm-workspace-state-v1.json` that the reader uses */
@@ -59,8 +78,8 @@ async function readRecords(root: string) {
   ])
   return {
     // pnpm 11 writes `.modules.yaml` in JSON, which is also YAML
-    modules: modulesText ? (parse(modulesText) ?? {}) as PnpmModules : undefined,
-    lock: lockText ? (parse(lockText) ?? {}) as PnpmLockfile : undefined,
+    modules: modulesText ? ((parse(modulesText) ?? {}) as PnpmModules) : undefined,
+    lock: lockText ? ((parse(lockText) ?? {}) as PnpmLockfile) : undefined,
   }
 }
 
@@ -68,7 +87,11 @@ function referenceOf(dependency: PnpmImporterDependency | undefined) {
   return typeof dependency === 'string' ? dependency : dependency?.version
 }
 
-const DEPENDENCY_FIELDS: PnpmDependencyField[] = ['dependencies', 'devDependencies', 'optionalDependencies']
+const DEPENDENCY_FIELDS: PnpmDependencyField[] = [
+  'dependencies',
+  'devDependencies',
+  'optionalDependencies',
+]
 
 /** Read the install state of a hoisted layout from `.modules.yaml`, which records the locations of the packages. */
 export async function readPnpmHoistedState(root: string): Promise<InstallState> {
@@ -80,8 +103,15 @@ export async function readPnpmHoistedState(root: string): Promise<InstallState> 
   const { readName } = createManifestReader()
 
   type HoistedTask =
-    | { kind: 'hoisted', location: string, name: string, version: string | undefined, resolution: string, local: boolean }
-    | { kind: 'link', location: string, name: string, reference: string, target: string }
+    | {
+        kind: 'hoisted'
+        location: string
+        name: string
+        version: string | undefined
+        resolution: string
+        local: boolean
+      }
+    | { kind: 'link'; location: string; name: string; reference: string; target: string }
 
   const tasks: HoistedTask[] = []
 
@@ -94,7 +124,14 @@ export async function readPnpmHoistedState(root: string): Promise<InstallState> 
     const parsedVersion = version.includes(':') ? undefined : version
     const resolvedString = `${depPath} ${JSON.stringify(resolution ?? null)}`
     for (const location of locations) {
-      tasks.push({ kind: 'hoisted', location, name, version: parsedVersion, resolution: resolvedString, local })
+      tasks.push({
+        kind: 'hoisted',
+        location,
+        name,
+        version: parsedVersion,
+        resolution: resolvedString,
+        local,
+      })
     }
   }
 
@@ -112,19 +149,22 @@ export async function readPnpmHoistedState(root: string): Promise<InstallState> 
 
   const resolved = await mapConcurrent(tasks, async (task): Promise<[string, PackageState]> => {
     if (task.kind === 'hoisted') {
-      return [task.location, {
-        name: task.name,
-        version: task.version,
-        resolution: task.resolution,
-        local: task.local,
-        realpath: await locate(task.location, task.local),
-      }]
+      return [
+        task.location,
+        {
+          name: task.name,
+          version: task.version,
+          resolution: task.resolution,
+          local: task.local,
+          realpath: await locate(task.location, task.local),
+        },
+      ]
     }
-    const [name, realpath] = await Promise.all([
-      readName(task.target),
-      locate(task.location, true),
-    ])
-    return [task.location, { name: name ?? task.name, resolution: task.reference, local: true, realpath }]
+    const [name, realpath] = await Promise.all([readName(task.target), locate(task.location, true)])
+    return [
+      task.location,
+      { name: name ?? task.name, resolution: task.reference, local: true, realpath },
+    ]
   })
 
   for (const [location, pkg] of resolved) {
@@ -138,7 +178,9 @@ function createPatternMatcher(patterns: string[]) {
   const matchers = patterns.map((pattern) => {
     const ignore = pattern.startsWith('!')
     if (ignore) pattern = pattern.slice(1)
-    const regexp = new RegExp(`^${pattern.replace(/[|\\{}()[\]^$+?.]/g, '\\$&').replace(/\*/g, '.*')}$`)
+    const regexp = new RegExp(
+      `^${pattern.replace(/[|\\{}()[\]^$+?.]/g, '\\$&').replace(/\*/g, '.*')}$`,
+    )
     return { ignore, match: (input: string) => regexp.test(input) }
   })
   if (!matchers.some(({ ignore }) => !ignore)) {
@@ -161,7 +203,7 @@ function createPatternMatcher(patterns: string[]) {
 function createHoistTypeGetter(publicPatterns: string[], privatePatterns: string[]) {
   const isPublic = createPatternMatcher(publicPatterns)
   const isPrivate = createPatternMatcher(privatePatterns)
-  return (alias: string) => isPublic(alias) ? 'public' : isPrivate(alias) ? 'private' : undefined
+  return (alias: string) => (isPublic(alias) ? 'public' : isPrivate(alias) ? 'private' : undefined)
 }
 
 interface StoreEntry {
@@ -178,7 +220,12 @@ interface StoreEntry {
  * once. Without the version of pnpm, whose rules name the entries, no
  * dependency path has an entry. The paths are in the spelling of the store.
  */
-function createVirtualStore(store: string, version: string | undefined, modules: PnpmModules, lock: PnpmLockfile) {
+function createVirtualStore(
+  store: string,
+  version: string | undefined,
+  modules: PnpmModules,
+  lock: PnpmLockfile,
+) {
   const toFilename = version ? createDepPathToFilename(version) : undefined
   const maxLength = modules.virtualStoreDirMaxLength
   const skipped = new Set(modules.skipped)
@@ -192,7 +239,11 @@ function createVirtualStore(store: string, version: string | undefined, modules:
       const directory = toFilename(depPath, maxLength)
       const dependenciesLocation = join(store, directory, 'node_modules')
       const { name, version, local } = parsed
-      entry = { directory, dependenciesLocation, target: { name, version, realpath: join(dependenciesLocation, name), local } }
+      entry = {
+        directory,
+        dependenciesLocation,
+        target: { name, version, realpath: join(dependenciesLocation, name), local },
+      }
     }
     entries.set(depPath, entry)
     return entry
@@ -203,7 +254,10 @@ function createVirtualStore(store: string, version: string | undefined, modules:
   const getLocalByDirectory = () => {
     if (localByDirectory) return localByDirectory
     localByDirectory = new Map()
-    for (const depPath of new Set([...Object.keys(lock.snapshots ?? {}), ...Object.keys(lock.packages ?? {})])) {
+    for (const depPath of new Set([
+      ...Object.keys(lock.snapshots ?? {}),
+      ...Object.keys(lock.packages ?? {}),
+    ])) {
       const entry = describe(depPath)
       if (entry) localByDirectory.set(entry.directory, entry.target.local)
     }
@@ -212,7 +266,7 @@ function createVirtualStore(store: string, version: string | undefined, modules:
 
   return {
     /** the installed store entry of a dependency path */
-    getEntry: (depPath: string) => skipped.has(depPath) ? undefined : describe(depPath),
+    getEntry: (depPath: string) => (skipped.has(depPath) ? undefined : describe(depPath)),
     /**
      * Whether a package at a real directory is local. This holds for:
      *
@@ -264,11 +318,15 @@ export async function readPnpmIsolatedState(root: string): Promise<InstallState>
     if (!version || !isInRange(version, PNPM_ISOLATED_VERSIONS)) {
       const [min, max] = PNPM_ISOLATED_VERSIONS
       const writer = modules.packageManager ?? 'an unknown agent'
-      throw new Error(`${join(modulesDir, '.modules.yaml')} is written by ${writer}, only pnpm >=${min} <${max} is supported`)
+      throw new Error(
+        `${join(modulesDir, '.modules.yaml')} is written by ${writer}, only pnpm >=${min} <${max} is supported`,
+      )
     }
   }
-  const settings = modules ?? {} as PnpmModules
-  const workspaceState: PnpmWorkspaceState = workspaceStateText ? JSON.parse(workspaceStateText) : {}
+  const settings = modules ?? ({} as PnpmModules)
+  const workspaceState: PnpmWorkspaceState = workspaceStateText
+    ? JSON.parse(workspaceStateText)
+    : {}
   const importers = lock.importers ?? {}
   // pnpm records the absolute paths of the virtual store on Windows and of the
   // workspace packages in the native spelling of the project root.
@@ -282,8 +340,12 @@ export async function readPnpmIsolatedState(root: string): Promise<InstallState>
   // pnpm keeps the optional dependencies in the records even when the
   // installation excludes them, so that they are not linked.
   const includesOptional = settings.included?.optionalDependencies !== false
-  const importerFields = DEPENDENCY_FIELDS.filter(field => includesOptional || field !== 'optionalDependencies')
-  const snapshotFields = (['dependencies', 'optionalDependencies'] as const).filter(field => includesOptional || field !== 'optionalDependencies')
+  const importerFields = DEPENDENCY_FIELDS.filter(
+    (field) => includesOptional || field !== 'optionalDependencies',
+  )
+  const snapshotFields = (['dependencies', 'optionalDependencies'] as const).filter(
+    (field) => includesOptional || field !== 'optionalDependencies',
+  )
 
   /** the workspace packages, by directory in the spelling of the project root */
   const projects = new Map<string, string>()
@@ -319,7 +381,7 @@ export async function readPnpmIsolatedState(root: string): Promise<InstallState>
     // store, since a store entry contains no link to its own package.
     const prefix = resolve(path, relative(target.realpath, storeDir))
     let realStore = resolvedStores.get(prefix)
-    if (!realStore) resolvedStores.set(prefix, realStore = realpath(prefix).catch(() => prefix))
+    if (!realStore) resolvedStores.set(prefix, (realStore = realpath(prefix).catch(() => prefix)))
     return { ...target, realpath: join(await realStore, relative(prefix, path)) }
   }
 
@@ -330,15 +392,24 @@ export async function readPnpmIsolatedState(root: string): Promise<InstallState>
    * absent.
    */
   const getLinked = async (location: string, path: string, alias: string): Promise<Target> => {
-    const realDir = await realpath(location).catch(() => realpath(path)).catch(() => path)
-    const name = projects.get(toRoot(realDir)) ?? await manifests.readName(realDir) ?? alias
+    const realDir = await realpath(location)
+      .catch(() => realpath(path))
+      .catch(() => path)
+    const name = projects.get(toRoot(realDir)) ?? (await manifests.readName(realDir)) ?? alias
     return { name, realpath: realDir, local: true }
   }
 
   /** the target that the records give to the link of a dependent in a directory */
-  const fromRecords = (location: string, dir: string, alias: string, reference: string | undefined) => {
+  const fromRecords = (
+    location: string,
+    dir: string,
+    alias: string,
+    reference: string | undefined,
+  ) => {
     if (typeof reference !== 'string') return
-    if (reference.startsWith('link:')) return getLinked(location, resolve(dir, reference.slice(5)), alias)
+    if (reference.startsWith('link:')) {
+      return getLinked(location, resolve(dir, reference.slice(5)), alias)
+    }
     return getEntryTarget(location, refToRelative(reference, alias))
   }
 
@@ -361,9 +432,11 @@ export async function readPnpmIsolatedState(root: string): Promise<InstallState>
 
   const tasks: Promise<void>[] = []
   const addLink = (location: string, target: Promise<Target | undefined> | Target | undefined) => {
-    tasks.push(Promise.resolve(target).then((target) => {
-      if (target) add(location, target)
-    }))
+    tasks.push(
+      Promise.resolve(target).then((target) => {
+        if (target) add(location, target)
+      }),
+    )
   }
 
   // A filtered installation, e.g. `pnpm install --filter`, installs only some
@@ -383,7 +456,12 @@ export async function readPnpmIsolatedState(root: string): Promise<InstallState>
     for (const field of importerFields) {
       for (const [alias, dependency] of Object.entries(importer?.[field] ?? {})) {
         const location = join(dir, 'node_modules', alias)
-        addLink(location, filtered ? fromLink(location, alias) : fromRecords(location, dir, alias, referenceOf(dependency)))
+        addLink(
+          location,
+          filtered
+            ? fromLink(location, alias)
+            : fromRecords(location, dir, alias, referenceOf(dependency)),
+        )
       }
     }
   }
@@ -402,19 +480,33 @@ export async function readPnpmIsolatedState(root: string): Promise<InstallState>
     }
   }
 
-  const hoistFolder = (type: 'public' | 'private') => type === 'public' ? modulesDir : join(storeDir, 'node_modules')
+  const hoistFolder = (type: 'public' | 'private') =>
+    type === 'public' ? modulesDir : join(storeDir, 'node_modules')
 
   // pnpm 10 hoists the workspace packages without recording them in
   // `.modules.yaml`, unless another package is hoisted under the same name.
-  if (version && compareVersions(version, '11.0.0') < 0 && workspaceState.settings?.hoistWorkspacePackages) {
-    const getHoistType = createHoistTypeGetter(settings.publicHoistPattern ?? [], settings.hoistPattern ?? [])
+  if (
+    version &&
+    compareVersions(version, '11.0.0') < 0 &&
+    workspaceState.settings?.hoistWorkspacePackages
+  ) {
+    const getHoistType = createHoistTypeGetter(
+      settings.publicHoistPattern ?? [],
+      settings.hoistPattern ?? [],
+    )
     // the aliases of the direct dependencies of the root in the virtual store and of the recorded hoisted dependencies
-    const taken = new Set([
-      ...DEPENDENCY_FIELDS.flatMap(field => Object.entries(importers['.']?.[field] ?? {})
-        .filter(([, dependency]) => !String(referenceOf(dependency)).startsWith('link:'))
-        .map(([alias]) => alias)),
-      ...Object.values(settings.hoistedDependencies ?? {}).flatMap(aliases => Object.keys(aliases ?? {})),
-    ].map(alias => alias.toLowerCase()))
+    const taken = new Set(
+      [
+        ...DEPENDENCY_FIELDS.flatMap((field) =>
+          Object.entries(importers['.']?.[field] ?? {})
+            .filter(([, dependency]) => !String(referenceOf(dependency)).startsWith('link:'))
+            .map(([alias]) => alias),
+        ),
+        ...Object.values(settings.hoistedDependencies ?? {}).flatMap((aliases) =>
+          Object.keys(aliases ?? {}),
+        ),
+      ].map((alias) => alias.toLowerCase()),
+    )
     for (const [dir, name] of projects) {
       if (dir === realRoot || taken.has(name.toLowerCase())) continue
       const type = getHoistType(name)
@@ -430,7 +522,12 @@ export async function readPnpmIsolatedState(root: string): Promise<InstallState>
   for (const [key, aliases] of Object.entries(settings.hoistedDependencies ?? {})) {
     for (const [alias, type] of Object.entries(aliases ?? {})) {
       const location = join(hoistFolder(type), alias)
-      addLink(location, Object.hasOwn(importers, key) ? getLinked(location, resolve(realRoot, key), alias) : getEntryTarget(location, key))
+      addLink(
+        location,
+        Object.hasOwn(importers, key)
+          ? getLinked(location, resolve(realRoot, key), alias)
+          : getEntryTarget(location, key),
+      )
     }
   }
 

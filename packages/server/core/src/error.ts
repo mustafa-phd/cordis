@@ -21,7 +21,7 @@ const DEFAULT_STATUS_MESSAGES: Record<number, string> = {
   415: 'Unsupported Media Type',
   416: 'Range Not Satisfiable',
   417: 'Expectation Failed',
-  418: 'I\'m a Teapot',
+  418: "I'm a Teapot",
   422: 'Unprocessable Entity',
   429: 'Too Many Requests',
   431: 'Request Header Fields Too Large',

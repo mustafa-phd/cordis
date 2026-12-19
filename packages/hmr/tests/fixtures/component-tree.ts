@@ -24,10 +24,12 @@ export const name = 'component-tree'
 export async function apply(ctx: Context) {
   ctx.on('hmr-test/get-tree', () => version)
   await ctx.use(async (ctx: Context) => {
-    const group = await ctx.use(Group, [{
-      id: 'nested',
-      name: './component-nested',
-    }])
+    const group = await ctx.use(Group, [
+      {
+        id: 'nested',
+        name: './component-nested',
+      },
+    ])
     await group!.settle()
   })
 
@@ -37,6 +39,6 @@ export async function apply(ctx: Context) {
   // intermediate fiber below — is deferred until the stall ends.
   const stats: any = ((globalThis as any).__hmrTest ??= {})
   if (stats.stallTreeInit) {
-    await new Promise(resolve => setTimeout(resolve, stats.stallTreeInit))
+    await new Promise((resolve) => setTimeout(resolve, stats.stallTreeInit))
   }
 }

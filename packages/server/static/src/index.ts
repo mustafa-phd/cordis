@@ -30,14 +30,45 @@ namespace Static {
 }
 
 const Config: z<Static.Config> = z.object({
-  root: z.string().required().description('The directory to serve, resolved against `ctx.std.fs.baseUrl`.'),
-  disposition: z.union(['attachment', 'inline']).description('The `Content-Disposition` of the files: `attachment` for a download, and `inline` for display. Without it, none is sent.'),
-  fallthrough: z.boolean().description('Pass a request for a missing file to the next route, instead of responding with 404.'),
-  exclude: z.array(String).description('Files that are not served, in glob patterns relative to `root`. A request for such a file is answered as for a missing one.'),
-  index: z.array(String).default(['index.html', 'index.htm']).description('The files to serve for a request for a directory, in the order they are tried.'),
-  redirect: z.boolean().default(true).description('Redirect a request for a directory without a trailing slash to the path with one.'),
-  extensions: z.array(String).description('Extensions to append to the path of a missing file, in the order they are tried, such as `.html`.'),
-  errorPages: z.dict(String).description('The pages to serve for error statuses, keyed by status, in paths relative to `root`. A page is served with the status it stands for.'),
+  root: z
+    .string()
+    .required()
+    .description('The directory to serve, resolved against `ctx.std.fs.baseUrl`.'),
+  disposition: z
+    .union(['attachment', 'inline'])
+    .description(
+      'The `Content-Disposition` of the files: `attachment` for a download, and `inline` for display. Without it, none is sent.',
+    ),
+  fallthrough: z
+    .boolean()
+    .description(
+      'Pass a request for a missing file to the next route, instead of responding with 404.',
+    ),
+  exclude: z
+    .array(String)
+    .description(
+      'Files that are not served, in glob patterns relative to `root`. A request for such a file is answered as for a missing one.',
+    ),
+  index: z
+    .array(String)
+    .default(['index.html', 'index.htm'])
+    .description('The files to serve for a request for a directory, in the order they are tried.'),
+  redirect: z
+    .boolean()
+    .default(true)
+    .description(
+      'Redirect a request for a directory without a trailing slash to the path with one.',
+    ),
+  extensions: z
+    .array(String)
+    .description(
+      'Extensions to append to the path of a missing file, in the order they are tried, such as `.html`.',
+    ),
+  errorPages: z
+    .dict(String)
+    .description(
+      'The pages to serve for error statuses, keyed by status, in paths relative to `root`. A page is served with the status it stands for.',
+    ),
 })
 
 // encodes each segment of a decoded path, keeping `.` and `..` as dot segments
@@ -60,8 +91,12 @@ function normalizeRoutePrefix(prefix: string) {
 // builds a root-relative directory redirect Location from a route prefix and an already-encoded relative path
 function buildRedirectLocation(prefix: string, relativePathname: string) {
   const normalizedPrefix = normalizeRoutePrefix(prefix)
-  const normalizedRelative = collapseSlashes(relativePathname).replace(/^\/+/, '').replace(/\/+$/, '')
-  const raw = normalizedRelative ? `${normalizedPrefix}/${normalizedRelative}/` : `${normalizedPrefix}/`
+  const normalizedRelative = collapseSlashes(relativePathname)
+    .replace(/^\/+/, '')
+    .replace(/\/+$/, '')
+  const raw = normalizedRelative
+    ? `${normalizedPrefix}/${normalizedRelative}/`
+    : `${normalizedPrefix}/`
   const location = collapseSlashes(raw.replace(/\\/g, '%5C')).replace(/^\/+/, '/')
   if (!location.startsWith('/') || location.startsWith('//') || location.startsWith('/\\')) {
     return '/'
@@ -114,43 +149,46 @@ async function probeStreamMime(
   let cancelled = false
   let pendingRead: Promise<void> | undefined
 
-  const probe = new ReadableStream<Uint8Array>({
-    pull(controller) {
-      if (!firstFed) {
-        firstFed = true
-        controller.enqueue(firstChunk)
-        return
-      }
-      if (bufferedBytes >= maxProbeBytes) {
-        controller.close()
-        return
-      }
-      const task = (async () => {
-        let result: ReadableStreamReadResult<Uint8Array>
-        try {
-          result = await reader.read()
-        } catch (error) {
-          hasError = true
-          streamError = error
-          if (!cancelled) controller.error(error)
+  const probe = new ReadableStream<Uint8Array>(
+    {
+      pull(controller) {
+        if (!firstFed) {
+          firstFed = true
+          controller.enqueue(firstChunk)
           return
         }
-        if (result.done) {
-          eof = true
-          if (!cancelled) controller.close()
+        if (bufferedBytes >= maxProbeBytes) {
+          controller.close()
           return
         }
-        buffered.push(result.value)
-        bufferedBytes += result.value.byteLength
-        if (!cancelled) controller.enqueue(result.value)
-      })()
-      pendingRead = task
-      return task
+        const task = (async () => {
+          let result: ReadableStreamReadResult<Uint8Array>
+          try {
+            result = await reader.read()
+          } catch (error) {
+            hasError = true
+            streamError = error
+            if (!cancelled) controller.error(error)
+            return
+          }
+          if (result.done) {
+            eof = true
+            if (!cancelled) controller.close()
+            return
+          }
+          buffered.push(result.value)
+          bufferedBytes += result.value.byteLength
+          if (!cancelled) controller.enqueue(result.value)
+        })()
+        pendingRead = task
+        return task
+      },
+      cancel() {
+        cancelled = true
+      },
     },
-    cancel() {
-      cancelled = true
-    },
-  }, { highWaterMark: 0 })
+    { highWaterMark: 0 },
+  )
 
   let mime: string | undefined
   try {
@@ -227,7 +265,9 @@ const Static = Component.define({
     // set by the intercept, which fails on a path without an outer base URL
     const root = ctx.intercept('std:fs', { baseUrl: config.root }).std.fs.baseUrl!
     root.pathname = collapseSlashes(root.pathname)
-    const isExcluded = config.exclude.length ? picomatch(config.exclude, { dot: true }) : () => false
+    const isExcluded = config.exclude.length
+      ? picomatch(config.exclude, { dot: true })
+      : () => false
 
     // The location of a path under the root, or `undefined` outside of it. The
     // URL parser removes dot segments, and collapsing consecutive slashes ensures
@@ -241,7 +281,9 @@ const Static = Component.define({
     // the canonical path of a location relative to `base`, which the exclude patterns match
     function relativePath(url: URL, base = root) {
       if (url.href + '/' === base.href) return ''
-      return collapseSlashes(decodeURIComponent(url.pathname.slice(base.pathname.length)).replace(/^\/+/, ''))
+      return collapseSlashes(
+        decodeURIComponent(url.pathname.slice(base.pathname.length)).replace(/^\/+/, ''),
+      )
     }
 
     // whether `candidate` is `base` (with or without a trailing slash) or lies below it
@@ -276,7 +318,11 @@ const Static = Component.define({
       }
       canonical.pathname = collapseSlashes(canonical.pathname)
       if (!isWithinRoot(canonical, canonicalRoot)) {
-        return new FsError('PermissionDenied', url, `canonical path ${canonical.href} escapes root ${canonicalRoot.href}`)
+        return new FsError(
+          'PermissionDenied',
+          url,
+          `canonical path ${canonical.href} escapes root ${canonicalRoot.href}`,
+        )
       }
       if (checkExclude && isExcluded(relativePath(canonical, canonicalRoot))) {
         return undefined
@@ -287,7 +333,10 @@ const Static = Component.define({
     // The response of a file, or the error that prevents reading it. The status is
     // known only after the first chunk, since a provider reports a failure through
     // the stream. `disposition` sets the content disposition when it is given.
-    async function read(url: URL, disposition?: Static.Config['disposition']): Promise<Response | FsError> {
+    async function read(
+      url: URL,
+      disposition?: Static.Config['disposition'],
+    ): Promise<Response | FsError> {
       let reader: ReadableStreamDefaultReader<Uint8Array>
       let first: ReadableStreamReadResult<Uint8Array>
       try {
@@ -316,7 +365,10 @@ const Static = Component.define({
         'content-type': mime || contentType(filename) || 'application/octet-stream',
       })
       if (disposition === 'attachment') {
-        headers.set('content-disposition', `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`)
+        headers.set(
+          'content-disposition',
+          `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`,
+        )
       } else if (disposition === 'inline') {
         headers.set('content-disposition', 'inline')
       }
@@ -359,7 +411,7 @@ const Static = Component.define({
         ;[status, statusText] = getStatus()
         for (const index of config.index) {
           const location = locate(index, url)
-          const response = location && await tryFile(location, getCanonicalRoot)
+          const response = location && (await tryFile(location, getCanonicalRoot))
           if (response instanceof Response) return response
         }
       } else {
@@ -367,7 +419,10 @@ const Static = Component.define({
         if (result instanceof Response) return result
         ;[status, statusText] = getStatus(result)
         if (result?.code === 'IsADirectory' && config.redirect && !req.path.endsWith('/')) {
-          const location = buildRedirectLocation(route.config.path ?? '', url.pathname.slice(root.pathname.length))
+          const location = buildRedirectLocation(
+            route.config.path ?? '',
+            url.pathname.slice(root.pathname.length),
+          )
           return new Response(null, {
             status: 301,
             statusText: 'Moved Permanently',
@@ -379,7 +434,8 @@ const Static = Component.define({
       const errorPagePath = config.errorPages[status]
       if (errorPagePath) {
         const errorPageLocation = locate(errorPagePath)
-        const errorPageTarget = errorPageLocation && await resolveTarget(errorPageLocation, getCanonicalRoot, false)
+        const errorPageTarget =
+          errorPageLocation && (await resolveTarget(errorPageLocation, getCanonicalRoot, false))
         const errorPage = errorPageTarget instanceof URL ? await read(errorPageTarget) : undefined
         if (errorPage instanceof Response) {
           return new Response(errorPage.body, {

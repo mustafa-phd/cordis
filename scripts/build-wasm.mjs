@@ -32,7 +32,10 @@ if (wasmFiles.length === 0) {
 
 rmSync(wasmOutRoot, { recursive: true, force: true })
 mkdirSync(wasmOutRoot, { recursive: true })
-writeFileSync(join(wasmOutRoot, 'package.json'), JSON.stringify({ type: 'commonjs' }, null, 2) + '\n')
+writeFileSync(
+  join(wasmOutRoot, 'package.json'),
+  JSON.stringify({ type: 'commonjs' }, null, 2) + '\n',
+)
 
 for (const file of wasmFiles) {
   const crateName = basename(file, '.wasm')
