@@ -16,6 +16,9 @@ const paths = envPaths('create-cordis', { suffix: '' })
 let project: string
 let rootDir: string
 
+const PACKAGE_MANAGERS = ['npm', 'yarn', 'pnpm', 'bun'] as const
+type PackageManager = (typeof PACKAGE_MANAGERS)[number]
+
 const cwd = process.cwd()
 const argv = parse(process.argv.slice(2), {
   alias: {
@@ -23,14 +26,15 @@ const argv = parse(process.argv.slice(2), {
     git: ['g'],
     help: ['h'],
     mirror: ['m'],
+    'package-manager': ['pm'],
     prod: ['p'],
     ref: ['r'],
     template: ['t'],
     version: ['v'],
     yes: ['y'],
   },
-  boolean: ['forced', 'git', 'help', 'prod', 'version', 'yes'],
-  string: ['mirror', 'ref', 'template'],
+  boolean: ['forced', 'git', 'help', 'prod', 'skip-install', 'version', 'yes'],
+  string: ['mirror', 'package-manager', 'ref', 'template'],
 })
 
 function supports(command: string) {
@@ -46,14 +50,34 @@ function isENOENT(error: unknown) {
   return (error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT'
 }
 
+const promptOptions: prompts.Options = {
+  onCancel() {
+    console.log(kleur.red('✖') + ' Operation cancelled')
+    process.exit(0)
+  },
+}
+
+function isValidPackageName(projectName: string) {
+  return /^(?:@[a-z\d\-*~][a-z\d\-*._~]*\/)?[a-z\d\-~][a-z\d\-._~]*$/.test(projectName)
+}
+
+function toValidPackageName(projectName: string) {
+  return projectName
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, '-')
+    .replace(/^[._]+/, '')
+    .replace(/[^a-z\d\-~]+/g, '-')
+}
+
 async function confirm(message: string) {
   const { yes } = await prompts({
     type: 'confirm',
     name: 'yes',
-    initial: 'Y',
+    initial: true,
     message,
-  })
-  return yes as boolean
+  }, promptOptions)
+  return Boolean(yes)
 }
 
 interface YarnRc {
@@ -204,17 +228,39 @@ export interface ScaffoldOptions {
 
 class Scaffold {
   registry?: string
+  explicitPackageManager?: PackageManager
 
   constructor(public options: ScaffoldOptions = {}) {}
 
+  private defaultProjectName() {
+    return `${this.options.name || 'cordis'}-app`
+  }
+
+  private resolveExplicitPackageManager(): PackageManager | undefined {
+    if (argv.packageManager === undefined) return undefined
+    const raw = Array.isArray(argv.packageManager) ? argv.packageManager.at(-1) : argv.packageManager
+    const pm = String(raw).trim()
+    if (!PACKAGE_MANAGERS.includes(pm as PackageManager)) {
+      console.log(kleur.red('error') + ` unsupported package manager${pm ? ` ${pm}` : ''}. Supported: ${PACKAGE_MANAGERS.join(', ')}`)
+      process.exit(1)
+    }
+    return pm as PackageManager
+  }
+
+  private getPackageManager() {
+    return this.explicitPackageManager ?? which()?.name ?? 'npm'
+  }
+
   async getName() {
     if (argv._[0]) return '' + argv._[0]
+    const defaultName = this.defaultProjectName()
+    if (argv.yes) return defaultName
     const { name } = await prompts({
       type: 'text',
       name: 'name',
       message: 'Project name:',
-      initial: `${this.options.name}-app`,
-    })
+      initial: defaultName,
+    }, promptOptions)
     if (typeof name !== 'string' || !name.trim()) {
       process.exit(0)
     }
@@ -225,23 +271,38 @@ class Scaffold {
     const stats = await stat(rootDir).catch(() => null)
     if (!stats) return mkdir(rootDir, { recursive: true })
 
+    const isDir = stats.isDirectory()
     let message: string
-    if (stats.isDirectory()) {
+    let errorMessage: string
+    if (isDir) {
       const files = await readdir(rootDir)
-      if (!files.length) return
+      if (!files.length || (files.length === 1 && files[0] === '.git')) return
       message = `  Target directory "${project}" is not empty.`
+      errorMessage = ` target directory "${project}" is not empty. Pass --forced to overwrite.`
     } else {
       message = `  Target "${project}" is not a directory.`
+      errorMessage = ` target "${project}" is not a directory. Pass --forced to overwrite.`
     }
 
-    if (!argv.forced && !argv.yes) {
+    if (!argv.forced) {
+      if (argv.yes) {
+        console.log(kleur.red('error') + errorMessage)
+        process.exit(1)
+      }
       console.log(kleur.yellow(message))
       const yes = await confirm('Remove existing files and continue?')
       if (!yes) process.exit(0)
     }
 
-    await rm(rootDir, { recursive: true })
-    await mkdir(rootDir)
+    if (isDir) {
+      for (const file of await readdir(rootDir)) {
+        if (file === '.git') continue
+        await rm(join(rootDir, file), { recursive: true, force: true })
+      }
+    } else {
+      await rm(rootDir, { recursive: true })
+      await mkdir(rootDir, { recursive: true })
+    }
   }
 
   async scaffold() {
@@ -307,10 +368,16 @@ class Scaffold {
     }
 
     try {
+      const detectedAgent = which()
+      const agent = this.explicitPackageManager
+        ? (this.explicitPackageManager === 'yarn'
+          ? (detectedAgent?.name === 'yarn' ? detectedAgent : { name: 'yarn' })
+          : { name: this.explicitPackageManager })
+        : detectedAgent
       await stageYarnBin({
         rootDir,
         registry: this.registry,
-        agent: which(),
+        agent,
         fetcher: (url, init) => fetch(url, { ...init, signal: this.options.timeout ? AbortSignal.timeout(this.options.timeout) : undefined }),
       })
     } catch (error) {
@@ -355,7 +422,27 @@ class Scaffold {
       console.log(kleur.red('error') + ` invalid package.json from ${template}`)
       process.exit(1)
     }
-    meta.name = project
+    let packageName = project
+    if (!isValidPackageName(packageName)) {
+      const sanitized = toValidPackageName(packageName)
+      const fallback = isValidPackageName(sanitized) ? sanitized : this.defaultProjectName()
+      if (argv.yes) {
+        packageName = fallback
+      } else {
+        const res = await prompts({
+          type: 'text',
+          name: 'packageName',
+          message: 'Package name:',
+          initial: fallback,
+          validate: (dir: string) => isValidPackageName(dir) || 'Invalid package.json name',
+        }, promptOptions)
+        if (typeof res.packageName !== 'string' || !res.packageName.trim()) {
+          process.exit(0)
+        }
+        packageName = res.packageName.trim()
+      }
+    }
+    meta.name = packageName
     if (argv.prod) {
       // https://github.com/koishijs/koishi/issues/994
       // Do not use `NODE_ENV` or `--production` flag.
@@ -373,24 +460,39 @@ class Scaffold {
     console.log(kleur.green('  Done.\n'))
   }
 
-  async install() {
-    // with `-y` option, we don't install dependencies
-    if (argv.yes) return
+  private printNextSteps(agent: string, installed: boolean) {
+    console.log(kleur.dim('  You can start it later by:\n'))
+    if (rootDir !== cwd) {
+      const related = relative(cwd, rootDir)
+      console.log(kleur.blue(`  cd ${kleur.bold(related)}`))
+    }
+    if (!installed) {
+      console.log(kleur.blue(`  ${agent === 'yarn' ? 'yarn' : `${agent} install`}`))
+    }
+    console.log(kleur.blue(`  ${agent === 'yarn' ? 'yarn start' : `${agent} run start`}`))
+    console.log()
+  }
 
-    const agent = which()?.name || 'npm'
-    const yes = await confirm('Install and start it now?')
-    if (yes) {
-      execSync([agent, 'install'].join(' '), { stdio: 'inherit', cwd: rootDir })
+  async install() {
+    const agent = this.getPackageManager()
+    if (argv.skipInstall || argv.yes) {
+      this.printNextSteps(agent, false)
+      return
+    }
+
+    const shouldInstall = await confirm('Install dependencies now?')
+    if (!shouldInstall) {
+      this.printNextSteps(agent, false)
+      return
+    }
+
+    execSync([agent, 'install'].join(' '), { stdio: 'inherit', cwd: rootDir })
+
+    const shouldStart = await confirm('Start the application now?')
+    if (shouldStart) {
       execSync([agent, 'run', 'start'].join(' '), { stdio: 'inherit', cwd: rootDir })
     } else {
-      console.log(kleur.dim('  You can start it later by:\n'))
-      if (rootDir !== cwd) {
-        const related = relative(cwd, rootDir)
-        console.log(kleur.blue(`  cd ${kleur.bold(related)}`))
-      }
-      console.log(kleur.blue(`  ${agent === 'yarn' ? 'yarn' : `${agent} install`}`))
-      console.log(kleur.blue(`  ${agent === 'yarn' ? 'yarn start' : `${agent} run start`}`))
-      console.log()
+      this.printNextSteps(agent, true)
     }
   }
 
@@ -400,15 +502,17 @@ class Scaffold {
       `Usage: ${cmd} [options] [project-name]`,
       '',
       'Options:',
-      '  -f, --forced          Overwrite target directory if it exists',
-      '  -g, --git             Initialize a git repository',
-      '  -h, --help            Display this help message',
-      '  -m, --mirror <url>    Specify a custom npm registry mirror',
-      '  -p, --prod            Remove devDependencies and workspaces from package.json',
-      '  -r, --ref <tag>       Specify a template dist-tag (default: latest)',
-      '  -t, --template <pkg>  Specify a template package name',
-      '  -v, --version         Display version number',
-      '  -y, --yes             Skip interactive prompts and skip installation',
+      '  -f, --forced                      Overwrite target directory if it exists',
+      '  -g, --git                         Initialize a git repository',
+      '  -h, --help                        Display this help message',
+      '  -m, --mirror <url>                Specify a custom npm registry mirror',
+      '  -p, --prod                        Remove devDependencies and workspaces from package.json',
+      '      --pm, --package-manager <pm>  Specify package manager (npm, yarn, pnpm, bun)',
+      '  -r, --ref <tag>                   Specify a template dist-tag (default: latest)',
+      '      --skip-install                Skip dependency installation',
+      '  -t, --template <pkg>              Specify a template package name',
+      '  -v, --version                     Display version number',
+      '  -y, --yes                         Skip interactive prompts and skip installation',
     ].join('\n'))
   }
 
@@ -421,6 +525,8 @@ class Scaffold {
       console.log(this.options.version ?? '')
       return
     }
+
+    this.explicitPackageManager = this.resolveExplicitPackageManager()
 
     console.log()
     console.log(`  ${kleur.bold(`create ${this.options.name}`)}  ${kleur.blue(`v${this.options.version}`)}`)
