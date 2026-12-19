@@ -10,7 +10,7 @@
     "lib"
   ],
   "engines": {
-    "node": "^20.0.0 || >=22.0.0"
+    "node": ">=22"
   },
   "author": "Shigma <shigma10826@gmail.com>",
   "license": "MIT",
