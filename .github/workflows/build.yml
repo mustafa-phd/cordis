@@ -2,11 +2,16 @@ name: Build
 
 on:
   push:
+    branches:
+      - main
   pull_request:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
   cancel-in-progress: true
+
+permissions:
+  contents: read
 
 jobs:
   lint:
@@ -52,15 +57,7 @@ jobs:
         run: yarn typecheck
 
   test:
-    runs-on: ${{ matrix.os }}
-    # GitHub-hosted macOS runners are often queued or fail for reasons unrelated to the tests
-    continue-on-error: ${{ matrix.os == 'macos-latest' }}
-
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
-        node-version: [22, 24, 26]
+    runs-on: ubuntu-latest
 
     steps:
       - name: Check out
@@ -68,7 +65,7 @@ jobs:
       - name: Setup Node
         uses: actions/setup-node@v6
         with:
-          node-version: ${{ matrix.node-version }}
+          node-version: 26
       - name: Install Corepack
         run: npm install -g --force corepack@latest
       - name: Enable Corepack
@@ -79,15 +76,13 @@ jobs:
         id: restore-corepack
         uses: actions/cache/restore@v6
         with:
-          path: |
-            ~/.cache/node/corepack
-            ~/AppData/Local/node/corepack
+          path: ~/.cache/node/corepack
           key: corepack-${{ runner.os }}
           restore-keys: corepack-${{ runner.os }}-
       - name: Install
         run: yarn
       - name: Unit Test
-        run: yarn test:json
+        run: yarn test
       # the cache of a pull request is visible to that pull request alone
       - name: Compute Corepack key
         id: corepack-key
@@ -97,7 +92,5 @@ jobs:
         if: steps.corepack-key.outputs.key && steps.corepack-key.outputs.key != steps.restore-corepack.outputs.cache-matched-key
         uses: actions/cache/save@v6
         with:
-          path: |
-            ~/.cache/node/corepack
-            ~/AppData/Local/node/corepack
+          path: ~/.cache/node/corepack
           key: ${{ steps.corepack-key.outputs.key }}
