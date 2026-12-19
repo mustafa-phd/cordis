@@ -255,6 +255,7 @@ describe('cli-cordis daemon supervision', () => {
           enabled: true,
           autoRestart: true,
           heartbeatTimeout: 1000,
+          restartDelay: 0,
         },
       }
 
@@ -511,5 +512,293 @@ describe('cli-cordis daemon supervision', () => {
 
       await cli.dispose()
     })
+  })
+
+  describe('heartbeat timeout recovery', () => {
+    it('restarts the worker after daemon-initiated heartbeat-timeout SIGKILL when autoRestart is enabled', async () => {
+      vi.useFakeTimers()
+
+      const worker1 = new FakeChildProcess()
+      const worker2 = new FakeChildProcess()
+      mockFork
+        .mockReturnValueOnce(worker1 as unknown as ChildProcess)
+        .mockReturnValueOnce(worker2 as unknown as ChildProcess)
+
+      const config: Config = {
+        baseUrl: 'file:///tmp/test/',
+        path: './cordis.yml',
+        daemon: {
+          enabled: true,
+          autoRestart: true,
+          heartbeatTimeout: 1000,
+          restartDelay: 200,
+        },
+      }
+
+      const cli = await setupCli(config)
+      await cli.execute('run')
+
+      worker1.emit('message', { type: 'start' })
+      vi.advanceTimersByTime(1000)
+      expect(worker1.kill).toHaveBeenCalledWith('SIGKILL')
+
+      // Simulate worker 1 exiting with SIGKILL initiated by heartbeat timeout
+      worker1.emit('exit', null, 'SIGKILL')
+      expect(exitSpy).not.toHaveBeenCalled()
+      expect(mockFork).toHaveBeenCalledTimes(1)
+
+      // Worker 2 spawns after the initial backoff delay
+      vi.advanceTimersByTime(200)
+      expect(mockFork).toHaveBeenCalledTimes(2)
+
+      // Worker 2 starts and sends heartbeats -> stays alive and exits cleanly
+      worker2.emit('message', { type: 'start' })
+      vi.advanceTimersByTime(800)
+      worker2.emit('message', { type: 'heartbeat' })
+      vi.advanceTimersByTime(800)
+      expect(worker2.kill).not.toHaveBeenCalled()
+
+      worker2.emit('exit', 0, null)
+      expect(exitSpy).toHaveBeenCalledWith(0)
+
+      await cli.dispose()
+    })
+
+    it('exits the daemon on heartbeat-timeout SIGKILL when autoRestart is disabled', async () => {
+      vi.useFakeTimers()
+
+      const worker = new FakeChildProcess()
+      mockFork.mockReturnValueOnce(worker as unknown as ChildProcess)
+
+      const config: Config = {
+        baseUrl: 'file:///tmp/test/',
+        path: './cordis.yml',
+        daemon: {
+          enabled: true,
+          autoRestart: false,
+          heartbeatTimeout: 1000,
+        },
+      }
+
+      const cli = await setupCli(config)
+      await cli.execute('run')
+
+      worker.emit('message', { type: 'start' })
+      vi.advanceTimersByTime(1000)
+      expect(worker.kill).toHaveBeenCalledWith('SIGKILL')
+
+      worker.emit('exit', null, 'SIGKILL')
+      expect(mockFork).toHaveBeenCalledTimes(1)
+      expect(exitSpy).toHaveBeenCalledWith(128 + os.constants.signals.SIGKILL)
+
+      await cli.dispose()
+    })
+  })
+
+  describe('exponential backoff and crash-loop protection', () => {
+    let errorSpy: ReturnType<typeof vi.spyOn>
+
+    beforeEach(() => {
+      errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    })
+
+    afterEach(() => {
+      errorSpy.mockRestore()
+    })
+
+    it('delays restarts exponentially with cap and exits non-zero when maxRestarts is exceeded', async () => {
+      vi.useFakeTimers()
+
+      const workers = Array.from({ length: 4 }, () => new FakeChildProcess())
+      for (const worker of workers) {
+        mockFork.mockReturnValueOnce(worker as unknown as ChildProcess)
+      }
+
+      const config: Config = {
+        baseUrl: 'file:///tmp/test/',
+        path: './cordis.yml',
+        daemon: {
+          enabled: true,
+          autoRestart: true,
+          restartDelay: 100,
+          backoffMultiplier: 2,
+          maxRestartDelay: 250,
+          maxRestarts: 3,
+          crashWindow: 60000,
+          stabilityThreshold: 30000,
+        },
+      }
+
+      const cli = await setupCli(config)
+      await cli.execute('run')
+
+      // Crash 1 -> 100ms delay
+      workers[0].emit('message', { type: 'start' })
+      workers[0].emit('exit', 1, null)
+      expect(mockFork).toHaveBeenCalledTimes(1)
+      vi.advanceTimersByTime(99)
+      expect(mockFork).toHaveBeenCalledTimes(1)
+      vi.advanceTimersByTime(1)
+      expect(mockFork).toHaveBeenCalledTimes(2)
+
+      // Crash 2 -> 200ms delay
+      workers[1].emit('message', { type: 'start' })
+      workers[1].emit('exit', 1, null)
+      vi.advanceTimersByTime(199)
+      expect(mockFork).toHaveBeenCalledTimes(2)
+      vi.advanceTimersByTime(1)
+      expect(mockFork).toHaveBeenCalledTimes(3)
+
+      // Crash 3 -> capped at 250ms delay (100 * 2^2 = 400 -> 250)
+      workers[2].emit('message', { type: 'start' })
+      workers[2].emit('exit', 1, null)
+      vi.advanceTimersByTime(249)
+      expect(mockFork).toHaveBeenCalledTimes(3)
+      vi.advanceTimersByTime(1)
+      expect(mockFork).toHaveBeenCalledTimes(4)
+
+      // Crash 4 -> exceeds maxRestarts (3), halts daemon with non-zero code
+      workers[3].emit('message', { type: 'start' })
+      workers[3].emit('exit', 1, null)
+      expect(mockFork).toHaveBeenCalledTimes(4)
+      expect(exitSpy).toHaveBeenCalledTimes(1)
+      expect(exitSpy).toHaveBeenCalledWith(1)
+      expect(errorSpy).toHaveBeenCalledTimes(1)
+
+      await cli.dispose()
+    })
+
+    it('resets crash counter and backoff delay after worker stays healthy past stabilityThreshold', async () => {
+      vi.useFakeTimers()
+
+      const workers = Array.from({ length: 4 }, () => new FakeChildProcess())
+      for (const worker of workers) {
+        mockFork.mockReturnValueOnce(worker as unknown as ChildProcess)
+      }
+
+      const config: Config = {
+        baseUrl: 'file:///tmp/test/',
+        path: './cordis.yml',
+        daemon: {
+          enabled: true,
+          autoRestart: true,
+          restartDelay: 100,
+          backoffMultiplier: 2,
+          maxRestarts: 2,
+          crashWindow: 60000,
+          stabilityThreshold: 5000,
+        },
+      }
+
+      const cli = await setupCli(config)
+      await cli.execute('run')
+
+      // Two quick crashes consume both allowed restarts (100ms, 200ms)
+      workers[0].emit('message', { type: 'start' })
+      workers[0].emit('exit', 1, null)
+      vi.advanceTimersByTime(100)
+      expect(mockFork).toHaveBeenCalledTimes(2)
+
+      workers[1].emit('message', { type: 'start' })
+      workers[1].emit('exit', 1, null)
+      vi.advanceTimersByTime(200)
+      expect(mockFork).toHaveBeenCalledTimes(3)
+
+      // Worker 3 stays healthy past stabilityThreshold (5000ms) -> resets backoff & counter
+      workers[2].emit('message', { type: 'start' })
+      vi.advanceTimersByTime(5000)
+      workers[2].emit('exit', 1, null)
+
+      // Should NOT halt daemon, and should use initial 100ms delay (not 400ms)
+      expect(exitSpy).not.toHaveBeenCalled()
+      vi.advanceTimersByTime(99)
+      expect(mockFork).toHaveBeenCalledTimes(3)
+      vi.advanceTimersByTime(1)
+      expect(mockFork).toHaveBeenCalledTimes(4)
+
+      workers[3].emit('exit', 0, null)
+      await cli.dispose()
+    })
+
+    it('restarts immediately on exit code 51 without incrementing crash count or applying backoff', async () => {
+      vi.useFakeTimers()
+
+      const workers = Array.from({ length: 4 }, () => new FakeChildProcess())
+      for (const worker of workers) {
+        mockFork.mockReturnValueOnce(worker as unknown as ChildProcess)
+      }
+
+      const config: Config = {
+        baseUrl: 'file:///tmp/test/',
+        path: './cordis.yml',
+        daemon: {
+          enabled: true,
+          autoRestart: true,
+          restartDelay: 5000,
+          maxRestarts: 1,
+          crashWindow: 60000,
+        },
+      }
+
+      const cli = await setupCli(config)
+      await cli.execute('run')
+
+      // Multiple exit-51 restarts happen immediately and do not trip maxRestarts: 1
+      workers[0].emit('message', { type: 'start' })
+      workers[0].emit('exit', 51, null)
+      expect(mockFork).toHaveBeenCalledTimes(2)
+
+      workers[1].emit('message', { type: 'start' })
+      workers[1].emit('exit', 51, null)
+      expect(mockFork).toHaveBeenCalledTimes(3)
+
+      // Subsequent crash still gets the first crash restart (after 5000ms)
+      workers[2].emit('message', { type: 'start' })
+      workers[2].emit('exit', 1, null)
+      expect(exitSpy).not.toHaveBeenCalled()
+      vi.advanceTimersByTime(5000)
+      expect(mockFork).toHaveBeenCalledTimes(4)
+
+      workers[3].emit('exit', 0, null)
+      await cli.dispose()
+    })
+
+    it.each(['SIGINT', 'SIGTERM'] as const)(
+      'cancels pending backoff restart and exits cleanly when %s arrives during backoff wait',
+      async (signal) => {
+        vi.useFakeTimers()
+
+        const worker1 = new FakeChildProcess()
+        mockFork.mockReturnValueOnce(worker1 as unknown as ChildProcess)
+
+        const config: Config = {
+          baseUrl: 'file:///tmp/test/',
+          path: './cordis.yml',
+          daemon: {
+            enabled: true,
+            autoRestart: true,
+            restartDelay: 5000,
+            maxRestarts: 3,
+          },
+        }
+
+        const cli = await setupCli(config)
+        await cli.execute('run')
+
+        worker1.emit('message', { type: 'start' })
+        worker1.emit('exit', 1, null)
+        expect(mockFork).toHaveBeenCalledTimes(1)
+
+        // Operator sends signal during backoff sleep
+        process.emit(signal)
+        expect(exitSpy).toHaveBeenCalledWith(128 + os.constants.signals[signal])
+
+        // Advancing past backoff delay must NOT spawn a new worker
+        vi.advanceTimersByTime(10000)
+        expect(mockFork).toHaveBeenCalledTimes(1)
+
+        await cli.dispose()
+      },
+    )
   })
 })

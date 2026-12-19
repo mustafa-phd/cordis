@@ -665,4 +665,318 @@ child.on('message', (msg) => {
       if (parent.exitCode === null && parent.signalCode === null) parent.kill('SIGKILL')
     }
   }, 15000)
+
+  it('stops heartbeats, drains exit listeners and fibers, omits exit IPC, and exits with code 1 on uncaughtException', async () => {
+    const orderFile = join(dir, 'crash-order.log')
+    writeFileSync(
+      join(dir, 'crash-drain-plugin.mjs'),
+      `
+import { appendFileSync } from 'node:fs'
+
+export function apply(ctx) {
+  ctx.on('exit', async (sig) => {
+    await new Promise((r) => setTimeout(r, 150))
+    appendFileSync(${JSON.stringify(orderFile)}, 'exit:' + sig + '\\n')
+  })
+  ctx.effect(() => {
+    return async () => {
+      await new Promise((r) => setTimeout(r, 30))
+      appendFileSync(${JSON.stringify(orderFile)}, 'fiber:disposed\\n')
+    }
+  })
+  // Keep event loop alive and trigger an uncaughtException after start + initial heartbeats
+  const timer = setInterval(() => {}, 1000)
+  ctx.effect(() => () => clearInterval(timer))
+  setTimeout(() => {
+    throw new Error('boom from plugin')
+  }, 120)
+}
+`,
+    )
+    const main = fileURLToPath(new URL('../src/worker/main.ts', import.meta.url))
+    const options: Config = {
+      baseUrl: pathToFileURL(dir + '/').href,
+      path: './cordis.yml',
+      daemon: { enabled: true, heartbeatInterval: 40, exitTimeout: 2000 },
+      prelude: [{ name: './crash-drain-plugin.mjs' }],
+    }
+    const child = fork(main, [], {
+      execArgv: ['--import', 'tsx'],
+      env: { ...process.env, CORDIS_LOADER_OPTIONS: JSON.stringify(options) },
+      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+    })
+    const messages: { type: string; at: number }[] = []
+    let crashLoggedAt = 0
+    child.on('message', (msg: any) => {
+      if (msg?.type) messages.push({ type: msg.type, at: Date.now() })
+    })
+    child.stderr?.on('data', (chunk) => {
+      if (!crashLoggedAt && String(chunk).includes('boom from plugin')) {
+        crashLoggedAt = Date.now()
+      }
+    })
+    child.stdout?.on('data', (chunk) => {
+      if (!crashLoggedAt && String(chunk).includes('boom from plugin')) {
+        crashLoggedAt = Date.now()
+      }
+    })
+    try {
+      const [code, signal] = await new Promise<[number | null, NodeJS.Signals | null]>((resolve) =>
+        child.once('exit', (c, s) => resolve([c, s])),
+      )
+      expect(signal).toBeNull()
+      expect(code).toBe(1)
+      expect(messages.some((m) => m.type === 'start')).toBe(true)
+      expect(messages.some((m) => m.type === 'exit')).toBe(false)
+      expect(readFileSync(orderFile, 'utf8').trim().split('\n')).toEqual([
+        'exit:SIGTERM',
+        'fiber:disposed',
+      ])
+      // Once crash shutdown starts, no further heartbeats should arrive during the 150ms exit drain
+      if (crashLoggedAt > 0) {
+        const heartbeatsAfterCrash = messages.filter(
+          (m) => m.type === 'heartbeat' && m.at > crashLoggedAt + 30,
+        )
+        expect(heartbeatsAfterCrash).toHaveLength(0)
+      }
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
+    }
+  }, 10000)
+
+  it('drains and exits with code 1 on uncaughtException in direct mode', async () => {
+    const disposedFile = join(dir, 'direct-crash-disposed.txt')
+    writeFileSync(
+      join(dir, 'direct-crash-plugin.mjs'),
+      `
+import { writeFileSync } from 'node:fs'
+
+export function apply(ctx) {
+  ctx.effect(() => {
+    return async () => {
+      await new Promise((r) => setTimeout(r, 20))
+      writeFileSync(${JSON.stringify(disposedFile)}, 'disposed')
+    }
+  })
+  const timer = setInterval(() => {}, 1000)
+  ctx.effect(() => () => clearInterval(timer))
+  setTimeout(() => {
+    throw new Error('direct mode crash')
+  }, 60)
+}
+`,
+    )
+    const main = fileURLToPath(new URL('../src/worker/main.ts', import.meta.url))
+    const options: Config = {
+      baseUrl: pathToFileURL(dir + '/').href,
+      path: './cordis.yml',
+      daemon: { enabled: false },
+      exitTimeout: 2000,
+      prelude: [{ name: './direct-crash-plugin.mjs' }],
+    }
+    const child = fork(main, [], {
+      execArgv: ['--import', 'tsx'],
+      env: { ...process.env, CORDIS_LOADER_OPTIONS: JSON.stringify(options) },
+      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+    })
+    try {
+      const [code, signal] = await new Promise<[number | null, NodeJS.Signals | null]>((resolve) =>
+        child.once('exit', (c, s) => resolve([c, s])),
+      )
+      expect(signal).toBeNull()
+      expect(code).toBe(1)
+      expect(existsSync(disposedFile)).toBe(true)
+      expect(readFileSync(disposedFile, 'utf8')).toBe('disposed')
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
+    }
+  }, 10000)
+
+  it('forces exit with code 1 after exitTimeout when crash cleanup hangs on uncaughtException', async () => {
+    writeFileSync(
+      join(dir, 'hanging-crash-plugin.mjs'),
+      `
+export function apply(ctx) {
+  ctx.on('exit', () => new Promise((r) => setTimeout(r, 10000)))
+  const timer = setInterval(() => {}, 1000)
+  ctx.effect(() => () => clearInterval(timer))
+  setTimeout(() => {
+    throw new Error('crash with hanging exit')
+  }, 60)
+}
+`,
+    )
+    const main = fileURLToPath(new URL('../src/worker/main.ts', import.meta.url))
+    const options: Config = {
+      baseUrl: pathToFileURL(dir + '/').href,
+      path: './cordis.yml',
+      daemon: { enabled: true, exitTimeout: 150 },
+      prelude: [{ name: './hanging-crash-plugin.mjs' }],
+    }
+    const child = fork(main, [], {
+      execArgv: ['--import', 'tsx'],
+      env: { ...process.env, CORDIS_LOADER_OPTIONS: JSON.stringify(options) },
+      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+    })
+    try {
+      const startedAt = Date.now()
+      const [code] = await new Promise<[number | null, NodeJS.Signals | null]>((resolve) =>
+        child.once('exit', (c, s) => resolve([c, s])),
+      )
+      expect(code).toBe(1)
+      expect(Date.now() - startedAt).toBeLessThan(5000)
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
+    }
+  }, 10000)
+
+  it('exits immediately with code 1 when a second uncaughtException fires during crash cleanup', async () => {
+    writeFileSync(
+      join(dir, 'double-crash-plugin.mjs'),
+      `
+export function apply(ctx) {
+  ctx.on('exit', () => {
+    setTimeout(() => {
+      throw new Error('second uncaught exception')
+    }, 30)
+    return new Promise((r) => setTimeout(r, 10000))
+  })
+  const timer = setInterval(() => {}, 1000)
+  ctx.effect(() => () => clearInterval(timer))
+  setTimeout(() => {
+    throw new Error('first uncaught exception')
+  }, 60)
+}
+`,
+    )
+    const main = fileURLToPath(new URL('../src/worker/main.ts', import.meta.url))
+    const options: Config = {
+      baseUrl: pathToFileURL(dir + '/').href,
+      path: './cordis.yml',
+      daemon: { enabled: true, exitTimeout: 10000 },
+      prelude: [{ name: './double-crash-plugin.mjs' }],
+    }
+    const child = fork(main, [], {
+      execArgv: ['--import', 'tsx'],
+      env: { ...process.env, CORDIS_LOADER_OPTIONS: JSON.stringify(options) },
+      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+    })
+    try {
+      const startedAt = Date.now()
+      const [code] = await new Promise<[number | null, NodeJS.Signals | null]>((resolve) =>
+        child.once('exit', (c, s) => resolve([c, s])),
+      )
+      expect(code).toBe(1)
+      expect(Date.now() - startedAt).toBeLessThan(5000)
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
+    }
+  }, 10000)
+
+  it('restarts a worker killed by heartbeatTimeout and recovers cleanly', async () => {
+    const countFile = join(dir, 'hb-count.txt')
+    writeFileSync(countFile, '0')
+    writeFileSync(
+      join(dir, 'heartbeat-hang-plugin.mjs'),
+      `
+import { readFileSync, writeFileSync } from 'node:fs'
+
+export function apply(ctx) {
+  const count = Number(readFileSync(${JSON.stringify(countFile)}, 'utf8')) + 1
+  writeFileSync(${JSON.stringify(countFile)}, String(count))
+  if (count === 1) {
+    // Keep alive without sending heartbeats (heartbeatInterval is omitted so daemon times out)
+    const timer = setInterval(() => {}, 1000)
+    ctx.effect(() => () => clearInterval(timer))
+  } else {
+    setTimeout(() => process.exit(0), 60)
+  }
+}
+`,
+    )
+    const options: Config = {
+      baseUrl: pathToFileURL(dir + '/').href,
+      path: './cordis.yml',
+      daemon: {
+        enabled: true,
+        autoRestart: true,
+        heartbeatTimeout: 200,
+        restartDelay: 50,
+      },
+      prelude: [{ name: './heartbeat-hang-plugin.mjs' }],
+    }
+
+    const spawned: ChildProcess[] = []
+    let restarts = 0
+    try {
+      const exitCode = await new Promise<number | null>((resolve) => {
+        const first = createWorker(options, {
+          onRestart: (next) => {
+            restarts += 1
+            spawned.push(next)
+          },
+          onExit: (code) => resolve(code),
+        })
+        spawned.push(first)
+      })
+      expect(restarts).toBe(1)
+      expect(exitCode).toBe(0)
+      expect(readFileSync(countFile, 'utf8')).toBe('2')
+    } finally {
+      for (const proc of spawned) proc.kill('SIGKILL')
+    }
+  }, 15000)
+
+  it('halts the daemon with non-zero exit code after repeated uncaughtException crashes exceed maxRestarts', async () => {
+    const countFile = join(dir, 'loop-count.txt')
+    writeFileSync(countFile, '0')
+    writeFileSync(
+      join(dir, 'crash-loop-plugin.mjs'),
+      `
+import { readFileSync, writeFileSync } from 'node:fs'
+
+export function apply() {
+  const count = Number(readFileSync(${JSON.stringify(countFile)}, 'utf8')) + 1
+  writeFileSync(${JSON.stringify(countFile)}, String(count))
+  setTimeout(() => {
+    throw new Error('persistent crash #' + count)
+  }, 40)
+}
+`,
+    )
+    const options: Config = {
+      baseUrl: pathToFileURL(dir + '/').href,
+      path: './cordis.yml',
+      daemon: {
+        enabled: true,
+        autoRestart: true,
+        restartDelay: 50,
+        backoffMultiplier: 2,
+        maxRestarts: 2,
+        crashWindow: 60000,
+        stabilityThreshold: 30000,
+      },
+      prelude: [{ name: './crash-loop-plugin.mjs' }],
+    }
+
+    const spawned: ChildProcess[] = []
+    let restarts = 0
+    try {
+      const exitCode = await new Promise<number | null>((resolve) => {
+        const first = createWorker(options, {
+          onRestart: (next) => {
+            restarts += 1
+            spawned.push(next)
+          },
+          onExit: (code) => resolve(code),
+        })
+        spawned.push(first)
+      })
+      expect(restarts).toBe(2)
+      expect(exitCode).toBe(1)
+      expect(readFileSync(countFile, 'utf8')).toBe('3')
+    } finally {
+      for (const proc of spawned) proc.kill('SIGKILL')
+    }
+  }, 15000)
 })

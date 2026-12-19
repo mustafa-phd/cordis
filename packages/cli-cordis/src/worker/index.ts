@@ -40,19 +40,24 @@ export async function start(config: Config) {
   process.stdout.on('error', noop)
   process.stderr.on('error', noop)
 
+  const exitTimeout = config.exitTimeout ?? config.daemon?.exitTimeout ?? 10000
+  const supervised = Boolean(config.daemon?.enabled || process.env.CORDIS_SUPERVISED === '1')
+  const controller = createShutdown(ctx, exitTimeout)
+  ;(ctx as any)[shutdownKey] = controller
+
   process.on('uncaughtException', (error) => {
     ctx.get('std:logger')?.error(error)
-    process.exitCode = 1
+    if (controller.exiting) {
+      process.exit(1)
+      return
+    }
+    // Do not send `{ type: 'exit' }` over IPC so the supervisor treats this as a crash.
+    controller.shutdown('SIGTERM', 'uncaught exception', 1)
   })
 
   process.on('unhandledRejection', (error) => {
     ctx.get('std:logger')?.warn(error)
   })
-
-  const exitTimeout = config.exitTimeout ?? config.daemon?.exitTimeout ?? 10000
-  const supervised = Boolean(config.daemon?.enabled || process.env.CORDIS_SUPERVISED === '1')
-  const controller = createShutdown(ctx, exitTimeout)
-  ;(ctx as any)[shutdownKey] = controller
 
   function handleSignal(signal: NodeJS.Signals) {
     process.stderr.write('\x1b[2K\r')
