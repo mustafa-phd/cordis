@@ -1,0 +1,383 @@
+use serde::{Deserialize, Serialize};
+use std::fmt;
+
+/// Machine-readable lifecycle error code for [`FiberError`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum FiberErrorCode {
+    /// The fiber is not in a running state (`Loading`, `Active`, or `Updating`).
+    NotRunning,
+    /// The fiber has been permanently disposed.
+    Disposed,
+    /// The fiber settled in `Pending` because required services are unavailable.
+    Pending,
+}
+
+impl FiberErrorCode {
+    /// Returns the default Cordis message for this error code.
+    pub fn default_message(self) -> &'static str {
+        match self {
+            Self::NotRunning => "fiber is not running",
+            Self::Disposed => "fiber has been disposed",
+            Self::Pending => "fiber is pending",
+        }
+    }
+}
+
+/// An operation cannot complete in the fiber's current lifecycle state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FiberError {
+    /// Lifecycle condition that prevented the operation.
+    pub code: FiberErrorCode,
+    /// Human-readable diagnostic message.
+    pub message: String,
+    /// Required services unavailable when the awaited fiber settled in `Pending`.
+    pub missing: Option<Vec<String>>,
+}
+
+impl FiberError {
+    /// Creates a new [`FiberError`] with the default message for `code`.
+    pub fn new(code: FiberErrorCode) -> Self {
+        Self {
+            code,
+            message: code.default_message().to_owned(),
+            missing: None,
+        }
+    }
+
+    /// Creates a `PENDING` [`FiberError`] listing the missing required services.
+    pub fn pending(missing: Vec<String>) -> Self {
+        let message = if missing.is_empty() {
+            FiberErrorCode::Pending.default_message().to_owned()
+        } else {
+            format!(
+                "{}: missing {}",
+                FiberErrorCode::Pending.default_message(),
+                missing.join(", ")
+            )
+        };
+        Self {
+            code: FiberErrorCode::Pending,
+            message,
+            missing: Some(missing),
+        }
+    }
+}
+
+impl fmt::Display for FiberError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for FiberError {}
+
+/// A configuration update was superseded by a newer valid update or by fiber
+/// disposal before it was accepted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateSupersededError {
+    pub message: String,
+}
+
+impl UpdateSupersededError {
+    /// Creates a new [`UpdateSupersededError`].
+    pub fn new() -> Self {
+        Self {
+            message: "update superseded before it was accepted".to_owned(),
+        }
+    }
+}
+
+impl Default for UpdateSupersededError {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Display for UpdateSupersededError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for UpdateSupersededError {}
+
+/// A single validation issue reported by a component configuration validator.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ValidationIssue {
+    pub message: String,
+    pub path: Vec<String>,
+}
+
+impl ValidationIssue {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            path: Vec::new(),
+        }
+    }
+
+    pub fn with_path(message: impl Into<String>, path: Vec<String>) -> Self {
+        Self {
+            message: message.into(),
+            path,
+        }
+    }
+}
+
+/// Error returned when a configuration value fails validation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ValidationError {
+    pub issues: Vec<ValidationIssue>,
+    pub message: String,
+}
+
+impl ValidationError {
+    pub fn new(issues: Vec<ValidationIssue>) -> Self {
+        Self::with_prefix(issues, "invalid config")
+    }
+
+    pub fn with_prefix(issues: Vec<ValidationIssue>, prefix: &str) -> Self {
+        let formatted: Vec<String> = issues
+            .iter()
+            .map(|issue| {
+                if issue.path.is_empty() {
+                    format!("  - {}", issue.message)
+                } else {
+                    format!("  - {} (at {})", issue.message, issue.path.join("."))
+                }
+            })
+            .collect();
+        let message = format!("{prefix}:\n{}", formatted.join("\n"));
+        Self { issues, message }
+    }
+}
+
+impl fmt::Display for ValidationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ValidationError {}
+
+/// Machine-readable kind for [`AccessError`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AccessErrorKind {
+    /// Attempted to access a service without declaring it in `inject`.
+    NotInjected,
+    /// Attempted to access a declared service from an inactive fiber.
+    InactiveContext,
+    /// Attempted to access a service that has not been provided in the realm.
+    NotProvided,
+    /// Attempted to set a service that has not been provided in the realm.
+    CannotSetWithoutProvide,
+    /// Attempted to set a service that is provided by a different fiber.
+    CannotSetInMultipleFibers,
+    /// Attempted to declare a property/service name already declared with a different kind.
+    AlreadyDeclared,
+    /// Attempted to register a service already registered in the same isolation realm.
+    AlreadyRegistered,
+    /// The registered service implementation does not match the requested Rust type.
+    TypeMismatch,
+}
+
+/// Error returned by typed service registry operations.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccessError {
+    pub kind: AccessErrorKind,
+    pub service: String,
+    pub message: String,
+}
+
+impl AccessError {
+    pub fn not_injected(service: impl Into<String>) -> Self {
+        let service = service.into();
+        let message = format!("cannot get property \"{service}\" without inject");
+        Self {
+            kind: AccessErrorKind::NotInjected,
+            service,
+            message,
+        }
+    }
+
+    pub fn inactive_context(service: impl Into<String>) -> Self {
+        let service = service.into();
+        let message = format!("cannot get required service \"{service}\" in inactive context");
+        Self {
+            kind: AccessErrorKind::InactiveContext,
+            service,
+            message,
+        }
+    }
+
+    pub fn not_provided(service: impl Into<String>) -> Self {
+        let service = service.into();
+        let message = format!("service \"{service}\" is not provided");
+        Self {
+            kind: AccessErrorKind::NotProvided,
+            service,
+            message,
+        }
+    }
+
+    pub fn cannot_set_without_provide(service: impl Into<String>) -> Self {
+        let service = service.into();
+        let message = format!("cannot set property \"{service}\" without provide");
+        Self {
+            kind: AccessErrorKind::CannotSetWithoutProvide,
+            service,
+            message,
+        }
+    }
+
+    pub fn cannot_set_in_multiple_fibers(service: impl Into<String>) -> Self {
+        let service = service.into();
+        let message = format!("cannot set property \"{service}\" in multiple fibers");
+        Self {
+            kind: AccessErrorKind::CannotSetInMultipleFibers,
+            service,
+            message,
+        }
+    }
+
+    pub fn already_declared(service: impl Into<String>, existing_kind: &str) -> Self {
+        let service = service.into();
+        let message = format!("property \"{service}\" is already declared as {existing_kind}");
+        Self {
+            kind: AccessErrorKind::AlreadyDeclared,
+            service,
+            message,
+        }
+    }
+
+    pub fn already_registered(service: impl Into<String>, owner_fiber: &str) -> Self {
+        let service = service.into();
+        let message = format!("service \"{service}\" has been registered at <{owner_fiber}>");
+        Self {
+            kind: AccessErrorKind::AlreadyRegistered,
+            service,
+            message,
+        }
+    }
+
+    pub fn type_mismatch(service: impl Into<String>, expected: &'static str) -> Self {
+        let service = service.into();
+        let message = format!("service \"{service}\" does not match expected type `{expected}`");
+        Self {
+            kind: AccessErrorKind::TypeMismatch,
+            service,
+            message,
+        }
+    }
+}
+
+impl fmt::Display for AccessError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for AccessError {}
+
+/// Error returned when one or more listeners of an event fail.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AggregateError {
+    pub event: String,
+    pub errors: Vec<String>,
+    pub message: String,
+}
+
+impl AggregateError {
+    pub fn new(event: impl Into<String>, errors: Vec<String>) -> Self {
+        let event = event.into();
+        let message = format!("one or more listeners of event \"{event}\" failed");
+        Self {
+            event,
+            errors,
+            message,
+        }
+    }
+}
+
+impl fmt::Display for AggregateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for AggregateError {}
+
+/// Unified error type across Cordis core operations.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CoreError {
+    Fiber(FiberError),
+    UpdateSuperseded(UpdateSupersededError),
+    Validation(ValidationError),
+    Access(AccessError),
+    Aggregate(AggregateError),
+    Custom(String),
+}
+
+impl CoreError {
+    pub fn custom(msg: impl Into<String>) -> Self {
+        Self::Custom(msg.into())
+    }
+}
+
+impl From<FiberError> for CoreError {
+    fn from(value: FiberError) -> Self {
+        Self::Fiber(value)
+    }
+}
+
+impl From<UpdateSupersededError> for CoreError {
+    fn from(value: UpdateSupersededError) -> Self {
+        Self::UpdateSuperseded(value)
+    }
+}
+
+impl From<ValidationError> for CoreError {
+    fn from(value: ValidationError) -> Self {
+        Self::Validation(value)
+    }
+}
+
+impl From<AccessError> for CoreError {
+    fn from(value: AccessError) -> Self {
+        Self::Access(value)
+    }
+}
+
+impl From<AggregateError> for CoreError {
+    fn from(value: AggregateError) -> Self {
+        Self::Aggregate(value)
+    }
+}
+
+impl From<String> for CoreError {
+    fn from(value: String) -> Self {
+        Self::Custom(value)
+    }
+}
+
+impl From<&str> for CoreError {
+    fn from(value: &str) -> Self {
+        Self::Custom(value.to_owned())
+    }
+}
+
+impl fmt::Display for CoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Fiber(err) => err.fmt(f),
+            Self::UpdateSuperseded(err) => err.fmt(f),
+            Self::Validation(err) => err.fmt(f),
+            Self::Access(err) => err.fmt(f),
+            Self::Aggregate(err) => err.fmt(f),
+            Self::Custom(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for CoreError {}

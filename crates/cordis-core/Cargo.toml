@@ -1,0 +1,15 @@
+[package]
+name = "cordis-core"
+description = "Native Rust core runtime for Cordis with explicit scoped handles, typed service registry, lifecycle fibers, and event dispatch"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+futures-util = { workspace = true }
+postcard = { workspace = true }
+serde = { workspace = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
