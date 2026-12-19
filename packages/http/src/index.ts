@@ -41,6 +41,27 @@ declare module 'cordis' {
 
 const kHttpError = Symbol.for('cordis.http.error')
 const kHttpConfig = Symbol.for('cordis.http.config')
+const kHttpMeta = Symbol.for('cordis.http.meta')
+
+interface HttpRequestMeta {
+  method: string
+  url: string
+}
+
+function sanitizeUrl(url: string | URL): string {
+  if (typeof url === 'string') {
+    try {
+      return sanitizeUrl(new URL(url))
+    } catch {
+      return url
+    }
+  }
+  if (!url.username && !url.password) return url.href
+  const sanitized = new URL(url.href)
+  sanitized.username = ''
+  sanitized.password = ''
+  return sanitized.href
+}
 
 function findOwnValue(source: any, predicate: (value: any, key: PropertyKey) => boolean) {
   for (const key of Reflect.ownKeys(source)) {
@@ -113,20 +134,55 @@ export class HttpError extends Error {
     return !!error?.[kHttpError]
   }
 
+  /** Normalized HTTP method of the failed request, if known. */
+  readonly method?: string
+  /** Sanitized request URL of the failed request, if known. */
+  readonly url?: string
+  /** Numeric HTTP response status code, if a response was received. */
+  readonly status?: number
+  /** Configured request timeout in milliseconds, if the request timed out. */
+  readonly timeout?: number
+
   constructor(
     message?: string,
     /** Error classification code, if applicable. */
     public code?: HttpError.Code,
     /** Fetch response associated with a status error, if any. */
     public response?: Response,
+    options?: HttpError.Options,
   ) {
-    super(message)
+    super(message, options)
+    if (options?.method !== undefined) this.method = options.method
+    const url = options?.url !== undefined
+      ? sanitizeUrl(options.url)
+      : response?.url
+        ? sanitizeUrl(response.url)
+        : undefined
+    if (url !== undefined) this.url = url
+    const status = options?.status ?? response?.status
+    if (status !== undefined) this.status = status
+    if (options?.timeout !== undefined) this.timeout = options.timeout
   }
 }
 
 export namespace HttpError {
   /** Error classification code for `HttpError`. */
   export type Code = 'TIMEOUT' | 'STATUS_ERROR'
+
+  /** Structured request and failure metadata attached to an `HttpError`. */
+  export interface Metadata {
+    /** Normalized HTTP method of the failed request. */
+    method?: string
+    /** Sanitized request URL of the failed request. */
+    url?: string
+    /** Numeric HTTP response status code, when a response was received. */
+    status?: number
+    /** Configured request timeout in milliseconds, when aborted due to timeout. */
+    timeout?: number
+  }
+
+  /** Options accepted by `new HttpError()`. */
+  export interface Options extends ErrorOptions, Metadata {}
 }
 
 Object.defineProperties(HttpError.prototype, {
@@ -492,6 +548,7 @@ export class Http extends Service<Http.Intercept> {
     }
     const config = this.resolveConfig(args[1])
     const url = this.resolveURL(args[0], config)
+    const displayUrl = sanitizeUrl(url)
     method = normalizeMethod(method ?? config.method ?? 'GET')
 
     if (config.signal?.aborted) {
@@ -503,7 +560,12 @@ export class Http extends Service<Http.Intercept> {
     if (config.timeout) {
       const controller = new AbortController()
       timer = setTimeout(() => {
-        controller.abort(new HttpError('request timeout', 'TIMEOUT'))
+        controller.abort(new HttpError(
+          `${method} ${displayUrl} timed out after ${config.timeout}ms`,
+          'TIMEOUT',
+          undefined,
+          { method, url: displayUrl, timeout: config.timeout },
+        ))
       }, config.timeout)
       signal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal
     }
@@ -539,13 +601,16 @@ export class Http extends Service<Http.Intercept> {
       }).catch((cause) => {
         this.ctx.get('std:logger')?.('http:request').debug('%C %s failed: %o', method, url.href, cause)
         if (HttpError.is(cause)) throw cause
-        const error = new HttpError(`fetch ${url} failed`)
-        error.cause = cause
-        throw error
+        throw new HttpError(`${method} ${displayUrl} failed`, undefined, undefined, {
+          method,
+          url: displayUrl,
+          cause,
+        })
       })
 
       this.ctx.get('std:logger')?.('http:response').debug('%C %s %s %s', method, url.href, response.status, response.statusText)
       response[kHttpConfig] = config
+      response[kHttpMeta] = { method, url: displayUrl } satisfies HttpRequestMeta
       return response
     } finally {
       clearTimeout(timer)
@@ -564,7 +629,19 @@ export class Http extends Service<Http.Intercept> {
     const config: Http.RequestConfig = response[kHttpConfig]
     const validateStatus = config.validateStatus ?? (() => true)
     if (!validateStatus(response.status)) {
-      throw new HttpError(response.statusText, 'STATUS_ERROR', response)
+      const meta: HttpRequestMeta | undefined = response[kHttpMeta]
+      const method = meta?.method
+      const displayUrl = meta?.url ?? (response.url ? sanitizeUrl(response.url) : undefined)
+      const statusText = response.statusText.trim()
+      const status = statusText ? `${response.status} ${statusText}` : `${response.status}`
+      const message = method && displayUrl
+        ? `${method} ${displayUrl} failed with status ${status}`
+        : `HTTP request failed with status ${status}`
+      throw new HttpError(message, 'STATUS_ERROR', response, {
+        method,
+        url: displayUrl,
+        status: response.status,
+      })
     }
 
     if (!config.responseType) {
