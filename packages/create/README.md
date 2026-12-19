@@ -40,15 +40,19 @@ npm create cordis my-app -- --git --yes
 
 ## CLI Options
 
-| Flag                       | Description                                                                                                  |
-| -------------------------- | ------------------------------------------------------------------------------------------------------------ |
-| `-t, --template <package>` | Override the npm template package (defaults to `@cordisjs/boilerplate`).                                     |
-| `-r, --ref <tag>`          | Dist-tag of the template package to fetch from the registry (defaults to `latest`).                          |
-| `-f, --forced`             | Overwrite an existing file or non-empty target directory without prompting.                                  |
-| `-g, --git`                | Run `git init` in the scaffolded project directory if `git` is available.                                    |
-| `-m, --mirror`             | Accepted CLI option alias (`-m` / `--mirror`).                                                               |
-| `-p, --prod`               | Strip `devDependencies` and `workspaces` from the generated `package.json`.                                  |
-| `-y, --yes`                | Run non-interactively: overwrite an existing target without prompting and skip the install-and-start prompt. |
+| Flag                           | Description                                                                                                                                                                                                          |
+| ------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `-f, --forced`                 | Overwrite an existing file or non-empty target directory without prompting (preserves `.git`).                                                                                                                       |
+| `-g, --git`                    | Run `git init` in the scaffolded project directory if `git` is available.                                                                                                                                            |
+| `-h, --help`                   | Display usage information and exit.                                                                                                                                                                                  |
+| `-m, --mirror <url>`           | Specify a custom npm registry mirror URL.                                                                                                                                                                            |
+| `-p, --prod`                   | Strip `devDependencies` and `workspaces` from the generated `package.json`.                                                                                                                                          |
+| `--pm, --package-manager <pm>` | Specify package manager (`npm`, `yarn`, `pnpm`, `bun`).                                                                                                                                                              |
+| `-r, --ref <tag>`              | Dist-tag of the template package to fetch from the registry (defaults to `latest`).                                                                                                                                  |
+| `--skip-install`               | Skip dependency installation and print next-step commands.                                                                                                                                                           |
+| `-t, --template <package>`     | Override the npm template package (defaults to `@cordisjs/boilerplate`).                                                                                                                                             |
+| `-v, --version`                | Display version number and exit.                                                                                                                                                                                     |
+| `-y, --yes`                    | Run non-interactively using default project name (`<name>-app`), sanitize invalid package names, refuse to overwrite non-empty targets unless `--forced` is passed, skip installation, and print next-step commands. |
 
 ## Programmatic API
 

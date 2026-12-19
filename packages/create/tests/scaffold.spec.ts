@@ -108,18 +108,28 @@ async function runCli(
   }
 }
 
-async function runRawCli(
+async function runRawCli<T = undefined>(
   args: string[],
-  options: { registry?: string; stdin?: string | null } = {},
+  options: {
+    registry?: string
+    stdin?: string | null
+    userAgent?: string
+    projectDir?: string
+    setup?: (cwd: string) => Promise<void>
+    inspect?: (cwd: string) => Promise<T>
+  } = {},
 ) {
   const cwd = await mkdtemp(join(tmpdir(), 'cordis-create-raw-'))
   try {
     if (options.registry) {
       await writeFile(join(cwd, '.npmrc'), `registry=${options.registry}\n`)
     }
+    if (options.setup) {
+      await options.setup(cwd)
+    }
     const env = childEnv({
       ...(options.registry ? { npm_config_registry: options.registry } : {}),
-      npm_config_user_agent: 'npm/10.0.0 node/v22.0.0',
+      npm_config_user_agent: options.userAgent ?? 'npm/10.0.0 node/v22.0.0',
     })
     const { stdout, stderr, code } = await new Promise<{
       stdout: string
@@ -151,9 +161,12 @@ async function runRawCli(
     const entries = (await readdir(cwd)).filter((name) => name !== '.npmrc')
     let packageJson: any
     try {
-      packageJson = JSON.parse(await readFile(join(cwd, 'myapp', 'package.json'), 'utf8'))
+      packageJson = JSON.parse(
+        await readFile(join(cwd, options.projectDir ?? 'myapp', 'package.json'), 'utf8'),
+      )
     } catch {}
-    return { output: `${stdout}${stderr}`, code, entries, packageJson }
+    const inspected = options.inspect ? await options.inspect(cwd) : (undefined as T)
+    return { output: `${stdout}${stderr}`, code, entries, packageJson, inspected }
   } finally {
     await rm(cwd, { recursive: true, force: true })
   }
@@ -340,8 +353,11 @@ it('prints usage with --help and -h without creating directories', async () => {
       '--git',
       '--help',
       '--mirror',
+      '--package-manager',
+      '--pm',
       '--prod',
       '--ref',
+      '--skip-install',
       '--template',
       '--version',
       '--yes',
@@ -424,4 +440,190 @@ it('labels the git initialization step when --git is enabled', async () => {
   expect(firstDone).toBeGreaterThan(-1)
   expect(gitHeader).toBeGreaterThan(firstDone)
   expect(secondDone).toBeGreaterThan(gitHeader)
+}, 30000)
+
+it('defaults project name to cordis-app and prints next steps under --yes without a positional arg', async () => {
+  const tarball = await archive({ 'package.json': '{"name":"template"}' })
+  const registry = await startRegistry({ '/pkg.tgz': (res) => res.end(tarball) })
+  const { output, code, entries, packageJson } = await runRawCli(['--yes'], {
+    registry,
+    projectDir: 'cordis-app',
+  })
+  expect(code).toBe(0)
+  expect(entries).toContain('cordis-app')
+  expect(packageJson.name).toBe('cordis-app')
+  expect(output).toContain('You can start it later by:')
+  expect(output).toContain('cd cordis-app')
+  expect(output).toContain('npm install')
+  expect(output).toContain('npm run start')
+}, 30000)
+
+it('refuses to overwrite a non-empty directory under --yes without --forced', async () => {
+  const tarball = await archive({ 'package.json': '{"name":"template"}' })
+  const registry = await startRegistry({ '/pkg.tgz': (res) => res.end(tarball) })
+  const { output, code, inspected } = await runRawCli(['myapp', '--yes'], {
+    registry,
+    async setup(cwd) {
+      await mkdir(join(cwd, 'myapp'), { recursive: true })
+      await writeFile(join(cwd, 'myapp', 'keep.txt'), 'precious')
+    },
+    async inspect(cwd) {
+      return readFile(join(cwd, 'myapp', 'keep.txt'), 'utf8')
+    },
+  })
+  expect(code).toBe(1)
+  expect(output).toContain('is not empty')
+  expect(output).toContain('--forced')
+  expect(inspected).toBe('precious')
+}, 30000)
+
+it('refuses to overwrite an existing file under --yes without --forced', async () => {
+  const tarball = await archive({ 'package.json': '{"name":"template"}' })
+  const registry = await startRegistry({ '/pkg.tgz': (res) => res.end(tarball) })
+  const { output, code, inspected } = await runRawCli(['myapp', '--yes'], {
+    registry,
+    async setup(cwd) {
+      await writeFile(join(cwd, 'myapp'), 'existing-file')
+    },
+    async inspect(cwd) {
+      return readFile(join(cwd, 'myapp'), 'utf8')
+    },
+  })
+  expect(code).toBe(1)
+  expect(output).toContain('is not a directory')
+  expect(output).toContain('--forced')
+  expect(inspected).toBe('existing-file')
+}, 30000)
+
+it('preserves .git while clearing other files when overwriting with --forced', async () => {
+  const tarball = await archive({
+    'package.json': '{"name":"template"}',
+    'index.js': 'console.log(1)\n',
+  })
+  const registry = await startRegistry({ '/pkg.tgz': (res) => res.end(tarball) })
+  const { code, packageJson, inspected } = await runRawCli(['myapp', '--yes', '--forced'], {
+    registry,
+    async setup(cwd) {
+      await mkdir(join(cwd, 'myapp', '.git'), { recursive: true })
+      await writeFile(join(cwd, 'myapp', '.git', 'HEAD'), 'ref: refs/heads/main\n')
+      await writeFile(join(cwd, 'myapp', 'stale.txt'), 'remove me')
+    },
+    async inspect(cwd) {
+      const files = await readdir(join(cwd, 'myapp'))
+      const head = await readFile(join(cwd, 'myapp', '.git', 'HEAD'), 'utf8')
+      return { files, head }
+    },
+  })
+  expect(code).toBe(0)
+  expect(packageJson.name).toBe('myapp')
+  expect(inspected.head).toBe('ref: refs/heads/main\n')
+  expect(inspected.files).toContain('.git')
+  expect(inspected.files).toContain('index.js')
+  expect(inspected.files).not.toContain('stale.txt')
+}, 30000)
+
+it('allows scaffolding under --yes when target directory only contains .git', async () => {
+  const tarball = await archive({ 'package.json': '{"name":"template"}' })
+  const registry = await startRegistry({ '/pkg.tgz': (res) => res.end(tarball) })
+  const { code, packageJson, inspected } = await runRawCli(['myapp', '--yes'], {
+    registry,
+    async setup(cwd) {
+      await mkdir(join(cwd, 'myapp', '.git'), { recursive: true })
+      await writeFile(join(cwd, 'myapp', '.git', 'HEAD'), 'ref: refs/heads/main\n')
+    },
+    async inspect(cwd) {
+      return readFile(join(cwd, 'myapp', '.git', 'HEAD'), 'utf8')
+    },
+  })
+  expect(code).toBe(0)
+  expect(packageJson.name).toBe('myapp')
+  expect(inspected).toBe('ref: refs/heads/main\n')
+}, 30000)
+
+it('sanitizes invalid directory names into valid npm package names under --yes', async () => {
+  const tarball = await archive({ 'package.json': '{"name":"template"}' })
+  const registry = await startRegistry({ '/pkg.tgz': (res) => res.end(tarball) })
+  const { code, packageJson } = await runRawCli(['My Cool App', '--yes'], {
+    registry,
+    projectDir: 'My Cool App',
+  })
+  expect(code).toBe(0)
+  expect(packageJson.name).toBe('my-cool-app')
+}, 30000)
+
+it('prompts for a valid package name interactively when directory name is invalid', async () => {
+  const tarball = await archive({ 'package.json': '{"name":"template"}' })
+  const registry = await startRegistry({ '/pkg.tgz': (res) => res.end(tarball) })
+  const { output, code, packageJson } = await runRawCli(['My Cool App', '--skip-install'], {
+    registry,
+    projectDir: 'My Cool App',
+    stdin: '\r',
+  })
+  expect(code).toBe(0)
+  expect(output).toContain('Package name:')
+  expect(packageJson.name).toBe('my-cool-app')
+}, 30000)
+
+it('supports --package-manager and --pm for npm, yarn, pnpm, and bun', async () => {
+  const tarball = await archive({ 'package.json': '{"name":"template"}' })
+  const registry = await startRegistry({ '/pkg.tgz': (res) => res.end(tarball) })
+  const cases: [string, string, string, string][] = [
+    ['--package-manager', 'npm', 'npm install', 'npm run start'],
+    ['--pm', 'yarn', '  yarn\n', 'yarn start'],
+    ['--package-manager', 'pnpm', 'pnpm install', 'pnpm run start'],
+    ['--pm', 'bun', 'bun install', 'bun run start'],
+  ]
+  for (const [flag, pm, installCmd, startCmd] of cases) {
+    const { output, code } = await runRawCli(['myapp', '--yes', flag, pm], { registry })
+    expect(code).toBe(0)
+    expect(output).toContain(installCmd)
+    expect(output).toContain(startCmd)
+  }
+}, 30000)
+
+it('rejects unsupported or empty --package-manager values without creating directories', async () => {
+  for (const args of [
+    ['myapp', '--yes', '--package-manager', 'deno'],
+    ['myapp', '--yes', '--pm'],
+  ]) {
+    const { output, code, entries } = await runRawCli(args)
+    expect(code).toBe(1)
+    expect(output).toContain('error unsupported package manager')
+    expect(entries).toEqual([])
+  }
+}, 30000)
+
+it('skips yarn staging when --package-manager overrides yarn with npm', async () => {
+  const tarball = await archive({ 'package.json': '{"name":"template"}' })
+  const registry = await startRegistry({ '/pkg.tgz': (res) => res.end(tarball) })
+  const { output, code, yarnRc } = await runCli(registry, ['--package-manager', 'npm'], {
+    yarn: true,
+  })
+  expect(code).toBe(0)
+  expect(output).toContain('Done.')
+  expect(yarnRc).toBe(null)
+}, 30000)
+
+it('skips install and start prompts with --skip-install and prints next steps', async () => {
+  const tarball = await archive({ 'package.json': '{"name":"template"}' })
+  const registry = await startRegistry({ '/pkg.tgz': (res) => res.end(tarball) })
+  const { output, code, packageJson } = await runRawCli(
+    ['myapp', '--skip-install', '--pm', 'pnpm'],
+    {
+      registry,
+      stdin: null,
+    },
+  )
+  expect(code).toBe(0)
+  expect(packageJson.name).toBe('myapp')
+  expect(output).toContain('pnpm install')
+  expect(output).toContain('pnpm run start')
+}, 30000)
+
+it('prints a cancellation notice and exits cleanly on Ctrl+C', async () => {
+  const { output, code, entries } = await runRawCli([], { stdin: '\x03' })
+  expect(code).toBe(0)
+  expect(output).toContain('Operation cancelled')
+  expect(output).not.toContain('TypeError')
+  expect(entries).toEqual([])
 }, 30000)
