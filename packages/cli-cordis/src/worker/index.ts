@@ -5,7 +5,7 @@ import NodeFs from '@cordisjs/fs-node'
 import Include from '@cordisjs/include'
 import Logger from '@cordisjs/logger'
 import { Spec, SpecConfig } from '@cordisjs/spec'
-import daemon, { DaemonConfig } from './daemon.ts'
+import daemon, { createShutdown, DaemonConfig, sendIpc, shutdownKey } from './daemon.ts'
 
 export type { DaemonConfig }
 
@@ -20,6 +20,8 @@ export interface Config {
   daemon: DaemonConfig
   /** Spec components loaded before the entry configuration. */
   prelude?: SpecConfig[]
+  /** Maximum time in milliseconds to wait for `exit` listeners and fiber disposal before forcing exit. Defaults to `10000`. */
+  exitTimeout?: number
 }
 
 /**
@@ -47,21 +49,48 @@ export async function start(config: Config) {
     ctx.get('std:logger')?.warn(error)
   })
 
-  await ctx.use(Fs, { baseUrl: config.baseUrl })
-  await ctx.use(NodeFs)
-  if (config.prelude?.length) {
-    const hosted = ctx.extend({ [Spec.hostKey]: { ctx } })
-    for (const item of config.prelude) {
-      await hosted.use(Spec, item)
+  const exitTimeout = config.exitTimeout ?? config.daemon?.exitTimeout ?? 10000
+  const controller = createShutdown(ctx, exitTimeout)
+  ;(ctx as any)[shutdownKey] = controller
+
+  function handleSignal(signal: NodeJS.Signals) {
+    process.stderr.write('\x1b[2K\r')
+    if (config.daemon?.enabled) {
+      // the parent process must not restart a worker that is exiting on request,
+      // regardless of the exit code produced by the cleanup
+      sendIpc(ctx, { type: 'exit' })
     }
+    if (controller.exiting) {
+      process.exit(1)
+      return
+    }
+    controller.shutdown(signal, `terminated by ${signal}`)
   }
-  await ctx.use(Include, {
-    path: config.path,
-    logger: true,
-  })
-  // Load the daemon after startup so it announces `start` only on success;
-  // the parent does not restart a worker that exits before `start`.
-  if (config.daemon.enabled) {
-    await ctx.use(daemon, config.daemon)
+
+  process.on('SIGINT', handleSignal)
+  process.on('SIGTERM', handleSignal)
+
+  try {
+    await ctx.use(Fs, { baseUrl: config.baseUrl })
+    await ctx.use(NodeFs)
+    if (config.prelude?.length) {
+      const hosted = ctx.extend({ [Spec.hostKey]: { ctx } })
+      for (const item of config.prelude) {
+        await hosted.use(Spec, item)
+      }
+    }
+    await ctx.use(Include, {
+      path: config.path,
+      logger: true,
+    })
+    // Load the daemon after startup so it announces `start` only on success;
+    // the parent does not restart a worker that exits before `start`.
+    if (config.daemon?.enabled) {
+      await ctx.use(daemon, config.daemon)
+    }
+  } catch (error) {
+    process.off('SIGINT', handleSignal)
+    process.off('SIGTERM', handleSignal)
+    throw error
   }
 }

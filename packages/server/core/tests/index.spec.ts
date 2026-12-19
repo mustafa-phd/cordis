@@ -1,6 +1,7 @@
 import { Context, ValidationError } from 'cordis'
 import { EventEmitter } from 'node:events'
 import * as http from 'node:http'
+import * as net from 'node:net'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { WebSocket } from 'ws'
 import Server, { DEFAULT_BODY_LIMIT, HttpError, Request } from '../src/index.ts'
@@ -1803,6 +1804,253 @@ describe('@cordisjs/server', () => {
       const res = await fetch(`${url}/cookies-response`)
       expect(res.status).to.equal(200)
       expect(res.headers.getSetCookie()).to.deep.equal(['a=1; Path=/', 'b=2; Path=/'])
+    })
+  })
+
+  describe('graceful shutdown and keep-alive drain', () => {
+    it('should expose safe shutdown defaults in Server.Config schema', () => {
+      const parsed = Server.Config({ host: '127.0.0.1', port: 8080 })
+      expect(parsed.forceCloseConnections).to.equal('idle')
+      expect(parsed.return503OnClosing).to.equal(true)
+      expect(parsed.closeTimeout).to.equal(10000)
+    })
+
+    it('should dispose immediately while an HTTP/1.1 client holds an idle keep-alive socket', async () => {
+      ;({ ctx, url } = await setup())
+      ctx.std.server.get('/ping', async (_req, res) => {
+        res.text('pong')
+      })
+      await sleep()
+
+      const agent = new http.Agent({ keepAlive: true, keepAliveMsecs: 60000 })
+      const { hostname, port } = new URL(url)
+      try {
+        const status = await new Promise<number>((resolve, reject) => {
+          const req = http.request({ hostname, port, path: '/ping', agent }, (res) => {
+            res.resume()
+            res.on('end', () => resolve(res.statusCode!))
+          })
+          req.on('error', reject)
+          req.end()
+        })
+        expect(status).to.equal(200)
+
+        const startedAt = Date.now()
+        await ctx.fiber.dispose()
+        expect(Date.now() - startedAt).to.be.lessThan(2000)
+      } finally {
+        agent.destroy()
+      }
+    })
+
+    it('should finish an in-flight request while returning 503 with Connection: close for subsequent requests during closing', async () => {
+      ;({ ctx, url } = await setup())
+      const server = ctx.std.server
+      let releaseInFlight!: () => void
+      let inFlightStarted!: () => void
+      const inFlightGate = new Promise<void>((resolve) => {
+        releaseInFlight = resolve
+      })
+      const startedPromise = new Promise<void>((resolve) => {
+        inFlightStarted = resolve
+      })
+
+      server.get('/slow', async (_req, res) => {
+        inFlightStarted()
+        await inFlightGate
+        res.text('completed')
+      })
+      server.get('/fast', async (_req, res) => {
+        res.text('ok')
+      })
+      await sleep()
+
+      const { hostname, port } = new URL(url)
+      const socket = net.connect(Number(port), hostname)
+      let raw = ''
+      const socketEnded = new Promise<void>((resolve, reject) => {
+        socket.setEncoding('utf8')
+        socket.on('data', (chunk) => (raw += chunk))
+        socket.on('end', resolve)
+        socket.on('error', reject)
+      })
+
+      try {
+        await new Promise<void>((resolve) => socket.once('connect', resolve))
+        // Start an in-flight request on the keep-alive socket
+        socket.write('GET /slow HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n')
+        await startedPromise
+
+        // Begin server disposal while /slow is in flight
+        const disposePromise = ctx.fiber.dispose()
+        await sleep(20)
+        expect(server.closing).to.equal(true)
+
+        // Send a subsequent request on the same active keep-alive socket while closing
+        socket.write('GET /fast HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n')
+        await sleep(20)
+
+        // Release in-flight request so both responses flush
+        releaseInFlight()
+        await Promise.all([disposePromise, socketEnded])
+
+        expect(raw).to.include('HTTP/1.1 200 OK')
+        expect(raw).to.include('completed')
+        expect(raw).to.include('HTTP/1.1 503 Service Unavailable')
+        expect(raw.toLowerCase()).to.include('connection: close')
+      } finally {
+        socket.destroy()
+      }
+    })
+
+    it('should reject WebSocket upgrades arriving during closing with 503 and Connection: close', async () => {
+      ;({ ctx, url } = await setup())
+      const server = ctx.std.server
+      let releaseInFlight!: () => void
+      let inFlightStarted!: () => void
+      const inFlightGate = new Promise<void>((resolve) => {
+        releaseInFlight = resolve
+      })
+      const startedPromise = new Promise<void>((resolve) => {
+        inFlightStarted = resolve
+      })
+
+      server.get('/slow', async (_req, res) => {
+        inFlightStarted()
+        await inFlightGate
+        res.text('done')
+      })
+      server.ws('/ws')
+      await sleep()
+
+      const { hostname, port } = new URL(url)
+      const socket = net.connect(Number(port), hostname)
+      let raw = ''
+      const socketClosed = new Promise<void>((resolve) => {
+        socket.setEncoding('utf8')
+        socket.on('data', (chunk) => (raw += chunk))
+        socket.on('close', () => resolve())
+      })
+
+      try {
+        await new Promise<void>((resolve) => socket.once('connect', resolve))
+        socket.write('GET /slow HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n')
+        await startedPromise
+
+        const disposePromise = ctx.fiber.dispose()
+        await sleep(20)
+
+        // Pipeline a WebSocket upgrade request on the active keep-alive socket while closing
+        socket.write(
+          'GET /ws HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n',
+        )
+        await sleep(20)
+
+        releaseInFlight()
+        await Promise.all([disposePromise, socketClosed])
+
+        expect(raw).to.include('HTTP/1.1 503 Service Unavailable')
+        expect(raw.toLowerCase()).to.include('connection: close')
+      } finally {
+        socket.destroy()
+      }
+    })
+
+    it('should allow requests during closing when return503OnClosing is false', async () => {
+      ;({ ctx, url } = await setup({ return503OnClosing: false }))
+      const server = ctx.std.server
+      let releaseInFlight!: () => void
+      let inFlightStarted!: () => void
+      const inFlightGate = new Promise<void>((resolve) => {
+        releaseInFlight = resolve
+      })
+      const startedPromise = new Promise<void>((resolve) => {
+        inFlightStarted = resolve
+      })
+
+      server.get('/slow', async (_req, res) => {
+        inFlightStarted()
+        await inFlightGate
+        res.text('done')
+      })
+      await sleep()
+
+      const { hostname, port } = new URL(url)
+      const socket = net.connect(Number(port), hostname)
+      let raw = ''
+      const socketClosed = new Promise<void>((resolve) => {
+        socket.setEncoding('utf8')
+        socket.on('data', (chunk) => (raw += chunk))
+        socket.on('close', () => resolve())
+      })
+
+      try {
+        await new Promise<void>((resolve) => socket.once('connect', resolve))
+        socket.write('GET /slow HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n')
+        await startedPromise
+
+        const disposePromise = ctx.fiber.dispose()
+        await sleep(20)
+
+        socket.write('GET /fast HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n')
+        await sleep(20)
+
+        releaseInFlight()
+        await Promise.all([disposePromise, socketClosed])
+
+        expect(raw).to.include('done')
+        expect(raw.match(/HTTP\/1\.1 200 OK/g)).to.have.length(2)
+        expect(raw).not.to.include('503')
+      } finally {
+        socket.destroy()
+      }
+    })
+
+    it('should escalate to closeAllConnections when an active request exceeds closeTimeout', async () => {
+      ;({ ctx, url } = await setup({ closeTimeout: 100 }))
+      let inFlightStarted!: () => void
+      const startedPromise = new Promise<void>((resolve) => {
+        inFlightStarted = resolve
+      })
+
+      ctx.std.server.get('/hang', async () => {
+        inFlightStarted()
+        await new Promise(() => {})
+      })
+      await sleep()
+
+      const hangingRequest = fetch(`${url}/hang`).catch(() => 'aborted')
+      await startedPromise
+
+      const startedAt = Date.now()
+      await ctx.fiber.dispose()
+      const elapsed = Date.now() - startedAt
+
+      expect(elapsed).to.be.greaterThanOrEqual(80)
+      expect(elapsed).to.be.lessThan(3000)
+      expect(await hangingRequest).to.equal('aborted')
+    })
+
+    it('should close active connections immediately when forceCloseConnections is true', async () => {
+      ;({ ctx, url } = await setup({ forceCloseConnections: true, closeTimeout: 10000 }))
+      let inFlightStarted!: () => void
+      const startedPromise = new Promise<void>((resolve) => {
+        inFlightStarted = resolve
+      })
+
+      ctx.std.server.get('/hang', async () => {
+        inFlightStarted()
+        await new Promise(() => {})
+      })
+      await sleep()
+
+      const hangingRequest = fetch(`${url}/hang`).catch(() => 'aborted')
+      await startedPromise
+
+      const startedAt = Date.now()
+      await ctx.fiber.dispose()
+      expect(Date.now() - startedAt).to.be.lessThan(2000)
+      expect(await hangingRequest).to.equal('aborted')
     })
   })
 })

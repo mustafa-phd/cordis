@@ -282,4 +282,251 @@ export function apply(ctx) {
       for (const proc of spawned) proc.kill()
     }
   }, 15000)
+
+  it.each(['SIGINT', 'SIGTERM'] as const)(
+    'disposes fibers, runs exit listeners, and flushes pending Include writes on %s in direct mode',
+    async (signal) => {
+      const readyFile = join(dir, 'ready.txt')
+      const orderFile = join(dir, 'order.log')
+      writeFileSync(
+        join(dir, 'direct-dispose.mjs'),
+        `
+import { appendFileSync, writeFileSync } from 'node:fs'
+
+export function apply(ctx) {
+  ctx.on('exit', async (sig) => {
+    await new Promise(r => setTimeout(r, 20))
+    appendFileSync(${JSON.stringify(orderFile)}, 'exit:' + sig + '\\n')
+  })
+  ctx.effect(() => {
+    return async () => {
+      await new Promise(r => setTimeout(r, 20))
+      appendFileSync(${JSON.stringify(orderFile)}, 'fiber:disposed\\n')
+    }
+  })
+  // keep process alive until signaled
+  const timer = setInterval(() => {}, 1000)
+  ctx.effect(() => () => clearInterval(timer))
+  writeFileSync(${JSON.stringify(readyFile)}, 'ready')
+}
+`,
+      )
+      const main = fileURLToPath(new URL('../src/worker/main.ts', import.meta.url))
+      const options: Config = {
+        baseUrl: pathToFileURL(dir + '/').href,
+        path: './cordis.yml',
+        daemon: { enabled: false },
+        prelude: [{ name: './direct-dispose.mjs' }],
+      }
+      const child = fork(main, [], {
+        execArgv: ['--import', 'tsx'],
+        env: { ...process.env, CORDIS_LOADER_OPTIONS: JSON.stringify(options) },
+        stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+      })
+      try {
+        // Wait for plugin to be ready
+        const deadline = Date.now() + 8000
+        while (!existsSync(readyFile)) {
+          if (Date.now() > deadline) throw new Error('timed out waiting for worker ready')
+          await new Promise((resolve) => setTimeout(resolve, 20))
+        }
+        // Small tick so start() completes loading Include after prelude
+        await new Promise((resolve) => setTimeout(resolve, 50))
+
+        child.kill(signal)
+        const [code, exitSignal] = await new Promise<[number | null, NodeJS.Signals | null]>(
+          (resolve) => child.once('exit', (c, s) => resolve([c, s])),
+        )
+        expect(exitSignal).toBeNull()
+        expect(code).toBe(0)
+        expect(readFileSync(orderFile, 'utf8').trim().split('\n')).toEqual([
+          `exit:${signal}`,
+          'fiber:disposed',
+        ])
+      } finally {
+        if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
+      }
+    },
+    10000,
+  )
+
+  it.each(['SIGINT', 'SIGTERM'] as const)(
+    'sends exit IPC, disposes fibers, and exits without auto-restart on %s in daemon mode',
+    async (signal) => {
+      const disposedFile = join(dir, 'disposed.txt')
+      writeFileSync(
+        join(dir, 'daemon-dispose.mjs'),
+        `
+import { writeFileSync } from 'node:fs'
+
+export function apply(ctx) {
+  ctx.effect(() => {
+    return async () => {
+      await new Promise(r => setTimeout(r, 30))
+      writeFileSync(${JSON.stringify(disposedFile)}, 'disposed')
+    }
+  })
+  const timer = setInterval(() => {}, 1000)
+  ctx.effect(() => () => clearInterval(timer))
+}
+`,
+      )
+      const options: Config = {
+        baseUrl: pathToFileURL(dir + '/').href,
+        path: './cordis.yml',
+        daemon: { enabled: true, autoRestart: true },
+        prelude: [{ name: './daemon-dispose.mjs' }],
+      }
+
+      const messages: unknown[] = []
+      let restarts = 0
+      let child: ChildProcess | undefined
+      try {
+        const exitResult = new Promise<[number | null, NodeJS.Signals | null]>((resolve) => {
+          child = createWorker(options, {
+            onRestart: () => {
+              restarts += 1
+            },
+            onExit: (code, sig) => resolve([code, sig]),
+          })
+        })
+
+        child!.on('message', (msg) => messages.push(msg))
+        await new Promise<void>((resolve, reject) => {
+          const timeout = setTimeout(() => reject(new Error('timed out waiting for start')), 8000)
+          child!.on('message', (msg: any) => {
+            if (msg?.type === 'start') {
+              clearTimeout(timeout)
+              resolve()
+            }
+          })
+        })
+
+        child!.kill(signal)
+        const [code, exitSignal] = await exitResult
+        expect(exitSignal).toBeNull()
+        expect(code).toBe(0)
+        expect(restarts).toBe(0)
+        expect(messages).toContainEqual(expect.objectContaining({ type: 'exit' }))
+        expect(existsSync(disposedFile)).toBe(true)
+        expect(readFileSync(disposedFile, 'utf8')).toBe('disposed')
+      } finally {
+        if (child && child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
+      }
+    },
+    10000,
+  )
+
+  it('forces immediate exit on a second SIGINT during shutdown', async () => {
+    const readyFile = join(dir, 'ready-second.txt')
+    const shuttingDownFile = join(dir, 'shutting-down.txt')
+    writeFileSync(
+      join(dir, 'slow-dispose.mjs'),
+      `
+import { writeFileSync } from 'node:fs'
+
+export function apply(ctx) {
+  ctx.effect(() => {
+    return () => {
+      writeFileSync(${JSON.stringify(shuttingDownFile)}, 'closing')
+      return new Promise(r => setTimeout(r, 10000))
+    }
+  })
+  const timer = setInterval(() => {}, 1000)
+  ctx.effect(() => () => clearInterval(timer))
+  writeFileSync(${JSON.stringify(readyFile)}, 'ready')
+}
+`,
+    )
+    const main = fileURLToPath(new URL('../src/worker/main.ts', import.meta.url))
+    const options: Config = {
+      baseUrl: pathToFileURL(dir + '/').href,
+      path: './cordis.yml',
+      daemon: { enabled: false },
+      exitTimeout: 10000,
+      prelude: [{ name: './slow-dispose.mjs' }],
+    }
+    const child = fork(main, [], {
+      execArgv: ['--import', 'tsx'],
+      env: { ...process.env, CORDIS_LOADER_OPTIONS: JSON.stringify(options) },
+      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+    })
+    try {
+      const deadline = Date.now() + 8000
+      while (!existsSync(readyFile)) {
+        if (Date.now() > deadline) throw new Error('timed out waiting for worker ready')
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+      await new Promise((resolve) => setTimeout(resolve, 50))
+
+      const startedAt = Date.now()
+      child.kill('SIGINT')
+
+      // Wait until disposal has begun
+      while (!existsSync(shuttingDownFile)) {
+        if (Date.now() > deadline) throw new Error('timed out waiting for shutdown start')
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+
+      // Second SIGINT must terminate immediately instead of waiting for 10s exitTimeout
+      child.kill('SIGINT')
+      const [code] = await new Promise<[number | null, NodeJS.Signals | null]>((resolve) =>
+        child.once('exit', (c, s) => resolve([c, s])),
+      )
+      expect(code).toBe(1)
+      expect(Date.now() - startedAt).toBeLessThan(5000)
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
+    }
+  }, 10000)
+
+  it('forces exit with code 1 after exitTimeout when a fiber disposer hangs', async () => {
+    const readyFile = join(dir, 'ready-hang.txt')
+    writeFileSync(
+      join(dir, 'hanging-disposer.mjs'),
+      `
+import { writeFileSync } from 'node:fs'
+
+export function apply(ctx) {
+  ctx.effect(() => {
+    return () => new Promise((r) => setTimeout(r, 10000))
+  })
+  const timer = setInterval(() => {}, 1000)
+  ctx.effect(() => () => clearInterval(timer))
+  writeFileSync(${JSON.stringify(readyFile)}, 'ready')
+}
+`,
+    )
+    const main = fileURLToPath(new URL('../src/worker/main.ts', import.meta.url))
+    const options: Config = {
+      baseUrl: pathToFileURL(dir + '/').href,
+      path: './cordis.yml',
+      daemon: { enabled: false },
+      exitTimeout: 150,
+      prelude: [{ name: './hanging-disposer.mjs' }],
+    }
+    const child = fork(main, [], {
+      execArgv: ['--import', 'tsx'],
+      env: { ...process.env, CORDIS_LOADER_OPTIONS: JSON.stringify(options) },
+      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+    })
+    try {
+      const deadline = Date.now() + 8000
+      while (!existsSync(readyFile)) {
+        if (Date.now() > deadline) throw new Error('timed out waiting for worker ready')
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+      await new Promise((resolve) => setTimeout(resolve, 50))
+
+      const startedAt = Date.now()
+      child.kill('SIGTERM')
+      const [code] = await new Promise<[number | null, NodeJS.Signals | null]>((resolve) =>
+        child.once('exit', (c, s) => resolve([c, s])),
+      )
+      expect(code).toBe(1)
+      expect(Date.now() - startedAt).toBeLessThan(5000)
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
+    }
+  }, 10000)
 })
