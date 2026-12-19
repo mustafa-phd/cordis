@@ -19,17 +19,9 @@ jobs:
 
     steps:
       - name: Check out
-        uses: actions/checkout@v7
-      - name: Setup Node
-        uses: actions/setup-node@v6
-        with:
-          node-version: 26
-      - name: Install Corepack
-        run: npm install -g --force corepack@latest
-      - name: Enable Corepack
-        run: corepack enable
-      - name: Install
-        run: yarn
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Setup Yarn
+        uses: ./.github/actions/setup-yarn
       - name: Lint
         run: yarn lint
 
@@ -38,17 +30,9 @@ jobs:
 
     steps:
       - name: Check out
-        uses: actions/checkout@v7
-      - name: Setup Node
-        uses: actions/setup-node@v6
-        with:
-          node-version: 26
-      - name: Install Corepack
-        run: npm install -g --force corepack@latest
-      - name: Enable Corepack
-        run: corepack enable
-      - name: Install
-        run: yarn
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Setup Yarn
+        uses: ./.github/actions/setup-yarn
       - name: Build (1)
         run: yarn build core
       - name: Build (2)
@@ -61,26 +45,12 @@ jobs:
 
     steps:
       - name: Check out
-        uses: actions/checkout@v7
-      - name: Setup Node
-        uses: actions/setup-node@v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Setup Yarn
+        id: setup-yarn
+        uses: ./.github/actions/setup-yarn
         with:
-          node-version: 26
-      - name: Install Corepack
-        run: npm install -g --force corepack@latest
-      - name: Enable Corepack
-        run: corepack enable
-      # No file declares every version that Corepack fetches, so the key is
-      # computed after the tests from the versions in the store.
-      - name: Restore Corepack
-        id: restore-corepack
-        uses: actions/cache/restore@v6
-        with:
-          path: ~/.cache/node/corepack
-          key: corepack-${{ runner.os }}
-          restore-keys: corepack-${{ runner.os }}-
-      - name: Install
-        run: yarn
+          restore-corepack: 'true'
       - name: Unit Test
         run: yarn test
       # the cache of a pull request is visible to that pull request alone
@@ -89,8 +59,8 @@ jobs:
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: node .github/scripts/corepack-key.mjs
       - name: Save Corepack
-        if: steps.corepack-key.outputs.key && steps.corepack-key.outputs.key != steps.restore-corepack.outputs.cache-matched-key
-        uses: actions/cache/save@v6
+        if: steps.corepack-key.outputs.key && steps.corepack-key.outputs.key != steps.setup-yarn.outputs.corepack-cache-matched-key
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/node/corepack
           key: ${{ steps.corepack-key.outputs.key }}

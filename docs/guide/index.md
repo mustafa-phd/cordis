@@ -1,5 +1,120 @@
-# Cordis
+---
+description: Get started with Cordis by scaffolding a project with create-cordis, installing cordis directly, or running an application from cordis.yml.
+---
 
-::: danger Under Construction
-The documentation of Cordis is being rewritten and is not available yet. Until it is published, refer to the JSDoc comments in the source code of the [Cordis repository](https://github.com/cordiverse/cordis).
+# Getting Started
+
+Cordis is a meta-framework of spatiotemporal composability for TypeScript and JavaScript. It organizes applications into contexts, fibers, services, and structured side effects (`ctx.effect()`) so every resource is tracked and cleaned up automatically when a component reloads or unloads.
+
+::: warning Active Development
+Cordis is under active development. The API is not yet stable and may change without notice. Cordis is currently implemented in TypeScript and is undergoing an ongoing migration to Rust.
 :::
+
+## Prerequisites
+
+- **Node.js `>=22`** (required by `create-cordis` and native ES modules).
+- **npm** or **Yarn** as your package manager.
+
+## Scaffold a Project
+
+The fastest way to start a new Cordis application is with `create-cordis`, which downloads the default `@cordisjs/boilerplate` template and sets up your workspace:
+
+```bash
+npm create cordis my-app
+```
+
+Or with Yarn:
+
+```bash
+yarn create cordis my-app
+```
+
+You can omit `my-app` to enter the project name interactively. After scaffolding finishes, follow the printed commands to install dependencies and start the application.
+
+## Direct Installation
+
+To use Cordis directly inside an existing Node.js or TypeScript project, install the `cordis` package:
+
+```bash
+npm install cordis
+```
+
+Or with Yarn:
+
+```bash
+yarn add cordis
+```
+
+### Creating a Context and Registering Effects
+
+Create a root `Context` and register side effects with `ctx.effect()`. Returning a teardown function from the setup callback allows the effect to be reverted manually or when its owning component is disposed:
+
+```ts twoslash
+import { Context } from 'cordis'
+
+const ctx = new Context()
+
+const dispose = ctx.effect(() => {
+  const timer = setInterval(() => {
+    console.log('tick')
+  }, 1000)
+  return () => clearInterval(timer)
+}, 'heartbeat')
+
+dispose()
+```
+
+### Loading Components with `ctx.use()`
+
+Components are functions, classes, or objects with an `apply()` method that receive `(ctx, config)`. Loading a component with `ctx.use()` returns a `Fiber` representing that live instantiation:
+
+```ts twoslash
+import { Context } from 'cordis'
+
+function greeter(ctx: Context, config: { interval: number }) {
+  ctx.effect(() => {
+    const timer = setInterval(() => {
+      console.log('hello from Cordis')
+    }, config.interval)
+    return () => clearInterval(timer)
+  })
+}
+
+const ctx = new Context()
+const fiber = ctx.use(greeter, { interval: 1000 })
+await fiber
+
+// Disposing the fiber automatically reverts every effect registered by `greeter`.
+await fiber.dispose()
+```
+
+## Running via `cordis.yml`
+
+The `cordis` package ships a `cordis` CLI binary that boots a `Context`, loads `@cordisjs/fs`, `@cordisjs/fs-node`, and `@cordisjs/include`, and reads component declarations from `./cordis.yml` in the current working directory.
+
+Install the optional peer packages required by the CLI runner:
+
+```bash
+npm install cordis @cordisjs/fs @cordisjs/fs-node @cordisjs/include @cordisjs/spec
+```
+
+Create a `cordis.yml` file listing the components to load:
+
+```yaml
+- id: my-component
+  name: ./my-component.js
+  config:
+    interval: 1000
+```
+
+Then run the application:
+
+```bash
+npx cordis
+```
+
+## Next Steps
+
+- [Effects](./essentials/effects.md): learn how `ctx.effect()` handles synchronous, asynchronous, and generator teardowns.
+- [Fiber](./advanced/fiber.md): explore fiber lifecycle states, dynamic configuration updates, and graceful shutdown.
+- [API Reference](../reference/cordis/index.md): browse the reference documentation for `Context`, `Fiber`, `Component`, `Service`, and `EventEmitter`.

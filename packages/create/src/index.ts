@@ -19,14 +19,18 @@ let rootDir: string
 const cwd = process.cwd()
 const argv = parse(process.argv.slice(2), {
   alias: {
-    ref: ['r'],
     forced: ['f'],
     git: ['g'],
+    help: ['h'],
     mirror: ['m'],
     prod: ['p'],
+    ref: ['r'],
     template: ['t'],
+    version: ['v'],
     yes: ['y'],
   },
+  boolean: ['forced', 'git', 'help', 'prod', 'version', 'yes'],
+  string: ['mirror', 'ref', 'template'],
 })
 
 function supports(command: string) {
@@ -211,7 +215,10 @@ class Scaffold {
       message: 'Project name:',
       initial: `${this.options.name}-app`,
     })
-    return name.trim() as string
+    if (typeof name !== 'string' || !name.trim()) {
+      process.exit(0)
+    }
+    return name.trim()
   }
 
   async prepare() {
@@ -238,19 +245,21 @@ class Scaffold {
   }
 
   async scaffold() {
-    const registry = await getRegistry()
-    if (!registry) {
+    const hasMirror = argv.mirror !== undefined
+    const rawMirror = Array.isArray(argv.mirror) ? argv.mirror.at(-1) : argv.mirror
+    const registry = hasMirror ? String(rawMirror).trim() : await getRegistry()
+    if (!hasMirror && !registry) {
       console.log(kleur.red('error') + ' unable to detect npm registry')
       process.exit(1)
     }
     // A registry without a scheme can still parse as a url, with its host read
     // as the scheme (`localhost:4873`).
-    if (!/^https?:\/\//i.test(registry)) {
-      console.log(kleur.red('error') + ` invalid npm registry ${registry}`)
+    if (!registry || !/^https?:\/\//i.test(registry)) {
+      console.log(kleur.red('error') + ` invalid npm registry${registry ? ` ${registry}` : ''}`)
       process.exit(1)
     }
 
-    this.registry = registry.replace(/\/$/, '')
+    this.registry = registry.replace(/\/+$/, '')
     console.log(kleur.dim('  Registry server: ') + this.registry)
 
     console.log(kleur.dim('  Scaffolding project in ') + project + kleur.dim(' ...'))
@@ -359,6 +368,7 @@ class Scaffold {
 
   async initGit() {
     if (!argv.git || !supports('git --version')) return
+    console.log(kleur.dim('  Initializing git repository ...'))
     execSync('git init', { stdio: 'ignore', cwd: rootDir })
     console.log(kleur.green('  Done.\n'))
   }
@@ -384,7 +394,34 @@ class Scaffold {
     }
   }
 
+  printHelp() {
+    const cmd = this.options.name ? `create-${this.options.name}` : 'create-cordis'
+    console.log([
+      `Usage: ${cmd} [options] [project-name]`,
+      '',
+      'Options:',
+      '  -f, --forced          Overwrite target directory if it exists',
+      '  -g, --git             Initialize a git repository',
+      '  -h, --help            Display this help message',
+      '  -m, --mirror <url>    Specify a custom npm registry mirror',
+      '  -p, --prod            Remove devDependencies and workspaces from package.json',
+      '  -r, --ref <tag>       Specify a template dist-tag (default: latest)',
+      '  -t, --template <pkg>  Specify a template package name',
+      '  -v, --version         Display version number',
+      '  -y, --yes             Skip interactive prompts and skip installation',
+    ].join('\n'))
+  }
+
   async start() {
+    if (argv.help) {
+      this.printHelp()
+      return
+    }
+    if (argv.version) {
+      console.log(this.options.version ?? '')
+      return
+    }
+
     console.log()
     console.log(`  ${kleur.bold(`create ${this.options.name}`)}  ${kleur.blue(`v${this.options.version}`)}`)
     console.log()

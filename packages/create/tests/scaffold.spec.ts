@@ -1,5 +1,5 @@
-import { execFile } from 'node:child_process'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { execFile, spawn } from 'node:child_process'
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { createServer, ServerResponse } from 'node:http'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
@@ -7,6 +7,7 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import * as tar from 'tar'
 import { expect, it, onTestFinished } from 'vitest'
+import pkg from '../package.json' with { type: 'json' }
 
 const testDir = dirname(fileURLToPath(import.meta.url))
 const bin = resolve(testDir, '../src/bin.ts')
@@ -77,7 +78,48 @@ async function runCli(registry: string, args: string[] = [], options: { timeout?
       packageJson = JSON.parse(await readFile(join(cwd, 'myapp', 'package.json'), 'utf8'))
     } catch {}
     const yarnRc = await readFile(join(cwd, 'myapp', '.yarnrc.yml'), 'utf8').catch(() => null)
-    return { output: `${stdout}${stderr}`, code, packageJson, yarnRc }
+    const hasGit = await stat(join(cwd, 'myapp', '.git')).then(s => s.isDirectory(), () => false)
+    return { output: `${stdout}${stderr}`, code, packageJson, yarnRc, hasGit }
+  } finally {
+    await rm(cwd, { recursive: true, force: true })
+  }
+}
+
+async function runRawCli(args: string[], options: { registry?: string; stdin?: string | null } = {}) {
+  const cwd = await mkdtemp(join(tmpdir(), 'cordis-create-raw-'))
+  try {
+    if (options.registry) {
+      await writeFile(join(cwd, '.npmrc'), `registry=${options.registry}\n`)
+    }
+    const env = childEnv({
+      ...(options.registry ? { npm_config_registry: options.registry } : {}),
+      npm_config_user_agent: 'npm/10.0.0 node/v22.0.0',
+    })
+    const { stdout, stderr, code } = await new Promise<{ stdout: string; stderr: string; code: number }>((done) => {
+      const child = spawn(process.execPath, ['--import', tsx, bin, ...args], {
+        cwd,
+        env,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      })
+      let stdout = ''
+      let stderr = ''
+      child.stdout.on('data', (chunk) => { stdout += chunk })
+      child.stderr.on('data', (chunk) => { stderr += chunk })
+      child.on('close', (exitCode) => {
+        done({ stdout, stderr, code: exitCode ?? 0 })
+      })
+      if (options.stdin === null) {
+        child.stdin.end()
+      } else if (options.stdin !== undefined) {
+        child.stdin.end(options.stdin)
+      }
+    })
+    const entries = (await readdir(cwd)).filter(name => name !== '.npmrc')
+    let packageJson: any
+    try {
+      packageJson = JSON.parse(await readFile(join(cwd, 'myapp', 'package.json'), 'utf8'))
+    } catch {}
+    return { output: `${stdout}${stderr}`, code, entries, packageJson }
   } finally {
     await rm(cwd, { recursive: true, force: true })
   }
@@ -247,4 +289,90 @@ it('reports a pinned yarn download timeout without changing the rc', async () =>
   expect(output).toContain('error unable to set up yarn: timed out')
   expect(output).not.toContain('Done.')
   expect(yarnRc).toBe(rc)
+}, 30000)
+
+it('prints usage with --help and -h without creating directories', async () => {
+  for (const flag of ['--help', '-h']) {
+    const { output, code, entries } = await runRawCli([flag])
+    expect(code).toBe(0)
+    expect(output).toContain('Usage: create-cordis [options] [project-name]')
+    for (const option of ['--forced', '--git', '--help', '--mirror', '--prod', '--ref', '--template', '--version', '--yes']) {
+      expect(output).toContain(option)
+    }
+    expect(entries).toEqual([])
+  }
+}, 30000)
+
+it('prints version with --version and -v without creating directories', async () => {
+  for (const flag of ['--version', '-v']) {
+    const { output, code, entries } = await runRawCli([flag])
+    expect(code).toBe(0)
+    expect(output.trim()).toBe(pkg.version)
+    expect(entries).toEqual([])
+  }
+}, 30000)
+
+it('does not let boolean flags consume the positional project name', async () => {
+  const tarball = await archive({ 'package.json': '{"name":"template"}' })
+  const registry = await startRegistry({ '/pkg.tgz': res => res.end(tarball) })
+  const { output, code, packageJson } = await runRawCli(['-y', 'myapp'], { registry })
+  expect(code).toBe(0)
+  expect(output).toContain('Done.')
+  expect(packageJson.name).toBe('myapp')
+}, 30000)
+
+it('uses --mirror and -m instead of the configured npm registry', async () => {
+  const tarball = await archive({ 'package.json': '{"name":"template"}' })
+  const mirror = await startRegistry({ '/pkg.tgz': res => res.end(tarball) })
+  for (const flag of ['--mirror', '-m']) {
+    const { output, code, packageJson } = await runCli('http://127.0.0.1:1', [flag, mirror])
+    expect(code).toBe(0)
+    expect(output).toContain(`Registry server: ${mirror}`)
+    expect(packageJson.name).toBe('myapp')
+  }
+}, 30000)
+
+it('passes --mirror into yarn staging', async () => {
+  const tarball = await archive({ 'package.json': '{"name":"template"}' })
+  const mirror = await startRegistry({ '/pkg.tgz': res => res.end(tarball) })
+  const { output, code } = await runCli('http://127.0.0.1:1', ['--mirror', mirror], { yarn: true })
+  expect(code).toBe(1)
+  expect(output).toContain(`from ${mirror}/@yarnpkg/cli-dist/-/cli-dist-9.9.9.tgz`)
+}, 30000)
+
+it('rejects --mirror without a scheme', async () => {
+  const registry = await startRegistry()
+  const { output, code } = await runCli(registry, ['--mirror', 'localhost:4873'])
+  expect(code).toBe(1)
+  expect(output).toContain('error invalid npm registry localhost:4873')
+}, 30000)
+
+it('rejects an empty --mirror instead of falling back to getRegistry', async () => {
+  const tarball = await archive({ 'package.json': '{"name":"template"}' })
+  const registry = await startRegistry({ '/pkg.tgz': res => res.end(tarball) })
+  const { output, code } = await runCli(registry, ['--mirror'])
+  expect(code).toBe(1)
+  expect(output).toContain('error invalid npm registry')
+  expect(output).not.toContain('Done.')
+}, 30000)
+
+it('exits cleanly without creating directories when the project name prompt is canceled', async () => {
+  const { output, code, entries } = await runRawCli([], { stdin: null })
+  expect(code).toBe(0)
+  expect(output).not.toContain('TypeError')
+  expect(entries).toEqual([])
+}, 30000)
+
+it('labels the git initialization step when --git is enabled', async () => {
+  const tarball = await archive({ 'package.json': '{"name":"template"}' })
+  const registry = await startRegistry({ '/pkg.tgz': res => res.end(tarball) })
+  const { output, code, hasGit } = await runCli(registry, ['--git'])
+  expect(code).toBe(0)
+  expect(hasGit).toBe(true)
+  const firstDone = output.indexOf('Done.')
+  const gitHeader = output.indexOf('Initializing git repository ...')
+  const secondDone = output.indexOf('Done.', gitHeader)
+  expect(firstDone).toBeGreaterThan(-1)
+  expect(gitHeader).toBeGreaterThan(firstDone)
+  expect(secondDone).toBeGreaterThan(gitHeader)
 }, 30000)

@@ -195,3 +195,147 @@ describe('method', () => {
     expect(error).to.be.instanceOf(FiberError).with.property('code', 'NOT_RUNNING')
   })
 })
+
+describe('headers', () => {
+  let ctx: Context
+  let server: Server
+  let url: string
+  let receivedHeaders: Record<string, string | string[] | undefined>[]
+
+  beforeEach(async () => {
+    receivedHeaders = []
+    server = createServer((req, res) => {
+      receivedHeaders.push({ ...req.headers })
+      res.end()
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+    ctx = new Context()
+    await ctx.use(Http, {
+      headers: {
+        Authorization: 'Bearer old',
+        'X-Default': 'default',
+      },
+    })
+  })
+
+  afterEach(async () => {
+    await ctx.fiber.dispose()
+    server.closeAllConnections()
+    await new Promise((resolve) => server.close(resolve))
+  })
+
+  it('merges default and per-request headers on HTTP requests', async () => {
+    await ctx.std.http.get(url, { headers: { 'X-Custom': '1' } })
+    expect(receivedHeaders[0]).to.include({
+      authorization: 'Bearer old',
+      'x-default': 'default',
+      'x-custom': '1',
+    })
+  })
+
+  it('merges default, intercepted, and per-request headers on WebSocket connections', () => {
+    const captured: Headers[] = []
+    ctx.on('http/websocket', (url, init) => {
+      captured.push(init.headers as unknown as Headers)
+      return { close() {}, addEventListener() {} } as any
+    })
+
+    const scoped = ctx
+      .intercept('std:http', { headers: { 'User-Agent': 'cordis-test' } })
+      .intercept('std:http', { headers: { 'X-Scope': 'inner' } })
+
+    scoped.std.http.ws(url, { headers: { 'X-Custom': '1' } })
+    scoped.std.http.ws(url, { headers: { authorization: 'Bearer ws-new', 'x-default': null } })
+
+    expect(captured).to.have.length(2)
+    expect(captured[0].get('authorization')).to.equal('Bearer old')
+    expect(captured[0].get('x-default')).to.equal('default')
+    expect(captured[0].get('user-agent')).to.equal('cordis-test')
+    expect(captured[0].get('x-scope')).to.equal('inner')
+    expect(captured[0].get('x-custom')).to.equal('1')
+
+    expect(captured[1].get('authorization')).to.equal('Bearer ws-new')
+    expect(captured[1].has('x-default')).to.equal(false)
+    expect(captured[1].get('user-agent')).to.equal('cordis-test')
+    expect(captured[1].get('x-scope')).to.equal('inner')
+  })
+
+  it('merges nested intercepts from outer to inner without dropping outer keys', async () => {
+    const scoped = ctx
+      .intercept('std:http', { headers: { 'User-Agent': 'outer-agent', 'X-Layer': 'outer' } })
+      .intercept('std:http', { headers: { 'X-Inner': 'inner', 'x-layer': 'inner' } })
+
+    await scoped.std.http.get(url, { headers: { 'X-Request': 'req' } })
+    expect(receivedHeaders[0]).to.include({
+      authorization: 'Bearer old',
+      'x-default': 'default',
+      'user-agent': 'outer-agent',
+      'x-inner': 'inner',
+      'x-layer': 'inner',
+      'x-request': 'req',
+    })
+  })
+
+  it('merges headers case-insensitively through extend()', async () => {
+    const extended = ctx.std.http.extend({
+      headers: {
+        authorization: 'Bearer extended',
+        'X-Extended': 'yes',
+      },
+    })
+
+    await extended.get(url, { headers: { 'X-Custom': '1' } })
+    expect(receivedHeaders[0]).to.include({
+      authorization: 'Bearer extended',
+      'x-default': 'default',
+      'x-extended': 'yes',
+      'x-custom': '1',
+    })
+  })
+
+  it('overrides inherited headers case-insensitively without duplicates', async () => {
+    await ctx.std.http.get(url, { headers: { authorization: 'Bearer new' } })
+    expect(receivedHeaders[0].authorization).to.equal('Bearer new')
+    expect(receivedHeaders[0]['x-default']).to.equal('default')
+
+    await ctx.std.http.get(url, { headers: new Headers({ authorization: 'Bearer headers-obj', 'X-Extra': '2' }) })
+    expect(receivedHeaders[1].authorization).to.equal('Bearer headers-obj')
+    expect(receivedHeaders[1]['x-default']).to.equal('default')
+    expect(receivedHeaders[1]['x-extra']).to.equal('2')
+  })
+
+  it('omits headers when overridden with undefined or null', async () => {
+    await ctx.std.http.get(url, { headers: { Authorization: undefined } })
+    expect(receivedHeaders[0]).to.not.have.property('authorization')
+    expect(receivedHeaders[0]['x-default']).to.equal('default')
+
+    await ctx.std.http.get(url, { headers: { authorization: null } })
+    expect(receivedHeaders[1]).to.not.have.property('authorization')
+    expect(receivedHeaders[1]['x-default']).to.equal('default')
+
+    const suppressed = ctx.intercept('std:http', { headers: { authorization: null } })
+    await suppressed.std.http.get(url)
+    expect(receivedHeaders[2]).to.not.have.property('authorization')
+    expect(receivedHeaders[2]['x-default']).to.equal('default')
+  })
+
+  it('preserves JSON content-type auto-detection', async () => {
+    await ctx.std.http.post(url, { hello: 'world' })
+    expect(receivedHeaders[0]['content-type']).to.equal('application/json')
+
+    const custom = ctx.std.http.extend({ headers: { 'Content-Type': 'application/vnd.api+json' } })
+    await custom.post(url, { hello: 'world' })
+    expect(receivedHeaders[1]['content-type']).to.equal('application/vnd.api+json')
+
+    await custom.post(url, { hello: 'world' }, { headers: { 'content-type': null } })
+    expect(receivedHeaders[2]['content-type']).to.equal('application/json')
+  })
+
+  it('validates headers against both Http.Config and instance http.Config schemas', () => {
+    expect(Http.Config({ headers: { 'X-App': 'demo' } }).headers).to.deep.equal({ 'X-App': 'demo' })
+    expect(ctx.std.http.Config({ headers: { 'X-App': 'demo' } }).headers).to.deep.equal({ 'X-App': 'demo' })
+    expect(() => Http.Config({ headers: { 'X-App': 123 as any } })).to.throw()
+    expect(() => ctx.std.http.Config({ headers: { 'X-App': 123 as any } })).to.throw()
+  })
+})
