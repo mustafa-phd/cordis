@@ -1,12 +1,12 @@
 import { Context, Service } from 'cordis'
 import type {} from '@cordisjs/logger'
 import { Awaitable, Binary, defineProperty, Dict, isNullable } from 'cosmokit'
-import { createRequire } from 'node:module'
 import fetchFile from '@cordisjs/fetch-file'
-import type { Dispatcher, HeadersInit, RequestInit, WebSocketInit } from 'undici'
 import z from 'schemastery'
 import { parseEventStream } from './event-stream.ts'
 import type { ServerSentEvent } from './event-stream.ts'
+import { createNodeHttpTransport } from './transport.ts'
+import type { HttpTransport } from './transport.ts'
 
 export * from './event-stream.ts'
 
@@ -25,29 +25,22 @@ declare module 'cordis' {
 
   interface Events {
     /**
-     * Dispatched around outgoing HTTP requests before calling `undici.fetch()`.
+     * Dispatched around outgoing HTTP requests before calling the HTTP transport.
      * @experimental
      * @dispatch cascade
      */
-    'http/fetch'(this: Http, url: URL, init: RequestInit, config: Http.Config, next: () => Promise<Response>): Promise<Response>
+    'http/fetch'(this: Http, url: URL, init: Http.FetchInit, config: Http.Config, next: () => Promise<Response>): Promise<Response>
     /**
-     * Dispatched around outgoing WebSocket connections before creating an `undici.WebSocket`.
+     * Dispatched around outgoing WebSocket connections before creating a WebSocket via the HTTP transport.
      * @experimental
      * @dispatch cascade
      */
-    'http/websocket'(this: Http, url: URL, init: WebSocketInit, config: Http.Config, next: () => WebSocket): WebSocket
+    'http/websocket'(this: Http, url: URL, init: Http.WebSocketInit, config: Http.Config, next: () => WebSocket): WebSocket
   }
 }
 
 const kHttpError = Symbol.for('cordis.http.error')
 const kHttpConfig = Symbol.for('cordis.http.config')
-
-function findOwnValue(source: any, predicate: (value: any, key: PropertyKey) => boolean) {
-  for (const key of Reflect.ownKeys(source)) {
-    const value = source[key]
-    if (predicate(value, key)) return value
-  }
-}
 
 const defaultPorts: Dict<string> = { 'http:': '80', 'https:': '443', 'ws:': '80', 'wss:': '443' }
 
@@ -67,40 +60,6 @@ function bypassProxy(url: URL, noProxy: string[] = []) {
     }
     return hostname === domain || hostname.endsWith(`.${domain}`)
   })
-}
-
-function setupInternalUndici(undici: typeof import('undici')) {
-  const runtime: Partial<typeof import('undici')> = undici
-  if (!runtime.getGlobalDispatcher) return
-  runtime.Agent ??= runtime.getGlobalDispatcher().constructor as any
-  if (runtime.ProxyAgent && runtime.buildConnector) return
-  if (!runtime.EnvHttpProxyAgent) return
-
-  const envAgent = new runtime.EnvHttpProxyAgent({
-    httpProxy: 'http://localhost',
-    noProxy: '',
-  })
-  const proxyAgent = findOwnValue(envAgent, (value) => {
-    return value?.constructor?.name === 'ProxyAgent'
-  })
-  envAgent.close().catch(() => {})
-  if (!proxyAgent) return
-
-  const ProxyAgent = runtime.ProxyAgent ??= proxyAgent.constructor
-  runtime.buildConnector ??= (options = {}) => {
-    const agent = new ProxyAgent({
-      uri: 'http://localhost',
-      requestTls: options,
-    })
-    const connector = findOwnValue(agent, (value, key) => {
-      if (typeof value !== 'function') return false
-      if (typeof key === 'symbol' && key.description === 'connect endpoint function') return true
-      return value.name === 'connect' && value.length === 2
-    })
-    agent.close().catch(() => {})
-    if (!connector) throw new Error('cannot access the internal undici connector')
-    return connector
-  }
 }
 
 /**
@@ -223,9 +182,50 @@ export namespace Http {
     headers: Headers
   }
 
+  export interface HttpProxyDescriptor {
+    type: 'http'
+    url: string
+  }
+
+  export interface SocksProxyDescriptor {
+    type: 'socks'
+    version: 4 | 5
+    host: string
+    port: number
+    dns: 'local' | 'remote'
+    username?: string
+    password?: string
+    timeout?: number
+  }
+
+  export interface CustomProxyDescriptor {
+    type: string
+    [key: string]: unknown
+  }
+
+  export type ProxyDescriptor = HttpProxyDescriptor | SocksProxyDescriptor | CustomProxyDescriptor
+
+  export type ProxyResolver = (url: URL) => ProxyDescriptor
+
+  export interface FetchInit extends globalThis.RequestInit {
+    /** Declarative proxy descriptor resolved from `proxyAgent` and `noProxy`, if any. */
+    proxy?: ProxyDescriptor
+    /** Fetch streaming request body duplex mode. */
+    duplex?: 'half'
+  }
+
+  export interface WebSocketInit {
+    /** Request headers sent during the WebSocket handshake. */
+    headers?: globalThis.HeadersInit
+    /** Subprotocols requested during the WebSocket handshake. */
+    protocols?: string | string[]
+    /** Declarative proxy descriptor resolved from `proxyAgent` and `noProxy`, if any. */
+    proxy?: ProxyDescriptor
+  }
+
   export interface AfterFetch {
     url: URL
-    init: RequestInit
+    init: FetchInit
     config: RequestConfig
     response?: globalThis.Response
     error?: any
@@ -282,19 +282,7 @@ function mergeConfig(target: Http.Config, source?: Http.Config): Http.Config {
 
 /** Callable HTTP and WebSocket client service supporting interceptable defaults, response decoders and custom proxy agents. */
 export class Http extends Service<Http.Intercept> {
-  private static _undici: typeof import('undici')
-
   static {
-    const require = createRequire(import.meta.url)
-    try {
-      if (process.execArgv.includes('--expose-internals')) {
-        this._undici = require('internal/deps/undici/undici')
-        setupInternalUndici(this._undici)
-      } else {
-        this._undici = require('undici')
-      }
-    } catch {}
-
     for (const method of ['get', 'delete'] as const) {
       defineProperty(Http.prototype, method, async function (this: Http, url: string | URL, config?: Http.Config) {
         const response = await this(url, { method: method.toUpperCase(), validateStatus, ...config })
@@ -328,10 +316,12 @@ export class Http extends Service<Http.Intercept> {
   })
 
   private _decoders: Dict = Object.create(null)
-  private _proxies: Dict<(url: URL) => Dispatcher> = Object.create(null)
+  private _proxies: Dict<Http.ProxyResolver> = Object.create(null)
+  private _transport: HttpTransport
 
   constructor(ctx: Context, private config: Http.Config = {}) {
     super(ctx, 'std:http')
+    this._transport = createNodeHttpTransport()
 
     this.decoder('json', (raw) => raw.json())
     this.decoder('text', (raw) => raw.text())
@@ -342,9 +332,10 @@ export class Http extends Service<Http.Intercept> {
     this.decoder('event-stream', (raw) => parseEventStream(raw.body))
     this.decoder('headers', (raw) => raw.headers)
 
-    this.proxy(['http', 'https'], (url) => {
-      return new this.undici.ProxyAgent(url.href)
-    })
+    this.proxy(['http', 'https'], (url) => ({
+      type: 'http',
+      url: url.href,
+    }))
 
     // file: URL
     this.ctx.on('http/fetch', async (url, init, config, next) => {
@@ -352,7 +343,7 @@ export class Http extends Service<Http.Intercept> {
       if (init.method !== 'GET') {
         return new Response(null, { status: 405, statusText: 'Method Not Allowed' })
       }
-      return fetchFile(url, init as globalThis.RequestInit, {
+      return fetchFile(url, init, {
         download: true,
         onError: (error) => ctx.get('std:logger')?.error(error),
       })
@@ -384,15 +375,6 @@ export class Http extends Service<Http.Intercept> {
   }
 
   /**
-   * Return the loaded `undici` module, throwing if `undici` is unavailable.
-   * @experimental
-   */
-  get undici() {
-    if (Http._undici) return Http._undici
-    throw new Error('please install `undici`')
-  }
-
-  /**
    * Register a response decoder for `responseType`, returning a disposer.
    * @experimental
    */
@@ -404,13 +386,13 @@ export class Http extends Service<Http.Intercept> {
   }
 
   /**
-   * Register a proxy dispatcher factory for one or more URL schemes (without trailing `:`), returning a disposer.
+   * Register a declarative proxy descriptor resolver for one or more URL schemes (without trailing `:`), returning a disposer.
    * @experimental
    */
-  proxy(name: readonly string[], factory: (url: URL) => Dispatcher) {
+  proxy(name: readonly string[], resolver: Http.ProxyResolver) {
     return this.ctx.effect(() => {
       for (const key of name) {
-        this._proxies[key] = factory
+        this._proxies[key] = resolver
       }
       return () => {
         for (const key of name) {
@@ -485,9 +467,9 @@ export class Http extends Service<Http.Intercept> {
 
     try {
       const headers = new Headers(config.headers)
-      const init: RequestInit = {
+      const init: Http.FetchInit = {
         method,
-        headers: headers as any,
+        headers,
         body: config.data,
         keepalive: config.keepAlive,
         redirect: config.redirect,
@@ -503,14 +485,15 @@ export class Http extends Service<Http.Intercept> {
       }
 
       if (init.body) {
-        (init as any).duplex = 'half'
+        init.duplex = 'half'
       }
 
-      init.dispatcher = this._resolveDispatcher(url, config)
+      const proxy = this._resolveProxy(url, config)
+      if (proxy) init.proxy = proxy
 
       const response = await this.ctx.cascade(this, 'http/fetch', url, init, config, () => {
         this.ctx.get('std:logger')?.('http:request').debug('%C %s', method, url.href)
-        return this.undici.fetch(url, init) as any
+        return this._transport.fetch(url, init)
       }).catch((cause) => {
         this.ctx.get('std:logger')?.('http:request').debug('%C %s failed: %o', method, url.href, cause)
         if (HttpError.is(cause)) throw cause
@@ -527,12 +510,12 @@ export class Http extends Service<Http.Intercept> {
     }
   }
 
-  private _resolveDispatcher(url: URL, config: Http.Config) {
+  private _resolveProxy(url: URL, config: Http.Config): Http.ProxyDescriptor | undefined {
     if (!config.proxyAgent || bypassProxy(url, config.noProxy)) return
     const proxyURL = new URL(config.proxyAgent)
-    const factory = this._proxies[proxyURL.protocol.slice(0, -1)]
-    if (!factory) throw new Error(`Cannot resolve proxy agent ${proxyURL}`)
-    return factory(proxyURL)
+    const resolver = this._proxies[proxyURL.protocol.slice(0, -1)]
+    if (!resolver) throw new Error(`Cannot resolve proxy agent ${proxyURL}`)
+    return resolver(proxyURL)
   }
 
   private async _decode(response: Response) {
@@ -568,18 +551,19 @@ export class Http extends Service<Http.Intercept> {
   ws(url: string | URL, _config?: Http.Config) {
     const config = this.resolveConfig(_config)
     url = this.resolveURL(url, config, true)
-    const headers = new Headers(config.headers) as unknown as HeadersInit
-    const init: WebSocketInit = {
+    const headers = new Headers(config.headers)
+    const init: Http.WebSocketInit = {
       headers,
     }
 
-    init.dispatcher = this._resolveDispatcher(url, config)
+    const proxy = this._resolveProxy(url, config)
+    if (proxy) init.proxy = proxy
 
     let socket!: WebSocket
     const dispose = this.ctx.effect(() => {
       socket = this.ctx.cascade(this, 'http/websocket', url, init, config, () => {
         this.ctx.get('std:logger')?.('http:ws').debug('connect %s', url.href)
-        return new this.undici.WebSocket(url, init) as any
+        return this._transport.websocket(url, init)
       })
       return () => socket.close(1000, 'context disposed')
     }, 'new WebSocket()')

@@ -55,7 +55,7 @@ describe('@cordisjs/server-proxy', () => {
     it('keeps existing WebSockets on their target and uses the new target for new connections', async () => {
       upstream.std.server.ws('{/*path}', async (req, accept) => {
         const socket = await accept()
-        socket.on('message', () => socket.send(req.path))
+        socket.addEventListener('message', () => socket.send(req.path))
       })
       const url = proxyUrl.replace(/^http/, 'ws') + '/echo'
       async function readPath(socket: WebSocket) {
@@ -101,8 +101,8 @@ describe('@cordisjs/server-proxy', () => {
   it('forwards WebSocket messages in order with their frame types', async () => {
     upstream.std.server.ws('/echo', async (req, accept) => {
       const socket = await accept()
-      socket.on('message', (data, isBinary) => {
-        socket.send(data, { binary: isBinary })
+      socket.addEventListener('message', ({ data }) => {
+        socket.send(data)
         socket.send('end')
       })
     })
@@ -428,7 +428,7 @@ describe('@cordisjs/server-proxy', () => {
     ])('forwards a WebSocket to %s in the path for the empty string', async (_, toUrl) => {
       upstream.std.server.ws('/echo', async (req, accept) => {
         const socket = await accept()
-        socket.on('message', data => socket.send(data.toString()))
+        socket.addEventListener('message', ({ data }) => socket.send(data))
       })
       await sleep()
 
