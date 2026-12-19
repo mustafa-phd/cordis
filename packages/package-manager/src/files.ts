@@ -86,6 +86,38 @@ export function createManifestReader() {
   return { readManifest, readName }
 }
 
+export const DEFAULT_CONCURRENCY = 32
+
+/**
+ * Map over `items` with at most `concurrency` active async tasks, returning
+ * results in input order.
+ */
+export async function mapConcurrent<T, R>(
+  items: readonly T[],
+  fn: (item: T, index: number) => Promise<R> | R,
+  concurrency = DEFAULT_CONCURRENCY,
+): Promise<R[]> {
+  if (!items.length) return []
+  const limit = Number.isFinite(concurrency) ? Math.max(1, Math.floor(concurrency)) : DEFAULT_CONCURRENCY
+  const results: R[] = []
+  let next = 0
+  let failed = false
+  const worker = async () => {
+    while (!failed) {
+      const index = next++
+      if (index >= items.length) return
+      try {
+        results[index] = await fn(items[index], index)
+      } catch (error) {
+        failed = true
+        throw error
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(items.length, limit) }, worker))
+  return results
+}
+
 /**
  * Create a function that computes the real directory of a location in a
  * hoisted layout:

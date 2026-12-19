@@ -1,8 +1,8 @@
 import { readlink } from 'node:fs/promises'
 import { isAbsolute, join, posix, relative, resolve, sep } from 'node:path'
 import { parse } from 'yaml'
-import { createLocator, createManifestReader, createRootSpelling, isWithin, readText, realpath } from '../files.ts'
-import { createIsolatedState, InstallState, splitName, Target } from '../state.ts'
+import { createLocator, createManifestReader, createRootSpelling, isWithin, mapConcurrent, readText, realpath } from '../files.ts'
+import { createIsolatedState, InstallState, PackageState, splitName, Target } from '../state.ts'
 import { compareVersions, isInRange } from '../version.ts'
 import { createDepPathToFilename, mayBeFileDirectory, parseDepPath, refToRelative } from './pnpm-path.ts'
 
@@ -79,20 +79,22 @@ export async function readPnpmHoistedState(root: string): Promise<InstallState> 
   const locate = await createLocator(root)
   const { readName } = createManifestReader()
 
+  type HoistedTask =
+    | { kind: 'hoisted', location: string, name: string, version: string | undefined, resolution: string, local: boolean }
+    | { kind: 'link', location: string, name: string, reference: string, target: string }
+
+  const tasks: HoistedTask[] = []
+
   for (const [depPath, locations] of Object.entries(modules.hoistedLocations ?? {})) {
     // a peer suffix, e.g. `react-dom@18.0.0(react@18.0.0)`, is not part of the package key
     const key = depPath.replace(/\(.*$/, '')
     const [name, version] = splitName(key)
     const resolution = packages[key]?.resolution
     const local = resolution?.type === 'directory' || /^(file|link):/.test(version)
+    const parsedVersion = version.includes(':') ? undefined : version
+    const resolvedString = `${depPath} ${JSON.stringify(resolution ?? null)}`
     for (const location of locations) {
-      state.set(location, {
-        name,
-        version: version.includes(':') ? undefined : version,
-        resolution: `${depPath} ${JSON.stringify(resolution ?? null)}`,
-        local,
-        realpath: await locate(location, local),
-      })
+      tasks.push({ kind: 'hoisted', location, name, version: parsedVersion, resolution: resolvedString, local })
     }
   }
 
@@ -103,9 +105,30 @@ export async function readPnpmHoistedState(root: string): Promise<InstallState> 
         if (!reference?.startsWith('link:')) continue
         const location = posix.join(importer, 'node_modules', name)
         const target = resolve(root, importer, reference.slice(5))
-        state.set(location, { name: await readName(target) ?? name, resolution: reference, local: true, realpath: await locate(location, true) })
+        tasks.push({ kind: 'link', location, name, reference, target })
       }
     }
+  }
+
+  const resolved = await mapConcurrent(tasks, async (task): Promise<[string, PackageState]> => {
+    if (task.kind === 'hoisted') {
+      return [task.location, {
+        name: task.name,
+        version: task.version,
+        resolution: task.resolution,
+        local: task.local,
+        realpath: await locate(task.location, task.local),
+      }]
+    }
+    const [name, realpath] = await Promise.all([
+      readName(task.target),
+      locate(task.location, true),
+    ])
+    return [task.location, { name: name ?? task.name, resolution: task.reference, local: true, realpath }]
+  })
+
+  for (const [location, pkg] of resolved) {
+    state.set(location, pkg)
   }
   return state
 }
