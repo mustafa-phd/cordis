@@ -22,6 +22,8 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Setup Yarn
         uses: ./.github/actions/setup-yarn
+      - name: Format Check
+        run: yarn format:check
       - name: Lint
         run: yarn lint
 
@@ -33,6 +35,9 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: 1.99.1
+          targets: wasm32-unknown-unknown
       - name: Cache Cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Detect wasm-bindgen version
@@ -41,7 +46,7 @@ jobs:
           VERSION=$(awk '/^name = "wasm-bindgen"$/{found=1; next} found && /^version = /{gsub(/"/, "", $3); print $3; exit}' Cargo.lock)
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
       - name: Install wasm-bindgen-cli
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
         with:
           tool: wasm-bindgen-cli@${{ steps.wasm-bindgen.outputs.version }}
       - name: Setup Yarn
@@ -55,7 +60,7 @@ jobs:
       - name: Type Check
         run: yarn typecheck
       - name: Upload WebAssembly artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: wasm-artifacts
           path: wasm
@@ -69,7 +74,7 @@ jobs:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Download WebAssembly artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: wasm-artifacts
           path: wasm

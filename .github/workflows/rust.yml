@@ -36,7 +36,7 @@ jobs:
         if: steps.detect.outputs.has_cargo == 'true'
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
-          toolchain: stable
+          toolchain: 1.99.1
           components: rustfmt, clippy
 
       - name: Rust Cache
