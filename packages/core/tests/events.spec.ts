@@ -434,7 +434,7 @@ describe('Events', () => {
     const { root } = setup()
     const errors = captureErrors(root)
     const reason = new Error('async')
-    const fiber = root.plugin((ctx) => {
+    const fiber = root.use((ctx) => {
       ctx.on(event, async () => {
         throw reason
       })

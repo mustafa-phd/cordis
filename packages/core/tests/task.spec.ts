@@ -28,7 +28,7 @@ describe('Fiber tasks', () => {
     const root = new Context()
     const gate = Promise.withResolvers<void>()
     const timeline: string[] = []
-    const provider = root.plugin((ctx) => {
+    const provider = root.use((ctx) => {
       ctx.provide('foo', {
         async run() {
           await gate.promise
@@ -52,7 +52,7 @@ describe('Fiber tasks', () => {
   it('aborts the signal after the fiber stops running', async () => {
     const root = new Context()
     const timeline: string[] = []
-    const fiber = root.plugin((ctx) => {
+    const fiber = root.use((ctx) => {
       ctx.effect(() => () => timeline.push('disposed'))
     })
     await fiber
@@ -85,7 +85,7 @@ describe('Fiber tasks', () => {
   it('allows abort listeners to restart the fiber', async () => {
     const root = new Context()
     let count = 0
-    const fiber = root.plugin(() => {
+    const fiber = root.use(() => {
       count++
     })
     await fiber
@@ -98,7 +98,7 @@ describe('Fiber tasks', () => {
 
   it('allows abort listeners to dispose the fiber', async () => {
     const root = new Context()
-    const fiber = root.plugin(() => {})
+    const fiber = root.use(() => {})
     await fiber
     fiber.signal.addEventListener('abort', () => fiber.dispose())
     fiber.restart()
@@ -109,7 +109,7 @@ describe('Fiber tasks', () => {
 
   it('keeps the signal during an in-place update', async () => {
     const root = new Context()
-    const fiber = root.plugin(
+    const fiber = root.use(
       (ctx, _config: { value: number }) => {
         ctx.fiber.on('update', () => {})
       },
@@ -127,7 +127,7 @@ describe('Fiber tasks', () => {
     const gate = Promise.withResolvers<void>()
     const errors: unknown[] = []
     let called = false
-    const fiber = root.plugin((ctx) => {
+    const fiber = root.use((ctx) => {
       ctx.on(event, () => {
         try {
           ctx.fiber.task(() => (called = true))
@@ -175,7 +175,7 @@ describe('Fiber tasks', () => {
 
   it('passes the result and the error of a task to the caller', async () => {
     const root = new Context()
-    const fiber = root.plugin(() => {})
+    const fiber = root.use(() => {})
     await fiber
     await expect(fiber.task(() => 1)).resolves.toBe(1)
     await expect(fiber.task(async () => 2)).resolves.toBe(2)

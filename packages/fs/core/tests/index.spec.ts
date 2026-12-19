@@ -61,7 +61,7 @@ describe('Fs', () => {
     const root = new Context()
     vi.stubGlobal('process', undefined)
     try {
-      const fiber = root.plugin(Fs, config)
+      const fiber = root.use(Fs, config)
       fibers.push(fiber)
       await fiber.then(undefined, () => {})
       return { root, fiber }
@@ -426,7 +426,7 @@ describe('Fs', () => {
       'rejects a base URL with an opaque path, such as %s',
       async (baseUrl) => {
         const root = new Context()
-        const fiber = root.plugin(Fs, { baseUrl })
+        const fiber = root.use(Fs, { baseUrl })
         fibers.push(fiber)
         await fiber.then(undefined, () => {})
         expect(fiber.state).to.equal(FiberState.FAILED)

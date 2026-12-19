@@ -42,7 +42,7 @@ describe('Fiber: failures', () => {
   it.each(thrown)('fails with the value thrown by a component (%s)', async (value) => {
     const root = new Context()
     const errors = captureErrors(root)
-    const fiber = root.plugin(() => {
+    const fiber = root.use(() => {
       throw value
     })
     const error = await fiber.then(
@@ -59,7 +59,7 @@ describe('Fiber: failures', () => {
   it.each(thrown)('fails with the value thrown by an update listener (%s)', async (value) => {
     const root = new Context()
     const errors = captureErrors(root)
-    const fiber = root.plugin((ctx) => {
+    const fiber = root.use((ctx) => {
       ctx.fiber.on('update', () => {
         throw value
       })

@@ -46,7 +46,7 @@ describe('Spec: isolate', () => {
     }
     // a component that hosts the specs of its config, as a group does
     modules.group = (ctx: Context, config: SpecConfig[]) => {
-      for (const decl of config) ctx.plugin(Spec, decl)
+      for (const decl of config) ctx.use(Spec, decl)
     }
   })
 

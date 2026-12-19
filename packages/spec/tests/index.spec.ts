@@ -2088,7 +2088,7 @@ describe('Spec', () => {
         .with.property('code', 'NOT_RUNNING')
 
       // provided by another component, which the spec fiber does not contain
-      await root.plugin((ctx: Context) => {
+      await root.use((ctx: Context) => {
         ctx.provide('dep', { value: 1 })
       })
       await spec
