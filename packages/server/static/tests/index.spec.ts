@@ -762,7 +762,8 @@ describe('@cordisjs/server-static', () => {
           else reject(err)
         })
       })
-      for (let i = 0; i < 20 && active > 0; i++) {
+      for (let i = 0; i < 20; i++) {
+        if (active <= 0) break
         await sleep(10)
       }
       expect(reads).to.equal(1)
