@@ -488,22 +488,22 @@ export class ServiceRegistry {
   mixin(source: any, mixins: readonly string[] | Dict<string>) {
     return this.ctx.fiber.effect(function* (this: ServiceRegistry) {
       const entries = Array.isArray(mixins) ? mixins.map(key => [key, key]) : Object.entries(mixins)
-      const getTarget = (ctx: Context, error: Error) => {
+      const getTarget = (ctx: Context) => {
         // TODO enhance error message
         return ctx[source]
       }
       for (const [key, value] of entries) {
         yield this.accessor(value, {
-          get(receiver, error) {
-            const service = getTarget(this, error)
+          get(receiver) {
+            const service = getTarget(this)
             if (isNullable(service)) return service
             const mixin = receiver ? withProps(receiver, service) : service
             const value = Reflect.get(service, key, mixin)
             if (typeof value !== 'function') return value
-            return value.bind(mixin ?? service)
+            return value.bind(mixin)
           },
-          set(value, receiver, error) {
-            const service = getTarget(this, error)
+          set(value, receiver) {
+            const service = getTarget(this)
             const mixin = receiver ? withProps(receiver, service) : service
             return Reflect.set(service, key, value, mixin)
           },
