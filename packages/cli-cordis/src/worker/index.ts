@@ -64,7 +64,12 @@ export async function start(config: Config) {
   ;(ctx as any)[shutdownKey] = controller
 
   process.on('uncaughtException', (error) => {
-    appCtx.get('std:logger')?.error(error)
+    const logger = appCtx.get('std:logger')
+    logger?.error(error)
+    if (!logger?.hasExternalExporter) {
+      // oxlint-disable-next-line no-console
+      console.error(error)
+    }
     if (controller.exiting) {
       process.exit(1)
       return
@@ -74,7 +79,12 @@ export async function start(config: Config) {
   })
 
   process.on('unhandledRejection', (error) => {
-    appCtx.get('std:logger')?.warn(error)
+    const logger = appCtx.get('std:logger')
+    logger?.warn(error)
+    if (!logger?.hasExternalExporter) {
+      // oxlint-disable-next-line no-console
+      console.warn(error)
+    }
   })
 
   function handleSignal(signal: NodeJS.Signals) {

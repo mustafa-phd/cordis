@@ -1,8 +1,8 @@
 import { Component, Context, FiberState, isConstructor, Service } from '../src/index.ts'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { mock } from 'node:test'
 import { inspect } from 'util'
-import { event, getHookSnapshot } from './utils.ts'
+import { captureErrors, event, getHookSnapshot } from './utils.ts'
 
 describe('Component', () => {
   it('apply functional component', async () => {
@@ -313,5 +313,54 @@ describe('Component', () => {
     expect(serviceCleanup.mock.calls).to.have.length(0)
     await fiber2.dispose()
     expect(serviceCleanup.mock.calls).to.have.length(1)
+  })
+
+  it('falls back to console.error when no active error listener exists, including removed hooks', () => {
+    // oxlint-disable-next-line no-console
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const root = new Context()
+      const firstError = new Error('no listeners')
+      root[Context.components]._reportError(root.fiber, firstError)
+      expect(consoleError).toHaveBeenCalledTimes(1)
+      expect(consoleError).toHaveBeenLastCalledWith('[cordis:root]', firstError)
+
+      // Register a listener and dispose it so no active listener remains
+      const dispose = root[Context.components].on('error', () => {})
+      dispose()
+      const secondError = new Error('after dispose')
+      root[Context.components]._reportError(root.fiber, secondError)
+      expect(consoleError).toHaveBeenCalledTimes(2)
+      expect(consoleError).toHaveBeenLastCalledWith('[cordis:root]', secondError)
+
+      // Explicitly mark all remaining error hooks as removed
+      root[Context.components].on('error', () => {})
+      const hooks = root[Context.components]['_events']._getHooks('error')!
+      for (const hook of hooks) hook.removed = true
+      const thirdError = new Error('all hooks removed')
+      root[Context.components]._reportError(root.fiber, thirdError)
+      expect(consoleError).toHaveBeenCalledTimes(3)
+      expect(consoleError).toHaveBeenLastCalledWith('[cordis:root]', thirdError)
+    } finally {
+      consoleError.mockRestore()
+    }
+  })
+
+  it('suppresses console.error fallback when an active error listener is attached', () => {
+    // oxlint-disable-next-line no-console
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const root = new Context()
+      const errors = captureErrors(root)
+      const reason = new Error('captured error')
+      root[Context.components]._reportError(root.fiber, reason)
+
+      expect(errors).toHaveLength(1)
+      expect(errors[0].fiber).toBe(root.fiber)
+      expect(errors[0].error).toBe(reason)
+      expect(consoleError).not.toHaveBeenCalled()
+    } finally {
+      consoleError.mockRestore()
+    }
   })
 })

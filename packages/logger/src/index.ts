@@ -462,12 +462,13 @@ export class LoggerService extends Service<LoggerService.Intercept> {
   /** @internal */
   _states = new WeakMap<Exporter, { success: number; reported?: number }>()
   private exporters = new Map<number, Exporter>()
+  private _bufferExporter: Exporter
 
   /** Component constructor of the `std:logger` service. */
   constructor(ctx: Context) {
     super(ctx, 'std:logger')
 
-    this.exporter({
+    this._bufferExporter = {
       colors: 3,
       export: (message) => {
         this.buffer.push(message)
@@ -479,7 +480,8 @@ export class LoggerService extends Service<LoggerService.Intercept> {
           this.buffer.splice(0, overflow)
         }
       },
-    })
+    }
+    this.exporter(this._bufferExporter)
 
     ctx[Context.components].on('error', (fiber, error) => {
       if (fiber.ctx[Context.isolate]['std:logger'] !== ctx[Context.isolate]['std:logger']) {
@@ -489,6 +491,17 @@ export class LoggerService extends Service<LoggerService.Intercept> {
       if (!logger) return false
       logger.error(error)
     })
+  }
+
+  /**
+   * Whether at least one external log exporter (excluding the built-in in-memory buffer) is registered.
+   */
+  get hasExternalExporter(): boolean {
+    const service: LoggerService = (this as any)[symbols.original] ?? this
+    for (const exporter of service.exporters.values()) {
+      if (exporter !== service._bufferExporter) return true
+    }
+    return false
   }
 
   /**

@@ -1146,4 +1146,155 @@ export function apply(ctx) {
       if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
     }
   }, 15000)
+
+  it('writes uncaughtException and unhandledRejection to stderr when std:logger has no external exporter', async () => {
+    writeFileSync(
+      join(dir, 'fallback-errors-plugin.mjs'),
+      `
+export function apply() {
+  setTimeout(() => {
+    Promise.reject(new Error('unhandled rejection fallback'))
+  }, 30)
+  setTimeout(() => {
+    throw new Error('uncaught exception fallback')
+  }, 80)
+}
+`,
+    )
+    const main = fileURLToPath(new URL('../src/worker/main.ts', import.meta.url))
+    const options: Config = {
+      baseUrl: pathToFileURL(dir + '/').href,
+      path: './cordis.yml',
+      daemon: { enabled: false },
+      prelude: [{ name: './fallback-errors-plugin.mjs' }],
+    }
+    const child = fork(main, [], {
+      execArgv: ['--import', 'tsx'],
+      env: { ...process.env, CORDIS_LOADER_OPTIONS: JSON.stringify(options) },
+      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+    })
+    let stderr = ''
+    child.stderr?.on('data', (chunk) => {
+      stderr += String(chunk)
+    })
+    try {
+      const [code] = await new Promise<[number | null, NodeJS.Signals | null]>((resolve) =>
+        child.once('exit', (c, s) => resolve([c, s])),
+      )
+      expect(code).toBe(1)
+      expect(stderr).toContain('unhandled rejection fallback')
+      expect(stderr).toContain('uncaught exception fallback')
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
+    }
+  }, 10000)
+
+  it('does not emit duplicate console output when an external exporter is registered on std:logger', async () => {
+    const exportedFile = join(dir, 'exported-errors.json')
+    writeFileSync(
+      join(dir, 'exporter-errors-plugin.mjs'),
+      `
+import { writeFileSync } from 'node:fs'
+
+export const inject = ['std:logger']
+
+export function apply(ctx) {
+  const exported = []
+  ctx['std:logger'].exporter({
+    export(message) {
+      const first = message.args[0]
+      if (first instanceof Error) {
+        exported.push({ type: message.type, message: first.message })
+        writeFileSync(${JSON.stringify(exportedFile)}, JSON.stringify(exported))
+      }
+    },
+  })
+  setTimeout(() => {
+    Promise.reject(new Error('exported rejection'))
+  }, 30)
+  setTimeout(() => {
+    throw new Error('exported exception')
+  }, 80)
+}
+`,
+    )
+    const main = fileURLToPath(new URL('../src/worker/main.ts', import.meta.url))
+    const options: Config = {
+      baseUrl: pathToFileURL(dir + '/').href,
+      path: './cordis.yml',
+      daemon: { enabled: false },
+      prelude: [{ name: './exporter-errors-plugin.mjs' }],
+    }
+    const child = fork(main, [], {
+      execArgv: ['--import', 'tsx'],
+      env: { ...process.env, CORDIS_LOADER_OPTIONS: JSON.stringify(options) },
+      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+    })
+    let stderr = ''
+    child.stderr?.on('data', (chunk) => {
+      stderr += String(chunk)
+    })
+    try {
+      const [code] = await new Promise<[number | null, NodeJS.Signals | null]>((resolve) =>
+        child.once('exit', (c, s) => resolve([c, s])),
+      )
+      expect(code).toBe(1)
+      expect(existsSync(exportedFile)).toBe(true)
+      const exported = JSON.parse(readFileSync(exportedFile, 'utf8'))
+      expect(exported).toEqual([
+        { type: 'warn', message: 'exported rejection' },
+        { type: 'error', message: 'exported exception' },
+      ])
+      expect(stderr).not.toContain('exported rejection')
+      expect(stderr).not.toContain('exported exception')
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
+    }
+  }, 10000)
+
+  it('falls back to stderr when std:logger is disposed on the worker context', async () => {
+    writeFileSync(
+      join(dir, 'disposed-logger-plugin.mjs'),
+      `
+export const inject = ['std:logger']
+
+export function apply(ctx) {
+  ctx['std:logger'].exporter({ export() {} })
+  setTimeout(async () => {
+    await ctx['std:logger'].ctx.fiber.dispose()
+    Promise.reject(new Error('rejection after logger dispose'))
+    setTimeout(() => {
+      throw new Error('exception after logger dispose')
+    }, 30)
+  }, 30)
+}
+`,
+    )
+    const main = fileURLToPath(new URL('../src/worker/main.ts', import.meta.url))
+    const options: Config = {
+      baseUrl: pathToFileURL(dir + '/').href,
+      path: './cordis.yml',
+      daemon: { enabled: false },
+      prelude: [{ name: './disposed-logger-plugin.mjs' }],
+    }
+    const child = fork(main, [], {
+      execArgv: ['--import', 'tsx'],
+      env: { ...process.env, CORDIS_LOADER_OPTIONS: JSON.stringify(options) },
+      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+    })
+    let stderr = ''
+    child.stderr?.on('data', (chunk) => {
+      stderr += String(chunk)
+    })
+    try {
+      const [code] = await new Promise<[number | null, NodeJS.Signals | null]>((resolve) =>
+        child.once('exit', (c, s) => resolve([c, s])),
+      )
+      expect(code).toBe(1)
+      expect(stderr).toContain('rejection after logger dispose')
+      expect(stderr).toContain('exception after logger dispose')
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
+    }
+  }, 10000)
 })

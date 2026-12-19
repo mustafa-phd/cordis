@@ -651,4 +651,35 @@ describe('Logger', () => {
       }
     })
   })
+
+  describe('hasExternalExporter', () => {
+    it('reports false with only the built-in memory buffer, true when an external exporter is added, and false once removed', async () => {
+      const ctx = await create()
+      expect(ctx['std:logger'].hasExternalExporter).toBe(false)
+
+      const disposeFirst = ctx['std:logger'].exporter({ export() {} })
+      expect(ctx['std:logger'].hasExternalExporter).toBe(true)
+
+      const disposeSecond = ctx['std:logger'].exporter({ export() {} })
+      expect(ctx['std:logger'].hasExternalExporter).toBe(true)
+
+      disposeFirst()
+      expect(ctx['std:logger'].hasExternalExporter).toBe(true)
+
+      disposeSecond()
+      expect(ctx['std:logger'].hasExternalExporter).toBe(false)
+    })
+
+    it('works on intercepted std:logger references', async () => {
+      const ctx = await create()
+      const intercepted = ctx.intercept('std:logger', { level: 0 })
+      expect(intercepted.get('std:logger')?.hasExternalExporter).toBe(false)
+
+      const dispose = ctx['std:logger'].exporter({ export() {} })
+      expect(intercepted.get('std:logger')?.hasExternalExporter).toBe(true)
+
+      dispose()
+      expect(intercepted.get('std:logger')?.hasExternalExporter).toBe(false)
+    })
+  })
 })
