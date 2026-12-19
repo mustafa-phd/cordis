@@ -1,5 +1,6 @@
 import { Awaitable, Dict, isNullable } from 'cosmokit'
 import { Context } from './context.ts'
+import { formatPendingDetails } from './diagnostics.ts'
 import { EventEmitter } from './events.ts'
 import { Component, Inject } from './component.ts'
 import {
@@ -104,6 +105,20 @@ function defineError<T extends Error>(prototype: T, name: string) {
   return (error: unknown): error is T => !!error?.[key]
 }
 
+function formatFiberErrorMessage(
+  code: FiberError.Code,
+  message: string,
+  missing?: readonly string[],
+  details?: FiberError.Details,
+) {
+  const prefix =
+    code === 'PENDING' && details?.component && message === FiberError.messages.PENDING
+      ? `fiber <${details.component}> is pending`
+      : message
+  if (!missing) return prefix
+  return `${prefix}: ${formatPendingDetails(missing, details?.suggestions, details?.cycle)}`
+}
+
 /**
  * An operation cannot complete in the fiber's current lifecycle state.
  * @instance error
@@ -113,6 +128,13 @@ export class FiberError extends Error {
   /** Test whether `error` is a `FiberError`, including across separate copies of Cordis. */
   static readonly is = defineError(this.prototype, 'FiberError')
 
+  /** Component display name associated with a pending fiber error. */
+  readonly component?: string
+  /** Closest registered service names (within edit distance 2) for missing tokens. */
+  readonly suggestions?: Readonly<Dict<readonly string[]>>
+  /** Detected circular dependency chain, if any. */
+  readonly cycle?: readonly string[]
+
   /** @hidden */
   constructor(
     /** Lifecycle condition that prevented the operation. */
@@ -120,14 +142,28 @@ export class FiberError extends Error {
     message = FiberError.messages[code],
     /** Required services unavailable when the awaited fiber settled in {@link FiberState.PENDING}. */
     readonly missing?: readonly string[],
+    /** Additional pending diagnostics such as component name, typo suggestions, and dependency cycle. */
+    details?: FiberError.Details,
   ) {
-    super(missing ? `${message}: missing ${missing.join(', ')}` : message)
+    super(formatFiberErrorMessage(code, message, missing, details))
+    this.component = details?.component
+    this.suggestions = details?.suggestions
+    this.cycle = details?.cycle
   }
 }
 
 /** @experimental */
 export namespace FiberError {
   export type Code = keyof typeof messages
+
+  export interface Details {
+    /** Display name of the pending component (`fiber.name`). */
+    component?: string
+    /** Closest registered service names (within edit distance 2) for each missing service. */
+    suggestions?: Readonly<Dict<readonly string[]>>
+    /** Detected circular dependency chain across blocked components, if any. */
+    cycle?: readonly string[]
+  }
 
   /**
    * Machine-readable error codes and their default messages.
@@ -561,12 +597,19 @@ export class Fiber<T = unknown> implements PromiseLike<T> {
       if (settled.state === FiberState.ACTIVE) {
         return onFulfilled ? onFulfilled(settled.value) : settled.value
       }
-      const reason =
-        settled.state === FiberState.FAILED
-          ? settled.reason
-          : settled.state === FiberState.PENDING
-            ? new FiberError('PENDING', undefined, settled.missing)
-            : new FiberError('DISPOSED')
+      let reason: unknown
+      if (settled.state === FiberState.FAILED) {
+        reason = settled.reason
+      } else if (settled.state === FiberState.PENDING) {
+        const diagnostic = this.ctx[symbols.components].getPendingDiagnostic(this)
+        reason = new FiberError('PENDING', undefined, settled.missing, {
+          component: diagnostic?.name ?? this.name,
+          suggestions: diagnostic?.suggestions,
+          cycle: diagnostic?.cycle,
+        })
+      } else {
+        reason = new FiberError('DISPOSED')
+      }
       if (!onRejected) throw reason
       return onRejected(reason)
     }) as Promise<Awaited<R1 | R2>>

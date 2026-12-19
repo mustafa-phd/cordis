@@ -1,4 +1,4 @@
-import { Context, Fiber, Service, ValidationError } from 'cordis'
+import { Context, Fiber, FiberState, formatPendingDetails, Service, ValidationError } from 'cordis'
 import type {} from '@cordisjs/logger'
 import { FsError } from '@cordisjs/fs'
 import { deepEqual, Dict, omit } from 'cosmokit'
@@ -66,6 +66,29 @@ export interface ConfigIssue {
   message: string
   /** Absent when the issue cannot be located, e.g. in a patch without an outer declaration. */
   location?: SourceLocation
+}
+
+/**
+ * Diagnostic record for a declarative spec currently settled in {@link FiberState.PENDING}.
+ * @experimental
+ */
+export interface PendingSpecDiagnostic {
+  /** Declaration id, if present. */
+  id?: string
+  /** Declared component or module name from `spec.config.name`. */
+  name: string
+  /** The pending `Spec` instance. */
+  spec: Spec
+  /** The underlying pending fiber waiting for missing services. */
+  fiber: Fiber
+  /** Component display name from the pending fiber. */
+  component: string
+  /** Required service tokens currently unavailable. */
+  missing: readonly string[]
+  /** Closest registered service names (within edit distance 2) for missing tokens. */
+  suggestions: Readonly<Dict<readonly string[]>>
+  /** Detected circular dependency chain, if any. */
+  cycle?: readonly string[]
 }
 
 /**
@@ -372,6 +395,8 @@ export class Include implements SpecHost {
   private _seq = 0
   /** `stop()` has begun, and the root group is not reconciled anymore. */
   private _disposed = false
+  /** Whether the initial reconciliation settle check has completed. */
+  private _initialSettled = false
 
   private _rootFiber?: Fiber
   /** Incremented on each update of the root group. */
@@ -594,10 +619,82 @@ export class Include implements SpecHost {
       const errors = results.flatMap((result) =>
         result.status === 'rejected' ? [result.reason] : [],
       )
+      if (!this._initialSettled && !this._disposed) {
+        this._initialSettled = true
+        if (this.config.logger) {
+          this._logPendingSummary()
+        }
+      }
       if (errors.length) {
         throw new AggregateError(errors, `${errors.length} of ${specs.length} specs failed`)
       }
       return
+    }
+  }
+
+  /**
+   * Return diagnostic records for all declarative specs managed by this include
+   * that are currently settled in {@link FiberState.PENDING}.
+   * @experimental
+   */
+  getPendingSpecs(): PendingSpecDiagnostic[] {
+    const result: PendingSpecDiagnostic[] = []
+    for (const spec of this._specs.values()) {
+      if (spec.config.name === GROUP_NAME) continue
+      const snapshot = spec.snapshot
+      if (snapshot?.state !== FiberState.PENDING) continue
+      const outer = spec['_outerFiber'] as Fiber | undefined
+      const fiber =
+        spec.ctx.fiber.state === FiberState.PENDING
+          ? spec.ctx.fiber
+          : outer?.state === FiberState.PENDING
+            ? outer
+            : spec.fiber?.state === FiberState.PENDING
+              ? spec.fiber
+              : undefined
+      if (!fiber) continue
+      const diagnostic = this.ctx[Context.components].getPendingDiagnostic(fiber)
+      if (!diagnostic) continue
+      result.push({
+        id: spec.id,
+        name: spec.config.name,
+        spec,
+        fiber,
+        component: diagnostic.name,
+        missing: diagnostic.missing,
+        suggestions: diagnostic.suggestions,
+        ...(diagnostic.cycle ? { cycle: diagnostic.cycle } : {}),
+      })
+    }
+    return result
+  }
+
+  private _logPendingSummary() {
+    const pending = this.getPendingSpecs()
+    if (!pending.length) return
+    const lines = pending.map((item) => {
+      const parts = [item.name]
+      if (
+        item.component &&
+        item.component !== item.name &&
+        item.component !== 'spec:inner' &&
+        item.component !== 'root' &&
+        item.component !== 'Spec'
+      ) {
+        parts.push(`[${item.component}]`)
+      }
+      if (item.id && item.id !== item.name && item.id !== item.component) {
+        parts.push(`(${item.id})`)
+      }
+      const details = formatPendingDetails(item.missing, item.suggestions, item.cycle)
+      return `  - ${parts.join(' ')}: ${details}`
+    })
+    const message = `${pending.length} component(s) still pending (waiting for missing services):\n${lines.join('\n')}`
+    const logger = this.ctx.get('std:logger')?.('spec')
+    if (logger) {
+      logger.warn(message)
+    } else {
+      warnToConsole(this.ctx, message)
     }
   }
 
