@@ -2,11 +2,10 @@ import { Component, Context, Fiber, Service } from 'cordis'
 import type {} from '@cordisjs/logger'
 import type {} from '@cordisjs/fs'
 import { AsyncLocalStorage } from 'node:async_hooks'
-import { realpathSync } from 'node:fs'
 import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 import { handleError } from './error.ts'
 import {
-  activate, invalidateResolution, locatePackage, ModuleCaches, ModuleLoader, Resolution, resolveRequest, restoreResolutions,
+  activate, canonical, invalidateResolution, isBuiltin, locatePackage, ModuleCaches, ModuleLoader, Resolution, resolveRequest, restoreResolutions, toPath,
 } from './runtime/index.ts'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import z from 'schemastery'
@@ -19,20 +18,30 @@ declare module 'cordis' {
      */
     'std:hmr': Hmr
   }
+
+  interface Events {
+    /**
+     * Dispatched when HMR encounters skipped changes that require a process restart.
+     * Returning `true` indicates that a host or daemon supervisor accepted the restart request.
+     * @experimental
+     * @dispatch bail
+     */
+    'hmr/restart'(skipped: Hmr.Skip[]): boolean | void
+  }
 }
 
 // A specifier that is a URL, e.g. `file:` or `data:`.
 const scheme = /^[a-z][a-z\d+.-]*:/i
 
-// a builtin has no file and no dependencies to follow
-function isBuiltin(url: string) {
-  return url.startsWith('node:')
-}
-
 // A native addon cannot be loaded again in the same process: requiring its
 // file once more returns the library that is already loaded.
 function isNativeAddon(url: string) {
   return url.startsWith('file:') && url.endsWith('.node')
+}
+
+// A WebAssembly module/plugin artifact requires a process restart to reload cleanly.
+function isWasmModule(url: string) {
+  return url.startsWith('file:') && url.endsWith('.wasm')
 }
 
 /**
@@ -140,18 +149,6 @@ function unwrapExports(exports: any) {
   return exports.default ?? exports
 }
 
-function toPath(url: string) {
-  if (url.startsWith('file:')) return fileURLToPath(url)
-}
-
-function canonical(path: string) {
-  try {
-    return realpathSync(path)
-  } catch {
-    return path
-  }
-}
-
 /** Service that watches module files and reconciles changed Cordis components in place through transactional module-cache updates. */
 class Hmr extends Service {
   /** Services required by `Hmr`. */
@@ -198,19 +195,30 @@ class Hmr extends Service {
     this._watch(ctx)
   }
 
+  private _restartReasons(): Set<Hmr.SkipReason> {
+    const policy = this.config.restartOnSkip
+    if (!policy) return new Set()
+    if (policy === true) {
+      return new Set([Hmr.SkipReason.WasmModule, Hmr.SkipReason.HostModule, Hmr.SkipReason.NativeAddon])
+    }
+    return new Set(policy)
+  }
+
   /**
    * Reconcile the changes collected over each debounce window. Skipped
-   * changes are reported, since restarting is up to the host. The files that
-   * concern an aborted unit are retried with the next batch.
+   * changes are reported, and when `restartOnSkip` matches, a restart is
+   * requested via the `hmr/restart` event. The files that concern an aborted
+   * unit are retried with the next batch.
    */
   private _watch(ctx: Context) {
-    const { enabled, files, debounce } = this.config.watch
-    if (!enabled || !files.length) return
-    this.ctx.get('std:logger')?.info('watching %o in %s', files, this.baseDir)
+    const { enabled, files, debounce, wasmFiles = [] } = this.config.watch
+    if (!enabled || (!files.length && !wasmFiles.length)) return
 
     const stashed = new Set<string>()
+    const wasmStashed = new Set<string>()
     const retained = new Set<string>()
     let timer: NodeJS.Timeout | undefined
+    let restarting = false
     ctx.effect(() => () => clearTimeout(timer))
 
     // Batches are flushed one after another, including the handling of their
@@ -218,39 +226,89 @@ class Hmr extends Service {
     let flushing = Promise.resolve()
 
     const flush = async () => {
-      if (!stashed.size) return
-      const files = new Set([...retained, ...stashed])
+      if (restarting || !stashed.size) return
+      const batch = new Set([...retained, ...stashed])
+      const wasmPaths = new Set(wasmStashed)
       retained.clear()
       stashed.clear()
+      wasmStashed.clear()
       try {
-        const result = await this.reconcile(() => files)
-        if (result.skipped.length) {
-          this.ctx.get('std:logger')?.warn([
-            'skipped changes, which apply after a restart:',
-            ...result.skipped.flatMap(({ urls, reason }) => urls.map(url => `- ${this._relative(url)} (${reason})`)),
-          ].join('\n'))
+        const result = await this.reconcile(() => batch)
+        const skipped = [...result.skipped]
+        if (wasmPaths.size) {
+          const seen = new Set(skipped.flatMap(({ urls }) => urls))
+          for (const path of wasmPaths) {
+            const url = pathToFileURL(path).href
+            if (!seen.has(url)) {
+              skipped.push({ urls: [url], reason: Hmr.SkipReason.WasmModule })
+              seen.add(url)
+            }
+          }
+        }
+        if (skipped.length) {
+          const restartReasons = this._restartReasons()
+          const restartable = skipped.filter(({ reason }) => restartReasons.has(reason))
+          const formatSkipped = (items: Hmr.Skip[]) => items.flatMap(({ urls, reason }) => {
+            return urls.map(url => `- ${this._relative(url)} (${reason})`)
+          })
+          if (restartable.length) {
+            const handled = this.ctx.bail('hmr/restart', restartable)
+            if (handled) {
+              restarting = true
+              clearTimeout(timer)
+              this.ctx.get('std:logger')?.info([
+                'restarting process due to skipped changes:',
+                ...formatSkipped(restartable),
+              ].join('\n'))
+              return
+            }
+            this.ctx.get('std:logger')?.warn([
+              'skipped changes require a restart, but no daemon supervisor is active (restart manually or enable daemon mode):',
+              ...formatSkipped(skipped),
+            ].join('\n'))
+          } else {
+            this.ctx.get('std:logger')?.warn([
+              'skipped changes, which apply after a restart:',
+              ...formatSkipped(skipped),
+            ].join('\n'))
+          }
         }
         // An aborted unit has been logged by the transaction itself. The next
         // batch may only repair a module that the unit newly imports, so the
         // files that changed the unit are retained.
         const paths = result.aborted.flatMap(({ urls }) => urls.flatMap(url => toPath(url) ?? []))
-        for (const file of files) {
+        for (const file of batch) {
           if (paths.some(path => covers(file, path))) retained.add(file)
         }
       } catch (error) {
         this.ctx.get('std:logger')?.warn(error)
-        for (const path of files) retained.add(path)
+        for (const path of batch) retained.add(path)
       }
     }
 
-    ctx.std.fs.watch(pathToFileURL(this.baseDir), { filter: files }).on('change', (url) => {
+    const enqueue = (url: URL, isWasmWatch = false) => {
+      if (restarting) return
       const filename = fileURLToPath(url)
       this.ctx.get('std:logger')?.debug('change detected at %C', relative(this.baseDir, filename))
       // module URLs are real paths, while the watcher reports the spelling it was given
-      stashed.add(canonical(filename))
+      const path = canonical(filename)
+      stashed.add(path)
+      if (isWasmWatch && path.endsWith('.wasm')) {
+        wasmStashed.add(path)
+      }
       clearTimeout(timer)
       timer = setTimeout(() => flushing = flushing.then(flush), debounce)
-    })
+    }
+
+    if (files.length) {
+      this.ctx.get('std:logger')?.info('watching %o in %s', files, this.baseDir)
+      ctx.std.fs.watch(pathToFileURL(this.baseDir), { filter: files }).on('change', url => enqueue(url))
+    }
+
+    if (wasmFiles.length) {
+      this.ctx.get('std:logger')?.info('watching wasm outputs %o in %s', wasmFiles, this.baseDir)
+      ctx.std.fs.watch(pathToFileURL(this.baseDir), { filter: wasmFiles }).on('change', url => enqueue(url, true))
+    }
   }
 
   async* [Service.init]() {
@@ -258,10 +316,7 @@ class Hmr extends Service {
     // process.argv[1] is undefined in REPL, node -e, and some packed binaries.
     // It may be a link, such as a bin shim, while module URLs are real paths.
     if (process.argv[1]) {
-      let main = resolve(process.argv[1])
-      try {
-        main = realpathSync(main)
-      } catch {}
+      const main = canonical(resolve(process.argv[1]))
       const mainUrl = pathToFileURL(main).href
       if (this._modules.has(mainUrl)) {
         this.hostModules = await closure([mainUrl], url => this._modules.edges(url))
@@ -558,6 +613,8 @@ class Hmr extends Service {
         result.skipped.push({ urls: [url], reason: Hmr.SkipReason.HostModule })
       } else if (isNativeAddon(url)) {
         result.skipped.push({ urls: [url], reason: Hmr.SkipReason.NativeAddon })
+      } else if (isWasmModule(url)) {
+        result.skipped.push({ urls: [url], reason: Hmr.SkipReason.WasmModule })
       } else {
         changed.add(url)
       }
@@ -772,11 +829,20 @@ namespace Hmr {
     files: string[]
     /** Debounce delay in milliseconds before reconciling detected file changes. */
     debounce: number
+    /** Additional glob patterns relative to `ctx.std.fs.baseUrl` for compiled `.wasm` plugin/crate artifacts (such as `.wasm` files or Cargo output directories). */
+    wasmFiles?: string[]
   }
 
   export interface Config {
     /** File-watching options. */
     watch: WatchConfig
+    /**
+     * Request a process restart when watched changes are skipped.
+     * - `false` (default): only log a warning.
+     * - `true`: request a restart for `SkipReason.WasmModule`, `SkipReason.HostModule`, and `SkipReason.NativeAddon`.
+     * - `SkipReason[]`: request a restart for the specified skip reasons.
+     */
+    restartOnSkip?: boolean | SkipReason[]
   }
 
   /** Configuration schema for `Hmr`. */
@@ -789,7 +855,18 @@ namespace Hmr {
         '!**/.*',
       ]).description('Files to watch, in glob patterns relative to `ctx.std.fs.baseUrl`, as `filter` of `ctx.std.fs.watch()`.'),
       debounce: z.natural().role('ms').default(100).description('Debounce changes before reloading, in milliseconds.'),
+      wasmFiles: z.array(String).role('table').default([]).description('Additional glob patterns relative to `ctx.std.fs.baseUrl` for compiled `.wasm` plugin/crate artifacts (e.g. `.wasm` files or Cargo output directories).'),
     }).description('Watch'),
+    restartOnSkip: z.union([
+      z.boolean(),
+      z.array(z.union([
+        z.const(SkipReason.HostModule),
+        z.const(SkipReason.NativeAddon),
+        z.const(SkipReason.WasmModule),
+        z.const(SkipReason.AmbiguousImport),
+        z.const(SkipReason.AmbiguousExport),
+      ])),
+    ]).default(false).description('Request a process restart when watched changes are skipped (`true` enables `wasm-module`, `host-module`, and `native-addon`).'),
   })
 
   /**
@@ -840,6 +917,8 @@ namespace Hmr {
     HostModule = 'host-module',
     /** The module is a native addon, which a process cannot load again. */
     NativeAddon = 'native-addon',
+    /** The module is a compiled WebAssembly artifact, which requires a process restart to reload. */
+    WasmModule = 'wasm-module',
     /**
      * The imports that resolved to a component module now resolve to different
      * modules, e.g. after only one of two links to a package is retargeted.

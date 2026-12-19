@@ -1,88 +1,54 @@
-// modified from https://github.com/Kaciras/fetch-socks/blob/41cec5a02c36687279ad2628f7c46327f7ff3e2d/index.ts
-
-import type {} from '@cordisjs/http'
-import { lookup } from 'node:dns/promises'
+import type { Http } from '@cordisjs/http'
 import { Component } from 'cordis'
-import { SocksClient, SocksProxy } from 'socks'
-import type { buildConnector } from 'undici'
 
-/** Register SOCKS4/SOCKS5 proxy protocol handlers on `ctx.std.http`. */
+/** Register declarative SOCKS4/SOCKS5 proxy protocol descriptors on `ctx.std.http`. */
 const HttpSocks = Component.define({
   name: 'http-socks',
   inject: ['std:http'],
   apply(ctx) {
     ctx.std.http.proxy(['socks', 'socks4', 'socks4a', 'socks5', 'socks5h'], (url) => {
-      let shouldLookup = false
-      let type: SocksProxy['type']
-
       // From RFC 1928, Section 3: https://tools.ietf.org/html/rfc1928#section-3
       // "The SOCKS service is conventionally located on TCP port 1080"
       const port = parseInt(url.port, 10) || 1080
       const host = url.hostname
 
-      // figure out if we want socks v4 or v5, based on the "protocol" used.
-      // `socks` and `socks5h` select v5; any other scheme throws below.
+      let version: 4 | 5
+      let dns: 'local' | 'remote'
+
+      // `socks4` and `socks5` resolve DNS locally; `socks4a`, `socks`, and `socks5h` delegate DNS to the proxy.
       switch (url.protocol.slice(0, -1)) {
         case 'socks4':
-          shouldLookup = true
-        // eslint-disable-next-line no-fallthrough
+          version = 4
+          dns = 'local'
+          break
         case 'socks4a':
-          type = 4
+          version = 4
+          dns = 'remote'
           break
         case 'socks5':
-          shouldLookup = true
-        // eslint-disable-next-line no-fallthrough
+          version = 5
+          dns = 'local'
+          break
         case 'socks':
         case 'socks5h':
-          type = 5
+          version = 5
+          dns = 'remote'
           break
         default:
           throw new Error('unreachable')
       }
 
-      const proxy: SocksProxy = { host, port, type }
-      if (url.username) proxy.userId = decodeURIComponent(url.username)
-      if (url.password) proxy.password = decodeURIComponent(url.password)
-      return new ctx.std.http.undici.Agent({ connect: createConnect(proxy, shouldLookup) })
-    })
-
-    function resolvePort(protocol: string, port: string) {
-      return port ? Number.parseInt(port) : protocol === 'http:' ? 80 : 443
-    }
-
-    function createConnect(proxy: SocksProxy, shouldLookup: boolean, tlsOpts: buildConnector.BuildOptions = {}): buildConnector.connector {
-      const { timeout = 10e3 } = tlsOpts
-      const connect = ctx.std.http.undici.buildConnector(tlsOpts)
-
-      return async (options, callback) => {
-        let { protocol, hostname, port, httpSocket } = options
-
-        try {
-          if (shouldLookup) {
-            hostname = (await lookup(hostname)).address
-          }
-          const event = await SocksClient.createConnection({
-            command: 'connect',
-            proxy,
-            timeout,
-            destination: {
-              host: hostname,
-              port: resolvePort(protocol, port),
-            },
-            existing_socket: httpSocket,
-          })
-          httpSocket = event.socket
-        } catch (error: any) {
-          return callback(error, null)
-        }
-
-        if (httpSocket && protocol !== 'https:') {
-          return callback(null, httpSocket.setNoDelay())
-        }
-
-        return connect({ ...options, httpSocket }, callback)
+      const descriptor: Http.SocksProxyDescriptor = {
+        type: 'socks',
+        version,
+        host,
+        port,
+        dns,
       }
-    }
+      if (url.username) descriptor.username = decodeURIComponent(url.username)
+      if (url.password) descriptor.password = decodeURIComponent(url.password)
+      return descriptor
+    })
   },
 })
 

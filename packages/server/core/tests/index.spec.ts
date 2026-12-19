@@ -923,7 +923,7 @@ describe('@cordisjs/server', () => {
 
       const closed = new Promise<void>((resolve) => {
         for (const client of route.clients) {
-          client.on('close', resolve)
+          client.addEventListener('close', () => resolve())
         }
       })
       ws.close()
@@ -947,7 +947,9 @@ describe('@cordisjs/server', () => {
       const messages: string[] = []
       ctx.std.server.ws('/ws', async (req, accept) => {
         const ws = await accept()
-        ws.on('message', (data) => messages.push(data.toString()))
+        ws.addEventListener('message', ({ data }) => {
+          messages.push(typeof data === 'string' ? data : new TextDecoder().decode(data))
+        })
       })
       await sleep()
 
@@ -1073,7 +1075,7 @@ describe('@cordisjs/server', () => {
     it('should not write to socket when ws handler returns a Response after calling accept()', async () => {
       ctx.std.server.ws('/ws', async (_req, accept) => {
         const ws = await accept()
-        ws.on('message', (data) => ws.send(data.toString()))
+        ws.addEventListener('message', ({ data }) => ws.send(data))
         return new Response('too late', { status: 400 })
       })
       await sleep()
@@ -1219,6 +1221,85 @@ describe('@cordisjs/server', () => {
       expect(seen).to.have.length(2)
       expect(seen[0]).to.deep.equal({ method: 'get', options: {} })
       expect(seen[1]).to.deep.equal({ method: 'post', options: { kind: 'post-only' } })
+    })
+  })
+
+  describe('Request.accepts() header-only negotiation', () => {
+    beforeEach(async () => {
+      ({ ctx, url } = await setup())
+    })
+
+    it('negotiates media types, quality weights, specificity, wildcards, and extensions', async () => {
+      ctx.std.server.get('/negotiate', async (req, res) => {
+        res.json({
+          all: req.accepts(),
+          jsonOrHtml: req.accepts('json', 'html'),
+          arrayMatch: req.accepts(['text/plain', 'application/json']),
+          png: req.accepts('image/png'),
+        })
+      })
+      await sleep()
+
+      const res1 = await fetch(`${url}/negotiate`, {
+        headers: { accept: 'text/html;q=0.5, application/json;q=0.9, text/*;q=0.8' },
+      })
+      expect(await res1.json()).to.deep.equal({
+        all: ['application/json', 'text/*', 'text/html'],
+        jsonOrHtml: 'json',
+        arrayMatch: 'application/json',
+        png: false,
+      })
+
+      const res2 = await fetch(`${url}/negotiate`, {
+        headers: { accept: 'text/html, application/json;q=0' },
+      })
+      expect(await res2.json()).to.deep.equal({
+        all: ['text/html'],
+        jsonOrHtml: 'html',
+        arrayMatch: false,
+        png: false,
+      })
+    })
+
+    it('defaults to */* and first candidate when Accept header is absent', async () => {
+      ctx.std.server.get('/no-accept', async (req, res) => {
+        req.headers.delete('accept')
+        res.json({
+          all: req.accepts(),
+          first: req.accepts('json', 'html'),
+        })
+      })
+      await sleep()
+
+      const res = await fetch(`${url}/no-accept`)
+      expect(await res.json()).to.deep.equal({
+        all: ['*/*'],
+        first: 'json',
+      })
+    })
+  })
+
+  describe('Route.pattern separation', () => {
+    beforeEach(async () => {
+      ({ ctx, url } = await setup())
+    })
+
+    it('distinguishes portable string route patterns from raw RegExp routes', () => {
+      const scoped = ctx.intercept('std:server', { path: '/api' })
+      const strRoute = scoped.std.server.get('/users/:id', async () => {})
+      const reRoute = scoped.std.server.get(/^\/raw\/(\d+)$/, async () => {})
+
+      expect(strRoute.pattern).to.deep.equal({
+        kind: 'pattern',
+        prefix: '/api',
+        pattern: '/users/:id',
+        fullPattern: '/api/users/:id',
+      })
+      expect(reRoute.pattern.kind).to.equal('regexp')
+      if (reRoute.pattern.kind === 'regexp') {
+        expect(reRoute.pattern.prefix).to.equal('/api')
+        expect(reRoute.pattern.regexp).to.be.instanceOf(RegExp)
+      }
     })
   })
 })

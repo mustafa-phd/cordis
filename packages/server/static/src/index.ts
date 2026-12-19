@@ -50,6 +50,25 @@ function collapseSlashes(path: string) {
   return path.replace(/\/{2,}/g, '/')
 }
 
+// normalizes a mounted route prefix to '' or a single-leading-slash path without trailing slashes
+function normalizeRoutePrefix(prefix: string) {
+  const collapsed = collapseSlashes(prefix).replace(/\/+$/, '')
+  if (!collapsed) return ''
+  return collapsed.startsWith('/') ? collapsed : '/' + collapsed
+}
+
+// builds a root-relative directory redirect Location from a route prefix and an already-encoded relative path
+function buildRedirectLocation(prefix: string, relativePathname: string) {
+  const normalizedPrefix = normalizeRoutePrefix(prefix)
+  const normalizedRelative = collapseSlashes(relativePathname).replace(/^\/+/, '').replace(/\/+$/, '')
+  const raw = normalizedRelative ? `${normalizedPrefix}/${normalizedRelative}/` : `${normalizedPrefix}/`
+  const location = collapseSlashes(raw.replace(/\\/g, '%5C')).replace(/^\/+/, '/')
+  if (!location.startsWith('/') || location.startsWith('//') || location.startsWith('/\\')) {
+    return '/'
+  }
+  return location
+}
+
 // The status of a location that cannot be served. A location that is excluded
 // or that names no readable file has no error.
 function getStatus(error?: FsError): [status: number, statusText: string] {
@@ -175,7 +194,7 @@ const Static = Component.define({
       return result
     }
 
-    ctx.std.server.get('{/*path}', async (req, res, next) => {
+    const route = ctx.std.server.get('{/*path}', async (req, res, next) => {
       const url = locate(req.params.path?.replace(/^\/+/, '') ?? '')
       let status: number, statusText: string
       if (!url) {
@@ -193,10 +212,11 @@ const Static = Component.define({
         if (result instanceof Response) return result
         ;[status, statusText] = getStatus(result)
         if (result?.code === 'IsADirectory' && config.redirect && !req.path.endsWith('/')) {
+          const location = buildRedirectLocation(route.config.path ?? '', url.pathname.slice(root.pathname.length))
           return new Response(null, {
             status: 301,
             statusText: 'Moved Permanently',
-            headers: { Location: req.path + '/' },
+            headers: { Location: location },
           })
         }
       }

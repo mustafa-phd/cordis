@@ -116,10 +116,39 @@ export function applyChanges(options: SpecConfig, changes: Dict, filter?: (key: 
   }
 }
 
-export function detach(data: SpecConfig[], id: string) {
-  const flat = flatten(data).get(id)
+/** Remove `options` and all of its group descendants from `index`. */
+export function unindexSubtree(options: SpecConfig, index: Map<string, FlatEntry>) {
+  if (options?.id && index.get(options.id)?.options === options) {
+    index.delete(options.id)
+  }
+  const list = members(options)
+  if (list) unindexList(list, index)
+}
+
+/** Remove every entry in `list` and its group descendants from `index`. */
+export function unindexList(list: SpecConfig[], index: Map<string, FlatEntry>) {
+  for (const options of list) unindexSubtree(options, index)
+}
+
+/** Add `options` and all of its group descendants into `index`. */
+export function indexSubtree(
+  options: SpecConfig,
+  parent: string | null,
+  position: number,
+  list: SpecConfig[],
+  index: Map<string, FlatEntry>,
+) {
+  if (options?.id) index.set(options.id, { parent, position, options, list })
+  const children = members(options)
+  if (children) flatten(children, options.id ?? null, index)
+}
+
+export function detach(data: SpecConfig[], id: string, index?: Map<string, FlatEntry>) {
+  const flat = (index ?? flatten(data)).get(id)
   if (!flat) return
-  flat.list.splice(flat.list.indexOf(flat.options), 1)
+  const pos = flat.list[flat.position] === flat.options ? flat.position : flat.list.indexOf(flat.options)
+  if (pos !== -1) flat.list.splice(pos, 1)
+  if (index) unindexSubtree(flat.options, index)
   return flat.options
 }
 
@@ -128,14 +157,22 @@ export function detach(data: SpecConfig[], id: string) {
  * at `position`, clamped to the length of the list. Returns `false` when
  * `parent` does not exist or is not a group.
  */
-export function place(data: SpecConfig[], options: SpecConfig, parent: string | null, position: number) {
+export function place(
+  data: SpecConfig[],
+  options: SpecConfig,
+  parent: string | null,
+  position: number,
+  index?: Map<string, FlatEntry>,
+) {
   let list: SpecConfig[] | undefined = data
   if (parent !== null) {
-    const group = flatten(data).get(parent)
+    const group = (index ?? flatten(data)).get(parent)
     list = group && members(group.options)
     if (!list) return false
   }
-  list.splice(Math.min(position, list.length), 0, options)
+  const pos = Math.min(position, list.length)
+  list.splice(pos, 0, options)
+  if (index) indexSubtree(options, parent, pos, list, index)
   return true
 }
 
@@ -150,28 +187,37 @@ export function applyJournal(
   filter: (id: string, key: string | null) => boolean = () => true,
   warn: (format: string, ...args: any[]) => void = () => {},
 ) {
+  const index = flatten(data)
   for (const [id, record] of journal) {
     if (!filter(id, null)) continue
     if (record.kind === 'remove') {
-      detach(data, id)
+      detach(data, id, index)
       continue
     }
-    const flat = flatten(data).get(id)
+    const flat = index.get(id)
     if (!flat) {
       const options = { id } as SpecConfig
       applyChanges(options, record.changes, key => filter(id, key))
       const parent = record.parent ?? null
-      if (!place(data, options, parent, record.position)) {
+      if (!place(data, options, parent, record.position, index)) {
         warn('cannot place entry %C: group %C not found', id, parent)
       }
       continue
     }
+    const oldMembers = members(flat.options)
     applyChanges(flat.options, record.changes, key => filter(id, key))
+    const newMembers = members(flat.options)
+    if (oldMembers !== newMembers) {
+      if (oldMembers) unindexList(oldMembers, index)
+      if (newMembers) flatten(newMembers, flat.options.id ?? null, index)
+    }
     if (record.parent !== undefined && flat.parent !== record.parent) {
-      detach(data, id)
-      if (!place(data, flat.options, record.parent, record.position)) {
+      const oldParent = flat.parent
+      const oldPosition = flat.list[flat.position] === flat.options ? flat.position : flat.list.indexOf(flat.options)
+      detach(data, id, index)
+      if (!place(data, flat.options, record.parent, record.position, index)) {
         warn('cannot transfer entry %C: group %C not found', id, record.parent)
-        place(data, flat.options, flat.parent, flat.position)
+        place(data, flat.options, oldParent, oldPosition === -1 ? flat.position : oldPosition, index)
       }
     }
   }
