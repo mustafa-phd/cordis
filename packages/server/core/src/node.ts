@@ -38,13 +38,26 @@ export interface ServerTransportHandlers {
   onUpgrade(req: Request, upgrade: ServerUpgradeContext): Promise<void>
 }
 
+/** Default maximum time in milliseconds to wait for active HTTP connections to drain before forcefully closing them. */
+export const DEFAULT_CLOSE_TIMEOUT = 10000
+
+/** Strategy for closing open HTTP keep-alive connections during server shutdown. */
+export type ForceCloseConnections = boolean | 'idle'
+
+export interface CloseOptions {
+  /** Strategy for closing open keep-alive connections (`'idle'`, `true`, or `false`). Defaults to `'idle'`. */
+  forceCloseConnections?: ForceCloseConnections
+  /** Maximum time in milliseconds to wait for active connections to drain before forcefully closing them. Defaults to `10000`. */
+  closeTimeout?: number
+}
+
 /**
  * Runtime-neutral HTTP and WebSocket server transport boundary.
  * Implemented with `node:http`/`ws` on Node.js and designed to be swappable with a Rust `ntex` + `tokio` backend.
  */
 export interface ServerTransport {
   listen(options: ListenOptions): Promise<number>
-  close(): Promise<void>
+  close(options?: CloseOptions): Promise<void>
 }
 
 function incomingHeaders(raw: http.IncomingHttpHeaders) {
@@ -241,9 +254,38 @@ export function createNodeServerTransport(handlers: ServerTransportHandlers): Se
     listen(options) {
       return listen(httpServer, options)
     },
-    close() {
+    close(options: CloseOptions = {}) {
+      const forceClose = options.forceCloseConnections ?? 'idle'
+      const closeTimeout = options.closeTimeout ?? DEFAULT_CLOSE_TIMEOUT
+
       return new Promise<void>((resolve, reject) => {
-        httpServer.close((err) => (err ? reject(err) : resolve()))
+        let timer: ReturnType<typeof setTimeout> | undefined
+        const cleanup = () => {
+          if (timer) {
+            clearTimeout(timer)
+            timer = undefined
+          }
+        }
+
+        httpServer.close((err) => {
+          cleanup()
+          if (err) reject(err)
+          else resolve()
+        })
+
+        if (forceClose === true) {
+          httpServer.closeAllConnections()
+        } else if (forceClose === 'idle') {
+          httpServer.closeIdleConnections()
+        }
+
+        if (forceClose !== true && closeTimeout > 0 && Number.isFinite(closeTimeout)) {
+          timer = setTimeout(() => {
+            timer = undefined
+            httpServer.closeAllConnections()
+          }, closeTimeout)
+          timer.unref()
+        }
       })
     },
   }

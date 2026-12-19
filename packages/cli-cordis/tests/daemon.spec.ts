@@ -213,11 +213,16 @@ describe('cli-cordis daemon supervision', () => {
       try {
         await cli.execute('run --no-daemon')
 
-        // daemon.ts registers SIGINT, SIGTERM, and disconnect listeners; none should be added
-        for (const ev of ['SIGINT', 'SIGTERM', 'disconnect'] as const) {
+        // worker/index.ts installs unified SIGINT and SIGTERM handlers in direct mode,
+        // while daemon.ts (which registers `disconnect`) must still be skipped
+        for (const ev of ['SIGINT', 'SIGTERM'] as const) {
           const added = process.listeners(ev).filter((fn) => !beforeListeners.get(ev)!.includes(fn))
-          expect(added).toHaveLength(0)
+          expect(added).toHaveLength(1)
         }
+        const addedDisconnect = process
+          .listeners('disconnect')
+          .filter((fn) => !beforeListeners.get('disconnect')!.includes(fn))
+        expect(addedDisconnect).toHaveLength(0)
         expect(config.daemon.enabled).toBe(true)
       } finally {
         for (const ev of trackedEvents) {

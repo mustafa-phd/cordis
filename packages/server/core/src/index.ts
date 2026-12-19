@@ -5,12 +5,18 @@ import type { ExtractParams } from 'path-to-regexp-typed'
 import z from 'schemastery'
 import { Request, Response } from './body.ts'
 import { DEFAULT_BODY_LIMIT, HttpError } from './error.ts'
-import { createNodeServerTransport, ServerTransport } from './node.ts'
+import {
+  createNodeServerTransport,
+  DEFAULT_CLOSE_TIMEOUT,
+  ForceCloseConnections,
+  ServerTransport,
+} from './node.ts'
 import { CompiledRoute, compileRoute, RoutePattern } from './route.ts'
 import type { ServerWebSocket } from './websocket.ts'
 
 export * from './body.ts'
 export * from './error.ts'
+export { DEFAULT_CLOSE_TIMEOUT, type ForceCloseConnections } from './node.ts'
 export type { RegExpRoutePattern, RoutePattern, StringRoutePattern } from './route.ts'
 export type { ServerWebSocket, ServerWebSocketEventMap } from './websocket.ts'
 
@@ -270,6 +276,7 @@ class Server extends Service<Server.Intercept> {
   })
 
   private _transport: ServerTransport
+  private _closing = false
   /**
    * Registered HTTP routes evaluated in registration order.
    * @experimental
@@ -301,6 +308,12 @@ class Server extends Service<Server.Intercept> {
             .get('std:logger')?.('server:response')
             .debug('%C %s %s %s', req.method, req.url, status, statusText)
         })
+        if (this._closing && (this.config.return503OnClosing ?? true)) {
+          res.status = 503
+          res.statusText = 'Service Unavailable'
+          res.headers.set('connection', 'close')
+          return
+        }
         try {
           if (isEncoded(req.path)) {
             await this.ctx.cascade(this, 'server/request', req, res, async () => {})
@@ -318,6 +331,16 @@ class Server extends Service<Server.Intercept> {
         }
       },
       onUpgrade: async (req, upgrade) => {
+        if (this._closing && (this.config.return503OnClosing ?? true)) {
+          await upgrade.respond(
+            new globalThis.Response(null, {
+              status: 503,
+              statusText: 'Service Unavailable',
+              headers: { connection: 'close' },
+            }),
+          )
+          return
+        }
         if (!isEncoded(req.path)) {
           await upgrade.respond(new globalThis.Response(null, { status: 400 }))
           return
@@ -476,13 +499,28 @@ class Server extends Service<Server.Intercept> {
     }
   }
 
+  /** Whether the server is currently shutting down. */
+  get closing() {
+    return this._closing
+  }
+
   async *[Service.init]() {
+    this._closing = false
     this.host = this.config.host
     this.port = await this._transport.listen(this.config)
-    yield () => this._transport.close()
+    yield () => {
+      this._closing = true
+      return this._transport.close({
+        forceCloseConnections: this.config.forceCloseConnections,
+        closeTimeout: this.config.closeTimeout,
+      })
+    }
     const address = `http://${formatHost(this.host)}:${this.port}`
     this.ctx.get('std:logger')?.info('server listening at %C', address)
-    yield () => this.ctx.get('std:logger')?.info(`server closing at %C`, address)
+    yield () => {
+      this._closing = true
+      this.ctx.get('std:logger')?.info(`server closing at %C`, address)
+    }
   }
 
   /** The public URL of the routes in this context, with the path prefix of its intercepts. */
@@ -546,6 +584,17 @@ namespace Server {
     publicUrl?: string
     /** Maximum incoming request body size in bytes. Set to `0` or `Infinity` to disable the limit. Defaults to `1048576` (1 MiB). */
     bodyLimit?: number
+    /**
+     * Strategy for closing open HTTP keep-alive connections when the server shuts down.
+     * - `'idle'` (default): close idle keep-alive connections immediately while letting in-flight requests finish.
+     * - `true`: forcefully close all connections immediately.
+     * - `false`: wait for connections to close naturally until `closeTimeout` elapses.
+     */
+    forceCloseConnections?: ForceCloseConnections
+    /** Reject new HTTP requests and WebSocket upgrades arriving while the server is closing with `503 Service Unavailable` and `Connection: close`. Defaults to `true`. */
+    return503OnClosing?: boolean
+    /** Maximum time in milliseconds to wait for active connections to drain before forcefully closing them. Set to `0` or `Infinity` to disable forced escalation. Defaults to `10000`. */
+    closeTimeout?: number
   }
 
   /** Configuration schema for the `Server` service. */
@@ -575,6 +624,25 @@ namespace Server {
       .default(DEFAULT_BODY_LIMIT)
       .description(
         'The maximum incoming request body size in bytes. Set to `0` or `Infinity` to disable the limit.',
+      ),
+    forceCloseConnections: z
+      .union([z.const('idle'), z.boolean()])
+      .default('idle')
+      .description(
+        'Strategy for closing open HTTP keep-alive connections when the server shuts down (`"idle"`, `true`, or `false`).',
+      ),
+    return503OnClosing: z
+      .boolean()
+      .default(true)
+      .description(
+        'Reject new HTTP requests and WebSocket upgrades arriving while the server is closing with `503 Service Unavailable` and `Connection: close`.',
+      ),
+    closeTimeout: z
+      .number()
+      .min(0)
+      .default(DEFAULT_CLOSE_TIMEOUT)
+      .description(
+        'The maximum time in milliseconds to wait for active connections to drain before forcefully closing them. Set to `0` or `Infinity` to disable forced escalation.',
       ),
   })
 }

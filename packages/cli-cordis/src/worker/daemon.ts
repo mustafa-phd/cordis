@@ -1,9 +1,9 @@
-import { Component } from 'cordis'
+import { Component, Context } from 'cordis'
 
 declare module 'cordis' {
   interface Events {
     /**
-     * Dispatched before the daemon worker exits in response to a termination signal, restart request, or parent IPC disconnect.
+     * Dispatched before the worker exits in response to a termination signal, restart request, or parent IPC disconnect.
      * @experimental
      * @dispatch emitAsync
      */
@@ -27,60 +27,81 @@ export interface DaemonConfig {
   heartbeatInterval?: number
   /** Timeout in milliseconds before an unresponsive worker is killed. */
   heartbeatTimeout?: number
-  /** Maximum time in milliseconds to wait for `exit` listeners before forcing exit. */
+  /** Maximum time in milliseconds to wait for `exit` listeners and fiber disposal before forcing exit. */
   exitTimeout?: number
 }
+
+export interface ShutdownController {
+  readonly exiting: boolean
+  shutdown(signal: NodeJS.Signals, reason: string, code?: number): void
+}
+
+export const shutdownKey = Symbol('cli-cordis.shutdown')
 
 // errors raised by writing to an IPC channel whose peer has gone
 const closedErrors = ['EPIPE', 'ECONNRESET', 'ERR_IPC_CHANNEL_CLOSED']
 
-export default Component.define({
-  name: 'daemon',
-  *apply(ctx, config: DaemonConfig = {}) {
-    let exiting = false
+// `process.send` is undefined when the worker is not forked with an IPC channel
+export function sendIpc(ctx: Context, message: any) {
+  // A callback receives write errors that would otherwise be emitted on `process`.
+  // `process.connected` may still be true when the peer has already closed.
+  process.send?.(message, (error: any) => {
+    if (!error || closedErrors.includes(error.code)) return
+    ctx.get('std:logger')?.warn(error)
+  })
+}
 
-    // `process.send` is undefined when the worker is not forked with an IPC channel
-    function send(message: any) {
-      // A callback receives write errors that would otherwise be emitted on `process`.
-      // `process.connected` may still be true when the peer has already closed.
-      process.send?.(message, (error: any) => {
-        if (!error || closedErrors.includes(error.code)) return
-        ctx.get('std:logger')?.warn(error)
-      })
-    }
+export function createShutdown(ctx: Context, exitTimeout = 10000): ShutdownController {
+  let exiting = false
 
-    function exit(signal: NodeJS.Signals, reason: string, code?: number) {
+  return {
+    get exiting() {
+      return exiting
+    },
+    shutdown(signal: NodeJS.Signals, reason: string, code?: number) {
       if (exiting) return
       exiting = true
       if (code !== undefined) process.exitCode = code
-      // an `exit` listener that never settles must not keep the worker alive
-      setTimeout(() => process.exit(code ?? 1), config.exitTimeout ?? 10000).unref()
-      ctx.get('std:logger')?.info(reason)
-      ctx
-        .emitAsync('exit', signal)
-        .catch((error) => ctx.get('std:logger')?.warn(error))
-        .finally(() => process.exit(code))
-    }
+      // an `exit` listener or fiber disposer that never settles must not keep the worker alive
+      const timer = setTimeout(() => process.exit(code ?? 1), exitTimeout)
+      timer.unref()
+      const logger = ctx.get('std:logger')
+      logger?.info(reason)
+      ;(async () => {
+        try {
+          await ctx.emitAsync('exit', signal)
+        } catch (error) {
+          logger?.warn(error)
+        }
+        try {
+          await ctx.fiber.dispose()
+        } catch (error) {
+          logger?.warn(error)
+        }
+        clearTimeout(timer)
+        process.exit(code ?? 0)
+      })()
+    },
+  }
+}
+
+export default Component.define({
+  name: 'daemon',
+  *apply(ctx, config: DaemonConfig = {}) {
+    const controller: ShutdownController =
+      (ctx as any)[shutdownKey] ?? createShutdown(ctx, config.exitTimeout)
 
     function restart(reason = 'restart requested') {
       // Never exit with code 51 without an active supervisor IPC channel.
       if (!process.send || !process.connected) return false
-      if (exiting) return true
-      exit('SIGTERM', reason, 51)
+      if (controller.exiting) return true
+      controller.shutdown('SIGTERM', reason, 51)
       return true
-    }
-
-    function handleSignal(signal: NodeJS.Signals) {
-      process.stderr.write('\x1b[2K\r')
-      // the parent process must not restart a worker that is exiting on request,
-      // regardless of the exit code produced by the cleanup
-      send({ type: 'exit' })
-      exit(signal, `terminated by ${signal}`)
     }
 
     // the parent process has exited, so no one supervises or restarts this worker
     function handleDisconnect() {
-      exit('SIGHUP', 'parent process disconnected')
+      controller.shutdown('SIGHUP', 'parent process disconnected')
     }
 
     ctx.on('daemon/restart', (reason) => restart(reason))
@@ -92,10 +113,6 @@ export default Component.define({
       return restart(detail)
     })
 
-    process.on('SIGINT', handleSignal)
-    yield () => process.off('SIGINT', handleSignal)
-    process.on('SIGTERM', handleSignal)
-    yield () => process.off('SIGTERM', handleSignal)
     process.on('disconnect', handleDisconnect)
     yield () => process.off('disconnect', handleDisconnect)
 
@@ -106,10 +123,10 @@ export default Component.define({
       return
     }
 
-    send({ type: 'start', body: config })
+    sendIpc(ctx, { type: 'start', body: config })
     if (config.heartbeatInterval) {
       const timer = setInterval(() => {
-        send({ type: 'heartbeat' })
+        sendIpc(ctx, { type: 'heartbeat' })
       }, config.heartbeatInterval)
       yield () => clearInterval(timer)
     }
