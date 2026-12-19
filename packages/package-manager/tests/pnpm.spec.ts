@@ -1,7 +1,7 @@
 import { mkdirSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { readPnpmIsolatedState } from '../src/readers/pnpm.ts'
+import { readPnpmHoistedState, readPnpmIsolatedState } from '../src/readers/pnpm.ts'
 import { createDepPathToFilename } from '../src/readers/pnpm-path.ts'
 import { diffState } from '../src/state.ts'
 import { createProject } from './utils.ts'
@@ -260,5 +260,78 @@ describe('pnpm isolated', () => {
     // since pnpm 11.28.5, locations that escape to the same name are told apart
     const toFilename = createDepPathToFilename('11.28.5')
     expect(toFilename('foo@https://example.com/a#b.tgz', 120)).not.to.equal(toFilename('foo@https://example.com/a+b.tgz', 120))
+  })
+})
+
+describe('pnpm hoisted', () => {
+  it('resolves scoped, nested, and linked packages while preserving importer link overwrite precedence', async () => {
+    const dir = createProject({
+      'node_modules/@scope/alpha/package.json': { name: '@scope/alpha', version: '1.0.0' },
+      'node_modules/@scope/alpha/node_modules/nested/package.json': { name: 'nested', version: '2.0.0' },
+      'packages/override/package.json': { name: '@local/override-pkg', version: '0.1.0' },
+      'packages/app-dep/package.json': { name: '@local/app-dep', version: '0.2.0' },
+      'node_modules/.modules.yaml': JSON.stringify({
+        hoistedLocations: {
+          '@scope/alpha@1.0.0': ['node_modules/@scope/alpha'],
+          'nested@2.0.0': ['node_modules/@scope/alpha/node_modules/nested'],
+          'shared@1.0.0': ['node_modules/shared'],
+        },
+      }),
+      'node_modules/.pnpm/lock.yaml': JSON.stringify({
+        packages: {
+          '@scope/alpha@1.0.0': { resolution: { integrity: 'sha512-alpha' } },
+          'nested@2.0.0': { resolution: { integrity: 'sha512-nested' } },
+          'shared@1.0.0': { resolution: { integrity: 'sha512-shared' } },
+        },
+        importers: {
+          '.': {
+            dependencies: {
+              shared: { version: 'link:packages/override' },
+            },
+          },
+          'packages/app': {
+            devDependencies: {
+              dep: 'link:../app-dep',
+            },
+          },
+        },
+      }),
+    })
+    mkdirSync(join(dir, 'packages/app/node_modules'), { recursive: true })
+    symlinkSync(join(dir, 'packages/override'), join(dir, 'node_modules/shared'), 'junction')
+    symlinkSync(join(dir, 'packages/app-dep'), join(dir, 'packages/app/node_modules/dep'), 'junction')
+
+    const state = await readPnpmHoistedState(dir)
+    const realRoot = realpathSync(dir)
+
+    expect([...state.entries()]).to.deep.equal([
+      ['node_modules/@scope/alpha', {
+        name: '@scope/alpha',
+        version: '1.0.0',
+        resolution: '@scope/alpha@1.0.0 {"integrity":"sha512-alpha"}',
+        local: false,
+        realpath: join(realRoot, 'node_modules/@scope/alpha'),
+      }],
+      ['node_modules/@scope/alpha/node_modules/nested', {
+        name: 'nested',
+        version: '2.0.0',
+        resolution: 'nested@2.0.0 {"integrity":"sha512-nested"}',
+        local: false,
+        realpath: join(realRoot, 'node_modules/@scope/alpha/node_modules/nested'),
+      }],
+      // Importer link: entry overwrites the hoistedLocations entry at 'node_modules/shared'
+      ['node_modules/shared', {
+        name: '@local/override-pkg',
+        resolution: 'link:packages/override',
+        local: true,
+        realpath: join(realRoot, 'packages/override'),
+      }],
+      ['packages/app/node_modules/dep', {
+        name: '@local/app-dep',
+        resolution: 'link:../app-dep',
+        local: true,
+        realpath: join(realRoot, 'packages/app-dep'),
+      }],
+    ])
   })
 })
