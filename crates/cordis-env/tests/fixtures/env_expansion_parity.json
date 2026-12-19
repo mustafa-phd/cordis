@@ -1,0 +1,48 @@
+[
+  {
+    "name": "priority cascade with mode",
+    "files": {
+      ".env": "A=base\nB=base\nC=base\nD=base\n",
+      ".env.local": "B=local\nC=local\nD=local\n",
+      ".env.staging": "C=staging\nD=staging\n",
+      ".env.staging.local": "D=staging-local\n"
+    },
+    "processEnv": {
+      "NODE_ENV": "staging"
+    },
+    "expected": {
+      "NODE_ENV": "staging",
+      "A": "base",
+      "B": "local",
+      "C": "staging",
+      "D": "staging-local"
+    }
+  },
+  {
+    "name": "empty process env precedence",
+    "files": {
+      ".env": "EMPTY_OVERRIDE=from-file\nKEPT=from-file\n"
+    },
+    "processEnv": {
+      "EMPTY_OVERRIDE": ""
+    },
+    "expected": {
+      "EMPTY_OVERRIDE": "",
+      "KEPT": "from-file"
+    }
+  },
+  {
+    "name": "variable expansion and defaults",
+    "files": {
+      ".env": "Z_HOST=localhost\nPORT=8080\nA_URL=http://${Z_HOST}:${PORT}/api\nFALLBACK=${UNSET_VAR:-default-val}\nESCAPED=\\$LITERAL\n"
+    },
+    "processEnv": {},
+    "expected": {
+      "Z_HOST": "localhost",
+      "PORT": "8080",
+      "A_URL": "http://localhost:8080/api",
+      "FALLBACK": "default-val",
+      "ESCAPED": "$LITERAL"
+    }
+  }
+]

@@ -1,0 +1,266 @@
+#![cfg(not(target_arch = "wasm32"))]
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use cordis_timer::{CancellationScope, Scheduled, TimerConfig, TimerError, TimerService};
+
+async fn advance(ms: u64) {
+    tokio::time::advance(Duration::from_millis(ms)).await;
+    tokio::task::yield_now().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn timeout_callback_fires_once_and_can_be_disposed() {
+    let scope = CancellationScope::new();
+    let timer = TimerService::new(scope);
+
+    let count = Arc::new(AtomicUsize::new(0));
+    let c = Arc::clone(&count);
+    timer.timeout_cb(Duration::from_millis(1000), move || {
+        c.fetch_add(1, Ordering::SeqCst);
+    });
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+    advance(1000).await;
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    advance(1000).await;
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+
+    // Disposed before firing
+    let count2 = Arc::new(AtomicUsize::new(0));
+    let c2 = Arc::clone(&count2);
+    let handle = timer.timeout_cb(Duration::from_millis(1000), move || {
+        c2.fetch_add(1, Ordering::SeqCst);
+    });
+    handle.dispose();
+    advance(2000).await;
+    assert_eq!(count2.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn timeout_future_resolves_or_rejects_on_scope_dispose() {
+    let scope = CancellationScope::new();
+    let timer = TimerService::new(scope.clone());
+
+    let done = Arc::new(AtomicUsize::new(0));
+    let d = Arc::clone(&done);
+    let t = timer.clone();
+    tokio::spawn(async move {
+        if t.timeout(Duration::from_millis(1000)).await.is_ok() {
+            d.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    tokio::task::yield_now().await;
+    advance(500).await;
+    assert_eq!(done.load(Ordering::SeqCst), 0);
+    advance(500).await;
+    assert_eq!(done.load(Ordering::SeqCst), 1);
+
+    // Disposed before firing rejects with TimerError::Disposed
+    let child = scope.child();
+    let child_timer = TimerService::new(child.clone());
+    let fut = tokio::spawn(async move { child_timer.timeout(Duration::from_millis(1000)).await });
+    tokio::task::yield_now().await;
+    child.dispose();
+    let res = fut.await.unwrap();
+    assert_eq!(res, Err(TimerError::Disposed));
+}
+
+#[tokio::test(start_paused = true)]
+async fn interval_callback_repeats_until_disposed() {
+    let scope = CancellationScope::new();
+    let timer = TimerService::new(scope);
+
+    let count = Arc::new(AtomicUsize::new(0));
+    let c = Arc::clone(&count);
+    let handle = timer.interval_cb(Duration::from_millis(1000), move || {
+        c.fetch_add(1, Ordering::SeqCst);
+    });
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+    advance(1000).await;
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    advance(1000).await;
+    assert_eq!(count.load(Ordering::SeqCst), 2);
+    handle.dispose();
+    advance(2000).await;
+    assert_eq!(count.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn interval_stream_concurrent_reads_return_throw_and_dispose() {
+    let scope = CancellationScope::new();
+    let timer = TimerService::new(scope.clone());
+
+    // Concurrent reads served in FIFO order
+    let stream = timer.interval(Duration::from_millis(1000));
+    let s1 = stream.clone();
+    let s2 = stream.clone();
+    let first = tokio::spawn(async move { s1.next().await });
+    let second = tokio::spawn(async move { s2.next().await });
+    tokio::task::yield_now().await;
+
+    advance(1000).await;
+    assert_eq!(first.await.unwrap(), Ok(Some(())));
+    assert!(!second.is_finished());
+
+    advance(1000).await;
+    assert_eq!(second.await.unwrap(), Ok(Some(())));
+    stream.return_stream();
+    assert_eq!(stream.next().await, Ok(None));
+
+    // Return with concurrent reads
+    let stream2 = timer.interval(Duration::from_millis(1000));
+    let mut handles = Vec::new();
+    for _ in 0..3 {
+        let s = stream2.clone();
+        handles.push(tokio::spawn(async move { s.next().await }));
+    }
+    tokio::task::yield_now().await;
+    stream2.return_stream();
+    for h in handles {
+        assert_eq!(h.await.unwrap(), Ok(None));
+    }
+
+    // Throw with concurrent reads
+    let stream3 = timer.interval(Duration::from_millis(1000));
+    let mut handles = Vec::new();
+    for _ in 0..3 {
+        let s = stream3.clone();
+        handles.push(tokio::spawn(async move { s.next().await }));
+    }
+    tokio::task::yield_now().await;
+    stream3.throw_stream("boom");
+    for h in handles {
+        assert_eq!(h.await.unwrap(), Err(TimerError::Thrown("boom".into())));
+    }
+    assert_eq!(stream3.next().await, Err(TimerError::Thrown("boom".into())));
+
+    // Context dispose with concurrent reads
+    let child = scope.child();
+    let child_timer = TimerService::new(child.clone());
+    let stream4 = child_timer.interval(Duration::from_millis(1000));
+    let mut handles = Vec::new();
+    for _ in 0..3 {
+        let s = stream4.clone();
+        handles.push(tokio::spawn(async move { s.next().await }));
+    }
+    tokio::task::yield_now().await;
+    child.dispose();
+    for h in handles {
+        assert_eq!(h.await.unwrap(), Err(TimerError::Disposed));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn throttle_trailing_no_trailing_dispose_and_reentrant() {
+    let scope = CancellationScope::new();
+    let timer = TimerService::new(scope.clone());
+
+    // Basic trailing throttle
+    let count = Arc::new(AtomicUsize::new(0));
+    let c = Arc::clone(&count);
+    let throttled = timer.throttle(Duration::from_millis(1000), false, move |()| {
+        c.fetch_add(1, Ordering::SeqCst);
+    });
+    throttled.call(());
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    advance(600).await;
+    throttled.call(());
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    advance(600).await;
+    throttled.call(());
+    assert_eq!(count.load(Ordering::SeqCst), 2);
+    advance(2000).await;
+    assert_eq!(count.load(Ordering::SeqCst), 3);
+
+    // No-trailing mode
+    let count_nt = Arc::new(AtomicUsize::new(0));
+    let c_nt = Arc::clone(&count_nt);
+    let throttled_nt = timer.throttle(Duration::from_millis(1000), true, move |()| {
+        c_nt.fetch_add(1, Ordering::SeqCst);
+    });
+    throttled_nt.call(());
+    assert_eq!(count_nt.load(Ordering::SeqCst), 1);
+    advance(500).await;
+    throttled_nt.call(());
+    assert_eq!(count_nt.load(Ordering::SeqCst), 1);
+    advance(2000).await;
+    assert_eq!(count_nt.load(Ordering::SeqCst), 1);
+    throttled_nt.call(());
+    assert_eq!(count_nt.load(Ordering::SeqCst), 2);
+
+    // Context dispose with re-entrant callback
+    let child = scope.child();
+    let child_timer = TimerService::new(child.clone());
+    let reentrant_count = Arc::new(AtomicUsize::new(0));
+    let rc = Arc::clone(&reentrant_count);
+    let holder: Arc<Mutex<Option<Scheduled<()>>>> = Arc::new(Mutex::new(None));
+    let holder_cb = Arc::clone(&holder);
+    let reentrant = child_timer.throttle(Duration::from_millis(1000), false, move |()| {
+        rc.fetch_add(1, Ordering::SeqCst);
+        if let Some(s) = holder_cb.lock().unwrap().as_ref().cloned() {
+            s.call(());
+        }
+    });
+    *holder.lock().unwrap() = Some(reentrant.clone());
+
+    reentrant.call(());
+    assert_eq!(reentrant_count.load(Ordering::SeqCst), 1);
+    child.dispose();
+    advance(2000).await;
+    // The re-entrantly scheduled trailing timer must have been cancelled on dispose.
+    assert_eq!(reentrant_count.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn debounce_delays_and_cancels_on_dispose() {
+    let scope = CancellationScope::new();
+    let timer = TimerService::new(scope.clone());
+
+    let count = Arc::new(AtomicUsize::new(0));
+    let c = Arc::clone(&count);
+    let debounced = timer.debounce(Duration::from_millis(1000), move |()| {
+        c.fetch_add(1, Ordering::SeqCst);
+    });
+    debounced.call(());
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+    advance(400).await;
+    debounced.call(());
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+    advance(400).await;
+    debounced.call(());
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+    advance(1000).await;
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+
+    // Disposed debounce ignores calls
+    debounced.dispose();
+    debounced.call(());
+    advance(2000).await;
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+
+    // Scope disposal cancels pending debounce
+    let child = scope.child();
+    let child_timer = TimerService::new(child.clone());
+    let count2 = Arc::new(AtomicUsize::new(0));
+    let c2 = Arc::clone(&count2);
+    let debounced2 = child_timer.debounce(Duration::from_millis(1000), move |()| {
+        c2.fetch_add(1, Ordering::SeqCst);
+    });
+    debounced2.call(());
+    child.dispose();
+    advance(2000).await;
+    assert_eq!(count2.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn timer_config_postcard_round_trip() {
+    let cfg = TimerConfig {
+        delay_ms: 500,
+        no_trailing: true,
+    };
+    let bytes = cfg.to_postcard().unwrap();
+    let back = TimerConfig::from_postcard(&bytes).unwrap();
+    assert_eq!(back, cfg);
+}

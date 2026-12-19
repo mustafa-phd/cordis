@@ -1,0 +1,74 @@
+[
+  {
+    "name": "",
+    "c16": 6,
+    "c256": 20,
+    "color1": "\u001b[36m\u001b[0m",
+    "color2": "\u001b[38;5;20;1m\u001b[0m",
+    "color0": ""
+  },
+  {
+    "name": "app",
+    "c16": 6,
+    "c256": 57,
+    "color1": "\u001b[36mapp\u001b[0m",
+    "color2": "\u001b[38;5;57;1mapp\u001b[0m",
+    "color0": "app"
+  },
+  {
+    "name": "root",
+    "c16": 6,
+    "c256": 41,
+    "color1": "\u001b[36mroot\u001b[0m",
+    "color2": "\u001b[38;5;41;1mroot\u001b[0m",
+    "color0": "root"
+  },
+  {
+    "name": "cordis",
+    "c16": 3,
+    "c256": 134,
+    "color1": "\u001b[33mcordis\u001b[0m",
+    "color2": "\u001b[38;5;134;1mcordis\u001b[0m",
+    "color0": "cordis"
+  },
+  {
+    "name": "foo:driver",
+    "c16": 3,
+    "c256": 33,
+    "color1": "\u001b[33mfoo:driver\u001b[0m",
+    "color2": "\u001b[38;5;33;1mfoo:driver\u001b[0m",
+    "color0": "foo:driver"
+  },
+  {
+    "name": "server:request",
+    "c16": 5,
+    "c256": 197,
+    "color1": "\u001b[35mserver:request\u001b[0m",
+    "color2": "\u001b[38;5;197;1mserver:request\u001b[0m",
+    "color0": "server:request"
+  },
+  {
+    "name": "logger",
+    "c16": 5,
+    "c256": 164,
+    "color1": "\u001b[35mlogger\u001b[0m",
+    "color2": "\u001b[38;5;164;1mlogger\u001b[0m",
+    "color0": "logger"
+  },
+  {
+    "name": "very-long-logger-name-that-overflows-i32-wrapping-math-1234567890",
+    "c16": 6,
+    "c256": 202,
+    "color1": "\u001b[36mvery-long-logger-name-that-overflows-i32-wrapping-math-1234567890\u001b[0m",
+    "color2": "\u001b[38;5;202;1mvery-long-logger-name-that-overflows-i32-wrapping-math-1234567890\u001b[0m",
+    "color0": "very-long-logger-name-that-overflows-i32-wrapping-math-1234567890"
+  },
+  {
+    "name": "日本語",
+    "c16": 3,
+    "c256": 80,
+    "color1": "\u001b[33m日本語\u001b[0m",
+    "color2": "\u001b[38;5;80;1m日本語\u001b[0m",
+    "color0": "日本語"
+  }
+]
