@@ -5,12 +5,66 @@ import type { buildConnector, Dispatcher, WebSocketInit as UndiciWebSocketInit }
 import type { Http } from './index.ts'
 
 /**
+ * Registration scope identifying which `Http.proxy()` registration and scheme produced a proxy descriptor.
+ */
+export interface HttpProxyScope {
+  registrationId: number
+  scheme: string
+}
+
+/**
  * Runtime-neutral HTTP and WebSocket client transport boundary.
  * Implemented with `undici` on Node.js and designed to be swappable with a Rust `ntex` + `tokio` backend.
  */
 export interface HttpTransport {
-  fetch(url: URL, init: Http.FetchInit): Promise<Response>
-  websocket(url: URL, init: Http.WebSocketInit): WebSocket
+  fetch(url: URL, init: Http.FetchInit, proxyScope?: HttpProxyScope): Promise<Response>
+  websocket(url: URL, init: Http.WebSocketInit, proxyScope?: HttpProxyScope): WebSocket
+  evictProxy?(registrationId: number, scheme?: string): void
+  close?(): void
+}
+
+export interface NodeHttpTransportOptions {
+  maxProxyDispatchers?: number
+  undici?: UndiciModule
+}
+
+const PROXY_DISPATCHER_CACHE_LIMIT = 64
+
+interface ProxyCacheEntry {
+  registrationId?: number
+  scheme?: string
+  dispatcher: Dispatcher
+}
+
+function closeDispatcher(dispatcher: Dispatcher | undefined) {
+  if (typeof dispatcher?.close !== 'function') return
+  try {
+    Promise.resolve(dispatcher.close()).catch(() => {})
+  } catch {}
+}
+
+function getProxyCacheKey(proxy: Http.ProxyDescriptor, proxyScope?: HttpProxyScope): string {
+  const prefix = proxyScope ? `${proxyScope.registrationId}:${proxyScope.scheme}:` : ''
+  if (proxy.type === 'http') {
+    let href = (proxy as Http.HttpProxyDescriptor).url
+    try {
+      href = new URL(href).href
+    } catch {}
+    return `${prefix}http:${href}`
+  }
+  if (proxy.type === 'socks') {
+    const socks = proxy as Http.SocksProxyDescriptor
+    return `${prefix}socks:${JSON.stringify([
+      socks.version,
+      socks.host.toLowerCase(),
+      socks.port,
+      socks.dns,
+      socks.username ?? null,
+      socks.password ?? null,
+      socks.timeout ?? null,
+    ])}`
+  }
+  return `${prefix}custom:${JSON.stringify(proxy)}`
 }
 
 type UndiciModule = typeof import('undici')
@@ -349,33 +403,90 @@ function createDispatcher(undici: UndiciModule, proxy: Http.ProxyDescriptor): Di
   throw new Error(`Unsupported proxy type: ${proxy.type}`)
 }
 
-export function createNodeHttpTransport(): HttpTransport {
+export function createNodeHttpTransport(options?: NodeHttpTransportOptions): HttpTransport {
+  const maxCacheSize = options?.maxProxyDispatchers ?? PROXY_DISPATCHER_CACHE_LIMIT
+  const proxyCache = new Map<string, ProxyCacheEntry>()
+
+  const resolveUndici = (required: boolean): UndiciModule | null => {
+    if (options?.undici) return options.undici
+    return required ? requireUndici() : loadUndici()
+  }
+
+  const evictOverflow = () => {
+    while (proxyCache.size > maxCacheSize) {
+      const oldestKey = proxyCache.keys().next().value
+      if (oldestKey === undefined) break
+      const oldest = proxyCache.get(oldestKey)!
+      proxyCache.delete(oldestKey)
+      closeDispatcher(oldest.dispatcher)
+    }
+  }
+
+  const getDispatcher = (undici: UndiciModule, proxy: Http.ProxyDescriptor, proxyScope?: HttpProxyScope): Dispatcher => {
+    const key = getProxyCacheKey(proxy, proxyScope)
+    const cached = proxyCache.get(key)
+    if (cached) {
+      proxyCache.delete(key)
+      proxyCache.set(key, cached)
+      return cached.dispatcher
+    }
+    const dispatcher = createDispatcher(undici, proxy)
+    if (maxCacheSize > 0) {
+      proxyCache.set(key, {
+        registrationId: proxyScope?.registrationId,
+        scheme: proxyScope?.scheme,
+        dispatcher,
+      })
+      evictOverflow()
+    }
+    return dispatcher
+  }
+
   return {
-    async fetch(url, init) {
+    async fetch(url, init, proxyScope) {
       const { proxy, ...rest } = init
-      const undici = proxy ? requireUndici() : loadUndici()
+      if (!proxy && !options?.undici) {
+        return globalThis.fetch(url, rest)
+      }
+      const undici = resolveUndici(Boolean(proxy))
       if (!undici) {
         return globalThis.fetch(url, rest)
       }
       const undiciInit: any = { ...rest }
       if (proxy) {
-        undiciInit.dispatcher = createDispatcher(undici, proxy)
+        undiciInit.dispatcher = getDispatcher(undici, proxy, proxyScope)
       }
       return undici.fetch(url, undiciInit) as unknown as Promise<Response>
     },
 
-    websocket(url, init) {
+    websocket(url, init, proxyScope) {
       const { proxy, headers, protocols } = init
       const hasHeaders = headers !== undefined && [...new Headers(headers)].length > 0
-      const undici = proxy || hasHeaders ? requireUndici() : loadUndici()
+      const undici = resolveUndici(Boolean(proxy || hasHeaders))
       if (!undici) {
         return new globalThis.WebSocket(url, protocols)
       }
       const undiciInit: UndiciWebSocketInit = {}
       if (headers !== undefined) undiciInit.headers = headers as any
       if (protocols !== undefined) undiciInit.protocols = protocols
-      if (proxy) undiciInit.dispatcher = createDispatcher(undici, proxy)
+      if (proxy) undiciInit.dispatcher = getDispatcher(undici, proxy, proxyScope)
       return new undici.WebSocket(url, undiciInit) as unknown as WebSocket
+    },
+
+    evictProxy(registrationId, scheme) {
+      for (const [key, entry] of proxyCache) {
+        if (entry.registrationId !== registrationId) continue
+        if (scheme !== undefined && entry.scheme !== scheme) continue
+        proxyCache.delete(key)
+        closeDispatcher(entry.dispatcher)
+      }
+    },
+
+    close() {
+      for (const [key, entry] of proxyCache) {
+        proxyCache.delete(key)
+        closeDispatcher(entry.dispatcher)
+      }
     },
   }
 }
