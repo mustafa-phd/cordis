@@ -1,4 +1,16 @@
-import { chmod, lstat, mkdir, readFile, readlink, realpath, rename, rm, stat, symlink, writeFile } from 'node:fs/promises'
+import {
+  chmod,
+  lstat,
+  mkdir,
+  readFile,
+  readlink,
+  realpath,
+  rename,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
 
 interface Snapshot {
@@ -46,7 +58,7 @@ export class FileBackup {
       }
       let target = path
       if (file.link !== undefined) {
-        if (await readlink(path).catch(() => undefined) !== file.link) {
+        if ((await readlink(path).catch(() => undefined)) !== file.link) {
           await rm(path, { force: true })
           await symlink(file.link, path)
         }

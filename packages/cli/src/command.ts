@@ -14,8 +14,10 @@ export interface CommandAlias {
   args?: any[]
 }
 
-export type CommandAction<A extends any[] = any[], O extends {} = {}> =
-  | ((argv: Argv<A, O>, ...args: A) => string | void | Promise<string | void>)
+export type CommandAction<A extends any[] = any[], O extends {} = {}> = (
+  argv: Argv<A, O>,
+  ...args: A
+) => string | void | Promise<string | void>
 
 export interface OptionConfig<T extends TypeInit = TypeInit> {
   type?: T
@@ -41,55 +43,60 @@ export interface Argv<A extends any[] = any[], O extends {} = {}> {
   command: Command<A, O>
 }
 
-export type TakeUntil<S extends string, D extends string, O extends string = ''> =
-  | S extends `${infer C}${infer S}`
-  ? C extends D ? [O, S, C] : TakeUntil<S, D, `${O}${C}`>
+export type TakeUntil<
+  S extends string,
+  D extends string,
+  O extends string = '',
+> = S extends `${infer C}${infer S}`
+  ? C extends D
+    ? [O, S, C]
+    : TakeUntil<S, D, `${O}${C}`>
   : [O, S]
 
 export type ParseParamType<S extends string, D extends string, T> =
-  | TakeUntil<S, ':' | D> extends [string, infer S extends string, infer C]
-  ? | C extends ':'
-    ? | TakeUntil<S, D> extends [infer K extends keyof Types, infer S extends string, D]
-      ? [Types[K], S]
-      : [] // use [] instead of never
-    : C extends D
-    ? [T, S]
+  TakeUntil<S, ':' | D> extends [string, infer S extends string, infer C]
+    ? C extends ':'
+      ? TakeUntil<S, D> extends [infer K extends keyof Types, infer S extends string, D]
+        ? [Types[K], S]
+        : [] // use [] instead of never
+      : C extends D
+        ? [T, S]
+        : []
     : []
-  : []
 
 export type ParseOptionType<S extends string, D extends string, T> =
-  | ParseParamType<S, D, T> extends [infer T, string]
-  ? S extends `..${string}` ? T[] : T
-  : never
+  ParseParamType<S, D, T> extends [infer T, string] ? (S extends `..${string}` ? T[] : T) : never
 
-export type ParseOption<S extends string, T, K extends string = never> =
-  | S extends `${infer C}${infer S}`
-  ? | C extends ' ' | ',' | '-'
+export type ParseOption<
+  S extends string,
+  T,
+  K extends string = never,
+> = S extends `${infer C}${infer S}`
+  ? C extends ' ' | ',' | '-'
     ? ParseOption<S, T, K>
     : C extends '<'
-    ? { [P in K]: ParseOptionType<S, '>', T> }
-    : C extends '['
-    ? { [P in K]?: ParseOptionType<S, ']', T> }
-    : TakeUntil<S, ' ' | ',', C> extends [infer P extends string, infer R extends string, any?]
-    ? ParseOption<R, T, K | camelize<P>>
-    : never
+      ? { [P in K]: ParseOptionType<S, '>', T> }
+      : C extends '['
+        ? { [P in K]?: ParseOptionType<S, ']', T> }
+        : TakeUntil<S, ' ' | ',', C> extends [infer P extends string, infer R extends string, any?]
+          ? ParseOption<R, T, K | camelize<P>>
+          : never
   : { [P in K]?: boolean }
 
-export type ParseArgument<S extends string, A extends any[] = []> =
-  | S extends `${infer C}${infer S}`
-  ? | C extends '<'
-    ? | ParseParamType<S, '>', string> extends [infer T, infer R extends string]
-      ? | S extends `..${string}`
+export type ParseArgument<S extends string, A extends any[] = []> = S extends `${infer C}${infer S}`
+  ? C extends '<'
+    ? ParseParamType<S, '>', string> extends [infer T, infer R extends string]
+      ? S extends `..${string}`
         ? [...A, ...T[]]
         : ParseArgument<R, [...A, T]>
       : never
     : C extends '['
-    ? | ParseParamType<S, ']', string> extends [infer T, infer R extends string]
-      ? | S extends `..${string}`
-        ? [...A, ...T[]]
-        : ParseArgument<R, [...A, T?]>
-      : never
-    : ParseArgument<S, A>
+      ? ParseParamType<S, ']', string> extends [infer T, infer R extends string]
+        ? S extends `..${string}`
+          ? [...A, ...T[]]
+          : ParseArgument<R, [...A, T?]>
+        : never
+      : ParseArgument<S, A>
   : A
 
 /** Error thrown when command resolution or argument/option parsing fails. */
@@ -129,29 +136,33 @@ export class Command<A extends any[] = any[], O extends {} = {}> {
       property: 'ctx',
     })
     this.description = desc
-    this.dispose = ctx.effect(function* (this: Command) {
-      const commands = ctx.std.cli['_commands']
-      commands.add(this)
-      yield () => commands.delete(this)
-      this._aliases[name] = {}
-      ctx.std.cli['_aliases'][name] = this
-      yield () => {
-        for (const name in this._aliases) {
-          delete ctx.std.cli['_aliases'][name]
+    this.dispose = ctx.effect(
+      function* (this: Command) {
+        const commands = ctx.std.cli['_commands']
+        commands.add(this)
+        yield () => commands.delete(this)
+        this._aliases[name] = {}
+        ctx.std.cli['_aliases'][name] = this
+        yield () => {
+          for (const name in this._aliases) {
+            delete ctx.std.cli['_aliases'][name]
+          }
         }
-      }
-    }.bind(this))
+      }.bind(this),
+    )
   }
 
   /** Register an alias for this command with optional preset arguments and options. */
   alias(name: string, alias: CommandAlias) {
-    return this.ctx.effect(function* (this: Command) {
-      this._aliases[name] = alias
-      yield () => delete this._aliases[name]
-      if (name.startsWith('.')) return
-      this.ctx.std.cli['_aliases'][name] = this
-      yield () => delete this.ctx.std.cli['_aliases'][name]
-    }.bind(this))
+    return this.ctx.effect(
+      function* (this: Command) {
+        this._aliases[name] = alias
+        yield () => delete this._aliases[name]
+        if (name.startsWith('.')) return
+        this.ctx.std.cli['_aliases'][name] = this
+        yield () => delete this.ctx.std.cli['_aliases'][name]
+      }.bind(this),
+    )
   }
 
   /**
@@ -170,7 +181,7 @@ export class Command<A extends any[] = any[], O extends {} = {}> {
   ): Command<A, O & ParseOption<S, ResolveTypeInit<T>>>
 
   option(source: string, ...args: [OptionConfig?] | [string, OptionConfig?]) {
-    const description = typeof args[0] === 'string' ? args.shift() as string : ''
+    const description = typeof args[0] === 'string' ? (args.shift() as string) : ''
     const { type, ...rest } = (args[0] || {}) as OptionConfig
     let def = source.trimStart()
     let cap: RegExpExecArray | null
@@ -200,22 +211,24 @@ export class Command<A extends any[] = any[], O extends {} = {}> {
       description,
       param,
     }
-    const conflicts = names.filter(name => this._optionDict[name])
+    const conflicts = names.filter((name) => this._optionDict[name])
     if (conflicts.length) {
       throw new TypeError(`duplicate option: ${conflicts.join(', ')}`)
     }
-    this.ctx.effect(function* (this: Command) {
-      this._optionList.add(option)
-      yield () => this._optionList.delete(option)
-      for (const name of names) {
-        this._optionDict[name] = option
-      }
-      yield () => {
+    this.ctx.effect(
+      function* (this: Command) {
+        this._optionList.add(option)
+        yield () => this._optionList.delete(option)
         for (const name of names) {
-          delete this._optionDict[name]
+          this._optionDict[name] = option
         }
-      }
-    }.bind(this))
+        yield () => {
+          for (const name of names) {
+            delete this._optionDict[name]
+          }
+        }
+      }.bind(this),
+    )
     return this
   }
 
@@ -230,9 +243,13 @@ export class Command<A extends any[] = any[], O extends {} = {}> {
     const _options: Dict = Object.create(null)
 
     const isParam = (content: string, quotes?: [string, string]) => {
-      return content[0] !== '-'
-        || Boolean(quotes)
-        || (+content) * 0 === 0 && this.config.unknownNegative !== 'option' && !this._optionDict[content.slice(1)]
+      return (
+        content[0] !== '-' ||
+        Boolean(quotes) ||
+        (+content * 0 === 0 &&
+          this.config.unknownNegative !== 'option' &&
+          !this._optionDict[content.slice(1)])
+      )
     }
 
     while (!input.isEmpty()) {
@@ -290,9 +307,9 @@ export class Command<A extends any[] = any[], O extends {} = {}> {
             quotes = token.quotes
           }
         } else if (
-          i > 1
-          && name.startsWith('no-')
-          && (option = this._optionDict[camelize(name.slice(3))])
+          i > 1 &&
+          name.startsWith('no-') &&
+          (option = this._optionDict[camelize(name.slice(3))])
         ) {
           // explicit set undefined to skip default
           _options[option.source] = undefined
@@ -316,7 +333,7 @@ export class Command<A extends any[] = any[], O extends {} = {}> {
         if (option) {
           const value = option.param ? option.param.parse(_content) : true
           if (option.param?.variadic) {
-            (_options[option.source] ??= []).push(value)
+            ;(_options[option.source] ??= []).push(value)
           } else {
             _options[option.source] = value
           }
@@ -329,10 +346,12 @@ export class Command<A extends any[] = any[], O extends {} = {}> {
     }
 
     // check argument count
-    const requiredArgs = this._arguments.filter(arg => arg.required)
+    const requiredArgs = this._arguments.filter((arg) => arg.required)
     if (args.length < requiredArgs.length) {
       const extra = requiredArgs.slice(args.length)
-      throw new CliSyntaxError(`missing arguments: ${extra.map(arg => `"${arg.name}"`).join(', ')}`)
+      throw new CliSyntaxError(
+        `missing arguments: ${extra.map((arg) => `"${arg.name}"`).join(', ')}`,
+      )
     }
 
     // assign option values with default
@@ -351,7 +370,9 @@ export class Command<A extends any[] = any[], O extends {} = {}> {
       }
     }
     if (missing.length) {
-      throw new CliSyntaxError(`missing options: ${missing.map(source => `"${source}"`).join(', ')}`)
+      throw new CliSyntaxError(
+        `missing options: ${missing.map((source) => `"${source}"`).join(', ')}`,
+      )
     }
 
     return { args, options, command: this }

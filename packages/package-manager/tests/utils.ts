@@ -22,7 +22,10 @@ export function createDir() {
 }
 
 /** Create a project with the files, or write them into an existing one. JSON files are given as values. */
-export function createProject(files: Record<string, unknown>, dir = join(temp, `project-${++counter}`)) {
+export function createProject(
+  files: Record<string, unknown>,
+  dir = join(temp, `project-${++counter}`),
+) {
   for (const [name, content] of Object.entries(files)) {
     mkdirSync(dirname(join(dir, name)), { recursive: true })
     writeFileSync(join(dir, name), typeof content === 'string' ? content : JSON.stringify(content))

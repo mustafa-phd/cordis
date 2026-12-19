@@ -9,7 +9,11 @@ conformance('MemoryFs', {
     await ctx.use(MemoryFs)
     return new URL('memory://conformance/')
   },
-  capabilities: { exclusive: true, atomic: true, conditional: { stat: true, read: true, write: true, atomicWrite: true } },
+  capabilities: {
+    exclusive: true,
+    atomic: true,
+    conditional: { stat: true, read: true, write: true, atomicWrite: true },
+  },
 })
 
 // A provider that declares only `exclusive` and versions by `stat()`, on
@@ -23,7 +27,11 @@ conformance('MemoryFs with composed operations', {
     await ctx.use(PlainFs)
     return new URL('memory://conformance/')
   },
-  capabilities: { exclusive: true, atomic: true, conditional: { stat: true, read: true, write: true, atomicWrite: true } },
+  capabilities: {
+    exclusive: true,
+    atomic: true,
+    conditional: { stat: true, read: true, write: true, atomicWrite: true },
+  },
 })
 
 // A provider whose `stat()` reports no version, on which `@cordisjs/fs`
@@ -32,7 +40,11 @@ conformance('MemoryFs with composed operations', {
 let instance: MemoryFs
 
 class ReadWriteVersionedFs extends MemoryFs {
-  readonly capabilities: FsProvider.Capabilities = { range: 'signed', exclusive: true, conditional: { read: true, write: true } }
+  readonly capabilities: FsProvider.Capabilities = {
+    range: 'signed',
+    exclusive: true,
+    conditional: { read: true, write: true },
+  }
 }
 
 conformance('MemoryFs with conditional reads and writes alone', {
@@ -47,7 +59,10 @@ conformance('MemoryFs with conditional reads and writes alone', {
 })
 
 async function rejects(promise: Promise<unknown>, code: FsError.Code) {
-  const error = await promise.then(() => undefined, error => error)
+  const error = await promise.then(
+    () => undefined,
+    (error) => error,
+  )
   expect(error).to.be.instanceOf(FsError)
   expect(error.code).to.equal(code)
   return error as FsError
@@ -88,10 +103,14 @@ describe('MemoryFs', () => {
   }
 
   it('checks exclusive atomic creation when the write commits', async () => {
-    const ctx = await setup({ 'src': 'winner' })
+    const ctx = await setup({ src: 'winner' })
     const dest = ctx.std.fs.file('memory:///dest')
     let controller!: ReadableStreamDefaultController<Uint8Array>
-    const body = new ReadableStream<Uint8Array>({ start(c) { controller = c } })
+    const body = new ReadableStream<Uint8Array>({
+      start(c) {
+        controller = c
+      },
+    })
     const options = { atomic: true, exclusive: true }
     const pending = dest.write(body, options)
     controller.enqueue(new Uint8Array([1]))
@@ -107,7 +126,11 @@ describe('MemoryFs', () => {
     const file = ctx.std.fs.file('memory:///a.txt')
     const { version } = await ctx.std.fs.stat(file.url)
     let controller!: ReadableStreamDefaultController<Uint8Array>
-    const body = new ReadableStream<Uint8Array>({ start(c) { controller = c } })
+    const body = new ReadableStream<Uint8Array>({
+      start(c) {
+        controller = c
+      },
+    })
     const pending = file.write(body, { atomic: true, ifMatch: version })
     controller.enqueue(new TextEncoder().encode('first'))
     const result = await file.write('second', { atomic: true, ifMatch: version })
@@ -135,7 +158,12 @@ describe('MemoryFs', () => {
 
     it('takes absolute keys of any scheme for a mount at the empty string', async () => {
       const ctx = await context()
-      await settle(ctx.use(MemoryFs, { mount: '', files: { 'https://app/a.txt': 'foo', 'file:///b.txt': 'bar' } }))
+      await settle(
+        ctx.use(MemoryFs, {
+          mount: '',
+          files: { 'https://app/a.txt': 'foo', 'file:///b.txt': 'bar' },
+        }),
+      )
       expect(await ctx.std.fs.file('https://app/a.txt').text()).to.equal('foo')
       expect(await ctx.std.fs.file('file:///b.txt').text()).to.equal('bar')
     })
@@ -156,21 +184,23 @@ describe('MemoryFs', () => {
     it('creates the initial entries and their parent directories', async () => {
       const ctx = await setup({
         'a/b.txt': 'foo',
-        'dir': {
+        dir: {
           'c.txt': 'bar',
           'nested/d.bin': new Uint8Array([1, 2, 3]),
-          'empty': {},
+          empty: {},
         },
       })
       expect(await ctx.std.fs.file('a/b.txt').text()).to.equal('foo')
       expect(await ctx.std.fs.file('dir/c.txt').text()).to.equal('bar')
-      expect(await ctx.std.fs.file('dir/nested/d.bin').bytes()).to.deep.equal(new Uint8Array([1, 2, 3]))
+      expect(await ctx.std.fs.file('dir/nested/d.bin').bytes()).to.deep.equal(
+        new Uint8Array([1, 2, 3]),
+      )
       await ctx.std.fs.remove('dir/empty/')
     })
 
     it('rejects a file below another file', async () => {
       const ctx = await context()
-      expect(await start(ctx, { files: { 'a': 'foo', 'a/b': 'bar' } })).to.equal(FiberState.FAILED)
+      expect(await start(ctx, { files: { a: 'foo', 'a/b': 'bar' } })).to.equal(FiberState.FAILED)
     })
   })
 
@@ -201,7 +231,12 @@ describe('MemoryFs', () => {
           controller.error(error)
         },
       })
-      expect(await ctx.std.fs.file('a.txt').write(body).catch(error => error)).to.equal(error)
+      expect(
+        await ctx.std.fs
+          .file('a.txt')
+          .write(body)
+          .catch((error) => error),
+      ).to.equal(error)
       expect(await ctx.std.fs.file('a.txt').text()).to.equal('foo')
     })
 
@@ -209,13 +244,16 @@ describe('MemoryFs', () => {
       const ctx = await setup()
       const chunk = new Uint8Array(1)
       const values = [...'ABC']
-      const body = new ReadableStream<Uint8Array>({
-        pull(controller) {
-          if (!values.length) return controller.close()
-          chunk[0] = values.shift()!.charCodeAt(0)
-          controller.enqueue(chunk)
+      const body = new ReadableStream<Uint8Array>(
+        {
+          pull(controller) {
+            if (!values.length) return controller.close()
+            chunk[0] = values.shift()!.charCodeAt(0)
+            controller.enqueue(chunk)
+          },
         },
-      }, { highWaterMark: 0 })
+        { highWaterMark: 0 },
+      )
       await ctx.std.fs.file('a.txt').write(body)
       expect(await ctx.std.fs.file('a.txt').text()).to.equal('ABC')
     })
@@ -225,13 +263,13 @@ describe('MemoryFs', () => {
       let resume!: () => void
       const body = new ReadableStream<Uint8Array>({
         async pull(controller) {
-          await new Promise<void>(resolve => resume = resolve)
+          await new Promise<void>((resolve) => (resume = resolve))
           controller.enqueue(new TextEncoder().encode('foo'))
           controller.close()
         },
       })
       const write = ctx.std.fs.file('dir/a.txt').write(body)
-      await new Promise(resolve => setTimeout(resolve))
+      await new Promise((resolve) => setTimeout(resolve))
       await ctx.std.fs.remove('dir')
       resume()
       await rejects(write, 'NotFound')
@@ -277,9 +315,12 @@ describe('MemoryFs', () => {
         ctx.std.fs.copy('a.txt', 'c.txt', { exclusive: true }),
         ctx.std.fs.copy('b.txt', 'c.txt', { exclusive: true }),
       ])
-      const created = results.findIndex(result => result.status === 'fulfilled')
-      expect(results.filter(result => result.status === 'fulfilled')).to.have.length(1)
-      expect((results[1 - created] as PromiseRejectedResult).reason).to.have.property('code', 'AlreadyExists')
+      const created = results.findIndex((result) => result.status === 'fulfilled')
+      expect(results.filter((result) => result.status === 'fulfilled')).to.have.length(1)
+      expect((results[1 - created] as PromiseRejectedResult).reason).to.have.property(
+        'code',
+        'AlreadyExists',
+      )
       expect(await ctx.std.fs.file('c.txt').text()).to.equal(['foo', 'bar'][created])
     })
 
@@ -292,7 +333,12 @@ describe('MemoryFs', () => {
         }
       }
       const ctx = await context()
-      await settle(ctx.use(RecordingFs, { mount: 'memory://one/', files: { 'src/a.txt': 'foo', 'src/sub/b.txt': 'bar' } }))
+      await settle(
+        ctx.use(RecordingFs, {
+          mount: 'memory://one/',
+          files: { 'src/a.txt': 'foo', 'src/sub/b.txt': 'bar' },
+        }),
+      )
       await settle(ctx.use(RecordingFs, { mount: 'memory://two/' }))
 
       await ctx.std.fs.copy('memory://one/src', 'memory://two/dest', { recursive: true })
@@ -320,14 +366,18 @@ describe('MemoryFs', () => {
     it('rejects a location without a hierarchical path', async () => {
       const ctx = await setup({ 'a/b': 'foo' })
       await rejects(ctx.std.fs.file('memory:a').text(), 'InvalidPath')
-      expect(() => ctx.std.fs.watch('memory:a')).to.throw(FsError).with.property('code', 'InvalidPath')
+      expect(() => ctx.std.fs.watch('memory:a'))
+        .to.throw(FsError)
+        .with.property('code', 'InvalidPath')
     })
   })
 
   describe('watch', () => {
     function watch(ctx: Context, path: string, options?: WatchOptions) {
       const seen: string[] = []
-      ctx.std.fs.watch(path, options).on('change', (url) => { seen.push(url.href) })
+      ctx.std.fs.watch(path, options).on('change', (url) => {
+        seen.push(url.href)
+      })
       return seen
     }
 
@@ -362,7 +412,11 @@ describe('MemoryFs', () => {
       const seen = watch(ctx, '.')
       const names = ['a#b?c%d.txt', 'a ', ' a', 'a\tb', 'a\nb', 'a\\b']
       for (const name of names) await ctx.std.fs.file([name]).write(name)
-      expect(seen).to.deep.equal(['a%23b%3Fc%25d.txt', 'a%20', '%20a', 'a%09b', 'a%0Ab', 'a%5Cb'].map(name => `memory:///${name}`))
+      expect(seen).to.deep.equal(
+        ['a%23b%3Fc%25d.txt', 'a%20', '%20a', 'a%09b', 'a%0Ab', 'a%5Cb'].map(
+          (name) => `memory:///${name}`,
+        ),
+      )
       for (const [index, url] of seen.entries()) {
         expect(await ctx.std.fs.file(new URL(url)).text()).to.equal(names[index])
       }
@@ -380,7 +434,11 @@ describe('MemoryFs', () => {
       await ctx.std.fs.file('dir/lib/a.txt').write('')
       await ctx.std.fs.file('dir/src/a.txt').write('')
       expect(seen).to.deep.equal(['memory:///dir/src/a.txt'])
-      expect(tested).to.deep.include.members([['lib', true], ['src', true], ['src/a.txt', false]])
+      expect(tested).to.deep.include.members([
+        ['lib', true],
+        ['src', true],
+        ['src/a.txt', false],
+      ])
     })
 
     it('selects the files by glob patterns', async () => {
@@ -403,8 +461,10 @@ describe('MemoryFs', () => {
       const ctx = await setup()
       const watcher = ctx.std.fs.watch('a.txt')
       const seen: string[] = []
-      watcher.on('change', (url) => { seen.push(url.href) })
-      await new Promise<void>(resolve => watcher.on('ready', resolve))
+      watcher.on('change', (url) => {
+        seen.push(url.href)
+      })
+      await new Promise<void>((resolve) => watcher.on('ready', resolve))
       await watcher.dispose()
       await ctx.std.fs.file('a.txt').write('')
       expect(seen).to.deep.equal([])

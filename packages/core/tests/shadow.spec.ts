@@ -194,7 +194,10 @@ describe('Traceable caller', () => {
     const first = Symbol('first')
     const second = Symbol('second')
     class Probe extends Service {
-      constructor(ctx: Context, public tag: string) {
+      constructor(
+        ctx: Context,
+        public tag: string,
+      ) {
         super(ctx, 'foo')
       }
 

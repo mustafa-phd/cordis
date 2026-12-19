@@ -12,9 +12,6 @@
     "allowImportingTsExtensions": true,
     "strict": true,
     "noImplicitAny": false,
-    "types": [
-      "node",
-      "@cordisjs/unyaml/types",
-    ],
-  },
+    "types": ["node", "@cordisjs/unyaml/types"]
+  }
 }

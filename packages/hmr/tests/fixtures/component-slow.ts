@@ -18,7 +18,7 @@ export function apply(ctx: Context) {
   ctx.on('hmr-test/get-slow', () => version)
   ctx.effect(() => async () => {
     stats.slowDisposeStartedAt = Date.now()
-    await new Promise(resolve => setTimeout(resolve, 300))
+    await new Promise((resolve) => setTimeout(resolve, 300))
     stats.slowHeld = false
     stats.slowReleasedAt = Date.now()
   })

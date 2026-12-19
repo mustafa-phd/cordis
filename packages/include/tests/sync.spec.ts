@@ -9,12 +9,16 @@ const readonly = new Set<string>()
 
 class ReadOnlyFs extends MemoryFs {
   async access(url: URL, mode: AccessMode) {
-    if (readonly.has(url.href)) throw new FsError('PermissionDenied', url, `permission denied: ${url.href}`)
+    if (readonly.has(url.href)) {
+      throw new FsError('PermissionDenied', url, `permission denied: ${url.href}`)
+    }
     return super.access(url, mode)
   }
 
   async write(url: URL, body: ReadableStream<Uint8Array>, options: WriteOptions) {
-    if (readonly.has(url.href)) throw new FsError('PermissionDenied', url, `permission denied: ${url.href}`)
+    if (readonly.has(url.href)) {
+      throw new FsError('PermissionDenied', url, `permission denied: ${url.href}`)
+    }
     return super.write(url, body, options)
   }
 }
@@ -27,8 +31,19 @@ describe('Include sync', () => {
   afterEach(() => readonly.clear())
 
   /** An outer file with one nested include `inc` over `inner`. */
-  async function nest(name: string, inner: string, innerText: string, patches: PatchOptions[], Provider?: typeof MemoryFs) {
-    const app = await setup(name, [include('inc', `./${inner}`, patches)], {}, { files: { [inner]: innerText }, Provider })
+  async function nest(
+    name: string,
+    inner: string,
+    innerText: string,
+    patches: PatchOptions[],
+    Provider?: typeof MemoryFs,
+  ) {
+    const app = await setup(
+      name,
+      [include('inc', `./${inner}`, patches)],
+      {},
+      { files: { [inner]: innerText }, Provider },
+    )
     const inc = () => app.nested('inc')
     const settle = async () => {
       await inc().refresh()
@@ -106,7 +121,10 @@ describe('Include sync', () => {
   // fires: whichever side gets to the include first, both edits survive.
   for (const order of ['refresh first', 'update first'] as const) {
     it(`merges a watcher-driven file edit racing a runtime edit (${order})`, async () => {
-      const app = await setup(`tmp-sync-race-${order.replace(' ', '-')}.yml`, [component('a', 1), component('b', 1)])
+      const app = await setup(`tmp-sync-race-${order.replace(' ', '-')}.yml`, [
+        component('a', 1),
+        component('b', 1),
+      ])
 
       await app.write(dump([component('a', 1), component('b', 2)]))
       const tasks: Promise<unknown>[] = []
@@ -160,7 +178,7 @@ describe('Include sync', () => {
     await app.write('- {\n')
     app.update('a', { config: { tag: 'a', value: 2 } })
     await app.include().refresh()
-    expect(app.logs('warn').some(line => line.includes('failed to parse'))).toBe(true)
+    expect(app.logs('warn').some((line) => line.includes('failed to parse'))).toBe(true)
     expect(await app.text()).toBe('- {\n')
     expect(app.config('a').value).toBe(2)
 
@@ -176,7 +194,9 @@ describe('Include sync', () => {
   it('routes changes to patch-owned keys into the outer declaration', async () => {
     const inner = 'tmp-sync-inner-patch.yml'
     const innerText = dump([component('a', 1)])
-    const app = await nest('tmp-sync-outer-patch.yml', inner, innerText, [{ id: 'a', disabled: true }])
+    const app = await nest('tmp-sync-outer-patch.yml', inner, innerText, [
+      { id: 'a', disabled: true },
+    ])
     expect(app.config('a')).toBeUndefined()
 
     app.inc().update('a', { disabled: false })
@@ -191,17 +211,33 @@ describe('Include sync', () => {
 
   describe('entries inserted and overridden by patches', () => {
     const config = (value: number) => ({ tag: 'x', value })
-    const scenarios: { name: string; patches: PatchOptions[]; expected: PatchOptions[]; initial: number }[] = [
+    const scenarios: {
+      name: string
+      patches: PatchOptions[]
+      expected: PatchOptions[]
+      initial: number
+    }[] = [
       {
         name: 'last override',
         patches: [{ insert: [component('x', 1)] }, { id: 'x', config: config(2) }],
-        expected: [{ insert: [component('x', 1, { disabled: false })] }, { id: 'x', config: config(3) }],
+        expected: [
+          { insert: [component('x', 1, { disabled: false })] },
+          { id: 'x', config: config(3) },
+        ],
         initial: 2,
       },
       {
         name: 'multiple overrides',
-        patches: [{ insert: [component('x', 1)] }, { id: 'x', config: config(0) }, { id: 'x', config: config(2) }],
-        expected: [{ insert: [component('x', 1, { disabled: false })] }, { id: 'x', config: config(0) }, { id: 'x', config: config(3) }],
+        patches: [
+          { insert: [component('x', 1)] },
+          { id: 'x', config: config(0) },
+          { id: 'x', config: config(2) },
+        ],
+        expected: [
+          { insert: [component('x', 1, { disabled: false })] },
+          { id: 'x', config: config(0) },
+          { id: 'x', config: config(3) },
+        ],
         initial: 2,
       },
       {
@@ -213,13 +249,24 @@ describe('Include sync', () => {
       {
         name: 'skipped override before insertion',
         patches: [{ id: 'x', config: config(2) }, { insert: [component('x', 1)] }],
-        expected: [{ id: 'x', config: config(2) }, { insert: [component('x', 3, { disabled: false })] }],
+        expected: [
+          { id: 'x', config: config(2) },
+          { insert: [component('x', 3, { disabled: false })] },
+        ],
         initial: 1,
       },
       {
         name: 'skipped name mismatch',
-        patches: [{ insert: [component('x', 1)] }, { id: 'x', config: config(2) }, { id: 'x', name: 'wrong-component', config: config(9) }],
-        expected: [{ insert: [component('x', 1, { disabled: false })] }, { id: 'x', config: config(3) }, { id: 'x', name: 'wrong-component', config: config(9) }],
+        patches: [
+          { insert: [component('x', 1)] },
+          { id: 'x', config: config(2) },
+          { id: 'x', name: 'wrong-component', config: config(9) },
+        ],
+        expected: [
+          { insert: [component('x', 1, { disabled: false })] },
+          { id: 'x', config: config(3) },
+          { id: 'x', name: 'wrong-component', config: config(9) },
+        ],
         initial: 2,
       },
     ]
@@ -246,7 +293,13 @@ describe('Include sync', () => {
   it('keeps patches accepted during a write that changes patches', async () => {
     const inner = 'tmp-sync-inner-rebase.yml'
     const patch = { id: 'a', config: { tag: 'a', value: 1 } }
-    const app = await nest('tmp-sync-outer-rebase.yml', inner, dump([component('a', 0), component('b', 0)]), [patch], GatedFs)
+    const app = await nest(
+      'tmp-sync-outer-rebase.yml',
+      inner,
+      dump([component('a', 0), component('b', 0)]),
+      [patch],
+      GatedFs,
+    )
     expect(app.config('a').value).toBe(1)
 
     const { open, entered } = holdRenames()
@@ -255,7 +308,9 @@ describe('Include sync', () => {
       app.inc().update('a', { config: { tag: 'a', value: 2 }, disabled: false })
       await entered
       // meanwhile the outer declaration adds a patch, which is accepted at once
-      app.update('inc', { config: { path: `./${inner}`, patches: raw([patch, { id: 'b', disabled: true }]) } })
+      app.update('inc', {
+        config: { path: `./${inner}`, patches: raw([patch, { id: 'b', disabled: true }]) },
+      })
       await vi.waitFor(() => expect(app.config('b')).toBeUndefined())
     } finally {
       open()
@@ -265,21 +320,34 @@ describe('Include sync', () => {
     expect(app.config('a').value).toBe(2)
     expect(app.config('b')).toBeUndefined()
     const [entry] = await app.read()
-    expect(entry.config.patches).toEqual(raw([{ id: 'a', config: { tag: 'a', value: 2 } }, { id: 'b', disabled: true }]))
+    expect(entry.config.patches).toEqual(
+      raw([
+        { id: 'a', config: { tag: 'a', value: 2 } },
+        { id: 'b', disabled: true },
+      ]),
+    )
     expect((await app.read(inner))[0].disabled).toBe(false)
   }, 10000)
 
   it('keeps an entry moved into a patch while newer patches are accepted', async () => {
     const inner = 'tmp-sync-inner-rebase-move.yml'
     const patch = { id: 'g', config: raw([]) }
-    const app = await nest('tmp-sync-outer-rebase-move.yml', inner, dump([component('a', 1), group('g', []), component('b', 0)]), [patch], GatedFs)
+    const app = await nest(
+      'tmp-sync-outer-rebase-move.yml',
+      inner,
+      dump([component('a', 1), group('g', []), component('b', 0)]),
+      [patch],
+      GatedFs,
+    )
 
     const { open, entered } = holdRenames()
     try {
       // the members of `g` come from the patch, so `a` leaves the file for it
       app.inc().update('a', {}, 'g')
       await entered
-      app.update('inc', { config: { path: `./${inner}`, patches: raw([patch, { id: 'b', disabled: true }]) } })
+      app.update('inc', {
+        config: { path: `./${inner}`, patches: raw([patch, { id: 'b', disabled: true }]) },
+      })
       await vi.waitFor(() => expect(app.config('b')).toBeUndefined())
     } finally {
       open()
@@ -290,15 +358,24 @@ describe('Include sync', () => {
     expect(app.config('b')).toBeUndefined()
     expect(await app.read(inner)).toEqual([group('g', []), component('b', 0)])
     const [entry] = await app.read()
-    expect(entry.config.patches).toEqual(raw([{ id: 'g', config: raw([component('a', 1)]) }, { id: 'b', disabled: true }]))
+    expect(entry.config.patches).toEqual(
+      raw([
+        { id: 'g', config: raw([component('a', 1)]) },
+        { id: 'b', disabled: true },
+      ]),
+    )
     expect(app.logs('error')).toEqual([])
   }, 10000)
 
   it('writes a change whose key the newer patches leave to the file', async () => {
     const inner = 'tmp-sync-inner-rebase-owner.yml'
-    const app = await nest('tmp-sync-outer-rebase-owner.yml', inner, dump([component('x', 0)]), [
-      { id: 'x', config: { tag: 'x', value: 2 } },
-    ], GatedFs)
+    const app = await nest(
+      'tmp-sync-outer-rebase-owner.yml',
+      inner,
+      dump([component('x', 0)]),
+      [{ id: 'x', config: { tag: 'x', value: 2 } }],
+      GatedFs,
+    )
 
     const { open, entered } = holdRenames()
     try {
@@ -321,7 +398,9 @@ describe('Include sync', () => {
   it('routes past a name-mismatched override', async () => {
     const inner = 'tmp-file-owner-inner.yml'
     // `applyPatches` skips this patch, so it owns nothing and the change is the file's
-    const patches: PatchOptions[] = [{ id: 'x', name: 'wrong-component', config: { tag: 'x', value: 2 } }]
+    const patches: PatchOptions[] = [
+      { id: 'x', name: 'wrong-component', config: { tag: 'x', value: 2 } },
+    ]
     const app = await nest('tmp-file-owner-outer.yml', inner, dump([component('x', 1)]), patches)
     expect(app.config('x').value).toBe(1)
 
@@ -339,7 +418,9 @@ describe('Include sync', () => {
     async function start(name: string) {
       const inner = `tmp-sync-inner-${name}.yml`
       const innerText = dump([group('g', [component('hidden', 1)])])
-      const app = await nest(`tmp-sync-outer-${name}.yml`, inner, innerText, [{ id: 'g', config: raw([component('a', 1)]) }])
+      const app = await nest(`tmp-sync-outer-${name}.yml`, inner, innerText, [
+        { id: 'g', config: raw([component('a', 1)]) },
+      ])
       expect(app.config('a').value).toBe(1)
       expect(app.config('hidden')).toBeUndefined()
       return { ...app, inner, innerText }
@@ -364,7 +445,9 @@ describe('Include sync', () => {
       expect(app.config('b').value).toBe(1)
       expect(await app.text(app.inner)).toBe(app.innerText)
       const [entry] = await app.read()
-      expect(entry.config.patches).toEqual(raw([{ id: 'g', config: raw([component('a', 1), component('b', 1)]) }]))
+      expect(entry.config.patches).toEqual(
+        raw([{ id: 'g', config: raw([component('a', 1), component('b', 1)]) }]),
+      )
     }, 10000)
 
     it('removes entries from the patch', async () => {
@@ -381,9 +464,13 @@ describe('Include sync', () => {
 
   it('routes an edit to an entry whose group was transferred in the same batch', async () => {
     const inner = 'tmp-sync-inner-batch-transfer.yml'
-    const app = await nest('tmp-sync-outer-batch-transfer.yml', inner, dump([group('h', [])]), [
-      { insert: [group('g', [component('x', 1)])] },
-    ], GatedFs)
+    const app = await nest(
+      'tmp-sync-outer-batch-transfer.yml',
+      inner,
+      dump([group('h', [])]),
+      [{ insert: [group('g', [component('x', 1)])] }],
+      GatedFs,
+    )
 
     // both changes are recorded before either is written
     const { open, entered } = holdRenames()
@@ -408,7 +495,12 @@ describe('Include sync', () => {
   }, 10000)
 
   it('keeps runtime changes in memory when the file is read-only', async () => {
-    const app = await setup('tmp-sync-readonly.yml', [component('a', 1), component('b', 1)], {}, { Provider: ReadOnlyFs })
+    const app = await setup(
+      'tmp-sync-readonly.yml',
+      [component('a', 1), component('b', 1)],
+      {},
+      { Provider: ReadOnlyFs },
+    )
     const text = await app.text()
     readonly.add(app.url.href)
 
@@ -417,7 +509,7 @@ describe('Include sync', () => {
 
     expect(app.config('a').value).toBe(2)
     expect(await app.text()).toBe(text)
-    expect(app.logs('warn').some(line => line.includes('read-only'))).toBe(true)
+    expect(app.logs('warn').some((line) => line.includes('read-only'))).toBe(true)
 
     // an unrelated file edit keeps the in-memory overlay
     readonly.delete(app.url.href)
@@ -439,11 +531,16 @@ describe('Include sync', () => {
     expect(app.config('a')).toBeUndefined()
     expect(app.config('b').value).toBe(1)
     expect(app.include().resolve('a')).toBeUndefined()
-    expect((await app.read()).map(entry => entry.id)).toEqual(['b'])
+    expect((await app.read()).map((entry) => entry.id)).toEqual(['b'])
   }, 10000)
 
   it('retries a write that failed earlier when disposing', async () => {
-    const app = await setup('tmp-sync-dispose-retry.yml', [component('a', 1)], {}, { Provider: ReadOnlyFs })
+    const app = await setup(
+      'tmp-sync-dispose-retry.yml',
+      [component('a', 1)],
+      {},
+      { Provider: ReadOnlyFs },
+    )
     const text = await app.text()
     readonly.add(app.url.href)
 
@@ -479,10 +576,7 @@ describe('Include sync', () => {
         group('g1', [component('d', 1)]),
         group('g2', []),
       ]),
-      [
-        { id: 'a', config: { tag: 'a', value: 10 } },
-        { insert: [component('p', 1)] },
-      ],
+      [{ id: 'a', config: { tag: 'a', value: 10 } }, { insert: [component('p', 1)] }],
     )
     const inc = app.inc()
     const applySpy = vi.spyOn(inc as any, '_scheduleApply')
@@ -516,9 +610,8 @@ describe('Include sync', () => {
       component('d', 1),
     ])
     const [entry] = await app.read()
-    expect(entry.config.patches).toEqual(raw([
-      { id: 'a', config: { tag: 'a', value: 20 } },
-      { insert: [] },
-    ]))
+    expect(entry.config.patches).toEqual(
+      raw([{ id: 'a', config: { tag: 'a', value: 20 } }, { insert: [] }]),
+    )
   }, 10000)
 })

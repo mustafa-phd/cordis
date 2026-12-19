@@ -6,10 +6,28 @@ import { extname } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { LineCounter, YAMLError } from 'yaml'
-import { isJsExpr, isRawValue, SourceLocation, Spec, SpecConfig, SpecHost, validateSpecConfig } from '@cordisjs/spec'
+import {
+  isJsExpr,
+  isRawValue,
+  SourceLocation,
+  Spec,
+  SpecConfig,
+  SpecHost,
+  validateSpecConfig,
+} from '@cordisjs/spec'
 import { Group } from '@cordisjs/group'
 import {
-  applyChanges, applyJournal, diffOptions, findEntry, FlatEntry, flatten, GROUP_NAME, Journal, members, merge, reconcile,
+  applyChanges,
+  applyJournal,
+  diffOptions,
+  findEntry,
+  FlatEntry,
+  flatten,
+  GROUP_NAME,
+  Journal,
+  members,
+  merge,
+  reconcile,
 } from './journal.ts'
 import { applyPatches, embeddedList, PatchIndex, PatchOptions, routeJournal } from './patch.ts'
 import { dumpYaml, parseSyntax, seek, seekExpr, Syntax, unresolvedAliases } from './yaml.ts'
@@ -63,10 +81,16 @@ export class ConfigFileError extends Error {
     /** Structured issues with optional source locations associated with the failure. */
     readonly issues: readonly ConfigIssue[] = [],
   ) {
-    super([`failed to ${stage} config file ${path}`, ...issues.map(({ message, location }) => {
-      if (!location) return `  - ${message}`
-      return `  - ${message} (at ${location.filename}:${location.line}:${location.column})`
-    })].join('\n'), { cause })
+    super(
+      [
+        `failed to ${stage} config file ${path}`,
+        ...issues.map(({ message, location }) => {
+          if (!location) return `  - ${message}`
+          return `  - ${message} (at ${location.filename}:${location.line}:${location.column})`
+        }),
+      ].join('\n'),
+      { cause },
+    )
   }
 }
 
@@ -126,28 +150,39 @@ function findInvalidEntries(entries: unknown[], prefix: PropertyKey[] = []): Pro
 /** Check a list of entries, members included; `seen` holds the ids that occur before it. */
 function validateTree(tree: SpecConfig[], prefix: PropertyKey[] = [], seen = new Set<string>()) {
   const issues: Issue[] = []
-  const walk = (list: SpecConfig[], prefix: PropertyKey[]) => list.forEach((options, index) => {
-    const path = [...prefix, index]
-    for (const issue of validateSpecConfig(options)) {
-      if (issue.path?.[0] === 'id') continue
-      issues.push({ message: issue.message, path: [...path, ...issue.path as PropertyKey[] ?? []] })
-    }
-    if (!isObject(options)) return
-    if (typeof options.id !== 'string' || !options.id) {
-      issues.push({ message: 'id is required', path: [...path, 'id'] })
-    } else if (seen.has(options.id)) {
-      issues.push({ message: `duplicate id "${options.id}"`, path: [...path, 'id'], duplicate: options.id })
-    } else {
-      seen.add(options.id)
-    }
-    if (options.name !== GROUP_NAME) return
-    const children = members(options)
-    if (!children) {
-      issues.push({ message: 'config of a group must be a !!raw array', path: [...path, 'config'] })
-    } else {
-      walk(children, [...path, 'config'])
-    }
-  })
+  const walk = (list: SpecConfig[], prefix: PropertyKey[]) =>
+    list.forEach((options, index) => {
+      const path = [...prefix, index]
+      for (const issue of validateSpecConfig(options)) {
+        if (issue.path?.[0] === 'id') continue
+        issues.push({
+          message: issue.message,
+          path: [...path, ...((issue.path as PropertyKey[]) ?? [])],
+        })
+      }
+      if (!isObject(options)) return
+      if (typeof options.id !== 'string' || !options.id) {
+        issues.push({ message: 'id is required', path: [...path, 'id'] })
+      } else if (seen.has(options.id)) {
+        issues.push({
+          message: `duplicate id "${options.id}"`,
+          path: [...path, 'id'],
+          duplicate: options.id,
+        })
+      } else {
+        seen.add(options.id)
+      }
+      if (options.name !== GROUP_NAME) return
+      const children = members(options)
+      if (!children) {
+        issues.push({
+          message: 'config of a group must be a !!raw array',
+          path: [...path, 'config'],
+        })
+      } else {
+        walk(children, [...path, 'config'])
+      }
+    })
   walk(tree, prefix)
   return issues
 }
@@ -160,7 +195,9 @@ function validatePatches(patches: unknown): Issue[] {
   patches.forEach((patch, index) => {
     if (!isObject(patch)) return issues.push({ message: 'patch must be an object', path: [index] })
     if (!('insert' in patch)) return
-    if (!Array.isArray(patch.insert)) return issues.push({ message: 'insert must be an array', path: [index, 'insert'] })
+    if (!Array.isArray(patch.insert)) {
+      return issues.push({ message: 'insert must be an array', path: [index, 'insert'] })
+    }
     issues.push(...validateTree(patch.insert, [index, 'insert'], seen))
   })
   return issues
@@ -170,7 +207,11 @@ function validatePatches(patches: unknown): Issue[] {
 function entriesOn(tree: SpecConfig[], path: PropertyKey[]) {
   const chain: { options: SpecConfig; end: number }[] = []
   let list: SpecConfig[] | undefined = tree
-  for (let i = 0; list && typeof path[i] === 'number' && isObject(list[path[i] as number]); i += 2) {
+  for (
+    let i = 0;
+    list && typeof path[i] === 'number' && isObject(list[path[i] as number]);
+    i += 2
+  ) {
     const options: SpecConfig = list[path[i] as number]
     chain.push({ options, end: i + 1 })
     if (path[i + 1] !== 'config') break
@@ -187,7 +228,7 @@ function separateMembers(list: SpecConfig[], seen = new Set<SpecConfig[]>()) {
   for (const options of list) {
     let children = members(options)
     if (!children) continue
-    if (seen.has(children)) options.config = { __rawValue: children = structuredClone(children) }
+    if (seen.has(children)) options.config = { __rawValue: (children = structuredClone(children)) }
     seen.add(children)
     separateMembers(children, seen)
   }
@@ -266,7 +307,12 @@ export class Include implements SpecHost {
   /** Changes that are being written; merged into `cache` on success, and back into `journal` on failure. */
   private _writing?: Journal
   /** The last accepted effective tree, with its flat index, owner index and the patches it is built from. */
-  private _applied?: { tree: SpecConfig[]; flat: Map<string, FlatEntry>; index: PatchIndex; patches: PatchOptions[] }
+  private _applied?: {
+    tree: SpecConfig[]
+    flat: Map<string, FlatEntry>
+    index: PatchIndex
+    patches: PatchOptions[]
+  }
   /** Pending synchronous mutations layered over `_applied.flat` before the coalesced apply runs. */
   private _overlay = new Map<string, EntryState | undefined>()
   /** Parent group id -> child ids currently tracked in `_overlay`. */
@@ -327,7 +373,7 @@ export class Include implements SpecHost {
     this._logger?.warn(format, ...args)
   }
 
-  async* [Service.init]() {
+  async *[Service.init]() {
     const issues = this._checkPatches(this.config.patches ?? [])
     if (issues.length) throw new ConfigFileError('validate', this.filename, undefined, issues)
     await this._readInitial()
@@ -401,7 +447,13 @@ export class Include implements SpecHost {
     if (!id || this._specs.get(id) !== spec) return
     const flat = this._lookup(id)
     if (!flat) return
-    merge(this.journal, id, { kind: 'upsert', created: false, parent: undefined, position: flat.position, changes: patch })
+    merge(this.journal, id, {
+      kind: 'upsert',
+      created: false,
+      parent: undefined,
+      position: flat.position,
+      changes: patch,
+    })
     const options = { ...flat.options }
     applyChanges(options, patch)
     this._overlayUpsert(id, flat, options, flat.parent, flat.position)
@@ -445,11 +497,28 @@ export class Include implements SpecHost {
       const revision = this._revision
       const specs = [...this._specs.values()]
       const results = await Promise.allSettled(specs)
-      if (this._pendingApply || this._draining || root?.inertia || this._dying.size || this._revision !== revision) continue
+      if (
+        this._pendingApply ||
+        this._draining ||
+        root?.inertia ||
+        this._dying.size ||
+        this._revision !== revision
+      ) {
+        continue
+      }
       const current = [...this._specs.values()]
-      if (current.length !== specs.length || current.some(spec => !specs.includes(spec) || spec.inertia)) continue
-      const errors = results.flatMap(result => result.status === 'rejected' ? [result.reason] : [])
-      if (errors.length) throw new AggregateError(errors, `${errors.length} of ${specs.length} specs failed`)
+      if (
+        current.length !== specs.length ||
+        current.some((spec) => !specs.includes(spec) || spec.inertia)
+      ) {
+        continue
+      }
+      const errors = results.flatMap((result) =>
+        result.status === 'rejected' ? [result.reason] : [],
+      )
+      if (errors.length) {
+        throw new AggregateError(errors, `${errors.length} of ${specs.length} specs failed`)
+      }
       return
     }
   }
@@ -463,11 +532,21 @@ export class Include implements SpecHost {
    * Add a new declaration to the configuration, reconcile the runtime tree and
    * schedule a file write, returning its assigned `id`.
    */
-  create(config: Omit<SpecConfig, 'id'> & { id?: string }, parent: string | null = null, position = Infinity) {
+  create(
+    config: Omit<SpecConfig, 'id'> & { id?: string },
+    parent: string | null = null,
+    position = Infinity,
+  ) {
     const id = config.id ?? this._generateId()
     const options = { ...config, id } as SpecConfig
     this._validate(options, parent, true)
-    merge(this.journal, id, { kind: 'upsert', created: true, parent, position, changes: omit(options, ['id']) })
+    merge(this.journal, id, {
+      kind: 'upsert',
+      created: true,
+      parent,
+      position,
+      changes: omit(options, ['id']),
+    })
     this._overlayUpsert(id, undefined, options, parent, position)
     this._commit()
     return id
@@ -477,7 +556,12 @@ export class Include implements SpecHost {
    * Patch an existing declaration by `id` (optionally moving it to `parent` at
    * `position`), reconcile the runtime tree and schedule a file write.
    */
-  update(id: string, patch: Omit<Partial<SpecConfig>, 'id'>, parent?: string | null, position = Infinity) {
+  update(
+    id: string,
+    patch: Omit<Partial<SpecConfig>, 'id'>,
+    parent?: string | null,
+    position = Infinity,
+  ) {
     const flat = this._lookup(id)
     if (!flat) throw new Error(`cannot resolve declaration ${id}`)
     const options = mergeOptions(flat.options, patch)
@@ -527,7 +611,7 @@ export class Include implements SpecHost {
   private _overlayLink(id: string, parent: string | null) {
     if (parent === null) return
     let children = this._overlayChildren.get(parent)
-    if (!children) this._overlayChildren.set(parent, children = new Set())
+    if (!children) this._overlayChildren.set(parent, (children = new Set()))
     children.add(id)
   }
 
@@ -567,9 +651,10 @@ export class Include implements SpecHost {
     }
     const prevOverlay = this._overlay.get(id)
     if (prevOverlay) this._overlayUnlink(id, prevOverlay.parent)
-    const cloned = previous && oldMembers && oldMembers === newMembers
-      ? { ...options }
-      : structuredClone(options)
+    const cloned =
+      previous && oldMembers && oldMembers === newMembers
+        ? { ...options }
+        : structuredClone(options)
     this._overlay.set(id, { parent, position, options: cloned })
     this._overlayLink(id, parent)
     if (!previous || oldMembers !== newMembers) {
@@ -610,7 +695,7 @@ export class Include implements SpecHost {
     } else {
       this._overlay.delete(id)
     }
-    const list = members(options ?? prev?.options ?? base?.options as SpecConfig)
+    const list = members(options ?? prev?.options ?? (base?.options as SpecConfig))
     this._overlayDeleteChildren(id, list)
   }
 
@@ -622,20 +707,28 @@ export class Include implements SpecHost {
   private _generateId() {
     let id: string
     do {
-      id = Math.floor(Math.random() * 2 ** 32).toString(16).padStart(8, '0')
+      id = Math.floor(Math.random() * 2 ** 32)
+        .toString(16)
+        .padStart(8, '0')
     } while (this._lookup(id) || this.journal.has(id))
     return id
   }
 
   private _validate(options: SpecConfig, parent: string | null, created: boolean) {
-    const issues = validateTree([options]).map(({ message, path }) => ({ message, path: path.slice(1) }))
+    const issues = validateTree([options]).map(({ message, path }) => ({
+      message,
+      path: path.slice(1),
+    }))
     if (!issues.length) {
       for (const id of flatten([options]).keys()) {
         const existing = this._lookup(id)
         if (!existing) continue
         // the entry itself, and the members that stay in it
         if (!created && (id === options.id || this._isWithin(id, options.id!))) continue
-        issues.push({ message: `duplicate id "${id}"`, path: [...findEntry([options], id)!.slice(1), 'id'] })
+        issues.push({
+          message: `duplicate id "${id}"`,
+          path: [...findEntry([options], id)!.slice(1), 'id'],
+        })
       }
     }
     if (issues.length) throw new ValidationError(issues)
@@ -660,7 +753,9 @@ export class Include implements SpecHost {
     const parent = spec.ctx.fiber.parent.fiber
     if (parent === this._rootFiber) return true
     const group = parent.ctx[Spec.key]
-    return !!group && group.config.name === GROUP_NAME && this._specs.get(group.config.id!) === group
+    return (
+      !!group && group.config.name === GROUP_NAME && this._specs.get(group.config.id!) === group
+    )
   }
 
   /**
@@ -675,7 +770,9 @@ export class Include implements SpecHost {
     const { data, index } = applyPatches(this.cache.data, input, this.warn)
     if (this._writing) applyJournal(data, this._writing, undefined, this.warn)
     const tree = applyJournal(data, this.journal, undefined, this.warn)
-    if (patches && this._logIssues(this._checkTree(tree, index, 'patches', this.cache, input))) return false
+    if (patches && this._logIssues(this._checkTree(tree, index, 'patches', this.cache, input))) {
+      return false
+    }
     this._applied = { tree, flat: flatten(tree), index, patches: input }
     this._pendingApply = false
     this._clearOverlay()
@@ -693,7 +790,13 @@ export class Include implements SpecHost {
   }
 
   /** Check an effective tree whose sources are valid on their own (3.8, step 2). */
-  private _checkTree(tree: SpecConfig[], index: PatchIndex, newcomer: 'file' | 'patches', snapshot: Snapshot, patches: PatchOptions[]) {
+  private _checkTree(
+    tree: SpecConfig[],
+    index: PatchIndex,
+    newcomer: 'file' | 'patches',
+    snapshot: Snapshot,
+    patches: PatchOptions[],
+  ) {
     return validateTree(tree).map(({ message, path, duplicate }): ConfigIssue => {
       let route: Route | undefined
       if (duplicate) {
@@ -711,8 +814,12 @@ export class Include implements SpecHost {
         }
       } else {
         // the nearest entry with an id, and the path within it
-        const anchor = entriesOn(tree, path).findLast(({ options }) => typeof options.id === 'string' && options.id)
-        route = anchor && this._route(anchor.options.id!, path.slice(anchor.end), snapshot.data, patches, index)
+        const anchor = entriesOn(tree, path).findLast(
+          ({ options }) => typeof options.id === 'string' && options.id,
+        )
+        route =
+          anchor &&
+          this._route(anchor.options.id!, path.slice(anchor.end), snapshot.data, patches, index)
       }
       return { message, location: route && this._at(route, snapshot) }
     })
@@ -721,12 +828,20 @@ export class Include implements SpecHost {
   /** Log `issues` and return `true`, or return `false` if there is none. */
   private _logIssues(issues: ConfigIssue[]) {
     if (!issues.length) return false
-    this.ctx.get('std:logger')?.error(new ConfigFileError('validate', this.filename, undefined, issues))
+    this.ctx
+      .get('std:logger')
+      ?.error(new ConfigFileError('validate', this.filename, undefined, issues))
     return true
   }
 
   /** Where the value at `path` of the entry `id` is written. */
-  private _route(id: string, path: readonly PropertyKey[], data: SpecConfig[], patches: PatchOptions[], index: PatchIndex): Route | undefined {
+  private _route(
+    id: string,
+    path: readonly PropertyKey[],
+    data: SpecConfig[],
+    patches: PatchOptions[],
+    index: PatchIndex,
+  ): Route | undefined {
     const owner = path.length ? index.key(id, String(path[0])) : index.entry(id)
     if (owner.type === 'patch') return { outer: true, path: [owner.index, ...path] }
     if (owner.type === 'embedded') {
@@ -744,7 +859,7 @@ export class Include implements SpecHost {
       return outer?.host.locate?.(outer, ['config', 'patches', ...route.path], offset)
     }
     if (!snapshot) return
-    const { document, lines } = snapshot.syntax ??= parseSyntax(snapshot.content)
+    const { document, lines } = (snapshot.syntax ??= parseSyntax(snapshot.content))
     if (offset === undefined) {
       const range = seek(document, route.path)
       return range ? this._locate(lines, range[0]) : undefined
@@ -765,7 +880,8 @@ export class Include implements SpecHost {
       await this._read()
     } catch (error) {
       // only a missing file falls back to `initial`
-      const cause = error instanceof ConfigFileError && error.stage === 'read' ? error.cause : undefined
+      const cause =
+        error instanceof ConfigFileError && error.stage === 'read' ? error.cause : undefined
       if (!isNotFound(cause)) throw error
       if (!this.config.initial) throw new Error(`config file not found: ${this.filename}`)
       await this._writeText(this.dump(structuredClone(this.config.initial)))
@@ -830,9 +946,16 @@ export class Include implements SpecHost {
       syntax = parseSyntax(content)
       const { document, lines } = syntax
       // unknown tags are only warnings to the parser, but leave the data incomplete
-      const errors: YAMLError[] = [...document.errors, ...document.warnings, ...unresolvedAliases(document)]
+      const errors: YAMLError[] = [
+        ...document.errors,
+        ...document.warnings,
+        ...unresolvedAliases(document),
+      ]
       if (errors.length) {
-        const issues = errors.map(error => ({ message: error.message, location: this._locate(lines, error.pos[0]) }))
+        const issues = errors.map((error) => ({
+          message: error.message,
+          location: this._locate(lines, error.pos[0]),
+        }))
         throw new ConfigFileError('parse', this.filename, undefined, issues)
       }
       data = document.toJS()
@@ -840,16 +963,22 @@ export class Include implements SpecHost {
       try {
         data = JSON.parse(content)
       } catch (error) {
-        if (!(error instanceof SyntaxError)) throw new ConfigFileError('parse', this.filename, error)
+        if (!(error instanceof SyntaxError)) {
+          throw new ConfigFileError('parse', this.filename, error)
+        }
         // a truncated input is reported without a position, at its end
         const match = error.message.match(jsonPosition)
         const message = match ? error.message.slice(0, match.index) : error.message
-        const location = this._locate(parseSyntax(content).lines, match ? +match[1] : content.length)
+        const location = this._locate(
+          parseSyntax(content).lines,
+          match ? +match[1] : content.length,
+        )
         throw new ConfigFileError('parse', this.filename, undefined, [{ message, location }])
       }
     }
     const snapshot: Snapshot = { content, data, syntax }
-    const fail = (issues: ConfigIssue[]) => new ConfigFileError('validate', this.filename, undefined, issues)
+    const fail = (issues: ConfigIssue[]) =>
+      new ConfigFileError('validate', this.filename, undefined, issues)
 
     // An empty, `null` or truncated file (routine mid-edit) parses to a non-array
     // value, so every non-array shape is rejected here as one "invalid file" signal.
@@ -861,10 +990,12 @@ export class Include implements SpecHost {
     }
     const invalid = findInvalidEntries(data)
     if (invalid.length) {
-      throw fail(invalid.map(path => ({
-        message: 'entry must be an object',
-        location: this._at({ outer: false, path }, snapshot),
-      })))
+      throw fail(
+        invalid.map((path) => ({
+          message: 'entry must be an object',
+          location: this._at({ outer: false, path }, snapshot),
+        })),
+      )
     }
 
     separateMembers(data)
@@ -872,7 +1003,12 @@ export class Include implements SpecHost {
     // step 1: the file on its own
     const fileIssues = validateTree(data)
     if (fileIssues.length) {
-      throw fail(fileIssues.map(({ message, path }) => ({ message, location: this._at({ outer: false, path }, snapshot) })))
+      throw fail(
+        fileIssues.map(({ message, path }) => ({
+          message,
+          location: this._at({ outer: false, path }, snapshot),
+        })),
+      )
     }
     // step 2: the file under the accepted patches
     const patches = this._applied?.patches ?? this.config.patches ?? []
@@ -881,9 +1017,16 @@ export class Include implements SpecHost {
     if (treeIssues.length) throw fail(treeIssues)
 
     if (this.cache) {
-      const conflicts = reconcile(this.journal, flatten(this.cache.data), flatten(data), (id, key) => index.fileOwned(id, key))
+      const conflicts = reconcile(
+        this.journal,
+        flatten(this.cache.data),
+        flatten(data),
+        (id, key) => index.fileOwned(id, key),
+      )
       for (const { id, reason } of conflicts) {
-        this.ctx.get('std:logger')?.error('config conflict in %C: entry %C %s; file wins', this.filename, id, reason)
+        this.ctx
+          .get('std:logger')
+          ?.error('config conflict in %C: entry %C %s; file wins', this.filename, id, reason)
       }
     }
 
@@ -894,17 +1037,26 @@ export class Include implements SpecHost {
   }
 
   private async _readText() {
-    return this.ctx.std.fs.file(this.url).text().catch((error) => {
-      if (isNotFound(error)) return undefined
-      throw error
-    })
+    return this.ctx.std.fs
+      .file(this.url)
+      .text()
+      .catch((error) => {
+        if (isNotFound(error)) return undefined
+        throw error
+      })
   }
 
   private async _write() {
     if (!this.cache || !this.journal.size) return
     const current = await this._readText()
     if (current === undefined) {
-      this.ctx.get('std:logger')?.warn('config file %C is missing, %d pending change(s) kept in memory', this.filename, this.journal.size)
+      this.ctx
+        .get('std:logger')
+        ?.warn(
+          'config file %C is missing, %d pending change(s) kept in memory',
+          this.filename,
+          this.journal.size,
+        )
       return
     }
     if (current !== this.cache.content) {
@@ -914,7 +1066,7 @@ export class Include implements SpecHost {
       return
     }
 
-    const batch = this._writing = this.journal
+    const batch = (this._writing = this.journal)
     this.journal = new Map()
     const restore = () => {
       for (const [id, record] of this.journal) merge(batch, id, record)
@@ -967,7 +1119,13 @@ export class Include implements SpecHost {
       await this.ctx.std.fs.access(this.url, 'write')
     } catch {
       restore()
-      this.ctx.get('std:logger')?.warn('config file %C is read-only, %d pending change(s) kept in memory', this.filename, this.journal.size)
+      this.ctx
+        .get('std:logger')
+        ?.warn(
+          'config file %C is read-only, %d pending change(s) kept in memory',
+          this.filename,
+          this.journal.size,
+        )
       return
     }
 
@@ -980,7 +1138,13 @@ export class Include implements SpecHost {
         this.dirtyWrite = true
         return
       }
-      this.ctx.get('std:logger')?.warn('failed to write config file %C, %d pending change(s) kept in memory', this.filename, this.journal.size)
+      this.ctx
+        .get('std:logger')
+        ?.warn(
+          'failed to write config file %C, %d pending change(s) kept in memory',
+          this.filename,
+          this.journal.size,
+        )
       throw error
     }
     this.cache = { content: text, data }
@@ -1005,7 +1169,9 @@ export class Include implements SpecHost {
     try {
       await this.ctx.std.fs.file(tmp).write(text)
       for (let attempt = 0; ; attempt++) {
-        if (expected !== undefined && await this._readText() !== expected) throw new StaleWriteError()
+        if (expected !== undefined && (await this._readText()) !== expected) {
+          throw new StaleWriteError()
+        }
         try {
           await this.ctx.std.fs.rename(tmp, this.url)
           return

@@ -36,7 +36,7 @@ export const group = (id: string, config: any[]) => ({
 export const include = (id: string, path: string, patches?: any[]) => ({
   id,
   name: '@cordisjs/include',
-  config: { path, ...patches && { patches: { __rawValue: patches } } },
+  config: { path, ...(patches && { patches: { __rawValue: patches } }) },
 })
 
 export const dump = dumpYaml
@@ -77,8 +77,8 @@ export class GatedFs extends MemoryFs {
  */
 export function holdRenames() {
   let open!: () => void
-  const entered = new Promise<void>(resolve => GatedFs.onEnter = resolve)
-  GatedFs.gate = new Promise<void>(resolve => open = resolve)
+  const entered = new Promise<void>((resolve) => (GatedFs.onEnter = resolve))
+  GatedFs.gate = new Promise<void>((resolve) => (open = resolve))
   return {
     entered,
     open: () => {
@@ -111,7 +111,12 @@ export function harness(defaults: Options = {}) {
     setImporter(initialImporter)
   })
 
-  async function setup(name: string, data: any[] | string, config: any = {}, options: Options = {}) {
+  async function setup(
+    name: string,
+    data: any[] | string,
+    config: any = {},
+    options: Options = {},
+  ) {
     const { files, Provider = MemoryFs } = { ...defaults, ...options }
     // the components of this branch, in place of the published packages
     setImporter(async (specifier, parent, attributes) => {
@@ -122,7 +127,7 @@ export function harness(defaults: Options = {}) {
     const ctx = new Context()
     const messages: Message[] = []
     await ctx.use(Logger)
-    ctx.get('std:logger')!.exporter({ export: message => messages.push(message) })
+    ctx.get('std:logger')!.exporter({ export: (message) => messages.push(message) })
     await ctx.use(Fs, { baseUrl: new URL('.', import.meta.url).href })
     await ctx.use(Provider, {
       mount: fixtures.href,
@@ -130,8 +135,15 @@ export function harness(defaults: Options = {}) {
     })
     // a failure to load is asserted by the tests through the file and the components
     // without the frames of this call, which would follow the frames of every declaration
-    const current = fiber = ctx[Context.components].use(Include, { path: `./fixtures/${name}`, ...config }, { getStack: () => [] })
-    await current.then(() => {}, () => {})
+    const current = (fiber = ctx[Context.components].use(
+      Include,
+      { path: `./fixtures/${name}`, ...config },
+      { getStack: () => [] },
+    ))
+    await current.then(
+      () => {},
+      () => {},
+    )
 
     const include = () => current.ctx[Spec.hostKey] as Include
     // what `ctx.std.fs.watch()` triggers on a change; `refresh` also waits for any write
@@ -159,8 +171,10 @@ export function harness(defaults: Options = {}) {
       read: async (path?: string) => parse(await text(path)) as any[],
       write: (content: string, path?: string) => file(path).write(content),
       config: (tag: string) => ctx.bail('test/config', tag),
-      logs: (type: Message['type']) => messages.filter(m => m.type === type).map(m => m.args.join(' ')),
-      update: (id: string, patch: any, parent?: string | null) => include().update(id, patch, parent),
+      logs: (type: Message['type']) =>
+        messages.filter((m) => m.type === type).map((m) => m.args.join(' ')),
+      update: (id: string, patch: any, parent?: string | null) =>
+        include().update(id, patch, parent),
     }
   }
 

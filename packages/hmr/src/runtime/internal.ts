@@ -16,7 +16,10 @@ export interface LoadResult {
 type LoadCacheData = ModuleJob // | Function
 
 /** @see https://github.com/nodejs/node/blob/main/lib/internal/modules/esm/module_map.js */
-interface LoadCache extends Omit<Map<string, Record<string, LoadCacheData>>, 'get' | 'set' | 'has'> {
+interface LoadCache extends Omit<
+  Map<string, Record<string, LoadCacheData>>,
+  'get' | 'set' | 'has'
+> {
   get(url: string, type?: string): LoadCacheData | undefined
   set(url: string, type?: string, job?: LoadCacheData): this
   has(url: string, type?: string): boolean
@@ -80,11 +83,31 @@ export interface ModuleLoaderV1 {
   version: 'v1'
   loadCache: LoadCache
   import(specifier: string, parentURL: string, importAttributes: ImportAttributes): Promise<any>
-  register(specifier: string | URL, parentURL?: string | URL, data?: any, transferList?: any[]): void
-  getModuleJobForImport(specifier: string, parentURL: string, importAttributes: ImportAttributes): Promise<ModuleJob>
-  resolve(specifier: string, parentURL: string, importAttributes: ImportAttributes): Promise<ResolveResult>
-  resolveSync(specifier: string, parentURL: string, importAttributes: ImportAttributes): ResolveResult
-  load(specifier: string, context: Pick<LoadHookContext, 'format' | 'importAttributes'>): Promise<LoadResult>
+  register(
+    specifier: string | URL,
+    parentURL?: string | URL,
+    data?: any,
+    transferList?: any[],
+  ): void
+  getModuleJobForImport(
+    specifier: string,
+    parentURL: string,
+    importAttributes: ImportAttributes,
+  ): Promise<ModuleJob>
+  resolve(
+    specifier: string,
+    parentURL: string,
+    importAttributes: ImportAttributes,
+  ): Promise<ResolveResult>
+  resolveSync(
+    specifier: string,
+    parentURL: string,
+    importAttributes: ImportAttributes,
+  ): ResolveResult
+  load(
+    specifier: string,
+    context: Pick<LoadHookContext, 'format' | 'importAttributes'>,
+  ): Promise<LoadResult>
 }
 
 export interface ModuleRequest {
@@ -114,11 +137,30 @@ export type ModuleRequestType = unknown // internal symbols
 export interface ModuleLoaderV2 {
   version: 'v2'
   loadCache: LoadCache
-  import(specifier: string, parentURL: string, importAttributes: ImportAttributes, phase?: ModulePhase, isEntryPoint?: boolean): Promise<any>
-  register(specifier: string | URL, parentURL?: string | URL, data?: any, transferList?: any[], isInternal?: boolean): void
-  getOrCreateModuleJob(parentURL: string, request: ModuleRequest, requestType?: ModuleRequestType): Promise<ModuleJob>
+  import(
+    specifier: string,
+    parentURL: string,
+    importAttributes: ImportAttributes,
+    phase?: ModulePhase,
+    isEntryPoint?: boolean,
+  ): Promise<any>
+  register(
+    specifier: string | URL,
+    parentURL?: string | URL,
+    data?: any,
+    transferList?: any[],
+    isInternal?: boolean,
+  ): void
+  getOrCreateModuleJob(
+    parentURL: string,
+    request: ModuleRequest,
+    requestType?: ModuleRequestType,
+  ): Promise<ModuleJob>
   resolveSync(parentURL: string, request: ModuleRequest): ResolveResult
-  load(url: string, context: Pick<LoadHookContext, 'format' | 'importAttributes'>): Promise<LoadResult>
+  load(
+    url: string,
+    context: Pick<LoadHookContext, 'format' | 'importAttributes'>,
+  ): Promise<LoadResult>
 }
 
 export type ModuleLoader = ModuleLoaderV1 | ModuleLoaderV2
@@ -156,7 +198,8 @@ export function internalBinding(id: string): any {
   } as typeof emitWarning
   try {
     return requireInternal('internal/test/binding')?.internalBinding(id)
-  } catch {} finally {
+  } catch {
+  } finally {
     process.emitWarning = emitWarning
   }
 }
@@ -176,10 +219,13 @@ export namespace ModuleLoader {
 
     const raw = requireInternal('internal/modules/esm/loader')?.getOrInitializeCascadedLoader()
     if (!raw) return
-    const version = typeof raw.getOrCreateModuleJob === 'function'
-      ? 'v2'
-      : typeof raw.getModuleJobForImport === 'function' ? 'v1' : undefined
+    const version =
+      typeof raw.getOrCreateModuleJob === 'function'
+        ? 'v2'
+        : typeof raw.getModuleJobForImport === 'function'
+          ? 'v1'
+          : undefined
     if (!version) return
-    return _cachedLoader = Object.assign(raw, { version })
+    return (_cachedLoader = Object.assign(raw, { version }))
   }
 }

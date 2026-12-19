@@ -35,11 +35,16 @@ function invokeUntracked(
 ) {
   if (callArgs) return Reflect.apply(callback, thisArg, callArgs)
   switch (argc) {
-    case 0: return callback.call(thisArg)
-    case 1: return callback.call(thisArg, args[offset])
-    case 2: return callback.call(thisArg, args[offset], args[offset + 1])
-    case 3: return callback.call(thisArg, args[offset], args[offset + 1], args[offset + 2])
-    default: return Reflect.apply(callback, thisArg, sliceArgs(args, offset, offset + argc))
+    case 0:
+      return callback.call(thisArg)
+    case 1:
+      return callback.call(thisArg, args[offset])
+    case 2:
+      return callback.call(thisArg, args[offset], args[offset + 1])
+    case 3:
+      return callback.call(thisArg, args[offset], args[offset + 1], args[offset + 2])
+    default:
+      return Reflect.apply(callback, thisArg, sliceArgs(args, offset, offset + argc))
   }
 }
 
@@ -84,7 +89,10 @@ export type ReturnType<F> = F extends (...args: any) => infer R ? R : never
 export type ThisType<F> = F extends (this: infer T, ...args: any) => any ? T : never
 
 declare module './context.ts' {
-  export interface Context extends Pick<EventEmitter<Events>, EventEmitter.Method | 'parallel' | 'serial' | 'waterfall'> {}
+  export interface Context extends Pick<
+    EventEmitter<Events>,
+    EventEmitter.Method | 'parallel' | 'serial' | 'waterfall'
+  > {}
 }
 
 /**
@@ -205,12 +213,24 @@ export class EventEmitter<E = Events> {
       if (hook.removed) continue
       if (!hook.global && filter && !filter.call(thisArg, hook.ctx)) continue
       try {
-        const result = invokeHook(hook, thisArg, args, offset, argc, callArgs, thisTraceable, anyArgTraceable, tracedArgs)
+        const result = invokeHook(
+          hook,
+          thisArg,
+          args,
+          offset,
+          argc,
+          callArgs,
+          thisTraceable,
+          anyArgTraceable,
+          tracedArgs,
+        )
         if (isObject(result)) {
-          Promise.resolve(result).catch((error) => hook.ctx[symbols.components]._reportError(hook.ctx.fiber, error))
+          Promise.resolve(result).catch((error) =>
+            hook.ctx[symbols.components]._reportError(hook.ctx.fiber, error),
+          )
         }
       } catch (error) {
-        (errors ??= []).push(error)
+        ;(errors ??= []).push(error)
       }
     }
     if (errors) aggregate(name, errors)
@@ -224,7 +244,11 @@ export class EventEmitter<E = Events> {
    */
   emit<K extends keyof E>(name: K, ...args: Parameters<E[K]>): void
   /** @hidden */
-  emit<K extends keyof E>(thisArg: NoInfer<ThisType<E[K]>>, name: K, ...args: Parameters<E[K]>): void
+  emit<K extends keyof E>(
+    thisArg: NoInfer<ThisType<E[K]>>,
+    name: K,
+    ...args: Parameters<E[K]>
+  ): void
   emit() {
     this._emit(arguments)
   }
@@ -251,7 +275,17 @@ export class EventEmitter<E = Events> {
       if (hook.removed) continue
       if (!hook.global && filter && !filter.call(thisArg, hook.ctx)) continue
       try {
-        const result = invokeHook(hook, thisArg, args, offset, argc, callArgs, thisTraceable, anyArgTraceable, tracedArgs)
+        const result = invokeHook(
+          hook,
+          thisArg,
+          args,
+          offset,
+          argc,
+          callArgs,
+          thisTraceable,
+          anyArgTraceable,
+          tracedArgs,
+        )
         promises.push(Promise.resolve(result))
       } catch (error) {
         promises.push(Promise.reject(error))
@@ -275,7 +309,11 @@ export class EventEmitter<E = Events> {
    */
   emitAsync<K extends keyof E>(name: K, ...args: Parameters<E[K]>): Promise<void>
   /** @hidden */
-  emitAsync<K extends keyof E>(thisArg: NoInfer<ThisType<E[K]>>, name: K, ...args: Parameters<E[K]>): Promise<void>
+  emitAsync<K extends keyof E>(
+    thisArg: NoInfer<ThisType<E[K]>>,
+    name: K,
+    ...args: Parameters<E[K]>
+  ): Promise<void>
   emitAsync() {
     return this._emitAsync(arguments)
   }
@@ -300,7 +338,17 @@ export class EventEmitter<E = Events> {
       const hook = hooks[i]
       if (hook.removed) continue
       if (!hook.global && filter && !filter.call(thisArg, hook.ctx)) continue
-      const result = invokeHook(hook, thisArg, args, offset, argc, callArgs, thisTraceable, anyArgTraceable, tracedArgs)
+      const result = invokeHook(
+        hook,
+        thisArg,
+        args,
+        offset,
+        argc,
+        callArgs,
+        thisTraceable,
+        anyArgTraceable,
+        tracedArgs,
+      )
       if (!isNullable(result)) return result
     }
   }
@@ -312,7 +360,11 @@ export class EventEmitter<E = Events> {
    */
   bail<K extends keyof E>(name: K, ...args: Parameters<E[K]>): ReturnType<E[K]>
   /** @hidden */
-  bail<K extends keyof E>(thisArg: NoInfer<ThisType<E[K]>>, name: K, ...args: Parameters<E[K]>): ReturnType<E[K]>
+  bail<K extends keyof E>(
+    thisArg: NoInfer<ThisType<E[K]>>,
+    name: K,
+    ...args: Parameters<E[K]>
+  ): ReturnType<E[K]>
   bail() {
     return this._bail(arguments)
   }
@@ -337,7 +389,17 @@ export class EventEmitter<E = Events> {
       const hook = hooks[i]
       if (hook.removed) continue
       if (!hook.global && filter && !filter.call(thisArg, hook.ctx)) continue
-      const result = await invokeHook(hook, thisArg, args, offset, argc, callArgs, thisTraceable, anyArgTraceable, tracedArgs)
+      const result = await invokeHook(
+        hook,
+        thisArg,
+        args,
+        offset,
+        argc,
+        callArgs,
+        thisTraceable,
+        anyArgTraceable,
+        tracedArgs,
+      )
       if (!isNullable(result)) return result
     }
   }
@@ -349,7 +411,11 @@ export class EventEmitter<E = Events> {
    */
   bailAsync<K extends keyof E>(name: K, ...args: Parameters<E[K]>): Promisify<ReturnType<E[K]>>
   /** @hidden */
-  bailAsync<K extends keyof E>(thisArg: NoInfer<ThisType<E[K]>>, name: K, ...args: Parameters<E[K]>): Promisify<ReturnType<E[K]>>
+  bailAsync<K extends keyof E>(
+    thisArg: NoInfer<ThisType<E[K]>>,
+    name: K,
+    ...args: Parameters<E[K]>
+  ): Promisify<ReturnType<E[K]>>
   bailAsync() {
     return this._bailAsync(arguments)
   }
@@ -403,9 +469,12 @@ export class EventEmitter<E = Events> {
           return Reflect.apply(hook.callback, tracedThis, callArgs)
         }
         switch (argc) {
-          case 0: return hook.callback.call(tracedThis, next)
-          case 1: return hook.callback.call(tracedThis, arg0, next)
-          default: return hook.callback.call(tracedThis, arg0, arg1, next)
+          case 0:
+            return hook.callback.call(tracedThis, next)
+          case 1:
+            return hook.callback.call(tracedThis, arg0, next)
+          default:
+            return hook.callback.call(tracedThis, arg0, arg1, next)
         }
       }
       return inner()
@@ -421,7 +490,11 @@ export class EventEmitter<E = Events> {
    */
   cascade<K extends keyof E>(name: K, ...args: Parameters<E[K]>): ReturnType<E[K]>
   /** @hidden */
-  cascade<K extends keyof E>(thisArg: NoInfer<ThisType<E[K]>>, name: K, ...args: Parameters<E[K]>): ReturnType<E[K]>
+  cascade<K extends keyof E>(
+    thisArg: NoInfer<ThisType<E[K]>>,
+    name: K,
+    ...args: Parameters<E[K]>
+  ): ReturnType<E[K]>
   cascade() {
     return this._cascade(arguments)
   }
@@ -435,7 +508,11 @@ export class EventEmitter<E = Events> {
    * @deprecated Use `emitAsync()` instead.
    * @hidden
    */
-  parallel<K extends keyof E>(thisArg: NoInfer<ThisType<E[K]>>, name: K, ...args: Parameters<E[K]>): Promise<void>
+  parallel<K extends keyof E>(
+    thisArg: NoInfer<ThisType<E[K]>>,
+    name: K,
+    ...args: Parameters<E[K]>
+  ): Promise<void>
   parallel() {
     return this._emitAsync(arguments)
   }
@@ -449,7 +526,11 @@ export class EventEmitter<E = Events> {
    * @deprecated Use `bailAsync()` instead.
    * @hidden
    */
-  serial<K extends keyof E>(thisArg: NoInfer<ThisType<E[K]>>, name: K, ...args: Parameters<E[K]>): Promisify<ReturnType<E[K]>>
+  serial<K extends keyof E>(
+    thisArg: NoInfer<ThisType<E[K]>>,
+    name: K,
+    ...args: Parameters<E[K]>
+  ): Promisify<ReturnType<E[K]>>
   serial() {
     return this._bailAsync(arguments)
   }
@@ -463,12 +544,22 @@ export class EventEmitter<E = Events> {
    * @deprecated Use `cascade()` instead.
    * @hidden
    */
-  waterfall<K extends keyof E>(thisArg: NoInfer<ThisType<E[K]>>, name: K, ...args: Parameters<E[K]>): ReturnType<E[K]>
+  waterfall<K extends keyof E>(
+    thisArg: NoInfer<ThisType<E[K]>>,
+    name: K,
+    ...args: Parameters<E[K]>
+  ): ReturnType<E[K]>
   waterfall() {
     return this._cascade(arguments)
   }
 
-  private _register(ctx: Context, label: string, name: keyof any, callback: any, options: EventOptions): Disposable<void> {
+  private _register(
+    ctx: Context,
+    label: string,
+    name: keyof any,
+    callback: any,
+    options: EventOptions,
+  ): Disposable<void> {
     return ctx.fiber.effect(() => {
       const hook: Hook = { ctx, callback, ...options }
       const existing = this._hooks[name]
@@ -508,12 +599,19 @@ export class EventEmitter<E = Events> {
       return this._register(ctx, label, name, listener, options)
     }
     if (this.options.register === forwardInternal) {
-      const next = (callback = listener, _options = options) => this._register(ctx, label, name, callback, _options)
+      const next = (callback = listener, _options = options) =>
+        this._register(ctx, label, name, callback, _options)
       return forwardInternal.call(ctx, name, listener, options, next)
     }
     const tracedListener = createTracedListener(ctx, listener)
     const next = (callback = listener, _options = options) => {
-      return this._register(ctx, label, name, callback === tracedListener ? listener : callback, _options)
+      return this._register(
+        ctx,
+        label,
+        name,
+        callback === tracedListener ? listener : callback,
+        _options,
+      )
     }
     return this.options.register.call(ctx, name, tracedListener, options, next)
   }
@@ -531,12 +629,17 @@ export class EventEmitter<E = Events> {
   _once(ctx: Context, name: keyof any, listener: any, options?: EventOptions) {
     let called = false
     let registering = true
-    const dispose = this._on(ctx, name, function (this: any, ...args: any[]) {
-      if (called) return
-      called = true
-      if (!registering) dispose()
-      return listener.apply(this, args)
-    }, options)
+    const dispose = this._on(
+      ctx,
+      name,
+      function (this: any, ...args: any[]) {
+        if (called) return
+        called = true
+        if (!registering) dispose()
+        return listener.apply(this, args)
+      },
+      options,
+    )
     registering = false
     // the listener was called during registration, e.g. by a replay in `register`
     if (called) dispose()
@@ -553,7 +656,10 @@ export class EventEmitter<E = Events> {
   }
 }
 
-const forwarded: Record<string, [host: 'fiber' | typeof symbols.components | typeof symbols.services, name: string]> = {
+const forwarded: Record<
+  string,
+  [host: 'fiber' | typeof symbols.components | typeof symbols.services, name: string]
+> = {
   'internal/update': ['fiber', 'update'],
   'internal/fiber': [symbols.components, 'fiber'],
   'internal/replace': [symbols.components, 'replace'],
@@ -567,7 +673,13 @@ const forwarded: Record<string, [host: 'fiber' | typeof symbols.components | typ
  * Forward a listener of a deprecated `internal/*` event to the host that dispatches the event.
  * @internal
  */
-export function forwardInternal(this: Context, name: keyof any, listener: any, options: EventOptions, next: () => Disposable<void>) {
+export function forwardInternal(
+  this: Context,
+  name: keyof any,
+  listener: any,
+  options: EventOptions,
+  next: () => Disposable<void>,
+) {
   if (typeof name !== 'string' || !Object.hasOwn(forwarded, name)) return next()
   const [host, event] = forwarded[name]
   return (this[host] as any).on(event, listener, options)

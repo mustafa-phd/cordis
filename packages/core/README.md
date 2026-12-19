@@ -54,14 +54,14 @@ dispose()
 
 ## Packages
 
-| Package | Description |
-| --- | --- |
-| [`cordis`](https://github.com/cordiverse/cordis/tree/main/packages/core) | Core runtime (`Context`, `Fiber`, `Component`, `Service`, and events) |
-| [`create-cordis`](https://github.com/cordiverse/cordis/tree/main/packages/create) | Interactive CLI scaffolder for new Cordis applications |
-| [`@cordisjs/cli`](https://github.com/cordiverse/cordis/tree/main/packages/cli) | Command-line registration, parsing, and execution service (`std:cli`) |
+| Package                                                                                      | Description                                                                 |
+| -------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------- |
+| [`cordis`](https://github.com/cordiverse/cordis/tree/main/packages/core)                     | Core runtime (`Context`, `Fiber`, `Component`, `Service`, and events)       |
+| [`create-cordis`](https://github.com/cordiverse/cordis/tree/main/packages/create)            | Interactive CLI scaffolder for new Cordis applications                      |
+| [`@cordisjs/cli`](https://github.com/cordiverse/cordis/tree/main/packages/cli)               | Command-line registration, parsing, and execution service (`std:cli`)       |
 | [`@cordisjs/cli-cordis`](https://github.com/cordiverse/cordis/tree/main/packages/cli-cordis) | Cordis application runner commands (`run`, `--version`, daemon supervision) |
-| [`@cordisjs/fs`](https://github.com/cordiverse/cordis/tree/main/packages/fs) | Virtual filesystem service (`std:fs`) |
-| [`@cordisjs/include`](https://github.com/cordiverse/cordis/tree/main/packages/include) | Declarative configuration loader (`cordis.yml`) |
-| [`@cordisjs/spec`](https://github.com/cordiverse/cordis/tree/main/packages/spec) | Declarative component specification host |
-| [`@cordisjs/logger`](https://github.com/cordiverse/cordis/tree/main/packages/logger) | Structured logging service (`std:logger`) |
-| [`@cordisjs/timer`](https://github.com/cordiverse/cordis/tree/main/packages/timer) | Effect-managed timers and intervals |
+| [`@cordisjs/fs`](https://github.com/cordiverse/cordis/tree/main/packages/fs)                 | Virtual filesystem service (`std:fs`)                                       |
+| [`@cordisjs/include`](https://github.com/cordiverse/cordis/tree/main/packages/include)       | Declarative configuration loader (`cordis.yml`)                             |
+| [`@cordisjs/spec`](https://github.com/cordiverse/cordis/tree/main/packages/spec)             | Declarative component specification host                                    |
+| [`@cordisjs/logger`](https://github.com/cordiverse/cordis/tree/main/packages/logger)         | Structured logging service (`std:logger`)                                   |
+| [`@cordisjs/timer`](https://github.com/cordiverse/cordis/tree/main/packages/timer)           | Effect-managed timers and intervals                                         |

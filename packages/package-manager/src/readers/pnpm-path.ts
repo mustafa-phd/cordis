@@ -12,8 +12,21 @@ import { compareVersions } from '../version.ts'
  * a registry, so that `<name>@<prefix>:<version>` is not registry-qualified.
  */
 const RESERVED_VERSION_PREFIXES = new Set([
-  'bitbucket', 'catalog', 'custom', 'file', 'git', 'github', 'gitlab', 'http',
-  'https', 'jsr', 'link', 'npm', 'runtime', 'ssh', 'workspace',
+  'bitbucket',
+  'catalog',
+  'custom',
+  'file',
+  'git',
+  'github',
+  'gitlab',
+  'http',
+  'https',
+  'jsr',
+  'link',
+  'npm',
+  'runtime',
+  'ssh',
+  'workspace',
 ])
 
 const SEMVER = /^v?\d+\.\d+\.\d+(?:-[\w.-]+)?(?:\+[\w.-]+)?$/
@@ -35,7 +48,12 @@ export function refToRelative(reference: string, alias: string) {
   if (atIndex === -1) return `${alias}@${reference}`
   const colonIndex = reference.indexOf(':')
   const bracketIndex = reference.indexOf('(')
-  if ((colonIndex === -1 || atIndex < colonIndex) && (bracketIndex === -1 || atIndex < bracketIndex)) return reference
+  if (
+    (colonIndex === -1 || atIndex < colonIndex) &&
+    (bracketIndex === -1 || atIndex < bracketIndex)
+  ) {
+    return reference
+  }
   return `${alias}@${reference}`
 }
 
@@ -109,7 +127,12 @@ export function createDepPathToFilename(version: string) {
       trailing = end < filename.length
       if (trailing) filename = filename.slice(0, end) + '+'.repeat(filename.length - end)
     }
-    if (ambiguous || trailing || filename.length > maxLength || filename !== filename.toLowerCase() && !filename.startsWith('file+')) {
+    if (
+      ambiguous ||
+      trailing ||
+      filename.length > maxLength ||
+      (filename !== filename.toLowerCase() && !filename.startsWith('file+'))
+    ) {
       const hash = createHash('sha256').update(hashInput).digest('hex').slice(0, 32)
       return `${filename.slice(0, maxLength - HASH_SUFFIX_LENGTH)}_${hash}`
     }

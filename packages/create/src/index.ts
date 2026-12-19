@@ -71,12 +71,15 @@ function toValidPackageName(projectName: string) {
 }
 
 async function confirm(message: string) {
-  const { yes } = await prompts({
-    type: 'confirm',
-    name: 'yes',
-    initial: true,
-    message,
-  }, promptOptions)
+  const { yes } = await prompts(
+    {
+      type: 'confirm',
+      name: 'yes',
+      initial: true,
+      message,
+    },
+    promptOptions,
+  )
   return Boolean(yes)
 }
 
@@ -165,11 +168,15 @@ async function stageYarnBin(options: StageYarnOptions): Promise<void> {
     const url = `${registry}/@yarnpkg/cli-dist`
     const resp = await fetcher(url)
     if (!resp.ok) {
-      throw new Error(`request failed with status code ${resp.status} ${resp.statusText} from ${url}`)
+      throw new Error(
+        `request failed with status code ${resp.status} ${resp.statusText} from ${url}`,
+      )
     }
-    const meta = await resp.json() as any
+    const meta = (await resp.json()) as any
     version = meta?.['dist-tags']?.latest
-    if (typeof version !== 'string' || !version) throw new Error('no latest version from @yarnpkg/cli-dist')
+    if (typeof version !== 'string' || !version) {
+      throw new Error('no latest version from @yarnpkg/cli-dist')
+    }
     rc.yarnPath = `.yarn/releases/yarn-${version}.cjs`
     writeRc = true
   }
@@ -184,14 +191,23 @@ async function stageYarnBin(options: StageYarnOptions): Promise<void> {
     const url = `${registry}/@yarnpkg/cli-dist/-/cli-dist-${version}.tgz`
     const resp = await fetcher(url)
     if (!resp.ok) {
-      throw new Error(`request failed with status code ${resp.status} ${resp.statusText} from ${url}`)
+      throw new Error(
+        `request failed with status code ${resp.status} ${resp.statusText} from ${url}`,
+      )
     }
     await new Promise<void>((resolve, reject) => {
       // an aborted body errors on the source, which `pipe` does not forward
-      const stream = Readable.fromWeb(resp.body as any).on('error', reject).pipe(tar.extract({
-        cwd: tempDir,
-        strip: 2,
-      }, ['package/bin/yarn.js']))
+      const stream = Readable.fromWeb(resp.body as any)
+        .on('error', reject)
+        .pipe(
+          tar.extract(
+            {
+              cwd: tempDir,
+              strip: 2,
+            },
+            ['package/bin/yarn.js'],
+          ),
+        )
       stream.on('finish', resolve)
       stream.on('error', reject)
     })
@@ -211,8 +227,11 @@ async function stageYarnBin(options: StageYarnOptions): Promise<void> {
 
 function isTimeoutError(error: unknown) {
   const cause = (error as { cause?: { name?: string } } | undefined)?.cause?.name
-  return (error as Error | undefined)?.name === 'TimeoutError'
-    || cause === 'HeadersTimeoutError' || cause === 'BodyTimeoutError'
+  return (
+    (error as Error | undefined)?.name === 'TimeoutError' ||
+    cause === 'HeadersTimeoutError' ||
+    cause === 'BodyTimeoutError'
+  )
 }
 
 export interface ScaffoldOptions {
@@ -238,10 +257,15 @@ class Scaffold {
 
   private resolveExplicitPackageManager(): PackageManager | undefined {
     if (argv.packageManager === undefined) return undefined
-    const raw = Array.isArray(argv.packageManager) ? argv.packageManager.at(-1) : argv.packageManager
+    const raw = Array.isArray(argv.packageManager)
+      ? argv.packageManager.at(-1)
+      : argv.packageManager
     const pm = String(raw).trim()
     if (!PACKAGE_MANAGERS.includes(pm as PackageManager)) {
-      console.log(kleur.red('error') + ` unsupported package manager${pm ? ` ${pm}` : ''}. Supported: ${PACKAGE_MANAGERS.join(', ')}`)
+      console.log(
+        kleur.red('error') +
+          ` unsupported package manager${pm ? ` ${pm}` : ''}. Supported: ${PACKAGE_MANAGERS.join(', ')}`,
+      )
       process.exit(1)
     }
     return pm as PackageManager
@@ -255,12 +279,15 @@ class Scaffold {
     if (argv._[0]) return '' + argv._[0]
     const defaultName = this.defaultProjectName()
     if (argv.yes) return defaultName
-    const { name } = await prompts({
-      type: 'text',
-      name: 'name',
-      message: 'Project name:',
-      initial: defaultName,
-    }, promptOptions)
+    const { name } = await prompts(
+      {
+        type: 'text',
+        name: 'name',
+        message: 'Project name:',
+        initial: defaultName,
+      },
+      promptOptions,
+    )
     if (typeof name !== 'string' || !name.trim()) {
       process.exit(0)
     }
@@ -330,7 +357,10 @@ class Scaffold {
     const resp1 = await this.fetchOrExit(metaUrl)
     const remote = await resp1.json().catch((error) => {
       if (error instanceof SyntaxError) return null
-      console.log(kleur.red('error') + ` ${isTimeoutError(error) ? 'timed out downloading' : 'unable to download'} ${metaUrl}`)
+      console.log(
+        kleur.red('error') +
+          ` ${isTimeoutError(error) ? 'timed out downloading' : 'unable to download'} ${metaUrl}`,
+      )
       process.exit(1)
     })
     if (!remote) {
@@ -352,13 +382,17 @@ class Scaffold {
       // an aborted body errors on the source, which `pipe` does not forward;
       // it is a failed download, while an error from tar is a bad archive
       source.on('error', (error) => {
-        resolve(`${isTimeoutError(error) ? 'timed out downloading' : 'unable to download'} ${tarball}`)
+        resolve(
+          `${isTimeoutError(error) ? 'timed out downloading' : 'unable to download'} ${tarball}`,
+        )
       })
-      const stream = source.pipe(tar.extract({
-        cwd: rootDir,
-        newer: true,
-        strip: 1,
-      }))
+      const stream = source.pipe(
+        tar.extract({
+          cwd: rootDir,
+          newer: true,
+          strip: 1,
+        }),
+      )
       stream.on('finish', () => resolve(undefined))
       stream.on('error', () => resolve(`invalid tarball from ${tarball}`))
     }).catch(() => `invalid tarball from ${tarball}`)
@@ -370,18 +404,27 @@ class Scaffold {
     try {
       const detectedAgent = which()
       const agent = this.explicitPackageManager
-        ? (this.explicitPackageManager === 'yarn'
-          ? (detectedAgent?.name === 'yarn' ? detectedAgent : { name: 'yarn' })
-          : { name: this.explicitPackageManager })
+        ? this.explicitPackageManager === 'yarn'
+          ? detectedAgent?.name === 'yarn'
+            ? detectedAgent
+            : { name: 'yarn' }
+          : { name: this.explicitPackageManager }
         : detectedAgent
       await stageYarnBin({
         rootDir,
         registry: this.registry,
         agent,
-        fetcher: (url, init) => fetch(url, { ...init, signal: this.options.timeout ? AbortSignal.timeout(this.options.timeout) : undefined }),
+        fetcher: (url, init) =>
+          fetch(url, {
+            ...init,
+            signal: this.options.timeout ? AbortSignal.timeout(this.options.timeout) : undefined,
+          }),
       })
     } catch (error) {
-      console.log(kleur.red('error') + ` unable to set up yarn: ${isTimeoutError(error) ? 'timed out' : (error as Error).message}`)
+      console.log(
+        kleur.red('error') +
+          ` unable to set up yarn: ${isTimeoutError(error) ? 'timed out' : (error as Error).message}`,
+      )
       process.exit(1)
     }
     await this.writePackageJson(template)
@@ -398,16 +441,23 @@ class Scaffold {
     try {
       // A registry that accepts the request and never answers is bounded by fetch's own
       // 5-minute default (UND_ERR_HEADERS_TIMEOUT), so the CLI names it rather than the bare cause.
-      resp = await fetch(url, { signal: this.options.timeout ? AbortSignal.timeout(this.options.timeout) : undefined })
+      resp = await fetch(url, {
+        signal: this.options.timeout ? AbortSignal.timeout(this.options.timeout) : undefined,
+      })
     } catch (error) {
       // A timeout and an unreachable host are different causes
-      console.log(kleur.red('error') + ` ${isTimeoutError(error) ? 'timed out waiting for' : 'unable to reach'} ${url}`)
+      console.log(
+        kleur.red('error') +
+          ` ${isTimeoutError(error) ? 'timed out waiting for' : 'unable to reach'} ${url}`,
+      )
       process.exit(1)
     }
     // Name the url: the registry and the tarball host share this message.
     if (!resp.ok) {
       const { status, statusText } = resp
-      console.log(`${kleur.red('error')} request failed with status code ${status} ${statusText} from ${url}`)
+      console.log(
+        `${kleur.red('error')} request failed with status code ${status} ${statusText} from ${url}`,
+      )
       process.exit(1)
     }
     return resp
@@ -429,13 +479,16 @@ class Scaffold {
       if (argv.yes) {
         packageName = fallback
       } else {
-        const res = await prompts({
-          type: 'text',
-          name: 'packageName',
-          message: 'Package name:',
-          initial: fallback,
-          validate: (dir: string) => isValidPackageName(dir) || 'Invalid package.json name',
-        }, promptOptions)
+        const res = await prompts(
+          {
+            type: 'text',
+            name: 'packageName',
+            message: 'Package name:',
+            initial: fallback,
+            validate: (dir: string) => isValidPackageName(dir) || 'Invalid package.json name',
+          },
+          promptOptions,
+        )
         if (typeof res.packageName !== 'string' || !res.packageName.trim()) {
           process.exit(0)
         }
@@ -498,22 +551,24 @@ class Scaffold {
 
   printHelp() {
     const cmd = this.options.name ? `create-${this.options.name}` : 'create-cordis'
-    console.log([
-      `Usage: ${cmd} [options] [project-name]`,
-      '',
-      'Options:',
-      '  -f, --forced                      Overwrite target directory if it exists',
-      '  -g, --git                         Initialize a git repository',
-      '  -h, --help                        Display this help message',
-      '  -m, --mirror <url>                Specify a custom npm registry mirror',
-      '  -p, --prod                        Remove devDependencies and workspaces from package.json',
-      '      --pm, --package-manager <pm>  Specify package manager (npm, yarn, pnpm, bun)',
-      '  -r, --ref <tag>                   Specify a template dist-tag (default: latest)',
-      '      --skip-install                Skip dependency installation',
-      '  -t, --template <pkg>              Specify a template package name',
-      '  -v, --version                     Display version number',
-      '  -y, --yes                         Skip interactive prompts and skip installation',
-    ].join('\n'))
+    console.log(
+      [
+        `Usage: ${cmd} [options] [project-name]`,
+        '',
+        'Options:',
+        '  -f, --forced                      Overwrite target directory if it exists',
+        '  -g, --git                         Initialize a git repository',
+        '  -h, --help                        Display this help message',
+        '  -m, --mirror <url>                Specify a custom npm registry mirror',
+        '  -p, --prod                        Remove devDependencies and workspaces from package.json',
+        '      --pm, --package-manager <pm>  Specify package manager (npm, yarn, pnpm, bun)',
+        '  -r, --ref <tag>                   Specify a template dist-tag (default: latest)',
+        '      --skip-install                Skip dependency installation',
+        '  -t, --template <pkg>              Specify a template package name',
+        '  -v, --version                     Display version number',
+        '  -y, --yes                         Skip interactive prompts and skip installation',
+      ].join('\n'),
+    )
   }
 
   async start() {
@@ -529,7 +584,9 @@ class Scaffold {
     this.explicitPackageManager = this.resolveExplicitPackageManager()
 
     console.log()
-    console.log(`  ${kleur.bold(`create ${this.options.name}`)}  ${kleur.blue(`v${this.options.version}`)}`)
+    console.log(
+      `  ${kleur.bold(`create ${this.options.name}`)}  ${kleur.blue(`v${this.options.version}`)}`,
+    )
     console.log()
 
     const name = await this.getName()

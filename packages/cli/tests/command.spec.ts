@@ -67,8 +67,14 @@ describe('CLI Service', () => {
       const builtin = ctx.std.cli['_builtin']
       expect(() => builtin['number']!.parse('abc')).to.throw(CliSyntaxError, /invalid number/)
       expect(() => builtin['integer']!.parse('3.14')).to.throw(CliSyntaxError, /invalid integer/)
-      expect(() => builtin['posint']!.parse('0')).to.throw(CliSyntaxError, /invalid positive integer/)
-      expect(() => builtin['natural']!.parse('-1')).to.throw(CliSyntaxError, /invalid natural number/)
+      expect(() => builtin['posint']!.parse('0')).to.throw(
+        CliSyntaxError,
+        /invalid positive integer/,
+      )
+      expect(() => builtin['natural']!.parse('-1')).to.throw(
+        CliSyntaxError,
+        /invalid natural number/,
+      )
       expect(() => builtin['date']!.parse('invalid')).to.throw(CliSyntaxError, /invalid date/)
     })
   })
@@ -196,11 +202,15 @@ describe('Command Options', () => {
   })
 
   it('should reject option with multiple arguments', () => {
-    expect(() => cmd.option('--range <start> <end>')).to.throw('option accepts at most one argument')
+    expect(() => cmd.option('--range <start> <end>')).to.throw(
+      'option accepts at most one argument',
+    )
   })
 
   it('should require argument for typed option', () => {
-    expect(() => cmd.option('--verbose', { type: 'number' })).to.throw('option with type requires argument')
+    expect(() => cmd.option('--verbose', { type: 'number' })).to.throw(
+      'option with type requires argument',
+    )
   })
 
   it('should register option with default', () => {
@@ -363,8 +373,14 @@ describe('Command Parsing', () => {
     it('should throw CliSyntaxError on trailing valued option without value', () => {
       const cmd = ctx.std.cli.command('opt-parse-trailing')
       cmd.option('--port <port:number>')
-      expect(() => cmd.parse(new Input.Argv(['--port']))).to.throw(CliSyntaxError, /requires a value/)
-      expect(() => cmd.parse(new Input.String('--port'))).to.throw(CliSyntaxError, /requires a value/)
+      expect(() => cmd.parse(new Input.Argv(['--port']))).to.throw(
+        CliSyntaxError,
+        /requires a value/,
+      )
+      expect(() => cmd.parse(new Input.String('--port'))).to.throw(
+        CliSyntaxError,
+        /requires a value/,
+      )
       cmd.dispose()
     })
 
@@ -542,7 +558,7 @@ describe('Command Execution', () => {
   it('should support async actions', async () => {
     const cmd = ctx.std.cli.command('exec-async')
     cmd.action(async () => {
-      await new Promise(resolve => setTimeout(resolve, 10))
+      await new Promise((resolve) => setTimeout(resolve, 10))
       return 'done'
     })
     const input = new Input.String('exec-async')
@@ -563,8 +579,12 @@ describe('Command Execution', () => {
   it('should preserve greedy text argument via Input.Argv and Input.String with cli-help active', async () => {
     const cmd = ctx.std.cli.command('exec-greedy <msg:text>')
     cmd.action((argv) => argv.args[0] as string)
-    expect(await ctx.std.cli.execute(new Input.Argv(['exec-greedy', 'hello', 'world', 'again']))).to.equal('hello world again')
-    expect(await ctx.std.cli.execute(new Input.String('exec-greedy hello world again'))).to.equal('hello world again')
+    expect(
+      await ctx.std.cli.execute(new Input.Argv(['exec-greedy', 'hello', 'world', 'again'])),
+    ).to.equal('hello world again')
+    expect(await ctx.std.cli.execute(new Input.String('exec-greedy hello world again'))).to.equal(
+      'hello world again',
+    )
     cmd.dispose()
   })
 
@@ -572,8 +592,14 @@ describe('Command Execution', () => {
     const cmd = ctx.std.cli.command('exec-greedy-opt')
     cmd.option('-m, --message <msg:text>')
     cmd.action((argv) => argv.options['message'] as string)
-    expect(await ctx.std.cli.execute(new Input.Argv(['exec-greedy-opt', '--message', 'one', 'two', 'three']))).to.equal('one two three')
-    expect(await ctx.std.cli.execute(new Input.String('exec-greedy-opt --message one two three'))).to.equal('one two three')
+    expect(
+      await ctx.std.cli.execute(
+        new Input.Argv(['exec-greedy-opt', '--message', 'one', 'two', 'three']),
+      ),
+    ).to.equal('one two three')
+    expect(
+      await ctx.std.cli.execute(new Input.String('exec-greedy-opt --message one two three')),
+    ).to.equal('one two three')
     cmd.dispose()
   })
 
@@ -604,7 +630,9 @@ describe('Command Execution', () => {
   it('should print raw error for runtime exceptions thrown inside action handlers', async () => {
     const boom = new Error('runtime boom')
     const cmd = ctx.std.cli.command('exec-argv-crash')
-    cmd.action(() => { throw boom })
+    cmd.action(() => {
+      throw boom
+    })
     const origArgv = process.argv
     const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
     const exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never)
@@ -709,7 +737,7 @@ describe('Multi-level Command Execution', () => {
     const parent = ctx.std.cli.command('ml-opts')
     const child = ctx.std.cli.command('ml-opts.run')
     child.option('-v, --verbose')
-    child.action((argv) => argv.options['verbose'] ? 'verbose' : 'quiet')
+    child.action((argv) => (argv.options['verbose'] ? 'verbose' : 'quiet'))
 
     const input = new Input.String('ml-opts run -v')
     const result = await ctx.std.cli.execute(input)

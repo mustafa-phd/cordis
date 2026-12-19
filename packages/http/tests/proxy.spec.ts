@@ -42,7 +42,15 @@ describe('noProxy', () => {
   })
 
   it('ignores an entry that is not a host with an optional port', async () => {
-    for (const entry of ['example.com:443/', 'example.com/path', 'example.com\\path', 'user@example.com', 'example.com?', 'exam\nple.com', 'example.com:']) {
+    for (const entry of [
+      'example.com:443/',
+      'example.com/path',
+      'example.com\\path',
+      'user@example.com',
+      'example.com?',
+      'exam\nple.com',
+      'example.com:',
+    ]) {
       expect(await isProxied('https://example.com:8443/', [entry])).toBe(true)
     }
     expect(await isProxied('https://example.com/', ['example.com:443/', 'example.com'])).toBe(false)
@@ -96,14 +104,18 @@ describe('proxy dispatcher cache', () => {
     let closeCalls = 0
     let destroyCalls = 0
     const dispatcher = {
-      close: overrides?.close ?? (() => {
-        closeCalls++
-        return Promise.resolve()
-      }),
-      destroy: overrides?.destroy ?? (() => {
-        destroyCalls++
-        return Promise.resolve()
-      }),
+      close:
+        overrides?.close ??
+        (() => {
+          closeCalls++
+          return Promise.resolve()
+        }),
+      destroy:
+        overrides?.destroy ??
+        (() => {
+          destroyCalls++
+          return Promise.resolve()
+        }),
       get closeCalls() {
         return closeCalls
       },
@@ -154,11 +166,19 @@ describe('proxy dispatcher cache', () => {
     const mock = createMockUndici()
     const transport = createNodeHttpTransport({ undici: mock.undici })
 
-    await transport.fetch(new URL('http://example.com/1'), { proxy: { type: 'http', url: 'http://127.0.0.1:8080' } })
-    await transport.fetch(new URL('http://example.com/2'), { proxy: { type: 'http', url: 'http://127.0.0.1:8080/' } })
-    await transport.fetch(new URL('http://example.com/3'), { proxy: { type: 'http', url: 'HTTP://127.0.0.1:8080' } })
+    await transport.fetch(new URL('http://example.com/1'), {
+      proxy: { type: 'http', url: 'http://127.0.0.1:8080' },
+    })
+    await transport.fetch(new URL('http://example.com/2'), {
+      proxy: { type: 'http', url: 'http://127.0.0.1:8080/' },
+    })
+    await transport.fetch(new URL('http://example.com/3'), {
+      proxy: { type: 'http', url: 'HTTP://127.0.0.1:8080' },
+    })
     for (let i = 0; i < 20; i++) {
-      transport.websocket(new URL(`ws://example.com/${i}`), { proxy: { type: 'http', url: 'http://127.0.0.1:8080/' } })
+      transport.websocket(new URL(`ws://example.com/${i}`), {
+        proxy: { type: 'http', url: 'http://127.0.0.1:8080/' },
+      })
     }
 
     expect(mock.createdHttp).to.have.length(1)
@@ -251,8 +271,16 @@ describe('proxy dispatcher cache', () => {
     const scopeB = { registrationId: 1, scheme: 'scheme-b' }
     const scopeA2 = { registrationId: 2, scheme: 'scheme-a' }
 
-    await transport.fetch(new URL('http://example.com/'), { proxy: { type: 'http', url: 'http://proxy:8080/' } }, scopeA)
-    await transport.fetch(new URL('http://example.com/'), { proxy: { type: 'http', url: 'http://proxy:8080/' } }, scopeB)
+    await transport.fetch(
+      new URL('http://example.com/'),
+      { proxy: { type: 'http', url: 'http://proxy:8080/' } },
+      scopeA,
+    )
+    await transport.fetch(
+      new URL('http://example.com/'),
+      { proxy: { type: 'http', url: 'http://proxy:8080/' } },
+      scopeB,
+    )
     expect(mock.createdHttp).to.have.length(2)
 
     // Replace only scheme-a from registration 1 -> closes scheme-a, keeps scheme-b active
@@ -261,7 +289,11 @@ describe('proxy dispatcher cache', () => {
     expect(mock.createdHttp[1].closeCalls).to.equal(0)
 
     // Newer registration 2 caches its own scheme-a dispatcher
-    await transport.fetch(new URL('http://example.com/'), { proxy: { type: 'http', url: 'http://proxy:8080/' } }, scopeA2)
+    await transport.fetch(
+      new URL('http://example.com/'),
+      { proxy: { type: 'http', url: 'http://proxy:8080/' } },
+      scopeA2,
+    )
     expect(mock.createdHttp).to.have.length(3)
 
     // Disposing registration 1 closes scheme-b without touching registration 2's scheme-a
@@ -271,7 +303,11 @@ describe('proxy dispatcher cache', () => {
     expect(mock.createdHttp[2].closeCalls).to.equal(0)
 
     // Registration 2's entry is still cached
-    await transport.fetch(new URL('http://example.com/'), { proxy: { type: 'http', url: 'http://proxy:8080/' } }, scopeA2)
+    await transport.fetch(
+      new URL('http://example.com/'),
+      { proxy: { type: 'http', url: 'http://proxy:8080/' } },
+      scopeA2,
+    )
     expect(mock.createdHttp).to.have.length(3)
 
     // Disposing registration 2 closes its dispatcher
@@ -301,9 +337,21 @@ describe('proxy dispatcher cache', () => {
     })
     const transport = createNodeHttpTransport({ undici: mock.undici })
 
-    await transport.fetch(new URL('http://example.com/'), { proxy: { type: 'http', url: 'http://noclose.test:8080/' } }, { registrationId: 1, scheme: 'noclose' })
-    await transport.fetch(new URL('http://example.com/'), { proxy: { type: 'http', url: 'http://reject.test:8080/' } }, { registrationId: 2, scheme: 'reject' })
-    await transport.fetch(new URL('http://example.com/'), { proxy: { type: 'http', url: 'http://throw.test:8080/' } }, { registrationId: 3, scheme: 'throw' })
+    await transport.fetch(
+      new URL('http://example.com/'),
+      { proxy: { type: 'http', url: 'http://noclose.test:8080/' } },
+      { registrationId: 1, scheme: 'noclose' },
+    )
+    await transport.fetch(
+      new URL('http://example.com/'),
+      { proxy: { type: 'http', url: 'http://reject.test:8080/' } },
+      { registrationId: 2, scheme: 'reject' },
+    )
+    await transport.fetch(
+      new URL('http://example.com/'),
+      { proxy: { type: 'http', url: 'http://throw.test:8080/' } },
+      { registrationId: 3, scheme: 'throw' },
+    )
 
     expect(() => transport.evictProxy?.(1)).to.not.throw()
     expect(() => transport.evictProxy?.(2)).to.not.throw()
@@ -335,7 +383,9 @@ describe('proxy dispatcher cache', () => {
       const childB = childA.extend({ headers: { 'x-child': 'b' } })
 
       for (let i = 0; i < 5; i++) {
-        expect(await ctx.std.http.get(`http://example.com/root/${i}`, { proxyAgent: proxyUrl })).to.equal(`http://example.com/root/${i}`)
+        expect(
+          await ctx.std.http.get(`http://example.com/root/${i}`, { proxyAgent: proxyUrl }),
+        ).to.equal(`http://example.com/root/${i}`)
         expect(await childA.get(`http://example.com/a/${i}`)).to.equal(`http://example.com/a/${i}`)
         expect(await childB.get(`http://example.com/b/${i}`)).to.equal(`http://example.com/b/${i}`)
       }
@@ -344,7 +394,9 @@ describe('proxy dispatcher cache', () => {
 
       // Replacing a scheme registration evicts the previous registration's cached dispatcher
       const disposeCustom = ctx.std.http.proxy(['http'], (url) => ({ type: 'http', url: url.href }))
-      expect(await ctx.std.http.get('http://example.com/after-replace', { proxyAgent: proxyUrl })).to.equal('http://example.com/after-replace')
+      expect(
+        await ctx.std.http.get('http://example.com/after-replace', { proxyAgent: proxyUrl }),
+      ).to.equal('http://example.com/after-replace')
       disposeCustom()
 
       await ctx.fiber.dispose()

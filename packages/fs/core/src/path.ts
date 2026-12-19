@@ -57,7 +57,11 @@ function toSegments(names: readonly string[], prefix: string, base: URL) {
   for (const name of names) {
     if (name === '' || name === '.') continue
     let encoded = encodeName(name)
-    if (base.protocol === 'file:' && /^[a-zA-Z]\|$/.test(name) && (!segments.length || segments.at(-1) === '..')) {
+    if (
+      base.protocol === 'file:' &&
+      /^[a-zA-Z]\|$/.test(name) &&
+      (!segments.length || segments.at(-1) === '..')
+    ) {
       const url = new URL(prefix + [...segments, name].join('/'), base)
       if (url.pathname === '/' + name[0] + ':') encoded = name[0] + '%7C'
     }
@@ -113,9 +117,10 @@ export function resolvePath(path: Path, base: URL | undefined): URL {
   }
   try {
     const directory = toBase(base)
-    const reference = typeof path === 'string'
-      ? toReference(path, directory)
-      : './' + toSegments(path, './', directory).join('/')
+    const reference =
+      typeof path === 'string'
+        ? toReference(path, directory)
+        : './' + toSegments(path, './', directory).join('/')
     return new URL(reference, directory)
   } catch (error) {
     throw invalid(path, 'expected a base URL with a hierarchical path', error)
@@ -128,11 +133,19 @@ export function assertLocation(url: URL) {
   const { href, protocol, pathname } = url
   if (!pathname.startsWith('/') && !href.startsWith(protocol + '//')) return
   if (url.search || url.hash || href.endsWith('?') || href.endsWith('#')) {
-    throw new FsError('InvalidPath', url, `expected a location without a query or fragment, got ${href}`)
+    throw new FsError(
+      'InvalidPath',
+      url,
+      `expected a location without a query or fragment, got ${href}`,
+    )
   }
   for (const segment of pathname.split('/')) {
     if (/%2f/i.test(segment)) {
-      throw new FsError('InvalidPath', url, `expected a location without an encoded separator, got ${href}`)
+      throw new FsError(
+        'InvalidPath',
+        url,
+        `expected a location without an encoded separator, got ${href}`,
+      )
     }
     try {
       decodeURIComponent(segment)

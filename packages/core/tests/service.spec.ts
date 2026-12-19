@@ -181,11 +181,14 @@ describe('Service', () => {
   class Foo extends Service {
     active = false
 
-    constructor(ctx: Context, public seq: string[]) {
+    constructor(
+      ctx: Context,
+      public seq: string[],
+    ) {
       super(ctx, 'foo')
     }
 
-    * [Service.init]() {
+    *[Service.init]() {
       this.active = true
       yield () => {
         this.active = false

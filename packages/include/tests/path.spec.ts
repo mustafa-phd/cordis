@@ -10,11 +10,15 @@ describe('Include path', () => {
   // scheme (`c:`), and `fileURLToPath` rejects anything that is not `file:`.
   // An absolute POSIX path is a legal URL path and already resolves as-is, so
   // this case only fails on Windows.
-  it.runIf(process.platform === 'win32')('accepts a drive-letter path', async () => {
-    const filename = fixture('path-abs.yml')
-    const state = await setup('path-abs.yml', [component('inner', 1)], { path: filename })
+  it.runIf(process.platform === 'win32')(
+    'accepts a drive-letter path',
+    async () => {
+      const filename = fixture('path-abs.yml')
+      const state = await setup('path-abs.yml', [component('inner', 1)], { path: filename })
 
-    expect(state.include().url.href).to.equal(pathToFileURL(filename).href)
-    expect(state.config('inner')?.tag).to.equal('inner')
-  }, 10000)
+      expect(state.include().url.href).to.equal(pathToFileURL(filename).href)
+      expect(state.config('inner')?.tag).to.equal('inner')
+    },
+    10000,
+  )
 })

@@ -33,20 +33,27 @@ function createProject(files: Record<string, string>) {
   return dir
 }
 
-async function setup(dir: string, options: { withLogger?: boolean; level?: number; timeout?: number } = {}) {
+async function setup(
+  dir: string,
+  options: { withLogger?: boolean; level?: number; timeout?: number } = {},
+) {
   const root = new Context()
   const messages: Message[] = []
   if (options.withLogger) {
     await root.use(LoggerService)
     root.get('std:logger')!.exporter({
       levels: options.level === undefined ? undefined : { default: options.level },
-      export: message => { messages.push(message) },
+      export: (message) => {
+        messages.push(message)
+      },
     })
   }
   await root.use(Fs, { baseUrl: pathToFileURL(dir).href })
   await root.use(PackageManager, { timeout: options.timeout ?? 120000 })
   let ctx!: Context
-  await root.inject(['std:packageManager'], (inner) => { ctx = inner })
+  await root.inject(['std:packageManager'], (inner) => {
+    ctx = inner
+  })
   return { pm: ctx.std.packageManager, messages }
 }
 
@@ -109,11 +116,15 @@ describe('RunError export', () => {
   it('re-exports RunError for inactivity timeout', async () => {
     let caught: unknown
     try {
-      await run(process.execPath, ['-e', 'process.stdout.write("waiting"); setInterval(() => {}, 1000)'], {
-        cwd: temp,
-        env: createEnv(),
-        timeout: 200,
-      })
+      await run(
+        process.execPath,
+        ['-e', 'process.stdout.write("waiting"); setInterval(() => {}, 1000)'],
+        {
+          cwd: temp,
+          env: createEnv(),
+          timeout: 200,
+        },
+      )
     } catch (error) {
       caught = error
     }
@@ -131,13 +142,16 @@ describe('PackageManager install output and lifecycle logs', () => {
     const { pm, messages } = await setup(dir, { withLogger: true, level: LoggerLevel.DEBUG })
     const chunks: string[] = []
 
-    const result = await pm.install({ alpha: '1.0.0' }, {
-      onOutput: chunk => chunks.push(chunk),
-    })
+    const result = await pm.install(
+      { alpha: '1.0.0' },
+      {
+        onOutput: (chunk) => chunks.push(chunk),
+      },
+    )
 
-    expect(result.added.some(pkg => pkg.name === 'alpha')).toBe(true)
+    expect(result.added.some((pkg) => pkg.name === 'alpha')).toBe(true)
     expect(chunks.join('')).toContain('postinstall-marker')
-    const debugLogs = messages.filter(m => m.type === 'debug').map(formatMessage)
+    const debugLogs = messages.filter((m) => m.type === 'debug').map(formatMessage)
     expect(debugLogs.join('\n')).toContain('postinstall-marker')
   })
 
@@ -147,11 +161,15 @@ describe('PackageManager install output and lifecycle logs', () => {
 
     await pm.install({ alpha: '1.0.0' })
 
-    const infoLogs = messages.filter(m => m.type === 'info').map(formatMessage)
-    const debugLogs = messages.filter(m => m.type === 'debug')
+    const infoLogs = messages.filter((m) => m.type === 'info').map(formatMessage)
+    const debugLogs = messages.filter((m) => m.type === 'debug')
     expect(debugLogs).toHaveLength(0)
-    expect(infoLogs.some(line => line.includes('installing dependencies') && line.includes(npmSpec))).toBe(true)
-    expect(infoLogs.some(line => line.includes('installed dependencies') && line.includes('added: 1'))).toBe(true)
+    expect(
+      infoLogs.some((line) => line.includes('installing dependencies') && line.includes(npmSpec)),
+    ).toBe(true)
+    expect(
+      infoLogs.some((line) => line.includes('installed dependencies') && line.includes('added: 1')),
+    ).toBe(true)
   })
 
   it('isolates errors thrown by onOutput during successful installs', async () => {
@@ -159,17 +177,22 @@ describe('PackageManager install output and lifecycle logs', () => {
     const { pm, messages } = await setup(dir, { withLogger: true })
     let calls = 0
 
-    const result = await pm.install({ alpha: '1.0.0' }, {
-      onOutput: () => {
-        calls++
-        throw new Error('callback boom')
+    const result = await pm.install(
+      { alpha: '1.0.0' },
+      {
+        onOutput: () => {
+          calls++
+          throw new Error('callback boom')
+        },
       },
-    })
+    )
 
     expect(calls).toBeGreaterThan(0)
-    expect(result.added.some(pkg => pkg.name === 'alpha')).toBe(true)
-    const warnLogs = messages.filter(m => m.type === 'warn').map(formatMessage)
-    expect(warnLogs.some(line => line.includes('onOutput') && line.includes('callback boom'))).toBe(true)
+    expect(result.added.some((pkg) => pkg.name === 'alpha')).toBe(true)
+    const warnLogs = messages.filter((m) => m.type === 'warn').map(formatMessage)
+    expect(
+      warnLogs.some((line) => line.includes('onOutput') && line.includes('callback boom')),
+    ).toBe(true)
   })
 
   it('emits warn logs on failure and rollback, isolates onOutput errors, and rejects with RunError', async () => {
@@ -188,9 +211,14 @@ describe('PackageManager install output and lifecycle logs', () => {
 
     let caught: unknown
     try {
-      await pm.install({ delta: '1.0.0' }, {
-        onOutput: () => { throw new Error('callback fail during rollback') },
-      })
+      await pm.install(
+        { delta: '1.0.0' },
+        {
+          onOutput: () => {
+            throw new Error('callback fail during rollback')
+          },
+        },
+      )
     } catch (error) {
       caught = error
     }
@@ -201,12 +229,12 @@ describe('PackageManager install output and lifecycle logs', () => {
     expect(runError.output).toContain('delta-failed')
     expect(readFileSync(join(dir, 'package.json'), 'utf8')).toBe(originalManifest)
 
-    const infoLogs = messages.filter(m => m.type === 'info').map(formatMessage)
-    const warnLogs = messages.filter(m => m.type === 'warn').map(formatMessage)
-    expect(infoLogs.some(line => line.includes('installing dependencies'))).toBe(true)
-    expect(warnLogs.some(line => line.includes('rolling back'))).toBe(true)
-    expect(warnLogs.some(line => line.includes('rollback completed'))).toBe(true)
-    expect(warnLogs.some(line => line.includes('callback fail during rollback'))).toBe(true)
+    const infoLogs = messages.filter((m) => m.type === 'info').map(formatMessage)
+    const warnLogs = messages.filter((m) => m.type === 'warn').map(formatMessage)
+    expect(infoLogs.some((line) => line.includes('installing dependencies'))).toBe(true)
+    expect(warnLogs.some((line) => line.includes('rolling back'))).toBe(true)
+    expect(warnLogs.some((line) => line.includes('rollback completed'))).toBe(true)
+    expect(warnLogs.some((line) => line.includes('callback fail during rollback'))).toBe(true)
   })
 
   it('emits warn log on rollback failure and preserves AggregateError contract', async () => {
@@ -238,18 +266,23 @@ describe('PackageManager install output and lifecycle logs', () => {
     expect(agg.errors[1]).toBeInstanceOf(RunError)
     expect((agg.errors[1] as RunError).code).toBe(4)
 
-    const warnLogs = messages.filter(m => m.type === 'warn').map(formatMessage)
-    expect(warnLogs.some(line => line.includes('rolling back'))).toBe(true)
-    expect(warnLogs.some(line => line.includes('rollback failed'))).toBe(true)
+    const warnLogs = messages.filter((m) => m.type === 'warn').map(formatMessage)
+    expect(warnLogs.some((line) => line.includes('rolling back'))).toBe(true)
+    expect(warnLogs.some((line) => line.includes('rollback failed'))).toBe(true)
   })
 
   it('works cleanly without std:logger registered even if onOutput throws', async () => {
     const dir = await createNpmProject()
     const { pm } = await setup(dir, { withLogger: false })
 
-    const result = await pm.install({ beta: '1.0.0' }, {
-      onOutput: () => { throw new Error('ignored without logger') },
-    })
-    expect(result.added.some(pkg => pkg.name === 'beta')).toBe(true)
+    const result = await pm.install(
+      { beta: '1.0.0' },
+      {
+        onOutput: () => {
+          throw new Error('ignored without logger')
+        },
+      },
+    )
+    expect(result.added.some((pkg) => pkg.name === 'beta')).toBe(true)
   })
 })
