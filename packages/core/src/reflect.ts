@@ -251,6 +251,10 @@ export class ServiceRegistry {
           return def.set.call(ctx, value, ctx[symbols.receiver], error)
         }
 
+        if (!target[symbols.services]['_events']._hasHooks('set')) {
+          return ctx[symbols.services].set(prop, value)
+        }
+
         return target[symbols.services]['_events'].cascade('set', ctx, prop, value, error, () => {
           return ctx[symbols.services].set(prop, value)
         })
@@ -295,7 +299,6 @@ export class ServiceRegistry {
     this.mixin(symbols.services, ['get', 'set', 'provide'])
     this.mixin('fiber', ['runtime', 'effect'])
     this.mixin(symbols.components, ['inject', 'use', 'plugin'])
-    this.mixin(symbols.events, ['on', 'once', 'emit', 'emitAsync', 'bail', 'bailAsync', 'cascade', 'parallel', 'serial', 'waterfall'])
   }
 
   /**
@@ -365,6 +368,9 @@ export class ServiceRegistry {
   provide(name: string, value?: any, check?: () => boolean): Disposable<Promise<void>>
   provide(name: string, value?: any, check?: () => boolean) {
     return this.ctx.fiber.effect(() => {
+      if (name in Context.prototype) {
+        throw new Error(`property "${name}" is already declared on Context.prototype`)
+      }
       if (!this.props[name]) {
         this.props[name] ??= { type: 'service' }
       } else if (this.props[name].type !== 'service') {
@@ -444,6 +450,9 @@ export class ServiceRegistry {
    */
   accessor(name: string, options: Omit<Property.Accessor, 'type'>) {
     return this.ctx.fiber.effect(() => {
+      if (name in Context.prototype) {
+        throw new Error(`property "${name}" is already declared on Context.prototype`)
+      }
       if (name in this.props) {
         throw new Error(`property "${name}" is already declared as ${this.props[name].type}`)
       }
@@ -501,21 +510,5 @@ export class ServiceRegistry {
         })
       }
     }.bind(this), `ctx.mixin(${typeof source === 'symbol' ? source.toString() : JSON.stringify(source)})`)
-  }
-
-  private trace<T>(value: T) {
-    return getTraceable(this.ctx, value)
-  }
-
-  /** @internal */
-  _bind<T extends Function>(callback: T) {
-    return new Proxy(callback, {
-      apply: (target, thisArg, args) => {
-        return Reflect.apply(target, this.trace(thisArg), args.map(arg => this.trace(arg)))
-      },
-      construct: (target, args, newTarget) => {
-        return Reflect.construct(target, args.map(arg => this.trace(arg)), newTarget)
-      },
-    })
   }
 }

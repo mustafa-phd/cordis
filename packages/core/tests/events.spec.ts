@@ -1,5 +1,5 @@
-import { Context, EventEmitter, Events, Service } from '../src/index.ts'
-import { describe, expect, it } from 'vitest'
+import { Context, EventEmitter, Events, Service, symbols } from '../src/index.ts'
+import { describe, expect, it, vi } from 'vitest'
 import { mock } from 'node:test'
 import { captureErrors, event, Filter, Session } from './utils.ts'
 
@@ -797,6 +797,226 @@ describe('EventEmitter', () => {
         ctx.provide('foo', {})
       })
       expect(names).to.include('foo')
+    })
+  })
+
+  describe('prototype forwarding and lazy tracing', () => {
+    it('defines core event methods on Context.prototype', () => {
+      for (const method of ['on', 'once', 'emit', 'emitAsync', 'bail', 'bailAsync', 'cascade', 'parallel', 'serial', 'waterfall'] as const) {
+        expect(Object.hasOwn(Context.prototype, method), method).toBe(true)
+        expect(typeof Context.prototype[method], method).to.equal('function')
+      }
+    })
+
+    it('traces tracked Service arguments and thisArg per listener context across dispatch modes', async () => {
+      class Widget extends Service {
+        constructor(ctx: Context) {
+          super(ctx, 'widget')
+        }
+
+        getContext() {
+          return this.ctx
+        }
+      }
+
+      const root = new Context()
+      await root.use(Widget)
+
+      let ctx1!: Context
+      let ctx2!: Context
+      await root.use((ctx) => { ctx1 = ctx })
+      await root.use((ctx) => { ctx2 = ctx })
+
+      const seenArg: Context[] = []
+      const seenThis: Context[] = []
+      ctx1.on('trace/arg' as any, (w: Widget) => { seenArg.push(w['ctx']) })
+      ctx2.on('trace/arg' as any, (w: Widget) => { seenArg.push(w['ctx']) })
+      ctx1.on('trace/this' as any, function (this: Widget) { seenThis.push(this['ctx']) })
+      ctx2.on('trace/this' as any, function (this: Widget) { seenThis.push(this['ctx']) })
+
+      // emit
+      ;(root as any).emit('trace/arg', root['widget'])
+      expect(seenArg).to.deep.equal([ctx1, ctx2])
+      ;(root as any).emit(root['widget'], 'trace/this')
+      expect(seenThis).to.deep.equal([ctx1, ctx2])
+
+      // emitAsync
+      seenArg.length = 0
+      await (root as any).emitAsync('trace/arg', root['widget'])
+      expect(seenArg).to.deep.equal([ctx1, ctx2])
+
+      // bail
+      seenArg.length = 0
+      ;(root as any).bail('trace/arg', root['widget'])
+      expect(seenArg).to.deep.equal([ctx1, ctx2])
+
+      // bailAsync
+      seenArg.length = 0
+      await (root as any).bailAsync('trace/arg', root['widget'])
+      expect(seenArg).to.deep.equal([ctx1, ctx2])
+
+      // cascade
+      const seenCascade: Context[] = []
+      ctx1.on('trace/cascade' as any, (w: Widget, next: () => number) => {
+        seenCascade.push(w['ctx'])
+        return next()
+      })
+      ctx2.on('trace/cascade' as any, (w: Widget, next: () => number) => {
+        seenCascade.push(w['ctx'])
+        return next()
+      })
+      expect((root as any).cascade('trace/cascade', root['widget'], () => 42)).to.equal(42)
+      expect(seenCascade).to.deep.equal([ctx1, ctx2])
+    })
+
+    it('unwraps shadowed contexts passed as arguments or thisArg', async () => {
+      const root = new Context()
+      let defSite!: Context
+      let useSite!: Context
+      await root.use((ctx) => { defSite = ctx })
+      await root.use((ctx) => { useSite = ctx })
+
+      const shadowed = useSite.extend({ [symbols.shadow]: defSite })
+      expect(Object.hasOwn(shadowed, symbols.shadow)).toBe(true)
+
+      let receivedArg: any
+      const receivedThis: any[] = []
+      root.on('trace/shadow' as any, function (this: any, ctx: any) {
+        receivedThis.push(this)
+        receivedArg = ctx
+      })
+
+      ;(root as any).emit(shadowed, 'trace/shadow', shadowed)
+      expect(receivedArg).to.equal(useSite)
+      expect(receivedThis).to.deep.equal([useSite])
+      expect(Object.hasOwn(receivedArg, symbols.shadow)).toBe(false)
+    })
+
+    it('traces arguments during EventEmitter.Options.register replay for on() and once()', async () => {
+      class Widget extends Service {
+        constructor(ctx: Context) {
+          super(ctx, 'widget')
+        }
+      }
+
+      const root = new Context()
+      await root.use(Widget)
+
+      let sub1!: Context
+      let sub2!: Context
+
+      const emitter = new EventEmitter<{ replay(this: Widget, w: Widget, ctx: Context): void }>(root, {
+        register(name, listener, options, next) {
+          const dispose = next()
+          const shadowed = sub1.extend({ [symbols.shadow]: root })
+          listener.call(root['widget'], root['widget'], shadowed)
+          return dispose
+        },
+      })
+
+      class Host extends Service {
+        events: EventEmitter<{ replay(this: Widget, w: Widget, ctx: Context): void }>
+        static {
+          EventEmitter.mixin(this.prototype, 'events', ['on', 'once'])
+        }
+        constructor(ctx: Context) {
+          super(ctx, 'host')
+          this.events = emitter
+        }
+      }
+
+      await root.use(Host)
+      await root.inject(['host'], (ctx) => { sub1 = ctx })
+      await root.inject(['host'], (ctx) => { sub2 = ctx })
+
+      const observed: { thisCtx: Context; argCtx: Context; shadow: Context }[] = []
+      ;(sub1 as any).host.on('replay', function (this: Widget, w: Widget, ctx: Context) {
+        observed.push({ thisCtx: this['ctx'], argCtx: w['ctx'], shadow: ctx })
+      })
+      ;(sub2 as any).host.once('replay', function (this: Widget, w: Widget, ctx: Context) {
+        observed.push({ thisCtx: this['ctx'], argCtx: w['ctx'], shadow: ctx })
+      })
+
+      expect(observed).to.have.length(2)
+      expect(observed[0].thisCtx).to.equal(sub1)
+      expect(observed[0].argCtx).to.equal(sub1)
+      expect(observed[0].shadow).to.equal(sub1)
+      expect(observed[1].thisCtx).to.equal(sub2)
+      expect(observed[1].argCtx).to.equal(sub2)
+      expect(observed[1].shadow).to.equal(sub1)
+    })
+
+    it('evaluates [Context.filter] lazily in bail() and bailAsync()', async () => {
+      const root = new Context()
+      const checked: string[] = []
+      const session = {
+        [Context.filter]: (ctx: Context) => {
+          checked.push((ctx as any).tag)
+          return true
+        },
+      }
+
+      root.extend({ tag: 'first' }).on('lazy-bail' as any, () => 'hit')
+      root.extend({ tag: 'second' }).on('lazy-bail' as any, () => 'never')
+
+      expect((root as any).bail(session, 'lazy-bail')).to.equal('hit')
+      expect(checked).to.deep.equal(['first'])
+
+      checked.length = 0
+      expect(await (root as any).bailAsync(session, 'lazy-bail')).to.equal('hit')
+      expect(checked).to.deep.equal(['first'])
+    })
+
+    it('defers prepended listeners added during dispatch until the next dispatch', () => {
+      const root = new Context()
+      const order: string[] = []
+      const prepended = () => { order.push('prepended') }
+      root.on(event, () => {
+        order.push('first')
+        if (order.length === 1) root.on(event, prepended, { prepend: true })
+      })
+      root.on(event, () => { order.push('second') })
+
+      root.emit(event)
+      expect(order).to.deep.equal(['first', 'second'])
+
+      order.length = 0
+      root.emit(event)
+      expect(order).to.deep.equal(['prepended', 'first', 'second'])
+    })
+
+    it('dispatches untracked ctx.emit without allocating a Proxy or calling Array.prototype.map', () => {
+      const root = new Context()
+      const plain = { a: 1 }
+      let sum = 0
+      for (let i = 0; i < 10; i++) {
+        root.on('untracked' as any, (x: number, y: { a: number }) => { sum += x + y.a })
+      }
+
+      const OrigProxy = globalThis.Proxy
+      let proxyCount = 0
+
+      globalThis.Proxy = new OrigProxy(OrigProxy, {
+        construct(target, args, newTarget) {
+          proxyCount++
+          return Reflect.construct(target, args, newTarget)
+        },
+      })
+      const mapSpy = vi.spyOn(Array.prototype, 'map')
+
+      try {
+        ;(root as any).emit('empty-untracked')
+        ;(root as any).emit('untracked', 2, plain)
+        ;(root as any).bail('untracked', 2, plain)
+        ;(root as any).cascade('empty-cascade', 1, () => 42)
+      } finally {
+        globalThis.Proxy = OrigProxy
+        mapSpy.mockRestore()
+      }
+
+      expect(sum).to.equal(60)
+      expect(proxyCount).to.equal(0)
+      expect(mapSpy).not.toHaveBeenCalled()
     })
   })
 })

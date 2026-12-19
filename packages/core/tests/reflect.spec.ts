@@ -312,4 +312,12 @@ describe('Reflect', () => {
       }
     })
   })
+
+  it('guards provide() and accessor() against shadowing Context.prototype event methods', () => {
+    const root = new Context()
+    for (const method of ['on', 'once', 'emit', 'emitAsync', 'bail', 'bailAsync', 'cascade', 'parallel', 'serial', 'waterfall']) {
+      expect(() => root.provide(method, {}), method).to.throw(`property "${method}" is already declared on Context.prototype`)
+      expect(() => root[Context.services].accessor(method, { get: () => null }), method).to.throw(`property "${method}" is already declared on Context.prototype`)
+    }
+  })
 })
