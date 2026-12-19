@@ -517,11 +517,33 @@ describe('HttpError', () => {
     }
     expect(HttpError.is(caught)).to.equal(true)
     const error = caught as HttpError
-    expect(error.code).to.equal(undefined)
+    expect(error.code).to.equal('NETWORK_ERROR')
     expect(error.method).to.equal('PUT')
     expect(error.url).to.equal(target)
     expect(error.cause).to.equal(rootCause)
     expect(error.message).to.equal(`PUT ${target} failed`)
+  })
+
+  it('does not leak sensitive request headers in HttpError messages', async () => {
+    ctx.on('http/fetch', async () => {
+      return new Response(null, { status: 401, statusText: 'Unauthorized' })
+    })
+
+    let caught: unknown
+    try {
+      await ctx.std.http.get(`${url}/private`, {
+        headers: {
+          Authorization: 'Bearer super-secret-token',
+          Cookie: 'session=top-secret-cookie',
+        },
+      })
+    } catch (error) {
+      caught = error
+    }
+    expect(HttpError.is(caught)).to.equal(true)
+    const error = caught as HttpError
+    expect(error.message).to.not.include('super-secret-token')
+    expect(error.message).to.not.include('top-secret-cookie')
   })
 
   it('strips embedded URL credentials from error messages and metadata', async () => {
@@ -614,6 +636,7 @@ describe('Config schema', () => {
       'keepAlive',
       'proxyAgent',
       'noProxy',
+      'retry',
     ])
     expect(Object.keys(ctx.std.http.Config.dict!)).to.deep.equal([
       'baseUrl',
@@ -622,11 +645,19 @@ describe('Config schema', () => {
       'keepAlive',
       'proxyAgent',
       'noProxy',
+      'retry',
     ])
   })
 
   it('keeps shared field descriptions and definitions synchronized', () => {
-    const sharedKeys = ['headers', 'timeout', 'keepAlive', 'proxyAgent', 'noProxy'] as const
+    const sharedKeys = [
+      'headers',
+      'timeout',
+      'keepAlive',
+      'proxyAgent',
+      'noProxy',
+      'retry',
+    ] as const
     for (const key of sharedKeys) {
       expect(ctx.std.http.Config.dict![key].meta.description).to.equal(
         Http.Config.dict![key].meta.description,
@@ -653,6 +684,20 @@ describe('Config schema', () => {
       ...valid,
     })
 
+    const withRetry = {
+      ...valid,
+      retry: {
+        maxRetries: 3,
+        delay: 100,
+        maxDelay: 5000,
+        backoffFactor: 2,
+        methods: ['GET', 'PUT'],
+        statusCodes: [429, 503],
+      },
+    }
+    expect(Http.Config(withRetry)).to.deep.equal(withRetry)
+    expect(ctx.std.http.Config(withRetry)).to.deep.equal(withRetry)
+
     for (const invalid of [
       { headers: { 'X-App': 123 } },
       { timeout: -1 },
@@ -661,6 +706,11 @@ describe('Config schema', () => {
       { proxyAgent: 123 },
       { noProxy: [undefined] },
       { noProxy: [123] },
+      { retry: { maxRetries: -1 } },
+      { retry: { delay: -10 } },
+      { retry: { backoffFactor: 0.5 } },
+      { retry: { methods: [123] } },
+      { retry: { statusCodes: [-1] } },
     ]) {
       expect(() => Http.Config(invalid as any)).to.throw()
       expect(() => ctx.std.http.Config(invalid as any)).to.throw()
@@ -681,5 +731,247 @@ describe('Config schema', () => {
     } finally {
       await otherCtx.fiber.dispose()
     }
+  })
+})
+
+describe('retry', () => {
+  let ctx: Context
+  let server: Server
+  let url: string
+
+  beforeEach(async () => {
+    server = createServer((req, res) => {
+      res.writeHead(200, { 'content-type': 'text/plain' })
+      res.end('ok')
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+    ctx = new Context()
+    await ctx.use(Http)
+  })
+
+  afterEach(async () => {
+    await ctx.fiber.dispose()
+    server.closeAllConnections()
+    await new Promise((resolve) => server.close(resolve))
+  })
+
+  it('does not retry by default on 503 or transport failure', async () => {
+    let attempts = 0
+    ctx.on('http/fetch', async () => {
+      attempts++
+      return new Response(null, { status: 503, statusText: 'Service Unavailable' })
+    })
+
+    await expect(ctx.std.http.get(`${url}/flaky`)).rejects.toMatchObject({
+      code: 'STATUS_ERROR',
+      status: 503,
+    })
+    expect(attempts).to.equal(1)
+  })
+
+  it('retries transient 503 responses and succeeds when configured', async () => {
+    let attempts = 0
+    ctx.on('http/fetch', async () => {
+      attempts++
+      if (attempts < 3) {
+        return new Response('unavailable', { status: 503, statusText: 'Service Unavailable' })
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    })
+
+    const data = await ctx.std.http.get(`${url}/flaky`, {
+      retry: { maxRetries: 2, delay: 5 },
+    })
+    expect(attempts).to.equal(3)
+    expect(data).to.deep.equal({ ok: true })
+  })
+
+  it('retries transient connection resets (NETWORK_ERROR) and timeouts (TIMEOUT)', async () => {
+    let attempts = 0
+    ctx.on('http/fetch', async (_reqUrl, init) => {
+      attempts++
+      if (attempts === 1) {
+        throw new Error('ECONNRESET')
+      }
+      if (attempts === 2) {
+        return new Promise<Response>((_resolve, reject) => {
+          init.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true })
+        })
+      }
+      return new Response('recovered', { status: 200, headers: { 'content-type': 'text/plain' } })
+    })
+
+    const result = await ctx.std.http.get(`${url}/flaky-net`, {
+      timeout: 30,
+      retry: { maxRetries: 3, delay: 5 },
+    })
+    expect(attempts).to.equal(3)
+    expect(result).to.equal('recovered')
+  })
+
+  it('throws the final HttpError once maxRetries is exhausted', async () => {
+    let attempts = 0
+    ctx.on('http/fetch', async () => {
+      attempts++
+      throw new Error('ECONNRESET')
+    })
+
+    let caught: unknown
+    try {
+      await ctx.std.http.get(`${url}/always-down`, {
+        retry: { maxRetries: 2, delay: 5 },
+      })
+    } catch (error) {
+      caught = error
+    }
+    expect(attempts).to.equal(3)
+    expect(HttpError.is(caught)).to.equal(true)
+    expect((caught as HttpError).code).to.equal('NETWORK_ERROR')
+  })
+
+  it('does not retry non-idempotent methods by default unless explicitly listed in retry.methods', async () => {
+    let postAttempts = 0
+    ctx.on('http/fetch', async () => {
+      postAttempts++
+      return new Response(null, { status: 503, statusText: 'Service Unavailable' })
+    })
+
+    await expect(
+      ctx.std.http.post(
+        `${url}/submit`,
+        { a: 1 },
+        {
+          retry: { maxRetries: 2, delay: 5 },
+        },
+      ),
+    ).rejects.toMatchObject({ code: 'STATUS_ERROR', status: 503 })
+    expect(postAttempts).to.equal(1)
+
+    postAttempts = 0
+    await expect(
+      ctx.std.http.post(
+        `${url}/submit`,
+        { a: 1 },
+        {
+          retry: { maxRetries: 2, delay: 5, methods: ['post'] },
+        },
+      ),
+    ).rejects.toMatchObject({ code: 'STATUS_ERROR', status: 503 })
+    expect(postAttempts).to.equal(3)
+  })
+
+  it('never retries single-use ReadableStream request bodies', async () => {
+    let attempts = 0
+    ctx.on('http/fetch', async () => {
+      attempts++
+      return new Response(null, { status: 503, statusText: 'Service Unavailable' })
+    })
+
+    const stream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('chunk'))
+        controller.close()
+      },
+    })
+
+    await expect(
+      ctx.std.http.put(`${url}/upload`, stream, {
+        retry: { maxRetries: 3, delay: 5 },
+      }),
+    ).rejects.toMatchObject({ code: 'STATUS_ERROR', status: 503 })
+    expect(attempts).to.equal(1)
+  })
+
+  it('honors Retry-After headers (delta-seconds and HTTP-date) and caps by maxDelay', async () => {
+    let attempts = 0
+    const timestamps: number[] = []
+    ctx.on('http/fetch', async () => {
+      attempts++
+      timestamps.push(Date.now())
+      if (attempts === 1) {
+        return new Response(null, {
+          status: 429,
+          headers: { 'retry-after': '0' },
+        })
+      }
+      if (attempts === 2) {
+        return new Response(null, {
+          status: 503,
+          headers: { 'retry-after': '60' }, // capped by maxDelay: 25
+        })
+      }
+      if (attempts === 3) {
+        return new Response(null, {
+          status: 503,
+          headers: { 'retry-after': new Date(Date.now() + 20).toUTCString() },
+        })
+      }
+      return new Response('ok', { status: 200, headers: { 'content-type': 'text/plain' } })
+    })
+
+    const res = await ctx.std.http.get(`${url}/rate-limited`, {
+      retry: { maxRetries: 3, delay: 500, maxDelay: 25 },
+    })
+    expect(res).to.equal('ok')
+    expect(attempts).to.equal(4)
+    // First retry honored Retry-After: 0 (much faster than delay: 500)
+    expect(timestamps[1] - timestamps[0]).to.be.lessThan(100)
+    // Second retry honored maxDelay cap (much faster than 60s)
+    expect(timestamps[2] - timestamps[1]).to.be.lessThan(200)
+  })
+
+  it('aborts immediately when caller AbortSignal fires during backoff', async () => {
+    let attempts = 0
+    const controller = new AbortController()
+    ctx.on('http/fetch', async () => {
+      attempts++
+      setTimeout(() => controller.abort(new Error('cancelled during backoff')), 15)
+      return new Response(null, { status: 503, statusText: 'Service Unavailable' })
+    })
+
+    const start = Date.now()
+    await expect(
+      ctx.std.http.get(`${url}/slow-backoff`, {
+        signal: controller.signal,
+        retry: { maxRetries: 3, delay: 5000 },
+      }),
+    ).rejects.toThrow('cancelled during backoff')
+    expect(attempts).to.equal(1)
+    expect(Date.now() - start).to.be.lessThan(500)
+  })
+
+  it('merges retry config across extend(), intercept(), and per-request overrides', async () => {
+    let attempts = 0
+    ctx.on('http/fetch', async () => {
+      attempts++
+      if (attempts < 3) return new Response(null, { status: 503 })
+      return new Response('ok', { status: 200, headers: { 'content-type': 'text/plain' } })
+    })
+
+    const scoped = ctx.intercept('std:http', { retry: { maxRetries: 2, delay: 5 } })
+    expect(await scoped.std.http.get(`${url}/merged`)).to.equal('ok')
+    expect(attempts).to.equal(3)
+
+    // Per-request override can disable retries via maxRetries: 0
+    attempts = 0
+    await expect(
+      scoped.std.http.get(`${url}/merged`, { retry: { maxRetries: 0 } }),
+    ).rejects.toMatchObject({
+      code: 'STATUS_ERROR',
+      status: 503,
+    })
+    expect(attempts).to.equal(1)
+
+    // extend() merges retry config without losing parent delay
+    attempts = 0
+    const extended = ctx.std.http
+      .extend({ retry: { delay: 5 } })
+      .extend({ retry: { maxRetries: 2 } })
+    expect(await extended.get(`${url}/extended`)).to.equal('ok')
+    expect(attempts).to.equal(3)
   })
 })

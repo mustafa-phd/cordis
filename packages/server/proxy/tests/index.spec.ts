@@ -750,5 +750,70 @@ describe('@cordisjs/server-proxy', () => {
       expect(res.body).to.equal('')
       expect(res.body).not.to.include(upstreamUrl)
     })
+
+    it('returns 502 Bad Gateway without leaking upstream details on connection reset', async () => {
+      const resetServer = http.createServer((_req, res) => {
+        res.socket?.destroy()
+      })
+      await new Promise<void>((resolve) => resetServer.listen(0, '127.0.0.1', resolve))
+      const { port } = resetServer.address() as import('node:net').AddressInfo
+      const resetUrl = `http://127.0.0.1:${port}`
+      try {
+        scoped = new Context().intercept('std:logger', { level: 3 })
+        await scoped.use(Logger)
+        await scoped.use(LoggerConsole)
+        await scoped.use(Server, { host: '127.0.0.1', port: 0 })
+        await scoped.use(HTTP)
+        await scoped.use(Proxy, { target: resetUrl + '/' })
+
+        const res = await fetch(`${scoped.std.server.publicUrl}/reset`)
+        expect(res.status).to.equal(502)
+        const body = await res.text()
+        expect(body).to.equal('')
+        expect(body).not.to.include(resetUrl)
+      } finally {
+        resetServer.closeAllConnections()
+        await new Promise((resolve) => resetServer.close(resolve))
+      }
+    })
+
+    it('merges forwarded Headers with intercepted std:http default headers case-insensitively', async () => {
+      upstream.std.server.get('/merged-headers', async (req, res) => {
+        res.json(Object.fromEntries(req.headers))
+      })
+      await sleep()
+
+      scoped = new Context().intercept('std:logger', { level: 3 })
+      await scoped.use(Logger)
+      await scoped.use(LoggerConsole)
+      await scoped.use(Server, { host: '127.0.0.1', port: 0 })
+      await scoped.use(HTTP)
+      const authed = scoped.intercept('std:http', {
+        headers: {
+          Authorization: 'Bearer proxy-default',
+          'X-Proxy-Default': 'yes',
+        },
+      })
+      await authed.use(Proxy, { target: upstreamUrl + '/' })
+
+      const res1 = await fetch(`${scoped.std.server.publicUrl}/merged-headers`, {
+        headers: { 'X-Client': '1' },
+      })
+      expect(res1.status).to.equal(200)
+      expect(await res1.json()).to.include({
+        authorization: 'Bearer proxy-default',
+        'x-proxy-default': 'yes',
+        'x-client': '1',
+      })
+
+      const res2 = await fetch(`${scoped.std.server.publicUrl}/merged-headers`, {
+        headers: { authorization: 'Bearer client-override' },
+      })
+      expect(res2.status).to.equal(200)
+      expect(await res2.json()).to.include({
+        authorization: 'Bearer client-override',
+        'x-proxy-default': 'yes',
+      })
+    })
   })
 })
