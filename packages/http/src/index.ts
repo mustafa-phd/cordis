@@ -362,6 +362,14 @@ function mergeConfig<T extends Http.Config>(...configs: (T | undefined)[]): T {
   return result
 }
 
+const baseConfigSchema = {
+  headers: z.dict(z.string()).description('Default request headers merged into outgoing requests.'),
+  timeout: z.natural().role('ms').description('The time to wait for a response before the request is aborted, in milliseconds.'),
+  keepAlive: z.boolean().description('Set the `keepalive` option of `fetch()`, which allows the request to outlive the context that sends it.'),
+  proxyAgent: z.string().description('The URL of the proxy server, such as `http://127.0.0.1:7890`. Its protocol requires a proxy agent registered through `ctx.std.http.proxy()`.'),
+  noProxy: z.array(z.string().required()).description('The hosts that bypass the proxy, such as `localhost`, `.example.com` or `127.0.0.1:8080`. A host matches its subdomains, and `*` matches every host.'),
+}
+
 /** Callable HTTP and WebSocket client service supporting interceptable defaults, response decoders and custom proxy agents. */
 export class Http extends Service<Http.Intercept> {
   static {
@@ -382,21 +390,13 @@ export class Http extends Service<Http.Intercept> {
 
   /** Configuration schema for the `Http` service. */
   static Config: z<Http.Config> = z.object({
-    headers: z.dict(z.string()).description('Default request headers merged into outgoing requests.'),
-    timeout: z.natural().role('ms').description('The time to wait for a response before the request is aborted, in milliseconds.'),
-    keepAlive: z.boolean().description('Set the `keepalive` option of `fetch()`, which allows the request to outlive the context that sends it.'),
-    proxyAgent: z.string().description('The URL of the proxy server, such as `http://127.0.0.1:7890`. Its protocol requires a proxy agent registered through `ctx.std.http.proxy()`.'),
-    noProxy: z.array(z.string().required()).description('The hosts that bypass the proxy, such as `localhost`, `.example.com` or `127.0.0.1:8080`. A host matches its subdomains, and `*` matches every host.'),
+    ...baseConfigSchema,
   })
 
   /** Schema for `std:http` intercept configuration. */
   Config: z<Http.Config> = z.object({
     baseUrl: z.string().description('The base URL against which relative request URLs are resolved.'),
-    headers: z.dict(z.string()).description('Default request headers merged into outgoing requests.'),
-    timeout: z.natural().role('ms').description('The time to wait for a response before the request is aborted, in milliseconds.'),
-    keepAlive: z.boolean().description('Set the `keepalive` option of `fetch()`, which allows the request to outlive the context that sends it.'),
-    proxyAgent: z.string().description('The URL of the proxy server, such as `http://127.0.0.1:7890`. Its protocol requires a proxy agent registered through `ctx.std.http.proxy()`.'),
-    noProxy: z.array(z.string().required()).description('The hosts that bypass the proxy, such as `localhost`, `.example.com` or `127.0.0.1:8080`. A host matches its subdomains, and `*` matches every host.'),
+    ...baseConfigSchema,
   })
 
   private _decoders: Dict = Object.create(null)
