@@ -1,6 +1,24 @@
 import {
-  Alias, CollectionTag, Document, isAlias, isMap, isNode, isScalar, isSeq, LineCounter, parseDocument, Range,
-  Scalar, ScalarTag, Schema, SchemaOptions, stringify, visit, YAMLMap, YAMLParseError, YAMLSeq,
+  Alias,
+  CollectionTag,
+  Document,
+  isAlias,
+  isMap,
+  isNode,
+  isScalar,
+  isSeq,
+  LineCounter,
+  parseDocument,
+  Range,
+  Scalar,
+  ScalarTag,
+  Schema,
+  SchemaOptions,
+  stringify,
+  visit,
+  YAMLMap,
+  YAMLParseError,
+  YAMLSeq,
 } from 'yaml'
 import { stringifyString } from 'yaml/util'
 import { isJsExpr, isRawValue } from '@cordisjs/spec'
@@ -50,18 +68,23 @@ function createRawCollectionTag(
 const RawSeqTag = createRawCollectionTag(
   'seq',
   YAMLSeq,
-  value => isRawValue(value) && Array.isArray(value.__rawValue),
+  (value) => isRawValue(value) && Array.isArray(value.__rawValue),
 )
 
 const RawMapTag = createRawCollectionTag(
   'map',
   YAMLMap,
-  value => isRawValue(value) && !!value.__rawValue && typeof value.__rawValue === 'object' && !Array.isArray(value.__rawValue),
+  (value) =>
+    isRawValue(value) &&
+    !!value.__rawValue &&
+    typeof value.__rawValue === 'object' &&
+    !Array.isArray(value.__rawValue),
 )
 
 const RawScalarTag: ScalarTag = {
   tag: RAW,
-  identify: value => isRawValue(value) && (value.__rawValue === null || typeof value.__rawValue !== 'object'),
+  identify: (value) =>
+    isRawValue(value) && (value.__rawValue === null || typeof value.__rawValue !== 'object'),
   resolve: (source) => ({ __rawValue: source }),
   // the tags share a name, so a node carries the unwrapped value and is stringified by its type
   createNode: (_, value: any) => Object.assign(new Scalar(value.__rawValue), { tag: RAW }),
@@ -84,7 +107,11 @@ export interface Syntax {
 
 export function parseSyntax(content: string): Syntax {
   const lines = new LineCounter()
-  const document = parseDocument(content, { ...yamlOptions, prettyErrors: false, lineCounter: lines })
+  const document = parseDocument(content, {
+    ...yamlOptions,
+    prettyErrors: false,
+    lineCounter: lines,
+  })
   return { document, lines }
 }
 
@@ -128,12 +155,17 @@ function walk(document: Document, path: PropertyKey[]) {
   let complete = true
   for (const key of path) {
     if (isAlias(node)) node = node.resolve(document)
-    if (isMap(node) && String(key) !== '__rawValue' && node.items.length === 1 && keyOf(node.items[0]) === '__rawValue') {
+    if (
+      isMap(node) &&
+      String(key) !== '__rawValue' &&
+      node.items.length === 1 &&
+      keyOf(node.items[0]) === '__rawValue'
+    ) {
       node = node.items[0].value
       if (isAlias(node)) node = node.resolve(document)
     }
     if (isMap(node)) {
-      const pair = node.items.find(pair => keyOf(pair) === String(key))
+      const pair = node.items.find((pair) => keyOf(pair) === String(key))
       if (!pair) {
         complete = false
         break
@@ -165,10 +197,28 @@ export function seek(document: Document, path: PropertyKey[]): Range | null | un
 
 const isBlank = (char: string) => char === ' ' || char === '\t' || char === '\n' || char === '\r'
 
-const escapes: Record<string, string> = Object.fromEntries([
-  '0\0', 'a\x07', 'b\b', 't\t', '\t\t', 'n\n', 'v\v', 'f\f', 'r\r', 'e\x1b',
-  '  ', '""', '//', '\\\\', 'N\x85', '_\xa0', 'L\u2028', 'P\u2029',
-].map(([key, value]) => [key, value]))
+const escapes: Record<string, string> = Object.fromEntries(
+  [
+    '0\0',
+    'a\x07',
+    'b\b',
+    't\t',
+    '\t\t',
+    'n\n',
+    'v\v',
+    'f\f',
+    'r\r',
+    'e\x1b',
+    '  ',
+    '""',
+    '//',
+    '\\\\',
+    'N\x85',
+    '_\xa0',
+    'L\u2028',
+    'P\u2029',
+  ].map(([key, value]) => [key, value]),
+)
 
 const hexLengths: Record<string, number> = { x: 2, u: 4, U: 8 }
 
@@ -199,7 +249,7 @@ function scanScalar(content: string, node: Scalar) {
         if (!isBlank(unit)) units.push(index)
       }
       index += 2 + (length ?? 0)
-    } else if (node.type === Scalar.QUOTE_SINGLE && char === '\'' && content[index + 1] === '\'') {
+    } else if (node.type === Scalar.QUOTE_SINGLE && char === "'" && content[index + 1] === "'") {
       units.push(index)
       index += 2
     } else {
@@ -211,12 +261,18 @@ function scanScalar(content: string, node: Scalar) {
 }
 
 /** The position of the `offset`-th character of the expression `expr` written at `path`. */
-export function seekExpr(content: string, document: Document, path: PropertyKey[], expr: string, offset: number) {
+export function seekExpr(
+  content: string,
+  document: Document,
+  path: PropertyKey[],
+  expr: string,
+  offset: number,
+) {
   const { complete, ...rest } = walk(document, path)
   let { node } = rest
   // JSON has no tags
   if (complete && isMap(node)) {
-    const pair = node.items.find(pair => isScalar(pair.key) && pair.key.value === '__jsExpr')
+    const pair = node.items.find((pair) => isScalar(pair.key) && pair.key.value === '__jsExpr')
     if (isScalar(pair?.value)) node = pair.value
   }
   if (!complete || !isScalar(node) || !node.range) return

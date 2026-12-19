@@ -71,7 +71,11 @@ function parseIPv6(ip: string): Uint8Array {
 
 class SocketReader {
   private buffer: Buffer = Buffer.alloc(0)
-  private waiting: { size: number, resolve: (buf: Buffer) => void, reject: (err: Error) => void } | null = null
+  private waiting: {
+    size: number
+    resolve: (buf: Buffer) => void
+    reject: (err: Error) => void
+  } | null = null
   private closedError: Error | null = null
 
   constructor(private socket: net.Socket) {
@@ -137,7 +141,7 @@ class SocketReader {
 
 function writeBuffer(socket: net.Socket, data: Uint8Array): Promise<void> {
   return new Promise((resolve, reject) => {
-    socket.write(data, (err) => err ? reject(err) : resolve())
+    socket.write(data, (err) => (err ? reject(err) : resolve()))
   })
 }
 
@@ -271,28 +275,31 @@ async function openSocksSocket(
   timeout: number,
   existingSocket?: net.Socket,
 ): Promise<net.Socket> {
-  const socket = existingSocket ?? await new Promise<net.Socket>((resolve, reject) => {
-    const conn = net.connect({ host: proxy.host, port: proxy.port })
-    const onError = (err: Error) => {
-      conn.destroy()
-      reject(err)
-    }
-    conn.setTimeout(timeout, () => {
-      onError(new Error('SOCKS proxy connection timeout'))
-    })
-    conn.once('error', onError)
-    conn.once('connect', () => {
-      conn.off('error', onError)
-      resolve(conn)
-    })
-  })
+  const socket =
+    existingSocket ??
+    (await new Promise<net.Socket>((resolve, reject) => {
+      const conn = net.connect({ host: proxy.host, port: proxy.port })
+      const onError = (err: Error) => {
+        conn.destroy()
+        reject(err)
+      }
+      conn.setTimeout(timeout, () => {
+        onError(new Error('SOCKS proxy connection timeout'))
+      })
+      conn.once('error', onError)
+      conn.once('connect', () => {
+        conn.off('error', onError)
+        resolve(conn)
+      })
+    }))
 
   const reader = new SocketReader(socket)
   let timer: ReturnType<typeof setTimeout> | undefined
   try {
-    const handshake = proxy.version === 4
-      ? negotiateSocks4(socket, reader, proxy, destHost, destPort)
-      : negotiateSocks5(socket, reader, proxy, destHost, destPort)
+    const handshake =
+      proxy.version === 4
+        ? negotiateSocks4(socket, reader, proxy, destHost, destPort)
+        : negotiateSocks5(socket, reader, proxy, destHost, destPort)
 
     await Promise.race([
       handshake,
@@ -324,7 +331,13 @@ function createSocksConnect(
     const { protocol, hostname, port, httpSocket } = options
     let socket: net.Socket
     try {
-      socket = await openSocksSocket(proxy, hostname, resolvePort(protocol, port), timeout, httpSocket as net.Socket | undefined)
+      socket = await openSocksSocket(
+        proxy,
+        hostname,
+        resolvePort(protocol, port),
+        timeout,
+        httpSocket as net.Socket | undefined,
+      )
     } catch (error: any) {
       return callback(error, null)
     }

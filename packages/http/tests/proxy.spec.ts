@@ -39,7 +39,15 @@ describe('noProxy', () => {
   })
 
   it('ignores an entry that is not a host with an optional port', async () => {
-    for (const entry of ['example.com:443/', 'example.com/path', 'example.com\\path', 'user@example.com', 'example.com?', 'exam\nple.com', 'example.com:']) {
+    for (const entry of [
+      'example.com:443/',
+      'example.com/path',
+      'example.com\\path',
+      'user@example.com',
+      'example.com?',
+      'exam\nple.com',
+      'example.com:',
+    ]) {
       expect(await isProxied('https://example.com:8443/', [entry])).toBe(true)
     }
     expect(await isProxied('https://example.com/', ['example.com:443/', 'example.com'])).toBe(false)

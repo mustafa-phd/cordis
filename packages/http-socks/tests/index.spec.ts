@@ -16,7 +16,7 @@ interface SocksObservation {
 }
 
 function createMockSocksServer(options: {
-  requireAuth?: { username: string, password: string }
+  requireAuth?: { username: string; password: string }
   targetPort: number
   onConnect?: (obs: SocksObservation) => void
 }) {
@@ -73,7 +73,10 @@ function createMockSocksServer(options: {
           }
           buffer = buffer.subarray(consumed)
           const reply = Buffer.from([0x00, 0x5a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
-          connectUpstream({ version: 4, destHost, destPort: port, username, isDomain: isSocks4a }, reply)
+          connectUpstream(
+            { version: 4, destHost, destPort: port, username, isDomain: isSocks4a },
+            reply,
+          )
           return
         }
 
@@ -107,7 +110,8 @@ function createMockSocksServer(options: {
         authUser = buffer.subarray(2, 2 + uLen).toString('utf8')
         authPass = buffer.subarray(3 + uLen, 3 + uLen + pLen).toString('utf8')
         buffer = buffer.subarray(3 + uLen + pLen)
-        const ok = authUser === options.requireAuth?.username && authPass === options.requireAuth?.password
+        const ok =
+          authUser === options.requireAuth?.username && authPass === options.requireAuth?.password
         client.write(Buffer.from([0x01, ok ? 0x00 : 0x01]))
         if (!ok) {
           client.end()
@@ -149,14 +153,17 @@ function createMockSocksServer(options: {
         const destPort = buffer.readUInt16BE(offset)
         buffer = buffer.subarray(offset + 2)
         const reply = Buffer.from([0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
-        connectUpstream({
-          version: 5,
-          destHost,
-          destPort,
-          username: authUser,
-          password: authPass,
-          isDomain,
-        }, reply)
+        connectUpstream(
+          {
+            version: 5,
+            destHost,
+            destPort,
+            username: authUser,
+            password: authPass,
+            isDomain,
+          },
+          reply,
+        )
       }
     })
 
@@ -195,14 +202,31 @@ describe('@cordisjs/http-socks', () => {
     await ctx.std.http('http://example.com/', { proxyAgent: 'socks4://127.0.0.1:1081' })
     await ctx.std.http('http://example.com/', { proxyAgent: 'socks4a://alice@127.0.0.1' })
     await ctx.std.http('http://example.com/', { proxyAgent: 'socks5://127.0.0.1:1085' })
-    await ctx.std.http('http://example.com/', { proxyAgent: 'socks5h://u%201:p%40ss@proxy.local:9050' })
+    await ctx.std.http('http://example.com/', {
+      proxyAgent: 'socks5h://u%201:p%40ss@proxy.local:9050',
+    })
     await ctx.std.http('http://example.com/', { proxyAgent: 'socks://proxy.local' })
 
     expect(captured).to.deep.equal([
       { type: 'socks', version: 4, host: '127.0.0.1', port: 1081, dns: 'local' },
-      { type: 'socks', version: 4, host: '127.0.0.1', port: 1080, dns: 'remote', username: 'alice' },
+      {
+        type: 'socks',
+        version: 4,
+        host: '127.0.0.1',
+        port: 1080,
+        dns: 'remote',
+        username: 'alice',
+      },
       { type: 'socks', version: 5, host: '127.0.0.1', port: 1085, dns: 'local' },
-      { type: 'socks', version: 5, host: 'proxy.local', port: 9050, dns: 'remote', username: 'u 1', password: 'p@ss' },
+      {
+        type: 'socks',
+        version: 5,
+        host: 'proxy.local',
+        port: 9050,
+        dns: 'remote',
+        username: 'u 1',
+        password: 'p@ss',
+      },
       { type: 'socks', version: 5, host: 'proxy.local', port: 1080, dns: 'remote' },
     ])
   })
@@ -210,7 +234,7 @@ describe('@cordisjs/http-socks', () => {
   describe('end-to-end SOCKS proxy transport', () => {
     let targetServer: Server
     let targetPort: number
-    let socksHandle: { server: net.Server, close: () => Promise<void> } | undefined
+    let socksHandle: { server: net.Server; close: () => Promise<void> } | undefined
     let socksPort: number
     let observed: SocksObservation[]
 
@@ -233,7 +257,7 @@ describe('@cordisjs/http-socks', () => {
       await new Promise((resolve) => targetServer.close(resolve))
     })
 
-    async function startSocks(requireAuth?: { username: string, password: string }) {
+    async function startSocks(requireAuth?: { username: string; password: string }) {
       socksHandle = createMockSocksServer({
         requireAuth,
         targetPort,
@@ -249,13 +273,15 @@ describe('@cordisjs/http-socks', () => {
         proxyAgent: `socks4://user4@127.0.0.1:${socksPort}`,
       })
       expect(text).to.equal('proxied-ok')
-      expect(observed).to.deep.equal([{
-        version: 4,
-        destHost: '127.0.0.1',
-        destPort: targetPort,
-        username: 'user4',
-        isDomain: false,
-      }])
+      expect(observed).to.deep.equal([
+        {
+          version: 4,
+          destHost: '127.0.0.1',
+          destPort: targetPort,
+          username: 'user4',
+          isDomain: false,
+        },
+      ])
     })
 
     it('proxies HTTP requests over socks4a with remote DNS resolution', async () => {
@@ -264,13 +290,15 @@ describe('@cordisjs/http-socks', () => {
         proxyAgent: `socks4a://127.0.0.1:${socksPort}`,
       })
       expect(text).to.equal('proxied-ok')
-      expect(observed).to.deep.equal([{
-        version: 4,
-        destHost: 'remote.invalid',
-        destPort: targetPort,
-        username: undefined,
-        isDomain: true,
-      }])
+      expect(observed).to.deep.equal([
+        {
+          version: 4,
+          destHost: 'remote.invalid',
+          destPort: targetPort,
+          username: undefined,
+          isDomain: true,
+        },
+      ])
     })
 
     it('proxies HTTP requests over socks5 with local DNS and username/password auth', async () => {
@@ -296,14 +324,16 @@ describe('@cordisjs/http-socks', () => {
         proxyAgent: `socks5h://127.0.0.1:${socksPort}`,
       })
       expect(text).to.equal('proxied-ok')
-      expect(observed).to.deep.equal([{
-        version: 5,
-        destHost: 'remote.invalid',
-        destPort: targetPort,
-        username: undefined,
-        password: undefined,
-        isDomain: true,
-      }])
+      expect(observed).to.deep.equal([
+        {
+          version: 5,
+          destHost: 'remote.invalid',
+          destPort: targetPort,
+          username: undefined,
+          password: undefined,
+          isDomain: true,
+        },
+      ])
     })
   })
 })

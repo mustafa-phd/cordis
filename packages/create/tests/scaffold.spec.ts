@@ -18,7 +18,7 @@ const tsx = pathToFileURL(createRequire(import.meta.url).resolve('tsx')).href
 
 /** Environment for the child, with the given keys replaced rather than merged. */
 function childEnv(overrides: Record<string, string>) {
-  const replaced = Object.keys(overrides).map(key => key.toLowerCase())
+  const replaced = Object.keys(overrides).map((key) => key.toLowerCase())
   const env: Record<string, string> = {}
   for (const [key, value] of Object.entries(process.env)) {
     if (value === undefined) continue
@@ -28,7 +28,11 @@ function childEnv(overrides: Record<string, string>) {
   return { ...env, ...overrides }
 }
 
-async function runCli(registry: string, args: string[] = [], options: { timeout?: number; yarn?: boolean } = {}) {
+async function runCli(
+  registry: string,
+  args: string[] = [],
+  options: { timeout?: number; yarn?: boolean } = {},
+) {
   const cwd = await mkdtemp(join(tmpdir(), 'cordis-create-'))
   try {
     await writeFile(join(cwd, '.npmrc'), `registry=${registry}\n`)
@@ -36,19 +40,24 @@ async function runCli(registry: string, args: string[] = [], options: { timeout?
     let entry = bin
     if (options.timeout || options.yarn) {
       entry = join(cwd, 'entry.mjs')
-      await writeFile(entry, [
-        // Keep Yarn's cache and extraction directory inside the test directory.
-        `import os from 'node:os'`,
-        `os.homedir = os.tmpdir = () => process.cwd()`,
-        `const { default: scaffold } = await import(${JSON.stringify(pathToFileURL(resolve(testDir, '../src/index.ts')).href)})`,
-        // Detect the registry with npm, then exercise Yarn staging without
-        // depending on a global Yarn installation on the test machine.
-        ...(options.yarn ? [
-          `const fetcher = globalThis.fetch`,
-          `globalThis.fetch = (...args) => { process.env.npm_config_user_agent = 'yarn/1.22.19'; return fetcher(...args) }`,
-        ] : []),
-        `scaffold({ name: 'cordis', version: '0.0.0', template: '@cordisjs/boilerplate', timeout: ${options.timeout} })`,
-      ].join('\n'))
+      await writeFile(
+        entry,
+        [
+          // Keep Yarn's cache and extraction directory inside the test directory.
+          `import os from 'node:os'`,
+          `os.homedir = os.tmpdir = () => process.cwd()`,
+          `const { default: scaffold } = await import(${JSON.stringify(pathToFileURL(resolve(testDir, '../src/index.ts')).href)})`,
+          // Detect the registry with npm, then exercise Yarn staging without
+          // depending on a global Yarn installation on the test machine.
+          ...(options.yarn
+            ? [
+                `const fetcher = globalThis.fetch`,
+                `globalThis.fetch = (...args) => { process.env.npm_config_user_agent = 'yarn/1.22.19'; return fetcher(...args) }`,
+              ]
+            : []),
+          `scaffold({ name: 'cordis', version: '0.0.0', template: '@cordisjs/boilerplate', timeout: ${options.timeout} })`,
+        ].join('\n'),
+      )
     }
     // `get-registry` picks its lookup from `npm_config_user_agent`. Pin it to npm
     // so the registry is read from the config above and not from whichever
@@ -57,35 +66,52 @@ async function runCli(registry: string, args: string[] = [], options: { timeout?
       npm_config_registry: registry,
       npm_config_user_agent: 'npm/10.0.0 node/v22.0.0',
       // env-paths uses these instead of homedir on Linux and Windows.
-      ...(options.yarn ? {
-        XDG_CACHE_HOME: join(cwd, 'cache'),
-        APPDATA: join(cwd, 'appdata'),
-        LOCALAPPDATA: join(cwd, 'localappdata'),
-      } : {}),
+      ...(options.yarn
+        ? {
+            XDG_CACHE_HOME: join(cwd, 'cache'),
+            APPDATA: join(cwd, 'appdata'),
+            LOCALAPPDATA: join(cwd, 'localappdata'),
+          }
+        : {}),
     })
 
-    const { stdout, stderr, code } = await new Promise<{ stdout: string; stderr: string; code: number }>((resolve) => {
-      execFile(process.execPath, ['--import', tsx, entry, 'myapp', '--yes', ...args], {
-        cwd,
-        env,
-      }, (error, stdout, stderr) => {
-        const code = (error as any)?.code
-        resolve({ stdout, stderr, code: typeof code === 'number' ? code : 0 })
-      })
+    const { stdout, stderr, code } = await new Promise<{
+      stdout: string
+      stderr: string
+      code: number
+    }>((resolve) => {
+      execFile(
+        process.execPath,
+        ['--import', tsx, entry, 'myapp', '--yes', ...args],
+        {
+          cwd,
+          env,
+        },
+        (error, stdout, stderr) => {
+          const code = (error as any)?.code
+          resolve({ stdout, stderr, code: typeof code === 'number' ? code : 0 })
+        },
+      )
     })
     let packageJson: any
     try {
       packageJson = JSON.parse(await readFile(join(cwd, 'myapp', 'package.json'), 'utf8'))
     } catch {}
     const yarnRc = await readFile(join(cwd, 'myapp', '.yarnrc.yml'), 'utf8').catch(() => null)
-    const hasGit = await stat(join(cwd, 'myapp', '.git')).then(s => s.isDirectory(), () => false)
+    const hasGit = await stat(join(cwd, 'myapp', '.git')).then(
+      (s) => s.isDirectory(),
+      () => false,
+    )
     return { output: `${stdout}${stderr}`, code, packageJson, yarnRc, hasGit }
   } finally {
     await rm(cwd, { recursive: true, force: true })
   }
 }
 
-async function runRawCli(args: string[], options: { registry?: string; stdin?: string | null } = {}) {
+async function runRawCli(
+  args: string[],
+  options: { registry?: string; stdin?: string | null } = {},
+) {
   const cwd = await mkdtemp(join(tmpdir(), 'cordis-create-raw-'))
   try {
     if (options.registry) {
@@ -95,7 +121,11 @@ async function runRawCli(args: string[], options: { registry?: string; stdin?: s
       ...(options.registry ? { npm_config_registry: options.registry } : {}),
       npm_config_user_agent: 'npm/10.0.0 node/v22.0.0',
     })
-    const { stdout, stderr, code } = await new Promise<{ stdout: string; stderr: string; code: number }>((resolve) => {
+    const { stdout, stderr, code } = await new Promise<{
+      stdout: string
+      stderr: string
+      code: number
+    }>((resolve) => {
       const child = spawn(process.execPath, ['--import', tsx, bin, ...args], {
         cwd,
         env,
@@ -103,8 +133,12 @@ async function runRawCli(args: string[], options: { registry?: string; stdin?: s
       })
       let stdout = ''
       let stderr = ''
-      child.stdout.on('data', (chunk) => { stdout += chunk })
-      child.stderr.on('data', (chunk) => { stderr += chunk })
+      child.stdout.on('data', (chunk) => {
+        stdout += chunk
+      })
+      child.stderr.on('data', (chunk) => {
+        stderr += chunk
+      })
       child.on('close', (exitCode) => {
         resolve({ stdout, stderr, code: exitCode ?? 0 })
       })
@@ -114,7 +148,7 @@ async function runRawCli(args: string[], options: { registry?: string; stdin?: s
         child.stdin.end(options.stdin)
       }
     })
-    const entries = (await readdir(cwd)).filter(name => name !== '.npmrc')
+    const entries = (await readdir(cwd)).filter((name) => name !== '.npmrc')
     let packageJson: any
     try {
       packageJson = JSON.parse(await readFile(join(cwd, 'myapp', 'package.json'), 'utf8'))
@@ -132,10 +166,12 @@ async function startRegistry(routes: Record<string, (res: ServerResponse) => voi
     if (handler) {
       handler(res)
     } else if (req.url === '/@cordisjs/boilerplate') {
-      res.end(JSON.stringify({
-        'dist-tags': { latest: '1.0.0' },
-        versions: { '1.0.0': { dist: { tarball: `${url}/pkg.tgz` } } },
-      }))
+      res.end(
+        JSON.stringify({
+          'dist-tags': { latest: '1.0.0' },
+          versions: { '1.0.0': { dist: { tarball: `${url}/pkg.tgz` } } },
+        }),
+      )
     } else if (req.url === '/@yarnpkg/cli-dist') {
       res.end(JSON.stringify({ 'dist-tags': { latest: '9.9.9' } }))
     } else {
@@ -162,7 +198,8 @@ async function archive(files: Record<string, string>) {
     }
     const chunks: Buffer[] = []
     await new Promise<void>((resolve, reject) => {
-      tar.c({ gzip: true, cwd: source }, ['package'])
+      tar
+        .c({ gzip: true, cwd: source }, ['package'])
         .on('data', (chunk: Buffer) => chunks.push(chunk))
         .on('end', resolve)
         .on('error', reject)
@@ -175,7 +212,7 @@ async function archive(files: Record<string, string>) {
 
 it('scaffolds the default template to completion', async () => {
   const tarball = await archive({ 'package.json': '{"name":"template"}' })
-  const registry = await startRegistry({ '/pkg.tgz': res => res.end(tarball) })
+  const registry = await startRegistry({ '/pkg.tgz': (res) => res.end(tarball) })
   const { output, code, packageJson } = await runCli(registry)
   expect(code).toBe(0)
   expect(output).toContain('Done.')
@@ -199,26 +236,28 @@ it('reports a failed tarball request with its url', async () => {
   const registry = await startRegistry()
   const { output, code } = await runCli(registry)
   expect(code).toBe(1)
-  expect(output).toContain(`error request failed with status code 404 Not Found from ${registry}/pkg.tgz`)
+  expect(output).toContain(
+    `error request failed with status code 404 Not Found from ${registry}/pkg.tgz`,
+  )
 }, 30000)
 
 it('reports a template without package.json', async () => {
   const tarball = await archive({ 'README.md': '# template' })
-  const registry = await startRegistry({ '/pkg.tgz': res => res.end(tarball) })
+  const registry = await startRegistry({ '/pkg.tgz': (res) => res.end(tarball) })
   const { output, code } = await runCli(registry)
   expect(code).toBe(1)
   expect(output).toContain('error invalid package.json from @cordisjs/boilerplate')
 }, 30000)
 
 it('reports invalid registry json', async () => {
-  const registry = await startRegistry({ '/@cordisjs/boilerplate': res => res.end('not json') })
+  const registry = await startRegistry({ '/@cordisjs/boilerplate': (res) => res.end('not json') })
   const { output, code } = await runCli(registry)
   expect(code).toBe(1)
   expect(output).toContain(`error invalid registry response from ${registry}/@cordisjs/boilerplate`)
 }, 30000)
 
 it('reports an invalid tarball', async () => {
-  const registry = await startRegistry({ '/pkg.tgz': res => res.end('not a tarball') })
+  const registry = await startRegistry({ '/pkg.tgz': (res) => res.end('not a tarball') })
   const { output, code } = await runCli(registry)
   expect(code).toBe(1)
   expect(output).toContain(`error invalid tarball from ${registry}/pkg.tgz`)
@@ -226,7 +265,7 @@ it('reports an invalid tarball', async () => {
 
 // A 204 response has no body: stream creation throws before any error listener runs.
 it('reports a tarball response without a body', async () => {
-  const registry = await startRegistry({ '/pkg.tgz': res => res.writeHead(204).end() })
+  const registry = await startRegistry({ '/pkg.tgz': (res) => res.writeHead(204).end() })
   const { output, code } = await runCli(registry)
   expect(code).toBe(1)
   expect(output).toContain(`error invalid tarball from ${registry}/pkg.tgz`)
@@ -241,7 +280,7 @@ it('reports a registry that never sends headers', async () => {
 
 // Reading the body can fail after fetch has resolved; that is not invalid JSON.
 it('reports a registry body timeout as a download failure', async () => {
-  const registry = await startRegistry({ '/@cordisjs/boilerplate': res => res.write('{') })
+  const registry = await startRegistry({ '/@cordisjs/boilerplate': (res) => res.write('{') })
   const { output, code } = await runCli(registry, [], { timeout: 1000 })
   expect(code).toBe(1)
   expect(output).toContain(`error timed out downloading ${registry}/@cordisjs/boilerplate`)
@@ -249,7 +288,7 @@ it('reports a registry body timeout as a download failure', async () => {
 
 // pipe() does not forward source errors to the tar extractor.
 it('reports a tarball body timeout', async () => {
-  const registry = await startRegistry({ '/pkg.tgz': res => res.write(Buffer.alloc(2000)) })
+  const registry = await startRegistry({ '/pkg.tgz': (res) => res.write(Buffer.alloc(2000)) })
   const { output, code } = await runCli(registry, [], { timeout: 1000 })
   expect(code).toBe(1)
   expect(output).toContain(`error timed out downloading ${registry}/pkg.tgz`)
@@ -269,7 +308,7 @@ it('distinguishes a dropped download from an invalid archive', async () => {
 
 it('fails when automatic yarn setup cannot download its release', async () => {
   const tarball = await archive({ 'package.json': '{"name":"template"}' })
-  const registry = await startRegistry({ '/pkg.tgz': res => res.end(tarball) })
+  const registry = await startRegistry({ '/pkg.tgz': (res) => res.end(tarball) })
   const { output, code, yarnRc } = await runCli(registry, [], { yarn: true })
   expect(code).toBe(1)
   expect(output).toContain('error unable to set up yarn: request failed with status code 404')
@@ -281,8 +320,8 @@ it('reports a pinned yarn download timeout without changing the rc', async () =>
   const rc = 'yarnPath: .yarn/releases/yarn-9.9.9.cjs\n'
   const tarball = await archive({ 'package.json': '{}', '.yarnrc.yml': rc })
   const registry = await startRegistry({
-    '/pkg.tgz': res => res.end(tarball),
-    '/@yarnpkg/cli-dist/-/cli-dist-9.9.9.tgz': res => res.write(Buffer.alloc(2000)),
+    '/pkg.tgz': (res) => res.end(tarball),
+    '/@yarnpkg/cli-dist/-/cli-dist-9.9.9.tgz': (res) => res.write(Buffer.alloc(2000)),
   })
   const { output, code, yarnRc } = await runCli(registry, [], { yarn: true, timeout: 1000 })
   expect(code).toBe(1)
@@ -296,7 +335,17 @@ it('prints usage with --help and -h without creating directories', async () => {
     const { output, code, entries } = await runRawCli([flag])
     expect(code).toBe(0)
     expect(output).toContain('Usage: create-cordis [options] [project-name]')
-    for (const option of ['--forced', '--git', '--help', '--mirror', '--prod', '--ref', '--template', '--version', '--yes']) {
+    for (const option of [
+      '--forced',
+      '--git',
+      '--help',
+      '--mirror',
+      '--prod',
+      '--ref',
+      '--template',
+      '--version',
+      '--yes',
+    ]) {
       expect(output).toContain(option)
     }
     expect(entries).toEqual([])
@@ -314,7 +363,7 @@ it('prints version with --version and -v without creating directories', async ()
 
 it('does not let boolean flags consume the positional project name', async () => {
   const tarball = await archive({ 'package.json': '{"name":"template"}' })
-  const registry = await startRegistry({ '/pkg.tgz': res => res.end(tarball) })
+  const registry = await startRegistry({ '/pkg.tgz': (res) => res.end(tarball) })
   const { output, code, packageJson } = await runRawCli(['-y', 'myapp'], { registry })
   expect(code).toBe(0)
   expect(output).toContain('Done.')
@@ -323,7 +372,7 @@ it('does not let boolean flags consume the positional project name', async () =>
 
 it('uses --mirror and -m instead of the configured npm registry', async () => {
   const tarball = await archive({ 'package.json': '{"name":"template"}' })
-  const mirror = await startRegistry({ '/pkg.tgz': res => res.end(tarball) })
+  const mirror = await startRegistry({ '/pkg.tgz': (res) => res.end(tarball) })
   for (const flag of ['--mirror', '-m']) {
     const { output, code, packageJson } = await runCli('http://127.0.0.1:1', [flag, mirror])
     expect(code).toBe(0)
@@ -334,7 +383,7 @@ it('uses --mirror and -m instead of the configured npm registry', async () => {
 
 it('passes --mirror into yarn staging', async () => {
   const tarball = await archive({ 'package.json': '{"name":"template"}' })
-  const mirror = await startRegistry({ '/pkg.tgz': res => res.end(tarball) })
+  const mirror = await startRegistry({ '/pkg.tgz': (res) => res.end(tarball) })
   const { output, code } = await runCli('http://127.0.0.1:1', ['--mirror', mirror], { yarn: true })
   expect(code).toBe(1)
   expect(output).toContain(`from ${mirror}/@yarnpkg/cli-dist/-/cli-dist-9.9.9.tgz`)
@@ -349,7 +398,7 @@ it('rejects --mirror without a scheme', async () => {
 
 it('rejects an empty --mirror instead of falling back to getRegistry', async () => {
   const tarball = await archive({ 'package.json': '{"name":"template"}' })
-  const registry = await startRegistry({ '/pkg.tgz': res => res.end(tarball) })
+  const registry = await startRegistry({ '/pkg.tgz': (res) => res.end(tarball) })
   const { output, code } = await runCli(registry, ['--mirror'])
   expect(code).toBe(1)
   expect(output).toContain('error invalid npm registry')
@@ -365,7 +414,7 @@ it('exits cleanly without creating directories when the project name prompt is c
 
 it('labels the git initialization step when --git is enabled', async () => {
   const tarball = await archive({ 'package.json': '{"name":"template"}' })
-  const registry = await startRegistry({ '/pkg.tgz': res => res.end(tarball) })
+  const registry = await startRegistry({ '/pkg.tgz': (res) => res.end(tarball) })
   const { output, code, hasGit } = await runCli(registry, ['--git'])
   expect(code).toBe(0)
   expect(hasGit).toBe(true)

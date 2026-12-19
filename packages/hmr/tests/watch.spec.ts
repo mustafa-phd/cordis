@@ -7,7 +7,17 @@ import { mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { dirname, resolve, sep } from 'node:path'
 import { format } from 'node:util'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, MockInstance, vi } from 'vitest'
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  MockInstance,
+  vi,
+} from 'vitest'
 import Hmr from '../src/index.ts'
 
 const testDir = dirname(fileURLToPath(import.meta.url))
@@ -78,7 +88,7 @@ describe('Hmr with fs', () => {
   afterEach(async () => {
     await hmr?.dispose()
     hmr = undefined
-    await Promise.all(specs.splice(0).map(f => f.dispose()))
+    await Promise.all(specs.splice(0).map((f) => f.dispose()))
     await fiber?.dispose()
     fiber = undefined
     FakeFs.watches = []
@@ -93,7 +103,10 @@ describe('Hmr with fs', () => {
     ctx = new Context()
     await ctx.use(Logger)
     await ctx.use(FakeFs, { baseUrl })
-    hmr = ctx.use(Hmr, { watch: { enabled: true, debounce: 50, ...config }, ...extra } as Hmr.Config)
+    hmr = ctx.use(Hmr, {
+      watch: { enabled: true, debounce: 50, ...config },
+      ...extra,
+    } as Hmr.Config)
     await hmr
   }
 
@@ -149,7 +162,9 @@ describe('Hmr with fs', () => {
     const files = ['src', '!**/.*']
     await setup({ files }, new URL('__watch__/', import.meta.url).href)
     // a trailing separator does not matter
-    expect(FakeFs.watches.map(({ path, options }) => [resolve(path), options?.filter])).to.deep.equal([[fixtureDir, files]])
+    expect(
+      FakeFs.watches.map(({ path, options }) => [resolve(path), options?.filter]),
+    ).to.deep.equal([[fixtureDir, files]])
   })
 
   it('does not watch with empty `files`', async () => {
@@ -172,7 +187,7 @@ describe('Hmr with fs', () => {
     expect(result.settled).to.have.length(2)
     expect(ctx.bail('hmr-watch/a' as any)).to.equal('v2')
     expect(ctx.bail('hmr-watch/b' as any)).to.equal('v2')
-    await new Promise(resolve => setTimeout(resolve, 100))
+    await new Promise((resolve) => setTimeout(resolve, 100))
     expect(reconcile).toHaveBeenCalledTimes(1)
   })
 
@@ -186,9 +201,12 @@ import { value } from './retry-dep.ts'
 
 ${body}
 `
-    const path = await load('retry.ts', dependent(`export function apply(ctx: Context) {
+    const path = await load(
+      'retry.ts',
+      dependent(`export function apply(ctx: Context) {
   ctx.on('hmr-watch/retry' as any, () => value)
-}`))
+}`),
+    )
 
     // one window: the dependency changes, but the component no longer exports one
     writeFileSync(dep, `export const value = 'v2'\n`)
@@ -200,9 +218,12 @@ ${body}
     expect(ctx.bail('hmr-watch/retry' as any)).to.equal('v1')
 
     // the next window only repairs the component
-    writeFileSync(path, dependent(`export function apply(ctx: Context) {
+    writeFileSync(
+      path,
+      dependent(`export function apply(ctx: Context) {
   ctx.on('hmr-watch/retry' as any, () => value)
-}`))
+}`),
+    )
     reloaded = nextReload()
     change(path)
     await reloaded
@@ -226,12 +247,18 @@ ${body}
 
     // the first batch holds while importing the component, and then fails
     let release!: () => void
-    const gate = (globalThis as any).__hmrWatchGate = { entered: false, hold: new Promise<void>(resolve => release = resolve) }
+    const gate = ((globalThis as any).__hmrWatchGate = {
+      entered: false,
+      hold: new Promise<void>((resolve) => (release = resolve)),
+    })
     writeFileSync(dep, `export const value = 'v2'\n`)
-    writeFileSync(path, dependent(`const gate = (globalThis as any).__hmrWatchGate
+    writeFileSync(
+      path,
+      dependent(`const gate = (globalThis as any).__hmrWatchGate
 gate.entered = true
 await gate.hold
-export const apply = 'not a function'`))
+export const apply = 'not a function'`),
+    )
     const first = nextReload()
     change(dep)
     change(path)
@@ -241,7 +268,7 @@ export const apply = 'not a function'`))
     writeFileSync(path, valid)
     const second = nextReload(1)
     change(path)
-    await new Promise(resolve => setTimeout(resolve, 150))
+    await new Promise((resolve) => setTimeout(resolve, 150))
     release()
 
     expect((await first).aborted).to.have.length(1)
@@ -255,8 +282,10 @@ export const apply = 'not a function'`))
     mkdirSync(dir, { recursive: true })
     const manifest = resolve(dir, 'package.json')
     const entry = resolve(dir, 'b.mjs')
-    const exports = (file: string) => JSON.stringify({ name: 'hmr-watch-entry', type: 'module', exports: `./${file}` })
-    const apply = (value: string) => `export const apply = ctx => ctx.on('hmr-watch/entry', () => '${value}')\n`
+    const exports = (file: string) =>
+      JSON.stringify({ name: 'hmr-watch-entry', type: 'module', exports: `./${file}` })
+    const apply = (value: string) =>
+      `export const apply = ctx => ctx.on('hmr-watch/entry', () => '${value}')\n`
     writeFileSync(manifest, exports('a.mjs'))
     writeFileSync(resolve(dir, 'a.mjs'), apply('a'))
     await mount('hmr-watch-entry')
@@ -283,16 +312,22 @@ export const apply = 'not a function'`))
     const install = (dir: string, source: string) => {
       const path = resolve(fixtureDir, dir, 'node_modules/hmr-watch-dep')
       mkdirSync(path, { recursive: true })
-      writeFileSync(resolve(path, 'package.json'), '{ "name": "hmr-watch-dep", "type": "module", "exports": "./index.mjs" }')
+      writeFileSync(
+        resolve(path, 'package.json'),
+        '{ "name": "hmr-watch-dep", "type": "module", "exports": "./index.mjs" }',
+      )
       writeFileSync(resolve(path, 'index.mjs'), source)
       return path
     }
     install('.', `export const value = 'hoisted'\n`)
     mkdirSync(resolve(fixtureDir, 'shadow'), { recursive: true })
-    writeFileSync(resolve(fixtureDir, 'shadow/component.mjs'), `
+    writeFileSync(
+      resolve(fixtureDir, 'shadow/component.mjs'),
+      `
 import { value } from 'hmr-watch-dep'
 export const apply = ctx => ctx.on('hmr-watch/shadow', () => value)
-`)
+`,
+    )
     await mount('./shadow/component.mjs')
     expect(ctx.bail('hmr-watch/shadow' as any)).to.equal('hoisted')
 
@@ -343,7 +378,9 @@ export const apply = ctx => ctx.on('hmr-watch/shadow', () => value)
     writeFileSync(path, component('host', 'v2'))
     change(path)
     await reloaded
-    await vi.waitFor(() => expect(warnings.some(warning => warning.includes('host.ts'))).to.equal(true))
+    await vi.waitFor(() =>
+      expect(warnings.some((warning) => warning.includes('host.ts'))).to.equal(true),
+    )
     expect(ctx.bail('hmr-watch/host' as any)).to.equal('v1')
   })
 
@@ -356,10 +393,13 @@ export const apply = ctx => ctx.on('hmr-watch/shadow', () => value)
     const path = await load('disk.ts', component('disk', 'v1'))
 
     // some platforms report changes late, so the file is rewritten until one is seen
-    await vi.waitFor(() => {
-      writeFileSync(path, component('disk', 'v2'))
-      expect(ctx.bail('hmr-watch/disk' as any)).to.equal('v2')
-    }, { timeout: 5000, interval: 200 })
+    await vi.waitFor(
+      () => {
+        writeFileSync(path, component('disk', 'v2'))
+        expect(ctx.bail('hmr-watch/disk' as any)).to.equal('v2')
+      },
+      { timeout: 5000, interval: 200 },
+    )
   })
 
   describe('restartOnSkip and wasm plugins', () => {
@@ -401,7 +441,7 @@ export const apply = ctx => ctx.on('hmr-watch/shadow', () => value)
 
       // further changes after a restart has been accepted do not trigger duplicate restarts
       change(wasmPlugin)
-      await new Promise(resolve => setTimeout(resolve, 120))
+      await new Promise((resolve) => setTimeout(resolve, 120))
       expect(onRestart).toHaveBeenCalledTimes(1)
     })
 
@@ -425,7 +465,9 @@ export const apply = ctx => ctx.on('hmr-watch/shadow', () => value)
       await first
 
       await vi.waitFor(() => {
-        expect(warnings.some(w => w.includes('direct-plugin.wasm') && w.includes('daemon'))).to.equal(true)
+        expect(
+          warnings.some((w) => w.includes('direct-plugin.wasm') && w.includes('daemon')),
+        ).to.equal(true)
       })
 
       // process remains alive and subsequent JS edits still hot-reload
@@ -448,7 +490,7 @@ export const apply = ctx => ctx.on('hmr-watch/shadow', () => value)
       writeFileSync(hostPath, component('host-filtered', 'v2'))
       change(hostPath)
       await reloaded
-      await new Promise(resolve => setTimeout(resolve, 80))
+      await new Promise((resolve) => setTimeout(resolve, 80))
 
       expect(onRestart).not.toHaveBeenCalled()
     })
@@ -475,9 +517,15 @@ export const apply = ctx => ctx.on('hmr-watch/shadow', () => value)
     it('watches wasmFiles, ignores non-.wasm artifacts, and debounces partial .wasm writes', async () => {
       const wasmDir = resolve(fixtureDir, 'target/wasm32-wasip2/release')
       mkdirSync(wasmDir, { recursive: true })
-      await setup({ files: [], wasmFiles: ['__watch__/target/wasm32-wasip2/release'], debounce: 60 }, undefined, { restartOnSkip: true })
+      await setup(
+        { files: [], wasmFiles: ['__watch__/target/wasm32-wasip2/release'], debounce: 60 },
+        undefined,
+        { restartOnSkip: true },
+      )
 
-      expect(FakeFs.watches.map(({ options }) => options?.filter)).to.deep.equal([['__watch__/target/wasm32-wasip2/release']])
+      expect(FakeFs.watches.map(({ options }) => options?.filter)).to.deep.equal([
+        ['__watch__/target/wasm32-wasip2/release'],
+      ])
 
       const onRestart = vi.fn(() => true)
       ctx.on('hmr/restart', onRestart)
@@ -491,7 +539,7 @@ export const apply = ctx => ctx.on('hmr-watch/shadow', () => value)
       change(depInfo)
       change(nativeArtifact)
       await first
-      await new Promise(resolve => setTimeout(resolve, 100))
+      await new Promise((resolve) => setTimeout(resolve, 100))
       expect(onRestart).not.toHaveBeenCalled()
 
       // Multiple rapid partial writes to a .wasm artifact coalesce into one restart
@@ -499,10 +547,10 @@ export const apply = ctx => ctx.on('hmr-watch/shadow', () => value)
       writeFileSync(wasmOut, 'part1')
       const second = nextReload()
       change(wasmOut)
-      await new Promise(resolve => setTimeout(resolve, 20))
+      await new Promise((resolve) => setTimeout(resolve, 20))
       writeFileSync(wasmOut, 'part1-part2')
       change(wasmOut)
-      await new Promise(resolve => setTimeout(resolve, 20))
+      await new Promise((resolve) => setTimeout(resolve, 20))
       writeFileSync(wasmOut, new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]))
       change(wasmOut)
       await second
@@ -511,7 +559,7 @@ export const apply = ctx => ctx.on('hmr-watch/shadow', () => value)
       expect(onRestart).toHaveBeenCalledWith([
         { urls: [pathToFileURL(wasmOut).href], reason: Hmr.SkipReason.WasmModule },
       ])
-      await new Promise(resolve => setTimeout(resolve, 120))
+      await new Promise((resolve) => setTimeout(resolve, 120))
       expect(onRestart).toHaveBeenCalledTimes(1)
     })
   })

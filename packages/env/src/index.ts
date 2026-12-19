@@ -22,7 +22,12 @@ namespace Env {
 }
 
 const Config: z<Env.Config> = z.object({
-  populate: z.boolean().default(false).description('Also assign the variables of the env files to `process.env` while the component is active.'),
+  populate: z
+    .boolean()
+    .default(false)
+    .description(
+      'Also assign the variables of the env files to `process.env` while the component is active.',
+    ),
 })
 
 /**
@@ -45,22 +50,19 @@ const Env = Component.define({
     // 2. .env.local
     // 3. .env.{mode}
     // 4. .env.{mode}.local
-    const files = [
-      './.env',
-      './.env.local',
-      `./.env.${mode}`,
-      `./.env.${mode}.local`,
-    ]
+    const files = ['./.env', './.env.local', `./.env.${mode}`, `./.env.${mode}.local`]
 
     // a missing file is skipped
-    const contents = await Promise.all(files.map(async (file) => {
-      try {
-        return await ctx.std.fs.file(file).text()
-      } catch (error) {
-        if (error instanceof FsError && error.code === 'NotFound') return
-        throw error
-      }
-    }))
+    const contents = await Promise.all(
+      files.map(async (file) => {
+        try {
+          return await ctx.std.fs.file(file).text()
+        } catch (error) {
+          if (error instanceof FsError && error.code === 'NotFound') return
+          throw error
+        }
+      }),
+    )
 
     const merged: Record<string, string> = {}
     for (const content of contents) {

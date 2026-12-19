@@ -1,39 +1,41 @@
 {
   "name": "@cordisjs/server-static",
-  "description": "Static file server for @cordisjs/server",
   "version": "2.0.0-rc.1",
-  "sideEffects": false,
-  "type": "module",
-  "main": "lib/index.js",
-  "types": "lib/index.d.ts",
-  "files": [
-    "lib"
+  "description": "Static file server for @cordisjs/server",
+  "keywords": [
+    "component",
+    "cordis",
+    "http",
+    "public",
+    "router",
+    "server",
+    "service",
+    "static"
   ],
-  "author": "Shigma <shigma10826@gmail.com>",
+  "homepage": "https://github.com/cordiverse/cordis",
+  "bugs": {
+    "url": "https://github.com/cordiverse/cordis/issues"
+  },
   "license": "MIT",
+  "author": "Shigma <shigma10826@gmail.com>",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/cordiverse/cordis.git",
     "directory": "packages/server/static"
   },
-  "bugs": {
-    "url": "https://github.com/cordiverse/cordis/issues"
-  },
-  "homepage": "https://github.com/cordiverse/cordis",
-  "keywords": [
-    "cordis",
-    "router",
-    "http",
-    "static",
-    "public",
-    "server",
-    "service",
-    "component"
+  "files": [
+    "lib"
   ],
-  "peerDependencies": {
-    "@cordisjs/fs": "^2.0.0-rc.2",
-    "@cordisjs/server": "^2.0.0-rc.1",
-    "cordis": "^4.0.0-rc.15"
+  "type": "module",
+  "sideEffects": false,
+  "main": "lib/index.js",
+  "types": "lib/index.d.ts",
+  "dependencies": {
+    "cosmokit": "^1.8.1",
+    "file-type": "^20.4.1",
+    "mime-types": "^2.1.35",
+    "picomatch": "^4.0.0",
+    "schemastery": "^3.18.0"
   },
   "devDependencies": {
     "@cordisjs/fs": "^2.0.0-rc.2",
@@ -44,11 +46,9 @@
     "@types/mime-types": "^2.1.4",
     "cordis": "^4.0.0-rc.15"
   },
-  "dependencies": {
-    "cosmokit": "^1.8.1",
-    "file-type": "^20.4.1",
-    "mime-types": "^2.1.35",
-    "picomatch": "^4.0.0",
-    "schemastery": "^3.18.0"
+  "peerDependencies": {
+    "@cordisjs/fs": "^2.0.0-rc.2",
+    "@cordisjs/server": "^2.0.0-rc.1",
+    "cordis": "^4.0.0-rc.15"
   }
 }

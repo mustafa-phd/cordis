@@ -22,8 +22,14 @@ export type InjectKey = keyof {
  * - On a method: defers execution through `ctx.inject()` during component initialization until the declared services are available.
  * @experimental
  */
-export function Inject<K extends InjectKey>(name: K, config?: Context[K] extends { [symbols.metadata]: infer T } ? T : never) {
-  return function (value: any, decorator: ClassDecoratorContext<any> | ClassMethodDecoratorContext<any>) {
+export function Inject<K extends InjectKey>(
+  name: K,
+  config?: Context[K] extends { [symbols.metadata]: infer T } ? T : never,
+) {
+  return function (
+    value: any,
+    decorator: ClassDecoratorContext<any> | ClassMethodDecoratorContext<any>,
+  ) {
     if (decorator.kind === 'class') {
       if (!Object.hasOwn(value, 'inject')) {
         defineProperty(value, 'inject', Object.create(Object.getPrototypeOf(value).inject ?? null))
@@ -31,12 +37,12 @@ export function Inject<K extends InjectKey>(name: K, config?: Context[K] extends
       }
       value.inject[name] = config
     } else if (decorator.kind === 'method') {
-      const inject = (value[symbols.decorator] ??= {}).inject ??= Object.create(null)
+      const inject = ((value[symbols.decorator] ??= {}).inject ??= Object.create(null))
       inject[name] = config
       decorator.addInitializer(function () {
         const property = this[symbols.tracker]?.property
         ;(this[symbols.initHooks] ??= []).push(() => {
-          (this.ctx as Context).inject(inject, (ctx) => {
+          ;(this.ctx as Context).inject(inject, (ctx) => {
             return value.call(property ? withProps(this, { [property]: ctx }) : this)
           })
         })
@@ -134,27 +140,22 @@ export namespace Component {
     Config?: StandardSchemaV1
   }
 
-  export type Parameters<P> =
-    | P extends (ctx: Context, ...args: infer R) => any
+  export type Parameters<P> = P extends (ctx: Context, ...args: infer R) => any
     ? R
     : P extends new (ctx: Context, ...args: infer R) => any
-    ? R
-    : P extends { apply(ctx: Context, ...args: infer R): any }
-    ? R
-    : never
+      ? R
+      : P extends { apply(ctx: Context, ...args: infer R): any }
+        ? R
+        : never
 
-  export type Config<P> =
-    | P extends Transform<infer S, any>
-    ? S
-    : Parameters<P>[0]
+  export type Config<P> = P extends Transform<infer S, any> ? S : Parameters<P>[0]
 
   // the value that an awaited fiber of the component resolves to when it is active
-  export type Instance<P> =
-    | P extends new (...args: any) => infer I
+  export type Instance<P> = P extends new (...args: any) => infer I
     ? I
     : P extends { apply: new (...args: any) => infer I }
-    ? I
-    : void
+      ? I
+      : void
 
   export type Args<P> = undefined extends Config<P> ? [config?: Config<P>] : [config: Config<P>]
 
@@ -274,7 +275,12 @@ export class ComponentRegistry {
   private _create(callback: Function, component: Component) {
     let name = component.name
     if (name === 'apply') name = undefined
-    const runtime: Component.Runtime = { name, callback, fibers: new Set(), Config: component.Config }
+    const runtime: Component.Runtime = {
+      name,
+      callback,
+      fibers: new Set(),
+      Config: component.Config,
+    }
     this._internal.set(callback, runtime)
     return runtime
   }
@@ -314,9 +320,19 @@ export class ComponentRegistry {
    */
   replace(oldComponent: Component, newComponent: Component): Fiber[] {
     const source = this._forward(oldComponent)
-    if (!source) throw new Error('invalid component, expect function or object with an "apply" method, received ' + typeof oldComponent)
+    if (!source) {
+      throw new Error(
+        'invalid component, expect function or object with an "apply" method, received ' +
+          typeof oldComponent,
+      )
+    }
     const key = this.resolve(newComponent)
-    if (!key) throw new Error('invalid component, expect function or object with an "apply" method, received ' + typeof newComponent)
+    if (!key) {
+      throw new Error(
+        'invalid component, expect function or object with an "apply" method, received ' +
+          typeof newComponent,
+      )
+    }
 
     // `next` is an implementation of its own again
     this._aliases.delete(key)
@@ -387,12 +403,19 @@ export class ComponentRegistry {
    * @deprecated Use {@linkcode Context.use} instead.
    * @hidden
    */
-  plugin<P extends Component>(component: P, ...args: Component.Args<P>): Fiber<Component.Instance<P>>
+  plugin<P extends Component>(
+    component: P,
+    ...args: Component.Args<P>
+  ): Fiber<Component.Instance<P>>
   /**
    * @deprecated Use {@linkcode Context.use} instead.
    * @hidden
    */
-  plugin<P extends Component>(component: P, config: any, options: Fiber.Options | undefined): Fiber<Component.Instance<P>>
+  plugin<P extends Component>(
+    component: P,
+    config: any,
+    options: Fiber.Options | undefined,
+  ): Fiber<Component.Instance<P>>
   plugin(component: Component, config?: any, options: Fiber.Options = {}) {
     const getStack = options.getStack ?? buildStack()
     return this.use(component, config, { ...options, getStack })
@@ -418,11 +441,19 @@ export class ComponentRegistry {
     const getStack = options.getStack ?? buildStack()
     // check if it's a valid component
     const forwarded = this._forward(component)
-    if (!forwarded) throw new Error('invalid component, expect function or object with an "apply" method, received ' + typeof component)
+    if (!forwarded) {
+      throw new Error(
+        'invalid component, expect function or object with an "apply" method, received ' +
+          typeof component,
+      )
+    }
     this.ctx.fiber.assertRunning()
 
     const [callback, target] = forwarded
     const runtime = this._internal.get(callback) ?? this._create(callback, target)
-    return new Fiber(this.ctx, config, Inject.resolve(target.inject), runtime, { ...options, getStack })
+    return new Fiber(this.ctx, config, Inject.resolve(target.inject), runtime, {
+      ...options,
+      getStack,
+    })
   }
 }

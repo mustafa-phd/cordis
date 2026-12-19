@@ -24,13 +24,18 @@ export class ValidationError extends TypeError {
     public issues: readonly StandardSchemaV1.Issue[],
     message = 'invalid config',
   ) {
-    super(`${message}:\n` + issues.map(issue => {
-      if (issue.path?.length) {
-        return `  - ${issue.message} (at ${formatPath(issue.path)})`
-      } else {
-        return `  - ${issue.message}`
-      }
-    }).join('\n'))
+    super(
+      `${message}:\n` +
+        issues
+          .map((issue) => {
+            if (issue.path?.length) {
+              return `  - ${issue.message} (at ${formatPath(issue.path)})`
+            } else {
+              return `  - ${issue.message}`
+            }
+          })
+          .join('\n'),
+    )
   }
 
   /** Test whether `error` is a `ValidationError`. */
@@ -43,7 +48,7 @@ export class ValidationError extends TypeError {
    * @hidden
    */
   static normalizePath(path: StandardSchemaV1.Issue['path'] = []) {
-    return path.map(segment => typeof segment === 'object' ? segment.key : segment)
+    return path.map((segment) => (typeof segment === 'object' ? segment.key : segment))
   }
 }
 
@@ -160,10 +165,13 @@ export function withProps(target: any, props?: {}) {
 }
 
 function withProp(target: any, prop: string | symbol, value: any) {
-  return withProps(target, Object.defineProperty(Object.create(null), prop, {
-    value,
-    writable: false,
-  }))
+  return withProps(
+    target,
+    Object.defineProperty(Object.create(null), prop, {
+      value,
+      writable: false,
+    }),
+  )
 }
 
 /**
@@ -236,7 +244,11 @@ function createTraceable(ctx: Context, value: any, tracker: Tracker) {
       cachedShadow = proxy
     } else {
       const targetDefSite = (propValue[symbols.shadow] as Context | undefined) ?? propValue
-      cachedShadow = withProp(proxy, tracker.property, useSite.extend({ [symbols.shadow]: targetDefSite }))
+      cachedShadow = withProp(
+        proxy,
+        tracker.property,
+        useSite.extend({ [symbols.shadow]: targetDefSite }),
+      )
     }
     return cachedShadow
   }
@@ -252,7 +264,11 @@ function createTraceable(ctx: Context, value: any, tracker: Tracker) {
       // `ctx` rather than `useSite`, so that `ctx.foo.bar` and `ctx['foo:bar']` are
       // governed by the same def site
       if (associatePrefix && serviceProps?.[`${associatePrefix}${prop}`]) {
-        return Reflect.get(ctx, `${associatePrefix}${prop}`, withProp(ctx, symbols.receiver, receiver))
+        return Reflect.get(
+          ctx,
+          `${associatePrefix}${prop}`,
+          withProp(ctx, symbols.receiver, receiver),
+        )
       }
       let shadow: any, innerValue: any
       const desc = getPropertyDescriptor(target, prop)
@@ -289,15 +305,18 @@ function createTraceable(ctx: Context, value: any, tracker: Tracker) {
         return Reflect.set(target, prop, value, receiver)
       }
       if (associatePrefix && serviceProps?.[`${associatePrefix}${prop}`]) {
-        return Reflect.set(ctx, `${associatePrefix}${prop}`, value, withProp(ctx, symbols.receiver, receiver))
+        return Reflect.set(
+          ctx,
+          `${associatePrefix}${prop}`,
+          value,
+          withProp(ctx, symbols.receiver, receiver),
+        )
       }
       const shadow = getShadow(target, receiver)
       return Reflect.set(target, prop, value, shadow)
     },
     apply: (target, thisArg, args) => {
-      const receiver = tracker.noShadow
-        ? proxy
-        : getShadow(target, proxy)
+      const receiver = tracker.noShadow ? proxy : getShadow(target, proxy)
       return applyTraceable(receiver, target, thisArg, args)
     },
   })
@@ -375,7 +394,7 @@ export function composeError<T>(callback: (info: StackInfo) => T, getStack = bui
 export function formatError(reason: unknown, getStack: () => string[]) {
   if (typeof (reason as any)?.stack === 'string') return reason
   // `new Error()` cannot convert a symbol
-  const error = new Error(typeof reason === 'symbol' ? reason.toString() : reason as any)
+  const error = new Error(typeof reason === 'symbol' ? reason.toString() : (reason as any))
   const lines = error.stack!.split('\n')
   lines.splice(1, Infinity, ...getStack())
   error.stack = lines.join('\n')
@@ -397,7 +416,10 @@ export interface SuppressedErrorConstructor {
 
 function createSuppressedError(): SuppressedErrorConstructor {
   const data = (value: unknown) => ({
-    value, writable: true, configurable: true, enumerable: false,
+    value,
+    writable: true,
+    configurable: true,
+    enumerable: false,
   })
 
   function SuppressedError(error: unknown, suppressed: unknown, message?: string) {
@@ -420,7 +442,8 @@ function createSuppressedError(): SuppressedErrorConstructor {
 }
 
 /** @internal */
-export const SuppressedError: SuppressedErrorConstructor = (globalThis as any).SuppressedError ?? createSuppressedError()
+export const SuppressedError: SuppressedErrorConstructor =
+  (globalThis as any).SuppressedError ?? createSuppressedError()
 
 /** @internal */
 export function buildStack(offset = 0) {

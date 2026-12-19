@@ -10,7 +10,13 @@ import { Fiber } from './fiber.ts'
  * Properties whose remaining names contain a colon are excluded.
  */
 export type Namespace<C, N extends string> = {
-  [K in keyof C as K extends `${N}:${infer R}` ? R extends `${string}:${string}` ? never : R : never]: C[K]
+  [
+    K in keyof C as K extends `${N}:${infer R}`
+      ? R extends `${string}:${string}`
+        ? never
+        : R
+      : never
+  ]: C[K]
 }
 
 // oxlint-disable-next-line typescript/no-unsafe-declaration-merging
@@ -135,7 +141,10 @@ export class Context {
    * Create a child context that adds interception metadata for service `name`
    * for components instantiated beneath it, without mutating the parent.
    */
-  intercept<K extends InjectKey>(name: K, config: Context[K] extends { [symbols.metadata]: infer T } ? T : never): this
+  intercept<K extends InjectKey>(
+    name: K,
+    config: Context[K] extends { [symbols.metadata]: infer T } ? T : never,
+  ): this
   /** @hidden */
   intercept(name: string, config: any): this
   intercept(name: string, config: any) {

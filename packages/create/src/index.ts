@@ -141,11 +141,15 @@ async function stageYarnBin(options: StageYarnOptions): Promise<void> {
     const url = `${registry}/@yarnpkg/cli-dist`
     const resp = await fetcher(url)
     if (!resp.ok) {
-      throw new Error(`request failed with status code ${resp.status} ${resp.statusText} from ${url}`)
+      throw new Error(
+        `request failed with status code ${resp.status} ${resp.statusText} from ${url}`,
+      )
     }
-    const meta = await resp.json() as any
+    const meta = (await resp.json()) as any
     version = meta?.['dist-tags']?.latest
-    if (typeof version !== 'string' || !version) throw new Error('no latest version from @yarnpkg/cli-dist')
+    if (typeof version !== 'string' || !version) {
+      throw new Error('no latest version from @yarnpkg/cli-dist')
+    }
     rc.yarnPath = `.yarn/releases/yarn-${version}.cjs`
     writeRc = true
   }
@@ -160,14 +164,23 @@ async function stageYarnBin(options: StageYarnOptions): Promise<void> {
     const url = `${registry}/@yarnpkg/cli-dist/-/cli-dist-${version}.tgz`
     const resp = await fetcher(url)
     if (!resp.ok) {
-      throw new Error(`request failed with status code ${resp.status} ${resp.statusText} from ${url}`)
+      throw new Error(
+        `request failed with status code ${resp.status} ${resp.statusText} from ${url}`,
+      )
     }
     await new Promise<void>((resolve, reject) => {
       // an aborted body errors on the source, which `pipe` does not forward
-      const stream = Readable.fromWeb(resp.body as any).on('error', reject).pipe(tar.extract({
-        cwd: tempDir,
-        strip: 2,
-      }, ['package/bin/yarn.js']))
+      const stream = Readable.fromWeb(resp.body as any)
+        .on('error', reject)
+        .pipe(
+          tar.extract(
+            {
+              cwd: tempDir,
+              strip: 2,
+            },
+            ['package/bin/yarn.js'],
+          ),
+        )
       stream.on('finish', resolve)
       stream.on('error', reject)
     })
@@ -187,8 +200,11 @@ async function stageYarnBin(options: StageYarnOptions): Promise<void> {
 
 function isTimeoutError(error: unknown) {
   const cause = (error as { cause?: { name?: string } } | undefined)?.cause?.name
-  return (error as Error | undefined)?.name === 'TimeoutError'
-    || cause === 'HeadersTimeoutError' || cause === 'BodyTimeoutError'
+  return (
+    (error as Error | undefined)?.name === 'TimeoutError' ||
+    cause === 'HeadersTimeoutError' ||
+    cause === 'BodyTimeoutError'
+  )
 }
 
 export interface ScaffoldOptions {
@@ -269,7 +285,10 @@ class Scaffold {
     const resp1 = await this.fetchOrExit(metaUrl)
     const remote = await resp1.json().catch((error) => {
       if (error instanceof SyntaxError) return null
-      console.log(kleur.red('error') + ` ${isTimeoutError(error) ? 'timed out downloading' : 'unable to download'} ${metaUrl}`)
+      console.log(
+        kleur.red('error') +
+          ` ${isTimeoutError(error) ? 'timed out downloading' : 'unable to download'} ${metaUrl}`,
+      )
       process.exit(1)
     })
     if (!remote) {
@@ -291,13 +310,17 @@ class Scaffold {
       // an aborted body errors on the source, which `pipe` does not forward;
       // it is a failed download, while an error from tar is a bad archive
       source.on('error', (error) => {
-        resolve(`${isTimeoutError(error) ? 'timed out downloading' : 'unable to download'} ${tarball}`)
+        resolve(
+          `${isTimeoutError(error) ? 'timed out downloading' : 'unable to download'} ${tarball}`,
+        )
       })
-      const stream = source.pipe(tar.extract({
-        cwd: rootDir,
-        newer: true,
-        strip: 1,
-      }))
+      const stream = source.pipe(
+        tar.extract({
+          cwd: rootDir,
+          newer: true,
+          strip: 1,
+        }),
+      )
       stream.on('finish', () => resolve(undefined))
       stream.on('error', () => resolve(`invalid tarball from ${tarball}`))
     }).catch(() => `invalid tarball from ${tarball}`)
@@ -311,10 +334,17 @@ class Scaffold {
         rootDir,
         registry: this.registry,
         agent: which(),
-        fetcher: (url, init) => fetch(url, { ...init, signal: this.options.timeout ? AbortSignal.timeout(this.options.timeout) : undefined }),
+        fetcher: (url, init) =>
+          fetch(url, {
+            ...init,
+            signal: this.options.timeout ? AbortSignal.timeout(this.options.timeout) : undefined,
+          }),
       })
     } catch (error) {
-      console.log(kleur.red('error') + ` unable to set up yarn: ${isTimeoutError(error) ? 'timed out' : (error as Error).message}`)
+      console.log(
+        kleur.red('error') +
+          ` unable to set up yarn: ${isTimeoutError(error) ? 'timed out' : (error as Error).message}`,
+      )
       process.exit(1)
     }
     await this.writePackageJson(template)
@@ -331,16 +361,23 @@ class Scaffold {
     try {
       // A registry that accepts the request and never answers is bounded by fetch's own
       // 5-minute default (UND_ERR_HEADERS_TIMEOUT), so the CLI names it rather than the bare cause.
-      resp = await fetch(url, { signal: this.options.timeout ? AbortSignal.timeout(this.options.timeout) : undefined })
+      resp = await fetch(url, {
+        signal: this.options.timeout ? AbortSignal.timeout(this.options.timeout) : undefined,
+      })
     } catch (error) {
       // A timeout and an unreachable host are different causes
-      console.log(kleur.red('error') + ` ${isTimeoutError(error) ? 'timed out waiting for' : 'unable to reach'} ${url}`)
+      console.log(
+        kleur.red('error') +
+          ` ${isTimeoutError(error) ? 'timed out waiting for' : 'unable to reach'} ${url}`,
+      )
       process.exit(1)
     }
     // Name the url: the registry and the tarball host share this message.
     if (!resp.ok) {
       const { status, statusText } = resp
-      console.log(`${kleur.red('error')} request failed with status code ${status} ${statusText} from ${url}`)
+      console.log(
+        `${kleur.red('error')} request failed with status code ${status} ${statusText} from ${url}`,
+      )
       process.exit(1)
     }
     return resp
@@ -396,20 +433,22 @@ class Scaffold {
 
   printHelp() {
     const cmd = this.options.name ? `create-${this.options.name}` : 'create-cordis'
-    console.log([
-      `Usage: ${cmd} [options] [project-name]`,
-      '',
-      'Options:',
-      '  -f, --forced          Overwrite target directory if it exists',
-      '  -g, --git             Initialize a git repository',
-      '  -h, --help            Display this help message',
-      '  -m, --mirror <url>    Specify a custom npm registry mirror',
-      '  -p, --prod            Remove devDependencies and workspaces from package.json',
-      '  -r, --ref <tag>       Specify a template dist-tag (default: latest)',
-      '  -t, --template <pkg>  Specify a template package name',
-      '  -v, --version         Display version number',
-      '  -y, --yes             Skip interactive prompts and skip installation',
-    ].join('\n'))
+    console.log(
+      [
+        `Usage: ${cmd} [options] [project-name]`,
+        '',
+        'Options:',
+        '  -f, --forced          Overwrite target directory if it exists',
+        '  -g, --git             Initialize a git repository',
+        '  -h, --help            Display this help message',
+        '  -m, --mirror <url>    Specify a custom npm registry mirror',
+        '  -p, --prod            Remove devDependencies and workspaces from package.json',
+        '  -r, --ref <tag>       Specify a template dist-tag (default: latest)',
+        '  -t, --template <pkg>  Specify a template package name',
+        '  -v, --version         Display version number',
+        '  -y, --yes             Skip interactive prompts and skip installation',
+      ].join('\n'),
+    )
   }
 
   async start() {
@@ -423,7 +462,9 @@ class Scaffold {
     }
 
     console.log()
-    console.log(`  ${kleur.bold(`create ${this.options.name}`)}  ${kleur.blue(`v${this.options.version}`)}`)
+    console.log(
+      `  ${kleur.bold(`create ${this.options.name}`)}  ${kleur.blue(`v${this.options.version}`)}`,
+    )
     console.log()
 
     const name = await this.getName()

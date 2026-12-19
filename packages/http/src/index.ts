@@ -29,13 +29,25 @@ declare module 'cordis' {
      * @experimental
      * @dispatch cascade
      */
-    'http/fetch'(this: Http, url: URL, init: Http.FetchInit, config: Http.Config, next: () => Promise<Response>): Promise<Response>
+    'http/fetch'(
+      this: Http,
+      url: URL,
+      init: Http.FetchInit,
+      config: Http.Config,
+      next: () => Promise<Response>,
+    ): Promise<Response>
     /**
      * Dispatched around outgoing WebSocket connections before creating a WebSocket via the HTTP transport.
      * @experimental
      * @dispatch cascade
      */
-    'http/websocket'(this: Http, url: URL, init: Http.WebSocketInit, config: Http.Config, next: () => WebSocket): WebSocket
+    'http/websocket'(
+      this: Http,
+      url: URL,
+      init: Http.WebSocketInit,
+      config: Http.Config,
+      next: () => WebSocket,
+    ): WebSocket
   }
 }
 
@@ -70,9 +82,11 @@ function bypassProxy(url: URL, noProxy: string[] = []) {
   const port = +(url.port || defaultPorts[url.protocol])
   return noProxy.some((entry) => {
     if (entry === '*') return true
-    if (entry.indexOf(':') !== entry.lastIndexOf(':') && !entry.startsWith('[')) entry = `[${entry}]`
+    if (entry.indexOf(':') !== entry.lastIndexOf(':') && !entry.startsWith('[')) {
+      entry = `[${entry}]`
+    }
     const capture = /^(\[[\da-f:.]+\]|[\w.*\-\u0080-\uffff]+)(?::(\d+))?$/i.exec(entry)
-    if (!capture || capture[2] && +capture[2] !== port) return false
+    if (!capture || (capture[2] && +capture[2] !== port)) return false
     let domain: string
     try {
       domain = new URL(`http://${capture[1]}`).hostname.replace(/^\*?\./, '').replace(/\.$/, '')
@@ -112,11 +126,12 @@ export class HttpError extends Error {
   ) {
     super(message, options)
     if (options?.method !== undefined) this.method = options.method
-    const url = options?.url !== undefined
-      ? sanitizeUrl(options.url)
-      : response?.url
-        ? sanitizeUrl(response.url)
-        : undefined
+    const url =
+      options?.url !== undefined
+        ? sanitizeUrl(options.url)
+        : response?.url
+          ? sanitizeUrl(response.url)
+          : undefined
     if (url !== undefined) this.url = url
     const status = options?.status ?? response?.status
     if (status !== undefined) this.status = status
@@ -175,14 +190,28 @@ export namespace Http {
   }
 
   export interface Request1 {
-    <K extends keyof ResponseTypes>(url: string | URL, config: Http.RequestConfig & { responseType: K }): Promise<ResponseTypes[K]>
-    <T = any>(url: string | URL, config: Http.RequestConfig & { responseType: Decoder<T> }): Promise<T>
+    <K extends keyof ResponseTypes>(
+      url: string | URL,
+      config: Http.RequestConfig & { responseType: K },
+    ): Promise<ResponseTypes[K]>
+    <T = any>(
+      url: string | URL,
+      config: Http.RequestConfig & { responseType: Decoder<T> },
+    ): Promise<T>
     <T = any>(url: string | URL, config?: Http.RequestConfig): Promise<T>
   }
 
   export interface Request2 {
-    <K extends keyof ResponseTypes>(url: string | URL, data: any, config: Http.RequestConfig & { responseType: K }): Promise<ResponseTypes[K]>
-    <T = any>(url: string | URL, data: any, config: Http.RequestConfig & { responseType: Decoder<T> }): Promise<T>
+    <K extends keyof ResponseTypes>(
+      url: string | URL,
+      data: any,
+      config: Http.RequestConfig & { responseType: K },
+    ): Promise<ResponseTypes[K]>
+    <T = any>(
+      url: string | URL,
+      data: any,
+      config: Http.RequestConfig & { responseType: Decoder<T> },
+    ): Promise<T>
     <T = any>(url: string | URL, data?: any, config?: Http.RequestConfig): Promise<T>
   }
 
@@ -330,9 +359,10 @@ function mergeHeaders(...sources: (Dict | Headers | undefined)[]): Dict {
   const keys = new Map<string, string>()
   for (const source of sources) {
     if (!source) continue
-    const entries: Iterable<[string, any]> = typeof (source as any)[Symbol.iterator] === 'function'
-      ? source as Iterable<[string, any]>
-      : Object.entries(source)
+    const entries: Iterable<[string, any]> =
+      typeof (source as any)[Symbol.iterator] === 'function'
+        ? (source as Iterable<[string, any]>)
+        : Object.entries(source)
     for (const [key, value] of entries) {
       const lower = key.toLowerCase()
       const prev = keys.get(lower)
@@ -359,44 +389,104 @@ function mergeConfig<T extends Http.Config>(...configs: (T | undefined)[]): T {
 export class Http extends Service<Http.Intercept> {
   static {
     for (const method of ['get', 'delete'] as const) {
-      defineProperty(Http.prototype, method, async function (this: Http, url: string | URL, config?: Http.Config) {
-        const response = await this(url, { method: method.toUpperCase(), validateStatus, ...config })
-        return this._decode(response)
-      })
+      defineProperty(
+        Http.prototype,
+        method,
+        async function (this: Http, url: string | URL, config?: Http.Config) {
+          const response = await this(url, {
+            method: method.toUpperCase(),
+            validateStatus,
+            ...config,
+          })
+          return this._decode(response)
+        },
+      )
     }
 
     for (const method of ['patch', 'post', 'put'] as const) {
-      defineProperty(Http.prototype, method, async function (this: Http, url: string | URL, data?: any, config?: Http.Config) {
-        const response = await this(url, { method: method.toUpperCase(), data, validateStatus, ...config })
-        return this._decode(response)
-      })
+      defineProperty(
+        Http.prototype,
+        method,
+        async function (this: Http, url: string | URL, data?: any, config?: Http.Config) {
+          const response = await this(url, {
+            method: method.toUpperCase(),
+            data,
+            validateStatus,
+            ...config,
+          })
+          return this._decode(response)
+        },
+      )
     }
   }
 
   /** Configuration schema for the `Http` service. */
   static Config: z<Http.Config> = z.object({
-    headers: z.dict(z.string()).description('Default request headers merged into outgoing requests.'),
-    timeout: z.natural().role('ms').description('The time to wait for a response before the request is aborted, in milliseconds.'),
-    keepAlive: z.boolean().description('Set the `keepalive` option of `fetch()`, which allows the request to outlive the context that sends it.'),
-    proxyAgent: z.string().description('The URL of the proxy server, such as `http://127.0.0.1:7890`. Its protocol requires a proxy agent registered through `ctx.std.http.proxy()`.'),
-    noProxy: z.array(z.string().required()).description('The hosts that bypass the proxy, such as `localhost`, `.example.com` or `127.0.0.1:8080`. A host matches its subdomains, and `*` matches every host.'),
+    headers: z
+      .dict(z.string())
+      .description('Default request headers merged into outgoing requests.'),
+    timeout: z
+      .natural()
+      .role('ms')
+      .description(
+        'The time to wait for a response before the request is aborted, in milliseconds.',
+      ),
+    keepAlive: z
+      .boolean()
+      .description(
+        'Set the `keepalive` option of `fetch()`, which allows the request to outlive the context that sends it.',
+      ),
+    proxyAgent: z
+      .string()
+      .description(
+        'The URL of the proxy server, such as `http://127.0.0.1:7890`. Its protocol requires a proxy agent registered through `ctx.std.http.proxy()`.',
+      ),
+    noProxy: z
+      .array(z.string().required())
+      .description(
+        'The hosts that bypass the proxy, such as `localhost`, `.example.com` or `127.0.0.1:8080`. A host matches its subdomains, and `*` matches every host.',
+      ),
   })
 
   /** Schema for `std:http` intercept configuration. */
   Config: z<Http.Config> = z.object({
-    baseUrl: z.string().description('The base URL against which relative request URLs are resolved.'),
-    headers: z.dict(z.string()).description('Default request headers merged into outgoing requests.'),
-    timeout: z.natural().role('ms').description('The time to wait for a response before the request is aborted, in milliseconds.'),
-    keepAlive: z.boolean().description('Set the `keepalive` option of `fetch()`, which allows the request to outlive the context that sends it.'),
-    proxyAgent: z.string().description('The URL of the proxy server, such as `http://127.0.0.1:7890`. Its protocol requires a proxy agent registered through `ctx.std.http.proxy()`.'),
-    noProxy: z.array(z.string().required()).description('The hosts that bypass the proxy, such as `localhost`, `.example.com` or `127.0.0.1:8080`. A host matches its subdomains, and `*` matches every host.'),
+    baseUrl: z
+      .string()
+      .description('The base URL against which relative request URLs are resolved.'),
+    headers: z
+      .dict(z.string())
+      .description('Default request headers merged into outgoing requests.'),
+    timeout: z
+      .natural()
+      .role('ms')
+      .description(
+        'The time to wait for a response before the request is aborted, in milliseconds.',
+      ),
+    keepAlive: z
+      .boolean()
+      .description(
+        'Set the `keepalive` option of `fetch()`, which allows the request to outlive the context that sends it.',
+      ),
+    proxyAgent: z
+      .string()
+      .description(
+        'The URL of the proxy server, such as `http://127.0.0.1:7890`. Its protocol requires a proxy agent registered through `ctx.std.http.proxy()`.',
+      ),
+    noProxy: z
+      .array(z.string().required())
+      .description(
+        'The hosts that bypass the proxy, such as `localhost`, `.example.com` or `127.0.0.1:8080`. A host matches its subdomains, and `*` matches every host.',
+      ),
   })
 
   private _decoders: Dict = Object.create(null)
   private _proxies: Dict<Http.ProxyResolver> = Object.create(null)
   private _transport: HttpTransport
 
-  constructor(ctx: Context, private config: Http.Config = {}) {
+  constructor(
+    ctx: Context,
+    private config: Http.Config = {},
+  ) {
     super(ctx, 'std:http')
     this._transport = createNodeHttpTransport()
 
@@ -415,47 +505,58 @@ export class Http extends Service<Http.Intercept> {
     }))
 
     // file: URL
-    this.ctx.on('http/fetch', async (url, init, config, next) => {
-      if (url.protocol !== 'file:') return next()
-      if (init.method !== 'GET') {
-        return new Response(null, { status: 405, statusText: 'Method Not Allowed' })
-      }
-      return fetchFile(url, init, {
-        download: true,
-        onError: (error) => ctx.get('std:logger')?.error(error),
-      })
-    }, { prepend: true })
+    this.ctx.on(
+      'http/fetch',
+      async (url, init, config, next) => {
+        if (url.protocol !== 'file:') return next()
+        if (init.method !== 'GET') {
+          return new Response(null, { status: 405, statusText: 'Method Not Allowed' })
+        }
+        return fetchFile(url, init, {
+          download: true,
+          onError: (error) => ctx.get('std:logger')?.error(error),
+        })
+      },
+      { prepend: true },
+    )
 
     // data: URL
     // https://developer.mozilla.org/en-US/docs/Web/URI/Reference/Schemes/data
-    this.ctx.on('http/fetch', async (url, init, config, next) => {
-      // data:[<media-type>][;base64],<data>
-      const capture = /^data:([^,]*),(.*)$/.exec(url.href)
-      if (!capture) return next()
-      if (init.method !== 'GET') {
-        return new Response(null, { status: 405, statusText: 'Method Not Allowed' })
-      }
-      let [, type, data] = capture
-      let bodyInit: BodyInit = data
-      if (type.endsWith(';base64')) {
-        type = type.slice(0, -7)
-        bodyInit = Binary.fromBase64(data)
-      } else {
-        bodyInit = decodeURIComponent(data)
-      }
-      return new Response(bodyInit, {
-        status: 200,
-        statusText: 'OK',
-        headers: { 'content-type': type },
-      })
-    }, { prepend: true })
+    this.ctx.on(
+      'http/fetch',
+      async (url, init, config, next) => {
+        // data:[<media-type>][;base64],<data>
+        const capture = /^data:([^,]*),(.*)$/.exec(url.href)
+        if (!capture) return next()
+        if (init.method !== 'GET') {
+          return new Response(null, { status: 405, statusText: 'Method Not Allowed' })
+        }
+        let [, type, data] = capture
+        let bodyInit: BodyInit = data
+        if (type.endsWith(';base64')) {
+          type = type.slice(0, -7)
+          bodyInit = Binary.fromBase64(data)
+        } else {
+          bodyInit = decodeURIComponent(data)
+        }
+        return new Response(bodyInit, {
+          status: 200,
+          statusText: 'OK',
+          headers: { 'content-type': type },
+        })
+      },
+      { prepend: true },
+    )
   }
 
   /**
    * Register a response decoder for `responseType`, returning a disposer.
    * @experimental
    */
-  decoder<K extends keyof Http.ResponseTypes>(type: K, decoder: Http.Decoder<Http.ResponseTypes[K]>) {
+  decoder<K extends keyof Http.ResponseTypes>(
+    type: K,
+    decoder: Http.Decoder<Http.ResponseTypes[K]>,
+  ) {
     return this.ctx.effect(() => {
       this._decoders[type] = decoder
       return () => delete this._decoders[type]
@@ -542,12 +643,14 @@ export class Http extends Service<Http.Intercept> {
     if (config.timeout) {
       const controller = new AbortController()
       timer = setTimeout(() => {
-        controller.abort(new HttpError(
-          `${method} ${displayUrl} timed out after ${config.timeout}ms`,
-          'TIMEOUT',
-          undefined,
-          { method, url: displayUrl, timeout: config.timeout },
-        ))
+        controller.abort(
+          new HttpError(
+            `${method} ${displayUrl} timed out after ${config.timeout}ms`,
+            'TIMEOUT',
+            undefined,
+            { method, url: displayUrl, timeout: config.timeout },
+          ),
+        )
       }, config.timeout)
       signal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal
     }
@@ -578,20 +681,26 @@ export class Http extends Service<Http.Intercept> {
       const proxy = this._resolveProxy(url, config)
       if (proxy) init.proxy = proxy
 
-      const response = await this.ctx.cascade(this, 'http/fetch', url, init, config, () => {
-        this.ctx.get('std:logger')?.('http:request').debug('%C %s', method, url.href)
-        return this._transport.fetch(url, init)
-      }).catch((cause) => {
-        this.ctx.get('std:logger')?.('http:request').debug('%C %s failed: %o', method, url.href, cause)
-        if (HttpError.is(cause)) throw cause
-        throw new HttpError(`${method} ${displayUrl} failed`, undefined, undefined, {
-          method,
-          url: displayUrl,
-          cause,
+      const response = await this.ctx
+        .cascade(this, 'http/fetch', url, init, config, () => {
+          this.ctx.get('std:logger')?.('http:request').debug('%C %s', method, url.href)
+          return this._transport.fetch(url, init)
         })
-      })
+        .catch((cause) => {
+          this.ctx
+            .get('std:logger')?.('http:request')
+            .debug('%C %s failed: %o', method, url.href, cause)
+          if (HttpError.is(cause)) throw cause
+          throw new HttpError(`${method} ${displayUrl} failed`, undefined, undefined, {
+            method,
+            url: displayUrl,
+            cause,
+          })
+        })
 
-      this.ctx.get('std:logger')?.('http:response').debug('%C %s %s %s', method, url.href, response.status, response.statusText)
+      this.ctx
+        .get('std:logger')?.('http:response')
+        .debug('%C %s %s %s', method, url.href, response.status, response.statusText)
       response[kHttpConfig] = config
       response[kHttpMeta] = { method, url: displayUrl } satisfies HttpRequestMeta
       return response
@@ -617,9 +726,10 @@ export class Http extends Service<Http.Intercept> {
       const displayUrl = meta?.url ?? (response.url ? sanitizeUrl(response.url) : undefined)
       const statusText = response.statusText.trim()
       const status = statusText ? `${response.status} ${statusText}` : `${response.status}`
-      const message = method && displayUrl
-        ? `${method} ${displayUrl} failed with status ${status}`
-        : `HTTP request failed with status ${status}`
+      const message =
+        method && displayUrl
+          ? `${method} ${displayUrl} failed with status ${status}`
+          : `HTTP request failed with status ${status}`
       throw new HttpError(message, 'STATUS_ERROR', response, {
         method,
         url: displayUrl,

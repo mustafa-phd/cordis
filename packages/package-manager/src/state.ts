@@ -63,7 +63,13 @@ export function createIsolatedState(realRoot: string) {
   const state: InstallState = new Map()
   const add = (path: string, { name, version, realpath, local }: Target) => {
     const location = relative(realRoot, path).split(sep).join('/')
-    state.set(location, { name, version, resolution: local ? `link:${realpath}` : realpath, local, realpath })
+    state.set(location, {
+      name,
+      version,
+      resolution: local ? `link:${realpath}` : realpath,
+      local,
+      realpath,
+    })
   }
   return { state, add }
 }

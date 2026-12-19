@@ -1,7 +1,16 @@
 import { Context } from 'cordis'
 import Fs from '@cordisjs/fs'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  readlinkSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, relative, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -73,84 +82,93 @@ function yarnBerryFiles(linker: string) {
   })
 }
 
-const fixtures: Fixture[] = [{
-  name: 'npm',
-  kind: 'npm',
-  layout: 'hoisted',
-  packageManager: async () => {
-    const env = createEnv()
-    const { stdout } = await run(which('npm', env)!, ['--version'], { cwd: temp, env })
-    return `npm@${stdout.trim()}`
+const fixtures: Fixture[] = [
+  {
+    name: 'npm',
+    kind: 'npm',
+    layout: 'hoisted',
+    packageManager: async () => {
+      const env = createEnv()
+      const { stdout } = await run(which('npm', env)!, ['--version'], { cwd: temp, env })
+      return `npm@${stdout.trim()}`
+    },
+    files: (cache) => ({
+      '.npmrc': `registry=${registry.url}\ncache=${cache}\naudit=false\nfund=false\nupdate-notifier=false\n`,
+    }),
+    lockfile: 'package-lock.json',
+    localProtocols: ['file'],
   },
-  files: cache => ({
-    '.npmrc': `registry=${registry.url}\ncache=${cache}\naudit=false\nfund=false\nupdate-notifier=false\n`,
-  }),
-  lockfile: 'package-lock.json',
-  localProtocols: ['file'],
-}, {
-  name: 'pnpm',
-  kind: 'pnpm',
-  layout: 'hoisted',
-  packageManager: async () => 'pnpm@10.33.0',
-  files: pnpmFiles('hoisted'),
-  lockfile: 'pnpm-lock.yaml',
-  localProtocols: ['file', 'link'],
-}, {
-  name: 'pnpm isolated',
-  kind: 'pnpm',
-  layout: 'isolated',
-  packageManager: async () => 'pnpm@10.33.0',
-  files: pnpmFiles('isolated'),
-  lockfile: 'pnpm-lock.yaml',
-  localProtocols: ['file', 'link'],
-}, {
-  name: 'pnpm 11 isolated',
-  kind: 'pnpm',
-  layout: 'isolated',
-  packageManager: async () => 'pnpm@11.28.5',
-  files: pnpmFiles('isolated'),
-  lockfile: 'pnpm-lock.yaml',
-  localProtocols: ['file', 'link'],
-}, {
-  name: 'yarn classic',
-  kind: 'yarn-classic',
-  layout: 'hoisted',
-  packageManager: async () => 'yarn@1.22.19',
-  files: cache => ({
-    '.yarnrc': `registry "${registry.url}"\ncache-folder ${JSON.stringify(cache)}\n`,
-  }),
-  lockfile: 'yarn.lock',
-  localProtocols: ['file', 'link'],
-}, {
-  name: 'yarn berry',
-  kind: 'yarn-berry',
-  layout: 'hoisted',
-  packageManager: async () => 'yarn@4.14.1',
-  files: yarnBerryFiles('node-modules'),
-  lockfile: 'yarn.lock',
-  localProtocols: ['file', 'portal', 'link'],
-}, {
-  name: 'yarn 3 pnpm',
-  kind: 'yarn-berry',
-  layout: 'isolated',
-  packageManager: async () => 'yarn@3.8.7',
-  files: yarnBerryFiles('pnpm'),
-  lockfile: 'yarn.lock',
-  // the store entry of a `file:` dependency is named after the hash of its content
-  localProtocols: ['portal', 'link'],
-}, {
-  name: 'yarn berry pnpm',
-  kind: 'yarn-berry',
-  layout: 'isolated',
-  packageManager: async () => 'yarn@4.14.1',
-  files: yarnBerryFiles('pnpm'),
-  lockfile: 'yarn.lock',
-  // the store entry of a `file:` dependency is named after the hash of its content
-  localProtocols: ['portal', 'link'],
-}]
+  {
+    name: 'pnpm',
+    kind: 'pnpm',
+    layout: 'hoisted',
+    packageManager: async () => 'pnpm@10.33.0',
+    files: pnpmFiles('hoisted'),
+    lockfile: 'pnpm-lock.yaml',
+    localProtocols: ['file', 'link'],
+  },
+  {
+    name: 'pnpm isolated',
+    kind: 'pnpm',
+    layout: 'isolated',
+    packageManager: async () => 'pnpm@10.33.0',
+    files: pnpmFiles('isolated'),
+    lockfile: 'pnpm-lock.yaml',
+    localProtocols: ['file', 'link'],
+  },
+  {
+    name: 'pnpm 11 isolated',
+    kind: 'pnpm',
+    layout: 'isolated',
+    packageManager: async () => 'pnpm@11.28.5',
+    files: pnpmFiles('isolated'),
+    lockfile: 'pnpm-lock.yaml',
+    localProtocols: ['file', 'link'],
+  },
+  {
+    name: 'yarn classic',
+    kind: 'yarn-classic',
+    layout: 'hoisted',
+    packageManager: async () => 'yarn@1.22.19',
+    files: (cache) => ({
+      '.yarnrc': `registry "${registry.url}"\ncache-folder ${JSON.stringify(cache)}\n`,
+    }),
+    lockfile: 'yarn.lock',
+    localProtocols: ['file', 'link'],
+  },
+  {
+    name: 'yarn berry',
+    kind: 'yarn-berry',
+    layout: 'hoisted',
+    packageManager: async () => 'yarn@4.14.1',
+    files: yarnBerryFiles('node-modules'),
+    lockfile: 'yarn.lock',
+    localProtocols: ['file', 'portal', 'link'],
+  },
+  {
+    name: 'yarn 3 pnpm',
+    kind: 'yarn-berry',
+    layout: 'isolated',
+    packageManager: async () => 'yarn@3.8.7',
+    files: yarnBerryFiles('pnpm'),
+    lockfile: 'yarn.lock',
+    // the store entry of a `file:` dependency is named after the hash of its content
+    localProtocols: ['portal', 'link'],
+  },
+  {
+    name: 'yarn berry pnpm',
+    kind: 'yarn-berry',
+    layout: 'isolated',
+    packageManager: async () => 'yarn@4.14.1',
+    files: yarnBerryFiles('pnpm'),
+    lockfile: 'yarn.lock',
+    // the store entry of a `file:` dependency is named after the hash of its content
+    localProtocols: ['portal', 'link'],
+  },
+]
 
 function fixture(name: string) {
-  return fixtures.find(fixture => fixture.name === name)!
+  return fixtures.find((fixture) => fixture.name === name)!
 }
 
 /** The projects that the service rejects: a name, a fixture, its files and the extra fields of its manifest. */
@@ -158,13 +176,42 @@ const preconditions: [string, Fixture, Record<string, string>, object?][] = [
   ['npm with a nested strategy', fixture('npm'), { '.npmrc': 'install-strategy=nested\n' }],
   ['npm with a linked strategy', fixture('npm'), { '.npmrc': 'install-strategy=linked\n' }],
   ['pnpm with pnp', fixture('pnpm'), { 'pnpm-workspace.yaml': 'nodeLinker: pnp\n' }],
-  ['pnpm 9 with an isolated layout', { ...fixture('pnpm isolated'), packageManager: async () => 'pnpm@9.15.4' }, {}],
-  ['pnpm with a global virtual store', fixture('pnpm isolated'), { 'pnpm-workspace.yaml': 'enableGlobalVirtualStore: true\n' }],
-  ['yarn classic with pnp in the manifest', fixture('yarn classic'), { 'yarn.lock': '' }, { installConfig: { pnp: true } }],
-  ['yarn classic with pnp in .yarnrc', fixture('yarn classic'), { '.yarnrc': '--install.pnp true\n', 'yarn.lock': '' }],
-  ['yarn classic with a modules folder', fixture('yarn classic'), { '.yarnrc': '--modules-folder lib\n', 'yarn.lock': '' }],
-  ['yarn classic with a meta folder', fixture('yarn classic'), { '.yarnrc': 'enable-meta-folder true\n', 'yarn.lock': '' }],
-  ['yarn berry with pnp', fixture('yarn berry'), { '.yarnrc.yml': 'nodeLinker: pnp\n', 'yarn.lock': '' }],
+  [
+    'pnpm 9 with an isolated layout',
+    { ...fixture('pnpm isolated'), packageManager: async () => 'pnpm@9.15.4' },
+    {},
+  ],
+  [
+    'pnpm with a global virtual store',
+    fixture('pnpm isolated'),
+    { 'pnpm-workspace.yaml': 'enableGlobalVirtualStore: true\n' },
+  ],
+  [
+    'yarn classic with pnp in the manifest',
+    fixture('yarn classic'),
+    { 'yarn.lock': '' },
+    { installConfig: { pnp: true } },
+  ],
+  [
+    'yarn classic with pnp in .yarnrc',
+    fixture('yarn classic'),
+    { '.yarnrc': '--install.pnp true\n', 'yarn.lock': '' },
+  ],
+  [
+    'yarn classic with a modules folder',
+    fixture('yarn classic'),
+    { '.yarnrc': '--modules-folder lib\n', 'yarn.lock': '' },
+  ],
+  [
+    'yarn classic with a meta folder',
+    fixture('yarn classic'),
+    { '.yarnrc': 'enable-meta-folder true\n', 'yarn.lock': '' },
+  ],
+  [
+    'yarn berry with pnp',
+    fixture('yarn berry'),
+    { '.yarnrc.yml': 'nodeLinker: pnp\n', 'yarn.lock': '' },
+  ],
 ]
 
 /**
@@ -184,10 +231,16 @@ async function prefetchAgents() {
   for (let attempt = 1; ; attempt++) {
     try {
       // `--cache-only` leaves the default versions of Corepack unchanged
-      await run(corepack, ['install', '-g', '--cache-only', ...specs], { cwd: temp, env, timeout: 60000 })
+      await run(corepack, ['install', '-g', '--cache-only', ...specs], {
+        cwd: temp,
+        env,
+        timeout: 60000,
+      })
       return
     } catch (error) {
-      if (attempt === 3) throw new Error(`Corepack failed to fetch ${[...specs].join(', ')}`, { cause: error })
+      if (attempt === 3) {
+        throw new Error(`Corepack failed to fetch ${[...specs].join(', ')}`, { cause: error })
+      }
     }
   }
 }
@@ -209,7 +262,9 @@ async function setup(dir: string) {
   await root.use(Fs, { baseUrl: pathToFileURL(dir).href })
   await root.use(PackageManager, { timeout: 120000 })
   let ctx!: Context
-  await root.inject(['std:packageManager'], (inner) => { ctx = inner })
+  await root.inject(['std:packageManager'], (inner) => {
+    ctx = inner
+  })
   return ctx.std.packageManager
 }
 
@@ -231,7 +286,10 @@ function scanPackages(dir: string) {
   const visit = (location: string) => {
     const manifest = join(dir, location, 'package.json')
     if (!existsSync(manifest)) return
-    result[location] = { version: JSON.parse(readFileSync(manifest, 'utf8')).version, realpath: realpathSync(join(dir, location)) }
+    result[location] = {
+      version: JSON.parse(readFileSync(manifest, 'utf8')).version,
+      realpath: realpathSync(join(dir, location)),
+    }
   }
   const walk = (folder: string) => {
     for (const dirent of readdirSync(join(dir, folder), { withFileTypes: true })) {
@@ -273,7 +331,7 @@ function scanTree(dir: string) {
 
 /** The locations of changes, which are reported below the real path of the project. */
 function locations(dir: string, changes: PackageManager.InstallResult['added']) {
-  return changes.map(change => toPosix(relative(realpathSync(dir), change.path))).sort()
+  return changes.map((change) => toPosix(relative(realpathSync(dir), change.path))).sort()
 }
 
 /**
@@ -281,14 +339,23 @@ function locations(dir: string, changes: PackageManager.InstallResult['added']) 
  * its real directory changed. A content change without a version change does
  * not occur here.
  */
-function expectDiff(dir: string, result: PackageManager.InstallResult, before: Record<string, ScannedPackage>, after: Record<string, ScannedPackage>) {
+function expectDiff(
+  dir: string,
+  result: PackageManager.InstallResult,
+  before: Record<string, ScannedPackage>,
+  after: Record<string, ScannedPackage>,
+) {
   const keys = [...new Set([...Object.keys(before), ...Object.keys(after)])].sort()
-  expect(locations(dir, result.added)).to.deep.equal(keys.filter(key => !(key in before)))
-  expect(locations(dir, result.removed)).to.deep.equal(keys.filter(key => !(key in after)))
-  expect(locations(dir, result.updated)).to.deep.equal(keys.filter((key) => {
-    if (!(key in before) || !(key in after)) return false
-    return before[key].version !== after[key].version || before[key].realpath !== after[key].realpath
-  }))
+  expect(locations(dir, result.added)).to.deep.equal(keys.filter((key) => !(key in before)))
+  expect(locations(dir, result.removed)).to.deep.equal(keys.filter((key) => !(key in after)))
+  expect(locations(dir, result.updated)).to.deep.equal(
+    keys.filter((key) => {
+      if (!(key in before) || !(key in after)) return false
+      return (
+        before[key].version !== after[key].version || before[key].realpath !== after[key].realpath
+      )
+    }),
+  )
   for (const change of [...result.added, ...result.updated]) {
     expect(change.after).to.include(after[toPosix(relative(realpathSync(dir), change.path))])
   }
@@ -314,8 +381,13 @@ function snapshot(dir: string, lockfile: string) {
 function expectRestored(before: ReturnType<typeof snapshot>, after: ReturnType<typeof snapshot>) {
   expect(after.manifest).to.equal(before.manifest)
   expect(after.lockfile).to.equal(before.lockfile)
-  const packageFiles = (tree: Record<string, string>) => Object.fromEntries(Object.entries(tree)
-    .filter(([key, value]) => value !== 'dir' && !/^node_modules\/\.(?!bin(\/|$))/.test(key) && key in before.tree))
+  const packageFiles = (tree: Record<string, string>) =>
+    Object.fromEntries(
+      Object.entries(tree).filter(
+        ([key, value]) =>
+          value !== 'dir' && !/^node_modules\/\.(?!bin(\/|$))/.test(key) && key in before.tree,
+      ),
+    )
   expect(packageFiles(after.tree)).to.deep.equal(packageFiles(before.tree))
 }
 
@@ -364,7 +436,10 @@ describe.each(fixtures)('$name', (fixture) => {
   it('adds packages', async () => {
     const before = scanPackages(dir)
     const result = await pm.install({ alpha: '2.0.0', beta: '1.0.0' })
-    expect(JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')).dependencies).to.deep.equal({ alpha: '2.0.0', beta: '1.0.0' })
+    expect(JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')).dependencies).to.deep.equal({
+      alpha: '2.0.0',
+      beta: '1.0.0',
+    })
     const after = scanPackages(dir)
     expect(after['node_modules/alpha'].version).to.equal('2.0.0')
     expect(after['node_modules/beta'].version).to.equal('1.0.0')
@@ -373,10 +448,23 @@ describe.each(fixtures)('$name', (fixture) => {
 
   it('updates and removes packages in one run', async () => {
     const before = scanPackages(dir)
-    const result = await pm.install([['alpha', null], ['gamma', '1.0.0'], ['beta', '^1.0.0']])
-    expect(JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')).dependencies).to.deep.equal({ beta: '^1.0.0', gamma: '1.0.0' })
+    const result = await pm.install([
+      ['alpha', null],
+      ['gamma', '1.0.0'],
+      ['beta', '^1.0.0'],
+    ])
+    expect(JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')).dependencies).to.deep.equal({
+      beta: '^1.0.0',
+      gamma: '1.0.0',
+    })
     const after = scanPackages(dir)
-    expect([...new Set(Object.entries(after).filter(([key]) => key.endsWith('/alpha')).map(([, { version }]) => version))]).to.deep.equal(['1.0.0'])
+    expect([
+      ...new Set(
+        Object.entries(after)
+          .filter(([key]) => key.endsWith('/alpha'))
+          .map(([, { version }]) => version),
+      ),
+    ]).to.deep.equal(['1.0.0'])
     expectDiff(dir, result, before, after)
   })
 
@@ -405,10 +493,12 @@ describe.each(fixtures)('$name', (fixture) => {
     registry.delay = (path) => {
       if (!path.startsWith('epsilon/')) return
       controller.abort()
-      return new Promise<void>(resolve => release = resolve)
+      return new Promise<void>((resolve) => (release = resolve))
     }
     try {
-      await expect(pm.install({ beta: null, epsilon: '1.0.0' }, { signal: controller.signal })).rejects.toThrow()
+      await expect(
+        pm.install({ beta: null, epsilon: '1.0.0' }, { signal: controller.signal }),
+      ).rejects.toThrow()
     } finally {
       registry.delay = undefined
       release?.()
@@ -422,24 +512,36 @@ describe.each(fixtures)('$name', (fixture) => {
     expectDiff(dir, result, before, scanPackages(dir))
   })
 
-  it.each(fixture.localProtocols)('reports a local package of the %s protocol by its manifest name', async (protocol) => {
-    const location = 'node_modules/local-alias'
-    try {
-      const added = await pm.install({ 'local-alias': `${protocol}:./local` })
-      const change = added.added.find(change => toPosix(relative(realpathSync(dir), change.path)) === location)
-      expect(change?.after).to.include({ name: 'local-real-name', local: true, realpath: realpathSync(change!.path) })
-      // the content of a local package is not recorded, so that every installation updates it
-      const updated = await pm.install([])
-      expect(locations(dir, updated.updated)).to.include(location)
-    } finally {
-      await pm.install({ 'local-alias': null })
-    }
-  })
+  it.each(fixture.localProtocols)(
+    'reports a local package of the %s protocol by its manifest name',
+    async (protocol) => {
+      const location = 'node_modules/local-alias'
+      try {
+        const added = await pm.install({ 'local-alias': `${protocol}:./local` })
+        const change = added.added.find(
+          (change) => toPosix(relative(realpathSync(dir), change.path)) === location,
+        )
+        expect(change?.after).to.include({
+          name: 'local-real-name',
+          local: true,
+          realpath: realpathSync(change!.path),
+        })
+        // the content of a local package is not recorded, so that every installation updates it
+        const updated = await pm.install([])
+        expect(locations(dir, updated.updated)).to.include(location)
+      } finally {
+        await pm.install({ 'local-alias': null })
+      }
+    },
+  )
 })
 
 describe('preconditions', () => {
   it('rejects a project without a lockfile', async () => {
-    const manifest = JSON.stringify({ name: 'project', packageManager: await fixture('npm').packageManager() })
+    const manifest = JSON.stringify({
+      name: 'project',
+      packageManager: await fixture('npm').packageManager(),
+    })
     const dir = createProject({ 'package.json': manifest })
     const pm = await setup(dir)
     await expect(pm.install({ alpha: '1.0.0' })).rejects.toThrow('lockfile')
@@ -454,7 +556,11 @@ describe('preconditions', () => {
   })
 
   it.each(preconditions)('rejects %s', async (_, fixture, files, extra = {}) => {
-    const manifest = JSON.stringify({ name: 'project', packageManager: await fixture.packageManager(), ...extra })
+    const manifest = JSON.stringify({
+      name: 'project',
+      packageManager: await fixture.packageManager(),
+      ...extra,
+    })
     const dir = createProject({ 'package.json': manifest, ...files })
     const pm = await setup(dir)
     await expect(pm.install({ alpha: '1.0.0' })).rejects.toThrow('only')
