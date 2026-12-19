@@ -6,7 +6,7 @@ A Meta-Framework of Spatiotemporal Composability.
 
 Cordis is a modular TypeScript framework built around contexts, fibers, services, and structured side-effect lifecycles (`ctx.effect()`), making component composition and teardown predictable across synchronous and asynchronous boundaries.
 
-**Cordis is under active development. The API is not yet stable and may change without notice.**
+**Cordis is under active development. The API is not yet stable and may change without notice. Cordis is currently implemented in TypeScript and is undergoing an ongoing migration to Rust.**
 
 ## Quick Start
 

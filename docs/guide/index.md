@@ -7,7 +7,7 @@ description: Get started with Cordis by scaffolding a project with create-cordis
 Cordis is a meta-framework of spatiotemporal composability for TypeScript and JavaScript. It organizes applications into contexts, fibers, services, and structured side effects (`ctx.effect()`) so every resource is tracked and cleaned up automatically when a component reloads or unloads.
 
 ::: warning Active Development
-Cordis is under active development. The API is not yet stable and may change without notice.
+Cordis is under active development. The API is not yet stable and may change without notice. Cordis is currently implemented in TypeScript and is undergoing an ongoing migration to Rust.
 :::
 
 ## Prerequisites
