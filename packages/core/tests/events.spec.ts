@@ -1,7 +1,7 @@
 import { Context, EventEmitter, Events, Service, symbols } from '../src/index.ts'
 import { describe, expect, it, vi } from 'vitest'
 import { mock } from 'node:test'
-import { captureErrors, event, Filter, Session } from './utils.ts'
+import { captureErrors, event, Filter, getHookSnapshot, Session } from './utils.ts'
 
 export function createArray<T>(length: number, create: (index: number) => T) {
   return [...new Array(length).keys()].map(create)
@@ -1090,6 +1090,247 @@ describe('EventEmitter', () => {
       expect(sum).to.equal(60)
       expect(proxyCount).to.equal(0)
       expect(mapSpy).not.toHaveBeenCalled()
+    })
+  })
+
+  describe('doubly-linked list hook buckets', () => {
+    it('handles repeated disposer calls without corrupting bucket length or links', () => {
+      const { root } = setup()
+      const order: string[] = []
+      const d1 = root.on(event, () => {
+        order.push('a')
+      })
+      const d2 = root.on(event, () => {
+        order.push('b')
+      })
+      const d3 = root.on(event, () => {
+        order.push('c')
+      })
+
+      d2()
+      d2()
+      d2()
+
+      expect(getHookSnapshot(root)[event]).to.equal(2)
+      expect(root[Context.events]._hasHooks(event)).toBe(true)
+
+      root.emit(event)
+      expect(order).to.deep.equal(['a', 'c'])
+
+      d1()
+      d1()
+      expect(getHookSnapshot(root)[event]).to.equal(1)
+
+      d3()
+      d3()
+      expect(Reflect.has(root[Context.events]['_hooks'], event)).toBe(false)
+      expect(root[Context.events]._hasHooks(event)).toBe(false)
+      expect(getHookSnapshot(root)).to.deep.equal({})
+    })
+
+    it('preserves ordering across mixed prepend/append registrations and head/middle/tail removals', () => {
+      const { root } = setup()
+      const order: string[] = []
+      const listen = (label: string, prepend?: boolean) =>
+        root.on(
+          event,
+          () => {
+            order.push(label)
+          },
+          { prepend },
+        )
+
+      const dA = listen('a')
+      const dB = listen('b', true)
+      const dC = listen('c')
+      const dD = listen('d', true)
+      const dE = listen('e')
+      // Order: d -> b -> a -> c -> e
+      root.emit(event)
+      expect(order).to.deep.equal(['d', 'b', 'a', 'c', 'e'])
+
+      // Remove head (d)
+      dD()
+      order.length = 0
+      root.emit(event)
+      expect(order).to.deep.equal(['b', 'a', 'c', 'e'])
+
+      // Remove tail (e)
+      dE()
+      order.length = 0
+      root.emit(event)
+      expect(order).to.deep.equal(['b', 'a', 'c'])
+
+      // Remove middle (a)
+      dA()
+      order.length = 0
+      root.emit(event)
+      expect(order).to.deep.equal(['b', 'c'])
+
+      // Prepend and append again after removals
+      const dF = listen('f', true)
+      const dG = listen('g')
+      order.length = 0
+      root.emit(event)
+      expect(order).to.deep.equal(['f', 'b', 'c', 'g'])
+
+      // Remove all remaining in mixed order
+      dB()
+      dG()
+      dF()
+      expect(getHookSnapshot(root)[event]).to.equal(1)
+      dC()
+      expect(Reflect.has(root[Context.events]['_hooks'], event)).toBe(false)
+      expect(root[Context.events]._hasHooks(event)).toBe(false)
+    })
+
+    it('clears prev and next pointers upon unregistration to avoid retaining live hooks', () => {
+      const { root } = setup()
+      const d1 = root.on(event, () => {})
+      const d2 = root.on(event, () => {})
+      const d3 = root.on(event, () => {})
+
+      const bucket = root[Context.events]['_hooks'][event]
+      const first = bucket.head!
+      const middle = first.next!
+      const last = bucket.tail!
+
+      expect(middle.prev).to.equal(first)
+      expect(middle.next).to.equal(last)
+
+      d2()
+      expect(middle.removed).toBe(true)
+      expect(middle.prev).toBeUndefined()
+      expect(middle.next).toBeUndefined()
+      expect(first.next).to.equal(last)
+      expect(last.prev).to.equal(first)
+
+      d1()
+      expect(first.prev).toBeUndefined()
+      expect(first.next).toBeUndefined()
+      expect(bucket.head).to.equal(last)
+      expect(bucket.tail).to.equal(last)
+      expect(last.prev).toBeUndefined()
+      expect(last.next).toBeUndefined()
+
+      d3()
+      expect(Reflect.has(root[Context.events]['_hooks'], event)).toBe(false)
+    })
+
+    it('auto-removes once() listeners in FIFO/LIFO order and cleans up the empty bucket', () => {
+      const { root } = setup()
+      const order: string[] = []
+      root.once(event, () => {
+        order.push('a')
+      })
+      root.once(
+        event,
+        () => {
+          order.push('b')
+        },
+        { prepend: true },
+      )
+      root.once(event, () => {
+        order.push('c')
+      })
+
+      root.emit(event)
+      expect(order).to.deep.equal(['b', 'a', 'c'])
+      expect(Reflect.has(root[Context.events]['_hooks'], event)).toBe(false)
+      expect(root[Context.events]._hasHooks(event)).toBe(false)
+
+      order.length = 0
+      root.emit(event)
+      expect(order).to.deep.equal([])
+    })
+
+    it.each(['emit', 'emitAsync', 'bail', 'bailAsync'] as const)(
+      '%s skips both self-removed and next-removed listeners while still invoking remaining listeners',
+      async (mode) => {
+        const { root } = setup()
+        const order: string[] = []
+        let disposeFirst = () => {}
+        let disposeSecond = () => {}
+
+        disposeFirst = root.on(event, () => {
+          order.push('first')
+          disposeFirst()
+          disposeSecond()
+        })
+        disposeSecond = root.on(event, () => {
+          order.push('second')
+        })
+        root.on(event, () => {
+          order.push('third')
+        })
+
+        await (root[mode] as (name: typeof event) => unknown)(event)
+        expect(order).to.deep.equal(['first', 'third'])
+        expect(getHookSnapshot(root)[event]).to.equal(1)
+      },
+    )
+
+    it('defers prepended and appended listeners registered during async dispatch until the next dispatch', async () => {
+      const { root } = setup()
+      const order: string[] = []
+      const gate = Promise.withResolvers<void>()
+      let registered = false
+
+      root.on(event, async () => {
+        order.push('first')
+        await gate.promise
+        if (!registered) {
+          registered = true
+          root.on(
+            event,
+            () => {
+              order.push('prepended')
+            },
+            { prepend: true },
+          )
+          root.on(event, () => {
+            order.push('appended')
+          })
+        }
+      })
+      root.on(event, () => {
+        order.push('second')
+      })
+
+      const pending = root.bailAsync(event)
+      gate.resolve()
+      await pending
+      expect(order).to.deep.equal(['first', 'second'])
+
+      order.length = 0
+      await root.bailAsync(event)
+      expect(order).to.deep.equal(['prepended', 'first', 'second', 'appended'])
+    })
+
+    it('continues async cascade when both current and next listeners are disposed mid-flight', async () => {
+      const { root } = setup()
+      const order: string[] = []
+      let disposeFirst = () => {}
+      let disposeSecond = () => {}
+
+      disposeFirst = root.on('test/async-cascade', async (value, next) => {
+        order.push('first')
+        await Promise.resolve()
+        disposeFirst()
+        disposeSecond()
+        return value + (await next())
+      })
+      disposeSecond = root.on('test/async-cascade', async (value, next) => {
+        order.push('second')
+        return value + (await next())
+      })
+      root.on('test/async-cascade', async (value, next) => {
+        order.push('third')
+        return value + (await next())
+      })
+
+      expect(await root.cascade('test/async-cascade', 1, () => 10)).to.equal(12)
+      expect(order).to.deep.equal(['first', 'third'])
     })
   })
 })

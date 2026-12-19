@@ -251,7 +251,7 @@ export class ComponentRegistry {
   // which would report a failure of a listener as another `error` event.
   /** @internal */
   _reportError(fiber: Fiber, error: unknown) {
-    const hooks = this._events['_hooks']['error']
+    const hooks = this._events._getHooks('error')
     let handled = false
     if (hooks) {
       const fiberTraceable = isTraceable(fiber)

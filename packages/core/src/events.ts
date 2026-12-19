@@ -114,6 +114,28 @@ export interface Hook extends EventOptions {
   ctx: Context
   callback: (...args: any[]) => any
   removed?: boolean
+  /** @internal */
+  prev?: Hook
+  /** @internal */
+  next?: Hook
+}
+
+interface HookList {
+  head?: Hook
+  tail?: Hook
+  length: number
+  snapshot?: Hook[]
+}
+
+function getHookSnapshot(bucket: HookList): readonly Hook[] {
+  if (bucket.snapshot) return bucket.snapshot
+  const hooks = new Array<Hook>(bucket.length)
+  let i = 0
+  for (let curr = bucket.head; curr; curr = curr.next) {
+    hooks[i++] = curr
+  }
+  bucket.snapshot = hooks
+  return hooks
 }
 
 export namespace EventEmitter {
@@ -150,7 +172,7 @@ export namespace EventEmitter {
  * @instance events
  */
 export class EventEmitter<E = Events> {
-  private _hooks: Record<keyof any, Hook[]> = Object.create(null)
+  private _hooks: Record<keyof any, HookList> = Object.create(null)
 
   /**
    * Create an `EventEmitter` scoped to `ctx`.
@@ -192,11 +214,19 @@ export class EventEmitter<E = Events> {
   }
 
   /** @internal */
+  _getHooks(name: keyof any): readonly Hook[] | undefined {
+    const bucket = this._hooks[name]
+    if (!bucket || !bucket.length) return
+    return getHookSnapshot(bucket)
+  }
+
+  /** @internal */
   _emit(args: ArrayLike<any>) {
     const hasThisArg = typeof args[0] === 'object' || typeof args[0] === 'function'
     const name: string | symbol = hasThisArg ? args[1] : args[0]
-    const hooks = this._hooks[name]
-    if (!hooks || !hooks.length) return
+    const bucket = this._hooks[name]
+    if (!bucket || !bucket.length) return
+    const hooks = getHookSnapshot(bucket)
 
     const thisArg = hasThisArg ? args[0] : null
     const offset = hasThisArg ? 2 : 1
@@ -257,8 +287,9 @@ export class EventEmitter<E = Events> {
   async _emitAsync(args: ArrayLike<any>) {
     const hasThisArg = typeof args[0] === 'object' || typeof args[0] === 'function'
     const name: string | symbol = hasThisArg ? args[1] : args[0]
-    const hooks = this._hooks[name]
-    if (!hooks || !hooks.length) return
+    const bucket = this._hooks[name]
+    if (!bucket || !bucket.length) return
+    const hooks = getHookSnapshot(bucket)
 
     const thisArg = hasThisArg ? args[0] : null
     const offset = hasThisArg ? 2 : 1
@@ -322,8 +353,9 @@ export class EventEmitter<E = Events> {
   _bail(args: ArrayLike<any>) {
     const hasThisArg = typeof args[0] === 'object' || typeof args[0] === 'function'
     const name: string | symbol = hasThisArg ? args[1] : args[0]
-    const hooks = this._hooks[name]
-    if (!hooks || !hooks.length) return
+    const bucket = this._hooks[name]
+    if (!bucket || !bucket.length) return
+    const hooks = getHookSnapshot(bucket)
 
     const thisArg = hasThisArg ? args[0] : null
     const offset = hasThisArg ? 2 : 1
@@ -373,8 +405,9 @@ export class EventEmitter<E = Events> {
   async _bailAsync(args: ArrayLike<any>) {
     const hasThisArg = typeof args[0] === 'object' || typeof args[0] === 'function'
     const name: string | symbol = hasThisArg ? args[1] : args[0]
-    const hooks = this._hooks[name]
-    if (!hooks || !hooks.length) return
+    const bucket = this._hooks[name]
+    if (!bucket || !bucket.length) return
+    const hooks = getHookSnapshot(bucket)
 
     const thisArg = hasThisArg ? args[0] : null
     const offset = hasThisArg ? 2 : 1
@@ -425,8 +458,9 @@ export class EventEmitter<E = Events> {
     const hasThisArg = typeof args[0] === 'object' || typeof args[0] === 'function'
     const name: string | symbol = hasThisArg ? args[1] : args[0]
     const inner = args[args.length - 1]
-    const hooks = this._hooks[name]
-    if (!hooks || !hooks.length) return inner()
+    const bucket = this._hooks[name]
+    if (!bucket || !bucket.length) return inner()
+    const hooks = getHookSnapshot(bucket)
 
     const thisArg = hasThisArg ? args[0] : null
     const offset = hasThisArg ? 2 : 1
@@ -561,34 +595,63 @@ export class EventEmitter<E = Events> {
     options: EventOptions,
   ): Disposable<void> {
     return ctx.fiber.effect(() => {
-      const hook: Hook = { ctx, callback, ...options }
-      const existing = this._hooks[name]
-      if (!existing) {
-        this._hooks[name] = [hook]
-      } else if (options.prepend) {
-        this._hooks[name] = [hook, ...existing]
+      const hook: Hook = {
+        ctx,
+        callback,
+        prepend: options.prepend,
+        global: options.global,
+        removed: false,
+        prev: undefined,
+        next: undefined,
+      }
+      const bucket = this._hooks[name]
+      if (!bucket) {
+        this._hooks[name] = { head: hook, tail: hook, length: 1, snapshot: undefined }
       } else {
-        this._hooks[name] = [...existing, hook]
+        if (options.prepend) {
+          const head = bucket.head
+          hook.next = head
+          if (head) head.prev = hook
+          bucket.head = hook
+          if (!bucket.tail) bucket.tail = hook
+        } else {
+          const tail = bucket.tail
+          hook.prev = tail
+          if (tail) tail.next = hook
+          bucket.tail = hook
+          if (!bucket.head) bucket.head = hook
+        }
+        bucket.length++
+        bucket.snapshot = undefined
       }
       return () => this._unregister(name, hook)
     }, label)
   }
 
   private _unregister(name: keyof any, hook: Hook) {
+    if (hook.removed) return
     hook.removed = true
-    const hooks = this._hooks[name]
-    if (!hooks) return
-    const index = hooks.indexOf(hook)
-    if (index >= 0) {
-      if (hooks.length === 1) {
-        delete this._hooks[name]
-      } else {
-        const next = hooks.slice()
-        next.splice(index, 1)
-        this._hooks[name] = next
-      }
-      return true
+    const bucket = this._hooks[name]
+    if (!bucket) return
+    const { prev, next } = hook
+    if (prev) {
+      prev.next = next
+    } else {
+      bucket.head = next
     }
+    if (next) {
+      next.prev = prev
+    } else {
+      bucket.tail = prev
+    }
+    hook.prev = undefined
+    hook.next = undefined
+    bucket.length--
+    bucket.snapshot = undefined
+    if (bucket.length === 0) {
+      delete this._hooks[name]
+    }
+    return true
   }
 
   /** @internal */
