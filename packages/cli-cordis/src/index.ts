@@ -1,6 +1,7 @@
-import { ChildProcess, fork } from 'node:child_process'
-import { extname, resolve } from 'node:path'
+import { fork } from 'node:child_process'
 import { createRequire } from 'node:module'
+import os from 'node:os'
+import { extname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Component } from 'cordis'
 import type {} from '@cordisjs/cli'
@@ -11,6 +12,22 @@ import kleur from 'kleur'
 interface Event {
   type: 'start' | 'shared' | 'heartbeat' | 'exit'
   body?: string
+}
+
+const signals: NodeJS.Signals[] = [
+  'SIGABRT', 'SIGBREAK', 'SIGBUS', 'SIGFPE', 'SIGHUP',
+  'SIGILL', 'SIGINT', 'SIGKILL', 'SIGSEGV', 'SIGSTOP', 'SIGTERM',
+]
+
+function resolveExitCode(code: number | null, signal: NodeJS.Signals | null): number {
+  if (code !== null) return code
+  if (signal) {
+    const signalNumber = os.constants.signals[signal as keyof typeof os.constants.signals]
+    if (typeof signalNumber === 'number') {
+      return 128 + signalNumber
+    }
+  }
+  return 1
 }
 
 /** Component that registers the root `--version` option and `run` command on `ctx.std.cli`. */
@@ -31,15 +48,22 @@ const CliCordis = Component.define({
 
     ctx.std.cli
       .command('run [url]', 'Start a Cordis application')
-      .option('-d, --daemon', 'Run as daemon', { default: config.daemon.enabled })
+      .option('-d, --daemon', 'Run as daemon', { default: config.daemon?.enabled })
       .action(async ({ args, options }) => {
-        const workerConfig: Config = { ...config }
+        const daemonEnabled = Boolean(options.daemon)
+        const workerConfig: Config = {
+          ...config,
+          daemon: {
+            ...config.daemon,
+            enabled: daemonEnabled,
+          },
+        }
         workerConfig.baseUrl ??= ctx.std.fs.baseUrl?.href
         if (args[0]) {
           workerConfig.path = args[0]
         }
 
-        if (options.daemon) {
+        if (daemonEnabled) {
           createWorker(workerConfig)
         } else {
           // Direct mode: load in the same process
@@ -52,19 +76,24 @@ const CliCordis = Component.define({
 
 export default CliCordis
 
-let child: ChildProcess
-
 function createWorker(config: Config) {
-  let timer: 0 | NodeJS.Timeout | undefined
+  let timer: NodeJS.Timeout | undefined
   let started = false
   let exiting = false
+
+  function clearHeartbeatTimer() {
+    if (timer) {
+      clearTimeout(timer)
+      timer = undefined
+    }
+  }
 
   process.env.CORDIS_SHARED = JSON.stringify({
     startTime: Date.now(),
   })
 
   const filename = fileURLToPath(import.meta.url)
-  child = fork(resolve(filename, `../worker/main${extname(filename)}`), [], {
+  const child = fork(resolve(filename, `../worker/main${extname(filename)}`), [], {
     execArgv: [
       ...process.execArgv,
       ...config.execArgv || [],
@@ -79,38 +108,38 @@ function createWorker(config: Config) {
   child.on('message', (message: Event) => {
     if (message.type === 'start') {
       started = true
-      timer = config.daemon?.heartbeatTimeout && setTimeout(() => {
-        // eslint-disable-next-line no-console
-        console.log(kleur.red('daemon: heartbeat timeout'))
-        child.kill('SIGKILL')
-      }, config.daemon?.heartbeatTimeout)
+      clearHeartbeatTimer()
+      if (config.daemon?.heartbeatTimeout) {
+        timer = setTimeout(() => {
+          // eslint-disable-next-line no-console
+          console.log(kleur.red('daemon: heartbeat timeout'))
+          child.kill('SIGKILL')
+        }, config.daemon.heartbeatTimeout)
+      }
     } else if (message.type === 'shared') {
       process.env.CORDIS_SHARED = message.body
     } else if (message.type === 'heartbeat') {
-      if (timer) timer.refresh()
+      timer?.refresh()
     } else if (message.type === 'exit') {
       exiting = true
     }
   })
 
-  const signals: NodeJS.Signals[] = [
-    'SIGABRT', 'SIGBREAK', 'SIGBUS', 'SIGFPE', 'SIGHUP',
-    'SIGILL', 'SIGINT', 'SIGKILL', 'SIGSEGV', 'SIGSTOP', 'SIGTERM',
-  ]
-
-  function shouldExit(code: number, signal: NodeJS.Signals) {
+  function shouldExit(code: number | null, signal: NodeJS.Signals | null) {
     if (!started) return true
     if (exiting) return true
     if (code === 0) return true
-    if (signals.includes(signal)) return true
+    if (signal && signals.includes(signal)) return true
     if (code === 51) return false
     if (code === 52) return true
     return !config.daemon?.autoRestart
   }
 
   child.on('exit', (code, signal) => {
-    if (shouldExit(code!, signal!)) {
-      process.exit(code!)
+    clearHeartbeatTimer()
+    if (shouldExit(code, signal)) {
+      process.exit(resolveExitCode(code, signal))
+      return
     }
     createWorker(config)
   })

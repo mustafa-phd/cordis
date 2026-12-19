@@ -1,0 +1,54 @@
+name: Setup Yarn
+description: Set up Node.js, pinned Corepack, optional Corepack store cache, Yarn 4 cache, and install dependencies
+
+inputs:
+  node-version:
+    description: Node.js version to install
+    required: false
+    default: '26'
+  restore-corepack:
+    description: Whether to restore the Corepack cache before running Yarn
+    required: false
+    default: 'false'
+
+outputs:
+  corepack-cache-matched-key:
+    description: Cache key matched when restoring the Corepack cache
+    value: ${{ steps.restore-corepack.outputs.cache-matched-key }}
+
+runs:
+  using: composite
+  steps:
+    - name: Setup Node
+      uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+      with:
+        node-version: ${{ inputs.node-version }}
+    - name: Install Corepack
+      shell: bash
+      run: npm install -g --force corepack@0.37.0
+    - name: Enable Corepack
+      shell: bash
+      run: corepack enable
+    # No file declares every version that Corepack fetches, so the key is
+    # computed after the tests from the versions in the store.
+    - name: Restore Corepack
+      id: restore-corepack
+      if: inputs.restore-corepack == 'true'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cache/node/corepack
+        key: corepack-${{ runner.os }}
+        restore-keys: corepack-${{ runner.os }}-
+    - name: Get Yarn cache directory
+      id: yarn-cache-dir
+      shell: bash
+      run: echo "dir=$(yarn config get cacheFolder)" >> "$GITHUB_OUTPUT"
+    - name: Cache Yarn
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.yarn-cache-dir.outputs.dir }}
+        key: yarn-${{ runner.os }}-${{ hashFiles('yarn.lock') }}
+        restore-keys: yarn-${{ runner.os }}-
+    - name: Install
+      shell: bash
+      run: yarn

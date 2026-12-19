@@ -107,6 +107,12 @@ export class EventEmitter<E = Events> {
     }
   }
 
+  /** @internal */
+  _hasHooks(name: keyof any): boolean {
+    const hooks = this._hooks[name]
+    return !!hooks && hooks.length > 0
+  }
+
   private _resolve(args: any[]) {
     const thisArg = typeof args[0] === 'object' || typeof args[0] === 'function' ? args.shift() : null
     const name: string | symbol = args.shift()
@@ -204,8 +210,16 @@ export class EventEmitter<E = Events> {
   /** @hidden */
   cascade<K extends keyof E>(thisArg: NoInfer<ThisType<E[K]>>, name: K, ...args: Parameters<E[K]>): ReturnType<E[K]>
   cascade(...args: any[]) {
+    const hasThisArg = typeof args[0] === 'object' || typeof args[0] === 'function'
+    const name = hasThisArg ? args[1] : args[0]
+    const rawHooks = this._hooks[name]
+    if (!rawHooks || !rawHooks.length) {
+      const inner = args[args.length - 1]
+      return inner()
+    }
     const [thisArg, hooks] = this._resolve(args)
     const inner = args.pop()
+    if (!hooks.length) return inner()
     let index = 0
     const dispatch = () => {
       while (hooks[index]?.removed) index++

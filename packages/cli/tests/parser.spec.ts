@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { Input } from '@cordisjs/cli'
+import { Input, Token } from '@cordisjs/cli'
 
 describe('Input.String', () => {
   describe('basic tokenization', () => {
@@ -88,6 +88,28 @@ describe('Input.String', () => {
       const result = input.drain()
       expect(result).to.include('foo bar')
     })
+
+    it('should preserve original token order when multiple tokens are buffered', () => {
+      const input = new Input.String('a b c d')
+      const tokens: Token[] = []
+      while (!input.isEmpty()) tokens.push(input.next())
+      for (let i = tokens.length - 1; i >= 0; i--) {
+        input.unshift(tokens[i])
+      }
+      expect(input.next().content).to.equal('a')
+      expect(input.drain()).to.equal('b c d')
+      expect(input.isEmpty()).to.be.true
+    })
+
+    it('should drain buffered tokens before remaining input in original order', () => {
+      const input = new Input.String('a b c d')
+      const a = input.next()
+      const b = input.next()
+      input.unshift(b)
+      input.unshift(a)
+      expect(input.drain()).to.equal('a b c d')
+      expect(input.isEmpty()).to.be.true
+    })
   })
 
   describe('unshift', () => {
@@ -136,5 +158,27 @@ describe('Input.Argv', () => {
     const token = input.next()
     input.unshift(token)
     expect(input.next().content).to.equal('a')
+  })
+
+  it('should drain buffered tokens in original order and clear both buffer and input', () => {
+    const input = new Input.Argv(['cmd', 'hello', 'world'])
+    const tokens: Token[] = []
+    while (!input.isEmpty()) tokens.push(input.next())
+    for (let i = tokens.length - 1; i >= 0; i--) {
+      input.unshift(tokens[i])
+    }
+    expect(input.next().content).to.equal('cmd')
+    expect(input.drain()).to.equal('hello world')
+    expect(input.isEmpty()).to.be.true
+  })
+
+  it('should drain buffered tokens before remaining argv tokens in original order', () => {
+    const input = new Input.Argv(['a', 'b', 'c', 'd'])
+    const a = input.next()
+    const b = input.next()
+    input.unshift(b)
+    input.unshift(a)
+    expect(input.drain()).to.equal('a b c d')
+    expect(input.isEmpty()).to.be.true
   })
 })
