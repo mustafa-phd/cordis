@@ -1,0 +1,558 @@
+use crate::context::{Context, IsolateNode, RealmId};
+use crate::error::{AccessError, CoreError};
+use crate::events::{EventEmitter, EventEmitterInner, EventKey, EventOptions};
+use crate::fiber::{Disposable, EffectOutput, Fiber};
+use crate::scoped::Scoped;
+use crate::service::Service;
+use std::any::Any;
+use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context as TaskContext, Poll, Waker};
+
+static NEXT_IMPL_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Availability predicate evaluated in a dependent fiber's context before admitting it.
+pub type CheckFn = Arc<dyn Fn(&Context) -> bool + Send + Sync>;
+
+/// Event emitted on [`ServiceRegistry`] when a service binding is refreshed in a realm.
+pub struct ServiceEvent;
+impl EventKey for ServiceEvent {
+    const NAME: &'static str = "service";
+    type Payload = ServiceChangePayload;
+    type Output = ();
+}
+
+/// Payload for [`ServiceEvent`].
+#[derive(Clone)]
+pub struct ServiceChangePayload {
+    pub name: String,
+    pub realm: Option<RealmId>,
+    pub present: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PropertyKind {
+    Service,
+    Accessor,
+}
+
+impl PropertyKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Service => "service",
+            Self::Accessor => "accessor",
+        }
+    }
+}
+
+/// Active service implementation record stored in `ServiceRegistry`.
+pub struct ServiceImpl {
+    pub(crate) id: u64,
+    pub(crate) name: String,
+    pub(crate) ctx: Context,
+    pub(crate) isolate: RealmId,
+    pub(crate) value: Mutex<Arc<dyn Any + Send + Sync>>,
+    pub(crate) check: Option<CheckFn>,
+    pub(crate) dependents: Mutex<Vec<Fiber>>,
+    pub(crate) release_waiters: Mutex<Vec<Waker>>,
+}
+
+impl ServiceImpl {
+    pub(crate) fn value(&self) -> Arc<dyn Any + Send + Sync> {
+        Arc::clone(&self.value.lock().unwrap())
+    }
+
+    pub(crate) fn set_value(&self, val: Arc<dyn Any + Send + Sync>) {
+        *self.value.lock().unwrap() = val;
+    }
+
+    pub(crate) fn add_dependent(&self, fiber: Fiber) {
+        let mut deps = self.dependents.lock().unwrap();
+        if !deps.iter().any(|f| f.id() == fiber.id()) {
+            deps.push(fiber);
+        }
+    }
+
+    pub(crate) fn remove_dependent(&self, fiber_id: u64) -> bool {
+        let (removed, now_empty, waiters) = {
+            let mut deps = self.dependents.lock().unwrap();
+            let before = deps.len();
+            deps.retain(|f| f.id() != fiber_id);
+            let removed = deps.len() != before;
+            let now_empty = deps.is_empty();
+            let waiters = if removed && now_empty {
+                std::mem::take(&mut *self.release_waiters.lock().unwrap())
+            } else {
+                Vec::new()
+            };
+            (removed, now_empty, waiters)
+        };
+        if removed && now_empty {
+            for waker in waiters {
+                waker.wake();
+            }
+            self.ctx.fiber().wake_release_waiters();
+            self.ctx.inner.root.scheduler.wake_all();
+        }
+        removed && now_empty
+    }
+
+    pub(crate) fn has_dependents(&self) -> bool {
+        !self.dependents.lock().unwrap().is_empty()
+    }
+
+    pub(crate) fn wait_until_released(self: &Arc<Self>) -> WaitImplReleased {
+        WaitImplReleased {
+            impl_: Arc::clone(self),
+        }
+    }
+}
+
+pub(crate) struct WaitImplReleased {
+    impl_: Arc<ServiceImpl>,
+}
+
+impl Future for WaitImplReleased {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<()> {
+        if !self.impl_.has_dependents() {
+            return Poll::Ready(());
+        }
+        {
+            let mut waiters = self.impl_.release_waiters.lock().unwrap();
+            waiters.push(cx.waker().clone());
+        }
+        if !self.impl_.has_dependents() {
+            return Poll::Ready(());
+        }
+        Poll::Pending
+    }
+}
+
+/// Result of [`locate`], identifying the admitting fiber and/or resolved service implementation.
+pub struct Located {
+    /// The fiber declaring `name` in its `inject`/committed view (`None` for own provisions).
+    pub fiber: Option<Fiber>,
+    /// The active [`ServiceImpl`] reached by this access (`None` if the declaring fiber is inactive).
+    pub impl_: Option<Arc<ServiceImpl>>,
+}
+
+fn opt_arc_ptr_eq(a: &Option<Arc<IsolateNode>>, b: &Option<Arc<IsolateNode>>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => Arc::ptr_eq(x, y),
+        _ => false,
+    }
+}
+
+/// Resolves an access to service `name` from the def-site `ctx` by walking up its fibers.
+///
+/// Mirrors `packages/core/src/reflect.ts:L119-L142`:
+/// - `Some(Located { fiber: None, impl_: Some(impl_) })`: a fiber provides the impl itself in the same isolation realm.
+/// - `Some(Located { fiber: Some(fiber), impl_: Some(impl_) })`: the impl comes from the committed view of `fiber`.
+/// - `Some(Located { fiber: Some(fiber), impl_: None })`: `fiber` declares the service but has no active execution.
+/// - `None`: no fiber declares the service, or the walk crosses an isolation boundary for `name`.
+pub fn locate(ctx: &Context, name: &str) -> Option<Located> {
+    let key = ctx.realm_of(name);
+    let mut table = ctx.inner.isolate.clone();
+    let mut fiber = ctx.fiber().clone();
+
+    loop {
+        if let Some(provision) = fiber.find_provision(name, key) {
+            return Some(Located {
+                fiber: None,
+                impl_: Some(provision),
+            });
+        }
+
+        let fiber_isolate = fiber.ctx().inner.isolate.clone();
+        while !opt_arc_ptr_eq(&table, &fiber_isolate) {
+            let node = table.as_ref()?;
+            if node.service == name {
+                return None;
+            }
+            table = node.parent.clone();
+        }
+
+        if let Some(found) = fiber.lookup_committed_or_inject(name) {
+            return Some(Located {
+                fiber: Some(fiber),
+                impl_: found,
+            });
+        }
+
+        if fiber.is_root() {
+            return None;
+        }
+        fiber = fiber.parent()?.fiber().clone();
+    }
+}
+
+pub(crate) struct ServiceRegistryInner {
+    pub(crate) store: Mutex<HashMap<RealmId, Arc<ServiceImpl>>>,
+    pub(crate) props: Mutex<HashMap<String, PropertyKind>>,
+    pub(crate) dependents: Mutex<HashMap<String, Vec<Fiber>>>,
+    pub(crate) events: Arc<EventEmitterInner>,
+}
+
+impl ServiceRegistryInner {
+    pub(crate) fn new() -> Self {
+        Self {
+            store: Mutex::new(HashMap::new()),
+            props: Mutex::new(HashMap::new()),
+            dependents: Mutex::new(HashMap::new()),
+            events: Arc::new(EventEmitterInner::new("ctx[Context.services]")),
+        }
+    }
+
+    pub(crate) fn get_impl(
+        &self,
+        ctx: &Context,
+        name: &str,
+        strict: bool,
+    ) -> Option<Arc<ServiceImpl>> {
+        let key = ctx.realm_of(name)?;
+        let impl_ = {
+            let store = self.store.lock().unwrap();
+            store.get(&key).cloned()?
+        };
+        if strict && !impl_.ctx.fiber().is_ready() {
+            return None;
+        }
+        Some(impl_)
+    }
+
+    pub(crate) fn track(&self, fiber: &Fiber, name: &str) {
+        let mut deps = self.dependents.lock().unwrap();
+        let list = deps.entry(name.to_owned()).or_default();
+        if !list.iter().any(|f| f.id() == fiber.id()) {
+            list.push(fiber.clone());
+        }
+    }
+
+    pub(crate) fn untrack(&self, fiber_id: u64, name: &str) {
+        let mut deps = self.dependents.lock().unwrap();
+        if let Some(list) = deps.get_mut(name) {
+            list.retain(|f| f.id() != fiber_id);
+            if list.is_empty() {
+                deps.remove(name);
+            }
+        }
+    }
+}
+
+/// Service registry bound to a [`Context`], managing service registration,
+/// typed permission-checked resolution, isolation realms, namespaces, and notifications.
+#[derive(Clone)]
+pub struct ServiceRegistry {
+    ctx: Context,
+    inner: Arc<ServiceRegistryInner>,
+}
+
+impl ServiceRegistry {
+    pub(crate) fn new(ctx: Context, inner: Arc<ServiceRegistryInner>) -> Self {
+        Self { ctx, inner }
+    }
+
+    /// Returns the [`EventEmitter`] for service registry events (`service`).
+    pub fn events(&self) -> EventEmitter {
+        EventEmitter::new(self.ctx.use_site(), Arc::clone(&self.inner.events))
+    }
+
+    /// Subscribes to [`ServiceEvent`] notifications on this registry.
+    pub fn on_service<F>(&self, listener: F) -> Result<Disposable, CoreError>
+    where
+        F: Fn(&ServiceChangePayload) -> Result<(), CoreError> + Send + Sync + 'static,
+    {
+        self.events()
+            .on::<ServiceEvent, F>(listener, EventOptions::default())
+    }
+
+    /// Resolves typed service `S` enforcing `inject` permissions, returning `Result<Scoped<S>, AccessError>`.
+    pub fn service<S: Service>(&self) -> Result<Scoped<S>, AccessError> {
+        self.service_named::<S>(S::NAME)
+    }
+
+    /// Resolves service `name` enforcing `inject` permissions and downcasting to `T`.
+    pub fn service_named<T: Any + Send + Sync + 'static>(
+        &self,
+        name: &str,
+    ) -> Result<Scoped<T>, AccessError> {
+        let def_site = self.ctx.def_site();
+        let use_site = self.ctx.use_site();
+
+        // A fiber-less (root) def site cannot declare `inject`, so it keeps unchecked root access.
+        if def_site.fiber().is_root() {
+            let impl_ = self
+                .inner
+                .get_impl(&self.ctx, name, false)
+                .ok_or_else(|| AccessError::not_provided(name))?;
+            let typed = impl_
+                .value()
+                .downcast::<T>()
+                .map_err(|_| AccessError::type_mismatch(name, std::any::type_name::<T>()))?;
+            return Ok(Scoped::new(typed, impl_.ctx.clone(), use_site, def_site));
+        }
+
+        let located = locate(&def_site, name).ok_or_else(|| AccessError::not_injected(name))?;
+        let impl_ = located
+            .impl_
+            .ok_or_else(|| AccessError::inactive_context(name))?;
+        let typed = impl_
+            .value()
+            .downcast::<T>()
+            .map_err(|_| AccessError::type_mismatch(name, std::any::type_name::<T>()))?;
+        Ok(Scoped::new(typed, impl_.ctx.clone(), use_site, def_site))
+    }
+
+    /// Resolves a service inside a declared namespace (e.g. `namespace = "std"`, `key = "foo"` -> `"std:foo"`).
+    pub fn service_in_namespace<T: Any + Send + Sync + 'static>(
+        &self,
+        namespace: &str,
+        key: &str,
+    ) -> Result<Scoped<T>, AccessError> {
+        if !self.has_property(namespace) {
+            return Err(AccessError::not_injected(format!("{namespace}:{key}")));
+        }
+        self.service_named::<T>(&format!("{namespace}:{key}"))
+    }
+
+    /// Gets typed service `S` without requiring `inject`, returning `Option<Scoped<S>>`.
+    pub fn get<S: Service>(&self) -> Option<Scoped<S>> {
+        self.get_named::<S>(S::NAME)
+    }
+
+    /// Gets service `name` without requiring `inject`.
+    pub fn get_named<T: Any + Send + Sync + 'static>(&self, name: &str) -> Option<Scoped<T>> {
+        let impl_ = self.inner.get_impl(&self.ctx, name, false)?;
+        let def_site = self.ctx.def_site();
+        let use_site = self.ctx.use_site();
+        if !impl_.ctx.fiber().is_ready() {
+            let located = locate(&def_site, name)?;
+            if located.impl_.as_ref().map(|i| i.id) != Some(impl_.id) {
+                return None;
+            }
+        }
+        let typed = impl_.value().downcast::<T>().ok()?;
+        Some(Scoped::new(typed, impl_.ctx.clone(), use_site, def_site))
+    }
+
+    /// Returns whether a property or service `name` is declared on the registry.
+    pub fn has_property(&self, name: &str) -> bool {
+        let props = self.inner.props.lock().unwrap();
+        props.contains_key(name)
+    }
+
+    /// Replaces the value of typed service `S` provided by the current fiber.
+    pub fn set<S: Service>(&self, value: Arc<S>) -> Result<(), AccessError> {
+        self.set_named(S::NAME, value)
+    }
+
+    /// Replaces the value of service `name` provided by the current fiber.
+    pub fn set_named<T: Any + Send + Sync + 'static>(
+        &self,
+        name: &str,
+        value: Arc<T>,
+    ) -> Result<(), AccessError> {
+        let key = self
+            .ctx
+            .realm_of(name)
+            .ok_or_else(|| AccessError::cannot_set_without_provide(name))?;
+        let impl_ = {
+            let store = self.inner.store.lock().unwrap();
+            store
+                .get(&key)
+                .cloned()
+                .ok_or_else(|| AccessError::cannot_set_without_provide(name))?
+        };
+        if impl_.ctx.fiber().id() != self.ctx.fiber().id() {
+            return Err(AccessError::cannot_set_in_multiple_fibers(name));
+        }
+        impl_.set_value(value);
+        Ok(())
+    }
+
+    /// Registers a typed [`Service`] implementation (automatically using [`Service::check`]).
+    pub fn provide<S: Service>(&self, service: Arc<S>) -> Result<Disposable, CoreError> {
+        let svc_for_check = Arc::clone(&service);
+        let check: CheckFn = Arc::new(move |dep_ctx: &Context| svc_for_check.check(dep_ctx));
+        self.provide_named_with_check(S::NAME, service, Some(check))
+    }
+
+    /// Registers a named service value without a custom availability check.
+    pub fn provide_named<T: Any + Send + Sync + 'static>(
+        &self,
+        name: impl Into<String>,
+        value: Arc<T>,
+    ) -> Result<Disposable, CoreError> {
+        self.provide_named_with_check(name, value, None)
+    }
+
+    /// Registers a named service value with an optional availability predicate.
+    pub fn provide_named_with_check<T: Any + Send + Sync + 'static>(
+        &self,
+        name: impl Into<String>,
+        value: Arc<T>,
+        check: Option<CheckFn>,
+    ) -> Result<Disposable, CoreError> {
+        let name = name.into();
+        let owner_ctx = self.ctx.use_site();
+        let label = format!("ctx.provide({name:?})");
+        let inner = Arc::clone(&self.inner);
+
+        owner_ctx.clone().fiber().effect(
+            move || {
+                {
+                    let mut props = inner.props.lock().unwrap();
+                    if let Some(existing) = props.get(&name) {
+                        if *existing != PropertyKind::Service {
+                            return Err(
+                                AccessError::already_declared(&name, existing.as_str()).into()
+                            );
+                        }
+                    } else {
+                        props.insert(name.clone(), PropertyKind::Service);
+                    }
+                }
+
+                let key = owner_ctx.realm_of_or_init(&name);
+                let impl_ = Arc::new(ServiceImpl {
+                    id: NEXT_IMPL_ID.fetch_add(1, Ordering::Relaxed),
+                    name: name.clone(),
+                    ctx: owner_ctx.clone(),
+                    isolate: key,
+                    value: Mutex::new(value),
+                    check,
+                    dependents: Mutex::new(Vec::new()),
+                    release_waiters: Mutex::new(Vec::new()),
+                });
+
+                {
+                    let mut store = inner.store.lock().unwrap();
+                    if let Some(existing) = store.get(&key) {
+                        return Err(AccessError::already_registered(
+                            &name,
+                            &existing.ctx.fiber().name(),
+                        )
+                        .into());
+                    }
+                    store.insert(key, Arc::clone(&impl_));
+                }
+
+                owner_ctx.fiber().add_provision(Arc::clone(&impl_));
+                if owner_ctx.fiber().is_ready() {
+                    let registry = ServiceRegistry::new(owner_ctx.clone(), Arc::clone(&inner));
+                    registry.notify(&[name.as_str()]);
+                }
+
+                let inner_dispose = Arc::clone(&inner);
+                let owner_dispose = owner_ctx.clone();
+                let impl_dispose = Arc::clone(&impl_);
+                Ok(EffectOutput::async_disposer(move || {
+                    Box::pin(async move {
+                        {
+                            let mut store = inner_dispose.store.lock().unwrap();
+                            if store
+                                .get(&impl_dispose.isolate)
+                                .is_some_and(|cur| cur.id == impl_dispose.id)
+                            {
+                                store.remove(&impl_dispose.isolate);
+                            }
+                        }
+                        let isolated = owner_dispose
+                            .isolate_named(&impl_dispose.name, Some(impl_dispose.isolate));
+                        ServiceRegistry::new(isolated, Arc::clone(&inner_dispose))
+                            .notify(&[impl_dispose.name.as_str()]);
+                        impl_dispose.wait_until_released().await;
+                        owner_dispose
+                            .fiber()
+                            .remove_provision(impl_dispose.id, &impl_dispose.name);
+                        Ok(())
+                    })
+                }))
+            },
+            Some(&label),
+        )
+    }
+
+    /// Declares a namespace accessor (such as `"std"` or `"tools"`), removed when the fiber unloads.
+    pub fn namespace(&self, name: impl Into<String>) -> Result<Disposable, CoreError> {
+        let name = name.into();
+        let owner_ctx = self.ctx.use_site();
+        let label = format!("ctx.namespace({name:?})");
+        let inner = Arc::clone(&self.inner);
+
+        owner_ctx.fiber().effect(
+            move || {
+                {
+                    let mut props = inner.props.lock().unwrap();
+                    if let Some(existing) = props.get(&name) {
+                        return Err(AccessError::already_declared(&name, existing.as_str()).into());
+                    }
+                    props.insert(name.clone(), PropertyKind::Accessor);
+                }
+                let inner_dispose = Arc::clone(&inner);
+                let name_dispose = name.clone();
+                Ok(EffectOutput::sync(move || {
+                    inner_dispose.props.lock().unwrap().remove(&name_dispose);
+                    Ok(())
+                }))
+            },
+            Some(&label),
+        )
+    }
+
+    /// Re-evaluates all fibers depending on `names` within isolation realms matching this context.
+    pub fn notify(&self, names: &[&str]) {
+        let origin_ctx = self.ctx.clone();
+        self.notify_with_filter(names, |target_ctx, name| {
+            target_ctx.realm_of(name) == origin_ctx.realm_of(name)
+        });
+    }
+
+    /// Re-evaluates fibers depending on `names` whose context matches `filter`.
+    pub fn notify_with_filter<F>(&self, names: &[&str], filter: F)
+    where
+        F: Fn(&Context, &str) -> bool,
+    {
+        let mut fibers: Vec<Fiber> = Vec::new();
+        {
+            let deps = self.inner.dependents.lock().unwrap();
+            for &name in names {
+                if let Some(list) = deps.get(name) {
+                    for fiber in list {
+                        if !fibers.iter().any(|f| f.id() == fiber.id()) {
+                            fibers.push(fiber.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        for fiber in fibers {
+            fiber.notify(names, &filter);
+        }
+
+        let emitter = self.events();
+        for &name in names {
+            let present = self.inner.get_impl(&self.ctx, name, false).is_some();
+            let payload = ServiceChangePayload {
+                name: name.to_owned(),
+                realm: self.ctx.realm_of(name),
+                present,
+            };
+            let filter_fn = |target: &Context| filter(target, name);
+            if let Err(err) =
+                emitter.emit_filtered::<ServiceEvent>(None, Some(&filter_fn), &payload)
+            {
+                self.ctx
+                    .components()
+                    .report_error(self.ctx.fiber(), CoreError::Aggregate(err));
+            }
+        }
+    }
+}
