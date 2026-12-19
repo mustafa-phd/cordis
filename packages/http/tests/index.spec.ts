@@ -2,6 +2,7 @@ import { Context, FiberError } from 'cordis'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { createServer, Server } from 'node:http'
 import { AddressInfo } from 'node:net'
+import z from 'schemastery'
 import Http, { HttpError, parseEventStream, ServerSentEvent } from '../src/index.ts'
 
 function encode(chunks: string[]) {
@@ -589,5 +590,96 @@ describe('HttpError', () => {
     expect(HttpError.is(foreign)).to.equal(true)
     expect(HttpError.is(new Error('plain'))).to.equal(false)
     expect(HttpError.is(null)).to.equal(false)
+  })
+})
+
+describe('Config schema', () => {
+  let ctx: Context
+
+  beforeEach(async () => {
+    ctx = new Context()
+    await ctx.use(Http)
+  })
+
+  afterEach(async () => {
+    await ctx.fiber.dispose()
+  })
+
+  it('exposes flat object schemas with expected keys and order', () => {
+    expect(Http.Config.type).to.equal('object')
+    expect(ctx.std.http.Config.type).to.equal('object')
+    expect(Object.keys(Http.Config.dict!)).to.deep.equal([
+      'headers',
+      'timeout',
+      'keepAlive',
+      'proxyAgent',
+      'noProxy',
+    ])
+    expect(Object.keys(ctx.std.http.Config.dict!)).to.deep.equal([
+      'baseUrl',
+      'headers',
+      'timeout',
+      'keepAlive',
+      'proxyAgent',
+      'noProxy',
+    ])
+  })
+
+  it('keeps shared field descriptions and definitions synchronized', () => {
+    const sharedKeys = ['headers', 'timeout', 'keepAlive', 'proxyAgent', 'noProxy'] as const
+    for (const key of sharedKeys) {
+      expect(ctx.std.http.Config.dict![key].meta.description).to.equal(
+        Http.Config.dict![key].meta.description,
+      )
+      expect(ctx.std.http.Config.dict![key].toJSON()).to.deep.equal(Http.Config.dict![key].toJSON())
+    }
+    expect(ctx.std.http.Config.dict!.baseUrl.meta.description).to.equal(
+      'The base URL against which relative request URLs are resolved.',
+    )
+  })
+
+  it('validates shared fields identically on static and instance schemas', () => {
+    const valid = {
+      headers: { 'X-App': 'demo' },
+      timeout: 5000,
+      keepAlive: true,
+      proxyAgent: 'http://127.0.0.1:7890',
+      noProxy: ['localhost', '.example.com'],
+    }
+    expect(Http.Config(valid)).to.deep.equal(valid)
+    expect(ctx.std.http.Config(valid)).to.deep.equal(valid)
+    expect(ctx.std.http.Config({ baseUrl: 'https://example.com', ...valid })).to.deep.equal({
+      baseUrl: 'https://example.com',
+      ...valid,
+    })
+
+    for (const invalid of [
+      { headers: { 'X-App': 123 } },
+      { timeout: -1 },
+      { timeout: 1.5 },
+      { keepAlive: 'yes' },
+      { proxyAgent: 123 },
+      { noProxy: [undefined] },
+      { noProxy: [123] },
+    ]) {
+      expect(() => Http.Config(invalid as any)).to.throw()
+      expect(() => ctx.std.http.Config(invalid as any)).to.throw()
+    }
+  })
+
+  it('isolates .set() mutations between static and instance schemas', async () => {
+    const customField = z.string().description('Custom field')
+    ctx.std.http.Config.set('customField', customField)
+
+    expect(ctx.std.http.Config.dict).to.have.property('customField', customField)
+    expect(Http.Config.dict).to.not.have.property('customField')
+
+    const otherCtx = new Context()
+    await otherCtx.use(Http)
+    try {
+      expect(otherCtx.std.http.Config.dict).to.not.have.property('customField')
+    } finally {
+      await otherCtx.fiber.dispose()
+    }
   })
 })
