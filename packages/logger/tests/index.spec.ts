@@ -580,4 +580,75 @@ describe('Logger', () => {
       expect(first.filter((m) => m.name === 'logger')).toHaveLength(1)
     })
   })
+
+  describe('error reporting and isolation', () => {
+    it('handles errors in its own realm without duplicate console.error output', async () => {
+      // oxlint-disable-next-line no-console
+      const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+      try {
+        const root = new Context()
+        await root.use(LoggerService)
+        const captured: Message[] = []
+        root['std:logger'].exporter({ export: (msg) => captured.push(msg) })
+
+        const reason = new Error('in-realm error')
+        root[Context.components].reportError(reason)
+
+        expect(captured).toHaveLength(1)
+        expect(captured[0].type).toBe('error')
+        expect(captured[0].args[0]).toBe(reason)
+        expect(consoleError).not.toHaveBeenCalled()
+      } finally {
+        consoleError.mockRestore()
+      }
+    })
+
+    it('does not suppress console.error fallback when LoggerService is isolated in another realm', async () => {
+      // oxlint-disable-next-line no-console
+      const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+      try {
+        const root = new Context()
+        const isolated = root.isolate('std:logger')
+        await isolated.use(LoggerService)
+        const captured: Message[] = []
+        isolated.get('std:logger')!.exporter({ export: (msg) => captured.push(msg) })
+
+        const rootError = new Error('root error without logger')
+        root[Context.components].reportError(rootError)
+
+        expect(captured).toHaveLength(0)
+        expect(consoleError).toHaveBeenCalledTimes(1)
+        expect(consoleError).toHaveBeenCalledWith('[cordis:root]', rootError)
+      } finally {
+        consoleError.mockRestore()
+      }
+    })
+
+    it('does not suppress console.error fallback for an isolated fiber without its own LoggerService', async () => {
+      // oxlint-disable-next-line no-console
+      const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+      try {
+        const root = new Context()
+        await root.use(LoggerService)
+        const captured: Message[] = []
+        root['std:logger'].exporter({ export: (msg) => captured.push(msg) })
+
+        const isolated = root.isolate('std:logger')
+        const isolatedError = new Error('isolated error without logger')
+        const fiber = isolated.use(function isolatedComp() {
+          throw isolatedError
+        })
+        await fiber.then(
+          () => {},
+          () => {},
+        )
+
+        expect(captured).toHaveLength(0)
+        expect(consoleError).toHaveBeenCalledTimes(1)
+        expect(consoleError).toHaveBeenCalledWith('[cordis:isolatedComp]', isolatedError)
+      } finally {
+        consoleError.mockRestore()
+      }
+    })
+  })
 })

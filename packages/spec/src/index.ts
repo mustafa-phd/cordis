@@ -13,7 +13,7 @@ import {
   SourceLocation,
   swap,
 } from './expression.ts'
-import { callHost, isObject, SpecRuntime } from './runtime.ts'
+import { callHost, isObject, reportError, reportWarn, SpecRuntime } from './runtime.ts'
 
 export { isJsExpr, isRawValue } from './expression.ts'
 export type { JsExpr, RawValue, SourceLocation } from './expression.ts'
@@ -424,7 +424,7 @@ export class Spec {
       }
       this._inject = Inject.resolve(value)
     } catch (error) {
-      this.host.ctx.get('std:logger')?.error(error)
+      reportError(this.host.ctx, error)
       this._failure = { error }
       this._inject = undefined
     }
@@ -492,9 +492,7 @@ export class Spec {
         const impl = symbol && ctx[Context.services].store[symbol]
         if (!impl) continue
         if (!impl.ctx.fiber) {
-          this.host.ctx
-            .get('std:logger')
-            ?.warn(new Error(`expected service ${name} to be implemented`))
+          reportWarn(this.host.ctx, new Error(`expected service ${name} to be implemented`))
           continue
         }
         // the provision context, which may isolate the name apart from its fiber

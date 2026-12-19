@@ -1,4 +1,4 @@
-import { defineProperty, Dict } from 'cosmokit'
+import { Awaitable, defineProperty, Dict } from 'cosmokit'
 import { StandardSchemaV1 } from '@standard-schema/spec'
 import { Context } from './context.ts'
 import { EventEmitter } from './events.ts'
@@ -7,6 +7,14 @@ import { buildStack, getTraceable, isObject, isTraceable, symbols, withProps } f
 
 function isApplicable(object: Component) {
   return object && typeof object === 'object' && typeof object.apply === 'function'
+}
+
+function reportToConsole(fiber: Fiber, error: unknown) {
+  try {
+    const label = fiber?.name ? `[cordis:${fiber.name}]` : '[cordis]'
+    // oxlint-disable-next-line no-console
+    globalThis.console?.error?.(label, error)
+  } catch {}
 }
 
 export type Inject<M = Dict> = readonly (keyof M)[] | { readonly [K in keyof M]?: M[K] }
@@ -195,11 +203,12 @@ export namespace ComponentRegistry {
     status(fiber: Fiber, oldValue: FiberState): void
     /**
      * An error that cannot be thrown to a caller occurred in `fiber`, such as a failed disposal or a rejected asynchronous listener.
+     * Returning `false` indicates that the listener did not handle the error.
      * Errors thrown and promises rejected by the listeners of this event are dropped.
      * @experimental
      * @dispatch emit
      */
-    error(fiber: Fiber, error: unknown): void
+    error(fiber: Fiber, error: unknown): Awaitable<boolean | void>
   }
 }
 
@@ -229,22 +238,39 @@ export class ComponentRegistry {
     this._events = new EventEmitter(ctx, { label: 'ctx[Context.components]' })
   }
 
+  /**
+   * Report an unobserved error associated with `fiber` (defaulting to the current context's fiber)
+   * through registered `error` listeners, falling back to `console.error` when no listener handles it.
+   * @experimental
+   */
+  reportError(error: unknown, fiber: Fiber = this.ctx.fiber): void {
+    this._reportError(fiber, error)
+  }
+
   // Dispatch the `error` event without the error handling of `emit()`,
   // which would report a failure of a listener as another `error` event.
   /** @internal */
   _reportError(fiber: Fiber, error: unknown) {
     const hooks = this._events['_hooks']['error']
-    if (!hooks) return
-    const fiberTraceable = isTraceable(fiber)
-    const errorTraceable = isTraceable(error)
-    for (const hook of hooks) {
-      if (hook.removed) continue
-      try {
-        const tracedFiber = fiberTraceable ? getTraceable(hook.ctx, fiber) : fiber
-        const tracedError = errorTraceable ? getTraceable(hook.ctx, error) : error
-        const result: unknown = hook.callback(tracedFiber, tracedError)
-        if (isObject(result)) Promise.resolve(result).catch(() => {})
-      } catch {}
+    let handled = false
+    if (hooks) {
+      const fiberTraceable = isTraceable(fiber)
+      const errorTraceable = isTraceable(error)
+      for (const hook of hooks) {
+        if (hook.removed) continue
+        try {
+          const tracedFiber = fiberTraceable ? getTraceable(hook.ctx, fiber) : fiber
+          const tracedError = errorTraceable ? getTraceable(hook.ctx, error) : error
+          const result: unknown = hook.callback(tracedFiber, tracedError)
+          if (result !== false) handled = true
+          if (isObject(result)) Promise.resolve(result).catch(() => {})
+        } catch {
+          handled = true
+        }
+      }
+    }
+    if (!handled) {
+      reportToConsole(fiber, error)
     }
   }
 

@@ -133,6 +133,52 @@ interface Issue {
   duplicate?: string
 }
 
+function safeString(value: unknown): string {
+  try {
+    return String(value)
+  } catch {
+    return '[unformattable]'
+  }
+}
+
+function formatMessage(format: string, args: unknown[]): string {
+  let index = 0
+  let result = format.replace(/%([a-zA-Z%])/g, (match, char) => {
+    if (match === '%%') return '%'
+    if (index >= args.length) return match
+    if (
+      char === 'C' ||
+      char === 's' ||
+      char === 'd' ||
+      char === 'c' ||
+      char === 'f' ||
+      char === 'i' ||
+      char === 'o' ||
+      char === 'O'
+    ) {
+      return safeString(args[index++])
+    }
+    return match
+  })
+  while (index < args.length) {
+    result += ' ' + safeString(args[index++])
+  }
+  return result
+}
+
+function warnToConsole(ctx: Context, format: unknown, ...args: unknown[]) {
+  try {
+    const label = ctx.fiber?.name ? `[cordis:${ctx.fiber.name}]` : '[cordis]'
+    if (typeof format === 'string') {
+      // oxlint-disable-next-line no-console
+      globalThis.console?.warn?.(label, formatMessage(format, args))
+    } else {
+      // oxlint-disable-next-line no-console
+      globalThis.console?.warn?.(label, format, ...args)
+    }
+  } catch {}
+}
+
 /** Whether `value` is an object that an entry or a patch can be read from. */
 function isObject(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value)
@@ -370,7 +416,39 @@ export class Include implements SpecHost {
   }
 
   private warn = (format: string, ...args: any[]) => {
-    this._logger?.warn(format, ...args)
+    const logger = this._logger
+    if (logger) {
+      logger.warn(format, ...args)
+    } else {
+      warnToConsole(this.ctx, format, ...args)
+    }
+  }
+
+  private _reportError(error: unknown) {
+    const logger = this.ctx.get('std:logger')
+    if (logger) {
+      logger.error(error)
+    } else {
+      this.ctx[Context.components].reportError(error)
+    }
+  }
+
+  private _reportFormattedError(format: string, ...args: unknown[]) {
+    const logger = this.ctx.get('std:logger')
+    if (logger) {
+      logger.error(format, ...args)
+    } else {
+      this.ctx[Context.components].reportError(new Error(formatMessage(format, args)))
+    }
+  }
+
+  private _reportWarn(format: unknown, ...args: unknown[]) {
+    const logger = this.ctx.get('std:logger')
+    if (logger) {
+      logger.warn(format, ...args)
+    } else {
+      warnToConsole(this.ctx, format, ...args)
+    }
   }
 
   async *[Service.init]() {
@@ -828,9 +906,7 @@ export class Include implements SpecHost {
   /** Log `issues` and return `true`, or return `false` if there is none. */
   private _logIssues(issues: ConfigIssue[]) {
     if (!issues.length) return false
-    this.ctx
-      .get('std:logger')
-      ?.error(new ConfigFileError('validate', this.filename, undefined, issues))
+    this._reportError(new ConfigFileError('validate', this.filename, undefined, issues))
     return true
   }
 
@@ -909,7 +985,7 @@ export class Include implements SpecHost {
             // only a warning. With the file in an unknown state there is nothing
             // safe to write: unless another read is due, stop here and leave
             // `dirtyWrite` set for the next trigger.
-            this.ctx.get('std:logger')?.warn(error)
+            this._reportWarn(error)
             if (this.dirtyRead) continue
             return
           }
@@ -919,7 +995,7 @@ export class Include implements SpecHost {
           try {
             await this._write()
           } catch (error) {
-            this.ctx.get('std:logger')?.error(error)
+            this._reportError(error)
           }
         }
       }
@@ -1024,9 +1100,12 @@ export class Include implements SpecHost {
         (id, key) => index.fileOwned(id, key),
       )
       for (const { id, reason } of conflicts) {
-        this.ctx
-          .get('std:logger')
-          ?.error('config conflict in %C: entry %C %s; file wins', this.filename, id, reason)
+        this._reportFormattedError(
+          'config conflict in %C: entry %C %s; file wins',
+          this.filename,
+          id,
+          reason,
+        )
       }
     }
 
@@ -1050,13 +1129,11 @@ export class Include implements SpecHost {
     if (!this.cache || !this.journal.size) return
     const current = await this._readText()
     if (current === undefined) {
-      this.ctx
-        .get('std:logger')
-        ?.warn(
-          'config file %C is missing, %d pending change(s) kept in memory',
-          this.filename,
-          this.journal.size,
-        )
+      this._reportWarn(
+        'config file %C is missing, %d pending change(s) kept in memory',
+        this.filename,
+        this.journal.size,
+      )
       return
     }
     if (current !== this.cache.content) {
@@ -1119,13 +1196,11 @@ export class Include implements SpecHost {
       await this.ctx.std.fs.access(this.url, 'write')
     } catch {
       restore()
-      this.ctx
-        .get('std:logger')
-        ?.warn(
-          'config file %C is read-only, %d pending change(s) kept in memory',
-          this.filename,
-          this.journal.size,
-        )
+      this._reportWarn(
+        'config file %C is read-only, %d pending change(s) kept in memory',
+        this.filename,
+        this.journal.size,
+      )
       return
     }
 
@@ -1138,13 +1213,11 @@ export class Include implements SpecHost {
         this.dirtyWrite = true
         return
       }
-      this.ctx
-        .get('std:logger')
-        ?.warn(
-          'failed to write config file %C, %d pending change(s) kept in memory',
-          this.filename,
-          this.journal.size,
-        )
+      this._reportWarn(
+        'failed to write config file %C, %d pending change(s) kept in memory',
+        this.filename,
+        this.journal.size,
+      )
       throw error
     }
     this.cache = { content: text, data }
