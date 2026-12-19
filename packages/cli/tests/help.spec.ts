@@ -147,6 +147,43 @@ describe('subcommands', () => {
     test.dispose()
   })
 
+  it('should print help for nested subcommand via Input.String and Input.Argv', async () => {
+    const parent = ctx.std.cli.command('pkg', 'Package manager')
+    const build = ctx.std.cli.command('pkg.build <target>', 'Build packages')
+    build.option('-w, --watch', 'Watch mode')
+
+    for (const input of [
+      new Input.String('help pkg build'),
+      new Input.Argv(['help', 'pkg', 'build']),
+    ]) {
+      const result = await ctx.std.cli.execute(input)
+      expect(result).to.include('Build packages')
+      expect(result).to.include('pkg build')
+      expect(result).to.include('<target>')
+      expect(result).to.include('--watch')
+    }
+
+    parent.dispose()
+    build.dispose()
+  })
+
+  it('should report full path when nested subcommand is not found', async () => {
+    const parent = ctx.std.cli.command('pkg', 'Package manager')
+    const build = ctx.std.cli.command('pkg.build', 'Build packages')
+
+    for (const input of [
+      new Input.String('help pkg missing'),
+      new Input.Argv(['help', 'pkg', 'missing']),
+    ]) {
+      const result = await ctx.std.cli.execute(input)
+      expect(result).to.include('Error:')
+      expect(result).to.include('command "pkg missing" not found')
+    }
+
+    parent.dispose()
+    build.dispose()
+  })
+
   it('should show description in command list', async () => {
     const cmd = ctx.std.cli.command('described-cmd', 'A very useful command')
     const input = new Input.String('help')
