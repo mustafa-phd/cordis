@@ -418,8 +418,8 @@ describe('Traceable caller', () => {
     }
 
     const root = new Context()
-    await root.plugin(Inner)
-    await root.plugin(Outer)
+    await root.use(Inner)
+    await root.use(Outer)
 
     let result!: ReturnType<Outer['derive']>
     await root.inject(['outer'], (ctx) => {

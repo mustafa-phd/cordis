@@ -6,6 +6,6 @@ export const inject = ['std:fs']
 
 /** Declares a component of its own, outside of any file. */
 export function apply(ctx: Context) {
-  ctx.plugin(spec, { id: 'p', name: './schema-component', config: { port: '80' } })
-  ctx.plugin(spec, { id: 'q', name: './commit-component', config: { tag: 'q', value: 1 } })
+  ctx.use(spec, { id: 'p', name: './schema-component', config: { port: '80' } })
+  ctx.use(spec, { id: 'q', name: './commit-component', config: { tag: 'q', value: 1 } })
 }
