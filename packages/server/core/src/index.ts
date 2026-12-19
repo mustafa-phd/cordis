@@ -1,15 +1,16 @@
 import { Context, Fiber, Service, ValidationError } from 'cordis'
 import type {} from '@cordisjs/logger'
 import { Awaitable, defineProperty, Dict, trimSlash } from 'cosmokit'
-import * as http from 'node:http'
-import type { Duplex } from 'node:stream'
-import { ExtractParams, Keys, pathToRegexp } from 'path-to-regexp-typed'
-import { WebSocket, WebSocketServer } from 'ws'
-import { listen } from './listen.ts'
-import { Request, Response } from './body.ts'
+import type { ExtractParams } from 'path-to-regexp-typed'
 import z from 'schemastery'
+import { Request, Response } from './body.ts'
+import { createNodeServerTransport, ServerTransport } from './node.ts'
+import { CompiledRoute, compileRoute, RoutePattern } from './route.ts'
+import type { ServerWebSocket } from './websocket.ts'
 
 export * from './body.ts'
+export type { RegExpRoutePattern, RoutePattern, StringRoutePattern } from './route.ts'
+export type { ServerWebSocket, ServerWebSocketEventMap } from './websocket.ts'
 
 declare module 'cordis' {
   interface Context {
@@ -56,11 +57,6 @@ export namespace Route {
   export interface Options {}
 }
 
-const upgradeHopByHopHeaders = new Set([
-  'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'proxy-connection',
-  'te', 'trailer', 'transfer-encoding', 'upgrade',
-])
-
 // The server accepts paths whose percent escapes are well-formed and encode valid UTF-8.
 function isEncoded(path: string) {
   try {
@@ -73,8 +69,9 @@ function isEncoded(path: string) {
 
 /** Base class for registered HTTP and WebSocket routes. */
 export abstract class Route {
-  private regexp: RegExp
-  private keys?: Keys
+  private compiled: CompiledRoute
+  /** Discriminated route pattern separating portable string patterns from raw JavaScript `RegExp` routes. */
+  readonly pattern: RoutePattern
   /** Resolved `std:server` intercept options active when the route was registered. */
   readonly config: Server.Intercept
   /** Fiber that registered this route, if any. */
@@ -100,13 +97,8 @@ export abstract class Route {
     const paths = [path]
     if (this.config.path) paths.unshift(this.config.path)
     server['ctx'].get('std:logger')?.('server:route').debug('register', label, ...paths)
-    if (typeof path === 'string') {
-      const { regexp, keys } = pathToRegexp(path)
-      this.regexp = regexp
-      this.keys = keys
-    } else {
-      this.regexp = path
-    }
+    this.compiled = compileRoute(path, this.config.path)
+    this.pattern = this.compiled.pattern
   }
 
   /**
@@ -114,30 +106,8 @@ export abstract class Route {
    * @experimental
    */
   check(req: Request) {
-    let pathname = req.path
-    if (this.config.path) {
-      if (!pathname.startsWith(this.config.path)) return
-      pathname = pathname.slice(this.config.path.length)
-    }
-    const capture = this.regexp.exec(pathname)
-    if (!capture) return
-    let params: any
-    if (this.keys) {
-      params = {}
-      for (const [index, { name }] of this.keys.entries()) {
-        const value = capture[index + 1]
-        if (value === undefined) continue
-        try {
-          params[name] = decodeURIComponent(value)
-        } catch {
-          // A route literal can split a percent escape or a UTF-8 sequence
-          // at the capture boundary, so the route does not match the request.
-          return
-        }
-      }
-    } else {
-      params = capture
-    }
+    const params = this.compiled.match(req.path)
+    if (!params) return
     this.server['ctx'].get('std:logger')?.('server:route').debug('match %s with params', this.path, params)
     const matched = Object.assign(Object.create(req), { params })
     if (this.server['ctx'].bail(this.server, 'server/route-check', matched, this)) return
@@ -145,12 +115,12 @@ export abstract class Route {
   }
 }
 
-export type WsHandler<P = any> = (req: Request & { params: P }, accept: () => Promise<WebSocket>) => Awaitable<globalThis.Response | void>
+export type WsHandler<P = any> = (req: Request & { params: P }, accept: () => Promise<ServerWebSocket>) => Awaitable<globalThis.Response | void>
 
 /** Registered WebSocket route tracking its active client connections. */
 export class WsRoute extends Route {
   /** Currently connected WebSocket clients accepted by this route. */
-  readonly clients = new Set<WebSocket>()
+  readonly clients = new Set<ServerWebSocket>()
   dispose: () => void
 
   constructor(
@@ -231,8 +201,7 @@ class Server extends Service<Server.Intercept> {
     routes: z.dict(z.any()).hidden(),
   })
 
-  private _http: http.Server
-  private _ws: WebSocketServer
+  private _transport: ServerTransport
   /**
    * Registered HTTP routes evaluated in registration order.
    * @experimental
@@ -252,35 +221,98 @@ class Server extends Service<Server.Intercept> {
   constructor(ctx: Context, private config: Server.Config) {
     super(ctx, 'std:server')
 
-    this._http = http.createServer()
-
-    this._http.on('request', async (_req, _res) => {
-      const req = new Request(_req)
-      const res = new Response(_res)
-      this.ctx.get('std:logger')?.('server:request').debug('%C %s', req.method, req.url)
-      _res.on('finish', () => {
-        this.ctx.get('std:logger')?.('server:response').debug('%C %s %s %s', req.method, req.url, res.status, res.statusText)
-      })
-      try {
-        if (isEncoded(req.path)) {
-          await this.ctx.cascade(this, 'server/request', req, res, async () => {})
-        } else {
-          res.status = 400
-        }
-      } catch (error) {
-        if (ValidationError.is(error)) {
-          if (!res.claimed) {
-            res.status = 422
-            res.json({ issues: error.issues })
+    this._transport = createNodeServerTransport({
+      onRequest: async (req, res, onFinish) => {
+        this.ctx.get('std:logger')?.('server:request').debug('%C %s', req.method, req.url)
+        onFinish((status, statusText) => {
+          this.ctx.get('std:logger')?.('server:response').debug('%C %s %s %s', req.method, req.url, status, statusText)
+        })
+        try {
+          if (isEncoded(req.path)) {
+            await this.ctx.cascade(this, 'server/request', req, res, async () => {})
+          } else {
+            res.status = 400
           }
-        } else {
-          this.ctx.get('std:logger')?.error(error)
-          if (!res.claimed) {
-            res.status = 500
+        } catch (error) {
+          if (ValidationError.is(error)) {
+            if (!res.claimed) {
+              res.status = 422
+              res.json({ issues: error.issues })
+            }
+          } else {
+            this.ctx.get('std:logger')?.error(error)
+            if (!res.claimed) {
+              res.status = 500
+            }
           }
         }
-      }
-      res._end()
+      },
+      onUpgrade: async (req, upgrade) => {
+        if (!isEncoded(req.path)) {
+          await upgrade.respond(new globalThis.Response(null, { status: 400 }))
+          return
+        }
+        this.ctx.get('std:logger')?.('server:ws').debug('upgrade %s', req.path)
+        let connection: ServerWebSocket | undefined
+        let fallbackResponse: globalThis.Response | undefined
+        try {
+          const response = await this.ctx.cascade(this, 'server/upgrade', req, async () => {
+            for (const route of this.wsRoutes) {
+              const params = route.check(req)
+              if (!params) continue
+              const matched = Object.assign(Object.create(req), { params })
+              const accept = async () => {
+                const ws = await upgrade.accept()
+                connection = ws
+                route.clients.add(ws)
+                ws.addEventListener('close', () => {
+                  route.clients.delete(ws)
+                  this.ctx.get('std:logger')?.('server:ws').debug('close %s', req.path)
+                })
+                this.ctx.get('std:logger')?.('server:ws').debug('accept %s', req.path)
+                return ws
+              }
+              if (!route['handle']) {
+                await accept()
+                return
+              }
+              const result = await route['handle'](matched, accept)
+              if (result) {
+                fallbackResponse = result
+                return result
+              }
+              if (!connection && !upgrade.destroyed) {
+                this.ctx.get('std:logger')?.('server:ws').warn('ws handler for %s did not call accept()', req.path)
+                fallbackResponse = new globalThis.Response(null, { status: 500 })
+                return fallbackResponse
+              }
+              return
+            }
+            this.ctx.get('std:logger')?.('server:ws').debug('refuse %s', req.path)
+            fallbackResponse = new globalThis.Response(null, { status: 404 })
+            return fallbackResponse
+          })
+          const finalResponse = response ?? fallbackResponse
+          if (!connection && !upgrade.destroyed) {
+            await upgrade.respond(finalResponse ?? new globalThis.Response(null, { status: 500 }))
+          }
+        } catch (error) {
+          if (ValidationError.is(error)) {
+            if (connection) {
+              connection.close()
+            } else if (!upgrade.destroyed) {
+              await upgrade.respond(globalThis.Response.json({ issues: error.issues }, { status: 422 }))
+            }
+          } else {
+            this.ctx.get('std:logger')?.error(error)
+            if (connection) {
+              connection.close()
+            } else if (!upgrade.destroyed) {
+              await upgrade.respond(new globalThis.Response(null, { status: 500 }))
+            }
+          }
+        }
+      },
     })
 
     this.ctx.on('server/request', async (req, res, next) => {
@@ -302,6 +334,7 @@ class Server extends Service<Server.Intercept> {
       if (response) {
         res.body = response.body
         res.status = response.status
+        res.statusText = response.statusText
         for (const [key, value] of response.headers) {
           res.headers.set(key, value)
         }
@@ -331,79 +364,6 @@ class Server extends Service<Server.Intercept> {
       }
     })
 
-    this._ws = new WebSocketServer({ noServer: true })
-
-    this._http.on('upgrade', async (_req, socket, head) => {
-      const req = new Request(_req)
-      if (!isEncoded(req.path)) {
-        await this._writeUpgradeResponse(socket, new globalThis.Response(null, { status: 400 }))
-        return
-      }
-      this.ctx.get('std:logger')?.('server:ws').debug('upgrade %s', req.path)
-      let connection: WebSocket | undefined
-      let fallbackResponse: globalThis.Response | undefined
-      try {
-        const response = await this.ctx.cascade(this, 'server/upgrade', req, async () => {
-          for (const route of this.wsRoutes) {
-            const params = route.check(req)
-            if (!params) continue
-            const matched = Object.assign(Object.create(req), { params })
-            const accept = () => new Promise<WebSocket>((resolve) => {
-              // handleUpgrade calls the callback synchronously upon success
-              this._ws.handleUpgrade(_req, socket, head, (ws) => {
-                connection = ws
-                this._ws.emit('connection', ws, _req)
-                route.clients.add(ws)
-                ws.on('close', () => {
-                  route.clients.delete(ws)
-                  this.ctx.get('std:logger')?.('server:ws').debug('close %s', req.path)
-                })
-                this.ctx.get('std:logger')?.('server:ws').debug('accept %s', req.path)
-                resolve(ws)
-              })
-            })
-            if (!route['handle']) {
-              await accept()
-              return
-            }
-            const result = await route['handle'](matched, accept)
-            if (result) {
-              fallbackResponse = result
-              return result
-            }
-            if (!connection && !socket.destroyed) {
-              this.ctx.get('std:logger')?.('server:ws').warn('ws handler for %s did not call accept()', req.path)
-              fallbackResponse = new globalThis.Response(null, { status: 500 })
-              return fallbackResponse
-            }
-            return
-          }
-          this.ctx.get('std:logger')?.('server:ws').debug('refuse %s', req.path)
-          fallbackResponse = new globalThis.Response(null, { status: 404 })
-          return fallbackResponse
-        })
-        const finalResponse = response ?? fallbackResponse
-        if (!connection && !socket.destroyed) {
-          await this._writeUpgradeResponse(socket, finalResponse ?? new globalThis.Response(null, { status: 500 }))
-        }
-      } catch (error) {
-        if (ValidationError.is(error)) {
-          if (connection) {
-            connection.close()
-          } else if (!socket.destroyed) {
-            await this._writeUpgradeResponse(socket, globalThis.Response.json({ issues: error.issues }, { status: 422 }))
-          }
-        } else {
-          this.ctx.get('std:logger')?.error(error)
-          if (connection) {
-            connection.close()
-          } else if (!socket.destroyed) {
-            await this._writeUpgradeResponse(socket, new globalThis.Response(null, { status: 500 }))
-          }
-        }
-      }
-    })
-
     if (config.publicUrl) {
       config.publicUrl = trimSlash(config.publicUrl)
     }
@@ -411,10 +371,8 @@ class Server extends Service<Server.Intercept> {
 
   async* [Service.init]() {
     this.host = this.config.host
-    this.port = await listen(this._http, this.config)
-    yield () => new Promise<void>((resolve, reject) => {
-      this._http.close((err) => err ? reject(err) : resolve())
-    })
+    this.port = await this._transport.listen(this.config)
+    yield () => this._transport.close()
     const address = `http://${formatHost(this.host)}:${this.port}`
     this.ctx.get('std:logger')?.info('server listening at %C', address)
     yield () => this.ctx.get('std:logger')?.info(`server closing at %C`, address)
@@ -445,40 +403,6 @@ class Server extends Service<Server.Intercept> {
    */
   use(middleware: (req: Request, res: Response, next: () => Promise<void>) => Promise<void>) {
     return this.ctx.on('server/request', middleware, { prepend: true })
-  }
-
-  private async _writeUpgradeResponse(socket: Duplex, response: globalThis.Response) {
-    if (socket.destroyed || !socket.writable) return
-    const body = response.body ? await response.text() : ''
-    if (socket.destroyed || !socket.writable) return
-
-    const status = response.status
-    const statusText = (response.statusText || http.STATUS_CODES[status] || '').replace(/[\r\n]+/g, '')
-    const lines = [`HTTP/1.1 ${status}${statusText ? ` ${statusText}` : ''}`]
-
-    const blocked = new Set(upgradeHopByHopHeaders)
-    blocked.add('content-length')
-    for (const field of response.headers.get('connection')?.split(',') ?? []) {
-      const normalized = field.replace(/[\r\n]+/g, '').trim().toLowerCase()
-      if (normalized) blocked.add(normalized)
-    }
-
-    for (const [rawName, rawValue] of response.headers) {
-      const name = rawName.replace(/[\r\n]+/g, '').trim()
-      if (!name || blocked.has(name.toLowerCase())) continue
-      const value = rawValue.replace(/[\r\n]+/g, '')
-      lines.push(`${name}: ${value}`)
-    }
-
-    const bodyBuffer = body ? Buffer.from(body) : null
-    lines.push(`content-length: ${bodyBuffer ? bodyBuffer.byteLength : 0}`)
-    lines.push('connection: close')
-
-    const head = Buffer.from(lines.join('\r\n') + '\r\n\r\n')
-    const payload = bodyBuffer ? Buffer.concat([head, bodyBuffer]) : head
-    socket.end(payload, () => {
-      socket.destroy()
-    })
   }
 
   /** Register a WebSocket route for `path`, closing connected clients when disposed. */

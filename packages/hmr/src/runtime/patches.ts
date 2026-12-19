@@ -1,9 +1,10 @@
 import { isUtf8 } from 'node:buffer'
-import { readFileSync, realpathSync } from 'node:fs'
+import { readFileSync } from 'node:fs'
 import Module, { isBuiltin } from 'node:module'
 import { basename, dirname, join, parse, resolve, sep, toNamespacedPath } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { internalBinding, requireInternal } from './internal.ts'
+import { canonical, within } from './utils.ts'
 
 /** A manifest as serialized by Node's `modules` binding: name, main, type, imports, exports, path. */
 type Manifest = [string | undefined, string | undefined, string, string | undefined, string | undefined, string]
@@ -318,27 +319,14 @@ function install<T extends object, K extends keyof T>(restores: (() => boolean)[
 
 /** Whether `manifest`, or the manifest at the real path of its directory, is one of the paths or lies below one. */
 function isInvalidated(state: ManifestState, manifest: string) {
-  if (within(state, manifest)) return true
+  if (within(state.paths, manifest)) return true
   const directory = dirname(manifest)
   let real = state.directories.get(directory)
   if (real === undefined) {
-    try {
-      real = realpathSync(directory)
-    } catch {
-      real = directory
-    }
+    real = canonical(directory)
     state.directories.set(directory, real)
   }
-  return real !== directory && within(state, join(real, basename(manifest)))
-}
-
-function within(state: ManifestState, path: string) {
-  while (true) {
-    if (state.paths.has(path)) return true
-    const parent = dirname(path)
-    if (parent === path) return false
-    path = parent
-  }
+  return real !== directory && within(state.paths, join(real, basename(manifest)))
 }
 
 /** The manifests that Node's nearest-manifest lookup from `checkPath` visits. */

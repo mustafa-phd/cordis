@@ -22,8 +22,8 @@ const Echo = Component.define({
 
     ctx.std.server.ws('', async (req, accept) => {
       const ws = await accept()
-      ws.on('message', (data, binary) => {
-        ws.send(data, { binary })
+      ws.addEventListener('message', ({ data }) => {
+        ws.send(data)
       })
     })
   },

@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import Http from '../src/index.ts'
 
 describe('noProxy', () => {
-  const proxy = {} as any
+  const proxy: Http.CustomProxyDescriptor = { type: 'fake', url: 'fake://proxy' }
   let ctx: Context
 
   beforeEach(async () => {
@@ -17,14 +17,14 @@ describe('noProxy', () => {
   })
 
   async function isProxied(url: string, noProxy: string[]) {
-    let dispatcher: unknown
+    let resolvedProxy: unknown
     const dispose = ctx.on('http/fetch', async (url, init) => {
-      dispatcher = init.dispatcher
+      resolvedProxy = init.proxy
       return new Response()
     })
     await ctx.std.http(url, { noProxy })
     dispose()
-    return dispatcher === proxy
+    return resolvedProxy === proxy
   }
 
   it('matches a host and its subdomains', async () => {
@@ -65,13 +65,25 @@ describe('noProxy', () => {
   })
 
   it('applies to WebSocket connections', async () => {
-    const dispatchers: unknown[] = []
+    const proxies: unknown[] = []
     ctx.on('http/websocket', (url, init) => {
-      dispatchers.push(init.dispatcher)
+      proxies.push(init.proxy)
       return Object.assign(new EventTarget(), { close() {} }) as any
     })
     ctx.std.http.ws('http://example.com/', { noProxy: ['example.com'] })
     ctx.std.http.ws('http://other.com/', { noProxy: ['example.com'] })
-    expect(dispatchers).to.deep.equal([undefined, proxy])
+    expect(proxies).to.deep.equal([undefined, proxy])
+  })
+
+  it('does not expose undici on Http instances and resolves built-in HTTP proxy descriptors', async () => {
+    expect('undici' in ctx.std.http).toBe(false)
+    let captured: Http.FetchInit | undefined
+    ctx.on('http/fetch', async (_url, init) => {
+      captured = init
+      return new Response()
+    })
+    await ctx.std.http('http://example.com/', { proxyAgent: 'http://127.0.0.1:7890' })
+    expect(captured?.proxy).to.deep.equal({ type: 'http', url: 'http://127.0.0.1:7890/' })
+    expect('dispatcher' in (captured ?? {})).toBe(false)
   })
 })

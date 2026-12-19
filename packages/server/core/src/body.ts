@@ -1,9 +1,7 @@
 import { Service, ValidationError } from 'cordis'
-import { defineProperty, isNullable } from 'cosmokit'
-import { IncomingMessage, ServerResponse } from 'node:http'
-import { Readable } from 'node:stream'
-import accepts from 'accepts'
+import { defineProperty } from 'cosmokit'
 import type { StandardSchemaV1 } from '@standard-schema/spec'
+import { negotiateAccept } from './accept.ts'
 
 const escapeFormData = (value: string) => value.replace(/\n/g, '%0A').replace(/\r/g, '%0D').replace(/"/g, '%22')
 const normalizeLinefeeds = (value: string) => value.replace(/\r?\n|\r/g, '\r\n')
@@ -27,6 +25,13 @@ function encodeFormData(data: FormData) {
   }
   parts.push(`--${boundary}--\r\n`)
   return new Blob(parts, { type: `multipart/form-data; boundary=${boundary}` })
+}
+
+export interface ServerRequestInit {
+  url: string
+  method: string
+  headers?: HeadersInit
+  body?: BodyInit | null
 }
 
 // oxlint-disable-next-line typescript/no-unsafe-declaration-merging
@@ -60,32 +65,16 @@ export class Request {
   /** Request headers normalized into a Fetch `Headers` instance. */
   readonly headers: Headers
 
-  private _accepts?: accepts.Accepts
   private _bodyImpl: globalThis.Response
 
-  constructor(
-    /**
-     * Underlying Node.js HTTP incoming message.
-     * @experimental
-     */
-    public _req: IncomingMessage,
-  ) {
+  constructor(init: ServerRequestInit) {
     defineProperty(this, Service.tracker, { associate: 'std:server:request' })
-    this.url = _req.url!
-    this.method = _req.method!
+    this.url = init.url
+    this.method = init.method
     this.path = this.url.split('?')[0]
     this.query = new URLSearchParams(this.url.slice(this.path.length))
-    this.headers = new Headers()
-    for (const [key, value] of Object.entries(_req.headers)) {
-      if (Array.isArray(value)) {
-        for (const v of value) {
-          this.headers.append(key, v)
-        }
-      } else if (typeof value === 'string') {
-        this.headers.set(key, value)
-      }
-    }
-    this._bodyImpl = new globalThis.Response(Readable.toWeb(this._req) as ReadableStream, {
+    this.headers = init.headers instanceof Headers ? init.headers : new Headers(init.headers)
+    this._bodyImpl = new globalThis.Response(init.body ?? null, {
       headers: this.headers,
     })
   }
@@ -96,9 +85,15 @@ export class Request {
   accepts(types: readonly string[]): string | false
   /** Return the best matching media type from `types` against the request `Accept` header, or `false` if none match. */
   accepts(...types: string[]): string | false
-  accepts(...args: any[]) {
-    this._accepts ??= accepts(this._req)
-    return this._accepts.types(...args)
+  accepts(...args: any[]): string[] | string | false {
+    if (args.length === 0) {
+      return negotiateAccept(this.headers)
+    }
+    const types: readonly string[] = Array.isArray(args[0]) ? args[0] : args
+    if (types.length === 0) {
+      return negotiateAccept(this.headers)
+    }
+    return negotiateAccept(this.headers, types)
   }
 
   /** Readable byte stream of the request body. */
@@ -161,48 +156,44 @@ export class Response {
   /** Response headers sent when the response is finalized. */
   readonly headers = new Headers()
 
+  private _status = 200
+  private _statusText = ''
   private _bodyInit?: BodyInit | null
   private _claimed = false
   /** The content type generated for the last form data body. */
   private _formType?: string
 
-  constructor(
-    /**
-     * Underlying Node.js HTTP server response.
-     * @experimental
-     */
-    public _res: ServerResponse,
-  ) {
+  constructor() {
     defineProperty(this, Service.tracker, { associate: 'std:server:response' })
   }
 
   /** HTTP status code of the response. Assigning a status marks the response as claimed. */
   get status() {
-    return this._res.statusCode
+    return this._status
   }
 
   set status(value) {
-    this._res.statusCode = value
+    this._status = value
     this._claimed = true
   }
 
   /** HTTP reason phrase for the response status line. */
   get statusText() {
-    return this._res.statusMessage
+    return this._statusText
   }
 
   set statusText(value) {
-    this._res.statusMessage = value
+    this._statusText = value
   }
 
   /** Whether `status` is in the 2xx range (200–299). */
   get ok() {
-    return this._res.statusCode >= 200 && this._res.statusCode < 300
+    return this._status >= 200 && this._status < 300
   }
 
   /** Whether `status` is in the 3xx range (300–399). */
   get redirected() {
-    return this._res.statusCode >= 300 && this._res.statusCode < 400
+    return this._status >= 300 && this._status < 400
   }
 
   /** Response body stream. Reading tees an active `ReadableStream`; assigning marks the response as claimed. */
@@ -267,13 +258,12 @@ export class Response {
   }
 
   /** @internal */
-  _end() {
-    if (this._res.headersSent) return
-    this._res.writeHead(this._res.statusCode, this._res.statusMessage, Object.fromEntries(this.headers))
-    if (isNullable(this._bodyInit)) {
-      return this._res.end()
+  _readPayload() {
+    return {
+      status: this._status,
+      statusText: this._statusText,
+      headers: this.headers,
+      bodyInit: this._bodyInit,
     }
-    const body = new globalThis.Response(this._bodyInit).body! as any
-    Readable.fromWeb(body).pipe(this._res, { end: true })
   }
 }

@@ -2,9 +2,10 @@ import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import Module from 'node:module'
 import { basename, dirname, resolve } from 'node:path'
-import { fileURLToPath, pathToFileURL } from 'node:url'
+import { pathToFileURL } from 'node:url'
 import { ModuleLoader, requireInternal } from './internal.ts'
 import { invalidateManifests } from './patches.ts'
+import { toPath, within } from './utils.ts'
 
 /** Node's private resolution caches. */
 interface Captured {
@@ -231,24 +232,6 @@ function createRootMatcher(roots: Set<string>) {
   }
 }
 
-function toPath(url: string) {
-  if (!url.startsWith('file:')) return
-  try {
-    return fileURLToPath(url)
-  } catch {}
-}
-
-/** Whether `path` is one of `roots` or lies below one, along whole path segments. */
-function within(roots: Set<string>, path: string | undefined) {
-  while (path) {
-    if (roots.has(path)) return true
-    const parent = dirname(path)
-    if (parent === path) return false
-    path = parent
-  }
-  return false
-}
-
 /** Resolve a recorded request again, with the synchronous hooks. */
 export function resolveRequest(loader: ModuleLoader, { specifier, attributes, parentURL }: Pick<Resolution, 'specifier' | 'attributes' | 'parentURL'>): string {
   return loader.version === 'v2'
@@ -303,11 +286,7 @@ function captureESM(loader: ModuleLoader) {
   const specifier = `${pathToFileURL(process.execPath).href}?cordis-hmr-capture=${randomUUID()}`
   let complete = true
   try {
-    if (loader.version === 'v2') {
-      loader.resolveSync(specifier, { specifier, attributes: {} })
-    } else {
-      loader.resolveSync(specifier, specifier, {})
-    }
+    resolveRequest(loader, { specifier, parentURL: specifier, attributes: {} })
   } catch {
     complete = false
   } finally {
