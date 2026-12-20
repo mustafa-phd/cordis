@@ -14,7 +14,6 @@ import {
   ScalarTag,
   Schema,
   SchemaOptions,
-  stringify,
   visit,
   YAMLMap,
   YAMLParseError,
@@ -97,7 +96,7 @@ export const yamlOptions: SchemaOptions = {
 }
 
 export function dumpYaml(data: unknown) {
-  return dumpYamlViaWasm(data) ?? stringify(data, { ...yamlOptions, singleQuote: true })
+  return dumpYamlViaWasm(data)
 }
 
 /** JSON is parsed as YAML too, for node ranges and line positions. */
@@ -196,71 +195,6 @@ export function seek(document: Document, path: PropertyKey[]): Range | null | un
   return walk(document, path).anchor
 }
 
-const isBlank = (char: string) => char === ' ' || char === '\t' || char === '\n' || char === '\r'
-
-const escapes: Record<string, string> = Object.fromEntries(
-  [
-    '0\0',
-    'a\x07',
-    'b\b',
-    't\t',
-    '\t\t',
-    'n\n',
-    'v\v',
-    'f\f',
-    'r\r',
-    'e\x1b',
-    '  ',
-    '""',
-    '//',
-    '\\\\',
-    'N\x85',
-    '_\xa0',
-    'L\u2028',
-    'P\u2029',
-  ].map(([key, value]) => [key, value]),
-)
-
-const hexLengths: Record<string, number> = { x: 2, u: 4, U: 8 }
-
-function scanScalar(content: string, node: Scalar) {
-  const [start, end] = node.range!
-  const units: number[] = []
-  let index = start
-  let stop = end
-  if (node.type === Scalar.BLOCK_LITERAL || node.type === Scalar.BLOCK_FOLDED) {
-    index = content.indexOf('\n', start)
-    if (index === -1) return units
-  } else if (node.type === Scalar.QUOTE_DOUBLE || node.type === Scalar.QUOTE_SINGLE) {
-    index += 1
-    stop -= 1
-  }
-  while (index < stop) {
-    const char = content[index]
-    if (node.type === Scalar.QUOTE_DOUBLE && char === '\\') {
-      const next = content[index + 1]
-      const length = hexLengths[next]
-      let decoded = ''
-      if (length) {
-        decoded = String.fromCodePoint(parseInt(content.slice(index + 2, index + 2 + length), 16))
-      } else if (next in escapes) {
-        decoded = escapes[next]
-      }
-      for (const unit of decoded.split('')) {
-        if (!isBlank(unit)) units.push(index)
-      }
-      index += 2 + (length ?? 0)
-    } else if (node.type === Scalar.QUOTE_SINGLE && char === "'" && content[index + 1] === "'") {
-      units.push(index)
-      index += 2
-    } else {
-      if (!isBlank(char)) units.push(index)
-      index += 1
-    }
-  }
-  return units
-}
-
 /** The position of the `offset`-th character of the expression `expr` written at `path`. */
 export function seekExpr(
   content: string,
@@ -269,26 +203,5 @@ export function seekExpr(
   expr: string,
   offset: number,
 ) {
-  const viaWasm = seekExprViaWasm(content, path, expr, offset)
-  if (viaWasm.handled) return viaWasm.value
-  const { complete, ...rest } = walk(document, path)
-  let { node } = rest
-  // JSON has no tags
-  if (complete && isMap(node)) {
-    const pair = node.items.find((pair) => isScalar(pair.key) && pair.key.value === '__jsExpr')
-    if (isScalar(pair?.value)) node = pair.value
-  }
-  if (!complete || !isScalar(node) || !node.range) return
-  const value = isJsExpr(node.value) ? node.value.__jsExpr : node.value
-  if (value !== expr) return
-  let rank = 0
-  let total = 0
-  for (let index = 0; index < value.length; index++) {
-    if (isBlank(value[index])) continue
-    if (index < offset) rank += 1
-    total += 1
-  }
-  const units = scanScalar(content, node)
-  if (units.length !== total || rank >= total) return node.range[0]
-  return units[rank]
+  return seekExprViaWasm(content, path, expr, offset)
 }

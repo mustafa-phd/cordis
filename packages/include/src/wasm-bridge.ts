@@ -1,4 +1,4 @@
-import { ConfigValueCodec, getConfigCoreWasm, SpecConfig } from '@cordisjs/spec'
+import { ConfigValueCodec, requireConfigCoreWasm, SpecConfig } from '@cordisjs/spec'
 import { Conflict, Journal, JournalRecord } from './journal.ts'
 import { EntryOwner, PatchIndex, PatchOptions, Warn } from './patch.ts'
 
@@ -172,9 +172,8 @@ export function applyJournalViaWasm(
   data: SpecConfig[],
   journal: Journal,
   warn: Warn,
-): SpecConfig[] | undefined {
-  const wasm = getConfigCoreWasm()
-  if (!wasm) return undefined
+): SpecConfig[] {
+  const wasm = requireConfigCoreWasm()
   const codec = new ConfigValueCodec()
   const res = wasm.apply_journal_wasm({
     data: data.map((item) => codec.encode(item)),
@@ -193,9 +192,8 @@ export function reconcileViaWasm(
   baseData: SpecConfig[],
   theirsData: SpecConfig[],
   index: PatchIndex,
-): Conflict[] | undefined {
-  const wasm = getConfigCoreWasm()
-  if (!wasm) return undefined
+): Conflict[] {
+  const wasm = requireConfigCoreWasm()
   const codec = new ConfigValueCodec()
   const res = wasm.reconcile_journal_wasm({
     journal: encodeJournal(journal, codec),
@@ -211,9 +209,8 @@ export function applyPatchesViaWasm(
   data: SpecConfig[],
   patches: PatchOptions[],
   warn: Warn,
-): { data: SpecConfig[]; index: PatchIndex } | undefined {
-  const wasm = getConfigCoreWasm()
-  if (!wasm) return undefined
+): { data: SpecConfig[]; index: PatchIndex } {
+  const wasm = requireConfigCoreWasm()
   const codec = new ConfigValueCodec()
   const res = wasm.apply_patches_wasm({
     data: data.map((item) => codec.encode(item)),
@@ -231,9 +228,8 @@ export function routeJournalViaWasm(
   data: SpecConfig[],
   patches: PatchOptions[],
   warn: Warn,
-): boolean | undefined {
-  const wasm = getConfigCoreWasm()
-  if (!wasm) return undefined
+): boolean {
+  const wasm = requireConfigCoreWasm()
   const codec = new ConfigValueCodec()
   const res = wasm.route_journal_wasm({
     journal: encodeJournal(journal, codec),
@@ -257,21 +253,19 @@ export function seekExprViaWasm(
   path: PropertyKey[],
   expr: string,
   offset: number,
-): { handled: true; value: number | undefined } | { handled: false } {
-  const wasm = getConfigCoreWasm()
-  if (!wasm) return { handled: false }
+): number | undefined {
+  const wasm = requireConfigCoreWasm()
   const pos = wasm.seek_expr_wasm({
     content,
     path: encodePathSegments(path),
     expr,
     offset,
   }) as number | null | undefined
-  return { handled: true, value: pos === null || pos === undefined ? undefined : pos }
+  return pos === null || pos === undefined ? undefined : pos
 }
 
-export function dumpYamlViaWasm(data: unknown): string | undefined {
-  const wasm = getConfigCoreWasm()
-  if (!wasm) return undefined
+export function dumpYamlViaWasm(data: unknown): string {
+  const wasm = requireConfigCoreWasm()
   const codec = new ConfigValueCodec()
   return wasm.dump_yaml_wasm(codec.encode(data))
 }

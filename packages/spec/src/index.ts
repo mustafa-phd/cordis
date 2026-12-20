@@ -26,6 +26,7 @@ export {
   getConfigCoreWasm,
   isConfigCoreWasmLoaded,
   planIsolateViaWasm,
+  requireConfigCoreWasm,
 } from './bridge.ts'
 export type { ConfigCoreWasm, GroupDiffAction, WasmIsolatePlan } from './bridge.ts'
 export { defaultJsHostAdapter } from './host.ts'
@@ -567,127 +568,67 @@ export class Spec {
       providers,
     })
 
-    if (plan) {
-      for (const warning of plan.warnings) {
-        reportWarn(this.host.ctx, new Error(warning))
-      }
-
-      // Instantiate newly requested local and global symbols.
-      for (const { name, realm_id } of plan.new_local_realms) {
-        const sym = Symbol(`${name}#${this.config.id ?? this.config.name}`)
-        this._realm[name] = sym
-        idToSymbol.set(realm_id, sym)
-      }
-      for (const { name, label, realm_id } of plan.new_global_realms) {
-        idToSymbol.set(realm_id, accessGlobal(name, label))
-      }
-
-      // step 3: set prototype and swap own isolate entries in place
-      const newOwn: Dict<symbol> = Object.create(null)
-      for (const [name, realmId] of Object.entries(plan.new_own_entries)) {
-        const sym = idToSymbol.get(realmId)
-        if (sym) newOwn[name] = sym
-      }
-      Object.setPrototypeOf(ctx[Context.isolate], parentIsolate)
-      swap(ctx[Context.isolate], newOwn)
-
-      // step 4: apply explicit realm transfers to ServiceRegistry.store
-      for (const transfer of plan.transfers) {
-        const sym1 = idToSymbol.get(transfer.from_realm)
-        const sym2 = idToSymbol.get(transfer.to_realm)
-        if (!sym1 || !sym2) continue
-        const impl = ctx[Context.services].store[sym1]
-        if (impl && !ctx[Context.services].store[sym2]) {
-          ctx[Context.services].store[sym2] = impl
-          delete ctx[Context.services].store[sym1]
-          impl.isolate = sym2
-        }
-      }
-
-      // step 5: reflect notify on both sides of the transfer
-      const diffEntries = plan.notifications.map((n) => ({
-        name: n.name,
-        symbols: [
-          n.old_realm != null ? idToSymbol.get(n.old_realm) : undefined,
-          n.new_realm != null ? idToSymbol.get(n.new_realm) : undefined,
-        ] as const,
-        inside: n.inside,
-      }))
-      const diffByName = new Map(diffEntries.map((entry) => [entry.name, entry]))
-      const diffNames = diffEntries.map((entry) => entry.name)
-
-      for (const side of [0, 1] as const) {
-        let notifier = ctx
-        for (const entry of diffEntries) {
-          const sym = entry.symbols[side]
-          if (sym) notifier = notifier.isolate(entry.name, sym)
-        }
-        notifier[Context.services].notify(diffNames, (targetCtx, name) => {
-          const entry = diffByName.get(name)!
-          const symbol = entry.symbols[side]
-          return (
-            !!symbol &&
-            targetCtx[Context.isolate][name] === symbol &&
-            within(targetCtx[Context.isolate], oldMap, name) !== entry.inside
-          )
-        })
-      }
-      return
+    for (const warning of plan.warnings) {
+      reportWarn(this.host.ctx, new Error(warning))
     }
 
-    // Fallback when WASM artifact is unavailable.
-    const newMap: Dict<symbol> = Object.create(parentIsolate)
-    for (const [name, label] of Object.entries(this.config.isolate ?? {})) {
-      newMap[name] =
-        label === true
-          ? (this._realm[name] ??= Symbol(`${name}#${this.config.id ?? this.config.name}`))
-          : accessGlobal(name, label)
+    // Instantiate newly requested local and global symbols.
+    for (const { name, realm_id } of plan.new_local_realms) {
+      const sym = Symbol(`${name}#${this.config.id ?? this.config.name}`)
+      this._realm[name] = sym
+      idToSymbol.set(realm_id, sym)
     }
-    newMap.spec = this._specRealm
-
-    const diff: Dict<[symbol, symbol, boolean]> = Object.create(null)
-    const names = new Set<string>()
-    for (const name in oldMap) names.add(name)
-    for (const name in newMap) names.add(name)
-    for (const name of names) {
-      if (newMap[name] === oldMap[name]) continue
-      for (const symbol of [oldMap[name], newMap[name]]) {
-        const impl = symbol && ctx[Context.services].store[symbol]
-        if (!impl) continue
-        if (!impl.ctx.fiber) {
-          reportWarn(this.host.ctx, new Error(`expected service ${name} to be implemented`))
-          continue
-        }
-        const inside = within(impl.ctx[Context.isolate], oldMap, name)
-        diff[name] = [oldMap[name], newMap[name], inside]
-        if (!inside) break
-      }
+    for (const { name, label, realm_id } of plan.new_global_realms) {
+      idToSymbol.set(realm_id, accessGlobal(name, label))
     }
 
+    // step 3: set prototype and swap own isolate entries in place
+    const newOwn: Dict<symbol> = Object.create(null)
+    for (const [name, realmId] of Object.entries(plan.new_own_entries)) {
+      const sym = idToSymbol.get(realmId)
+      if (sym) newOwn[name] = sym
+    }
     Object.setPrototypeOf(ctx[Context.isolate], parentIsolate)
-    swap(ctx[Context.isolate], newMap)
+    swap(ctx[Context.isolate], newOwn)
 
-    for (const [symbol1, symbol2, inside] of Object.values(diff)) {
-      const impl = ctx[Context.services].store[symbol1]
-      if (inside && impl && !ctx[Context.services].store[symbol2]) {
-        ctx[Context.services].store[symbol2] = impl
-        delete ctx[Context.services].store[symbol1]
-        impl.isolate = symbol2
+    // step 4: apply explicit realm transfers to ServiceRegistry.store
+    for (const transfer of plan.transfers) {
+      const sym1 = idToSymbol.get(transfer.from_realm)
+      const sym2 = idToSymbol.get(transfer.to_realm)
+      if (!sym1 || !sym2) continue
+      const impl = ctx[Context.services].store[sym1]
+      if (impl && !ctx[Context.services].store[sym2]) {
+        ctx[Context.services].store[sym2] = impl
+        delete ctx[Context.services].store[sym1]
+        impl.isolate = sym2
       }
     }
+
+    // step 5: reflect notify on both sides of the transfer
+    const diffEntries = plan.notifications.map((n) => ({
+      name: n.name,
+      symbols: [
+        n.old_realm != null ? idToSymbol.get(n.old_realm) : undefined,
+        n.new_realm != null ? idToSymbol.get(n.new_realm) : undefined,
+      ] as const,
+      inside: n.inside,
+    }))
+    const diffByName = new Map(diffEntries.map((entry) => [entry.name, entry]))
+    const diffNames = diffEntries.map((entry) => entry.name)
 
     for (const side of [0, 1] as const) {
       let notifier = ctx
-      for (const [name, symbols] of Object.entries(diff)) {
-        if (symbols[side]) notifier = notifier.isolate(name, symbols[side])
+      for (const entry of diffEntries) {
+        const sym = entry.symbols[side]
+        if (sym) notifier = notifier.isolate(entry.name, sym)
       }
-      notifier[Context.services].notify(Object.keys(diff), (targetCtx, name) => {
-        const [, , inside] = diff[name]
-        const symbol = diff[name][side]
+      notifier[Context.services].notify(diffNames, (targetCtx, name) => {
+        const entry = diffByName.get(name)!
+        const symbol = entry.symbols[side]
         return (
           !!symbol &&
           targetCtx[Context.isolate][name] === symbol &&
-          within(targetCtx[Context.isolate], oldMap, name) !== inside
+          within(targetCtx[Context.isolate], oldMap, name) !== entry.inside
         )
       })
     }
