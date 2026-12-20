@@ -95,6 +95,7 @@ impl RootState {
 pub(crate) struct ContextNode {
     pub(crate) root: Arc<RootState>,
     pub(crate) fiber: Fiber,
+    pub(crate) generation: u64,
     pub(crate) isolate: Option<Arc<IsolateNode>>,
     pub(crate) intercept: Option<Arc<InterceptNode>>,
     pub(crate) shadow: Option<Arc<ContextNode>>,
@@ -134,10 +135,12 @@ impl Context {
         });
 
         let root_fiber = Fiber::new_root(Arc::clone(&root));
+        let root_gen = root_fiber.generation();
         let ctx = Self {
             inner: Arc::new(ContextNode {
                 root: Arc::clone(&root),
                 fiber: root_fiber.clone(),
+                generation: root_gen,
                 isolate: None,
                 intercept: None,
                 shadow: None,
@@ -161,6 +164,11 @@ impl Context {
     /// Returns the [`Fiber`] associated with this context.
     pub fn fiber(&self) -> &Fiber {
         &self.inner.fiber
+    }
+
+    /// Returns the activation generation of the owning fiber when this context was stamped.
+    pub fn generation(&self) -> u64 {
+        self.inner.generation
     }
 
     /// Returns the [`ServiceRegistry`] bound to this context.
@@ -187,6 +195,7 @@ impl Context {
             inner: Arc::new(ContextNode {
                 root: Arc::clone(&self.inner.root),
                 fiber: self.inner.fiber.clone(),
+                generation: self.inner.generation,
                 isolate: self.inner.isolate.clone(),
                 intercept: self.inner.intercept.clone(),
                 shadow: None,
@@ -225,6 +234,7 @@ impl Context {
             inner: Arc::new(ContextNode {
                 root: Arc::clone(&self.inner.root),
                 fiber: self.inner.fiber.clone(),
+                generation: self.inner.generation,
                 isolate: self.inner.isolate.clone(),
                 intercept: self.inner.intercept.clone(),
                 shadow: Some(Arc::clone(&resolved_def.inner)),
@@ -236,13 +246,31 @@ impl Context {
 
     /// Creates a child context bound to a new [`Fiber`] (stripping any shadow).
     pub(crate) fn with_fiber(&self, fiber: Fiber) -> Context {
+        let generation = fiber.generation();
         Context {
             inner: Arc::new(ContextNode {
                 root: Arc::clone(&self.inner.root),
                 fiber,
+                generation,
                 isolate: self.inner.isolate.clone(),
                 intercept: self.inner.intercept.clone(),
                 shadow: None,
+                filter: self.inner.filter.clone(),
+                meta: self.inner.meta.clone(),
+            }),
+        }
+    }
+
+    /// Returns a clone of this context stamped with a new activation generation.
+    pub(crate) fn with_generation(&self, generation: u64) -> Context {
+        Context {
+            inner: Arc::new(ContextNode {
+                root: Arc::clone(&self.inner.root),
+                fiber: self.inner.fiber.clone(),
+                generation,
+                isolate: self.inner.isolate.clone(),
+                intercept: self.inner.intercept.clone(),
+                shadow: self.inner.shadow.clone(),
                 filter: self.inner.filter.clone(),
                 meta: self.inner.meta.clone(),
             }),
@@ -255,6 +283,7 @@ impl Context {
             inner: Arc::new(ContextNode {
                 root: Arc::clone(&self.inner.root),
                 fiber: self.inner.fiber.clone(),
+                generation: self.inner.generation,
                 isolate: self.inner.isolate.clone(),
                 intercept: self.inner.intercept.clone(),
                 shadow: self.inner.shadow.clone(),
@@ -279,6 +308,7 @@ impl Context {
             inner: Arc::new(ContextNode {
                 root: Arc::clone(&self.inner.root),
                 fiber: self.inner.fiber.clone(),
+                generation: self.inner.generation,
                 isolate: self.inner.isolate.clone(),
                 intercept: self.inner.intercept.clone(),
                 shadow: self.inner.shadow.clone(),
@@ -309,6 +339,7 @@ impl Context {
             inner: Arc::new(ContextNode {
                 root: Arc::clone(&self.inner.root),
                 fiber: self.inner.fiber.clone(),
+                generation: self.inner.generation,
                 isolate: self.inner.isolate.clone(),
                 intercept: self.inner.intercept.clone(),
                 shadow: self.inner.shadow.clone(),
@@ -341,6 +372,7 @@ impl Context {
             inner: Arc::new(ContextNode {
                 root: Arc::clone(&self.inner.root),
                 fiber: self.inner.fiber.clone(),
+                generation: self.inner.generation,
                 isolate: Some(node),
                 intercept: self.inner.intercept.clone(),
                 shadow: self.inner.shadow.clone(),
@@ -396,6 +428,7 @@ impl Context {
             inner: Arc::new(ContextNode {
                 root: Arc::clone(&self.inner.root),
                 fiber: self.inner.fiber.clone(),
+                generation: self.inner.generation,
                 isolate: self.inner.isolate.clone(),
                 intercept: Some(node),
                 shadow: self.inner.shadow.clone(),
@@ -543,7 +576,8 @@ impl Context {
     where
         F: FnOnce() -> Result<EffectOutput, CoreError>,
     {
-        self.use_site().fiber().effect(setup, label)
+        let owner = self.use_site();
+        owner.fiber().effect_in_context(&owner, setup, label)
     }
 
     /// Subscribes a synchronous typed event listener automatically cleaned up when this context's fiber unloads.

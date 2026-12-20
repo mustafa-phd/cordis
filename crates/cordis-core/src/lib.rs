@@ -34,7 +34,7 @@ pub use events::{
 };
 pub use fiber::{
     AbortSignal, Disposable, DisposerFn, EffectMetadata, EffectOutput, Fiber, FiberConfigHook,
-    FiberOptions, FiberSnapshot, FiberState, FiberUpdateEvent,
+    FiberOptions, FiberSnapshot, FiberState, FiberUpdateEvent, SleepFn,
 };
 pub use reflect::{
     locate, CheckFn, Located, ServiceChangePayload, ServiceEvent, ServiceImpl, ServiceRegistry,

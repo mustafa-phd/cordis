@@ -2,6 +2,7 @@ use crate::context::{Context, IsolateNode, RealmId};
 use crate::error::{AccessError, CoreError};
 use crate::events::{EventEmitter, EventEmitterInner, EventKey, EventOptions, SyncMode};
 use crate::fiber::{Disposable, EffectOutput, Fiber};
+use crate::scheduler::push_waker_dedup;
 use crate::scoped::Scoped;
 use crate::service::Service;
 use std::any::Any;
@@ -121,7 +122,7 @@ impl Future for WaitImplReleased {
         }
         {
             let mut waiters = self.impl_.release_waiters.lock().unwrap();
-            waiters.push(cx.waker().clone());
+            push_waker_dedup(&mut waiters, cx.waker());
         }
         if !self.impl_.has_dependents() {
             return Poll::Ready(());
@@ -401,7 +402,9 @@ impl ServiceRegistry {
         let label = format!("ctx.provide({name:?})");
         let inner = Arc::clone(&self.inner);
 
-        owner_ctx.clone().fiber().effect(
+        let owner_for_check = owner_ctx.clone();
+        owner_for_check.fiber().effect_in_context(
+            &owner_for_check,
             move || {
                 {
                     let mut props = inner.props.write().unwrap();
@@ -483,7 +486,8 @@ impl ServiceRegistry {
         let label = format!("ctx.namespace({name:?})");
         let inner = Arc::clone(&self.inner);
 
-        owner_ctx.fiber().effect(
+        owner_ctx.fiber().effect_in_context(
+            &owner_ctx,
             move || {
                 {
                     let mut props = inner.props.write().unwrap();
@@ -552,5 +556,44 @@ impl ServiceRegistry {
                     .report_error(self.ctx.fiber(), CoreError::Aggregate(err));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct CountingWake(std::sync::atomic::AtomicUsize);
+    impl std::task::Wake for CountingWake {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn wait_impl_released_deduplicates_wakers() {
+        let root = Context::new();
+        root.provide_named("svc", Arc::new(1u32)).unwrap();
+        let impl_ = root
+            .inner
+            .root
+            .services
+            .get_impl(&root, "svc", false)
+            .expect("service must be registered");
+
+        let dep = root
+            .use_component(crate::component::Component::new(|_| Ok(EffectOutput::None)))
+            .unwrap();
+        impl_.add_dependent(dep);
+
+        let waker = Waker::from(Arc::new(CountingWake(std::sync::atomic::AtomicUsize::new(
+            0,
+        ))));
+        let mut cx = TaskContext::from_waker(&waker);
+        let mut fut = impl_.wait_until_released();
+        for _ in 0..100 {
+            assert!(Pin::new(&mut fut).poll(&mut cx).is_pending());
+        }
+        assert_eq!(impl_.release_waiters.lock().unwrap().len(), 1);
     }
 }
