@@ -595,3 +595,86 @@ async fn memory_directory_ops_on_large_subtree() {
         7
     );
 }
+
+#[tokio::test]
+async fn memory_watch_trailing_negated_rule_and_custom_predicate_exclusions() {
+    let mem = Arc::new(MemoryFs::new());
+    let tree = BTreeMap::from([
+        ("dir/node_modules/pkg/".to_owned(), MemoryTree::empty_dir()),
+        ("dir/src/".to_owned(), MemoryTree::empty_dir()),
+        ("dir/ignored/sub/".to_owned(), MemoryTree::empty_dir()),
+        ("dir/kept/sub/".to_owned(), MemoryTree::empty_dir()),
+    ]);
+    mem.populate("memory:", &tree).unwrap();
+
+    let fs = Fs::with_base_url("memory:///").unwrap();
+    fs.mount("memory:", mem).unwrap().detach();
+
+    // 1. Trailing negated pattern: ["**", "!node_modules"]
+    let seen_pat = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_pat_cb = Arc::clone(&seen_pat);
+    let watcher_pat = fs
+        .watch(
+            "dir",
+            WatchOptions {
+                filter: Some(WatchFilter::Patterns(vec![
+                    "**".to_owned(),
+                    "!node_modules".to_owned(),
+                ])),
+            },
+        )
+        .unwrap();
+    let _unsub_pat = watcher_pat.on_change(move |url| {
+        seen_pat_cb.lock().unwrap().push(url.to_string());
+    });
+
+    // 2. Custom WatchFilter::Predicate excluding an ancestor directory
+    let seen_pred = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_pred_cb = Arc::clone(&seen_pred);
+    let watcher_pred = fs
+        .watch(
+            "dir",
+            WatchOptions {
+                filter: Some(WatchFilter::Predicate(Arc::new(|rel, is_dir| {
+                    !(is_dir && rel == "ignored")
+                }))),
+            },
+        )
+        .unwrap();
+    let _unsub_pred = watcher_pred.on_change(move |url| {
+        seen_pred_cb.lock().unwrap().push(url.to_string());
+    });
+
+    for name in [
+        "node_modules/pkg/index.js",
+        "src/index.ts",
+        "ignored/sub/skip.txt",
+        "kept/sub/ok.txt",
+    ] {
+        fs.file(format!("dir/{name}"))
+            .unwrap()
+            .write("payload", WriteOptions::default())
+            .await
+            .unwrap();
+    }
+
+    assert_eq!(
+        *seen_pat.lock().unwrap(),
+        vec![
+            "memory:///dir/src/index.ts",
+            "memory:///dir/ignored/sub/skip.txt",
+            "memory:///dir/kept/sub/ok.txt",
+        ]
+    );
+    assert_eq!(
+        *seen_pred.lock().unwrap(),
+        vec![
+            "memory:///dir/node_modules/pkg/index.js",
+            "memory:///dir/src/index.ts",
+            "memory:///dir/kept/sub/ok.txt",
+        ]
+    );
+
+    watcher_pat.dispose();
+    watcher_pred.dispose();
+}

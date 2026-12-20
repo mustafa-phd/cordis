@@ -6,7 +6,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cordis_fs::{
-    AccessMode, BoxFuture, CopyOptions, Fs, FsErrorCode, StatOptions, WatchOptions, WriteOptions,
+    AccessMode, BoxFuture, CopyOptions, Fs, FsErrorCode, StatOptions, WatchFilter, WatchOptions,
+    WriteOptions,
 };
 use cordis_fs_conformance::{
     define_conformance_tests, ConformanceCapabilities, ConformanceConditional, ConformanceFixture,
@@ -360,4 +361,126 @@ async fn local_permissions_and_cross_mount_copy_and_host_rejection() {
             .code,
         FsErrorCode::InvalidPath
     );
+}
+
+#[tokio::test]
+async fn local_watch_trailing_negated_rule_and_custom_predicate_exclusions() {
+    let dir = TempDir::new("watch-filters");
+    std::fs::create_dir_all(dir.path().join("node_modules/pkg")).unwrap();
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    std::fs::create_dir_all(dir.path().join("ignored/sub")).unwrap();
+    std::fs::create_dir_all(dir.path().join("kept/sub")).unwrap();
+
+    let fs = Fs::new();
+    fs.mount("file:", Arc::new(LocalFs::new()))
+        .unwrap()
+        .detach();
+
+    // 1. Trailing negated pattern: ["**", "!node_modules"]
+    let seen_pat = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_pat_cb = Arc::clone(&seen_pat);
+    let (tx_pat, rx_pat) = tokio::sync::oneshot::channel::<()>();
+    let tx_pat_cell = Arc::new(Mutex::new(Some(tx_pat)));
+    let watcher_pat = fs
+        .watch(
+            dir.url(""),
+            WatchOptions {
+                filter: Some(WatchFilter::Patterns(vec![
+                    "**".to_owned(),
+                    "!node_modules".to_owned(),
+                ])),
+            },
+        )
+        .unwrap();
+    let _unsub_pat = watcher_pat.on_change(move |url| {
+        let s = url.to_string();
+        let done = s.ends_with("/src/index.ts");
+        seen_pat_cb.lock().unwrap().push(s);
+        if done {
+            if let Some(tx) = tx_pat_cell.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+        }
+    });
+
+    // 2. Custom WatchFilter::Predicate excluding an ancestor directory
+    let seen_pred = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_pred_cb = Arc::clone(&seen_pred);
+    let (tx_pred, rx_pred) = tokio::sync::oneshot::channel::<()>();
+    let tx_pred_cell = Arc::new(Mutex::new(Some(tx_pred)));
+    let watcher_pred = fs
+        .watch(
+            dir.url(""),
+            WatchOptions {
+                filter: Some(WatchFilter::Predicate(Arc::new(|rel, is_dir| {
+                    !(is_dir && rel == "ignored")
+                }))),
+            },
+        )
+        .unwrap();
+    let _unsub_pred = watcher_pred.on_change(move |url| {
+        let s = url.to_string();
+        let done = s.ends_with("/kept/sub/ok.txt");
+        seen_pred_cb.lock().unwrap().push(s);
+        if done {
+            if let Some(tx) = tx_pred_cell.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+        }
+    });
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    fs.file(dir.url("node_modules/pkg/index.js"))
+        .unwrap()
+        .write("excluded", WriteOptions::default())
+        .await
+        .unwrap();
+    fs.file(dir.url("ignored/sub/skip.txt"))
+        .unwrap()
+        .write("excluded", WriteOptions::default())
+        .await
+        .unwrap();
+    fs.file(dir.url("src/index.ts"))
+        .unwrap()
+        .write("kept", WriteOptions::default())
+        .await
+        .unwrap();
+    fs.file(dir.url("kept/sub/ok.txt"))
+        .unwrap()
+        .write("kept", WriteOptions::default())
+        .await
+        .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(3), rx_pat)
+        .await
+        .expect("timed out waiting for pattern watcher event")
+        .expect("pattern watcher channel");
+    tokio::time::timeout(Duration::from_secs(3), rx_pred)
+        .await
+        .expect("timed out waiting for predicate watcher event")
+        .expect("predicate watcher channel");
+
+    let pat_events = seen_pat.lock().unwrap().clone();
+    assert!(
+        pat_events.iter().any(|u| u.ends_with("/src/index.ts")),
+        "expected /src/index.ts in {pat_events:?}"
+    );
+    assert!(
+        !pat_events.iter().any(|u| u.contains("/node_modules")),
+        "unexpected node_modules event in {pat_events:?}"
+    );
+
+    let pred_events = seen_pred.lock().unwrap().clone();
+    assert!(
+        pred_events.iter().any(|u| u.ends_with("/kept/sub/ok.txt")),
+        "expected /kept/sub/ok.txt in {pred_events:?}"
+    );
+    assert!(
+        !pred_events.iter().any(|u| u.contains("/ignored")),
+        "unexpected ignored event in {pred_events:?}"
+    );
+
+    watcher_pat.dispose();
+    watcher_pred.dispose();
 }

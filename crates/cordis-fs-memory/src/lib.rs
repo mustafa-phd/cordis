@@ -14,7 +14,7 @@ use cordis_fs::{
     AccessMode, BoxFuture, ByteStream, Capabilities, ConditionalCapabilities, DirEntry,
     DirEntryStream, EntryType, FilterPredicate, FsError, FsErrorCode, FsProvider, FsResult,
     RangeCapability, ReadOptions, ReadResult, Stats, SupportedOps, TransferOptions, WatchDisposer,
-    Watcher, WriteResult,
+    WatchFilter, Watcher, WriteResult,
 };
 use futures_util::stream;
 use serde::{Deserialize, Serialize};
@@ -108,11 +108,16 @@ struct Location {
     directory: bool,
 }
 
+enum CompiledFilter {
+    Patterns(FilterPredicate),
+    Predicate(FilterPredicate),
+}
+
 struct Subscription {
     id: u64,
     watcher: Arc<Watcher>,
     location: Location,
-    keep: Option<FilterPredicate>,
+    keep: Option<CompiledFilter>,
 }
 
 struct MemoryState {
@@ -432,19 +437,26 @@ impl MemoryState {
             if sub.location.root != root || !starts_with(names, &sub.location.names) {
                 continue;
             }
-            if let Some(ref keep) = sub.keep {
+            if let Some(ref filter) = sub.keep {
                 let base = sub.location.names.len();
-                let mut kept = true;
-                for end in (base + 1)..=names.len() {
-                    let rel = names[base..end].join("/");
-                    let is_dir = end < names.len() || is_directory;
-                    if !keep(&rel, is_dir) {
-                        kept = false;
-                        break;
+                if base < names.len() {
+                    let rel = names[base..].join("/");
+                    let kept = match filter {
+                        CompiledFilter::Patterns(pred) => pred(&rel, is_directory),
+                        CompiledFilter::Predicate(pred) => {
+                            let mut ok = true;
+                            for (pos, _) in rel.match_indices('/') {
+                                if !pred(&rel[..pos], true) {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            ok && pred(&rel, is_directory)
+                        }
+                    };
+                    if !kept {
+                        continue;
                     }
-                }
-                if !kept {
-                    continue;
                 }
             }
             let url = cached_url.get_or_insert_with(|| {
@@ -1057,7 +1069,13 @@ impl FsProvider for MemoryFs {
     fn watch(&self, watcher: Arc<Watcher>) -> FsResult<WatchDisposer> {
         let location = locate(watcher.url())?;
         let keep = match watcher.options().filter.as_ref() {
-            Some(filter) => Some(create_filter(filter)?),
+            Some(filter) => {
+                let pred = create_filter(filter)?;
+                Some(match filter {
+                    WatchFilter::Patterns(_) => CompiledFilter::Patterns(pred),
+                    WatchFilter::Predicate(_) => CompiledFilter::Predicate(pred),
+                })
+            }
             None => None,
         };
         let sub_id = {
