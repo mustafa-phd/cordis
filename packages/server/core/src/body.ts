@@ -5,8 +5,10 @@ import type { StandardSchemaV1 } from '@standard-schema/spec'
 import { negotiateAccept, negotiateAcceptEncoding } from './accept.ts'
 import type { CompressionConfig } from './compression.ts'
 import { HttpError } from './error.ts'
+import { evaluateForwarded, type ForwardedEvalResult } from './forwarded.ts'
 
 const EMPTY_UINT8ARRAY = new Uint8Array(0)
+const EMPTY_IPS: readonly string[] = Object.freeze([])
 const utf8Decoder = new TextDecoder()
 const utf8Encoder = new TextEncoder()
 
@@ -275,6 +277,9 @@ export interface ServerRequestInit {
   body?: BodyInit | null
   bodyLimit?: number
   id?: string
+  remoteAddress?: string
+  encrypted?: boolean
+  trustProxyHandle?: number
 }
 
 // oxlint-disable-next-line typescript/no-unsafe-declaration-merging
@@ -310,6 +315,10 @@ export class Request {
 
   private _self: Request
   private _query?: URLSearchParams
+  private _remoteAddress?: string
+  private _encrypted: boolean
+  private _trustProxyHandle: number
+  private _forwarded?: ForwardedEvalResult
   private _bodyInit: BodyInit | null
   private _rawBody?: Readable
   private _webStream?: ReadableStream<Uint8Array>
@@ -328,8 +337,49 @@ export class Request {
     const qIndex = this.url.indexOf('?')
     this.path = qIndex === -1 ? this.url : this.url.slice(0, qIndex)
     this.headers = init.headers instanceof Headers ? init.headers : new Headers(init.headers)
+    this._remoteAddress = init.remoteAddress
+    this._encrypted = Boolean(init.encrypted)
+    this._trustProxyHandle = init.trustProxyHandle ?? 0
     this._bodyLimit = init.bodyLimit
     this._bodyInit = init.body ?? null
+  }
+
+  /** @internal */
+  _resolveForwarded(): ForwardedEvalResult {
+    const self = this._self
+    if (self._forwarded === undefined) {
+      self._forwarded = evaluateForwarded({
+        policyHandle: self._trustProxyHandle,
+        remoteAddress: self._remoteAddress,
+        encrypted: self._encrypted,
+        headers: self.headers,
+      })
+    }
+    return self._forwarded
+  }
+
+  /** Resolved client IP address, honoring `Server.Config.trustProxy` when enabled. */
+  get ip(): string {
+    return this._resolveForwarded().ip
+  }
+
+  /** Trusted proxy IP chain ordered from closest-to-server to client, or empty when `trustProxy` is `false`. */
+  get ips(): readonly string[] {
+    const self = this._self
+    if (self._trustProxyHandle === 0) return EMPTY_IPS
+    return this._resolveForwarded().ips
+  }
+
+  /** Resolved request protocol (`'http'` or `'https'`), honoring `Server.Config.trustProxy` when enabled. */
+  get protocol(): string {
+    const self = this._self
+    if (self._trustProxyHandle === 0) return self._encrypted ? 'https' : 'http'
+    return this._resolveForwarded().protocol
+  }
+
+  /** Resolved lowercase request hostname without port, honoring `Server.Config.trustProxy` when enabled. */
+  get hostname(): string {
+    return this._resolveForwarded().hostname
   }
 
   /** Parsed query parameters from the request URL. */
@@ -606,6 +656,14 @@ export class Request {
     if (result.issues) throw new ValidationError(result.issues, 'invalid request body')
     return result.value
   }
+}
+
+/**
+ * Resolves sanitized outbound `X-Forwarded-*` headers and client metadata for an incoming `Request`
+ * via the shared `cordis-forwarded` WASM evaluator (reusing any cached evaluation on the request).
+ */
+export function resolveOutboundForwarded(req: Request): ForwardedEvalResult {
+  return req._resolveForwarded()
 }
 
 // oxlint-disable-next-line typescript/no-unsafe-declaration-merging

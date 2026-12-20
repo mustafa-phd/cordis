@@ -5,6 +5,7 @@ import {
   getBlockedHeaders,
   HOP_BY_HOP_HEADERS,
   type Request,
+  resolveOutboundForwarded,
   HttpError as ServerHttpError,
 } from '@cordisjs/server'
 import z from 'schemastery'
@@ -17,6 +18,8 @@ namespace Proxy {
     isolateOrigin?: boolean
     /** Map each upstream request header name to the incoming header name to forward from. */
     requestHeaders?: Record<string, string>
+    /** Maximum time in milliseconds to wait for an upstream HTTP response or WebSocket handshake before returning 504 Gateway Timeout. */
+    timeout?: number
   }
 }
 
@@ -44,12 +47,24 @@ const Config: z<Proxy.Config> = z.object({
     .description(
       'Maps each upstream request header to its sole incoming source. Source headers are consumed. A missing source omits the upstream header. Names are case-insensitive. Headers reserved by the proxy cannot be mapped.',
     ),
+  timeout: z
+    .number()
+    .min(0)
+    .description(
+      'Maximum time in milliseconds to wait for an upstream HTTP response or WebSocket handshake before returning 504 Gateway Timeout.',
+    ),
 })
 
 const schemeRegExp = /^[a-z][a-z\d+.-]*:$/i
 
 // The upstream client supplies its own Host and handles the request body.
 const reservedRequestHeaders = new Set([...HOP_BY_HOP_HEADERS, 'host', 'expect'])
+const FORWARDED_REQUEST_HEADERS = new Set([
+  'forwarded',
+  'x-forwarded-for',
+  'x-forwarded-host',
+  'x-forwarded-proto',
+])
 const wsHandshakeHeaders = [
   ...reservedRequestHeaders,
   'sec-websocket-key',
@@ -78,6 +93,7 @@ function findServerHttpError(error: unknown): ServerHttpError | undefined {
 interface Policy {
   target: string
   isolateOrigin: boolean
+  timeout?: number
   contains: (url: URL) => boolean
   headerSources: ReadonlyMap<string, string>
   skipPassthrough: ReadonlySet<string>
@@ -89,7 +105,12 @@ interface Policy {
 // target are also compared with their encoded separators decoded, as an
 // upstream that decodes them before it normalizes the path would take
 // `..%2F` out of the target.
-function createPolicy({ target, isolateOrigin = false, requestHeaders }: Proxy.Config): Policy {
+function createPolicy({
+  target,
+  isolateOrigin = false,
+  requestHeaders,
+  timeout,
+}: Proxy.Config): Policy {
   let contains: (url: URL) => boolean
   if (target === '') {
     contains = () => true
@@ -123,7 +144,7 @@ function createPolicy({ target, isolateOrigin = false, requestHeaders }: Proxy.C
   const skipPassthrough = new Set([...headerSources.keys(), ...headerSources.values()])
   if (isolateOrigin) skipPassthrough.add('cookie')
 
-  return { target, isolateOrigin, contains, headerSources, skipPassthrough }
+  return { target, isolateOrigin, timeout, contains, headerSources, skipPassthrough }
 }
 
 /** Reverse-proxy HTTP and WebSocket requests from `std:server` to an upstream target. */
@@ -156,17 +177,34 @@ const Proxy = Component.define({
       if (policy.contains(url) && protocols.includes(url.protocol)) return url
     }
 
-    const bodyMethods = new Set(['POST', 'PUT', 'PATCH'])
+    const bodyMethods = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
 
     function forwardRequestHeaders(
-      incoming: Headers,
+      req: Request,
       policy: Policy,
       reserved: Iterable<string> = reservedRequestHeaders,
     ) {
+      const incoming = req.headers
       const blocked = getBlockedHeaders(incoming, reserved)
       const headers = new Headers()
       for (const [name, value] of incoming) {
-        if (!blocked.has(name) && !policy.skipPassthrough.has(name)) headers.append(name, value)
+        if (
+          !blocked.has(name) &&
+          !FORWARDED_REQUEST_HEADERS.has(name) &&
+          !policy.skipPassthrough.has(name)
+        ) {
+          headers.append(name, value)
+        }
+      }
+      const forwarded = resolveOutboundForwarded(req)
+      if (forwarded.outboundXForwardedFor && !policy.headerSources.has('x-forwarded-for')) {
+        headers.set('x-forwarded-for', forwarded.outboundXForwardedFor)
+      }
+      if (forwarded.outboundXForwardedHost && !policy.headerSources.has('x-forwarded-host')) {
+        headers.set('x-forwarded-host', forwarded.outboundXForwardedHost)
+      }
+      if (!policy.headerSources.has('x-forwarded-proto')) {
+        headers.set('x-forwarded-proto', forwarded.outboundXForwardedProto)
       }
       // Read all mappings from the original request so their order has no effect.
       for (const [name, source] of policy.headerSources) {
@@ -183,11 +221,16 @@ const Proxy = Component.define({
       if (!url) return new Response(null, { status: 400, statusText: 'Bad Request' })
       ctx.get('std:logger')?.debug('%s %s -> %s', req.method, req.url, url.href)
       let response: Response
+      const timeout =
+        typeof policy.timeout === 'number' && policy.timeout > 0 && Number.isFinite(policy.timeout)
+          ? policy.timeout
+          : undefined
       try {
         response = (await ctx.std.http(url.href, {
           method: req.method as any,
-          headers: forwardRequestHeaders(req.headers, policy),
+          headers: forwardRequestHeaders(req, policy),
           data: bodyMethods.has(req.method) ? req.body : undefined,
+          ...(timeout !== undefined ? { timeout } : {}),
           // a redirect is the upstream's answer, which the caller follows by itself
           redirect: 'manual',
         })) as unknown as Response
@@ -232,7 +275,7 @@ const Proxy = Component.define({
       wsUrl.protocol = wsUrl.protocol.replace(/^http/, 'ws')
       ctx.get('std:logger')?.debug('WS %s -> %s', req.url, wsUrl.href)
 
-      const headers = forwardRequestHeaders(req.headers, policy, wsHandshakeHeaders)
+      const headers = forwardRequestHeaders(req, policy, wsHandshakeHeaders)
       const upstream = ctx.std.http.ws(wsUrl.href, { headers })
       upstream.binaryType = 'arraybuffer'
 
@@ -241,8 +284,15 @@ const Proxy = Component.define({
       const sanitizeCode = (code: number) =>
         code === 1000 || (code >= 3000 && code < 5000) ? code : 1000
 
+      let timedOut = false
+      const wsTimeout =
+        typeof policy.timeout === 'number' && policy.timeout > 0 && Number.isFinite(policy.timeout)
+          ? policy.timeout
+          : undefined
+
       try {
         await new Promise<void>((resolve, reject) => {
+          let timer: ReturnType<typeof setTimeout> | undefined
           const onOpen = () => {
             cleanup()
             resolve()
@@ -256,9 +306,23 @@ const Proxy = Component.define({
             reject(new Error(`upstream closed before open (code ${e.code})`))
           }
           const cleanup = () => {
+            if (timer !== undefined) {
+              clearTimeout(timer)
+              timer = undefined
+            }
             upstream.removeEventListener('open', onOpen)
             upstream.removeEventListener('error', onError)
             upstream.removeEventListener('close', onClose)
+          }
+          if (wsTimeout !== undefined) {
+            timer = setTimeout(() => {
+              timedOut = true
+              cleanup()
+              try {
+                upstream.close()
+              } catch {}
+              reject(new Error(`upstream WebSocket handshake timed out after ${wsTimeout}ms`))
+            }, wsTimeout)
           }
           upstream.addEventListener('open', onOpen)
           upstream.addEventListener('error', onError)
@@ -266,6 +330,9 @@ const Proxy = Component.define({
         })
       } catch (error) {
         ctx.get('std:logger')?.warn(error)
+        if (timedOut) {
+          return new Response(null, { status: 504, statusText: 'Gateway Timeout' })
+        }
         return new Response(null, { status: 502, statusText: 'Bad Gateway' })
       }
 
