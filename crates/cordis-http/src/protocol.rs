@@ -1,9 +1,12 @@
 //! Local `file:` (via `cordis-fs`) and `data:` URL handlers registered as prepended `http/fetch` listeners.
 
+use std::sync::Arc;
+
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
 use bytes::Bytes;
-use cordis_fs::{Fs, FsErrorCode};
+use cordis_fs::{Fs, FsError, FsErrorCode};
+use futures_util::{stream, StreamExt};
 use percent_encoding::percent_decode_str;
 use url::Url;
 
@@ -122,26 +125,48 @@ pub async fn handle_file_url(
         }
     };
 
-    match file.bytes(None).await {
-        Ok(bytes) => {
-            let mut headers = HttpHeaders::new();
-            headers.set("content-type", guess_mime_type(url.path()));
-            Ok(HttpResponse::new(200, "OK", bytes)
-                .with_url(href)
-                .with_headers(headers))
+    let mut byte_stream = match file.stream(None) {
+        Ok(s) => s,
+        Err(err) => return map_fs_error(err, href),
+    };
+
+    // Poll the first chunk before returning 200 OK so lazy open errors (e.g. NotFound,
+    // PermissionDenied, IsADirectory) still map to the appropriate HTTP status code
+    // without buffering the whole file in memory.
+    let first_chunk = match byte_stream.next().await {
+        Some(Ok(chunk)) => Some(Bytes::from(chunk)),
+        Some(Err(err)) => return map_fs_error(err, href),
+        None => None,
+    };
+
+    let mut headers = HttpHeaders::new();
+    headers.set("content-type", guess_mime_type(url.path()));
+
+    let href_owned = href.to_owned();
+    let tail = byte_stream.map(move |item| {
+        item.map(Bytes::from)
+            .map_err(|err| HttpError::network("GET", &href_owned, Some(Arc::new(err))))
+    });
+
+    let response = match first_chunk {
+        Some(first) => {
+            let combined = stream::once(async move { Ok(first) }).chain(tail);
+            HttpResponse::streaming(200, "OK", headers, combined)
         }
-        Err(err) => match err.code {
-            FsErrorCode::NotFound => Ok(HttpResponse::empty(404, "Not Found").with_url(href)),
-            FsErrorCode::PermissionDenied | FsErrorCode::IsADirectory => {
-                Ok(HttpResponse::empty(403, "Forbidden").with_url(href))
-            }
-            FsErrorCode::InvalidPath => Ok(HttpResponse::empty(400, "Bad Request").with_url(href)),
-            _ => Err(HttpError::network(
-                "GET",
-                href,
-                Some(std::sync::Arc::new(err)),
-            )),
-        },
+        None => HttpResponse::streaming(200, "OK", headers, stream::empty()),
+    };
+
+    Ok(response.with_url(href))
+}
+
+fn map_fs_error(err: FsError, href: &str) -> Result<HttpResponse, HttpError> {
+    match err.code {
+        FsErrorCode::NotFound => Ok(HttpResponse::empty(404, "Not Found").with_url(href)),
+        FsErrorCode::PermissionDenied | FsErrorCode::IsADirectory => {
+            Ok(HttpResponse::empty(403, "Forbidden").with_url(href))
+        }
+        FsErrorCode::InvalidPath => Ok(HttpResponse::empty(400, "Bad Request").with_url(href)),
+        _ => Err(HttpError::network("GET", href, Some(Arc::new(err)))),
     }
 }
 

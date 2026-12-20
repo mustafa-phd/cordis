@@ -990,3 +990,207 @@ fn config_validation_and_postcard_round_trips() {
     let sse_back: ServerSentEvent = from_postcard_bytes(&sse_bytes).unwrap();
     assert_eq!(sse_back, sse);
 }
+
+#[test]
+fn request_body_encode_buffered_rejects_stream() {
+    let stream_body = RequestBody::stream(stream::iter([Ok(Bytes::from_static(b"hello"))]));
+    let err = stream_body.encode_buffered().unwrap_err();
+    assert!(
+        err.to_string().to_ascii_lowercase().contains("stream"),
+        "expected stream error message, got: {err}"
+    );
+}
+
+#[tokio::test]
+async fn direct_streaming_upload_delivers_first_chunk_before_stream_ends() {
+    let (first_chunk_seen_tx, first_chunk_seen_rx) = tokio::sync::oneshot::channel::<()>();
+    let first_chunk_seen_tx = Arc::new(std::sync::Mutex::new(Some(first_chunk_seen_tx)));
+    let received_body = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let body_srv = Arc::clone(&received_body);
+    let gate_srv = Arc::clone(&first_chunk_seen_tx);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let header_end = loop {
+            let n = sock.read(&mut tmp).await.unwrap();
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+        };
+        buf.drain(..header_end + 4);
+
+        let mut decoded = Vec::new();
+        loop {
+            while !buf.windows(2).any(|w| w == b"\r\n") {
+                let n = sock.read(&mut tmp).await.unwrap();
+                assert!(n > 0, "unexpected EOF before chunk size");
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            let line_end = buf.windows(2).position(|w| w == b"\r\n").unwrap();
+            let size_hex = String::from_utf8_lossy(&buf[..line_end]).trim().to_string();
+            buf.drain(..line_end + 2);
+            let chunk_len = usize::from_str_radix(&size_hex, 16).unwrap();
+            if chunk_len == 0 {
+                while !buf.windows(2).any(|w| w == b"\r\n") {
+                    let n = sock.read(&mut tmp).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                break;
+            }
+            while buf.len() < chunk_len + 2 {
+                let n = sock.read(&mut tmp).await.unwrap();
+                assert!(n > 0, "unexpected EOF in chunk data");
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            decoded.extend_from_slice(&buf[..chunk_len]);
+            buf.drain(..chunk_len + 2);
+
+            if let Some(tx) = gate_srv.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+        }
+
+        *body_srv.lock().unwrap() = decoded.clone();
+        let resp_body = format!("direct:{}", decoded.len());
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            resp_body.len(),
+            resp_body
+        );
+        let _ = sock.write_all(resp.as_bytes()).await;
+    });
+
+    let ctx = Context::new();
+    let http = Http::register(&ctx, HttpConfig::default()).unwrap();
+
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, HttpError>>(4);
+    tokio::spawn(async move {
+        tx.send(Ok(Bytes::from_static(b"first-direct-")))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), first_chunk_seen_rx)
+            .await
+            .expect("direct server must receive first chunk before stream finishes")
+            .unwrap();
+        tx.send(Ok(Bytes::from_static(b"second-direct")))
+            .await
+            .unwrap();
+    });
+    let body_stream = stream::unfold(
+        rx,
+        |mut r| async move { r.recv().await.map(|item| (item, r)) },
+    );
+
+    let res = http
+        .post(
+            &format!("http://127.0.0.1:{port}/stream-upload"),
+            RequestBody::stream(body_stream),
+            RequestConfig::default(),
+        )
+        .await
+        .unwrap()
+        .into_text()
+        .unwrap();
+    assert_eq!(res, "direct:26");
+    assert_eq!(
+        *received_body.lock().unwrap(),
+        b"first-direct-second-direct"
+    );
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn file_url_streams_incrementally_without_buffering_whole_file() {
+    use cordis_fs::{BoxFuture, Capabilities, FsProvider, ReadOptions, ReadResult, SupportedOps};
+
+    struct GatedStreamFs {
+        release_second: Arc<tokio::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>>,
+    }
+
+    impl FsProvider for GatedStreamFs {
+        fn capabilities(&self) -> Capabilities {
+            Capabilities::default()
+        }
+
+        fn supported_ops(&self) -> SupportedOps {
+            SupportedOps {
+                read: true,
+                ..SupportedOps::default()
+            }
+        }
+
+        fn read(
+            &self,
+            _url: url::Url,
+            _options: ReadOptions,
+        ) -> BoxFuture<'_, cordis_fs::FsResult<ReadResult>> {
+            let gate = Arc::clone(&self.release_second);
+            Box::pin(async move {
+                let rx = gate.lock().await.take();
+                let (tx, ch_rx) = tokio::sync::mpsc::channel::<cordis_fs::FsResult<Vec<u8>>>(2);
+                tokio::spawn(async move {
+                    let _ = tx.send(Ok(b"file-chunk-1-".to_vec())).await;
+                    if let Some(rx) = rx {
+                        let _ = rx.await;
+                    }
+                    let _ = tx.send(Ok(b"file-chunk-2".to_vec())).await;
+                });
+                let byte_stream = Box::pin(stream::unfold(ch_rx, |mut r| async move {
+                    r.recv().await.map(|item| (item, r))
+                }));
+                Ok(ReadResult {
+                    stream: byte_stream,
+                    version: None,
+                })
+            })
+        }
+    }
+
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let fs = Arc::new(Fs::new());
+    let provider = Arc::new(GatedStreamFs {
+        release_second: Arc::new(tokio::sync::Mutex::new(Some(release_rx))),
+    });
+    let _mount = fs.mount("file:", provider).unwrap();
+
+    let ctx = Context::new();
+    let transport = Arc::new(NtexHttpTransport::new());
+    let http = Http::register_with(&ctx, HttpConfig::default(), fs, transport).unwrap();
+
+    // `request()` must return 200 OK and yield chunk 1 BEFORE chunk 2 is released.
+    let resp = tokio::time::timeout(
+        Duration::from_secs(3),
+        http.request("file:///streamed.txt", RequestConfig::default()),
+    )
+    .await
+    .expect("file: URL response must resolve before whole file is read")
+    .unwrap();
+    assert_eq!(resp.status, 200);
+
+    let mut body = resp.stream();
+    let c1 = tokio::time::timeout(Duration::from_secs(3), body.next())
+        .await
+        .expect("first file chunk must arrive before second chunk is released")
+        .unwrap()
+        .unwrap();
+    assert_eq!(&c1[..], b"file-chunk-1-");
+
+    let _ = release_tx.send(());
+
+    let c2 = tokio::time::timeout(Duration::from_secs(3), body.next())
+        .await
+        .expect("second file chunk must arrive after release")
+        .unwrap()
+        .unwrap();
+    assert_eq!(&c2[..], b"file-chunk-2");
+    assert!(body.next().await.is_none());
+}

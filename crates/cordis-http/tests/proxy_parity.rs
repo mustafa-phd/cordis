@@ -6,16 +6,19 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use bytes::Bytes;
 use cordis_core::Context;
 use cordis_http::{
     bypass_proxy, negotiate_http_connect, negotiate_socks4, open_http_connect_stream,
     open_socks_stream, proxy_cache_key, AbortController, HeaderPatch, Http, HttpConfig,
-    HttpProxyScope, LruProxyPool, ProxyDescriptor, RequestConfig, SocksDnsMode,
+    HttpProxyScope, LruProxyPool, ProxyDescriptor, RequestBody, RequestConfig, SocksDnsMode,
     SocksProxyDescriptor, SocksVersion, PROXY_DISPATCHER_CACHE_LIMIT,
 };
+use futures_util::stream::StreamExt;
 use percent_encoding::percent_decode_str;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{oneshot, Barrier};
 use url::Url;
 
 #[test]
@@ -794,9 +797,13 @@ async fn http_forward_proxy_rejects_oversized_content_length_and_chunked_sizes_w
         )
         .unwrap();
 
-        let res = http
-            .request("http://example.invalid/test", RequestConfig::default())
-            .await;
+        let res = async {
+            let resp = http
+                .request("http://example.invalid/test", RequestConfig::default())
+                .await?;
+            resp.bytes().await
+        }
+        .await;
         assert!(res.is_err(), "expected {label} to return Err(HttpError)");
         task.abort();
     }
@@ -849,9 +856,13 @@ async fn http_forward_proxy_rejects_oversized_close_delimited_body() {
     )
     .unwrap();
 
-    let res = http
-        .request("http://example.invalid/stream", RequestConfig::default())
-        .await;
+    let res = async {
+        let resp = http
+            .request("http://example.invalid/stream", RequestConfig::default())
+            .await?;
+        resp.bytes().await
+    }
+    .await;
     assert!(
         res.is_err(),
         "expected oversized close-delimited body to fail"
@@ -927,9 +938,13 @@ async fn http_forward_proxy_rejects_conflicting_content_length_oversized_headers
         )
         .unwrap();
 
-        let res = http
-            .request("http://example.invalid/check", RequestConfig::default())
-            .await;
+        let res = async {
+            let resp = http
+                .request("http://example.invalid/check", RequestConfig::default())
+                .await?;
+            resp.bytes().await
+        }
+        .await;
         assert!(res.is_err(), "expected {label} to return Err(HttpError)");
         task.abort();
     }
@@ -1215,4 +1230,558 @@ async fn socks4_and_socks4a_reject_embedded_nul_bytes_before_writing() {
     );
 
     proxy_task.abort();
+}
+
+#[tokio::test]
+async fn http_forward_proxy_streams_upload_chunks_incrementally_before_stream_ends() {
+    let (first_chunk_seen_tx, first_chunk_seen_rx) = oneshot::channel::<()>();
+    let first_chunk_seen_tx = Arc::new(std::sync::Mutex::new(Some(first_chunk_seen_tx)));
+    let received_headers = Arc::new(std::sync::Mutex::new(String::new()));
+    let received_body = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let hdr_srv = Arc::clone(&received_headers);
+    let body_srv = Arc::clone(&received_body);
+    let gate_srv = Arc::clone(&first_chunk_seen_tx);
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_port = proxy_listener.local_addr().unwrap().port();
+    let proxy_task = tokio::spawn(async move {
+        let (mut sock, _) = proxy_listener.accept().await.unwrap();
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let header_end = loop {
+            let n = sock.read(&mut tmp).await.unwrap();
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+        *hdr_srv.lock().unwrap() = head;
+        buf.drain(..header_end + 4);
+
+        // Incrementally decode HTTP/1.1 chunked upload and signal after receiving the first chunk.
+        let mut decoded = Vec::new();
+        loop {
+            while !buf.windows(2).any(|w| w == b"\r\n") {
+                let n = sock.read(&mut tmp).await.unwrap();
+                assert!(n > 0, "unexpected EOF before chunk size");
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            let line_end = buf.windows(2).position(|w| w == b"\r\n").unwrap();
+            let size_hex = String::from_utf8_lossy(&buf[..line_end]).trim().to_string();
+            buf.drain(..line_end + 2);
+            let chunk_len = usize::from_str_radix(&size_hex, 16).unwrap();
+            if chunk_len == 0 {
+                while !buf.windows(2).any(|w| w == b"\r\n") {
+                    let n = sock.read(&mut tmp).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                break;
+            }
+            while buf.len() < chunk_len + 2 {
+                let n = sock.read(&mut tmp).await.unwrap();
+                assert!(n > 0, "unexpected EOF in chunk data");
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            decoded.extend_from_slice(&buf[..chunk_len]);
+            assert_eq!(&buf[chunk_len..chunk_len + 2], b"\r\n");
+            buf.drain(..chunk_len + 2);
+
+            if let Some(tx) = gate_srv.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+        }
+
+        *body_srv.lock().unwrap() = decoded.clone();
+        let resp_body = format!("uploaded:{}", decoded.len());
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            resp_body.len(),
+            resp_body
+        );
+        let _ = sock.write_all(resp.as_bytes()).await;
+    });
+
+    let ctx = Context::new();
+    let http = Http::register(
+        &ctx,
+        HttpConfig {
+            proxy_agent: Some(format!("http://127.0.0.1:{proxy_port}")),
+            ..HttpConfig::default()
+        },
+    )
+    .unwrap();
+
+    // Producer yields chunk 1 immediately, then waits until the proxy confirms receipt of chunk 1
+    // before yielding chunk 2. If the client buffered the stream, this would deadlock/time out.
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, cordis_http::HttpError>>(4);
+    tokio::spawn(async move {
+        tx.send(Ok(Bytes::from_static(b"chunk-one-")))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), first_chunk_seen_rx)
+            .await
+            .expect("proxy must receive first chunk before stream finishes")
+            .unwrap();
+        tx.send(Ok(Bytes::from_static(b"chunk-two"))).await.unwrap();
+    });
+    let body_stream =
+        futures_util::stream::unfold(
+            rx,
+            |mut r| async move { r.recv().await.map(|item| (item, r)) },
+        );
+
+    let text = http
+        .post(
+            "http://example.invalid/upload",
+            RequestBody::stream(body_stream),
+            RequestConfig::default(),
+        )
+        .await
+        .unwrap()
+        .into_text()
+        .unwrap();
+    assert_eq!(text, "uploaded:19");
+    assert_eq!(*received_body.lock().unwrap(), b"chunk-one-chunk-two");
+    let hdr = received_headers.lock().unwrap();
+    assert!(
+        hdr.to_ascii_lowercase()
+            .contains("transfer-encoding: chunked"),
+        "expected chunked transfer encoding, got:\n{hdr}"
+    );
+
+    proxy_task.abort();
+}
+
+#[tokio::test]
+async fn http_forward_proxy_pools_16_concurrent_keep_alive_sockets_across_waves() {
+    const WAVE_SIZE: usize = 16;
+    let conn_count = Arc::new(AtomicUsize::new(0));
+    let conn_srv = Arc::clone(&conn_count);
+    let wave1_barrier = Arc::new(Barrier::new(WAVE_SIZE));
+    let barrier_srv = Arc::clone(&wave1_barrier);
+    let req_counter = Arc::new(AtomicUsize::new(0));
+    let req_srv = Arc::clone(&req_counter);
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_port = proxy_listener.local_addr().unwrap().port();
+    let proxy_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = proxy_listener.accept().await else {
+                break;
+            };
+            conn_srv.fetch_add(1, Ordering::SeqCst);
+            let barrier_srv = Arc::clone(&barrier_srv);
+            let req_srv = Arc::clone(&req_srv);
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                loop {
+                    let header_end = loop {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos;
+                        }
+                        match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                        }
+                    };
+                    buf.drain(..header_end + 4);
+                    let req_idx = req_srv.fetch_add(1, Ordering::SeqCst);
+                    if req_idx < WAVE_SIZE {
+                        // Hold all 16 wave-1 requests open simultaneously so 16 sockets are created.
+                        barrier_srv.wait().await;
+                    }
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok";
+                    if sock.write_all(resp.as_bytes()).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+
+    let ctx = Context::new();
+    let http = Http::register(
+        &ctx,
+        HttpConfig {
+            proxy_agent: Some(format!("http://127.0.0.1:{proxy_port}")),
+            ..HttpConfig::default()
+        },
+    )
+    .unwrap();
+
+    // Wave 1: 16 concurrent requests open 16 keep-alive connections and return them to the pool.
+    let mut wave1 = Vec::with_capacity(WAVE_SIZE);
+    for i in 0..WAVE_SIZE {
+        let h = http.clone();
+        wave1.push(tokio::spawn(async move {
+            h.get(
+                &format!("http://example.invalid/w1/{i}"),
+                RequestConfig::default(),
+            )
+            .await
+            .unwrap()
+            .into_text()
+            .unwrap()
+        }));
+    }
+    for task in wave1 {
+        assert_eq!(task.await.unwrap(), "ok");
+    }
+    let conns_after_wave1 = conn_count.load(Ordering::SeqCst);
+    assert_eq!(conns_after_wave1, WAVE_SIZE);
+
+    // Wave 2: 16 concurrent requests must reuse all 16 pooled keep-alive sockets (0 new TCP connects).
+    let mut wave2 = Vec::with_capacity(WAVE_SIZE);
+    for i in 0..WAVE_SIZE {
+        let h = http.clone();
+        wave2.push(tokio::spawn(async move {
+            h.get(
+                &format!("http://example.invalid/w2/{i}"),
+                RequestConfig::default(),
+            )
+            .await
+            .unwrap()
+            .into_text()
+            .unwrap()
+        }));
+    }
+    for task in wave2 {
+        assert_eq!(task.await.unwrap(), "ok");
+    }
+    assert_eq!(
+        conn_count.load(Ordering::SeqCst),
+        conns_after_wave1,
+        "wave 2 of 16 concurrent requests must open zero new TCP connections"
+    );
+
+    proxy_task.abort();
+}
+
+#[tokio::test]
+async fn http_forward_proxy_streams_sse_incrementally_before_server_closes() {
+    let (release_second_tx, release_second_rx) = oneshot::channel::<()>();
+    let release_second_rx = Arc::new(tokio::sync::Mutex::new(Some(release_second_rx)));
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_port = proxy_listener.local_addr().unwrap().port();
+    let proxy_task = tokio::spawn(async move {
+        let (mut sock, _) = proxy_listener.accept().await.unwrap();
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        loop {
+            let n = sock.read(&mut tmp).await.unwrap();
+            buf.extend_from_slice(&tmp[..n]);
+            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+
+        // Send response headers + first SSE chunk, then wait until the client confirms receipt.
+        let head_and_chunk1 = concat!(
+            "HTTP/1.1 200 OK\r\n",
+            "Content-Type: text/event-stream\r\n",
+            "Transfer-Encoding: chunked\r\n",
+            "Connection: keep-alive\r\n\r\n",
+            "d\r\ndata: first\n\n\r\n"
+        );
+        sock.write_all(head_and_chunk1.as_bytes()).await.unwrap();
+        sock.flush().await.unwrap();
+
+        if let Some(rx) = release_second_rx.lock().await.take() {
+            let _ = rx.await;
+        }
+
+        let chunk2_and_end = "e\r\ndata: second\n\n\r\n0\r\n\r\n";
+        let _ = sock.write_all(chunk2_and_end.as_bytes()).await;
+        let _ = sock.flush().await;
+    });
+
+    let ctx = Context::new();
+    let http = Http::register(
+        &ctx,
+        HttpConfig {
+            proxy_agent: Some(format!("http://127.0.0.1:{proxy_port}")),
+            ..HttpConfig::default()
+        },
+    )
+    .unwrap();
+
+    // Headers must resolve immediately before the server sends the second chunk or closes.
+    let resp = tokio::time::timeout(
+        Duration::from_secs(3),
+        http.request("http://example.invalid/events", RequestConfig::default()),
+    )
+    .await
+    .expect("proxied SSE headers must resolve before body completes")
+    .unwrap();
+    assert_eq!(resp.status, 200);
+
+    let mut events = resp.event_stream();
+    let first = tokio::time::timeout(Duration::from_secs(3), events.next())
+        .await
+        .expect("first SSE event must arrive before server sends second chunk")
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.data, "first");
+
+    // Now let the server emit the second SSE chunk and terminate the stream.
+    let _ = release_second_tx.send(());
+
+    let second = tokio::time::timeout(Duration::from_secs(3), events.next())
+        .await
+        .expect("second SSE event must arrive")
+        .unwrap()
+        .unwrap();
+    assert_eq!(second.data, "second");
+    assert!(events.next().await.is_none());
+
+    proxy_task.abort();
+}
+
+#[tokio::test]
+async fn http_forward_proxy_abort_and_early_drop_close_dirty_socket_without_pooling() {
+    let conn_count = Arc::new(AtomicUsize::new(0));
+    let conn_srv = Arc::clone(&conn_count);
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_port = proxy_listener.local_addr().unwrap().port();
+    let proxy_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = proxy_listener.accept().await else {
+                break;
+            };
+            let idx = conn_srv.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                loop {
+                    let n = match sock.read(&mut tmp).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => n,
+                    };
+                    buf.extend_from_slice(&tmp[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                if idx < 2 {
+                    // Send headers + 1 chunk, then stall indefinitely (mid-stream).
+                    let partial = concat!(
+                        "HTTP/1.1 200 OK\r\n",
+                        "Content-Type: text/plain\r\n",
+                        "Transfer-Encoding: chunked\r\n",
+                        "Connection: keep-alive\r\n\r\n",
+                        "5\r\nhello\r\n"
+                    );
+                    let _ = sock.write_all(partial.as_bytes()).await;
+                    let _ = sock.flush().await;
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                } else {
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\nConnection: close\r\n\r\nclean";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            });
+        }
+    });
+
+    let ctx = Context::new();
+    let http = Http::register(
+        &ctx,
+        HttpConfig {
+            proxy_agent: Some(format!("http://127.0.0.1:{proxy_port}")),
+            ..HttpConfig::default()
+        },
+    )
+    .unwrap();
+
+    // Case 1: Abort mid-stream with no timeout configured (timeout_ms = None).
+    let ctrl = AbortController::new();
+    let resp1 = http
+        .request(
+            "http://example.invalid/stall-abort",
+            RequestConfig::default().signal(ctrl.signal()),
+        )
+        .await
+        .unwrap();
+    let mut stream1 = resp1.stream();
+    let c1 = stream1.next().await.unwrap().unwrap();
+    assert_eq!(&c1[..], b"hello");
+
+    let ctrl_bg = ctrl.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        ctrl_bg.abort("stream aborted");
+    });
+    let err1 = tokio::time::timeout(Duration::from_secs(2), stream1.next())
+        .await
+        .expect("abort must unblock stalled proxied body read promptly")
+        .unwrap()
+        .unwrap_err();
+    assert!(err1.to_string().contains("stream aborted"));
+
+    // Case 2: Drop consumer stream mid-response -> socket must be closed, not pooled.
+    let resp2 = http
+        .request(
+            "http://example.invalid/early-drop",
+            RequestConfig::default().timeout(10_000),
+        )
+        .await
+        .unwrap();
+    {
+        let mut stream2 = resp2.stream();
+        let c2 = stream2.next().await.unwrap().unwrap();
+        assert_eq!(&c2[..], b"hello");
+        // Drop `stream2` before reading the rest of the chunked response.
+    }
+
+    // Subsequent request must open a fresh connection (idx == 2), not reuse dirty sockets.
+    let ok = http
+        .get("http://example.invalid/clean", RequestConfig::default())
+        .await
+        .unwrap()
+        .into_text()
+        .unwrap();
+    assert_eq!(ok, "clean");
+    assert_eq!(conn_count.load(Ordering::SeqCst), 3);
+
+    proxy_task.abort();
+}
+
+#[tokio::test]
+async fn redirect_re_evaluates_no_proxy_on_every_hop() {
+    let proxy_seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let proxy_seen_srv = Arc::clone(&proxy_seen);
+    let direct_seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let direct_seen_srv = Arc::clone(&direct_seen);
+
+    // Direct origin server (listed in `no_proxy`).
+    let direct_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let direct_port = direct_listener.local_addr().unwrap().port();
+    let direct_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = direct_listener.accept().await else {
+                break;
+            };
+            let direct_seen_srv = Arc::clone(&direct_seen_srv);
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let header_end = loop {
+                    match sock.read(&mut tmp).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => {
+                            buf.extend_from_slice(&tmp[..n]);
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break pos;
+                            }
+                        }
+                    }
+                };
+                let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                let req_line = head.split("\r\n").next().unwrap_or("").to_string();
+                direct_seen_srv.lock().unwrap().push(req_line.clone());
+
+                let resp = if req_line.contains("/to-external") {
+                    "HTTP/1.1 302 Found\r\nLocation: http://external.invalid/final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 13\r\nConnection: close\r\n\r\ndirect-target"
+                        .to_string()
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    // Forward proxy server (handles non-bypassed hosts).
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_port = proxy_listener.local_addr().unwrap().port();
+    let proxy_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = proxy_listener.accept().await else {
+                break;
+            };
+            let proxy_seen_srv = Arc::clone(&proxy_seen_srv);
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let header_end = loop {
+                    match sock.read(&mut tmp).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => {
+                            buf.extend_from_slice(&tmp[..n]);
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break pos;
+                            }
+                        }
+                    }
+                };
+                let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                let req_line = head.split("\r\n").next().unwrap_or("").to_string();
+                proxy_seen_srv.lock().unwrap().push(req_line.clone());
+
+                let resp = if req_line.contains("/to-internal") {
+                    format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{direct_port}/internal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 14\r\nConnection: close\r\n\r\nproxied-target"
+                        .to_string()
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let ctx = Context::new();
+    let http = Http::register(
+        &ctx,
+        HttpConfig {
+            proxy_agent: Some(format!("http://127.0.0.1:{proxy_port}")),
+            no_proxy: Some(vec![format!("127.0.0.1:{direct_port}")]),
+            ..HttpConfig::default()
+        },
+    )
+    .unwrap();
+
+    // 1. Proxied request redirecting to a `no_proxy` host must bypass the proxy on hop 2.
+    let res1 = http
+        .get(
+            "http://external.invalid/to-internal",
+            RequestConfig::default(),
+        )
+        .await
+        .unwrap()
+        .into_text()
+        .unwrap();
+    assert_eq!(res1, "direct-target");
+
+    // 2. Direct (`no_proxy`) request redirecting to a non-bypassed host must use the proxy on hop 2.
+    let res2 = http
+        .get(
+            &format!("http://127.0.0.1:{direct_port}/to-external"),
+            RequestConfig::default(),
+        )
+        .await
+        .unwrap()
+        .into_text()
+        .unwrap();
+    assert_eq!(res2, "proxied-target");
+
+    let p_log = proxy_seen.lock().unwrap();
+    assert_eq!(p_log.len(), 2);
+    assert!(p_log[0].contains("http://external.invalid/to-internal"));
+    assert!(p_log[1].contains("http://external.invalid/final"));
+
+    let d_log = direct_seen.lock().unwrap();
+    assert_eq!(d_log.len(), 2);
+    assert!(d_log[0].contains("/internal"));
+    assert!(d_log[1].contains("/to-external"));
+
+    proxy_task.abort();
+    direct_task.abort();
 }

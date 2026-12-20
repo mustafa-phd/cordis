@@ -19,7 +19,7 @@ use crate::body::{DecodedValue, HttpRequestMeta, HttpResponse, RequestBody};
 use crate::config::{
     bypass_proxy, default_validate_status, merge_headers, normalize_method, resolve_url,
     sanitize_parsed_url, HttpConfig, HttpIntercept, HttpProxyScope, ProxyDescriptor, ProxyResolver,
-    RequestConfig, ResponseType,
+    RedirectMode, RequestConfig, ResponseType,
 };
 use crate::error::{HttpError, HttpErrorCode};
 use crate::events::{
@@ -412,8 +412,9 @@ impl Http {
                 config: config.clone(),
             });
 
-            let transport = Arc::clone(&self.shared.transport);
+            let shared_for_inner = Arc::clone(&self.shared);
             let resolved_proxy_for_inner = resolved_proxy.clone();
+            let config_for_inner = config.clone();
             let payload_for_inner = Arc::clone(&payload);
 
             let events = self.ctx.events();
@@ -421,7 +422,7 @@ impl Http {
                 events.cascade_async::<HttpFetchEvent, _>(Arc::clone(&payload), move || {
                     Box::pin(async move {
                         let current_init = payload_for_inner.init();
-                        let scope = match (&resolved_proxy_for_inner, &current_init.proxy) {
+                        let initial_scope = match (&resolved_proxy_for_inner, &current_init.proxy) {
                             (Some((orig_proxy, orig_scope)), Some(cur_proxy))
                                 if orig_proxy == cur_proxy =>
                             {
@@ -429,9 +430,97 @@ impl Http {
                             }
                             _ => None,
                         };
-                        Ok(transport
-                            .fetch(payload_for_inner.url.clone(), current_init, scope)
-                            .await)
+
+                        if current_init.redirect != RedirectMode::Follow {
+                            return Ok(shared_for_inner
+                                .transport
+                                .fetch(payload_for_inner.url.clone(), current_init, initial_scope)
+                                .await);
+                        }
+
+                        // Drive RedirectMode::Follow here so every redirect hop re-evaluates
+                        // `no_proxy` / `resolve_proxy(&next_url, &config)` unless an `http/fetch`
+                        // listener explicitly overrode `init.proxy`.
+                        const MAX_REDIRECTS: usize = 20;
+                        let listener_overrode_proxy = current_init.proxy
+                            != resolved_proxy_for_inner.as_ref().map(|(p, _)| p.clone());
+                        let mut cur_url = payload_for_inner.url.clone();
+                        let mut cur_init = current_init;
+                        cur_init.redirect = RedirectMode::Manual;
+                        let mut cur_scope = initial_scope;
+                        let mut hops = 0usize;
+
+                        let result = loop {
+                            let response = match shared_for_inner
+                                .transport
+                                .fetch(cur_url.clone(), cur_init.clone(), cur_scope.clone())
+                                .await
+                            {
+                                Ok(resp) => resp,
+                                Err(err) => break Err(err),
+                            };
+
+                            let is_redirect =
+                                matches!(response.status, 301 | 302 | 303 | 307 | 308);
+                            let location = if is_redirect {
+                                response.headers.get("location").map(ToOwned::to_owned)
+                            } else {
+                                None
+                            };
+
+                            let Some(loc) = location else {
+                                break Ok(response);
+                            };
+
+                            response.cancel();
+                            if hops >= MAX_REDIRECTS {
+                                break Err(HttpError::network(
+                                    &cur_init.method,
+                                    cur_url.as_str(),
+                                    Some(Arc::new(std::io::Error::other("too many redirects"))),
+                                ));
+                            }
+                            let next_url = match cur_url.join(&loc) {
+                                Ok(u) => u,
+                                Err(e) => {
+                                    break Err(HttpError::network(
+                                        &cur_init.method,
+                                        cur_url.as_str(),
+                                        Some(Arc::new(std::io::Error::other(format!(
+                                            "invalid redirect location {loc}: {e}"
+                                        )))),
+                                    ));
+                                }
+                            };
+                            if next_url.origin() != cur_url.origin() {
+                                cur_init.headers.remove("authorization");
+                                cur_init.headers.remove("cookie");
+                                cur_init.headers.remove("proxy-authorization");
+                            }
+                            if response.status == 303
+                                || ((response.status == 301 || response.status == 302)
+                                    && cur_init.method == "POST")
+                            {
+                                cur_init.method = "GET".to_owned();
+                                cur_init.body = RequestBody::Empty;
+                                cur_init.headers.remove("content-length");
+                                cur_init.headers.remove("content-type");
+                                cur_init.headers.remove("transfer-encoding");
+                            }
+                            if !listener_overrode_proxy {
+                                match shared_for_inner.resolve_proxy(&next_url, &config_for_inner) {
+                                    Ok(next_resolved) => {
+                                        cur_init.proxy =
+                                            next_resolved.as_ref().map(|(p, _)| p.clone());
+                                        cur_scope = next_resolved.map(|(_, s)| s);
+                                    }
+                                    Err(err) => break Err(err),
+                                }
+                            }
+                            cur_url = next_url;
+                            hops += 1;
+                        };
+                        Ok(result)
                     })
                 });
 
@@ -783,31 +872,76 @@ where
     F: std::future::Future<Output = Result<Result<HttpResponse, HttpError>, CoreError>>,
 {
     #[cfg(not(target_arch = "wasm32"))]
-    let raw = if let Some(ms) = timeout_ms {
-        match tokio::time::timeout(std::time::Duration::from_millis(ms), fut).await {
-            Ok(res) => res,
-            Err(_) => {
-                if let Some(ctrl) = attempt_ctrl {
-                    ctrl.abort(format!("{method} {display_url} timed out after {ms}ms"));
-                }
-                if let Some(sig) = caller_signal {
-                    if sig.is_aborted() {
-                        return Err(HttpError::aborted(
-                            sig.reason().unwrap_or_else(|| "aborted".to_owned()),
-                        ));
+    let raw = match (timeout_ms, caller_signal) {
+        (Some(ms), Some(sig)) => {
+            tokio::select! {
+                timed = tokio::time::timeout(std::time::Duration::from_millis(ms), fut) => {
+                    match timed {
+                        Ok(res) => res,
+                        Err(_) => {
+                            if let Some(ctrl) = attempt_ctrl {
+                                ctrl.abort(format!("{method} {display_url} timed out after {ms}ms"));
+                            }
+                            if sig.is_aborted() {
+                                return Err(HttpError::aborted(
+                                    sig.reason().unwrap_or_else(|| "aborted".to_owned()),
+                                ));
+                            }
+                            return Err(HttpError::timeout(method, display_url, ms));
+                        }
                     }
                 }
-                return Err(HttpError::timeout(method, display_url, ms));
+                reason = sig.cancelled() => {
+                    if let Some(ctrl) = attempt_ctrl {
+                        ctrl.abort(reason.clone());
+                    }
+                    return Err(HttpError::aborted(reason));
+                }
             }
         }
-    } else {
-        fut.await
+        (Some(ms), None) => {
+            match tokio::time::timeout(std::time::Duration::from_millis(ms), fut).await {
+                Ok(res) => res,
+                Err(_) => {
+                    if let Some(ctrl) = attempt_ctrl {
+                        ctrl.abort(format!("{method} {display_url} timed out after {ms}ms"));
+                    }
+                    return Err(HttpError::timeout(method, display_url, ms));
+                }
+            }
+        }
+        (None, Some(sig)) => {
+            tokio::select! {
+                res = fut => res,
+                reason = sig.cancelled() => {
+                    if let Some(ctrl) = attempt_ctrl {
+                        ctrl.abort(reason.clone());
+                    }
+                    return Err(HttpError::aborted(reason));
+                }
+            }
+        }
+        (None, None) => fut.await,
     };
 
     #[cfg(target_arch = "wasm32")]
     let raw = {
-        let _ = (timeout_ms, attempt_ctrl);
-        fut.await
+        let _ = timeout_ms;
+        if let Some(sig) = caller_signal {
+            let fut = std::pin::pin!(fut);
+            let cancel = sig.cancelled();
+            match futures_util::future::select(fut, cancel).await {
+                futures_util::future::Either::Left((res, _)) => res,
+                futures_util::future::Either::Right((reason, _)) => {
+                    if let Some(ctrl) = attempt_ctrl {
+                        ctrl.abort(reason.clone());
+                    }
+                    return Err(HttpError::aborted(reason));
+                }
+            }
+        } else {
+            fut.await
+        }
     };
 
     match raw {
