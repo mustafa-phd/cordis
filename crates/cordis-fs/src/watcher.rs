@@ -1,5 +1,6 @@
 use std::sync::{Arc, Mutex};
 
+use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::error::FsError;
@@ -11,10 +12,38 @@ use crate::write::is_temporary_file;
 pub struct WatchOptions {
     /// Decides which entries below a watched directory are kept.
     pub filter: Option<WatchFilter>,
+    /// Optional per-path debounce window in milliseconds.
+    ///
+    /// When `None`, events are emitted immediately without coalescing.
+    pub debounce_ms: Option<u64>,
+}
+
+/// Kind of filesystem change reported by a [`Watcher`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum WatchEventKind {
+    /// Entry was created.
+    Create,
+    /// Entry content or metadata was modified.
+    Modify,
+    /// Entry was removed.
+    Remove,
+    /// Generic or platform-unspecified change.
+    Any,
+}
+
+/// Typed filesystem watch event carrying the affected [`Url`] and [`WatchEventKind`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct WatchEvent {
+    /// Affected entry URL.
+    pub url: Url,
+    /// Kind of filesystem change.
+    pub kind: WatchEventKind,
 }
 
 /// Callback invoked when a watched file changes.
 pub type ChangeListener = Arc<dyn Fn(Url) + Send + Sync>;
+/// Callback invoked with a typed [`WatchEvent`] when a watched entry changes.
+pub type EventListener = Arc<dyn Fn(WatchEvent) + Send + Sync>;
 /// Callback invoked when the initial watch scan completes.
 pub type ReadyListener = Arc<dyn Fn() + Send + Sync>;
 /// Callback invoked when the watch encounters an error.
@@ -25,6 +54,7 @@ pub type WatchDisposer = Box<dyn FnOnce() + Send + Sync>;
 struct WatcherState {
     next_id: u64,
     change_hooks: Vec<(u64, ChangeListener)>,
+    event_hooks: Vec<(u64, EventListener)>,
     ready_hooks: Vec<(u64, ReadyListener)>,
     error_hooks: Vec<(u64, ErrorListener)>,
     ready: bool,
@@ -34,10 +64,10 @@ struct WatcherState {
 
 /// A watch on a location.
 ///
-/// The mounted provider reports events through [`Watcher::emit_change`],
-/// [`Watcher::emit_ready`], and [`Watcher::emit_error`]. Temporary files of
-/// atomic writes (`.cordis-<12 hex>.tmp`) below the watched location are
-/// automatically filtered out.
+/// The mounted provider reports events through [`Watcher::emit_event`],
+/// [`Watcher::emit_change`], [`Watcher::emit_ready`], and [`Watcher::emit_error`].
+/// Temporary files of atomic writes (`.cordis-<12 hex>.tmp`) below the watched
+/// location are automatically filtered out.
 pub struct Watcher {
     url: Url,
     options: WatchOptions,
@@ -53,6 +83,7 @@ impl Watcher {
             state: Mutex::new(WatcherState {
                 next_id: 1,
                 change_hooks: Vec::new(),
+                event_hooks: Vec::new(),
                 ready_hooks: Vec::new(),
                 error_hooks: Vec::new(),
                 ready: false,
@@ -107,6 +138,25 @@ impl Watcher {
         })
     }
 
+    /// Subscribe to typed [`WatchEvent`] notifications. Returns an unsubscribe closure.
+    pub fn on_event(
+        self: &Arc<Self>,
+        listener: impl Fn(WatchEvent) + Send + Sync + 'static,
+    ) -> Box<dyn FnOnce() + Send> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let id = state.next_id;
+        state.next_id += 1;
+        state.event_hooks.push((id, Arc::new(listener)));
+        drop(state);
+        let weak = Arc::downgrade(self);
+        Box::new(move || {
+            if let Some(watcher) = weak.upgrade() {
+                let mut state = watcher.state.lock().unwrap_or_else(|e| e.into_inner());
+                state.event_hooks.retain(|(hook_id, _)| *hook_id != id);
+            }
+        })
+    }
+
     /// Subscribe to the `ready` event. If the watcher is already ready and not closed,
     /// invokes `listener` immediately.
     pub fn on_ready(
@@ -153,25 +203,43 @@ impl Watcher {
         })
     }
 
-    /// Emit a `change` event for `url`.
-    pub fn emit_change(&self, url: Url) {
-        if self.is_temporary(&url) {
+    /// Emit a typed [`WatchEvent`], notifying both `on_event` and legacy `on_change` listeners.
+    pub fn emit_event(&self, event: WatchEvent) {
+        if self.is_temporary(&event.url) {
             return;
         }
-        let listeners: Vec<ChangeListener> = {
+        let (event_listeners, change_listeners): (Vec<EventListener>, Vec<ChangeListener>) = {
             let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.closed {
                 return;
             }
-            state
-                .change_hooks
-                .iter()
-                .map(|(_, cb)| Arc::clone(cb))
-                .collect()
+            (
+                state
+                    .event_hooks
+                    .iter()
+                    .map(|(_, cb)| Arc::clone(cb))
+                    .collect(),
+                state
+                    .change_hooks
+                    .iter()
+                    .map(|(_, cb)| Arc::clone(cb))
+                    .collect(),
+            )
         };
-        for listener in listeners {
-            listener(url.clone());
+        for listener in event_listeners {
+            listener(event.clone());
         }
+        for listener in change_listeners {
+            listener(event.url.clone());
+        }
+    }
+
+    /// Emit a `change` event for `url`.
+    pub fn emit_change(&self, url: Url) {
+        self.emit_event(WatchEvent {
+            url,
+            kind: WatchEventKind::Any,
+        });
     }
 
     /// Emit the `ready` event. Only the first `ready` is dispatched.
@@ -242,5 +310,71 @@ impl Watcher {
 impl Drop for Watcher {
     fn drop(&mut self) {
         self.dispose();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn watch_options_default_has_no_debounce_or_filter() {
+        let opts = WatchOptions::default();
+        assert!(opts.filter.is_none());
+        assert!(opts.debounce_ms.is_none());
+    }
+
+    #[test]
+    fn emit_event_notifies_both_event_and_change_listeners_and_filters_tmp() {
+        let root = Url::parse("file:///workspace/").unwrap();
+        let watcher = Arc::new(Watcher::new(root, WatchOptions::default()));
+
+        let events = Arc::new(Mutex::new(Vec::<WatchEvent>::new()));
+        let changes = Arc::new(Mutex::new(Vec::<Url>::new()));
+
+        let ev_cb = Arc::clone(&events);
+        let unsub_ev = watcher.on_event(move |ev| ev_cb.lock().unwrap().push(ev));
+        let ch_cb = Arc::clone(&changes);
+        let _unsub_ch = watcher.on_change(move |url| ch_cb.lock().unwrap().push(url));
+
+        let file_url = Url::parse("file:///workspace/a.txt").unwrap();
+        watcher.emit_event(WatchEvent {
+            url: file_url.clone(),
+            kind: WatchEventKind::Remove,
+        });
+
+        // Temporary atomic write files are filtered out
+        let tmp_url = Url::parse("file:///workspace/.cordis-0123456789ab.tmp").unwrap();
+        watcher.emit_event(WatchEvent {
+            url: tmp_url,
+            kind: WatchEventKind::Create,
+        });
+
+        assert_eq!(
+            events.lock().unwrap().as_slice(),
+            &[WatchEvent {
+                url: file_url.clone(),
+                kind: WatchEventKind::Remove,
+            }]
+        );
+        assert_eq!(
+            changes.lock().unwrap().as_slice(),
+            std::slice::from_ref(&file_url)
+        );
+
+        // Unsubscribing on_event stops typed events while on_change stays active
+        unsub_ev();
+        let file2 = Url::parse("file:///workspace/b.txt").unwrap();
+        watcher.emit_change(file2.clone());
+        assert_eq!(events.lock().unwrap().len(), 1);
+        assert_eq!(changes.lock().unwrap().as_slice(), &[file_url, file2]);
+
+        // After dispose, no further events are delivered
+        watcher.dispose();
+        watcher.emit_event(WatchEvent {
+            url: Url::parse("file:///workspace/c.txt").unwrap(),
+            kind: WatchEventKind::Create,
+        });
+        assert_eq!(changes.lock().unwrap().len(), 2);
     }
 }

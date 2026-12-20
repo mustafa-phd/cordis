@@ -239,6 +239,7 @@ async fn memory_watch_synchronous_notifications_and_glob_filter() {
                     "src/**/*.ts".to_owned(),
                     "!src/**/*.spec.ts".to_owned(),
                 ])),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -621,6 +622,7 @@ async fn memory_watch_trailing_negated_rule_and_custom_predicate_exclusions() {
                     "**".to_owned(),
                     "!node_modules".to_owned(),
                 ])),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -638,6 +640,7 @@ async fn memory_watch_trailing_negated_rule_and_custom_predicate_exclusions() {
                 filter: Some(WatchFilter::Predicate(Arc::new(|rel, is_dir| {
                     !(is_dir && rel == "ignored")
                 }))),
+                ..Default::default()
             },
         )
         .unwrap();
