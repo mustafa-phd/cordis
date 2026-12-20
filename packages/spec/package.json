@@ -20,7 +20,8 @@
     "directory": "packages/spec"
   },
   "files": [
-    "lib"
+    "lib",
+    "wasm"
   ],
   "type": "module",
   "sideEffects": false,

@@ -5,8 +5,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { format } from 'node:util'
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
-import { handleError } from '../src/error.ts'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { handleError, reportWarn } from '../src/error.ts'
 import { ModuleLoader } from '../src/runtime/index.ts'
 
 // eslint-disable-next-line no-control-regex
@@ -41,7 +41,11 @@ describe('handleError', () => {
     })
   })
 
-  it('renders code frames for esbuild BuildFailure errors', () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  it('renders code frames for esbuild BuildFailure errors with zero-based columns converted to one-based', () => {
     const file = join(dir, 'build-failure.ts')
     writeFileSync(file, ['const a = 1', 'const b = ;', 'export { a }'].join('\n'))
 
@@ -49,7 +53,7 @@ describe('handleError', () => {
       errors: [
         {
           text: 'Unexpected ";"',
-          location: { file, line: 2, column: 11 },
+          location: { file, line: 2, column: 10 },
         },
       ],
     })
@@ -58,6 +62,42 @@ describe('handleError', () => {
     expect(warnings[0]).toContain(`File: ${file}:2:11`)
     expect(warnings[0]).toContain('const b = ;')
     expect(warnings[0]).toContain('Unexpected ";"')
+  })
+
+  it('converts esbuild BuildFailure column 0 to one-based column 1', () => {
+    const file = join(dir, 'build-failure-col0.ts')
+    writeFileSync(file, ['const a = 1', ';broken', 'export { a }'].join('\n'))
+
+    handleError(ctx, {
+      errors: [
+        {
+          text: 'Unexpected ";"',
+          location: { file, line: 2, column: 0 },
+        },
+      ],
+    })
+
+    expect(warnings).toHaveLength(1)
+    expect(warnings[0]).toContain(`File: ${file}:2:1`)
+    expect(warnings[0]).toContain(';broken')
+    expect(warnings[0]).toContain('Unexpected ";"')
+  })
+
+  it('includes file, line, and converted one-based column when BuildFailure code frame cannot be rendered', () => {
+    const missingFile = join(dir, 'missing-build-failure.ts')
+
+    handleError(ctx, {
+      errors: [
+        {
+          text: 'Unexpected end of file',
+          location: { file: missingFile, line: 4, column: 0 },
+        },
+      ],
+    })
+
+    expect(warnings).toHaveLength(1)
+    expect(warnings[0]).toContain(`${missingFile}:4:1`)
+    expect(warnings[0]).toContain('Unexpected end of file')
   })
 
   it('renders code frames for Node.js SyntaxError from importing a malformed module', async () => {
@@ -162,5 +202,55 @@ describe('handleError', () => {
       'Error: internal error\n    at internal (node:internal/modules/esm/loader:10:5)'
     handleError(ctx, internal)
     expect(rawWarnings[2]).toBe(internal)
+  })
+
+  it('falls back to console.warn with [cordis:hmr] prefix when std:logger is absent', () => {
+    // oxlint-disable-next-line no-console
+    const consoleWarn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const bareCtx = new Context()
+    const missingFile = join(dir, 'absent-logger-missing.ts')
+
+    handleError(bareCtx, {
+      errors: [
+        {
+          text: 'Build failed',
+          location: { file: missingFile, line: 3, column: 0 },
+        },
+      ],
+    })
+    reportWarn(bareCtx, 'failed to reload component at %C', 'src/plugin.ts')
+
+    expect(consoleWarn).toHaveBeenCalledTimes(2)
+    expect(consoleWarn).toHaveBeenNthCalledWith(
+      1,
+      '[cordis:hmr]',
+      `${missingFile}:3:1: Build failed`,
+    )
+    expect(consoleWarn).toHaveBeenNthCalledWith(
+      2,
+      '[cordis:hmr]',
+      'failed to reload component at src/plugin.ts',
+    )
+  })
+
+  it('routes warnings through std:logger without duplicate console.warn when Logger is installed', () => {
+    // oxlint-disable-next-line no-console
+    const consoleWarn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const missingFile = join(dir, 'present-logger-missing.ts')
+
+    handleError(ctx, {
+      errors: [
+        {
+          text: 'Build failed',
+          location: { file: missingFile, line: 2, column: 0 },
+        },
+      ],
+    })
+    reportWarn(ctx, 'failed to reload component at %C', 'src/plugin.ts')
+
+    expect(warnings).toHaveLength(2)
+    expect(warnings[0]).toContain(`${missingFile}:2:1`)
+    expect(warnings[1]).toContain('src/plugin.ts')
+    expect(consoleWarn).not.toHaveBeenCalled()
   })
 })

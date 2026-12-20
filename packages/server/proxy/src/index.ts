@@ -1,7 +1,12 @@
 import { Component, Service } from 'cordis'
 import type {} from '@cordisjs/logger'
 import { HttpError } from '@cordisjs/http'
-import type { Request } from '@cordisjs/server'
+import {
+  getBlockedHeaders,
+  HOP_BY_HOP_HEADERS,
+  type Request,
+  HttpError as ServerHttpError,
+} from '@cordisjs/server'
 import z from 'schemastery'
 
 namespace Proxy {
@@ -43,19 +48,8 @@ const Config: z<Proxy.Config> = z.object({
 
 const schemeRegExp = /^[a-z][a-z\d+.-]*:$/i
 
-const hopByHopHeaders = [
-  'connection',
-  'keep-alive',
-  'proxy-authenticate',
-  'proxy-authorization',
-  'proxy-connection',
-  'te',
-  'trailer',
-  'transfer-encoding',
-  'upgrade',
-]
 // The upstream client supplies its own Host and handles the request body.
-const reservedRequestHeaders = new Set([...hopByHopHeaders, 'host', 'expect'])
+const reservedRequestHeaders = new Set([...HOP_BY_HOP_HEADERS, 'host', 'expect'])
 const wsHandshakeHeaders = [
   ...reservedRequestHeaders,
   'sec-websocket-key',
@@ -65,14 +59,20 @@ const wsHandshakeHeaders = [
   'content-length',
 ]
 // Undici decodes the body, so its upstream encoding and length no longer describe it.
-const reservedResponseHeaders = [...hopByHopHeaders, 'content-encoding', 'content-length']
+const reservedResponseHeaders = [...HOP_BY_HOP_HEADERS, 'content-encoding', 'content-length']
 
-function blockedHeaders(incoming: Headers, reserved: Iterable<string>) {
-  const blocked = new Set(reserved)
-  for (const field of incoming.get('connection')?.split(',') ?? []) {
-    blocked.add(field.trim().toLowerCase())
+function findServerHttpError(error: unknown): ServerHttpError | undefined {
+  const seen = new Set<unknown>()
+  let current: unknown = error
+  while (current && !seen.has(current)) {
+    if (ServerHttpError.is(current)) return current
+    seen.add(current)
+    if (typeof current === 'object' && 'cause' in current) {
+      current = (current as { cause?: unknown }).cause
+    } else {
+      break
+    }
   }
-  return blocked
 }
 
 interface Policy {
@@ -163,7 +163,7 @@ const Proxy = Component.define({
       policy: Policy,
       reserved: Iterable<string> = reservedRequestHeaders,
     ) {
-      const blocked = blockedHeaders(incoming, reserved)
+      const blocked = getBlockedHeaders(incoming, reserved)
       const headers = new Headers()
       for (const [name, value] of incoming) {
         if (!blocked.has(name) && !policy.skipPassthrough.has(name)) headers.append(name, value)
@@ -192,6 +192,8 @@ const Proxy = Component.define({
           redirect: 'manual',
         })) as unknown as Response
       } catch (error) {
+        const serverError = findServerHttpError(error)
+        if (serverError) throw serverError
         if (HttpError.is(error)) {
           ctx.get('std:logger')?.warn(error)
           if (error.code === 'TIMEOUT') {
@@ -201,7 +203,7 @@ const Proxy = Component.define({
         }
         throw error
       }
-      const blocked = blockedHeaders(response.headers, reservedResponseHeaders)
+      const blocked = getBlockedHeaders(response.headers, reservedResponseHeaders)
       const headers = new Headers()
       for (const [name, value] of response.headers) {
         if (!blocked.has(name)) headers.append(name, value)

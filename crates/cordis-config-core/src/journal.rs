@@ -51,45 +51,98 @@ pub enum JournalRecord {
 }
 
 /// Insertion-ordered journal mapping entry id -> `JournalRecord`.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default)]
 pub struct Journal {
     pub entries: Vec<(String, JournalRecord)>,
+    index: HashMap<String, usize>,
+}
+
+impl PartialEq for Journal {
+    fn eq(&self, other: &Self) -> bool {
+        self.entries == other.entries
+    }
+}
+
+impl Serialize for Journal {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut state = serializer.serialize_struct("Journal", 1)?;
+        state.serialize_field("entries", &self.entries)?;
+        state.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for Journal {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(rename = "Journal")]
+        struct JournalWire {
+            entries: Vec<(String, JournalRecord)>,
+        }
+        let wire = JournalWire::deserialize(deserializer)?;
+        let mut journal = Self {
+            entries: wire.entries,
+            index: HashMap::new(),
+        };
+        journal.rebuild_index();
+        Ok(journal)
+    }
 }
 
 impl Journal {
     pub fn new() -> Self {
         Self {
             entries: Vec::new(),
+            index: HashMap::new(),
+        }
+    }
+
+    fn rebuild_index(&mut self) {
+        self.index.clear();
+        self.index.reserve(self.entries.len());
+        for (pos, (id, _)) in self.entries.iter().enumerate() {
+            self.index.insert(id.clone(), pos);
         }
     }
 
     pub fn get(&self, id: &str) -> Option<&JournalRecord> {
-        self.entries.iter().find(|(k, _)| k == id).map(|(_, v)| v)
+        let &pos = self.index.get(id)?;
+        self.entries.get(pos).map(|(_, v)| v)
     }
 
     pub fn get_mut(&mut self, id: &str) -> Option<&mut JournalRecord> {
-        self.entries
-            .iter_mut()
-            .find(|(k, _)| k == id)
-            .map(|(_, v)| v)
+        let &pos = self.index.get(id)?;
+        self.entries.get_mut(pos).map(|(_, v)| v)
     }
 
     pub fn set(&mut self, id: impl Into<String>, record: JournalRecord) {
         let id = id.into();
-        if let Some((_, existing)) = self.entries.iter_mut().find(|(k, _)| k == &id) {
-            *existing = record;
+        if let Some(&pos) = self.index.get(&id) {
+            self.entries[pos].1 = record;
         } else {
+            let pos = self.entries.len();
+            self.index.insert(id.clone(), pos);
             self.entries.push((id, record));
         }
     }
 
     pub fn delete(&mut self, id: &str) -> bool {
-        if let Some(pos) = self.entries.iter().position(|(k, _)| k == id) {
-            self.entries.remove(pos);
-            true
-        } else {
-            false
+        let Some(pos) = self.index.remove(id) else {
+            return false;
+        };
+        self.entries.remove(pos);
+        for (idx, (k, _)) in self.entries.iter().enumerate().skip(pos) {
+            if let Some(slot) = self.index.get_mut(k) {
+                *slot = idx;
+            }
         }
+        true
     }
 
     pub fn is_empty(&self) -> bool {
@@ -379,6 +432,262 @@ pub fn place(
     true
 }
 
+/// Location of a tree node identified by its `spec_id`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NodeLoc {
+    /// Parent group id, or `None` for the root list.
+    pub parent: Option<String>,
+    /// Index within the parent list.
+    pub pos: usize,
+}
+
+/// Single-pass index mapping each `spec_id` to its parent group id and child position,
+/// enabling O(depth) lookups, updates, removals, and transfers without full-tree DFS scans.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct TreeIndex {
+    nodes: HashMap<String, NodeLoc>,
+    has_unindexed_groups: bool,
+}
+
+fn find_entry_ref<'a>(list: &'a [ConfigValue], id: &str) -> Option<&'a ConfigValue> {
+    for item in list {
+        if item.spec_id() == Some(id) {
+            return Some(item);
+        }
+        if let Some(children) = item.group_members() {
+            if let Some(found) = find_entry_ref(children, id) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+impl TreeIndex {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn build(data: &[ConfigValue]) -> Self {
+        let mut index = Self::new();
+        index.index_list(data, None);
+        index
+    }
+
+    pub(crate) fn contains(&self, id: &str) -> bool {
+        self.nodes.contains_key(id)
+    }
+
+    pub(crate) fn parent_of(&self, id: &str) -> Option<Option<&str>> {
+        self.nodes.get(id).map(|loc| loc.parent.as_deref())
+    }
+
+    pub(crate) fn ids(&self) -> impl Iterator<Item = &String> {
+        self.nodes.keys()
+    }
+
+    pub(crate) fn mark_unindexed_group(&mut self) {
+        self.has_unindexed_groups = true;
+    }
+
+    pub(crate) fn set_node(&mut self, id: &str, parent: Option<&str>, pos: usize) {
+        self.nodes.insert(
+            id.to_string(),
+            NodeLoc {
+                parent: parent.map(str::to_string),
+                pos,
+            },
+        );
+    }
+
+    pub(crate) fn remove_node(&mut self, id: &str, parent: Option<&str>) {
+        if let Some(loc) = self.nodes.get(id) {
+            if loc.parent.as_deref() == parent {
+                self.nodes.remove(id);
+            }
+        }
+    }
+
+    pub(crate) fn index_list(&mut self, list: &[ConfigValue], parent: Option<&str>) {
+        for (pos, item) in list.iter().enumerate() {
+            self.index_subtree(item, parent, pos);
+        }
+    }
+
+    pub(crate) fn index_subtree(&mut self, item: &ConfigValue, parent: Option<&str>, pos: usize) {
+        let id = item.spec_id();
+        if let Some(id_str) = id {
+            self.set_node(id_str, parent, pos);
+        }
+        if let Some(children) = item.group_members() {
+            if id.is_some() {
+                self.index_list(children, id);
+            } else {
+                self.has_unindexed_groups = true;
+            }
+        }
+    }
+
+    pub(crate) fn unindex_list(&mut self, list: &[ConfigValue], parent: Option<&str>) {
+        for item in list {
+            self.unindex_subtree(item, parent);
+        }
+    }
+
+    pub(crate) fn unindex_subtree(&mut self, item: &ConfigValue, parent: Option<&str>) {
+        let id = item.spec_id();
+        if let Some(id_str) = id {
+            self.remove_node(id_str, parent);
+        }
+        if let Some(children) = item.group_members() {
+            if id.is_some() {
+                self.unindex_list(children, id);
+            }
+        }
+    }
+
+    fn path_to(&self, id: &str) -> Option<Vec<usize>> {
+        let mut rev_path = Vec::new();
+        let mut current = id;
+        let max_depth = self.nodes.len();
+        while let Some(loc) = self.nodes.get(current) {
+            rev_path.push(loc.pos);
+            if rev_path.len() > max_depth {
+                return None;
+            }
+            match loc.parent.as_deref() {
+                Some(parent_id) => current = parent_id,
+                None => {
+                    rev_path.reverse();
+                    return Some(rev_path);
+                }
+            }
+        }
+        None
+    }
+
+    fn navigate_list_mut<'a>(
+        data: &'a mut Vec<ConfigValue>,
+        path: &[usize],
+    ) -> Option<&'a mut Vec<ConfigValue>> {
+        let mut list = data;
+        for &idx in path {
+            list = list.get_mut(idx)?.group_members_mut()?;
+        }
+        Some(list)
+    }
+
+    pub(crate) fn get_entry<'a>(
+        &self,
+        data: &'a [ConfigValue],
+        id: &str,
+    ) -> Option<&'a ConfigValue> {
+        if let Some(path) = self.path_to(id) {
+            let mut list = data;
+            for &idx in &path[..path.len() - 1] {
+                list = list.get(idx)?.group_members()?;
+            }
+            let item = list.get(*path.last()?)?;
+            if item.spec_id() == Some(id) {
+                return Some(item);
+            }
+        }
+        if self.has_unindexed_groups {
+            return find_entry_ref(data, id);
+        }
+        None
+    }
+
+    pub(crate) fn get_entry_mut<'a>(
+        &self,
+        data: &'a mut [ConfigValue],
+        id: &str,
+    ) -> Option<&'a mut ConfigValue> {
+        if let Some(path) = self.path_to(id) {
+            let mut list = data;
+            for &idx in &path[..path.len() - 1] {
+                list = list.get_mut(idx)?.group_members_mut()?.as_mut_slice();
+            }
+            let item = list.get_mut(*path.last()?)?;
+            return (item.spec_id() == Some(id)).then_some(item);
+        }
+        if self.has_unindexed_groups {
+            return find_entry_mut(data, id, None).map(|(entry, _)| entry);
+        }
+        None
+    }
+
+    pub(crate) fn get_group_members_mut<'a>(
+        &self,
+        data: &'a mut [ConfigValue],
+        group_id: &str,
+    ) -> Option<&'a mut Vec<ConfigValue>> {
+        self.get_entry_mut(data, group_id)?.group_members_mut()
+    }
+
+    fn update_sibling_positions(
+        &mut self,
+        siblings: &[ConfigValue],
+        parent: Option<&str>,
+        start_pos: usize,
+    ) {
+        for (offset, sib) in siblings.iter().enumerate() {
+            if let Some(sib_id) = sib.spec_id() {
+                if let Some(loc) = self.nodes.get_mut(sib_id) {
+                    if loc.parent.as_deref() == parent {
+                        loc.pos = start_pos + offset;
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn detach(
+        &mut self,
+        data: &mut Vec<ConfigValue>,
+        id: &str,
+    ) -> Option<(ConfigValue, Option<String>, usize)> {
+        if let Some(path) = self.path_to(id) {
+            let parent = self.nodes.get(id)?.parent.clone();
+            let pos = *path.last()?;
+            let target_list = Self::navigate_list_mut(data, &path[..path.len() - 1])?;
+            if target_list.get(pos).and_then(|v| v.spec_id()) == Some(id) {
+                let removed = target_list.remove(pos);
+                self.update_sibling_positions(&target_list[pos..], parent.as_deref(), pos);
+                self.unindex_subtree(&removed, parent.as_deref());
+                return Some((removed, parent, pos));
+            }
+        }
+        if self.has_unindexed_groups {
+            return detach_in_list(data, id, None);
+        }
+        None
+    }
+
+    pub(crate) fn place(
+        &mut self,
+        data: &mut Vec<ConfigValue>,
+        options: ConfigValue,
+        parent: Option<&str>,
+        position: Option<usize>,
+    ) -> Result<usize, ConfigValue> {
+        let target_list = match parent {
+            None => data,
+            Some(group_id) => match self.get_group_members_mut(data, group_id) {
+                Some(list) => list,
+                None => return Err(options),
+            },
+        };
+        let pos = position.map_or(target_list.len(), |p| p.min(target_list.len()));
+        target_list.insert(pos, options);
+        if pos + 1 < target_list.len() {
+            self.update_sibling_positions(&target_list[pos + 1..], parent, pos + 1);
+        }
+        self.index_subtree(&target_list[pos], parent, pos);
+        Ok(pos)
+    }
+}
+
 /// Overlay a journal onto `data` in place, returning any warnings emitted.
 /// `filter(id, key)` restricts which changes apply; `key` is `None` when asking
 /// about the entry as a whole (creation, removal, transfer).
@@ -391,13 +700,15 @@ where
     F: FnMut(&str, Option<&str>) -> bool,
 {
     let mut warnings = Vec::new();
+    let mut tree_index = TreeIndex::build(data);
+
     for (id, record) in &journal.entries {
         if !filter(id, None) {
             continue;
         }
         match record {
             JournalRecord::Remove => {
-                detach(data, id);
+                tree_index.detach(data, id);
             }
             JournalRecord::Upsert {
                 parent,
@@ -405,12 +716,39 @@ where
                 changes,
                 ..
             } => {
-                if let Some((entry, current_parent)) = find_entry_mut(data, id, None) {
+                let current_parent = tree_index.parent_of(id).map(|p| p.map(str::to_string));
+                let entry_opt = if current_parent.is_some() {
+                    tree_index
+                        .get_entry_mut(data, id)
+                        .map(|entry| (entry, current_parent.flatten()))
+                } else if tree_index.has_unindexed_groups {
+                    find_entry_mut(data, id, None)
+                } else {
+                    None
+                };
+
+                if let Some((entry, current_parent)) = entry_opt {
+                    let may_change_members =
+                        changes.iter().any(|(k, _)| k == "config" || k == "name");
+                    if may_change_members {
+                        if let Some(old_children) = entry.group_members() {
+                            tree_index.unindex_list(old_children, Some(id));
+                        }
+                    }
                     apply_changes(entry, changes, |key| filter(id, Some(key)));
+                    if may_change_members {
+                        if let Some(new_children) = entry.group_members() {
+                            tree_index.index_list(new_children, Some(id));
+                        }
+                    }
                     if let Some(target_parent) = parent.as_option() {
                         if current_parent.as_deref() != target_parent {
-                            if let Some((detached, old_parent, old_pos)) = detach(data, id) {
-                                if !place(data, detached.clone(), target_parent, *position) {
+                            if let Some((detached, old_parent, old_pos)) =
+                                tree_index.detach(data, id)
+                            {
+                                if let Err(detached) =
+                                    tree_index.place(data, detached, target_parent, *position)
+                                {
                                     warnings.push(DiagnosticWarning::new(
                                         "cannot transfer entry %C: group %C not found",
                                         vec![
@@ -418,7 +756,12 @@ where
                                             target_parent.unwrap_or("null").to_string(),
                                         ],
                                     ));
-                                    place(data, detached, old_parent.as_deref(), Some(old_pos));
+                                    let _ = tree_index.place(
+                                        data,
+                                        detached,
+                                        old_parent.as_deref(),
+                                        Some(old_pos),
+                                    );
                                 }
                             }
                         }
@@ -433,7 +776,10 @@ where
                         ParentTarget::Unchanged | ParentTarget::Root => None,
                         ParentTarget::Group(g) => Some(g.as_str()),
                     };
-                    if !place(data, options, target_parent, *position) {
+                    if tree_index
+                        .place(data, options, target_parent, *position)
+                        .is_err()
+                    {
                         warnings.push(DiagnosticWarning::new(
                             "cannot place entry %C: group %C not found",
                             vec![id.clone(), target_parent.unwrap_or("null").to_string()],
@@ -580,5 +926,6 @@ where
     }
 
     journal.entries = next_entries;
+    journal.rebuild_index();
     conflicts
 }

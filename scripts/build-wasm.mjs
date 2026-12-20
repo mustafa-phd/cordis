@@ -1,10 +1,20 @@
 import { spawnSync } from 'node:child_process'
-import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { basename, join, resolve } from 'node:path'
+import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { join, resolve } from 'node:path'
 
 const rootDir = resolve(import.meta.dirname, '..')
 const releaseDir = join(rootDir, 'target', 'wasm32-unknown-unknown', 'release')
-const wasmOutRoot = join(rootDir, 'wasm')
+
+const WASM_TARGETS = [
+  {
+    crateName: 'cordis_config_core',
+    wasmRoot: join(rootDir, 'packages', 'spec', 'wasm'),
+  },
+  {
+    crateName: 'cordis_package_manager',
+    wasmRoot: join(rootDir, 'packages', 'package-manager', 'wasm'),
+  },
+]
 
 function run(command, args) {
   const result = spawnSync(command, args, {
@@ -21,26 +31,20 @@ function run(command, args) {
 
 run('cargo', ['build', '--workspace', '--target', 'wasm32-unknown-unknown', '--release'])
 
-const wasmFiles = readdirSync(releaseDir)
-  .filter((entry) => entry.endsWith('.wasm'))
-  .filter((entry) => readFileSync(join(releaseDir, entry)).includes('__wbindgen'))
-  .sort()
+for (const { crateName, wasmRoot } of WASM_TARGETS) {
+  const wasmPath = join(releaseDir, `${crateName}.wasm`)
+  if (!existsSync(wasmPath)) {
+    console.error(`Expected .wasm artifact not found: ${wasmPath}`)
+    process.exit(1)
+  }
 
-if (wasmFiles.length === 0) {
-  console.error(`No .wasm artifacts found in ${releaseDir}`)
-  process.exit(1)
-}
+  rmSync(wasmRoot, { recursive: true, force: true })
+  mkdirSync(wasmRoot, { recursive: true })
+  writeFileSync(
+    join(wasmRoot, 'package.json'),
+    JSON.stringify({ type: 'commonjs' }, null, 2) + '\n',
+  )
 
-rmSync(wasmOutRoot, { recursive: true, force: true })
-mkdirSync(wasmOutRoot, { recursive: true })
-writeFileSync(
-  join(wasmOutRoot, 'package.json'),
-  JSON.stringify({ type: 'commonjs' }, null, 2) + '\n',
-)
-
-for (const file of wasmFiles) {
-  const crateName = basename(file, '.wasm')
-  const outDir = join(wasmOutRoot, crateName)
-  const wasmPath = join(releaseDir, file)
+  const outDir = join(wasmRoot, crateName)
   run('wasm-bindgen', ['--target', 'nodejs', '--out-dir', outDir, wasmPath])
 }

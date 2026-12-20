@@ -60,20 +60,20 @@ jobs:
 
       - name: Clippy
         if: steps.detect.outputs.has_cargo == 'true'
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Clippy (wasm32)
         if: steps.detect.outputs.has_cargo == 'true'
-        run: cargo clippy --workspace --target wasm32-unknown-unknown -- -D warnings
+        run: cargo clippy --locked --workspace --target wasm32-unknown-unknown -- -D warnings
 
       - name: Check
         if: steps.detect.outputs.has_cargo == 'true'
-        run: cargo check --workspace --all-targets
+        run: cargo check --locked --workspace --all-targets
 
       - name: Test
         if: steps.detect.outputs.has_cargo == 'true'
-        run: cargo test --workspace --all-targets
+        run: cargo test --locked --workspace --all-targets
 
       - name: Doctests
         if: steps.detect.outputs.has_cargo == 'true'
-        run: cargo test --workspace --doc
+        run: cargo test --locked --workspace --doc

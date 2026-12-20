@@ -2,25 +2,14 @@ import { isNullable } from 'cosmokit'
 import * as http from 'node:http'
 import { type Duplex, Readable } from 'node:stream'
 import { WebSocketServer, WebSocket as WsWebSocket } from 'ws'
-import { Request, Response } from './body.ts'
+import { Request, Response, ServerRequestInit } from './body.ts'
+import { getBlockedHeaders, HOP_BY_HOP_HEADERS } from './headers.ts'
 import { listen, ListenOptions } from './listen.ts'
 import type {
   ServerWebSocket,
   ServerWebSocketEventMap,
   WebSocketAcceptOptions,
 } from './websocket.ts'
-
-const upgradeHopByHopHeaders = new Set([
-  'connection',
-  'keep-alive',
-  'proxy-authenticate',
-  'proxy-authorization',
-  'proxy-connection',
-  'te',
-  'trailer',
-  'transfer-encoding',
-  'upgrade',
-])
 
 /**
  * Runtime-neutral WebSocket upgrade boundary.
@@ -54,9 +43,16 @@ export const DEFAULT_HEARTBEAT_INTERVAL = 30000
 /** Default maximum time in milliseconds to wait for a WebSocket pong response before terminating the connection. */
 export const DEFAULT_HEARTBEAT_TIMEOUT = 10000
 
+/** Default incoming HTTP header name used to propagate request correlation IDs. */
+export const DEFAULT_REQUEST_ID_HEADER = 'x-request-id'
+
 export interface NodeServerTransportOptions {
   /** Maximum WebSocket message payload size in bytes. Set to `0` or `Infinity` to disable the limit. Defaults to `1048576` (1 MiB). */
   maxPayload?: number
+  /** Incoming request header name to read the request ID from, or `false` to disable reading incoming headers. Defaults to `'x-request-id'`. */
+  requestIdHeader?: string | false
+  /** Custom function to generate a request ID when no valid incoming header is present. Defaults to `crypto.randomUUID()`. */
+  genReqId?: (req: Request) => string
 }
 
 /** Strategy for closing open HTTP keep-alive connections during server shutdown. */
@@ -249,15 +245,7 @@ async function writeUpgradeResponse(socket: Duplex, response: globalThis.Respons
   )
   const lines = [`HTTP/1.1 ${status}${statusText ? ` ${statusText}` : ''}`]
 
-  const blocked = new Set(upgradeHopByHopHeaders)
-  blocked.add('content-length')
-  for (const field of response.headers.get('connection')?.split(',') ?? []) {
-    const normalized = field
-      .replace(/[\r\n]+/g, '')
-      .trim()
-      .toLowerCase()
-    if (normalized) blocked.add(normalized)
-  }
+  const blocked = getBlockedHeaders(response.headers, ['content-length'])
 
   for (const [rawName, rawValue] of response.headers) {
     const name = rawName.replace(/[\r\n]+/g, '').trim()
@@ -275,6 +263,28 @@ async function writeUpgradeResponse(socket: Duplex, response: globalThis.Respons
   socket.end(payload, () => {
     socket.destroy()
   })
+}
+
+function createRequest(
+  init: Omit<ServerRequestInit, 'id'> & { headers: Headers },
+  options: NodeServerTransportOptions,
+): Request {
+  const headerConfig =
+    options.requestIdHeader === undefined ? DEFAULT_REQUEST_ID_HEADER : options.requestIdHeader
+  const headerName = typeof headerConfig === 'string' ? headerConfig.trim() : ''
+  const incomingId = headerName ? init.headers.get(headerName)?.trim() : undefined
+  if (incomingId) {
+    return new Request({ ...init, id: incomingId })
+  }
+  const req = new Request(init)
+  if (options.genReqId) {
+    const generated = options.genReqId(req)
+    const trimmed = typeof generated === 'string' ? generated.trim() : ''
+    if (trimmed) {
+      req._setId(trimmed)
+    }
+  }
+  return req
 }
 
 export function createNodeServerTransport(
@@ -308,7 +318,7 @@ export function createNodeServerTransport(
       const lower = name.toLowerCase()
       if (
         !name ||
-        upgradeHopByHopHeaders.has(lower) ||
+        HOP_BY_HOP_HEADERS.has(lower) ||
         lower === 'sec-websocket-accept' ||
         lower === 'sec-websocket-protocol' ||
         lower === 'sec-websocket-extensions'
@@ -322,12 +332,15 @@ export function createNodeServerTransport(
 
   httpServer.on('request', async (_req, _res) => {
     const headers = incomingHeaders(_req.headers)
-    const req = new Request({
-      url: _req.url!,
-      method: _req.method!,
-      headers,
-      body: Readable.toWeb(_req) as ReadableStream,
-    })
+    const req = createRequest(
+      {
+        url: _req.url!,
+        method: _req.method!,
+        headers,
+        body: Readable.toWeb(_req) as ReadableStream,
+      },
+      options,
+    )
     const res = new Response()
     let finishListener: ((status: number, statusText: string) => void) | undefined
     _res.on('finish', () => {
@@ -336,15 +349,21 @@ export function createNodeServerTransport(
     await handlers.onRequest(req, res, (listener) => {
       finishListener = listener
     })
+    if (!res.headers.has('x-request-id')) {
+      res.headers.set('x-request-id', req.id)
+    }
     flushResponse(res, _res)
   })
 
   httpServer.on('upgrade', async (_req, socket, head) => {
-    const req = new Request({
-      url: _req.url!,
-      method: _req.method!,
-      headers: incomingHeaders(_req.headers),
-    })
+    const req = createRequest(
+      {
+        url: _req.url!,
+        method: _req.method!,
+        headers: incomingHeaders(_req.headers),
+      },
+      options,
+    )
     const upgrade: ServerUpgradeContext = {
       get destroyed() {
         return socket.destroyed

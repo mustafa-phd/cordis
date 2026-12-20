@@ -1,4 +1,11 @@
-import { ConfigValueCodec, getConfigCoreWasm, SpecConfig } from '@cordisjs/spec'
+import {
+  ParsedYamlHandle,
+  PostcardConfigCodec,
+  PostcardReader,
+  PostcardWriter,
+  requireConfigCoreWasm,
+  SpecConfig,
+} from '@cordisjs/spec'
 import { Conflict, Journal, JournalRecord } from './journal.ts'
 import { EntryOwner, PatchIndex, PatchOptions, Warn } from './patch.ts'
 
@@ -7,183 +14,302 @@ interface WasmWarning {
   args: string[]
 }
 
+function readWarnings(reader: PostcardReader): WasmWarning[] {
+  const len = reader.readU32()
+  const warnings: WasmWarning[] = new Array(len)
+  for (let i = 0; i < len; i++) {
+    const format = reader.readString()
+    const argsLen = reader.readU32()
+    const args: string[] = new Array(argsLen)
+    for (let j = 0; j < argsLen; j++) {
+      args[j] = reader.readString()
+    }
+    warnings[i] = { format, args }
+  }
+  return warnings
+}
+
 function emitWarnings(warnings: WasmWarning[], warn: Warn) {
   for (const w of warnings) {
     warn(w.format, ...w.args)
   }
 }
 
-function encodeJournal(journal: Journal, codec: ConfigValueCodec) {
-  const entries: [string, unknown][] = []
+export function writeJournal(writer: PostcardWriter, journal: Journal, codec: PostcardConfigCodec) {
+  writer.writeU32(journal.size)
   for (const [id, record] of journal) {
+    writer.writeString(id)
     if (record.kind === 'remove') {
-      entries.push([id, 'Remove'])
+      writer.writeByte(0) // JournalRecord::Remove
     } else {
-      const parent =
-        record.parent === undefined
-          ? 'Unchanged'
-          : record.parent === null
-            ? 'Root'
-            : { Group: record.parent }
-      const position =
-        Number.isFinite(record.position) && record.position >= 0
-          ? Math.floor(record.position)
-          : null
-      const changes: [string, unknown][] = Object.entries(record.changes).map(([k, v]) => [
-        k,
-        v === undefined ? 'Delete' : { Set: codec.encode(v) },
-      ])
-      entries.push([
-        id,
-        {
-          Upsert: {
-            created: record.created,
-            parent,
-            position,
-            changes,
-          },
-        },
-      ])
+      writer.writeByte(1) // JournalRecord::Upsert
+      writer.writeBool(record.created)
+      if (record.parent === undefined) {
+        writer.writeByte(0) // ParentTarget::Unchanged
+      } else if (record.parent === null) {
+        writer.writeByte(1) // ParentTarget::Root
+      } else {
+        writer.writeByte(2) // ParentTarget::Group(String)
+        writer.writeString(record.parent)
+      }
+      if (Number.isFinite(record.position) && record.position >= 0) {
+        writer.writeByte(1)
+        writer.writeU32(Math.floor(record.position))
+      } else {
+        writer.writeByte(0)
+      }
+      const changeKeys = Object.keys(record.changes)
+      writer.writeU32(changeKeys.length)
+      for (let i = 0; i < changeKeys.length; i++) {
+        const k = changeKeys[i]
+        const v = record.changes[k]
+        writer.writeString(k)
+        if (v === undefined) {
+          writer.writeByte(0) // ChangeValue::Delete
+        } else {
+          writer.writeByte(1) // ChangeValue::Set(ConfigValue)
+          codec.writeValue(writer, v)
+        }
+      }
     }
   }
-  return { entries }
 }
 
-function decodeJournal(
-  wire: { entries: [string, any][] },
-  codec: ConfigValueCodec,
+export function readJournal(
+  reader: PostcardReader,
+  codec: PostcardConfigCodec,
   target: Journal,
-) {
+): Journal {
   target.clear()
-  for (const [id, rec] of wire.entries) {
-    if (rec === 'Remove') {
+  const len = reader.readU32()
+  for (let i = 0; i < len; i++) {
+    const id = reader.readString()
+    const tag = reader.readU32()
+    if (tag === 0) {
       target.set(id, { kind: 'remove' })
-    } else if (rec && typeof rec === 'object' && 'Upsert' in rec) {
-      const u = rec.Upsert
-      const parent =
-        u.parent === 'Unchanged'
-          ? undefined
-          : u.parent === 'Root'
-            ? null
-            : typeof u.parent === 'object' && 'Group' in u.parent
-              ? u.parent.Group
-              : undefined
-      const position = u.position === null || u.position === undefined ? Infinity : u.position
+    } else if (tag === 1) {
+      const created = reader.readBool()
+      const parentTag = reader.readU32()
+      let parent: string | null | undefined
+      if (parentTag === 0) {
+        parent = undefined
+      } else if (parentTag === 1) {
+        parent = null
+      } else if (parentTag === 2) {
+        parent = reader.readString()
+      } else {
+        throw new RangeError(`Unknown ParentTarget variant tag: ${parentTag}`)
+      }
+      const posOpt = reader.readOption(() => reader.readU32())
+      const position = posOpt === undefined ? Infinity : posOpt
+      const changesLen = reader.readU32()
       const changes: Record<string, any> = {}
-      for (const [k, v] of u.changes as [string, any][]) {
-        changes[k] = v === 'Delete' ? undefined : codec.decode(v.Set)
+      for (let j = 0; j < changesLen; j++) {
+        const k = reader.readString()
+        const changeTag = reader.readU32()
+        if (changeTag === 0) {
+          changes[k] = undefined
+        } else if (changeTag === 1) {
+          changes[k] = codec.readValue(reader)
+        } else {
+          throw new RangeError(`Unknown ChangeValue variant tag: ${changeTag}`)
+        }
       }
       const record: JournalRecord.Upsert = {
         kind: 'upsert',
-        created: u.created,
+        created,
         parent,
         position,
         changes,
       }
       target.set(id, record)
+    } else {
+      throw new RangeError(`Unknown JournalRecord variant tag: ${tag}`)
     }
   }
+  return target
 }
 
-function encodePatches(patches: PatchOptions[], codec: ConfigValueCodec) {
-  return patches.map((patch) => {
-    const { id, insert, name, ...rest } = patch
-    const overrides: [string, unknown][] = []
-    for (const [k, v] of Object.entries(rest)) {
-      if (v !== undefined) overrides.push([k, codec.encode(v)])
-    }
-    return {
-      id: id ?? null,
-      insert: Array.isArray(insert) ? insert.map((item) => codec.encode(item)) : null,
-      name: name ?? null,
-      overrides,
-    }
-  })
-}
+export function writePatches(
+  writer: PostcardWriter,
+  patches: PatchOptions[],
+  codec: PostcardConfigCodec,
+) {
+  writer.writeU32(patches.length)
+  for (let i = 0; i < patches.length; i++) {
+    const patch = patches[i]
+    writer.writeOption(patch.id, (id) => writer.writeString(id))
+    writer.writeOption(Array.isArray(patch.insert) ? patch.insert : undefined, (insert) => {
+      writer.writeU32(insert.length)
+      for (let j = 0; j < insert.length; j++) {
+        codec.writeValue(writer, insert[j])
+      }
+    })
+    writer.writeOption(patch.name, (name) => writer.writeString(name))
 
-function decodePatches(wire: any[], codec: ConfigValueCodec): PatchOptions[] {
-  return wire.map((p) => {
-    const result: PatchOptions = {}
-    if (p.id !== null && p.id !== undefined) result.id = p.id
-    if (p.insert !== null && p.insert !== undefined) {
-      result.insert = (p.insert as any[]).map((item) => codec.decode(item))
+    const keys = Object.keys(patch)
+    let overrideCount = 0
+    for (let j = 0; j < keys.length; j++) {
+      const k = keys[j]
+      if (k !== 'id' && k !== 'insert' && k !== 'name' && patch[k] !== undefined) {
+        overrideCount++
+      }
     }
-    if (p.name !== null && p.name !== undefined) result.name = p.name
-    for (const [k, v] of p.overrides as [string, any][]) {
-      result[k] = codec.decode(v)
-    }
-    return result
-  })
-}
-
-function encodePatchIndex(index: PatchIndex) {
-  const ownersObj: Record<string, unknown> = {}
-  const ownersMap = (index as any).owners as Map<string, EntryOwner.File | EntryOwner.Embedded>
-  for (const [id, owner] of ownersMap) {
-    if (owner.type === 'file') {
-      ownersObj[id] = 'File'
-    } else {
-      ownersObj[id] = {
-        Embedded: {
-          index: owner.index,
-          key: owner.key === 'insert' ? 'Insert' : 'Config',
-        },
+    writer.writeU32(overrideCount)
+    for (let j = 0; j < keys.length; j++) {
+      const k = keys[j]
+      if (k !== 'id' && k !== 'insert' && k !== 'name' && patch[k] !== undefined) {
+        writer.writeString(k)
+        codec.writeValue(writer, patch[k])
       }
     }
   }
-  const keysObj: Record<string, Record<string, number>> = {}
-  const keysMap = (index as any).keys as Map<string, Map<string, number>>
-  for (const [id, inner] of keysMap) {
-    const innerObj: Record<string, number> = {}
-    for (const [k, idx] of inner) innerObj[k] = idx
-    keysObj[id] = innerObj
-  }
-  return { owners: ownersObj, keys: keysObj }
 }
 
-function decodePatchIndex(wire: {
-  owners: Record<string, any>
-  keys: Record<string, Record<string, number>>
-}) {
-  const owners = new Map<string, EntryOwner.File | EntryOwner.Embedded>()
-  for (const [id, owner] of Object.entries(wire.owners ?? {})) {
-    if (owner === 'File') {
-      owners.set(id, { type: 'file' })
-    } else if (owner && typeof owner === 'object' && 'Embedded' in owner) {
-      owners.set(id, {
-        type: 'embedded',
-        index: owner.Embedded.index,
-        key: owner.Embedded.key === 'Insert' ? 'insert' : 'config',
-      })
+export function readPatches(reader: PostcardReader, codec: PostcardConfigCodec): PatchOptions[] {
+  const len = reader.readU32()
+  const patches: PatchOptions[] = new Array(len)
+  for (let i = 0; i < len; i++) {
+    const result: PatchOptions = {}
+    const id = reader.readOption(() => reader.readString())
+    if (id !== undefined) result.id = id
+    const insert = reader.readOption(() => {
+      const n = reader.readU32()
+      const items = new Array(n)
+      for (let j = 0; j < n; j++) items[j] = codec.readValue(reader)
+      return items
+    })
+    if (insert !== undefined) result.insert = insert
+    const name = reader.readOption(() => reader.readString())
+    if (name !== undefined) result.name = name
+    const overrideCount = reader.readU32()
+    for (let j = 0; j < overrideCount; j++) {
+      const k = reader.readString()
+      result[k] = codec.readValue(reader)
+    }
+    patches[i] = result
+  }
+  return patches
+}
+
+export function writePatchIndex(writer: PostcardWriter, index: PatchIndex) {
+  const ownersMap = (index as any).owners as Map<string, EntryOwner>
+  writer.writeU32(ownersMap.size)
+  for (const [id, owner] of ownersMap) {
+    writer.writeString(id)
+    if (owner.type === 'file') {
+      writer.writeByte(0) // EntryOwner::File
+    } else if (owner.type === 'patch') {
+      writer.writeByte(1) // EntryOwner::Patch { index }
+      writer.writeU32(owner.index)
+    } else {
+      writer.writeByte(2) // EntryOwner::Embedded { index, key }
+      writer.writeU32(owner.index)
+      writer.writeByte(owner.key === 'insert' ? 0 : 1)
     }
   }
+
+  const keysMap = (index as any).keys as Map<string, Map<string, number>>
+  writer.writeU32(keysMap.size)
+  for (const [id, inner] of keysMap) {
+    writer.writeString(id)
+    writer.writeU32(inner.size)
+    for (const [k, idx] of inner) {
+      writer.writeString(k)
+      writer.writeU32(idx)
+    }
+  }
+}
+
+export function readPatchIndex(reader: PostcardReader): PatchIndex {
+  const owners = new Map<string, EntryOwner.File | EntryOwner.Embedded>()
+  const ownersLen = reader.readU32()
+  for (let i = 0; i < ownersLen; i++) {
+    const id = reader.readString()
+    const tag = reader.readU32()
+    if (tag === 0) {
+      owners.set(id, { type: 'file' })
+    } else if (tag === 1) {
+      reader.readU32() // EntryOwner::Patch (not stored in owners map in JS)
+    } else if (tag === 2) {
+      const index = reader.readU32()
+      const keyTag = reader.readU32()
+      owners.set(id, {
+        type: 'embedded',
+        index,
+        key: keyTag === 0 ? 'insert' : 'config',
+      })
+    } else {
+      throw new RangeError(`Unknown EntryOwner variant tag: ${tag}`)
+    }
+  }
+
   const keys = new Map<string, Map<string, number>>()
-  for (const [id, inner] of Object.entries(wire.keys ?? {})) {
+  const keysLen = reader.readU32()
+  for (let i = 0; i < keysLen; i++) {
+    const id = reader.readString()
+    const innerLen = reader.readU32()
     const map = new Map<string, number>()
-    for (const [k, idx] of Object.entries(inner)) {
-      map.set(k, idx)
+    for (let j = 0; j < innerLen; j++) {
+      map.set(reader.readString(), reader.readU32())
     }
     keys.set(id, map)
   }
   return new PatchIndex(owners, keys)
 }
 
+export function writePathSegments(writer: PostcardWriter, path: readonly PropertyKey[]) {
+  writer.writeU32(path.length)
+  for (let i = 0; i < path.length; i++) {
+    const seg = path[i]
+    if (typeof seg === 'number') {
+      writer.writeByte(1) // PathSegment::Index(usize)
+      writer.writeU32(seg)
+    } else {
+      writer.writeByte(0) // PathSegment::Key(String)
+      writer.writeString(String(seg))
+    }
+  }
+}
+
+function writeConfigArray(
+  writer: PostcardWriter,
+  items: readonly unknown[],
+  codec: PostcardConfigCodec,
+) {
+  writer.writeU32(items.length)
+  for (let i = 0; i < items.length; i++) {
+    codec.writeValue(writer, items[i])
+  }
+}
+
+function readConfigArray(reader: PostcardReader, codec: PostcardConfigCodec): SpecConfig[] {
+  const len = reader.readU32()
+  const items: SpecConfig[] = new Array(len)
+  for (let i = 0; i < len; i++) {
+    items[i] = codec.readValue(reader)
+  }
+  return items
+}
+
 export function applyJournalViaWasm(
   data: SpecConfig[],
   journal: Journal,
   warn: Warn,
-): SpecConfig[] | undefined {
-  const wasm = getConfigCoreWasm()
-  if (!wasm) return undefined
-  const codec = new ConfigValueCodec()
-  const res = wasm.apply_journal_wasm({
-    data: data.map((item) => codec.encode(item)),
-    journal: encodeJournal(journal, codec),
-    patch_index: null,
-    file_owned_only: false,
-  }) as { data: any[]; warnings: WasmWarning[] }
-  emitWarnings(res.warnings, warn)
-  const decoded = res.data.map((item) => codec.decode(item)) as SpecConfig[]
+): SpecConfig[] {
+  const wasm = requireConfigCoreWasm()
+  const codec = new PostcardConfigCodec()
+  const writer = new PostcardWriter()
+
+  writeConfigArray(writer, data, codec)
+  writeJournal(writer, journal, codec)
+  writer.writeByte(0) // patch_index: None
+  writer.writeBool(false) // file_owned_only: false
+
+  const reader = new PostcardReader(wasm.apply_journal_bytes(writer.finish()))
+  const decoded = readConfigArray(reader, codec)
+  const warnings = readWarnings(reader)
+  emitWarnings(warnings, warn)
   data.splice(0, data.length, ...decoded)
   return data
 }
@@ -193,37 +319,47 @@ export function reconcileViaWasm(
   baseData: SpecConfig[],
   theirsData: SpecConfig[],
   index: PatchIndex,
-): Conflict[] | undefined {
-  const wasm = getConfigCoreWasm()
-  if (!wasm) return undefined
-  const codec = new ConfigValueCodec()
-  const res = wasm.reconcile_journal_wasm({
-    journal: encodeJournal(journal, codec),
-    base: baseData.map((item) => codec.encode(item)),
-    theirs: theirsData.map((item) => codec.encode(item)),
-    patch_index: encodePatchIndex(index),
-  }) as { journal: { entries: [string, any][] }; conflicts: Conflict[] }
-  decodeJournal(res.journal, codec, journal)
-  return res.conflicts
+): Conflict[] {
+  const wasm = requireConfigCoreWasm()
+  const codec = new PostcardConfigCodec()
+  const writer = new PostcardWriter()
+
+  writeJournal(writer, journal, codec)
+  writeConfigArray(writer, baseData, codec)
+  writeConfigArray(writer, theirsData, codec)
+  writePatchIndex(writer, index)
+
+  const reader = new PostcardReader(wasm.reconcile_journal_bytes(writer.finish()))
+  readJournal(reader, codec, journal)
+  const conflictsLen = reader.readU32()
+  const conflicts: Conflict[] = new Array(conflictsLen)
+  for (let i = 0; i < conflictsLen; i++) {
+    conflicts[i] = {
+      id: reader.readString(),
+      reason: reader.readString(),
+    }
+  }
+  return conflicts
 }
 
 export function applyPatchesViaWasm(
   data: SpecConfig[],
   patches: PatchOptions[],
   warn: Warn,
-): { data: SpecConfig[]; index: PatchIndex } | undefined {
-  const wasm = getConfigCoreWasm()
-  if (!wasm) return undefined
-  const codec = new ConfigValueCodec()
-  const res = wasm.apply_patches_wasm({
-    data: data.map((item) => codec.encode(item)),
-    patches: encodePatches(patches, codec),
-  }) as { data: any[]; index: any; warnings: WasmWarning[] }
-  emitWarnings(res.warnings, warn)
-  return {
-    data: res.data.map((item) => codec.decode(item)) as SpecConfig[],
-    index: decodePatchIndex(res.index),
-  }
+): { data: SpecConfig[]; index: PatchIndex } {
+  const wasm = requireConfigCoreWasm()
+  const codec = new PostcardConfigCodec()
+  const writer = new PostcardWriter()
+
+  writeConfigArray(writer, data, codec)
+  writePatches(writer, patches, codec)
+
+  const reader = new PostcardReader(wasm.apply_patches_bytes(writer.finish()))
+  const decodedData = readConfigArray(reader, codec)
+  const index = readPatchIndex(reader)
+  const warnings = readWarnings(reader)
+  emitWarnings(warnings, warn)
+  return { data: decodedData, index }
 }
 
 export function routeJournalViaWasm(
@@ -231,47 +367,142 @@ export function routeJournalViaWasm(
   data: SpecConfig[],
   patches: PatchOptions[],
   warn: Warn,
-): boolean | undefined {
-  const wasm = getConfigCoreWasm()
-  if (!wasm) return undefined
-  const codec = new ConfigValueCodec()
-  const res = wasm.route_journal_wasm({
-    journal: encodeJournal(journal, codec),
-    data: data.map((item) => codec.encode(item)),
-    patches: encodePatches(patches, codec),
-  }) as { data: any[]; patches: any[]; patched: boolean; warnings: WasmWarning[] }
-  emitWarnings(res.warnings, warn)
-  const decodedData = res.data.map((item) => codec.decode(item)) as SpecConfig[]
-  const decodedPatches = decodePatches(res.patches, codec)
+): boolean {
+  const wasm = requireConfigCoreWasm()
+  const codec = new PostcardConfigCodec()
+  const writer = new PostcardWriter()
+
+  writeJournal(writer, journal, codec)
+  writeConfigArray(writer, data, codec)
+  writePatches(writer, patches, codec)
+
+  const reader = new PostcardReader(wasm.route_journal_bytes(writer.finish()))
+  const decodedData = readConfigArray(reader, codec)
+  const decodedPatches = readPatches(reader, codec)
+  const patched = reader.readBool()
+  const warnings = readWarnings(reader)
+  emitWarnings(warnings, warn)
   data.splice(0, data.length, ...decodedData)
   patches.splice(0, patches.length, ...decodedPatches)
-  return res.patched
+  return patched
 }
 
 export function encodePathSegments(path: PropertyKey[]) {
   return path.map((seg) => (typeof seg === 'number' ? { Index: seg } : { Key: String(seg) }))
 }
 
-export function seekExprViaWasm(
+export function seekViaWasm(
   content: string,
-  path: PropertyKey[],
-  expr: string,
-  offset: number,
-): { handled: true; value: number | undefined } | { handled: false } {
-  const wasm = getConfigCoreWasm()
-  if (!wasm) return { handled: false }
-  const pos = wasm.seek_expr_wasm({
-    content,
-    path: encodePathSegments(path),
-    expr,
-    offset,
-  }) as number | null | undefined
-  return { handled: true, value: pos === null || pos === undefined ? undefined : pos }
+  path: readonly PropertyKey[],
+): [number, number] | undefined {
+  const wasm = requireConfigCoreWasm()
+  const writer = new PostcardWriter()
+  writer.writeString(content)
+  writePathSegments(writer, path)
+
+  const reader = new PostcardReader(wasm.seek_bytes(writer.finish()))
+  return reader.readOption(() => [reader.readU32(), reader.readU32()] as [number, number])
 }
 
-export function dumpYamlViaWasm(data: unknown): string | undefined {
-  const wasm = getConfigCoreWasm()
-  if (!wasm) return undefined
-  const codec = new ConfigValueCodec()
-  return wasm.dump_yaml_wasm(codec.encode(data))
+export function seekExprViaWasm(
+  content: string,
+  path: readonly PropertyKey[],
+  expr: string,
+  offset: number,
+): number | undefined {
+  const wasm = requireConfigCoreWasm()
+  const writer = new PostcardWriter()
+  writer.writeString(content)
+  writePathSegments(writer, path)
+  writer.writeString(expr)
+  writer.writeU32(offset)
+
+  const reader = new PostcardReader(wasm.seek_expr_bytes(writer.finish()))
+  return reader.readOption(() => reader.readU32())
+}
+
+export function dumpYamlViaWasm(data: unknown): string {
+  const wasm = requireConfigCoreWasm()
+  const codec = new PostcardConfigCodec()
+  const writer = new PostcardWriter()
+  codec.writeValue(writer, data)
+
+  const reader = new PostcardReader(wasm.dump_yaml_bytes(writer.finish()))
+  return reader.readString()
+}
+
+const yamlHandleRegistry =
+  typeof FinalizationRegistry !== 'undefined'
+    ? new FinalizationRegistry<ParsedYamlHandle>((handle) => {
+        try {
+          handle.free()
+        } catch {}
+      })
+    : undefined
+
+export function createParsedYamlHandle(content: string, owner?: object): ParsedYamlHandle {
+  const wasm = requireConfigCoreWasm()
+  const handle = new wasm.ParsedYamlHandle(content)
+  if (owner && yamlHandleRegistry) {
+    yamlHandleRegistry.register(owner, handle, owner)
+  }
+  return handle
+}
+
+export function disposeParsedYamlHandle(
+  owner: object | undefined,
+  handle: ParsedYamlHandle | undefined,
+): void {
+  if (!handle) return
+  if (owner && yamlHandleRegistry) {
+    yamlHandleRegistry.unregister(owner)
+  }
+  try {
+    handle.free()
+  } catch {}
+}
+
+export function seekWithHandle(
+  handle: ParsedYamlHandle,
+  path: readonly PropertyKey[],
+): [number, number] | undefined {
+  const writer = new PostcardWriter()
+  writePathSegments(writer, path)
+  const reader = new PostcardReader(handle.seek_bytes(writer.finish()))
+  return reader.readOption(() => [reader.readU32(), reader.readU32()] as [number, number])
+}
+
+export function seekExprWithHandle(
+  handle: ParsedYamlHandle,
+  path: readonly PropertyKey[],
+  expr: string,
+  offset: number,
+): number | undefined {
+  const writer = new PostcardWriter()
+  writePathSegments(writer, path)
+  writer.writeString(expr)
+  writer.writeU32(offset)
+  const reader = new PostcardReader(handle.seek_expr_bytes(writer.finish()))
+  return reader.readOption(() => reader.readU32())
+}
+
+export function seekExprBatchWithHandle(
+  handle: ParsedYamlHandle,
+  requests: readonly { path: readonly PropertyKey[]; expr: string; offset: number }[],
+): (number | undefined)[] {
+  const writer = new PostcardWriter()
+  writer.writeU32(requests.length)
+  for (let i = 0; i < requests.length; i++) {
+    const req = requests[i]
+    writePathSegments(writer, req.path)
+    writer.writeString(req.expr)
+    writer.writeU32(req.offset)
+  }
+  const reader = new PostcardReader(handle.seek_expr_batch_bytes(writer.finish()))
+  const len = reader.readU32()
+  const results: (number | undefined)[] = new Array(len)
+  for (let i = 0; i < len; i++) {
+    results[i] = reader.readOption(() => reader.readU32())
+  }
+  return results
 }

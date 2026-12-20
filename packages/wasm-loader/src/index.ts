@@ -18,9 +18,10 @@ export interface WasmLoader<T> {
  * at `wasm/<crateName>/<crateName>.js`.
  *
  * Probes candidate paths in order:
- * 1. Three levels up from `callerUrl`
- * 2. Four levels up from `callerUrl`
- * 3. Under `process.cwd()`
+ * 1. One level up from `callerUrl` (co-located package-local `wasm/` directory)
+ * 2. Three levels up from `callerUrl`
+ * 3. Four levels up from `callerUrl`
+ * 4. Under `process.cwd()`
  */
 export function createWasmLoader<T>(crateName: string, callerUrl: string | URL): WasmLoader<T> {
   let cached: T | null | undefined
@@ -31,6 +32,7 @@ export function createWasmLoader<T>(crateName: string, callerUrl: string | URL):
       const here = fileURLToPath(new URL('.', callerUrl))
       const relative = `wasm/${crateName}/${crateName}.js`
       const candidates = [
+        resolve(here, '..', relative),
         resolve(here, '../../..', relative),
         resolve(here, '../../../..', relative),
         resolve(process.cwd(), relative),

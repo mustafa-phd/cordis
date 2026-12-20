@@ -9,6 +9,9 @@ import Server, {
   DEFAULT_HEARTBEAT_INTERVAL,
   DEFAULT_HEARTBEAT_TIMEOUT,
   DEFAULT_MAX_PAYLOAD,
+  DEFAULT_REQUEST_ID_HEADER,
+  getBlockedHeaders,
+  HOP_BY_HOP_HEADERS,
   HttpError,
   Request,
 } from '../src/index.ts'
@@ -1569,6 +1572,195 @@ describe('@cordisjs/server', () => {
       expect(resServerInf.status).to.equal(200)
       expect(await resServerInf.text()).to.equal('2048')
     })
+
+    it('should cache wrapped Request.body stream and preserve bodyUsed and null body semantics', async () => {
+      const bodiless = new Request({
+        url: '/empty',
+        method: 'GET',
+        bodyLimit: 64,
+      })
+      expect(bodiless.body).to.equal(null)
+      expect(bodiless.bodyUsed).to.equal(false)
+
+      const req = new Request({
+        url: '/stream',
+        method: 'POST',
+        body: 'hello world',
+        bodyLimit: 64,
+      })
+      const first = req.body
+      const second = req.body
+      expect(first).to.equal(second)
+      expect(first).to.be.instanceOf(ReadableStream)
+      expect(req.bodyUsed).to.equal(false)
+
+      const reader = first!.getReader()
+      const chunks: Uint8Array[] = []
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+        chunks.push(value)
+      }
+      expect(req.bodyUsed).to.equal(true)
+      expect(Buffer.concat(chunks).toString()).to.equal('hello world')
+    })
+
+    it('should error Request.body with 413 and cancel underlying reader on oversized Content-Length or stream', async () => {
+      let clCancelled = false
+      const clStream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          controller.enqueue(new Uint8Array(4))
+        },
+        cancel() {
+          clCancelled = true
+        },
+      })
+      const clReq = new Request({
+        url: '/cl-stream',
+        method: 'POST',
+        headers: { 'content-length': '1024' },
+        body: clStream,
+        bodyLimit: 64,
+      })
+
+      let clCaught: unknown
+      try {
+        await clReq.body!.getReader().read()
+      } catch (err) {
+        clCaught = err
+      }
+      expect(HttpError.is(clCaught)).to.equal(true)
+      expect((clCaught as HttpError).status).to.equal(413)
+      expect((clCaught as HttpError).code).to.equal('PAYLOAD_TOO_LARGE')
+      expect(clCancelled).to.equal(true)
+
+      let pulls = 0
+      let cancelled = false
+      const chunkedStream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          pulls += 1
+          controller.enqueue(new Uint8Array(20))
+        },
+        cancel() {
+          cancelled = true
+        },
+      })
+      const chunkedReq = new Request({
+        url: '/chunked-stream',
+        method: 'POST',
+        body: chunkedStream,
+        bodyLimit: 64,
+      })
+
+      const reader = chunkedReq.body!.getReader()
+      let chunkedCaught: unknown
+      let received = 0
+      try {
+        while (true) {
+          const { done, value } = await reader.read()
+          if (done) break
+          received += value.byteLength
+        }
+      } catch (err) {
+        chunkedCaught = err
+      }
+      expect(HttpError.is(chunkedCaught)).to.equal(true)
+      expect((chunkedCaught as HttpError).status).to.equal(413)
+      expect((chunkedCaught as HttpError).code).to.equal('PAYLOAD_TOO_LARGE')
+      expect(cancelled).to.equal(true)
+      expect(received).to.equal(60)
+      expect(pulls).to.be.lessThan(10)
+    })
+
+    it('should enforce bodyLimit on streaming req.body routes with route-level overrides', async () => {
+      ;({ ctx, url } = await setup({ bodyLimit: 64 }))
+      let defaultHandlerCalled = false
+      ctx.std.server.post('/stream-default', async (req, res) => {
+        defaultHandlerCalled = true
+        const reader = req.body!.getReader()
+        let total = 0
+        while (true) {
+          const { done, value } = await reader.read()
+          if (done) break
+          total += value.byteLength
+        }
+        res.text(String(total))
+      })
+      ctx.std.server.post(
+        '/stream-2048',
+        async (req, res) => {
+          const reader = req.body!.getReader()
+          let total = 0
+          while (true) {
+            const { done, value } = await reader.read()
+            if (done) break
+            total += value.byteLength
+          }
+          res.text(String(total))
+        },
+        { bodyLimit: 2048 },
+      )
+      ctx.std.server.post(
+        '/stream-zero',
+        async (req, res) => {
+          const reader = req.body!.getReader()
+          let total = 0
+          while (true) {
+            const { done, value } = await reader.read()
+            if (done) break
+            total += value.byteLength
+          }
+          res.text(String(total))
+        },
+        { bodyLimit: 0 },
+      )
+      ctx.std.server.post(
+        '/stream-inf',
+        async (req, res) => {
+          const reader = req.body!.getReader()
+          let total = 0
+          while (true) {
+            const { done, value } = await reader.read()
+            if (done) break
+            total += value.byteLength
+          }
+          res.text(String(total))
+        },
+        { bodyLimit: Infinity },
+      )
+      await sleep()
+
+      const payload = 'a'.repeat(1024)
+
+      // Fixed-length exceeding limit is rejected before invoking route callback
+      const fixedRes = await fetch(`${url}/stream-default`, { method: 'POST', body: payload })
+      expect(fixedRes.status).to.equal(413)
+      expect(await fixedRes.json()).to.deep.equal({
+        status: 413,
+        message: 'Payload Too Large',
+        code: 'PAYLOAD_TOO_LARGE',
+      })
+      expect(defaultHandlerCalled).to.equal(false)
+
+      // Chunked stream without Content-Length aborts with 413 once cumulative bytes exceed 64
+      const chunkedRes = await sendChunked(
+        `${url}/stream-default`,
+        Array.from({ length: 16 }, () => 'a'.repeat(64)),
+      )
+      expect(chunkedRes.statusCode).to.equal(413)
+      expect(JSON.parse(chunkedRes.body)).to.deep.equal({
+        status: 413,
+        message: 'Payload Too Large',
+        code: 'PAYLOAD_TOO_LARGE',
+      })
+
+      // Per-route overrides allow 1024-byte body even when server bodyLimit is 64
+      for (const path of ['/stream-2048', '/stream-zero', '/stream-inf']) {
+        const res = await fetch(`${url}${path}`, { method: 'POST', body: payload })
+        expect(res.status).to.equal(200)
+        expect(await res.text()).to.equal('1024')
+      }
+    })
   })
 
   describe('HttpError, JSON parse errors, and server/error cascade', () => {
@@ -2357,6 +2549,389 @@ describe('@cordisjs/server', () => {
       expect(await closed).to.equal(1001)
       expect(elapsed).to.be.greaterThanOrEqual(80)
       expect(elapsed).to.be.lessThan(3000)
+    })
+  })
+
+  describe('hop-by-hop header helpers', () => {
+    it('exports the nine RFC 9110 hop-by-hop header names', () => {
+      expect([...HOP_BY_HOP_HEADERS]).to.deep.equal([
+        'connection',
+        'keep-alive',
+        'proxy-authenticate',
+        'proxy-authorization',
+        'proxy-connection',
+        'te',
+        'trailer',
+        'transfer-encoding',
+        'upgrade',
+      ])
+    })
+
+    it('parses mixed-case Connection tokens, skips empty entries, and adds extra headers without mutating HOP_BY_HOP_HEADERS', () => {
+      const headers = new Headers({
+        connection: 'keep-alive, , X-Custom-One ,  , x-custom-two,',
+      })
+      const blocked = getBlockedHeaders(headers, ['Content-Length', 'host'])
+
+      expect(blocked.has('connection')).toBe(true)
+      expect(blocked.has('x-custom-one')).toBe(true)
+      expect(blocked.has('x-custom-two')).toBe(true)
+      expect(blocked.has('content-length')).toBe(true)
+      expect(blocked.has('host')).toBe(true)
+      expect(blocked.has('')).toBe(false)
+
+      blocked.add('x-caller-mutated')
+      expect(HOP_BY_HOP_HEADERS.has('content-length')).toBe(false)
+      expect(HOP_BY_HOP_HEADERS.has('host')).toBe(false)
+      expect(HOP_BY_HOP_HEADERS.has('x-custom-one')).toBe(false)
+      expect(HOP_BY_HOP_HEADERS.has('x-caller-mutated')).toBe(false)
+      expect(HOP_BY_HOP_HEADERS.size).toBe(9)
+    })
+
+    it('strips CR and LF characters from Connection header tokens', () => {
+      const stubHeaders = {
+        get(name: string) {
+          return name.toLowerCase() === 'connection'
+            ? 'keep-alive\r\n, \r\n , \rX-Injected\n, X-Split\r\nHeader'
+            : null
+        },
+      } as Headers
+      const blocked = getBlockedHeaders(stubHeaders)
+
+      expect(blocked.has('x-injected')).toBe(true)
+      expect(blocked.has('x-splitheader')).toBe(true)
+      expect(blocked.has('')).toBe(false)
+    })
+  })
+
+  describe('request ID propagation, latency logging, and error request context', () => {
+    const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+    it('should expose default requestIdHeader in Server.Config schema and default Request.id to UUID', () => {
+      const parsed = Server.Config({ host: '127.0.0.1', port: 8080 })
+      expect(parsed.requestIdHeader).toBe(DEFAULT_REQUEST_ID_HEADER)
+      expect(parsed.requestIdHeader).toBe('x-request-id')
+
+      const reqDefault = new Request({ url: '/a', method: 'GET' })
+      expect(reqDefault.id).toMatch(UUID_RE)
+
+      const reqCustom = new Request({ url: '/b', method: 'GET', id: 'req-custom-1' })
+      expect(reqCustom.id).toBe('req-custom-1')
+
+      const reqBlank = new Request({ url: '/c', method: 'GET', id: '' })
+      expect(reqBlank.id).toMatch(UUID_RE)
+    })
+
+    it('should generate a UUID by default, echo x-request-id, and preserve req.id on matched parameterized routes', async () => {
+      ;({ ctx, url } = await setup())
+      let seenId = ''
+      ctx.std.server.get('/items/:itemId', async (req, res) => {
+        seenId = req.id
+        res.json({ id: req.id, itemId: req.params.itemId })
+      })
+      await sleep()
+
+      const res = await fetch(`${url}/items/42`)
+      expect(res.status).toBe(200)
+      const headerId = res.headers.get('x-request-id')
+      expect(headerId).toMatch(UUID_RE)
+      expect(seenId).toBe(headerId)
+      expect(await res.json()).toEqual({ id: headerId, itemId: '42' })
+    })
+
+    it('should propagate incoming X-Request-Id and fall back to generated ID for blank or whitespace-only values', async () => {
+      ;({ ctx, url } = await setup())
+      ctx.std.server.get('/echo-id', async (req, res) => {
+        res.text(req.id)
+      })
+      await sleep()
+
+      const propagated = await fetch(`${url}/echo-id`, {
+        headers: { 'X-Request-Id': '  upstream-trace-123  ' },
+      })
+      expect(propagated.status).toBe(200)
+      expect(propagated.headers.get('x-request-id')).toBe('upstream-trace-123')
+      expect(await propagated.text()).toBe('upstream-trace-123')
+
+      const blankRes = await fetch(`${url}/echo-id`, {
+        headers: { 'X-Request-Id': '   ' },
+      })
+      expect(blankRes.status).toBe(200)
+      const generatedId = blankRes.headers.get('x-request-id')
+      expect(generatedId).toMatch(UUID_RE)
+      expect(await blankRes.text()).toBe(generatedId)
+    })
+
+    it('should support custom requestIdHeader and genReqId options', async () => {
+      let counter = 0
+      const observedMethods: string[] = []
+      const observedPaths: string[] = []
+      ;({ ctx, url } = await setup({
+        requestIdHeader: 'x-correlation-id',
+        genReqId: (req) => {
+          counter += 1
+          observedMethods.push(req.method)
+          observedPaths.push(req.path)
+          return `gen-${counter}-${req.method.toLowerCase()}`
+        },
+      }))
+      ctx.std.server.get('/custom', async (req, res) => {
+        res.text(req.id)
+      })
+      await sleep()
+
+      // Custom incoming header is read and echoed as x-request-id without calling genReqId
+      const fromHeader = await fetch(`${url}/custom`, {
+        headers: { 'x-correlation-id': 'corr-99' },
+      })
+      expect(fromHeader.headers.get('x-request-id')).toBe('corr-99')
+      expect(await fromHeader.text()).toBe('corr-99')
+      expect(counter).toBe(0)
+
+      // Standard x-request-id is ignored when requestIdHeader is customized; genReqId is used instead
+      const fromGen = await fetch(`${url}/custom`, {
+        headers: { 'x-request-id': 'ignored-default' },
+      })
+      expect(fromGen.headers.get('x-request-id')).toBe('gen-1-get')
+      expect(await fromGen.text()).toBe('gen-1-get')
+      expect(observedMethods).toEqual(['GET'])
+      expect(observedPaths).toEqual(['/custom'])
+
+      // Blank custom header falls back to genReqId
+      const fromBlank = await fetch(`${url}/custom`, {
+        headers: { 'x-correlation-id': '   ' },
+      })
+      expect(fromBlank.headers.get('x-request-id')).toBe('gen-2-get')
+      expect(await fromBlank.text()).toBe('gen-2-get')
+    })
+
+    it('should ignore incoming X-Request-Id when requestIdHeader is false', async () => {
+      ;({ ctx, url } = await setup({ requestIdHeader: false }))
+      ctx.std.server.get('/disabled', async (req, res) => {
+        res.text(req.id)
+      })
+      await sleep()
+
+      const res = await fetch(`${url}/disabled`, {
+        headers: { 'X-Request-Id': 'untrusted-client-id' },
+      })
+      expect(res.status).toBe(200)
+      const echoed = res.headers.get('x-request-id')
+      expect(echoed).toMatch(UUID_RE)
+      expect(echoed).not.toBe('untrusted-client-id')
+      expect(await res.text()).toBe(echoed)
+    })
+
+    it('should preserve custom x-request-id set by a route handler', async () => {
+      ;({ ctx, url } = await setup())
+      ctx.std.server.get('/handler-override', async (_req, res) => {
+        res.headers.set('x-request-id', 'handler-custom-id')
+        res.text('ok')
+      })
+      ctx.std.server.get('/response-override', async () => {
+        return new globalThis.Response('ok', {
+          headers: { 'x-request-id': 'response-custom-id' },
+        })
+      })
+      await sleep()
+
+      const res1 = await fetch(`${url}/handler-override`, {
+        headers: { 'x-request-id': 'incoming-1' },
+      })
+      expect(res1.status).toBe(200)
+      expect(res1.headers.get('x-request-id')).toBe('handler-custom-id')
+
+      const res2 = await fetch(`${url}/response-override`, {
+        headers: { 'x-request-id': 'incoming-2' },
+      })
+      expect(res2.status).toBe(200)
+      expect(res2.headers.get('x-request-id')).toBe('response-custom-id')
+    })
+
+    it('should echo x-request-id on early 400 malformed path and 503 closing responses', async () => {
+      ;({ ctx, url } = await setup())
+      const { hostname, port } = new URL(url)
+
+      // 400 malformed path
+      const badPath = await new Promise<{ status: number; requestId?: string | string[] }>(
+        (resolve, reject) => {
+          const req = http.request(
+            {
+              hostname,
+              port,
+              path: '/%E0%A4%A',
+              headers: { 'x-request-id': 'bad-path-req-1' },
+            },
+            (res) => {
+              res.resume()
+              res.on('end', () =>
+                resolve({ status: res.statusCode!, requestId: res.headers['x-request-id'] }),
+              )
+            },
+          )
+          req.on('error', reject)
+          req.end()
+        },
+      )
+      expect(badPath.status).toBe(400)
+      expect(badPath.requestId).toBe('bad-path-req-1')
+
+      // 503 during closing
+      let releaseInFlight!: () => void
+      let inFlightStarted!: () => void
+      const inFlightGate = new Promise<void>((resolve) => {
+        releaseInFlight = resolve
+      })
+      const startedPromise = new Promise<void>((resolve) => {
+        inFlightStarted = resolve
+      })
+
+      ctx.std.server.get('/hold', async (_req, res) => {
+        inFlightStarted()
+        await inFlightGate
+        res.text('done')
+      })
+      await sleep()
+
+      const socket = net.connect(Number(port), hostname)
+      let raw = ''
+      const socketEnded = new Promise<void>((resolve, reject) => {
+        socket.setEncoding('utf8')
+        socket.on('data', (chunk) => {
+          raw += chunk
+        })
+        socket.on('end', resolve)
+        socket.on('error', reject)
+      })
+
+      try {
+        await new Promise<void>((resolve) => socket.once('connect', resolve))
+        socket.write(
+          'GET /hold HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\nX-Request-Id: inflight-1\r\n\r\n',
+        )
+        await startedPromise
+
+        const disposePromise = ctx.fiber.dispose()
+        await sleep(20)
+
+        socket.write(
+          'GET /after-close HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\nX-Request-Id: closing-503-id\r\n\r\n',
+        )
+        await sleep(20)
+        releaseInFlight()
+
+        await Promise.all([disposePromise, socketEnded])
+      } finally {
+        socket.destroy()
+      }
+
+      expect(raw).toContain('HTTP/1.1 200')
+      expect(raw.toLowerCase()).toContain('x-request-id: inflight-1')
+      expect(raw).toContain('503 Service Unavailable')
+      expect(raw.toLowerCase()).toContain('x-request-id: closing-503-id')
+    })
+
+    it('should log req.id on server:request, req.id and numeric responseTimeMs on server:response, and request context on 5xx/uncaught errors', async () => {
+      ;({ ctx, url } = await setup())
+      const debugLogs: { name: string; args: unknown[] }[] = []
+      const errorLogs: unknown[][] = []
+
+      const makeLogger = (name: string) => ({
+        debug: (...args: unknown[]) => {
+          debugLogs.push({ name, args })
+        },
+        info: () => {},
+        warn: () => {},
+        error: (...args: unknown[]) => {
+          errorLogs.push(args)
+        },
+      })
+      const fakeLogger = Object.assign((name: string) => makeLogger(name), makeLogger('server'))
+      ctx.provide('std:logger', fakeLogger as any)
+
+      ctx.std.server.get('/ok', async (_req, res) => {
+        await sleep(5)
+        res.text('hello')
+      })
+      ctx.std.server.get('/client-400', async () => {
+        throw new HttpError(400, 'Bad input')
+      })
+      ctx.std.server.get('/validation-422', async () => {
+        throw new ValidationError([{ message: 'invalid field' }])
+      })
+      ctx.std.server.get('/server-503', async () => {
+        throw new HttpError(503, 'Downstream unavailable')
+      })
+      ctx.std.server.post('/uncaught', async () => {
+        throw new Error('boom')
+      })
+      await sleep()
+
+      // Normal request -> server:request and server:response logs
+      const okRes = await fetch(`${url}/ok?foo=1`, {
+        headers: { 'x-request-id': 'log-req-1' },
+      })
+      expect(okRes.status).toBe(200)
+      expect(okRes.headers.get('x-request-id')).toBe('log-req-1')
+      await sleep(10)
+
+      const reqLog = debugLogs.find((entry) => entry.name === 'server:request')
+      expect(reqLog).toBeDefined()
+      expect(reqLog!.args).toContain('log-req-1')
+      expect(reqLog!.args).toContain('GET')
+      expect(reqLog!.args).toContain('/ok?foo=1')
+
+      const resLog = debugLogs.find((entry) => entry.name === 'server:response')
+      expect(resLog).toBeDefined()
+      expect(resLog!.args).toContain('log-req-1')
+      expect(resLog!.args).toContain(200)
+      const responseTimeMs = resLog!.args.at(-1)
+      expect(typeof responseTimeMs).toBe('number')
+      expect(Number.isFinite(responseTimeMs as number)).toBe(true)
+      expect(responseTimeMs as number).toBeGreaterThanOrEqual(0)
+
+      // 4xx HttpError and ValidationError must not log at error level, but still echo x-request-id
+      const res400 = await fetch(`${url}/client-400`, {
+        headers: { 'x-request-id': 'err-400-id' },
+      })
+      expect(res400.status).toBe(400)
+      expect(res400.headers.get('x-request-id')).toBe('err-400-id')
+
+      const res422 = await fetch(`${url}/validation-422`, {
+        headers: { 'x-request-id': 'err-422-id' },
+      })
+      expect(res422.status).toBe(422)
+      expect(res422.headers.get('x-request-id')).toBe('err-422-id')
+      expect(errorLogs).toHaveLength(0)
+
+      // 5xx HttpError logs error with req.id, req.method, req.path
+      const res503 = await fetch(`${url}/server-503?debug=true`, {
+        headers: { 'x-request-id': 'err-503-id' },
+      })
+      expect(res503.status).toBe(503)
+      expect(res503.headers.get('x-request-id')).toBe('err-503-id')
+      expect(errorLogs).toHaveLength(1)
+      expect(HttpError.is(errorLogs[0][0])).toBe(true)
+      expect(errorLogs[0][1]).toEqual({
+        reqId: 'err-503-id',
+        method: 'GET',
+        path: '/server-503',
+      })
+
+      // Uncaught Error logs error with req.id, req.method, req.path
+      const res500 = await fetch(`${url}/uncaught?a=1`, {
+        method: 'POST',
+        headers: { 'x-request-id': 'err-500-id' },
+      })
+      expect(res500.status).toBe(500)
+      expect(res500.headers.get('x-request-id')).toBe('err-500-id')
+      expect(errorLogs).toHaveLength(2)
+      expect(errorLogs[1][0]).toBeInstanceOf(Error)
+      expect(errorLogs[1][1]).toEqual({
+        reqId: 'err-500-id',
+        method: 'POST',
+        path: '/uncaught',
+      })
     })
   })
 })

@@ -92,7 +92,9 @@ describe('Reflect', () => {
 
     const error = capture(getFoo)
     expect(isNativeError(error)).toBe(true)
-    expect(error.message).to.equal('cannot get required service "foo" in inactive context')
+    expect(error.message).to.equal(
+      'cannot get required service "foo" in inactive context <root> (state: DISPOSED; access it only while the fiber is active or use ctx.get("foo"))',
+    )
     expect(error.stack!.split('\n')[1]).to.match(/^\s+at getFoo /)
   })
 
@@ -223,7 +225,9 @@ describe('Reflect', () => {
       caught = error as Error
     }
     expect(isNativeError(caught)).toBe(true)
-    expect(caught!.message).to.equal('cannot get property "bar" without inject')
+    expect(caught!.message).to.equal(
+      'cannot get property "bar" without inject in <root> (declare "bar" in inject or use ctx.get("bar"))',
+    )
     expect(caught!.stack!.split('\n')[1]).to.match(/^\s+at readBar /)
 
     // disposing fiber still invalidates access
@@ -386,5 +390,81 @@ describe('Reflect', () => {
     expect(fn3).not.toBe(fn1)
     expect(fn3).toBe((root as any).greet)
     expect(fn3()).toBe('v1-updated')
+  })
+
+  it('includes component names, owner/state, and recovery hints in ServiceRegistry and mixin errors', async () => {
+    const root = new Context()
+
+    function capture(callback: () => void) {
+      try {
+        callback()
+      } catch (error) {
+        return error as Error
+      }
+      throw new Error('expected an error')
+    }
+
+    // ServiceRegistry.set(): missing provide & cross-fiber write
+    let providerCtx!: Context
+    await root.use({
+      name: 'ProviderPlugin',
+      apply(ctx) {
+        providerCtx = ctx
+        ctx.provide('alpha', { value: 1 })
+      },
+    })
+
+    await root.use({
+      name: 'ConsumerPlugin',
+      apply(ctx) {
+        const missingProvide = capture(() => ctx.set('beta', 123))
+        expect(missingProvide.message).toContain('cannot set property "beta" without provide')
+        expect(missingProvide.message).toContain('<ConsumerPlugin>')
+        expect(missingProvide.message).toContain('ctx.provide("beta")')
+
+        const multiFiber = capture(() => ctx.set('alpha', { value: 2 }))
+        expect(multiFiber.message).toContain('cannot set property "alpha" in multiple fibers')
+        expect(multiFiber.message).toContain('<ConsumerPlugin>')
+        expect(multiFiber.message).toContain('<ProviderPlugin>')
+        expect(multiFiber.message).toContain('isolate "alpha"')
+      },
+    })
+
+    expect(providerCtx['alpha']).toEqual({ value: 1 })
+
+    // Inactive context error in PENDING state
+    const pendingFiber = root.use({
+      name: 'WaitingPlugin',
+      inject: ['missingSvc'],
+      apply() {},
+    })
+    const pendingErr = capture(() => pendingFiber.ctx['missingSvc'])
+    expect(isNativeError(pendingErr)).toBe(true)
+    expect(pendingErr.message).toContain(
+      'cannot get required service "missingSvc" in inactive context',
+    )
+    expect(pendingErr.message).toContain('<WaitingPlugin>')
+    expect(pendingErr.message).toContain('state: PENDING')
+    expect(pendingErr.message).toContain('ctx.get("missingSvc")')
+    await pendingFiber.dispose()
+
+    // ServiceRegistry.mixin() access error includes mixin property, target service, native Error & caller stack
+    root[Context.services].mixin('alpha', ['value'])
+
+    function readMixedInValue(ctx: Context) {
+      return (ctx as any).value
+    }
+
+    await root.use({
+      name: 'MixinReader',
+      apply(ctx) {
+        const mixinErr = capture(() => readMixedInValue(ctx))
+        expect(isNativeError(mixinErr)).toBe(true)
+        expect(mixinErr.message).toContain('cannot access mixin property "value" from "alpha"')
+        expect(mixinErr.message).toContain('cannot get property "alpha" without inject')
+        expect(mixinErr.message).toContain('<MixinReader>')
+        expect(mixinErr.stack!.split('\n')[1]).to.match(/^\s+at readMixedInValue /)
+      },
+    })
   })
 })

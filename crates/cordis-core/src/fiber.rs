@@ -891,7 +891,19 @@ impl Fiber {
             FiberSnapshot::Active => Ok(()),
             FiberSnapshot::Failed { reason } => Err(CoreError::Custom(reason)),
             FiberSnapshot::Pending { missing } => {
-                Err(CoreError::Fiber(FiberError::pending(missing)))
+                let err = match crate::diagnostics::collect_pending_diagnostic(
+                    &self.inner.root.components,
+                    self,
+                ) {
+                    Some(diag) => FiberError::pending_with_details(
+                        Some(diag.name),
+                        diag.missing,
+                        diag.suggestions,
+                        diag.cycle,
+                    ),
+                    None => FiberError::pending(missing),
+                };
+                Err(CoreError::Fiber(err))
             }
             FiberSnapshot::Disposed => {
                 Err(CoreError::Fiber(FiberError::new(FiberErrorCode::Disposed)))
@@ -1183,6 +1195,52 @@ impl Fiber {
         list.into_iter()
             .rev()
             .find(|prov| prov.ctx.realm_of(name) == key)
+    }
+
+    /// Returns sorted missing required service names if this fiber is currently `Pending`.
+    pub(crate) fn pending_missing(&self) -> Option<Vec<String>> {
+        let data = self.inner.data.lock().unwrap();
+        if data.state != FiberState::Pending {
+            return None;
+        }
+        let mut missing: Vec<String> = data
+            .inject
+            .names()
+            .into_iter()
+            .filter(|name| !data.staged.contains_key(name))
+            .collect();
+        missing.sort();
+        Some(missing)
+    }
+
+    /// Returns whether this fiber holds a live provision for `name` matching `realm`.
+    pub(crate) fn has_provision_in_realm(&self, name: &str, realm: Option<RealmId>) -> bool {
+        let Some(realm) = realm else {
+            return false;
+        };
+        let data = self.inner.data.lock().unwrap();
+        data.provisions
+            .get(name)
+            .is_some_and(|list| list.iter().any(|impl_| impl_.isolate == realm))
+    }
+
+    /// Returns all registered service names visible in this fiber's isolation realm.
+    pub(crate) fn registered_services_in_realm(&self) -> Vec<String> {
+        let entries: Vec<(String, RealmId)> = {
+            let store = self.inner.root.services.store.lock().unwrap();
+            store
+                .values()
+                .map(|impl_| (impl_.name.clone(), impl_.isolate))
+                .collect()
+        };
+        let ctx = self.ctx();
+        let mut names = std::collections::BTreeSet::new();
+        for (name, isolate) in entries {
+            if ctx.realm_of(&name) == Some(isolate) {
+                names.insert(name);
+            }
+        }
+        names.into_iter().collect()
     }
 
     pub(crate) fn lookup_committed_or_inject(

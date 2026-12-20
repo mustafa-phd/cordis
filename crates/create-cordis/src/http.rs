@@ -1,7 +1,10 @@
+use std::sync::{Arc, Once};
 use std::time::Duration;
 
 use ntex::client::Client;
+use ntex::connect::rustls::TlsConnector;
 use ntex::http::StatusCode;
+use ntex::SharedCfg;
 
 /// Structured HTTP error distinguishing URL, header timeout, unreachable host,
 /// non-2xx status, body timeout, and dropped body download errors.
@@ -55,13 +58,55 @@ pub fn is_valid_http_url(url: &str) -> bool {
     !host_port.is_empty() && !host_port.contains(char::is_whitespace)
 }
 
-/// Performs an HTTP GET request using `ntex::http::client::Client` and returns the full response body bytes.
+#[allow(deprecated)]
+fn crypto_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
+fn ensure_crypto_provider() {
+    static INIT: Once = Once::new();
+    INIT.call_once(|| {
+        let _ = crypto_provider().install_default();
+    });
+}
+
+fn default_tls_config() -> rustls::ClientConfig {
+    ensure_crypto_provider();
+    let root_store: rustls::RootCertStore =
+        webpki_roots::TLS_SERVER_ROOTS.iter().cloned().collect();
+    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(crypto_provider()))
+        .with_safe_default_protocol_versions()
+        .expect("rustls ring provider supports default TLS protocol versions")
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    config
+}
+
+/// Performs an HTTP/HTTPS GET request using `ntex::client::Client` with standard
+/// rustls root certificates and returns the full response body bytes.
 pub async fn get_bytes(url: &str, timeout: Option<Duration>) -> Result<Vec<u8>, HttpError> {
+    get_bytes_with_tls(url, timeout, default_tls_config()).await
+}
+
+/// Performs an HTTP/HTTPS GET request using a caller-supplied [`rustls::ClientConfig`].
+///
+/// Intended for integration tests that verify HTTPS against a local self-signed TLS server
+/// without weakening production certificate verification.
+#[doc(hidden)]
+pub async fn get_bytes_with_tls(
+    url: &str,
+    timeout: Option<Duration>,
+    tls_config: rustls::ClientConfig,
+) -> Result<Vec<u8>, HttpError> {
     if !is_valid_http_url(url) {
         return Err(HttpError::InvalidUrl(url.to_string()));
     }
 
-    let client = Client::new();
+    ensure_crypto_provider();
+    let client = Client::builder()
+        .tls_connector(TlsConnector::new(tls_config))
+        .build(SharedCfg::default());
 
     let send_fut = client.get(url).send();
     let response = match timeout {

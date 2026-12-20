@@ -1,4 +1,6 @@
+use crate::diagnostics::format_pending_details;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fmt;
 
 /// Machine-readable lifecycle error code for [`FiberError`].
@@ -38,6 +40,12 @@ pub struct FiberError {
     pub message: String,
     /// Required services unavailable when the awaited fiber settled in `Pending`.
     pub missing: Option<Vec<String>>,
+    /// Display name of the pending component, if known.
+    pub component: Option<String>,
+    /// Closest registered service names (within edit distance 2) for missing tokens.
+    pub suggestions: Option<Box<BTreeMap<String, Vec<String>>>>,
+    /// Detected circular dependency chain across blocked components, if any.
+    pub cycle: Option<Vec<String>>,
 }
 
 impl FiberError {
@@ -47,6 +55,9 @@ impl FiberError {
             code,
             message: code.default_message().to_owned(),
             missing: None,
+            component: None,
+            suggestions: None,
+            cycle: None,
         }
     }
 
@@ -65,6 +76,39 @@ impl FiberError {
             code: FiberErrorCode::Pending,
             message,
             missing: Some(missing),
+            component: None,
+            suggestions: None,
+            cycle: None,
+        }
+    }
+
+    /// Creates an enriched `PENDING` [`FiberError`] with component identity,
+    /// missing services, typo suggestions, and an optional circular dependency chain.
+    pub fn pending_with_details(
+        component: Option<String>,
+        missing: Vec<String>,
+        suggestions: BTreeMap<String, Vec<String>>,
+        cycle: Option<Vec<String>>,
+    ) -> Self {
+        let prefix = match component.as_deref() {
+            Some(name) if !name.is_empty() => format!("fiber <{name}> is pending"),
+            _ => FiberErrorCode::Pending.default_message().to_owned(),
+        };
+        let message = if missing.is_empty() {
+            prefix
+        } else {
+            format!(
+                "{prefix}: {}",
+                format_pending_details(&missing, Some(&suggestions), cycle.as_deref())
+            )
+        };
+        Self {
+            code: FiberErrorCode::Pending,
+            message,
+            missing: Some(missing),
+            component,
+            suggestions: Some(Box::new(suggestions)),
+            cycle,
         }
     }
 }

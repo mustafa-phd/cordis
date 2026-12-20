@@ -812,7 +812,7 @@ export const derived = value + extra
     expect(ctx.bail('reconcile/other' as any)).to.equal('v2')
   })
 
-  it('skips a changed native addon', async () => {
+  it('rejects a changed native addon', async () => {
     await setup()
     // A loaded addon is represented by its cache entry, which `require()`
     // returns without opening the file.
@@ -837,10 +837,10 @@ exports.apply = (ctx) => ctx.on('reconcile/addon', () => value)
 
       const result = await ctx.std.hmr.reconcile(() => [addon])
 
-      expect(result.skipped).to.deep.equal([
-        { urls: [pathToFileURL(addon).href], reason: Hmr.SkipReason.NativeAddon },
-      ])
-      expect(result.aborted).to.deep.equal([])
+      expect(result.skipped).to.deep.equal([])
+      expect(result.aborted).to.have.lengthOf(1)
+      expect(result.aborted[0].urls).to.deep.equal([pathToFileURL(addon).href])
+      expect(String(result.aborted[0].error)).to.include('native addon plugin loading is forbidden')
       expect(ctx.bail('reconcile/addon' as any)).to.equal('v1')
     } finally {
       delete cache[addon]
@@ -1554,5 +1554,35 @@ export function apply(ctx) {
         expect(ctx.bail('reconcile/locate-ambig-healthy' as any)).to.equal('v2')
       },
     )
+
+    it('warns via console.warn on component replacement failure when std:logger is absent', async () => {
+      // oxlint-disable-next-line no-console
+      const consoleWarn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+      try {
+        await setup()
+        const path = await load('replace-fail.ts', component('replace-fail', 'v1'))
+        writeFileSync(path, component('replace-fail', 'v2'))
+        const replaceError = new Error('replace boom')
+        const replaceSpy = vi
+          .spyOn(ctx[Context.components], 'replace')
+          .mockImplementationOnce(() => {
+            throw replaceError
+          })
+        try {
+          await ctx.std.hmr.reconcile(() => [path])
+        } finally {
+          replaceSpy.mockRestore()
+        }
+
+        expect(consoleWarn).toHaveBeenCalledTimes(2)
+        expect(consoleWarn.mock.calls[0][0]).toBe('[cordis:hmr]')
+        expect(String(consoleWarn.mock.calls[0][1])).toContain('failed to reload component at ')
+        expect(String(consoleWarn.mock.calls[0][1])).toContain('replace-fail.ts')
+        expect(String(consoleWarn.mock.calls[0][1])).not.toContain('%C')
+        expect(consoleWarn).toHaveBeenNthCalledWith(2, '[cordis:hmr]', replaceError)
+      } finally {
+        consoleWarn.mockRestore()
+      }
+    })
   })
 })

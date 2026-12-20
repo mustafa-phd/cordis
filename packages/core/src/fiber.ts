@@ -90,6 +90,26 @@ export const enum FiberState {
   UPDATING,
 }
 
+/** @internal */
+export function formatFiberState(state: FiberState): string {
+  switch (state) {
+    case FiberState.PENDING:
+      return 'PENDING'
+    case FiberState.LOADING:
+      return 'LOADING'
+    case FiberState.ACTIVE:
+      return 'ACTIVE'
+    case FiberState.FAILED:
+      return 'FAILED'
+    case FiberState.DISPOSED:
+      return 'DISPOSED'
+    case FiberState.UNLOADING:
+      return 'UNLOADING'
+    case FiberState.UPDATING:
+      return 'UPDATING'
+  }
+}
+
 type Validation = { raw: any } & ({ status: 'pending' } | PromiseSettledResult<any>)
 
 interface Update extends PromiseWithResolvers<void> {
@@ -122,12 +142,27 @@ function formatFiberErrorMessage(
   missing?: readonly string[],
   details?: FiberError.Details,
 ) {
-  const prefix =
-    code === 'PENDING' && details?.component && message === FiberError.messages.PENDING
-      ? `fiber <${details.component}> is pending`
-      : message
-  if (!missing) return prefix
-  return `${prefix}: ${formatPendingDetails(missing, details?.suggestions, details?.cycle)}`
+  let prefix = message
+  if (details?.component && message === FiberError.messages[code]) {
+    if (code === 'PENDING') {
+      prefix = `fiber <${details.component}> is pending`
+    } else if (code === 'NOT_RUNNING') {
+      prefix = `fiber <${details.component}> is not running`
+    } else if (code === 'DISPOSED') {
+      prefix = `fiber <${details.component}> has been disposed`
+    }
+  }
+  if (missing) {
+    return `${prefix}: ${formatPendingDetails(missing, details?.suggestions, details?.cycle)}`
+  }
+  const parts: string[] = []
+  if (details?.state !== undefined) {
+    parts.push(`state: ${formatFiberState(details.state)}`)
+  }
+  if (details?.hint) {
+    parts.push(details.hint)
+  }
+  return parts.length ? `${prefix} (${parts.join('; ')})` : prefix
 }
 
 /**
@@ -139,8 +174,10 @@ export class FiberError extends Error {
   /** Test whether `error` is a `FiberError`, including across separate copies of Cordis. */
   static readonly is = defineError(this.prototype, 'FiberError')
 
-  /** Component display name associated with a pending fiber error. */
+  /** Component display name associated with this fiber error. */
   readonly component?: string
+  /** Lifecycle state of the fiber when the error occurred. */
+  readonly state?: FiberState
   /** Closest registered service names (within edit distance 2) for missing tokens. */
   readonly suggestions?: Readonly<Dict<readonly string[]>>
   /** Detected circular dependency chain, if any. */
@@ -153,11 +190,12 @@ export class FiberError extends Error {
     message = FiberError.messages[code],
     /** Required services unavailable when the awaited fiber settled in {@link FiberState.PENDING}. */
     readonly missing?: readonly string[],
-    /** Additional pending diagnostics such as component name, typo suggestions, and dependency cycle. */
+    /** Additional diagnostics such as component name, fiber state, recovery hint, typo suggestions, and dependency cycle. */
     details?: FiberError.Details,
   ) {
     super(formatFiberErrorMessage(code, message, missing, details))
     this.component = details?.component
+    this.state = details?.state
     this.suggestions = details?.suggestions
     this.cycle = details?.cycle
   }
@@ -168,8 +206,12 @@ export namespace FiberError {
   export type Code = keyof typeof messages
 
   export interface Details {
-    /** Display name of the pending component (`fiber.name`). */
+    /** Display name of the component (`fiber.name`). */
     component?: string
+    /** Lifecycle state of the fiber when the error occurred. */
+    state?: FiberState
+    /** Recovery guidance for resolving the error. */
+    hint?: string
     /** Closest registered service names (within edit distance 2) for each missing service. */
     suggestions?: Readonly<Dict<readonly string[]>>
     /** Detected circular dependency chain across blocked components, if any. */
@@ -581,7 +623,11 @@ export class Fiber<T = unknown> implements PromiseLike<T> {
    */
   assertRunning() {
     if (this.isRunning) return
-    throw new FiberError('NOT_RUNNING')
+    throw new FiberError('NOT_RUNNING', undefined, undefined, {
+      component: this.name,
+      state: this._state,
+      hint: 'register effects or tasks only while the fiber is running',
+    })
   }
 
   /**
@@ -628,7 +674,11 @@ export class Fiber<T = unknown> implements PromiseLike<T> {
           cycle: diagnostic?.cycle,
         })
       } else {
-        reason = new FiberError('DISPOSED')
+        reason = new FiberError('DISPOSED', undefined, undefined, {
+          component: this.name,
+          state: settled.state,
+          hint: 'use fiber.settle() to observe disposal without rejecting, or re-register with ctx.use()',
+        })
       }
       if (!onRejected) throw reason
       return onRejected(reason)
@@ -643,7 +693,11 @@ export class Fiber<T = unknown> implements PromiseLike<T> {
   restart() {
     const fiber = this.ctx.fiber
     if (fiber._disposed) {
-      throw new FiberError('DISPOSED')
+      throw new FiberError('DISPOSED', undefined, undefined, {
+        component: fiber.name,
+        state: fiber._state,
+        hint: 're-register the component with ctx.use() instead of calling restart()',
+      })
     }
     fiber._failure = undefined
     fiber._bump()
@@ -664,7 +718,13 @@ export class Fiber<T = unknown> implements PromiseLike<T> {
     const fiber = this.ctx.fiber
     const update = createUpdate(config)
     if (fiber._disposed) {
-      update.reject(new FiberError('DISPOSED'))
+      update.reject(
+        new FiberError('DISPOSED', undefined, undefined, {
+          component: fiber.name,
+          state: fiber._state,
+          hint: 're-register the component with ctx.use() instead of calling update()',
+        }),
+      )
       return update.promise
     }
     fiber._pendingUpdates.push(update)
@@ -683,7 +743,13 @@ export class Fiber<T = unknown> implements PromiseLike<T> {
    * @hidden
    */
   setInject(inject: Inject) {
-    if (this._disposed) throw new FiberError('DISPOSED')
+    if (this._disposed) {
+      throw new FiberError('DISPOSED', undefined, undefined, {
+        component: this.name,
+        state: this._state,
+        hint: 're-register the component with ctx.use() instead of calling setInject()',
+      })
+    }
     this._setInject(Inject.resolve(inject))
     this._advance()
   }

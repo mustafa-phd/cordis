@@ -15,7 +15,7 @@
     "format:check": "oxfmt --check",
     "lint": "oxlint --deny-warnings",
     "yakumo": "node --expose-internals --import tsx --import @cordisjs/unyaml node_modules/yakumo/lib/cli.js",
-    "postinstall": "yarn yakumo postinstall && node -e \"import('node:child_process').then(({ spawnSync }) => { if (process.env.CI) process.exit(0); const res = spawnSync('lefthook', ['install'], { stdio: 'inherit', shell: process.platform === 'win32' }); process.exit(res.status ?? 1) })\"",
+    "postinstall": "node -e \"import('node:fs').then(async ({ existsSync }) => { const { spawnSync } = await import('node:child_process'); const run = (cmd, args) => { const res = spawnSync(cmd, args, { stdio: 'inherit', shell: process.platform === 'win32' }); if (res.status !== 0) process.exit(res.status ?? 1); }; if (existsSync('wasm/cordis_config_core/cordis_config_core.js')) run('yarn', ['yakumo', 'postinstall']); if (!process.env.CI) run('lefthook', ['install']); })\"",
     "build": "yarn yakumo esbuild && yarn yakumo tsc",
     "typecheck": "node -e \"import('node:fs').then(async ({ globSync }) => { const { spawnSync } = await import('node:child_process'); const files = globSync('packages/**/tests/tsconfig.json').sort(); const res = spawnSync(process.execPath, ['node_modules/typescript/bin/tsc', '-b', ...files], { stdio: 'inherit' }); process.exit(res.status ?? 1) })\"",
     "test": "yarn yakumo vitest --import tsx",
@@ -23,11 +23,12 @@
     "test:json": "shx rm -rf coverage && yarn test --coverage --coverage.reporter json",
     "test:html": "shx rm -rf coverage && yarn test --coverage --coverage.reporter html",
     "rust:fmt": "cargo fmt --all -- --check",
-    "rust:clippy": "cargo clippy --workspace --all-targets -- -D warnings",
-    "rust:clippy:wasm": "cargo clippy --workspace --target wasm32-unknown-unknown -- -D warnings",
-    "rust:test": "cargo test --workspace --all-targets && cargo test --workspace --doc",
-    "rust:test:doc": "cargo test --workspace --doc",
-    "wasm:build": "node scripts/build-wasm.mjs"
+    "rust:clippy": "cargo clippy --locked --workspace --all-targets -- -D warnings",
+    "rust:clippy:wasm": "cargo clippy --locked --workspace --target wasm32-unknown-unknown -- -D warnings",
+    "rust:test": "cargo test --locked --workspace --all-targets && cargo test --locked --workspace --doc",
+    "rust:test:doc": "cargo test --locked --workspace --doc",
+    "wasm:build": "node scripts/build-wasm.mjs",
+    "wasm:verify": "node scripts/verify-wasm-packages.mjs"
   },
   "devDependencies": {
     "@cordisjs/unyaml": "^3.0.0",

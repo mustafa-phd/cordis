@@ -156,6 +156,22 @@ describe('Hmr with fs', () => {
       const basePath = resolve(testDir, 'base with spaces # %')
       expect(await create(pathToFileURL(basePath).href)).to.equal(basePath)
     })
+
+    it('throws TypeError when std:fs baseUrl is missing', async () => {
+      ctx = new Context()
+      ctx.provide('std:fs', { baseUrl: undefined } as any)
+      fiber = ctx.use(Hmr, {} as Hmr.Config)
+      await expect(fiber).rejects.toThrow(TypeError)
+      await expect(fiber).rejects.toThrow(/file:/i)
+    })
+
+    it('throws TypeError when std:fs baseUrl uses a non-file: protocol', async () => {
+      ctx = new Context()
+      await ctx.use(Fs, { baseUrl: 'memory:///app/' })
+      fiber = ctx.use(Hmr, {} as Hmr.Config)
+      await expect(fiber).rejects.toThrow(TypeError)
+      await expect(fiber).rejects.toThrow(/file:/i)
+    })
   })
 
   it('watches `files` in the directory of `ctx.std.fs.baseUrl`', async () => {
@@ -418,14 +434,16 @@ export const apply = ctx => ctx.on('hmr-watch/shadow', () => value)
       expect(onRestart).not.toHaveBeenCalled()
     })
 
-    it('emits hmr/restart when a watched .wasm plugin changes and restartOnSkip is enabled', async () => {
+    it('delegates watched .wasm plugin changes via hmr/wasm-reload without emitting hmr/restart', async () => {
       const wasmDir = resolve(fixtureDir, 'plugins/wasm')
       mkdirSync(wasmDir, { recursive: true })
       await setup({ wasmFiles: ['__watch__/plugins/wasm'] }, undefined, {
-        restartOnSkip: [Hmr.SkipReason.WasmModule],
+        restartOnSkip: true,
       })
       const onRestart = vi.fn(() => true)
+      const onWasmReload = vi.fn(() => true)
       ctx.on('hmr/restart', onRestart)
+      ctx.on('hmr/wasm-reload', onWasmReload)
 
       const wasmPlugin = resolve(wasmDir, 'plugin.wasm')
       writeFileSync(wasmPlugin, new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]))
@@ -434,21 +452,24 @@ export const apply = ctx => ctx.on('hmr-watch/shadow', () => value)
       change(wasmPlugin)
       await reloaded
 
-      await vi.waitFor(() => expect(onRestart).toHaveBeenCalledTimes(1))
-      expect(onRestart).toHaveBeenCalledWith([
-        { urls: [pathToFileURL(wasmPlugin).href], reason: Hmr.SkipReason.WasmModule },
-      ])
+      await vi.waitFor(() => expect(onWasmReload).toHaveBeenCalledTimes(1))
+      expect(onWasmReload).toHaveBeenCalledWith([pathToFileURL(wasmPlugin).href])
+      expect(onRestart).not.toHaveBeenCalled()
 
-      // further changes after a restart has been accepted do not trigger duplicate restarts
+      // subsequent .wasm updates keep delegating in place without restarting the process
+      const second = nextReload()
       change(wasmPlugin)
-      await new Promise((resolve) => setTimeout(resolve, 120))
-      expect(onRestart).toHaveBeenCalledTimes(1)
+      await second
+      await vi.waitFor(() => expect(onWasmReload).toHaveBeenCalledTimes(2))
+      expect(onRestart).not.toHaveBeenCalled()
     })
 
-    it('logs a direct-mode warning and keeps running when no daemon handles hmr/restart', async () => {
+    it('logs a warning and keeps running when no Rust WASM host handles hmr/wasm-reload', async () => {
       const wasmDir = resolve(fixtureDir, 'direct-wasm')
       mkdirSync(wasmDir, { recursive: true })
       await setup({ wasmFiles: ['__watch__/direct-wasm'] }, undefined, { restartOnSkip: true })
+      const onRestart = vi.fn(() => true)
+      ctx.on('hmr/restart', onRestart)
       const warnings: string[] = []
       ctx.get('std:logger')!.exporter({
         export(message) {
@@ -466,9 +487,10 @@ export const apply = ctx => ctx.on('hmr-watch/shadow', () => value)
 
       await vi.waitFor(() => {
         expect(
-          warnings.some((w) => w.includes('direct-plugin.wasm') && w.includes('daemon')),
+          warnings.some((w) => w.includes('direct-plugin.wasm') && w.includes('hmr/wasm-reload')),
         ).to.equal(true)
       })
+      expect(onRestart).not.toHaveBeenCalled()
 
       // process remains alive and subsequent JS edits still hot-reload
       const second = nextReload()
@@ -478,8 +500,8 @@ export const apply = ctx => ctx.on('hmr-watch/shadow', () => value)
       expect(ctx.bail('hmr-watch/direct-js' as any)).to.equal('v2')
     })
 
-    it('respects restartOnSkip filtering for HostModule vs WasmModule', async () => {
-      await setup({}, undefined, { restartOnSkip: [Hmr.SkipReason.WasmModule] })
+    it('respects restartOnSkip filtering for HostModule', async () => {
+      await setup({}, undefined, { restartOnSkip: [Hmr.SkipReason.AmbiguousImport] })
       const onRestart = vi.fn(() => true)
       ctx.on('hmr/restart', onRestart)
 
@@ -528,9 +550,11 @@ export const apply = ctx => ctx.on('hmr-watch/shadow', () => value)
       ])
 
       const onRestart = vi.fn(() => true)
+      const onWasmReload = vi.fn(() => true)
       ctx.on('hmr/restart', onRestart)
+      ctx.on('hmr/wasm-reload', onWasmReload)
 
-      // Non-.wasm build artifacts (e.g. .d / .rlib / .node) must not trigger a restart
+      // Non-.wasm build artifacts (e.g. .d / .rlib / .node) must not trigger a reload or restart
       const depInfo = resolve(wasmDir, 'my_plugin.d')
       const nativeArtifact = resolve(wasmDir, 'ignored.node')
       writeFileSync(depInfo, 'my_plugin.wasm: src/lib.rs\n')
@@ -541,8 +565,9 @@ export const apply = ctx => ctx.on('hmr-watch/shadow', () => value)
       await first
       await new Promise((resolve) => setTimeout(resolve, 100))
       expect(onRestart).not.toHaveBeenCalled()
+      expect(onWasmReload).not.toHaveBeenCalled()
 
-      // Multiple rapid partial writes to a .wasm artifact coalesce into one restart
+      // Multiple rapid partial writes to a .wasm artifact coalesce into one hmr/wasm-reload
       const wasmOut = resolve(wasmDir, 'my_plugin.wasm')
       writeFileSync(wasmOut, 'part1')
       const second = nextReload()
@@ -555,12 +580,11 @@ export const apply = ctx => ctx.on('hmr-watch/shadow', () => value)
       change(wasmOut)
       await second
 
-      await vi.waitFor(() => expect(onRestart).toHaveBeenCalledTimes(1))
-      expect(onRestart).toHaveBeenCalledWith([
-        { urls: [pathToFileURL(wasmOut).href], reason: Hmr.SkipReason.WasmModule },
-      ])
+      await vi.waitFor(() => expect(onWasmReload).toHaveBeenCalledTimes(1))
+      expect(onWasmReload).toHaveBeenCalledWith([pathToFileURL(wasmOut).href])
+      expect(onRestart).not.toHaveBeenCalled()
       await new Promise((resolve) => setTimeout(resolve, 120))
-      expect(onRestart).toHaveBeenCalledTimes(1)
+      expect(onWasmReload).toHaveBeenCalledTimes(1)
     })
 
     it('defaults watch.restartOnSkip to true and emits hmr/restart on HostModule without explicit option', async () => {
@@ -637,6 +661,46 @@ export const apply = ctx => ctx.on('hmr-watch/shadow', () => value)
         { urls: [pathToFileURL(filePath).href], reason: Hmr.SkipReason.AmbiguousImport },
         { urls: [pathToFileURL(filePath).href], reason: Hmr.SkipReason.AmbiguousExport },
       ])
+    })
+
+    it('falls back to console.warn for manual-restart warnings and flush errors when std:logger is absent', async () => {
+      // oxlint-disable-next-line no-console
+      const consoleWarn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+      try {
+        ctx = new Context()
+        await ctx.use(FakeFs, { baseUrl: new URL('.', import.meta.url).href })
+        hmr = ctx.use(Hmr, {
+          watch: { enabled: true, debounce: 50, files: ['__watch__/**'] },
+        } as Hmr.Config)
+        await hmr
+
+        const filePath = resolve(fixtureDir, 'no-logger-skip.ts')
+        writeFileSync(filePath, 'export const x = 1\n')
+        reconcile.mockResolvedValueOnce({
+          settled: [],
+          aborted: [],
+          skipped: [{ urls: [pathToFileURL(filePath).href], reason: Hmr.SkipReason.HostModule }],
+        })
+
+        const first = nextReload()
+        change(filePath)
+        await first
+
+        await vi.waitFor(() => expect(consoleWarn).toHaveBeenCalledTimes(1))
+        expect(consoleWarn.mock.calls[0][0]).toBe('[cordis:hmr]')
+        expect(String(consoleWarn.mock.calls[0][1])).toContain('no-logger-skip.ts')
+
+        const boom = new Error('flush failed')
+        reconcile.mockRejectedValueOnce(boom)
+        const second = nextReload()
+        change(filePath)
+        await second.catch(() => {})
+
+        await vi.waitFor(() => expect(consoleWarn).toHaveBeenCalledTimes(2))
+        expect(consoleWarn).toHaveBeenNthCalledWith(2, '[cordis:hmr]', boom)
+      } finally {
+        consoleWarn.mockRestore()
+      }
     })
   })
 })
