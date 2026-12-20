@@ -1,5 +1,6 @@
 import { Context } from 'cordis'
 import { createServer } from 'node:http'
+import * as net from 'node:net'
 import type { AddressInfo } from 'node:net'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import Http from '../src/index.ts'
@@ -575,6 +576,125 @@ describe('proxy dispatcher cache', () => {
       await ctx.fiber.dispose()
       proxyServer.closeAllConnections()
       await new Promise((resolve) => proxyServer.close(resolve))
+    }
+  })
+
+  it('rejects embedded NUL bytes in SOCKS4/4a username and destHost before writing to the proxy', async () => {
+    let bytesReceived = 0
+    const serverSockets = new Set<net.Socket>()
+    const proxyServer = net.createServer((socket) => {
+      serverSockets.add(socket)
+      socket.on('close', () => serverSockets.delete(socket))
+      socket.on('data', (chunk) => {
+        bytesReceived += chunk.length
+      })
+    })
+    await new Promise<void>((resolve) => proxyServer.listen(0, '127.0.0.1', resolve))
+    const proxyPort = (proxyServer.address() as AddressInfo).port
+
+    const capturedConnectors: ((
+      options: any,
+      cb: (err: Error | null, socket: any) => void,
+    ) => void)[] = []
+    const mock = createMockUndici((kind, arg) => {
+      if (kind === 'socks' && typeof arg?.connect === 'function') {
+        capturedConnectors.push(arg.connect)
+      }
+      return createMockDispatcher()
+    })
+    const transport = createNodeHttpTransport({ undici: mock.undici })
+
+    const invokeConnect = (
+      connector: (options: any, cb: (err: Error | null, socket: any) => void) => void,
+      options: any,
+    ) =>
+      new Promise<void>((resolve, reject) => {
+        connector(options, (err) => (err ? reject(err) : resolve()))
+      })
+
+    try {
+      const cases: { proxy: Http.SocksProxyDescriptor; destHost: string }[] = [
+        {
+          proxy: {
+            type: 'socks',
+            version: 4,
+            host: '127.0.0.1',
+            port: proxyPort,
+            dns: 'remote',
+            username: 'user\0injected.invalid',
+          },
+          destHost: 'intended.invalid',
+        },
+        {
+          proxy: {
+            type: 'socks',
+            version: 4,
+            host: '127.0.0.1',
+            port: proxyPort,
+            dns: 'local',
+            username: 'user\0trailing',
+          },
+          destHost: '127.0.0.1',
+        },
+        {
+          proxy: {
+            type: 'socks',
+            version: 4,
+            host: '127.0.0.1',
+            port: proxyPort,
+            dns: 'remote',
+            username: 'valid',
+          },
+          destHost: 'intended\0injected.invalid',
+        },
+        {
+          proxy: {
+            type: 'socks',
+            version: 4,
+            host: '127.0.0.1',
+            port: proxyPort,
+            dns: 'local',
+            username: 'valid',
+          },
+          destHost: '127.0.0.1\0',
+        },
+      ]
+
+      for (const testCase of cases) {
+        await transport.fetch(new URL('http://intended.invalid/'), { proxy: testCase.proxy })
+        const connector = capturedConnectors.at(-1)!
+
+        // Without existing socket
+        await expect(
+          invokeConnect(connector, {
+            protocol: 'http:',
+            hostname: testCase.destHost,
+            port: '80',
+          }),
+        ).rejects.toThrow(/NUL/)
+
+        // With an already-connected proxy socket
+        const existingSocket = await new Promise<net.Socket>((resolve, reject) => {
+          const sock = net.connect({ host: '127.0.0.1', port: proxyPort })
+          sock.once('connect', () => resolve(sock))
+          sock.once('error', reject)
+        })
+        await expect(
+          invokeConnect(connector, {
+            protocol: 'http:',
+            hostname: testCase.destHost,
+            port: '80',
+            httpSocket: existingSocket,
+          }),
+        ).rejects.toThrow(/NUL/)
+      }
+
+      await new Promise((resolve) => setTimeout(resolve, 50))
+      expect(bytesReceived).toBe(0)
+    } finally {
+      transport.close?.()
+      for (const socket of serverSockets) socket.destroy()
+      await new Promise<void>((resolve) => proxyServer.close(() => resolve()))
     }
   })
 })

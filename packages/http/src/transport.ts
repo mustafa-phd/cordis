@@ -227,6 +227,15 @@ function writeBuffer(socket: net.Socket, data: Uint8Array): Promise<void> {
   })
 }
 
+function validateSocks4Inputs(proxy: Http.SocksProxyDescriptor, destHost: string) {
+  if (proxy.username !== undefined && proxy.username.includes('\0')) {
+    throw new Error('SOCKS4 username must not contain NUL bytes')
+  }
+  if (destHost.includes('\0')) {
+    throw new Error('SOCKS4 destination host must not contain NUL bytes')
+  }
+}
+
 async function negotiateSocks4(
   socket: net.Socket,
   reader: SocketReader,
@@ -234,6 +243,13 @@ async function negotiateSocks4(
   destHost: string,
   destPort: number,
 ) {
+  validateSocks4Inputs(proxy, destHost)
+
+  const userBytes = Buffer.from(proxy.username ?? '', 'utf8')
+  if (userBytes.includes(0x00)) {
+    throw new Error('SOCKS4 username must not contain NUL bytes')
+  }
+
   let ipBytes: number[]
   let domainBytes: Buffer | null = null
 
@@ -246,9 +262,11 @@ async function negotiateSocks4(
     // SOCKS4a: 0.0.0.1 signals a domain name follows the userId NUL terminator.
     ipBytes = [0, 0, 0, 1]
     domainBytes = Buffer.from(destHost, 'utf8')
+    if (domainBytes.includes(0x00)) {
+      throw new Error('SOCKS4 destination host must not contain NUL bytes')
+    }
   }
 
-  const userBytes = Buffer.from(proxy.username ?? '', 'utf8')
   const parts: Uint8Array[] = [
     Buffer.from([0x04, 0x01, (destPort >> 8) & 0xff, destPort & 0xff, ...ipBytes]),
     userBytes,
@@ -357,6 +375,15 @@ async function openSocksSocket(
   timeout: number,
   existingSocket?: net.Socket,
 ): Promise<net.Socket> {
+  if (proxy.version === 4) {
+    try {
+      validateSocks4Inputs(proxy, destHost)
+    } catch (err) {
+      existingSocket?.destroy()
+      throw err
+    }
+  }
+
   const socket =
     existingSocket ??
     (await new Promise<net.Socket>((resolve, reject) => {

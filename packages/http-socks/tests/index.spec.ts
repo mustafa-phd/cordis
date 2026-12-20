@@ -349,6 +349,40 @@ describe('@cordisjs/http-socks', () => {
       ])
     })
 
+    it('rejects embedded NUL bytes in socks4 and socks4a usernames before sending bytes', async () => {
+      let bytesReceived = 0
+      const rawSockets = new Set<net.Socket>()
+      const rawProxy = net.createServer((socket) => {
+        rawSockets.add(socket)
+        socket.on('close', () => rawSockets.delete(socket))
+        socket.on('data', (chunk) => {
+          bytesReceived += chunk.length
+        })
+      })
+      await new Promise<void>((resolve) => rawProxy.listen(0, '127.0.0.1', resolve))
+      const rawProxyPort = (rawProxy.address() as AddressInfo).port
+
+      try {
+        await expect(
+          ctx.std.http.get('http://intended.invalid/', {
+            proxyAgent: `socks4a://user%00injected.invalid@127.0.0.1:${rawProxyPort}`,
+          }),
+        ).rejects.toThrow()
+
+        await expect(
+          ctx.std.http.get(`http://127.0.0.1:${targetPort}/`, {
+            proxyAgent: `socks4://user%00trailing@127.0.0.1:${rawProxyPort}`,
+          }),
+        ).rejects.toThrow()
+
+        await new Promise((resolve) => setTimeout(resolve, 50))
+        expect(bytesReceived).toBe(0)
+      } finally {
+        for (const socket of rawSockets) socket.destroy()
+        await new Promise<void>((resolve) => rawProxy.close(() => resolve()))
+      }
+    })
+
     it('proxies HTTP requests over socks5 with local DNS and username/password auth', async () => {
       await startSocks({ username: 'admin', password: 'secret' })
       const text = await ctx.std.http.get(`http://localhost:${targetPort}/`, {

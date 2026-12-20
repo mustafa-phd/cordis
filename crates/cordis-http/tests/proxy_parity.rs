@@ -8,10 +8,12 @@ use std::time::Duration;
 
 use cordis_core::Context;
 use cordis_http::{
-    bypass_proxy, negotiate_http_connect, open_http_connect_stream, proxy_cache_key,
-    AbortController, HeaderPatch, Http, HttpConfig, HttpProxyScope, LruProxyPool, ProxyDescriptor,
-    RequestConfig, PROXY_DISPATCHER_CACHE_LIMIT,
+    bypass_proxy, negotiate_http_connect, negotiate_socks4, open_http_connect_stream,
+    open_socks_stream, proxy_cache_key, AbortController, HeaderPatch, Http, HttpConfig,
+    HttpProxyScope, LruProxyPool, ProxyDescriptor, RequestConfig, SocksDnsMode,
+    SocksProxyDescriptor, SocksVersion, PROXY_DISPATCHER_CACHE_LIMIT,
 };
+use percent_encoding::percent_decode_str;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use url::Url;
@@ -1087,4 +1089,130 @@ async fn http_forward_proxy_honors_abort_signal_without_pooling_aborted_stream()
     assert_eq!(conn_count.load(Ordering::SeqCst), 2);
 
     task.abort();
+}
+
+#[tokio::test]
+async fn socks4_and_socks4a_reject_embedded_nul_bytes_before_writing() {
+    let bytes_received = Arc::new(AtomicUsize::new(0));
+    let bytes_srv = Arc::clone(&bytes_received);
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_port = proxy_listener.local_addr().unwrap().port();
+    let proxy_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = proxy_listener.accept().await else {
+                break;
+            };
+            let bytes_srv = Arc::clone(&bytes_srv);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                if let Ok(n) = sock.read(&mut buf).await {
+                    bytes_srv.fetch_add(n, Ordering::SeqCst);
+                }
+            });
+        }
+    });
+
+    let descriptor_from_url = |raw_url: &str| {
+        let parsed = Url::parse(raw_url).unwrap();
+        let dns = match parsed.scheme() {
+            "socks4" => SocksDnsMode::Local,
+            "socks4a" => SocksDnsMode::Remote,
+            other => panic!("unexpected scheme: {other}"),
+        };
+        let username = if parsed.username().is_empty() {
+            None
+        } else {
+            Some(
+                percent_decode_str(parsed.username())
+                    .decode_utf8_lossy()
+                    .into_owned(),
+            )
+        };
+        SocksProxyDescriptor {
+            version: SocksVersion::V4,
+            host: parsed.host_str().unwrap().to_owned(),
+            port: parsed.port().unwrap(),
+            dns,
+            username,
+            password: None,
+            timeout: None,
+        }
+    };
+
+    // 1. SOCKS4a username with %00 NUL injection must fail with InvalidInput before writing.
+    let socks4a_nul_user = descriptor_from_url(&format!(
+        "socks4a://user%00injected.invalid@127.0.0.1:{proxy_port}"
+    ));
+    let err = open_socks_stream(
+        &socks4a_nul_user,
+        "intended.invalid",
+        80,
+        Duration::from_secs(3),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+    let mut stream = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+    let err = negotiate_socks4(&mut stream, &socks4a_nul_user, "intended.invalid", 80)
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+    // 2. SOCKS4 (local DNS) username with %00 trailing bytes must fail with InvalidInput before writing.
+    let socks4_nul_user =
+        descriptor_from_url(&format!("socks4://user%00trailing@127.0.0.1:{proxy_port}"));
+    let err = open_socks_stream(&socks4_nul_user, "127.0.0.1", 80, Duration::from_secs(3))
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+    let mut stream = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+    let err = negotiate_socks4(&mut stream, &socks4_nul_user, "127.0.0.1", 80)
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+    // 3. NUL-containing dest_host must fail with InvalidInput for both SOCKS4 and SOCKS4a.
+    for dns in [SocksDnsMode::Local, SocksDnsMode::Remote] {
+        let clean_proxy = SocksProxyDescriptor {
+            version: SocksVersion::V4,
+            host: "127.0.0.1".into(),
+            port: proxy_port,
+            dns,
+            username: Some("valid".into()),
+            password: None,
+            timeout: None,
+        };
+        for bad_host in ["intended.invalid\0injected", "127.0.0.1\0", "\0"] {
+            let err = open_socks_stream(&clean_proxy, bad_host, 80, Duration::from_secs(3))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.kind(),
+                io::ErrorKind::InvalidInput,
+                "expected InvalidInput for dest_host {bad_host:?} ({dns:?})"
+            );
+
+            let mut stream = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+            let err = negotiate_socks4(&mut stream, &clean_proxy, bad_host, 80)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.kind(),
+                io::ErrorKind::InvalidInput,
+                "expected InvalidInput in negotiate_socks4 for dest_host {bad_host:?} ({dns:?})"
+            );
+        }
+    }
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        bytes_received.load(Ordering::SeqCst),
+        0,
+        "mock SOCKS4/4a proxy must receive zero bytes for NUL-containing inputs"
+    );
+
+    proxy_task.abort();
 }
