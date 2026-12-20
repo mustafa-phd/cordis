@@ -26,6 +26,31 @@ impl Disposition {
     }
 }
 
+/// Policy for requests targeting hidden files or directories whose path contains a leading-`.` segment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DotfilesPolicy {
+    /// Respond with `404 Not Found` without triggering `spa_fallback` (default).
+    #[default]
+    Ignore,
+    /// Respond with `403 Forbidden` without triggering `spa_fallback`.
+    Deny,
+    /// Serve dotfiles normally unless blocked by `exclude`.
+    Allow,
+}
+
+impl DotfilesPolicy {
+    /// Serializes this dotfiles policy to binary `postcard` format.
+    pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
+        postcard::to_allocvec(self)
+    }
+
+    /// Deserializes a [`DotfilesPolicy`] from binary `postcard` bytes.
+    pub fn from_postcard(bytes: &[u8]) -> Result<Self, postcard::Error> {
+        postcard::from_bytes(bytes)
+    }
+}
+
 /// Configuration for the static file middleware.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StaticConfig {
@@ -73,9 +98,12 @@ pub struct StaticConfig {
     /// Fallback file relative to `root` served with status `200 OK` when a `GET` or `HEAD` request misses a file.
     #[serde(default)]
     pub spa_fallback: Option<String>,
+    /// Policy for hidden files and directories whose path contains a leading-`.` segment.
+    #[serde(default)]
+    pub dotfiles: DotfilesPolicy,
     /// Serve precompressed `.br` and `.gz` sibling files when accepted by the client.
-    #[serde(default = "default_true")]
-    pub pre_compressed: bool,
+    #[serde(default)]
+    pub precompressed: bool,
 }
 
 fn default_index() -> Vec<String> {
@@ -105,7 +133,8 @@ impl StaticConfig {
             immutable: false,
             accept_ranges: true,
             spa_fallback: None,
-            pre_compressed: true,
+            dotfiles: DotfilesPolicy::Ignore,
+            precompressed: false,
         }
     }
 

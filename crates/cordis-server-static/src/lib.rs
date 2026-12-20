@@ -21,13 +21,13 @@ pub mod mime;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod service;
 
-pub use config::{Disposition, StaticConfig};
+pub use config::{Disposition, DotfilesPolicy, StaticConfig};
 pub use glob::GlobMatcher;
 pub use http::{
     build_cache_control, build_redirect_location, collapse_slashes, compute_etag,
     compute_etag_with_encoding, decode_uri_component, encode_path, encode_uri_component,
-    format_http_date, fs_error_status, is_fresh, is_spa_route, normalize_route_prefix, parse_range,
-    ParsedRange,
+    format_http_date, fs_error_status, has_dotfile_segment, is_fresh, is_spa_route,
+    normalize_route_prefix, parse_accept_encoding, parse_range, ParsedRange, PrecompressedEncoding,
 };
 pub use mime::{
     content_type, create_replay_stream, probe_stream_mime, sniff_magic_bytes, SniffDecision,
@@ -41,14 +41,30 @@ pub use service::{register, StaticError, StaticHandle, MAX_PROBE_CONCURRENCY};
 mod tests {
     use std::collections::BTreeMap;
 
+    use cordis_fs::{EntryType, Stats};
+
     use super::*;
 
     #[test]
-    fn postcard_roundtrip_static_config_and_disposition() {
+    fn static_config_defaults_and_postcard_roundtrip() {
+        let default_cfg = StaticConfig::new("memory:///site/");
+        assert_eq!(default_cfg.dotfiles, DotfilesPolicy::Ignore);
+        assert!(!default_cfg.precompressed);
+
         for disp in [Disposition::Attachment, Disposition::Inline] {
             let encoded = disp.to_postcard().unwrap();
             let decoded = Disposition::from_postcard(&encoded).unwrap();
             assert_eq!(decoded, disp);
+        }
+
+        for policy in [
+            DotfilesPolicy::Ignore,
+            DotfilesPolicy::Deny,
+            DotfilesPolicy::Allow,
+        ] {
+            let encoded = policy.to_postcard().unwrap();
+            let decoded = DotfilesPolicy::from_postcard(&encoded).unwrap();
+            assert_eq!(decoded, policy);
         }
 
         let mut error_pages = BTreeMap::new();
@@ -71,12 +87,75 @@ mod tests {
             immutable: true,
             accept_ranges: true,
             spa_fallback: Some("index.html".to_owned()),
-            pre_compressed: true,
+            dotfiles: DotfilesPolicy::Deny,
+            precompressed: true,
         };
 
         let encoded = cfg.to_postcard().unwrap();
         let decoded = StaticConfig::from_postcard(&encoded).unwrap();
         assert_eq!(decoded, cfg);
+    }
+
+    #[test]
+    fn dotfile_segment_detection() {
+        assert!(has_dotfile_segment(".env"));
+        assert!(has_dotfile_segment("/.env"));
+        assert!(has_dotfile_segment("nested/.git/config"));
+        assert!(has_dotfile_segment(".well-known/security.txt"));
+        assert!(has_dotfile_segment("a/b/.hidden/"));
+        assert!(!has_dotfile_segment(""));
+        assert!(!has_dotfile_segment("/"));
+        assert!(!has_dotfile_segment("index.html"));
+        assert!(!has_dotfile_segment("nested/app.bundle.js"));
+        assert!(!has_dotfile_segment("a/file..txt"));
+    }
+
+    #[test]
+    fn accept_encoding_parsing_and_per_encoding_etag() {
+        assert_eq!(
+            parse_accept_encoding("gzip, br"),
+            vec![PrecompressedEncoding::Brotli, PrecompressedEncoding::Gzip]
+        );
+        assert_eq!(
+            parse_accept_encoding("br;q=0, gzip;q=0.8"),
+            vec![PrecompressedEncoding::Gzip]
+        );
+        assert_eq!(
+            parse_accept_encoding("gzip;q=1.0, br;q=0.5"),
+            vec![PrecompressedEncoding::Gzip, PrecompressedEncoding::Brotli]
+        );
+        assert_eq!(
+            parse_accept_encoding("*, br;q=0"),
+            vec![PrecompressedEncoding::Gzip]
+        );
+        assert_eq!(
+            parse_accept_encoding("x-gzip;q=0.7"),
+            vec![PrecompressedEncoding::Gzip]
+        );
+        assert_eq!(parse_accept_encoding("deflate, identity"), Vec::new());
+        assert_eq!(parse_accept_encoding("br;q=0, gzip;q=0"), Vec::new());
+        assert_eq!(
+            parse_accept_encoding("br;q=invalid, gzip"),
+            vec![PrecompressedEncoding::Gzip]
+        );
+
+        let stats = Stats {
+            entry_type: EntryType::File,
+            size: 128,
+            mtime_ms: 1_700_000_000_000,
+            mode: None,
+            ino: None,
+            dev: None,
+            version: None,
+        };
+        let raw = compute_etag(&stats);
+        let br = compute_etag_with_encoding(&stats, Some("br"));
+        let gz = compute_etag_with_encoding(&stats, Some("gzip"));
+        assert_ne!(raw, br);
+        assert_ne!(raw, gz);
+        assert_ne!(br, gz);
+        assert!(br.ends_with("-br\""));
+        assert!(gz.ends_with("-gzip\""));
     }
 
     #[test]
