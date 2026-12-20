@@ -56,6 +56,42 @@ export type AccessMode = 'write'
 
 const accessModes: readonly string[] = ['write'] satisfies AccessMode[]
 
+const COPY_DIRECTORY_CONCURRENCY = 16
+
+class CopyLimiter {
+  private available: number
+  private waiters: (() => void)[] = []
+
+  constructor(limit: number) {
+    this.available = limit
+  }
+
+  async run<T>(task: () => Promise<T>): Promise<T> {
+    if (this.available > 0) {
+      this.available--
+    } else {
+      await new Promise<void>((resolve) => {
+        this.waiters.push(resolve)
+      })
+    }
+    try {
+      return await task()
+    } finally {
+      const next = this.waiters.shift()
+      if (next) {
+        next()
+      } else {
+        this.available++
+      }
+    }
+  }
+}
+
+interface CopyContext {
+  limiter: CopyLimiter
+  aborted: boolean
+}
+
 function normalizePrefix(prefix: string | URL) {
   if (prefix === '') return ''
   if (typeof prefix === 'string' && /^[a-zA-Z][a-zA-Z\d+.-]*:$/.test(prefix)) {
@@ -889,12 +925,20 @@ export class Fs extends Service<Fs.Intercept> {
     type: EntryType,
     options: Required<CopyOptions>,
     stats?: Stats,
+    context?: CopyContext,
   ) {
     if (options.atomic && type !== 'file') {
       throw new FsError('NotSupported', from, `cannot atomically copy a ${type} at ${from.href}`)
     }
     if (type === 'symlink') return this._copyLink(from, to, options)
-    if (type === 'directory') return this._copyDirectory(from, to, options)
+    if (type === 'directory') {
+      return this._copyDirectory(
+        from,
+        to,
+        options,
+        context ?? { limiter: new CopyLimiter(COPY_DIRECTORY_CONCURRENCY), aborted: false },
+      )
+    }
     if (type !== 'file') {
       throw new FsError(
         'NotSupported',
@@ -933,7 +977,12 @@ export class Fs extends Service<Fs.Intercept> {
     )
   }
 
-  private async _copyDirectory(from: URL, to: URL, options: Required<CopyOptions>) {
+  private async _copyDirectory(
+    from: URL,
+    to: URL,
+    options: Required<CopyOptions>,
+    context: CopyContext,
+  ) {
     if (!options.recursive) {
       throw new FsError(
         'IsADirectory',
@@ -942,22 +991,57 @@ export class Fs extends Service<Fs.Intercept> {
       )
     }
     // listed before the destination is created
-    const entries: DirEntryRef[] = []
-    for await (const entry of this._list(from)) entries.push(entry)
-    const existing = await this._statIfExists(to, true)
-    if (!existing) {
-      await this.mkdir(to)
-    } else if (existing.type !== 'directory') {
-      throw new FsError(
-        'NotADirectory',
-        to,
-        `cannot copy the directory ${from.href} onto the non-directory ${to.href}`,
-      )
-    }
-    for (const { name, url, type } of entries) {
-      const stats = type === 'symlink' && options.dereference ? await this.stat(url) : undefined
-      await this._copy(url, resolvePath([name], to), stats?.type ?? type, options, stats)
-    }
+    const entries = await context.limiter.run(async () => {
+      const list: DirEntryRef[] = []
+      for await (const entry of this._list(from)) list.push(entry)
+      const existing = await this._statIfExists(to, true)
+      if (!existing) {
+        await this.mkdir(to)
+      } else if (existing.type !== 'directory') {
+        throw new FsError(
+          'NotADirectory',
+          to,
+          `cannot copy the directory ${from.href} onto the non-directory ${to.href}`,
+        )
+      }
+      return list
+    })
+
+    let index = 0
+    let hasError = false
+    let firstError: unknown
+    const workerCount = Math.min(COPY_DIRECTORY_CONCURRENCY, entries.length)
+    const workers = Array.from({ length: workerCount }, async () => {
+      while (!hasError && !context.aborted) {
+        const current = index++
+        if (current >= entries.length) return
+        const { name, url, type } = entries[current]
+        try {
+          const stats =
+            type === 'symlink' && options.dereference
+              ? await context.limiter.run(() => this.stat(url))
+              : undefined
+          const targetType = stats?.type ?? type
+          const destChild = resolvePath([name], to)
+          if (targetType === 'directory') {
+            await this._copy(url, destChild, targetType, options, stats, context)
+          } else {
+            await context.limiter.run(() =>
+              this._copy(url, destChild, targetType, options, stats, context),
+            )
+          }
+        } catch (error) {
+          if (!hasError) {
+            hasError = true
+            firstError = error
+          }
+          context.aborted = true
+          return
+        }
+      }
+    })
+    await Promise.all(workers)
+    if (hasError) throw firstError
   }
 
   private async _copyLink(from: URL, to: URL, options: Required<CopyOptions>) {
