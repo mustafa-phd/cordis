@@ -299,6 +299,7 @@ __metadata:
   dependencies:
     "@cordisjs/fs": "npm:^2.0.0-rc.2"
     "@cordisjs/logger": "npm:^1.0.0-rc.0"
+    "@cordisjs/postcard": "npm:^1.0.0-rc.0"
     "@cordisjs/wasm-loader": "npm:^1.0.0-rc.0"
     cordis: "npm:^4.0.0-rc.15"
     cosmokit: "npm:^1.8.1"
@@ -404,6 +405,8 @@ __metadata:
   resolution: "@cordisjs/server@workspace:packages/server/core"
   dependencies:
     "@cordisjs/logger": "npm:^1.0.0-rc.0"
+    "@cordisjs/postcard": "npm:^1.0.0-rc.0"
+    "@cordisjs/wasm-loader": "npm:^1.0.0-rc.0"
     "@standard-schema/spec": "npm:^1.1.0"
     "@types/ws": "npm:^8.18.1"
     cordis: "npm:^4.0.0-rc.15"

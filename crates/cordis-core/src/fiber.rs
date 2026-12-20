@@ -1177,16 +1177,17 @@ impl Fiber {
     }
 
     fn register_effect_output(&self, output: EffectOutput, label: Option<String>) -> Disposable {
-        let (disposer, children) = match output {
-            EffectOutput::None => (None, Vec::new()),
-            EffectOutput::Disposer(d) => (Some(d), Vec::new()),
+        let (disposer, children, child_ids) = match output {
+            EffectOutput::None => (None, Vec::new(), Vec::new()),
+            EffectOutput::Disposer(d) => (Some(d), Vec::new(), Vec::new()),
             EffectOutput::Children(list) => {
                 let mut entries = Vec::with_capacity(list.len());
+                let mut ids = Vec::with_capacity(list.len());
                 for d in list {
-                    self.leak(&d);
+                    ids.push(d.entry.id);
                     entries.push(d.entry);
                 }
-                (None, entries)
+                (None, entries, ids)
             }
         };
 
@@ -1209,12 +1210,13 @@ impl Fiber {
             }))),
         });
 
-        self.inner
-            .data
-            .lock()
-            .unwrap()
-            .disposables
-            .insert(id, Arc::clone(&entry));
+        {
+            let mut data = self.inner.data.lock().unwrap();
+            for child_id in child_ids {
+                data.disposables.remove(&child_id);
+            }
+            data.disposables.insert(id, Arc::clone(&entry));
+        }
 
         Disposable {
             entry,

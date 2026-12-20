@@ -66,6 +66,8 @@ export interface NodeServerTransportOptions {
   genReqId?: (req: Request) => string
   /** Server-wide HTTP response compression configuration. Defaults to `true`. */
   compression?: CompressionConfig
+  /** Returns the compiled WASM `trustProxy` policy handle (`0` when disabled). */
+  trustProxyHandle?: () => number
 }
 
 /** Strategy for closing open HTTP keep-alive connections during server shutdown. */
@@ -742,6 +744,9 @@ export function createNodeServerTransport(
         url: _req.url!,
         method: _req.method!,
         headers,
+        remoteAddress: _req.socket.remoteAddress,
+        encrypted: 'encrypted' in _req.socket && Boolean(_req.socket.encrypted),
+        trustProxyHandle: options.trustProxyHandle?.() ?? 0,
       },
       options,
       _req,
@@ -766,6 +771,9 @@ export function createNodeServerTransport(
         url: _req.url!,
         method: _req.method!,
         headers: incomingHeaders(_req.headers),
+        remoteAddress: _req.socket.remoteAddress,
+        encrypted: 'encrypted' in _req.socket && Boolean(_req.socket.encrypted),
+        trustProxyHandle: options.trustProxyHandle?.() ?? 0,
       },
       options,
     )

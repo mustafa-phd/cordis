@@ -1,0 +1,102 @@
+//! WASM-safe deferred fragment request and response envelopes encoded with
+//! binary `postcard` (no JSON).
+
+use serde::{Deserialize, Serialize};
+
+use crate::html::{h, raw, style, text, Html, SsrError};
+
+/// Host-to-WASM-guest request to render a deferred SSR fragment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FragmentRequest {
+    /// Suspense slot identifier assigned by the host renderer.
+    pub slot_id: u64,
+    /// Target WASM plugin name.
+    pub plugin: String,
+    /// Named fragment entrypoint exported by the plugin.
+    pub fragment: String,
+    /// Request path being rendered.
+    pub path: String,
+    /// Opaque binary `postcard`-encoded props payload.
+    pub props: Vec<u8>,
+}
+
+/// Escaped head element contributed by a WASM plugin.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HeadElement {
+    /// `<meta name="..." content="...">`
+    Meta { name: String, content: String },
+    /// `<link rel="..." href="...">`
+    Link { rel: String, href: String },
+    /// `<style>...</style>` (escaped via [`crate::escape_style`])
+    Style(String),
+}
+
+impl HeadElement {
+    /// Converts this head element into an escaped [`Html`] node.
+    #[inline]
+    pub fn into_html(self) -> Html {
+        match self {
+            Self::Meta { name, content } => h("meta").attr("name", name).attr("content", content),
+            Self::Link { rel, href } => h("link").attr("rel", rel).attr("href", href),
+            Self::Style(css) => style(css),
+        }
+    }
+}
+
+/// Payload returned by a WASM plugin for a deferred fragment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FragmentBody {
+    /// Plain text to be HTML-escaped by the host.
+    Text(String),
+    /// Pre-escaped HTML markup produced inside the WASM guest via `cordis-ssr`.
+    Markup(String),
+    /// Plugin-reported render error (triggers error-boundary `FALLBACK` or strict failure).
+    Error(String),
+}
+
+/// WASM-guest-to-host response for a deferred SSR fragment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FragmentResponse {
+    /// Matching suspense slot identifier.
+    pub slot_id: u64,
+    /// Optional head elements contributed by the guest.
+    pub head: Vec<HeadElement>,
+    /// Fragment body or error.
+    pub body: FragmentBody,
+}
+
+impl FragmentResponse {
+    /// Converts the response body into an [`Html`] node or [`SsrError::Deferred`].
+    #[inline]
+    pub fn into_html(self) -> Result<Html, SsrError> {
+        match self.body {
+            FragmentBody::Text(s) => Ok(text(s)),
+            FragmentBody::Markup(m) => Ok(raw(m)),
+            FragmentBody::Error(msg) => Err(SsrError::Deferred(msg)),
+        }
+    }
+}
+
+/// Serializes a [`FragmentRequest`] into binary `postcard` bytes.
+#[inline]
+pub fn encode_fragment_request(req: &FragmentRequest) -> Result<Vec<u8>, SsrError> {
+    postcard::to_allocvec(req).map_err(SsrError::from)
+}
+
+/// Deserializes a [`FragmentRequest`] from binary `postcard` bytes.
+#[inline]
+pub fn decode_fragment_request(bytes: &[u8]) -> Result<FragmentRequest, SsrError> {
+    postcard::from_bytes(bytes).map_err(SsrError::from)
+}
+
+/// Serializes a [`FragmentResponse`] into binary `postcard` bytes.
+#[inline]
+pub fn encode_fragment_response(res: &FragmentResponse) -> Result<Vec<u8>, SsrError> {
+    postcard::to_allocvec(res).map_err(SsrError::from)
+}
+
+/// Deserializes a [`FragmentResponse`] from binary `postcard` bytes.
+#[inline]
+pub fn decode_fragment_response(bytes: &[u8]) -> Result<FragmentResponse, SsrError> {
+    postcard::from_bytes(bytes).map_err(SsrError::from)
+}
