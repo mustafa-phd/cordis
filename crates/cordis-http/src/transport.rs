@@ -78,11 +78,16 @@ mod native {
     use bytes::Bytes;
     use futures_util::future::BoxFuture;
     use futures_util::{stream, StreamExt};
+    use ntex::client::error::{ClientError, ConnectError as NtexClientConnectError};
     use ntex::client::{Client, ClientConfig};
+    use ntex::connect::{Connect, ConnectError};
     use ntex::http::header::{HeaderName, HeaderValue};
     use ntex::http::Method;
+    use ntex::io::{Base, Io, IoConfig};
+    use ntex::service::{Ctx, Service};
+    use ntex::time::Millis;
     use ntex::ws::{CloseCode, CloseReason, Frame, Message, WsClient, WsClientConfig, WsSink};
-    use ntex::SharedCfg;
+    use ntex::{Error as NtexError, SharedCfg};
     use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpStream;
     use tokio::sync::{mpsc, oneshot};
@@ -97,7 +102,9 @@ mod native {
         AbortSignal, ClientWebSocket, FetchInit, WebSocketInit, WsHandleBackend, WsMessage,
     };
     use crate::proxy_pool::{LruProxyPool, PROXY_DISPATCHER_CACHE_LIMIT};
-    use crate::socks::ProxyConnector;
+    use crate::socks::{
+        ConnectTimeoutRegistry, ProxyConnector, DEFAULT_PROXY_HANDSHAKE_TIMEOUT_MS,
+    };
     use crate::wire::{
         is_valid_http_field_value, is_valid_http_host, is_valid_http_token,
         is_valid_request_target, read_line_bounded, MAX_HTTP1_HEADERS, MAX_HTTP1_HEADER_BYTES,
@@ -105,6 +112,79 @@ mod native {
     };
 
     use super::HttpTransport;
+
+    const DEFAULT_CONNECT_TIMEOUT_MS: u64 = DEFAULT_PROXY_HANDSHAKE_TIMEOUT_MS;
+    const DEFAULT_HEADERS_TIMEOUT_MS: u64 = 300_000;
+    const DEFAULT_MAX_REDIRECTS: usize = 20;
+
+    fn millis_from_u64(ms: u64) -> Millis {
+        Millis(ms.min(u32::MAX as u64) as u32)
+    }
+
+    fn build_shared_client_cfg(tag: &'static str) -> SharedCfg {
+        SharedCfg::new(tag)
+            .add(IoConfig::new().set_connect_timeout(millis_from_u64(DEFAULT_CONNECT_TIMEOUT_MS)))
+            .add(
+                ClientConfig::new()
+                    .set_response_timeout(millis_from_u64(DEFAULT_HEADERS_TIMEOUT_MS)),
+            )
+            .build()
+    }
+
+    /// Direct TCP connector for the pooled default `ntex::client::Client` that enforces
+    /// per-request `connect_timeout` overrides without rebuilding the pooled client.
+    #[derive(Clone)]
+    struct DirectConnector {
+        connect_timeouts: ConnectTimeoutRegistry,
+    }
+
+    impl Service<SharedCfg, Connect<ntex::url::Url>> for DirectConnector {
+        type Res = Io<Base>;
+        type Error = NtexError<ConnectError>;
+
+        async fn call(
+            &self,
+            req: Connect<ntex::url::Url>,
+            ctx: Ctx<'_, Self, SharedCfg>,
+        ) -> Result<Self::Res, Self::Error> {
+            let host = req.host().to_owned();
+            let port = req.port();
+            let clean_host = host
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or(&host);
+            let timeout_ms = self
+                .connect_timeouts
+                .lookup(&host, port)
+                .unwrap_or(DEFAULT_CONNECT_TIMEOUT_MS);
+
+            let stream = if timeout_ms == 0 {
+                TcpStream::connect((clean_host, port))
+                    .await
+                    .map_err(|e| NtexError::from(ConnectError::Io(e)))?
+            } else {
+                tokio::time::timeout(
+                    Duration::from_millis(timeout_ms),
+                    TcpStream::connect((clean_host, port)),
+                )
+                .await
+                .map_err(|_| {
+                    NtexError::from(ConnectError::Io(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("connect timed out after {timeout_ms}ms"),
+                    )))
+                })?
+                .map_err(|e| NtexError::from(ConnectError::Io(e)))?
+            };
+
+            let _ = stream.set_nodelay(true);
+            let std_stream = stream
+                .into_std()
+                .map_err(|e| NtexError::from(ConnectError::Io(e)))?;
+            ntex::rt::from_tcp_stream(std_stream, ctx.st().clone())
+                .map_err(|e| NtexError::from(ConnectError::Io(e)))
+        }
+    }
 
     enum WorkerCmd {
         Fetch {
@@ -244,11 +324,12 @@ mod native {
                 .spawn(move || {
                     let sys = ntex::rt::System::new("cordis-http", ntex::rt::DefaultRuntime);
                     sys.block_on(async move {
-                        let default_client = Client::builder().build(
-                            SharedCfg::new("CORDIS-HTTP")
-                                .add(ClientConfig::new())
-                                .build(),
-                        );
+                        let connect_timeouts = ConnectTimeoutRegistry::new();
+                        let default_client = Client::builder()
+                            .connector(DirectConnector {
+                                connect_timeouts: connect_timeouts.clone(),
+                            })
+                            .build(build_shared_client_cfg("CORDIS-HTTP"));
                         let pool = Rc::new(RefCell::new(
                             LruProxyPool::<CachedProxyClient>::with_capacity(max_proxy_entries),
                         ));
@@ -263,10 +344,17 @@ mod native {
                                 } => {
                                     let default_client = default_client.clone();
                                     let pool = Rc::clone(&pool);
+                                    let connect_timeouts = connect_timeouts.clone();
                                     ntex::rt::spawn(async move {
-                                        let res =
-                                            execute_fetch(&default_client, &pool, url, init, scope)
-                                                .await;
+                                        let res = execute_fetch(
+                                            &default_client,
+                                            &pool,
+                                            &connect_timeouts,
+                                            url,
+                                            init,
+                                            scope,
+                                        )
+                                        .await;
                                         let _ = reply.send(res);
                                     });
                                 }
@@ -278,9 +366,18 @@ mod native {
                                     cmd_rx,
                                 } => {
                                     let pool = Rc::clone(&pool);
+                                    let connect_timeouts = connect_timeouts.clone();
                                     ntex::rt::spawn(async move {
-                                        execute_websocket(&pool, url, init, scope, backend, cmd_rx)
-                                            .await;
+                                        execute_websocket(
+                                            &pool,
+                                            &connect_timeouts,
+                                            url,
+                                            init,
+                                            scope,
+                                            backend,
+                                            cmd_rx,
+                                        )
+                                        .await;
                                     });
                                 }
                                 WorkerCmd::EvictProxy {
@@ -377,19 +474,22 @@ mod native {
         }
     }
 
-    fn build_cached_proxy_client(proxy: &ProxyDescriptor) -> Result<CachedProxyClient, HttpError> {
+    fn build_cached_proxy_client(
+        proxy: &ProxyDescriptor,
+        connect_timeouts: &ConnectTimeoutRegistry,
+    ) -> Result<CachedProxyClient, HttpError> {
         match proxy {
             ProxyDescriptor::Http { url } => {
-                let connector = ProxyConnector::http_connect(url).map_err(|e| {
-                    HttpError::config_error(format!("invalid HTTP proxy descriptor: {e}"))
-                        .with_cause(e)
-                })?;
+                let connector = ProxyConnector::http_connect(url)
+                    .map_err(|e| {
+                        HttpError::config_error(format!("invalid HTTP proxy descriptor: {e}"))
+                            .with_cause(e)
+                    })?
+                    .with_connect_timeouts(connect_timeouts.clone());
                 let http_forward = HttpForwardProxyConn::new(url).map_err(|e| {
                     HttpError::config_error(format!("invalid HTTP proxy URL: {e}")).with_cause(e)
                 })?;
-                let cfg = SharedCfg::new("CORDIS-HTTP-PROXY")
-                    .add(ClientConfig::new())
-                    .build();
+                let cfg = build_shared_client_cfg("CORDIS-HTTP-PROXY");
                 let client = Client::builder().connector(connector.clone()).build(cfg);
                 Ok(CachedProxyClient {
                     client,
@@ -398,10 +498,9 @@ mod native {
                 })
             }
             ProxyDescriptor::Socks(socks) => {
-                let connector = ProxyConnector::socks(socks.clone());
-                let cfg = SharedCfg::new("CORDIS-SOCKS-PROXY")
-                    .add(ClientConfig::new())
-                    .build();
+                let connector = ProxyConnector::socks(socks.clone())
+                    .with_connect_timeouts(connect_timeouts.clone());
+                let cfg = build_shared_client_cfg("CORDIS-SOCKS-PROXY");
                 let client = Client::builder().connector(connector.clone()).build(cfg);
                 Ok(CachedProxyClient {
                     client,
@@ -418,17 +517,19 @@ mod native {
     async fn execute_fetch(
         default_client: &Client,
         pool: &Rc<RefCell<LruProxyPool<CachedProxyClient>>>,
+        connect_timeouts: &ConnectTimeoutRegistry,
         mut url: Url,
         mut init: FetchInit,
         scope: Option<HttpProxyScope>,
     ) -> Result<HttpResponse, HttpError> {
-        const MAX_REDIRECTS: usize = 20;
+        let max_redirects = init.max_redirects.unwrap_or(DEFAULT_MAX_REDIRECTS);
         let mut hops = 0usize;
 
         loop {
             let response = execute_fetch_once(
                 default_client,
                 pool,
+                connect_timeouts,
                 url.clone(),
                 init.clone(),
                 scope.clone(),
@@ -462,7 +563,7 @@ mod native {
                 }
                 crate::config::RedirectMode::Follow => {
                     response.cancel();
-                    if hops >= MAX_REDIRECTS {
+                    if hops >= max_redirects {
                         return Err(HttpError::redirect_error(
                             &init.method,
                             url.as_str(),
@@ -498,9 +599,32 @@ mod native {
         }
     }
 
+    fn map_ntex_client_error(
+        err: NtexError<ClientError>,
+        method: &str,
+        url: &str,
+        connect_timeout_ms: u64,
+        headers_timeout_ms: u64,
+    ) -> HttpError {
+        match &*err {
+            ClientError::Timeout => HttpError::timeout(method, url, headers_timeout_ms),
+            ClientError::Connect(NtexClientConnectError::Disconnected(Some(io_err)))
+                if io_err.kind() == io::ErrorKind::TimedOut =>
+            {
+                HttpError::timeout(method, url, connect_timeout_ms)
+            }
+            _ => HttpError::network(
+                method,
+                url,
+                Some(Arc::new(io::Error::other(err.to_string()))),
+            ),
+        }
+    }
+
     async fn execute_fetch_once(
         default_client: &Client,
         pool: &Rc<RefCell<LruProxyPool<CachedProxyClient>>>,
+        connect_timeouts: &ConnectTimeoutRegistry,
         url: Url,
         init: FetchInit,
         scope: Option<HttpProxyScope>,
@@ -522,7 +646,12 @@ mod native {
                     let entry = p.get_or_insert_with(
                         init.proxy.as_ref().unwrap(),
                         scope.as_ref(),
-                        || build_cached_proxy_client(init.proxy.as_ref().unwrap()),
+                        || {
+                            build_cached_proxy_client(
+                                init.proxy.as_ref().unwrap(),
+                                connect_timeouts,
+                            )
+                        },
                         |evicted| evicted.close(),
                     )?;
                     entry.http_forward.clone().unwrap()
@@ -536,7 +665,7 @@ mod native {
             let entry = p.get_or_insert_with(
                 proxy,
                 scope.as_ref(),
-                || build_cached_proxy_client(proxy),
+                || build_cached_proxy_client(proxy, connect_timeouts),
                 |evicted| evicted.close(),
             )?;
             entry.client.clone()
@@ -555,9 +684,33 @@ mod native {
             }
         }
 
+        let effective_headers_timeout_ms =
+            init.headers_timeout.unwrap_or(DEFAULT_HEADERS_TIMEOUT_MS);
+        if let Some(headers_ms) = init.headers_timeout {
+            if headers_ms == 0 {
+                req = req.timeout(Millis::ZERO);
+            } else {
+                req = req.timeout(millis_from_u64(headers_ms));
+            }
+        }
+
+        let default_connect_ms = match init.proxy.as_ref() {
+            Some(ProxyDescriptor::Socks(desc)) => {
+                desc.timeout.unwrap_or(DEFAULT_CONNECT_TIMEOUT_MS)
+            }
+            _ => DEFAULT_CONNECT_TIMEOUT_MS,
+        };
+        let effective_connect_timeout_ms = init.connect_timeout.unwrap_or(default_connect_ms);
+        let _connect_timeout_guard = init.connect_timeout.and_then(|ms| {
+            let host = url.host_str()?;
+            let port = url.port_or_known_default()?;
+            Some(connect_timeouts.register(host, port, ms))
+        });
+
         let method_for_body = init.method.clone();
         let url_for_body = sanitize_parsed_url(&url);
         let signal_for_body = init.signal.clone();
+        let body_timeout_ms = init.body_timeout.filter(|&ms| ms > 0);
         let send_fut = async move {
             if init.body.is_stream() {
                 let body_stream = init
@@ -567,30 +720,36 @@ mod native {
                 let mapped = body_stream
                     .map(|item| item.map(|chunk| ntex::util::Bytes::from(Vec::from(chunk))));
                 req.send_stream(mapped).await.map_err(|e| {
-                    HttpError::network(
+                    map_ntex_client_error(
+                        e,
                         &init.method,
                         url.as_str(),
-                        Some(Arc::new(io::Error::other(e.to_string()))),
+                        effective_connect_timeout_ms,
+                        effective_headers_timeout_ms,
                     )
                 })
             } else {
                 let (_, bytes) = init.body.encode_buffered()?;
                 if bytes.is_empty() {
                     req.send().await.map_err(|e| {
-                        HttpError::network(
+                        map_ntex_client_error(
+                            e,
                             &init.method,
                             url.as_str(),
-                            Some(Arc::new(io::Error::other(e.to_string()))),
+                            effective_connect_timeout_ms,
+                            effective_headers_timeout_ms,
                         )
                     })
                 } else {
                     req.send_body(ntex::util::Bytes::from(Vec::from(bytes)))
                         .await
                         .map_err(|e| {
-                            HttpError::network(
+                            map_ntex_client_error(
+                                e,
                                 &init.method,
                                 url.as_str(),
-                                Some(Arc::new(io::Error::other(e.to_string()))),
+                                effective_connect_timeout_ms,
+                                effective_headers_timeout_ms,
                             )
                         })
                 }
@@ -619,22 +778,50 @@ mod native {
         }
 
         // Stream response chunks over a bounded channel so SSE / large responses deliver chunks
-        // incrementally and dropping the consumer or firing AbortSignal closes the connection immediately.
+        // incrementally and dropping the consumer, firing AbortSignal, or exceeding body_timeout
+        // closes the connection immediately.
         let (chunk_tx, chunk_rx) = mpsc::channel::<Result<Bytes, HttpError>>(16);
         let response_url = url_for_body.clone();
 
         ntex::rt::spawn(async move {
             loop {
-                let next_chunk = if let Some(ref sig) = signal_for_body {
-                    tokio::select! {
-                        item = resp.next() => item,
-                        reason = sig.cancelled() => {
-                            let _ = chunk_tx.send(Err(HttpError::aborted(reason))).await;
-                            break;
+                let next_chunk = match (signal_for_body.as_ref(), body_timeout_ms) {
+                    (Some(sig), Some(ms)) => {
+                        tokio::select! {
+                            item = resp.next() => item,
+                            _ = tokio::time::sleep(Duration::from_millis(ms)) => {
+                                let _ = chunk_tx
+                                    .send(Err(HttpError::timeout(&method_for_body, &url_for_body, ms)))
+                                    .await;
+                                break;
+                            }
+                            reason = sig.cancelled() => {
+                                let _ = chunk_tx.send(Err(HttpError::aborted(reason))).await;
+                                break;
+                            }
                         }
                     }
-                } else {
-                    resp.next().await
+                    (Some(sig), None) => {
+                        tokio::select! {
+                            item = resp.next() => item,
+                            reason = sig.cancelled() => {
+                                let _ = chunk_tx.send(Err(HttpError::aborted(reason))).await;
+                                break;
+                            }
+                        }
+                    }
+                    (None, Some(ms)) => {
+                        tokio::select! {
+                            item = resp.next() => item,
+                            _ = tokio::time::sleep(Duration::from_millis(ms)) => {
+                                let _ = chunk_tx
+                                    .send(Err(HttpError::timeout(&method_for_body, &url_for_body, ms)))
+                                    .await;
+                                break;
+                            }
+                        }
+                    }
+                    (None, None) => resp.next().await,
                 };
 
                 match next_chunk {
@@ -805,6 +992,10 @@ mod native {
         }
         raw_req.push_str("\r\n");
 
+        let connect_timeout_ms = init.connect_timeout.unwrap_or(DEFAULT_CONNECT_TIMEOUT_MS);
+        let headers_timeout_ms = init.headers_timeout.unwrap_or(DEFAULT_HEADERS_TIMEOUT_MS);
+        let body_timeout_ms = init.body_timeout.filter(|&ms| ms > 0);
+
         // Try reusing an idle pooled connection once; reconnect if stale (unless a single-use
         // streaming upload has already begun consuming/writing bytes).
         let io_fut = async {
@@ -816,9 +1007,23 @@ mod native {
                     Some(s) => s,
                     None => {
                         let addr = format!("{}:{}", fwd.proxy_host, fwd.proxy_port);
-                        let s = TcpStream::connect(&addr).await.map_err(|e| {
-                            HttpError::network(&init.method, url.as_str(), Some(Arc::new(e)))
-                        })?;
+                        let s = if connect_timeout_ms == 0 {
+                            TcpStream::connect(&addr).await.map_err(|e| {
+                                HttpError::network(&init.method, url.as_str(), Some(Arc::new(e)))
+                            })?
+                        } else {
+                            tokio::time::timeout(
+                                Duration::from_millis(connect_timeout_ms),
+                                TcpStream::connect(&addr),
+                            )
+                            .await
+                            .map_err(|_| {
+                                HttpError::timeout(&init.method, url.as_str(), connect_timeout_ms)
+                            })?
+                            .map_err(|e| {
+                                HttpError::network(&init.method, url.as_str(), Some(Arc::new(e)))
+                            })?
+                        };
                         let _ = s.set_nodelay(true);
                         s
                     }
@@ -884,9 +1089,31 @@ mod native {
                     }
                 }
 
-                match read_http1_response_head(tcp, &init.method, req_conn_close).await {
+                let read_head_res = if headers_timeout_ms == 0 {
+                    read_http1_response_head(tcp, &init.method, req_conn_close)
+                        .await
+                        .map_err(Ok)
+                } else {
+                    match tokio::time::timeout(
+                        Duration::from_millis(headers_timeout_ms),
+                        read_http1_response_head(tcp, &init.method, req_conn_close),
+                    )
+                    .await
+                    {
+                        Ok(Ok(head)) => Ok(head),
+                        Ok(Err(err)) => Err(Ok(err)),
+                        Err(_) => Err(Err(HttpError::timeout(
+                            &init.method,
+                            url.as_str(),
+                            headers_timeout_ms,
+                        ))),
+                    }
+                };
+
+                match read_head_res {
                     Ok(head) => return Ok(head),
-                    Err(err)
+                    Err(Err(timeout_err)) => return Err(timeout_err),
+                    Err(Ok(err))
                         if !attempt_fresh
                             && !stream_started
                             && err.kind() != io::ErrorKind::InvalidData =>
@@ -894,7 +1121,7 @@ mod native {
                         attempt_fresh = true;
                         continue;
                     }
-                    Err(err) => {
+                    Err(Ok(err)) => {
                         return Err(HttpError::network(
                             &init.method,
                             url.as_str(),
@@ -929,6 +1156,7 @@ mod native {
                 &mut reader,
                 head.framing,
                 signal_for_body.as_ref(),
+                body_timeout_ms,
                 &method_for_body,
                 &url_for_body,
                 &chunk_tx,
@@ -1095,20 +1323,45 @@ mod native {
         })
     }
 
+    enum Http1BodyReadErr {
+        Aborted(String),
+        TimedOut(u64),
+        Io(io::Error),
+    }
+
     async fn read_http1_io_with_abort<T, F>(
         signal: Option<&AbortSignal>,
+        body_timeout_ms: Option<u64>,
         fut: F,
-    ) -> Result<T, Result<String, io::Error>>
+    ) -> Result<T, Http1BodyReadErr>
     where
         F: Future<Output = io::Result<T>>,
     {
-        if let Some(sig) = signal {
-            tokio::select! {
-                res = fut => res.map_err(Err),
-                reason = sig.cancelled() => Err(Ok(reason)),
+        match (signal, body_timeout_ms) {
+            (Some(sig), Some(ms)) => {
+                tokio::select! {
+                    res = fut => res.map_err(Http1BodyReadErr::Io),
+                    _ = tokio::time::sleep(Duration::from_millis(ms)) => {
+                        Err(Http1BodyReadErr::TimedOut(ms))
+                    }
+                    reason = sig.cancelled() => Err(Http1BodyReadErr::Aborted(reason)),
+                }
             }
-        } else {
-            fut.await.map_err(Err)
+            (Some(sig), None) => {
+                tokio::select! {
+                    res = fut => res.map_err(Http1BodyReadErr::Io),
+                    reason = sig.cancelled() => Err(Http1BodyReadErr::Aborted(reason)),
+                }
+            }
+            (None, Some(ms)) => {
+                tokio::select! {
+                    res = fut => res.map_err(Http1BodyReadErr::Io),
+                    _ = tokio::time::sleep(Duration::from_millis(ms)) => {
+                        Err(Http1BodyReadErr::TimedOut(ms))
+                    }
+                }
+            }
+            (None, None) => fut.await.map_err(Http1BodyReadErr::Io),
         }
     }
 
@@ -1118,14 +1371,18 @@ mod native {
         reader: &mut BufReader<TcpStream>,
         framing: Http1BodyFraming,
         signal: Option<&AbortSignal>,
+        body_timeout_ms: Option<u64>,
         method: &str,
         url: &str,
         chunk_tx: &mpsc::Sender<Result<Bytes, HttpError>>,
     ) -> bool {
-        let send_err = |err: Result<String, io::Error>| async move {
+        let send_err = |err: Http1BodyReadErr| async move {
             let http_err = match err {
-                Ok(reason) => HttpError::aborted(reason),
-                Err(io_err) => HttpError::network(method, url, Some(Arc::new(io_err))),
+                Http1BodyReadErr::Aborted(reason) => HttpError::aborted(reason),
+                Http1BodyReadErr::TimedOut(ms) => HttpError::timeout(method, url, ms),
+                Http1BodyReadErr::Io(io_err) => {
+                    HttpError::network(method, url, Some(Arc::new(io_err)))
+                }
             };
             let _ = chunk_tx.send(Err(http_err)).await;
         };
@@ -1139,13 +1396,14 @@ mod native {
                 loop {
                     let size_line = match read_http1_io_with_abort(
                         signal,
+                        body_timeout_ms,
                         read_line_bounded(reader, MAX_HTTP1_LINE_BYTES),
                     )
                     .await
                     {
                         Ok(Some(line)) => line,
                         Ok(None) => {
-                            send_err(Err(io::Error::new(
+                            send_err(Http1BodyReadErr::Io(io::Error::new(
                                 io::ErrorKind::UnexpectedEof,
                                 "unexpected EOF while reading chunk size",
                             )))
@@ -1163,7 +1421,7 @@ mod native {
                         || hex.len() > MAX_HTTP1_CHUNK_HEX_DIGITS
                         || !hex.bytes().all(|b| b.is_ascii_hexdigit())
                     {
-                        send_err(Err(io::Error::new(
+                        send_err(Http1BodyReadErr::Io(io::Error::new(
                             io::ErrorKind::InvalidData,
                             "invalid chunk size",
                         )))
@@ -1173,7 +1431,7 @@ mod native {
                     let size = match usize::from_str_radix(hex, 16) {
                         Ok(s) => s,
                         Err(_) => {
-                            send_err(Err(io::Error::new(
+                            send_err(Http1BodyReadErr::Io(io::Error::new(
                                 io::ErrorKind::InvalidData,
                                 "invalid chunk size",
                             )))
@@ -1189,13 +1447,14 @@ mod native {
                         loop {
                             let trailer_line = match read_http1_io_with_abort(
                                 signal,
+                                body_timeout_ms,
                                 read_line_bounded(reader, MAX_HTTP1_LINE_BYTES),
                             )
                             .await
                             {
                                 Ok(Some(line)) => line,
                                 Ok(None) => {
-                                    send_err(Err(io::Error::new(
+                                    send_err(Http1BodyReadErr::Io(io::Error::new(
                                         io::ErrorKind::UnexpectedEof,
                                         "unexpected EOF in chunked trailer",
                                     )))
@@ -1209,7 +1468,7 @@ mod native {
                             };
                             trailer_bytes = trailer_bytes.saturating_add(trailer_line.len());
                             if trailer_bytes > MAX_HTTP1_HEADER_BYTES {
-                                send_err(Err(io::Error::new(
+                                send_err(Http1BodyReadErr::Io(io::Error::new(
                                     io::ErrorKind::InvalidData,
                                     "chunked trailers exceed maximum size",
                                 )))
@@ -1221,7 +1480,7 @@ mod native {
                             }
                             trailer_count += 1;
                             if trailer_count > MAX_HTTP1_HEADERS {
-                                send_err(Err(io::Error::new(
+                                send_err(Http1BodyReadErr::Io(io::Error::new(
                                     io::ErrorKind::InvalidData,
                                     "chunked trailers exceed maximum count",
                                 )))
@@ -1232,7 +1491,7 @@ mod native {
                     }
 
                     let Some(next_total) = total_bytes.checked_add(size) else {
-                        send_err(Err(io::Error::new(
+                        send_err(Http1BodyReadErr::Io(io::Error::new(
                             io::ErrorKind::InvalidData,
                             "chunked response body exceeds maximum size",
                         )))
@@ -1240,7 +1499,7 @@ mod native {
                         return false;
                     };
                     if next_total > MAX_HTTP1_BODY_BYTES {
-                        send_err(Err(io::Error::new(
+                        send_err(Http1BodyReadErr::Io(io::Error::new(
                             io::ErrorKind::InvalidData,
                             "chunked response body exceeds maximum size",
                         )))
@@ -1254,12 +1513,13 @@ mod native {
                         let to_read = remaining.min(scratch.len());
                         let n = match read_http1_io_with_abort(
                             signal,
+                            body_timeout_ms,
                             reader.read(&mut scratch[..to_read]),
                         )
                         .await
                         {
                             Ok(0) => {
-                                send_err(Err(io::Error::new(
+                                send_err(Http1BodyReadErr::Io(io::Error::new(
                                     io::ErrorKind::UnexpectedEof,
                                     "unexpected EOF while reading chunked response body",
                                 )))
@@ -1283,10 +1543,16 @@ mod native {
                     }
 
                     let mut crlf = [0u8; 2];
-                    match read_http1_io_with_abort(signal, reader.read_exact(&mut crlf)).await {
+                    match read_http1_io_with_abort(
+                        signal,
+                        body_timeout_ms,
+                        reader.read_exact(&mut crlf),
+                    )
+                    .await
+                    {
                         Ok(_) if crlf == *b"\r\n" => {}
                         Ok(_) => {
-                            send_err(Err(io::Error::new(
+                            send_err(Http1BodyReadErr::Io(io::Error::new(
                                 io::ErrorKind::InvalidData,
                                 "missing CRLF after chunk data",
                             )))
@@ -1305,12 +1571,13 @@ mod native {
                     let to_read = remaining.min(scratch.len());
                     let n = match read_http1_io_with_abort(
                         signal,
+                        body_timeout_ms,
                         reader.read(&mut scratch[..to_read]),
                     )
                     .await
                     {
                         Ok(0) => {
-                            send_err(Err(io::Error::new(
+                            send_err(Http1BodyReadErr::Io(io::Error::new(
                                 io::ErrorKind::UnexpectedEof,
                                 "unexpected EOF while reading HTTP/1.1 response body",
                             )))
@@ -1335,7 +1602,13 @@ mod native {
                 true
             }
             Http1BodyFraming::CloseDelimited => loop {
-                let n = match read_http1_io_with_abort(signal, reader.read(&mut scratch)).await {
+                let n = match read_http1_io_with_abort(
+                    signal,
+                    body_timeout_ms,
+                    reader.read(&mut scratch),
+                )
+                .await
+                {
                     Ok(0) => return false,
                     Ok(n) => n,
                     Err(e) => {
@@ -1345,7 +1618,7 @@ mod native {
                 };
                 total_bytes = total_bytes.saturating_add(n);
                 if total_bytes > MAX_HTTP1_BODY_BYTES {
-                    send_err(Err(io::Error::new(
+                    send_err(Http1BodyReadErr::Io(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "close-delimited response body exceeds maximum size",
                     )))
@@ -1478,6 +1751,7 @@ mod native {
 
     async fn execute_websocket(
         pool: &Rc<RefCell<LruProxyPool<CachedProxyClient>>>,
+        connect_timeouts: &ConnectTimeoutRegistry,
         url: Url,
         init: WebSocketInit,
         scope: Option<HttpProxyScope>,
@@ -1527,7 +1801,7 @@ mod native {
                 p.get_or_insert_with(
                     proxy,
                     scope.as_ref(),
-                    || build_cached_proxy_client(proxy),
+                    || build_cached_proxy_client(proxy, connect_timeouts),
                     |evicted| evicted.close(),
                 )
                 .map(|entry| entry.connector.clone())

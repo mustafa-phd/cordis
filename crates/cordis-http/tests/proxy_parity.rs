@@ -1906,3 +1906,123 @@ async fn http_connect_enforces_line_and_header_bounds_and_rejects_premature_eof(
         task.abort();
     }
 }
+
+#[tokio::test]
+async fn proxy_connect_headers_and_body_timeouts_enforce_without_rebuilding_pool() {
+    use cordis_http::HttpErrorCode;
+
+    // 1. Stalled SOCKS5 proxy handshake triggers connect_timeout (HttpErrorCode::Timeout)
+    let socks_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let socks_port = socks_listener.local_addr().unwrap().port();
+    let socks_task = tokio::spawn(async move {
+        loop {
+            let Ok((sock, _)) = socks_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                // Accept TCP and stall forever during SOCKS5 handshake
+                let _keep_open = sock;
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            });
+        }
+    });
+
+    let ctx = Context::new();
+    let http = Http::register(&ctx, HttpConfig::default()).unwrap();
+    let _socks_reg = http
+        .proxy(&["socks5"], |url| {
+            ProxyDescriptor::Socks(SocksProxyDescriptor {
+                version: SocksVersion::V5,
+                host: url.host_str().unwrap_or("127.0.0.1").to_owned(),
+                port: url.port().unwrap_or(1080),
+                dns: SocksDnsMode::Remote,
+                username: None,
+                password: None,
+                timeout: Some(5000),
+            })
+        })
+        .unwrap();
+
+    let start = std::time::Instant::now();
+    let err = http
+        .request(
+            "http://example.invalid/test",
+            RequestConfig::new()
+                .proxy_agent(format!("socks5://127.0.0.1:{socks_port}"))
+                .connect_timeout(80),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some(HttpErrorCode::Timeout));
+    assert_eq!(err.timeout_ms(), Some(80));
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "SOCKS connect_timeout took too long: {:?}",
+        start.elapsed()
+    );
+
+    // 2. HTTP/1.1 forward-proxy enforces headers_timeout and body_timeout independently
+    let fwd_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fwd_port = fwd_listener.local_addr().unwrap().port();
+    let fwd_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = fwd_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let n = match sock.read(&mut buf).await {
+                    Ok(n) if n > 0 => n,
+                    _ => return,
+                };
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.contains("/stall-headers") {
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                } else if req.contains("/stall-body") {
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 10\r\nConnection: keep-alive\r\n\r\nhello",
+                        )
+                        .await;
+                    let _ = sock.flush().await;
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                }
+            });
+        }
+    });
+
+    let proxy_url = format!("http://127.0.0.1:{fwd_port}");
+
+    // Forward proxy headers_timeout
+    let start = std::time::Instant::now();
+    let err = http
+        .request(
+            "http://upstream.invalid/stall-headers",
+            RequestConfig::new()
+                .proxy_agent(proxy_url.clone())
+                .headers_timeout(80),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some(HttpErrorCode::Timeout));
+    assert_eq!(err.timeout_ms(), Some(80));
+    assert!(start.elapsed() < Duration::from_secs(1));
+
+    // Forward proxy body_timeout
+    let start = std::time::Instant::now();
+    let resp = http
+        .request(
+            "http://upstream.invalid/stall-body",
+            RequestConfig::new().proxy_agent(proxy_url).body_timeout(80),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status, 200);
+    let err = resp.text().await.unwrap_err();
+    assert_eq!(err.code(), Some(HttpErrorCode::Timeout));
+    assert_eq!(err.timeout_ms(), Some(80));
+    assert!(start.elapsed() < Duration::from_secs(1));
+
+    socks_task.abort();
+    fwd_task.abort();
+}

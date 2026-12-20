@@ -172,6 +172,10 @@ pub struct FetchInit {
     pub body: RequestBody,
     pub keep_alive: Option<bool>,
     pub redirect: RedirectMode,
+    pub max_redirects: Option<usize>,
+    pub connect_timeout: Option<u64>,
+    pub headers_timeout: Option<u64>,
+    pub body_timeout: Option<u64>,
     pub signal: Option<AbortSignal>,
     pub proxy: Option<ProxyDescriptor>,
 }
