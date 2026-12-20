@@ -361,6 +361,7 @@ name = "cordis-cli-cordis"
 version = "0.1.0"
 dependencies = [
  "cordis-cli",
+ "cordis-config-core",
  "cordis-logger",
  "futures-util",
  "postcard",

@@ -10,6 +10,7 @@
 //! - Isolated `execute_argv` adapter on native targets keeping the core 100% pure and WASM-compatible.
 
 pub mod command;
+pub mod completions;
 pub mod help;
 pub mod parser;
 pub mod suggest;
@@ -24,6 +25,7 @@ pub use command::{
     camelize, hyphenate, parse_params, ActionFn, Argv, Command, CommandAlias, CommandConfig,
     DefinitionError, OptionConfig, OptionDef, Param, ParamKind, UnknownNegative, UnknownOption,
 };
+pub use completions::{generate_completions, Shell, SUPPORTED_SHELLS};
 pub use help::{
     create_unknown_help_error, format_error, format_help_not_found, intercept_help,
     resolve_command_name, show_command_help, show_command_list, strip_ansi,
@@ -336,6 +338,11 @@ impl Cli {
             }
         }
         names.into_iter().collect()
+    }
+
+    /// Generates a shell completion script for this [`Cli`] targeting `shell`.
+    pub fn generate_completions(&self, shell: Shell) -> String {
+        generate_completions(self, shell)
     }
 
     // ---- Registration & mutation ----

@@ -12,7 +12,7 @@ pub const EXIT_CODE_FATAL: i32 = 52;
 pub const DEFAULT_CONFIG_PATH: &str = "./cordis.yml";
 
 /// Native dynamic library / addon extensions forbidden by the WASM-only plugin policy.
-const FORBIDDEN_NATIVE_EXTENSIONS: [&str; 4] = [".node", ".so", ".dylib", ".dll"];
+const FORBIDDEN_NATIVE_EXTENSIONS: [&str; 6] = [".node", ".so", ".dylib", ".dll", ".pyd", ".sl"];
 
 /// Process signal kinds forwarded between supervisor and worker over IPC.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

@@ -8,8 +8,10 @@ async fn main() {
 
     use cordis_cli::{format_error, Cli, CliError};
     use cordis_cli_cordis::{
-        build_cli, parse_args, run_in_process, run_supervised_worker_default, CliAction,
-        Supervisor, WorkerConfig, WorkerLaunchSpec, WORKER_IPC_FLAG,
+        build_cli, collect_info, format_check_report, format_doctor_report, format_info,
+        parse_args, render_completions, run_check, run_doctor, run_in_process,
+        run_supervised_worker_default, CliAction, Supervisor, WorkerConfig, WorkerLaunchSpec,
+        WORKER_IPC_FLAG,
     };
 
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -39,6 +41,30 @@ async fn main() {
     match parse_args(&args, WorkerConfig::default(), ansi) {
         Ok(CliAction::Output(text)) => {
             println!("{text}");
+        }
+        Ok(CliAction::Info(options)) => {
+            let report = collect_info(&options);
+            println!("{}", format_info(&report));
+        }
+        Ok(CliAction::Check(options)) => {
+            let report = run_check(&options);
+            let rendered = format_check_report(&report);
+            if report.is_ok() {
+                println!("{rendered}");
+            } else {
+                eprintln!("{rendered}");
+                std::process::exit(1);
+            }
+        }
+        Ok(CliAction::Doctor(options)) => {
+            let report = run_doctor(&options);
+            println!("{}", format_doctor_report(&report));
+            if report.has_failures() {
+                std::process::exit(1);
+            }
+        }
+        Ok(CliAction::Completions(shell)) => {
+            print!("{}", render_completions(shell));
         }
         Ok(CliAction::None) => {}
         Ok(CliAction::Run(run)) => {
