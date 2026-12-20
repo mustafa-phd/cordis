@@ -1,0 +1,992 @@
+#![forbid(unsafe_code)]
+#![cfg(not(target_arch = "wasm32"))]
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use cordis_core::{Context, EffectOutput, EventOptions, Service};
+use cordis_fs::Fs;
+use cordis_fs_memory::{MemoryFs, MemoryTree};
+use cordis_http::{
+    compute_backoff_delay, from_postcard_bytes, merge_headers, parse_event_stream,
+    parse_retry_after, parse_retry_after_at, resolve_retry_policy, resolve_url, sanitize_url,
+    to_postcard_bytes, validate_http_config, validate_raw_config_json, AbortController,
+    DecodedValue, HeaderPatch, Http, HttpConfig, HttpError, HttpErrorCode, HttpErrorMeta,
+    HttpFetchEvent, HttpResponse, NtexHttpTransport, ProxyDescriptor, RedirectMode, RequestBody,
+    RequestConfig, ResponseType, RetryConfig, ServerSentEvent, SocksDnsMode, SocksProxyDescriptor,
+    SocksVersion, WsMessage,
+};
+use futures_util::stream::{self, StreamExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+/// Spawns a lightweight local HTTP/1.1 test server that accepts multiple connections
+/// and delegates parsed `(method, path, headers, body)` to `handler`.
+async fn spawn_http_server<F, Fut>(handler: F) -> (String, tokio::task::JoinHandle<()>)
+where
+    F: Fn(String, String, BTreeMap<String, String>, Vec<u8>) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = (u16, Vec<(String, String)>, Vec<u8>)> + Send + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handler = Arc::new(handler);
+
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let handler = Arc::clone(&handler);
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let header_end = loop {
+                    match socket.read(&mut tmp).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => {
+                            buf.extend_from_slice(&tmp[..n]);
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break pos;
+                            }
+                        }
+                    }
+                };
+                let header_text = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                let mut lines = header_text.split("\r\n");
+                let request_line = lines.next().unwrap_or("");
+                let mut parts = request_line.split_whitespace();
+                let method = parts.next().unwrap_or("GET").to_string();
+                let path = parts.next().unwrap_or("/").to_string();
+                let mut headers = BTreeMap::new();
+                for line in lines {
+                    if let Some((k, v)) = line.split_once(':') {
+                        headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                    }
+                }
+                let content_length: usize = headers
+                    .get("content-length")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0);
+                let mut body = buf[(header_end + 4)..].to_vec();
+                while body.len() < content_length {
+                    match socket.read(&mut tmp).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => body.extend_from_slice(&tmp[..n]),
+                    }
+                }
+                body.truncate(content_length);
+
+                let (status, resp_headers, resp_body) = handler(method, path, headers, body).await;
+                let reason = match status {
+                    200 => "OK",
+                    201 => "Created",
+                    204 => "No Content",
+                    302 => "Found",
+                    400 => "Bad Request",
+                    404 => "Not Found",
+                    429 => "Too Many Requests",
+                    500 => "Internal Server Error",
+                    503 => "Service Unavailable",
+                    _ => "OK",
+                };
+                let mut out = format!("HTTP/1.1 {status} {reason}\r\n");
+                let mut has_cl = false;
+                for (k, v) in &resp_headers {
+                    if k.eq_ignore_ascii_case("content-length") {
+                        has_cl = true;
+                    }
+                    out.push_str(&format!("{k}: {v}\r\n"));
+                }
+                if !has_cl {
+                    out.push_str(&format!("Content-Length: {}\r\n", resp_body.len()));
+                }
+                out.push_str("Connection: close\r\n\r\n");
+                let _ = socket.write_all(out.as_bytes()).await;
+                let _ = socket.write_all(&resp_body).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+
+    (format!("http://127.0.0.1:{}", addr.port()), task)
+}
+
+#[tokio::test]
+async fn basic_get_post_put_patch_delete_head_and_auto_json() {
+    let (base, server) = spawn_http_server(|method, path, headers, body| async move {
+        let payload = serde_json::json!({
+            "method": method,
+            "path": path,
+            "contentType": headers.get("content-type"),
+            "customHeader": headers.get("x-test"),
+            "body": String::from_utf8_lossy(&body),
+        });
+        if method == "HEAD" {
+            return (
+                200,
+                vec![
+                    ("Content-Type".into(), "application/json".into()),
+                    ("X-Head-Marker".into(), "present".into()),
+                ],
+                Vec::new(),
+            );
+        }
+        if path == "/text" {
+            return (
+                200,
+                vec![("Content-Type".into(), "text/plain; charset=utf-8".into())],
+                b"hello world".to_vec(),
+            );
+        }
+        if path == "/vnd-json" {
+            return (
+                200,
+                vec![("Content-Type".into(), "application/vnd.api+json".into())],
+                br#"{"ok":true}"#.to_vec(),
+            );
+        }
+        (
+            200,
+            vec![(
+                "Content-Type".into(),
+                "application/json; charset=utf-8".into(),
+            )],
+            serde_json::to_vec(&payload).unwrap(),
+        )
+    })
+    .await;
+
+    let ctx = Context::new();
+    let http = Http::register(
+        &ctx,
+        HttpConfig {
+            base_url: Some(base.clone()),
+            ..HttpConfig::default()
+        },
+    )
+    .unwrap();
+
+    // GET text
+    let text = http
+        .get("/text", RequestConfig::default())
+        .await
+        .unwrap()
+        .into_text()
+        .unwrap();
+    assert_eq!(text, "hello world");
+
+    // GET auto JSON with charset
+    let json = http
+        .get("/echo", RequestConfig::default().header("X-Test", "abc"))
+        .await
+        .unwrap()
+        .into_json()
+        .unwrap();
+    assert_eq!(json["method"], "GET");
+    assert_eq!(json["path"], "/echo");
+    assert_eq!(json["customHeader"], "abc");
+
+    // GET +json suffix
+    let vnd = http
+        .get("/vnd-json", RequestConfig::default())
+        .await
+        .unwrap()
+        .into_json()
+        .unwrap();
+    assert_eq!(vnd["ok"], true);
+
+    // POST JSON
+    let posted = http
+        .post(
+            "/items",
+            RequestBody::json(&serde_json::json!({"a": 1})).unwrap(),
+            RequestConfig::default(),
+        )
+        .await
+        .unwrap()
+        .into_json()
+        .unwrap();
+    assert_eq!(posted["method"], "POST");
+    assert_eq!(posted["contentType"], "application/json");
+    assert_eq!(posted["body"], r#"{"a":1}"#);
+
+    // POST form-urlencoded
+    let form = http
+        .post(
+            "/form",
+            RequestBody::Bytes {
+                data: Bytes::from_static(b"foo=bar+baz&n=42"),
+                content_type: Some("application/x-www-form-urlencoded".into()),
+            },
+            RequestConfig::default(),
+        )
+        .await
+        .unwrap()
+        .into_json()
+        .unwrap();
+    assert_eq!(form["contentType"], "application/x-www-form-urlencoded");
+    assert_eq!(form["body"], "foo=bar+baz&n=42");
+
+    // PUT / PATCH / DELETE
+    let put = http
+        .put("/r", RequestBody::text("up"), RequestConfig::default())
+        .await
+        .unwrap()
+        .into_json()
+        .unwrap();
+    assert_eq!(put["method"], "PUT");
+    assert_eq!(put["body"], "up");
+
+    let patch = http
+        .patch(
+            "/r",
+            RequestBody::bytes(b"bin".as_slice()),
+            RequestConfig::default(),
+        )
+        .await
+        .unwrap()
+        .into_json()
+        .unwrap();
+    assert_eq!(patch["method"], "PATCH");
+    assert_eq!(patch["body"], "bin");
+
+    let del = http
+        .delete("/r", RequestConfig::default())
+        .await
+        .unwrap()
+        .into_json()
+        .unwrap();
+    assert_eq!(del["method"], "DELETE");
+
+    // HEAD returns headers
+    let head_headers = http
+        .head("/h", RequestConfig::default())
+        .await
+        .unwrap()
+        .into_headers()
+        .unwrap();
+    assert_eq!(head_headers.get("x-head-marker"), Some("present"));
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn config_merging_headers_omission_extend_and_intercept() {
+    // Case-insensitive header merging with nullable removal
+    let base_headers = HeaderPatch::new()
+        .set("Authorization", "Bearer a")
+        .set("X-Keep", "1");
+
+    let override_headers = HeaderPatch::new()
+        .omit("authorization")
+        .set("x-keep", "2")
+        .set("X-New", "3");
+
+    let merged = merge_headers([&base_headers, &override_headers]);
+    assert_eq!(merged.get("authorization"), None);
+    assert_eq!(merged.get("x-keep"), Some("2"));
+    assert_eq!(merged.get("x-new"), Some("3"));
+
+    // URL resolution with base_url and params
+    let params = vec![
+        ("b".to_string(), Some("2".to_string())),
+        ("c".to_string(), Some("hello world".to_string())),
+    ];
+    let resolved = resolve_url(
+        "/api/v1/items?a=1",
+        Some("https://example.com/root/"),
+        &params,
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        resolved.as_str(),
+        "https://example.com/api/v1/items?a=1&b=2&c=hello+world"
+    );
+
+    // Absolute URL overrides base_url
+    let abs = resolve_url(
+        "https://other.test/path",
+        Some("https://example.com/root/"),
+        &[],
+        false,
+    )
+    .unwrap();
+    assert_eq!(abs.as_str(), "https://other.test/path");
+
+    // Service extend + intercept merging
+    let ctx = Context::new();
+    let http = Http::register(
+        &ctx,
+        HttpConfig {
+            base_url: Some("https://base.example".into()),
+            timeout: Some(5000),
+            headers: base_headers.clone(),
+            ..HttpConfig::default()
+        },
+    )
+    .unwrap();
+
+    let child = http.extend(HttpConfig {
+        timeout: Some(2500),
+        headers: override_headers.clone(),
+        ..HttpConfig::default()
+    });
+    let effective = child.resolve_config(None);
+    assert_eq!(effective.base_url.as_deref(), Some("https://base.example"));
+    assert_eq!(effective.timeout, Some(2500));
+
+    let intercepted = http.merge_intercept(&[
+        HttpConfig {
+            timeout: Some(1500),
+            ..HttpConfig::default()
+        },
+        HttpConfig {
+            base_url: Some("https://override.example".into()),
+            ..HttpConfig::default()
+        },
+    ]);
+    assert_eq!(
+        intercepted.base_url.as_deref(),
+        Some("https://override.example")
+    );
+    assert_eq!(intercepted.timeout, Some(1500));
+}
+
+#[tokio::test]
+async fn status_error_validate_status_and_sanitize_url() {
+    let (base, server) = spawn_http_server(|_, path, _, _| async move {
+        if path == "/404" {
+            return (
+                404,
+                vec![("Content-Type".into(), "text/plain".into())],
+                b"not found".to_vec(),
+            );
+        }
+        (500, vec![], b"boom".to_vec())
+    })
+    .await;
+
+    let ctx = Context::new();
+    let http = Http::register(&ctx, HttpConfig::default()).unwrap();
+
+    // Non-2xx returns HttpError::StatusError with sanitized URL (credentials stripped)
+    let url_with_creds = base.replace("http://", "http://alice:supersecret@") + "/500";
+    let err = http
+        .get(&url_with_creds, RequestConfig::default())
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some(HttpErrorCode::StatusError));
+    assert_eq!(err.status(), Some(500));
+    let meta = err.meta();
+    let meta_url = meta.url.as_deref().unwrap_or("");
+    assert!(!meta_url.contains("alice"));
+    assert!(!meta_url.contains("supersecret"));
+    assert!(!err.to_string().contains("supersecret"));
+
+    // Custom validate_status allows 404
+    let url_404 = format!("{base}/404");
+    let resp = http
+        .get(
+            &url_404,
+            RequestConfig::default().validate_status(|s| s == 404),
+        )
+        .await
+        .unwrap()
+        .into_text()
+        .unwrap();
+    assert_eq!(resp, "not found");
+
+    // sanitize_url standalone
+    assert_eq!(
+        sanitize_url("https://user:pass@example.com:8443/a?b=1"),
+        "https://example.com:8443/a?b=1"
+    );
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn timeout_and_abort_signal() {
+    let (base, server) = spawn_http_server(|_, _, _, _| async move {
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        (200, vec![], b"late".to_vec())
+    })
+    .await;
+
+    let ctx = Context::new();
+    let http = Http::register(&ctx, HttpConfig::default()).unwrap();
+
+    // Timeout
+    let url_with_creds = base.replace("http://", "http://u:p@") + "/slow";
+    let err = http
+        .get(&url_with_creds, RequestConfig::default().timeout(100))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some(HttpErrorCode::Timeout));
+    assert!(!err.meta().url.as_deref().unwrap_or("").contains("u:p"));
+
+    // Pre-aborted signal
+    let controller = AbortController::new();
+    controller.abort("cancelled early");
+    let slow_url = format!("{base}/slow");
+    let err = http
+        .get(
+            &slow_url,
+            RequestConfig::default().signal(controller.signal()),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err.code(),
+            Some(HttpErrorCode::NetworkError | HttpErrorCode::Timeout) | None
+        ),
+        "unexpected error code: {:?}",
+        err.code()
+    );
+
+    // Mid-flight abort
+    let controller2 = AbortController::new();
+    let signal2 = controller2.signal();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        controller2.abort("mid-flight");
+    });
+    let err2 = http
+        .get(&slow_url, RequestConfig::default().signal(signal2))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err2.code(),
+            Some(HttpErrorCode::NetworkError | HttpErrorCode::Timeout) | None
+        ),
+        "unexpected error code: {:?}",
+        err2.code()
+    );
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn redirect_follow_manual_and_error() {
+    let (base, server) = spawn_http_server(|_, path, _, _| async move {
+        if path == "/start" {
+            return (302, vec![("Location".into(), "/dest".into())], Vec::new());
+        }
+        (
+            200,
+            vec![("Content-Type".into(), "text/plain".into())],
+            b"arrived".to_vec(),
+        )
+    })
+    .await;
+
+    let ctx = Context::new();
+    let http = Http::register(&ctx, HttpConfig::default()).unwrap();
+    let start_url = format!("{base}/start");
+
+    // Follow (default)
+    let text = http
+        .get(&start_url, RequestConfig::default())
+        .await
+        .unwrap()
+        .into_text()
+        .unwrap();
+    assert_eq!(text, "arrived");
+
+    // Manual
+    let mut manual_cfg = RequestConfig::default().validate_status(|s| s == 302);
+    manual_cfg.redirect = RedirectMode::Manual;
+    let resp = http.request(&start_url, manual_cfg).await.unwrap();
+    assert_eq!(resp.status, 302);
+    assert_eq!(resp.headers.get("location"), Some("/dest"));
+
+    // Error
+    let err_cfg = RequestConfig {
+        redirect: RedirectMode::Error,
+        ..RequestConfig::default()
+    };
+    let err = http.get(&start_url, err_cfg).await.unwrap_err();
+    assert_eq!(err.code(), Some(HttpErrorCode::NetworkError));
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn retry_policy_backoff_retry_after_and_live_retries() {
+    // Unit checks on retry helpers
+    let policy = resolve_retry_policy(
+        Some(&RetryConfig {
+            max_retries: Some(3),
+            delay: Some(100),
+            backoff_factor: Some(2.0),
+            max_delay: Some(500),
+            status_codes: None,
+            methods: None,
+        }),
+        "GET",
+        false,
+    );
+    assert_eq!(policy.max_retries, 3);
+    assert_eq!(compute_backoff_delay(0, &policy, None), 100);
+    assert_eq!(compute_backoff_delay(1, &policy, None), 200);
+    assert_eq!(compute_backoff_delay(2, &policy, None), 400);
+    assert_eq!(compute_backoff_delay(3, &policy, None), 500);
+
+    // parse_retry_after delta-seconds and HTTP-date
+    assert_eq!(parse_retry_after(Some("12")), Some(12_000));
+    assert_eq!(parse_retry_after(Some("0")), Some(0));
+    assert_eq!(parse_retry_after(Some("-5")), None);
+    let now_ms = 1_700_000_000_000u64; // Tue, 14 Nov 2023 22:13:20 GMT
+    let target = "Tue, 14 Nov 2023 22:13:25 GMT";
+    assert_eq!(parse_retry_after_at(Some(target), now_ms), Some(5_000));
+
+    // Live server: fails twice with 503 + Retry-After: 0, succeeds on 3rd attempt
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_srv = Arc::clone(&attempts);
+    let (base, server) = spawn_http_server(move |method, path, _, _| {
+        let attempts_srv = Arc::clone(&attempts_srv);
+        async move {
+            let n = attempts_srv.fetch_add(1, Ordering::SeqCst) + 1;
+            if path == "/flaky" && n < 3 {
+                return (
+                    503,
+                    vec![("Retry-After".into(), "0".into())],
+                    format!("fail {n}").into_bytes(),
+                );
+            }
+            if path == "/post-fail" {
+                return (503, vec![], b"unavailable".to_vec());
+            }
+            (
+                200,
+                vec![("Content-Type".into(), "text/plain".into())],
+                format!("ok:{method}:{n}").into_bytes(),
+            )
+        }
+    })
+    .await;
+
+    let ctx = Context::new();
+    let http = Http::register(
+        &ctx,
+        HttpConfig {
+            retry: Some(RetryConfig {
+                max_retries: Some(3),
+                delay: Some(10),
+                backoff_factor: Some(1.0),
+                max_delay: Some(50),
+                status_codes: None,
+                methods: None,
+            }),
+            ..HttpConfig::default()
+        },
+    )
+    .unwrap();
+
+    // GET retries and succeeds on 3rd try
+    let flaky_url = format!("{base}/flaky");
+    let body = http
+        .get(&flaky_url, RequestConfig::default())
+        .await
+        .unwrap()
+        .into_text()
+        .unwrap();
+    assert_eq!(body, "ok:GET:3");
+    assert_eq!(attempts.load(Ordering::SeqCst), 3);
+
+    // POST does not retry by default
+    attempts.store(0, Ordering::SeqCst);
+    let post_url = format!("{base}/post-fail");
+    let post_err = http
+        .post(&post_url, RequestBody::text("x"), RequestConfig::default())
+        .await
+        .unwrap_err();
+    assert_eq!(post_err.status(), Some(503));
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn data_url_and_file_url_protocols_via_cordis_fs() {
+    let ctx = Context::new();
+    let fs = Arc::new(Fs::new());
+    let mem = Arc::new(MemoryFs::new());
+    mem.populate(
+        "file:///",
+        &BTreeMap::from([("hello.txt".to_string(), MemoryTree::text("from-memory-fs"))]),
+    )
+    .unwrap();
+    let _mount = fs.mount("file:", mem).unwrap();
+
+    let transport = Arc::new(NtexHttpTransport::new());
+    let http = Http::register_with(&ctx, HttpConfig::default(), fs, transport).unwrap();
+
+    // data: base64
+    let b64 = http
+        .get(
+            "data:text/plain;base64,SGVsbG8gV29ybGQ=",
+            RequestConfig::default(),
+        )
+        .await
+        .unwrap()
+        .into_text()
+        .unwrap();
+    assert_eq!(b64, "Hello World");
+
+    // data: percent-encoded
+    let pct = http
+        .get(
+            "data:text/plain,hello%20cordis%21",
+            RequestConfig::default(),
+        )
+        .await
+        .unwrap()
+        .into_text()
+        .unwrap();
+    assert_eq!(pct, "hello cordis!");
+
+    // data: non-GET returns 405
+    let err_405 = http
+        .post(
+            "data:text/plain,hi",
+            RequestBody::empty(),
+            RequestConfig::default(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err_405.status(), Some(405));
+
+    // file: via cordis-fs MemoryFs
+    let file_text = http
+        .get("file:///hello.txt", RequestConfig::default())
+        .await
+        .unwrap()
+        .into_text()
+        .unwrap();
+    assert_eq!(file_text, "from-memory-fs");
+
+    // file: missing -> 404
+    let err_404 = http
+        .get("file:///does-not-exist.txt", RequestConfig::default())
+        .await
+        .unwrap_err();
+    assert_eq!(err_404.status(), Some(404));
+
+    // file: non-GET -> 405
+    let file_405 = http
+        .post(
+            "file:///hello.txt",
+            RequestBody::empty(),
+            RequestConfig::default(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(file_405.status(), Some(405));
+}
+
+#[tokio::test]
+async fn custom_decoder_and_http_fetch_interceptor() {
+    let ctx = Context::new();
+    let http = Http::register(&ctx, HttpConfig::default()).unwrap();
+
+    // Register custom http/fetch handler
+    let _fetch_guard = ctx
+        .events()
+        .on_cascade_async::<HttpFetchEvent, _>(
+            |_payload, _next| {
+                Box::pin(async move {
+                    Ok(Ok(HttpResponse::new(200, "OK", b"21".as_slice())
+                        .with_header("content-type", "text/plain")))
+                })
+            },
+            EventOptions::prepend(),
+        )
+        .unwrap();
+
+    // Register custom decoder
+    let decoder_guard = http
+        .decoder("double", |resp| {
+            Box::pin(async move {
+                let text = resp.text().await?;
+                let n: i64 = text.trim().parse().unwrap_or(0);
+                Ok(DecodedValue::Json(serde_json::json!(n * 2)))
+            })
+        })
+        .unwrap();
+
+    let val = http
+        .get(
+            "http://intercepted.local/num",
+            RequestConfig::default().response_type(ResponseType::Custom("double".into())),
+        )
+        .await
+        .unwrap()
+        .into_json()
+        .unwrap();
+    assert_eq!(val, serde_json::json!(42));
+
+    // Disposing decoder removes it
+    decoder_guard.dispose().await.unwrap();
+    let missing_err = http
+        .get(
+            "http://intercepted.local/num",
+            RequestConfig::default().response_type(ResponseType::Custom("double".into())),
+        )
+        .await
+        .unwrap_err();
+    assert!(missing_err.to_string().contains("Unknown responseType"));
+}
+
+#[tokio::test]
+async fn whatwg_event_stream_parser_and_live_sse() {
+    // Chunked stream with UTF-8 BOM, CRLF/CR/LF split across chunks, comments, id, retry, multi-line data
+    let chunks: Vec<Result<Bytes, HttpError>> = vec![
+        Ok(Bytes::from_static(b"\xEF\xBB\xBF: a comment\r")),
+        Ok(Bytes::from_static(b"\nevent: update\r")),
+        Ok(Bytes::from_static(b"id: 42\nretry: 1500\n")),
+        Ok(Bytes::from_static(b"data: line 1\r\ndata: line 2\n\n")),
+        Ok(Bytes::from_static(b"id: bad\0id\ndata: second\r\r")),
+        Ok(Bytes::from_static(b"data: trailing-no-blank-line")),
+    ];
+    let mut sse = parse_event_stream(stream::iter(chunks));
+    let mut events = Vec::new();
+    while let Some(item) = sse.next().await {
+        events.push(item.unwrap());
+    }
+
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].event, "update");
+    assert_eq!(events[0].data, "line 1\nline 2");
+    assert_eq!(events[0].id, "42");
+    assert_eq!(events[0].retry, Some(1500));
+
+    // id containing NUL is ignored so lastEventId persists as "42"
+    assert_eq!(events[1].event, "message");
+    assert_eq!(events[1].data, "second");
+    assert_eq!(events[1].id, "42");
+    assert_eq!(events[1].retry, None);
+
+    // Live HTTP SSE endpoint
+    let (base, server) = spawn_http_server(|_, _, _, _| async move {
+        let payload = b"event: ping\nid: 1\ndata: pong\n\n".to_vec();
+        (
+            200,
+            vec![("Content-Type".into(), "text/event-stream".into())],
+            payload,
+        )
+    })
+    .await;
+
+    let ctx = Context::new();
+    let http = Http::register(&ctx, HttpConfig::default()).unwrap();
+    let events_url = format!("{base}/events");
+    let mut live_sse = http
+        .get(
+            &events_url,
+            RequestConfig::default().response_type(ResponseType::EventStream),
+        )
+        .await
+        .unwrap()
+        .into_event_stream()
+        .unwrap();
+    let first = live_sse.next().await.unwrap().unwrap();
+    assert_eq!(first.event, "ping");
+    assert_eq!(first.id, "1");
+    assert_eq!(first.data, "pong");
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn live_websocket_and_fiber_disposal_closes_with_1000() {
+    struct WsEchoService {
+        closed_tx: Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<Option<u16>>>>>,
+    }
+
+    impl ntex::Service<ntex::web::ws::WsSink, ntex::ws::Frame> for WsEchoService {
+        type Res = Option<ntex::ws::Message>;
+        type Error = std::io::Error;
+
+        async fn call(
+            &self,
+            frame: ntex::ws::Frame,
+            _ctx: ntex::service::Ctx<'_, Self, ntex::web::ws::WsSink>,
+        ) -> Result<Self::Res, Self::Error> {
+            match frame {
+                ntex::ws::Frame::Text(bytes) => {
+                    let s = String::from_utf8_lossy(&bytes).into_owned();
+                    Ok(Some(ntex::ws::Message::Text(format!("echo:{s}").into())))
+                }
+                ntex::ws::Frame::Binary(bytes) => Ok(Some(ntex::ws::Message::Binary(bytes))),
+                ntex::ws::Frame::Close(reason) => {
+                    let code = reason.as_ref().map(|r| u16::from(r.code));
+                    if let Some(tx) = self.closed_tx.lock().unwrap().take() {
+                        let _ = tx.send(code);
+                    }
+                    Ok(Some(ntex::ws::Message::Close(reason)))
+                }
+                _ => Ok(None),
+            }
+        }
+    }
+
+    // Spawn a minimal ntex WebSocket echo server on a dedicated ntex::rt::System thread
+    let (addr_tx, addr_rx) = tokio::sync::oneshot::channel::<u16>();
+    let (closed_tx, closed_rx) = tokio::sync::oneshot::channel::<Option<u16>>();
+    let closed_tx = Arc::new(std::sync::Mutex::new(Some(closed_tx)));
+
+    std::thread::spawn(move || {
+        let sys = ntex::rt::System::new("test-ws-srv", ntex::rt::DefaultRuntime);
+        sys.block_on(async move {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let _ = addr_tx.send(port);
+
+            let server = ntex::web::HttpServer::new(async move |_| {
+                let closed_tx = Arc::clone(&closed_tx);
+                ntex::web::App::new().route(
+                    "/ws",
+                    ntex::web::get().to(move |req: ntex::web::HttpRequest| {
+                        let closed_tx = Arc::clone(&closed_tx);
+                        async move {
+                            ntex::web::ws::start(&req, None, WsEchoService { closed_tx })
+                                .await
+                                .map_err(ntex::web::error::ErrorBadRequest)
+                        }
+                    }),
+                )
+            })
+            .listen(listener, ntex::SharedCfg::default())
+            .unwrap()
+            .workers(1)
+            .run();
+            let _ = server.await;
+        });
+    });
+
+    let port = addr_rx.await.unwrap();
+    let ctx = Context::new();
+    let http = Http::register(&ctx, HttpConfig::default()).unwrap();
+
+    // Open WebSocket inside a child fiber
+    let ws_holder = Arc::new(std::sync::Mutex::new(None));
+    let ws_holder_cb = Arc::clone(&ws_holder);
+    let http_cb = http.clone();
+    let fiber = ctx
+        .components()
+        .use_component(cordis_core::Component::new(move |child_ctx| {
+            let scoped = http_cb.for_context(&child_ctx);
+            let ws_url = format!("ws://127.0.0.1:{port}/ws");
+            let ws = scoped
+                .ws(&ws_url, None)
+                .map_err(|e| cordis_core::CoreError::custom(e.to_string()))?;
+            *ws_holder_cb.lock().unwrap() = Some(ws);
+            Ok(EffectOutput::None)
+        }))
+        .unwrap();
+    fiber.settle().await;
+
+    let ws = ws_holder.lock().unwrap().clone().unwrap();
+    ws.send(WsMessage::Text("hello".into())).unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(5), ws.recv())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply, WsMessage::Text("echo:hello".into()));
+
+    // Disposing the fiber must close the WebSocket with code 1000
+    fiber.dispose().await.unwrap();
+    assert!(ws.is_closed());
+    assert_eq!(ws.close_info().map(|(c, _)| c), Some(1000));
+
+    let server_saw_code = tokio::time::timeout(Duration::from_secs(5), closed_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(server_saw_code, Some(1000));
+}
+
+#[test]
+fn config_validation_and_postcard_round_trips() {
+    // Config validation
+    let valid_cfg = HttpConfig {
+        base_url: Some("https://api.example.com".into()),
+        timeout: Some(3000),
+        proxy_agent: Some("http://127.0.0.1:8080".into()),
+        no_proxy: Some(vec!["localhost".into(), ".internal".into()]),
+        keep_alive: Some(true),
+        retry: Some(RetryConfig {
+            max_retries: Some(2),
+            delay: Some(100),
+            backoff_factor: Some(2.0),
+            max_delay: Some(1000),
+            status_codes: Some(vec![429, 503]),
+            methods: Some(vec!["GET".into(), "HEAD".into()]),
+        }),
+        headers: HeaderPatch::new().set("x-token", "abc").omit("x-drop"),
+    };
+    validate_http_config(&valid_cfg).unwrap();
+
+    // Invalid raw JSON configs
+    assert!(validate_raw_config_json(&serde_json::json!({"timeout": -1}), true).is_err());
+    assert!(validate_raw_config_json(&serde_json::json!({"timeout": "fast"}), true).is_err());
+    assert!(validate_raw_config_json(&serde_json::json!({"noProxy": [123]}), true).is_err());
+
+    // Postcard binary round-trip: HttpConfig
+    let cfg_bytes = to_postcard_bytes(&valid_cfg).unwrap();
+    let cfg_back: HttpConfig = from_postcard_bytes(&cfg_bytes).unwrap();
+    assert_eq!(cfg_back, valid_cfg);
+
+    // Postcard binary round-trip: ProxyDescriptor (HTTP and SOCKS)
+    let http_proxy = ProxyDescriptor::Http {
+        url: "http://user:pass@127.0.0.1:8080".into(),
+    };
+    let hp_bytes = to_postcard_bytes(&http_proxy).unwrap();
+    let hp_back: ProxyDescriptor = from_postcard_bytes(&hp_bytes).unwrap();
+    assert_eq!(hp_back, http_proxy);
+
+    let socks_proxy = ProxyDescriptor::Socks(SocksProxyDescriptor {
+        version: SocksVersion::V5,
+        host: "127.0.0.1".into(),
+        port: 1080,
+        dns: SocksDnsMode::Remote,
+        username: Some("alice".into()),
+        password: Some("s3cr3t".into()),
+        timeout: Some(5000),
+    });
+    let sp_bytes = to_postcard_bytes(&socks_proxy).unwrap();
+    let sp_back: ProxyDescriptor = from_postcard_bytes(&sp_bytes).unwrap();
+    assert_eq!(sp_back, socks_proxy);
+
+    // Postcard binary round-trip: HttpErrorMeta
+    let err_meta = HttpErrorMeta {
+        code: Some(HttpErrorCode::StatusError),
+        message: "GET https://api.example.com/v1 failed with status 503".into(),
+        method: Some("GET".into()),
+        url: Some("https://api.example.com/v1".into()),
+        status: Some(503),
+        timeout: None,
+    };
+    let em_bytes = to_postcard_bytes(&err_meta).unwrap();
+    let em_back: HttpErrorMeta = from_postcard_bytes(&em_bytes).unwrap();
+    assert_eq!(em_back, err_meta);
+
+    // Postcard binary round-trip: ServerSentEvent
+    let sse = ServerSentEvent {
+        event: "message".into(),
+        data: "hello".into(),
+        id: "7".into(),
+        retry: Some(3000),
+    };
+    let sse_bytes = to_postcard_bytes(&sse).unwrap();
+    let sse_back: ServerSentEvent = from_postcard_bytes(&sse_bytes).unwrap();
+    assert_eq!(sse_back, sse);
+}

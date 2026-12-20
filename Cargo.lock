@@ -320,6 +320,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "cordis-http"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "bytes",
+ "cordis-core",
+ "cordis-fs",
+ "cordis-fs-local",
+ "cordis-fs-memory",
+ "futures-util",
+ "httpdate",
+ "ntex",
+ "percent-encoding",
+ "postcard",
+ "serde",
+ "serde_json",
+ "tokio",
+ "url",
+]
+
+[[package]]
+name = "cordis-http-socks"
+version = "0.1.0"
+dependencies = [
+ "cordis-core",
+ "cordis-http",
+ "percent-encoding",
+ "postcard",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "cordis-logger"
 version = "0.1.0"
 dependencies = [
