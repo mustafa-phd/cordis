@@ -16,8 +16,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use cordis_config_core::{
-    apply_journal, apply_patches, deep_equal, dump_yaml, merge_journal, ChangeValue, ConfigEngine,
-    ConfigValue, Conflict, DiagnosticWarning, HostError, Journal, JournalRecord,
+    apply_journal, apply_patches, deep_equal, dump_json, dump_yaml, merge_journal, ChangeValue,
+    ConfigEngine, ConfigValue, Conflict, DiagnosticWarning, HostError, Journal, JournalRecord,
     LoadReconcileError, ParentTarget, PatchOptions, SpecHostBoundary as _, GROUP_NAME,
 };
 use cordis_core::{format_pending_details, AggregateError, Context, CoreError, FiberState};
@@ -782,51 +782,11 @@ impl Include {
         match self.format {
             ConfigFormat::Yaml => Ok(dump_yaml(&root)),
             ConfigFormat::Json => {
-                let json_val = config_value_to_json(&root);
-                serde_json::to_string_pretty(&json_val)
-                    .map(|mut s| {
-                        s.push('\n');
-                        s
-                    })
-                    .map_err(|err| IncludeError::InvalidConfig(err.to_string()))
+                let mut s = dump_json(&root);
+                s.push('\n');
+                Ok(s)
             }
         }
-    }
-}
-
-fn config_value_to_json(val: &ConfigValue) -> serde_json::Value {
-    match val {
-        ConfigValue::Null => serde_json::Value::Null,
-        ConfigValue::Bool(b) => serde_json::Value::Bool(*b),
-        ConfigValue::Int(i) => serde_json::Value::Number((*i).into()),
-        ConfigValue::Float(f) => serde_json::Number::from_f64(*f)
-            .map(serde_json::Value::Number)
-            .unwrap_or(serde_json::Value::Null),
-        ConfigValue::String(s) => serde_json::Value::String(s.clone()),
-        ConfigValue::Array(items) => {
-            serde_json::Value::Array(items.iter().map(config_value_to_json).collect())
-        }
-        ConfigValue::Object(entries) => {
-            let mut map = serde_json::Map::with_capacity(entries.len());
-            for (k, v) in entries {
-                map.insert(k.clone(), config_value_to_json(v));
-            }
-            serde_json::Value::Object(map)
-        }
-        ConfigValue::JsExpr(expr) => {
-            let mut map = serde_json::Map::new();
-            map.insert(
-                "__jsExpr".to_owned(),
-                serde_json::Value::String(expr.clone()),
-            );
-            serde_json::Value::Object(map)
-        }
-        ConfigValue::RawValue(inner) => {
-            let mut map = serde_json::Map::new();
-            map.insert("__rawValue".to_owned(), config_value_to_json(inner));
-            serde_json::Value::Object(map)
-        }
-        ConfigValue::Opaque(id) => serde_json::Value::Number((*id).into()),
     }
 }
 
@@ -1284,6 +1244,72 @@ mod tests {
             .unwrap();
         assert!(text.contains("77"), "concurrent edit preserved: {text}");
         assert!(text.contains("88"), "retried edit preserved: {text}");
+        include.dispose().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn json_format_preserves_object_key_order_on_save() {
+        let initial = r#"[
+  {
+    "id": "ordered",
+    "name": "demo",
+    "config": {
+      "zebra": 1,
+      "alpha": 2,
+      "value": 10
+    }
+  }
+]
+"#;
+        let (fs, _mem) = setup_memory_fs(vec![("cordis.json", initial)]);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let components = ComponentMap::new();
+        components.register("demo", recorder_component("demo", Arc::clone(&seen)));
+
+        let ctx = Context::new();
+        let include = Include::start(
+            ctx,
+            fs.clone(),
+            IncludeConfig {
+                path: "memory:///cordis.json".to_owned(),
+                ..IncludeConfig::default()
+            },
+            components,
+        )
+        .await
+        .unwrap();
+        include.settle().await.unwrap();
+
+        include
+            .update(
+                "ordered",
+                vec![(
+                    "config".to_owned(),
+                    ChangeValue::Set(ConfigValue::Object(vec![
+                        ("zebra".to_owned(), ConfigValue::Int(1)),
+                        ("alpha".to_owned(), ConfigValue::Int(2)),
+                        ("value".to_owned(), ConfigValue::Int(20)),
+                    ])),
+                )],
+                ParentTarget::Unchanged,
+                None,
+            )
+            .unwrap();
+        include.settle().await.unwrap();
+
+        let saved = fs
+            .file(PathInput::from("memory:///cordis.json"))
+            .unwrap()
+            .text(None)
+            .await
+            .unwrap();
+        let zebra_pos = saved.find("\"zebra\"").expect("zebra key present");
+        let alpha_pos = saved.find("\"alpha\"").expect("alpha key present");
+        let value_pos = saved.find("\"value\"").expect("value key present");
+        assert!(
+            zebra_pos < alpha_pos && alpha_pos < value_pos,
+            "expected key order zebra < alpha < value, got:\n{saved}"
+        );
         include.dispose().await.unwrap();
     }
 }

@@ -439,6 +439,7 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "bytes",
+ "cordis-config-core",
  "cordis-core",
  "cordis-fs",
  "cordis-fs-local",
@@ -476,7 +477,6 @@ dependencies = [
  "cordis-group",
  "futures-util",
  "serde",
- "serde_json",
  "tokio",
  "url",
 ]

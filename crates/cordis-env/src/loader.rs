@@ -95,6 +95,8 @@ pub enum EnvError {
     Io(String),
     /// Aggregated startup schema validation errors.
     Validation(Vec<EnvValidationIssue>),
+    /// Typed configuration deserialization failure.
+    Config(String),
 }
 
 impl fmt::Display for EnvError {
@@ -110,6 +112,7 @@ impl fmt::Display for EnvError {
                 }
                 Ok(())
             }
+            Self::Config(msg) => write!(f, "invalid configuration: {msg}"),
         }
     }
 }
@@ -237,6 +240,12 @@ impl EnvMap {
     }
 }
 
+impl AsRef<EnvMap> for EnvMap {
+    fn as_ref(&self) -> &EnvMap {
+        self
+    }
+}
+
 /// Result of loading `.env` files, separating the final merged map from the keys
 /// that originated from `.env` files (used by `populate`) and any schema-coerced values.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -248,6 +257,12 @@ pub struct LoadedEnv {
     /// Schema-validated and coerced values keyed by variable name.
     #[serde(default)]
     pub typed: BTreeMap<String, EnvCoercedValue>,
+}
+
+impl AsRef<EnvMap> for LoadedEnv {
+    fn as_ref(&self) -> &EnvMap {
+        &self.env
+    }
 }
 
 /// Returns true if an environment variable key looks sensitive and should have its value redacted.
@@ -329,7 +344,7 @@ pub fn resolve_env_files(
     ]
 }
 
-fn parse_bool(raw: &str) -> Option<bool> {
+pub(crate) fn parse_bool(raw: &str) -> Option<bool> {
     let trimmed = raw.trim();
     if trimmed.eq_ignore_ascii_case("true")
         || trimmed == "1"

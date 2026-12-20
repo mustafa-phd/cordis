@@ -3,7 +3,9 @@ pub mod host;
 pub mod interpolate;
 pub mod isolate;
 pub mod journal;
+pub mod json;
 pub mod patch;
+pub mod schema;
 pub mod value;
 pub mod wire;
 pub mod yaml;
@@ -26,10 +28,12 @@ pub use journal::{
     merge_records, place, reconcile, ChangeValue, Conflict, FlatEntry, Journal, JournalRecord,
     ParentTarget,
 };
+pub use json::dump_json;
 pub use patch::{
     apply_patches, embedded_list, route_journal, EmbeddedKey, EntryOwner, OverrideIndex,
     PatchIndex, PatchOptions, PatchResult, RouteResult,
 };
+pub use schema::{Field, ObjectBuilder, Schema, SchemaError, SchemaType};
 pub use value::{
     deep_equal, ConfigValue, DiagnosticWarning, PathSegment, SourceLocation, GROUP_NAME,
 };

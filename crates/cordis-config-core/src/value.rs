@@ -70,6 +70,21 @@ impl PartialEq for ConfigValue {
 }
 
 impl ConfigValue {
+    /// Returns a human-readable type name for schema validation diagnostics.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            ConfigValue::Null => "null",
+            ConfigValue::Bool(_) => "boolean",
+            ConfigValue::Int(_) | ConfigValue::Float(_) => "number",
+            ConfigValue::String(_) => "string",
+            ConfigValue::Array(_) => "array",
+            ConfigValue::Object(_) => "object",
+            ConfigValue::JsExpr(_) => "js_expr",
+            ConfigValue::RawValue(_) => "raw_value",
+            ConfigValue::Opaque(_) => "opaque",
+        }
+    }
+
     pub fn as_object(&self) -> Option<&[(String, ConfigValue)]> {
         match self {
             ConfigValue::Object(entries) => Some(entries),

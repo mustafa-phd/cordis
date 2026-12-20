@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
+use cordis_config_core::{ConfigValue, SchemaError, SchemaType};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -344,133 +345,193 @@ pub fn validate_http_config(config: &HttpConfig) -> Result<(), ConfigValidationE
     Ok(())
 }
 
-/// Validates raw JSON config values (matching `Http.Config` and `ctx.std.http.Config` schemas).
+/// Returns the declarative [`SchemaType`] describing [`HttpConfig`] (matching
+/// `Http.Config` and `ctx.std.http.Config` schemas).
+pub fn http_config_schema(allow_base_url: bool) -> SchemaType {
+    let string_schema = || SchemaType::String {
+        min_len: None,
+        max_len: None,
+        one_of: None,
+    };
+    let non_empty_string_schema = || SchemaType::String {
+        min_len: Some(1),
+        max_len: None,
+        one_of: None,
+    };
+    let natural_u64_schema = || SchemaType::Number {
+        min: Some(0.0),
+        max: Some(u64::MAX as f64),
+        integer: true,
+    };
+
+    let retry_schema = SchemaType::object()
+        .field(
+            "maxRetries",
+            SchemaType::Number {
+                min: Some(0.0),
+                max: Some(u32::MAX as f64),
+                integer: true,
+            },
+            false,
+        )
+        .field("delay", natural_u64_schema(), false)
+        .field("maxDelay", natural_u64_schema(), false)
+        .field(
+            "backoffFactor",
+            SchemaType::Number {
+                min: Some(1.0),
+                max: None,
+                integer: false,
+            },
+            false,
+        )
+        .field(
+            "methods",
+            SchemaType::Array {
+                items: Box::new(string_schema()),
+                max_items: None,
+            },
+            false,
+        )
+        .field(
+            "statusCodes",
+            SchemaType::Array {
+                items: Box::new(SchemaType::Number {
+                    min: Some(0.0),
+                    max: Some(u16::MAX as f64),
+                    integer: true,
+                }),
+                max_items: None,
+            },
+            false,
+        )
+        .lenient()
+        .build();
+
+    let mut builder = SchemaType::object();
+    if allow_base_url {
+        builder = builder.field("baseUrl", string_schema(), false);
+    }
+    builder
+        .field(
+            "headers",
+            SchemaType::Object {
+                fields: BTreeMap::new(),
+                strict: false,
+            },
+            false,
+        )
+        .field("timeout", natural_u64_schema(), false)
+        .field("keepAlive", SchemaType::Boolean, false)
+        .field("proxyAgent", string_schema(), false)
+        .field(
+            "noProxy",
+            SchemaType::Array {
+                items: Box::new(non_empty_string_schema()),
+                max_items: None,
+            },
+            false,
+        )
+        .field(
+            "retry",
+            SchemaType::Optional {
+                inner: Box::new(retry_schema),
+            },
+            false,
+        )
+        .lenient()
+        .build()
+}
+
+fn schema_error_to_config_error(err: SchemaError) -> ConfigValidationError {
+    let field = if err.path == "$" {
+        "<root>".to_owned()
+    } else {
+        err.path.strip_prefix("$.").unwrap_or(&err.path).to_owned()
+    };
+    ConfigValidationError {
+        field,
+        message: err.message,
+    }
+}
+
+/// Validates raw config values (matching `Http.Config` and `ctx.std.http.Config` schemas)
+/// against [`http_config_schema`] and materializes an [`HttpConfig`].
 pub fn validate_raw_config_json(
-    value: &serde_json::Value,
+    value: &ConfigValue,
     allow_base_url: bool,
 ) -> Result<HttpConfig, ConfigValidationError> {
-    let obj = value.as_object().ok_or_else(|| ConfigValidationError {
-        field: "<root>".to_owned(),
-        message: "expected object".to_owned(),
-    })?;
+    http_config_schema(allow_base_url)
+        .validate(value)
+        .map_err(schema_error_to_config_error)?;
 
     let mut cfg = HttpConfig::default();
 
-    if let Some(v) = obj.get("baseUrl") {
-        if allow_base_url {
-            let s = v.as_str().ok_or_else(|| ConfigValidationError {
-                field: "baseUrl".to_owned(),
-                message: "expected string".to_owned(),
-            })?;
+    if allow_base_url {
+        if let Some(s) = value.get("baseUrl").and_then(ConfigValue::as_str) {
             cfg.base_url = Some(s.to_owned());
         }
     }
 
-    if let Some(v) = obj.get("headers") {
-        let map = v.as_object().ok_or_else(|| ConfigValidationError {
-            field: "headers".to_owned(),
-            message: "expected object".to_owned(),
-        })?;
-        for (k, val) in map {
-            let s = val.as_str().ok_or_else(|| ConfigValidationError {
-                field: format!("headers.{k}"),
-                message: "expected string".to_owned(),
-            })?;
-            cfg.headers.insert(k.clone(), Some(s.to_owned()));
+    if let Some(entries) = value.get("headers").and_then(ConfigValue::as_object) {
+        let header_value_schema = SchemaType::String {
+            min_len: None,
+            max_len: None,
+            one_of: None,
+        };
+        for (k, val) in entries {
+            header_value_schema
+                .validate_at(val, &format!("$.headers.{k}"))
+                .map_err(schema_error_to_config_error)?;
+            if let Some(s) = val.as_str() {
+                cfg.headers.insert(k.clone(), Some(s.to_owned()));
+            }
         }
     }
 
-    if let Some(v) = obj.get("timeout") {
+    if let Some(v) = value.get("timeout") {
         cfg.timeout = Some(parse_natural_u64(v, "timeout")?);
     }
 
-    if let Some(v) = obj.get("keepAlive") {
-        let b = v.as_bool().ok_or_else(|| ConfigValidationError {
-            field: "keepAlive".to_owned(),
-            message: "expected boolean".to_owned(),
-        })?;
-        cfg.keep_alive = Some(b);
+    if let Some(ConfigValue::Bool(b)) = value.get("keepAlive") {
+        cfg.keep_alive = Some(*b);
     }
 
-    if let Some(v) = obj.get("proxyAgent") {
-        let s = v.as_str().ok_or_else(|| ConfigValidationError {
-            field: "proxyAgent".to_owned(),
-            message: "expected string".to_owned(),
-        })?;
+    if let Some(s) = value.get("proxyAgent").and_then(ConfigValue::as_str) {
         cfg.proxy_agent = Some(s.to_owned());
     }
 
-    if let Some(v) = obj.get("noProxy") {
-        let arr = v.as_array().ok_or_else(|| ConfigValidationError {
-            field: "noProxy".to_owned(),
-            message: "expected array of strings".to_owned(),
-        })?;
-        let mut out = Vec::with_capacity(arr.len());
-        for item in arr {
-            let s = item.as_str().ok_or_else(|| ConfigValidationError {
-                field: "noProxy".to_owned(),
-                message: "expected non-empty string element".to_owned(),
-            })?;
-            if s.is_empty() {
-                return Err(ConfigValidationError {
-                    field: "noProxy".to_owned(),
-                    message: "expected non-empty string element".to_owned(),
-                });
-            }
-            out.push(s.to_owned());
-        }
+    if let Some(arr) = value.get("noProxy").and_then(ConfigValue::as_array) {
+        let out = arr
+            .iter()
+            .filter_map(|item| item.as_str().map(str::to_owned))
+            .collect();
         cfg.no_proxy = Some(out);
     }
 
-    if let Some(v) = obj.get("retry") {
-        if !v.is_null() {
-            let r_obj = v.as_object().ok_or_else(|| ConfigValidationError {
-                field: "retry".to_owned(),
-                message: "expected object".to_owned(),
-            })?;
+    if let Some(v) = value.get("retry") {
+        if !matches!(v, ConfigValue::Null) {
             let mut retry = RetryConfig::default();
-            if let Some(mr) = r_obj.get("maxRetries") {
+            if let Some(mr) = v.get("maxRetries") {
                 retry.max_retries = Some(parse_natural_u64(mr, "retry.maxRetries")? as u32);
             }
-            if let Some(d) = r_obj.get("delay") {
+            if let Some(d) = v.get("delay") {
                 retry.delay = Some(parse_natural_u64(d, "retry.delay")?);
             }
-            if let Some(md) = r_obj.get("maxDelay") {
+            if let Some(md) = v.get("maxDelay") {
                 retry.max_delay = Some(parse_natural_u64(md, "retry.maxDelay")?);
             }
-            if let Some(bf) = r_obj.get("backoffFactor") {
-                let n = bf.as_f64().ok_or_else(|| ConfigValidationError {
-                    field: "retry.backoffFactor".to_owned(),
-                    message: "expected number >= 1".to_owned(),
-                })?;
-                if !n.is_finite() || n < 1.0 {
-                    return Err(ConfigValidationError {
-                        field: "retry.backoffFactor".to_owned(),
-                        message: "expected number >= 1".to_owned(),
-                    });
-                }
-                retry.backoff_factor = Some(n);
+            if let Some(bf) = v.get("backoffFactor") {
+                retry.backoff_factor = Some(parse_finite_f64(bf, "retry.backoffFactor")?);
             }
-            if let Some(ms) = r_obj.get("methods") {
-                let arr = ms.as_array().ok_or_else(|| ConfigValidationError {
-                    field: "retry.methods".to_owned(),
-                    message: "expected array of strings".to_owned(),
-                })?;
-                let mut methods = Vec::with_capacity(arr.len());
-                for item in arr {
-                    let s = item.as_str().ok_or_else(|| ConfigValidationError {
-                        field: "retry.methods".to_owned(),
-                        message: "expected string element".to_owned(),
-                    })?;
-                    methods.push(s.to_owned());
-                }
-                retry.methods = Some(methods);
+            if let Some(arr) = v.get("methods").and_then(ConfigValue::as_array) {
+                retry.methods = Some(
+                    arr.iter()
+                        .filter_map(|item| item.as_str().map(str::to_owned))
+                        .collect(),
+                );
             }
-            if let Some(sc) = r_obj.get("statusCodes") {
-                let arr = sc.as_array().ok_or_else(|| ConfigValidationError {
-                    field: "retry.statusCodes".to_owned(),
-                    message: "expected array of natural numbers".to_owned(),
-                })?;
+            if let Some(arr) = v.get("statusCodes").and_then(ConfigValue::as_array) {
                 let mut codes = Vec::with_capacity(arr.len());
                 for item in arr {
                     codes.push(parse_natural_u64(item, "retry.statusCodes")? as u16);
@@ -485,19 +546,30 @@ pub fn validate_raw_config_json(
     Ok(cfg)
 }
 
-fn parse_natural_u64(v: &serde_json::Value, field: &str) -> Result<u64, ConfigValidationError> {
-    if let Some(n) = v.as_u64() {
-        return Ok(n);
-    }
-    if let Some(f) = v.as_f64() {
-        if f.is_finite() && f >= 0.0 && f.fract() == 0.0 && f <= u64::MAX as f64 {
-            return Ok(f as u64);
+fn parse_natural_u64(v: &ConfigValue, field: &str) -> Result<u64, ConfigValidationError> {
+    match v {
+        ConfigValue::Int(i) if *i >= 0 => Ok(*i as u64),
+        ConfigValue::Float(f)
+            if f.is_finite() && *f >= 0.0 && f.fract() == 0.0 && *f <= u64::MAX as f64 =>
+        {
+            Ok(*f as u64)
         }
+        _ => Err(ConfigValidationError {
+            field: field.to_owned(),
+            message: "expected non-negative integer".to_owned(),
+        }),
     }
-    Err(ConfigValidationError {
-        field: field.to_owned(),
-        message: "expected non-negative integer".to_owned(),
-    })
+}
+
+fn parse_finite_f64(v: &ConfigValue, field: &str) -> Result<f64, ConfigValidationError> {
+    match v {
+        ConfigValue::Int(i) => Ok(*i as f64),
+        ConfigValue::Float(f) if f.is_finite() => Ok(*f),
+        _ => Err(ConfigValidationError {
+            field: field.to_owned(),
+            message: "expected finite number".to_owned(),
+        }),
+    }
 }
 
 /// Built-in response type selector for shorthand HTTP methods.

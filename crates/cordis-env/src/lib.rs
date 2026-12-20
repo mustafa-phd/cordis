@@ -12,6 +12,7 @@
 //! - Opt-in [`PopulateGuard`] on native targets to mirror variables into `std::env`
 //!   and restore unchanged values on drop.
 
+pub mod config;
 pub mod loader;
 pub mod parser;
 #[cfg(not(target_arch = "wasm32"))]
@@ -20,6 +21,9 @@ pub mod populate;
 pub mod wasm;
 pub mod wire;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub use config::from_env;
+pub use config::{from_map, from_pairs};
 pub use loader::{
     is_sensitive_key, load_env_with_config, load_env_with_reader, resolve_env_files, validate_env,
     EnvCoercedValue, EnvConfig, EnvError, EnvFieldSchema, EnvMap, EnvSchema, EnvValidationIssue,

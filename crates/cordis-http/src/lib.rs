@@ -34,11 +34,12 @@ pub use body::{
 };
 pub use config::{
     bypass_proxy, compile_no_proxy, default_port, default_validate_status, from_postcard_bytes,
-    merge_headers, normalize_method, resolve_url, sanitize_parsed_url, sanitize_url,
-    to_postcard_bytes, validate_http_config, validate_raw_config_json, CompiledNoProxy,
-    CompiledNoProxyRule, ConfigValidationError, HeaderPatch, HttpConfig, HttpHeaders,
-    HttpIntercept, HttpProxyScope, ProxyDescriptor, ProxyResolver, RedirectMode, RequestConfig,
-    ResponseType, RetryConfig, SocksDnsMode, SocksProxyDescriptor, SocksVersion, StatusValidator,
+    http_config_schema, merge_headers, normalize_method, resolve_url, sanitize_parsed_url,
+    sanitize_url, to_postcard_bytes, validate_http_config, validate_raw_config_json,
+    CompiledNoProxy, CompiledNoProxyRule, ConfigValidationError, HeaderPatch, HttpConfig,
+    HttpHeaders, HttpIntercept, HttpProxyScope, ProxyDescriptor, ProxyResolver, RedirectMode,
+    RequestConfig, ResponseType, RetryConfig, SocksDnsMode, SocksProxyDescriptor, SocksVersion,
+    StatusValidator,
 };
 pub use error::{HttpError, HttpErrorCode, HttpErrorMeta};
 pub use event_stream::{parse_event_stream, EventStream, ServerSentEvent};
