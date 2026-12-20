@@ -31,7 +31,9 @@ pub mod websocket;
 
 pub use bytes::Bytes;
 
-pub use accept::{negotiate_accept, negotiate_accept_all};
+pub use accept::{
+    negotiate_accept, negotiate_accept_all, negotiate_encodings, negotiate_encodings_all,
+};
 pub use body::{
     encode_form_data, parse_form_data, BoxByteStream, FinalizedBody, FormData, FormEntry, Headers,
     HttpResponseData, Request, Response, TeeBodyStream,
@@ -46,8 +48,8 @@ pub use protocol::{
     BodyLimit, CompressionConfig, CompressionEncoding, CompressionOptions, ErrorEnvelope,
     ForceCloseConnections, RouteDescriptor, RouteKind, RouteOptionValue, RouteOptions,
     RoutePatternDescriptor, ServerConfig, ServerIntercept, WasmRequestEnvelope,
-    WasmResponseEnvelope, DEFAULT_BODY_LIMIT, DEFAULT_CLOSE_TIMEOUT_MS,
-    DEFAULT_COMPRESSION_THRESHOLD,
+    WasmResponseEnvelope, WsAcceptOptions, DEFAULT_BODY_LIMIT, DEFAULT_CLOSE_TIMEOUT_MS,
+    DEFAULT_COMPRESSION_THRESHOLD, DEFAULT_REQUEST_ID_HEADER, DEFAULT_WS_MAX_PAYLOAD,
 };
 pub use route::{
     decode_uri_component, is_encoded, CompiledRoute, RouteIndex, RouteMatch, RouteParams,
@@ -61,8 +63,11 @@ pub use wasm::{
 pub use listen::{bind_port_range, bind_port_range_with, BindError};
 #[cfg(not(target_arch = "wasm32"))]
 pub use server::{
-    resolve_worker_count, HttpMiddleware, HttpRoute, RouteNext, Server, ServerLogger, WsAcceptFn,
-    WsHandler, WsRoute,
+    resolve_worker_count, ErrorLogEntry, HttpMiddleware, HttpRoute, RequestLogEntry, RouteNext,
+    Server, ServerLogger, WsAcceptFn, WsAcceptWithOptionsFn, WsHandler, WsOptionsHandler, WsRoute,
 };
 #[cfg(not(target_arch = "wasm32"))]
-pub use websocket::{format_upgrade_rejection, ServerWebSocket, WsMessage, WsReadyState};
+pub use websocket::{
+    format_upgrade_rejection, sanitize_ws_accept_headers, ServerWebSocket, WsConfig, WsMessage,
+    WsReadyState,
+};

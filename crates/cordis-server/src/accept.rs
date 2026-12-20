@@ -306,3 +306,151 @@ pub fn negotiate_accept<'a>(accept_header: Option<&str>, types: &'a [&'a str]) -
         .position(|m| m.as_deref() == Some(best_mime.as_str()))?;
     Some(types[pos])
 }
+
+/// Parses an RFC 9110 quality value (`0.0..=1.0`, at most 5 ASCII characters).
+pub(crate) fn parse_qvalue(raw: &str) -> Option<f32> {
+    if raw.is_empty() || raw.len() > 5 {
+        return None;
+    }
+    let val: f32 = raw.parse().ok()?;
+    if val.is_finite() && (0.0..=1.0).contains(&val) {
+        Some(val)
+    } else {
+        None
+    }
+}
+
+fn canonical_encoding_name(token: &str) -> String {
+    let lower = token.to_ascii_lowercase();
+    if lower == "x-gzip" {
+        "gzip".to_owned()
+    } else {
+        lower
+    }
+}
+
+fn parse_accept_encoding(header: &str) -> (Vec<(String, f32, usize)>, Option<f32>) {
+    let mut explicit: Vec<(String, f32, usize)> = Vec::new();
+    let mut wildcard_q: Option<f32> = None;
+
+    for (idx, raw_item) in header.split(',').enumerate() {
+        let item = raw_item.trim();
+        if item.is_empty() {
+            continue;
+        }
+        let mut parts = item.split(';');
+        let coding = parts.next().unwrap_or("").trim();
+        if coding.is_empty() {
+            continue;
+        }
+
+        let mut q: f32 = 1.0;
+        let mut valid_q = true;
+        for param in parts {
+            let param = param.trim();
+            if let Some((k, v)) = param.split_once('=') {
+                if k.trim().eq_ignore_ascii_case("q") {
+                    match parse_qvalue(v.trim()) {
+                        Some(parsed) => q = parsed,
+                        None => {
+                            valid_q = false;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if !valid_q {
+            continue;
+        }
+
+        if coding == "*" {
+            wildcard_q = Some(wildcard_q.map_or(q, |prev| prev.max(q)));
+        } else {
+            let canonical = canonical_encoding_name(coding);
+            if let Some(entry) = explicit.iter_mut().find(|(name, _, _)| *name == canonical) {
+                if q > entry.1 {
+                    entry.1 = q;
+                }
+            } else {
+                explicit.push((canonical, q, idx));
+            }
+        }
+    }
+
+    (explicit, wildcard_q)
+}
+
+/// Returns all encodings accepted by an `Accept-Encoding` header (excluding `q=0`),
+/// ordered by descending quality value and then original header order.
+///
+/// Defaults to `["identity"]` when the header is absent or empty.
+pub fn negotiate_encodings_all(accept_encoding: Option<&str>) -> Vec<String> {
+    let Some(header) = accept_encoding.map(str::trim).filter(|s| !s.is_empty()) else {
+        return vec!["identity".to_owned()];
+    };
+
+    let (mut explicit, wildcard_q) = parse_accept_encoding(header);
+    let mut result: Vec<(String, f32, usize)> =
+        explicit.drain(..).filter(|(_, q, _)| *q > 0.0).collect();
+    if let Some(wq) = wildcard_q {
+        if wq > 0.0 {
+            result.push(("*".to_owned(), wq, usize::MAX));
+        }
+    }
+    result.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    result.into_iter().map(|(name, _, _)| name).collect()
+}
+
+/// Negotiates the best content coding from `encodings` against an `Accept-Encoding` header
+/// following RFC 9110 quality weights (`q=0..=1`), `x-gzip` aliasing, `*` wildcards,
+/// implicit `identity` acceptability, and server preference order (order in `encodings`) on ties.
+///
+/// Returns `None` if `encodings` is empty or no candidate is acceptable.
+pub fn negotiate_encodings<'a>(
+    accept_encoding: Option<&str>,
+    encodings: &'a [&'a str],
+) -> Option<&'a str> {
+    if encodings.is_empty() {
+        return None;
+    }
+
+    let Some(header) = accept_encoding.map(str::trim).filter(|s| !s.is_empty()) else {
+        return encodings
+            .iter()
+            .copied()
+            .find(|e| e.eq_ignore_ascii_case("identity"));
+    };
+
+    let (explicit, wildcard_q) = parse_accept_encoding(header);
+
+    let mut best: Option<(&'a str, f32)> = None;
+    for &candidate in encodings {
+        let canonical = canonical_encoding_name(candidate);
+        let explicit_q = explicit
+            .iter()
+            .find_map(|(name, q, _)| (*name == canonical).then_some(*q));
+        let q = match explicit_q {
+            Some(q) => q,
+            None => match wildcard_q {
+                Some(wq) => wq,
+                None if canonical == "identity" => 0.0001,
+                None => 0.0,
+            },
+        };
+        if q <= 0.0 {
+            continue;
+        }
+        match best {
+            None => best = Some((candidate, q)),
+            Some((_, best_q)) if q > best_q => best = Some((candidate, q)),
+            _ => {}
+        }
+    }
+
+    best.map(|(enc, _)| enc)
+}

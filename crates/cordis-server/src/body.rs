@@ -13,12 +13,21 @@ use serde::Serialize;
 
 use cordis_core::ValidationError;
 
-use crate::accept::{negotiate_accept, negotiate_accept_all};
+use crate::accept::{
+    negotiate_accept, negotiate_accept_all, negotiate_encodings, negotiate_encodings_all,
+};
 use crate::error::{HttpError, ServerError};
 use crate::protocol::{BodyLimit, CompressionOptions};
 use crate::route::RouteParams;
 
 static NEXT_BOUNDARY_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Generates a unique monotonic request ID without external dependencies.
+pub fn generate_request_id() -> String {
+    let seq = NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
+    format!("req-{seq:016x}")
+}
 
 /// Case-insensitive HTTP header map preserving multiple values (such as `set-cookie`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -366,6 +375,7 @@ enum RequestBodyState {
 }
 
 struct RequestInner {
+    id: String,
     url: String,
     method: String,
     path: String,
@@ -455,6 +465,7 @@ impl Request {
         let query = parse_query_string(raw_query);
         Self {
             inner: Arc::new(RequestInner {
+                id: generate_request_id(),
                 url,
                 method: method.into().to_ascii_uppercase(),
                 path,
@@ -466,6 +477,20 @@ impl Request {
             params: RouteParams::default(),
             override_body_limit: None,
         }
+    }
+
+    /// Replaces the request ID on a freshly constructed [`Request`].
+    pub fn with_id(mut self, id: impl Into<String>) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.id = id.into();
+        }
+        self
+    }
+
+    /// Returns the unique request identifier (propagated from the configured request ID header
+    /// or generated automatically).
+    pub fn id(&self) -> &str {
+        &self.inner.id
     }
 
     /// Returns a derived request handle with matched [`RouteParams`] and optional per-route [`BodyLimit`].
@@ -551,6 +576,19 @@ impl Request {
     pub fn accepts<'a>(&self, types: &'a [&'a str]) -> Option<&'a str> {
         let accept = self.header("accept");
         negotiate_accept(accept.as_deref(), types)
+    }
+
+    /// Returns all content codings accepted by the `Accept-Encoding` header, ordered by preference.
+    pub fn accepts_encodings_all(&self) -> Vec<String> {
+        let accept_encoding = self.header("accept-encoding");
+        negotiate_encodings_all(accept_encoding.as_deref())
+    }
+
+    /// Returns the best matching encoding from `encodings` against the `Accept-Encoding` header,
+    /// or `None` if none of the candidates are acceptable.
+    pub fn accepts_encodings<'a>(&self, encodings: &'a [&'a str]) -> Option<&'a str> {
+        let accept_encoding = self.header("accept-encoding");
+        negotiate_encodings(accept_encoding.as_deref(), encodings)
     }
 
     /// Reads the entire request body as raw bytes while enforcing [`BodyLimit`] via both

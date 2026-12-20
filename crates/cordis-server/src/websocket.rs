@@ -1,21 +1,30 @@
-//! Runtime-neutral [`ServerWebSocket`] handle backed by `ntex::web::ws` and
+//! Runtime-neutral [`ServerWebSocket`] handle backed by `ntex::ws` and
 //! pre-accept WebSocket upgrade rejection writer with hop-by-hop header stripping,
 //! matching `packages/server/core/src/websocket.ts` and `packages/server/core/src/node.ts`.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use ntex::io::IoBoxed;
-use ntex::service::{Ctx, Service};
+use ntex::http::body::BodySize;
+use ntex::http::h1;
+use ntex::http::header::{HeaderName, HeaderValue, SEC_WEBSOCKET_PROTOCOL};
+use ntex::io::{DispatchItem, Dispatcher, IoBoxed, IoRef, Reason};
+use ntex::service::{Ctx, Pipeline, Service};
+use ntex::time::Seconds;
 use ntex::util::Bytes as NtexBytes;
 use ntex::web::{ws, HttpRequest};
-use ntex::ws::{CloseCode, CloseReason, Frame, Message, WsSink};
+use ntex::ws::{
+    self as ntex_ws, error::ProtocolError, CloseCode, CloseReason, Codec as WsCodec, Frame, Item,
+    Message,
+};
 use tokio::io::AsyncWriteExt;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Notify};
 
 use crate::body::HttpResponseData;
-use crate::error::{default_status_message, ServerError};
+use crate::error::{default_status_message, HttpError, ServerError};
+use crate::protocol::{WsAcceptOptions, DEFAULT_WS_MAX_PAYLOAD};
 
 static NEXT_WS_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -30,6 +39,39 @@ const UPGRADE_HOP_BY_HOP_HEADERS: &[&str] = &[
     "transfer-encoding",
     "upgrade",
 ];
+
+const RESERVED_WS_HANDSHAKE_HEADERS: &[&str] = &[
+    "content-length",
+    "sec-websocket-accept",
+    "sec-websocket-extensions",
+    "sec-websocket-key",
+    "sec-websocket-protocol",
+    "sec-websocket-version",
+];
+
+/// Runtime configuration for accepted WebSocket connections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WsConfig {
+    /// Maximum incoming message payload size in bytes across single and continuation frames.
+    /// `0` disables the payload limit.
+    pub max_payload: usize,
+    /// Optional server heartbeat ping interval in milliseconds.
+    /// `None` or `Some(0)` disables server heartbeat pings.
+    pub heartbeat_interval_ms: Option<u64>,
+    /// Optional maximum time in milliseconds to wait for a pong before calling `terminate()`.
+    /// Defaults to `heartbeat_interval_ms` when `None`.
+    pub heartbeat_timeout_ms: Option<u64>,
+}
+
+impl Default for WsConfig {
+    fn default() -> Self {
+        Self {
+            max_payload: DEFAULT_WS_MAX_PAYLOAD,
+            heartbeat_interval_ms: None,
+            heartbeat_timeout_ms: None,
+        }
+    }
+}
 
 /// WebSocket connection lifecycle state matching WHATWG `WebSocket.readyState`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,7 +104,9 @@ pub enum WsMessage {
 enum WsCommand {
     Text(String),
     Binary(Vec<u8>),
+    Ping,
     Close(Option<CloseReason>),
+    Terminate,
 }
 
 type MessageListener = Arc<dyn Fn(WsMessage) + Send + Sync + 'static>;
@@ -71,8 +115,12 @@ type ErrorListener = Arc<dyn Fn(String) + Send + Sync + 'static>;
 
 struct WsInner {
     id: u64,
+    protocol: Option<String>,
     ready_state: AtomicU8,
     closed_emitted: AtomicBool,
+    pong_received: AtomicBool,
+    pong_notify: Notify,
+    closed_notify: Notify,
     cmd_tx: mpsc::UnboundedSender<WsCommand>,
     message_listeners: Mutex<Vec<MessageListener>>,
     close_listeners: Mutex<Vec<CloseListener>>,
@@ -90,6 +138,7 @@ impl WsInner {
     fn emit_close(&self, code: Option<u16>, reason: String) {
         self.ready_state
             .store(WsReadyState::Closed as u8, Ordering::SeqCst);
+        self.closed_notify.notify_waiters();
         if self.closed_emitted.swap(true, Ordering::SeqCst) {
             return;
         }
@@ -105,6 +154,11 @@ impl WsInner {
             cb(err.clone());
         }
     }
+
+    fn record_pong(&self) {
+        self.pong_received.store(true, Ordering::SeqCst);
+        self.pong_notify.notify_waiters();
+    }
 }
 
 /// Runtime-neutral, `Send + Sync` server-side WebSocket connection handle.
@@ -117,6 +171,11 @@ impl ServerWebSocket {
     /// Returns the unique connection identifier.
     pub fn id(&self) -> u64 {
         self.inner.id
+    }
+
+    /// Returns the negotiated `Sec-WebSocket-Protocol`, if any.
+    pub fn protocol(&self) -> Option<&str> {
+        self.inner.protocol.as_deref()
     }
 
     /// Returns the current [`WsReadyState`].
@@ -146,7 +205,7 @@ impl ServerWebSocket {
         }
     }
 
-    /// Initiates a WebSocket close handshake.
+    /// Initiates a WebSocket close handshake with optional RFC 6455 close `code` and `reason`.
     pub fn close(&self, code: Option<u16>, reason: Option<String>) {
         let prev = self.inner.ready_state.load(Ordering::SeqCst);
         if prev == WsReadyState::Closed as u8 || prev == WsReadyState::Closing as u8 {
@@ -160,6 +219,18 @@ impl ServerWebSocket {
             description: reason,
         });
         let _ = self.inner.cmd_tx.send(WsCommand::Close(close_reason));
+    }
+
+    /// Abruptly terminates the underlying WebSocket transport without waiting for a close handshake.
+    pub fn terminate(&self) {
+        let prev = self.inner.ready_state.load(Ordering::SeqCst);
+        if prev == WsReadyState::Closed as u8 {
+            return;
+        }
+        self.inner
+            .ready_state
+            .store(WsReadyState::Closed as u8, Ordering::SeqCst);
+        let _ = self.inner.cmd_tx.send(WsCommand::Terminate);
     }
 
     /// Registers a listener invoked for each incoming WebSocket message.
@@ -201,6 +272,87 @@ impl ServerWebSocket {
             .unwrap()
             .push(Arc::new(listener));
     }
+}
+
+/// Returns `true` if `s` is a valid non-empty RFC 9110 HTTP token (`tchar+`).
+pub fn is_valid_http_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes().all(|b| {
+            matches!(
+                b,
+                b'!' | b'#'
+                    | b'$'
+                    | b'%'
+                    | b'&'
+                    | b'\''
+                    | b'*'
+                    | b'+'
+                    | b'-'
+                    | b'.'
+                    | b'^'
+                    | b'_'
+                    | b'`'
+                    | b'|'
+                    | b'~'
+                    | b'0'..=b'9'
+                    | b'A'..=b'Z'
+                    | b'a'..=b'z'
+            )
+        })
+}
+
+/// Sanitizes custom `WsAcceptOptions` handshake headers:
+/// - strips `\r` and `\n` characters from names and values
+/// - drops empty or syntactically invalid header names
+/// - blocks hop-by-hop headers (including tokens named in any `Connection` header)
+/// - blocks reserved WebSocket handshake headers (`Sec-WebSocket-*`, `Upgrade`, `Connection`, `Content-Length`)
+pub fn sanitize_ws_accept_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
+    let mut blocked: HashSet<String> = UPGRADE_HOP_BY_HOP_HEADERS
+        .iter()
+        .chain(RESERVED_WS_HANDSHAKE_HEADERS.iter())
+        .map(|s| (*s).to_owned())
+        .collect();
+
+    for (raw_name, raw_value) in headers {
+        let clean_name: String = raw_name
+            .chars()
+            .filter(|&c| c != '\r' && c != '\n')
+            .collect::<String>()
+            .trim()
+            .to_ascii_lowercase();
+        if clean_name == "connection" {
+            for field in raw_value.split(',') {
+                let normalized: String = field
+                    .chars()
+                    .filter(|&c| c != '\r' && c != '\n')
+                    .collect::<String>()
+                    .trim()
+                    .to_ascii_lowercase();
+                if !normalized.is_empty() {
+                    blocked.insert(normalized);
+                }
+            }
+        }
+    }
+
+    let mut sanitized = Vec::with_capacity(headers.len());
+    for (raw_name, raw_value) in headers {
+        let name: String = raw_name
+            .chars()
+            .filter(|&c| c != '\r' && c != '\n')
+            .collect::<String>()
+            .trim()
+            .to_owned();
+        if !is_valid_http_token(&name) || blocked.contains(&name.to_ascii_lowercase()) {
+            continue;
+        }
+        let value: String = raw_value
+            .chars()
+            .filter(|&c| c != '\r' && c != '\n')
+            .collect();
+        sanitized.push((name, value));
+    }
+    sanitized
 }
 
 /// Formats a pre-accept WebSocket upgrade HTTP rejection response while stripping
@@ -279,76 +431,120 @@ pub async fn write_upgrade_rejection(mut io: IoBoxed, response: &HttpResponseDat
     let _ = io.shutdown().await;
 }
 
-type WsSetup = (
-    mpsc::UnboundedReceiver<WsCommand>,
-    oneshot::Sender<Result<ServerWebSocket, ServerError>>,
-);
+#[derive(Clone)]
+struct WsConnState {
+    io: IoRef,
+    codec: WsCodec,
+}
+
+struct ContinuationBuf {
+    is_text: bool,
+    buf: Vec<u8>,
+}
 
 struct WsFrameService {
     inner: Arc<WsInner>,
-    setup: Mutex<Option<WsSetup>>,
+    max_payload: usize,
+    continuation: Mutex<Option<ContinuationBuf>>,
 }
 
 impl WsFrameService {
-    fn ensure_started(&self, sink: &WsSink) {
-        let Some((mut cmd_rx, ready_tx)) = self.setup.lock().unwrap().take() else {
-            return;
+    fn reject_oversized(&self, conn: &WsConnState) -> Option<Message> {
+        self.continuation.lock().unwrap().take();
+        let reason = CloseReason {
+            code: CloseCode::Size,
+            description: Some("Message too big".to_owned()),
         };
-        let writer_sink = sink.clone();
-        let writer_inner = Arc::clone(&self.inner);
-        ntex::rt::spawn(async move {
-            while let Some(cmd) = cmd_rx.recv().await {
-                match cmd {
-                    WsCommand::Text(text) => {
-                        let _ = writer_sink.send(Message::Text(text.into())).await;
-                    }
-                    WsCommand::Binary(data) => {
-                        let _ = writer_sink
-                            .send(Message::Binary(NtexBytes::from(data)))
-                            .await;
-                    }
-                    WsCommand::Close(reason) => {
-                        let _ = writer_sink.send(Message::Close(reason)).await;
-                        writer_sink.io().close();
-                        writer_inner.emit_close(None, String::new());
-                        break;
-                    }
-                }
-            }
-        });
-        let _ = ready_tx.send(Ok(ServerWebSocket {
-            inner: Arc::clone(&self.inner),
-        }));
-    }
-}
-
-impl Service<WsSink, Frame> for WsFrameService {
-    type Res = Option<Message>;
-    type Error = std::io::Error;
-
-    async fn ready(&self, ctx: Ctx<'_, Self, WsSink>) -> Result<(), Self::Error> {
-        self.ensure_started(ctx.st());
-        Ok(())
+        self.inner
+            .emit_error("WebSocket payload too big".to_owned());
+        if !conn.codec.is_closed() {
+            let _ = conn.io.encode(Message::Close(Some(reason)), &conn.codec);
+        }
+        conn.io.close();
+        self.inner
+            .emit_close(Some(1009), "Message too big".to_owned());
+        None
     }
 
-    async fn call(
+    fn handle_frame(
         &self,
         frame: Frame,
-        ctx: Ctx<'_, Self, WsSink>,
-    ) -> Result<Self::Res, Self::Error> {
-        self.ensure_started(ctx.st());
+        conn: &WsConnState,
+    ) -> Result<Option<Message>, std::io::Error> {
         match frame {
             Frame::Text(bytes) => {
+                if self.max_payload > 0 && bytes.len() > self.max_payload {
+                    return Ok(self.reject_oversized(conn));
+                }
                 let text = String::from_utf8_lossy(&bytes).into_owned();
                 self.inner.emit_message(WsMessage::Text(text));
                 Ok(None)
             }
             Frame::Binary(bytes) => {
+                if self.max_payload > 0 && bytes.len() > self.max_payload {
+                    return Ok(self.reject_oversized(conn));
+                }
                 self.inner.emit_message(WsMessage::Binary(bytes.to_vec()));
                 Ok(None)
             }
+            Frame::Continuation(item) => match item {
+                Item::FirstText(bytes) => {
+                    if self.max_payload > 0 && bytes.len() > self.max_payload {
+                        return Ok(self.reject_oversized(conn));
+                    }
+                    *self.continuation.lock().unwrap() = Some(ContinuationBuf {
+                        is_text: true,
+                        buf: bytes.to_vec(),
+                    });
+                    Ok(None)
+                }
+                Item::FirstBinary(bytes) => {
+                    if self.max_payload > 0 && bytes.len() > self.max_payload {
+                        return Ok(self.reject_oversized(conn));
+                    }
+                    *self.continuation.lock().unwrap() = Some(ContinuationBuf {
+                        is_text: false,
+                        buf: bytes.to_vec(),
+                    });
+                    Ok(None)
+                }
+                Item::Continue(bytes) => {
+                    let mut guard = self.continuation.lock().unwrap();
+                    if let Some(cont) = guard.as_mut() {
+                        if self.max_payload > 0
+                            && cont.buf.len().saturating_add(bytes.len()) > self.max_payload
+                        {
+                            drop(guard);
+                            return Ok(self.reject_oversized(conn));
+                        }
+                        cont.buf.extend_from_slice(&bytes);
+                    }
+                    Ok(None)
+                }
+                Item::Last(bytes) => {
+                    let cont = self.continuation.lock().unwrap().take();
+                    if let Some(mut cont) = cont {
+                        if self.max_payload > 0
+                            && cont.buf.len().saturating_add(bytes.len()) > self.max_payload
+                        {
+                            return Ok(self.reject_oversized(conn));
+                        }
+                        cont.buf.extend_from_slice(&bytes);
+                        if cont.is_text {
+                            let text = String::from_utf8_lossy(&cont.buf).into_owned();
+                            self.inner.emit_message(WsMessage::Text(text));
+                        } else {
+                            self.inner.emit_message(WsMessage::Binary(cont.buf));
+                        }
+                    }
+                    Ok(None)
+                }
+            },
             Frame::Ping(bytes) => Ok(Some(Message::Pong(bytes))),
-            Frame::Pong(_) => Ok(None),
+            Frame::Pong(_) => {
+                self.inner.record_pong();
+                Ok(None)
+            }
             Frame::Close(reason) => {
                 let (code, desc) = match &reason {
                     Some(r) => {
@@ -358,42 +554,287 @@ impl Service<WsSink, Frame> for WsFrameService {
                     None => (None, String::new()),
                 };
                 self.inner.emit_close(code, desc);
-                Ok(Some(Message::Close(reason)))
+                let reply_reason = reason.map(|r| {
+                    if r.code == CloseCode::Extension {
+                        CloseReason::from(CloseCode::Normal)
+                    } else {
+                        r
+                    }
+                });
+                let io = conn.io.clone();
+                ntex::rt::spawn(async move {
+                    io.close();
+                });
+                if conn.codec.is_closed() {
+                    Ok(None)
+                } else {
+                    Ok(Some(Message::Close(reply_reason)))
+                }
             }
-            Frame::Continuation(_) => Ok(None),
         }
     }
 }
 
-/// Performs the WebSocket handshake via `ntex::web::ws::start` on the current `ntex` worker
-/// thread and returns a `Send + Sync` [`ServerWebSocket`] handle once the handshake is live.
-pub async fn accept_ntex_websocket(req: HttpRequest) -> Result<ServerWebSocket, ServerError> {
+impl Service<WsConnState, DispatchItem<WsCodec>> for WsFrameService {
+    type Res = Option<Message>;
+    type Error = std::io::Error;
+
+    async fn call(
+        &self,
+        item: DispatchItem<WsCodec>,
+        ctx: Ctx<'_, Self, WsConnState>,
+    ) -> Result<Self::Res, Self::Error> {
+        let conn = ctx.st();
+        match item {
+            DispatchItem::Item(frame) => self.handle_frame(frame, conn),
+            DispatchItem::Control(_) | DispatchItem::Stop(Reason::Io(None)) => Ok(None),
+            DispatchItem::Stop(Reason::Service) => Ok(Some(Message::Close(Some(CloseReason {
+                code: CloseCode::Away,
+                description: None,
+            })))),
+            DispatchItem::Stop(Reason::Decoder(err)) => {
+                let (close_code, close_num, desc) = match err {
+                    ProtocolError::Overflow => (CloseCode::Size, 1009u16, "Message too big"),
+                    _ => (CloseCode::Protocol, 1002u16, "Protocol error"),
+                };
+                self.inner.emit_error(err.to_string());
+                if !conn.codec.is_closed() {
+                    let reason = CloseReason {
+                        code: close_code,
+                        description: Some(desc.to_owned()),
+                    };
+                    let _ = conn.io.encode(Message::Close(Some(reason)), &conn.codec);
+                }
+                conn.io.close();
+                self.inner.emit_close(Some(close_num), desc.to_owned());
+                Ok(None)
+            }
+            DispatchItem::Stop(Reason::Encoder(err)) => {
+                self.inner.emit_error(err.to_string());
+                conn.io.close();
+                Ok(None)
+            }
+            DispatchItem::Stop(Reason::Io(Some(err))) => {
+                self.inner.emit_error(err.to_string());
+                Ok(None)
+            }
+            DispatchItem::Stop(Reason::KeepAlive | Reason::ReadTimeout | Reason::WriteTimeout) => {
+                conn.io.terminate();
+                Ok(None)
+            }
+        }
+    }
+}
+
+fn spawn_writer_task(
+    mut cmd_rx: mpsc::UnboundedReceiver<WsCommand>,
+    io: IoRef,
+    codec: WsCodec,
+    inner: Arc<WsInner>,
+) {
+    ntex::rt::spawn(async move {
+        while let Some(cmd) = cmd_rx.recv().await {
+            match cmd {
+                WsCommand::Text(text) => {
+                    let _ = io.encode(Message::Text(text.into()), &codec);
+                }
+                WsCommand::Binary(data) => {
+                    let _ = io.encode(Message::Binary(NtexBytes::from(data)), &codec);
+                }
+                WsCommand::Ping => {
+                    if !codec.is_closed() {
+                        let _ = io.encode(Message::Ping(NtexBytes::new()), &codec);
+                    }
+                }
+                WsCommand::Close(reason) => {
+                    let (code, desc) = match &reason {
+                        Some(r) => {
+                            let c: u16 = r.code.into();
+                            (Some(c), r.description.clone().unwrap_or_default())
+                        }
+                        None => (None, String::new()),
+                    };
+                    if !codec.is_closed() {
+                        let _ = io.encode(Message::Close(reason), &codec);
+                    }
+                    io.close();
+                    inner.emit_close(code, desc);
+                    break;
+                }
+                WsCommand::Terminate => {
+                    io.terminate();
+                    inner.emit_close(None, String::new());
+                    break;
+                }
+            }
+        }
+    });
+}
+
+fn spawn_heartbeat_task(ws: ServerWebSocket, interval_ms: u64, timeout_ms: u64) {
+    let inner = Arc::clone(&ws.inner);
+    ntex::rt::spawn(async move {
+        let interval = Duration::from_millis(interval_ms);
+        let timeout = Duration::from_millis(timeout_ms.max(1));
+        loop {
+            if ws.ready_state() != WsReadyState::Open {
+                break;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(interval) => {}
+                _ = inner.closed_notify.notified() => break,
+            }
+            if ws.ready_state() != WsReadyState::Open {
+                break;
+            }
+            inner.pong_received.store(false, Ordering::SeqCst);
+            if inner.cmd_tx.send(WsCommand::Ping).is_err() {
+                break;
+            }
+
+            let deadline = tokio::time::sleep(timeout);
+            tokio::pin!(deadline);
+            let mut got_pong = false;
+            loop {
+                if inner.pong_received.load(Ordering::SeqCst) {
+                    got_pong = true;
+                    break;
+                }
+                if ws.ready_state() != WsReadyState::Open {
+                    return;
+                }
+                tokio::select! {
+                    _ = inner.pong_notify.notified() => {
+                        if inner.pong_received.load(Ordering::SeqCst) {
+                            got_pong = true;
+                            break;
+                        }
+                    }
+                    _ = inner.closed_notify.notified() => return,
+                    _ = &mut deadline => break,
+                }
+            }
+            if !got_pong && ws.ready_state() == WsReadyState::Open {
+                ws.terminate();
+                break;
+            }
+        }
+    });
+}
+
+/// Performs the WebSocket handshake on the current `ntex` worker thread with optional
+/// [`WsAcceptOptions`] (`protocol` negotiation and sanitized extra headers) and [`WsConfig`]
+/// (`max_payload` and server heartbeat ping/pong timeouts), returning a `Send + Sync`
+/// [`ServerWebSocket`] handle once the handshake is live.
+pub async fn accept_ntex_websocket(
+    req: HttpRequest,
+    options: WsAcceptOptions,
+    config: WsConfig,
+) -> Result<ServerWebSocket, ServerError> {
+    let mut res_builder = match ntex_ws::handshake(req.head()) {
+        Ok(b) => b,
+        Err(err) => {
+            if let Some((io, _codec)) = req.head().take_io() {
+                write_upgrade_rejection(io, &HttpResponseData::empty(400)).await;
+            }
+            return Err(HttpError::new(400, Some(err.to_string())).into());
+        }
+    };
+
+    let negotiated_protocol = if let Some(ref proto) = options.protocol {
+        if !is_valid_http_token(proto) || !ws::subprotocols(&req).any(|offered| offered == proto) {
+            if let Some((io, _codec)) = req.head().take_io() {
+                write_upgrade_rejection(io, &HttpResponseData::empty(400)).await;
+            }
+            return Err(HttpError::new(400, Some("Invalid WebSocket subprotocol")).into());
+        }
+        res_builder.set_header(SEC_WEBSOCKET_PROTOCOL, proto.as_str());
+        Some(proto.clone())
+    } else {
+        None
+    };
+
+    for (name, value) in sanitize_ws_accept_headers(&options.headers) {
+        if let (Ok(hname), Ok(hval)) = (
+            HeaderName::from_bytes(name.as_bytes()),
+            HeaderValue::from_str(&value),
+        ) {
+            res_builder.header(hname, hval);
+        }
+    }
+
+    let Some((io, h1_codec)) = req.head().take_io() else {
+        return Err(ServerError::internal("websocket upgrade io unavailable"));
+    };
+
+    let res = res_builder.build().into_parts().0;
+    if io
+        .encode(h1::Message::Item((res, BodySize::Empty)), &h1_codec)
+        .is_err()
+    {
+        return Err(ServerError::internal(
+            "failed to encode websocket handshake",
+        ));
+    }
+
+    let effective_max = if config.max_payload == 0 {
+        usize::MAX
+    } else {
+        config.max_payload
+    };
+    let ws_codec = WsCodec::new()
+        .max_size(effective_max)
+        .max_message_size(effective_max);
+    let io_ref = io.get_ref();
+
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<WsCommand>();
     let (ready_tx, ready_rx) = oneshot::channel::<Result<ServerWebSocket, ServerError>>();
 
     let inner = Arc::new(WsInner {
         id: NEXT_WS_ID.fetch_add(1, Ordering::Relaxed),
+        protocol: negotiated_protocol,
         ready_state: AtomicU8::new(WsReadyState::Open as u8),
         closed_emitted: AtomicBool::new(false),
+        pong_received: AtomicBool::new(true),
+        pong_notify: Notify::new(),
+        closed_notify: Notify::new(),
         cmd_tx,
         message_listeners: Mutex::new(Vec::new()),
         close_listeners: Mutex::new(Vec::new()),
         error_listeners: Mutex::new(Vec::new()),
     });
 
+    spawn_writer_task(cmd_rx, io_ref.clone(), ws_codec.clone(), Arc::clone(&inner));
+
+    let ws_handle = ServerWebSocket {
+        inner: Arc::clone(&inner),
+    };
+
+    if let Some(interval_ms) = config.heartbeat_interval_ms.filter(|&ms| ms > 0) {
+        let timeout_ms = config.heartbeat_timeout_ms.unwrap_or(interval_ms);
+        spawn_heartbeat_task(ws_handle.clone(), interval_ms, timeout_ms);
+    }
+
     let service = WsFrameService {
         inner: Arc::clone(&inner),
-        setup: Mutex::new(Some((cmd_rx, ready_tx))),
+        max_payload: config.max_payload,
+        continuation: Mutex::new(None),
+    };
+    let conn_state = WsConnState {
+        io: io_ref,
+        codec: ws_codec.clone(),
     };
 
     let inner_done = Arc::clone(&inner);
     ntex::rt::spawn(async move {
-        if let Err(err) = ws::start(&req, None, service).await {
-            inner_done.emit_error(err.to_string());
-        }
+        let _ = Dispatcher::new(io, ws_codec, Pipeline::new(conn_state, service))
+            .keepalive_timeout(Seconds::ZERO)
+            .skip_first_frame_timeout()
+            .await;
         inner_done.emit_close(None, String::new());
     });
 
+    let _ = ready_tx.send(Ok(ws_handle));
     ready_rx
         .await
         .map_err(|_| ServerError::internal("websocket handshake failed"))?
