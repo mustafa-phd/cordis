@@ -7,10 +7,12 @@ const releaseDir = join(rootDir, 'target', 'wasm32-unknown-unknown', 'release')
 
 const WASM_TARGETS = [
   {
+    packageName: 'cordis-config-core',
     crateName: 'cordis_config_core',
     wasmRoot: join(rootDir, 'packages', 'spec', 'wasm'),
   },
   {
+    packageName: 'cordis-package-manager',
     crateName: 'cordis_package_manager',
     wasmRoot: join(rootDir, 'packages', 'package-manager', 'wasm'),
   },
@@ -29,7 +31,15 @@ function run(command, args) {
   }
 }
 
-run('cargo', ['build', '--workspace', '--target', 'wasm32-unknown-unknown', '--release'])
+const cargoPackageArgs = WASM_TARGETS.flatMap(({ packageName }) => ['-p', packageName])
+run('cargo', [
+  'build',
+  '--locked',
+  ...cargoPackageArgs,
+  '--target',
+  'wasm32-unknown-unknown',
+  '--release',
+])
 
 for (const { crateName, wasmRoot } of WASM_TARGETS) {
   const wasmPath = join(releaseDir, `${crateName}.wasm`)
