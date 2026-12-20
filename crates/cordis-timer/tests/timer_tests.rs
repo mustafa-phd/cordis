@@ -153,6 +153,108 @@ async fn interval_stream_concurrent_reads_return_throw_and_dispose() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn interval_callback_clamps_zero_delay_and_repeats_until_disposed() {
+    let scope = CancellationScope::new();
+    let timer = TimerService::new(scope.clone());
+
+    let count = Arc::new(AtomicUsize::new(0));
+    let c = Arc::clone(&count);
+    let handle = timer.interval_cb(Duration::ZERO, move || {
+        c.fetch_add(1, Ordering::SeqCst);
+    });
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+    advance(1).await;
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    advance(1).await;
+    assert_eq!(count.load(Ordering::SeqCst), 2);
+    handle.dispose();
+    advance(5).await;
+    assert_eq!(count.load(Ordering::SeqCst), 2);
+
+    // Already-disposed scope does not spawn or invoke callback
+    let disposed_scope = CancellationScope::new();
+    disposed_scope.dispose();
+    let disposed_timer = TimerService::new(disposed_scope);
+    let disposed_count = Arc::new(AtomicUsize::new(0));
+    let dc = Arc::clone(&disposed_count);
+    let _ = disposed_timer.interval_cb(Duration::ZERO, move || {
+        dc.fetch_add(1, Ordering::SeqCst);
+    });
+    advance(5).await;
+    assert_eq!(disposed_count.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn interval_stream_clamps_zero_delay_serves_concurrent_reads_and_closes_cleanly() {
+    let scope = CancellationScope::new();
+    let timer = TimerService::new(scope.clone());
+
+    let stream = timer.interval(Duration::ZERO);
+    let s1 = stream.clone();
+    let s2 = stream.clone();
+    let first = tokio::spawn(async move { s1.next().await });
+    let second = tokio::spawn(async move { s2.next().await });
+    tokio::task::yield_now().await;
+
+    advance(1).await;
+    assert_eq!(first.await.unwrap(), Ok(Some(())));
+    assert!(!second.is_finished());
+
+    advance(1).await;
+    assert_eq!(second.await.unwrap(), Ok(Some(())));
+    stream.return_stream();
+    assert_eq!(stream.next().await, Ok(None));
+
+    // Context dispose with zero-delay stream
+    let child = scope.child();
+    let child_timer = TimerService::new(child.clone());
+    let stream2 = child_timer.interval(Duration::ZERO);
+    let pending = {
+        let s = stream2.clone();
+        tokio::spawn(async move { s.next().await })
+    };
+    tokio::task::yield_now().await;
+    child.dispose();
+    assert_eq!(pending.await.unwrap(), Err(TimerError::Disposed));
+
+    // Already-disposed scope returns Err(TimerError::Disposed) immediately
+    let disposed_scope = CancellationScope::new();
+    disposed_scope.dispose();
+    let disposed_stream = TimerService::new(disposed_scope).interval(Duration::ZERO);
+    assert_eq!(disposed_stream.next().await, Err(TimerError::Disposed));
+}
+
+#[tokio::test(start_paused = true)]
+async fn interval_preserves_nonzero_sub_millisecond_delay() {
+    let scope = CancellationScope::new();
+    let timer = TimerService::new(scope);
+
+    let count = Arc::new(AtomicUsize::new(0));
+    let c = Arc::clone(&count);
+    let handle = timer.interval_cb(Duration::from_micros(500), move || {
+        c.fetch_add(1, Ordering::SeqCst);
+    });
+
+    let stream = timer.interval(Duration::from_micros(500));
+    let s1 = stream.clone();
+    let s2 = stream.clone();
+    let first = tokio::spawn(async move { s1.next().await });
+    let second = tokio::spawn(async move { s2.next().await });
+    tokio::task::yield_now().await;
+
+    // Tokio's timer wheel advances in 1ms slots; a 500us interval fires twice by 1ms
+    // (at 500us and 1000us), whereas clamping to 1ms would only fire once.
+    advance(1).await;
+    tokio::task::yield_now().await;
+    assert_eq!(count.load(Ordering::SeqCst), 2);
+    assert_eq!(first.await.unwrap(), Ok(Some(())));
+    assert_eq!(second.await.unwrap(), Ok(Some(())));
+
+    handle.dispose();
+    stream.return_stream();
+}
+
+#[tokio::test(start_paused = true)]
 async fn throttle_trailing_no_trailing_dispose_and_reentrant() {
     let scope = CancellationScope::new();
     let timer = TimerService::new(scope.clone());

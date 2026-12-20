@@ -10,6 +10,8 @@ import {
 import { Fiber, FiberState } from './fiber.ts'
 import { buildStack, getTraceable, isObject, isTraceable, symbols, withProps } from './utils.ts'
 
+const emptyOptions: Fiber.Options = Object.freeze({})
+
 function isApplicable(object: Component) {
   return object && typeof object === 'object' && typeof object.apply === 'function'
 }
@@ -228,6 +230,11 @@ export interface ComponentRegistry extends Pick<EventEmitter<ComponentRegistry.E
  * @instance components
  */
 export class ComponentRegistry {
+  /**
+   * Whether `use()` and `plugin()` capture caller stack traces when `options.getStack` is not provided.
+   * @experimental
+   */
+  captureStack = true
   private _counter = 0
   private _internal = new Map<Function, Component.Runtime>()
   private _aliases = new WeakMap<Function, Component>()
@@ -453,13 +460,54 @@ export class ComponentRegistry {
     return collectPendingDiagnostic(this, fiber)
   }
 
+  /** @internal */
+  _inject(ctx: Context, deps: Inject, callback: Component.Function<void>): Fiber<void> {
+    return this._use(ctx, { inject: deps, apply: callback, name: callback.name })
+  }
+
+  /** @internal */
+  _plugin(ctx: Context, component: Component, config?: any, options: Fiber.Options = emptyOptions) {
+    const resolvedOptions =
+      options.getStack || !this.captureStack || Error.stackTraceLimit === 0
+        ? options
+        : { ...options, getStack: buildStack(1) }
+    return this._use(ctx, component, config, resolvedOptions, true)
+  }
+
+  /** @internal */
+  _use(
+    ctx: Context,
+    component: Component,
+    config?: any,
+    options: Fiber.Options = emptyOptions,
+    skipStack = false,
+  ): Fiber<any> {
+    // check if it's a valid component
+    const forwarded = this._forward(component)
+    if (!forwarded) {
+      throw new Error(
+        'invalid component, expect function or object with an "apply" method, received ' +
+          typeof component,
+      )
+    }
+    ctx.fiber.assertRunning()
+
+    const [callback, target] = forwarded
+    const runtime = this._internal.get(callback) ?? this._create(callback, target)
+    const resolvedOptions =
+      skipStack || options.getStack || !this.captureStack || Error.stackTraceLimit === 0
+        ? options
+        : { ...options, getStack: buildStack(1) }
+    return new Fiber(ctx, config, Inject.resolve(target.inject), runtime, resolvedOptions)
+  }
+
   /**
    * Run `callback` as a child component whenever all services in `deps` are
    * available, unloading and re-running it when a dependency changes.
    * Shorthand for `ctx.use({ inject: deps, apply: callback })`.
    */
   inject(deps: Inject, callback: Component.Function<void>): Fiber<void> {
-    return this.use({ inject: deps, apply: callback, name: callback.name })
+    return this._inject(this.ctx, deps, callback)
   }
 
   /**
@@ -479,12 +527,8 @@ export class ComponentRegistry {
     config: any,
     options: Fiber.Options | undefined,
   ): Fiber<Component.Instance<P>>
-  plugin(component: Component, config?: any, options: Fiber.Options = {}) {
-    return this.use(
-      component,
-      config,
-      options.getStack ? options : { ...options, getStack: buildStack() },
-    )
+  plugin(component: Component, config?: any, options?: Fiber.Options) {
+    return this._plugin(this.ctx, component, config, options)
   }
 
   /**
@@ -503,25 +547,7 @@ export class ComponentRegistry {
      */
     options: Fiber.Options | undefined,
   ): Fiber<Component.Instance<P>>
-  use(component: Component, config?: any, options: Fiber.Options = {}) {
-    // check if it's a valid component
-    const forwarded = this._forward(component)
-    if (!forwarded) {
-      throw new Error(
-        'invalid component, expect function or object with an "apply" method, received ' +
-          typeof component,
-      )
-    }
-    this.ctx.fiber.assertRunning()
-
-    const [callback, target] = forwarded
-    const runtime = this._internal.get(callback) ?? this._create(callback, target)
-    return new Fiber(
-      this.ctx,
-      config,
-      Inject.resolve(target.inject),
-      runtime,
-      options.getStack ? options : { ...options, getStack: buildStack() },
-    )
+  use(component: Component, config?: any, options?: Fiber.Options) {
+    return this._use(this.ctx, component, config, options)
   }
 }

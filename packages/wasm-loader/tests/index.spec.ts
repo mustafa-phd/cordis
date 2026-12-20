@@ -1,0 +1,176 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { afterEach, describe, expect, it } from 'vitest'
+import { createWasmLoader } from '../src/index.ts'
+
+interface MockWasmModule {
+  source: string
+  version(): string
+}
+
+const tempDirs: string[] = []
+const originalCwd = process.cwd()
+
+function createTempDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'cordis-wasm-loader-'))
+  tempDirs.push(dir)
+  return dir
+}
+
+function writeWasmArtifact(root: string, crateName: string, body: string): string {
+  const wasmRoot = join(root, 'wasm')
+  const crateDir = join(wasmRoot, crateName)
+  mkdirSync(crateDir, { recursive: true })
+  writeFileSync(join(wasmRoot, 'package.json'), JSON.stringify({ type: 'commonjs' }, null, 2))
+  const filePath = join(crateDir, `${crateName}.js`)
+  writeFileSync(filePath, body)
+  return filePath
+}
+
+afterEach(() => {
+  process.chdir(originalCwd)
+  while (tempDirs.length > 0) {
+    rmSync(tempDirs.pop()!, { recursive: true, force: true })
+  }
+})
+
+describe('@cordisjs/wasm-loader', () => {
+  it('loads from 3 levels up from callerUrl and caches the singleton', () => {
+    const root = createTempDir()
+    const callerDir = join(root, 'packages', 'demo', 'src')
+    mkdirSync(callerDir, { recursive: true })
+    const callerUrl = pathToFileURL(join(callerDir, 'bridge.ts')).href
+    const artifactPath = writeWasmArtifact(
+      root,
+      'test_crate_three',
+      `module.exports = { source: 'three-up', version: () => '1.0.0' }\n`,
+    )
+
+    const loader = createWasmLoader<MockWasmModule>('test_crate_three', callerUrl)
+    const first = loader.get()
+    expect(first).toBeDefined()
+    expect(first!.source).toBe('three-up')
+    expect(first!.version()).toBe('1.0.0')
+    expect(loader.isLoaded()).toBe(true)
+    expect(loader.require()).toBe(first)
+
+    // Removing the artifact after first load still returns the cached singleton.
+    rmSync(artifactPath)
+    expect(loader.get()).toBe(first)
+    expect(loader.isLoaded()).toBe(true)
+  })
+
+  it('falls back to 4 levels up from callerUrl for nested package layouts', () => {
+    const root = createTempDir()
+    const callerDir = join(root, 'packages', 'fs', 'core', 'src')
+    mkdirSync(callerDir, { recursive: true })
+    const callerUrl = pathToFileURL(join(callerDir, 'bridge.ts')).href
+    writeWasmArtifact(
+      root,
+      'test_crate_four',
+      `module.exports = { source: 'four-up', version: () => '2.0.0' }\n`,
+    )
+
+    const loader = createWasmLoader<MockWasmModule>('test_crate_four', callerUrl)
+    expect(loader.get()?.source).toBe('four-up')
+    expect(loader.isLoaded()).toBe(true)
+    expect(loader.require().version()).toBe('2.0.0')
+  })
+
+  it('falls back to process.cwd() when relative parent paths do not exist', () => {
+    const callerRoot = createTempDir()
+    const cwdRoot = createTempDir()
+    const callerDir = join(callerRoot, 'a', 'b', 'c', 'd')
+    mkdirSync(callerDir, { recursive: true })
+    const callerUrl = pathToFileURL(join(callerDir, 'bridge.ts'))
+    writeWasmArtifact(
+      cwdRoot,
+      'test_crate_cwd',
+      `module.exports = { source: 'cwd', version: () => '3.0.0' }\n`,
+    )
+
+    process.chdir(cwdRoot)
+    const loader = createWasmLoader<MockWasmModule>('test_crate_cwd', callerUrl)
+    expect(loader.get()?.source).toBe('cwd')
+    expect(loader.isLoaded()).toBe(true)
+  })
+
+  it('probes candidate paths in order: 3 levels up, 4 levels up, then process.cwd()', () => {
+    const outerRoot = createTempDir()
+    const innerRoot = join(outerRoot, 'nested')
+    const cwdRoot = createTempDir()
+    const callerDir = join(innerRoot, 'packages', 'demo', 'src')
+    mkdirSync(callerDir, { recursive: true })
+    const callerUrl = pathToFileURL(join(callerDir, 'bridge.ts')).href
+
+    writeWasmArtifact(
+      cwdRoot,
+      'test_crate_order',
+      `module.exports = { source: 'cwd', version: () => '0.0.1' }\n`,
+    )
+    writeWasmArtifact(
+      outerRoot,
+      'test_crate_order',
+      `module.exports = { source: 'four-up', version: () => '0.0.2' }\n`,
+    )
+    writeWasmArtifact(
+      innerRoot,
+      'test_crate_order',
+      `module.exports = { source: 'three-up', version: () => '0.0.3' }\n`,
+    )
+
+    process.chdir(cwdRoot)
+    expect(createWasmLoader<MockWasmModule>('test_crate_order', callerUrl).get()?.source).toBe(
+      'three-up',
+    )
+
+    rmSync(join(innerRoot, 'wasm'), { recursive: true, force: true })
+    expect(createWasmLoader<MockWasmModule>('test_crate_order', callerUrl).get()?.source).toBe(
+      'four-up',
+    )
+
+    rmSync(join(outerRoot, 'wasm'), { recursive: true, force: true })
+    expect(createWasmLoader<MockWasmModule>('test_crate_order', callerUrl).get()?.source).toBe(
+      'cwd',
+    )
+  })
+
+  it('caches misses as null and throws an actionable error from require()', () => {
+    const root = createTempDir()
+    const callerDir = join(root, 'packages', 'demo', 'src')
+    mkdirSync(callerDir, { recursive: true })
+    const callerUrl = pathToFileURL(join(callerDir, 'bridge.ts')).href
+
+    process.chdir(root)
+    const loader = createWasmLoader<MockWasmModule>('missing_crate', callerUrl)
+    expect(loader.get()).toBeUndefined()
+    expect(loader.isLoaded()).toBe(false)
+    expect(() => loader.require()).toThrow(/missing-crate/)
+    expect(() => loader.require()).toThrow(/yarn wasm:build/)
+    expect(() => loader.require()).toThrow(/wasm\/missing_crate/)
+
+    // Creating the artifact after a cached miss does not re-probe the filesystem.
+    writeWasmArtifact(
+      root,
+      'missing_crate',
+      `module.exports = { source: 'late', version: () => '1.0.0' }\n`,
+    )
+    expect(loader.get()).toBeUndefined()
+    expect(loader.isLoaded()).toBe(false)
+  })
+
+  it('returns undefined when loading a candidate module throws', () => {
+    const root = createTempDir()
+    const callerDir = join(root, 'packages', 'demo', 'src')
+    mkdirSync(callerDir, { recursive: true })
+    const callerUrl = pathToFileURL(join(callerDir, 'bridge.ts')).href
+    writeWasmArtifact(root, 'broken_crate', `throw new Error('corrupt artifact')\n`)
+
+    const loader = createWasmLoader<MockWasmModule>('broken_crate', callerUrl)
+    expect(loader.get()).toBeUndefined()
+    expect(loader.isLoaded()).toBe(false)
+    expect(() => loader.require()).toThrow(/yarn wasm:build/)
+  })
+})

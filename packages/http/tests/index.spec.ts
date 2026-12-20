@@ -180,6 +180,19 @@ describe('method', () => {
     expect(response.status).to.equal(200)
   })
 
+  it('handles data: and file: URLs while fast-pathing http: and https:', async () => {
+    expect(await ctx.std.http.get('data:text/plain,hello%20world')).to.equal('hello world')
+    expect(await ctx.std.http.get('data:text/plain;base64,aGVsbG8=')).to.equal('hello')
+
+    const filePost = await ctx.std.http('file:///tmp/example.txt', { method: 'POST' })
+    expect(filePost.status).to.equal(405)
+
+    // Malformed percent-encoding in data: URL rejects asynchronously as NETWORK_ERROR
+    await expect(ctx.std.http('data:text/plain,%E0%A4%A')).rejects.toMatchObject({
+      code: 'NETWORK_ERROR',
+    })
+  })
+
   it('rejects ws() on a non-running fiber before opening a connection', async () => {
     let created = 0
     ctx.on('http/websocket', () => {
@@ -347,6 +360,39 @@ describe('headers', () => {
     })
     expect(() => Http.Config({ headers: { 'X-App': 123 as any } })).to.throw()
     expect(() => ctx.std.http.Config({ headers: { 'X-App': 123 as any } })).to.throw()
+  })
+
+  it('fast-paths 0 and 1 header sources while preserving nullable omission and deduplication', async () => {
+    const bareCtx = new Context()
+    await bareCtx.use(Http)
+    try {
+      // 0 header sources
+      await bareCtx.std.http.get(url)
+      expect(receivedHeaders[0]).to.not.have.property('x-only')
+
+      // 1 plain-object source with single key
+      await bareCtx.std.http.get(url, { headers: { 'X-Only': 'single' } })
+      expect(receivedHeaders[1]['x-only']).to.equal('single')
+
+      // 1 plain-object source with single nullable key is omitted
+      await bareCtx.std.http.get(url, { headers: { 'X-Null': undefined } })
+      expect(receivedHeaders[2]).to.not.have.property('x-null')
+
+      // 1 Headers instance source
+      await bareCtx.std.http.get(url, {
+        headers: new Headers({ 'X-From-Headers': 'yes', 'X-Second': '2' }),
+      })
+      expect(receivedHeaders[3]['x-from-headers']).to.equal('yes')
+      expect(receivedHeaders[3]['x-second']).to.equal('2')
+
+      // 1 plain-object source with case-insensitive duplicate keys
+      await bareCtx.std.http.get(url, {
+        headers: { 'x-dup': 'first', 'X-Dup': 'second' },
+      })
+      expect(receivedHeaders[4]['x-dup']).to.equal('second')
+    } finally {
+      await bareCtx.fiber.dispose()
+    }
   })
 })
 
@@ -973,5 +1019,64 @@ describe('retry', () => {
       .extend({ retry: { maxRetries: 2 } })
     expect(await extended.get(`${url}/extended`)).to.equal('ok')
     expect(attempts).to.equal(3)
+  })
+
+  it('reuses compiled retry policies safely even when RetryConfig is mutated in place', async () => {
+    let attempts = 0
+    let status = 503
+    ctx.on('http/fetch', async () => {
+      attempts++
+      return new Response(null, { status })
+    })
+
+    const retry: Http.RetryConfig = {
+      maxRetries: 2,
+      delay: 1,
+      methods: ['GET'],
+      statusCodes: [503],
+    }
+
+    // Initial GET retries 2 times on 503
+    await expect(ctx.std.http.get(`${url}/mut`, { retry })).rejects.toMatchObject({ status: 503 })
+    expect(attempts).to.equal(3)
+
+    // Repeat with same object (cache hit)
+    attempts = 0
+    await expect(ctx.std.http.get(`${url}/mut`, { retry })).rejects.toMatchObject({ status: 503 })
+    expect(attempts).to.equal(3)
+
+    // Mutate retry.methods in place to allow POST
+    retry.methods!.push('post')
+    attempts = 0
+    await expect(ctx.std.http.post(`${url}/mut`, {}, { retry })).rejects.toMatchObject({
+      status: 503,
+    })
+    expect(attempts).to.equal(3)
+
+    // Mutate retry.statusCodes in place to add 502
+    status = 502
+    retry.statusCodes!.push(502)
+    attempts = 0
+    await expect(ctx.std.http.get(`${url}/mut`, { retry })).rejects.toMatchObject({ status: 502 })
+    expect(attempts).to.equal(3)
+
+    // Mutate retry.maxRetries in place to disable retries
+    retry.maxRetries = 0
+    attempts = 0
+    await expect(ctx.std.http.get(`${url}/mut`, { retry })).rejects.toMatchObject({ status: 502 })
+    expect(attempts).to.equal(1)
+
+    // Frozen methods/statusCodes arrays work across repeated calls
+    const frozenRetry: Http.RetryConfig = {
+      maxRetries: 1,
+      delay: 1,
+      methods: Object.freeze(['GET']) as string[],
+      statusCodes: Object.freeze([502]) as number[],
+    }
+    attempts = 0
+    await expect(ctx.std.http.get(`${url}/frozen`, { retry: frozenRetry })).rejects.toMatchObject({
+      status: 502,
+    })
+    expect(attempts).to.equal(2)
   })
 })

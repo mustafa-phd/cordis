@@ -267,7 +267,12 @@ const Proxy = Component.define({
         return new Response(null, { status: 502, statusText: 'Bad Gateway' })
       }
 
-      const downstream = await accept()
+      const acceptOptions = upstream.protocol
+        ? { protocol: upstream.protocol }
+        : req.headers.has('sec-websocket-protocol')
+          ? { protocol: '' }
+          : undefined
+      const downstream = await accept(acceptOptions)
       downstream.binaryType = 'arraybuffer'
 
       // Both sockets have opened, so forwarding never calls send() on a connecting socket.

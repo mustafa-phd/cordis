@@ -1,10 +1,12 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
 use crate::parser::Input;
+use crate::suggest::find_closest_match;
 use crate::types::{parse_js_number, CliSyntaxError, ParamType, Value};
+use crate::CliError;
 
 /// How unknown negative numeric tokens (e.g. `-5`) are interpreted.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,6 +113,14 @@ pub struct Argv {
 
 /// Action handler invoked when a command executes.
 pub type ActionFn = Arc<dyn Fn(&Argv) -> Result<Option<String>, String> + Send + Sync>;
+
+pub(crate) type CliActionFn = Arc<dyn Fn(&Argv) -> Result<Option<String>, CliError> + Send + Sync>;
+
+#[derive(Clone)]
+enum StoredAction {
+    User(ActionFn),
+    Cli(CliActionFn),
+}
 
 /// Error returned when declaring invalid command or option syntax.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -221,7 +231,7 @@ pub struct Command {
     option_dict: BTreeMap<String, usize>,
     alias_order: Vec<String>,
     aliases: BTreeMap<String, CommandAlias>,
-    action: Option<ActionFn>,
+    action: Option<StoredAction>,
 }
 
 impl Command {
@@ -378,14 +388,37 @@ impl Command {
     }
 
     pub(crate) fn set_action(&mut self, action: ActionFn) {
-        self.action = Some(action);
+        self.action = Some(StoredAction::User(action));
     }
 
-    pub(crate) fn run_action(&self, argv: &Argv) -> Result<Option<String>, String> {
+    pub(crate) fn set_cli_action(&mut self, action: CliActionFn) {
+        self.action = Some(StoredAction::Cli(action));
+    }
+
+    pub(crate) fn run_action(&self, argv: &Argv) -> Result<Option<String>, CliError> {
         match &self.action {
-            Some(handler) => handler(argv),
+            Some(StoredAction::User(handler)) => handler(argv).map_err(CliError::Runtime),
+            Some(StoredAction::Cli(handler)) => handler(argv),
             None => Ok(None),
         }
+    }
+
+    fn option_flag_candidates(&self) -> Vec<String> {
+        let mut flags = BTreeSet::new();
+        flags.insert("--help".to_string());
+        for opt in &self.options {
+            if opt.hidden {
+                continue;
+            }
+            for name in &opt.names {
+                if name.chars().count() > 1 {
+                    flags.insert(format!("--{}", hyphenate(name)));
+                } else {
+                    flags.insert(format!("-{name}"));
+                }
+            }
+        }
+        flags.into_iter().collect()
     }
 
     /// Parse positional arguments and options from `input` against this command's declarations.
@@ -432,7 +465,7 @@ impl Command {
             };
             if is_param(&token.content, &token.quotes) {
                 let Some(p) = param else {
-                    return Err(CliSyntaxError::new("too many arguments"));
+                    return Err(CliSyntaxError::new("too many arguments").with_token(token.content));
                 };
                 args.push(p.param_type.parse(&token.content)?);
                 continue;
@@ -450,25 +483,28 @@ impl Command {
             }
 
             let raw_name = &raw[i..j];
+            let has_equals = j < bytes.len();
             let names: Vec<String> = if i > 1 {
                 vec![camelize(raw_name)]
             } else {
                 raw_name.chars().map(|c| c.to_string()).collect()
             };
-            let mut content = if j < bytes.len() {
+            let mut content = if has_equals {
                 raw[j + 1..].to_string()
             } else {
                 String::new()
             };
             let mut quotes: Option<(String, String)> = None;
+            let mut has_value = has_equals;
 
-            if content.is_empty() {
+            if !has_equals {
                 let last_name = names.last().map(String::as_str).unwrap_or("");
                 if let Some(opt) = self.option_by_name(last_name) {
                     if let Some(ref p) = opt.param {
                         if p.param_type.greedy {
                             content = input.drain();
-                        } else {
+                            has_value = true;
+                        } else if p.required {
                             if input.is_empty() {
                                 return Err(CliSyntaxError::new(format!(
                                     "option \"{}\" requires a value",
@@ -478,6 +514,17 @@ impl Command {
                             if let Some(next_tok) = input.next_token() {
                                 content = next_tok.content;
                                 quotes = next_tok.quotes;
+                                has_value = true;
+                            }
+                        } else if !input.is_empty() {
+                            if let Some(next_tok) = input.next_token() {
+                                if is_param(&next_tok.content, &next_tok.quotes) {
+                                    content = next_tok.content;
+                                    quotes = next_tok.quotes;
+                                    has_value = true;
+                                } else {
+                                    input.unshift(next_tok);
+                                }
                             }
                         }
                     }
@@ -493,6 +540,7 @@ impl Command {
                         if is_param(&next_tok.content, &next_tok.quotes) {
                             content = next_tok.content;
                             quotes = next_tok.quotes;
+                            has_value = true;
                         } else {
                             input.unshift(next_tok);
                         }
@@ -506,8 +554,15 @@ impl Command {
 
                 if let Some(opt) = self.option_by_name(name) {
                     let value = match &opt.param {
-                        Some(p) => p.param_type.parse(cur_content)?,
                         None => Value::Bool(true),
+                        Some(p) if is_last && has_value => p.param_type.parse(cur_content)?,
+                        Some(p) if !p.required => Value::Bool(true),
+                        Some(_) => {
+                            return Err(CliSyntaxError::new(format!(
+                                "option \"{}\" requires a value",
+                                opt.source
+                            )));
+                        }
                     };
                     if opt.param.as_ref().is_some_and(|p| p.variadic) {
                         let entry = parsed_options
@@ -520,18 +575,35 @@ impl Command {
                         parsed_options.insert(opt.source.clone(), Some(value));
                     }
                 } else if self.config.unknown_option == UnknownOption::Allow {
-                    let val = if is_last || quotes.is_some() {
-                        if cur_content.is_empty() && quotes.is_none() {
-                            Value::Bool(true)
-                        } else {
-                            Value::String(cur_content.to_string())
-                        }
+                    let val = if is_last && (has_value || quotes.is_some()) {
+                        Value::String(cur_content.to_string())
                     } else {
                         Value::Bool(true)
                     };
                     options.insert(name.clone(), val);
                 } else {
-                    return Err(CliSyntaxError::new(format!("unknown option: \"{name}\"")));
+                    let display_flag = if i > 1 {
+                        format!("--{raw_name}")
+                    } else {
+                        format!("-{name}")
+                    };
+                    let suggestion = if i > 1 {
+                        let candidates: Vec<String> = self
+                            .option_flag_candidates()
+                            .into_iter()
+                            .filter_map(|c| c.strip_prefix("--").map(ToString::to_string))
+                            .collect();
+                        find_closest_match(raw_name, &candidates)
+                    } else {
+                        None
+                    };
+                    let hint = suggestion
+                        .map(|s| format!(". Did you mean \"--{s}\"?"))
+                        .unwrap_or_default();
+                    return Err(CliSyntaxError::new(format!(
+                        "unknown option: \"{display_flag}\"{hint}"
+                    ))
+                    .with_token(display_flag));
                 }
             }
         }

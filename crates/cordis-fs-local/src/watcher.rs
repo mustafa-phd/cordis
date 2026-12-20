@@ -9,6 +9,27 @@ use notify::{
 };
 use url::Url;
 
+use crate::error::{classify_io_error, Operation};
+
+/// Map a [`notify::ErrorKind`] to an [`FsErrorCode`].
+pub fn classify_notify_error(kind: &notify::ErrorKind) -> FsErrorCode {
+    match kind {
+        notify::ErrorKind::PathNotFound => FsErrorCode::NotFound,
+        notify::ErrorKind::MaxFilesWatch => FsErrorCode::Busy,
+        notify::ErrorKind::Io(io_err) => classify_io_error(io_err, Operation::Stat),
+        notify::ErrorKind::WatchNotFound
+        | notify::ErrorKind::InvalidConfig(_)
+        | notify::ErrorKind::Generic(_) => FsErrorCode::Unknown,
+    }
+}
+
+/// Convert a [`notify::Error`] into an [`FsError`] preserving the original error as cause.
+pub fn notify_error_to_fs_error(err: notify::Error, url: &Url) -> FsError {
+    let code = classify_notify_error(&err.kind);
+    let message = err.to_string();
+    FsError::new(code, Some(url.clone()), message).with_cause(err)
+}
+
 fn is_non_regular_special(path: &Path) -> bool {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return false;
@@ -120,40 +141,21 @@ pub fn watch_path(watcher: Arc<Watcher>, filename: PathBuf) -> FsResult<WatchDis
                 }
             }
             Err(err) => {
-                watcher_cb.emit_error(
-                    FsError::new(
-                        FsErrorCode::Unknown,
-                        Some(watcher_cb.url().clone()),
-                        err.to_string(),
-                    )
-                    .with_cause(err),
-                );
+                watcher_cb.emit_error(notify_error_to_fs_error(err, watcher_cb.url()));
             }
         },
         Config::default(),
     )
-    .map_err(|err| {
-        FsError::new(
-            FsErrorCode::Unknown,
-            Some(watcher.url().clone()),
-            err.to_string(),
-        )
-        .with_cause(err)
-    })?;
+    .map_err(|err| notify_error_to_fs_error(err, watcher.url()))?;
 
     let mode = if is_file {
         RecursiveMode::NonRecursive
     } else {
         RecursiveMode::Recursive
     };
-    notify_watcher.watch(&canonical_root, mode).map_err(|err| {
-        FsError::new(
-            FsErrorCode::Unknown,
-            Some(watcher.url().clone()),
-            err.to_string(),
-        )
-        .with_cause(err)
-    })?;
+    notify_watcher
+        .watch(&canonical_root, mode)
+        .map_err(|err| notify_error_to_fs_error(err, watcher.url()))?;
 
     watcher.emit_ready();
 
@@ -161,4 +163,95 @@ pub fn watch_path(watcher: Arc<Watcher>, filename: PathBuf) -> FsResult<WatchDis
     Ok(Box::new(move || {
         let _ = holder.lock().unwrap_or_else(|e| e.into_inner()).take();
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error as _;
+    use std::io;
+
+    use cordis_fs::WatchOptions;
+
+    use super::*;
+
+    #[test]
+    fn classify_notify_error_maps_known_and_io_variants() {
+        assert_eq!(
+            classify_notify_error(&notify::ErrorKind::PathNotFound),
+            FsErrorCode::NotFound
+        );
+        assert_eq!(
+            classify_notify_error(&notify::ErrorKind::MaxFilesWatch),
+            FsErrorCode::Busy
+        );
+        assert_eq!(
+            classify_notify_error(&notify::ErrorKind::Io(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "permission denied",
+            ))),
+            FsErrorCode::PermissionDenied
+        );
+        assert_eq!(
+            classify_notify_error(&notify::ErrorKind::Io(io::Error::new(
+                io::ErrorKind::NotFound,
+                "not found",
+            ))),
+            FsErrorCode::NotFound
+        );
+        assert_eq!(
+            classify_notify_error(&notify::ErrorKind::Io(io::Error::new(
+                io::ErrorKind::ResourceBusy,
+                "busy",
+            ))),
+            FsErrorCode::Busy
+        );
+        assert_eq!(
+            classify_notify_error(&notify::ErrorKind::WatchNotFound),
+            FsErrorCode::Unknown
+        );
+        assert_eq!(
+            classify_notify_error(&notify::ErrorKind::InvalidConfig(Config::default())),
+            FsErrorCode::Unknown
+        );
+        assert_eq!(
+            classify_notify_error(&notify::ErrorKind::Generic("unexpected".to_owned())),
+            FsErrorCode::Unknown
+        );
+    }
+
+    #[test]
+    fn notify_error_to_fs_error_attaches_url_and_cause() {
+        let url = Url::parse("file:///workspace/watched").unwrap();
+        let notify_err = notify::Error::new(notify::ErrorKind::MaxFilesWatch);
+        let expected_msg = notify_err.to_string();
+
+        let fs_err = notify_error_to_fs_error(notify_err, &url);
+        assert_eq!(fs_err.code, FsErrorCode::Busy);
+        assert_eq!(fs_err.url(), Some(&url));
+        assert_eq!(fs_err.message, expected_msg);
+        assert!(fs_err.cause().is_some());
+        assert!(fs_err.source().is_some());
+        assert!(fs_err.to_string().contains(url.as_str()));
+    }
+
+    #[test]
+    fn watch_path_missing_target_returns_not_found_with_url_and_cause() {
+        let missing = std::env::temp_dir()
+            .join(format!("cordis-missing-watch-{}", std::process::id()))
+            .join("nonexistent.txt");
+        let url = Url::from_file_path(&missing).unwrap();
+        let watcher = Arc::new(Watcher::new(url.clone(), WatchOptions::default()));
+
+        let err = match watch_path(watcher, missing) {
+            Ok(disposer) => {
+                disposer();
+                panic!("expected watching a nonexistent path to fail");
+            }
+            Err(err) => err,
+        };
+        assert_eq!(err.code, FsErrorCode::NotFound);
+        assert_eq!(err.url(), Some(&url));
+        assert!(err.cause().is_some());
+        assert!(err.to_string().contains(url.as_str()));
+    }
 }

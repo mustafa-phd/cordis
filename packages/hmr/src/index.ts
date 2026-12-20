@@ -52,9 +52,11 @@ declare module 'cordis' {
 // A specifier that is a URL, e.g. `file:` or `data:`.
 const scheme = /^[a-z][a-z\d+.-]*:/i
 
+// Maximum number of stale components imported concurrently in stage 1.
+const importConcurrency = 8
+
 // Native addons (.node, .so, .dylib, .dll) are forbidden; plugins must run inside WASM sandboxes.
 const nativeAddonExt = /\.(?:node|so|dylib|dll)$/i
-
 function isNativeAddon(url: string) {
   return url.startsWith('file:') && nativeAddonExt.test(url)
 }
@@ -148,8 +150,6 @@ interface ImportAttempt {
   error?: unknown
   /** why the component cannot be replaced in place, if it cannot */
   skip?: Hmr.SkipReason
-  /** the modules that were not cached before this import, other than evicted modules */
-  loaded: string[]
 }
 
 /** A set of stale components that commit, abort or are skipped together. */
@@ -563,16 +563,17 @@ class Hmr extends Service {
    *   request;
    * - otherwise, the component is skipped as `AmbiguousImport`.
    */
-  private _locate(url: string, removed: Resolution[], evicted: Set<string>) {
-    const sources = removed.filter((resolution) => {
-      return resolution.url === url && !evicted.has(resolution.parentURL) && isRequest(resolution)
-    })
-    if (!sources.length) return { url }
-    const targets = new Set(sources.map((source) => resolveRequest(this._loader, source)))
+  private _locate(url: string, removedByUrl: Map<string, Resolution[]>) {
+    const sources = removedByUrl.get(url)
+    if (!sources?.length) return { url }
+    const targets = new Set<string>()
+    for (const source of sources) {
+      targets.add(resolveRequest(this._loader, source))
+    }
     if (targets.size > 1) {
       throw new SkipError(Hmr.SkipReason.AmbiguousImport)
     }
-    return { url: [...targets][0], source: sources[0] }
+    return { url: targets.values().next().value!, source: sources[0] }
   }
 
   /**
@@ -766,54 +767,69 @@ class Hmr extends Service {
     // - no cache entry is restored before every component has been imported, so
     //   that no new module links against an evicted one.
     const retained = caches.urls()
-    const attempts: ImportAttempt[] = []
-    for (const stale of staleComponents) {
-      const before = caches.urls()
-      const attempt: ImportAttempt = { stale, imported: [], loaded: [], failed: false }
-      // The new module is recorded before it is imported, so that the new
-      // module graph is taken from it also when the import fails.
-      const load = async (url: string) => {
-        const { url: target, source } = this._locate(url, removed, evicted)
-        attempt.imported.push(target)
-        // through the request, which records it in the resolve cache again
-        return unwrapExports(
-          await (source
-            ? this._loader.import(source.specifier, source.parentURL, source.attributes)
-            : this._loader.import(url, import.meta.url, {})),
-        )
-      }
-      try {
-        // Import the other entries of the component too, so that their failures
-        // abort its unit as well. A module that another entry imports is
-        // imported through it, also when it has moved.
-        const others: unknown[] = []
-        for (const url of stale.entries) {
-          if (url !== stale.url) others.push(await load(url))
+    const removedByUrl = new Map<string, Resolution[]>()
+    for (const resolution of removed) {
+      if (evicted.has(resolution.parentURL) || !isRequest(resolution)) continue
+      let list = removedByUrl.get(resolution.url)
+      if (!list) removedByUrl.set(resolution.url, (list = []))
+      list.push(resolution)
+    }
+    const attempts = new Array<ImportAttempt>(staleComponents.length)
+    let nextIndex = 0
+    const workerCount = Math.min(importConcurrency, staleComponents.length)
+    await Promise.all(
+      Array.from({ length: workerCount }, async () => {
+        while (nextIndex < staleComponents.length) {
+          const index = nextIndex++
+          const stale = staleComponents[index]
+          const attempt: ImportAttempt = { stale, imported: [], failed: false }
+          // The new module is recorded before it is imported, so that the new
+          // module graph is taken from it also when the import fails.
+          const load = async (url: string) => {
+            const { url: target, source } = this._locate(url, removedByUrl)
+            attempt.imported.push(target)
+            // through the request, which records it in the resolve cache again
+            return unwrapExports(
+              await (source
+                ? this._loader.import(source.specifier, source.parentURL, source.attributes)
+                : this._loader.import(url, import.meta.url, {})),
+            )
+          }
+          try {
+            // Import the other entries of the component too, so that their failures
+            // abort its unit as well. A module that another entry imports is
+            // imported through it, also when it has moved.
+            const others: unknown[] = []
+            for (const url of stale.entries) {
+              if (url !== stale.url) others.push(await load(url))
+            }
+            const exports = await load(stale.url)
+            if (!this.ctx[Context.components].resolve(exports)) {
+              throw new Error(
+                `invalid component at ${this._relative(stale.url)}, ` +
+                  `expect function or object with an "apply" method, received ${typeof exports}`,
+              )
+            }
+            if (others.some((other) => other !== exports)) {
+              throw new SkipError(Hmr.SkipReason.AmbiguousExport)
+            }
+            attempt.replacement = exports
+          } catch (error) {
+            if (error instanceof SkipError) {
+              attempt.skip = error.reason
+            } else {
+              handleError(this.ctx, error)
+              attempt.failed = true
+              attempt.error = error
+            }
+          }
+          attempts[index] = attempt
         }
-        const exports = await load(stale.url)
-        if (!this.ctx[Context.components].resolve(exports)) {
-          throw new Error(
-            `invalid component at ${this._relative(stale.url)}, ` +
-              `expect function or object with an "apply" method, received ${typeof exports}`,
-          )
-        }
-        if (others.some((other) => other !== exports)) {
-          throw new SkipError(Hmr.SkipReason.AmbiguousExport)
-        }
-        attempt.replacement = exports
-      } catch (error) {
-        if (error instanceof SkipError) {
-          attempt.skip = error.reason
-        } else {
-          handleError(this.ctx, error)
-          attempt.failed = true
-          attempt.error = error
-        }
-      }
-      for (const url of caches.urls()) {
-        if (!before.has(url) && !evicted.has(url)) attempt.loaded.push(url)
-      }
-      attempts.push(attempt)
+      }),
+    )
+    const loaded: string[] = []
+    for (const url of caches.urls()) {
+      if (!retained.has(url) && !evicted.has(url)) loaded.push(url)
     }
 
     // The new module graph is read once, before any cache entry is restored.
@@ -855,7 +871,7 @@ class Hmr extends Service {
     //   unit that imported it shares its instance with later imports.
     // A job of it that failed is removed by the sweep of the next transaction.
     const restored = new Set(kept.flatMap((unit) => [...unit.modules]))
-    for (const url of attempts.flatMap((attempt) => attempt.loaded)) {
+    for (const url of loaded) {
       const reached = await closure([url], newEdges, (url) => retained.has(url))
       if ([...reached].some((url) => restored.has(url))) caches.evict([url])
     }

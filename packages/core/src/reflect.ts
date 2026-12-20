@@ -1,7 +1,7 @@
 import { defineProperty, Dict, isNullable } from 'cosmokit'
 import { Context } from './context.ts'
 import { EventEmitter } from './events.ts'
-import { getTraceable, symbols, withProps } from './utils.ts'
+import { getTraceable, isObject, symbols, withProps } from './utils.ts'
 import type { Disposable, Fiber } from './fiber.ts'
 
 declare module './context.ts' {
@@ -189,11 +189,19 @@ export class ServiceRegistry {
         }
         return Reflect.get(target, prop, ctx)
       }
-      if (isSpecialProperty(prop)) {
-        return Reflect.get(target, prop, ctx)
+      if (target.constructor === Context) {
+        const value = (target as any)[prop]
+        if (typeof value === 'function' && !value[symbols.tracker]) return value
+        if (value !== undefined || prop in target) {
+          return isSpecialProperty(prop) ? value : getTraceable(ctx, value)
+        }
+      } else if (prop in target) {
+        const value = Reflect.get(target, prop, ctx)
+        if (typeof value === 'function' && !value[symbols.tracker]) return value
+        return isSpecialProperty(prop) ? value : getTraceable(ctx, value)
       }
-      if (Reflect.has(target, prop)) {
-        return getTraceable(ctx, Reflect.get(target, prop, ctx))
+      if (isSpecialProperty(prop)) {
+        return undefined
       }
 
       const services = target[symbols.services]
@@ -305,7 +313,6 @@ export class ServiceRegistry {
 
     this.mixin(symbols.services, ['get', 'set', 'provide'])
     this.mixin('fiber', ['runtime', 'effect'])
-    this.mixin(symbols.components, ['inject', 'use', 'plugin'])
   }
 
   /**
@@ -534,14 +541,46 @@ export class ServiceRegistry {
           return ctx[source]
         }
         for (const [key, value] of entries) {
+          const boundCache = new WeakMap<object, { fn: Function; bound: Function }>()
+          const receiverCache = new WeakMap<
+            object,
+            WeakMap<object, { mixin: object; fn: Function; bound: Function }>
+          >()
           yield this.accessor(value, {
             get(receiver) {
               const service = getTarget(this)
               if (isNullable(service)) return service
-              const mixin = receiver ? withProps(receiver, service) : service
+              if (!receiver) {
+                const value = Reflect.get(service, key, service)
+                if (typeof value !== 'function') return value
+                if (!isObject(service)) return value.bind(service)
+                let cached = boundCache.get(service)
+                if (!cached || cached.fn !== value) {
+                  cached = { fn: value, bound: value.bind(service) }
+                  boundCache.set(service, cached)
+                }
+                return cached.bound
+              }
+              if (!isObject(receiver) || !isObject(service)) {
+                const mixin = withProps(receiver, service)
+                const value = Reflect.get(service, key, mixin)
+                if (typeof value !== 'function') return value
+                return value.bind(mixin)
+              }
+              let byService = receiverCache.get(receiver)
+              let cached = byService?.get(service)
+              const mixin = cached?.mixin ?? withProps(receiver, service)
               const value = Reflect.get(service, key, mixin)
               if (typeof value !== 'function') return value
-              return value.bind(mixin)
+              if (!cached || cached.fn !== value) {
+                cached = { mixin, fn: value, bound: value.bind(mixin) }
+                if (!byService) {
+                  byService = new WeakMap()
+                  receiverCache.set(receiver, byService)
+                }
+                byService.set(service, cached)
+              }
+              return cached.bound
             },
             set(value, receiver) {
               const service = getTarget(this)

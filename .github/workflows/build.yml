@@ -71,6 +71,15 @@ jobs:
           name: wasm-artifacts
           path: wasm
           retention-days: 1
+      - name: Upload workspace lib artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: workspace-lib-artifacts
+          path: |
+            packages/*/lib
+            packages/fs/*/lib
+            packages/server/*/lib
+          retention-days: 1
 
   test:
     needs: build
@@ -84,6 +93,11 @@ jobs:
         with:
           name: wasm-artifacts
           path: wasm
+      - name: Download workspace lib artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: workspace-lib-artifacts
+          path: packages
       - name: Setup Yarn
         id: setup-yarn
         uses: ./.github/actions/setup-yarn

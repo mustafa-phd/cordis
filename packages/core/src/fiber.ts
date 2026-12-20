@@ -2,7 +2,7 @@ import { Awaitable, Dict, isNullable } from 'cosmokit'
 import { Context } from './context.ts'
 import { formatPendingDetails } from './diagnostics.ts'
 import { EventEmitter } from './events.ts'
-import { Component, Inject } from './component.ts'
+import { Component, ComponentRegistry, Inject } from './component.ts'
 import {
   buildStack,
   formatError,
@@ -14,7 +14,18 @@ import {
   symbols,
   ValidationError,
 } from './utils.ts'
-import { Impl } from './reflect.ts'
+import { Impl, ServiceRegistry } from './reflect.ts'
+
+const emptyStack = () => [] as string[]
+const emptyOptions: Fiber.Options = Object.freeze({})
+
+const getComponents = (ctx: Context): ComponentRegistry => {
+  return ((ctx as any)[symbols.original] ?? ctx)[symbols.components]
+}
+
+const getServices = (ctx: Context): ServiceRegistry => {
+  return ((ctx as any)[symbols.original] ?? ctx)[symbols.services]
+}
 
 declare module './context.ts' {
   export interface Context extends Pick<Fiber, 'effect'> {
@@ -306,7 +317,11 @@ export class Fiber<T = unknown> implements PromiseLike<T> {
   readonly ctx: Context
   /** Dispose this fiber (or restart the root fiber) and resolve once teardown completes. */
   readonly dispose: () => Promise<void>
-  private readonly _events: EventEmitter<Fiber.Events>
+  private _eventsStore: EventEmitter<Fiber.Events> | undefined
+
+  private get _events(): EventEmitter<Fiber.Events> {
+    return (this._eventsStore ??= new EventEmitter(this.ctx, { label: 'ctx.fiber' }))
+  }
 
   // Lifecycle
   private _disposed = false
@@ -376,15 +391,15 @@ export class Fiber<T = unknown> implements PromiseLike<T> {
      * @experimental
      * @hidden
      */
-    readonly options: Fiber.Options = {},
+    readonly options: Fiber.Options = emptyOptions,
   ) {
-    const getStack = options.getStack ?? (() => [])
+    const getStack = options.getStack ?? emptyStack
 
     if (runtime) {
+      const components = getComponents(parent)
       this._validation = { status: 'pending', raw: config }
-      this.id = parent[symbols.components]._allocateId()
+      this.id = components._allocateId()
       this.ctx = parent.extend({ fiber: this })
-      this._events = new EventEmitter(this.ctx, { label: 'ctx.fiber' })
 
       this._runner = {
         epoch: 0,
@@ -408,7 +423,10 @@ export class Fiber<T = unknown> implements PromiseLike<T> {
       this.dispose = parent.fiber.effect(() => {
         runtime.fibers.add(this)
         this._setInject(inject)
-        this._callback(() => this.ctx[symbols.components]['_events'].emit('fiber', this))
+        const componentEvents = components['_events']
+        if (componentEvents._hasHooks('fiber')) {
+          this._callback(() => componentEvents.emit('fiber', this))
+        }
         this._validateConfig()
         this._advanceInactive()
         return async () => {
@@ -419,13 +437,16 @@ export class Fiber<T = unknown> implements PromiseLike<T> {
           }
           const runtime = this.runtime!
           runtime.fibers.delete(this)
+          const services = getServices(this.ctx)
           for (const name in this._inject) {
-            this.ctx[symbols.services]._untrack(this, name)
+            services._untrack(this, name)
           }
           if (!runtime.fibers.size) {
-            this.ctx[symbols.components]._unregister(runtime)
+            components._unregister(runtime)
           }
-          this._callback(() => this.ctx[symbols.components]['_events'].emit('fiber', this))
+          if (componentEvents._hasHooks('fiber')) {
+            this._callback(() => componentEvents.emit('fiber', this))
+          }
           this._bump()
           this._callback(this.options.dispose)
           // `_load`, `_updateActive` and `_unload` log their own work errors
@@ -440,7 +461,6 @@ export class Fiber<T = unknown> implements PromiseLike<T> {
       this._validation = { status: 'fulfilled', raw: config, value: config }
       this.id = 0
       this.ctx = parent
-      this._events = new EventEmitter(this.ctx, { label: 'ctx.fiber' })
       this._state = FiberState.ACTIVE
       this._committed = this._staged
       this._runner = {
@@ -601,7 +621,7 @@ export class Fiber<T = unknown> implements PromiseLike<T> {
       if (settled.state === FiberState.FAILED) {
         reason = settled.reason
       } else if (settled.state === FiberState.PENDING) {
-        const diagnostic = this.ctx[symbols.components].getPendingDiagnostic(this)
+        const diagnostic = getComponents(this.ctx).getPendingDiagnostic(this)
         reason = new FiberError('PENDING', undefined, settled.missing, {
           component: diagnostic?.name ?? this.name,
           suggestions: diagnostic?.suggestions,
@@ -676,7 +696,7 @@ export class Fiber<T = unknown> implements PromiseLike<T> {
       this.runtime = runtime
     }
     this._setInject(inject)
-    this._callback(() => this.ctx[symbols.components]['_events'].emit('replace', this))
+    this._callback(() => getComponents(this.ctx)['_events'].emit('replace', this))
     this._validation = { status: 'pending', raw: this.config }
     this._validateConfig()
     for (const update of this._pendingUpdates) {
@@ -742,15 +762,19 @@ export class Fiber<T = unknown> implements PromiseLike<T> {
     this._state = callback() ?? this._getState()
     if (oldState === this._state) return
     // a listener cannot interrupt the transition that published the state
-    this._callback(() => this.ctx[symbols.components]['_events'].emit('status', this, oldState))
+    const componentEvents = getComponents(this.ctx)['_events']
+    if (componentEvents._hasHooks('status')) {
+      this._callback(() => componentEvents.emit('status', this, oldState))
+    }
 
     if (wasReady === this.isReady) return
     const provisions: Impl[] = []
     for (const name in this._provisions) {
       provisions.push(...this._provisions[name])
     }
+    const store = getServices(this.ctx).store
     for (const impl of provisions) {
-      if (this.ctx[symbols.services].store[impl.isolate] !== impl) continue
+      if (store[impl.isolate] !== impl) continue
       this.ctx.isolate(impl.name, impl.isolate)[symbols.services].notify([impl.name])
     }
   }
@@ -869,9 +893,13 @@ export class Fiber<T = unknown> implements PromiseLike<T> {
     try {
       // the default tail restarts the execution, which is then unloaded after the chain
       task = Promise.resolve(
-        this._events.cascade(this, 'update', result.value, () => {
-          if (this._runner.epoch === epoch) this._bump()
-        }),
+        this._eventsStore
+          ? this._eventsStore.cascade(this, 'update', result.value, () => {
+              if (this._runner.epoch === epoch) this._bump()
+            })
+          : this._runner.epoch === epoch
+            ? this._bump()
+            : undefined,
       )
     } catch (error) {
       task = Promise.reject(error)
@@ -918,12 +946,18 @@ export class Fiber<T = unknown> implements PromiseLike<T> {
     return true
   }
 
-  private async _validateConfig() {
+  private _validateConfig() {
     const validation = this._validation
-    const result = await this._validate(validation.raw)
-    if (this._disposed || this._validation !== validation) return
-    this._validation = result
-    if (!this._pendingUpdates.length) this._configWaker?.resolve()
+    if (!this.runtime || (!this.runtime.Config && !this.options.config)) {
+      this._validation = { status: 'fulfilled', raw: validation.raw, value: validation.raw }
+      if (!this._pendingUpdates.length) this._configWaker?.resolve()
+      return
+    }
+    this._validate(validation.raw).then((result) => {
+      if (this._disposed || this._validation !== validation) return
+      this._validation = result
+      if (!this._pendingUpdates.length) this._configWaker?.resolve()
+    })
   }
 
   private async _validateUpdate(update: Update) {
@@ -980,7 +1014,7 @@ export class Fiber<T = unknown> implements PromiseLike<T> {
   private _setInject(inject: Dict<any>) {
     const prevInject = this._inject
     this._inject = inject
-    const services = this.ctx[symbols.services]
+    const services = getServices(this.ctx)
     for (const name in prevInject) {
       if (!(name in inject)) services._untrack(this, name)
     }
@@ -1018,12 +1052,12 @@ export class Fiber<T = unknown> implements PromiseLike<T> {
   }
 
   private _resolveImpl(name: string) {
-    const impl = this.ctx[symbols.services]['_getImpl'](name, true)
+    const impl = getServices(this.ctx)['_getImpl'](name, true, this.ctx)
     if (!impl) return
     try {
       if (impl.check && !impl.check.call(getTraceable(this.ctx, impl.value))) return
     } catch (error) {
-      impl.ctx[symbols.components]._reportError(impl.ctx.fiber, error)
+      getComponents(impl.ctx)._reportError(impl.ctx.fiber, error)
       return
     }
     return impl
@@ -1351,6 +1385,6 @@ export class Fiber<T = unknown> implements PromiseLike<T> {
   }
 
   private _reportError(error: unknown) {
-    this.ctx[symbols.components]._reportError(this, error)
+    getComponents(this.ctx)._reportError(this, error)
   }
 }

@@ -1,5 +1,5 @@
 use crate::context::Context;
-use crate::error::CoreError;
+use crate::error::{AggregateError, CoreError};
 use crate::events::{EventEmitter, EventEmitterInner, EventKey, EventOptions};
 use crate::fiber::{Disposable, EffectOutput, Fiber, FiberOptions, FiberState};
 use crate::service::Service;
@@ -468,13 +468,24 @@ impl ComponentRegistry {
             .on::<ErrorEvent, F>(listener, EventOptions::default())
     }
 
-    /// Reports an unthrowable error in `fiber` to `error` listeners, dropping any errors from listeners.
+    /// Reports an unthrowable error in `fiber` to `error` listeners, writing a
+    /// formatted diagnostic to `stderr` when zero active listeners handle the
+    /// event or when an `error` listener fails.
     pub(crate) fn report_error(&self, fiber: &Fiber, error: CoreError) {
         let report = FiberErrorReport {
             fiber: fiber.clone(),
-            error,
+            error: error.clone(),
         };
-        let _ = self.events().emit::<ErrorEvent>(&report);
+        let (matched, result) = self.events().emit_with_count::<ErrorEvent>(&report);
+        match result {
+            Ok(()) if matched == 0 => {
+                write_stderr_diagnostic(&format_unhandled_error(fiber, &error));
+            }
+            Ok(()) => {}
+            Err(listener_err) => {
+                write_stderr_diagnostic(&format_listener_error(fiber, &error, &listener_err));
+            }
+        }
     }
 
     /// Returns the runtime record for `component` (following replacement aliases), if registered.
@@ -597,3 +608,33 @@ impl ComponentRegistry {
         fibers
     }
 }
+
+fn format_unhandled_error(fiber: &Fiber, error: &CoreError) -> String {
+    format!(
+        "[cordis] unhandled fiber error in {} (fiber #{}): {error}",
+        fiber.name(),
+        fiber.id(),
+    )
+}
+
+fn format_listener_error(
+    fiber: &Fiber,
+    error: &CoreError,
+    listener_err: &AggregateError,
+) -> String {
+    format!(
+        "[cordis] error listener failed for {} (fiber #{}): {error} (listener errors: {})",
+        fiber.name(),
+        fiber.id(),
+        listener_err.errors.join("; "),
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn write_stderr_diagnostic(message: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "{message}");
+}
+
+#[cfg(target_arch = "wasm32")]
+fn write_stderr_diagnostic(_message: &str) {}

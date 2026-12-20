@@ -18,6 +18,7 @@ pub enum WasmHostError {
     Postcard(postcard::Error),
     /// Wasmtime engine, compilation, linking, or execution failure (including traps,
     /// fuel exhaustion, epoch interruption, and `StoreLimits` violations).
+    #[cfg(not(target_arch = "wasm32"))]
     Wasmtime(wasmtime::Error),
     /// Guest plugin returned an application-level error string over WIT.
     GuestError(String),
@@ -45,6 +46,7 @@ impl fmt::Display for WasmHostError {
                 )
             }
             Self::Postcard(err) => write!(f, "postcard codec error: {err}"),
+            #[cfg(not(target_arch = "wasm32"))]
             Self::Wasmtime(err) => write!(f, "wasmtime runtime error: {err}"),
             Self::GuestError(msg) => write!(f, "wasm guest error: {msg}"),
             Self::CapabilityDenied(msg) => write!(f, "capability denied: {msg}"),
@@ -70,6 +72,7 @@ impl From<postcard::Error> for WasmHostError {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl From<wasmtime::Error> for WasmHostError {
     fn from(err: wasmtime::Error) -> Self {
         Self::Wasmtime(err)
