@@ -135,7 +135,6 @@ For full runnable starter projects in this repository, see:
 ## Next Steps
 
 - [Rust Quickstart](./rust-quickstart.md): build and run a native `cordis-server` HTTP server, `cordis-cli-cordis`, and a Wasmtime plugin without Node.js.
-- [Migrating from TypeScript to Rust](./migration/typescript-to-rust.md): side-by-side mapping of `@cordisjs/*` packages and APIs to native Rust crates.
 - [Effects](./essentials/effects.md): learn how `ctx.effect()` handles synchronous, asynchronous, and generator teardowns.
 - [HTTP Server](./essentials/http-server.md): build HTTP and WebSocket routes with `@cordisjs/server` and `examples/http-api`.
 - [CLI Reference](./essentials/cli.md): exact usage for `npx cordis ./cordis.yml` and `@cordisjs/cli-cordis` (`run --watch --inspect --log-level --daemon`).
