@@ -440,14 +440,7 @@ async fn timeout_and_abort_signal() {
         )
         .await
         .unwrap_err();
-    assert!(
-        matches!(
-            err.code(),
-            Some(HttpErrorCode::NetworkError | HttpErrorCode::Timeout) | None
-        ),
-        "unexpected error code: {:?}",
-        err.code()
-    );
+    assert_eq!(err.code(), Some(HttpErrorCode::Aborted));
 
     // Mid-flight abort
     let controller2 = AbortController::new();
@@ -460,14 +453,7 @@ async fn timeout_and_abort_signal() {
         .get(&slow_url, RequestConfig::default().signal(signal2))
         .await
         .unwrap_err();
-    assert!(
-        matches!(
-            err2.code(),
-            Some(HttpErrorCode::NetworkError | HttpErrorCode::Timeout) | None
-        ),
-        "unexpected error code: {:?}",
-        err2.code()
-    );
+    assert_eq!(err2.code(), Some(HttpErrorCode::Aborted));
 
     server.abort();
 }
@@ -512,7 +498,7 @@ async fn redirect_follow_manual_and_error() {
         ..RequestConfig::default()
     };
     let err = http.get(&start_url, err_cfg).await.unwrap_err();
-    assert_eq!(err.code(), Some(HttpErrorCode::NetworkError));
+    assert_eq!(err.code(), Some(HttpErrorCode::RedirectError));
 
     server.abort();
 }
@@ -1066,6 +1052,7 @@ fn config_validation_and_postcard_round_trips() {
         url: Some("https://api.example.com/v1".into()),
         status: Some(503),
         timeout: None,
+        cause: Some("upstream overloaded".into()),
     };
     let em_bytes = to_postcard_bytes(&err_meta).unwrap();
     let em_back: HttpErrorMeta = from_postcard_bytes(&em_bytes).unwrap();
@@ -1285,4 +1272,301 @@ async fn file_url_streams_incrementally_without_buffering_whole_file() {
         .unwrap();
     assert_eq!(&c2[..], b"file-chunk-2");
     assert!(body.next().await.is_none());
+}
+
+#[tokio::test]
+async fn deterministic_config_decode_and_redirect_errors_perform_zero_retries() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let server_hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&server_hits);
+    let (base, server) = spawn_http_server(move |_, path, _, _| {
+        let hits = Arc::clone(&hits_clone);
+        async move {
+            hits.fetch_add(1, Ordering::SeqCst);
+            if path == "/redirect-creds" {
+                return (
+                    302,
+                    vec![(
+                        "Location".into(),
+                        "http://redir_user:redir_pass@example.com:8080/next".into(),
+                    )],
+                    Vec::new(),
+                );
+            }
+            if path == "/redirect-invalid" {
+                return (
+                    302,
+                    vec![(
+                        "Location".into(),
+                        "http://bad_user:bad_pass@bad host:99999/next".into(),
+                    )],
+                    Vec::new(),
+                );
+            }
+            (
+                200,
+                vec![("Content-Type".into(), "application/json".into())],
+                b"{not-valid-json".to_vec(),
+            )
+        }
+    })
+    .await;
+
+    let ctx = Context::new();
+    let http = Http::register(&ctx, HttpConfig::default()).unwrap();
+    let retry_cfg = RetryConfig {
+        max_retries: Some(3),
+        delay: Some(10),
+        backoff_factor: Some(1.0),
+        max_delay: Some(50),
+        status_codes: None,
+        methods: None,
+    };
+
+    // Count `http/fetch` invocations to verify 0 retries at the transport boundary.
+    let fetch_attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_clone = Arc::clone(&fetch_attempts);
+    let _hook = ctx
+        .events()
+        .on_cascade_async::<HttpFetchEvent, _>(
+            move |_payload, next| {
+                let attempts = Arc::clone(&attempts_clone);
+                Box::pin(async move {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    next().await
+                })
+            },
+            cordis_core::EventOptions::default(),
+        )
+        .unwrap();
+
+    // 1. Invalid HTTP proxy descriptor -> ConfigError, 1 attempt (0 retries)
+    let _bad_http_proxy = http
+        .proxy(&["badhttp"], |_| ProxyDescriptor::Http {
+            url: "not a valid proxy url".to_owned(),
+        })
+        .unwrap();
+    fetch_attempts.store(0, Ordering::SeqCst);
+    let err = http
+        .request(
+            &format!("{base}/ok"),
+            RequestConfig::default()
+                .proxy_agent("badhttp://127.0.0.1:8080")
+                .retry(retry_cfg.clone()),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some(HttpErrorCode::ConfigError));
+    assert_eq!(fetch_attempts.load(Ordering::SeqCst), 1);
+
+    // 2. Unsupported custom proxy descriptor -> ConfigError, 1 attempt (0 retries)
+    let _custom_proxy = http
+        .proxy(&["ftpproxy"], |_| ProxyDescriptor::Custom {
+            kind: "ftp".to_owned(),
+            fields: Default::default(),
+        })
+        .unwrap();
+    fetch_attempts.store(0, Ordering::SeqCst);
+    let err = http
+        .request(
+            &format!("{base}/ok"),
+            RequestConfig::default()
+                .proxy_agent("ftpproxy://127.0.0.1:2121")
+                .retry(retry_cfg.clone()),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some(HttpErrorCode::ConfigError));
+    assert_eq!(fetch_attempts.load(Ordering::SeqCst), 1);
+
+    // 3. Invalid HTTP method -> ConfigError, 1 attempt (0 retries)
+    fetch_attempts.store(0, Ordering::SeqCst);
+    let err = http
+        .request(
+            &format!("{base}/ok"),
+            RequestConfig::default()
+                .method("BAD METHOD")
+                .retry(retry_cfg.clone()),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some(HttpErrorCode::ConfigError));
+    assert_eq!(fetch_attempts.load(Ordering::SeqCst), 1);
+
+    // 4. RedirectMode::Error -> RedirectError, 1 attempt (0 retries), credentials redacted
+    fetch_attempts.store(0, Ordering::SeqCst);
+    server_hits.store(0, Ordering::SeqCst);
+    let mut redir_err_cfg = RequestConfig::default().retry(retry_cfg.clone());
+    redir_err_cfg.redirect = RedirectMode::Error;
+    let err = http
+        .request(&format!("{base}/redirect-creds"), redir_err_cfg)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some(HttpErrorCode::RedirectError));
+    assert_eq!(fetch_attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(server_hits.load(Ordering::SeqCst), 1);
+    assert!(!err.to_string().contains("redir_user"));
+    assert!(!err.to_string().contains("redir_pass"));
+    assert!(err.to_string().contains("http://example.com:8080/next"));
+
+    // 5. Invalid Location header in RedirectMode::Follow -> RedirectError, 1 attempt (0 retries), credentials redacted
+    fetch_attempts.store(0, Ordering::SeqCst);
+    server_hits.store(0, Ordering::SeqCst);
+    let err = http
+        .request(
+            &format!("{base}/redirect-invalid"),
+            RequestConfig::default().retry(retry_cfg.clone()),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some(HttpErrorCode::RedirectError));
+    assert_eq!(fetch_attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(server_hits.load(Ordering::SeqCst), 1);
+    assert!(!err.to_string().contains("bad_user"));
+    assert!(!err.to_string().contains("bad_pass"));
+    assert!(err.to_string().contains("http://bad host:99999/next"));
+
+    // 6. JSON decode failure -> DecodeError, 1 attempt (0 retries)
+    fetch_attempts.store(0, Ordering::SeqCst);
+    server_hits.store(0, Ordering::SeqCst);
+    let err = http
+        .get(
+            &format!("{base}/bad-json"),
+            RequestConfig::default()
+                .response_type(ResponseType::Json)
+                .retry(retry_cfg.clone()),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some(HttpErrorCode::DecodeError));
+    assert_eq!(fetch_attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(server_hits.load(Ordering::SeqCst), 1);
+    assert!(err.meta().cause.is_some());
+
+    // 7. Unknown custom responseType -> ConfigError, 1 attempt (0 retries)
+    fetch_attempts.store(0, Ordering::SeqCst);
+    server_hits.store(0, Ordering::SeqCst);
+    let err = http
+        .get(
+            &format!("{base}/bad-json"),
+            RequestConfig::default()
+                .response_type(ResponseType::Custom("unknown_decoder".into()))
+                .retry(retry_cfg),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some(HttpErrorCode::ConfigError));
+    assert_eq!(fetch_attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(server_hits.load(Ordering::SeqCst), 1);
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn credential_redaction_in_proxy_errors_and_response_urls() {
+    let (base, server) = spawn_http_server(|_, path, _, _| async move {
+        if path == "/empty" {
+            return (204, vec![], Vec::new());
+        }
+        (
+            200,
+            vec![("Content-Type".into(), "text/plain".into())],
+            b"ok".to_vec(),
+        )
+    })
+    .await;
+
+    let ctx = Context::new();
+    let http = Http::register(&ctx, HttpConfig::default()).unwrap();
+
+    // 1. Malformed proxyAgent URL -> ConfigError with credentials stripped
+    let err = http
+        .request(
+            &format!("{base}/ok"),
+            RequestConfig::default().proxy_agent("http://proxy_u:proxy_p@bad host:99999"),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some(HttpErrorCode::ConfigError));
+    assert!(!err.to_string().contains("proxy_u"));
+    assert!(!err.to_string().contains("proxy_p"));
+    assert!(err.to_string().contains("http://bad host:99999"));
+
+    // 2. Unregistered proxy scheme with credentials -> ConfigError with credentials stripped
+    let err = http
+        .request(
+            &format!("{base}/ok"),
+            RequestConfig::default().proxy_agent("unknown://proxy_u:proxy_p@127.0.0.1:8080"),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some(HttpErrorCode::ConfigError));
+    assert!(!err.to_string().contains("proxy_u"));
+    assert!(!err.to_string().contains("proxy_p"));
+    assert!(err.to_string().contains("unknown://127.0.0.1:8080"));
+
+    // 3. Direct request HttpResponse.url must strip embedded URL credentials
+    let direct_url_with_creds = base.replace("http://", "http://alice:direct_secret@") + "/ok";
+    let resp = http
+        .request(&direct_url_with_creds, RequestConfig::default())
+        .await
+        .unwrap();
+    assert_eq!(resp.status, 200);
+    assert!(!resp.url.contains("alice"));
+    assert!(!resp.url.contains("direct_secret"));
+    assert_eq!(resp.url, format!("{base}/ok"));
+
+    // 4. HTTP forward-proxy HttpResponse.url (both body and empty 204 responses) must strip credentials
+    let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let proxy_task = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for _ in 0..2 {
+            let (mut sock, _) = proxy_listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            if req.contains("/empty") {
+                sock.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                    .await
+                    .unwrap();
+            } else {
+                sock.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                )
+                .await
+                .unwrap();
+            }
+        }
+    });
+
+    let proxy_url = format!("http://puser:ppass@127.0.0.1:{}", proxy_addr.port());
+    let fwd_body_resp = http
+        .request(
+            "http://bob:fwd_secret@example.test/data",
+            RequestConfig::default().proxy_agent(proxy_url.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fwd_body_resp.status, 200);
+    assert!(!fwd_body_resp.url.contains("bob"));
+    assert!(!fwd_body_resp.url.contains("fwd_secret"));
+    assert_eq!(fwd_body_resp.url, "http://example.test/data");
+    assert_eq!(fwd_body_resp.text().await.unwrap(), "ok");
+
+    let fwd_empty_resp = http
+        .request(
+            "http://bob:fwd_secret@example.test/empty",
+            RequestConfig::default().proxy_agent(proxy_url),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fwd_empty_resp.status, 204);
+    assert!(!fwd_empty_resp.url.contains("bob"));
+    assert!(!fwd_empty_resp.url.contains("fwd_secret"));
+    assert_eq!(fwd_empty_resp.url, "http://example.test/empty");
+
+    proxy_task.await.unwrap();
+    server.abort();
 }

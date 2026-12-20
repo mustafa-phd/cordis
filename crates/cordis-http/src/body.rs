@@ -116,11 +116,12 @@ impl RequestBody {
             Self::Bytes { data, .. } => Ok((None, data.clone())),
             Self::Text(s) => Ok((None, Bytes::copy_from_slice(s.as_bytes()))),
             Self::Json(v) => {
-                let bytes = serde_json::to_vec(v)
-                    .map_err(|e| HttpError::invalid_url(format!("JSON encode failed: {e}")))?;
+                let bytes = serde_json::to_vec(v).map_err(|e| {
+                    HttpError::config_error(format!("JSON encode failed: {e}")).with_cause(e)
+                })?;
                 Ok((Some("application/json"), Bytes::from(bytes)))
             }
-            Self::Stream(_) => Err(HttpError::invalid_url(
+            Self::Stream(_) => Err(HttpError::config_error(
                 "cannot buffer a streaming RequestBody; consume via take_stream()",
             )),
         }
@@ -370,8 +371,9 @@ impl HttpResponse {
     /// Reads and parses the response body as external HTTP `application/json`.
     pub async fn json<T: DeserializeOwned>(&self) -> Result<T, HttpError> {
         let bytes = self.body.read_all().await?;
-        serde_json::from_slice(&bytes)
-            .map_err(|e| HttpError::invalid_url(format!("failed to decode JSON response: {e}")))
+        serde_json::from_slice(&bytes).map_err(|e| {
+            HttpError::decode_error(format!("failed to decode JSON response: {e}")).with_cause(e)
+        })
     }
 
     /// Consumes the response body as a raw byte stream.
@@ -421,7 +423,7 @@ impl DecodedValue {
     pub fn into_text(self) -> Result<String, HttpError> {
         match self {
             Self::Text(s) => Ok(s),
-            other => Err(HttpError::invalid_url(format!(
+            other => Err(HttpError::decode_error(format!(
                 "expected text response, got {other:?}"
             ))),
         }
@@ -431,7 +433,7 @@ impl DecodedValue {
     pub fn into_json(self) -> Result<serde_json::Value, HttpError> {
         match self {
             Self::Json(v) => Ok(v),
-            other => Err(HttpError::invalid_url(format!(
+            other => Err(HttpError::decode_error(format!(
                 "expected JSON response, got {other:?}"
             ))),
         }
@@ -441,7 +443,7 @@ impl DecodedValue {
     pub fn into_bytes(self) -> Result<Bytes, HttpError> {
         match self {
             Self::Bytes(b) => Ok(b),
-            other => Err(HttpError::invalid_url(format!(
+            other => Err(HttpError::decode_error(format!(
                 "expected bytes response, got {other:?}"
             ))),
         }
@@ -451,7 +453,7 @@ impl DecodedValue {
     pub fn into_headers(self) -> Result<HttpHeaders, HttpError> {
         match self {
             Self::Headers(h) => Ok(h),
-            other => Err(HttpError::invalid_url(format!(
+            other => Err(HttpError::decode_error(format!(
                 "expected headers response, got {other:?}"
             ))),
         }
@@ -461,7 +463,7 @@ impl DecodedValue {
     pub fn into_stream(self) -> Result<BoxByteStream, HttpError> {
         match self {
             Self::Stream(s) => Ok(s),
-            other => Err(HttpError::invalid_url(format!(
+            other => Err(HttpError::decode_error(format!(
                 "expected stream response, got {other:?}"
             ))),
         }
@@ -471,7 +473,7 @@ impl DecodedValue {
     pub fn into_event_stream(self) -> Result<EventStream, HttpError> {
         match self {
             Self::EventStream(s) => Ok(s),
-            other => Err(HttpError::invalid_url(format!(
+            other => Err(HttpError::decode_error(format!(
                 "expected event-stream response, got {other:?}"
             ))),
         }
