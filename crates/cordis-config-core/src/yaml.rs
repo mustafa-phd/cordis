@@ -147,15 +147,16 @@ pub struct ParsedDocument {
 }
 
 /// Helper to convert char index -> UTF-16 code unit offset and UTF-8 byte offset.
-struct OffsetIndex {
+#[derive(Debug, Clone)]
+pub(crate) struct OffsetIndex {
     char_to_utf16: Vec<usize>,
     char_to_byte: Vec<usize>,
 }
 
 impl OffsetIndex {
     fn new(content: &str) -> Self {
-        let mut char_to_utf16 = Vec::new();
-        let mut char_to_byte = Vec::new();
+        let mut char_to_utf16 = Vec::with_capacity(content.len() + 1);
+        let mut char_to_byte = Vec::with_capacity(content.len() + 1);
         let mut utf16 = 0usize;
         for (byte_idx, ch) in content.char_indices() {
             char_to_utf16.push(utf16);
@@ -170,11 +171,15 @@ impl OffsetIndex {
         }
     }
 
+    fn utf16_len(&self) -> usize {
+        *self.char_to_utf16.last().unwrap_or(&0)
+    }
+
     fn utf16_of_char(&self, char_idx: usize) -> usize {
         self.char_to_utf16
             .get(char_idx)
             .copied()
-            .unwrap_or_else(|| *self.char_to_utf16.last().unwrap_or(&0))
+            .unwrap_or_else(|| self.utf16_len())
     }
 
     fn byte_of_char(&self, char_idx: usize) -> usize {
@@ -182,6 +187,38 @@ impl OffsetIndex {
             .get(char_idx)
             .copied()
             .unwrap_or_else(|| *self.char_to_byte.last().unwrap_or(&0))
+    }
+
+    fn utf16_of_byte(&self, byte_idx: usize) -> usize {
+        match self.char_to_byte.binary_search(&byte_idx) {
+            Ok(char_idx) => self.char_to_utf16[char_idx],
+            Err(insert_idx) => {
+                if insert_idx >= self.char_to_utf16.len() {
+                    self.utf16_len()
+                } else {
+                    self.char_to_utf16[insert_idx.saturating_sub(1)]
+                }
+            }
+        }
+    }
+
+    fn byte_range_of_utf16(&self, range: Utf16Range) -> (usize, usize) {
+        let total = self.utf16_len();
+        let start_u = range.start.min(total);
+        let end_u = range.end.min(total);
+        let start_char = match self.char_to_utf16.binary_search(&start_u) {
+            Ok(i) => i,
+            Err(i) => i.saturating_sub(1),
+        };
+        let byte_start = self.char_to_byte[start_char];
+        if start_u >= end_u {
+            return (byte_start, byte_start);
+        }
+        let end_char = match self.char_to_utf16.binary_search(&end_u) {
+            Ok(i) => i,
+            Err(i) => i.min(self.char_to_byte.len() - 1),
+        };
+        (byte_start, self.char_to_byte[end_char])
     }
 
     fn utf16_range(&self, span: Span) -> Utf16Range {
@@ -289,8 +326,8 @@ fn normalize_scalar_range(
                 }
             }
             if let Some(end_r) = end_rel {
-                let start_utf16 = content[..start_byte + first_q].encode_utf16().count();
-                let end_utf16 = content[..start_byte + end_r].encode_utf16().count();
+                let start_utf16 = offsets.utf16_of_byte(start_byte + first_q);
+                let end_utf16 = offsets.utf16_of_byte(start_byte + end_r);
                 range = Utf16Range {
                     start: start_utf16,
                     end: end_utf16,
@@ -575,6 +612,10 @@ enum ContainerFrame {
 /// Parse YAML (or JSON as YAML 1.2) into a `ParsedDocument` with source ranges,
 /// custom `!!js` / `!!raw` tags, and unresolved alias diagnostics.
 pub fn parse_yaml(content: &str) -> ParsedDocument {
+    parse_yaml_with_offsets(content).0
+}
+
+pub(crate) fn parse_yaml_with_offsets(content: &str) -> (ParsedDocument, OffsetIndex) {
     let lines = LineCounter::new(content);
     let offsets = OffsetIndex::new(content);
     let mut errors: Vec<YamlError> = Vec::new();
@@ -811,12 +852,15 @@ pub fn parse_yaml(content: &str) -> ParsedDocument {
         _ => ConfigValue::Null,
     };
 
-    ParsedDocument {
-        root,
-        value,
-        lines,
-        errors,
-    }
+    (
+        ParsedDocument {
+            root,
+            value,
+            lines,
+            errors,
+        },
+        offsets,
+    )
 }
 
 /// Detect aliases that have no preceding anchor in document order, matching
@@ -890,6 +934,70 @@ fn eval_node(node: &YamlNode, anchors: &mut HashMap<String, ConfigValue>) -> Con
     result
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AnchorStep {
+    SeqItem(usize),
+    MapKey(usize),
+    MapValue(usize),
+}
+
+/// Safe owned index mapping anchor names to child index paths in `ParsedDocument::root`.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct AnchorIndex {
+    anchors: HashMap<String, Vec<AnchorStep>>,
+}
+
+impl AnchorIndex {
+    pub(crate) fn from_doc(doc: &ParsedDocument) -> Self {
+        let mut index = Self::default();
+        if let Some(ref root) = doc.root {
+            let mut path = Vec::new();
+            index.collect(root, &mut path);
+        }
+        index
+    }
+
+    fn collect(&mut self, node: &YamlNode, path: &mut Vec<AnchorStep>) {
+        if let Some(anchor) = node.anchor() {
+            self.anchors.insert(anchor.to_string(), path.clone());
+        }
+        match node {
+            YamlNode::Seq { items, .. } => {
+                for (i, item) in items.iter().enumerate() {
+                    path.push(AnchorStep::SeqItem(i));
+                    self.collect(item, path);
+                    path.pop();
+                }
+            }
+            YamlNode::Map { entries, .. } => {
+                for (i, (k, v)) in entries.iter().enumerate() {
+                    path.push(AnchorStep::MapKey(i));
+                    self.collect(k, path);
+                    path.pop();
+                    path.push(AnchorStep::MapValue(i));
+                    self.collect(v, path);
+                    path.pop();
+                }
+            }
+            YamlNode::Scalar { .. } | YamlNode::Alias { .. } => {}
+        }
+    }
+
+    fn get<'a>(&self, root: &'a YamlNode, name: &str) -> Option<&'a YamlNode> {
+        let steps = self.anchors.get(name)?;
+        let mut node = root;
+        for step in steps {
+            node = match (node, *step) {
+                (YamlNode::Seq { items, .. }, AnchorStep::SeqItem(i)) => items.get(i)?,
+                (YamlNode::Map { entries, .. }, AnchorStep::MapKey(i)) => &entries.get(i)?.0,
+                (YamlNode::Map { entries, .. }, AnchorStep::MapValue(i)) => &entries.get(i)?.1,
+                _ => return None,
+            };
+        }
+        Some(node)
+    }
+}
+
 fn build_anchor_map<'a>(node: &'a YamlNode, map: &mut HashMap<&'a str, &'a YamlNode>) {
     if let Some(anchor) = node.anchor() {
         map.insert(anchor, node);
@@ -910,18 +1018,37 @@ fn build_anchor_map<'a>(node: &'a YamlNode, map: &mut HashMap<&'a str, &'a YamlN
     }
 }
 
-fn resolve_alias<'a>(
-    mut node: &'a YamlNode,
-    anchors: &HashMap<&'a str, &'a YamlNode>,
-) -> &'a YamlNode {
+enum AnchorResolver<'a> {
+    Lazy {
+        root: &'a YamlNode,
+        map: Option<HashMap<&'a str, &'a YamlNode>>,
+    },
+    Indexed {
+        root: &'a YamlNode,
+        index: &'a AnchorIndex,
+    },
+}
+
+fn resolve_alias<'a>(mut node: &'a YamlNode, resolver: &mut AnchorResolver<'a>) -> &'a YamlNode {
     let mut hops = 0;
     while let YamlNode::Alias { name, .. } = node {
         if hops >= 64 {
             break;
         }
         hops += 1;
-        if let Some(target) = anchors.get(name.as_str()) {
-            node = target;
+        let target = match resolver {
+            AnchorResolver::Lazy { root, map } => {
+                let anchors = map.get_or_insert_with(|| {
+                    let mut m = HashMap::new();
+                    build_anchor_map(root, &mut m);
+                    m
+                });
+                anchors.get(name.as_str()).copied()
+            }
+            AnchorResolver::Indexed { root, index } => index.get(root, name.as_str()),
+        };
+        if let Some(t) = target {
+            node = t;
         } else {
             break;
         }
@@ -935,23 +1062,24 @@ struct WalkResult<'a> {
     complete: bool,
 }
 
-fn walk<'a>(root: &'a YamlNode, path: &[PathSegment]) -> WalkResult<'a> {
-    let mut anchors = HashMap::new();
-    build_anchor_map(root, &mut anchors);
-
+fn walk<'a>(
+    root: &'a YamlNode,
+    path: &[PathSegment],
+    mut resolver: AnchorResolver<'a>,
+) -> WalkResult<'a> {
     let mut node: &'a YamlNode = root;
     let mut anchor = Some(node.range());
     let mut complete = true;
 
     for seg in path {
-        node = resolve_alias(node, &anchors);
+        node = resolve_alias(node, &mut resolver);
         let key_str = seg.as_str_key();
         if let YamlNode::Map { entries, .. } = node {
             if key_str != "__rawValue"
                 && entries.len() == 1
                 && entries[0].0.scalar_key_string() == "__rawValue"
             {
-                node = resolve_alias(&entries[0].1, &anchors);
+                node = resolve_alias(&entries[0].1, &mut resolver);
             }
         }
         match node {
@@ -987,7 +1115,7 @@ fn walk<'a>(root: &'a YamlNode, path: &[PathSegment]) -> WalkResult<'a> {
         }
     }
 
-    node = resolve_alias(node, &anchors);
+    node = resolve_alias(node, &mut resolver);
     if matches!(node, YamlNode::Scalar { .. }) {
         anchor = Some(node.range());
     }
@@ -1002,7 +1130,24 @@ fn walk<'a>(root: &'a YamlNode, path: &[PathSegment]) -> WalkResult<'a> {
 /// Locate the UTF-16 range of `path` in `doc`, matching `seek()` in `packages/include/src/yaml.ts`.
 pub fn seek(doc: &ParsedDocument, path: &[PathSegment]) -> Option<Utf16Range> {
     let root = doc.root.as_ref()?;
-    walk(root, path).anchor
+    walk(root, path, AnchorResolver::Lazy { root, map: None }).anchor
+}
+
+pub(crate) fn seek_indexed(
+    doc: &ParsedDocument,
+    path: &[PathSegment],
+    anchors: &AnchorIndex,
+) -> Option<Utf16Range> {
+    let root = doc.root.as_ref()?;
+    walk(
+        root,
+        path,
+        AnchorResolver::Indexed {
+            root,
+            index: anchors,
+        },
+    )
+    .anchor
 }
 
 fn is_blank(ch: char) -> bool {
@@ -1032,30 +1177,82 @@ fn decode_yaml_escape(next: char) -> Option<char> {
     }
 }
 
-/// Scan the UTF-16 offsets of each non-blank UTF-16 code unit in a scalar token,
-/// matching `scanScalar()` in `packages/include/src/yaml.ts`.
-pub fn scan_scalar_utf16(content: &str, range: Utf16Range, style: YamlScalarStyle) -> Vec<usize> {
-    let units_utf16: Vec<u16> = content.encode_utf16().collect();
-    let start = range.start.min(units_utf16.len());
-    let end = range.end.min(units_utf16.len());
+fn locate_utf16_byte_slice(
+    content: &str,
+    range: Utf16Range,
+) -> Option<(&str, usize, usize, usize)> {
+    if range.start >= range.end {
+        return None;
+    }
+    let mut utf16_pos = 0usize;
+    let mut byte_start = None;
+    let mut slice_utf16_start = 0usize;
+    let mut byte_end = content.len();
+
+    for (byte_idx, ch) in content.char_indices() {
+        let next_utf16 = utf16_pos + ch.len_utf16();
+        if byte_start.is_none() && next_utf16 > range.start {
+            byte_start = Some(byte_idx);
+            slice_utf16_start = utf16_pos;
+        }
+        if next_utf16 >= range.end {
+            byte_end = byte_idx + ch.len_utf8();
+            utf16_pos = next_utf16;
+            break;
+        }
+        utf16_pos = next_utf16;
+    }
+
+    let bs = byte_start?;
+    let clamped_start = range.start.min(utf16_pos);
+    let clamped_end = range.end.min(utf16_pos);
+    if clamped_start >= clamped_end {
+        return None;
+    }
+    Some((
+        &content[bs..byte_end],
+        slice_utf16_start,
+        clamped_start,
+        clamped_end,
+    ))
+}
+
+fn scan_scalar_utf16_slice(
+    slice: &str,
+    slice_utf16_start: usize,
+    range_start: usize,
+    range_end: usize,
+    style: YamlScalarStyle,
+) -> Vec<usize> {
+    let all_units: Vec<u16> = slice.encode_utf16().collect();
+    let local_start = range_start
+        .saturating_sub(slice_utf16_start)
+        .min(all_units.len());
+    let local_end = range_end
+        .saturating_sub(slice_utf16_start)
+        .min(all_units.len());
+    let units_utf16 = &all_units[local_start..local_end];
+    let base = slice_utf16_start + local_start;
     let mut units = Vec::new();
-    let mut index = start;
-    let mut stop = end;
+    let mut index = 0usize;
+    let mut stop = units_utf16.len();
 
     match style {
         YamlScalarStyle::BlockLiteral | YamlScalarStyle::BlockFolded => {
-            if start < stop && matches!(units_utf16[start] as u8, b'|' | b'>') {
-                let nl = units_utf16[start..stop]
+            if index < stop
+                && (units_utf16[index] == b'|' as u16 || units_utf16[index] == b'>' as u16)
+            {
+                let nl = units_utf16[index..stop]
                     .iter()
                     .position(|&u| u == b'\n' as u16);
                 match nl {
-                    Some(pos) => index = start + pos,
+                    Some(pos) => index += pos,
                     None => return units,
                 }
             }
         }
         YamlScalarStyle::DoubleQuoted | YamlScalarStyle::SingleQuoted => {
-            if stop >= start + 2 {
+            if stop >= index + 2 {
                 index += 1;
                 stop -= 1;
             }
@@ -1095,7 +1292,7 @@ pub fn scan_scalar_utf16(content: &str, range: Utf16Range, style: YamlScalarStyl
                 let mut buf = [0u16; 2];
                 for u in decoded_ch.encode_utf16(&mut buf).iter().copied() {
                     if char::from_u32(u as u32).is_none_or(|c| !is_blank(c)) {
-                        units.push(index);
+                        units.push(base + index);
                     }
                 }
             }
@@ -1105,11 +1302,11 @@ pub fn scan_scalar_utf16(content: &str, range: Utf16Range, style: YamlScalarStyl
             && index + 1 < stop
             && units_utf16[index + 1] == b'\'' as u16
         {
-            units.push(index);
+            units.push(base + index);
             index += 2;
         } else {
             if ch.is_none_or(|c| !is_blank(c)) {
-                units.push(index);
+                units.push(base + index);
             }
             index += 1;
         }
@@ -1118,19 +1315,59 @@ pub fn scan_scalar_utf16(content: &str, range: Utf16Range, style: YamlScalarStyl
     units
 }
 
-/// The UTF-16 offset of the `offset`-th UTF-16 code unit of the expression `expr`
-/// written at `path`, matching `seekExpr()` in `packages/include/src/yaml.ts`.
-pub fn seek_expr(
+fn scan_scalar_utf16_with_offsets(
+    content: &str,
+    offsets: &OffsetIndex,
+    range: Utf16Range,
+    style: YamlScalarStyle,
+) -> Vec<usize> {
+    let total = offsets.utf16_len();
+    let start_u = range.start.min(total);
+    let end_u = range.end.min(total);
+    if start_u >= end_u {
+        return Vec::new();
+    }
+    let (byte_start, byte_end) = offsets.byte_range_of_utf16(Utf16Range {
+        start: start_u,
+        end: end_u,
+    });
+    let slice_utf16_start = offsets.utf16_of_byte(byte_start);
+    scan_scalar_utf16_slice(
+        &content[byte_start..byte_end],
+        slice_utf16_start,
+        start_u,
+        end_u,
+        style,
+    )
+}
+
+/// Scan the UTF-16 offsets of each non-blank UTF-16 code unit in a scalar token,
+/// matching `scanScalar()` in `packages/include/src/yaml.ts`.
+pub fn scan_scalar_utf16(content: &str, range: Utf16Range, style: YamlScalarStyle) -> Vec<usize> {
+    let Some((slice, slice_utf16_start, start_u, end_u)) = locate_utf16_byte_slice(content, range)
+    else {
+        return Vec::new();
+    };
+    scan_scalar_utf16_slice(slice, slice_utf16_start, start_u, end_u, style)
+}
+
+fn seek_expr_inner(
     content: &str,
     doc: &ParsedDocument,
     path: &[PathSegment],
     expr: &str,
     offset: usize,
+    anchors: Option<&AnchorIndex>,
+    offsets: Option<&OffsetIndex>,
 ) -> Option<usize> {
     let root = doc.root.as_ref()?;
+    let resolver = match anchors {
+        Some(index) => AnchorResolver::Indexed { root, index },
+        None => AnchorResolver::Lazy { root, map: None },
+    };
     let WalkResult {
         mut node, complete, ..
-    } = walk(root, path);
+    } = walk(root, path, resolver);
     if !complete {
         return None;
     }
@@ -1176,11 +1413,57 @@ pub fn seek_expr(
         total += 1;
     }
 
-    let units = scan_scalar_utf16(content, *range, *style);
+    let units = match offsets {
+        Some(offsets) => scan_scalar_utf16_with_offsets(content, offsets, *range, *style),
+        None => scan_scalar_utf16(content, *range, *style),
+    };
     if units.len() != total || rank >= total {
         return Some(range.start);
     }
     Some(units[rank])
+}
+
+/// The UTF-16 offset of the `offset`-th UTF-16 code unit of the expression `expr`
+/// written at `path`, matching `seekExpr()` in `packages/include/src/yaml.ts`.
+pub fn seek_expr(
+    content: &str,
+    doc: &ParsedDocument,
+    path: &[PathSegment],
+    expr: &str,
+    offset: usize,
+) -> Option<usize> {
+    seek_expr_inner(content, doc, path, expr, offset, None, None)
+}
+
+pub(crate) fn seek_expr_with_offsets(
+    content: &str,
+    doc: &ParsedDocument,
+    path: &[PathSegment],
+    expr: &str,
+    offset: usize,
+    offsets: &OffsetIndex,
+) -> Option<usize> {
+    seek_expr_inner(content, doc, path, expr, offset, None, Some(offsets))
+}
+
+pub(crate) fn seek_expr_indexed(
+    content: &str,
+    doc: &ParsedDocument,
+    path: &[PathSegment],
+    expr: &str,
+    offset: usize,
+    anchors: &AnchorIndex,
+    offsets: &OffsetIndex,
+) -> Option<usize> {
+    seek_expr_inner(
+        content,
+        doc,
+        path,
+        expr,
+        offset,
+        Some(anchors),
+        Some(offsets),
+    )
 }
 
 /// Serialize a `ConfigValue` into YAML with `!!js` and `!!raw` tags and single-quote

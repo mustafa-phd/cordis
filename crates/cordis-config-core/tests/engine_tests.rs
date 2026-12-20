@@ -2,11 +2,12 @@ use std::collections::{BTreeMap, HashMap};
 
 use cordis_config_core::{
     apply_journal, apply_patches, decode_wire, diff_group, diff_options, dump_yaml, encode_wire,
-    flatten, merge_journal, parse_yaml, plan_isolate, reconcile, route_journal, seek, seek_expr,
-    ChangeValue, ConfigEngine, ConfigValue, Conflict, DiagnosticWarning, EmbeddedKey, EntryOwner,
-    GroupAction, HostError, IsolatePlan, IsolateSnapshot, IsolateTarget, Journal, JournalRecord,
-    LoadReconcileError, ModuleHandle, OverrideIndex, ParentTarget, PatchOptions, PathSegment,
-    ProviderSnapshot, SourceLocation, SpecHostBoundary, Utf16Range, YamlError, GROUP_NAME,
+    flatten, merge_journal, parse_yaml, plan_isolate, reconcile, route_journal, scan_scalar_utf16,
+    seek, seek_expr, ChangeValue, ConfigEngine, ConfigValue, Conflict, DiagnosticWarning,
+    EmbeddedKey, EntryOwner, GroupAction, HostError, IsolatePlan, IsolateSnapshot, IsolateTarget,
+    Journal, JournalRecord, LineCounter, LoadReconcileError, ModuleHandle, OverrideIndex,
+    ParentTarget, ParsedDocument, PatchOptions, PathSegment, ProviderSnapshot, SourceLocation,
+    SpecHostBoundary, Utf16Range, YamlError, YamlNode, YamlScalarStyle, GROUP_NAME,
 };
 
 fn raw(val: ConfigValue) -> ConfigValue {
@@ -1416,4 +1417,231 @@ fn route_journal_embedded_edits_and_conditional_reindex_triggers() {
         file_res.data[1].group_members().unwrap()[0].get("disabled"),
         Some(&ConfigValue::Bool(true))
     );
+}
+
+#[test]
+fn yaml_quoted_scalars_with_multibyte_utf8_and_surrogate_pairs() {
+    let source = [
+        "prefix: \"café 中文 😀🚀\"",
+        "dq_expr: !!js \"'😀' + target_dq\"",
+        "sq_expr: !!js '''🚀'' + target_sq'",
+        "escaped: !!js \"\\\"hi\\\" + \\u0066oo\"",
+        "",
+    ]
+    .join("\n");
+
+    let utf16_of = |needle: &str| {
+        let byte_idx = source.find(needle).expect("needle should exist");
+        source[..byte_idx].encode_utf16().count()
+    };
+
+    let doc = parse_yaml(&source);
+    assert!(doc.errors.is_empty(), "errors: {:?}", doc.errors);
+
+    // Double-quoted scalar with multi-byte UTF-8 and surrogate pairs
+    let prefix_range = seek(&doc, &[PathSegment::Key("prefix".into())]).expect("prefix range");
+    let prefix_token = "\"café 中文 😀🚀\"";
+    let expected_prefix_start = utf16_of(prefix_token);
+    assert_eq!(
+        prefix_range,
+        Utf16Range {
+            start: expected_prefix_start,
+            end: expected_prefix_start + prefix_token.encode_utf16().count(),
+        }
+    );
+
+    // seek_expr inside double-quoted scalar after a surrogate pair
+    let dq_expr = "'😀' + target_dq";
+    let dq_offset = dq_expr[..dq_expr.find("target_dq").unwrap()]
+        .encode_utf16()
+        .count();
+    let dq_pos = seek_expr(
+        &source,
+        &doc,
+        &[PathSegment::Key("dq_expr".into())],
+        dq_expr,
+        dq_offset,
+    )
+    .expect("should locate target_dq");
+    assert_eq!(dq_pos, utf16_of("target_dq"));
+
+    // seek_expr inside single-quoted scalar with doubled quotes and surrogate pair
+    let sq_expr = "'🚀' + target_sq";
+    let sq_offset = sq_expr[..sq_expr.find("target_sq").unwrap()]
+        .encode_utf16()
+        .count();
+    let sq_pos = seek_expr(
+        &source,
+        &doc,
+        &[PathSegment::Key("sq_expr".into())],
+        sq_expr,
+        sq_offset,
+    )
+    .expect("should locate target_sq");
+    assert_eq!(sq_pos, utf16_of("target_sq"));
+
+    // seek_expr with double-quoted escapes including \u0066 ('f')
+    let esc_expr = "\"hi\" + foo";
+    let esc_offset = esc_expr[..esc_expr.find("foo").unwrap()]
+        .encode_utf16()
+        .count();
+    let esc_pos = seek_expr(
+        &source,
+        &doc,
+        &[PathSegment::Key("escaped".into())],
+        esc_expr,
+        esc_offset,
+    )
+    .expect("should locate escaped foo");
+    assert_eq!(esc_pos, utf16_of("\\u0066oo"));
+
+    // Edge cases for scan_scalar_utf16: clamping out-of-bounds and mid-surrogate ranges
+    let emoji_str = "😀abc";
+    assert_eq!(
+        scan_scalar_utf16(
+            emoji_str,
+            Utf16Range { start: 1, end: 4 },
+            YamlScalarStyle::Plain
+        ),
+        vec![1, 2, 3]
+    );
+    assert_eq!(
+        scan_scalar_utf16(
+            emoji_str,
+            Utf16Range { start: 2, end: 99 },
+            YamlScalarStyle::Plain
+        ),
+        vec![2, 3, 4]
+    );
+    assert!(scan_scalar_utf16(
+        emoji_str,
+        Utf16Range {
+            start: 50,
+            end: 100
+        },
+        YamlScalarStyle::Plain
+    )
+    .is_empty());
+    assert!(
+        scan_scalar_utf16("", Utf16Range { start: 0, end: 5 }, YamlScalarStyle::Plain).is_empty()
+    );
+}
+
+#[test]
+fn yaml_block_scalars_and_anchors_aliases_seek_and_cycle_guard() {
+    let source = [
+        "base: &base",
+        "  nested:",
+        "    - &item !!js |",
+        "      const a = 1;",
+        "      a + block_lit",
+        "folded: !!js >",
+        "  1 +",
+        "  block_fold",
+        "alias_map: *base",
+        "alias_item: *item",
+        "",
+    ]
+    .join("\n");
+
+    let utf16_of = |needle: &str| {
+        let byte_idx = source.find(needle).expect("needle should exist");
+        source[..byte_idx].encode_utf16().count()
+    };
+
+    let doc = parse_yaml(&source);
+    assert!(doc.errors.is_empty(), "errors: {:?}", doc.errors);
+
+    // Block literal via direct path and via both map and scalar aliases
+    let lit_expr = "const a = 1;\na + block_lit\n";
+    let lit_off = lit_expr.find("block_lit").unwrap();
+    let direct_pos = seek_expr(
+        &source,
+        &doc,
+        &[
+            PathSegment::Key("base".into()),
+            PathSegment::Key("nested".into()),
+            PathSegment::Index(0),
+        ],
+        lit_expr,
+        lit_off,
+    )
+    .expect("direct block literal");
+    assert_eq!(direct_pos, utf16_of("block_lit"));
+
+    let alias_map_pos = seek_expr(
+        &source,
+        &doc,
+        &[
+            PathSegment::Key("alias_map".into()),
+            PathSegment::Key("nested".into()),
+            PathSegment::Index(0),
+        ],
+        lit_expr,
+        lit_off,
+    )
+    .expect("aliased map block literal");
+    assert_eq!(alias_map_pos, direct_pos);
+
+    let alias_item_pos = seek_expr(
+        &source,
+        &doc,
+        &[PathSegment::Key("alias_item".into())],
+        lit_expr,
+        lit_off,
+    )
+    .expect("aliased item block literal");
+    assert_eq!(alias_item_pos, direct_pos);
+
+    // Block folded scalar
+    let fold_expr = "1 + block_fold\n";
+    let fold_off = fold_expr.find("block_fold").unwrap();
+    let fold_pos = seek_expr(
+        &source,
+        &doc,
+        &[PathSegment::Key("folded".into())],
+        fold_expr,
+        fold_off,
+    )
+    .expect("block folded");
+    assert_eq!(fold_pos, utf16_of("block_fold"));
+
+    // 64-hop alias cycle guard: a synthetic cyclic alias must terminate cleanly
+    let cyclic_doc = ParsedDocument {
+        root: Some(YamlNode::Map {
+            entries: vec![(
+                YamlNode::Scalar {
+                    value: ConfigValue::String("loop".into()),
+                    raw_text: "loop".into(),
+                    style: YamlScalarStyle::Plain,
+                    anchor: None,
+                    range: Utf16Range { start: 0, end: 4 },
+                },
+                YamlNode::Seq {
+                    items: vec![YamlNode::Alias {
+                        name: "self_cycle".into(),
+                        range: Utf16Range { start: 6, end: 17 },
+                    }],
+                    raw: false,
+                    anchor: Some("self_cycle".into()),
+                    range: Utf16Range { start: 5, end: 18 },
+                },
+            )],
+            raw: false,
+            anchor: None,
+            range: Utf16Range { start: 0, end: 18 },
+        }),
+        value: ConfigValue::Null,
+        lines: LineCounter::new(""),
+        errors: Vec::new(),
+    };
+    let cyclic_range = seek(
+        &cyclic_doc,
+        &[
+            PathSegment::Key("loop".into()),
+            PathSegment::Index(0),
+            PathSegment::Index(0),
+        ],
+    );
+    assert!(cyclic_range.is_some());
 }

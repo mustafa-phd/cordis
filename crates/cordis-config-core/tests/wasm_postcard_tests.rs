@@ -14,7 +14,7 @@ use cordis_config_core::wire::{
     HandleSeekExprRequest, ParsedYamlDocument, ReconcileRequest, ReconcileResponse,
     RouteJournalRequest, SeekExprRequest, SeekRequest,
 };
-use cordis_config_core::yaml::{ParsedDocument, Utf16Range};
+use cordis_config_core::yaml::{parse_yaml, seek, seek_expr, ParsedDocument, Utf16Range};
 use cordis_config_core::{decode_wire, encode_wire};
 
 fn obj(entries: Vec<(&str, ConfigValue)>) -> ConfigValue {
@@ -361,4 +361,193 @@ fn postcard_yaml_and_stateful_handle_roundtrip() {
     )
     .unwrap();
     assert_eq!(batch_res, vec![content.find("foo"), content.find("bar")]);
+}
+
+#[test]
+fn postcard_parsed_yaml_document_handles_utf8_surrogates_aliases_blocks_and_batch() {
+    let content = [
+        "banner: \"日本語 🚀\"",
+        "shared: &shared",
+        "  dq: !!js \"'😀' + alpha\"",
+        "  sq: !!js '''🚀'' + beta'",
+        "  block: !!js |",
+        "    const x = 1;",
+        "    x + gamma",
+        "  folded: !!js >",
+        "    2 +",
+        "    delta",
+        "copy: *shared",
+        "",
+    ]
+    .join("\n");
+
+    let doc = parse_yaml(&content);
+    assert!(doc.errors.is_empty(), "errors: {:?}", doc.errors);
+    let handle = ParsedYamlDocument::new(content.clone());
+
+    let dq_expr = "'😀' + alpha";
+    let dq_off = dq_expr[..dq_expr.find("alpha").unwrap()]
+        .encode_utf16()
+        .count();
+    let sq_expr = "'🚀' + beta";
+    let sq_off = sq_expr[..sq_expr.find("beta").unwrap()]
+        .encode_utf16()
+        .count();
+    let block_expr = "const x = 1;\nx + gamma\n";
+    let block_off = block_expr.find("gamma").unwrap();
+    let folded_expr = "2 + delta\n";
+    let folded_off = folded_expr.find("delta").unwrap();
+
+    // Seek range parity through alias
+    let alias_dq_path = vec![
+        PathSegment::Key("copy".into()),
+        PathSegment::Key("dq".into()),
+    ];
+    let handle_range: Option<Utf16Range> = decode_wire(
+        &handle
+            .seek_bytes(&encode_wire(&alias_dq_path).unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(handle_range, seek(&doc, &alias_dq_path));
+
+    // Batch seek_expr parity across direct paths, aliases, block scalars, and out-of-range offset fallback
+    let requests = vec![
+        HandleSeekExprRequest {
+            path: vec![
+                PathSegment::Key("shared".into()),
+                PathSegment::Key("dq".into()),
+            ],
+            expr: dq_expr.into(),
+            offset: dq_off,
+        },
+        HandleSeekExprRequest {
+            path: alias_dq_path,
+            expr: dq_expr.into(),
+            offset: dq_off,
+        },
+        HandleSeekExprRequest {
+            path: vec![
+                PathSegment::Key("copy".into()),
+                PathSegment::Key("sq".into()),
+            ],
+            expr: sq_expr.into(),
+            offset: sq_off,
+        },
+        HandleSeekExprRequest {
+            path: vec![
+                PathSegment::Key("copy".into()),
+                PathSegment::Key("block".into()),
+            ],
+            expr: block_expr.into(),
+            offset: block_off,
+        },
+        HandleSeekExprRequest {
+            path: vec![
+                PathSegment::Key("copy".into()),
+                PathSegment::Key("folded".into()),
+            ],
+            expr: folded_expr.into(),
+            offset: folded_off,
+        },
+        // Offset past end of expr falls back to Some(range.start)
+        HandleSeekExprRequest {
+            path: vec![
+                PathSegment::Key("shared".into()),
+                PathSegment::Key("dq".into()),
+            ],
+            expr: dq_expr.into(),
+            offset: 999,
+        },
+    ];
+
+    let expected: Vec<Option<usize>> = requests
+        .iter()
+        .map(|req| seek_expr(&content, &doc, &req.path, &req.expr, req.offset))
+        .collect();
+    assert!(expected.iter().all(Option::is_some));
+
+    let batch_res: Vec<Option<usize>> = decode_wire(
+        &handle
+            .seek_expr_batch_bytes(&encode_wire(&requests).unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(batch_res, expected);
+    // Verify fallback returned range.start
+    assert_eq!(
+        batch_res[5],
+        Some(handle_range.expect("range should exist").start)
+    );
+}
+
+#[test]
+fn postcard_large_quoted_json_parse_and_500_query_batch_seek_expr() {
+    fn build_quoted_json(entries: usize) -> String {
+        let mut out = String::from("[");
+        for i in 0..entries {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&format!(
+                r#"{{"id":"svc_{i:04}","name":"./plugin-{i:04}","disabled":{{"__jsExpr":"env.FLAG_{i:04} && count > {i}"}},"config":{{"host":"127.0.0.1","label":"entry-{i:04}-payload"}}}}"#
+            ));
+        }
+        out.push(']');
+        out
+    }
+
+    // ~89 KB (500 entries) and ~178 KB (1000 entries) quoted JSON configs
+    let json_89k = build_quoted_json(500);
+    let json_178k = build_quoted_json(1000);
+
+    let t0 = std::time::Instant::now();
+    let doc_89k = parse_yaml(&json_89k);
+    let parse_89k_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    assert!(doc_89k.errors.is_empty());
+
+    let t1 = std::time::Instant::now();
+    let doc_178k = parse_yaml(&json_178k);
+    let parse_178k_ms = t1.elapsed().as_secs_f64() * 1000.0;
+    assert!(doc_178k.errors.is_empty());
+
+    let handle = ParsedYamlDocument::new(json_89k.clone());
+    let requests: Vec<HandleSeekExprRequest> = (0..500)
+        .map(|i| {
+            let expr = format!("env.FLAG_{i:04} && count > {i}");
+            let offset = expr.find("count").unwrap();
+            HandleSeekExprRequest {
+                path: vec![PathSegment::Index(i), PathSegment::Key("disabled".into())],
+                expr,
+                offset,
+            }
+        })
+        .collect();
+    let req_bytes = encode_wire(&requests).unwrap();
+
+    let t2 = std::time::Instant::now();
+    let res_bytes = handle.seek_expr_batch_bytes(&req_bytes).unwrap();
+    let batch_500_ms = t2.elapsed().as_secs_f64() * 1000.0;
+
+    let results: Vec<Option<usize>> = decode_wire(&res_bytes).unwrap();
+    assert_eq!(results.len(), 500);
+    assert!(results.iter().all(Option::is_some));
+
+    // Spot-check first and last offsets against standalone seek_expr
+    for &idx in &[0usize, 249, 499] {
+        let req = &requests[idx];
+        assert_eq!(
+            results[idx],
+            seek_expr(&json_89k, &doc_89k, &req.path, &req.expr, req.offset)
+        );
+    }
+
+    eprintln!(
+        "[bench] json_89k={}B parse={:.2}ms | json_178k={}B parse={:.2}ms | batch_500={:.2}ms",
+        json_89k.len(),
+        parse_89k_ms,
+        json_178k.len(),
+        parse_178k_ms,
+        batch_500_ms
+    );
 }
