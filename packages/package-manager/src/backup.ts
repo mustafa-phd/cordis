@@ -45,9 +45,13 @@ export class FileBackup {
   private constructor(private files: Map<string, Snapshot | undefined>) {}
 
   static async create(paths: Iterable<string>) {
-    const files = new Map<string, Snapshot | undefined>()
-    for (const path of paths) files.set(path, await snapshot(path))
-    return new FileBackup(files)
+    const entries = await Promise.all(
+      Array.from(paths, async (path): Promise<[string, Snapshot | undefined]> => [
+        path,
+        await snapshot(path),
+      ]),
+    )
+    return new FileBackup(new Map(entries))
   }
 
   async restore() {
