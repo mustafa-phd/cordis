@@ -614,6 +614,15 @@ async fn test_cordis_binary_version_and_supervised_worker() {
     assert_eq!(stdout.trim(), format!("cordis {CORDIS_VERSION}"));
 
     // Boot the real `cordis` worker via Supervisor with heartbeats enabled, then forward SIGINT.
+    let temp_dir = std::env::temp_dir().join(format!(
+        "cordis-supervisor-real-worker-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    std::fs::create_dir_all(&temp_dir).expect("create temp config dir");
+    let config_path = temp_dir.join("cordis.yml");
+    std::fs::write(&config_path, "[]\n").expect("write temp cordis.yml");
+
     let (tx, rx) = mpsc::unbounded_channel();
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -621,6 +630,8 @@ async fn test_cordis_binary_version_and_supervised_worker() {
     });
 
     let config = WorkerConfig {
+        base_url: Some(temp_dir.to_string_lossy().into_owned()),
+        path: config_path.to_string_lossy().into_owned(),
         daemon: DaemonConfig {
             enabled: true,
             auto_restart: true,
@@ -636,6 +647,7 @@ async fn test_cordis_binary_version_and_supervised_worker() {
         .run()
         .await
         .expect("real cordis worker supervision");
+    let _ = std::fs::remove_dir_all(&temp_dir);
     assert_eq!(outcome.exit_code, 0);
     assert_eq!(outcome.spawns, 1);
     assert_eq!(outcome.heartbeat_timeouts, 0);

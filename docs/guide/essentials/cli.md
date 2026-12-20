@@ -82,6 +82,9 @@ When configuring `@cordisjs/cli-cordis` programmatically, `config.daemon` suppor
 
 ## Native Rust CLI (`cordis-cli-cordis`)
 
-The Rust port in [`crates/cordis-cli-cordis`](https://github.com/cordiverse/cordis/tree/main/crates/cordis-cli-cordis) implements the same `run` flags (`-d/--daemon`, `-w/--watch`, `--log-level`, `--in-process`) and daemon supervision semantics using length-prefixed binary `postcard` IPC instead of JSON environment variables.
+The Rust port in [`crates/cordis-cli-cordis`](https://github.com/cordiverse/cordis/tree/main/crates/cordis-cli-cordis) implements `run [url]` (`-d/--daemon`, `-w/--watch`, `--log-level`, `--in-process`, and repeatable `--wasm <path>`) and daemon supervision semantics using length-prefixed binary `postcard` IPC instead of JSON environment variables.
 
+- **Native runtime bootstrap**: Both supervised workers and `--in-process` mode initialize `cordis-core::Context`, mount `cordis-fs-local::LocalFs` at `file:///`, configure `cordis-wasm-host::WasmPluginLoader` with a workspace-scoped `WasmFsScope`, load declarative configuration via `cordis-include::Include`, and settle all fibers before emitting `IpcMessage::Start`.
+- **WASM-only plugin loading (`--wasm`)**: Declarative `.wasm` plugins in `cordis.yml` receive binary `postcard`-encoded `config` bytes in `lifecycle.init`, and repeatable `--wasm <path>` flags preload additional `.wasm` modules. Missing/invalid configuration files and native dynamic libraries (`.node`, `.so`, `.dylib`, `.dll`, `.pyd`, `.sl`) fail fast before startup.
+- **Hot reload (`-w, --watch`)**: Watches the entry config file to drive `Include::flush` + `Include::settle` on edits, and watches loaded `.wasm` artifacts via `cordis-fs::Watcher` to reload updated modules in place through `WasmPluginLoader::reload` (`ComponentRegistry::replace`) with clean Wasmtime `Store` disposal.
 - Copy-pasteable commands: [Rust Quickstart](../rust-quickstart.md).
