@@ -20,10 +20,14 @@ export function normalizeChanges(changes: DependencyChanges | [string, string | 
       throw new TypeError(`invalid spec for "${name}", expected a non-empty string or null`)
     }
   }
+  const wasm = requirePackageManagerWasm()
   try {
-    return requirePackageManagerWasm().normalize_changes_wasm(entries)
+    return wasm.normalize_changes_wasm(entries)
   } catch (error) {
-    throw new TypeError(typeof error === 'string' ? error : String(error))
+    if (typeof error === 'string') {
+      throw new TypeError(error)
+    }
+    throw error
   }
 }
 

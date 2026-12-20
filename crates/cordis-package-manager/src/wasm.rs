@@ -1,6 +1,7 @@
 //! WebAssembly (`wasm-bindgen` + `serde-wasm-bindgen`) host boundary for `@cordisjs/package-manager`.
 
-use serde::{Deserialize, Serialize};
+use cordis_wasm_bridge::{from_js, js_error, js_type_error, to_js, to_js_with_nulls};
+use serde::Deserialize;
 use serde_json::Value;
 use wasm_bindgen::prelude::*;
 
@@ -13,26 +14,6 @@ use crate::pnpm_path::{
 use crate::state::{diff_state, name_of, split_name, PackageState};
 use crate::version::{compare_versions, is_in_range};
 use crate::yarn_classic::parse_lock_versions;
-
-fn to_js<T: Serialize>(value: &T) -> Result<JsValue, JsValue> {
-    let serializer = serde_wasm_bindgen::Serializer::new().serialize_maps_as_objects(true);
-    value
-        .serialize(&serializer)
-        .map_err(|err| JsValue::from_str(&err.to_string()))
-}
-
-fn to_js_with_nulls<T: Serialize>(value: &T) -> Result<JsValue, JsValue> {
-    let serializer = serde_wasm_bindgen::Serializer::new()
-        .serialize_maps_as_objects(true)
-        .serialize_missing_as_null(true);
-    value
-        .serialize(&serializer)
-        .map_err(|err| JsValue::from_str(&err.to_string()))
-}
-
-fn from_js<T: for<'de> Deserialize<'de>>(value: JsValue) -> Result<T, JsValue> {
-    serde_wasm_bindgen::from_value(value).map_err(|err| JsValue::from_str(&err.to_string()))
-}
 
 #[derive(Debug, Deserialize)]
 struct DiffStateRequest {
@@ -61,27 +42,28 @@ pub fn is_in_range_wasm(version: &str, min: &str, max: &str) -> bool {
 /// Validate and normalize dependency change tuples over `serde-wasm-bindgen`.
 #[wasm_bindgen]
 pub fn normalize_changes_wasm(entries: JsValue) -> Result<JsValue, JsValue> {
-    let entries: Vec<(String, Option<String>)> = from_js(entries)?;
-    let normalized = normalize_changes(entries).map_err(|err| JsValue::from_str(&err))?;
-    to_js_with_nulls(&normalized)
+    let entries: Vec<(String, Option<String>)> = from_js("normalize_changes_wasm", entries)?;
+    let normalized =
+        normalize_changes(entries).map_err(|err| js_type_error("normalize_changes_wasm", err))?;
+    to_js_with_nulls("normalize_changes_wasm", &normalized)
 }
 
 /// Apply dependency changes to a manifest object over `serde-wasm-bindgen`.
 #[wasm_bindgen]
 pub fn apply_changes_wasm(manifest: JsValue, changes: JsValue) -> Result<JsValue, JsValue> {
-    let mut manifest: Value = from_js(manifest)?;
+    let mut manifest: Value = from_js("apply_changes_wasm", manifest)?;
     normalize_json_numbers(&mut manifest);
-    let changes: Vec<(String, Option<String>)> = from_js(changes)?;
+    let changes: Vec<(String, Option<String>)> = from_js("apply_changes_wasm", changes)?;
     apply_changes(&mut manifest, &changes);
-    to_js(&manifest)
+    to_js("apply_changes_wasm", &manifest)
 }
 
 /// Serialize a manifest object preserving indentation, EOL, and trailing newline of `original`.
 #[wasm_bindgen]
 pub fn stringify_manifest_wasm(manifest: JsValue, original: &str) -> Result<String, JsValue> {
-    let mut manifest: Value = from_js(manifest)?;
+    let mut manifest: Value = from_js("stringify_manifest_wasm", manifest)?;
     normalize_json_numbers(&mut manifest);
-    Ok(stringify_manifest(&manifest, original))
+    stringify_manifest(&manifest, original).map_err(|err| js_error("stringify_manifest_wasm", err))
 }
 
 /// Compute the pnpm dependency path of a lockfile reference.
@@ -94,7 +76,7 @@ pub fn ref_to_relative_wasm(reference: &str, alias: &str) -> String {
 #[wasm_bindgen]
 pub fn parse_dep_path_wasm(dep_path: &str) -> Result<JsValue, JsValue> {
     let parsed = parse_dep_path(dep_path);
-    to_js(&parsed)
+    to_js("parse_dep_path_wasm", &parsed)
 }
 
 /// Compute pnpm's virtual store directory name for a dependency path.
@@ -113,7 +95,7 @@ pub fn may_be_file_directory_wasm(directory: &str, max_length: usize) -> bool {
 #[wasm_bindgen]
 pub fn split_name_wasm(spec: &str) -> Result<JsValue, JsValue> {
     let pair = split_name(spec);
-    to_js(&pair)
+    to_js("split_name_wasm", &pair)
 }
 
 /// Extract the dependency name of a location below its last `node_modules/` folder.
@@ -125,14 +107,14 @@ pub fn name_of_wasm(location: &str) -> String {
 /// Compute the deterministic diff between two install states over `serde-wasm-bindgen`.
 #[wasm_bindgen]
 pub fn diff_state_wasm(request: JsValue) -> Result<JsValue, JsValue> {
-    let req: DiffStateRequest = from_js(request)?;
+    let req: DiffStateRequest = from_js("diff_state_wasm", request)?;
     let diff = diff_state(req.before, req.after);
-    to_js(&diff)
+    to_js("diff_state_wasm", &diff)
 }
 
 /// Parse a Yarn Classic `yarn.lock` into a pattern -> version object.
 #[wasm_bindgen]
 pub fn parse_lock_versions_wasm(text: &str) -> Result<JsValue, JsValue> {
     let versions = parse_lock_versions(text);
-    to_js(&versions)
+    to_js("parse_lock_versions_wasm", &versions)
 }
