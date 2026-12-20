@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::fmt::{self, Write as _};
 
 use saphyr_parser::{Event, Parser, ScalarStyle, Span};
 use serde::{Deserialize, Serialize};
@@ -40,11 +41,76 @@ pub struct Utf16Range {
     pub end: usize,
 }
 
-/// Parse or alias error with UTF-16 source range.
+/// Parse or alias error with UTF-16 source range and optional formatted location diagnostics.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct YamlError {
     pub message: String,
     pub range: Utf16Range,
+    #[serde(default)]
+    pub filename: Option<String>,
+    #[serde(default)]
+    pub line: Option<usize>,
+    #[serde(default)]
+    pub column: Option<usize>,
+    #[serde(default)]
+    pub code_frame: Option<String>,
+}
+
+impl YamlError {
+    pub fn new(message: impl Into<String>, range: Utf16Range) -> Self {
+        Self {
+            message: message.into(),
+            range,
+            filename: None,
+            line: None,
+            column: None,
+            code_frame: None,
+        }
+    }
+
+    pub(crate) fn populate_location(
+        &mut self,
+        content: &str,
+        lines: &LineCounter,
+        offsets: &OffsetIndex,
+    ) {
+        let (line, column, frame) =
+            locate_and_format_code_frame(content, lines, offsets, self.range.start);
+        self.line = Some(line);
+        self.column = Some(column);
+        self.code_frame = Some(frame);
+    }
+}
+
+impl fmt::Display for YamlError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match (self.filename.as_deref(), self.line, self.column) {
+            (Some(file), Some(line), Some(col)) => {
+                write!(f, "{file}:{line}:{col}: {}", self.message)?;
+            }
+            (Some(file), Some(line), None) => {
+                write!(f, "{file}:{line}: {}", self.message)?;
+            }
+            (Some(file), None, _) => {
+                write!(f, "{file}: {}", self.message)?;
+            }
+            (None, Some(line), Some(col)) => {
+                write!(f, "{line}:{col}: {}", self.message)?;
+            }
+            (None, Some(line), None) => {
+                write!(f, "line {line}: {}", self.message)?;
+            }
+            (None, None, _) => {
+                write!(f, "{}", self.message)?;
+            }
+        }
+        if let Some(frame) = self.code_frame.as_deref() {
+            if !frame.is_empty() {
+                write!(f, "\n{frame}")?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A syntax tree node preserving source ranges, anchors, aliases, and scalar styles.
@@ -208,6 +274,15 @@ impl OffsetIndex {
         }
     }
 
+    fn byte_of_utf16(&self, utf16_offset: usize) -> usize {
+        let clamped = utf16_offset.min(self.utf16_len());
+        let char_idx = match self.char_to_utf16.binary_search(&clamped) {
+            Ok(i) => i,
+            Err(i) => i.saturating_sub(1),
+        };
+        self.char_to_byte[char_idx]
+    }
+
     fn byte_range_of_utf16(&self, range: Utf16Range) -> (usize, usize) {
         let total = self.utf16_len();
         let start_u = range.start.min(total);
@@ -239,6 +314,106 @@ impl OffsetIndex {
         let end = self.byte_of_char(span.end.index()).max(start);
         &content[start..end]
     }
+}
+
+fn decimal_digits(mut n: usize) -> usize {
+    let mut digits = 1usize;
+    while n >= 10 {
+        n /= 10;
+        digits += 1;
+    }
+    digits
+}
+
+/// Resolve 1-based `(line, column)` and render a 3-line code frame with a caret (`^`)
+/// aligned to the UTF-16 column using O(log N) offset lookups.
+pub(crate) fn locate_and_format_code_frame(
+    content: &str,
+    lines: &LineCounter,
+    offsets: &OffsetIndex,
+    utf16_offset: usize,
+) -> (usize, usize, String) {
+    let total_lines = lines.line_starts.len();
+    if total_lines == 0 {
+        return (1, 1, "1 |\n  | ^".to_string());
+    }
+
+    let total_utf16 = offsets.utf16_len();
+    let has_trailing_newline = total_lines > 1 && lines.line_starts[total_lines - 1] >= total_utf16;
+    let last_content_line_idx = if has_trailing_newline {
+        total_lines - 2
+    } else {
+        total_lines - 1
+    };
+
+    let clamped_offset = utf16_offset.min(total_utf16);
+    let (raw_line, _) = lines.line_pos(clamped_offset);
+    let line_idx = raw_line.saturating_sub(1).min(last_content_line_idx);
+
+    let line_slice = |idx: usize| -> &str {
+        let start_u = lines.line_starts[idx].min(total_utf16);
+        let end_u = lines
+            .line_starts
+            .get(idx + 1)
+            .copied()
+            .unwrap_or(total_utf16)
+            .min(total_utf16);
+        let start_b = offsets.byte_of_utf16(start_u);
+        let end_b = offsets.byte_of_utf16(end_u).max(start_b);
+        let raw = &content[start_b..end_b];
+        let raw = raw.strip_suffix('\n').unwrap_or(raw);
+        raw.strip_suffix('\r').unwrap_or(raw)
+    };
+
+    let err_line_text = line_slice(line_idx);
+    let err_line_utf16_len: usize = err_line_text.chars().map(char::len_utf16).sum();
+    let col_zero = clamped_offset
+        .saturating_sub(lines.line_starts[line_idx])
+        .min(err_line_utf16_len);
+
+    let start_idx = line_idx.saturating_sub(1);
+    let end_idx = (line_idx + 1).min(last_content_line_idx);
+    let width = decimal_digits(end_idx + 1);
+
+    let mut frame = String::new();
+    for idx in start_idx..=end_idx {
+        if idx > start_idx {
+            frame.push('\n');
+        }
+        let text = if idx == line_idx {
+            err_line_text
+        } else {
+            line_slice(idx)
+        };
+        if text.is_empty() {
+            let _ = write!(frame, "{:>width$} |", idx + 1);
+        } else {
+            let _ = write!(frame, "{:>width$} | {text}", idx + 1);
+        }
+        if idx == line_idx {
+            frame.push('\n');
+            let _ = write!(frame, "{:>width$} | ", "");
+            let mut consumed = 0usize;
+            for ch in err_line_text.chars() {
+                if consumed >= col_zero {
+                    break;
+                }
+                if ch == '\t' {
+                    frame.push('\t');
+                    consumed += 1;
+                } else {
+                    let step = ch.len_utf16().min(col_zero - consumed);
+                    for _ in 0..step {
+                        frame.push(' ');
+                    }
+                    consumed += step;
+                }
+            }
+            frame.push('^');
+        }
+    }
+
+    (line_idx + 1, col_zero + 1, frame)
 }
 
 /// Extract anchor names (`&name`) and alias names (`*name`) in document order from spans.
@@ -455,7 +630,7 @@ fn format_unresolved_aliases(
             } else {
                 format!("Unresolved alias: *{name}")
             };
-            YamlError { message, range }
+            YamlError::new(message, range)
         })
         .collect()
 }
@@ -672,10 +847,7 @@ pub(crate) fn parse_yaml_with_offsets(content: &str) -> (ParsedDocument, OffsetI
             let tag_str = tag
                 .map(|t| format!("{}{}", t.handle, t.suffix))
                 .unwrap_or_default();
-            errors.push(YamlError {
-                message: format!("Unresolved tag: {tag_str}"),
-                range,
-            });
+            errors.push(YamlError::new(format!("Unresolved tag: {tag_str}"), range));
         }
 
         (anchor, tag_kind)
@@ -695,13 +867,13 @@ pub(crate) fn parse_yaml_with_offsets(content: &str) -> (ParsedDocument, OffsetI
                 }
                 let marker = err.marker();
                 let pos = offsets.utf16_of_char(marker.index());
-                errors.push(YamlError {
-                    message: err.info().to_string(),
-                    range: Utf16Range {
+                errors.push(YamlError::new(
+                    err.info(),
+                    Utf16Range {
                         start: pos,
                         end: pos,
                     },
-                });
+                ));
                 break;
             }
         };
@@ -771,12 +943,10 @@ pub(crate) fn parse_yaml_with_offsets(content: &str) -> (ParsedDocument, OffsetI
             }
             Event::SequenceStart(anchor_id, tag) => {
                 if stack.len() >= MAX_EVAL_DEPTH {
-                    errors.push(YamlError {
-                        message: format!(
-                            "YAML evaluation nesting depth exceeded (limit: {MAX_EVAL_DEPTH})"
-                        ),
+                    errors.push(YamlError::new(
+                        format!("YAML evaluation nesting depth exceeded (limit: {MAX_EVAL_DEPTH})"),
                         range,
-                    });
+                    ));
                     break;
                 }
                 let (anchor, tag_kind) = resolve_anchor_and_tag(
@@ -816,12 +986,10 @@ pub(crate) fn parse_yaml_with_offsets(content: &str) -> (ParsedDocument, OffsetI
             }
             Event::MappingStart(anchor_id, tag) => {
                 if stack.len() >= MAX_EVAL_DEPTH {
-                    errors.push(YamlError {
-                        message: format!(
-                            "YAML evaluation nesting depth exceeded (limit: {MAX_EVAL_DEPTH})"
-                        ),
+                    errors.push(YamlError::new(
+                        format!("YAML evaluation nesting depth exceeded (limit: {MAX_EVAL_DEPTH})"),
                         range,
-                    });
+                    ));
                     break;
                 }
                 let (anchor, tag_kind) = resolve_anchor_and_tag(
@@ -882,6 +1050,10 @@ pub(crate) fn parse_yaml_with_offsets(content: &str) -> (ParsedDocument, OffsetI
         }
         _ => ConfigValue::Null,
     };
+
+    for err in &mut errors {
+        err.populate_location(content, &lines, &offsets);
+    }
 
     (
         ParsedDocument {
@@ -959,23 +1131,19 @@ impl EvalBudget {
                 self.remaining_nodes = remaining;
                 Ok(())
             }
-            None => Err(YamlError {
-                message: format!(
-                    "YAML evaluation node budget exceeded (limit: {MAX_EVAL_NODES} nodes)"
-                ),
+            None => Err(YamlError::new(
+                format!("YAML evaluation node budget exceeded (limit: {MAX_EVAL_NODES} nodes)"),
                 range,
-            }),
+            )),
         }
     }
 
     fn enter(&mut self, range: Utf16Range) -> Result<(), YamlError> {
         if self.depth >= MAX_EVAL_DEPTH {
-            return Err(YamlError {
-                message: format!(
-                    "YAML evaluation nesting depth exceeded (limit: {MAX_EVAL_DEPTH})"
-                ),
+            return Err(YamlError::new(
+                format!("YAML evaluation nesting depth exceeded (limit: {MAX_EVAL_DEPTH})"),
                 range,
-            });
+            ));
         }
         self.depth += 1;
         Ok(())
@@ -1940,5 +2108,56 @@ mod tests {
         let mut map = HashMap::new();
         build_anchor_map(&deep, &mut map, 0);
         assert!(map.is_empty());
+    }
+
+    #[test]
+    fn code_frame_clamps_empty_file_and_eof_offsets_without_panicking() {
+        // Empty file with offset 0 and out-of-bounds offset.
+        let empty = "";
+        let empty_lines = LineCounter::new(empty);
+        let empty_offsets = OffsetIndex::new(empty);
+        assert_eq!(
+            locate_and_format_code_frame(empty, &empty_lines, &empty_offsets, 0),
+            (1, 1, "1 |\n  | ^".to_string())
+        );
+        assert_eq!(
+            locate_and_format_code_frame(empty, &empty_lines, &empty_offsets, 999),
+            (1, 1, "1 |\n  | ^".to_string())
+        );
+
+        // Trailing newline EOF offset clamps to final content line without phantom empty line.
+        let src = "a: 1\nb: [\n";
+        let lines = LineCounter::new(src);
+        let offsets = OffsetIndex::new(src);
+        let (line, col, frame) = locate_and_format_code_frame(src, &lines, &offsets, 999);
+        assert_eq!((line, col), (2, 5));
+        assert_eq!(frame, "1 | a: 1\n2 | b: [\n  |     ^");
+
+        // CRLF trailing newline EOF offset strips `\r\n` cleanly.
+        let crlf = "a: 1\r\nb: [\r\n";
+        let crlf_lines = LineCounter::new(crlf);
+        let crlf_offsets = OffsetIndex::new(crlf);
+        let (line, col, frame) =
+            locate_and_format_code_frame(crlf, &crlf_lines, &crlf_offsets, 999);
+        assert_eq!((line, col), (2, 5));
+        assert_eq!(frame, "1 | a: 1\n2 | b: [\n  |     ^");
+    }
+
+    #[test]
+    fn code_frame_aligns_caret_for_utf16_surrogate_pairs_and_multibyte_chars() {
+        // '🚀' is 4 UTF-8 bytes and 2 UTF-16 code units.
+        let src = "key: \"🚀\" [unclosed\nnext: 2\n";
+        let lines = LineCounter::new(src);
+        let offsets = OffsetIndex::new(src);
+        let bracket_byte = src.find('[').unwrap();
+        let bracket_utf16 = src[..bracket_byte].encode_utf16().count();
+        assert_eq!(bracket_utf16, 10);
+
+        let (line, col, frame) = locate_and_format_code_frame(src, &lines, &offsets, bracket_utf16);
+        assert_eq!((line, col), (1, 11));
+        assert_eq!(
+            frame,
+            "1 | key: \"🚀\" [unclosed\n  |           ^\n2 | next: 2"
+        );
     }
 }
