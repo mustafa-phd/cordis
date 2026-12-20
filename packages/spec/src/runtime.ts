@@ -1,4 +1,4 @@
-import { Component, composeError, Context, Fiber, UpdateSupersededError, ValidationError } from 'cordis'
+import { Component, composeError, Context, Fiber, FiberError, UpdateSupersededError, ValidationError } from 'cordis'
 import { deepEqual, Dict, isNullable, noop } from 'cosmokit'
 import { formatIssues, formatLocation, interpolate, relocate, swap } from './expression.ts'
 import { importModule, ModuleNotFoundError, unwrapExports } from './import.ts'
@@ -13,6 +13,11 @@ function cloneConfig(value: unknown): object {
   if (Array.isArray(value)) return value.slice()
   if (isObject(value)) return { ...value }
   return { __rawValue: value }
+}
+
+// A disposed fiber can still be live, but its declaration no longer accepts changes.
+function canUpdate(fiber: Fiber) {
+  return fiber.isLive && !fiber.isDisposed
 }
 
 function isThenable(value: unknown): value is PromiseLike<unknown> {
@@ -93,14 +98,14 @@ export class SpecRuntime {
     }
     if (this._importTask) return
 
-    // step 3: update live inner fiber
+    // step 3: update the inner fiber
     if (deepEqual(next.config, prev.config)) return
     this._report('reload', fiber!)
     const config = this._latestConfig = cloneConfig(next.config)
     this._pendingConfigs.add(config)
     fiber!.update(config).catch((error) => {
       this._pendingConfigs.delete(config)
-      if (!UpdateSupersededError.is(error)) {
+      if (!UpdateSupersededError.is(error) && !FiberError.is(error)) {
         this.spec.host.ctx.get('std:logger')?.error(error)
       }
     })
@@ -113,13 +118,13 @@ export class SpecRuntime {
       spec['_runtime'] = undefined
     }
     const fiber = spec['_innerFiber']
-    if (!fiber || fiber.runtime!.fibers.has(fiber) || fiber.parent.fiber !== this.ctx.fiber) return
+    if (!fiber?.isDisposed || fiber.parent.fiber !== this.ctx.fiber) return
     return fiber.settle().then(noop)
   }
 
   private _getFiber() {
     const fiber = this.spec['_innerFiber']
-    if (fiber && fiber.runtime!.fibers.has(fiber)) return fiber
+    if (fiber && !fiber.isDisposed) return fiber
   }
 
   private _traceValidation(error: ValidationError) {
@@ -146,7 +151,7 @@ export class SpecRuntime {
     this._latestConfig = this.config.config
     const spec = this.spec
     const fiber = spec.ctx.fiber
-    if (!fiber.isRunning) return
+    if (!canUpdate(fiber)) return
     Object.assign(spec.config, patch)
     const raw = fiber.config
     const next = isObject(raw) ? { ...raw, ...patch } : { ...spec.config }
@@ -210,7 +215,7 @@ export class SpecRuntime {
     const spec = this.spec
     const task = Promise.withResolvers<void>()
     this._importTask = task
-    const cancelled = () => this._importTask !== task || !spec.ctx.fiber.isRunning || !this.ctx.fiber.isRunning
+    const cancelled = () => this._importTask !== task || !canUpdate(spec.ctx.fiber) || !canUpdate(this.ctx.fiber)
     ;(async () => {
       try {
         const [exports] = await Promise.all([
@@ -239,19 +244,23 @@ export class SpecRuntime {
     this._latestConfig = this.config.config
     const fiber = spec['_innerFiber'] = innerCtx[Context.components].use(component, this._latestConfig, {
       getStack: spec['_getStack'],
-      async config(config, validate) {
+      config(config, validate) {
         const isDeclared = Object.is(config, self._latestConfig)
         const locate = isDeclared ? spec['_locate'] : undefined
-        try {
-          return await validate(interpolate(evalCtx, config, ['config'], locate, spec['_getStack']))
-        } catch (error) {
+        const onError = (error: unknown) => {
           if (isDeclared && Object.is(config, self._latestConfig) && ValidationError.is(error)) self._traceValidation(error)
           throw error
+        }
+        try {
+          const value = validate(interpolate(evalCtx, config, ['config'], locate, spec['_getStack']))
+          return isThenable(value) ? Promise.resolve(value).catch(onError) : value
+        } catch (error) {
+          onError(error)
         }
       },
       commit(config) {
         if (self._pendingConfigs.delete(config)) return
-        if (spec['_innerFiber'] !== this || !this.runtime!.fibers.has(this) || !this.parent.fiber.isRunning) return
+        if (spec['_innerFiber'] !== this || this.isDisposed || !canUpdate(this.parent.fiber)) return
         const schema = this.runtime?.Config
         const simplified = typeof schema?.['simplify'] === 'function' ? schema['simplify'](config) : config
         return self._commit({ config: simplified })
@@ -267,8 +276,8 @@ export class SpecRuntime {
         // case 1: the fiber is detached by `_stop()`, e.g. when the declaration is disabled
         if (this[kDetached]) return
 
-        // case 2: the parent fiber is no longer running (disposed, or unloading on a dependency loss)
-        if (!this.parent.fiber.isRunning) return
+        // case 2: the parent fiber is disposed or unloading after a dependency loss
+        if (!canUpdate(this.parent.fiber)) return
 
         // otherwise, the component disposes itself: disable the declaration
         self._disabled = true

@@ -1,8 +1,8 @@
-import { describe, expect, it, vi } from 'vitest'
+import { describe, expect, it } from 'vitest'
 import { ValidationError } from 'cordis'
 import { Spec } from '@cordisjs/spec'
 import Include from '../src/index.ts'
-import { component, dump, GatedFs, group, harness, holdRenames, include } from './utils.ts'
+import { component, dump, GatedFs, group, harness, holdRenames, include, settleEntry } from './utils.ts'
 
 const raw = (value: any) => ({ __rawValue: value })
 
@@ -67,7 +67,8 @@ describe('Include', () => {
         // the write of `a` is held at the rename
         await entered
         app.update('b', { config: { tag: 'b', value: 2 } })
-        await vi.waitFor(() => expect(app.config('b').value).toBe(2))
+        await settleEntry(app.include(), 'b')
+        expect(app.config('b').value).toBe(2)
         expect(app.config('a').value).toBe(2)
       } finally {
         open()
@@ -126,14 +127,13 @@ describe('Include', () => {
       expect(app.fiber.config.patches).toEqual([{ id: 'x', config: { tag: 'x', value: 3 } }])
     }, 10000)
 
-    // TODO: Remove waitFor if Spec settlement accounts for pending inner validation.
     it('applies a patch to an entry once the entry is written', async () => {
       const app = await setup('tmp-api-late-patch.yml', [], {
         patches: [{ id: 'x', config: { tag: 'x', value: 2 } }],
       })
       app.include().create(component('x', 1))
       await app.settle()
-      await vi.waitFor(() => expect(app.config('x')?.value).toBe(2))
+      expect(app.config('x')?.value).toBe(2)
     }, 10000)
   })
 
@@ -145,7 +145,7 @@ describe('Include', () => {
       ])
 
       app.update('a', { config: { tag: 'a', value: 2 } })
-      app.ctx.emit('test/commit', 'b', 5)
+      app.ctx.events.emit('test/commit', 'b', 5)
       await app.settle()
 
       expect(app.config('a').value).toBe(2)
@@ -158,7 +158,7 @@ describe('Include', () => {
         group('g', [{ id: 'b', name: './commit-component', config: { tag: 'b', value: 1 } }]),
       ])
 
-      app.ctx.emit('test/commit', 'b', 5)
+      app.ctx.events.emit('test/commit', 'b', 5)
       await app.settle()
 
       expect(app.config('b').value).toBe(5)
@@ -332,7 +332,7 @@ describe('Include', () => {
 
     expect(app.include().resolve('p')).toBeUndefined()
     const text = await app.text()
-    app.ctx.emit('test/commit', 'q', 5)
+    app.ctx.events.emit('test/commit', 'q', 5)
     await app.settle()
     expect(app.config('q').value).toBe(5)
     expect(await app.text()).toBe(text)

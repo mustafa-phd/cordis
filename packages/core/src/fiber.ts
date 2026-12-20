@@ -2,7 +2,7 @@ import { Awaitable, Dict, isNullable } from 'cosmokit'
 import { Context } from './context.ts'
 import { EventEmitter } from './events.ts'
 import { Component, Inject } from './component.ts'
-import { buildStack, composeError, formatError, getTraceable, isConstructor, isObject, SuppressedError, symbols, ValidationError } from './utils.ts'
+import { buildStack, composeError, formatError, getTraceable, isConstructor, isObject, SuppressedError, symbols, tryAwaitable, ValidationError } from './utils.ts'
 import { Impl } from './reflect.ts'
 
 declare module './context.ts' {
@@ -53,22 +53,25 @@ interface EffectRunner<T> {
 /** Lifecycle state of a {@link Fiber}. */
 export const enum FiberState {
   /** Waiting for required services in `inject` to become ready. */
-  PENDING,
+  PENDING = 'PENDING',
+  /** Waiting for asynchronous configuration validation before loading. */
+  VALIDATING = 'VALIDATING',
   /** Executing the component and its initialization effect. */
-  LOADING,
+  LOADING = 'LOADING',
   /** Loaded and providing its services. */
-  ACTIVE,
-  /** Failed during loading or updating. */
-  FAILED,
-  /** Permanently disposed. */
-  DISPOSED,
+  ACTIVE = 'ACTIVE',
+  /** Validating or applying a configuration update while continuing to provide its services. */
+  UPDATING = 'UPDATING',
   /** Waiting for dependent fibers and active tasks, and then reverting registered effects. */
-  UNLOADING,
-  /** Applying a configuration update while continuing to provide its services. */
-  UPDATING,
+  UNLOADING = 'UNLOADING',
+  /** Failed during configuration validation, loading or updating. */
+  FAILED = 'FAILED',
+  /** Permanently disposed. */
+  DISPOSED = 'DISPOSED',
 }
 
-type Validation = { raw: any } & ({ status: 'pending' } | PromiseSettledResult<any>)
+type ValidationResult = { raw: any } & PromiseSettledResult<any>
+type Validation = { raw: any; status: 'pending' } | ValidationResult
 
 interface Update extends PromiseWithResolvers<void> {
   validation: Exclude<Validation, PromiseRejectedResult>
@@ -124,14 +127,14 @@ export namespace FiberError {
    * @hidden
    */
   export const messages = {
-    NOT_RUNNING: 'fiber is not running',
+    NOT_LIVE: 'fiber is not live',
     DISPOSED: 'fiber has been disposed',
     PENDING: 'fiber is pending',
   }
 }
 
 /**
- * A configuration update was superseded by a newer valid update or by fiber disposal before it was accepted.
+ * A configuration update was superseded by a newer valid update before it was accepted.
  * @instance error
  * @experimental
  */
@@ -163,14 +166,17 @@ export namespace Fiber {
     /** Return outer call-site stack frames spliced into errors from this fiber. */
     getStack?: (this: void) => string[]
     /** Custom configuration validator wrapping the default validation step. Must not change the fiber's state. */
-    config?: (this: Fiber, config: any, validate: (config: any) => Promise<any>) => Awaitable<any>
+    config?: (this: Fiber, config: any, validate: (config: any) => Awaitable<any>) => Awaitable<any>
     /** Callback invoked synchronously when a validated update is accepted. Must not change the fiber's state. */
     commit?: (this: Fiber, config: any) => void
     /** Callback invoked synchronously during fiber disposal. Must not change the fiber's state. */
     dispose?: (this: Fiber) => void
   }
 
-  /** Snapshot of a fiber with no lifecycle phase in flight. */
+  /**
+   * Snapshot of a fiber in a settled state.
+   * @experimental
+   */
   export type Settled<T = unknown> =
     | { state: FiberState.PENDING; missing: string[] }
     | { state: FiberState.ACTIVE; value: T }
@@ -178,13 +184,14 @@ export namespace Fiber {
     | { state: FiberState.DISPOSED }
 
   /**
-   * Snapshot of a fiber with a lifecycle phase in flight.
+   * Snapshot of a fiber in an inertial state.
    * @experimental
    */
   export type Inertial<T = unknown> =
     | { state: FiberState.LOADING; inertia: Promise<void> }
     | { state: FiberState.UPDATING; value: T; inertia: Promise<void> }
     | { state: FiberState.UNLOADING; inertia: Promise<void> }
+    | { state: FiberState.VALIDATING; inertia: Promise<void> }
 
   /**
    * Lifecycle state of a fiber together with the data associated with that state.
@@ -266,6 +273,7 @@ export class Fiber<T = unknown> implements PromiseLike<T> {
   private _disposed = false
   private _state = FiberState.PENDING
   private _inertia: Promise<void> | undefined
+  private _interrupt: (() => void) | undefined
   private _failure: { reason: unknown } | undefined
   private _runner: EffectRunner<number>
   private _instance: T | undefined
@@ -273,7 +281,6 @@ export class Fiber<T = unknown> implements PromiseLike<T> {
   // Configuration
   private _validation: Validation
   private _pendingUpdates: Update[] = []
-  private _configWaker?: PromiseWithResolvers<void>
 
   // Injected services
   private _inject: Dict<any> = Object.create(null)
@@ -369,7 +376,7 @@ export class Fiber<T = unknown> implements PromiseLike<T> {
           this._disposed = true
           // a later update is rejected by `update()`, so the stack stays empty
           for (const update of this._pendingUpdates.splice(0)) {
-            update.reject(new UpdateSupersededError())
+            update.reject(new FiberError('DISPOSED'))
           }
           const runtime = this.runtime!
           runtime.fibers.delete(this)
@@ -382,7 +389,7 @@ export class Fiber<T = unknown> implements PromiseLike<T> {
           this._callback(() => this.ctx[symbols.components]['_events'].emit('fiber', this))
           this._bump()
           this._callback(this.options.dispose)
-          // `_load`, `_updateActive` and `_unload` log their own work errors
+          // `_load`, `_update` and `_unload` log their own work errors
           // instead of rejecting `_inertia`.
           while (this._inertia) {
             await this._inertia
@@ -443,7 +450,7 @@ export class Fiber<T = unknown> implements PromiseLike<T> {
   /**
    * Snapshot of the current lifecycle state of this fiber and its associated data:
    * - {@link FiberState.PENDING}: `missing` lists the required services that are currently unavailable;
-   * - {@link FiberState.LOADING} and {@link FiberState.UNLOADING}: `inertia` is the promise for the in-flight phase ({@link Fiber.inertia});
+   * - {@link FiberState.VALIDATING}, {@link FiberState.LOADING} and {@link FiberState.UNLOADING}: `inertia` is the promise for the current inertial phase ({@link Fiber.inertia});
    * - {@link FiberState.ACTIVE}: `value` is the instance of the current execution, if the component is a class;
    * - {@link FiberState.UPDATING}: both `value` and `inertia`, as defined above;
    * - {@link FiberState.FAILED}: `reason` is the failure;
@@ -458,19 +465,18 @@ export class Fiber<T = unknown> implements PromiseLike<T> {
     const state = this._state
     switch (state) {
       case FiberState.PENDING: return { state, missing: Object.keys(this._inject).filter(name => !this._staged[name]) }
+      case FiberState.VALIDATING:
       case FiberState.LOADING: return { state, inertia: this._inertia! }
       case FiberState.ACTIVE: return { state, value: this._instance as T }
       case FiberState.UPDATING: return { state, value: this._instance as T, inertia: this._inertia! }
-      case FiberState.FAILED: return { state, reason: this._failure!.reason }
+      case FiberState.FAILED: return { state, reason: this._getFailure()!.reason }
       case FiberState.UNLOADING: return { state, inertia: this._inertia! }
       case FiberState.DISPOSED: return { state }
     }
   }
 
   /**
-   * Promise for the in-flight lifecycle phase ({@link FiberState.LOADING},
-   * {@link FiberState.UPDATING} or {@link FiberState.UNLOADING}),
-   * or `undefined` when settled.
+   * Promise for the current inertial phase, or `undefined` when settled.
    * @experimental
    * @see https://cordis.dev/guide/cordis/advanced/fiber#settled-and-inertial-states
    */
@@ -479,40 +485,43 @@ export class Fiber<T = unknown> implements PromiseLike<T> {
   }
 
   /**
-   * Whether this fiber is in a running lifecycle state ({@link FiberState.LOADING},
-   * {@link FiberState.ACTIVE} or {@link FiberState.UPDATING}) and has not been disposed.
-   * @see https://cordis.dev/guide/cordis/advanced/fiber#running-states
+   * Whether this fiber accepts new effects and tasks ({@link FiberState.LOADING},
+   * {@link FiberState.ACTIVE} or {@link FiberState.UPDATING}).
+   * @see https://cordis.dev/guide/cordis/advanced/fiber#liveness-and-readiness
    */
-  get isRunning() {
-    return !this._disposed && (
-      this._state === FiberState.LOADING ||
-      this._state === FiberState.ACTIVE ||
-      this._state === FiberState.UPDATING
-    )
+  get isLive() {
+    return this._state === FiberState.LOADING || this._state === FiberState.ACTIVE || this._state === FiberState.UPDATING
   }
 
   /**
-   * Whether this fiber is in a lifecycle state that provides services ({@link FiberState.ACTIVE} or
-   * {@link FiberState.UPDATING}).
-   * @see https://cordis.dev/guide/cordis/advanced/fiber#ready-states
+   * Whether this fiber provides its services ({@link FiberState.ACTIVE} or {@link FiberState.UPDATING}).
+   * @see https://cordis.dev/guide/cordis/advanced/fiber#liveness-and-readiness
    */
   get isReady() {
     return this._state === FiberState.ACTIVE || this._state === FiberState.UPDATING
   }
 
   /**
-   * Throw a {@link FiberError} with code `NOT_RUNNING` if this fiber is not running.
-   * @experimental
+   * Whether this fiber has been disposed. Set immediately when disposal starts,
+   * before {@link Fiber.state} reaches {@link FiberState.DISPOSED}.
    */
-  assertRunning() {
-    if (this.isRunning) return
-    throw new FiberError('NOT_RUNNING')
+  get isDisposed() {
+    return this._disposed
   }
 
   /**
-   * Wait for all in-flight lifecycle phases to finish and return the settled snapshot.
-   * A pending fiber settles without waiting for missing services. Unlike {@link Fiber.then},
-   * the returned promise resolves to the snapshot in every settled state without rejecting.
+   * Throw a {@link FiberError} with code `NOT_LIVE` if this fiber is not live.
+   * @experimental
+   */
+  assertLive() {
+    if (this.isLive) return
+    throw new FiberError('NOT_LIVE')
+  }
+
+  /**
+   * Wait for all inertial phases to finish and return the settled snapshot.
+   * Does not wait for missing services, even if configuration validation is still running.
+   * Unlike {@link Fiber.then}, resolves to the snapshot in every settled state.
    * @experimental
    * @see https://cordis.dev/guide/cordis/advanced/fiber#settled-and-inertial-states
    */
@@ -567,12 +576,11 @@ export class Fiber<T = unknown> implements PromiseLike<T> {
   }
 
   /**
-   * Queue a configuration update for this fiber and return a promise that
+   * Submit a configuration update for this fiber and return a promise that
    * settles when the update is accepted or rejected.
    *
-   * - Requests are validated concurrently. The latest valid update supersedes earlier pending updates, and disposal cancels pending updates; both reject with an {@link UpdateSupersededError}.
-   * - Await this promise before awaiting the fiber or calling {@link Fiber.settle} to wait for the resulting update or reload.
-   * - Rejects with a {@link FiberError} with code `DISPOSED` if the fiber is disposed, or with any configuration validation error.
+   * - Requests are validated concurrently. The latest valid update supersedes earlier pending updates, which reject with an {@link UpdateSupersededError}.
+   * - Rejects with a {@link FiberError} with code `DISPOSED` if the fiber is disposed before acceptance, or with any configuration validation error.
    * - Accepting an update dispatches the `update` event on an active fiber or reloads a failed fiber.
    * @experimental
    * @see https://cordis.dev/guide/cordis/advanced/fiber#triggering-an-update
@@ -586,6 +594,7 @@ export class Fiber<T = unknown> implements PromiseLike<T> {
     }
     fiber._pendingUpdates.push(update)
     fiber._validateUpdate(update)
+    fiber._advance()
     return update.promise
   }
 
@@ -616,7 +625,8 @@ export class Fiber<T = unknown> implements PromiseLike<T> {
     this._callback(() => this.ctx[symbols.components]['_events'].emit('replace', this))
     this._validation = { status: 'pending', raw: this.config }
     this._validateConfig()
-    for (const update of this._pendingUpdates) {
+    // A synchronous rejection removes the update from the queue.
+    for (const update of this._pendingUpdates.slice()) {
       update.validation = { status: 'pending', raw: update.validation.raw }
       this._validateUpdate(update)
     }
@@ -627,13 +637,12 @@ export class Fiber<T = unknown> implements PromiseLike<T> {
   /** Invalidate the current execution and advance the lifecycle. */
   private _bump() {
     const oldEpoch = this._runner.epoch++
-    this._configWaker?.resolve()
     this._advance(oldEpoch)
   }
 
-  /** Advance the lifecycle unless a phase is already in progress. */
+  /** Only validation can be interrupted before the current phase completes. */
   private _advance(epoch = this._runner.epoch) {
-    if (this._inertia) return
+    if (this._inertia && !this._interrupt) return
     if (this._committed) {
       this._advanceActive(epoch)
     } else {
@@ -641,38 +650,71 @@ export class Fiber<T = unknown> implements PromiseLike<T> {
     }
   }
 
+  /** Keep the same phase while the fiber is waiting for a configuration decision. */
+  private _enterValidating(state: FiberState.VALIDATING | FiberState.UPDATING) {
+    // UPDATING can also be finishing a non-interruptible update chain.
+    if (this._interrupt) return
+    this._updateState(() => {
+      const { promise, resolve } = Promise.withResolvers<void>()
+      this._interrupt = resolve
+      this._inertia = promise
+      return state
+    })
+  }
+
+  private _settle() {
+    this._updateState(() => { this._inertia = undefined })
+  }
+
   /** Advance the lifecycle with an existing execution. */
   private _advanceActive(epoch: number) {
-    if (this._runner.epoch !== epoch || this._failure || !this._tryCommit()) {
+    if (this._runner.epoch !== epoch || this._failure || !this._committable()) {
       this._updateState(() => {
         this._inertia = this._unload()
         return FiberState.UNLOADING
       })
-    } else if (this._acceptUpdate()) {
-      this._updateActive()
+      return
+    }
+
+    this._commit(this._staged)
+    if (this._acceptUpdate()) {
+      this._update()
+    } else if (this._pendingUpdates.length) {
+      this._enterValidating(FiberState.UPDATING)
     } else {
-      this._updateState(() => { this._inertia = undefined })
+      this._settle()
     }
   }
 
   /** Advance the lifecycle without an existing execution. */
   private _advanceInactive() {
-    if (!this._disposed && !this._failure && this._tryCommit()) {
+    if (this._acceptUpdate()) {
+      this._failure = undefined
+    }
+
+    const validation = this._validation
+    if (this._disposed || !this._committable()) {
+      this._settle()
+    } else if (this._pendingUpdates.length || validation.status === 'pending') {
+      this._enterValidating(FiberState.VALIDATING)
+    } else if (this._failure || validation.status === 'rejected') {
+      this._settle()
+    } else {
+      this._commit(this._staged)
       this._updateState(() => {
-        this._inertia = this._load()
+        this._inertia = this._load(validation.value)
         return FiberState.LOADING
       })
-    } else if (this._acceptUpdate()) {
-      this._updateInactive()
-    } else {
-      this._updateState(() => { this._inertia = undefined })
     }
   }
 
   private _updateState(callback: () => void | FiberState) {
     const oldState = this._state
     const wasReady = this.isReady
+    const interrupt = this._interrupt
+    this._interrupt = undefined
     this._state = callback() ?? this._getState()
+    interrupt?.()
     if (oldState === this._state) return
     // a listener cannot interrupt the transition that published the state
     this._callback(() => this.ctx[symbols.components]['_events'].emit('status', this, oldState))
@@ -684,39 +726,31 @@ export class Fiber<T = unknown> implements PromiseLike<T> {
     }
   }
 
+  private _getFailure(): { reason: unknown } | undefined {
+    if (this._failure) return this._failure
+    if (this._validation.status === 'rejected') return this._validation
+  }
+
   private _getState() {
     if (this._disposed) return FiberState.DISPOSED
-    if (this._failure) return FiberState.FAILED
+    if (this._getFailure()) return FiberState.FAILED
     if (this._committed) return FiberState.ACTIVE
     return FiberState.PENDING
   }
 
-  private async _load() {
+  private async _load(config: any) {
     const oldEpoch = this._runner.epoch
     try {
       await Promise.resolve()
-      while (this._runner.epoch === oldEpoch) {
-        this._acceptUpdate()
-        if (!this._pendingUpdates.length) {
-          if (!this.runtime) break
-          const result = this._validation
-          if (result.status === 'rejected') throw result.reason
-          if (result.status === 'fulfilled') {
-            let node: EffectNode | undefined
-            await this._execute(this._runner, (dispose) => {
-              if (!node) {
-                const children: Disposable[] = []
-                node = this._registerEffect(() => drain(children), children, 'apply')
-              }
-              this._collect(node.children, dispose)
-            }, result.value)
-            break
+      if (this._runner.epoch === oldEpoch && this.runtime) {
+        let node: EffectNode | undefined
+        await this._execute(this._runner, (dispose) => {
+          if (!node) {
+            const children: Disposable[] = []
+            node = this._registerEffect(() => drain(children), children, 'apply')
           }
-        }
-        // A newer update may win even if an earlier validation never returns.
-        const waker = this._configWaker = Promise.withResolvers<void>()
-        await waker.promise
-        this._configWaker = undefined
+          this._collect(node.children, dispose)
+        }, config)
       }
     } catch (reason) {
       this._reportError(formatError(reason, this._runner.getStack))
@@ -747,7 +781,7 @@ export class Fiber<T = unknown> implements PromiseLike<T> {
     }
     this._release = undefined
     // Tasks may still use the effects and required services of this fiber.
-    // No task is registered once the fiber stops running, so the set only shrinks.
+    // No task is registered once the fiber starts unloading, so the set only shrinks.
     if (tasks) await Promise.allSettled(tasks)
     // Disposers are started in the reverse order of registration and run
     // concurrently; the order does not make one teardown wait for another.
@@ -771,7 +805,7 @@ export class Fiber<T = unknown> implements PromiseLike<T> {
   }
 
   /** Dispatch an accepted update to the current execution. */
-  private _updateActive() {
+  private _update() {
     const result = this._validation as PromiseFulfilledResult<any>
     const epoch = this._runner.epoch
     const phase = Promise.withResolvers<void>()
@@ -803,12 +837,6 @@ export class Fiber<T = unknown> implements PromiseLike<T> {
     }).finally(phase.resolve)
   }
 
-  /** An accepted update lets a failed fiber load again. */
-  private _updateInactive() {
-    this._failure = undefined
-    this._advanceInactive()
-  }
-
   /** Only the last request can win. Earlier successes remain available until then. */
   private _acceptUpdate(): boolean {
     const queue = this._pendingUpdates
@@ -824,61 +852,63 @@ export class Fiber<T = unknown> implements PromiseLike<T> {
     return true
   }
 
-  private async _validateConfig() {
+  private _validateConfig() {
     const validation = this._validation
-    const result = await this._validate(validation.raw)
-    if (this._disposed || this._validation !== validation) return
-    this._validation = result
-    if (!this._pendingUpdates.length) this._configWaker?.resolve()
+    this._validate(validation, (result) => {
+      if (this._validation !== validation) return false
+      this._validation = result
+      if (result.status === 'rejected') {
+        this._reportError(formatError(result.reason, this._runner.getStack))
+      }
+      return true
+    })
   }
 
-  private async _validateUpdate(update: Update) {
+  private _validateUpdate(update: Update) {
     const validation = update.validation
-    const result = await this._validate(validation.raw)
-    if (this._disposed || update.validation !== validation) return
-    const queue = this._pendingUpdates
-    const index = queue.indexOf(update)
-    if (index < 0) return
-    if (result.status === 'rejected') {
-      queue.splice(index, 1)
-      update.reject(result.reason)
-    } else {
-      update.validation = result
-    }
-
-    const last = queue.at(-1)
-    if (last) {
-      if (last.validation.status === 'pending') return
-      if (this._configWaker) {
-        this._configWaker.resolve()
+    this._validate(validation, (result) => {
+      if (update.validation !== validation) return false
+      const queue = this._pendingUpdates
+      const index = queue.indexOf(update)
+      if (index < 0) return false
+      if (result.status === 'rejected') {
+        queue.splice(index, 1)
+        update.reject(result.reason)
       } else {
-        this._advance()
+        update.validation = result
       }
-    } else if (this._validation.status !== 'pending') {
-      this._configWaker?.resolve()
-    }
+      return true
+    })
   }
 
-  private async _validate(raw: any): Promise<Exclude<Validation, { status: 'pending' }>> {
-    try {
-      if (!this.runtime) return { status: 'fulfilled', raw, value: raw }
-      // A custom validator may call validate() after the component has been replaced.
-      const schema = this.runtime.Config
-      const validate = async (config: any) => {
-        if (!schema) return config
-        const standard = schema['~standard']
-        if (typeof standard?.validate !== 'function') {
-          throw new TypeError('component Config must implement Standard Schema V1')
+  private async _validate(validation: Validation, callback: (result: ValidationResult) => boolean) {
+    const { raw } = validation
+    const task = tryAwaitable<any, ValidationResult>(
+      () => {
+        if (!this.runtime) return raw
+        // A custom validator may call validate() after the component has been replaced.
+        const schema = this.runtime.Config
+        const validate = (config: any) => {
+          if (!schema) return config
+          const standard = schema['~standard']
+          if (typeof standard?.validate !== 'function') {
+            throw new TypeError('component Config must implement Standard Schema V1')
+          }
+          return tryAwaitable(() => standard.validate(config), (result) => {
+            if (result.issues) throw new ValidationError(result.issues)
+            return result.value
+          })
         }
-        const result = await standard.validate(config)
-        if (result.issues) throw new ValidationError(result.issues)
-        return result.value
-      }
-      const value = await (this.options.config ? this.options.config.call(this, raw, validate) : validate(raw))
-      return { status: 'fulfilled', raw, value }
-    } catch (reason) {
-      return { status: 'rejected', raw, reason }
-    }
+        return this.options.config ? this.options.config.call(this, raw, validate) : validate(raw)
+      },
+      value => ({ status: 'fulfilled', raw, value }),
+      reason => ({ status: 'rejected', raw, reason }),
+    )
+    const result = task instanceof Promise ? await task : task
+    if (this._disposed || !callback(result)) return
+    // The caller advances the lifecycle after starting all validations.
+    // Only an asynchronous result needs another advance.
+    if (task instanceof Promise) this._advance()
   }
 
   private _setInject(inject: Dict<any>) {
@@ -934,13 +964,12 @@ export class Fiber<T = unknown> implements PromiseLike<T> {
   }
 
   // An existing execution can only commit a subset of its current bindings.
-  private _tryCommit() {
+  private _committable() {
     if (this._staged === this._committed) return true
     for (const name in this._inject) {
       const impl = this._staged[name]
       if (!impl || (this._committed && this._committed[name] !== impl)) return false
     }
-    this._commit(this._staged)
     return true
   }
 
@@ -964,7 +993,7 @@ export class Fiber<T = unknown> implements PromiseLike<T> {
   }
 
   /**
-   * Register a revertible effect on this fiber. Throws a {@link FiberError} with code `NOT_RUNNING` if the fiber is not running.
+   * Register a revertible effect on this fiber. Throws a {@link FiberError} with code `NOT_LIVE` if the fiber is not live.
    *
    * @param label - diagnostic label identifying the effect.
    * @returns a function that reverts the effect; for an asynchronous setup, it can also be awaited until setup settles.
@@ -983,7 +1012,7 @@ export class Fiber<T = unknown> implements PromiseLike<T> {
   effect(setup: () => AsyncEffect, label?: string): AsyncDisposable<Promise<void>>
   effect(setup: () => Effect, label?: string): AsyncDisposable<Awaitable<void>>
   effect(setup: () => Effect, label?: string): any {
-    this.assertRunning()
+    this.assertLive()
 
     const disposables: Disposable[] = []
     const dispose = () => drain(disposables)
@@ -1156,23 +1185,23 @@ export class Fiber<T = unknown> implements PromiseLike<T> {
   }
 
   /**
-   * Abort signal for the current execution of this fiber, aborted as soon as the fiber stops running.
+   * Abort signal for the current execution of this fiber, aborted as soon as the fiber starts unloading.
    * @experimental
    * @see https://cordis.dev/guide/cordis/advanced/fiber#abort-signal
    */
   get signal(): AbortSignal {
-    if (!this.isRunning) return AbortSignal.abort()
+    if (!this.isLive) return AbortSignal.abort()
     return (this._controller ??= new AbortController()).signal
   }
 
   /**
    * Run `callback` as an active task on this fiber, delaying effect disposal during unloading until the task settles.
-   * Throws a {@link FiberError} with code `NOT_RUNNING` if the fiber is not running.
+   * Throws a {@link FiberError} with code `NOT_LIVE` if the fiber is not live.
    * @experimental
    * @see https://cordis.dev/guide/cordis/advanced/fiber#tasks
    */
   task<T>(callback: () => Awaitable<T>): Promise<T> {
-    this.assertRunning()
+    this.assertLive()
     const tasks = this._tasks ??= new Set()
     const promise = Promise.resolve(callback()).finally(() => tasks.delete(promise))
     tasks.add(promise)
