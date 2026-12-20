@@ -3,8 +3,8 @@
 use std::cmp::Ordering;
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Number, Value};
 
+pub use crate::manifest::ManifestValue;
 use crate::manifest::{apply_changes, normalize_changes, stringify_manifest, ManifestError};
 use crate::pnpm_path::{parse_dep_path, ParsedDepPath};
 use crate::state::{name_of_str, split_name, PackageState, RawPackageChange, RawStateDiff};
@@ -107,81 +107,6 @@ pub struct WireDiffStateRequest {
     pub after: Vec<(String, WirePackageState)>,
 }
 
-/// Typed `serde` representation of a JSON manifest value preserving object key order.
-///
-/// Used for binary `postcard` transport across the WASM boundary without `serde_json::Value`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub enum ManifestValue {
-    Null,
-    Bool(bool),
-    Int(i64),
-    Float(f64),
-    String(String),
-    Array(Vec<ManifestValue>),
-    Object(Vec<(String, ManifestValue)>),
-}
-
-impl ManifestValue {
-    /// Convert into `serde_json::Value` for on-disk `package.json` formatting.
-    pub fn into_json(self) -> Value {
-        match self {
-            Self::Null => Value::Null,
-            Self::Bool(b) => Value::Bool(b),
-            Self::Int(i) => Value::Number(Number::from(i)),
-            Self::Float(f) => {
-                if f.is_finite()
-                    && f.fract() == 0.0
-                    && f >= -(1i64 << 53) as f64
-                    && f <= (1i64 << 53) as f64
-                {
-                    Value::Number(Number::from(f as i64))
-                } else {
-                    Number::from_f64(f)
-                        .map(Value::Number)
-                        .unwrap_or(Value::Null)
-                }
-            }
-            Self::String(s) => Value::String(s),
-            Self::Array(items) => Value::Array(items.into_iter().map(Self::into_json).collect()),
-            Self::Object(entries) => {
-                let mut map = Map::with_capacity(entries.len());
-                for (k, v) in entries {
-                    map.insert(k, v.into_json());
-                }
-                Value::Object(map)
-            }
-        }
-    }
-
-    /// Convert from `serde_json::Value` back into the typed wire model.
-    pub fn from_json(value: Value) -> Self {
-        match value {
-            Value::Null => Self::Null,
-            Value::Bool(b) => Self::Bool(b),
-            Value::Number(n) => {
-                if let Some(i) = n.as_i64() {
-                    Self::Int(i)
-                } else if let Some(u) = n.as_u64() {
-                    if let Ok(i) = i64::try_from(u) {
-                        Self::Int(i)
-                    } else {
-                        Self::Float(u as f64)
-                    }
-                } else {
-                    Self::Float(n.as_f64().unwrap_or(0.0))
-                }
-            }
-            Value::String(s) => Self::String(s),
-            Value::Array(items) => Self::Array(items.into_iter().map(Self::from_json).collect()),
-            Value::Object(map) => Self::Object(
-                map.into_iter()
-                    .map(|(k, v)| (k, Self::from_json(v)))
-                    .collect(),
-            ),
-        }
-    }
-}
-
 /// Request payload for applying dependency changes to a manifest.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ApplyChangesRequest {
@@ -218,23 +143,21 @@ impl std::fmt::Display for WireError {
     }
 }
 
-/// Apply dependency changes on a typed [`ManifestValue`].
+/// Apply dependency changes directly on a typed [`ManifestValue`].
 pub fn apply_changes_typed(
-    manifest: ManifestValue,
+    mut manifest: ManifestValue,
     changes: &[(String, Option<String>)],
 ) -> ManifestValue {
-    let mut json = manifest.into_json();
-    apply_changes(&mut json, changes);
-    ManifestValue::from_json(json)
+    apply_changes(&mut manifest, changes);
+    manifest
 }
 
-/// Format a typed [`ManifestValue`] as on-disk `package.json` preserving formatting of `original`.
+/// Format a typed [`ManifestValue`] directly as on-disk `package.json` preserving formatting of `original`.
 pub fn stringify_manifest_typed(
     manifest: ManifestValue,
     original: &str,
 ) -> Result<String, ManifestError> {
-    let json = manifest.into_json();
-    stringify_manifest(&json, original)
+    stringify_manifest(&manifest, original)
 }
 
 fn decode_exact<'a, T: Deserialize<'a>>(bytes: &'a [u8]) -> Result<T, postcard::Error> {

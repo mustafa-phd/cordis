@@ -1,0 +1,391 @@
+//! Yarn Classic install-state reader (`node_modules/.yarn-integrity`, `yarn.lock`,
+//! and bounded concurrent `node_modules` traversal).
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::Path;
+use std::sync::Arc;
+
+use serde::Deserialize;
+use tokio::sync::{Mutex, Semaphore};
+
+use crate::files::{posix_join, read_text, resolve_path, Locator, CONCURRENCY_LIMIT};
+use crate::readers::ReaderError;
+use crate::state::{name_of, split_name, InstallState, PackageState};
+use crate::yarn_classic::parse_lock_versions;
+
+#[derive(Debug, Deserialize)]
+struct YarnIntegrity {
+    #[serde(default, rename = "modulesFolders")]
+    modules_folders: Option<Vec<String>>,
+    #[serde(default, rename = "linkedModules")]
+    linked_modules: Vec<String>,
+    #[serde(default, rename = "lockfileEntries")]
+    lockfile_entries: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PackageManifest {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    version: Option<String>,
+    #[serde(default, rename = "bundleDependencies")]
+    bundle_dependencies: Option<BundledDeps>,
+    #[serde(default, rename = "bundledDependencies")]
+    bundled_dependencies: Option<BundledDeps>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum BundledDeps {
+    Bool(bool),
+    List(Vec<String>),
+}
+
+impl BundledDeps {
+    fn includes(&self, name: &str) -> bool {
+        match self {
+            Self::Bool(b) => *b,
+            Self::List(items) => items.iter().any(|item| item == name),
+        }
+    }
+}
+
+#[derive(Clone)]
+enum BundlerRule {
+    None,
+    Always(String, bool),
+    Selected {
+        resolution: String,
+        local: bool,
+        all: bool,
+        names: Arc<HashSet<String>>,
+    },
+}
+
+impl BundlerRule {
+    fn resolve(&self, name: &str) -> Option<(String, bool)> {
+        match self {
+            Self::None => None,
+            Self::Always(res, local) => Some((res.clone(), *local)),
+            Self::Selected {
+                resolution,
+                local,
+                all,
+                names,
+            } => {
+                if *all || names.contains(name) {
+                    Some((resolution.clone(), *local))
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
+struct WalkContext {
+    root: std::path::PathBuf,
+    locate: Locator,
+    resolved: HashMap<String, HashMap<Option<String>, BTreeSet<String>>>,
+    local_names: HashSet<String>,
+    state: Mutex<InstallState>,
+    sem: Semaphore,
+}
+
+/// Read the install state of Yarn Classic from `node_modules/.yarn-integrity`, `yarn.lock`,
+/// and the `node_modules` directory tree.
+pub async fn read_yarn_classic_state(root: &Path) -> Result<InstallState, ReaderError> {
+    let integrity_path = resolve_path(root, "node_modules/.yarn-integrity");
+    let lock_path = resolve_path(root, "yarn.lock");
+    let (integrity_text, lock_text) =
+        tokio::try_join!(read_text(&integrity_path), read_text(&lock_path),)?;
+
+    let Some(integrity_text) = integrity_text else {
+        return Ok(InstallState::new());
+    };
+
+    let integrity: YarnIntegrity = serde_json::from_str(&integrity_text)?;
+    let versions = parse_lock_versions(lock_text.as_deref().unwrap_or(""));
+    let locate = Locator::new(root).await;
+
+    let mut resolved: HashMap<String, HashMap<Option<String>, BTreeSet<String>>> = HashMap::new();
+    let mut local_names: HashSet<String> = integrity.linked_modules.into_iter().collect();
+
+    for (pattern, url) in integrity.lockfile_entries {
+        let (name, range) = split_name(&pattern);
+        if url.is_empty() || range.starts_with("file:") || range.starts_with("link:") {
+            local_names.insert(name.clone());
+        }
+        let version = versions.get(&pattern).cloned();
+        resolved
+            .entry(name)
+            .or_default()
+            .entry(version)
+            .or_default()
+            .insert(url);
+    }
+
+    let ctx = Arc::new(WalkContext {
+        root: root.to_path_buf(),
+        locate,
+        resolved,
+        local_names,
+        state: Mutex::new(InstallState::new()),
+        sem: Semaphore::new(CONCURRENCY_LIMIT),
+    });
+
+    let folders: BTreeSet<String> = integrity
+        .modules_folders
+        .unwrap_or_else(|| vec!["node_modules".to_string()])
+        .into_iter()
+        .map(|f| f.replace('\\', "/"))
+        .collect();
+
+    let mut handles = Vec::new();
+    for folder in folders {
+        let ctx = Arc::clone(&ctx);
+        handles.push(tokio::spawn(async move {
+            walk_folder(ctx, folder, BundlerRule::None).await;
+        }));
+    }
+    for h in handles {
+        let _ = h.await;
+    }
+
+    let state = ctx.state.lock().await.clone();
+    Ok(state)
+}
+
+fn walk_folder(
+    ctx: Arc<WalkContext>,
+    folder: String,
+    bundler: BundlerRule,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+    Box::pin(async move {
+        let dir_path = resolve_path(&ctx.root, &folder);
+        let entries = {
+            let _permit = ctx.sem.acquire().await.ok();
+            let Ok(mut rd) = tokio::fs::read_dir(&dir_path).await else {
+                return;
+            };
+            let mut list = Vec::new();
+            while let Ok(Some(entry)) = rd.next_entry().await {
+                if let Ok(ft) = entry.file_type().await {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    list.push((name, ft.is_symlink()));
+                }
+            }
+            list
+        };
+
+        let mut handles = Vec::new();
+        for (name, is_symlink) in entries {
+            if name.starts_with('.') {
+                continue;
+            }
+            let location = posix_join(&folder, &name);
+            if !name.starts_with('@') {
+                let ctx = Arc::clone(&ctx);
+                let bundler = bundler.clone();
+                handles.push(tokio::spawn(async move {
+                    visit_package(ctx, location, is_symlink, bundler).await;
+                }));
+            } else {
+                let ctx = Arc::clone(&ctx);
+                let bundler = bundler.clone();
+                handles.push(tokio::spawn(async move {
+                    let scope_dir = resolve_path(&ctx.root, &location);
+                    let scoped = {
+                        let _permit = ctx.sem.acquire().await.ok();
+                        let Ok(mut rd) = tokio::fs::read_dir(&scope_dir).await else {
+                            return;
+                        };
+                        let mut list = Vec::new();
+                        while let Ok(Some(entry)) = rd.next_entry().await {
+                            if let Ok(ft) = entry.file_type().await {
+                                let child = entry.file_name().to_string_lossy().into_owned();
+                                list.push((child, ft.is_symlink()));
+                            }
+                        }
+                        list
+                    };
+                    let mut sub = Vec::new();
+                    for (child, child_symlink) in scoped {
+                        let child_loc = posix_join(&location, &child);
+                        let ctx = Arc::clone(&ctx);
+                        let bundler = bundler.clone();
+                        sub.push(tokio::spawn(async move {
+                            visit_package(ctx, child_loc, child_symlink, bundler).await;
+                        }));
+                    }
+                    for h in sub {
+                        let _ = h.await;
+                    }
+                }));
+            }
+        }
+
+        for h in handles {
+            let _ = h.await;
+        }
+    })
+}
+
+async fn visit_package(
+    ctx: Arc<WalkContext>,
+    location: String,
+    is_symlink: bool,
+    bundler: BundlerRule,
+) {
+    let dir = resolve_path(&ctx.root, &location);
+    let manifest_text = {
+        let _permit = ctx.sem.acquire().await.ok();
+        match read_text(&dir.join("package.json")).await {
+            Ok(Some(text)) => text,
+            _ => return,
+        }
+    };
+    let Ok(manifest) = serde_json::from_str::<PackageManifest>(&manifest_text) else {
+        return;
+    };
+    let key = name_of(&location);
+
+    if is_symlink {
+        let link_target = {
+            let _permit = ctx.sem.acquire().await.ok();
+            tokio::fs::read_link(&dir)
+                .await
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        };
+        let realpath = ctx.locate.locate(&location, true).await;
+        ctx.state.lock().await.insert(
+            location,
+            PackageState {
+                name: manifest.name.unwrap_or(key),
+                version: None,
+                resolution: format!("link:{link_target}"),
+                local: true,
+                realpath,
+            },
+        );
+        return;
+    }
+
+    let outer = bundler.resolve(&key);
+    let (resolution, local) = if let Some((ref outer_res, outer_local)) = outer {
+        let ver = manifest.version.as_deref().unwrap_or("undefined");
+        (format!("{key}@{ver} {outer_res}"), outer_local)
+    } else {
+        let mut sources = BTreeSet::new();
+        if let Some(by_version) = ctx.resolved.get(&key) {
+            if let Some(set) = by_version.get(&manifest.version) {
+                sources.extend(set.iter().cloned());
+            }
+            if let Some(set) = by_version.get(&None) {
+                sources.extend(set.iter().cloned());
+            }
+        }
+        let mut parts = Vec::with_capacity(1 + sources.len());
+        parts.push(manifest.version.clone().unwrap_or_default());
+        parts.extend(sources.iter().cloned());
+        let resolution = parts.join(" ");
+        let local = ctx.local_names.contains(&key) || sources.len() > 1;
+        (resolution, local)
+    };
+
+    let realpath = ctx.locate.locate(&location, local).await;
+    ctx.state.lock().await.insert(
+        location.clone(),
+        PackageState {
+            name: manifest.name.unwrap_or(key),
+            version: manifest.version,
+            resolution: resolution.clone(),
+            local,
+            realpath,
+        },
+    );
+
+    let next_bundler = if let Some((outer_res, outer_local)) = outer {
+        BundlerRule::Always(outer_res, outer_local)
+    } else {
+        let bundled = manifest
+            .bundle_dependencies
+            .or(manifest.bundled_dependencies);
+        match bundled {
+            Some(BundledDeps::Bool(true)) => BundlerRule::Selected {
+                resolution,
+                local,
+                all: true,
+                names: Arc::new(HashSet::new()),
+            },
+            Some(BundledDeps::List(list)) if !list.is_empty() => BundlerRule::Selected {
+                resolution,
+                local,
+                all: false,
+                names: Arc::new(list.into_iter().collect()),
+            },
+            _ => BundlerRule::None,
+        }
+    };
+
+    let _ = BundledDeps::includes;
+    walk_folder(ctx, posix_join(&location, "node_modules"), next_bundler).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    #[tokio::test]
+    async fn reads_yarn_classic_integrity_and_bundled_packages() {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "cordis-pm-yarn-classic-{}-{seq}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(dir.join("node_modules/alpha/node_modules/bundled")).unwrap();
+        std::fs::write(
+            dir.join("node_modules/.yarn-integrity"),
+            r#"{
+              "modulesFolders": ["node_modules"],
+              "lockfileEntries": {
+                "alpha@^1.0.0": "https://registry.example/alpha-1.0.0.tgz#sha1-a"
+              }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("yarn.lock"),
+            "# yarn lockfile v1\n\nalpha@^1.0.0:\n  version \"1.0.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("node_modules/alpha/package.json"),
+            r#"{"name":"alpha","version":"1.0.0","bundledDependencies":["bundled"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("node_modules/alpha/node_modules/bundled/package.json"),
+            r#"{"name":"bundled","version":"0.2.0"}"#,
+        )
+        .unwrap();
+
+        let state = read_yarn_classic_state(&dir).await.unwrap();
+        assert_eq!(state["node_modules/alpha"].name, "alpha");
+        assert_eq!(
+            state["node_modules/alpha"].resolution,
+            "1.0.0 https://registry.example/alpha-1.0.0.tgz#sha1-a"
+        );
+        assert_eq!(
+            state["node_modules/alpha/node_modules/bundled"].resolution,
+            "bundled@0.2.0 1.0.0 https://registry.example/alpha-1.0.0.tgz#sha1-a"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
