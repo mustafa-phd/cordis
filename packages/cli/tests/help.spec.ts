@@ -522,4 +522,58 @@ describe('help formatter regressions', () => {
       await localCtx.fiber.dispose()
     }
   })
+
+  it('should suggest secondary aliases on help typos while listing only primary command rows', async () => {
+    const localCtx = new Context()
+    await localCtx.use(Cli)
+
+    const deploy = localCtx.std.cli.command('deploy', 'Deploy app')
+    deploy.alias('publish', {})
+    deploy.alias('.secret', {})
+
+    localCtx.std.cli.command('pkg', 'Package manager')
+    const build = localCtx.std.cli.command('pkg.build', 'Build packages')
+    build.alias('pkg.compile', {})
+    build.alias('.internal', {})
+
+    // Top-level help listing shows only one primary row per command and excludes secondary & dot-prefixed aliases
+    const topList = stripAnsi((await localCtx.std.cli.execute(new Input.String('help'))) || '')
+    const topCommandsSection = topList.slice(topList.indexOf('Commands:'))
+    expect(topCommandsSection).to.include('deploy')
+    expect(topCommandsSection).to.not.include('publish')
+    expect(topCommandsSection).to.not.include('.secret')
+    expect(topCommandsSection.match(/Deploy app/g)).to.have.lengthOf(1)
+
+    // Subcommand help listing shows only one primary row per subcommand and excludes secondary & dot-prefixed aliases
+    const pkgHelp = stripAnsi((await localCtx.std.cli.execute(new Input.String('help pkg'))) || '')
+    const pkgCommandsSection = pkgHelp.slice(pkgHelp.indexOf('Commands:'))
+    expect(pkgCommandsSection).to.include('build')
+    expect(pkgCommandsSection).to.not.include('compile')
+    expect(pkgCommandsSection).to.not.include('.internal')
+    expect(pkgCommandsSection.match(/Build packages/g)).to.have.lengthOf(1)
+
+    // Help typo errors suggest secondary aliases for both top-level and nested subcommands
+    await expect(localCtx.std.cli.execute(new Input.String('help publis'))).rejects.toThrow(
+      /command "publis" not found\. Did you mean "publish"\?/,
+    )
+    await expect(localCtx.std.cli.execute(new Input.String('publis --help'))).rejects.toThrow(
+      /command "publis" not found\. Did you mean "publish"\?/,
+    )
+    await expect(localCtx.std.cli.execute(new Input.String('help pkg compil'))).rejects.toThrow(
+      /command "pkg compil" not found\. Did you mean "pkg compile"\?/,
+    )
+    await expect(localCtx.std.cli.execute(new Input.String('pkg compil --help'))).rejects.toThrow(
+      /command "pkg compil" not found\. Did you mean "pkg compile"\?/,
+    )
+
+    // Dot-prefixed aliases remain excluded from typo suggestions
+    await expect(localCtx.std.cli.execute(new Input.String('help .secrt'))).rejects.toThrow(
+      /^command "\.secrt" not found$/,
+    )
+    await expect(localCtx.std.cli.execute(new Input.String('help pkg .internl'))).rejects.toThrow(
+      /^command "pkg \.internl" not found$/,
+    )
+
+    await localCtx.fiber.dispose()
+  })
 })

@@ -3,6 +3,7 @@ import { Dict, hyphenate, Time } from 'cosmokit'
 import { CliSyntaxError, Command, CommandConfig, ParseArgument } from './command.ts'
 import { Input } from './parser.ts'
 import { findClosestMatch } from './suggest.ts'
+import { getSubcommandNames } from './subcommands.ts'
 import help from './help.ts'
 import kleur from 'kleur'
 
@@ -287,7 +288,7 @@ export class Cli extends Service {
     if (!resolved) {
       if (input.isEmpty()) throw new CliSyntaxError('no command provided')
       const unknown = input.next().content
-      const candidates = this.getSubcommandNames('')
+      const candidates = getSubcommandNames(this, '')
       const suggestion = findClosestMatch(unknown, candidates)
       const hint = suggestion ? `. Did you mean "${suggestion}"?` : ''
       throw new CliSyntaxError(`command "${unknown}" not found${hint}`)
@@ -301,7 +302,7 @@ export class Cli extends Service {
         // If "too many arguments" and command has subcommands,
         // it's likely a typo'd subcommand name
         if (error.message === 'too many arguments') {
-          const candidates = this.getSubcommandNames(name)
+          const candidates = getSubcommandNames(this, name)
           if (candidates.length > 0) {
             const token = error.token
             const suggestion = token ? findClosestMatch(token, candidates) : undefined
@@ -313,24 +314,6 @@ export class Cli extends Service {
       }
       throw error
     }
-  }
-
-  private getSubcommandNames(parentName: string): string[] {
-    const prefix = parentName ? parentName + '.' : ''
-    const names = new Set<string>()
-    for (const cmd of this._commands) {
-      if (cmd.config.hidden) continue
-      for (const alias of Object.keys(cmd['_aliases'])) {
-        if (!alias || alias.startsWith('.')) continue
-        if (parentName === '') {
-          if (!alias.includes('.')) names.add(alias)
-        } else if (alias.startsWith(prefix)) {
-          const rest = alias.slice(prefix.length)
-          if (rest && !rest.includes('.')) names.add(rest)
-        }
-      }
-    }
-    return [...names]
   }
 
   /**

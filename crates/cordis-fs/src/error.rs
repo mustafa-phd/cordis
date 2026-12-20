@@ -128,7 +128,10 @@ impl Eq for FsError {}
 
 impl fmt::Display for FsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "FsError({}): {}", self.code, self.message)
+        match &self.url {
+            Some(url) => write!(f, "FsError({}, {}): {}", self.code, url, self.message),
+            None => write!(f, "FsError({}): {}", self.code, self.message),
+        }
     }
 }
 
@@ -142,3 +145,42 @@ impl std::error::Error for FsError {
 
 /// Result alias for virtual filesystem operations.
 pub type FsResult<T> = Result<T, FsError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display_includes_url_when_present() {
+        let url = Url::parse("file:///workspace/missing.txt").unwrap();
+        let err = FsError::new(
+            FsErrorCode::NotFound,
+            Some(url),
+            "No such file or directory",
+        );
+        assert_eq!(
+            err.to_string(),
+            "FsError(NotFound, file:///workspace/missing.txt): No such file or directory"
+        );
+    }
+
+    #[test]
+    fn display_omits_url_when_none() {
+        let err = FsError::new(FsErrorCode::InvalidPath, None, "path is invalid");
+        assert_eq!(err.to_string(), "FsError(InvalidPath): path is invalid");
+    }
+
+    #[test]
+    fn display_keeps_consistent_header_when_message_mentions_url() {
+        let url = Url::parse("memory:///a.txt").unwrap();
+        let err = FsError::new(
+            FsErrorCode::VersionMismatch,
+            Some(url.clone()),
+            format!("expected version \"v1\" at {url}, found no entry"),
+        );
+        assert_eq!(
+            err.to_string(),
+            "FsError(VersionMismatch, memory:///a.txt): expected version \"v1\" at memory:///a.txt, found no entry"
+        );
+    }
+}

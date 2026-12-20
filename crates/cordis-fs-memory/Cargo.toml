@@ -9,7 +9,6 @@ repository.workspace = true
 [dependencies]
 cordis-fs = { path = "../cordis-fs" }
 futures-util = { workspace = true }
-postcard = { workspace = true }
 serde = { workspace = true }
 url = { version = "2", features = ["serde"] }
 
