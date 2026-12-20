@@ -3,6 +3,9 @@ use std::sync::Arc;
 use std::time::Duration;
 use wasmtime::{StoreLimits, StoreLimitsBuilder};
 
+/// Default bounded capacity for per-plugin asynchronous event delivery queues.
+pub(crate) const DEFAULT_EVENT_QUEUE_CAPACITY: usize = 256;
+
 /// Per-store resource budget enforced on every sandboxed WASM plugin instance.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WasmResourceLimits {
@@ -22,8 +25,8 @@ pub struct WasmResourceLimits {
     pub dispose_fuel: Option<u64>,
     /// Initial epoch deadline ticks before trapping (default: `Some(1)`).
     pub epoch_deadline: Option<u64>,
-    /// Optional automatic epoch ticker interval. When `Some`, callers can drive
-    /// epoch ticks or spawn a background ticker on the engine.
+    /// Optional automatic epoch ticker interval. When `Some`, `WasmPluginLoader::new`
+    /// spawns a weak-referenced background ticker that advances engine epochs.
     pub epoch_tick_interval: Option<Duration>,
 }
 

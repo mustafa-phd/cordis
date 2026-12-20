@@ -582,3 +582,129 @@ async fn ntex_bridge_exchanges_postcard_http_envelopes() {
 
     fiber.dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn delivers_subscribed_wasm_events_round_trip_and_respects_unsubscribe() {
+    use cordis_wasm_host::{WasmEvent, WasmEventEnvelope};
+    use std::time::Duration;
+
+    let ctx = Context::new();
+    let (delivered_tx, mut delivered_rx) =
+        tokio::sync::mpsc::unbounded_channel::<(String, Vec<u8>)>();
+
+    let recorder_svc = Arc::new(WasmRpcService::new_sync(
+        "recorder",
+        move |method, payload| {
+            delivered_tx
+                .send((method.to_owned(), payload))
+                .map_err(|err| err.to_string())?;
+            Ok(Vec::new())
+        },
+    ));
+    ctx.provide_named("recorder", recorder_svc).unwrap();
+
+    let wasm = common::build_event_pubsub_plugin_wasm("topic:alpha", "recorder");
+    let loader = WasmPluginLoader::with_defaults().unwrap();
+    let compiled = loader.compile_bytes("event-pubsub", &wasm).unwrap();
+    let observer = WasmPluginObserver::new();
+    let component = loader.into_component_with_observer(
+        compiled,
+        Inject::from(["recorder"]),
+        Some(observer.clone()),
+    );
+
+    let fiber = ctx
+        .components()
+        .use_component_with(
+            component,
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+
+    let handle = observer.latest_handle().expect("plugin handle recorded");
+    assert_eq!(handle.init_output_bytes().len(), 8);
+    let sub_id = u64::from_le_bytes(handle.init_output_bytes().try_into().unwrap());
+    assert!(sub_id >= 1, "expected positive subscription ID");
+
+    // 1. Non-matching topic must NOT be delivered.
+    ctx.events()
+        .emit::<WasmEvent>(&WasmEventEnvelope {
+            event_name: "topic:other".to_owned(),
+            payload: encode_postcard(&"ignored").unwrap(),
+        })
+        .unwrap();
+
+    // 2. Matching host-emitted event is delivered asynchronously to guest `lifecycle.on-event`.
+    let host_payload = encode_postcard(&EchoResponse {
+        reply: "from-host".to_owned(),
+        count: 1,
+    })
+    .unwrap();
+    ctx.events()
+        .emit::<WasmEvent>(&WasmEventEnvelope {
+            event_name: "topic:alpha".to_owned(),
+            payload: host_payload,
+        })
+        .unwrap();
+
+    let (ev_name, ev_bytes) = tokio::time::timeout(Duration::from_secs(2), delivered_rx.recv())
+        .await
+        .expect("timed out waiting for host-emitted event")
+        .expect("recorder channel open");
+    assert_eq!(ev_name, "topic:alpha");
+    let decoded: EchoResponse = decode_postcard(&ev_bytes).unwrap();
+    assert_eq!(
+        decoded,
+        EchoResponse {
+            reply: "from-host".to_owned(),
+            count: 1,
+        }
+    );
+
+    // 3. Guest self-emit via `events.emit` must not deadlock the Store lock and must round-trip.
+    let self_payload = encode_postcard(&EchoResponse {
+        reply: "from-guest".to_owned(),
+        count: 2,
+    })
+    .unwrap();
+    handle.call_event("!emit", self_payload).await.unwrap();
+
+    let (ev_name, ev_bytes) = tokio::time::timeout(Duration::from_secs(2), delivered_rx.recv())
+        .await
+        .expect("timed out waiting for guest self-emitted event")
+        .expect("recorder channel open");
+    assert_eq!(ev_name, "topic:alpha");
+    let decoded: EchoResponse = decode_postcard(&ev_bytes).unwrap();
+    assert_eq!(
+        decoded,
+        EchoResponse {
+            reply: "from-guest".to_owned(),
+            count: 2,
+        }
+    );
+
+    // 4. Unsubscribe stops further delivery for `topic:alpha`.
+    handle.call_event("~unsubscribe", Vec::new()).await.unwrap();
+    ctx.events()
+        .emit::<WasmEvent>(&WasmEventEnvelope {
+            event_name: "topic:alpha".to_owned(),
+            payload: encode_postcard(&EchoResponse {
+                reply: "after-unsubscribe".to_owned(),
+                count: 3,
+            })
+            .unwrap(),
+        })
+        .unwrap();
+
+    let post_unsub = tokio::time::timeout(Duration::from_millis(100), delivered_rx.recv()).await;
+    assert!(
+        post_unsub.is_err(),
+        "expected no delivery after unsubscribe, got: {post_unsub:?}"
+    );
+
+    // 5. Clean disposal stops the delivery task and drops the Wasmtime store.
+    fiber.dispose().await.unwrap();
+    assert!(observer.drop_tracker().all_dropped());
+}

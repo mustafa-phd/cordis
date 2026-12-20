@@ -9,6 +9,7 @@ use futures_util::future::BoxFuture;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use tokio::sync::mpsc;
 use url::Url;
 use wasmtime::StoreLimits;
 
@@ -182,6 +183,7 @@ pub struct WasmStoreState {
     ctx: Context,
     inject: Inject,
     fs_scope: Option<WasmFsScope>,
+    event_tx: mpsc::Sender<WasmEventEnvelope>,
     next_sub_id: AtomicU64,
     subscriptions: Mutex<HashMap<u64, (String, Disposable)>>,
     _drop_guard: Option<StoreDropGuard>,
@@ -194,6 +196,7 @@ impl WasmStoreState {
         inject: Inject,
         limits: &WasmResourceLimits,
         fs_scope: Option<WasmFsScope>,
+        event_tx: mpsc::Sender<WasmEventEnvelope>,
         drop_tracker: Option<&Arc<StoreDropTracker>>,
     ) -> Self {
         Self {
@@ -201,6 +204,7 @@ impl WasmStoreState {
             ctx,
             inject,
             fs_scope,
+            event_tx,
             next_sub_id: AtomicU64::new(1),
             subscriptions: Mutex::new(HashMap::new()),
             _drop_guard: drop_tracker.map(StoreDropTracker::guard),
@@ -264,13 +268,15 @@ impl cordis::plugin::events::Host for WasmStoreState {
     async fn subscribe(&mut self, event_name: String) -> Result<u64, String> {
         let id = self.next_sub_id.fetch_add(1, Ordering::Relaxed);
         let filter_name = event_name.clone();
+        let event_tx = self.event_tx.clone();
         let disposable = self
             .ctx
             .events()
             .on::<WasmEvent, _>(
                 move |env| {
-                    let _ = &filter_name;
-                    let _ = env;
+                    if env.event_name == filter_name {
+                        let _ = event_tx.try_send(env.clone());
+                    }
                     Ok::<(), CoreError>(())
                 },
                 EventOptions::default(),
