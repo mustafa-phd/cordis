@@ -1,7 +1,7 @@
 use crate::abi::{encode_postcard, WasmEventEnvelope};
 use crate::error::WasmHostError;
 use crate::limits::{StoreDropGuard, StoreDropTracker, WasmResourceLimits};
-use cordis_core::{Context, CoreError, Disposable, EventKey, EventOptions, Inject};
+use cordis_core::{Context, CoreError, Disposable, EventKey, EventOptions, Inject, SyncMode};
 use cordis_fs::{
     assert_location, resolve_path, DirEntry, Fs, StatOptions, WriteOptions, WriteSource,
 };
@@ -25,6 +25,7 @@ pub struct WasmEvent;
 
 impl EventKey for WasmEvent {
     const NAME: &'static str = "wasm:event";
+    type Mode = SyncMode;
     type Payload = WasmEventEnvelope;
     type Output = ();
 }

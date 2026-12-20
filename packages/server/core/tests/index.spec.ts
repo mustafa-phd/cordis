@@ -2,9 +2,11 @@ import { Context, ValidationError } from 'cordis'
 import { EventEmitter } from 'node:events'
 import * as http from 'node:http'
 import * as net from 'node:net'
+import { Readable } from 'node:stream'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { WebSocket } from 'ws'
 import Server, {
+  Response as CordisResponse,
   DEFAULT_BODY_LIMIT,
   DEFAULT_HEARTBEAT_INTERVAL,
   DEFAULT_HEARTBEAT_TIMEOUT,
@@ -2932,6 +2934,502 @@ describe('@cordisjs/server', () => {
         method: 'POST',
         path: '/uncaught',
       })
+    })
+  })
+
+  describe('lazy request body and direct buffered response fast paths', () => {
+    it('should never call Readable.toWeb for GET, HEAD, OPTIONS, 404, or POST body reader requests, and lazily convert only on req.body access', async () => {
+      ;({ ctx, url } = await setup())
+      ctx.std.server.get('/text', async (_req, res) => {
+        res.text('hello')
+      })
+      ctx.std.server.head('/text', async (_req, res) => {
+        res.status = 200
+      })
+      ctx.std.server.post('/json', async (req, res) => {
+        res.json(await req.json())
+      })
+      ctx.std.server.post('/stream-body', async (req, res) => {
+        const reader = req.body!.getReader()
+        const chunks: Uint8Array[] = []
+        while (true) {
+          const { done, value } = await reader.read()
+          if (done) break
+          chunks.push(value)
+        }
+        res.text(Buffer.concat(chunks).toString('utf8'))
+      })
+      await sleep()
+
+      const toWebSpy = vi.spyOn(Readable, 'toWeb')
+      try {
+        const getRes = await fetch(`${url}/text`)
+        expect(getRes.status).toBe(200)
+        expect(await getRes.text()).toBe('hello')
+
+        const headRes = await fetch(`${url}/text`, { method: 'HEAD' })
+        expect(headRes.status).toBe(200)
+
+        const optRes = await fetch(`${url}/text`, { method: 'OPTIONS' })
+        expect(optRes.status).toBe(204)
+
+        const notFoundRes = await fetch(`${url}/does-not-exist`)
+        expect(notFoundRes.status).toBe(404)
+
+        const postRes = await fetch(`${url}/json`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ fast: true }),
+        })
+        expect(postRes.status).toBe(200)
+        expect(await postRes.json()).toEqual({ fast: true })
+
+        expect(toWebSpy).not.toHaveBeenCalled()
+
+        const streamRes = await fetch(`${url}/stream-body`, {
+          method: 'POST',
+          body: 'streamed payload',
+        })
+        expect(streamRes.status).toBe(200)
+        expect(await streamRes.text()).toBe('streamed payload')
+        expect(toWebSpy).toHaveBeenCalledTimes(1)
+      } finally {
+        toWebSpy.mockRestore()
+      }
+    })
+
+    it('should defer URLSearchParams and globalThis.Response creation in Request constructor and cache lazy query', async () => {
+      const OrigURLSearchParams = globalThis.URLSearchParams
+      const OrigResponse = globalThis.Response
+      let urlSearchParamsCalls = 0
+      let responseCalls = 0
+
+      const TrackedURLSearchParams = function (
+        this: URLSearchParams,
+        init?: ConstructorParameters<typeof URLSearchParams>[0],
+      ) {
+        urlSearchParamsCalls += 1
+        return new OrigURLSearchParams(init)
+      } as unknown as typeof URLSearchParams
+      TrackedURLSearchParams.prototype = OrigURLSearchParams.prototype
+
+      const TrackedResponse = function (
+        this: globalThis.Response,
+        body?: BodyInit | null,
+        init?: ResponseInit,
+      ) {
+        responseCalls += 1
+        return new OrigResponse(body, init)
+      } as unknown as typeof globalThis.Response
+      TrackedResponse.prototype = OrigResponse.prototype
+
+      vi.stubGlobal('URLSearchParams', TrackedURLSearchParams)
+      vi.stubGlobal('Response', TrackedResponse)
+      try {
+        const noQuery = new Request({ url: '/items', method: 'GET' })
+        const withQuery = new Request({
+          url: '/items?a=1&b=2',
+          method: 'POST',
+          body: 'hello',
+          bodyLimit: 64,
+        })
+        const doubleQuestion = new Request({ url: '/items??a=1', method: 'GET' })
+
+        expect(noQuery.path).toBe('/items')
+        expect(withQuery.path).toBe('/items')
+        expect(urlSearchParamsCalls).toBe(0)
+        expect(responseCalls).toBe(0)
+
+        const q1 = withQuery.query
+        const q2 = withQuery.query
+        expect(q1).toBe(q2)
+        expect(q1.get('a')).toBe('1')
+        expect(q1.get('b')).toBe('2')
+        expect(urlSearchParamsCalls).toBe(1)
+
+        // Matched prototype clone shares cached query and bodyUsed with root Request
+        const matched = Object.assign(Object.create(withQuery), { params: { id: '1' } }) as Request
+        expect(matched.query).toBe(q1)
+        expect(urlSearchParamsCalls).toBe(1)
+        expect(await matched.text()).toBe('hello')
+        expect(withQuery.bodyUsed).toBe(true)
+        expect(matched.bodyUsed).toBe(true)
+        expect(responseCalls).toBe(0)
+
+        // Preserve leading ?? semantics
+        expect(doubleQuestion.query.get('?a')).toBe('1')
+      } finally {
+        vi.unstubAllGlobals()
+      }
+    })
+
+    it('should set default content-type in Response._write without allocating globalThis.Response', () => {
+      const OrigResponse = globalThis.Response
+      let responseCalls = 0
+      const TrackedResponse = function (
+        this: globalThis.Response,
+        body?: BodyInit | null,
+        init?: ResponseInit,
+      ) {
+        responseCalls += 1
+        return new OrigResponse(body, init)
+      } as unknown as typeof globalThis.Response
+      TrackedResponse.prototype = OrigResponse.prototype
+
+      vi.stubGlobal('Response', TrackedResponse)
+      try {
+        const rText = new CordisResponse()
+        rText.text('hello')
+        expect(rText.headers.get('content-type')).toBe('text/plain;charset=UTF-8')
+
+        const rJson = new CordisResponse()
+        rJson.json({ a: 1 })
+        expect(rJson.headers.get('content-type')).toBe('application/json')
+
+        const rBlobTyped = new CordisResponse()
+        rBlobTyped.blob(new Blob(['a,b'], { type: 'text/csv' }))
+        expect(rBlobTyped.headers.get('content-type')).toBe('text/csv')
+
+        const rBlobUntyped = new CordisResponse()
+        rBlobUntyped.blob(new Blob(['raw']))
+        expect(rBlobUntyped.headers.get('content-type')).toBe(null)
+
+        const rBytes = new CordisResponse()
+        rBytes.bytes(new Uint8Array([1, 2, 3]))
+        expect(rBytes.headers.get('content-type')).toBe(null)
+
+        const rCustom = new CordisResponse()
+        rCustom.headers.set('content-type', 'text/html')
+        rCustom.text('<p>hi</p>')
+        expect(rCustom.headers.get('content-type')).toBe('text/html')
+
+        expect(responseCalls).toBe(0)
+      } finally {
+        vi.unstubAllGlobals()
+      }
+    })
+
+    it('should flush buffered responses directly via raw.end without Readable.fromWeb or globalThis.Response, and stream ReadableStream directly', async () => {
+      ;({ ctx, url } = await setup())
+      ctx.std.server.get('/str', async (_req, res) => {
+        res.text('plain text')
+      })
+      ctx.std.server.get('/u8', async (_req, res) => {
+        res.bytes(new Uint8Array([65, 66, 67]))
+      })
+      ctx.std.server.get('/ab', async (_req, res) => {
+        res.arrayBuffer(new Uint8Array([68, 69, 70]).buffer)
+      })
+      ctx.std.server.get('/view', async (_req, res) => {
+        const view = new Int16Array([0x3132])
+        res.arrayBuffer(view)
+      })
+      ctx.std.server.get('/usp', async (_req, res) => {
+        res.body = new URLSearchParams({ k: 'v' })
+      })
+      ctx.std.server.get('/empty', async (_req, res) => {
+        res.status = 204
+      })
+      ctx.std.server.get('/stream', async (_req, res) => {
+        res.body = new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode('chunk-1-'))
+            controller.enqueue(new TextEncoder().encode('chunk-2'))
+            controller.close()
+          },
+        })
+      })
+      await sleep()
+
+      const fromWebSpy = vi.spyOn(Readable, 'fromWeb')
+      try {
+        expect(await (await fetch(`${url}/str`)).text()).toBe('plain text')
+        expect(await (await fetch(`${url}/u8`)).text()).toBe('ABC')
+        expect(await (await fetch(`${url}/ab`)).text()).toBe('DEF')
+        expect((await (await fetch(`${url}/view`)).arrayBuffer()).byteLength).toBe(2)
+        expect(await (await fetch(`${url}/usp`)).text()).toBe('k=v')
+        expect((await fetch(`${url}/empty`)).status).toBe(204)
+
+        expect(fromWebSpy).not.toHaveBeenCalled()
+
+        const streamRes = await fetch(`${url}/stream`)
+        expect(streamRes.status).toBe(200)
+        expect(await streamRes.text()).toBe('chunk-1-chunk-2')
+        expect(fromWebSpy).toHaveBeenCalledTimes(1)
+      } finally {
+        fromWebSpy.mockRestore()
+      }
+    })
+
+    it('should read bodyLimit-protected ReadableStream in a single pass without double-wrapping', async () => {
+      const OrigResponse = globalThis.Response
+      const OrigReadableStream = globalThis.ReadableStream
+      let responseCalls = 0
+      let streamCalls = 0
+
+      const sourceStream = new OrigReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('single-'))
+          controller.enqueue(new TextEncoder().encode('pass'))
+          controller.close()
+        },
+      })
+
+      const TrackedResponse = function (
+        this: globalThis.Response,
+        body?: BodyInit | null,
+        init?: ResponseInit,
+      ) {
+        responseCalls += 1
+        return new OrigResponse(body, init)
+      } as unknown as typeof globalThis.Response
+      TrackedResponse.prototype = OrigResponse.prototype
+
+      const TrackedReadableStream = function (
+        this: ReadableStream,
+        underlyingSource?: UnderlyingSource,
+        strategy?: QueuingStrategy,
+      ) {
+        streamCalls += 1
+        return new OrigReadableStream(underlyingSource, strategy)
+      } as unknown as typeof globalThis.ReadableStream
+      TrackedReadableStream.prototype = OrigReadableStream.prototype
+
+      vi.stubGlobal('Response', TrackedResponse)
+      vi.stubGlobal('ReadableStream', TrackedReadableStream)
+      try {
+        const req = new Request({
+          url: '/single-pass',
+          method: 'POST',
+          body: sourceStream,
+          bodyLimit: 64,
+        })
+        expect(await req.text()).toBe('single-pass')
+        expect(req.bodyUsed).toBe(true)
+        expect(responseCalls).toBe(0)
+        expect(streamCalls).toBe(0)
+
+        await expect(req.text()).rejects.toThrow(TypeError)
+      } finally {
+        vi.unstubAllGlobals()
+      }
+    })
+
+    it('should escape and normalize special characters in FormData without regexes', async () => {
+      ;({ ctx, url } = await setup())
+      ctx.std.server.get('/form-special', async (_req, res) => {
+        const data = new FormData()
+        data.append('field"quote\nline', 'a\nb\rc\r\nd')
+        res.formData(data)
+      })
+      await sleep()
+
+      const res = await fetch(`${url}/form-special`)
+      expect(res.status).toBe(200)
+      const parsed = await res.formData()
+      expect(parsed.get('field"quote\r\nline')).toBe('a\r\nb\r\nc\r\nd')
+    })
+  })
+
+  describe('indexed route dispatch', () => {
+    beforeEach(async () => {
+      ;({ ctx, url } = await setup())
+    })
+
+    it('should run server/route-check at most once per matching route on 404, 405, and OPTIONS', async () => {
+      const counts = new Map<object, number>()
+      ctx.on('server/route-check', (_req, route) => {
+        counts.set(route, (counts.get(route) ?? 0) + 1)
+      })
+
+      const rGet = ctx.std.server.get('/items/:id', async (_req, res) => {
+        res.body = 'get'
+      })
+      const rPost = ctx.std.server.post('/items/:id', async (_req, res) => {
+        res.body = 'post'
+      })
+      const rOther = ctx.std.server.get('/other', async (_req, res) => {
+        res.body = 'other'
+      })
+      await sleep()
+
+      // 404 miss: zero route-check calls
+      const res404 = await fetch(`${url}/missing`)
+      expect(res404.status).toBe(404)
+      expect(counts.size).toBe(0)
+
+      // 405 wrong method: each path-matching route checked at most once, unrelated routes 0
+      const res405 = await fetch(`${url}/items/42`, { method: 'DELETE' })
+      expect(res405.status).toBe(405)
+      expect(res405.headers.get('allow')).toBe('GET, POST')
+      expect(counts.get(rGet)).toBe(1)
+      expect(counts.get(rPost)).toBe(1)
+      expect(counts.get(rOther)).toBeUndefined()
+
+      counts.clear()
+
+      // OPTIONS preflight: each path-matching route checked at most once
+      const resOpt = await fetch(`${url}/items/42`, { method: 'OPTIONS' })
+      expect(resOpt.status).toBe(204)
+      expect(resOpt.headers.get('allow')).toBe('GET, POST')
+      expect(counts.get(rGet)).toBe(1)
+      expect(counts.get(rPost)).toBe(1)
+      expect(counts.get(rOther)).toBeUndefined()
+    })
+
+    it('should preserve registration-order precedence across static, param, wildcard, all, and RegExp routes with next() fallthrough', async () => {
+      const order: string[] = []
+
+      ctx.std.server.get('{/*path}', async (req, _res, next) => {
+        order.push(`wildcard:${req.params.path}`)
+        return next()
+      })
+      ctx.std.server.get('/mix/item', async (_req, _res, next) => {
+        order.push('static')
+        return next()
+      })
+      ctx.std.server.get('/mix/:name', async (req, _res, next) => {
+        order.push(`param:${req.params.name}`)
+        return next()
+      })
+      ctx.std.server.get(/^\/mix\/(item)$/, async (req, _res, next) => {
+        order.push(`regexp:${req.params[1]}`)
+        return next()
+      })
+      ctx.std.server.all('/mix/item', async (_req, res) => {
+        order.push('all')
+        res.body = order.join('>')
+      })
+      await sleep()
+
+      const res = await fetch(`${url}/mix/item`)
+      expect(res.status).toBe(200)
+      expect(await res.text()).toBe('wildcard:mix/item>static>param:item>regexp:item>all')
+    })
+
+    it('should handle dynamic route disposal during a request and on subsequent requests', async () => {
+      const hits: string[] = []
+      const first = ctx.std.server.get('/dynamic', async (_req, _res, next) => {
+        hits.push('first')
+        first.dispose()
+        return next()
+      })
+      const second = ctx.std.server.get('/dynamic', async (_req, res) => {
+        hits.push('second')
+        res.body = 'from-second'
+      })
+      await sleep()
+
+      const res1 = await fetch(`${url}/dynamic`)
+      expect(res1.status).toBe(200)
+      expect(await res1.text()).toBe('from-second')
+      expect(hits).toEqual(['first', 'second'])
+
+      // First route was disposed; second request goes directly to second
+      hits.length = 0
+      const res2 = await fetch(`${url}/dynamic`)
+      expect(res2.status).toBe(200)
+      expect(await res2.text()).toBe('from-second')
+      expect(hits).toEqual(['second'])
+
+      // Disposing a route that falls through unclaimed should not leave it in Allow header
+      second.dispose()
+      const selfDisposing = ctx.std.server.get('/vanish', async (_req, _res, next) => {
+        selfDisposing.dispose()
+        return next()
+      })
+      await sleep()
+
+      const res3 = await fetch(`${url}/vanish`)
+      expect(res3.status).toBe(404)
+    })
+
+    it('should reuse the same matched request wrapper across route-check, route-request, and callback', async () => {
+      let checkReq: Request | undefined
+      let middlewareReq: Request | undefined
+      let handlerReq: Request | undefined
+
+      ctx.on('server/route-check', (req) => {
+        checkReq = req
+        ;(req as any)._sharedTag = 'single-wrapper'
+      })
+      ctx.on('server/route-request', async (req, _res, _route, next) => {
+        middlewareReq = req
+        return next()
+      })
+      ctx.std.server.post('/wrap/:id', async (req, res) => {
+        handlerReq = req
+        const text = await req.text()
+        res.body = `${req.params.id}:${req.query.get('k')}:${text}`
+      })
+      await sleep()
+
+      const res = await fetch(`${url}/wrap/99?k=v`, {
+        method: 'POST',
+        body: 'payload',
+      })
+      expect(res.status).toBe(200)
+      expect(await res.text()).toBe('99:v:payload')
+      expect(checkReq).toBeDefined()
+      expect(middlewareReq).toBe(checkReq)
+      expect((handlerReq as any)._sharedTag).toBe('single-wrapper')
+      expect((handlerReq as any).params).toBe((checkReq as any).params)
+      expect(checkReq!.bodyUsed).toBe(true)
+    })
+
+    it('should preserve case-insensitive matching, trailing slash rules, and case-sensitive prefixes', async () => {
+      const scoped = ctx.intercept('std:server', { path: '/CasePrefix' })
+      scoped.std.server.get('/Users/:id', async (req, res) => {
+        res.body = req.params.id
+      })
+      ctx.std.server.get('/strict/', async (_req, res) => {
+        res.body = 'strict'
+      })
+      await sleep()
+
+      const ok1 = await fetch(`${url}/CasePrefix/users/AbC`)
+      expect(ok1.status).toBe(200)
+      expect(await ok1.text()).toBe('AbC')
+
+      const okTrailing = await fetch(`${url}/CasePrefix/USERS/AbC/`)
+      expect(okTrailing.status).toBe(200)
+      expect(await okTrailing.text()).toBe('AbC')
+
+      const doubleSlash = await fetch(`${url}/CasePrefix/users/AbC//`)
+      expect(doubleSlash.status).toBe(404)
+
+      const wrongPrefixCase = await fetch(`${url}/caseprefix/users/AbC`)
+      expect(wrongPrefixCase.status).toBe(404)
+
+      const missingSlash = await fetch(`${url}/strict`)
+      expect(missingSlash.status).toBe(404)
+
+      const withSlash = await fetch(`${url}/strict/`)
+      expect(withSlash.status).toBe(200)
+      expect(await withSlash.text()).toBe('strict')
+    })
+
+    it('should preserve WebSocket registration-order precedence across static, param, wildcard, and RegExp routes', async () => {
+      const wsUrl = url.replace(/^http/, 'ws')
+      ctx.std.server.ws('/ws/:name', async (req, accept) => {
+        const ws = await accept()
+        ws.send(`param:${req.params.name}`)
+        ws.close()
+      })
+      ctx.std.server.ws('/ws/special', async (_req, accept) => {
+        const ws = await accept()
+        ws.send('static')
+        ws.close()
+      })
+      await sleep()
+
+      const msg = await new Promise<string>((resolve, reject) => {
+        const client = new WebSocket(`${wsUrl}/ws/special`)
+        client.on('message', (data) => resolve(data.toString()))
+        client.on('error', reject)
+      })
+      // Parameterized route was registered first, so it must win over later static route
+      expect(msg).toBe('param:special')
     })
   })
 })

@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use cordis_core::EventKey;
+use cordis_core::{AsyncCascadeMode, EventKey, SyncMode};
 
 use crate::body::{HttpResponseData, Request, Response};
 use crate::error::ServerError;
@@ -21,6 +21,7 @@ pub struct ServerRequestEvent;
 
 impl EventKey for ServerRequestEvent {
     const NAME: &'static str = "server/request";
+    type Mode = AsyncCascadeMode;
     type Payload = ServerRequestPayload;
     type Output = Result<(), ServerError>;
 }
@@ -38,6 +39,7 @@ pub struct ServerRouteCheckEvent;
 
 impl EventKey for ServerRouteCheckEvent {
     const NAME: &'static str = "server/route-check";
+    type Mode = SyncMode;
     type Payload = ServerRouteCheckPayload;
     type Output = Option<bool>;
 }
@@ -55,6 +57,7 @@ pub struct ServerRouteRequestEvent;
 
 impl EventKey for ServerRouteRequestEvent {
     const NAME: &'static str = "server/route-request";
+    type Mode = AsyncCascadeMode;
     type Payload = ServerRouteRequestPayload;
     type Output = Result<Option<HttpResponseData>, ServerError>;
 }
@@ -72,6 +75,7 @@ pub struct ServerErrorEvent;
 
 impl EventKey for ServerErrorEvent {
     const NAME: &'static str = "server/error";
+    type Mode = AsyncCascadeMode;
     type Payload = ServerErrorPayload;
     type Output = Result<(), ServerError>;
 }
@@ -87,6 +91,7 @@ pub struct ServerUpgradeEvent;
 
 impl EventKey for ServerUpgradeEvent {
     const NAME: &'static str = "server/upgrade";
+    type Mode = AsyncCascadeMode;
     type Payload = ServerUpgradePayload;
     type Output = Result<Option<HttpResponseData>, ServerError>;
 }

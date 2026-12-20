@@ -12,8 +12,20 @@ Cordis is under active development. The API is not yet stable and may change wit
 
 ## Prerequisites
 
+### Application Users
+
 - **Node.js `>=22`** (required by `create-cordis` and native ES modules).
 - **npm** or **Yarn** as your package manager.
+
+### Repository Contributors
+
+If you are cloning the Cordis monorepo to build or test from source, you also need the Rust/WASM toolchain used to compile co-located package bindings (`packages/spec/wasm/cordis_config_core/` and `packages/package-manager/wasm/cordis_package_manager/`):
+
+- **Rust `1.99.1`** (pinned in `rust-toolchain.toml`) with `rustfmt`, `clippy`, and the **`wasm32-unknown-unknown`** target.
+- **`wasm-bindgen-cli`** matching the `wasm-bindgen` version pinned in `Cargo.lock`.
+- Run **`yarn wasm:build`** before `yarn build`, `yarn wasm:verify`, or `yarn test`.
+
+See `AGENTS.md` in the repository root for the full local build and verification commands matching CI.
 
 ## Scaffold a Project
 

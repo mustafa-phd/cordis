@@ -123,4 +123,51 @@ describe('cordis-package-manager WASM bridge', () => {
       for (const spy of legacySpies) spy.mockRestore()
     }
   })
+
+  it('throws JS Error/TypeError instances with stack traces on invalid WASM inputs', () => {
+    const wasm = getPackageManagerWasm()!
+    const cases: { op: string; invoke: () => unknown }[] = [
+      {
+        op: 'normalize_changes_wasm',
+        invoke: () => wasm.normalize_changes_wasm([['../bad', '1.0.0']]),
+      },
+      {
+        op: 'normalize_changes_wasm',
+        invoke: () => wasm.normalize_changes_wasm('not-an-array' as any),
+      },
+      {
+        op: 'apply_changes_wasm',
+        invoke: () => wasm.apply_changes_wasm({}, 'not-an-array' as any),
+      },
+      {
+        op: 'stringify_manifest_wasm',
+        invoke: () => wasm.stringify_manifest_wasm(Symbol('unserializable') as any, '{}'),
+      },
+      {
+        op: 'diff_state_wasm',
+        invoke: () => wasm.diff_state_wasm('invalid-request' as any),
+      },
+    ]
+
+    for (const { op, invoke } of cases) {
+      let thrown: unknown
+      try {
+        invoke()
+      } catch (error) {
+        thrown = error
+      }
+      expect(thrown).toBeInstanceOf(Error)
+      expect(thrown).toBeInstanceOf(TypeError)
+      const err = thrown as Error
+      expect(err.message).toContain(op)
+      expect(typeof err.stack).toBe('string')
+      expect(err.stack!.length).toBeGreaterThan(0)
+    }
+
+    // Verify WASM instance remains healthy after errors.
+    expect(wasm.package_manager_version()).toBe('0.1.0')
+    expect(wasm.stringify_manifest_wasm({ name: 'ok' }, '{"name":"ok"}')).toBe(
+      '{\n  "name": "ok"\n}',
+    )
+  })
 })

@@ -187,4 +187,36 @@ describe('cordis-config-core WASM bridge & JS host boundary', () => {
   it('isolates !!js evaluation behind the JS host adapter', () => {
     expect(defaultJsHostAdapter.evaluateExpr({ x: 40 }, 'x + 2')).toBe(42)
   })
+
+  it('throws JS Error/TypeError instances with stack traces on invalid WASM inputs', () => {
+    const wasm = requireConfigCoreWasm()
+    const truncated = new Uint8Array([0xff])
+    const handle = new wasm.ParsedYamlHandle('a: 1\n')
+    try {
+      const cases: { op: string; invoke: () => unknown }[] = [
+        { op: 'diff_group_bytes', invoke: () => wasm.diff_group_bytes(truncated) },
+        { op: 'plan_isolate_bytes', invoke: () => wasm.plan_isolate_bytes(truncated) },
+        { op: 'diff_group_wasm', invoke: () => wasm.diff_group_wasm('invalid') },
+        { op: 'plan_isolate_wasm', invoke: () => wasm.plan_isolate_wasm('invalid') },
+        { op: 'ParsedYamlHandle.seek_bytes', invoke: () => handle.seek_bytes(truncated) },
+      ]
+
+      for (const { op, invoke } of cases) {
+        let thrown: unknown
+        try {
+          invoke()
+        } catch (error) {
+          thrown = error
+        }
+        expect(thrown).toBeInstanceOf(Error)
+        expect(thrown).toBeInstanceOf(TypeError)
+        const err = thrown as Error
+        expect(err.message).toContain(op)
+        expect(typeof err.stack).toBe('string')
+        expect(err.stack!.length).toBeGreaterThan(0)
+      }
+    } finally {
+      handle.free()
+    }
+  })
 })

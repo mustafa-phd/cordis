@@ -288,13 +288,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "cordis-cli-cordis"
+version = "0.1.0"
+dependencies = [
+ "cordis-cli",
+ "cordis-logger",
+ "futures-util",
+ "postcard",
+ "serde",
+ "tokio",
+]
+
+[[package]]
 name = "cordis-config-core"
 version = "0.1.0"
 dependencies = [
+ "cordis-wasm-bridge",
  "postcard",
  "saphyr-parser",
  "serde",
- "serde-wasm-bindgen",
  "wasm-bindgen",
 ]
 
@@ -375,6 +387,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "cordis-http"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "bytes",
+ "cordis-core",
+ "cordis-fs",
+ "cordis-fs-local",
+ "cordis-fs-memory",
+ "futures-util",
+ "httpdate",
+ "ntex",
+ "percent-encoding",
+ "postcard",
+ "serde",
+ "serde_json",
+ "tokio",
+ "url",
+]
+
+[[package]]
+name = "cordis-http-socks"
+version = "0.1.0"
+dependencies = [
+ "cordis-core",
+ "cordis-http",
+ "percent-encoding",
+ "postcard",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "cordis-include"
 version = "0.1.0"
 dependencies = [
@@ -403,9 +448,9 @@ dependencies = [
 name = "cordis-package-manager"
 version = "0.1.0"
 dependencies = [
+ "cordis-wasm-bridge",
  "postcard",
  "serde",
- "serde-wasm-bindgen",
  "serde_json",
  "sha2",
  "wasm-bindgen",
@@ -433,6 +478,17 @@ dependencies = [
  "postcard",
  "serde",
  "tokio",
+]
+
+[[package]]
+name = "cordis-wasm-bridge"
+version = "0.1.0"
+dependencies = [
+ "js-sys",
+ "postcard",
+ "serde",
+ "serde-wasm-bindgen",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -2824,6 +2880,7 @@ dependencies = [
  "libc",
  "mio",
  "pin-project-lite",
+ "signal-hook-registry",
  "socket2",
  "tokio-macros",
  "windows-sys 0.61.2",

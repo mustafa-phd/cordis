@@ -1,0 +1,477 @@
+//! Request/response bodies, streaming abstractions, and decoded HTTP responses.
+
+use std::fmt;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+
+use bytes::Bytes;
+use futures_util::{stream, Stream, StreamExt};
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+
+use crate::config::HttpHeaders;
+use crate::error::HttpError;
+use crate::event_stream::{parse_event_stream, EventStream};
+
+/// Boxed `Send` byte stream for streaming request/response bodies.
+pub type BoxByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, HttpError>> + Send>>;
+
+/// Outgoing HTTP request body.
+#[derive(Default)]
+pub enum RequestBody {
+    /// No request body.
+    #[default]
+    Empty,
+    /// Raw bytes with optional explicit content-type.
+    Bytes {
+        data: Bytes,
+        content_type: Option<String>,
+    },
+    /// UTF-8 text body.
+    Text(String),
+    /// External HTTP `application/json` JSON payload (serialized via `serde_json`).
+    Json(serde_json::Value),
+    /// Single-use streaming body (never retried automatically).
+    Stream(Arc<Mutex<Option<BoxByteStream>>>),
+}
+
+impl Clone for RequestBody {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Empty => Self::Empty,
+            Self::Bytes { data, content_type } => Self::Bytes {
+                data: data.clone(),
+                content_type: content_type.clone(),
+            },
+            Self::Text(s) => Self::Text(s.clone()),
+            Self::Json(v) => Self::Json(v.clone()),
+            Self::Stream(s) => Self::Stream(Arc::clone(s)),
+        }
+    }
+}
+
+impl fmt::Debug for RequestBody {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => f.write_str("RequestBody::Empty"),
+            Self::Bytes { data, content_type } => f
+                .debug_struct("RequestBody::Bytes")
+                .field("len", &data.len())
+                .field("content_type", content_type)
+                .finish(),
+            Self::Text(s) => f.debug_tuple("RequestBody::Text").field(&s.len()).finish(),
+            Self::Json(_) => f.write_str("RequestBody::Json(..)"),
+            Self::Stream(_) => f.write_str("RequestBody::Stream(..)"),
+        }
+    }
+}
+
+impl RequestBody {
+    /// Creates an empty body.
+    pub fn empty() -> Self {
+        Self::Empty
+    }
+
+    /// Creates a raw bytes body without setting a default content-type.
+    pub fn bytes(data: impl Into<Bytes>) -> Self {
+        Self::Bytes {
+            data: data.into(),
+            content_type: None,
+        }
+    }
+
+    /// Creates a UTF-8 text body.
+    pub fn text(text: impl Into<String>) -> Self {
+        Self::Text(text.into())
+    }
+
+    /// Creates a JSON body (for external HTTP `application/json` payloads).
+    pub fn json<T: Serialize>(value: &T) -> Result<Self, serde_json::Error> {
+        Ok(Self::Json(serde_json::to_value(value)?))
+    }
+
+    /// Creates a single-use streaming body.
+    pub fn stream<S>(stream: S) -> Self
+    where
+        S: Stream<Item = Result<Bytes, HttpError>> + Send + 'static,
+    {
+        Self::Stream(Arc::new(Mutex::new(Some(Box::pin(stream)))))
+    }
+
+    /// Returns true if this body is a single-use stream.
+    pub fn is_stream(&self) -> bool {
+        matches!(self, Self::Stream(_))
+    }
+
+    /// Returns true if this body is empty.
+    pub fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    /// Encodes a non-streaming body into `(default_content_type, bytes)`.
+    /// Returns `None` for streaming bodies (caller should take the stream).
+    pub fn encode_buffered(&self) -> Result<(Option<&'static str>, Bytes), HttpError> {
+        match self {
+            Self::Empty => Ok((None, Bytes::new())),
+            Self::Bytes { data, .. } => Ok((None, data.clone())),
+            Self::Text(s) => Ok((None, Bytes::copy_from_slice(s.as_bytes()))),
+            Self::Json(v) => {
+                let bytes = serde_json::to_vec(v)
+                    .map_err(|e| HttpError::invalid_url(format!("JSON encode failed: {e}")))?;
+                Ok((Some("application/json"), Bytes::from(bytes)))
+            }
+            Self::Stream(_) => Ok((None, Bytes::new())),
+        }
+    }
+
+    /// Returns the explicit content-type hint for this body, if any.
+    pub fn default_content_type(&self) -> Option<&str> {
+        match self {
+            Self::Bytes { content_type, .. } => content_type.as_deref(),
+            Self::Json(_) => Some("application/json"),
+            _ => None,
+        }
+    }
+
+    /// Takes the inner stream if this is a [`RequestBody::Stream`].
+    pub fn take_stream(&self) -> Option<BoxByteStream> {
+        match self {
+            Self::Stream(cell) => cell.lock().unwrap().take(),
+            _ => None,
+        }
+    }
+}
+
+impl From<String> for RequestBody {
+    fn from(s: String) -> Self {
+        Self::Text(s)
+    }
+}
+
+impl From<&str> for RequestBody {
+    fn from(s: &str) -> Self {
+        Self::Text(s.to_owned())
+    }
+}
+
+impl From<Vec<u8>> for RequestBody {
+    fn from(v: Vec<u8>) -> Self {
+        Self::bytes(v)
+    }
+}
+
+impl From<Bytes> for RequestBody {
+    fn from(b: Bytes) -> Self {
+        Self::bytes(b)
+    }
+}
+
+impl From<serde_json::Value> for RequestBody {
+    fn from(v: serde_json::Value) -> Self {
+        Self::Json(v)
+    }
+}
+
+/// Request metadata attached to an [`HttpResponse`] for error reporting during decoding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpRequestMeta {
+    pub method: String,
+    pub url: String,
+}
+
+enum ResponseBodyInner {
+    Buffered(Option<Bytes>),
+    Stream(Option<BoxByteStream>),
+}
+
+/// HTTP response body supporting both buffered bytes and live streaming chunks.
+pub struct ResponseBody {
+    inner: Mutex<ResponseBodyInner>,
+}
+
+impl fmt::Debug for ResponseBody {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ResponseBody(..)")
+    }
+}
+
+impl ResponseBody {
+    /// Creates an empty response body.
+    pub fn empty() -> Self {
+        Self {
+            inner: Mutex::new(ResponseBodyInner::Buffered(Some(Bytes::new()))),
+        }
+    }
+
+    /// Creates a buffered response body from bytes.
+    pub fn from_bytes(bytes: impl Into<Bytes>) -> Self {
+        Self {
+            inner: Mutex::new(ResponseBodyInner::Buffered(Some(bytes.into()))),
+        }
+    }
+
+    /// Creates a streaming response body.
+    pub fn from_stream<S>(stream: S) -> Self
+    where
+        S: Stream<Item = Result<Bytes, HttpError>> + Send + 'static,
+    {
+        Self {
+            inner: Mutex::new(ResponseBodyInner::Stream(Some(Box::pin(stream)))),
+        }
+    }
+
+    /// Cancels and drops any unread stream or buffer.
+    pub fn cancel(&self) {
+        let mut guard = self.inner.lock().unwrap();
+        match &mut *guard {
+            ResponseBodyInner::Buffered(b) => {
+                b.take();
+            }
+            ResponseBodyInner::Stream(s) => {
+                s.take();
+            }
+        }
+    }
+
+    /// Takes the body as a [`BoxByteStream`].
+    pub fn into_stream(&self) -> BoxByteStream {
+        let mut guard = self.inner.lock().unwrap();
+        match &mut *guard {
+            ResponseBodyInner::Buffered(b) => match b.take() {
+                Some(bytes) if !bytes.is_empty() => {
+                    Box::pin(stream::once(async move { Ok(bytes) }))
+                }
+                _ => Box::pin(stream::empty()),
+            },
+            ResponseBodyInner::Stream(s) => s.take().unwrap_or_else(|| Box::pin(stream::empty())),
+        }
+    }
+
+    /// Reads the entire response body into memory.
+    pub async fn read_all(&self) -> Result<Bytes, HttpError> {
+        let taken = {
+            let mut guard = self.inner.lock().unwrap();
+            match &mut *guard {
+                ResponseBodyInner::Buffered(b) => {
+                    return Ok(b.take().unwrap_or_default());
+                }
+                ResponseBodyInner::Stream(s) => s.take(),
+            }
+        };
+        let Some(mut stream) = taken else {
+            return Ok(Bytes::new());
+        };
+        let mut out = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let bytes = chunk?;
+            out.extend_from_slice(&bytes);
+        }
+        Ok(Bytes::from(out))
+    }
+}
+
+/// Raw HTTP response returned by `Http::request` and passed to `http/fetch` listeners.
+pub struct HttpResponse {
+    pub url: String,
+    pub status: u16,
+    pub status_text: String,
+    pub headers: HttpHeaders,
+    pub body: ResponseBody,
+    pub(crate) meta: Option<HttpRequestMeta>,
+}
+
+impl fmt::Debug for HttpResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpResponse")
+            .field("url", &self.url)
+            .field("status", &self.status)
+            .field("status_text", &self.status_text)
+            .field("headers", &self.headers)
+            .finish()
+    }
+}
+
+impl HttpResponse {
+    /// Creates a new [`HttpResponse`] with a buffered body.
+    pub fn new(status: u16, status_text: impl Into<String>, body: impl Into<Bytes>) -> Self {
+        Self {
+            url: String::new(),
+            status,
+            status_text: status_text.into(),
+            headers: HttpHeaders::new(),
+            body: ResponseBody::from_bytes(body),
+            meta: None,
+        }
+    }
+
+    /// Creates a new [`HttpResponse`] with an empty body.
+    pub fn empty(status: u16, status_text: impl Into<String>) -> Self {
+        Self {
+            url: String::new(),
+            status,
+            status_text: status_text.into(),
+            headers: HttpHeaders::new(),
+            body: ResponseBody::empty(),
+            meta: None,
+        }
+    }
+
+    /// Creates a new [`HttpResponse`] backed by a live byte stream.
+    pub fn streaming<S>(
+        status: u16,
+        status_text: impl Into<String>,
+        headers: HttpHeaders,
+        stream: S,
+    ) -> Self
+    where
+        S: Stream<Item = Result<Bytes, HttpError>> + Send + 'static,
+    {
+        Self {
+            url: String::new(),
+            status,
+            status_text: status_text.into(),
+            headers,
+            body: ResponseBody::from_stream(stream),
+            meta: None,
+        }
+    }
+
+    /// Sets the response URL.
+    pub fn with_url(mut self, url: impl Into<String>) -> Self {
+        self.url = url.into();
+        self
+    }
+
+    /// Sets a response header.
+    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.headers.set(name, value);
+        self
+    }
+
+    /// Sets the full response header map.
+    pub fn with_headers(mut self, headers: HttpHeaders) -> Self {
+        self.headers = headers;
+        self
+    }
+
+    /// Reads the response body as raw bytes.
+    pub async fn bytes(&self) -> Result<Bytes, HttpError> {
+        self.body.read_all().await
+    }
+
+    /// Reads the response body as a UTF-8 string.
+    pub async fn text(&self) -> Result<String, HttpError> {
+        let bytes = self.body.read_all().await?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// Reads and parses the response body as external HTTP `application/json`.
+    pub async fn json<T: DeserializeOwned>(&self) -> Result<T, HttpError> {
+        let bytes = self.body.read_all().await?;
+        serde_json::from_slice(&bytes)
+            .map_err(|e| HttpError::invalid_url(format!("failed to decode JSON response: {e}")))
+    }
+
+    /// Consumes the response body as a raw byte stream.
+    pub fn stream(&self) -> BoxByteStream {
+        self.body.into_stream()
+    }
+
+    /// Consumes the response body as a parsed WHATWG Server-Sent Events stream.
+    pub fn event_stream(&self) -> EventStream {
+        parse_event_stream(self.body.into_stream())
+    }
+
+    /// Cancels any unread response body stream.
+    pub fn cancel(&self) {
+        self.body.cancel();
+    }
+}
+
+/// Decoded response value produced by shorthand methods when using default or built-in decoders.
+pub enum DecodedValue {
+    Json(serde_json::Value),
+    Text(String),
+    Bytes(Bytes),
+    Headers(HttpHeaders),
+    Stream(BoxByteStream),
+    EventStream(EventStream),
+}
+
+impl fmt::Debug for DecodedValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Json(v) => f.debug_tuple("DecodedValue::Json").field(v).finish(),
+            Self::Text(s) => f.debug_tuple("DecodedValue::Text").field(s).finish(),
+            Self::Bytes(b) => f
+                .debug_tuple("DecodedValue::Bytes")
+                .field(&b.len())
+                .finish(),
+            Self::Headers(h) => f.debug_tuple("DecodedValue::Headers").field(h).finish(),
+            Self::Stream(_) => f.write_str("DecodedValue::Stream(..)"),
+            Self::EventStream(_) => f.write_str("DecodedValue::EventStream(..)"),
+        }
+    }
+}
+
+impl DecodedValue {
+    /// Extracts the decoded text string, if `Self::Text`.
+    pub fn into_text(self) -> Result<String, HttpError> {
+        match self {
+            Self::Text(s) => Ok(s),
+            other => Err(HttpError::invalid_url(format!(
+                "expected text response, got {other:?}"
+            ))),
+        }
+    }
+
+    /// Extracts the decoded JSON value, if `Self::Json`.
+    pub fn into_json(self) -> Result<serde_json::Value, HttpError> {
+        match self {
+            Self::Json(v) => Ok(v),
+            other => Err(HttpError::invalid_url(format!(
+                "expected JSON response, got {other:?}"
+            ))),
+        }
+    }
+
+    /// Extracts the decoded raw bytes, if `Self::Bytes`.
+    pub fn into_bytes(self) -> Result<Bytes, HttpError> {
+        match self {
+            Self::Bytes(b) => Ok(b),
+            other => Err(HttpError::invalid_url(format!(
+                "expected bytes response, got {other:?}"
+            ))),
+        }
+    }
+
+    /// Extracts the response headers, if `Self::Headers`.
+    pub fn into_headers(self) -> Result<HttpHeaders, HttpError> {
+        match self {
+            Self::Headers(h) => Ok(h),
+            other => Err(HttpError::invalid_url(format!(
+                "expected headers response, got {other:?}"
+            ))),
+        }
+    }
+
+    /// Extracts the byte stream, if `Self::Stream`.
+    pub fn into_stream(self) -> Result<BoxByteStream, HttpError> {
+        match self {
+            Self::Stream(s) => Ok(s),
+            other => Err(HttpError::invalid_url(format!(
+                "expected stream response, got {other:?}"
+            ))),
+        }
+    }
+
+    /// Extracts the Server-Sent Events stream, if `Self::EventStream`.
+    pub fn into_event_stream(self) -> Result<EventStream, HttpError> {
+        match self {
+            Self::EventStream(s) => Ok(s),
+            other => Err(HttpError::invalid_url(format!(
+                "expected event-stream response, got {other:?}"
+            ))),
+        }
+    }
+}

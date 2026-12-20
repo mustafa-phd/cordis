@@ -1,0 +1,899 @@
+//! Core `std:http` service built on `cordis-core`.
+//!
+//! Provides interceptable defaults, case-insensitive header merging, declarative proxy
+//! registration & caching, custom response decoders, `file:` (via `cordis-fs`) and `data:`
+//! URL handlers, automatic retries with `Retry-After` backoff, and context-scoped `ws()`.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use cordis_core::{
+    Context, CoreError, Disposable, EffectOutput, EventOptions, FiberError, Service,
+};
+use cordis_fs::Fs;
+use futures_util::future::BoxFuture;
+use url::Url;
+
+use crate::body::{DecodedValue, HttpRequestMeta, HttpResponse, RequestBody};
+use crate::config::{
+    bypass_proxy, default_validate_status, merge_headers, normalize_method, resolve_url,
+    sanitize_parsed_url, HttpConfig, HttpIntercept, HttpProxyScope, ProxyDescriptor, ProxyResolver,
+    RequestConfig, ResponseType,
+};
+use crate::error::{HttpError, HttpErrorCode};
+use crate::events::{
+    AbortController, AbortSignal, ClientWebSocket, FetchInit, HttpFetchEvent, HttpFetchPayload,
+    HttpWebSocketEvent, HttpWebSocketPayload, WebSocketInit,
+};
+use crate::protocol::{handle_data_url, handle_file_url};
+use crate::retry::{compute_backoff_delay, resolve_retry_policy};
+use crate::transport::HttpTransport;
+
+const PROXY_RESOLUTION_CACHE_LIMIT: usize = 128;
+
+static NEXT_PROXY_REGISTRATION_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Custom response decoder function registered via [`Http::decoder`].
+pub type DecoderFn =
+    Arc<dyn Fn(HttpResponse) -> BoxFuture<'static, Result<DecodedValue, HttpError>> + Send + Sync>;
+
+#[derive(Clone)]
+struct ProxyRegistration {
+    id: u64,
+    resolver: ProxyResolver,
+}
+
+#[derive(Clone)]
+struct ResolvedProxyCacheEntry {
+    registration_id: u64,
+    scheme: String,
+    proxy: ProxyDescriptor,
+    scope: HttpProxyScope,
+}
+
+struct SharedHttpState {
+    proxies: Mutex<HashMap<String, ProxyRegistration>>,
+    proxy_cache: Mutex<VecDeque<(String, ResolvedProxyCacheEntry)>>,
+    decoders: Mutex<HashMap<String, DecoderFn>>,
+    transport: Arc<dyn HttpTransport>,
+}
+
+impl SharedHttpState {
+    fn evict_proxy_cache(&self, registration_id: u64, scheme: Option<&str>) {
+        let mut cache = self.proxy_cache.lock().unwrap();
+        cache.retain(|(_, entry)| {
+            if entry.registration_id != registration_id {
+                return true;
+            }
+            if let Some(s) = scheme {
+                entry.scheme != s
+            } else {
+                false
+            }
+        });
+    }
+
+    fn resolve_proxy(
+        &self,
+        url: &Url,
+        config: &HttpConfig,
+    ) -> Result<Option<(ProxyDescriptor, HttpProxyScope)>, HttpError> {
+        let Some(ref proxy_agent) = config.proxy_agent else {
+            return Ok(None);
+        };
+        if bypass_proxy(url, config.no_proxy.as_deref()) {
+            return Ok(None);
+        }
+
+        {
+            let cache = self.proxy_cache.lock().unwrap();
+            let proxies = self.proxies.lock().unwrap();
+            if let Some((_, entry)) = cache.iter().find(|(k, _)| k == proxy_agent) {
+                if proxies
+                    .get(&entry.scheme)
+                    .is_some_and(|reg| reg.id == entry.registration_id)
+                {
+                    return Ok(Some((entry.proxy.clone(), entry.scope.clone())));
+                }
+            }
+        }
+
+        let proxy_url = Url::parse(proxy_agent)
+            .map_err(|_| HttpError::invalid_url(format!("Invalid proxy URL: {proxy_agent}")))?;
+        let scheme = proxy_url.scheme().to_owned();
+        let registration = {
+            let proxies = self.proxies.lock().unwrap();
+            proxies.get(&scheme).cloned()
+        }
+        .ok_or_else(|| HttpError::invalid_url(format!("Cannot resolve proxy agent {proxy_url}")))?;
+
+        let proxy = (registration.resolver)(&proxy_url);
+        let scope = HttpProxyScope {
+            registration_id: registration.id,
+            scheme: scheme.clone(),
+        };
+        let entry = ResolvedProxyCacheEntry {
+            registration_id: registration.id,
+            scheme,
+            proxy: proxy.clone(),
+            scope: scope.clone(),
+        };
+
+        let mut cache = self.proxy_cache.lock().unwrap();
+        cache.retain(|(k, _)| k != proxy_agent);
+        if cache.len() >= PROXY_RESOLUTION_CACHE_LIMIT {
+            cache.pop_front();
+        }
+        cache.push_back((proxy_agent.clone(), entry));
+
+        Ok(Some((proxy, scope)))
+    }
+}
+
+/// Pure-Rust `std:http` service for Cordis.
+#[derive(Clone)]
+pub struct Http {
+    ctx: Context,
+    config: HttpConfig,
+    shared: Arc<SharedHttpState>,
+}
+
+impl Service for Http {
+    const NAME: &'static str = "std:http";
+    type Metadata = HttpIntercept;
+
+    fn merge_intercept(&self, values: &[Self::Metadata]) -> Self::Metadata {
+        let mut all = Vec::with_capacity(values.len() + 1);
+        all.push(&self.config);
+        all.extend(values.iter());
+        HttpConfig::merge_all(all)
+    }
+}
+
+impl Http {
+    /// Registers the `std:http` service on `ctx` with default native `ntex` transport
+    /// and default `cordis-fs` (mounted with `LocalFs` on `file:` on native targets).
+    pub fn register(ctx: &Context, config: HttpConfig) -> Result<Self, CoreError> {
+        let fs = default_fs(ctx);
+        let transport = default_transport();
+        Self::register_with(ctx, config, fs, transport)
+    }
+
+    /// Registers `std:http` on `ctx` with an explicit [`Fs`] and [`HttpTransport`].
+    pub fn register_with(
+        ctx: &Context,
+        config: HttpConfig,
+        fs: Arc<Fs>,
+        transport: Arc<dyn HttpTransport>,
+    ) -> Result<Self, CoreError> {
+        let shared = Arc::new(SharedHttpState {
+            proxies: Mutex::new(HashMap::new()),
+            proxy_cache: Mutex::new(VecDeque::new()),
+            decoders: Mutex::new(HashMap::new()),
+            transport: Arc::clone(&transport),
+        });
+
+        let service = Self {
+            ctx: ctx.use_site(),
+            config,
+            shared: Arc::clone(&shared),
+        };
+
+        // Dispose transport & proxy cache when the defining fiber unloads.
+        let shared_dispose = Arc::clone(&shared);
+        ctx.fiber().effect(
+            move || {
+                let s = Arc::clone(&shared_dispose);
+                Ok(EffectOutput::sync(move || {
+                    s.proxy_cache.lock().unwrap().clear();
+                    s.transport.close();
+                    Ok(())
+                }))
+            },
+            Some("ctx.std.http.transport"),
+        )?;
+
+        // Register built-in `http` and `https` proxy descriptor resolvers.
+        service.proxy(&["http", "https"], |url| ProxyDescriptor::Http {
+            url: url.to_string(),
+        })?;
+
+        // Register prepended `http/fetch` handler for `file:` and `data:` URLs.
+        let fs_for_hook = Arc::clone(&fs);
+        ctx.events().on_cascade_async::<HttpFetchEvent, _>(
+            move |payload, next| {
+                let fs_inner = Arc::clone(&fs_for_hook);
+                Box::pin(async move {
+                    let scheme = payload.url.scheme();
+                    if scheme == "http" || scheme == "https" {
+                        return next().await;
+                    }
+                    let init = payload.init();
+                    if scheme == "file" {
+                        return Ok(handle_file_url(&fs_inner, &payload.url, &init).await);
+                    }
+                    if scheme == "data" {
+                        match handle_data_url(&payload.url, &init) {
+                            Ok(Some(resp)) => return Ok(Ok(resp)),
+                            Ok(None) => return next().await,
+                            Err(err) => return Ok(Err(err)),
+                        }
+                    }
+                    next().await
+                })
+            },
+            EventOptions::prepend(),
+        )?;
+
+        ctx.services().provide(Arc::new(service.clone()))?;
+        Ok(service)
+    }
+
+    /// Returns a view of this `Http` service bound to a different context (for reading its intercepts/fiber).
+    pub fn for_context(&self, ctx: &Context) -> Self {
+        Self {
+            ctx: ctx.use_site(),
+            config: self.config.clone(),
+            shared: Arc::clone(&self.shared),
+        }
+    }
+
+    /// Derives a child `Http` client with `config` merged over this instance's defaults,
+    /// sharing the same proxy registrations, proxy pool, decoders, and transport.
+    pub fn extend(&self, config: HttpConfig) -> Self {
+        Self {
+            ctx: self.ctx.clone(),
+            config: HttpConfig::merge_all([&self.config, &config]),
+            shared: Arc::clone(&self.shared),
+        }
+    }
+
+    /// Registers a declarative proxy descriptor resolver for one or more URL schemes (without `:`).
+    ///
+    /// Replacing an existing scheme evicts its cached connectors; disposing the returned
+    /// [`Disposable`] (or unloading the owning fiber) evicts all connectors for this registration.
+    pub fn proxy<F>(&self, schemes: &[&str], resolver: F) -> Result<Disposable, CoreError>
+    where
+        F: Fn(&Url) -> ProxyDescriptor + Send + Sync + 'static,
+    {
+        self.proxy_in(&self.ctx, schemes, resolver)
+    }
+
+    /// Registers a proxy descriptor resolver scoped to `owner_ctx`'s fiber.
+    pub fn proxy_in<F>(
+        &self,
+        owner_ctx: &Context,
+        schemes: &[&str],
+        resolver: F,
+    ) -> Result<Disposable, CoreError>
+    where
+        F: Fn(&Url) -> ProxyDescriptor + Send + Sync + 'static,
+    {
+        let scheme_names: Vec<String> = schemes.iter().map(|s| (*s).to_owned()).collect();
+        let shared = Arc::clone(&self.shared);
+        let resolver: ProxyResolver = Arc::new(resolver);
+
+        owner_ctx.fiber().effect(
+            move || {
+                let id = NEXT_PROXY_REGISTRATION_ID.fetch_add(1, Ordering::Relaxed);
+                let reg = ProxyRegistration {
+                    id,
+                    resolver: Arc::clone(&resolver),
+                };
+
+                {
+                    let mut proxies = shared.proxies.lock().unwrap();
+                    for key in &scheme_names {
+                        if let Some(prev) = proxies.get(key) {
+                            if prev.id != reg.id {
+                                shared.evict_proxy_cache(prev.id, Some(key));
+                                shared.transport.evict_proxy(prev.id, Some(key));
+                            }
+                        }
+                        proxies.insert(key.clone(), reg.clone());
+                    }
+                }
+
+                let shared_dispose = Arc::clone(&shared);
+                let names_dispose = scheme_names.clone();
+                Ok(EffectOutput::sync(move || {
+                    shared_dispose.evict_proxy_cache(id, None);
+                    shared_dispose.transport.evict_proxy(id, None);
+                    let mut proxies = shared_dispose.proxies.lock().unwrap();
+                    for key in &names_dispose {
+                        if proxies.get(key).is_some_and(|cur| cur.id == id) {
+                            proxies.remove(key);
+                        }
+                    }
+                    Ok(())
+                }))
+            },
+            Some("ctx.std.http.proxy()"),
+        )
+    }
+
+    /// Registers a custom response decoder for `name`, returning a fiber-scoped [`Disposable`].
+    pub fn decoder<F>(&self, name: impl Into<String>, decoder: F) -> Result<Disposable, CoreError>
+    where
+        F: Fn(HttpResponse) -> BoxFuture<'static, Result<DecodedValue, HttpError>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        let key = name.into();
+        let shared = Arc::clone(&self.shared);
+        let decoder: DecoderFn = Arc::new(decoder);
+        self.ctx.fiber().effect(
+            move || {
+                shared
+                    .decoders
+                    .lock()
+                    .unwrap()
+                    .insert(key.clone(), Arc::clone(&decoder));
+                let shared_dispose = Arc::clone(&shared);
+                let key_dispose = key.clone();
+                Ok(EffectOutput::sync(move || {
+                    shared_dispose.decoders.lock().unwrap().remove(&key_dispose);
+                    Ok(())
+                }))
+            },
+            Some("ctx.std.http.decoder()"),
+        )
+    }
+
+    /// Resolves effective [`HttpConfig`] by combining this client's defaults, context intercepts,
+    /// and per-request overrides.
+    pub fn resolve_config(&self, override_cfg: Option<&HttpConfig>) -> HttpConfig {
+        let intercepted = self.resolve_intercept(&self.ctx);
+        match override_cfg {
+            Some(ov) => HttpConfig::merge_all([&intercepted, ov]),
+            None => intercepted,
+        }
+    }
+
+    /// Sends an HTTP request and returns the raw [`HttpResponse`] (with retries, timeout, and
+    /// `http/fetch` cascade support).
+    pub async fn request(
+        &self,
+        raw_url: &str,
+        req_cfg: RequestConfig,
+    ) -> Result<HttpResponse, HttpError> {
+        let config = self.resolve_config(Some(&req_cfg.config));
+        let url = resolve_url(raw_url, config.base_url.as_deref(), &req_cfg.params, false)?;
+        let display_url = sanitize_parsed_url(&url);
+        let method = normalize_method(req_cfg.method.as_deref().unwrap_or("GET"));
+
+        if let Some(ref sig) = req_cfg.signal {
+            if sig.is_aborted() {
+                return Err(HttpError::aborted(
+                    sig.reason().unwrap_or_else(|| "aborted".to_owned()),
+                ));
+            }
+        }
+
+        let retry_policy =
+            resolve_retry_policy(config.retry.as_ref(), &method, req_cfg.body.is_stream());
+        let resolved_proxy = self.shared.resolve_proxy(&url, &config)?;
+
+        let mut attempt: u32 = 0;
+        loop {
+            if let Some(ref sig) = req_cfg.signal {
+                if sig.is_aborted() {
+                    return Err(HttpError::aborted(
+                        sig.reason().unwrap_or_else(|| "aborted".to_owned()),
+                    ));
+                }
+            }
+
+            let mut headers = merge_headers([&config.headers]);
+            if let Some(default_ct) = req_cfg.body.default_content_type() {
+                if !headers.contains("content-type") {
+                    headers.set("content-type", default_ct);
+                }
+            }
+
+            // Combine caller signal with per-attempt timeout signal if timeout is configured.
+            let attempt_signal = make_attempt_signal(req_cfg.signal.as_ref(), config.timeout);
+
+            let init = FetchInit {
+                method: method.clone(),
+                headers,
+                body: req_cfg.body.clone(),
+                keep_alive: config.keep_alive,
+                redirect: req_cfg.redirect,
+                signal: attempt_signal.as_ref().map(|(sig, _)| sig.clone()),
+                proxy: resolved_proxy.as_ref().map(|(p, _)| p.clone()),
+            };
+
+            let payload = Arc::new(HttpFetchPayload {
+                url: url.clone(),
+                init: Mutex::new(init),
+                config: config.clone(),
+            });
+
+            let transport = Arc::clone(&self.shared.transport);
+            let resolved_proxy_for_inner = resolved_proxy.clone();
+            let payload_for_inner = Arc::clone(&payload);
+
+            let events = self.ctx.events();
+            let cascade_fut =
+                events.cascade_async::<HttpFetchEvent, _>(Arc::clone(&payload), move || {
+                    Box::pin(async move {
+                        let current_init = payload_for_inner.init();
+                        let scope = match (&resolved_proxy_for_inner, &current_init.proxy) {
+                            (Some((orig_proxy, orig_scope)), Some(cur_proxy))
+                                if orig_proxy == cur_proxy =>
+                            {
+                                Some(orig_scope.clone())
+                            }
+                            _ => None,
+                        };
+                        Ok(transport
+                            .fetch(payload_for_inner.url.clone(), current_init, scope)
+                            .await)
+                    })
+                });
+
+            let attempt_result: Result<HttpResponse, HttpError> = run_with_timeout(
+                cascade_fut,
+                config.timeout,
+                &method,
+                &display_url,
+                req_cfg.signal.as_ref(),
+                attempt_signal.as_ref().map(|(_, ctrl)| ctrl),
+            )
+            .await;
+
+            let mut response = match attempt_result {
+                Ok(resp) => resp,
+                Err(err) => {
+                    let caller_aborted =
+                        req_cfg.signal.as_ref().is_some_and(AbortSignal::is_aborted);
+                    let retryable_err = matches!(
+                        err.code(),
+                        Some(HttpErrorCode::NetworkError | HttpErrorCode::Timeout)
+                    );
+                    if !caller_aborted && attempt < retry_policy.max_retries && retryable_err {
+                        let wait_ms = compute_backoff_delay(attempt, &retry_policy, None);
+                        sleep_with_signal(wait_ms, req_cfg.signal.as_ref()).await?;
+                        attempt += 1;
+                        continue;
+                    }
+                    return Err(err);
+                }
+            };
+
+            if attempt < retry_policy.max_retries
+                && retry_policy.status_codes.contains(&response.status)
+            {
+                let wait_ms = compute_backoff_delay(
+                    attempt,
+                    &retry_policy,
+                    response.headers.get("retry-after"),
+                );
+                response.cancel();
+                sleep_with_signal(wait_ms, req_cfg.signal.as_ref()).await?;
+                attempt += 1;
+                continue;
+            }
+
+            response.meta = Some(HttpRequestMeta {
+                method,
+                url: display_url,
+            });
+            return Ok(response);
+        }
+    }
+
+    async fn decode_response(
+        &self,
+        response: HttpResponse,
+        req_cfg: &RequestConfig,
+    ) -> Result<DecodedValue, HttpError> {
+        let validate = req_cfg.validate_status.as_ref();
+        let status_ok = match validate {
+            Some(f) => f(response.status),
+            None => true,
+        };
+        if !status_ok {
+            let meta = response.meta.clone();
+            let method = meta.as_ref().map(|m| m.method.clone());
+            let url = meta.as_ref().map(|m| m.url.clone());
+            return Err(HttpError::status_error(method, url, response));
+        }
+
+        match &req_cfg.response_type {
+            None => {
+                let ct = response.headers.get("content-type").unwrap_or("");
+                let media_type = ct
+                    .split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                if media_type == "application/json" || media_type.ends_with("+json") {
+                    let val: serde_json::Value = response.json().await?;
+                    Ok(DecodedValue::Json(val))
+                } else if media_type.starts_with("text/") {
+                    Ok(DecodedValue::Text(response.text().await?))
+                } else {
+                    Ok(DecodedValue::Bytes(response.bytes().await?))
+                }
+            }
+            Some(ResponseType::Json) => Ok(DecodedValue::Json(response.json().await?)),
+            Some(ResponseType::Text) => Ok(DecodedValue::Text(response.text().await?)),
+            Some(ResponseType::Bytes) => Ok(DecodedValue::Bytes(response.bytes().await?)),
+            Some(ResponseType::Headers) => Ok(DecodedValue::Headers(response.headers)),
+            Some(ResponseType::Stream) => Ok(DecodedValue::Stream(response.stream())),
+            Some(ResponseType::EventStream) => {
+                Ok(DecodedValue::EventStream(response.event_stream()))
+            }
+            Some(ResponseType::Custom(name)) => {
+                let decoder = self.shared.decoders.lock().unwrap().get(name).cloned();
+                match decoder {
+                    Some(f) => f(response).await,
+                    None => Err(HttpError::invalid_url(format!(
+                        "Unknown responseType: {name}"
+                    ))),
+                }
+            }
+        }
+    }
+
+    /// Sends an HTTP GET request with default status validation (`status < 400`) and decodes the response.
+    pub async fn get(
+        &self,
+        url: &str,
+        mut config: RequestConfig,
+    ) -> Result<DecodedValue, HttpError> {
+        config.method = Some("GET".to_owned());
+        if config.validate_status.is_none() {
+            config.validate_status = Some(Arc::new(default_validate_status));
+        }
+        let resp = self.request(url, config.clone()).await?;
+        self.decode_response(resp, &config).await
+    }
+
+    /// Sends an HTTP DELETE request with default status validation (`status < 400`) and decodes the response.
+    pub async fn delete(
+        &self,
+        url: &str,
+        mut config: RequestConfig,
+    ) -> Result<DecodedValue, HttpError> {
+        config.method = Some("DELETE".to_owned());
+        if config.validate_status.is_none() {
+            config.validate_status = Some(Arc::new(default_validate_status));
+        }
+        let resp = self.request(url, config.clone()).await?;
+        self.decode_response(resp, &config).await
+    }
+
+    /// Sends an HTTP POST request with `body` and default status validation (`status < 400`).
+    pub async fn post(
+        &self,
+        url: &str,
+        body: impl Into<RequestBody>,
+        mut config: RequestConfig,
+    ) -> Result<DecodedValue, HttpError> {
+        config.method = Some("POST".to_owned());
+        config.body = body.into();
+        if config.validate_status.is_none() {
+            config.validate_status = Some(Arc::new(default_validate_status));
+        }
+        let resp = self.request(url, config.clone()).await?;
+        self.decode_response(resp, &config).await
+    }
+
+    /// Sends an HTTP PUT request with `body` and default status validation (`status < 400`).
+    pub async fn put(
+        &self,
+        url: &str,
+        body: impl Into<RequestBody>,
+        mut config: RequestConfig,
+    ) -> Result<DecodedValue, HttpError> {
+        config.method = Some("PUT".to_owned());
+        config.body = body.into();
+        if config.validate_status.is_none() {
+            config.validate_status = Some(Arc::new(default_validate_status));
+        }
+        let resp = self.request(url, config.clone()).await?;
+        self.decode_response(resp, &config).await
+    }
+
+    /// Sends an HTTP PATCH request with `body` and default status validation (`status < 400`).
+    pub async fn patch(
+        &self,
+        url: &str,
+        body: impl Into<RequestBody>,
+        mut config: RequestConfig,
+    ) -> Result<DecodedValue, HttpError> {
+        config.method = Some("PATCH".to_owned());
+        config.body = body.into();
+        if config.validate_status.is_none() {
+            config.validate_status = Some(Arc::new(default_validate_status));
+        }
+        let resp = self.request(url, config.clone()).await?;
+        self.decode_response(resp, &config).await
+    }
+
+    /// Sends an HTTP HEAD request and returns the response headers.
+    pub async fn head(
+        &self,
+        url: &str,
+        mut config: RequestConfig,
+    ) -> Result<DecodedValue, HttpError> {
+        config.method = Some("HEAD".to_owned());
+        if config.response_type.is_none() {
+            config.response_type = Some(ResponseType::Headers);
+        }
+        let resp = self.request(url, config.clone()).await?;
+        self.decode_response(resp, &config).await
+    }
+
+    /// Opens a context-scoped WebSocket connection that closes automatically with code `1000`
+    /// (`"context disposed"`) when the calling fiber is disposed.
+    ///
+    /// Rejects immediately with [`FiberError`] (`NOT_RUNNING`) if the calling fiber is not running,
+    /// before invoking any `http/websocket` listener or opening a socket.
+    pub fn ws(
+        &self,
+        raw_url: &str,
+        override_cfg: Option<HttpConfig>,
+    ) -> Result<ClientWebSocket, WsOpenError> {
+        let config = self.resolve_config(override_cfg.as_ref());
+        let url = resolve_url(raw_url, config.base_url.as_deref(), &[], true)
+            .map_err(WsOpenError::Http)?;
+        let headers = merge_headers([&config.headers]);
+        let resolved_proxy = self
+            .shared
+            .resolve_proxy(&url, &config)
+            .map_err(WsOpenError::Http)?;
+
+        let init = WebSocketInit {
+            headers,
+            protocols: Vec::new(),
+            proxy: resolved_proxy.as_ref().map(|(p, _)| p.clone()),
+        };
+
+        let socket_slot: Arc<Mutex<Option<ClientWebSocket>>> = Arc::new(Mutex::new(None));
+        let error_slot: Arc<Mutex<Option<HttpError>>> = Arc::new(Mutex::new(None));
+
+        let ctx = self.ctx.clone();
+        let shared = Arc::clone(&self.shared);
+        let socket_slot_eff = Arc::clone(&socket_slot);
+        let error_slot_eff = Arc::clone(&error_slot);
+
+        let disposable = self
+            .ctx
+            .fiber()
+            .effect(
+                move || {
+                    let payload = HttpWebSocketPayload {
+                        url: url.clone(),
+                        init: Mutex::new(init.clone()),
+                        config: config.clone(),
+                    };
+                    let res = ctx
+                        .events()
+                        .cascade::<HttpWebSocketEvent, _>(&payload, || {
+                            let current_init = payload.init();
+                            let scope = match (&resolved_proxy, &current_init.proxy) {
+                                (Some((orig_p, orig_s)), Some(cur_p)) if orig_p == cur_p => {
+                                    Some(orig_s.clone())
+                                }
+                                _ => None,
+                            };
+                            Ok(shared
+                                .transport
+                                .websocket(payload.url.clone(), current_init, scope))
+                        })?;
+
+                    match res {
+                        Ok(ws) => {
+                            *socket_slot_eff.lock().unwrap() = Some(ws.clone());
+                            Ok(EffectOutput::sync(move || {
+                                ws.close(1000, "context disposed");
+                                Ok(())
+                            }))
+                        }
+                        Err(err) => {
+                            *error_slot_eff.lock().unwrap() = Some(err);
+                            Ok(EffectOutput::None)
+                        }
+                    }
+                },
+                Some("new WebSocket()"),
+            )
+            .map_err(WsOpenError::from_core)?;
+
+        if let Some(err) = error_slot.lock().unwrap().take() {
+            let _ = disposable.dispose_sync();
+            return Err(WsOpenError::Http(err));
+        }
+
+        let socket = socket_slot.lock().unwrap().take().ok_or_else(|| {
+            WsOpenError::Http(HttpError::invalid_url("WebSocket creation failed"))
+        })?;
+
+        socket.add_close_listener(move || {
+            let _ = disposable.dispose_sync();
+        });
+
+        Ok(socket)
+    }
+}
+
+/// Error returned by [`Http::ws`], preserving [`FiberError`] (e.g. `NOT_RUNNING`) when called
+/// on a non-running fiber.
+#[derive(Debug)]
+pub enum WsOpenError {
+    Fiber(FiberError),
+    Core(CoreError),
+    Http(HttpError),
+}
+
+impl WsOpenError {
+    fn from_core(err: CoreError) -> Self {
+        match err {
+            CoreError::Fiber(f) => Self::Fiber(f),
+            other => Self::Core(other),
+        }
+    }
+}
+
+impl std::fmt::Display for WsOpenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Fiber(e) => write!(f, "{e}"),
+            Self::Core(e) => write!(f, "{e}"),
+            Self::Http(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for WsOpenError {}
+
+fn make_attempt_signal(
+    caller: Option<&AbortSignal>,
+    timeout_ms: Option<u64>,
+) -> Option<(AbortSignal, AbortController)> {
+    if caller.is_none() && timeout_ms.is_none() {
+        return None;
+    }
+    let ctrl = AbortController::new();
+    if let Some(caller_sig) = caller {
+        let ctrl_clone = ctrl.clone();
+        caller_sig.on_abort(move |reason| {
+            ctrl_clone.abort(reason.to_owned());
+        });
+    }
+    Some((ctrl.signal(), ctrl))
+}
+
+async fn run_with_timeout<F>(
+    fut: F,
+    timeout_ms: Option<u64>,
+    method: &str,
+    display_url: &str,
+    caller_signal: Option<&AbortSignal>,
+    attempt_ctrl: Option<&AbortController>,
+) -> Result<HttpResponse, HttpError>
+where
+    F: std::future::Future<Output = Result<Result<HttpResponse, HttpError>, CoreError>>,
+{
+    #[cfg(not(target_arch = "wasm32"))]
+    let raw = if let Some(ms) = timeout_ms {
+        match tokio::time::timeout(std::time::Duration::from_millis(ms), fut).await {
+            Ok(res) => res,
+            Err(_) => {
+                if let Some(ctrl) = attempt_ctrl {
+                    ctrl.abort(format!("{method} {display_url} timed out after {ms}ms"));
+                }
+                if let Some(sig) = caller_signal {
+                    if sig.is_aborted() {
+                        return Err(HttpError::aborted(
+                            sig.reason().unwrap_or_else(|| "aborted".to_owned()),
+                        ));
+                    }
+                }
+                return Err(HttpError::timeout(method, display_url, ms));
+            }
+        }
+    } else {
+        fut.await
+    };
+
+    #[cfg(target_arch = "wasm32")]
+    let raw = {
+        let _ = (timeout_ms, attempt_ctrl);
+        fut.await
+    };
+
+    match raw {
+        Ok(Ok(resp)) => Ok(resp),
+        Ok(Err(err)) => {
+            if let Some(sig) = caller_signal {
+                if sig.is_aborted() {
+                    return Err(HttpError::aborted(
+                        sig.reason().unwrap_or_else(|| "aborted".to_owned()),
+                    ));
+                }
+            }
+            if err.code().is_some() {
+                Err(err)
+            } else {
+                Err(HttpError::network(method, display_url, Some(Arc::new(err))))
+            }
+        }
+        Err(core_err) => {
+            if let Some(sig) = caller_signal {
+                if sig.is_aborted() {
+                    return Err(HttpError::aborted(
+                        sig.reason().unwrap_or_else(|| "aborted".to_owned()),
+                    ));
+                }
+            }
+            Err(HttpError::network(
+                method,
+                display_url,
+                Some(Arc::new(core_err)),
+            ))
+        }
+    }
+}
+
+async fn sleep_with_signal(ms: u64, signal: Option<&AbortSignal>) -> Result<(), HttpError> {
+    if let Some(sig) = signal {
+        if sig.is_aborted() {
+            return Err(HttpError::aborted(
+                sig.reason().unwrap_or_else(|| "aborted".to_owned()),
+            ));
+        }
+    }
+    if ms == 0 {
+        return Ok(());
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let sleep = tokio::time::sleep(std::time::Duration::from_millis(ms));
+        if let Some(sig) = signal {
+            tokio::select! {
+                _ = sleep => Ok(()),
+                reason = sig.cancelled() => Err(HttpError::aborted(reason)),
+            }
+        } else {
+            sleep.await;
+            Ok(())
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        Ok(())
+    }
+}
+
+fn default_fs(ctx: &Context) -> Arc<Fs> {
+    if let Some(existing) = ctx.get_named::<Fs>("std:fs") {
+        return Arc::new((*existing).clone());
+    }
+    let fs = Fs::new();
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if let Ok(guard) = fs.mount("file:", Arc::new(cordis_fs_local::LocalFs::new())) {
+            guard.detach();
+        }
+    }
+    Arc::new(fs)
+}
+
+fn default_transport() -> Arc<dyn HttpTransport> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        Arc::new(crate::transport::NtexHttpTransport::new())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        Arc::new(crate::transport::WasmStubTransport)
+    }
+}

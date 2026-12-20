@@ -1,0 +1,478 @@
+//! Custom `ntex::connect::Connector` supporting HTTP CONNECT tunneling and
+//! SOCKS4, SOCKS4a, SOCKS5, and SOCKS5h handshakes (local/remote DNS modes and
+//! optional RFC 1929 username/password authentication).
+
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::time::Duration;
+
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine;
+use ntex::connect::{Connect, ConnectError};
+use ntex::io::{Base, Io};
+use ntex::service::{Ctx, Service};
+use ntex::{Error as NtexError, SharedCfg};
+use percent_encoding::percent_decode_str;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
+use url::Url;
+
+use crate::config::{SocksDnsMode, SocksProxyDescriptor, SocksVersion};
+
+const DEFAULT_PROXY_HANDSHAKE_TIMEOUT_MS: u64 = 10_000;
+
+/// Target proxy protocol for [`ProxyConnector`].
+#[derive(Debug, Clone)]
+pub enum ProxyConnectorKind {
+    /// HTTP `CONNECT host:port HTTP/1.1` tunnel through an HTTP proxy URL.
+    HttpConnect {
+        proxy_host: String,
+        proxy_port: u16,
+        proxy_auth: Option<String>,
+        timeout_ms: u64,
+    },
+    /// SOCKS4, SOCKS4a, SOCKS5, or SOCKS5h tunnel.
+    Socks(SocksProxyDescriptor),
+}
+
+/// Custom `ntex` connector implementing `Service<SharedCfg, Connect<ntex::url::Url>>`
+/// for HTTP CONNECT and SOCKS4/4a/5/5h proxy tunneling.
+#[derive(Debug, Clone)]
+pub struct ProxyConnector {
+    kind: ProxyConnectorKind,
+}
+
+impl ProxyConnector {
+    /// Creates an HTTP CONNECT proxy connector from a proxy URL (e.g. `http://user:pass@127.0.0.1:8080`).
+    pub fn http_connect(proxy_url: &str) -> Result<Self, io::Error> {
+        let parsed = Url::parse(proxy_url).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid proxy URL: {e}"),
+            )
+        })?;
+        let host = parsed
+            .host_str()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "proxy URL missing host"))?
+            .to_owned();
+        let port = parsed.port_or_known_default().unwrap_or(8080);
+        let proxy_auth = if !parsed.username().is_empty() || parsed.password().is_some() {
+            let user = percent_decode_str(parsed.username())
+                .decode_utf8_lossy()
+                .into_owned();
+            let pass = parsed
+                .password()
+                .map(|p| percent_decode_str(p).decode_utf8_lossy().into_owned())
+                .unwrap_or_default();
+            let token = BASE64_STANDARD.encode(format!("{user}:{pass}"));
+            Some(format!("Basic {token}"))
+        } else {
+            None
+        };
+        Ok(Self {
+            kind: ProxyConnectorKind::HttpConnect {
+                proxy_host: host,
+                proxy_port: port,
+                proxy_auth,
+                timeout_ms: DEFAULT_PROXY_HANDSHAKE_TIMEOUT_MS,
+            },
+        })
+    }
+
+    /// Creates a SOCKS4/4a/5/5h proxy connector from a [`SocksProxyDescriptor`].
+    pub fn socks(descriptor: SocksProxyDescriptor) -> Self {
+        Self {
+            kind: ProxyConnectorKind::Socks(descriptor),
+        }
+    }
+
+    /// Opens a tunneled [`TcpStream`] to `dest_host:dest_port`.
+    pub async fn connect_tcp(
+        &self,
+        dest_host: &str,
+        dest_port: u16,
+    ) -> Result<TcpStream, io::Error> {
+        match &self.kind {
+            ProxyConnectorKind::HttpConnect {
+                proxy_host,
+                proxy_port,
+                proxy_auth,
+                timeout_ms,
+            } => {
+                open_http_connect_stream(
+                    proxy_host,
+                    *proxy_port,
+                    proxy_auth.as_deref(),
+                    dest_host,
+                    dest_port,
+                    Duration::from_millis(*timeout_ms),
+                )
+                .await
+            }
+            ProxyConnectorKind::Socks(desc) => {
+                let timeout = Duration::from_millis(
+                    desc.timeout.unwrap_or(DEFAULT_PROXY_HANDSHAKE_TIMEOUT_MS),
+                );
+                open_socks_stream(desc, dest_host, dest_port, timeout).await
+            }
+        }
+    }
+}
+
+impl Service<SharedCfg, Connect<ntex::url::Url>> for ProxyConnector {
+    type Res = Io<Base>;
+    type Error = NtexError<ConnectError>;
+
+    async fn call(
+        &self,
+        req: Connect<ntex::url::Url>,
+        ctx: Ctx<'_, Self, SharedCfg>,
+    ) -> Result<Self::Res, Self::Error> {
+        let host = req.host().to_owned();
+        let port = req.port();
+
+        let stream = self
+            .connect_tcp(&host, port)
+            .await
+            .map_err(|e| NtexError::from(ConnectError::Io(e)))?;
+
+        let _ = stream.set_nodelay(true);
+        let std_stream = stream
+            .into_std()
+            .map_err(|e| NtexError::from(ConnectError::Io(e)))?;
+        ntex::rt::from_tcp_stream(std_stream, ctx.st().clone())
+            .map_err(|e| NtexError::from(ConnectError::Io(e)))
+    }
+}
+
+/// Opens a TCP connection to an HTTP proxy and negotiates `CONNECT dest_host:dest_port HTTP/1.1`.
+pub async fn open_http_connect_stream(
+    proxy_host: &str,
+    proxy_port: u16,
+    proxy_auth: Option<&str>,
+    dest_host: &str,
+    dest_port: u16,
+    timeout: Duration,
+) -> Result<TcpStream, io::Error> {
+    let fut = async {
+        let addr = format_host_port(proxy_host, proxy_port);
+        let stream = TcpStream::connect(&addr).await?;
+        negotiate_http_connect(stream, proxy_auth, dest_host, dest_port).await
+    };
+    tokio::time::timeout(timeout, fut)
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "HTTP CONNECT proxy timeout"))?
+}
+
+/// Negotiates an HTTP `CONNECT` tunnel on an already-connected proxy TCP stream.
+pub async fn negotiate_http_connect(
+    mut stream: TcpStream,
+    proxy_auth: Option<&str>,
+    dest_host: &str,
+    dest_port: u16,
+) -> Result<TcpStream, io::Error> {
+    let authority = format_host_port(dest_host, dest_port);
+    let mut req = format!(
+        "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Connection: keep-alive\r\n"
+    );
+    if let Some(auth) = proxy_auth {
+        req.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
+    }
+    req.push_str("\r\n");
+
+    stream.write_all(req.as_bytes()).await?;
+    stream.flush().await?;
+
+    let mut reader = BufReader::new(stream);
+    let mut status_line = String::new();
+    let n = reader.read_line(&mut status_line).await?;
+    if n == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "HTTP CONNECT proxy closed connection unexpectedly",
+        ));
+    }
+
+    let status_code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid HTTP CONNECT response: {}", status_line.trim()),
+            )
+        })?;
+
+    // Drain remaining response headers until blank line.
+    loop {
+        let mut line = String::new();
+        let read = reader.read_line(&mut line).await?;
+        if read == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+    }
+
+    if !(200..300).contains(&status_code) {
+        return Err(io::Error::other(format!(
+            "HTTP CONNECT proxy rejected tunnel with status {status_code}"
+        )));
+    }
+
+    Ok(reader.into_inner())
+}
+
+/// Opens a TCP connection to a SOCKS proxy and completes the SOCKS4/4a or SOCKS5/5h handshake.
+pub async fn open_socks_stream(
+    proxy: &SocksProxyDescriptor,
+    dest_host: &str,
+    dest_port: u16,
+    timeout: Duration,
+) -> Result<TcpStream, io::Error> {
+    let fut = async {
+        let addr = format_host_port(&proxy.host, proxy.port);
+        let mut stream = TcpStream::connect(&addr).await?;
+        match proxy.version {
+            SocksVersion::V4 => negotiate_socks4(&mut stream, proxy, dest_host, dest_port).await?,
+            SocksVersion::V5 => negotiate_socks5(&mut stream, proxy, dest_host, dest_port).await?,
+        }
+        Ok::<TcpStream, io::Error>(stream)
+    };
+    tokio::time::timeout(timeout, fut)
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SOCKS proxy handshake timeout"))?
+}
+
+/// Performs a SOCKS4 or SOCKS4a handshake on `stream`.
+pub async fn negotiate_socks4(
+    stream: &mut TcpStream,
+    proxy: &SocksProxyDescriptor,
+    dest_host: &str,
+    dest_port: u16,
+) -> Result<(), io::Error> {
+    let clean_host = strip_ipv6_brackets(dest_host);
+    let (ip_bytes, domain_bytes): ([u8; 4], Option<Vec<u8>>) =
+        if let Ok(ipv4) = clean_host.parse::<Ipv4Addr>() {
+            (ipv4.octets(), None)
+        } else if proxy.dns == SocksDnsMode::Local {
+            let resolved = resolve_ipv4(clean_host, dest_port).await?;
+            (resolved.octets(), None)
+        } else {
+            // SOCKS4a: 0.0.0.1 signals a domain name follows the userId NUL terminator.
+            ([0, 0, 0, 1], Some(clean_host.as_bytes().to_vec()))
+        };
+
+    let user_bytes = proxy.username.as_deref().unwrap_or("").as_bytes();
+    let mut req =
+        Vec::with_capacity(9 + user_bytes.len() + domain_bytes.as_ref().map_or(0, |d| d.len() + 1));
+    req.push(0x04);
+    req.push(0x01); // CONNECT
+    req.extend_from_slice(&dest_port.to_be_bytes());
+    req.extend_from_slice(&ip_bytes);
+    req.extend_from_slice(user_bytes);
+    req.push(0x00);
+    if let Some(domain) = domain_bytes {
+        req.extend_from_slice(&domain);
+        req.push(0x00);
+    }
+
+    stream.write_all(&req).await?;
+    stream.flush().await?;
+
+    let mut reply = [0u8; 8];
+    stream.read_exact(&mut reply).await?;
+    if reply[0] != 0x00 || reply[1] != 0x5a {
+        return Err(io::Error::other(format!(
+            "SOCKS4 proxy rejected connection (code 0x{:x})",
+            reply[1]
+        )));
+    }
+    Ok(())
+}
+
+/// Performs a SOCKS5 or SOCKS5h handshake (including optional RFC 1929 auth) on `stream`.
+pub async fn negotiate_socks5(
+    stream: &mut TcpStream,
+    proxy: &SocksProxyDescriptor,
+    dest_host: &str,
+    dest_port: u16,
+) -> Result<(), io::Error> {
+    let has_auth = proxy.username.is_some() || proxy.password.is_some();
+    if has_auth {
+        stream.write_all(&[0x05, 0x02, 0x00, 0x02]).await?;
+    } else {
+        stream.write_all(&[0x05, 0x01, 0x00]).await?;
+    }
+    stream.flush().await?;
+
+    let mut method_reply = [0u8; 2];
+    stream.read_exact(&mut method_reply).await?;
+    if method_reply[0] != 0x05 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "Invalid SOCKS5 version in greeting reply: {}",
+                method_reply[0]
+            ),
+        ));
+    }
+
+    match method_reply[1] {
+        0x00 => {}
+        0x02 => {
+            let u_bytes = proxy.username.as_deref().unwrap_or("").as_bytes();
+            let p_bytes = proxy.password.as_deref().unwrap_or("").as_bytes();
+            if u_bytes.len() > 255 || p_bytes.len() > 255 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "SOCKS5 credentials exceed maximum length",
+                ));
+            }
+            let mut auth_req = Vec::with_capacity(3 + u_bytes.len() + p_bytes.len());
+            auth_req.push(0x01);
+            auth_req.push(u_bytes.len() as u8);
+            auth_req.extend_from_slice(u_bytes);
+            auth_req.push(p_bytes.len() as u8);
+            auth_req.extend_from_slice(p_bytes);
+            stream.write_all(&auth_req).await?;
+            stream.flush().await?;
+
+            let mut auth_reply = [0u8; 2];
+            stream.read_exact(&mut auth_reply).await?;
+            if auth_reply[1] != 0x00 {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "SOCKS5 authentication failed",
+                ));
+            }
+        }
+        0xff => {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "SOCKS5 proxy rejected authentication methods",
+            ));
+        }
+        other => {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("Unsupported SOCKS5 authentication method: {other}"),
+            ));
+        }
+    }
+
+    let clean_host = strip_ipv6_brackets(dest_host);
+    let resolved_ip: Option<IpAddr> = if let Ok(ip) = clean_host.parse::<IpAddr>() {
+        Some(ip)
+    } else if proxy.dns == SocksDnsMode::Local {
+        Some(resolve_any_ip(clean_host, dest_port).await?)
+    } else {
+        None
+    };
+
+    let mut connect_req = Vec::with_capacity(6 + clean_host.len());
+    connect_req.extend_from_slice(&[0x05, 0x01, 0x00]); // VER=5, CMD=CONNECT, RSV=0
+    match resolved_ip {
+        Some(IpAddr::V4(v4)) => {
+            connect_req.push(0x01);
+            connect_req.extend_from_slice(&v4.octets());
+        }
+        Some(IpAddr::V6(v6)) => {
+            connect_req.push(0x04);
+            connect_req.extend_from_slice(&v6.octets());
+        }
+        None => {
+            let host_bytes = clean_host.as_bytes();
+            if host_bytes.len() > 255 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "SOCKS5 destination hostname exceeds maximum length",
+                ));
+            }
+            connect_req.push(0x03);
+            connect_req.push(host_bytes.len() as u8);
+            connect_req.extend_from_slice(host_bytes);
+        }
+    }
+    connect_req.extend_from_slice(&dest_port.to_be_bytes());
+
+    stream.write_all(&connect_req).await?;
+    stream.flush().await?;
+
+    let mut header = [0u8; 4];
+    stream.read_exact(&mut header).await?;
+    if header[0] != 0x05 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Invalid SOCKS5 version in connect reply: {}", header[0]),
+        ));
+    }
+    if header[1] != 0x00 {
+        return Err(io::Error::other(format!(
+            "SOCKS5 proxy rejected connection (code 0x{:x})",
+            header[1]
+        )));
+    }
+
+    match header[3] {
+        0x01 => {
+            let mut skip = [0u8; 6];
+            stream.read_exact(&mut skip).await?;
+        }
+        0x03 => {
+            let mut len_buf = [0u8; 1];
+            stream.read_exact(&mut len_buf).await?;
+            let mut skip = vec![0u8; usize::from(len_buf[0]) + 2];
+            stream.read_exact(&mut skip).await?;
+        }
+        0x04 => {
+            let mut skip = [0u8; 18];
+            stream.read_exact(&mut skip).await?;
+        }
+        atyp => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Invalid SOCKS5 address type: {atyp}"),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+async fn resolve_ipv4(host: &str, port: u16) -> Result<Ipv4Addr, io::Error> {
+    let addrs = tokio::net::lookup_host((host, port)).await?;
+    for addr in addrs {
+        if let IpAddr::V4(v4) = addr.ip() {
+            return Ok(v4);
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AddrNotAvailable,
+        format!("no IPv4 address found for {host}"),
+    ))
+}
+
+async fn resolve_any_ip(host: &str, port: u16) -> Result<IpAddr, io::Error> {
+    let mut addrs = tokio::net::lookup_host((host, port)).await?;
+    addrs.next().map(|a| a.ip()).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            format!("no address for {host}"),
+        )
+    })
+}
+
+fn strip_ipv6_brackets(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
+fn format_host_port(host: &str, port: u16) -> String {
+    let clean = strip_ipv6_brackets(host);
+    if clean.parse::<Ipv6Addr>().is_ok() {
+        format!("[{clean}]:{port}")
+    } else {
+        format!("{clean}:{port}")
+    }
+}

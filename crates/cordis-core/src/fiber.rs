@@ -3,7 +3,7 @@ use crate::component::{
 };
 use crate::context::{Context, RealmId, RootState};
 use crate::error::{CoreError, FiberError, FiberErrorCode, UpdateSupersededError};
-use crate::events::{EventEmitter, EventEmitterInner, EventKey, EventOptions};
+use crate::events::{AsyncCascadeMode, EventEmitter, EventEmitterInner, EventKey, EventOptions};
 use crate::reflect::{ServiceImpl, ServiceRegistry};
 use crate::scheduler::{oneshot, OneshotReceiver, OneshotSender, YieldNow};
 use futures_util::future::{join_all, BoxFuture};
@@ -426,6 +426,7 @@ impl Future for AbortedFuture {
 pub struct FiberUpdateEvent;
 impl EventKey for FiberUpdateEvent {
     const NAME: &'static str = "update";
+    type Mode = AsyncCascadeMode;
     type Payload = Arc<dyn Any + Send + Sync>;
     type Output = ();
 }
@@ -1227,7 +1228,7 @@ impl Fiber {
     /// Returns all registered service names visible in this fiber's isolation realm.
     pub(crate) fn registered_services_in_realm(&self) -> Vec<String> {
         let entries: Vec<(String, RealmId)> = {
-            let store = self.inner.root.services.store.lock().unwrap();
+            let store = self.inner.root.services.store.read().unwrap();
             store
                 .values()
                 .map(|impl_| (impl_.name.clone(), impl_.isolate))
@@ -1536,7 +1537,7 @@ impl Fiber {
 
         for impl_ in provisions {
             let still_active = {
-                let store = self.inner.root.services.store.lock().unwrap();
+                let store = self.inner.root.services.store.read().unwrap();
                 store
                     .get(&impl_.isolate)
                     .is_some_and(|cur| cur.id == impl_.id)

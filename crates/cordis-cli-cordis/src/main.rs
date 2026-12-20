@@ -1,0 +1,88 @@
+#![forbid(unsafe_code)]
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::main]
+async fn main() {
+    use std::io::IsTerminal;
+    use std::path::PathBuf;
+
+    use cordis_cli::{format_error, Cli, CliError};
+    use cordis_cli_cordis::{
+        build_cli, parse_args, run_in_process, run_supervised_worker_default, CliAction,
+        Supervisor, WorkerConfig, WorkerLaunchSpec, WORKER_IPC_FLAG,
+    };
+
+    let args: Vec<String> = std::env::args().skip(1).collect();
+
+    // Internal worker bootstrap mode invoked by the supervisor via `--worker-ipc <socket_path>`.
+    if args.len() >= 2 && args[0] == WORKER_IPC_FLAG {
+        let socket_path = PathBuf::from(&args[1]);
+        match run_supervised_worker_default(&socket_path).await {
+            Ok(code) => {
+                if code != 0 {
+                    std::process::exit(code);
+                }
+                return;
+            }
+            Err(err) => {
+                eprintln!("cordis worker error: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    let stdout_is_tty = std::io::stdout().is_terminal();
+    let stderr_is_tty = std::io::stderr().is_terminal();
+    let no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
+    let ansi = Cli::resolve_ansi(true, stdout_is_tty, stderr_is_tty, no_color);
+
+    match parse_args(&args, WorkerConfig::default(), ansi) {
+        Ok(CliAction::Output(text)) => {
+            println!("{text}");
+        }
+        Ok(CliAction::None) => {}
+        Ok(CliAction::Run(run)) => {
+            if run.in_process {
+                match run_in_process(run.config).await {
+                    Ok(code) if code != 0 => std::process::exit(code),
+                    Ok(_) => {}
+                    Err(err) => {
+                        eprintln!("cordis error: {err}");
+                        std::process::exit(1);
+                    }
+                }
+            } else {
+                let launch_spec = match WorkerLaunchSpec::current_exe() {
+                    Ok(spec) => spec,
+                    Err(err) => {
+                        eprintln!("cordis error: failed to locate current executable: {err}");
+                        std::process::exit(1);
+                    }
+                };
+                match Supervisor::new(run.config, launch_spec).run().await {
+                    Ok(outcome) => {
+                        if outcome.exit_code != 0 {
+                            std::process::exit(outcome.exit_code);
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("cordis supervisor error: {err}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+        }
+        Err(CliError::Syntax(err)) => {
+            let (cli, _) = build_cli(WorkerConfig::default(), ansi);
+            eprintln!("{}", format_error(&cli, &err.command, &err.message));
+            std::process::exit(1);
+        }
+        Err(CliError::Runtime(msg)) => {
+            eprintln!("{msg}");
+            std::process::exit(1);
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn main() {}

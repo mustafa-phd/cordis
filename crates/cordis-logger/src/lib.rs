@@ -892,17 +892,240 @@ pub trait Exporter: Send + Sync {
     fn export(&self, message: &Message) -> ExportOutcome;
 }
 
+/// Default timestamp template prefixed by [`ConsoleExporter`] when `show_time` is enabled.
+pub const DEFAULT_SHOW_TIME: &str = "yyyy-MM-dd hh:mm:ss ";
+
+/// Horizontal alignment of logger name labels within [`LabelStyle::width`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LabelAlign {
+    #[default]
+    Left,
+    Right,
+}
+
+/// Layout options for logger name labels in [`ConsoleExporter`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LabelStyle {
+    /// Minimum padded width of logger names (in characters). Defaults to `0`.
+    pub width: usize,
+    /// Number of spaces separating the type prefix, logger name, and message. Defaults to `1`.
+    pub margin: usize,
+    /// Horizontal alignment of logger names within `width`. Defaults to [`LabelAlign::Left`].
+    pub align: LabelAlign,
+}
+
+impl Default for LabelStyle {
+    fn default() -> Self {
+        Self {
+            width: 0,
+            margin: 1,
+            align: LabelAlign::Left,
+        }
+    }
+}
+
+impl LabelStyle {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_width(mut self, width: usize) -> Self {
+        self.width = width;
+        self
+    }
+
+    pub fn with_margin(mut self, margin: usize) -> Self {
+        self.margin = margin;
+        self
+    }
+
+    pub fn with_align(mut self, align: LabelAlign) -> Self {
+        self.align = align;
+        self
+    }
+}
+
+/// Detects ANSI terminal color depth (`0`, `1`, `2`, or `3`) from TTY state and environment
+/// variables (`FORCE_COLOR`, `NO_COLOR`, `COLORTERM`, `TERM`).
+///
+/// Precedence:
+/// 1. `FORCE_COLOR`: `"0"` / `"false"` => `0`, `"1"` / `""` / `"true"` => `1`, `"2"` => `2`,
+///    `"3"` => `3`, other numeric values clamped to `3` (fallback `1`).
+/// 2. `NO_COLOR`: any non-empty value => `0`.
+/// 3. `!is_tty` => `0`.
+/// 4. `TERM == "dumb"` => `0`.
+/// 5. `COLORTERM` containing `"truecolor"` or `"24bit"` => `3`.
+/// 6. `TERM` containing `"256color"` => `2`.
+/// 7. Otherwise => `1`.
+pub fn detect_color_depth_from<F>(is_tty: bool, get_var: F) -> u8
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if let Some(force) = get_var("FORCE_COLOR") {
+        let trimmed = force.trim().to_ascii_lowercase();
+        return match trimmed.as_str() {
+            "0" | "false" => 0,
+            "" | "1" | "true" => 1,
+            "2" => 2,
+            "3" => 3,
+            other => other.parse::<u8>().map(|n| n.min(3)).unwrap_or(1),
+        };
+    }
+
+    if get_var("NO_COLOR").is_some_and(|v| !v.is_empty()) {
+        return 0;
+    }
+
+    if !is_tty {
+        return 0;
+    }
+
+    let term = get_var("TERM").unwrap_or_default().to_ascii_lowercase();
+    if term == "dumb" {
+        return 0;
+    }
+
+    let colorterm = get_var("COLORTERM")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if colorterm.contains("truecolor") || colorterm.contains("24bit") {
+        return 3;
+    }
+
+    if term.contains("256color") {
+        return 2;
+    }
+
+    1
+}
+
+/// Detects ANSI color depth for the current process stdout using [`std::io::IsTerminal`],
+/// `FORCE_COLOR`, `NO_COLOR`, `COLORTERM`, and `TERM`. Always returns `0` on `wasm32`.
+pub fn detect_color_depth() -> u8 {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use std::io::IsTerminal;
+        let is_tty = std::io::stdout().is_terminal();
+        detect_color_depth_from(is_tty, |key| std::env::var(key).ok())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        0
+    }
+}
+
+/// Converts a Unix timestamp in milliseconds to UTC `(year, month, day, hour, minute, second, ms)`.
+fn utc_parts_from_millis(ts_ms: u64) -> (i64, u32, u32, u32, u32, u32, u32) {
+    let total_secs = ts_ms / 1_000;
+    let millis = (ts_ms % 1_000) as u32;
+    let secs_of_day = (total_secs % 86_400) as u32;
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+
+    // Howard Hinnant's civil-from-days algorithm (days since 1970-01-01).
+    let z = (total_secs / 86_400) as i64 + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64; // [0, 146096]
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let d = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
+    let year = y + if m <= 2 { 1 } else { 0 };
+    (year, m as u32, d as u32, hour, minute, second, millis)
+}
+
+/// Formats a Unix millisecond timestamp using a `cosmokit`-style template
+/// (`yyyy`, `yy`, `MM`, `dd`, `hh`/`HH`, `mm`, `ss`, `SSS`) in UTC.
+pub fn format_timestamp_template(template: &str, ts_ms: u64) -> String {
+    let (year, month, day, hour, minute, second, millis) = utc_parts_from_millis(ts_ms);
+    let mut out = String::with_capacity(template.len() + 4);
+    let mut rest = template;
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix("yyyy") {
+            out.push_str(&format!("{year:04}"));
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("yy") {
+            out.push_str(&format!("{:02}", year.rem_euclid(100)));
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("MM") {
+            out.push_str(&format!("{month:02}"));
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("dd") {
+            out.push_str(&format!("{day:02}"));
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("hh").or_else(|| rest.strip_prefix("HH")) {
+            out.push_str(&format!("{hour:02}"));
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("mm") {
+            out.push_str(&format!("{minute:02}"));
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("ss") {
+            out.push_str(&format!("{second:02}"));
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("SSS") {
+            out.push_str(&format!("{millis:03}"));
+            rest = after;
+        } else {
+            let ch = rest.chars().next().unwrap();
+            out.push(ch);
+            rest = &rest[ch.len_utf8()..];
+        }
+    }
+    out
+}
+
+/// Formats an elapsed duration in milliseconds for `show_diff` (matching `cosmokit`'s `Time.format`).
+pub fn format_duration_ms(ms: u64) -> String {
+    const SECOND: u64 = 1_000;
+    const MINUTE: u64 = 60 * SECOND;
+    const HOUR: u64 = 60 * MINUTE;
+    const DAY: u64 = 24 * HOUR;
+
+    if ms >= DAY {
+        format!("{}d", (ms + DAY / 2) / DAY)
+    } else if ms >= HOUR {
+        format!("{}h", (ms + HOUR / 2) / HOUR)
+    } else if ms >= MINUTE {
+        format!("{}m", (ms + MINUTE / 2) / MINUTE)
+    } else if ms >= SECOND {
+        format!("{}s", (ms + SECOND / 2) / SECOND)
+    } else {
+        format!("{ms}ms")
+    }
+}
+
 enum ConsoleTarget {
-    Stderr,
-    Writer(Mutex<Box<dyn Write + Send>>),
+    Stdio,
+    SingleWriter(Mutex<Box<dyn Write + Send>>),
+    SplitWriters {
+        stdout: Mutex<Box<dyn Write + Send>>,
+        stderr: Mutex<Box<dyn Write + Send>>,
+    },
+}
+
+fn handle_write_result(result: std::io::Result<()>) -> ExportOutcome {
+    match result {
+        Ok(()) => ExportOutcome::Delivered,
+        Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => ExportOutcome::Delivered,
+        Err(err) => ExportOutcome::Failed(LogError::new(err.to_string())),
+    }
 }
 
 /// Built-in console exporter that formats log records using [`Logger::format`] (or
-/// [`Logger::format_json`] / `postcard` according to [`ExporterMeta::format`]) and writes
-/// lines to `stderr` on native targets, a safe no-op on `wasm32`, or a custom writer.
+/// [`Logger::format_json`] / `postcard` according to [`ExporterMeta::format`]), routes
+/// `error`/`warn` to `stderr` and `info`/`debug` to `stdout` on native targets, swallows
+/// `EPIPE` (`BrokenPipe`) errors gracefully, and acts as a safe no-op on `wasm32`.
 pub struct ConsoleExporter {
     config: ExporterConfig,
     target: ConsoleTarget,
+    label: LabelStyle,
+    show_time: Option<String>,
+    show_diff: bool,
+    last_timestamp: Mutex<Option<u64>>,
 }
 
 impl Default for ConsoleExporter {
@@ -912,28 +1135,91 @@ impl Default for ConsoleExporter {
 }
 
 impl ConsoleExporter {
-    /// Creates a `ConsoleExporter` with default configuration writing to `stderr` on native
-    /// targets (and acting as a safe no-op on `wasm32`).
+    /// Creates a `ConsoleExporter` with auto-detected terminal color depth, routing
+    /// `error`/`warn` to `stderr` and `info`/`debug` to `stdout` on native targets
+    /// (and acting as a safe no-op on `wasm32`).
     pub fn new() -> Self {
-        Self::with_config(ExporterConfig::new())
+        let depth = detect_color_depth();
+        let config = if depth > 0 {
+            ExporterConfig::new().with_colors(Some(depth))
+        } else {
+            ExporterConfig::new()
+        };
+        Self::with_config(config)
     }
 
-    /// Creates a `ConsoleExporter` with an explicit [`ExporterConfig`] writing to `stderr` on
-    /// native targets (and acting as a safe no-op on `wasm32`).
+    /// Creates a `ConsoleExporter` with an explicit [`ExporterConfig`], routing
+    /// `error`/`warn` to `stderr` and `info`/`debug` to `stdout` on native targets
+    /// (and acting as a safe no-op on `wasm32`).
     pub fn with_config(config: ExporterConfig) -> Self {
         Self {
             config,
-            target: ConsoleTarget::Stderr,
+            target: ConsoleTarget::Stdio,
+            label: LabelStyle::default(),
+            show_time: None,
+            show_diff: false,
+            last_timestamp: Mutex::new(None),
         }
     }
 
-    /// Creates a `ConsoleExporter` backed by a custom [`Write`] sink (useful for deterministic
-    /// tests and custom destinations on both native and `wasm32` targets).
+    /// Creates a `ConsoleExporter` backed by a single custom [`Write`] sink (useful for
+    /// deterministic tests and custom destinations on both native and `wasm32` targets).
     pub fn with_writer<W: Write + Send + 'static>(config: ExporterConfig, writer: W) -> Self {
         Self {
             config,
-            target: ConsoleTarget::Writer(Mutex::new(Box::new(writer))),
+            target: ConsoleTarget::SingleWriter(Mutex::new(Box::new(writer))),
+            label: LabelStyle::default(),
+            show_time: None,
+            show_diff: false,
+            last_timestamp: Mutex::new(None),
         }
+    }
+
+    /// Creates a `ConsoleExporter` backed by separate `stdout` and `stderr` [`Write`] sinks,
+    /// routing `error`/`warn` records to `stderr` and `info`/`debug` (plus binary `postcard`
+    /// records) to `stdout`.
+    pub fn with_writers<O, E>(config: ExporterConfig, stdout: O, stderr: E) -> Self
+    where
+        O: Write + Send + 'static,
+        E: Write + Send + 'static,
+    {
+        Self {
+            config,
+            target: ConsoleTarget::SplitWriters {
+                stdout: Mutex::new(Box::new(stdout)),
+                stderr: Mutex::new(Box::new(stderr)),
+            },
+            label: LabelStyle::default(),
+            show_time: None,
+            show_diff: false,
+            last_timestamp: Mutex::new(None),
+        }
+    }
+
+    /// Configures label padding, margin, and alignment.
+    pub fn with_label(mut self, label: LabelStyle) -> Self {
+        self.label = label;
+        self
+    }
+
+    /// Configures the timestamp template prefixed to each pretty-formatted message.
+    /// Passing an empty string disables timestamps.
+    pub fn with_show_time(mut self, template: impl Into<String>) -> Self {
+        let tpl = template.into();
+        self.show_time = if tpl.is_empty() { None } else { Some(tpl) };
+        self
+    }
+
+    /// Enables or disables appending the elapsed delta since the previous rendered message.
+    pub fn with_show_diff(mut self, show_diff: bool) -> Self {
+        self.show_diff = show_diff;
+        self
+    }
+
+    /// Seeds the previous timestamp used for `show_diff` calculations.
+    pub fn with_initial_timestamp(self, ts_ms: u64) -> Self {
+        *self.last_timestamp.lock().unwrap() = Some(ts_ms);
+        self
     }
 
     /// Formats `message` into a single console text record (`Pretty` or `Json`), applying
@@ -949,6 +1235,7 @@ impl ConsoleExporter {
         if self.config.meta.format == OutputFormat::Json {
             let mut plain_cfg = self.config.clone();
             plain_cfg.meta.redact = None;
+            *self.last_timestamp.lock().unwrap() = Some(effective.ts);
             return Logger::format_json(&plain_cfg, &effective);
         }
 
@@ -958,62 +1245,127 @@ impl ConsoleExporter {
             LoggerType::Info => "[I]",
             LoggerType::Debug => "[D]",
         };
+        let space = " ".repeat(self.label.margin);
+        let mut indent = 3 + self.label.margin;
+        let mut output = String::new();
+
+        if let Some(tpl) = &self.show_time {
+            let formatted_time = format_timestamp_template(tpl, effective.ts);
+            indent += formatted_time.chars().count();
+            output.push_str(&Logger::color(
+                self.config.meta.colors,
+                8,
+                &formatted_time,
+                "",
+            ));
+        }
+
         let code = Logger::code(&effective.name, self.config.meta.colors).unwrap_or(0);
         let label = Logger::color(self.config.meta.colors, code, &effective.name, ";1");
-        let body = Logger::format_redacted(&self.config, &effective).replace('\n', "\n    ");
+        let name_width = effective.name.chars().count();
+        let pad = " ".repeat(self.label.width.saturating_sub(name_width));
 
-        if effective.bindings.is_empty() {
-            format!("{prefix} {label} {body}")
-        } else {
+        match self.label.align {
+            LabelAlign::Right => {
+                output.push_str(&pad);
+                output.push_str(&label);
+                output.push_str(&space);
+                output.push_str(prefix);
+                output.push_str(&space);
+                indent += self.label.width + self.label.margin;
+            }
+            LabelAlign::Left => {
+                output.push_str(prefix);
+                output.push_str(&space);
+                output.push_str(&label);
+                output.push_str(&pad);
+                output.push_str(&space);
+            }
+        }
+
+        let indent_str = format!("\n{}", " ".repeat(indent));
+        let body = Logger::format_redacted(&self.config, &effective).replace('\n', &indent_str);
+        output.push_str(&body);
+
+        if !effective.bindings.is_empty() {
             let bindings = LogValue::Object(effective.bindings.clone())
                 .stringify()
                 .unwrap_or_else(|_| "{}".to_string());
-            format!("{prefix} {label} {body} {bindings}")
+            output.push(' ');
+            output.push_str(&bindings);
         }
+
+        let prev_ts = {
+            let mut guard = self.last_timestamp.lock().unwrap();
+            guard.replace(effective.ts)
+        };
+        if self.show_diff {
+            if let Some(prev) = prev_ts {
+                let diff = effective.ts.saturating_sub(prev);
+                let diff_text = format!(" +{}", format_duration_ms(diff));
+                output.push_str(&Logger::color(
+                    self.config.meta.colors,
+                    code,
+                    &diff_text,
+                    "",
+                ));
+            }
+        }
+
+        output
     }
 
-    fn write_line(&self, line: &str) -> ExportOutcome {
+    fn write_line(&self, kind: LoggerType, line: &str) -> ExportOutcome {
+        let to_stderr = matches!(kind, LoggerType::Error | LoggerType::Warn);
         match &self.target {
-            ConsoleTarget::Stderr => {
+            ConsoleTarget::Stdio => {
                 #[cfg(not(target_arch = "wasm32"))]
                 {
-                    let _ = writeln!(std::io::stderr(), "{line}");
+                    let res = if to_stderr {
+                        writeln!(std::io::stderr(), "{line}")
+                    } else {
+                        writeln!(std::io::stdout(), "{line}")
+                    };
+                    handle_write_result(res)
                 }
                 #[cfg(target_arch = "wasm32")]
                 {
-                    let _ = line;
+                    let _ = (to_stderr, line);
+                    ExportOutcome::Delivered
                 }
-                ExportOutcome::Delivered
             }
-            ConsoleTarget::Writer(writer) => {
+            ConsoleTarget::SingleWriter(writer) => {
                 let mut guard = writer.lock().unwrap();
-                match writeln!(guard, "{line}") {
-                    Ok(()) => ExportOutcome::Delivered,
-                    Err(err) => ExportOutcome::Failed(LogError::new(err.to_string())),
-                }
+                handle_write_result(writeln!(guard, "{line}"))
+            }
+            ConsoleTarget::SplitWriters { stdout, stderr } => {
+                let target = if to_stderr { stderr } else { stdout };
+                let mut guard = target.lock().unwrap();
+                handle_write_result(writeln!(guard, "{line}"))
             }
         }
     }
 
     fn write_bytes(&self, bytes: &[u8]) -> ExportOutcome {
         match &self.target {
-            ConsoleTarget::Stderr => {
+            ConsoleTarget::Stdio => {
                 #[cfg(not(target_arch = "wasm32"))]
                 {
-                    let _ = std::io::stderr().write_all(bytes);
+                    handle_write_result(std::io::stdout().write_all(bytes))
                 }
                 #[cfg(target_arch = "wasm32")]
                 {
                     let _ = bytes;
+                    ExportOutcome::Delivered
                 }
-                ExportOutcome::Delivered
             }
-            ConsoleTarget::Writer(writer) => {
+            ConsoleTarget::SingleWriter(writer) => {
                 let mut guard = writer.lock().unwrap();
-                match guard.write_all(bytes) {
-                    Ok(()) => ExportOutcome::Delivered,
-                    Err(err) => ExportOutcome::Failed(LogError::new(err.to_string())),
-                }
+                handle_write_result(guard.write_all(bytes))
+            }
+            ConsoleTarget::SplitWriters { stdout, .. } => {
+                let mut guard = stdout.lock().unwrap();
+                handle_write_result(guard.write_all(bytes))
             }
         }
     }
@@ -1028,12 +1380,12 @@ impl Exporter for ConsoleExporter {
         if self.config.meta.format == OutputFormat::Postcard {
             return match Logger::encode(&self.config, message) {
                 Ok(EncodedRecord::Binary(bytes)) => self.write_bytes(&bytes),
-                Ok(EncodedRecord::Text(text)) => self.write_line(&text),
+                Ok(EncodedRecord::Text(text)) => self.write_line(message.kind, &text),
                 Err(err) => ExportOutcome::Failed(LogError::new(err.to_string())),
             };
         }
         let line = self.render(message);
-        self.write_line(&line)
+        self.write_line(message.kind, &line)
     }
 }
 

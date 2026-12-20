@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Number, Value};
 
-use crate::manifest::{apply_changes, normalize_changes, stringify_manifest};
+use crate::manifest::{apply_changes, normalize_changes, stringify_manifest, ManifestError};
 use crate::pnpm_path::{parse_dep_path, ParsedDepPath};
 use crate::state::{diff_state, split_name, PackageState, RawPackageChange, RawStateDiff};
 use crate::yarn_classic::parse_lock_versions;
@@ -212,7 +212,10 @@ pub fn apply_changes_typed(
 }
 
 /// Format a typed [`ManifestValue`] as on-disk `package.json` preserving formatting of `original`.
-pub fn stringify_manifest_typed(manifest: ManifestValue, original: &str) -> String {
+pub fn stringify_manifest_typed(
+    manifest: ManifestValue,
+    original: &str,
+) -> Result<String, ManifestError> {
     let json = manifest.into_json();
     stringify_manifest(&json, original)
 }
@@ -236,7 +239,8 @@ pub fn apply_changes_bytes(bytes: &[u8]) -> Result<Vec<u8>, String> {
 pub fn stringify_manifest_bytes(bytes: &[u8]) -> Result<Vec<u8>, String> {
     let req: StringifyManifestRequest =
         postcard::from_bytes(bytes).map_err(|err| err.to_string())?;
-    let text = stringify_manifest_typed(req.manifest, &req.original);
+    let text =
+        stringify_manifest_typed(req.manifest, &req.original).map_err(|err| err.to_string())?;
     postcard::to_allocvec(&text).map_err(|err| err.to_string())
 }
 

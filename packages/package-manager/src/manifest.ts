@@ -23,7 +23,10 @@ export function normalizeChanges(changes: DependencyChanges | [string, string | 
   try {
     return normalizeChangesViaWasm(entries)
   } catch (error) {
-    throw new TypeError(typeof error === 'string' ? error : String(error))
+    if (typeof error === 'string') {
+      throw new TypeError(error)
+    }
+    throw error
   }
 }
 

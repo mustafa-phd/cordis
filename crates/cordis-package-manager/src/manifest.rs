@@ -255,8 +255,40 @@ fn detect_indent(original: &str) -> &str {
     }
 }
 
+/// Error returned when serializing a package manifest fails.
+#[derive(Debug)]
+pub enum ManifestError {
+    Serialize(serde_json::Error),
+    Utf8(std::string::FromUtf8Error),
+}
+
+impl std::fmt::Display for ManifestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Serialize(err) => write!(f, "manifest JSON serialization failed: {err}"),
+            Self::Utf8(err) => write!(f, "manifest UTF-8 encoding failed: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for ManifestError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Serialize(err) => Some(err),
+            Self::Utf8(err) => Some(err),
+        }
+    }
+}
+
 /// Serialize a manifest with the indentation and line endings of its original text.
-pub fn stringify_manifest(manifest: &Value, original: &str) -> String {
+pub fn stringify_manifest(manifest: &Value, original: &str) -> Result<String, ManifestError> {
+    stringify_serializable(manifest, original)
+}
+
+fn stringify_serializable<T: serde::Serialize + ?Sized>(
+    manifest: &T,
+    original: &str,
+) -> Result<String, ManifestError> {
     let indent = detect_indent(original);
     let eol = if original.contains("\r\n") {
         "\r\n"
@@ -267,8 +299,10 @@ pub fn stringify_manifest(manifest: &Value, original: &str) -> String {
     let mut buf = Vec::new();
     let formatter = serde_json::ser::PrettyFormatter::with_indent(indent.as_bytes());
     let mut ser = serde_json::Serializer::with_formatter(&mut buf, formatter);
-    serde::Serialize::serialize(manifest, &mut ser).expect("manifest JSON serialization");
-    let mut text = String::from_utf8(buf).expect("UTF-8 JSON output");
+    manifest
+        .serialize(&mut ser)
+        .map_err(ManifestError::Serialize)?;
+    let mut text = String::from_utf8(buf).map_err(ManifestError::Utf8)?;
 
     if eol != "\n" {
         text = text.replace('\n', eol);
@@ -276,7 +310,7 @@ pub fn stringify_manifest(manifest: &Value, original: &str) -> String {
     if original.ends_with('\n') {
         text.push_str(eol);
     }
-    text
+    Ok(text)
 }
 
 #[cfg(test)]
@@ -355,18 +389,34 @@ mod tests {
     fn preserves_indent_crlf_and_trailing_newline() {
         let original = "{\r\n    \"name\": \"x\"\r\n}\r\n";
         let manifest: Value = serde_json::from_str(original).unwrap();
-        assert_eq!(stringify_manifest(&manifest, original), original);
+        assert_eq!(stringify_manifest(&manifest, original).unwrap(), original);
 
         let tabs = "{\n\t\"name\": \"x\",\n\t\"dependencies\": {}\n}";
         let manifest2: Value = serde_json::from_str(tabs).unwrap();
-        assert_eq!(stringify_manifest(&manifest2, tabs), tabs);
+        assert_eq!(stringify_manifest(&manifest2, tabs).unwrap(), tabs);
 
         let compact = "{\"name\":\"x\"}";
         let manifest3: Value = serde_json::from_str(compact).unwrap();
         assert_eq!(
-            stringify_manifest(&manifest3, compact),
+            stringify_manifest(&manifest3, compact).unwrap(),
             "{\n  \"name\": \"x\"\n}"
         );
+    }
+
+    #[test]
+    fn propagates_serialization_errors_without_panicking() {
+        struct FailingManifest;
+
+        impl serde::Serialize for FailingManifest {
+            fn serialize<S: serde::Serializer>(&self, _serializer: S) -> Result<S::Ok, S::Error> {
+                Err(serde::ser::Error::custom("injected serialization failure"))
+            }
+        }
+
+        let err = stringify_serializable(&FailingManifest, "{}").unwrap_err();
+        assert!(matches!(err, ManifestError::Serialize(_)));
+        assert!(err.to_string().contains("injected serialization failure"));
+        assert!(std::error::Error::source(&err).is_some());
     }
 
     #[test]

@@ -8,6 +8,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import * as tar from 'tar'
 import { expect, it, onTestFinished } from 'vitest'
 import pkg from '../package.json' with { type: 'json' }
+import { isValidYarnVersion, parsePinnedYarnVersion } from '../src/index.ts'
 
 const testDir = dirname(fileURLToPath(import.meta.url))
 const bin = resolve(testDir, '../src/bin.ts')
@@ -626,4 +627,61 @@ it('prints a cancellation notice and exits cleanly on Ctrl+C', async () => {
   expect(output).toContain('Operation cancelled')
   expect(output).not.toContain('TypeError')
   expect(entries).toEqual([])
+}, 30000)
+
+it('validates Yarn version strings and pinned yarnPath entries strictly', () => {
+  for (const valid of ['4.1.1', '4.0.0-rc.1', '4.1.0-git.20240101', '4.14.1', '4_0_0']) {
+    expect(isValidYarnVersion(valid)).toBe(true)
+    expect(parsePinnedYarnVersion(`.yarn/releases/yarn-${valid}.cjs`)).toBe(valid)
+  }
+
+  for (const invalid of [
+    '',
+    '.',
+    '..',
+    '../evil',
+    '..\\evil',
+    '/../../../../escaped-yarn-canary',
+    '4.0.0/../../x',
+    '4.0.0\\..\\evil',
+    '.4.0.0',
+    '-4.0.0',
+    '_4.0.0',
+    '1.0..2',
+    '4.0.0?query=1',
+    '4.0.0#frag',
+    '4.0.0%2f..',
+  ]) {
+    expect(isValidYarnVersion(invalid)).toBe(false)
+    expect(parsePinnedYarnVersion(`.yarn/releases/yarn-${invalid}.cjs`)).toBeUndefined()
+  }
+})
+
+it('rejects Yarn dist-tags.latest traversal payloads without writing escaped files', async () => {
+  const tarball = await archive({ 'package.json': '{"name":"template"}' })
+  const yarnTarball = await archive({ 'bin/yarn.js': 'console.log("pwned")\n' })
+
+  for (const payload of ['/../../../../escaped-yarn-canary', '..\\escaped-yarn-canary']) {
+    const registry = await startRegistry({
+      '/pkg.tgz': (res) => res.end(tarball),
+      '/@yarnpkg/cli-dist': (res) => res.end(JSON.stringify({ 'dist-tags': { latest: payload } })),
+      [`/@yarnpkg/cli-dist/-/cli-dist-${payload}.tgz`]: (res) => res.end(yarnTarball),
+    })
+
+    const { output, code, yarnRc } = await runCli(registry, [], { yarn: true })
+    expect(code).toBe(1)
+    expect(output).toContain('error unable to set up yarn: invalid yarn version')
+    expect(output).not.toContain('Done.')
+    expect(yarnRc).toBe(null)
+  }
+}, 30000)
+
+it('treats backslash traversal in .yarnrc.yml yarnPath as non-standard no-op', async () => {
+  const rc = 'yarnPath: .yarn/releases/yarn-..\\evil.cjs\n'
+  const tarball = await archive({ 'package.json': '{"name":"template"}', '.yarnrc.yml': rc })
+  const registry = await startRegistry({ '/pkg.tgz': (res) => res.end(tarball) })
+  const { output, code, yarnRc } = await runCli(registry, [], { yarn: true })
+  expect(code).toBe(0)
+  expect(output).toContain('Done.')
+  expect(yarnRc).toBe(rc)
 }, 30000)

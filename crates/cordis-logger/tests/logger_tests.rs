@@ -4,10 +4,11 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use cordis_logger::{
-    expand_error, hyphenate, parse_log_level, redact_value, resolve_env_log_level_from,
-    ConsoleExporter, EncodedRecord, ExportOutcome, Exporter, ExporterConfig, ExporterMeta,
+    detect_color_depth_from, expand_error, format_duration_ms, format_timestamp_template,
+    hyphenate, parse_log_level, redact_value, resolve_env_log_level_from, ConsoleExporter,
+    EncodedRecord, ExportOutcome, Exporter, ExporterConfig, ExporterMeta, LabelAlign, LabelStyle,
     LogError, LogValue, Logger, LoggerLevel, LoggerService, LoggerType, Message, OutputFormat,
-    RedactConfig,
+    RedactConfig, DEFAULT_SHOW_TIME,
 };
 
 struct CaptureExporter {
@@ -902,4 +903,180 @@ fn clear_exporters_preserves_lazy_sn_and_clock_skip() {
     assert_eq!(service.sequence_number(), 0);
     assert_eq!(clock_calls.load(Ordering::SeqCst), 0);
     assert!(!service.has_external_exporter());
+}
+
+#[test]
+fn console_exporter_detects_color_depth_from_tty_and_env() {
+    let empty = |_: &str| None;
+    assert_eq!(detect_color_depth_from(false, empty), 0);
+    assert_eq!(detect_color_depth_from(true, empty), 1);
+
+    // NO_COLOR disables colors on TTY.
+    let no_color = |k: &str| (k == "NO_COLOR").then(|| "1".to_string());
+    assert_eq!(detect_color_depth_from(true, no_color), 0);
+
+    // Empty NO_COLOR does not disable colors.
+    let empty_no_color = |k: &str| (k == "NO_COLOR").then(String::new);
+    assert_eq!(detect_color_depth_from(true, empty_no_color), 1);
+
+    // FORCE_COLOR overrides NO_COLOR and non-TTY.
+    let force_2 = |k: &str| match k {
+        "FORCE_COLOR" => Some("2".to_string()),
+        "NO_COLOR" => Some("1".to_string()),
+        _ => None,
+    };
+    assert_eq!(detect_color_depth_from(false, force_2), 2);
+
+    let force_3 = |k: &str| (k == "FORCE_COLOR").then(|| "3".to_string());
+    assert_eq!(detect_color_depth_from(false, force_3), 3);
+
+    let force_0 = |k: &str| (k == "FORCE_COLOR").then(|| "0".to_string());
+    assert_eq!(detect_color_depth_from(true, force_0), 0);
+
+    let force_false = |k: &str| (k == "FORCE_COLOR").then(|| "false".to_string());
+    assert_eq!(detect_color_depth_from(true, force_false), 0);
+
+    let force_true = |k: &str| (k == "FORCE_COLOR").then(|| "true".to_string());
+    assert_eq!(detect_color_depth_from(false, force_true), 1);
+
+    // TERM=dumb disables colors on TTY.
+    let dumb = |k: &str| (k == "TERM").then(|| "dumb".to_string());
+    assert_eq!(detect_color_depth_from(true, dumb), 0);
+
+    // COLORTERM=truecolor => depth 3; TERM=xterm-256color => depth 2.
+    let truecolor = |k: &str| (k == "COLORTERM").then(|| "truecolor".to_string());
+    assert_eq!(detect_color_depth_from(true, truecolor), 3);
+
+    let term_256 = |k: &str| (k == "TERM").then(|| "xterm-256color".to_string());
+    assert_eq!(detect_color_depth_from(true, term_256), 2);
+}
+
+#[test]
+fn console_exporter_renders_label_style_show_time_show_diff_and_multiline_indent() {
+    // 2023-11-14T22:13:20.000Z = 1_700_000_000_000 ms
+    assert_eq!(
+        format_timestamp_template(DEFAULT_SHOW_TIME, 1_700_000_000_000),
+        "2023-11-14 22:13:20 "
+    );
+    assert_eq!(format_duration_ms(42), "42ms");
+    assert_eq!(format_duration_ms(2_000), "2s");
+    assert_eq!(format_duration_ms(120_000), "2m");
+    assert_eq!(format_duration_ms(7_200_000), "2h");
+
+    // Left-aligned padded label with margin=2, show_time, and multiline indentation.
+    let writer = SharedWriter::default();
+    let exporter = ConsoleExporter::with_writer(ExporterConfig::new(), writer.clone())
+        .with_label(
+            LabelStyle::new()
+                .with_width(8)
+                .with_margin(2)
+                .with_align(LabelAlign::Left),
+        )
+        .with_show_time(DEFAULT_SHOW_TIME)
+        .with_show_diff(true)
+        .with_initial_timestamp(1_699_999_999_750);
+
+    let msg = Message {
+        sn: 1,
+        ts: 1_700_000_000_000,
+        name: "app".to_string(),
+        kind: LoggerType::Info,
+        level: LoggerLevel::Info.as_u8(),
+        args: vec!["line1\nline2".into()],
+        fiber: None,
+        bindings: BTreeMap::new(),
+    };
+    let rendered = exporter.render(&msg);
+    // indent = 3 ("[I]") + 2 (margin) + 20 ("2023-11-14 22:13:20 ") = 25 spaces
+    let expected_indent = " ".repeat(25);
+    assert_eq!(
+        rendered,
+        format!("2023-11-14 22:13:20 [I]  app       line1\n{expected_indent}line2 +250ms")
+    );
+
+    // Right-aligned padded label with colors enabled and multiline indentation.
+    let right_exporter = ConsoleExporter::with_writer(
+        ExporterConfig::new().with_colors(Some(2)),
+        SharedWriter::default(),
+    )
+    .with_label(
+        LabelStyle::new()
+            .with_width(6)
+            .with_margin(1)
+            .with_align(LabelAlign::Right),
+    );
+    let code = Logger::code("api", Some(2)).unwrap();
+    let colored_label = Logger::color(Some(2), code, "api", ";1");
+    let right_msg = Message {
+        sn: 2,
+        ts: 1_700_000_001_000,
+        name: "api".to_string(),
+        kind: LoggerType::Warn,
+        level: LoggerLevel::Warn.as_u8(),
+        args: vec!["first\nsecond".into()],
+        fiber: None,
+        bindings: BTreeMap::new(),
+    };
+    // indent = 3 + 1 + 6 + 1 = 11 spaces
+    let right_indent = " ".repeat(11);
+    assert_eq!(
+        right_exporter.render(&right_msg),
+        format!("   {colored_label} [W] first\n{right_indent}second")
+    );
+}
+
+#[test]
+fn console_exporter_routes_error_and_warn_to_stderr_and_info_debug_to_stdout() {
+    let service = LoggerService::with_clock(Arc::new(|| 1_700_000_000_000));
+    let console_id = service.console_exporter_id().unwrap();
+    assert!(service.remove_exporter(console_id));
+
+    let stdout_buf = SharedWriter::default();
+    let stderr_buf = SharedWriter::default();
+    service.register_exporter(Arc::new(ConsoleExporter::with_writers(
+        ExporterConfig::new().with_default_level(LoggerLevel::Debug.as_u8()),
+        stdout_buf.clone(),
+        stderr_buf.clone(),
+    )));
+
+    let logger = service.logger("srv");
+    logger.debug(vec!["dbg".into()]);
+    logger.info(vec!["inf".into()]);
+    logger.warn(vec!["wrn".into()]);
+    logger.error(vec!["err".into()]);
+
+    assert_eq!(stdout_buf.take_string(), "[D] srv dbg\n[I] srv inf\n");
+    assert_eq!(stderr_buf.take_string(), "[W] srv wrn\n[E] srv err\n");
+}
+
+#[test]
+fn console_exporter_swallows_broken_pipe_epipe_gracefully() {
+    struct BrokenPipeWriter;
+    impl Write for BrokenPipeWriter {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe"))
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let exporter = ConsoleExporter::with_writer(ExporterConfig::new(), BrokenPipeWriter);
+    let msg = Message {
+        sn: 1,
+        ts: 1_700_000_000_000,
+        name: "pipe".to_string(),
+        kind: LoggerType::Info,
+        level: LoggerLevel::Info.as_u8(),
+        args: vec!["hello".into()],
+        fiber: None,
+        bindings: BTreeMap::new(),
+    };
+    assert_eq!(exporter.export(&msg), ExportOutcome::Delivered);
+
+    let bin_exporter = ConsoleExporter::with_writer(
+        ExporterConfig::new().with_format(OutputFormat::Postcard),
+        BrokenPipeWriter,
+    );
+    assert_eq!(bin_exporter.export(&msg), ExportOutcome::Delivered);
 }

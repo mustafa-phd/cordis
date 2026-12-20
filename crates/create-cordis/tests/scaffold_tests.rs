@@ -183,13 +183,77 @@ impl MockRegistry {
 
 struct CliRunResult {
     code: i32,
+    stdout: String,
+    stderr: String,
     output: String,
     cwd: PathBuf,
+    cleanup: bool,
 }
 
 impl Drop for CliRunResult {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.cwd);
+        if self.cleanup {
+            let _ = std::fs::remove_dir_all(&self.cwd);
+        }
+    }
+}
+
+struct CliRunOptions<'a> {
+    cwd: PathBuf,
+    cleanup: bool,
+    registry: Option<&'a str>,
+    args: &'a [&'a str],
+    timeout_ms: Option<u64>,
+    user_agent: &'a str,
+    stdin_data: Option<&'a str>,
+    extra_env: &'a [(&'a str, &'a str)],
+}
+
+fn run_cli_with(opts: CliRunOptions<'_>) -> CliRunResult {
+    let cache_dir = make_temp_dir("cache");
+
+    let mut cmd = Command::new(bin_path());
+    cmd.current_dir(&opts.cwd)
+        .args(opts.args)
+        .env("npm_config_user_agent", opts.user_agent)
+        .env("XDG_CACHE_HOME", &cache_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    if let Some(reg) = opts.registry {
+        cmd.env("npm_config_registry", reg);
+    } else {
+        cmd.env_remove("npm_config_registry");
+    }
+    if let Some(ms) = opts.timeout_ms {
+        cmd.env("CREATE_CORDIS_TIMEOUT_MS", ms.to_string());
+    } else {
+        cmd.env_remove("CREATE_CORDIS_TIMEOUT_MS");
+    }
+    for (k, v) in opts.extra_env {
+        cmd.env(k, v);
+    }
+
+    let mut child = cmd.spawn().unwrap();
+    if let Some(mut stdin) = child.stdin.take() {
+        if let Some(data) = opts.stdin_data {
+            let _ = stdin.write_all(data.as_bytes());
+        }
+    }
+    let out = child.wait_with_output().unwrap();
+    let _ = std::fs::remove_dir_all(&cache_dir);
+    let code = out.status.code().unwrap_or(1);
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    let output = format!("{stdout}{stderr}");
+    CliRunResult {
+        code,
+        stdout,
+        stderr,
+        output,
+        cwd: opts.cwd,
+        cleanup: opts.cleanup,
     }
 }
 
@@ -201,43 +265,16 @@ fn run_cli(
     stdin_data: Option<&str>,
 ) -> CliRunResult {
     let cwd = make_temp_dir("run");
-    let cache_dir = cwd.join("cache");
-    std::fs::create_dir_all(&cache_dir).unwrap();
-
-    let mut cmd = Command::new(bin_path());
-    cmd.current_dir(&cwd)
-        .args(args)
-        .env("npm_config_user_agent", user_agent)
-        .env("XDG_CACHE_HOME", &cache_dir)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    if let Some(reg) = registry {
-        cmd.env("npm_config_registry", reg);
-    } else {
-        cmd.env_remove("npm_config_registry");
-    }
-    if let Some(ms) = timeout_ms {
-        cmd.env("CREATE_CORDIS_TIMEOUT_MS", ms.to_string());
-    } else {
-        cmd.env_remove("CREATE_CORDIS_TIMEOUT_MS");
-    }
-
-    let mut child = cmd.spawn().unwrap();
-    if let Some(mut stdin) = child.stdin.take() {
-        if let Some(data) = stdin_data {
-            let _ = stdin.write_all(data.as_bytes());
-        }
-    }
-    let out = child.wait_with_output().unwrap();
-    let code = out.status.code().unwrap_or(1);
-    let output = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    CliRunResult { code, output, cwd }
+    run_cli_with(CliRunOptions {
+        cwd,
+        cleanup: true,
+        registry,
+        args,
+        timeout_ms,
+        user_agent,
+        stdin_data,
+        extra_env: &[],
+    })
 }
 
 #[test]
@@ -1012,4 +1049,716 @@ async fn yarn_staging_preserves_existing_keys_and_handles_yaml_edge_cases() {
     }
 
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn help_lists_new_ci_flags_and_unknown_or_invalid_flags_fail_on_stderr() {
+    for flag in ["--help", "-h"] {
+        let r = run_cli(None, &[flag], None, "npm/10.0.0", None);
+        assert_eq!(r.code, 0);
+        assert!(r.stdout.contains("--pm, --package-manager <pm>"));
+        assert!(r.stdout.contains("--skip-install"));
+    }
+
+    // Unknown long flag
+    let r = run_cli(None, &["--force"], None, "npm/10.0.0", None);
+    assert_eq!(r.code, 1);
+    assert!(
+        r.stderr.contains("error unknown option --force"),
+        "stderr: {}",
+        r.stderr
+    );
+
+    // Unknown short flag
+    let r = run_cli(None, &["-z"], None, "npm/10.0.0", None);
+    assert_eq!(r.code, 1);
+    assert!(
+        r.stderr.contains("error unknown option -z"),
+        "stderr: {}",
+        r.stderr
+    );
+
+    // Unsupported package manager
+    let r = run_cli(None, &["--pm", "invalid"], None, "npm/10.0.0", None);
+    assert_eq!(r.code, 1);
+    assert!(
+        r.stderr
+            .contains("error unsupported package manager invalid. Supported: npm, yarn, pnpm, bun"),
+        "stderr: {}",
+        r.stderr
+    );
+
+    // Missing value for --pm
+    let r = run_cli(None, &["--pm"], None, "npm/10.0.0", None);
+    assert_eq!(r.code, 1);
+    assert!(
+        r.stderr
+            .contains("error unsupported package manager. Supported: npm, yarn, pnpm, bun"),
+        "stderr: {}",
+        r.stderr
+    );
+}
+
+#[test]
+fn yes_and_empty_enter_default_to_cordis_app_and_print_next_steps() {
+    let tgz = make_tgz(&[("package.json", r#"{"name":"template"}"#)]);
+    let mut routes = BTreeMap::new();
+    routes.insert("/pkg.tgz".to_string(), MockAction::Ok(tgz));
+    let reg = MockRegistry::start(routes);
+
+    // --yes without positional name picks cordis-app without reading stdin and prints next steps
+    let r = run_cli(Some(&reg.url), &["--yes"], None, "npm/10.0.0", None);
+    assert_eq!(r.code, 0, "output: {}", r.output);
+    let pkg: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(r.cwd.join("cordis-app/package.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(pkg["name"], "cordis-app");
+    assert!(r.stdout.contains("You can start it later by:"));
+    assert!(r.stdout.contains("cd cordis-app"));
+    assert!(r.stdout.contains("npm install"));
+    assert!(r.stdout.contains("npm run start"));
+
+    // Interactive empty Enter selects cordis-app
+    let r2 = run_cli(
+        Some(&reg.url),
+        &["--skip-install"],
+        None,
+        "npm/10.0.0",
+        Some("\n"),
+    );
+    assert_eq!(r2.code, 0, "output: {}", r2.output);
+    assert!(r2.stdout.contains("Project name (cordis-app): "));
+    let pkg2: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(r2.cwd.join("cordis-app/package.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(pkg2["name"], "cordis-app");
+    assert!(r2.stdout.contains("npm install"));
+    assert!(r2.stdout.contains("npm run start"));
+}
+
+#[test]
+fn prepare_dir_safety_guards_and_git_preservation() {
+    let tgz = make_tgz(&[("package.json", r#"{"name":"template"}"#)]);
+    let mut routes = BTreeMap::new();
+    routes.insert("/pkg.tgz".to_string(), MockAction::Ok(tgz));
+    let reg = MockRegistry::start(routes);
+
+    // 1. Directory containing only .git is treated as empty without --forced
+    let cwd1 = make_temp_dir("git-only");
+    let git_dir = cwd1.join("my-app/.git");
+    std::fs::create_dir_all(&git_dir).unwrap();
+    std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    let r1 = run_cli_with(CliRunOptions {
+        cwd: cwd1,
+        cleanup: true,
+        registry: Some(&reg.url),
+        args: &["my-app", "--yes"],
+        timeout_ms: None,
+        user_agent: "npm/10.0.0",
+        stdin_data: None,
+        extra_env: &[],
+    });
+    assert_eq!(r1.code, 0, "output: {}", r1.output);
+    assert_eq!(
+        std::fs::read_to_string(r1.cwd.join("my-app/.git/HEAD")).unwrap(),
+        "ref: refs/heads/main\n"
+    );
+    assert!(r1.cwd.join("my-app/package.json").exists());
+
+    // 2. --yes without --forced refuses to overwrite a non-empty directory
+    let cwd2 = make_temp_dir("non-empty-yes");
+    std::fs::create_dir_all(cwd2.join("my-app/.git")).unwrap();
+    std::fs::write(cwd2.join("my-app/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::write(cwd2.join("my-app/keep.txt"), "important").unwrap();
+    let r2 = run_cli_with(CliRunOptions {
+        cwd: cwd2,
+        cleanup: true,
+        registry: Some(&reg.url),
+        args: &["my-app", "--yes"],
+        timeout_ms: None,
+        user_agent: "npm/10.0.0",
+        stdin_data: None,
+        extra_env: &[],
+    });
+    assert_eq!(r2.code, 1);
+    assert!(
+        r2.stderr
+            .contains("target directory \"my-app\" is not empty. Pass --forced to overwrite."),
+        "stderr: {}",
+        r2.stderr
+    );
+    assert_eq!(
+        std::fs::read_to_string(r2.cwd.join("my-app/keep.txt")).unwrap(),
+        "important"
+    );
+    assert!(r2.cwd.join("my-app/.git/HEAD").exists());
+
+    // 3. --yes without --forced refuses to overwrite a regular file target
+    let cwd3 = make_temp_dir("file-target-yes");
+    std::fs::write(cwd3.join("my-file"), "keep-me").unwrap();
+    let r3 = run_cli_with(CliRunOptions {
+        cwd: cwd3,
+        cleanup: true,
+        registry: Some(&reg.url),
+        args: &["my-file", "--yes"],
+        timeout_ms: None,
+        user_agent: "npm/10.0.0",
+        stdin_data: None,
+        extra_env: &[],
+    });
+    assert_eq!(r3.code, 1);
+    assert!(
+        r3.stderr
+            .contains("target \"my-file\" is not a directory. Pass --forced to overwrite."),
+        "stderr: {}",
+        r3.stderr
+    );
+    assert_eq!(
+        std::fs::read_to_string(r3.cwd.join("my-file")).unwrap(),
+        "keep-me"
+    );
+
+    // 4. --yes --forced clears non-git entries and preserves .git
+    let cwd4 = make_temp_dir("forced-preserves-git");
+    std::fs::create_dir_all(cwd4.join("my-app/.git")).unwrap();
+    std::fs::create_dir_all(cwd4.join("my-app/old-subdir")).unwrap();
+    std::fs::write(cwd4.join("my-app/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::write(cwd4.join("my-app/old.txt"), "stale").unwrap();
+    std::fs::write(cwd4.join("my-app/old-subdir/nested.txt"), "stale").unwrap();
+    let r4 = run_cli_with(CliRunOptions {
+        cwd: cwd4,
+        cleanup: true,
+        registry: Some(&reg.url),
+        args: &["my-app", "--yes", "--forced"],
+        timeout_ms: None,
+        user_agent: "npm/10.0.0",
+        stdin_data: None,
+        extra_env: &[],
+    });
+    assert_eq!(r4.code, 0, "output: {}", r4.output);
+    assert!(!r4.cwd.join("my-app/old.txt").exists());
+    assert!(!r4.cwd.join("my-app/old-subdir").exists());
+    assert_eq!(
+        std::fs::read_to_string(r4.cwd.join("my-app/.git/HEAD")).unwrap(),
+        "ref: refs/heads/main\n"
+    );
+    assert!(r4.cwd.join("my-app/package.json").exists());
+
+    // 5. Interactive overwrite confirmation preserves .git; declining exits 0
+    let cwd5 = make_temp_dir("interactive-overwrite");
+    std::fs::create_dir_all(cwd5.join("my-app/.git")).unwrap();
+    std::fs::write(cwd5.join("my-app/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::write(cwd5.join("my-app/old.txt"), "stale").unwrap();
+    let r5_decline = run_cli_with(CliRunOptions {
+        cwd: cwd5.clone(),
+        cleanup: false,
+        registry: Some(&reg.url),
+        args: &["my-app", "--skip-install"],
+        timeout_ms: None,
+        user_agent: "npm/10.0.0",
+        stdin_data: Some("n\n"),
+        extra_env: &[],
+    });
+    assert_eq!(r5_decline.code, 0);
+    assert!(cwd5.join("my-app/old.txt").exists());
+
+    let r5_confirm = run_cli_with(CliRunOptions {
+        cwd: cwd5,
+        cleanup: true,
+        registry: Some(&reg.url),
+        args: &["my-app", "--skip-install"],
+        timeout_ms: None,
+        user_agent: "npm/10.0.0",
+        stdin_data: Some("y\n"),
+        extra_env: &[],
+    });
+    assert_eq!(r5_confirm.code, 0, "output: {}", r5_confirm.output);
+    assert!(!r5_confirm.cwd.join("my-app/old.txt").exists());
+    assert!(r5_confirm.cwd.join("my-app/.git/HEAD").exists());
+    assert!(r5_confirm.cwd.join("my-app/package.json").exists());
+
+    // 6. Scaffolding into "." does not print `cd .`
+    let cwd6 = make_temp_dir("dot-target");
+    let r6 = run_cli_with(CliRunOptions {
+        cwd: cwd6,
+        cleanup: true,
+        registry: Some(&reg.url),
+        args: &[".", "--yes"],
+        timeout_ms: None,
+        user_agent: "npm/10.0.0",
+        stdin_data: None,
+        extra_env: &[],
+    });
+    assert_eq!(r6.code, 0, "output: {}", r6.output);
+    assert!(r6.cwd.join("package.json").exists());
+    assert!(!r6.stdout.contains("  cd "));
+}
+
+#[cfg(unix)]
+#[test]
+fn prepare_dir_surfaces_os_permission_errors_to_stderr() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let cwd = make_temp_dir("perm-denied");
+    std::fs::set_permissions(&cwd, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+    let r = run_cli_with(CliRunOptions {
+        cwd: cwd.clone(),
+        cleanup: false,
+        registry: Some("http://127.0.0.1:1"),
+        args: &["child-app", "--yes"],
+        timeout_ms: None,
+        user_agent: "npm/10.0.0",
+        stdin_data: None,
+        extra_env: &[],
+    });
+
+    // Restore permissions before assertions so cleanup always succeeds
+    std::fs::set_permissions(&cwd, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let _ = std::fs::remove_dir_all(&cwd);
+
+    assert_eq!(r.code, 1);
+    assert!(
+        r.stderr
+            .contains("failed to create directory \"child-app\""),
+        "stderr: {}",
+        r.stderr
+    );
+    assert!(
+        r.stderr.to_ascii_lowercase().contains("permission denied"),
+        "expected OS permission error in stderr, got: {}",
+        r.stderr
+    );
+}
+
+#[test]
+fn package_name_sanitization_under_yes_and_interactive_prompt() {
+    let tgz = make_tgz(&[("package.json", r#"{"name":"template"}"#)]);
+    let mut routes = BTreeMap::new();
+    routes.insert("/pkg.tgz".to_string(), MockAction::Ok(tgz));
+    let reg = MockRegistry::start(routes);
+
+    // Auto-sanitize "My App" -> "my-app" under --yes
+    let r1 = run_cli(
+        Some(&reg.url),
+        &["My App", "--yes"],
+        None,
+        "npm/10.0.0",
+        None,
+    );
+    assert_eq!(r1.code, 0, "output: {}", r1.output);
+    let pkg1: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(r1.cwd.join("My App/package.json")).unwrap())
+            .unwrap();
+    assert_eq!(pkg1["name"], "my-app");
+
+    // Fully invalid characters fall back to cordis-app under --yes
+    let r2 = run_cli(Some(&reg.url), &["___", "--yes"], None, "npm/10.0.0", None);
+    assert_eq!(r2.code, 0, "output: {}", r2.output);
+    let pkg2: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(r2.cwd.join("___/package.json")).unwrap())
+            .unwrap();
+    assert_eq!(pkg2["name"], "cordis-app");
+
+    // Interactive mode rejects invalid entry and accepts sanitized fallback on empty Enter
+    let r3 = run_cli(
+        Some(&reg.url),
+        &["My App", "--skip-install"],
+        None,
+        "npm/10.0.0",
+        Some("Bad Name\n\n"),
+    );
+    assert_eq!(r3.code, 0, "output: {}", r3.output);
+    assert!(
+        r3.stderr.contains("Invalid package.json name"),
+        "stderr: {}",
+        r3.stderr
+    );
+    let pkg3: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(r3.cwd.join("My App/package.json")).unwrap())
+            .unwrap();
+    assert_eq!(pkg3["name"], "my-app");
+}
+
+#[test]
+fn detects_registry_from_home_npmrc_fallback_and_respects_cwd_precedence() {
+    let tgz = make_tgz(&[("package.json", r#"{"name":"template"}"#)]);
+    let mut routes = BTreeMap::new();
+    routes.insert("/pkg.tgz".to_string(), MockAction::Ok(tgz));
+    let home_reg = MockRegistry::start(routes.clone());
+    let cwd_reg = MockRegistry::start(routes);
+
+    let fake_home = make_temp_dir("fake-home");
+    std::fs::write(
+        fake_home.join(".npmrc"),
+        format!("# user config\nregistry = {}\n", home_reg.url),
+    )
+    .unwrap();
+
+    // 1. Falls back to ~/.npmrc when npm_config_registry and ./.npmrc are absent
+    let cwd1 = make_temp_dir("home-npmrc-cwd");
+    let r1 = run_cli_with(CliRunOptions {
+        cwd: cwd1,
+        cleanup: true,
+        registry: None,
+        args: &["my-app", "--yes"],
+        timeout_ms: None,
+        user_agent: "npm/10.0.0",
+        stdin_data: None,
+        extra_env: &[("HOME", fake_home.to_str().unwrap())],
+    });
+    assert_eq!(r1.code, 0, "output: {}", r1.output);
+    assert!(
+        r1.stdout
+            .contains(&format!("Registry server: {}", home_reg.url)),
+        "stdout: {}",
+        r1.stdout
+    );
+
+    // 2. ./.npmrc takes precedence over ~/.npmrc
+    let cwd2 = make_temp_dir("cwd-npmrc-precedence");
+    std::fs::write(cwd2.join(".npmrc"), format!("registry={}\n", cwd_reg.url)).unwrap();
+    let r2 = run_cli_with(CliRunOptions {
+        cwd: cwd2,
+        cleanup: true,
+        registry: None,
+        args: &["my-app", "--yes"],
+        timeout_ms: None,
+        user_agent: "npm/10.0.0",
+        stdin_data: None,
+        extra_env: &[("HOME", fake_home.to_str().unwrap())],
+    });
+    assert_eq!(r2.code, 0, "output: {}", r2.output);
+    assert!(
+        r2.stdout
+            .contains(&format!("Registry server: {}", cwd_reg.url)),
+        "stdout: {}",
+        r2.stdout
+    );
+
+    let _ = std::fs::remove_dir_all(&fake_home);
+}
+
+#[test]
+fn pm_override_controls_yarn_staging_and_next_steps() {
+    let tpl_with_yarnrc = make_tgz(&[
+        ("package.json", r#"{"name":"template"}"#),
+        (".yarnrc.yml", "yarnPath: .yarn/releases/yarn-4.5.0.cjs\n"),
+    ]);
+    let yarn_tgz = make_tgz(&[("bin/yarn.js", "console.log('yarn')")]);
+    let mut routes = BTreeMap::new();
+    routes.insert("/pkg.tgz".to_string(), MockAction::Ok(tpl_with_yarnrc));
+    routes.insert(
+        "/@yarnpkg/cli-dist/-/cli-dist-4.5.0.tgz".to_string(),
+        MockAction::Ok(yarn_tgz),
+    );
+    let reg = MockRegistry::start(routes);
+
+    // --pm pnpm overrides yarn user agent -> skips yarn staging and prints pnpm next steps
+    let r1 = run_cli(
+        Some(&reg.url),
+        &["my-app", "--yes", "--pm", "pnpm"],
+        None,
+        "yarn/1.22.19 node/v22.0.0",
+        None,
+    );
+    assert_eq!(r1.code, 0, "output: {}", r1.output);
+    assert!(!r1.cwd.join("my-app/.yarn").exists());
+    assert!(r1.stdout.contains("  pnpm install"));
+    assert!(r1.stdout.contains("  pnpm run start"));
+
+    // --pm yarn overrides npm user agent -> stages pinned yarn binary and prints yarn next steps
+    let r2 = run_cli(
+        Some(&reg.url),
+        &["my-app", "--package-manager", "yarn", "--skip-install"],
+        None,
+        "npm/10.0.0 node/v22.0.0",
+        None,
+    );
+    assert_eq!(r2.code, 0, "output: {}", r2.output);
+    assert!(r2.cwd.join("my-app/.yarn/releases/yarn-4.5.0.cjs").exists());
+    assert!(r2.stdout.contains("  yarn\n"));
+    assert!(r2.stdout.contains("  yarn start\n"));
+}
+
+#[cfg(unix)]
+#[test]
+fn init_git_failure_reports_stderr_and_exits_nonzero() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tgz = make_tgz(&[("package.json", r#"{"name":"template"}"#)]);
+    let mut routes = BTreeMap::new();
+    routes.insert("/pkg.tgz".to_string(), MockAction::Ok(tgz));
+    let reg = MockRegistry::start(routes);
+
+    let bin_dir = make_temp_dir("fake-git-bin");
+    let fake_git = bin_dir.join("git");
+    std::fs::write(
+        &fake_git,
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'git version 2.0.0'; exit 0; fi\necho 'fatal: simulated git init failure' >&2\nexit 128\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_git, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let new_path = format!("{}:{orig_path}", bin_dir.display());
+    let cwd = make_temp_dir("git-fail-cwd");
+    let r = run_cli_with(CliRunOptions {
+        cwd,
+        cleanup: true,
+        registry: Some(&reg.url),
+        args: &["my-app", "--yes", "--git"],
+        timeout_ms: None,
+        user_agent: "npm/10.0.0",
+        stdin_data: None,
+        extra_env: &[("PATH", &new_path)],
+    });
+    let _ = std::fs::remove_dir_all(&bin_dir);
+
+    assert_eq!(r.code, 1);
+    assert!(
+        r.stderr.contains("simulated git init failure"),
+        "stderr: {}",
+        r.stderr
+    );
+    assert!(!r.stdout.contains("You can start it later by:"));
+}
+
+#[cfg(unix)]
+#[test]
+fn install_and_start_prompts_are_decoupled_and_check_exit_codes() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tgz = make_tgz(&[("package.json", r#"{"name":"template"}"#)]);
+    let mut routes = BTreeMap::new();
+    routes.insert("/pkg.tgz".to_string(), MockAction::Ok(tgz));
+    let reg = MockRegistry::start(routes);
+
+    let bin_dir = make_temp_dir("fake-pm-bin");
+    let fake_pnpm = bin_dir.join("pnpm");
+    std::fs::write(
+        &fake_pnpm,
+        "#!/bin/sh\necho \"$*\" >> \"$FAKE_PM_LOG\"\nif [ \"$1\" = \"install\" ] && [ \"$FAKE_PM_FAIL_INSTALL\" = \"1\" ]; then exit 42; fi\nexit 0\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_pnpm, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let new_path = format!("{}:{orig_path}", bin_dir.display());
+
+    // 1. Confirm install, decline start -> runs install only and prints start-only next steps
+    let cwd1 = make_temp_dir("install-yes-start-no");
+    let log1 = cwd1.join("pm.log");
+    let r1 = run_cli_with(CliRunOptions {
+        cwd: cwd1,
+        cleanup: true,
+        registry: Some(&reg.url),
+        args: &["my-app", "--pm", "pnpm"],
+        timeout_ms: None,
+        user_agent: "npm/10.0.0",
+        stdin_data: Some("y\nn\n"),
+        extra_env: &[("PATH", &new_path), ("FAKE_PM_LOG", log1.to_str().unwrap())],
+    });
+    assert_eq!(r1.code, 0, "output: {}", r1.output);
+    assert_eq!(std::fs::read_to_string(&log1).unwrap().trim(), "install");
+    assert!(r1.stdout.contains("Install dependencies now?"));
+    assert!(r1.stdout.contains("Start the application now?"));
+    assert!(!r1.stdout.contains("  pnpm install"));
+    assert!(r1.stdout.contains("  pnpm run start"));
+
+    // 2. Confirm install and confirm start -> runs both install and run start
+    let cwd2 = make_temp_dir("install-yes-start-yes");
+    let log2 = cwd2.join("pm.log");
+    let r2 = run_cli_with(CliRunOptions {
+        cwd: cwd2,
+        cleanup: true,
+        registry: Some(&reg.url),
+        args: &["my-app", "--pm", "pnpm"],
+        timeout_ms: None,
+        user_agent: "npm/10.0.0",
+        stdin_data: Some("y\ny\n"),
+        extra_env: &[("PATH", &new_path), ("FAKE_PM_LOG", log2.to_str().unwrap())],
+    });
+    assert_eq!(r2.code, 0, "output: {}", r2.output);
+    let logged2 = std::fs::read_to_string(&log2).unwrap();
+    let lines2: Vec<&str> = logged2.lines().collect();
+    assert_eq!(lines2, vec!["install", "run start"]);
+
+    // 3. Failed install stops execution, reports error to stderr, exits 1, and does NOT run start
+    let cwd3 = make_temp_dir("install-fails");
+    let log3 = cwd3.join("pm.log");
+    let r3 = run_cli_with(CliRunOptions {
+        cwd: cwd3,
+        cleanup: true,
+        registry: Some(&reg.url),
+        args: &["my-app", "--pm", "pnpm"],
+        timeout_ms: None,
+        user_agent: "npm/10.0.0",
+        stdin_data: Some("y\ny\n"),
+        extra_env: &[
+            ("PATH", &new_path),
+            ("FAKE_PM_LOG", log3.to_str().unwrap()),
+            ("FAKE_PM_FAIL_INSTALL", "1"),
+        ],
+    });
+    assert_eq!(r3.code, 1);
+    assert!(
+        r3.stderr.contains("`pnpm install` failed"),
+        "stderr: {}",
+        r3.stderr
+    );
+    assert_eq!(std::fs::read_to_string(&log3).unwrap().trim(), "install");
+
+    let _ = std::fs::remove_dir_all(&bin_dir);
+}
+
+#[test]
+fn rejects_yarn_version_traversal_from_registry_and_ignores_unsafe_yarn_path() {
+    let tpl_tgz = make_tgz(&[("package.json", r#"{"name":"template"}"#)]);
+    let yarn_tgz = make_tgz(&[("bin/yarn.js", "console.log('pwned')")]);
+
+    for payload in [
+        "/../../../../escaped-yarn-canary",
+        "..\\escaped-yarn-canary",
+    ] {
+        let mut routes = BTreeMap::new();
+        routes.insert("/pkg.tgz".to_string(), MockAction::Ok(tpl_tgz.clone()));
+        routes.insert(
+            "/@yarnpkg/cli-dist".to_string(),
+            MockAction::Ok(
+                serde_json::json!({ "dist-tags": { "latest": payload } })
+                    .to_string()
+                    .into_bytes(),
+            ),
+        );
+        routes.insert(
+            format!("/@yarnpkg/cli-dist/-/cli-dist-{payload}.tgz"),
+            MockAction::Ok(yarn_tgz.clone()),
+        );
+        let reg = MockRegistry::start(routes);
+
+        let work_root = make_temp_dir("yarn-traversal");
+        let work_cwd = work_root.join("nested/a/b/c/work");
+        let cache_home = work_root.join("cache");
+        std::fs::create_dir_all(&work_cwd).unwrap();
+        std::fs::create_dir_all(&cache_home).unwrap();
+
+        let res = run_cli_with(CliRunOptions {
+            cwd: work_cwd.clone(),
+            cleanup: false,
+            registry: Some(&reg.url),
+            args: &["my-app", "--yes", "--mirror", &reg.url],
+            timeout_ms: None,
+            user_agent: "yarn/1.22.19 npm/? node/v22.0.0",
+            stdin_data: None,
+            extra_env: &[("XDG_CACHE_HOME", cache_home.to_str().unwrap())],
+        });
+
+        assert_eq!(res.code, 1, "expected failure for payload {payload}");
+        assert!(
+            res.stderr.contains("invalid yarn version"),
+            "stderr: {}",
+            res.stderr
+        );
+        assert!(!work_root.join("escaped-yarn-canary.cjs").exists());
+        assert!(!work_cwd.join("escaped-yarn-canary.cjs").exists());
+        assert!(!cache_home.join("escaped-yarn-canary.cjs").exists());
+        assert!(!work_cwd.join("my-app/.yarnrc.yml").exists());
+        let _ = std::fs::remove_dir_all(&work_root);
+    }
+
+    // Backslash traversal in .yarnrc.yml yarnPath must be treated as non-standard (Rule 5 no-op).
+    let tpl_backslash_rc = make_tgz(&[
+        ("package.json", r#"{"name":"template"}"#),
+        (
+            ".yarnrc.yml",
+            "yarnPath: .yarn/releases/yarn-..\\evil.cjs\n",
+        ),
+    ]);
+    let mut routes = BTreeMap::new();
+    routes.insert("/pkg.tgz".to_string(), MockAction::Ok(tpl_backslash_rc));
+    let reg = MockRegistry::start(routes);
+    let res = run_cli(
+        Some(&reg.url),
+        &["my-app", "--yes"],
+        None,
+        "yarn/1.22.19 npm/? node/v22.0.0",
+        None,
+    );
+    assert_eq!(res.code, 0, "output: {}", res.output);
+    assert!(!res.cwd.join("my-app/.yarn").exists());
+}
+
+#[test]
+fn cli_rejects_oversized_template_and_yarn_gzip_bombs() {
+    use std::io::Read;
+
+    fn make_zero_bomb_tgz(entry_path: &str, size: u64) -> Vec<u8> {
+        let encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        let mut builder = tar::Builder::new(encoder);
+        let mut header = tar::Header::new_gnu();
+        header.set_size(size);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, entry_path, std::io::repeat(0u8).take(size))
+            .unwrap();
+        let encoder = builder.into_inner().unwrap();
+        encoder.finish().unwrap()
+    }
+
+    // 1. Oversized template tarball (140 MiB of zeros)
+    let big_tpl = make_zero_bomb_tgz("package/big.bin", 140 * 1024 * 1024);
+    let mut routes = BTreeMap::new();
+    routes.insert("/pkg.tgz".to_string(), MockAction::Ok(big_tpl));
+    let reg = MockRegistry::start(routes);
+    let r1 = run_cli(
+        Some(&reg.url),
+        &["app1", "--yes", "--mirror", &reg.url],
+        None,
+        "npm/10.0.0",
+        None,
+    );
+    assert_eq!(r1.code, 1, "output: {}", r1.output);
+    assert!(
+        r1.stderr.contains("invalid tarball from") && r1.stderr.contains("exceeds"),
+        "stderr: {}",
+        r1.stderr
+    );
+    assert!(!r1.cwd.join("app1/big.bin").exists());
+
+    // 2. Oversized @yarnpkg/cli-dist tarball (70 MiB yarn.js)
+    let small_tpl = make_tgz(&[("package.json", r#"{"name":"template"}"#)]);
+    let big_yarn = make_zero_bomb_tgz("package/bin/yarn.js", 70 * 1024 * 1024);
+    let mut routes2 = BTreeMap::new();
+    routes2.insert("/pkg.tgz".to_string(), MockAction::Ok(small_tpl));
+    routes2.insert(
+        "/@yarnpkg/cli-dist".to_string(),
+        MockAction::Ok(
+            serde_json::json!({ "dist-tags": { "latest": "4.9.9" } })
+                .to_string()
+                .into_bytes(),
+        ),
+    );
+    routes2.insert(
+        "/@yarnpkg/cli-dist/-/cli-dist-4.9.9.tgz".to_string(),
+        MockAction::Ok(big_yarn),
+    );
+    let reg2 = MockRegistry::start(routes2);
+    let r2 = run_cli(
+        Some(&reg2.url),
+        &["app2", "--yes", "--mirror", &reg2.url],
+        None,
+        "yarn/1.22.19",
+        None,
+    );
+    assert_eq!(r2.code, 1, "output: {}", r2.output);
+    assert!(
+        r2.stderr.contains("unable to set up yarn") && r2.stderr.contains("exceeds"),
+        "stderr: {}",
+        r2.stderr
+    );
+    assert!(!r2.cwd.join("app2/.yarn/releases/yarn-4.9.9.cjs").exists());
 }

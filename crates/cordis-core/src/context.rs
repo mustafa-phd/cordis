@@ -1,6 +1,8 @@
 use crate::component::{Component, ComponentRegistry, ComponentRegistryInner, Inject};
 use crate::error::{AccessError, CoreError};
-use crate::events::{EventEmitter, EventEmitterInner, EventKey, EventOptions};
+use crate::events::{
+    EventEmitter, EventEmitterInner, EventKey, EventOptions, SupportsSyncListener, SyncMode,
+};
 use crate::fiber::{Disposable, EffectOutput, Fiber, FiberOptions};
 use crate::reflect::{ServiceRegistry, ServiceRegistryInner};
 use crate::scheduler::{FlushFuture, Scheduler, Spawner, TickFuture};
@@ -12,7 +14,7 @@ use std::any::Any;
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, RwLock};
 
 static NEXT_REALM_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -66,7 +68,7 @@ pub(crate) struct MetaNode {
 /// Shared state owned by the root [`Context`] and referenced by all derived contexts.
 pub(crate) struct RootState {
     pub(crate) scheduler: Scheduler,
-    pub(crate) root_realms: Mutex<HashMap<String, RealmId>>,
+    pub(crate) root_realms: RwLock<HashMap<String, RealmId>>,
     pub(crate) services: Arc<ServiceRegistryInner>,
     pub(crate) components: Arc<ComponentRegistryInner>,
     pub(crate) events: Arc<EventEmitterInner>,
@@ -74,12 +76,18 @@ pub(crate) struct RootState {
 
 impl RootState {
     pub(crate) fn get_or_create_root_realm(&self, name: &str) -> RealmId {
-        let mut realms = self.root_realms.lock().unwrap();
+        {
+            let realms = self.root_realms.read().unwrap();
+            if let Some(&realm) = realms.get(name) {
+                return realm;
+            }
+        }
+        let mut realms = self.root_realms.write().unwrap();
         *realms.entry(name.to_owned()).or_default()
     }
 
     pub(crate) fn get_root_realm(&self, name: &str) -> Option<RealmId> {
-        let realms = self.root_realms.lock().unwrap();
+        let realms = self.root_realms.read().unwrap();
         realms.get(name).copied()
     }
 }
@@ -119,7 +127,7 @@ impl Context {
     fn create(spawner: Option<Arc<dyn Spawner>>) -> Self {
         let root = Arc::new(RootState {
             scheduler: Scheduler::new(spawner),
-            root_realms: Mutex::new(HashMap::new()),
+            root_realms: RwLock::new(HashMap::new()),
             services: Arc::new(ServiceRegistryInner::new()),
             components: Arc::new(ComponentRegistryInner::new()),
             events: Arc::new(EventEmitterInner::new("ctx")),
@@ -538,40 +546,40 @@ impl Context {
         self.use_site().fiber().effect(setup, label)
     }
 
-    /// Subscribes a typed event listener automatically cleaned up when this context's fiber unloads.
-    pub fn on<E: EventKey, F>(
-        &self,
-        listener: F,
-        options: EventOptions,
-    ) -> Result<Disposable, CoreError>
+    /// Subscribes a synchronous typed event listener automatically cleaned up when this context's fiber unloads.
+    ///
+    /// Accepted for both [`SyncMode`] and [`AsyncMode`](crate::AsyncMode) events.
+    pub fn on<E, F>(&self, listener: F, options: EventOptions) -> Result<Disposable, CoreError>
     where
+        E: EventKey,
+        E::Mode: SupportsSyncListener,
         F: Fn(&E::Payload) -> Result<E::Output, CoreError> + Send + Sync + 'static,
     {
         self.events().on::<E, F>(listener, options)
     }
 
-    /// Subscribes a one-shot typed event listener.
-    pub fn once<E: EventKey, F>(
-        &self,
-        listener: F,
-        options: EventOptions,
-    ) -> Result<Disposable, CoreError>
+    /// Subscribes a one-shot synchronous typed event listener.
+    ///
+    /// Accepted for both [`SyncMode`] and [`AsyncMode`](crate::AsyncMode) events.
+    pub fn once<E, F>(&self, listener: F, options: EventOptions) -> Result<Disposable, CoreError>
     where
+        E: EventKey,
+        E::Mode: SupportsSyncListener,
         F: Fn(&E::Payload) -> Result<E::Output, CoreError> + Send + Sync + 'static,
     {
         self.events().once::<E, F>(listener, options)
     }
 
-    /// Dispatches a typed event synchronously to all matching listeners.
-    pub fn emit<E: EventKey>(
+    /// Dispatches a [`SyncMode`] typed event synchronously to all matching listeners.
+    pub fn emit<E: EventKey<Mode = SyncMode>>(
         &self,
         payload: &E::Payload,
     ) -> Result<(), crate::error::AggregateError> {
         self.events().emit::<E>(payload)
     }
 
-    /// Dispatches a typed event synchronously with a filtering context.
-    pub fn emit_with<E: EventKey>(
+    /// Dispatches a [`SyncMode`] typed event synchronously with a filtering context.
+    pub fn emit_with<E: EventKey<Mode = SyncMode>>(
         &self,
         source: &Context,
         payload: &E::Payload,
