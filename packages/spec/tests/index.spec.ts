@@ -1,7 +1,7 @@
 import { mock } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { Context, Fiber, FiberError, FiberState, Service, UpdateSupersededError, ValidationError } from 'cordis'
+import { Context, Fiber, FiberError, FiberState, Service, ValidationError } from 'cordis'
 import Logger, { LoggerLevel, Message } from '@cordisjs/logger'
 import Fs from '@cordisjs/fs'
 import { Spec, SpecHost, SpecConfig, validateSpecConfig } from '../src/index.ts'
@@ -188,7 +188,6 @@ describe('Spec', () => {
       expect(own.mock.calls).toHaveLength(0)
     })
 
-    // TODO: Revisit waitFor if Spec settlement accounts for pending inner validation.
     it('accepts config updates referencing the declared inject while inner fiber is PENDING or FAILED', async () => {
       root.provide('settings', { value: 1 })
       let fail = true
@@ -208,6 +207,7 @@ describe('Spec', () => {
 
       // update while PENDING
       await spec.update({ name: 'needy', config: { value: { __jsExpr: 'settings.value + 1' } }, inject: ['settings'] })
+      // Missing dependencies keep inner validation outside settlement.
       await vi.waitFor(() => expect(innerOf(spec)?.config).toEqual({ value: { __jsExpr: 'settings.value + 1' } }))
 
       // provide dependency -> component runs and fails
@@ -220,14 +220,14 @@ describe('Spec', () => {
         // recover from FAILED through spec.update()
         fail = false
         await spec.update({ name: 'needy', config: { value: { __jsExpr: 'settings.value + 2' } }, inject: ['settings'] })
-        await vi.waitFor(() => expect(innerOf(spec)?.state).toBe(FiberState.ACTIVE))
+        await spec
+        expect(innerOf(spec)?.state).toBe(FiberState.ACTIVE)
         expect(seen).toEqual([{ value: 2 }, { value: 3 }])
       } finally {
         disposeHttp()
       }
     })
 
-    // TODO: Revisit waitFor if Spec settlement accounts for pending inner validation.
     it('unwraps !!raw values in config without evaluating nested expressions', async () => {
       const seen: any[] = []
       modules.group = (_ctx: Context, config: any) => {
@@ -242,7 +242,8 @@ describe('Spec', () => {
       expect(seen[0]).toBe(listA)
 
       await spec.update({ name: 'group', config: { __rawValue: listB } })
-      await vi.waitFor(() => expect(seen).toHaveLength(2))
+      await spec
+      expect(seen).toHaveLength(2)
       expect(seen[1]).toBe(listB)
     })
   })
@@ -274,7 +275,6 @@ describe('Spec', () => {
   })
 
   describe('innerFiber reuse, updates, and concurrency', () => {
-    // TODO: Revisit waitFor if Spec settlement accounts for pending inner validation.
     it('reuses innerFiber on config, valid intercept, and non-disabling disabled updates', async () => {
       let seenIntercept: any
       let reads = 0
@@ -322,7 +322,8 @@ describe('Spec', () => {
         config: { n: 2 },
       })
       expect(innerOf(spec)).toBe(inner)
-      await vi.waitFor(() => expect(inner.config).toEqual({ n: 2 }))
+      await spec
+      expect(inner.config).toEqual({ n: 2 })
       expect(reads).toBe(1)
 
       // disabled expression changes but remains false
@@ -337,11 +338,10 @@ describe('Spec', () => {
       expect(apply.mock.calls).toHaveLength(1)
     })
 
-    it('waits for initial validation but not a proposal on a settled component', async () => {
+    it('waits for inner validation without delaying declaration acceptance', async () => {
       const initial = Promise.withResolvers<void>()
       const update = Promise.withResolvers<void>()
       const validating = Promise.withResolvers<void>()
-      const applied = Promise.withResolvers<void>()
       modules.worker = class {
         static Config = {
           '~standard': {
@@ -362,29 +362,27 @@ describe('Spec', () => {
         constructor(ctx: Context, public value: number) {
           ctx.fiber.on('update', (value) => {
             this.value = value
-            applied.resolve()
           })
         }
       }
       const { fiber, spec } = await mount(root, { name: 'worker', config: 1 })
       await validating.promise
-      expect(spec.state).toBe(FiberState.LOADING)
+      expect(spec.state).toBe(FiberState.VALIDATING)
       initial.resolve()
       const instance = await spec
       const inner = innerOf(spec)!
       await spec.update({ name: 'worker', config: 2 })
-      await fiber.then(() => {})
-      expect(spec.inertia).toBeUndefined()
-      expect(inner.inertia).toBeUndefined()
-      expect(await spec).toBe(instance)
-      expect(await inner).toBe(instance)
+      await fiber.settle()
+      expect(spec.state).toBe(FiberState.UPDATING)
+      expect(spec.inertia).toBeDefined()
+      expect(inner.snapshot).toEqual({ state: FiberState.UPDATING, value: instance, inertia: inner.inertia })
       expect(instance).toMatchObject({ value: 1 })
+      const waiter = spec.then(value => value)
       update.resolve()
-      await applied.promise
+      expect(await waiter).toBe(instance)
       expect(instance).toMatchObject({ value: 2 })
     })
 
-    // TODO: Revisit waitFor if Spec settlement accounts for pending inner validation.
     it('does not wait for innerFiber, locates invalid inner config via locate, and cancels slow loads without deadlock', async () => {
       const gate = Promise.withResolvers<void>()
       const entered = Promise.withResolvers<void>()
@@ -398,7 +396,11 @@ describe('Spec', () => {
       }, { Config: numberConfig })
 
       const located: [readonly PropertyKey[], number | undefined][] = []
+      let initialState: FiberState | undefined
       const hosted = withHost(root, {
+        report(type, fiber) {
+          if (type === 'apply') initialState = fiber.state
+        },
         locate(_spec, path, offset) {
           located.push([path, offset])
           return { filename: '/app/cordis.yml', line: 5, column: 3 }
@@ -413,11 +415,14 @@ describe('Spec', () => {
       await spec
       const inner = innerOf(spec)!
 
+      expect(initialState).toBe(FiberState.LOADING)
+
       // invalid inner config is relocated and logged while keeping the previous innerFiber running
       located.length = 0
       errors.length = 0
       await spec.update({ name: 'worker', config: { value: 'bad' } })
-      await vi.waitFor(() => expect(errors).toHaveLength(1))
+      await spec
+      expect(errors).toHaveLength(1)
       expect(located).toContainEqual([['config', 'value'], undefined])
       expect(errors[0].args[0]).toBeInstanceOf(ValidationError)
       expect(errors[0].args[0].message).toContain('/app/cordis.yml:5:3')
@@ -431,12 +436,15 @@ describe('Spec', () => {
       await entered.promise
       expect(inner.config).toEqual({ value: 2 })
 
-      // can disable while inner fiber is still loading without deadlock
-      await spec.update({ name: 'worker', disabled: true, config: { value: 2 } })
+      // can disable while inner fiber is still loading with a pending update without deadlock or logging disposal error
+      errors.length = 0
+      await spec.update({ name: 'worker', config: { value: 3 } })
+      await spec.update({ name: 'worker', disabled: true, config: { value: 3 } })
       gate.resolve()
       await spec
       expect(innerOf(spec)).toBeUndefined()
       expect(seen).toEqual([1, 2])
+      expect(errors).toHaveLength(0)
     })
 
     it('converges on same-stack ABA updates (0 -> 1 -> 0) and rename after config update', async () => {
@@ -453,11 +461,9 @@ describe('Spec', () => {
 
       const p = spec.update({ name: 'a', config: 1 })
       const q = spec.update({ name: 'a', config: 0 })
-      await q
-      await expect(p).rejects.toBeInstanceOf(UpdateSupersededError)
+      await Promise.all([p, q])
       await spec
       expect(spec.config.config).toBe(0)
-      expect(innerOf(spec)?.config).toBe(0)
       expect(seen.at(-1)).toBe(0)
 
       const u = spec.update({ name: 'a', config: 2 })
@@ -469,7 +475,6 @@ describe('Spec', () => {
       expect(seen.at(-1)).toBe(300)
     })
 
-    // TODO: Revisit waitFor if Spec settlement accounts for pending inner validation.
     it('recovers when a later update replaces an invalid inner config without leaving stale state', async () => {
       const committed: any[] = []
       const apply = mock.fn()
@@ -484,7 +489,8 @@ describe('Spec', () => {
       expect(apply.mock.calls).toHaveLength(1)
 
       await spec.update({ name: 'worker', config: { value: 'bad' } })
-      await vi.waitFor(() => expect(errors).toHaveLength(1))
+      await spec
+      expect(errors).toHaveLength(1)
       expect(fiber.config.config).toEqual({ value: 'bad' })
       expect(spec.config.config).toEqual({ value: 'bad' })
       expect(innerOf(spec)?.config).toEqual({ value: 1 })
@@ -499,7 +505,8 @@ describe('Spec', () => {
       // updating to a valid config applies normally
       committed.length = 0
       await spec.update({ name: 'worker', config: { value: 2 }, intercept: { http: { tag: 'x' } } })
-      await vi.waitFor(() => expect(apply.mock.calls).toHaveLength(2))
+      await spec
+      expect(apply.mock.calls).toHaveLength(2)
       expect(fiber.config.config).toEqual({ value: 2 })
       expect(innerOf(spec)?.config).toEqual({ value: 2 })
       expect(committed).toEqual([{ value: 2 }])
@@ -756,7 +763,8 @@ describe('Spec', () => {
       expect(spec.config.config).toEqual({ a: 3 })
       expect(committed.at(-1)?.config).toEqual({ a: 3 })
 
-      // component self-disposal
+      // Wait for the new execution to register its disposer.
+      await inner
       hold = true
       void inner.dispose()
       await disposing.promise
@@ -1774,7 +1782,7 @@ describe('Spec', () => {
 
     // A settled state implies that no work of the spec is in flight.
     function expectTransition(spec: Spec) {
-      expect([FiberState.LOADING, FiberState.UPDATING, FiberState.UNLOADING]).toContain(spec.state)
+      expect([FiberState.VALIDATING, FiberState.LOADING, FiberState.UPDATING, FiberState.UNLOADING]).toContain(spec.state)
     }
 
     it('reports a transition while the fiber that declares the services of inject loads', async () => {
@@ -1878,7 +1886,7 @@ describe('Spec', () => {
       modules.worker = () => {}
       const { spec } = await mount(root, { name: 'worker', inject: ['dep'] })
       await spec
-      expect(() => spec.evaluate('dep.value')).to.throw(FiberError).with.property('code', 'NOT_RUNNING')
+      expect(() => spec.evaluate('dep.value')).to.throw(FiberError).with.property('code', 'NOT_LIVE')
 
       // provided by another component, which the spec fiber does not contain
       await root.plugin((ctx: Context) => {
