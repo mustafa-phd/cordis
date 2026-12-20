@@ -15,7 +15,7 @@ import {
   ForceCloseConnections,
   ServerTransport,
 } from './node.ts'
-import { CompiledRoute, compileRoute, RoutePattern } from './route.ts'
+import { CompiledRoute, compileRoute, RouteIndex, RouteMatch, RoutePattern } from './route.ts'
 import type { ServerWebSocket, WebSocketAcceptOptions } from './websocket.ts'
 
 export * from './body.ts'
@@ -123,7 +123,10 @@ function isEncoded(path: string) {
 
 /** Base class for registered HTTP and WebSocket routes. */
 export abstract class Route {
-  private compiled: CompiledRoute
+  /** @internal */
+  readonly _compiled: CompiledRoute
+  /** @internal */
+  readonly _seq: number
   /** Discriminated route pattern separating portable string patterns from raw JavaScript `RegExp` routes. */
   readonly pattern: RoutePattern
   /** Resolved `std:server` intercept options active when the route was registered. */
@@ -146,6 +149,7 @@ export abstract class Route {
      */
     readonly options: Route.Options,
   ) {
+    this._seq = server._nextRouteSeq()
     this.config = server[Server.resolveIntercept]()
     this.fiber = server['ctx'].fiber
     const paths = [path]
@@ -153,8 +157,18 @@ export abstract class Route {
     server['ctx']
       .get('std:logger')?.('server:route')
       .debug('register', label, ...paths)
-    this.compiled = compileRoute(path, this.config.path)
-    this.pattern = this.compiled.pattern
+    this._compiled = compileRoute(path, this.config.path)
+    this.pattern = this._compiled.pattern
+  }
+
+  /** @internal */
+  _accept(req: Request, params: any): (Request & { params: any }) | undefined {
+    this.server['ctx']
+      .get('std:logger')?.('server:route')
+      .debug('match %s with params', this.path, params)
+    const matched = Object.assign(Object.create(req), { params })
+    if (this.server['ctx'].bail(this.server, 'server/route-check', matched, this)) return
+    return matched
   }
 
   /**
@@ -162,14 +176,9 @@ export abstract class Route {
    * @experimental
    */
   check(req: Request) {
-    const params = this.compiled.match(req.path)
+    const params = this._compiled.match(req.path)
     if (!params) return
-    this.server['ctx']
-      .get('std:logger')?.('server:route')
-      .debug('match %s with params', this.path, params)
-    const matched = Object.assign(Object.create(req), { params })
-    if (this.server['ctx'].bail(this.server, 'server/route-check', matched, this)) return
-    return params
+    return this._accept(req, params)?.params
   }
 }
 
@@ -194,7 +203,11 @@ export class WsRoute extends Route {
     this.dispose = server['ctx'].effect(
       function* (this: WsRoute) {
         server.wsRoutes.add(this)
-        yield () => server.wsRoutes.delete(this)
+        server._invalidateWsIndex()
+        yield () => {
+          server.wsRoutes.delete(this)
+          server._invalidateWsIndex()
+        }
         yield () => {
           for (const socket of this.clients) {
             socket.close(1001, 'Route disposed')
@@ -232,8 +245,10 @@ export class HttpRoute extends Route {
     this.dispose = server['ctx'].effect(
       () => {
         server.httpRoutes.add(this)
+        server._invalidateHttpIndex()
         return () => {
           server.httpRoutes.delete(this)
+          server._invalidateHttpIndex()
         }
       },
       `ctx.std.server.${method}(${typeof path === 'string' ? JSON.stringify(path) : path})`,
@@ -293,6 +308,9 @@ class Server extends Service<Server.Intercept> {
 
   private _transport: ServerTransport
   private _closing = false
+  private _routeSeq = 0
+  private _httpIndex?: RouteIndex<HttpRoute>
+  private _wsIndex?: RouteIndex<WsRoute>
   private _heartbeatTimer?: ReturnType<typeof setInterval>
   private _heartbeats = new Map<
     ServerWebSocket,
@@ -391,10 +409,11 @@ class Server extends Service<Server.Intercept> {
           let fallbackResponse: globalThis.Response | undefined
           try {
             const response = await this.ctx.cascade(this, 'server/upgrade', req, async () => {
-              for (const route of this.wsRoutes) {
-                const params = route.check(req)
-                if (!params) continue
-                const matched = Object.assign(Object.create(req), { params })
+              const candidates = this._getWsIndex().match(req.path)
+              for (let i = 0; i < candidates.length; i++) {
+                const { route, params } = candidates[i]
+                const matched = route._accept(req, params)
+                if (!matched) continue
                 const accept = async (options?: WebSocketAcceptOptions) => {
                   const ws = await upgrade.accept(options)
                   connection = ws
@@ -462,14 +481,32 @@ class Server extends Service<Server.Intercept> {
     )
 
     this.ctx.on('server/request', async (req, res, next) => {
-      const routes = [...this.httpRoutes]
-      const runRoute = async (index: number): Promise<globalThis.Response | void> => {
-        for (let i = index; i < routes.length; i++) {
-          const route = routes[i]
-          if (route.method !== 'all' && req.method.toLowerCase() !== route.method) continue
-          const params = route.check(req)
-          if (!params) continue
-          const matched = Object.assign(Object.create(req), { params })
+      const method = req.method.toLowerCase()
+      const index = this._getHttpIndex()
+      const candidates = index.match(req.path)
+      let asterisk = false
+      let allowedMethods: Set<string> | undefined
+      let deferred: RouteMatch<HttpRoute>[] | undefined
+      let ranRoutes: HttpRoute[] | undefined
+      let checkedUpTo = 0
+
+      const runRoute = async (start: number): Promise<globalThis.Response | void> => {
+        for (let i = start; i < candidates.length; i++) {
+          checkedUpTo = i + 1
+          const candidate = candidates[i]
+          const route = candidate.route
+          if (route.method !== 'all' && method !== route.method) {
+            ;(deferred ??= []).push(candidate)
+            continue
+          }
+          const matched = route._accept(req, candidate.params)
+          if (!matched) continue
+          if (route.method === 'all') {
+            asterisk = true
+          } else {
+            ;(allowedMethods ??= new Set()).add(route.method.toUpperCase())
+          }
+          ;(ranRoutes ??= []).push(route)
           if (route.options.bodyLimit !== undefined) {
             matched._setBodyLimit(route.options.bodyLimit)
           }
@@ -491,20 +528,48 @@ class Server extends Service<Server.Intercept> {
       }
 
       if (res.claimed) return
-      const methods = new Set<string>()
-      let asterisk = false
-      for (const route of this.httpRoutes) {
-        if (!route.check(req)) continue
+
+      const mutated = this._httpIndex !== index
+      if (mutated) {
+        asterisk = false
+        allowedMethods = undefined
+        if (ranRoutes) {
+          for (let i = 0; i < ranRoutes.length; i++) {
+            const route = ranRoutes[i]
+            if (!this.httpRoutes.has(route)) continue
+            if (route.method === 'all') {
+              asterisk = true
+              break
+            }
+            ;(allowedMethods ??= new Set()).add(route.method.toUpperCase())
+          }
+        }
+      }
+
+      if (deferred && !asterisk) {
+        for (let i = 0; i < deferred.length; i++) {
+          const { route, params } = deferred[i]
+          if (mutated && !this.httpRoutes.has(route)) continue
+          if (!route._accept(req, params)) continue
+          ;(allowedMethods ??= new Set()).add(route.method.toUpperCase())
+        }
+      }
+
+      for (let i = checkedUpTo; i < candidates.length && !asterisk; i++) {
+        const { route, params } = candidates[i]
+        if (mutated && !this.httpRoutes.has(route)) continue
+        if (!route._accept(req, params)) continue
         if (route.method === 'all') {
           asterisk = true
           break
         }
-        methods.add(route.method.toUpperCase())
+        ;(allowedMethods ??= new Set()).add(route.method.toUpperCase())
       }
-      if (!methods.size && !asterisk) {
+
+      if (!allowedMethods?.size && !asterisk) {
         res.status = 404
       } else {
-        const allow = asterisk ? '*' : [...methods].join(', ')
+        const allow = asterisk ? '*' : [...allowedMethods!].join(', ')
         if (req.method === 'OPTIONS') {
           res.status = 204
         } else {
@@ -517,6 +582,43 @@ class Server extends Service<Server.Intercept> {
     if (config.publicUrl) {
       config.publicUrl = trimSlash(config.publicUrl)
     }
+  }
+
+  /** @internal */
+  _nextRouteSeq() {
+    return ++this._routeSeq
+  }
+
+  /** @internal */
+  _invalidateHttpIndex() {
+    this._httpIndex = undefined
+  }
+
+  /** @internal */
+  _invalidateWsIndex() {
+    this._wsIndex = undefined
+  }
+
+  private _getHttpIndex(): RouteIndex<HttpRoute> {
+    if (!this._httpIndex) {
+      const index = new RouteIndex<HttpRoute>()
+      for (const route of this.httpRoutes) {
+        index.add(route, route._compiled, route._seq)
+      }
+      this._httpIndex = index
+    }
+    return this._httpIndex
+  }
+
+  private _getWsIndex(): RouteIndex<WsRoute> {
+    if (!this._wsIndex) {
+      const index = new RouteIndex<WsRoute>()
+      for (const route of this.wsRoutes) {
+        index.add(route, route._compiled, route._seq)
+      }
+      this._wsIndex = index
+    }
+    return this._wsIndex
   }
 
   private _handleError(error: unknown, res: Response, req: Request) {
