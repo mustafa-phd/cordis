@@ -1251,4 +1251,66 @@ describe('Deferred stack capture and sync fast paths', () => {
     }
     expect(asyncErr?.stack).toContain('    at outerFrame (/app/outer.ts:5:2)')
   })
+
+  it('skips stack capture in use()/plugin() when captureStack is disabled', async () => {
+    const root = new Context()
+    root[Context.components].captureStack = false
+
+    const useDisabled = await countErrors(async () => {
+      const f = root.use(() => () => {})
+      await f
+      await f.dispose()
+    })
+    expect(useDisabled.count).toBe(0)
+
+    const pluginDisabled = await countErrors(async () => {
+      const f = root.plugin(() => () => {})
+      await f
+      await f.dispose()
+    })
+    expect(pluginDisabled.count).toBe(0)
+
+    root[Context.components].captureStack = true
+    const useEnabled = await countErrors(async () => {
+      const f = root.use(() => () => {})
+      await f
+      await f.dispose()
+    })
+    expect(useEnabled.count).toBe(1)
+  })
+
+  it('settles validation without allocating _configWaker or unused _events when Config and options.config are absent', async () => {
+    const root = new Context()
+    const fiber = root.use(
+      (_ctx, config: any) => {
+        expect(config).toEqual({ a: 1 })
+      },
+      { a: 1 },
+    )
+
+    expect(fiber['_validation']).toEqual({ status: 'fulfilled', raw: { a: 1 }, value: { a: 1 } })
+    expect(fiber['_configWaker']).toBeUndefined()
+    expect(fiber['_eventsStore']).toBeUndefined()
+
+    await fiber
+    expect(fiber['_configWaker']).toBeUndefined()
+    expect(fiber['_eventsStore']).toBeUndefined()
+
+    // Updating without any registered update listener still restarts without allocating _eventsStore
+    await fiber.update({ a: 1 })
+    await fiber
+    expect(fiber['_eventsStore']).toBeUndefined()
+
+    // Registering a listener lazily initializes _eventsStore
+    const updates: any[] = []
+    fiber.on('update', (config) => {
+      updates.push(config)
+    })
+    expect(fiber['_eventsStore']).toBeDefined()
+    await fiber.update({ a: 2 })
+    await fiber
+    expect(updates).toEqual([{ a: 2 }])
+
+    await fiber.dispose()
+  })
 })

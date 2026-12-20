@@ -349,4 +349,42 @@ describe('Reflect', () => {
       )
     }
   })
+
+  it('returns stable callables on repeated reads of ctx.use, ctx.plugin, and mixed-in methods', async () => {
+    const root = new Context()
+    expect(Object.hasOwn(Context.prototype, 'use')).toBe(true)
+    expect(Object.hasOwn(Context.prototype, 'plugin')).toBe(true)
+    expect(Object.hasOwn(Context.prototype, 'inject')).toBe(true)
+
+    expect(root.use).toBe(root.use)
+    expect(root.plugin).toBe(root.plugin)
+    expect(root.inject).toBe(root.inject)
+
+    const child = root.extend()
+    expect(child.use).toBe(root.use)
+    expect(child.plugin).toBe(root.plugin)
+
+    const service = {
+      tag: 'v1',
+      greet(this: { tag: string }) {
+        return this.tag
+      },
+    }
+    root[Context.services].mixin('greeter', ['greet'])
+    root.provide('greeter', service)
+
+    const fn1 = (root as any).greet
+    const fn2 = (root as any).greet
+    expect(fn1).toBe(fn2)
+    expect(fn1()).toBe('v1')
+
+    // Replacing the method on the service invalidates the cached binding
+    service.greet = function (this: { tag: string }) {
+      return `${this.tag}-updated`
+    }
+    const fn3 = (root as any).greet
+    expect(fn3).not.toBe(fn1)
+    expect(fn3).toBe((root as any).greet)
+    expect(fn3()).toBe('v1-updated')
+  })
 })
