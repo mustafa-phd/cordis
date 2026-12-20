@@ -1,4 +1,4 @@
-use std::io::{self, BufRead, Read, Write};
+use std::io::{self, BufRead, Read, Take, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -436,7 +436,7 @@ async fn scaffold_project(
     }
 
     extract_tarball_strip1(&tgz_bytes, root_dir)
-        .map_err(|_| StepError::Failed(format!("invalid tarball from {tarball_url}")))?;
+        .map_err(|err| StepError::Failed(format!("invalid tarball from {tarball_url}: {err}")))?;
 
     let agent = resolve_stage_yarn_agent(args.package_manager.as_deref(), detected_user_agent());
     let (cache_dir, temp_dir) = default_yarn_dirs();
@@ -466,59 +466,162 @@ async fn scaffold_project(
     Ok(())
 }
 
-/// Extracts a `.tar.gz` archive into `dest`, stripping the leading path component (`strip: 1`).
-pub fn extract_tarball_strip1(tgz_bytes: &[u8], dest: &Path) -> Result<(), String> {
-    let mut decoder = GzDecoder::new(tgz_bytes);
-    // Verify gzip header/stream is valid by reading decompressed tar bytes first.
-    let mut tar_bytes = Vec::new();
-    decoder
-        .read_to_end(&mut tar_bytes)
-        .map_err(|e| e.to_string())?;
-    if tar_bytes.is_empty() {
-        return Err("empty archive".to_string());
+/// Maximum total decompressed bytes allowed for a template `.tar.gz` stream (128 MiB).
+pub const MAX_DECOMPRESSED_TARBALL_BYTES: u64 = 128 * 1024 * 1024;
+/// Maximum decompressed bytes allowed for any single extracted template file (32 MiB).
+pub const MAX_TARBALL_ENTRY_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Streaming reader wrapper backed by [`Read::take`] (`limit + 1`) that fails immediately
+/// with [`io::ErrorKind::InvalidData`] if the underlying stream produces more than `limit` bytes.
+pub(crate) struct BoundedReader<R> {
+    inner: Take<R>,
+    limit: u64,
+    bytes_read: u64,
+}
+
+impl<R: Read> BoundedReader<R> {
+    pub(crate) fn new(reader: R, limit: u64) -> Self {
+        Self {
+            inner: reader.take(limit.saturating_add(1)),
+            limit,
+            bytes_read: 0,
+        }
     }
+}
 
-    let mut archive = Archive::new(tar_bytes.as_slice());
-    let entries = archive.entries().map_err(|e| e.to_string())?;
-    let mut extracted_any = false;
-
-    for entry_res in entries {
-        let mut entry = entry_res.map_err(|e| e.to_string())?;
-        let raw_path = entry.path().map_err(|e| e.to_string())?.into_owned();
-
-        // Strip leading component and guard against path traversal.
-        let mut components = raw_path.components();
-        components.next();
-        let mut rel = PathBuf::new();
-        for comp in components {
-            match comp {
-                Component::Normal(part) => rel.push(part),
-                Component::CurDir => {}
-                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                    return Err("unsafe path in archive".to_string());
-                }
-            }
+impl<R: Read> Read for BoundedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.bytes_read = self.bytes_read.saturating_add(n as u64);
+        if self.bytes_read > self.limit {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("decompressed size exceeds limit of {} bytes", self.limit),
+            ));
         }
-        if rel.as_os_str().is_empty() {
-            continue;
-        }
-        let target = dest.join(&rel);
-        if entry.header().entry_type().is_dir() {
-            std::fs::create_dir_all(&target).map_err(|e| e.to_string())?;
-        } else {
-            if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
-            let mut file = std::fs::File::create(&target).map_err(|e| e.to_string())?;
-            io::copy(&mut entry, &mut file).map_err(|e| e.to_string())?;
-        }
-        extracted_any = true;
+        Ok(n)
     }
+}
 
-    if !extracted_any {
-        return Err("no entries in archive".to_string());
+fn create_dir_all_tracked(
+    dest: &Path,
+    dir: &Path,
+    created_dirs: &mut Vec<PathBuf>,
+) -> io::Result<()> {
+    let Ok(rel) = dir.strip_prefix(dest) else {
+        return std::fs::create_dir_all(dir);
+    };
+    let mut cur = dest.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp);
+        if !cur.exists() {
+            std::fs::create_dir(&cur)?;
+            created_dirs.push(cur.clone());
+        }
     }
     Ok(())
+}
+
+fn cleanup_partial_extraction(created_files: &[PathBuf], created_dirs: &[PathBuf]) {
+    for file in created_files.iter().rev() {
+        let _ = std::fs::remove_file(file);
+    }
+    for dir in created_dirs.iter().rev() {
+        let _ = std::fs::remove_dir(dir);
+    }
+}
+
+/// Extracts a `.tar.gz` archive into `dest`, stripping the leading path component (`strip: 1`),
+/// using bounded streaming decompression without buffering the full archive in memory.
+pub fn extract_tarball_strip1(tgz_bytes: &[u8], dest: &Path) -> Result<(), String> {
+    extract_tarball_strip1_with_limits(
+        tgz_bytes,
+        dest,
+        MAX_DECOMPRESSED_TARBALL_BYTES,
+        MAX_TARBALL_ENTRY_BYTES,
+    )
+}
+
+pub(crate) fn extract_tarball_strip1_with_limits(
+    tgz_bytes: &[u8],
+    dest: &Path,
+    max_total_bytes: u64,
+    max_entry_bytes: u64,
+) -> Result<(), String> {
+    let decoder = BoundedReader::new(GzDecoder::new(tgz_bytes), max_total_bytes);
+    let mut archive = Archive::new(decoder);
+    let mut created_files = Vec::new();
+    let mut created_dirs = Vec::new();
+
+    let result = (|| -> Result<(), String> {
+        let entries = archive.entries().map_err(|e| e.to_string())?;
+        let mut extracted_any = false;
+        let mut remaining_file_budget = max_total_bytes;
+
+        for entry_res in entries {
+            let mut entry = entry_res.map_err(|e| e.to_string())?;
+            let raw_path = entry.path().map_err(|e| e.to_string())?.into_owned();
+
+            // Strip leading component and guard against path traversal.
+            let mut components = raw_path.components();
+            components.next();
+            let mut rel = PathBuf::new();
+            for comp in components {
+                match comp {
+                    Component::Normal(part) => rel.push(part),
+                    Component::CurDir => {}
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                        return Err("unsafe path in archive".to_string());
+                    }
+                }
+            }
+            if rel.as_os_str().is_empty() {
+                continue;
+            }
+            let target = dest.join(&rel);
+            if entry.header().entry_type().is_dir() {
+                create_dir_all_tracked(dest, &target, &mut created_dirs)
+                    .map_err(|e| e.to_string())?;
+            } else {
+                let entry_size = entry.header().size().map_err(|e| e.to_string())?;
+                if entry_size > max_entry_bytes {
+                    return Err(format!(
+                        "archive entry exceeds maximum file size of {max_entry_bytes} bytes"
+                    ));
+                }
+                if entry_size > remaining_file_budget {
+                    return Err(format!(
+                        "decompressed archive exceeds maximum size of {max_total_bytes} bytes"
+                    ));
+                }
+                if let Some(parent) = target.parent() {
+                    create_dir_all_tracked(dest, parent, &mut created_dirs)
+                        .map_err(|e| e.to_string())?;
+                }
+                let mut file = std::fs::File::create(&target).map_err(|e| e.to_string())?;
+                created_files.push(target);
+                let file_cap = max_entry_bytes.min(remaining_file_budget);
+                let mut bounded_entry = BoundedReader::new(&mut entry, file_cap);
+                let written = io::copy(&mut bounded_entry, &mut file).map_err(|e| e.to_string())?;
+                remaining_file_budget = remaining_file_budget.saturating_sub(written);
+            }
+            extracted_any = true;
+        }
+
+        // Drain any remaining gzip stream bytes (verifying CRC32 trailer and catching post-trailer bombs).
+        let mut remaining = archive.into_inner();
+        io::copy(&mut remaining, &mut io::sink()).map_err(|e| e.to_string())?;
+
+        if !extracted_any {
+            return Err("no entries in archive".to_string());
+        }
+        Ok(())
+    })();
+
+    if result.is_err() {
+        cleanup_partial_extraction(&created_files, &created_dirs);
+    }
+    result
 }
 
 fn supports_git() -> bool {
@@ -618,4 +721,144 @@ fn install_prompt(root_dir: &Path, cwd: &Path, args: &CreateArgs) -> Result<(), 
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+
+    use super::*;
+
+    fn temp_test_dir(tag: &str) -> PathBuf {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "cordis-scaffold-unit-{tag}-{}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn build_tgz_with_sizes(files: &[(&str, u64)]) -> Vec<u8> {
+        let encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        let mut builder = tar::Builder::new(encoder);
+        for &(name, size) in files {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(size);
+            header.set_mode(0o644);
+            header.set_cksum();
+            let zeros = io::repeat(0u8).take(size);
+            builder
+                .append_data(&mut header, format!("package/{name}"), zeros)
+                .unwrap();
+        }
+        let encoder = builder.into_inner().unwrap();
+        encoder.finish().unwrap()
+    }
+
+    #[test]
+    fn bounded_reader_distinguishes_exact_limit_from_overflow() {
+        let data = vec![b'a'; 100];
+        let mut exact = BoundedReader::new(data.as_slice(), 100);
+        let mut out = Vec::new();
+        exact.read_to_end(&mut out).unwrap();
+        assert_eq!(out.len(), 100);
+
+        let mut over = BoundedReader::new(data.as_slice(), 99);
+        let mut out2 = Vec::new();
+        let err = over.read_to_end(&mut out2).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("exceeds limit of 99 bytes"));
+    }
+
+    #[test]
+    fn extract_tarball_strip1_enforces_entry_and_total_limits_with_cleanup() {
+        let dir_ok = temp_test_dir("exact-entry");
+        let tgz_ok = build_tgz_with_sizes(&[("a.bin", 1024)]);
+        extract_tarball_strip1_with_limits(&tgz_ok, &dir_ok, 16 * 1024, 1024).unwrap();
+        assert_eq!(std::fs::metadata(dir_ok.join("a.bin")).unwrap().len(), 1024);
+
+        // Second file exceeds entry limit -> first extracted file must be cleaned up.
+        let dir_cleanup = temp_test_dir("cleanup");
+        std::fs::create_dir_all(dir_cleanup.join(".git")).unwrap();
+        std::fs::write(dir_cleanup.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        let tgz_over_entry = build_tgz_with_sizes(&[("first.txt", 16), ("nested/big.bin", 1025)]);
+        let err =
+            extract_tarball_strip1_with_limits(&tgz_over_entry, &dir_cleanup, 64 * 1024, 1024)
+                .unwrap_err();
+        assert!(err.contains("exceeds"), "err: {err}");
+        assert!(!dir_cleanup.join("first.txt").exists());
+        assert!(!dir_cleanup.join("nested").exists());
+        assert!(dir_cleanup.join(".git/HEAD").exists());
+
+        // Total stream exceeds max_total_bytes even though each file is under max_entry_bytes.
+        let dir_total = temp_test_dir("over-total");
+        let tgz_over_total = build_tgz_with_sizes(&[("a.bin", 1024), ("b.bin", 1024)]);
+        let err_total = extract_tarball_strip1_with_limits(&tgz_over_total, &dir_total, 2048, 2048)
+            .unwrap_err();
+        assert!(err_total.contains("exceeds"), "err_total: {err_total}");
+        assert!(!dir_total.join("a.bin").exists());
+        assert!(!dir_total.join("b.bin").exists());
+
+        let _ = std::fs::remove_dir_all(&dir_ok);
+        let _ = std::fs::remove_dir_all(&dir_cleanup);
+        let _ = std::fs::remove_dir_all(&dir_total);
+    }
+
+    #[test]
+    fn extract_tarball_strip1_rejects_oversized_gzip_bomb() {
+        let dir = temp_test_dir("gzip-bomb");
+        // Five 30 MiB zero-filled files = 150 MiB total (> 128 MiB limit), compresses to ~150 KiB.
+        let bomb = build_tgz_with_sizes(&[
+            ("part1.bin", 30 * 1024 * 1024),
+            ("part2.bin", 30 * 1024 * 1024),
+            ("part3.bin", 30 * 1024 * 1024),
+            ("part4.bin", 30 * 1024 * 1024),
+            ("part5.bin", 30 * 1024 * 1024),
+        ]);
+        assert!(
+            bomb.len() < 2 * 1024 * 1024,
+            "bomb should compress small: {} bytes",
+            bomb.len()
+        );
+        let err = extract_tarball_strip1(&bomb, &dir).unwrap_err();
+        assert!(err.contains("exceeds"), "err: {err}");
+        assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
+
+        // Also test single 40 MiB file (> 32 MiB per-entry limit).
+        let single_bomb = build_tgz_with_sizes(&[("big.bin", 40 * 1024 * 1024)]);
+        let err2 = extract_tarball_strip1(&single_bomb, &dir).unwrap_err();
+        assert!(err2.contains("exceeds"), "err2: {err2}");
+        assert!(!dir.join("big.bin").exists());
+
+        // Also test gzip bomb hidden after the tar end-of-archive marker.
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        {
+            let mut builder = tar::Builder::new(&mut encoder);
+            let mut header = tar::Header::new_gnu();
+            header.set_size(2);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "package/a.txt", &b"ok"[..])
+                .unwrap();
+            builder.finish().unwrap();
+        }
+        let chunk = vec![0u8; 1024 * 1024];
+        for _ in 0..130 {
+            encoder.write_all(&chunk).unwrap();
+        }
+        let trailing_bomb = encoder.finish().unwrap();
+        let err3 = extract_tarball_strip1(&trailing_bomb, &dir).unwrap_err();
+        assert!(err3.contains("exceeds"), "err3: {err3}");
+        assert!(!dir.join("a.txt").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
