@@ -24,8 +24,8 @@ pub use journal::{
     ParentTarget,
 };
 pub use patch::{
-    apply_patches, embedded_list, route_journal, EmbeddedKey, EntryOwner, PatchIndex, PatchOptions,
-    PatchResult, RouteResult,
+    apply_patches, embedded_list, route_journal, EmbeddedKey, EntryOwner, OverrideIndex,
+    PatchIndex, PatchOptions, PatchResult, RouteResult,
 };
 pub use value::{
     deep_equal, ConfigValue, DiagnosticWarning, PathSegment, SourceLocation, GROUP_NAME,
