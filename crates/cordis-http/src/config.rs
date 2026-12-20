@@ -25,11 +25,22 @@ pub fn from_postcard_bytes<T: for<'de> Deserialize<'de>>(
     postcard::from_bytes(bytes)
 }
 
-/// Ordered, case-insensitive HTTP header collection supporting explicit `None` entries
-/// for nullable omission during config/intercept merging.
+/// Single operation in a [`HeaderPatch`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HeaderPatchOp {
+    /// Replaces all existing values for this header name with a single value.
+    Set(String),
+    /// Appends a value without removing existing values for this header name.
+    Append(String),
+    /// Marks a header for removal/omission during merging (mirrors `null`/`undefined` in JS).
+    Omit,
+}
+
+/// Ordered, case-insensitive HTTP header collection supporting set, append, and explicit
+/// omission during config/intercept merging.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HeaderPatch {
-    entries: Vec<(String, Option<String>)>,
+    entries: Vec<(String, HeaderPatchOp)>,
 }
 
 impl HeaderPatch {
@@ -40,21 +51,39 @@ impl HeaderPatch {
         }
     }
 
-    /// Inserts or overrides a header value.
+    /// Inserts or overrides a header value, replacing any previous values for `name`.
     pub fn set(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
-        self.entries.push((name.into(), Some(value.into())));
+        self.entries
+            .push((name.into(), HeaderPatchOp::Set(value.into())));
+        self
+    }
+
+    /// Appends a header value without removing existing values for `name`.
+    pub fn append(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.entries
+            .push((name.into(), HeaderPatchOp::Append(value.into())));
         self
     }
 
     /// Marks a header for removal/omission during merging (mirrors `null`/`undefined` in JS).
     pub fn omit(mut self, name: impl Into<String>) -> Self {
-        self.entries.push((name.into(), None));
+        self.entries.push((name.into(), HeaderPatchOp::Omit));
         self
     }
 
     /// Inserts an optional header value (`Some` sets, `None` omits).
     pub fn insert(&mut self, name: impl Into<String>, value: Option<String>) {
-        self.entries.push((name.into(), value));
+        let op = match value {
+            Some(v) => HeaderPatchOp::Set(v),
+            None => HeaderPatchOp::Omit,
+        };
+        self.entries.push((name.into(), op));
+    }
+
+    /// Appends a header value in place without removing existing values for `name`.
+    pub fn push_append(&mut self, name: impl Into<String>, value: impl Into<String>) {
+        self.entries
+            .push((name.into(), HeaderPatchOp::Append(value.into())));
     }
 
     /// Returns true if no entries are present.
@@ -63,7 +92,7 @@ impl HeaderPatch {
     }
 
     /// Returns the raw patch entries in insertion order.
-    pub fn entries(&self) -> &[(String, Option<String>)] {
+    pub fn entries(&self) -> &[(String, HeaderPatchOp)] {
         &self.entries
     }
 }
@@ -77,17 +106,24 @@ where
         Self {
             entries: iter
                 .into_iter()
-                .map(|(k, v)| (k.into(), v.into()))
+                .map(|(k, v)| {
+                    let op = match v.into() {
+                        Some(val) => HeaderPatchOp::Set(val),
+                        None => HeaderPatchOp::Omit,
+                    };
+                    (k.into(), op)
+                })
                 .collect(),
         }
     }
 }
 
-/// Resolved case-insensitive HTTP header map preserving original casing of the last writer.
+/// Resolved case-insensitive multi-value HTTP header map preserving insertion order
+/// per header name and original casing.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HttpHeaders {
-    /// Keyed by lowercase header name -> `(original_name, value)`.
-    entries: BTreeMap<String, (String, String)>,
+    /// Keyed by lowercase header name -> `(original_name, values)` (values is always non-empty).
+    entries: BTreeMap<String, (String, Vec<String>)>,
 }
 
 impl HttpHeaders {
@@ -98,31 +134,57 @@ impl HttpHeaders {
         }
     }
 
-    /// Sets a header (case-insensitively replacing any previous key).
+    /// Sets a header (case-insensitively replacing any previous values for `name`).
     pub fn set(&mut self, name: impl Into<String>, value: impl Into<String>) {
         let name = name.into();
         let lower = name.to_ascii_lowercase();
-        self.entries.insert(lower, (name, value.into()));
+        self.entries.insert(lower, (name, vec![value.into()]));
     }
 
-    /// Builder-style header setter.
+    /// Appends a header value without removing existing values for `name`.
+    pub fn append(&mut self, name: impl Into<String>, value: impl Into<String>) {
+        let name = name.into();
+        let lower = name.to_ascii_lowercase();
+        let value = value.into();
+        match self.entries.get_mut(&lower) {
+            Some((_, values)) => values.push(value),
+            None => {
+                self.entries.insert(lower, (name, vec![value]));
+            }
+        }
+    }
+
+    /// Builder-style header setter (replaces any previous values for `name`).
     pub fn with(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.set(name, value);
         self
     }
 
-    /// Removes a header case-insensitively.
+    /// Builder-style header appender (preserves any previous values for `name`).
+    pub fn with_append(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.append(name, value);
+        self
+    }
+
+    /// Removes all values for `name` case-insensitively, returning the first removed value if present.
     pub fn remove(&mut self, name: &str) -> Option<String> {
         self.entries
             .remove(&name.to_ascii_lowercase())
-            .map(|(_, v)| v)
+            .and_then(|(_, values)| values.into_iter().next())
     }
 
-    /// Looks up a header value case-insensitively.
+    /// Looks up the first header value case-insensitively in O(log N) time.
     pub fn get(&self, name: &str) -> Option<&str> {
         self.entries
             .get(&name.to_ascii_lowercase())
-            .map(|(_, v)| v.as_str())
+            .and_then(|(_, values)| values.first().map(String::as_str))
+    }
+
+    /// Looks up all header values case-insensitively in O(log N) time.
+    pub fn get_all(&self, name: &str) -> &[String] {
+        self.entries
+            .get(&name.to_ascii_lowercase())
+            .map_or(&[], |(_, values)| values.as_slice())
     }
 
     /// Returns true if a header exists (case-insensitive).
@@ -135,28 +197,44 @@ impl HttpHeaders {
         self.entries.is_empty()
     }
 
-    /// Returns the number of headers.
+    /// Returns the number of distinct header names stored.
     pub fn len(&self) -> usize {
         self.entries.len()
     }
 
-    /// Iterates over `(original_name, value)` pairs.
+    /// Iterates over all `(original_name, value)` pairs, yielding repeated headers in order.
     pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.entries.values().map(|(k, v)| (k.as_str(), v.as_str()))
+        self.entries
+            .values()
+            .flat_map(|(k, values)| values.iter().map(move |v| (k.as_str(), v.as_str())))
     }
 
-    /// Converts into a [`HeaderPatch`].
+    /// Iterates over `(original_name, values)` groups per distinct header name.
+    pub fn iter_grouped(&self) -> impl Iterator<Item = (&str, &[String])> {
+        self.entries
+            .values()
+            .map(|(k, values)| (k.as_str(), values.as_slice()))
+    }
+
+    /// Converts into a [`HeaderPatch`], emitting `Set` for the first value and `Append`
+    /// for subsequent values of each header name.
     pub fn to_patch(&self) -> HeaderPatch {
         let mut patch = HeaderPatch::new();
-        for (k, v) in self.entries.values() {
-            patch.insert(k.clone(), Some(v.clone()));
+        for (k, values) in self.entries.values() {
+            let mut iter = values.iter();
+            if let Some(first) = iter.next() {
+                patch.insert(k.clone(), Some(first.clone()));
+                for extra in iter {
+                    patch.push_append(k.clone(), extra.clone());
+                }
+            }
         }
         patch
     }
 }
 
 /// Merges a sequence of [`HeaderPatch`] sources case-insensitively from lowest to highest
-/// precedence, honoring `None` entries as omissions and fast-pathing 0 and 1 sources.
+/// precedence, honoring `Set`, `Append`, and `Omit` operations and fast-pathing 0 and 1 sources.
 pub fn merge_headers<'a>(sources: impl IntoIterator<Item = &'a HeaderPatch>) -> HttpHeaders {
     let mut non_empty: Vec<&'a HeaderPatch> = Vec::new();
     for src in sources {
@@ -173,9 +251,11 @@ pub fn merge_headers<'a>(sources: impl IntoIterator<Item = &'a HeaderPatch>) -> 
         let single = non_empty[0];
         if single.entries.len() == 1 {
             let mut result = HttpHeaders::new();
-            let (ref k, ref v) = single.entries[0];
-            if let Some(val) = v {
-                result.set(k.clone(), val.clone());
+            let (ref k, ref op) = single.entries[0];
+            match op {
+                HeaderPatchOp::Set(val) => result.set(k.clone(), val.clone()),
+                HeaderPatchOp::Append(val) => result.append(k.clone(), val.clone()),
+                HeaderPatchOp::Omit => {}
             }
             return result;
         }
@@ -183,10 +263,11 @@ pub fn merge_headers<'a>(sources: impl IntoIterator<Item = &'a HeaderPatch>) -> 
 
     let mut result = HttpHeaders::new();
     for src in non_empty {
-        for (key, value) in &src.entries {
-            match value {
-                Some(v) => result.set(key.clone(), v.clone()),
-                None => {
+        for (key, op) in &src.entries {
+            match op {
+                HeaderPatchOp::Set(v) => result.set(key.clone(), v.clone()),
+                HeaderPatchOp::Append(v) => result.append(key.clone(), v.clone()),
+                HeaderPatchOp::Omit => {
                     result.remove(key);
                 }
             }
@@ -735,6 +816,11 @@ impl RequestConfig {
 
     pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.config.headers.insert(name.into(), Some(value.into()));
+        self
+    }
+
+    pub fn append_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.config.headers.push_append(name, value);
         self
     }
 

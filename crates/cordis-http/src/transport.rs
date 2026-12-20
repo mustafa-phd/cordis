@@ -551,7 +551,7 @@ mod native {
         let mut req = client.request(method, url.as_str());
         for (k, v) in init.headers.iter() {
             if let (Ok(name), Ok(val)) = (HeaderName::from_str(k), HeaderValue::from_str(v)) {
-                req = req.set_header(name, val);
+                req = req.header(name, val);
             }
         }
 
@@ -614,7 +614,7 @@ mod native {
         let mut headers = HttpHeaders::new();
         for (name, value) in resp.headers() {
             if let Ok(v) = value.to_str() {
-                headers.set(name.as_str(), v);
+                headers.append(name.as_str(), v);
             }
         }
 
@@ -769,7 +769,7 @@ mod native {
         };
 
         let req_conn_close = init.keep_alive == Some(false)
-            || init.headers.get("connection").is_some_and(|v| {
+            || init.headers.get_all("connection").iter().any(|v| {
                 v.split(',')
                     .any(|token| token.trim().eq_ignore_ascii_case("close"))
             });
@@ -1051,10 +1051,10 @@ mod native {
                     is_chunked = true;
                 }
             }
-            headers.set(k, v);
+            headers.append(k, v);
         }
 
-        let resp_conn_close = headers.get("connection").is_some_and(|v| {
+        let resp_conn_close = headers.get_all("connection").iter().any(|v| {
             v.split(',')
                 .any(|token| token.trim().eq_ignore_ascii_case("close"))
         });
@@ -1485,8 +1485,15 @@ mod native {
         mut cmd_rx: mpsc::UnboundedReceiver<WsOutCmd>,
     ) {
         let mut ws_cfg = WsClientConfig::new();
-        for (k, v) in init.headers.iter() {
-            if let (Ok(name), Ok(val)) = (HeaderName::from_str(k), HeaderValue::from_str(v)) {
+        for (k, values) in init.headers.iter_grouped() {
+            let joined = if values.len() == 1 {
+                values[0].clone()
+            } else if k.eq_ignore_ascii_case("cookie") {
+                values.join("; ")
+            } else {
+                values.join(", ")
+            };
+            if let (Ok(name), Ok(val)) = (HeaderName::from_str(k), HeaderValue::from_str(&joined)) {
                 match ws_cfg.set_header(name, val) {
                     Ok(next_cfg) => ws_cfg = next_cfg,
                     Err(err) => {
