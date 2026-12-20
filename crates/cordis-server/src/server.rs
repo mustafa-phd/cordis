@@ -115,7 +115,7 @@ impl HttpRoute {
         &self.descriptor
     }
 
-    /// Returns the [`RoutePatternDescriptor`] (portable string pattern or regex).
+    /// Returns the portable [`RoutePatternDescriptor`] for this route.
     pub fn pattern(&self) -> &RoutePatternDescriptor {
         self.compiled.pattern()
     }
@@ -578,11 +578,9 @@ impl Server {
         let path = path.into();
         let intercept = self.resolve_intercept(ctx);
         let prefix = intercept.path.as_deref().unwrap_or("");
-        if let Some(str_path) = path.as_str() {
-            let key = format!("{} {str_path}", method_lower.to_ascii_uppercase());
-            if let Some(overrides) = intercept.routes.get(&key) {
-                options.merge_overrides(overrides);
-            }
+        let key = format!("{} {}", method_lower.to_ascii_uppercase(), path.as_str());
+        if let Some(overrides) = intercept.routes.get(&key) {
+            options.merge_overrides(overrides);
         }
         let compiled = CompiledRoute::compile(&path, prefix)?;
         let id = NEXT_ROUTE_ID.fetch_add(1, Ordering::Relaxed);

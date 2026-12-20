@@ -262,7 +262,7 @@ impl ServerIntercept {
     }
 }
 
-/// Discriminated route pattern separating portable string patterns from raw regex routes.
+/// Serializable portable route pattern descriptor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RoutePatternDescriptor {
     /// Portable string route pattern compiled with `path-to-regexp` semantics.
@@ -271,27 +271,20 @@ pub enum RoutePatternDescriptor {
         pattern: String,
         full_pattern: String,
     },
-    /// Regular expression route pattern.
-    RegExp {
-        prefix: String,
-        source: String,
-        flags: String,
-    },
 }
 
 impl RoutePatternDescriptor {
     /// Returns the prefix associated with this pattern.
     pub fn prefix(&self) -> &str {
         match self {
-            Self::Pattern { prefix, .. } | Self::RegExp { prefix, .. } => prefix,
+            Self::Pattern { prefix, .. } => prefix,
         }
     }
 
-    /// Returns `"pattern"` or `"regexp"`.
+    /// Returns `"pattern"`.
     pub const fn kind(&self) -> &'static str {
         match self {
             Self::Pattern { .. } => "pattern",
-            Self::RegExp { .. } => "regexp",
         }
     }
 
