@@ -132,7 +132,7 @@ export function readJournal(
 
 export function writePatches(
   writer: PostcardWriter,
-  patches: PatchOptions[],
+  patches: readonly PatchOptions[],
   codec: PostcardConfigCodec,
 ) {
   writer.writeU32(patches.length)
@@ -297,6 +297,7 @@ export function applyJournalViaWasm(
   journal: Journal,
   warn: Warn,
 ): SpecConfig[] {
+  if (journal.size === 0) return data
   const wasm = requireConfigCoreWasm()
   const codec = new PostcardConfigCodec()
   const writer = new PostcardWriter()
@@ -347,6 +348,12 @@ export function applyPatchesViaWasm(
   patches: PatchOptions[],
   warn: Warn,
 ): { data: SpecConfig[]; index: PatchIndex } {
+  if (patches.length === 0) {
+    return {
+      data: structuredClone(data),
+      index: new PatchIndex(new Map(), new Map()),
+    }
+  }
   const wasm = requireConfigCoreWasm()
   const codec = new PostcardConfigCodec()
   const writer = new PostcardWriter()
@@ -362,12 +369,18 @@ export function applyPatchesViaWasm(
   return { data: decodedData, index }
 }
 
-export function routeJournalViaWasm(
+export interface RouteJournalResult {
+  data: SpecConfig[]
+  patches: PatchOptions[]
+  patched: boolean
+}
+
+export function routeJournalResultViaWasm(
   journal: Journal,
-  data: SpecConfig[],
-  patches: PatchOptions[],
+  data: readonly SpecConfig[],
+  patches: readonly PatchOptions[],
   warn: Warn,
-): boolean {
+): RouteJournalResult {
   const wasm = requireConfigCoreWasm()
   const codec = new PostcardConfigCodec()
   const writer = new PostcardWriter()
@@ -382,9 +395,19 @@ export function routeJournalViaWasm(
   const patched = reader.readBool()
   const warnings = readWarnings(reader)
   emitWarnings(warnings, warn)
-  data.splice(0, data.length, ...decodedData)
-  patches.splice(0, patches.length, ...decodedPatches)
-  return patched
+  return { data: decodedData, patches: decodedPatches, patched }
+}
+
+export function routeJournalViaWasm(
+  journal: Journal,
+  data: SpecConfig[],
+  patches: PatchOptions[],
+  warn: Warn,
+): boolean {
+  const result = routeJournalResultViaWasm(journal, data, patches, warn)
+  data.splice(0, data.length, ...result.data)
+  patches.splice(0, patches.length, ...result.patches)
+  return result.patched
 }
 
 export function seekViaWasm(

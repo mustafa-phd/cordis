@@ -28,11 +28,12 @@ import {
   members,
   merge,
 } from './journal.ts'
-import { applyPatches, embeddedList, PatchIndex, PatchOptions, routeJournal } from './patch.ts'
+import { applyPatches, embeddedList, PatchIndex, PatchOptions, PatchResult } from './patch.ts'
 import {
   createParsedYamlHandle,
   disposeParsedYamlHandle,
   reconcileViaWasm,
+  routeJournalResultViaWasm,
   seekExprWithHandle,
   seekWithHandle,
 } from './wasm-bridge.ts'
@@ -68,6 +69,13 @@ interface Snapshot {
   syntax?: Syntax
   /** Lazily created stateful WASM handle for seek / seekExpr. */
   yamlHandle?: ParsedYamlHandle
+}
+
+interface PrecomputedPatches {
+  snapshot: Snapshot
+  patches: PatchOptions[]
+  result: PatchResult
+  warnings: [string, any[]][]
 }
 
 // e.g. `at position 17 (line 2 column 16)`
@@ -494,7 +502,7 @@ export class Include implements SpecHost {
   async *[Service.init]() {
     const issues = this._checkPatches(this.config.patches ?? [])
     if (issues.length) throw new ConfigFileError('validate', this.filename, undefined, issues)
-    await this._readInitial()
+    const precomputed = await this._readInitial()
     // the file changed during the initial read
     if (this.dirtyRead) this._drain()
     const fiber = this.ctx[Context.components].use(Group, [], {
@@ -503,7 +511,7 @@ export class Include implements SpecHost {
     // the root group is disposed by `stop()`, after the pending changes are written
     this.ctx.fiber.leak(fiber.dispose)
     this._rootFiber = fiber
-    this._scheduleApply()
+    this._scheduleApply(undefined, precomputed)
     yield () => this.stop()
   }
 
@@ -955,13 +963,22 @@ export class Include implements SpecHost {
    * them in place of the accepted patches first, which keeps the accepted
    * input if they are rejected. Returns whether the root group is updated.
    */
-  private _scheduleApply(patches?: PatchOptions[]) {
+  private _scheduleApply(patches?: PatchOptions[], precomputed?: PrecomputedPatches) {
     if (this._disposed || !this.cache || !this._rootFiber) return false
     if (patches && this._logIssues(this._checkPatches(patches))) return false
     const input = patches ?? this._applied?.patches ?? this.config.patches ?? []
-    const { data, index } = applyPatches(this.cache.data, input, this.warn)
-    if (this._writing) applyJournal(data, this._writing, this.warn)
-    const tree = applyJournal(data, this.journal, this.warn)
+    let data: SpecConfig[]
+    let index: PatchIndex
+    if (precomputed && precomputed.snapshot === this.cache && precomputed.patches === input) {
+      for (const [format, args] of precomputed.warnings) {
+        this.warn(format, ...args)
+      }
+      ;({ data, index } = precomputed.result)
+    } else {
+      ;({ data, index } = applyPatches(this.cache.data, input, this.warn))
+    }
+    if (this._writing?.size) applyJournal(data, this._writing, this.warn)
+    const tree = this.journal.size ? applyJournal(data, this.journal, this.warn) : data
     if (patches && this._logIssues(this._checkTree(tree, index, 'patches', this.cache, input))) {
       return false
     }
@@ -1077,9 +1094,9 @@ export class Include implements SpecHost {
     return { filename: this.filename, line, column: col }
   }
 
-  private async _readInitial() {
+  private async _readInitial(): Promise<PrecomputedPatches | undefined> {
     try {
-      await this._read()
+      return await this._read()
     } catch (error) {
       // only a missing file falls back to `initial`
       const cause =
@@ -1087,7 +1104,7 @@ export class Include implements SpecHost {
       if (!isNotFound(cause)) throw error
       if (!this.config.initial) throw new Error(`config file not found: ${this.filename}`)
       await this._writeText(this.dump(structuredClone(this.config.initial)))
-      await this._read()
+      return await this._read()
     }
   }
 
@@ -1182,7 +1199,7 @@ export class Include implements SpecHost {
     const fail = (issues: ConfigIssue[]) =>
       new ConfigFileError('validate', this.filename, undefined, issues)
 
-    let index: PatchIndex
+    let precomputed: PrecomputedPatches
     try {
       // An empty, `null` or truncated file (routine mid-edit) parses to a non-array
       // value, so every non-array shape is rejected here as one "invalid file" signal.
@@ -1216,17 +1233,25 @@ export class Include implements SpecHost {
       }
       // step 2: the file under the accepted patches
       const patches = this._applied?.patches ?? this.config.patches ?? []
-      const applied = applyPatches(data, patches)
-      index = applied.index
-      const treeIssues = this._checkTree(applied.data, index, 'file', snapshot, patches)
+      const patchWarnings: [string, any[]][] = []
+      const applied = applyPatches(data, patches, (format, ...args) => {
+        patchWarnings.push([format, args])
+      })
+      const treeIssues = this._checkTree(applied.data, applied.index, 'file', snapshot, patches)
       if (treeIssues.length) throw fail(treeIssues)
+      precomputed = { snapshot, patches, result: applied, warnings: patchWarnings }
     } catch (error) {
       this._disposeSnapshot(snapshot)
       throw error
     }
 
     if (this.cache) {
-      const conflicts = reconcileViaWasm(this.journal, this.cache.data, data, index)
+      const conflicts = reconcileViaWasm(
+        this.journal,
+        this.cache.data,
+        data,
+        precomputed.result.index,
+      )
       for (const { id, reason } of conflicts) {
         this._reportFormattedError(
           'config conflict in %C: entry %C %s; file wins',
@@ -1239,9 +1264,10 @@ export class Include implements SpecHost {
 
     this._disposeSnapshot(this.cache)
     this.cache = snapshot
-    this._scheduleApply()
+    const applied = this._scheduleApply(undefined, precomputed)
     // the file changed while changes were pending: write the merge
     if (this.journal.size) this.dirtyWrite = true
+    return applied ? undefined : precomputed
   }
 
   private async _readText() {
@@ -1282,10 +1308,11 @@ export class Include implements SpecHost {
 
     // the file before this write, which routing starts from
     const before = this.cache.data
-    const data = structuredClone(before)
     const base = this._applied?.patches ?? this.config.patches ?? []
-    let patches = structuredClone(base)
-    const patched = routeJournal(batch, data, patches, this.warn)
+    const routed = routeJournalResultViaWasm(batch, before, base, this.warn)
+    const data = routed.data
+    let patches = routed.patches
+    const patched = routed.patched
     // the file data and the patches are accepted together, once the batch has reached both
     const accept = () => {
       this._writing = undefined
@@ -1299,10 +1326,9 @@ export class Include implements SpecHost {
       // the file that is not written, the batch is written once more.
       const accepted = this._applied?.patches ?? base
       if (accepted !== base) {
-        patches = structuredClone(accepted)
-        const rerouted = structuredClone(before)
-        routeJournal(batch, rerouted, patches, this.warn)
-        if (!deepEqual(rerouted, this.cache!.data)) {
+        const rerouted = routeJournalResultViaWasm(batch, before, accepted, this.warn)
+        patches = rerouted.patches
+        if (!deepEqual(rerouted.data, this.cache!.data)) {
           const later = this.journal
           this.journal = new Map(batch)
           for (const [id, record] of later) merge(this.journal, id, record)
