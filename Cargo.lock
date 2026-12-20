@@ -288,6 +288,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "cordis-cli-cordis"
+version = "0.1.0"
+dependencies = [
+ "cordis-cli",
+ "cordis-logger",
+ "futures-util",
+ "postcard",
+ "serde",
+ "tokio",
+]
+
+[[package]]
 name = "cordis-config-core"
 version = "0.1.0"
 dependencies = [
@@ -2806,6 +2818,7 @@ dependencies = [
  "libc",
  "mio",
  "pin-project-lite",
+ "signal-hook-registry",
  "socket2",
  "tokio-macros",
  "windows-sys 0.61.2",
