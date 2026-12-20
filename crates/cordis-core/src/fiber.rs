@@ -156,7 +156,29 @@ impl EffectEntry {
         }
     }
 
+    fn has_async_disposer(&self) -> bool {
+        if self.disposed.load(Ordering::SeqCst) {
+            return false;
+        }
+        if matches!(
+            self.disposer.lock().unwrap().as_ref(),
+            Some(DisposerFn::Async(_))
+        ) {
+            return true;
+        }
+        let children = self.children.lock().unwrap().clone();
+        children.iter().any(|child| child.has_async_disposer())
+    }
+
     fn dispose_sync_only(&self) -> Result<(), CoreError> {
+        if self.disposed.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        if self.has_async_disposer() {
+            return Err(CoreError::Fiber(FiberError::new(
+                FiberErrorCode::AsyncDisposalRequired,
+            )));
+        }
         if self.disposed.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
@@ -242,6 +264,11 @@ impl Disposable {
     }
 
     /// Reverts a synchronous effect immediately.
+    ///
+    /// Returns [`FiberErrorCode::AsyncDisposalRequired`] without mutating the
+    /// effect's disposed state if this effect or any undisposed child effect has
+    /// an asynchronous disposer, allowing a subsequent [`Disposable::dispose`]
+    /// call to perform full teardown.
     pub fn dispose_sync(&self) -> Result<(), CoreError> {
         self.entry.dispose_sync_only()
     }
@@ -1933,5 +1960,59 @@ impl Future for WaitTasks {
             data.task_waiters.push(cx.waker().clone());
             Poll::Pending
         }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use crate::component::Component;
+
+    #[tokio::test]
+    async fn child_fiber_handle_rejects_dispose_sync_and_recovers_with_dispose_await() {
+        let root = Context::new();
+        let cleaned = Arc::new(AtomicBool::new(false));
+        let cleaned_cb = Arc::clone(&cleaned);
+
+        let child = root
+            .use_component(
+                Component::new(move |_ctx| {
+                    let c = Arc::clone(&cleaned_cb);
+                    Ok(EffectOutput::sync(move || {
+                        c.store(true, Ordering::SeqCst);
+                        Ok(())
+                    }))
+                })
+                .with_name("child-plugin"),
+            )
+            .unwrap();
+        child.await_active().await.unwrap();
+
+        let parent_disposer = child
+            .inner
+            .data
+            .lock()
+            .unwrap()
+            .parent_disposer
+            .clone()
+            .expect("child fiber must have a parent_disposer");
+
+        let err = parent_disposer
+            .dispose_sync()
+            .expect_err("child fiber parent_disposer must reject dispose_sync");
+        match err {
+            CoreError::Fiber(fe) => assert_eq!(fe.code, FiberErrorCode::AsyncDisposalRequired),
+            other => panic!("expected Fiber(AsyncDisposalRequired), got {other:?}"),
+        }
+
+        // Child fiber remains active and undisposed after rejected dispose_sync.
+        assert_eq!(child.state(), FiberState::Active);
+        assert!(!cleaned.load(Ordering::SeqCst));
+        assert!(!parent_disposer.entry.disposed.load(Ordering::SeqCst));
+
+        // Subsequent async dispose runs full teardown.
+        parent_disposer.dispose().await.unwrap();
+        assert_eq!(child.state(), FiberState::Disposed);
+        assert!(cleaned.load(Ordering::SeqCst));
     }
 }

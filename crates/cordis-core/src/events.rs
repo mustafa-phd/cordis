@@ -486,25 +486,54 @@ impl EventEmitter {
         filter: Option<&dyn Fn(&Context) -> bool>,
         payload: &E::Payload,
     ) -> Result<(), AggregateError> {
+        let (_, result) = self.emit_filtered_with_count::<E>(source, filter, payload);
+        result
+    }
+
+    /// Dispatches a typed event synchronously and returns the number of active
+    /// listeners that handled the event alongside any [`AggregateError`].
+    pub(crate) fn emit_with_count<E: EventKey>(
+        &self,
+        payload: &E::Payload,
+    ) -> (usize, Result<(), AggregateError>) {
+        self.emit_filtered_with_count::<E>(None, None, payload)
+    }
+
+    /// Dispatches a typed event synchronously with optional filtering, returning
+    /// the number of active listeners that handled the event alongside any [`AggregateError`].
+    pub(crate) fn emit_filtered_with_count<E: EventKey>(
+        &self,
+        source: Option<&Context>,
+        filter: Option<&dyn Fn(&Context) -> bool>,
+        payload: &E::Payload,
+    ) -> (usize, Result<(), AggregateError>) {
         let hooks = self.inner.snapshot_hooks(E::NAME, source, filter);
+        let mut matched = 0usize;
         let mut errors = Vec::new();
         for hook in hooks {
             if hook.removed.load(Ordering::SeqCst) {
                 continue;
             }
             if let HookCallback::Sync(cb) = &hook.callback {
-                if let Err(err) = cb(payload) {
-                    if !is_once_skip(&err) {
-                        errors.push(err.to_string());
+                match cb(payload) {
+                    Ok(_) => {
+                        matched += 1;
+                    }
+                    Err(err) => {
+                        if !is_once_skip(&err) {
+                            matched += 1;
+                            errors.push(err.to_string());
+                        }
                     }
                 }
             }
         }
-        if errors.is_empty() {
+        let result = if errors.is_empty() {
             Ok(())
         } else {
             Err(AggregateError::new(E::NAME, errors))
-        }
+        };
+        (matched, result)
     }
 
     /// Dispatches a typed event asynchronously to all matching listeners concurrently.
