@@ -22,11 +22,13 @@ pub use component::{
     Component, ComponentExecutor, ComponentRegistry, ComponentRuntime, ConfigValidator, ErrorEvent,
     FiberErrorReport, FiberLifecycleEvent, Inject, ReplaceEvent, StatusChange, StatusEvent,
 };
-pub use context::{Context, ContextFilter, RealmId};
+pub use context::{
+    Context, ContextFilter, RealmId, DEFAULT_APPLY_TIMEOUT, DEFAULT_DISPOSE_TIMEOUT,
+};
 pub use diagnostics::{format_pending_details, PendingDiagnostic};
 pub use error::{
     AccessError, AccessErrorKind, AggregateError, CoreError, FiberError, FiberErrorCode,
-    UpdateSupersededError, ValidationError, ValidationIssue,
+    FiberTimeoutDetails, UpdateSupersededError, ValidationError, ValidationIssue,
 };
 pub use events::{
     AsyncCascadeMode, AsyncMode, CascadeMode, EventEmitter, EventKey, EventMode, EventOptions,
@@ -34,7 +36,7 @@ pub use events::{
 };
 pub use fiber::{
     AbortSignal, Disposable, DisposerFn, EffectMetadata, EffectOutput, Fiber, FiberConfigHook,
-    FiberOptions, FiberSnapshot, FiberState, FiberUpdateEvent, SleepFn,
+    FiberOptions, FiberSnapshot, FiberState, FiberUpdateEvent, SleepFn, TimeoutPolicy,
 };
 pub use reflect::{
     locate, CheckFn, Located, ServiceChangePayload, ServiceEvent, ServiceImpl, ServiceRegistry,

@@ -3,7 +3,7 @@ use crate::error::{AccessError, CoreError};
 use crate::events::{
     EventEmitter, EventEmitterInner, EventKey, EventOptions, SupportsSyncListener, SyncMode,
 };
-use crate::fiber::{Disposable, EffectOutput, Fiber, FiberOptions};
+use crate::fiber::{Disposable, EffectOutput, Fiber, FiberOptions, SleepFn};
 use crate::reflect::{ServiceRegistry, ServiceRegistryInner};
 use crate::scheduler::{FlushFuture, Scheduler, Spawner, TickFuture};
 use crate::scoped::Scoped;
@@ -15,6 +15,50 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+/// Default deadline for component activation (`apply`), matching Fastify `pluginTimeout`.
+pub const DEFAULT_APPLY_TIMEOUT: Duration = Duration::from_millis(10_000);
+
+/// Default deadline for fiber teardown (`dispose`).
+pub const DEFAULT_DISPOSE_TIMEOUT: Duration = Duration::from_millis(10_000);
+
+#[cfg(not(target_arch = "wasm32"))]
+fn default_sleep_fn() -> Option<SleepFn> {
+    Some(Arc::new(|duration: Duration| {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            if let Ok(sleep) = std::panic::catch_unwind(|| tokio::time::sleep(duration)) {
+                return Box::pin(sleep);
+            }
+        }
+        Box::pin(futures_util::future::pending())
+    }))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn default_sleep_fn() -> Option<SleepFn> {
+    None
+}
+
+fn normalize_timeout(timeout: Option<Duration>) -> Option<Duration> {
+    timeout.filter(|d| !d.is_zero())
+}
+
+pub(crate) struct TimeoutConfig {
+    pub(crate) apply_timeout: Option<Duration>,
+    pub(crate) dispose_timeout: Option<Duration>,
+    pub(crate) sleep: Option<SleepFn>,
+}
+
+impl Default for TimeoutConfig {
+    fn default() -> Self {
+        Self {
+            apply_timeout: Some(DEFAULT_APPLY_TIMEOUT),
+            dispose_timeout: Some(DEFAULT_DISPOSE_TIMEOUT),
+            sleep: default_sleep_fn(),
+        }
+    }
+}
 
 static NEXT_REALM_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -72,6 +116,7 @@ pub(crate) struct RootState {
     pub(crate) services: Arc<ServiceRegistryInner>,
     pub(crate) components: Arc<ComponentRegistryInner>,
     pub(crate) events: Arc<EventEmitterInner>,
+    pub(crate) timeouts: RwLock<TimeoutConfig>,
 }
 
 impl RootState {
@@ -89,6 +134,29 @@ impl RootState {
     pub(crate) fn get_root_realm(&self, name: &str) -> Option<RealmId> {
         let realms = self.root_realms.read().unwrap();
         realms.get(name).copied()
+    }
+
+    /// Resolves per-fiber timeout options against this root's defaults.
+    ///
+    /// - `None` inherits the root default.
+    /// - `Some(Duration::ZERO)` explicitly disables the timeout for this fiber.
+    /// - `Some(d)` with `d > 0` overrides the root default.
+    pub(crate) fn resolve_fiber_options(&self, mut options: FiberOptions) -> FiberOptions {
+        let cfg = self.timeouts.read().unwrap();
+        options.apply_timeout = match options.apply_timeout {
+            None => cfg.apply_timeout,
+            Some(d) if d.is_zero() => None,
+            Some(d) => Some(d),
+        };
+        options.dispose_timeout = match options.dispose_timeout {
+            None => cfg.dispose_timeout,
+            Some(d) if d.is_zero() => None,
+            Some(d) => Some(d),
+        };
+        if options.sleep.is_none() {
+            options.sleep = cfg.sleep.clone();
+        }
+        options
     }
 }
 
@@ -132,6 +200,7 @@ impl Context {
             services: Arc::new(ServiceRegistryInner::new()),
             components: Arc::new(ComponentRegistryInner::new()),
             events: Arc::new(EventEmitterInner::new("ctx")),
+            timeouts: RwLock::new(TimeoutConfig::default()),
         });
 
         let root_fiber = Fiber::new_root(Arc::clone(&root));
@@ -169,6 +238,45 @@ impl Context {
     /// Returns the activation generation of the owning fiber when this context was stamped.
     pub fn generation(&self) -> u64 {
         self.inner.generation
+    }
+
+    /// Returns the root default component activation (`apply`) timeout, or `None` if disabled.
+    pub fn apply_timeout(&self) -> Option<Duration> {
+        self.inner.root.timeouts.read().unwrap().apply_timeout
+    }
+
+    /// Sets the root default component activation (`apply`) timeout for newly spawned fibers.
+    /// Passing `None` or `Some(Duration::ZERO)` disables the default `apply` timeout.
+    pub fn set_apply_timeout(&self, timeout: Option<Duration>) {
+        self.inner.root.timeouts.write().unwrap().apply_timeout = normalize_timeout(timeout);
+    }
+
+    /// Returns the root default fiber teardown (`dispose`) timeout, or `None` if disabled.
+    pub fn dispose_timeout(&self) -> Option<Duration> {
+        self.inner.root.timeouts.read().unwrap().dispose_timeout
+    }
+
+    /// Sets the root default fiber teardown (`dispose`) timeout for newly spawned fibers.
+    /// Passing `None` or `Some(Duration::ZERO)` disables the default `dispose` timeout.
+    pub fn set_dispose_timeout(&self, timeout: Option<Duration>) {
+        self.inner.root.timeouts.write().unwrap().dispose_timeout = normalize_timeout(timeout);
+    }
+
+    /// Returns the root default [`SleepFn`] timer factory, if configured.
+    pub fn sleep(&self) -> Option<SleepFn> {
+        self.inner.root.timeouts.read().unwrap().sleep.clone()
+    }
+
+    /// Sets the root default [`SleepFn`] timer factory inherited by child fibers.
+    pub fn set_sleep(&self, sleep: Option<SleepFn>) {
+        self.inner.root.timeouts.write().unwrap().sleep = sleep;
+    }
+
+    /// Disables both default `apply` and `dispose` timeouts on this root context.
+    pub fn disable_timeouts(&self) {
+        let mut cfg = self.inner.root.timeouts.write().unwrap();
+        cfg.apply_timeout = None;
+        cfg.dispose_timeout = None;
     }
 
     /// Returns the [`ServiceRegistry`] bound to this context.
