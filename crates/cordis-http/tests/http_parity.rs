@@ -935,10 +935,101 @@ fn config_validation_and_postcard_round_trips() {
     };
     validate_http_config(&valid_cfg).unwrap();
 
-    // Invalid raw JSON configs
-    assert!(validate_raw_config_json(&serde_json::json!({"timeout": -1}), true).is_err());
-    assert!(validate_raw_config_json(&serde_json::json!({"timeout": "fast"}), true).is_err());
-    assert!(validate_raw_config_json(&serde_json::json!({"noProxy": [123]}), true).is_err());
+    // Invalid raw ConfigValue configs
+    use cordis_config_core::ConfigValue;
+    let err = validate_raw_config_json(
+        &ConfigValue::Object(vec![("timeout".into(), ConfigValue::Int(-1))]),
+        true,
+    )
+    .unwrap_err();
+    assert_eq!(err.field, "timeout");
+
+    let err = validate_raw_config_json(
+        &ConfigValue::Object(vec![("timeout".into(), ConfigValue::String("fast".into()))]),
+        true,
+    )
+    .unwrap_err();
+    assert_eq!(err.field, "timeout");
+
+    let err = validate_raw_config_json(
+        &ConfigValue::Object(vec![(
+            "noProxy".into(),
+            ConfigValue::Array(vec![ConfigValue::Int(123)]),
+        )]),
+        true,
+    )
+    .unwrap_err();
+    assert_eq!(err.field, "noProxy[0]");
+
+    let err = validate_raw_config_json(
+        &ConfigValue::Object(vec![(
+            "retry".into(),
+            ConfigValue::Object(vec![("backoffFactor".into(), ConfigValue::Float(0.5))]),
+        )]),
+        true,
+    )
+    .unwrap_err();
+    assert_eq!(err.field, "retry.backoffFactor");
+
+    let err = validate_raw_config_json(
+        &ConfigValue::Object(vec![(
+            "headers".into(),
+            ConfigValue::Object(vec![("x-count".into(), ConfigValue::Int(1))]),
+        )]),
+        true,
+    )
+    .unwrap_err();
+    assert_eq!(err.field, "headers.x-count");
+
+    // Valid raw ConfigValue config (and allow_base_url = false ignores baseUrl)
+    let raw_valid = ConfigValue::Object(vec![
+        (
+            "baseUrl".into(),
+            ConfigValue::String("https://api.example.com".into()),
+        ),
+        (
+            "headers".into(),
+            ConfigValue::Object(vec![("x-token".into(), ConfigValue::String("abc".into()))]),
+        ),
+        ("timeout".into(), ConfigValue::Int(3000)),
+        ("keepAlive".into(), ConfigValue::Bool(true)),
+        (
+            "noProxy".into(),
+            ConfigValue::Array(vec![ConfigValue::String("localhost".into())]),
+        ),
+        (
+            "retry".into(),
+            ConfigValue::Object(vec![
+                ("maxRetries".into(), ConfigValue::Int(2)),
+                ("delay".into(), ConfigValue::Int(100)),
+                ("maxDelay".into(), ConfigValue::Int(1000)),
+                ("backoffFactor".into(), ConfigValue::Float(2.0)),
+                (
+                    "methods".into(),
+                    ConfigValue::Array(vec![ConfigValue::String("GET".into())]),
+                ),
+                (
+                    "statusCodes".into(),
+                    ConfigValue::Array(vec![ConfigValue::Int(429), ConfigValue::Int(503)]),
+                ),
+            ]),
+        ),
+    ]);
+    let parsed_with_base = validate_raw_config_json(&raw_valid, true).unwrap();
+    assert_eq!(
+        parsed_with_base.base_url.as_deref(),
+        Some("https://api.example.com")
+    );
+    assert_eq!(parsed_with_base.timeout, Some(3000));
+    assert_eq!(
+        parsed_with_base
+            .retry
+            .as_ref()
+            .and_then(|r| r.backoff_factor),
+        Some(2.0)
+    );
+    let parsed_without_base = validate_raw_config_json(&raw_valid, false).unwrap();
+    assert_eq!(parsed_without_base.base_url, None);
 
     // Postcard binary round-trip: HttpConfig
     let cfg_bytes = to_postcard_bytes(&valid_cfg).unwrap();
