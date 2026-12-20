@@ -23,10 +23,28 @@ jobs:
       contents: write
       pull-requests: write
     steps:
+      # Requires an active GitHub ruleset on `main` enforcing `lint`, `build`, `test`, and `rust`
+      # with zero required approvals, plus repository auto-merge enabled. See `.github/RULESETS.md`.
       - name: Merge PR
         run: |
           set -euo pipefail
-          gh pr merge "$PR_URL" --merge --delete-branch || gh pr merge "$PR_URL" --auto --merge --delete-branch
+          if output=$(gh pr merge "$PR_URL" --auto --merge --delete-branch 2>&1); then
+            if [ -n "$output" ]; then
+              printf '%s\n' "$output"
+            fi
+          else
+            status=$?
+            if [ -n "$output" ]; then
+              printf '%s\n' "$output" >&2
+            fi
+            if printf '%s\n' "$output" | grep -qi 'clean status'; then
+              gh pr merge "$PR_URL" --merge --delete-branch
+            else
+              exit "$status"
+            fi
+          fi
         env:
           PR_URL: ${{ github.event.pull_request.html_url }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Optional GitHub App / bot token secret so merges trigger `push` workflows on `main`
+          # (including the Corepack cache save in `.github/workflows/build.yml`).
+          GH_TOKEN: ${{ secrets.AUTO_MERGE_TOKEN || secrets.GITHUB_TOKEN }}
