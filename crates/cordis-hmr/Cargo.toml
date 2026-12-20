@@ -1,0 +1,28 @@
+[package]
+name = "cordis-hmr"
+description = "Automatic WASM plugin hot reload for Cordis backed by cordis-fs and cordis-wasm-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = ["ntex"]
+ntex = ["dep:ntex"]
+
+[dependencies]
+cordis-core = { path = "../cordis-core" }
+cordis-fs = { path = "../cordis-fs" }
+cordis-wasm-host = { path = "../cordis-wasm-host", default-features = false }
+postcard = { workspace = true }
+serde = { workspace = true }
+url = "2.5"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+ntex = { workspace = true, features = ["tokio"], optional = true }
+tokio = { workspace = true, features = ["fs", "rt", "sync", "time"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+cordis-fs-local = { path = "../cordis-fs-local" }
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
+wat = "1"

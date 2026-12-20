@@ -470,6 +470,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "cordis-hmr"
+version = "0.1.0"
+dependencies = [
+ "cordis-core",
+ "cordis-fs",
+ "cordis-fs-local",
+ "cordis-wasm-host",
+ "ntex",
+ "postcard",
+ "serde",
+ "tokio",
+ "url",
+ "wat",
+]
+
+[[package]]
 name = "cordis-http"
 version = "0.1.0"
 dependencies = [
@@ -511,10 +527,13 @@ dependencies = [
  "cordis-fs",
  "cordis-fs-memory",
  "cordis-group",
+ "cordis-wasm-host",
  "futures-util",
+ "postcard",
  "serde",
  "tokio",
  "url",
+ "wat",
 ]
 
 [[package]]
