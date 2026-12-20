@@ -2,7 +2,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use cordis_fs::{
-    create_filter, FilterPredicate, FsError, FsErrorCode, FsResult, WatchDisposer, Watcher,
+    create_filter, FilterPredicate, FsError, FsErrorCode, FsResult, WatchDisposer, WatchFilter,
+    Watcher,
 };
 use notify::{
     Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher as NotifyWatcher,
@@ -59,6 +60,33 @@ fn relative_posix(root: &Path, path: &Path) -> Option<String> {
     }
 }
 
+enum CompiledFilter {
+    Patterns(FilterPredicate),
+    Predicate(FilterPredicate),
+}
+
+fn compile_filter(filter: &WatchFilter) -> FsResult<CompiledFilter> {
+    let pred = create_filter(filter)?;
+    Ok(match filter {
+        WatchFilter::Patterns(_) => CompiledFilter::Patterns(pred),
+        WatchFilter::Predicate(_) => CompiledFilter::Predicate(pred),
+    })
+}
+
+fn passes_filter(filter: &CompiledFilter, rel: &str, is_dir: bool) -> bool {
+    match filter {
+        CompiledFilter::Patterns(pred) => pred(rel, is_dir),
+        CompiledFilter::Predicate(pred) => {
+            for (pos, _) in rel.match_indices('/') {
+                if !pred(&rel[..pos], true) {
+                    return false;
+                }
+            }
+            pred(rel, is_dir)
+        }
+    }
+}
+
 /// Start watching `filename` via `notify` and forward matching events to `watcher`.
 ///
 /// Mirrors `packages/fs/node/src/watcher.ts:L8-L39`:
@@ -67,8 +95,8 @@ fn relative_posix(root: &Path, path: &Path) -> Option<String> {
 /// - Excludes special entries (such as FIFOs) that are neither file, directory, nor symlink.
 /// - Applies `watcher.options().filter` to paths relative to a watched directory.
 pub fn watch_path(watcher: Arc<Watcher>, filename: PathBuf) -> FsResult<WatchDisposer> {
-    let keep: Option<FilterPredicate> = match watcher.options().filter.as_ref() {
-        Some(filter) => Some(create_filter(filter)?),
+    let keep: Option<CompiledFilter> = match watcher.options().filter.as_ref() {
+        Some(filter) => Some(compile_filter(filter)?),
         None => None,
     };
 
@@ -113,25 +141,14 @@ pub fn watch_path(watcher: Arc<Watcher>, filename: PathBuf) -> FsResult<WatchDis
                         if path != target_cb {
                             continue;
                         }
-                    } else if let Some(ref pred) = keep {
+                    } else if let Some(ref filter) = keep {
                         let Some(rel) = relative_posix(&root_cb, &path) else {
                             continue;
                         };
                         let is_dir = std::fs::metadata(&path)
                             .map(|m| m.is_dir())
                             .unwrap_or(false);
-                        // Check ancestors as well as the entry itself.
-                        let mut kept = true;
-                        let segments: Vec<&str> = rel.split('/').collect();
-                        for end in 1..=segments.len() {
-                            let prefix = segments[..end].join("/");
-                            let seg_is_dir = end < segments.len() || is_dir;
-                            if !pred(&prefix, seg_is_dir) {
-                                kept = false;
-                                break;
-                            }
-                        }
-                        if !kept {
+                        if !passes_filter(filter, &rel, is_dir) {
                             continue;
                         }
                     }
@@ -253,5 +270,29 @@ mod tests {
         assert_eq!(err.url(), Some(&url));
         assert!(err.cause().is_some());
         assert!(err.to_string().contains(url.as_str()));
+    }
+
+    #[test]
+    fn passes_filter_handles_trailing_negated_patterns_and_custom_predicates() {
+        let patterns = compile_filter(&WatchFilter::Patterns(vec![
+            "**".to_owned(),
+            "!node_modules".to_owned(),
+        ]))
+        .unwrap();
+        assert!(!passes_filter(&patterns, "node_modules", true));
+        assert!(!passes_filter(
+            &patterns,
+            "node_modules/pkg/index.js",
+            false
+        ));
+        assert!(passes_filter(&patterns, "src/index.ts", false));
+
+        let predicate = compile_filter(&WatchFilter::Predicate(Arc::new(|rel, is_dir| {
+            !(is_dir && rel == "ignored")
+        })))
+        .unwrap();
+        assert!(!passes_filter(&predicate, "ignored", true));
+        assert!(!passes_filter(&predicate, "ignored/nested/file.txt", false));
+        assert!(passes_filter(&predicate, "kept/nested/file.txt", false));
     }
 }

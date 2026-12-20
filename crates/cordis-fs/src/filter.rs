@@ -111,9 +111,26 @@ fn unescape_glob(segment: &str) -> String {
     out
 }
 
+fn static_literal(segment: &str) -> Option<String> {
+    let mut out = String::with_capacity(segment.len());
+    let mut chars = segment.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                let next = chars.next()?;
+                out.push(next);
+            }
+            '*' | '?' | '[' => return None,
+            _ => out.push(c),
+        }
+    }
+    Some(out)
+}
+
 #[derive(Clone)]
 enum GlobSegment {
     Globstar,
+    Literal(String),
     Pattern(String),
 }
 
@@ -131,16 +148,18 @@ impl GlobPattern {
                 segments: Vec::new(),
             };
         }
-        let segments = pattern
-            .split('/')
-            .map(|seg| {
-                if seg == "**" {
-                    GlobSegment::Globstar
-                } else {
-                    GlobSegment::Pattern(seg.to_owned())
+        let mut segments = Vec::new();
+        for seg in pattern.split('/') {
+            if seg == "**" {
+                if !matches!(segments.last(), Some(GlobSegment::Globstar)) {
+                    segments.push(GlobSegment::Globstar);
                 }
-            })
-            .collect();
+            } else if let Some(lit) = static_literal(seg) {
+                segments.push(GlobSegment::Literal(lit));
+            } else {
+                segments.push(GlobSegment::Pattern(seg.to_owned()));
+            }
+        }
         Self {
             match_all: false,
             segments,
@@ -151,133 +170,188 @@ impl GlobPattern {
         if self.match_all {
             return true;
         }
-        let parts: Vec<&str> = path.split('/').collect();
-        match_segments(&self.segments, &parts)
+        match_segments(&self.segments, path)
     }
 }
 
-fn match_segments(pat: &[GlobSegment], path: &[&str]) -> bool {
-    if pat.is_empty() {
-        return path.is_empty();
+#[inline]
+fn next_segment(path: &str, pos: usize) -> (&str, Option<usize>) {
+    match path[pos..].find('/') {
+        Some(rel_slash) => (&path[pos..pos + rel_slash], Some(pos + rel_slash + 1)),
+        None => (&path[pos..], None),
     }
-    match &pat[0] {
-        GlobSegment::Globstar => {
-            // `**` matches zero or more path segments.
-            if match_segments(&pat[1..], path) {
-                return true;
+}
+
+fn match_segments(pat: &[GlobSegment], path: &str) -> bool {
+    let mut pi = 0;
+    let mut pos: Option<usize> = Some(0);
+    let mut star_pi: Option<usize> = None;
+    let mut star_pos: Option<usize> = None;
+
+    while let Some(cur_pos) = pos {
+        if pi < pat.len() {
+            match &pat[pi] {
+                GlobSegment::Globstar => {
+                    while pi < pat.len() && matches!(pat[pi], GlobSegment::Globstar) {
+                        pi += 1;
+                    }
+                    if pi == pat.len() {
+                        return true;
+                    }
+                    star_pi = Some(pi);
+                    star_pos = Some(cur_pos);
+                    continue;
+                }
+                GlobSegment::Literal(lit) => {
+                    let (seg, next_pos) = next_segment(path, cur_pos);
+                    if lit == seg {
+                        pi += 1;
+                        pos = next_pos;
+                        continue;
+                    }
+                }
+                GlobSegment::Pattern(seg_pat) => {
+                    let (seg, next_pos) = next_segment(path, cur_pos);
+                    if match_segment(seg_pat, seg) {
+                        pi += 1;
+                        pos = next_pos;
+                        continue;
+                    }
+                }
             }
-            if !path.is_empty() {
-                return match_segments(pat, &path[1..]);
-            }
-            false
         }
-        GlobSegment::Pattern(seg_pat) => {
-            if path.is_empty() {
-                return false;
-            }
-            match_segment(seg_pat, path[0]) && match_segments(&pat[1..], &path[1..])
+
+        if let (Some(sp), Some(spos)) = (star_pi, star_pos) {
+            let (_, next_star_pos) = next_segment(path, spos);
+            star_pos = next_star_pos;
+            pos = next_star_pos;
+            pi = sp;
+        } else {
+            return false;
         }
     }
+
+    while pi < pat.len() && matches!(pat[pi], GlobSegment::Globstar) {
+        pi += 1;
+    }
+    pi == pat.len()
 }
 
 fn match_segment(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
-    match_chars(&p, &t)
-}
-
-fn match_chars(p: &[char], t: &[char]) -> bool {
+    let p_bytes = pattern.as_bytes();
     let mut pi = 0;
     let mut ti = 0;
-    while pi < p.len() {
-        match p[pi] {
-            '*' => {
-                while pi < p.len() && p[pi] == '*' {
-                    pi += 1;
-                }
-                if pi == p.len() {
-                    return true;
-                }
-                for next_ti in ti..=t.len() {
-                    if match_chars(&p[pi..], &t[next_ti..]) {
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0;
+
+    while ti < text.len() {
+        if pi < pattern.len() {
+            let pc = pattern[pi..].chars().next().expect("valid utf-8 boundary");
+            match pc {
+                '*' => {
+                    while pi < pattern.len() && p_bytes[pi] == b'*' {
+                        pi += 1;
+                    }
+                    if pi == pattern.len() {
                         return true;
                     }
+                    star_pi = Some(pi);
+                    star_ti = ti;
+                    continue;
                 }
-                return false;
-            }
-            '?' => {
-                if ti >= t.len() {
-                    return false;
-                }
-                pi += 1;
-                ti += 1;
-            }
-            '\\' => {
-                pi += 1;
-                if pi >= p.len() || ti >= t.len() || p[pi] != t[ti] {
-                    return false;
-                }
-                pi += 1;
-                ti += 1;
-            }
-            '[' => {
-                if ti >= t.len() {
-                    return false;
-                }
-                if let Some((matched, next_pi)) = match_bracket(&p[pi + 1..], t[ti]) {
-                    if !matched {
-                        return false;
-                    }
-                    pi = pi + 1 + next_pi;
-                    ti += 1;
-                } else {
-                    if p[pi] != t[ti] {
-                        return false;
-                    }
+                '?' => {
+                    let tc = text[ti..].chars().next().expect("valid utf-8 boundary");
                     pi += 1;
-                    ti += 1;
+                    ti += tc.len_utf8();
+                    continue;
                 }
-            }
-            ch => {
-                if ti >= t.len() || ch != t[ti] {
-                    return false;
+                '\\' => {
+                    let next_pi = pi + 1;
+                    if let Some(esc) = pattern[next_pi..].chars().next() {
+                        let tc = text[ti..].chars().next().expect("valid utf-8 boundary");
+                        if esc == tc {
+                            pi = next_pi + esc.len_utf8();
+                            ti += tc.len_utf8();
+                            continue;
+                        }
+                    }
                 }
-                pi += 1;
-                ti += 1;
+                '[' => {
+                    let tc = text[ti..].chars().next().expect("valid utf-8 boundary");
+                    match match_bracket(&pattern[pi + 1..], tc) {
+                        Some((true, consumed)) => {
+                            pi = pi + 1 + consumed;
+                            ti += tc.len_utf8();
+                            continue;
+                        }
+                        Some((false, _)) => {}
+                        None => {
+                            if tc == '[' {
+                                pi += 1;
+                                ti += 1;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    let tc = text[ti..].chars().next().expect("valid utf-8 boundary");
+                    if pc == tc {
+                        pi += pc.len_utf8();
+                        ti += tc.len_utf8();
+                        continue;
+                    }
+                }
             }
         }
+
+        if let Some(sp) = star_pi {
+            let tc = text[star_ti..]
+                .chars()
+                .next()
+                .expect("valid utf-8 boundary");
+            star_ti += tc.len_utf8();
+            ti = star_ti;
+            pi = sp;
+        } else {
+            return false;
+        }
     }
-    ti == t.len()
+
+    while pi < pattern.len() && p_bytes[pi] == b'*' {
+        pi += 1;
+    }
+    pi == pattern.len()
 }
 
-fn match_bracket(p: &[char], ch: char) -> Option<(bool, usize)> {
-    if p.is_empty() {
-        return None;
-    }
-    let mut i = 0;
-    let negated = matches!(p[0], '!' | '^');
+fn match_bracket(p: &str, ch: char) -> Option<(bool, usize)> {
+    let mut chars = p.char_indices().peekable();
+    let (_, first) = *chars.peek()?;
+    let negated = matches!(first, '!' | '^');
     if negated {
-        i += 1;
+        chars.next();
     }
     let mut matched = false;
-    let start = i;
-    while i < p.len() {
-        if p[i] == ']' && i > start {
+    let mut has_item = false;
+    while let Some((idx, c)) = chars.next() {
+        if c == ']' && has_item {
             let result = if negated { !matched } else { matched };
-            return Some((result, i + 1));
+            return Some((result, idx + 1));
         }
-        let c = p[i];
-        if i + 2 < p.len() && p[i + 1] == '-' && p[i + 2] != ']' {
-            let end = p[i + 2];
-            if c <= ch && ch <= end {
-                matched = true;
+        has_item = true;
+        let mut lookahead = chars.clone();
+        if let (Some((_, '-')), Some((_, end))) = (lookahead.next(), lookahead.next()) {
+            if end != ']' {
+                if c <= ch && ch <= end {
+                    matched = true;
+                }
+                chars.next();
+                chars.next();
+                continue;
             }
-            i += 3;
-        } else {
-            if c == ch {
-                matched = true;
-            }
-            i += 1;
+        }
+        if c == ch {
+            matched = true;
         }
     }
     None
@@ -287,7 +361,6 @@ struct Rule {
     negated: bool,
     pattern: GlobPattern,
     base: String,
-    upward: bool,
 }
 
 /// Convert a [`WatchFilter`] into a predicate on paths relative to the watched directory.
@@ -315,24 +388,12 @@ pub fn create_filter(filter: &WatchFilter) -> FsResult<FilterPredicate> {
                     negated,
                     pattern: GlobPattern::compile(&pattern),
                     base,
-                    upward: true,
                 });
-            }
-            for rule in rules.iter_mut().rev() {
-                if !rule.negated {
-                    break;
-                }
-                rule.upward = false;
             }
             Ok(Arc::new(move |path: &str, is_directory: bool| {
                 let mut matched_index: Option<usize> = None;
                 for (idx, rule) in rules.iter().enumerate().rev() {
-                    let hit = if rule.upward {
-                        matches_upward(&rule.pattern, path)
-                    } else {
-                        rule.pattern.matches(path)
-                    };
-                    if hit {
+                    if matches_upward(&rule.pattern, path) {
                         matched_index = Some(idx);
                         break;
                     }
@@ -349,5 +410,142 @@ pub fn create_filter(filter: &WatchFilter) -> FsResult<FilterPredicate> {
                         .any(|r| !r.negated && (contains(&r.base, path) || contains(path, &r.base)))
             }))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use super::*;
+
+    #[test]
+    fn posix_glob_semantics_and_utf8() {
+        // Basic wildcards
+        assert!(GlobPattern::compile("*.ts").matches("index.ts"));
+        assert!(!GlobPattern::compile("*.ts").matches("index.js"));
+        assert!(GlobPattern::compile("a?c").matches("abc"));
+        assert!(!GlobPattern::compile("a?c").matches("ac"));
+        assert!(GlobPattern::compile("***").matches(""));
+        assert!(GlobPattern::compile(".").matches("any/nested/path.txt"));
+
+        // Globstar zero, one, and many segments
+        let gs = GlobPattern::compile("src/**/index.ts");
+        assert!(gs.matches("src/index.ts"));
+        assert!(gs.matches("src/a/index.ts"));
+        assert!(gs.matches("src/a/b/c/index.ts"));
+        assert!(!gs.matches("lib/a/index.ts"));
+
+        // Consecutive and trailing globstars
+        assert!(GlobPattern::compile("a/**/**/b").matches("a/b"));
+        assert!(GlobPattern::compile("a/**/**/b").matches("a/x/y/b"));
+        assert!(GlobPattern::compile("a/**").matches("a"));
+        assert!(GlobPattern::compile("a/**").matches("a/b/c"));
+
+        // Backslash escapes and dangling backslash
+        assert!(GlobPattern::compile(r"a\*b").matches("a*b"));
+        assert!(!GlobPattern::compile(r"a\*b").matches("axxxb"));
+        assert!(GlobPattern::compile(r"*\?").matches("foo?"));
+        assert!(!GlobPattern::compile(r"*\?").matches("foox"));
+        assert!(GlobPattern::compile(r"a\\b").matches(r"a\b"));
+        assert!(!GlobPattern::compile(r"a\").matches("a"));
+        assert!(!GlobPattern::compile(r"*\").matches("a"));
+
+        // Bracket ranges, negated brackets, literal ], trailing -, unclosed [
+        assert!(GlobPattern::compile("[a-z].txt").matches("m.txt"));
+        assert!(!GlobPattern::compile("[a-z].txt").matches("M.txt"));
+        assert!(GlobPattern::compile("[!a-z].txt").matches("M.txt"));
+        assert!(!GlobPattern::compile("[!a-z].txt").matches("m.txt"));
+        assert!(GlobPattern::compile("[^0-9].txt").matches("x.txt"));
+        assert!(!GlobPattern::compile("[^0-9].txt").matches("5.txt"));
+        assert!(GlobPattern::compile("[]a].txt").matches("].txt"));
+        assert!(GlobPattern::compile("[]a].txt").matches("a.txt"));
+        assert!(GlobPattern::compile("[!]].txt").matches("a.txt"));
+        assert!(!GlobPattern::compile("[!]].txt").matches("].txt"));
+        assert!(GlobPattern::compile("[a-].txt").matches("-.txt"));
+        assert!(GlobPattern::compile("[a-].txt").matches("a.txt"));
+        assert!(GlobPattern::compile("[abc").matches("[abc"));
+        assert!(!GlobPattern::compile("[abc").matches("a"));
+        assert!(GlobPattern::compile("[").matches("["));
+        assert!(GlobPattern::compile("[]").matches("[]"));
+
+        // Multi-byte UTF-8
+        assert!(GlobPattern::compile("café/?/*.rs").matches("café/🦀/main.rs"));
+        assert!(GlobPattern::compile("[α-ω]*").matches("βeta"));
+        assert!(!GlobPattern::compile("[!α-ω]*").matches("βeta"));
+    }
+
+    #[test]
+    fn trailing_negated_rules_exclude_descendants_in_single_pass() {
+        let filter = WatchFilter::Patterns(vec!["**".to_owned(), "!node_modules".to_owned()]);
+        let pred = create_filter(&filter).unwrap();
+        assert!(!pred("node_modules", true));
+        assert!(!pred("node_modules/pkg", true));
+        assert!(!pred("node_modules/pkg/index.js", false));
+        assert!(pred("src", true));
+        assert!(pred("src/index.ts", false));
+    }
+
+    #[test]
+    fn adversarial_wildcard_and_globstar_patterns_are_fast() {
+        let char_pat = GlobPattern::compile("*a*a*a*a*a*a*b");
+        let long_a = "a".repeat(32);
+        let long_ab = format!("{}b", "a".repeat(31));
+
+        let t0 = Instant::now();
+        assert!(!char_pat.matches(&long_a));
+        let char_elapsed = t0.elapsed();
+        assert!(char_pat.matches(&long_ab));
+
+        let seg_pat = GlobPattern::compile("**/a/**/a/**/a/**/a/**/b");
+        let deep_a = vec!["a"; 24].join("/");
+        let deep_ab = format!("{deep_a}/b");
+
+        let t1 = Instant::now();
+        assert!(!seg_pat.matches(&deep_a));
+        let seg_elapsed = t1.elapsed();
+        assert!(seg_pat.matches(&deep_ab));
+
+        #[cfg(not(debug_assertions))]
+        {
+            assert!(
+                char_elapsed.as_micros() < 1_000,
+                "expected *a*a*a*a*a*a*b on 32-char input < 1ms, took {char_elapsed:?}"
+            );
+            assert!(
+                seg_elapsed.as_micros() < 1_000,
+                "expected **/a/**/a/**/a/**/a/**/b at depth 24 < 1ms, took {seg_elapsed:?}"
+            );
+        }
+        #[cfg(debug_assertions)]
+        {
+            let _ = (char_elapsed, seg_elapsed);
+        }
+    }
+
+    #[test]
+    fn fifty_one_rules_depth_20_is_fast() {
+        let mut patterns = vec!["**".to_owned()];
+        for i in 0..50 {
+            patterns.push(format!("!ignored_{i:02}/**/*.tmp"));
+        }
+        let pred = create_filter(&WatchFilter::Patterns(patterns)).unwrap();
+        let deep_path = (0..20)
+            .map(|i| format!("dir_{i:02}"))
+            .collect::<Vec<_>>()
+            .join("/")
+            + "/index.ts";
+
+        let t0 = Instant::now();
+        assert!(pred(&deep_path, false));
+        let elapsed = t0.elapsed();
+
+        #[cfg(not(debug_assertions))]
+        assert!(
+            elapsed.as_micros() < 500,
+            "expected 51 rules at depth 20 < 0.50ms, took {elapsed:?}"
+        );
+        #[cfg(debug_assertions)]
+        let _ = elapsed;
     }
 }
