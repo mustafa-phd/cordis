@@ -3,7 +3,7 @@ import type {} from '@cordisjs/logger'
 import type {} from '@cordisjs/fs'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path'
-import { handleError } from './error.ts'
+import { handleError, reportWarn } from './error.ts'
 import {
   activate,
   canonical,
@@ -198,12 +198,18 @@ class Hmr extends Service {
         'loader internals are unavailable; run under `cordis run` (default supervised mode) or pass `--expose-internals` to Node.js',
       )
     }
+    const baseUrl = ctx.std.fs.baseUrl
+    if (!baseUrl || baseUrl.protocol !== 'file:') {
+      throw new TypeError(
+        `HMR requires a local file: filesystem baseUrl${baseUrl ? `, received ${baseUrl.href}` : ''}`,
+      )
+    }
+
     this._loader = loader
     this._modules = new ModuleCaches(loader)
     ctx.effect(() => activate())
 
-    // Node.js has a working directory, so `baseUrl` is set
-    this.baseDir = fileURLToPath(ctx.std.fs.baseUrl!)
+    this.baseDir = fileURLToPath(baseUrl)
 
     this._watch(ctx)
   }
@@ -286,23 +292,21 @@ class Hmr extends Service {
                 )
               return
             }
-            this.ctx
-              .get('std:logger')
-              ?.warn(
-                [
-                  'skipped changes require a manual restart because no supervisor is active (run with `cordis run` without `--in-process` or enable daemon mode for automatic restarts):',
-                  ...formatSkipped(skipped),
-                ].join('\n'),
-              )
+            reportWarn(
+              this.ctx,
+              [
+                'skipped changes require a manual restart because no supervisor is active (run with `cordis run` without `--in-process` or enable daemon mode for automatic restarts):',
+                ...formatSkipped(skipped),
+              ].join('\n'),
+            )
           } else {
-            this.ctx
-              .get('std:logger')
-              ?.warn(
-                [
-                  'skipped changes require a manual restart (set `watch.restartOnSkip: true` under a supervisor to restart automatically):',
-                  ...formatSkipped(skipped),
-                ].join('\n'),
-              )
+            reportWarn(
+              this.ctx,
+              [
+                'skipped changes require a manual restart (set `watch.restartOnSkip: true` under a supervisor to restart automatically):',
+                ...formatSkipped(skipped),
+              ].join('\n'),
+            )
           }
         }
         // An aborted unit has been logged by the transaction itself. The next
@@ -313,7 +317,7 @@ class Hmr extends Service {
           if (paths.some((path) => covers(file, path))) retained.add(file)
         }
       } catch (error) {
-        this.ctx.get('std:logger')?.warn(error)
+        reportWarn(this.ctx, error)
         for (const path of batch) retained.add(path)
       }
     }
@@ -891,8 +895,8 @@ class Hmr extends Service {
         this.ctx.get('std:logger')?.info('reload component at %C', path)
         fibers.push(...replaced)
       } catch (error) {
-        this.ctx.get('std:logger')?.warn('failed to reload component at %C', path)
-        this.ctx.get('std:logger')?.warn(error)
+        reportWarn(this.ctx, 'failed to reload component at %C', path)
+        reportWarn(this.ctx, error)
       }
     }
 

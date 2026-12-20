@@ -156,6 +156,22 @@ describe('Hmr with fs', () => {
       const basePath = resolve(testDir, 'base with spaces # %')
       expect(await create(pathToFileURL(basePath).href)).to.equal(basePath)
     })
+
+    it('throws TypeError when std:fs baseUrl is missing', async () => {
+      ctx = new Context()
+      ctx.provide('std:fs', { baseUrl: undefined } as any)
+      fiber = ctx.use(Hmr, {} as Hmr.Config)
+      await expect(fiber).rejects.toThrow(TypeError)
+      await expect(fiber).rejects.toThrow(/file:/i)
+    })
+
+    it('throws TypeError when std:fs baseUrl uses a non-file: protocol', async () => {
+      ctx = new Context()
+      await ctx.use(Fs, { baseUrl: 'memory:///app/' })
+      fiber = ctx.use(Hmr, {} as Hmr.Config)
+      await expect(fiber).rejects.toThrow(TypeError)
+      await expect(fiber).rejects.toThrow(/file:/i)
+    })
   })
 
   it('watches `files` in the directory of `ctx.std.fs.baseUrl`', async () => {
@@ -637,6 +653,46 @@ export const apply = ctx => ctx.on('hmr-watch/shadow', () => value)
         { urls: [pathToFileURL(filePath).href], reason: Hmr.SkipReason.AmbiguousImport },
         { urls: [pathToFileURL(filePath).href], reason: Hmr.SkipReason.AmbiguousExport },
       ])
+    })
+
+    it('falls back to console.warn for manual-restart warnings and flush errors when std:logger is absent', async () => {
+      // oxlint-disable-next-line no-console
+      const consoleWarn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+      try {
+        ctx = new Context()
+        await ctx.use(FakeFs, { baseUrl: new URL('.', import.meta.url).href })
+        hmr = ctx.use(Hmr, {
+          watch: { enabled: true, debounce: 50, files: ['__watch__/**'] },
+        } as Hmr.Config)
+        await hmr
+
+        const filePath = resolve(fixtureDir, 'no-logger-skip.ts')
+        writeFileSync(filePath, 'export const x = 1\n')
+        reconcile.mockResolvedValueOnce({
+          settled: [],
+          aborted: [],
+          skipped: [{ urls: [pathToFileURL(filePath).href], reason: Hmr.SkipReason.HostModule }],
+        })
+
+        const first = nextReload()
+        change(filePath)
+        await first
+
+        await vi.waitFor(() => expect(consoleWarn).toHaveBeenCalledTimes(1))
+        expect(consoleWarn.mock.calls[0][0]).toBe('[cordis:hmr]')
+        expect(String(consoleWarn.mock.calls[0][1])).toContain('no-logger-skip.ts')
+
+        const boom = new Error('flush failed')
+        reconcile.mockRejectedValueOnce(boom)
+        const second = nextReload()
+        change(filePath)
+        await second.catch(() => {})
+
+        await vi.waitFor(() => expect(consoleWarn).toHaveBeenCalledTimes(2))
+        expect(consoleWarn).toHaveBeenNthCalledWith(2, '[cordis:hmr]', boom)
+      } finally {
+        consoleWarn.mockRestore()
+      }
     })
   })
 })
