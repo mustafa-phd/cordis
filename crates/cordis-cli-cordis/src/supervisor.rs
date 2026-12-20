@@ -10,11 +10,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::StreamExt;
 use tokio::net::{UnixListener, UnixStream};
-use tokio::process::Command;
+use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
 use tokio::time::{Instant, Sleep};
 
-use crate::config::{SignalKind, WorkerConfig};
+use crate::config::{DaemonConfig, SignalKind, WorkerConfig};
 use crate::ipc::async_io::{into_message_stream, write_frame};
 use crate::ipc::{
     ConfigBootstrap, ExitPayload, IpcError, IpcMessage, SharedState, DEFAULT_MAX_FRAME_SIZE,
@@ -83,6 +83,97 @@ pub struct SupervisorOutcome {
 
 const SOCKET_FILENAME: &str = "ipc.sock";
 const MAX_SOCKET_DIR_ATTEMPTS: usize = 32;
+const POST_EXIT_IPC_DRAIN_TIMEOUT: Duration = Duration::from_millis(50);
+
+struct MonitorIpcState {
+    ipc_open: bool,
+    started: bool,
+    started_at: Option<Instant>,
+    exiting: bool,
+    active_heartbeat_timeout_ms: Option<u64>,
+    heartbeat_sleep: Option<Pin<Box<Sleep>>>,
+    shutdown_sleep: Option<Pin<Box<Sleep>>>,
+}
+
+impl MonitorIpcState {
+    fn new() -> Self {
+        Self {
+            ipc_open: true,
+            started: false,
+            started_at: None,
+            exiting: false,
+            active_heartbeat_timeout_ms: None,
+            heartbeat_sleep: None,
+            shutdown_sleep: None,
+        }
+    }
+
+    fn handle_message(
+        &mut self,
+        maybe_msg: Option<Result<IpcMessage, IpcError>>,
+        daemon: &DaemonConfig,
+        shared: &mut SharedState,
+        mut child: Option<&mut Child>,
+        logger: &cordis_logger::Logger,
+    ) {
+        match maybe_msg {
+            Some(Ok(IpcMessage::Start(start_payload))) => {
+                self.started = true;
+                self.started_at.get_or_insert_with(Instant::now);
+                if child.is_some() && daemon.enabled {
+                    let timeout_ms = daemon
+                        .heartbeat_timeout_ms
+                        .or(start_payload.daemon.heartbeat_timeout_ms)
+                        .filter(|&ms| ms > 0);
+                    self.active_heartbeat_timeout_ms = timeout_ms;
+                    self.heartbeat_sleep = timeout_ms
+                        .map(|ms| Box::pin(tokio::time::sleep(Duration::from_millis(ms))));
+                }
+            }
+            Some(Ok(IpcMessage::Shared(next_shared))) => {
+                *shared = next_shared;
+            }
+            Some(Ok(IpcMessage::Heartbeat(_))) => {
+                if child.is_some() {
+                    if let (Some(ms), Some(sleep)) = (
+                        self.active_heartbeat_timeout_ms,
+                        self.heartbeat_sleep.as_mut(),
+                    ) {
+                        sleep
+                            .as_mut()
+                            .reset(Instant::now() + Duration::from_millis(ms));
+                    }
+                }
+            }
+            Some(Ok(IpcMessage::Exit(_))) => {
+                let already_exiting = self.exiting;
+                self.exiting = true;
+                self.heartbeat_sleep = None;
+                if !already_exiting {
+                    if let Some(child) = child.as_mut() {
+                        if daemon.exit_timeout_ms == 0 {
+                            let _ = child.start_kill();
+                        } else {
+                            self.shutdown_sleep = Some(Box::pin(tokio::time::sleep(
+                                Duration::from_millis(daemon.exit_timeout_ms),
+                            )));
+                        }
+                    }
+                }
+            }
+            Some(Ok(IpcMessage::ConfigBootstrap(_))) => {
+                // Unexpected from worker; ignore safely.
+            }
+            Some(Err(err)) => {
+                logger.warn(vec![format!("daemon: IPC error: {err}").into()]);
+                self.ipc_open = false;
+            }
+            None => {
+                self.ipc_open = false;
+            }
+        }
+    }
+}
 
 /// RAII guard that removes the temporary Unix domain socket file and its private directory on drop.
 struct SocketGuard {
@@ -420,91 +511,40 @@ impl Supervisor {
         }
 
         let mut ipc_stream = Box::pin(into_message_stream(reader, self.max_frame_size));
-        let mut ipc_open = true;
+        let mut ipc_state = MonitorIpcState::new();
         let mut signals_open = true;
-        let mut started = false;
-        let mut started_at: Option<Instant> = None;
-        let mut exiting = false;
         let mut heartbeat_timed_out = false;
-        let mut active_heartbeat_timeout_ms: Option<u64> = None;
-        let mut heartbeat_sleep: Option<Pin<Box<Sleep>>> = None;
-        let mut shutdown_sleep: Option<Pin<Box<Sleep>>> = None;
 
         let exit_status = loop {
             tokio::select! {
                 status_res = child.wait() => {
                     break status_res?;
                 }
-                maybe_msg = ipc_stream.next(), if ipc_open => {
-                    match maybe_msg {
-                        Some(Ok(IpcMessage::Start(start_payload))) => {
-                            started = true;
-                            started_at.get_or_insert_with(Instant::now);
-                            let timeout_ms = self
-                                .config
-                                .daemon
-                                .heartbeat_timeout_ms
-                                .or(start_payload.daemon.heartbeat_timeout_ms)
-                                .filter(|&ms| ms > 0);
-                            if self.config.daemon.enabled {
-                                active_heartbeat_timeout_ms = timeout_ms;
-                                heartbeat_sleep = timeout_ms.map(|ms| {
-                                    Box::pin(tokio::time::sleep(Duration::from_millis(ms)))
-                                });
-                            }
-                        }
-                        Some(Ok(IpcMessage::Shared(next_shared))) => {
-                            *shared = next_shared;
-                        }
-                        Some(Ok(IpcMessage::Heartbeat(_))) => {
-                            if let (Some(ms), Some(sleep)) =
-                                (active_heartbeat_timeout_ms, heartbeat_sleep.as_mut())
-                            {
-                                sleep.as_mut().reset(Instant::now() + Duration::from_millis(ms));
-                            }
-                        }
-                        Some(Ok(IpcMessage::Exit(_))) => {
-                            let already_exiting = exiting;
-                            exiting = true;
-                            heartbeat_sleep = None;
-                            if !already_exiting {
-                                if self.config.daemon.exit_timeout_ms == 0 {
-                                    let _ = child.start_kill();
-                                } else {
-                                    shutdown_sleep = Some(Box::pin(tokio::time::sleep(
-                                        Duration::from_millis(self.config.daemon.exit_timeout_ms),
-                                    )));
-                                }
-                            }
-                        }
-                        Some(Ok(IpcMessage::ConfigBootstrap(_))) => {
-                            // Unexpected from worker; ignore safely.
-                        }
-                        Some(Err(err)) => {
-                            logger.warn(vec![format!("daemon: IPC error: {err}").into()]);
-                            ipc_open = false;
-                        }
-                        None => {
-                            ipc_open = false;
-                        }
-                    }
+                maybe_msg = ipc_stream.next(), if ipc_state.ipc_open => {
+                    ipc_state.handle_message(
+                        maybe_msg,
+                        &self.config.daemon,
+                        shared,
+                        Some(&mut child),
+                        logger,
+                    );
                 }
                 () = async {
-                    if let Some(sleep) = heartbeat_sleep.as_mut() {
+                    if let Some(sleep) = ipc_state.heartbeat_sleep.as_mut() {
                         sleep.as_mut().await;
                     }
-                }, if heartbeat_sleep.is_some() => {
+                }, if ipc_state.heartbeat_sleep.is_some() => {
                     heartbeat_timed_out = true;
-                    heartbeat_sleep = None;
+                    ipc_state.heartbeat_sleep = None;
                     logger.error(vec!["daemon: heartbeat timeout".into()]);
                     let _ = child.start_kill();
                 }
                 () = async {
-                    if let Some(sleep) = shutdown_sleep.as_mut() {
+                    if let Some(sleep) = ipc_state.shutdown_sleep.as_mut() {
                         sleep.as_mut().await;
                     }
-                }, if shutdown_sleep.is_some() => {
-                    shutdown_sleep = None;
+                }, if ipc_state.shutdown_sleep.is_some() => {
+                    ipc_state.shutdown_sleep = None;
                     logger.warn(vec![format!(
                         "daemon: worker shutdown timed out after {}ms, sending SIGKILL",
                         self.config.daemon.exit_timeout_ms
@@ -517,10 +557,10 @@ impl Supervisor {
                         signals_open = false;
                         continue;
                     };
-                    let already_exiting = exiting;
-                    exiting = true;
-                    heartbeat_sleep = None;
-                    if !already_exiting && started && ipc_open {
+                    let already_exiting = ipc_state.exiting;
+                    ipc_state.exiting = true;
+                    ipc_state.heartbeat_sleep = None;
+                    if !already_exiting && ipc_state.started && ipc_state.ipc_open {
                         let exit_msg = IpcMessage::Exit(ExitPayload {
                             signal: Some(sig),
                             reason: Some(format!("forwarded {sig} from supervisor")),
@@ -532,25 +572,43 @@ impl Supervisor {
                         {
                             let _ = child.start_kill();
                         } else {
-                            shutdown_sleep = Some(Box::pin(tokio::time::sleep(
+                            ipc_state.shutdown_sleep = Some(Box::pin(tokio::time::sleep(
                                 Duration::from_millis(self.config.daemon.exit_timeout_ms),
                             )));
                         }
                     } else {
-                        shutdown_sleep = None;
+                        ipc_state.shutdown_sleep = None;
                         let _ = child.start_kill();
                     }
                 }
             }
         };
 
-        let uptime_ms = started_at.map(|t| t.elapsed().as_millis() as u64);
+        // Drain any remaining buffered IPC frames written by the worker before exit.
+        // Bounded by a short total deadline in case a detached grandchild inherited the socket fd.
+        if ipc_state.ipc_open {
+            let drain_deadline = Instant::now() + POST_EXIT_IPC_DRAIN_TIMEOUT;
+            while ipc_state.ipc_open {
+                match tokio::time::timeout_at(drain_deadline, ipc_stream.next()).await {
+                    Ok(maybe_msg) => ipc_state.handle_message(
+                        maybe_msg,
+                        &self.config.daemon,
+                        shared,
+                        None,
+                        logger,
+                    ),
+                    Err(_) => break,
+                }
+            }
+        }
+
+        let uptime_ms = ipc_state.started_at.map(|t| t.elapsed().as_millis() as u64);
         Ok(WorkerExitStatus {
             code: exit_status.code(),
             signal: extract_signal(&exit_status),
-            started,
+            started: ipc_state.started,
             uptime_ms,
-            exiting,
+            exiting: ipc_state.exiting,
             heartbeat_timed_out,
         })
     }
