@@ -42,6 +42,7 @@ pub mod native {
     use std::path::{Path, PathBuf};
     use std::time::Duration;
 
+    use cordis_config_core::{dump_yaml, parse_yaml, ConfigValue};
     use flate2::read::GzDecoder;
     use tar::Archive;
 
@@ -141,27 +142,31 @@ pub mod native {
         }
 
         let rc_path = options.root_dir.join(".yarnrc.yml");
-        let mut rc_map: serde_yaml::Mapping = match std::fs::read_to_string(&rc_path) {
+        let mut rc_obj: ConfigValue = match std::fs::read_to_string(&rc_path) {
             Ok(text) => {
-                let loaded: serde_yaml::Value = match serde_yaml::from_str(&text) {
-                    Ok(v) => v,
-                    Err(_) => return Ok(()),
-                };
-                match loaded {
-                    serde_yaml::Value::Null => serde_yaml::Mapping::new(),
-                    serde_yaml::Value::Mapping(map) => map,
+                let doc = parse_yaml(&text);
+                if !doc.errors.is_empty() {
+                    return Ok(());
+                }
+                match doc.value {
+                    ConfigValue::Null => ConfigValue::Object(Vec::new()),
+                    obj @ ConfigValue::Object(_) => obj,
                     _ => return Ok(()),
                 }
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => serde_yaml::Mapping::new(),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                ConfigValue::Object(Vec::new())
+            }
             Err(_) => return Ok(()),
         };
 
-        let yarn_path_key = serde_yaml::Value::String("yarnPath".to_string());
-        let existing_yarn_path = rc_map
-            .get(&yarn_path_key)
-            .and_then(|v| v.as_str())
-            .map(ToString::to_string);
+        let existing_yarn_path = match rc_obj.get("yarnPath") {
+            Some(val) => match val.as_str() {
+                Some(s) => Some(s.to_string()),
+                None => return Ok(()),
+            },
+            None => None,
+        };
 
         let version: String;
         let mut write_rc = false;
@@ -199,9 +204,9 @@ pub mod native {
                     StageYarnError::Message("no latest version from @yarnpkg/cli-dist".to_string())
                 })?;
             version = latest.to_string();
-            rc_map.insert(
-                yarn_path_key,
-                serde_yaml::Value::String(format!(".yarn/releases/yarn-{version}.cjs")),
+            rc_obj.set_field(
+                "yarnPath",
+                ConfigValue::String(format!(".yarn/releases/yarn-{version}.cjs")),
             );
             write_rc = true;
         }
@@ -233,8 +238,7 @@ pub mod native {
             .map_err(|e| StageYarnError::Message(e.to_string()))?;
 
         if write_rc {
-            let dumped = serde_yaml::to_string(&serde_yaml::Value::Mapping(rc_map))
-                .map_err(|e| StageYarnError::Message(e.to_string()))?;
+            let dumped = dump_yaml(&rc_obj);
             std::fs::write(&rc_path, dumped).map_err(|e| StageYarnError::Message(e.to_string()))?;
         }
 

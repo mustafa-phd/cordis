@@ -729,3 +729,287 @@ fn package_json_output_matches_shared_json_parity_fixture() {
         assert_eq!(parsed, case.expected, "mismatch in case: {}", case.name);
     }
 }
+
+#[allow(deprecated)]
+fn test_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
+struct MockHttpsRegistry {
+    url: String,
+    cert_der: Vec<u8>,
+    _handle: std::thread::JoinHandle<()>,
+}
+
+impl MockHttpsRegistry {
+    fn start(routes: BTreeMap<String, MockAction>) -> Self {
+        let certified = rcgen::generate_simple_self_signed(vec![
+            "127.0.0.1".to_string(),
+            "localhost".to_string(),
+        ])
+        .unwrap();
+        let cert_der = certified.cert.der().to_vec();
+        let key_der = certified.signing_key.serialize_der();
+
+        let server_config = rustls::ServerConfig::builder_with_provider(test_crypto_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![rustls::pki_types::CertificateDer::from(cert_der.clone())],
+                rustls::pki_types::PrivateKeyDer::Pkcs8(
+                    rustls::pki_types::PrivatePkcs8KeyDer::from(key_der),
+                ),
+            )
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
+
+        let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = std_listener.local_addr().unwrap();
+        let url = format!("https://127.0.0.1:{}", addr.port());
+        let url_for_thread = url.clone();
+        std_listener.set_nonblocking(true).unwrap();
+
+        let handle = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let listener = TcpListener::from_std(std_listener).unwrap();
+                let routes = Arc::new(routes);
+                while let Ok((tcp_stream, _)) = listener.accept().await {
+                    let routes = Arc::clone(&routes);
+                    let base_url = url_for_thread.clone();
+                    let acceptor = acceptor.clone();
+                    tokio::spawn(async move {
+                        let Ok(mut stream) = acceptor.accept(tcp_stream).await else {
+                            return;
+                        };
+                        let mut buf = [0u8; 4096];
+                        let n = match stream.read(&mut buf).await {
+                            Ok(n) if n > 0 => n,
+                            _ => return,
+                        };
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/")
+                            .to_string();
+
+                        let action = routes.get(&path).cloned().unwrap_or_else(|| {
+                            if path == "/@cordisjs/boilerplate" {
+                                let body = serde_json::json!({
+                                    "dist-tags": { "latest": "1.0.0" },
+                                    "versions": {
+                                        "1.0.0": {
+                                            "dist": { "tarball": format!("{base_url}/pkg.tgz") }
+                                        }
+                                    }
+                                })
+                                .to_string()
+                                .into_bytes();
+                                MockAction::Ok(body)
+                            } else {
+                                MockAction::Status(404, "Not Found", b"not found".to_vec())
+                            }
+                        });
+
+                        match action {
+                            MockAction::Ok(body) => {
+                                let header = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    body.len()
+                                );
+                                let _ = stream.write_all(header.as_bytes()).await;
+                                let _ = stream.write_all(&body).await;
+                                let _ = stream.shutdown().await;
+                            }
+                            MockAction::Status(code, reason, body) => {
+                                let header = format!(
+                                    "HTTP/1.1 {code} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    body.len()
+                                );
+                                let _ = stream.write_all(header.as_bytes()).await;
+                                let _ = stream.write_all(&body).await;
+                                let _ = stream.shutdown().await;
+                            }
+                            _ => {}
+                        }
+                    });
+                }
+            });
+        });
+
+        Self {
+            url,
+            cert_der,
+            _handle: handle,
+        }
+    }
+
+    fn trusted_client_config(&self) -> rustls::ClientConfig {
+        let mut root_store = rustls::RootCertStore::empty();
+        root_store
+            .add(rustls::pki_types::CertificateDer::from(
+                self.cert_der.clone(),
+            ))
+            .unwrap();
+        let mut config = rustls::ClientConfig::builder_with_provider(test_crypto_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(root_store)
+            .with_no_client_auth();
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        config
+    }
+}
+
+#[ntex::test]
+async fn https_registry_fetch_succeeds_with_trusted_cert_and_rejects_untrusted() {
+    let tgz = make_tgz(&[("package.json", r#"{"name":"https-tpl"}"#)]);
+    let mut routes = BTreeMap::new();
+    routes.insert("/pkg.tgz".to_string(), MockAction::Ok(tgz.clone()));
+    let reg = MockHttpsRegistry::start(routes);
+
+    // Trusted self-signed certificate: metadata JSON and tarball fetches both succeed over HTTPS.
+    let meta_url = format!("{}/@cordisjs/boilerplate", reg.url);
+    let meta_bytes = create_cordis::http::get_bytes_with_tls(
+        &meta_url,
+        Some(Duration::from_secs(5)),
+        reg.trusted_client_config(),
+    )
+    .await
+    .expect("HTTPS metadata fetch should succeed with trusted cert");
+    let meta: serde_json::Value = serde_json::from_slice(&meta_bytes).unwrap();
+    let tarball_url = meta["versions"]["1.0.0"]["dist"]["tarball"]
+        .as_str()
+        .unwrap();
+    assert!(tarball_url.starts_with("https://"));
+
+    let fetched_tgz = create_cordis::http::get_bytes_with_tls(
+        tarball_url,
+        Some(Duration::from_secs(5)),
+        reg.trusted_client_config(),
+    )
+    .await
+    .expect("HTTPS tarball fetch should succeed with trusted cert");
+    assert_eq!(fetched_tgz, tgz);
+
+    // Production default root store: untrusted self-signed cert must fail cleanly as Unreachable.
+    let err = create_cordis::http::get_bytes(&meta_url, Some(Duration::from_secs(5)))
+        .await
+        .expect_err("HTTPS fetch must reject untrusted self-signed certificate");
+    assert!(
+        matches!(err, create_cordis::http::HttpError::Unreachable(_)),
+        "expected HttpError::Unreachable for untrusted cert, got: {err:?}"
+    );
+}
+
+#[ntex::test]
+async fn yarn_staging_preserves_existing_keys_and_handles_yaml_edge_cases() {
+    let yarn_tgz = make_tgz(&[("bin/yarn.js", "console.log('yarn')")]);
+    let mut routes = BTreeMap::new();
+    routes.insert(
+        "/@yarnpkg/cli-dist/-/cli-dist-9.9.9.tgz".to_string(),
+        MockAction::Ok(yarn_tgz),
+    );
+    let reg = MockRegistry::start(routes);
+
+    let base = make_temp_dir("yarn-yaml-edges");
+    let cache_dir = base.join("cache");
+    let temp_dir = base.join("temp");
+    let yarn1_agent = Some(StageYarnAgent {
+        name: "yarn".into(),
+        version: Some("1.22.19".into()),
+    });
+
+    // 1. Existing sibling keys in .yarnrc.yml are preserved in order when Rule 4 inserts yarnPath.
+    let dir_sibling = base.join("sibling");
+    std::fs::create_dir_all(&dir_sibling).unwrap();
+    std::fs::write(dir_sibling.join("package.json"), r#"{"name":"sibling"}"#).unwrap();
+    std::fs::write(
+        dir_sibling.join(".yarnrc.yml"),
+        "nodeLinker: node-modules\nenableTelemetry: false\n",
+    )
+    .unwrap();
+    stage_yarn_bin(&StageYarnOptions {
+        root_dir: dir_sibling.clone(),
+        registry: reg.url.clone(),
+        agent: yarn1_agent.clone(),
+        cache_dir: cache_dir.clone(),
+        temp_dir: temp_dir.clone(),
+        timeout: None,
+    })
+    .await
+    .unwrap();
+    assert!(dir_sibling.join(".yarn/releases/yarn-9.9.9.cjs").exists());
+    let rc_sibling = std::fs::read_to_string(dir_sibling.join(".yarnrc.yml")).unwrap();
+    let idx_linker = rc_sibling
+        .find("nodeLinker: node-modules")
+        .expect("nodeLinker key preserved");
+    let idx_telemetry = rc_sibling
+        .find("enableTelemetry: false")
+        .expect("enableTelemetry key preserved");
+    let idx_yarn_path = rc_sibling
+        .find("yarnPath: .yarn/releases/yarn-9.9.9.cjs")
+        .expect("yarnPath key inserted");
+    assert!(idx_linker < idx_telemetry && idx_telemetry < idx_yarn_path);
+
+    // 2. Empty and comment-only .yarnrc.yml files parse to Null and initialize an empty object.
+    for (name, initial) in [("empty", ""), ("comment-only", "# yarn config\n")] {
+        let dir = base.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("package.json"), r#"{"name":"empty"}"#).unwrap();
+        std::fs::write(dir.join(".yarnrc.yml"), initial).unwrap();
+        stage_yarn_bin(&StageYarnOptions {
+            root_dir: dir.clone(),
+            registry: reg.url.clone(),
+            agent: yarn1_agent.clone(),
+            cache_dir: cache_dir.clone(),
+            temp_dir: temp_dir.clone(),
+            timeout: None,
+        })
+        .await
+        .unwrap();
+        assert!(dir.join(".yarn/releases/yarn-9.9.9.cjs").exists());
+        let rc = std::fs::read_to_string(dir.join(".yarnrc.yml")).unwrap();
+        assert!(rc.contains(".yarn/releases/yarn-9.9.9.cjs"));
+    }
+
+    // 3. Malformed YAML, non-mapping roots, and non-string yarnPath are silent no-ops.
+    for (name, content) in [
+        ("malformed", "nodeLinker: [unclosed\n"),
+        ("seq-root", "- item1\n- item2\n"),
+        ("scalar-root", "just-a-scalar\n"),
+        ("non-string-yarn-path", "yarnPath: 12345\n"),
+    ] {
+        let dir = base.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("package.json"), r#"{"name":"noop"}"#).unwrap();
+        std::fs::write(dir.join(".yarnrc.yml"), content).unwrap();
+        stage_yarn_bin(&StageYarnOptions {
+            root_dir: dir.clone(),
+            registry: reg.url.clone(),
+            agent: yarn1_agent.clone(),
+            cache_dir: cache_dir.clone(),
+            temp_dir: temp_dir.clone(),
+            timeout: None,
+        })
+        .await
+        .unwrap();
+        assert!(
+            !dir.join(".yarn").exists(),
+            "case {name} should be a silent no-op"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join(".yarnrc.yml")).unwrap(),
+            content,
+            "case {name} should leave .yarnrc.yml untouched"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
+}
