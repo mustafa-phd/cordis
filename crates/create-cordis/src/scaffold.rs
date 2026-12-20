@@ -1,20 +1,31 @@
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use flate2::read::GzDecoder;
 use tar::Archive;
 
-use crate::args::{format_help, parse_args, CreateArgs, ScaffoldOptions};
+use crate::args::{format_help, try_parse_args, CreateArgs, ScaffoldOptions};
 use crate::http::{self, is_valid_http_url};
-use crate::package_json::update_package_json_str;
+use crate::package_json::{is_valid_package_name, to_valid_package_name, update_package_json_str};
 use crate::yarn::native::{default_yarn_dirs, stage_yarn_bin, StageYarnOptions};
-use crate::yarn::parse_user_agent;
+use crate::yarn::{parse_user_agent, StageYarnAgent};
+
+enum StepError {
+    Cancelled,
+    Failed(String),
+}
 
 /// Runs the `create-cordis` CLI against `args` in `cwd`, returning the process exit code.
 pub async fn run_scaffold(options: ScaffoldOptions, raw_args: &[String], cwd: &Path) -> i32 {
-    let args = parse_args(raw_args);
+    let args = match try_parse_args(raw_args) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            eprintln!("error {err}");
+            return 1;
+        }
+    };
     if args.help {
         println!("{}", format_help(Some(&options.name)));
         return 0;
@@ -33,34 +44,68 @@ pub async fn run_scaffold(options: ScaffoldOptions, raw_args: &[String], cwd: &P
         None => return 0,
     };
 
-    let root_dir = cwd.join(&name);
+    let root_dir = if name == "." {
+        cwd.to_path_buf()
+    } else {
+        cwd.join(&name)
+    };
     let project = root_dir
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or(&name)
         .to_string();
 
-    if let Err(code) = prepare_dir(&root_dir, &project, &args) {
-        return code;
+    if let Err(err) = prepare_dir(&root_dir, &project, &args) {
+        return match err {
+            StepError::Cancelled => 0,
+            StepError::Failed(msg) => {
+                eprintln!("error {msg}");
+                1
+            }
+        };
     }
 
     let timeout = options.timeout_ms.map(Duration::from_millis);
-    if let Err(msg) = scaffold_project(&root_dir, &project, &args, &options, cwd, timeout).await {
-        println!("error {msg}");
+    if let Err(err) = scaffold_project(&root_dir, &project, &args, &options, cwd, timeout).await {
+        return match err {
+            StepError::Cancelled => 0,
+            StepError::Failed(msg) => {
+                eprintln!("error {msg}");
+                1
+            }
+        };
+    }
+
+    if let Err(msg) = init_git(&root_dir, &args) {
+        eprintln!("error {msg}");
         return 1;
     }
 
-    init_git(&root_dir, &args);
-    install_prompt(&root_dir, cwd, &args);
+    if let Err(msg) = install_prompt(&root_dir, cwd, &args) {
+        eprintln!("error {msg}");
+        return 1;
+    }
 
     0
+}
+
+fn default_project_name(options: &ScaffoldOptions) -> String {
+    if options.name.is_empty() {
+        "cordis-app".to_string()
+    } else {
+        format!("{}-app", options.name)
+    }
 }
 
 fn get_project_name(args: &CreateArgs, options: &ScaffoldOptions) -> Option<String> {
     if let Some(ref p) = args.project {
         return Some(p.clone());
     }
-    print!("Project name ({}-app): ", options.name);
+    let default_name = default_project_name(options);
+    if args.yes {
+        return Some(default_name);
+    }
+    print!("Project name ({default_name}): ");
     let _ = io::stdout().flush();
     let mut line = String::new();
     match io::stdin().lock().read_line(&mut line) {
@@ -68,7 +113,7 @@ fn get_project_name(args: &CreateArgs, options: &ScaffoldOptions) -> Option<Stri
         Ok(_) => {
             let trimmed = line.trim();
             if trimmed.is_empty() {
-                None
+                Some(default_name)
             } else {
                 Some(trimmed.to_string())
             }
@@ -89,38 +134,135 @@ fn confirm(message: &str) -> bool {
     }
 }
 
-fn prepare_dir(root_dir: &Path, project: &str, args: &CreateArgs) -> Result<(), i32> {
+fn prepare_dir(root_dir: &Path, project: &str, args: &CreateArgs) -> Result<(), StepError> {
     match std::fs::metadata(root_dir) {
-        Err(_) => {
-            std::fs::create_dir_all(root_dir).map_err(|_| 1)?;
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(root_dir).map_err(|e| {
+                StepError::Failed(format!("failed to create directory \"{project}\": {e}"))
+            })?;
             return Ok(());
         }
+        Err(err) => {
+            return Err(StepError::Failed(format!(
+                "failed to access target \"{project}\": {err}"
+            )));
+        }
         Ok(meta) => {
-            let message = if meta.is_dir() {
-                let mut entries = std::fs::read_dir(root_dir).map_err(|_| 1)?;
-                if entries.next().is_none() {
+            let is_dir = meta.is_dir();
+            let (prompt_msg, yes_err_msg) = if is_dir {
+                let mut is_empty = true;
+                for entry_res in std::fs::read_dir(root_dir).map_err(|e| {
+                    StepError::Failed(format!(
+                        "failed to read target directory \"{project}\": {e}"
+                    ))
+                })? {
+                    let entry = entry_res.map_err(|e| {
+                        StepError::Failed(format!(
+                            "failed to read target directory \"{project}\": {e}"
+                        ))
+                    })?;
+                    if entry.file_name() != ".git" {
+                        is_empty = false;
+                        break;
+                    }
+                }
+                if is_empty {
                     return Ok(());
                 }
-                format!("  Target directory \"{project}\" is not empty.")
+                (
+                    format!("  Target directory \"{project}\" is not empty."),
+                    format!(
+                        "target directory \"{project}\" is not empty. Pass --forced to overwrite."
+                    ),
+                )
             } else {
-                format!("  Target \"{project}\" is not a directory.")
+                (
+                    format!("  Target \"{project}\" is not a directory."),
+                    format!("target \"{project}\" is not a directory. Pass --forced to overwrite."),
+                )
             };
 
-            if !args.forced && !args.yes {
-                println!("{message}");
+            if !args.forced {
+                if args.yes {
+                    return Err(StepError::Failed(yes_err_msg));
+                }
+                println!("{prompt_msg}");
                 if !confirm("Remove existing files and continue?") {
-                    return Err(0);
+                    return Err(StepError::Cancelled);
                 }
             }
-            if meta.is_dir() {
-                std::fs::remove_dir_all(root_dir).map_err(|_| 1)?;
+
+            if is_dir {
+                for entry_res in std::fs::read_dir(root_dir).map_err(|e| {
+                    StepError::Failed(format!(
+                        "failed to read target directory \"{project}\": {e}"
+                    ))
+                })? {
+                    let entry = entry_res.map_err(|e| {
+                        StepError::Failed(format!(
+                            "failed to read target directory \"{project}\": {e}"
+                        ))
+                    })?;
+                    if entry.file_name() == ".git" {
+                        continue;
+                    }
+                    let path = entry.path();
+                    let file_type = entry.file_type().map_err(|e| {
+                        StepError::Failed(format!("failed to inspect \"{}\": {e}", path.display()))
+                    })?;
+                    if file_type.is_dir() {
+                        std::fs::remove_dir_all(&path).map_err(|e| {
+                            StepError::Failed(format!(
+                                "failed to remove \"{}\": {e}",
+                                path.display()
+                            ))
+                        })?;
+                    } else {
+                        std::fs::remove_file(&path).map_err(|e| {
+                            StepError::Failed(format!(
+                                "failed to remove \"{}\": {e}",
+                                path.display()
+                            ))
+                        })?;
+                    }
+                }
             } else {
-                std::fs::remove_file(root_dir).map_err(|_| 1)?;
+                std::fs::remove_file(root_dir).map_err(|e| {
+                    StepError::Failed(format!("failed to remove \"{project}\": {e}"))
+                })?;
+                std::fs::create_dir_all(root_dir).map_err(|e| {
+                    StepError::Failed(format!("failed to create directory \"{project}\": {e}"))
+                })?;
             }
-            std::fs::create_dir_all(root_dir).map_err(|_| 1)?;
         }
     }
     Ok(())
+}
+
+fn parse_registry_from_npmrc(content: &str) -> Option<String> {
+    let mut found = None;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        if let Some((key, val)) = trimmed.split_once('=') {
+            if key.trim() == "registry" {
+                let v = val.trim().trim_matches('"').trim_matches('\'').trim();
+                if !v.is_empty() {
+                    found = Some(v.to_string());
+                }
+            }
+        }
+    }
+    found
+}
+
+fn user_home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
 }
 
 fn detect_registry(cwd: &Path) -> Option<String> {
@@ -130,19 +272,91 @@ fn detect_registry(cwd: &Path) -> Option<String> {
             return Some(trimmed.to_string());
         }
     }
-    let npmrc = cwd.join(".npmrc");
-    if let Ok(content) = std::fs::read_to_string(npmrc) {
-        for line in content.lines() {
-            let trimmed = line.trim();
-            if let Some(val) = trimmed.strip_prefix("registry=") {
-                let v = val.trim();
-                if !v.is_empty() {
-                    return Some(v.to_string());
-                }
+    if let Ok(content) = std::fs::read_to_string(cwd.join(".npmrc")) {
+        if let Some(reg) = parse_registry_from_npmrc(&content) {
+            return Some(reg);
+        }
+    }
+    if let Some(home) = user_home_dir() {
+        if let Ok(content) = std::fs::read_to_string(home.join(".npmrc")) {
+            if let Some(reg) = parse_registry_from_npmrc(&content) {
+                return Some(reg);
             }
         }
     }
     Some("https://registry.npmjs.org".to_string())
+}
+
+fn detected_user_agent() -> Option<StageYarnAgent> {
+    std::env::var("npm_config_user_agent")
+        .ok()
+        .and_then(|ua| parse_user_agent(&ua))
+}
+
+fn resolve_stage_yarn_agent(
+    explicit_pm: Option<&str>,
+    detected: Option<StageYarnAgent>,
+) -> Option<StageYarnAgent> {
+    match explicit_pm {
+        Some("yarn") => match detected {
+            Some(agent) if agent.name == "yarn" => Some(agent),
+            _ => Some(StageYarnAgent {
+                name: "yarn".to_string(),
+                version: None,
+            }),
+        },
+        Some(other) => Some(StageYarnAgent {
+            name: other.to_string(),
+            version: None,
+        }),
+        None => detected,
+    }
+}
+
+fn resolve_package_manager(explicit_pm: Option<&str>, detected: Option<&StageYarnAgent>) -> String {
+    explicit_pm
+        .map(str::to_string)
+        .or_else(|| detected.map(|a| a.name.clone()))
+        .unwrap_or_else(|| "npm".to_string())
+}
+
+fn resolve_package_name(
+    project: &str,
+    args: &CreateArgs,
+    options: &ScaffoldOptions,
+) -> Option<String> {
+    if is_valid_package_name(project) {
+        return Some(project.to_string());
+    }
+    let sanitized = to_valid_package_name(project);
+    let fallback = if is_valid_package_name(&sanitized) {
+        sanitized
+    } else {
+        default_project_name(options)
+    };
+    if args.yes {
+        return Some(fallback);
+    }
+    loop {
+        print!("Package name ({fallback}): ");
+        let _ = io::stdout().flush();
+        let mut line = String::new();
+        match io::stdin().lock().read_line(&mut line) {
+            Ok(0) | Err(_) => return None,
+            Ok(_) => {
+                let trimmed = line.trim();
+                let candidate = if trimmed.is_empty() {
+                    fallback.as_str()
+                } else {
+                    trimmed
+                };
+                if is_valid_package_name(candidate) {
+                    return Some(candidate.to_string());
+                }
+                eprintln!("Invalid package.json name");
+            }
+        }
+    }
 }
 
 async fn scaffold_project(
@@ -152,21 +366,27 @@ async fn scaffold_project(
     options: &ScaffoldOptions,
     cwd: &Path,
     timeout: Option<Duration>,
-) -> Result<(), String> {
+) -> Result<(), StepError> {
     let raw_registry = if args.has_mirror {
         args.mirror.as_deref().unwrap_or("").trim().to_string()
     } else {
         match detect_registry(cwd) {
             Some(r) => r,
-            None => return Err("unable to detect npm registry".to_string()),
+            None => {
+                return Err(StepError::Failed(
+                    "unable to detect npm registry".to_string(),
+                ))
+            }
         }
     };
 
     if raw_registry.is_empty() || !is_valid_http_url(&raw_registry) {
         return if raw_registry.is_empty() {
-            Err("invalid npm registry".to_string())
+            Err(StepError::Failed("invalid npm registry".to_string()))
         } else {
-            Err(format!("invalid npm registry {raw_registry}"))
+            Err(StepError::Failed(format!(
+                "invalid npm registry {raw_registry}"
+            )))
         };
     }
 
@@ -183,9 +403,9 @@ async fn scaffold_project(
     let meta_url = format!("{registry}/{template}");
     let meta_bytes = http::get_bytes(&meta_url, timeout)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| StepError::Failed(e.to_string()))?;
     let remote: serde_json::Value = serde_json::from_slice(&meta_bytes)
-        .map_err(|_| format!("invalid registry response from {meta_url}"))?;
+        .map_err(|_| StepError::Failed(format!("invalid registry response from {meta_url}")))?;
 
     let dist_tag = args
         .ref_tag
@@ -203,22 +423,22 @@ async fn scaffold_project(
         .and_then(|t| t.as_str());
 
     let Some(tarball_url) = tarball else {
-        return Err(format!("no tarball for {dist_tag}"));
+        return Err(StepError::Failed(format!("no tarball for {dist_tag}")));
     };
 
     let tgz_bytes = http::get_bytes(tarball_url, timeout)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| StepError::Failed(e.to_string()))?;
     if tgz_bytes.is_empty() {
-        return Err(format!("invalid tarball from {tarball_url}"));
+        return Err(StepError::Failed(format!(
+            "invalid tarball from {tarball_url}"
+        )));
     }
 
     extract_tarball_strip1(&tgz_bytes, root_dir)
-        .map_err(|_| format!("invalid tarball from {tarball_url}"))?;
+        .map_err(|_| StepError::Failed(format!("invalid tarball from {tarball_url}")))?;
 
-    let agent = std::env::var("npm_config_user_agent")
-        .ok()
-        .and_then(|ua| parse_user_agent(&ua));
+    let agent = resolve_stage_yarn_agent(args.package_manager.as_deref(), detected_user_agent());
     let (cache_dir, temp_dir) = default_yarn_dirs();
     let yarn_opts = StageYarnOptions {
         root_dir: root_dir.to_path_buf(),
@@ -230,14 +450,17 @@ async fn scaffold_project(
     };
     stage_yarn_bin(&yarn_opts)
         .await
-        .map_err(|e| format!("unable to set up yarn: {e}"))?;
+        .map_err(|e| StepError::Failed(format!("unable to set up yarn: {e}")))?;
 
     let pkg_path = root_dir.join("package.json");
     let pkg_content = std::fs::read_to_string(&pkg_path)
-        .map_err(|_| format!("invalid package.json from {template}"))?;
-    let updated = update_package_json_str(&pkg_content, project, args.prod)
-        .map_err(|_| format!("invalid package.json from {template}"))?;
-    std::fs::write(&pkg_path, updated).map_err(|e| e.to_string())?;
+        .map_err(|_| StepError::Failed(format!("invalid package.json from {template}")))?;
+    let Some(package_name) = resolve_package_name(project, args, options) else {
+        return Err(StepError::Cancelled);
+    };
+    let updated = update_package_json_str(&pkg_content, &package_name, args.prod)
+        .map_err(|_| StepError::Failed(format!("invalid package.json from {template}")))?;
+    std::fs::write(&pkg_path, updated).map_err(|e| StepError::Failed(e.to_string()))?;
 
     println!("  Done.\n");
     Ok(())
@@ -301,58 +524,98 @@ pub fn extract_tarball_strip1(tgz_bytes: &[u8], dest: &Path) -> Result<(), Strin
 fn supports_git() -> bool {
     Command::new("git")
         .arg("--version")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .status()
         .is_ok_and(|s| s.success())
 }
 
-fn init_git(root_dir: &Path, args: &CreateArgs) {
+fn init_git(root_dir: &Path, args: &CreateArgs) -> Result<(), String> {
     if !args.git || !supports_git() {
-        return;
+        return Ok(());
     }
     println!("  Initializing git repository ...");
-    let _ = Command::new("git")
+    let output = Command::new("git")
         .arg("init")
         .current_dir(root_dir)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| format!("failed to run git init: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return if stderr.is_empty() {
+            Err(format!("git init failed with status {}", output.status))
+        } else {
+            Err(format!("git init failed: {stderr}"))
+        };
+    }
     println!("  Done.\n");
+    Ok(())
 }
 
-fn install_prompt(root_dir: &Path, cwd: &Path, args: &CreateArgs) {
-    if args.yes {
-        return;
-    }
-    let agent = std::env::var("npm_config_user_agent")
-        .ok()
-        .and_then(|ua| parse_user_agent(&ua))
-        .map(|a| a.name)
-        .unwrap_or_else(|| "npm".to_string());
-
-    if confirm("Install and start it now?") {
-        let _ = Command::new(&agent)
-            .arg("install")
-            .current_dir(root_dir)
-            .status();
-        let _ = Command::new(&agent)
-            .args(["run", "start"])
-            .current_dir(root_dir)
-            .status();
-    } else {
-        println!("  You can start it later by:\n");
-        if root_dir != cwd {
-            let related = root_dir.strip_prefix(cwd).unwrap_or(root_dir);
+fn print_next_steps(root_dir: &Path, cwd: &Path, agent: &str, installed: bool) {
+    println!("  You can start it later by:\n");
+    if root_dir != cwd {
+        let related = root_dir.strip_prefix(cwd).unwrap_or(root_dir);
+        if !related.as_os_str().is_empty() {
             println!("  cd {}", related.display());
         }
+    }
+    if !installed {
         if agent == "yarn" {
             println!("  yarn");
-            println!("  yarn start");
         } else {
             println!("  {agent} install");
-            println!("  {agent} run start");
         }
-        println!();
     }
+    if agent == "yarn" {
+        println!("  yarn start");
+    } else {
+        println!("  {agent} run start");
+    }
+    println!();
+}
+
+fn install_prompt(root_dir: &Path, cwd: &Path, args: &CreateArgs) -> Result<(), String> {
+    let detected = detected_user_agent();
+    let agent = resolve_package_manager(args.package_manager.as_deref(), detected.as_ref());
+
+    if args.skip_install || args.yes {
+        print_next_steps(root_dir, cwd, &agent, false);
+        return Ok(());
+    }
+
+    if !confirm("Install dependencies now?") {
+        print_next_steps(root_dir, cwd, &agent, false);
+        return Ok(());
+    }
+
+    let install_status = Command::new(&agent)
+        .arg("install")
+        .current_dir(root_dir)
+        .status()
+        .map_err(|e| format!("failed to run `{agent} install`: {e}"))?;
+    if !install_status.success() {
+        return Err(format!(
+            "`{agent} install` failed with status {install_status}"
+        ));
+    }
+
+    if confirm("Start the application now?") {
+        let start_status = Command::new(&agent)
+            .args(["run", "start"])
+            .current_dir(root_dir)
+            .status()
+            .map_err(|e| format!("failed to run `{agent} run start`: {e}"))?;
+        if !start_status.success() {
+            return Err(format!(
+                "`{agent} run start` failed with status {start_status}"
+            ));
+        }
+    } else {
+        print_next_steps(root_dir, cwd, &agent, true);
+    }
+
+    Ok(())
 }

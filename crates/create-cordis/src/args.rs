@@ -1,4 +1,21 @@
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
+
+/// Supported package managers for `--pm` / `--package-manager`.
+pub const SUPPORTED_PACKAGE_MANAGERS: &[&str] = &["npm", "yarn", "pnpm", "bun"];
+
+/// Error returned when CLI argument parsing or validation fails.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArgParseError(pub String);
+
+impl fmt::Display for ArgParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ArgParseError {}
 
 /// Parsed CLI flags and positional project name for `create-cordis`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -8,8 +25,10 @@ pub struct CreateArgs {
     pub help: bool,
     pub has_mirror: bool,
     pub mirror: Option<String>,
+    pub package_manager: Option<String>,
     pub prod: bool,
     pub ref_tag: Option<String>,
+    pub skip_install: bool,
     pub template: Option<String>,
     pub version: bool,
     pub yes: bool,
@@ -46,8 +65,30 @@ impl ScaffoldOptions {
     }
 }
 
-/// Parses command-line arguments matching `yargs-parser` configuration in `packages/create/src/index.ts:L20-L34`.
+/// Parses command-line arguments matching `packages/create/src/index.ts`,
+/// ignoring unknown flags for backward compatibility with existing callers.
+///
+/// Prefer [`try_parse_args`] when unknown flags and invalid `--pm` values
+/// should be rejected with an error.
 pub fn parse_args<I, S>(args: I) -> CreateArgs
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    parse_args_inner(args, false).unwrap_or_default()
+}
+
+/// Parses and validates command-line arguments, rejecting unknown flags and
+/// unsupported `--pm` / `--package-manager` values.
+pub fn try_parse_args<I, S>(args: I) -> Result<CreateArgs, ArgParseError>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    parse_args_inner(args, true)
+}
+
+fn parse_args_inner<I, S>(args: I, strict: bool) -> Result<CreateArgs, ArgParseError>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
@@ -83,12 +124,17 @@ where
                 "git" => parsed.git = true,
                 "help" => parsed.help = true,
                 "prod" => parsed.prod = true,
+                "skip-install" => parsed.skip_install = true,
                 "version" => parsed.version = true,
                 "yes" => parsed.yes = true,
                 "mirror" => {
                     parsed.has_mirror = true;
                     let val = consume_string_value(&items, &mut i, inline_val);
                     parsed.mirror = Some(val);
+                }
+                "pm" | "package-manager" => {
+                    let val = consume_string_value(&items, &mut i, inline_val);
+                    parsed.package_manager = Some(val);
                 }
                 "ref" => {
                     let val = consume_string_value(&items, &mut i, inline_val);
@@ -98,7 +144,11 @@ where
                     let val = consume_string_value(&items, &mut i, inline_val);
                     parsed.template = Some(val);
                 }
-                _ => {}
+                _ => {
+                    if strict {
+                        return Err(ArgParseError(format!("unknown option --{flag}")));
+                    }
+                }
             }
             i += 1;
             continue;
@@ -133,7 +183,11 @@ where
                         let val = consume_string_value(&items, &mut i, inline_val.clone());
                         parsed.template = Some(val);
                     }
-                    _ => {}
+                    _ => {
+                        if strict {
+                            return Err(ArgParseError(format!("unknown option -{ch}")));
+                        }
+                    }
                 }
             }
             i += 1;
@@ -146,7 +200,27 @@ where
         i += 1;
     }
 
-    parsed
+    if let Some(raw_pm) = parsed.package_manager.take() {
+        let pm = raw_pm.trim().to_string();
+        if strict
+            && !parsed.help
+            && !parsed.version
+            && !SUPPORTED_PACKAGE_MANAGERS.contains(&pm.as_str())
+        {
+            let detail = if pm.is_empty() {
+                String::new()
+            } else {
+                format!(" {pm}")
+            };
+            return Err(ArgParseError(format!(
+                "unsupported package manager{detail}. Supported: {}",
+                SUPPORTED_PACKAGE_MANAGERS.join(", ")
+            )));
+        }
+        parsed.package_manager = Some(pm);
+    }
+
+    Ok(parsed)
 }
 
 fn consume_string_value(items: &[String], index: &mut usize, inline: Option<String>) -> String {
@@ -161,7 +235,7 @@ fn consume_string_value(items: &[String], index: &mut usize, inline: Option<Stri
     }
 }
 
-/// Renders CLI usage text matching `packages/create/src/index.ts:L397-L413`.
+/// Renders CLI usage text matching `packages/create/src/index.ts:L552-L572`.
 pub fn format_help(name: Option<&str>) -> String {
     let cmd = match name {
         Some(n) if !n.is_empty() => format!("create-{n}"),
@@ -171,16 +245,71 @@ pub fn format_help(name: Option<&str>) -> String {
         format!("Usage: {cmd} [options] [project-name]"),
         String::new(),
         "Options:".to_string(),
-        "  -f, --forced          Overwrite target directory if it exists".to_string(),
-        "  -g, --git             Initialize a git repository".to_string(),
-        "  -h, --help            Display this help message".to_string(),
-        "  -m, --mirror <url>    Specify a custom npm registry mirror".to_string(),
-        "  -p, --prod            Remove devDependencies and workspaces from package.json"
+        "  -f, --forced                      Overwrite target directory if it exists".to_string(),
+        "  -g, --git                         Initialize a git repository".to_string(),
+        "  -h, --help                        Display this help message".to_string(),
+        "  -m, --mirror <url>                Specify a custom npm registry mirror".to_string(),
+        "  -p, --prod                        Remove devDependencies and workspaces from package.json"
             .to_string(),
-        "  -r, --ref <tag>       Specify a template dist-tag (default: latest)".to_string(),
-        "  -t, --template <pkg>  Specify a template package name".to_string(),
-        "  -v, --version         Display version number".to_string(),
-        "  -y, --yes             Skip interactive prompts and skip installation".to_string(),
+        "      --pm, --package-manager <pm>  Specify package manager (npm, yarn, pnpm, bun)"
+            .to_string(),
+        "  -r, --ref <tag>                   Specify a template dist-tag (default: latest)"
+            .to_string(),
+        "      --skip-install                Skip dependency installation".to_string(),
+        "  -t, --template <pkg>              Specify a template package name".to_string(),
+        "  -v, --version                     Display version number".to_string(),
+        "  -y, --yes                         Skip interactive prompts and skip installation"
+            .to_string(),
     ]
     .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_pm_package_manager_and_skip_install() {
+        let args = try_parse_args(["my-app", "--pm", "pnpm", "--skip-install"]).unwrap();
+        assert_eq!(args.project.as_deref(), Some("my-app"));
+        assert_eq!(args.package_manager.as_deref(), Some("pnpm"));
+        assert!(args.skip_install);
+
+        let args2 = try_parse_args(["--package-manager=bun"]).unwrap();
+        assert_eq!(args2.package_manager.as_deref(), Some("bun"));
+        assert!(!args2.skip_install);
+
+        // Last --pm wins
+        let args3 = try_parse_args(["--pm", "yarn", "--package-manager", "npm"]).unwrap();
+        assert_eq!(args3.package_manager.as_deref(), Some("npm"));
+    }
+
+    #[test]
+    fn rejects_unknown_flags_and_invalid_package_managers() {
+        let err = try_parse_args(["--force"]).unwrap_err();
+        assert_eq!(err.to_string(), "unknown option --force");
+
+        let err = try_parse_args(["-z"]).unwrap_err();
+        assert_eq!(err.to_string(), "unknown option -z");
+
+        let err = try_parse_args(["--pm", "invalid"]).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "unsupported package manager invalid. Supported: npm, yarn, pnpm, bun"
+        );
+
+        let err = try_parse_args(["--pm"]).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "unsupported package manager. Supported: npm, yarn, pnpm, bun"
+        );
+    }
+
+    #[test]
+    fn create_args_postcard_round_trip() {
+        let args = try_parse_args(["demo", "--yes", "--pm", "pnpm", "--skip-install"]).unwrap();
+        let bytes = postcard::to_allocvec(&args).unwrap();
+        let decoded: CreateArgs = postcard::from_bytes(&bytes).unwrap();
+        assert_eq!(decoded, args);
+    }
 }
