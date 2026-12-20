@@ -1,0 +1,15 @@
+[package]
+name = "cordis-guest"
+description = "no_std WebAssembly Component Model guest SDK for writing sandboxed Cordis plugins"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+hashbrown = { version = "0.15", default-features = false, features = ["default-hasher"] }
+postcard = { version = "1.2.0", default-features = false, features = ["alloc"] }
+serde = { version = "1.0.230", default-features = false, features = ["alloc", "derive"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wit-bindgen = { version = "0.61.1", default-features = false, features = ["macros", "realloc"] }

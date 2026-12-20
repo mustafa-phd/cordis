@@ -9,12 +9,15 @@ use cordis_http::{
 };
 use cordis_server::{
     BoxByteStream, HttpMiddleware, HttpResponseData, HttpRoute, RouteOptions, Server, ServerError,
-    WsHandler, WsMessage, WsRoute,
+    WsAcceptOptions, WsAssembleError, WsMessage, WsMessageAssembler, WsOptionsHandler, WsRoute,
 };
 use futures_util::StreamExt;
-use ntex::http::header::{HeaderName, HeaderValue};
+use ntex::http::header::{HeaderName, HeaderValue, SEC_WEBSOCKET_PROTOCOL};
 use ntex::util::Bytes as NtexBytes;
-use ntex::ws::{CloseCode, CloseReason, Frame, Message, WsClient, WsClientConfig};
+use ntex::ws::{
+    error::{ProtocolError, WsError},
+    CloseCode, CloseReason, Frame, Message, WsClient, WsClientConfig,
+};
 use ntex::SharedCfg;
 use tokio::sync::{mpsc, oneshot};
 use url::Url;
@@ -166,7 +169,8 @@ pub fn register(ctx: &Context, config: ProxyConfig) -> Result<ProxyHandle, Proxy
     let ws_policy = Arc::clone(&policy_cell);
     let ws_prefix = prefix;
     let ws_http = http;
-    let ws_handler: WsHandler = Arc::new(move |req, accept| {
+    let ws_max_payload = server.ws_config().max_payload;
+    let ws_handler: WsOptionsHandler = Arc::new(move |req, accept| {
         let policy_cell = Arc::clone(&ws_policy);
         let prefix = ws_prefix.clone();
         let http = ws_http.clone();
@@ -198,12 +202,28 @@ pub fn register(ctx: &Context, config: ProxyConfig) -> Result<ProxyHandle, Proxy
             let (open_tx, open_rx) = oneshot::channel::<Result<UpstreamWsChannels, String>>();
             let target_url_str = ws_url.to_string();
             let header_pairs: Vec<(String, String)> = merged_headers
-                .iter()
-                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .iter_grouped()
+                .map(|(k, values)| {
+                    let joined = if values.len() == 1 {
+                        values[0].clone()
+                    } else if k.eq_ignore_ascii_case("cookie") {
+                        values.join("; ")
+                    } else {
+                        values.join(", ")
+                    };
+                    (k.to_owned(), joined)
+                })
                 .collect();
 
             ntex::rt::spawn(async move {
-                let mut ws_cfg = WsClientConfig::new();
+                let effective_max = if ws_max_payload == 0 {
+                    usize::MAX
+                } else {
+                    ws_max_payload
+                };
+                let mut ws_cfg = WsClientConfig::new()
+                    .set_max_frame_size(effective_max)
+                    .set_max_message_size(effective_max);
                 for (k, v) in header_pairs {
                     if let (Ok(name), Ok(val)) =
                         (HeaderName::from_str(&k), HeaderValue::from_str(&v))
@@ -227,13 +247,24 @@ pub fn register(ctx: &Context, config: ProxyConfig) -> Result<ProxyHandle, Proxy
                     }
                 };
 
+                let negotiated_protocol = conn
+                    .response()
+                    .headers()
+                    .get(SEC_WEBSOCKET_PROTOCOL)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+
                 let sink = conn.sink();
                 let rx = conn.receiver();
                 let (out_tx, mut out_rx) = mpsc::unbounded_channel::<UpstreamOutCmd>();
                 let (in_tx, in_rx) = mpsc::unbounded_channel::<UpstreamInEvent>();
 
                 if open_tx
-                    .send(Ok(UpstreamWsChannels { out_tx, in_rx }))
+                    .send(Ok(UpstreamWsChannels {
+                        out_tx,
+                        in_rx,
+                        protocol: negotiated_protocol,
+                    }))
                     .is_err()
                 {
                     return;
@@ -276,33 +307,115 @@ pub fn register(ctx: &Context, config: ProxyConfig) -> Result<ProxyHandle, Proxy
                 });
 
                 // Reader loop: upstream -> downstream
+                let mut assembler = WsMessageAssembler::new(ws_max_payload);
+                let mut closed_signaled = false;
                 while let Some(frame_res) = rx.recv().await {
                     match frame_res {
-                        Ok(Frame::Text(b)) => {
-                            let text = String::from_utf8_lossy(&b).into_owned();
-                            if in_tx.send(UpstreamInEvent::Text(text)).is_err() {
+                        Ok(Frame::Text(b)) => match assembler.push_text(&b) {
+                            Ok(WsMessage::Text(text)) => {
+                                if in_tx.send(UpstreamInEvent::Text(text)).is_err() {
+                                    break;
+                                }
+                            }
+                            Ok(WsMessage::Binary(bytes)) => {
+                                if in_tx.send(UpstreamInEvent::Binary(bytes)).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(WsAssembleError::PayloadTooLarge) => {
+                                let _ = sink
+                                    .send(Message::Close(Some(CloseReason {
+                                        code: CloseCode::Size,
+                                        description: Some("Message too big".to_owned()),
+                                    })))
+                                    .await;
+                                let _ = in_tx.send(UpstreamInEvent::PayloadTooLarge);
+                                closed_signaled = true;
+                                break;
+                            }
+                        },
+                        Ok(Frame::Binary(b)) => match assembler.push_binary(&b) {
+                            Ok(WsMessage::Binary(bytes)) => {
+                                if in_tx.send(UpstreamInEvent::Binary(bytes)).is_err() {
+                                    break;
+                                }
+                            }
+                            Ok(WsMessage::Text(text)) => {
+                                if in_tx.send(UpstreamInEvent::Text(text)).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(WsAssembleError::PayloadTooLarge) => {
+                                let _ = sink
+                                    .send(Message::Close(Some(CloseReason {
+                                        code: CloseCode::Size,
+                                        description: Some("Message too big".to_owned()),
+                                    })))
+                                    .await;
+                                let _ = in_tx.send(UpstreamInEvent::PayloadTooLarge);
+                                closed_signaled = true;
+                                break;
+                            }
+                        },
+                        Ok(Frame::Continuation(item)) => match assembler.push_continuation(item) {
+                            Ok(Some(WsMessage::Text(text))) => {
+                                if in_tx.send(UpstreamInEvent::Text(text)).is_err() {
+                                    break;
+                                }
+                            }
+                            Ok(Some(WsMessage::Binary(bytes))) => {
+                                if in_tx.send(UpstreamInEvent::Binary(bytes)).is_err() {
+                                    break;
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(WsAssembleError::PayloadTooLarge) => {
+                                let _ = sink
+                                    .send(Message::Close(Some(CloseReason {
+                                        code: CloseCode::Size,
+                                        description: Some("Message too big".to_owned()),
+                                    })))
+                                    .await;
+                                let _ = in_tx.send(UpstreamInEvent::PayloadTooLarge);
+                                closed_signaled = true;
+                                break;
+                            }
+                        },
+                        Ok(Frame::Ping(bytes)) => {
+                            if sink.send(Message::Pong(bytes)).await.is_err() {
                                 break;
                             }
                         }
-                        Ok(Frame::Binary(b)) => {
-                            if in_tx.send(UpstreamInEvent::Binary(b.to_vec())).is_err() {
-                                break;
-                            }
-                        }
+                        Ok(Frame::Pong(_)) => {}
                         Ok(Frame::Close(reason)) => {
                             let (code, desc) = match reason {
                                 Some(r) => (u16::from(r.code), r.description.unwrap_or_default()),
                                 None => (1000, String::new()),
                             };
                             let _ = in_tx.send(UpstreamInEvent::Close(code, desc));
+                            closed_signaled = true;
                             break;
                         }
-                        Ok(Frame::Ping(_) | Frame::Pong(_) | Frame::Continuation(_)) => {}
+                        Err(WsError::Protocol(ProtocolError::Overflow)) => {
+                            let _ = sink
+                                .send(Message::Close(Some(CloseReason {
+                                    code: CloseCode::Size,
+                                    description: Some("Message too big".to_owned()),
+                                })))
+                                .await;
+                            let _ = in_tx.send(UpstreamInEvent::PayloadTooLarge);
+                            closed_signaled = true;
+                            break;
+                        }
                         Err(_) => {
                             let _ = in_tx.send(UpstreamInEvent::Error);
+                            closed_signaled = true;
                             break;
                         }
                     }
+                }
+                if !closed_signaled {
+                    let _ = in_tx.send(UpstreamInEvent::Close(1006, String::new()));
                 }
             });
 
@@ -315,7 +428,11 @@ pub fn register(ctx: &Context, config: ProxyConfig) -> Result<ProxyHandle, Proxy
                 }
             };
 
-            let downstream = accept().await?;
+            let mut accept_options = WsAcceptOptions::new();
+            if let Some(proto) = channels.protocol {
+                accept_options = accept_options.with_protocol(proto);
+            }
+            let downstream = accept(accept_options).await?;
             let out_tx_msg = channels.out_tx.clone();
             downstream.on_message(move |msg| match msg {
                 WsMessage::Text(t) => {
@@ -335,10 +452,16 @@ pub fn register(ctx: &Context, config: ProxyConfig) -> Result<ProxyHandle, Proxy
             let mut in_rx = channels.in_rx;
             let ds_reader = downstream.clone();
             ntex::rt::spawn(async move {
+                let mut closed = false;
                 while let Some(ev) = in_rx.recv().await {
                     match ev {
                         UpstreamInEvent::Text(t) => ds_reader.send_text(t),
                         UpstreamInEvent::Binary(b) => ds_reader.send_binary(b),
+                        UpstreamInEvent::PayloadTooLarge => {
+                            ds_reader.close(Some(1009), Some("Message too big".to_owned()));
+                            closed = true;
+                            break;
+                        }
                         UpstreamInEvent::Close(code, reason) => {
                             let safe_code = sanitize_ws_close_code(code);
                             ds_reader.close(
@@ -349,13 +472,18 @@ pub fn register(ctx: &Context, config: ProxyConfig) -> Result<ProxyHandle, Proxy
                                     Some(reason)
                                 },
                             );
+                            closed = true;
                             break;
                         }
                         UpstreamInEvent::Error => {
                             ds_reader.close(Some(1011), Some("upstream error".to_owned()));
+                            closed = true;
                             break;
                         }
                     }
+                }
+                if !closed {
+                    ds_reader.close(Some(1000), None);
                 }
             });
 
@@ -364,7 +492,7 @@ pub fn register(ctx: &Context, config: ProxyConfig) -> Result<ProxyHandle, Proxy
     });
 
     let ws_route = server
-        .ws(ctx, "{/*path}", Some(ws_handler), RouteOptions::new())
+        .ws_with_options(ctx, "{/*path}", ws_handler, RouteOptions::new())
         .map_err(|e| ProxyError::Server(e.to_string()))?;
 
     Ok(ProxyHandle {
@@ -383,6 +511,7 @@ enum UpstreamOutCmd {
 enum UpstreamInEvent {
     Text(String),
     Binary(Vec<u8>),
+    PayloadTooLarge,
     Close(u16, String),
     Error,
 }
@@ -390,6 +519,7 @@ enum UpstreamInEvent {
 struct UpstreamWsChannels {
     out_tx: mpsc::UnboundedSender<UpstreamOutCmd>,
     in_rx: mpsc::UnboundedReceiver<UpstreamInEvent>,
+    protocol: Option<String>,
 }
 
 fn convert_http_to_ws_scheme(url: &mut Url) {

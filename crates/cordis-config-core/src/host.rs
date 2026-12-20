@@ -7,7 +7,7 @@ use crate::isolate::{plan_isolate, IsolatePlan, IsolateSnapshot};
 use crate::journal::{apply_journal, flatten, reconcile, Conflict, Journal};
 use crate::patch::{apply_patches, route_journal, PatchIndex, PatchOptions, RouteResult};
 use crate::value::{ConfigValue, DiagnosticWarning, PathSegment, SourceLocation};
-use crate::yaml::{parse_yaml, seek_expr, ParsedDocument, YamlError};
+use crate::yaml::{parse_yaml_with_offsets, seek_expr, ParsedDocument, YamlError};
 
 /// Opaque handle returned by a host after importing a plugin/component module.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,13 +59,21 @@ pub enum LoadReconcileError {
 impl fmt::Display for LoadReconcileError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            LoadReconcileError::Yaml(errors) => {
-                if let Some(first) = errors.first() {
-                    write!(f, "YAML error: {}", first.message)
-                } else {
-                    write!(f, "YAML error")
+            LoadReconcileError::Yaml(errors) => match errors.as_slice() {
+                [] => write!(f, "YAML error"),
+                [single] => write!(f, "{single}"),
+                many => {
+                    write!(f, "Found {} YAML errors:", many.len())?;
+                    for (idx, err) in many.iter().enumerate() {
+                        if idx == 0 {
+                            write!(f, "\n{err}")?;
+                        } else {
+                            write!(f, "\n\n{err}")?;
+                        }
+                    }
+                    Ok(())
                 }
-            }
+            },
             LoadReconcileError::Host(err) => write!(f, "host error: {err}"),
         }
     }
@@ -186,21 +194,29 @@ impl ConfigEngine {
         content: &str,
         host: &mut H,
     ) -> Result<ApplySnapshotResult, LoadReconcileError> {
-        let doc = parse_yaml(content);
+        let (mut doc, offsets) = parse_yaml_with_offsets(content);
         if !doc.errors.is_empty() {
+            if !self.filename.is_empty() {
+                for err in &mut doc.errors {
+                    err.filename = Some(self.filename.clone());
+                }
+            }
             return Err(LoadReconcileError::Yaml(doc.errors));
         }
         let next_data = match &doc.value {
             ConfigValue::Array(items) => items.clone(),
             _ => {
-                return Err(LoadReconcileError::Yaml(vec![YamlError {
-                    message: "config file must be a top-level array".to_string(),
-                    range: doc
-                        .root
-                        .as_ref()
-                        .map(|n| n.range())
-                        .unwrap_or(crate::yaml::Utf16Range { start: 0, end: 0 }),
-                }]));
+                let range = doc
+                    .root
+                    .as_ref()
+                    .map(|n| n.range())
+                    .unwrap_or(crate::yaml::Utf16Range { start: 0, end: 0 });
+                let mut err = YamlError::new("config file must be a top-level array", range);
+                if !self.filename.is_empty() {
+                    err.filename = Some(self.filename.clone());
+                }
+                err.populate_location(content, &doc.lines, &offsets);
+                return Err(LoadReconcileError::Yaml(vec![err]));
             }
         };
 

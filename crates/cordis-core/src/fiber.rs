@@ -475,9 +475,32 @@ pub type FiberDisposeHook = Arc<dyn Fn(&Fiber) + Send + Sync>;
 
 /// Runtime-agnostic sleep factory returning a future that resolves after the given [`Duration`].
 ///
-/// Native hosts using Tokio can pass `Arc::new(|d| Box::pin(tokio::time::sleep(d)))`
-/// without introducing a `tokio` dependency into `cordis-core`.
+/// On non-`wasm32` targets, root [`Context`] provides a default Tokio-backed adapter when a Tokio
+/// runtime is active. On `wasm32` targets (or custom runtimes), callers can provide a platform
+/// `SleepFn` via [`Context::set_sleep`] or [`FiberOptions::with_sleep`].
 pub type SleepFn = Arc<dyn Fn(Duration) -> BoxFuture<'static, ()> + Send + Sync>;
+
+/// Per-fiber timeout override policy for [`FiberOptions`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TimeoutPolicy {
+    /// Inherit the timeout configured on the root [`Context`].
+    #[default]
+    Inherit,
+    /// Enforce a specific bounded timeout duration (a zero duration disables the timeout).
+    Duration(Duration),
+    /// Explicitly disable timeout enforcement for this fiber.
+    Disabled,
+}
+
+impl TimeoutPolicy {
+    fn into_option(self) -> Option<Duration> {
+        match self {
+            Self::Inherit => None,
+            Self::Duration(d) => Some(d),
+            Self::Disabled => Some(Duration::ZERO),
+        }
+    }
+}
 
 /// Lifecycle hooks and optional timeout configuration for a [`Fiber`].
 #[derive(Clone, Default)]
@@ -488,11 +511,20 @@ pub struct FiberOptions {
     pub commit: Option<FiberCommitHook>,
     /// Callback invoked synchronously during fiber disposal.
     pub dispose: Option<FiberDisposeHook>,
-    /// Optional deadline for component activation (`apply`). Requires `sleep` to be set.
+    /// Optional deadline for component activation (`apply`).
+    ///
+    /// - `None` inherits the root [`Context`] default (`10_000ms` by default).
+    /// - `Some(Duration::ZERO)` explicitly disables the `apply` timeout for this fiber.
+    /// - `Some(d)` overrides the deadline to `d`.
     pub apply_timeout: Option<Duration>,
-    /// Optional deadline for effect teardown (`dispose`). Requires `sleep` to be set.
+    /// Optional deadline for effect teardown (`dispose`).
+    ///
+    /// - `None` inherits the root [`Context`] default (`10_000ms` by default).
+    /// - `Some(Duration::ZERO)` explicitly disables the `dispose` timeout for this fiber.
+    /// - `Some(d)` overrides the deadline to `d`.
     pub dispose_timeout: Option<Duration>,
     /// Runtime-agnostic sleep factory used to enforce `apply_timeout` and `dispose_timeout`.
+    /// When `None`, inherits the root [`Context`] default timer adapter.
     pub sleep: Option<SleepFn>,
 }
 
@@ -510,9 +542,59 @@ impl FiberOptions {
         self.sleep = Some(sleep);
         self
     }
+
+    /// Overrides the component activation (`apply`) timeout while inheriting the root [`SleepFn`].
+    pub fn with_apply_timeout_duration(mut self, timeout: Duration) -> Self {
+        self.apply_timeout = Some(timeout);
+        self
+    }
+
+    /// Overrides the fiber teardown (`dispose`) timeout while inheriting the root [`SleepFn`].
+    pub fn with_dispose_timeout_duration(mut self, timeout: Duration) -> Self {
+        self.dispose_timeout = Some(timeout);
+        self
+    }
+
+    /// Applies an explicit [`TimeoutPolicy`] for component activation (`apply`).
+    pub fn with_apply_timeout_policy(mut self, policy: TimeoutPolicy) -> Self {
+        self.apply_timeout = policy.into_option();
+        self
+    }
+
+    /// Applies an explicit [`TimeoutPolicy`] for fiber teardown (`dispose`).
+    pub fn with_dispose_timeout_policy(mut self, policy: TimeoutPolicy) -> Self {
+        self.dispose_timeout = policy.into_option();
+        self
+    }
+
+    /// Explicitly disables the `apply` timeout for this fiber, overriding the root default.
+    pub fn without_apply_timeout(mut self) -> Self {
+        self.apply_timeout = Some(Duration::ZERO);
+        self
+    }
+
+    /// Explicitly disables the `dispose` timeout for this fiber, overriding the root default.
+    pub fn without_dispose_timeout(mut self) -> Self {
+        self.dispose_timeout = Some(Duration::ZERO);
+        self
+    }
+
+    /// Explicitly disables both `apply` and `dispose` timeouts for this fiber.
+    pub fn without_timeouts(mut self) -> Self {
+        self.apply_timeout = Some(Duration::ZERO);
+        self.dispose_timeout = Some(Duration::ZERO);
+        self
+    }
+
+    /// Overrides the [`SleepFn`] timer factory used by this fiber.
+    pub fn with_sleep(mut self, sleep: SleepFn) -> Self {
+        self.sleep = Some(sleep);
+        self
+    }
 }
 
 async fn run_with_timeout<T>(
+    fiber: &Fiber,
     fut: BoxFuture<'static, Result<T, CoreError>>,
     timeout: Option<Duration>,
     sleep: Option<&SleepFn>,
@@ -521,10 +603,22 @@ async fn run_with_timeout<T>(
     let (Some(duration), Some(sleep_fn)) = (timeout, sleep) else {
         return fut.await;
     };
+    if duration.is_zero() {
+        return fut.await;
+    }
     let timer = sleep_fn(duration);
     match select(fut, timer).await {
         Either::Left((res, _timer)) => res,
-        Either::Right(((), _dropped_fut)) => Err(CoreError::Fiber(FiberError::timeout(phase))),
+        Either::Right(((), _dropped_fut)) => {
+            let timeout_ms = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
+            let missing = fiber.collect_timeout_missing();
+            Err(CoreError::Fiber(FiberError::timeout_with_details(
+                Some(fiber.name()),
+                phase,
+                timeout_ms,
+                missing,
+            )))
+        }
     }
 }
 
@@ -673,6 +767,7 @@ impl Fiber {
         options: FiberOptions,
     ) -> Result<Self, CoreError> {
         let root = Arc::clone(&parent.inner.root);
+        let options = root.resolve_fiber_options(options);
         let id = root.components.allocate_id();
         let fiber = Self {
             inner: Arc::new(FiberInner {
@@ -991,7 +1086,14 @@ impl Fiber {
     pub async fn await_active(&self) -> Result<(), CoreError> {
         match self.settle().await {
             FiberSnapshot::Active => Ok(()),
-            FiberSnapshot::Failed { reason } => Err(CoreError::Custom(reason)),
+            FiberSnapshot::Failed { reason } => Err(self
+                .inner
+                .data
+                .lock()
+                .unwrap()
+                .failure
+                .clone()
+                .unwrap_or(CoreError::Custom(reason))),
             FiberSnapshot::Pending { missing } => {
                 let err = match crate::diagnostics::collect_pending_diagnostic(
                     &self.inner.root.components,
@@ -1345,6 +1447,32 @@ impl Fiber {
             .collect();
         missing.sort();
         Some(missing)
+    }
+
+    /// Collects any missing required dependencies for timeout diagnostics using
+    /// `collect_pending_diagnostic`, falling back to unstaged `inject` entries
+    /// if the fiber is mid-transition (`Loading` / `Unloading`).
+    pub(crate) fn collect_timeout_missing(&self) -> Option<Vec<String>> {
+        if let Some(diag) =
+            crate::diagnostics::collect_pending_diagnostic(&self.inner.root.components, self)
+        {
+            if !diag.missing.is_empty() {
+                return Some(diag.missing);
+            }
+        }
+        let data = self.inner.data.lock().unwrap();
+        let mut missing: Vec<String> = data
+            .inject
+            .names()
+            .into_iter()
+            .filter(|name| !data.staged.contains_key(name))
+            .collect();
+        if missing.is_empty() {
+            None
+        } else {
+            missing.sort();
+            Some(missing)
+        }
     }
 
     /// Returns whether this fiber holds a live provision for `name` matching `realm`.
@@ -1728,6 +1856,7 @@ impl Fiber {
                                     }
                                 });
                             let output = run_with_timeout(
+                                self,
                                 guarded,
                                 self.inner.options.apply_timeout,
                                 self.inner.options.sleep.as_ref(),
@@ -1769,8 +1898,16 @@ impl Fiber {
             sig.trigger();
         }
 
-        let dispose_timeout = self.inner.options.dispose_timeout;
-        let sleep = self.inner.options.sleep.as_ref();
+        let (dispose_timeout, sleep_owned) = if self.is_root() {
+            let cfg = self.inner.root.timeouts.read().unwrap();
+            (cfg.dispose_timeout, cfg.sleep.clone())
+        } else {
+            (
+                self.inner.options.dispose_timeout,
+                self.inner.options.sleep.clone(),
+            )
+        };
+        let sleep = sleep_owned.as_ref();
         let mut timeout_err: Option<CoreError> = None;
 
         // Wait for dependent fibers and active tasks to settle before reverting effects.
@@ -1788,7 +1925,8 @@ impl Fiber {
             .await;
             Ok(())
         });
-        if let Err(err) = run_with_timeout(wait_fut, dispose_timeout, sleep, "dispose").await {
+        if let Err(err) = run_with_timeout(self, wait_fut, dispose_timeout, sleep, "dispose").await
+        {
             self.report_error(err.clone());
             timeout_err = Some(err);
         }
@@ -1815,7 +1953,9 @@ impl Fiber {
             join_all(futs).await;
             Ok(())
         });
-        if let Err(err) = run_with_timeout(dispose_fut, dispose_timeout, sleep, "dispose").await {
+        if let Err(err) =
+            run_with_timeout(self, dispose_fut, dispose_timeout, sleep, "dispose").await
+        {
             self.report_error(err.clone());
             if timeout_err.is_none() {
                 timeout_err = Some(err);

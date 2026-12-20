@@ -179,7 +179,6 @@ fiber.dispose().await?;
 
 ## Next Steps
 
-- [Migrating from TypeScript to Rust](./migration/typescript-to-rust.md): side-by-side mapping of `@cordisjs/*` APIs to native Rust crates.
 - [HTTP Server](./essentials/http-server.md): HTTP and WebSocket routing concepts for `@cordisjs/server` and `cordis-server`.
 - [CLI Reference](./essentials/cli.md): full option tables for `cordis`, `@cordisjs/cli-cordis`, and `cordis-cli-cordis`.
 - [Rust & WebAssembly Plugins](./advanced/rust-wasm-plugins.md): authoring `wasm32-unknown-unknown` plugins and Wasmtime components with `postcard`.

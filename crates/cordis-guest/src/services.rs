@@ -1,0 +1,362 @@
+//! Typed `postcard` client wrappers for built-in Cordis host RPC services.
+//!
+//! Every request and response type matches the binary `postcard` wire envelopes
+//! implemented in `crates/cordis-wasm-host/src/abi.rs` and `bridges.rs`.
+
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use serde::{Deserialize, Serialize};
+
+use crate::codec::GuestError;
+use crate::runtime::call_service;
+
+/// Canonical host RPC service name for outbound HTTP requests.
+pub const SERVICE_HTTP: &str = "http";
+/// Canonical host RPC service name for scoped timers.
+pub const SERVICE_TIMER: &str = "timer";
+/// Canonical host RPC service name for structured logging.
+pub const SERVICE_LOGGER: &str = "logger";
+/// Canonical host RPC service name for allowlisted environment reads.
+pub const SERVICE_ENV: &str = "env";
+/// Canonical host RPC service name for HTTP server route registration.
+pub const SERVICE_SERVER: &str = "server";
+
+/// Typed `postcard` client for the `http` host service.
+pub mod http {
+    use super::*;
+
+    /// Outbound HTTP request envelope sent over `cordis:plugin/service` (`http::request`).
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct HttpRequest {
+        /// HTTP method (e.g. `"GET"`, `"POST"`).
+        pub method: String,
+        /// Target URL.
+        pub url: String,
+        /// Request headers as `(name, value)` pairs.
+        pub headers: Vec<(String, String)>,
+        /// Raw request body bytes.
+        pub body: Vec<u8>,
+        /// Optional request timeout in milliseconds.
+        pub timeout_ms: Option<u64>,
+    }
+
+    /// Outbound HTTP response envelope returned by `http::request`.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct HttpResponse {
+        /// HTTP status code.
+        pub status: u16,
+        /// Response headers as `(name, value)` pairs.
+        pub headers: Vec<(String, String)>,
+        /// Raw response body bytes.
+        pub body: Vec<u8>,
+    }
+
+    /// Sends an outbound HTTP request through the host `http` RPC bridge.
+    pub fn request(req: &HttpRequest) -> Result<HttpResponse, GuestError> {
+        call_service(SERVICE_HTTP, "request", req)
+    }
+
+    /// Convenience helper for sending an HTTP `GET` request.
+    pub fn get(url: &str) -> Result<HttpResponse, GuestError> {
+        request(&HttpRequest {
+            method: "GET".to_string(),
+            url: url.to_string(),
+            headers: Vec::new(),
+            body: Vec::new(),
+            timeout_ms: None,
+        })
+    }
+
+    /// Convenience helper for sending an HTTP `POST` request with raw body bytes.
+    pub fn post(url: &str, body: Vec<u8>) -> Result<HttpResponse, GuestError> {
+        request(&HttpRequest {
+            method: "POST".to_string(),
+            url: url.to_string(),
+            headers: Vec::new(),
+            body,
+            timeout_ms: None,
+        })
+    }
+}
+
+/// Typed `postcard` client for the `timer` host service.
+pub mod timer {
+    use super::*;
+
+    /// Request to schedule a fiber-scoped timeout or repeating interval.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct ScheduleTimerRequest {
+        /// Delay (or interval period) in milliseconds.
+        pub delay_ms: u64,
+        /// Logical event name emitted on `WasmEvent` when the timer fires.
+        pub event_name: String,
+        /// `postcard`-encoded event payload delivered when the timer fires.
+        pub payload: Vec<u8>,
+        /// When `true`, repeats every `delay_ms`; when `false`, fires once.
+        pub repeat: bool,
+    }
+
+    /// Response returned when a timer is scheduled.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct ScheduleTimerResponse {
+        /// Host-assigned timer handle ID.
+        pub timer_id: u64,
+    }
+
+    /// Request to cancel a previously scheduled timer.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct CancelTimerRequest {
+        /// Timer ID returned by [`set_timeout`] or [`set_interval`].
+        pub timer_id: u64,
+    }
+
+    /// Response returned when cancelling a timer.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct CancelTimerResponse {
+        /// `true` if the timer existed and was cancelled.
+        pub cancelled: bool,
+    }
+
+    /// Schedules a one-shot timer that emits `event_name` with `payload` after `delay_ms`.
+    pub fn set_timeout(
+        delay_ms: u64,
+        event_name: &str,
+        payload: Vec<u8>,
+    ) -> Result<u64, GuestError> {
+        let resp: ScheduleTimerResponse = call_service(
+            SERVICE_TIMER,
+            "schedule",
+            &ScheduleTimerRequest {
+                delay_ms,
+                event_name: event_name.to_string(),
+                payload,
+                repeat: false,
+            },
+        )?;
+        Ok(resp.timer_id)
+    }
+
+    /// Schedules a repeating interval timer that emits `event_name` with `payload` every `delay_ms`.
+    pub fn set_interval(
+        delay_ms: u64,
+        event_name: &str,
+        payload: Vec<u8>,
+    ) -> Result<u64, GuestError> {
+        let resp: ScheduleTimerResponse = call_service(
+            SERVICE_TIMER,
+            "schedule",
+            &ScheduleTimerRequest {
+                delay_ms,
+                event_name: event_name.to_string(),
+                payload,
+                repeat: true,
+            },
+        )?;
+        Ok(resp.timer_id)
+    }
+
+    /// Cancels a scheduled timer by ID.
+    pub fn cancel(timer_id: u64) -> Result<bool, GuestError> {
+        let resp: CancelTimerResponse =
+            call_service(SERVICE_TIMER, "cancel", &CancelTimerRequest { timer_id })?;
+        Ok(resp.cancelled)
+    }
+}
+
+/// Typed `postcard` client for the `logger` host service.
+pub mod logger {
+    use super::*;
+
+    /// Log severity level matching `cordis_logger::LoggerLevel`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+    #[repr(u8)]
+    pub enum LogLevel {
+        /// Error severity.
+        Error = 0,
+        /// Warning severity.
+        Warn = 1,
+        /// Informational severity.
+        Info = 2,
+        /// Debug severity.
+        Debug = 3,
+    }
+
+    /// Structured log entry sent to the host `logger` RPC bridge.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct LogEntry {
+        /// Severity level.
+        pub level: LogLevel,
+        /// Logger name / target.
+        pub target: String,
+        /// Log message text.
+        pub message: String,
+        /// Optional structured key/value fields.
+        pub fields: Vec<(String, String)>,
+    }
+
+    /// Emits a structured [`LogEntry`] through the host `logger` service.
+    pub fn log_entry(entry: &LogEntry) -> Result<(), GuestError> {
+        call_service(SERVICE_LOGGER, "log", entry)
+    }
+
+    /// Emits a plain log message at the given [`LogLevel`].
+    pub fn log(level: LogLevel, target: &str, message: &str) -> Result<(), GuestError> {
+        log_entry(&LogEntry {
+            level,
+            target: target.to_string(),
+            message: message.to_string(),
+            fields: Vec::new(),
+        })
+    }
+
+    /// Emits an error-level log message.
+    pub fn error(target: &str, message: &str) -> Result<(), GuestError> {
+        log(LogLevel::Error, target, message)
+    }
+
+    /// Emits a warning-level log message.
+    pub fn warn(target: &str, message: &str) -> Result<(), GuestError> {
+        log(LogLevel::Warn, target, message)
+    }
+
+    /// Emits an info-level log message.
+    pub fn info(target: &str, message: &str) -> Result<(), GuestError> {
+        log(LogLevel::Info, target, message)
+    }
+
+    /// Emits a debug-level log message.
+    pub fn debug(target: &str, message: &str) -> Result<(), GuestError> {
+        log(LogLevel::Debug, target, message)
+    }
+}
+
+/// Typed `postcard` client for the allowlisted `env` host service.
+pub mod env {
+    use super::*;
+
+    /// Request to read a single allowlisted environment variable.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct EnvGetRequest {
+        /// Environment variable name.
+        pub key: String,
+    }
+
+    /// Response containing the environment variable value if set.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct EnvGetResponse {
+        /// Variable value if present in the host environment.
+        pub value: Option<String>,
+    }
+
+    /// Response listing all allowlisted environment variable names.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct EnvListResponse {
+        /// Sorted list of allowlisted environment variable keys.
+        pub keys: Vec<String>,
+    }
+
+    /// Reads an allowlisted environment variable from the host `env` service.
+    pub fn get(key: &str) -> Result<Option<String>, GuestError> {
+        let resp: EnvGetResponse = call_service(
+            SERVICE_ENV,
+            "get",
+            &EnvGetRequest {
+                key: key.to_string(),
+            },
+        )?;
+        Ok(resp.value)
+    }
+
+    /// Lists all environment variable keys explicitly allowlisted for this host bridge.
+    pub fn list_allowed_keys() -> Result<Vec<String>, GuestError> {
+        let resp: EnvListResponse = call_service(SERVICE_ENV, "list", &())?;
+        Ok(resp.keys)
+    }
+}
+
+/// Typed `postcard` client for the `server` host service.
+pub mod server {
+    use super::*;
+
+    /// Request to register an HTTP route routed to a guest event name.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct RegisterRouteRequest {
+        /// HTTP method (e.g. `"GET"`, `"POST"`).
+        pub method: String,
+        /// Route path (e.g. `"/api/v1/hello"`).
+        pub path: String,
+        /// Event name delivered to `lifecycle.on-event` when the route matches.
+        pub event_name: String,
+    }
+
+    /// Response returned after registering an HTTP route.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct RegisterRouteResponse {
+        /// Host-assigned route ID.
+        pub route_id: u64,
+    }
+
+    /// Request to unregister a previously registered HTTP route.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct UnregisterRouteRequest {
+        /// Route ID returned by [`register_route`].
+        pub route_id: u64,
+    }
+
+    /// Response returned after unregistering a route.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct UnregisterRouteResponse {
+        /// `true` if the route existed and was removed.
+        pub removed: bool,
+    }
+
+    /// Incoming HTTP request envelope wire-identical to `cordis_wasm_host::HttpRequestEnvelope`.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct ServerRequest {
+        /// HTTP method.
+        pub method: String,
+        /// Request path.
+        pub path: String,
+        /// Query string without leading `?`.
+        pub query: String,
+        /// Request headers as `(name, value)` pairs.
+        pub headers: Vec<(String, String)>,
+        /// Raw request body bytes.
+        pub body: Vec<u8>,
+    }
+
+    /// Outgoing HTTP response envelope wire-identical to `cordis_wasm_host::HttpResponseEnvelope`.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct ServerResponse {
+        /// HTTP status code.
+        pub status: u16,
+        /// Response headers as `(name, value)` pairs.
+        pub headers: Vec<(String, String)>,
+        /// Raw response body bytes.
+        pub body: Vec<u8>,
+    }
+
+    /// Registers an HTTP route on the host `server` service.
+    pub fn register_route(method: &str, path: &str, event_name: &str) -> Result<u64, GuestError> {
+        let resp: RegisterRouteResponse = call_service(
+            SERVICE_SERVER,
+            "register_route",
+            &RegisterRouteRequest {
+                method: method.to_string(),
+                path: path.to_string(),
+                event_name: event_name.to_string(),
+            },
+        )?;
+        Ok(resp.route_id)
+    }
+
+    /// Unregisters a previously registered HTTP route by ID.
+    pub fn unregister_route(route_id: u64) -> Result<bool, GuestError> {
+        let resp: UnregisterRouteResponse = call_service(
+            SERVICE_SERVER,
+            "unregister_route",
+            &UnregisterRouteRequest { route_id },
+        )?;
+        Ok(resp.removed)
+    }
+}

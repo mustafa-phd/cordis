@@ -147,6 +147,157 @@ impl HttpErrorEnvelope {
     }
 }
 
+/// Canonical host RPC service name for outbound HTTP requests.
+pub const SERVICE_HTTP: &str = "http";
+/// Canonical host RPC service name for scoped timers.
+pub const SERVICE_TIMER: &str = "timer";
+/// Canonical host RPC service name for structured logging.
+pub const SERVICE_LOGGER: &str = "logger";
+/// Canonical host RPC service name for allowlisted environment reads.
+pub const SERVICE_ENV: &str = "env";
+/// Canonical host RPC service name for HTTP server route registration.
+pub const SERVICE_SERVER: &str = "server";
+
+/// Outbound HTTP request envelope exchanged over the `http` RPC bridge (`http::request`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HttpRpcRequest {
+    /// HTTP method (e.g. `"GET"`, `"POST"`).
+    pub method: String,
+    /// Target URL.
+    pub url: String,
+    /// Request headers as `(name, value)` pairs.
+    pub headers: Vec<(String, String)>,
+    /// Raw request body bytes.
+    pub body: Vec<u8>,
+    /// Optional request timeout in milliseconds.
+    pub timeout_ms: Option<u64>,
+}
+
+/// Outbound HTTP response envelope returned by the `http` RPC bridge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HttpRpcResponse {
+    /// HTTP status code.
+    pub status: u16,
+    /// Response headers as `(name, value)` pairs.
+    pub headers: Vec<(String, String)>,
+    /// Raw response body bytes.
+    pub body: Vec<u8>,
+}
+
+/// Request to schedule a scoped timer over the `timer` RPC bridge (`timer::schedule`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleTimerRequest {
+    /// Delay or interval period in milliseconds.
+    pub delay_ms: u64,
+    /// Logical event name emitted on `WasmEvent` when the timer fires.
+    pub event_name: String,
+    /// `postcard`-encoded payload delivered when the timer fires.
+    pub payload: Vec<u8>,
+    /// When `true`, repeats every `delay_ms`; when `false`, fires once.
+    pub repeat: bool,
+}
+
+/// Response returned when a timer is scheduled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleTimerResponse {
+    /// Host-assigned timer handle ID.
+    pub timer_id: u64,
+}
+
+/// Request to cancel a scheduled timer (`timer::cancel`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CancelTimerRequest {
+    /// Timer handle ID returned by `timer::schedule`.
+    pub timer_id: u64,
+}
+
+/// Response returned when cancelling a timer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CancelTimerResponse {
+    /// `true` if the timer existed and was cancelled.
+    pub cancelled: bool,
+}
+
+/// Log severity level exchanged over the `logger` RPC bridge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum LogRpcLevel {
+    /// Error severity.
+    Error = 0,
+    /// Warning severity.
+    Warn = 1,
+    /// Informational severity.
+    Info = 2,
+    /// Debug severity.
+    Debug = 3,
+}
+
+/// Structured log entry sent over the `logger` RPC bridge (`logger::log`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogRpcRequest {
+    /// Severity level.
+    pub level: LogRpcLevel,
+    /// Logger target / plugin name.
+    pub target: String,
+    /// Log message text.
+    pub message: String,
+    /// Optional structured `(key, value)` bindings.
+    pub fields: Vec<(String, String)>,
+}
+
+/// Request to read an allowlisted environment variable (`env::get`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvGetRequest {
+    /// Environment variable key.
+    pub key: String,
+}
+
+/// Response containing the environment variable value if set.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvGetResponse {
+    /// Value if present in the host environment.
+    pub value: Option<String>,
+}
+
+/// Response listing all explicitly allowlisted environment variable keys (`env::list`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvListResponse {
+    /// Sorted list of allowlisted keys.
+    pub keys: Vec<String>,
+}
+
+/// Request to register an HTTP route routed to a guest event name (`server::register_route`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisterRouteRequest {
+    /// HTTP method (e.g. `"GET"`, `"POST"`).
+    pub method: String,
+    /// Route path (e.g. `"/api/v1/hello"`).
+    pub path: String,
+    /// Event name dispatched to `lifecycle.on-event`.
+    pub event_name: String,
+}
+
+/// Response returned after registering an HTTP route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisterRouteResponse {
+    /// Host-assigned route ID.
+    pub route_id: u64,
+}
+
+/// Request to unregister an HTTP route by ID (`server::unregister_route`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnregisterRouteRequest {
+    /// Route ID returned by `server::register_route`.
+    pub route_id: u64,
+}
+
+/// Response returned after unregistering an HTTP route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnregisterRouteResponse {
+    /// `true` if the route existed and was removed.
+    pub removed: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -41,7 +41,9 @@ use crate::protocol::{
 };
 use crate::route::{is_encoded, CompiledRoute, RouteIndex, RouteMatch, RouteParams, RoutePath};
 use crate::wasm::{decode_response_envelope, encode_request_envelope, WasmPluginHandler};
-use crate::websocket::{accept_ntex_websocket, write_upgrade_rejection, ServerWebSocket, WsConfig};
+use crate::websocket::{
+    accept_ntex_websocket_with_shutdown, write_upgrade_rejection, ServerWebSocket, WsConfig,
+};
 
 static NEXT_ROUTE_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -315,6 +317,8 @@ struct ServerState {
     runtime: Mutex<Option<NtexRuntime>>,
     active_requests: AtomicUsize,
     drain_notify: Notify,
+    ws_shutdown: Arc<Notify>,
+    active_heartbeats: Arc<AtomicUsize>,
 }
 
 /// Resolves the `ntex` worker count from [`ServerConfig::workers`]:
@@ -421,13 +425,13 @@ impl ServerState {
         )
     }
 
-    fn handle_error(&self, req: &Request, error: &ServerError, res: &Response) {
+    fn map_error(&self, req: &Request, error: &ServerError) -> (HttpResponseData, u16, String) {
         match error {
             ServerError::Validation(err) => {
-                if !res.claimed() {
-                    res.set_status(422);
-                    let _ = res.json(&serde_json::json!({ "issues": err.issues }));
-                }
+                let resp =
+                    HttpResponseData::json(422, &serde_json::json!({ "issues": err.issues }))
+                        .unwrap_or_else(|_| HttpResponseData::empty(422));
+                (resp, 1008, "Policy Violation".to_owned())
             }
             ServerError::Http(err) => {
                 if err.status >= 500 {
@@ -439,13 +443,20 @@ impl ServerState {
                         message: err.to_string(),
                     });
                 }
-                if !res.claimed() {
-                    res.set_status(err.status);
-                    for (k, v) in &err.headers {
-                        res.append_header(k.clone(), v.clone());
-                    }
-                    let _ = res.json(&err.to_json());
+                let mut resp = HttpResponseData::json(err.status, &err.to_json())
+                    .unwrap_or_else(|_| HttpResponseData::empty(err.status));
+                if err
+                    .headers
+                    .iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                {
+                    resp.headers.delete("content-type");
                 }
+                for (k, v) in &err.headers {
+                    resp.headers.append(k.clone(), v.clone());
+                }
+                let ws_code = if err.status >= 500 { 1011 } else { 1008 };
+                (resp, ws_code, err.to_string())
             }
             other => {
                 self.log_structured_error(&ErrorLogEntry {
@@ -455,14 +466,23 @@ impl ServerState {
                     status: 500,
                     message: other.to_string(),
                 });
-                if !res.claimed() {
-                    res.set_status(500);
-                    let _ = res.json(&serde_json::json!({
+                let resp = HttpResponseData::json(
+                    500,
+                    &serde_json::json!({
                         "status": 500,
                         "message": "Internal Server Error",
-                    }));
-                }
+                    }),
+                )
+                .unwrap_or_else(|_| HttpResponseData::empty(500));
+                (resp, 1011, "Internal Error".to_owned())
             }
+        }
+    }
+
+    fn handle_error(&self, req: &Request, error: &ServerError, res: &Response) {
+        let (resp, _, _) = self.map_error(req, error);
+        if !res.claimed() {
+            res.apply(resp);
         }
     }
 }
@@ -526,6 +546,8 @@ impl Server {
             runtime: Mutex::new(None),
             active_requests: AtomicUsize::new(0),
             drain_notify: Notify::new(),
+            ws_shutdown: Arc::new(Notify::new()),
+            active_heartbeats: Arc::new(AtomicUsize::new(0)),
         });
 
         let server = Self {
@@ -746,6 +768,31 @@ impl Server {
         self.state.closing.load(Ordering::SeqCst)
     }
 
+    /// Returns the active WebSocket runtime configuration (`max_payload` and heartbeat settings).
+    pub fn ws_config(&self) -> WsConfig {
+        self.state.ws_config()
+    }
+
+    /// Returns the number of currently running WebSocket heartbeat tasks.
+    pub fn active_heartbeat_tasks(&self) -> usize {
+        self.state.active_heartbeats.load(Ordering::SeqCst)
+    }
+
+    fn apply_intercept(
+        &self,
+        ctx: &Context,
+        method_key: &str,
+        path: &RoutePath,
+        options: &mut RouteOptions,
+    ) -> String {
+        let intercept = self.resolve_intercept(ctx);
+        let key = format!("{} {}", method_key.to_ascii_uppercase(), path.as_str());
+        if let Some(overrides) = intercept.routes.get(&key) {
+            options.merge_overrides(overrides);
+        }
+        intercept.path.unwrap_or_default()
+    }
+
     /// Computes the public URL for `ctx` (including any `std:server` intercept path prefix).
     pub fn public_url_for(&self, ctx: &Context) -> String {
         let intercept = self.resolve_intercept(ctx);
@@ -807,13 +854,8 @@ impl Server {
     ) -> Result<Arc<HttpRoute>, ServerError> {
         let method_lower = method.to_ascii_lowercase();
         let path = path.into();
-        let intercept = self.resolve_intercept(ctx);
-        let prefix = intercept.path.as_deref().unwrap_or("");
-        let key = format!("{} {}", method_lower.to_ascii_uppercase(), path.as_str());
-        if let Some(overrides) = intercept.routes.get(&key) {
-            options.merge_overrides(overrides);
-        }
-        let compiled = CompiledRoute::compile(&path, prefix)?;
+        let prefix = self.apply_intercept(ctx, &method_lower, &path, &mut options);
+        let compiled = CompiledRoute::compile(&path, &prefix)?;
         let id = NEXT_ROUTE_ID.fetch_add(1, Ordering::Relaxed);
         let descriptor = Arc::new(RouteDescriptor {
             id,
@@ -963,6 +1005,88 @@ impl Server {
         None
     }
 
+    /// Returns snapshots of all active HTTP [`RouteDescriptor`]s in registration order.
+    pub fn http_routes(&self) -> Vec<RouteDescriptor> {
+        self.state
+            .http_routes
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| (*r.descriptor).clone())
+            .collect()
+    }
+
+    /// Returns snapshots of all active WebSocket [`RouteDescriptor`]s in registration order.
+    pub fn ws_routes(&self) -> Vec<RouteDescriptor> {
+        self.state
+            .ws_routes
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| (*r.descriptor).clone())
+            .collect()
+    }
+
+    /// Returns snapshots of all active HTTP and WebSocket [`RouteDescriptor`]s sorted by
+    /// registration `id` for global deterministic order.
+    pub fn routes(&self) -> Vec<RouteDescriptor> {
+        let mut all = self.http_routes();
+        all.extend(self.ws_routes());
+        all.sort_by_key(|d| d.id);
+        all
+    }
+
+    /// Returns `true` if any active HTTP route matches `method` (case-insensitively, or `"all"`)
+    /// and `path` (stripping any `?query` or `#fragment`), using O(1)/O(segments) `RouteIndex`
+    /// lookups without triggering `server/route-check` events.
+    pub fn has_route(&self, method: &str, path: &str) -> bool {
+        let pathname = strip_query_and_fragment(path);
+        let snapshot = self.state.http_snapshot();
+        for candidate in snapshot.match_path(pathname) {
+            let route_method = candidate.route.method();
+            if route_method == "all" || method.eq_ignore_ascii_case(route_method) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Returns `true` if any active WebSocket route matches `path` (stripping any `?query` or
+    /// `#fragment`), using O(1)/O(segments) `RouteIndex` lookups without triggering
+    /// `server/route-check` events.
+    pub fn has_ws_route(&self, path: &str) -> bool {
+        let pathname = strip_query_and_fragment(path);
+        let snapshot = self.state.ws_snapshot();
+        !snapshot.match_path(pathname).is_empty()
+    }
+
+    /// Formats all active HTTP and WebSocket routes in deterministic registration order,
+    /// including each route's uppercase method (or `WS`), `full_pattern`, and scoped `prefix`.
+    pub fn print_routes(&self) -> String {
+        let routes = self.routes();
+        if routes.is_empty() {
+            return String::new();
+        }
+        let mut lines = Vec::with_capacity(routes.len());
+        for desc in routes {
+            let method = match &desc.kind {
+                RouteKind::Http { method } => method.to_ascii_uppercase(),
+                RouteKind::Ws => "WS".to_owned(),
+            };
+            let RoutePatternDescriptor::Pattern {
+                prefix,
+                full_pattern,
+                ..
+            } = &desc.pattern;
+            if prefix.is_empty() {
+                lines.push(format!("{method} {full_pattern}"));
+            } else {
+                lines.push(format!("{method} {full_pattern} (prefix: {prefix})"));
+            }
+        }
+        lines.join("\n")
+    }
+
     /// Registers a WASM-only plugin route communicating exclusively via `postcard`-encoded
     /// [`crate::protocol::WasmRequestEnvelope`] and [`crate::protocol::WasmResponseEnvelope`].
     pub fn register_wasm_route(
@@ -1018,12 +1142,11 @@ impl Server {
         ctx: &Context,
         path: impl Into<RoutePath>,
         handler: Option<WsRouteHandler>,
-        options: RouteOptions,
+        mut options: RouteOptions,
     ) -> Result<Arc<WsRoute>, ServerError> {
         let path = path.into();
-        let intercept = self.resolve_intercept(ctx);
-        let prefix = intercept.path.as_deref().unwrap_or("");
-        let compiled = CompiledRoute::compile(&path, prefix)?;
+        let prefix = self.apply_intercept(ctx, "ws", &path, &mut options);
+        let compiled = CompiledRoute::compile(&path, &prefix)?;
         let id = NEXT_ROUTE_ID.fetch_add(1, Ordering::Relaxed);
         let descriptor = Arc::new(RouteDescriptor {
             id,
@@ -1071,7 +1194,8 @@ impl Server {
     pub async fn close(&self) {
         self.state.closing.store(true, Ordering::SeqCst);
 
-        // Close all active WebSocket clients registered on routes.
+        // Close all active WebSocket clients registered on routes and stop heartbeat tasks.
+        self.state.ws_shutdown.notify_waiters();
         let ws_routes = self.state.ws_routes.lock().unwrap().clone();
         for route in ws_routes {
             route.close_all_clients();
@@ -1155,6 +1279,10 @@ fn trim_trailing_slashes(s: &str) -> String {
     s.trim_end_matches('/').to_owned()
 }
 
+fn strip_query_and_fragment(path: &str) -> &str {
+    path.split(['?', '#']).next().unwrap_or(path)
+}
+
 fn bind_to_server_err(err: BindError) -> ServerError {
     ServerError::Bind {
         host: err.host,
@@ -1187,6 +1315,7 @@ fn run_http_routes(
                 continue;
             }
             let matched = req.with_match(candidate.params.clone(), route.options().body_limit);
+            matched.check_content_length()?;
             if let Some(ref comp) = route.options().compression {
                 res.apply_compression_override(comp);
             }
@@ -1691,6 +1820,8 @@ async fn handle_upgrade(state: Arc<ServerState>, ntex_req: HttpRequest) {
     // Drive upgrade ownership locally on the ntex worker thread so `accept()` can be `Send + Sync`.
     let (action_tx, mut action_rx) = mpsc::unbounded_channel::<UpgradeAction>();
     let ntex_req_clone = ntex_req.clone();
+    let ws_shutdown = Arc::clone(&state.ws_shutdown);
+    let active_heartbeats = Arc::clone(&state.active_heartbeats);
     ntex::rt::spawn(async move {
         let mut consumed = false;
         while let Some(action) = action_rx.recv().await {
@@ -1698,8 +1829,14 @@ async fn handle_upgrade(state: Arc<ServerState>, ntex_req: HttpRequest) {
                 UpgradeAction::Accept(options, reply) => {
                     if !consumed {
                         consumed = true;
-                        let res =
-                            accept_ntex_websocket(ntex_req_clone.clone(), options, ws_config).await;
+                        let res = accept_ntex_websocket_with_shutdown(
+                            ntex_req_clone.clone(),
+                            options,
+                            ws_config,
+                            Some(Arc::clone(&ws_shutdown)),
+                            Some(Arc::clone(&active_heartbeats)),
+                        )
+                        .await;
                         let _ = reply.send(res);
                     } else {
                         let _ = reply.send(Err(ServerError::internal("upgrade already consumed")));
@@ -1832,34 +1969,11 @@ async fn handle_upgrade(state: Arc<ServerState>, ntex_req: HttpRequest) {
                 }
             }
         }
-        Err(ServerError::Validation(err)) => {
-            if let Some(ws) = accepted_ws {
-                ws.close(Some(1008), Some("Policy Violation".to_owned()));
-            } else {
-                let resp =
-                    HttpResponseData::json(422, &serde_json::json!({ "issues": err.issues }))
-                        .unwrap_or_else(|_| HttpResponseData::empty(422));
-                let (done_tx, done_rx) = oneshot::channel();
-                if action_tx
-                    .send(UpgradeAction::Respond(resp, done_tx))
-                    .is_ok()
-                {
-                    let _ = done_rx.await;
-                }
-            }
-        }
         Err(err) => {
-            state.log_structured_error(&ErrorLogEntry {
-                req_id: req.id().to_owned(),
-                method: req.method().to_owned(),
-                path: req.path().to_owned(),
-                status: 500,
-                message: err.to_string(),
-            });
+            let (resp, ws_code, ws_reason) = state.map_error(&req, &err);
             if let Some(ws) = accepted_ws {
-                ws.close(Some(1011), Some("Internal Error".to_owned()));
+                ws.close(Some(ws_code), Some(ws_reason));
             } else {
-                let resp = HttpResponseData::empty(500);
                 let (done_tx, done_rx) = oneshot::channel();
                 if action_tx
                     .send(UpgradeAction::Respond(resp, done_tx))

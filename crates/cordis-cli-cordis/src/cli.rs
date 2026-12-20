@@ -1,8 +1,8 @@
 use std::sync::{Arc, Mutex};
 
 use cordis_cli::{
-    ArgvInput, Cli, CliConfig, CliError, CliSyntaxError, CommandConfig, Input, OptionConfig,
-    ParamType, Value,
+    generate_completions, ArgvInput, Cli, CliConfig, CliError, CliSyntaxError, CommandConfig,
+    Input, OptionConfig, ParamType, Shell, Value, SUPPORTED_SHELLS,
 };
 use cordis_logger::{parse_log_level, resolve_env_log_level};
 
@@ -18,6 +18,14 @@ pub enum CliAction {
     Output(String),
     /// Run a Cordis application (either supervised or `--in-process`).
     Run(RunOptions),
+    /// Print runtime environment and configuration summary (`cordis info`).
+    Info(InfoOptions),
+    /// Validate a Cordis configuration file (`cordis check [path]`).
+    Check(CheckOptions),
+    /// Run non-destructive local diagnostics (`cordis doctor [path]`).
+    Doctor(DoctorOptions),
+    /// Emit a shell completion script (`cordis completions <shell>`).
+    Completions(Shell),
     /// No-op invocation (e.g. bare `cordis` with no flags).
     None,
 }
@@ -27,6 +35,27 @@ pub enum CliAction {
 pub struct RunOptions {
     pub config: WorkerConfig,
     pub in_process: bool,
+}
+
+/// Resolved options for the `cordis info` command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InfoOptions {
+    pub config_path: String,
+    pub log_level: Option<u8>,
+}
+
+/// Resolved options for the `cordis check [path]` command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckOptions {
+    pub path: String,
+    pub extra_plugins: Vec<String>,
+}
+
+/// Resolved options for the `cordis doctor [path]` command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DoctorOptions {
+    pub path: String,
+    pub extra_plugins: Vec<String>,
 }
 
 fn log_level_param_type() -> ParamType {
@@ -47,18 +76,35 @@ fn log_level_param_type() -> ParamType {
     )
 }
 
-/// Registers the root `--version` option and `run [url]` command on a [`Cli`] instance.
+fn shell_param_type() -> ParamType {
+    ParamType::new(
+        Some(SUPPORTED_SHELLS.join("|")),
+        Arc::new(|raw| match Shell::parse(raw) {
+            Some(shell) => Ok(Value::String(shell.as_str().to_string())),
+            None => Err(CliSyntaxError::new(format!(
+                "unsupported shell \"{raw}\" (expected one of: {})",
+                SUPPORTED_SHELLS.join(", ")
+            ))),
+        }),
+        false,
+        false,
+    )
+}
+
+/// Registers the root `--version` option and `run`, `info`, `check`, `doctor`, and `completions`
+/// subcommands on a [`Cli`] instance.
 ///
 /// Mirrors `packages/cli-cordis/src/index.ts` while intentionally omitting Node.js-specific
 /// `--inspect` and `--expose-internals` flags.
-pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Option<RunOptions>>>) {
+pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Option<CliAction>>>) {
     let cli = Cli::new(CliConfig {
         name: Some("cordis".to_string()),
         ansi,
     });
     cli.define("log-level", log_level_param_type());
+    cli.define("shell", shell_param_type());
 
-    let pending_run: Arc<Mutex<Option<RunOptions>>> = Arc::new(Mutex::new(None));
+    let pending_action: Arc<Mutex<Option<CliAction>>> = Arc::new(Mutex::new(None));
 
     // Root command: `cordis [-v|--version]`
     let root = cli
@@ -79,6 +125,98 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
         {
             return Ok(Some(format!("cordis {CORDIS_VERSION}")));
         }
+        Ok(None)
+    });
+
+    // `cordis info`
+    let info_cmd = cli
+        .command(
+            "info",
+            "Print runtime environment and configuration summary",
+            CommandConfig::default(),
+        )
+        .expect("info command should register");
+    let info_slot = Arc::clone(&pending_action);
+    let info_config_path = base_config.path.clone();
+    let info_log_level = base_config.log_level;
+    info_cmd.action(move |_argv| {
+        *info_slot.lock().unwrap() = Some(CliAction::Info(InfoOptions {
+            config_path: info_config_path.clone(),
+            log_level: info_log_level,
+        }));
+        Ok(None)
+    });
+
+    // `cordis check [path]`
+    let check_cmd = cli
+        .command(
+            "check [path]",
+            "Validate configuration syntax, aliases, env vars, and WASM plugins",
+            CommandConfig::default(),
+        )
+        .expect("check command should register");
+    let check_slot = Arc::clone(&pending_action);
+    let check_default_path = base_config.path.clone();
+    let check_extra_plugins = base_config.wasm_plugins.clone();
+    check_cmd.action(move |argv| {
+        let path = argv
+            .args
+            .first()
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| check_default_path.clone());
+        *check_slot.lock().unwrap() = Some(CliAction::Check(CheckOptions {
+            path,
+            extra_plugins: check_extra_plugins.clone(),
+        }));
+        Ok(None)
+    });
+
+    // `cordis doctor [path]`
+    let doctor_cmd = cli
+        .command(
+            "doctor [path]",
+            "Diagnose local configuration, WASM plugins, and IPC temp directory",
+            CommandConfig::default(),
+        )
+        .expect("doctor command should register");
+    let doctor_slot = Arc::clone(&pending_action);
+    let doctor_default_path = base_config.path.clone();
+    let doctor_extra_plugins = base_config.wasm_plugins.clone();
+    doctor_cmd.action(move |argv| {
+        let path = argv
+            .args
+            .first()
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| doctor_default_path.clone());
+        *doctor_slot.lock().unwrap() = Some(CliAction::Doctor(DoctorOptions {
+            path,
+            extra_plugins: doctor_extra_plugins.clone(),
+        }));
+        Ok(None)
+    });
+
+    // `cordis completions <shell>`
+    let completions_cmd = cli
+        .command(
+            "completions <shell:shell>",
+            "Generate shell completion script (bash, zsh, fish)",
+            CommandConfig::default(),
+        )
+        .expect("completions command should register");
+    let completions_slot = Arc::clone(&pending_action);
+    completions_cmd.action(move |argv| {
+        let raw_shell = argv.args.first().and_then(Value::as_str).unwrap_or("");
+        let shell = Shell::parse(raw_shell).ok_or_else(|| {
+            format!(
+                "unsupported shell \"{raw_shell}\" (expected one of: {})",
+                SUPPORTED_SHELLS.join(", ")
+            )
+        })?;
+        *completions_slot.lock().unwrap() = Some(CliAction::Completions(shell));
         Ok(None)
     });
 
@@ -119,7 +257,7 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
         )
         .expect("--in-process option should register");
 
-    let run_slot = Arc::clone(&pending_run);
+    let run_slot = Arc::clone(&pending_action);
     run_cmd.action(move |argv| {
         let in_process = argv
             .options
@@ -161,14 +299,20 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
             .validate_plugins()
             .map_err(|err| err.to_string())?;
 
-        *run_slot.lock().unwrap() = Some(RunOptions {
+        *run_slot.lock().unwrap() = Some(CliAction::Run(RunOptions {
             config: worker_config,
             in_process,
-        });
+        }));
         Ok(None)
     });
 
-    (cli, pending_run)
+    (cli, pending_action)
+}
+
+/// Renders a completion script for the full `cordis` CLI targeting `shell`.
+pub fn render_completions(shell: Shell) -> String {
+    let (cli, _) = build_cli(WorkerConfig::default(), false);
+    generate_completions(&cli, shell)
 }
 
 /// Parses an argument list (excluding argv[0]) using [`cordis_cli::Cli`] and returns a [`CliAction`].
@@ -177,20 +321,20 @@ pub fn parse_args(
     base_config: WorkerConfig,
     ansi: bool,
 ) -> Result<CliAction, CliError> {
-    let (cli, pending_run) = build_cli(base_config, ansi);
+    let (cli, pending_action) = build_cli(base_config, ansi);
     let mut input = ArgvInput::new(args.to_vec());
-    parse_input(&cli, &pending_run, &mut input)
+    parse_input(&cli, &pending_action, &mut input)
 }
 
 /// Parses any [`cordis_cli::Input`] stream against a built `cordis` CLI.
 pub fn parse_input(
     cli: &Cli,
-    pending_run: &Arc<Mutex<Option<RunOptions>>>,
+    pending_action: &Arc<Mutex<Option<CliAction>>>,
     input: &mut dyn Input,
 ) -> Result<CliAction, CliError> {
     let output = cli.execute(input)?;
-    if let Some(run) = pending_run.lock().unwrap().take() {
-        return Ok(CliAction::Run(run));
+    if let Some(action) = pending_action.lock().unwrap().take() {
+        return Ok(action);
     }
     match output {
         Some(text) => Ok(CliAction::Output(text)),

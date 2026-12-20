@@ -14,12 +14,13 @@ use futures_util::stream::{self, StreamExt};
 use thiserror::Error;
 use url::Url;
 
-use crate::config::{Disposition, StaticConfig};
+use crate::config::{Disposition, DotfilesPolicy, StaticConfig};
 use crate::glob::GlobMatcher;
 use crate::http::{
     build_cache_control, build_redirect_location, collapse_slashes, compute_etag_with_encoding,
     decode_uri_component, encode_path, encode_uri_component, format_http_date, fs_error_status,
-    is_fresh, is_spa_route, parse_range, ParsedRange,
+    has_dotfile_segment, is_fresh, is_spa_route, parse_accept_encoding, parse_range, ParsedRange,
+    PrecompressedEncoding,
 };
 use crate::mime::{content_type, create_replay_stream, probe_stream_mime, MAX_PROBE_BYTES};
 
@@ -79,7 +80,14 @@ struct StaticState {
 enum ProbeOutcome {
     File { canonical: Url, stats: Stats },
     Excluded,
+    Denied,
     Error(FsError),
+}
+
+enum ResolveOutcome {
+    Target(Url),
+    Excluded,
+    Denied,
 }
 
 #[derive(Default)]
@@ -94,6 +102,7 @@ struct TryFileResult {
     response: Option<()>,
     error: Option<FsError>,
     excluded: bool,
+    denied: bool,
     spa_fallback_outcome: Option<ProbeOutcome>,
 }
 
@@ -246,11 +255,26 @@ impl StaticState {
         error
     }
 
+    fn check_dotfiles(&self, rel: &str) -> Option<ProbeOutcome> {
+        if rel.is_empty() || !has_dotfile_segment(rel) {
+            return None;
+        }
+        match self.config.dotfiles {
+            DotfilesPolicy::Allow => None,
+            DotfilesPolicy::Ignore => Some(ProbeOutcome::Excluded),
+            DotfilesPolicy::Deny => Some(ProbeOutcome::Denied),
+        }
+    }
+
+    fn is_blocked_path(&self, rel: &str) -> bool {
+        self.check_dotfiles(rel).is_some() || self.exclude.is_match(rel)
+    }
+
     async fn resolve_target(
         self: &Arc<Self>,
         url: &Url,
         check_exclude: bool,
-    ) -> Result<Option<Url>, FsError> {
+    ) -> Result<ResolveOutcome, FsError> {
         let (gen_id, root_fut) = self.get_canonical_root();
         let target_fut = self.fs.realpath(url.clone());
         let (root_res, target_res) = futures_util::future::join(root_fut, target_fut).await;
@@ -301,24 +325,35 @@ impl StaticState {
             }
         }
 
-        if check_exclude
-            && self
-                .exclude
-                .is_match(&self.relative_path(&canonical, Some(&canonical_root)))
-        {
-            return Ok(None);
+        if check_exclude {
+            let canonical_rel = self.relative_path(&canonical, Some(&canonical_root));
+            match self.check_dotfiles(&canonical_rel) {
+                Some(ProbeOutcome::Denied) => return Ok(ResolveOutcome::Denied),
+                Some(ProbeOutcome::Excluded) => return Ok(ResolveOutcome::Excluded),
+                _ => {}
+            }
+            if self.exclude.is_match(&canonical_rel) {
+                return Ok(ResolveOutcome::Excluded);
+            }
         }
 
-        Ok(Some(canonical))
+        Ok(ResolveOutcome::Target(canonical))
     }
 
     async fn probe_candidate(self: &Arc<Self>, url: Url, check_exclude: bool) -> ProbeOutcome {
-        if check_exclude && self.exclude.is_match(&self.relative_path(&url, None)) {
-            return ProbeOutcome::Excluded;
+        if check_exclude {
+            let rel = self.relative_path(&url, None);
+            if let Some(outcome) = self.check_dotfiles(&rel) {
+                return outcome;
+            }
+            if self.exclude.is_match(&rel) {
+                return ProbeOutcome::Excluded;
+            }
         }
         let target = match self.resolve_target(&url, check_exclude).await {
-            Ok(Some(t)) => t,
-            Ok(None) => return ProbeOutcome::Excluded,
+            Ok(ResolveOutcome::Target(t)) => t,
+            Ok(ResolveOutcome::Excluded) => return ProbeOutcome::Excluded,
+            Ok(ResolveOutcome::Denied) => return ProbeOutcome::Denied,
             Err(err) => return ProbeOutcome::Error(err),
         };
         let stats = match self.fs.stat(target.clone(), StatOptions::default()).await {
@@ -348,39 +383,13 @@ impl StaticState {
     async fn probe_precompressed(
         self: &Arc<Self>,
         url: &Url,
-        filename: &str,
         req: &Request,
-    ) -> Option<(Url, Stats, &'static str)> {
-        if !self.config.pre_compressed {
-            return None;
-        }
-        if req.headers().get("range").is_some() {
-            return None;
-        }
-        let lower = filename.to_ascii_lowercase();
-        if lower.ends_with(".br") || lower.ends_with(".gz") {
-            return None;
-        }
-
-        let mut candidates: Vec<(&'static str, &'static str)> = Vec::with_capacity(2);
-        match req.accepts_encodings(&["br", "gzip"]) {
-            Some("br") => {
-                candidates.push(("br", ".br"));
-                if req.accepts_encodings(&["gzip"]).is_some() {
-                    candidates.push(("gzip", ".gz"));
-                }
-            }
-            Some("gzip") => {
-                candidates.push(("gzip", ".gz"));
-                if req.accepts_encodings(&["br"]).is_some() {
-                    candidates.push(("br", ".br"));
-                }
-            }
-            _ => return None,
-        }
-
-        for (encoding, ext) in candidates {
-            let Ok(sibling_url) = Url::parse(&format!("{}{ext}", url.as_str())) else {
+    ) -> Option<(Url, Stats, PrecompressedEncoding)> {
+        let header = req.headers().get("accept-encoding")?;
+        let candidates = parse_accept_encoding(&header);
+        for encoding in candidates {
+            let Ok(sibling_url) = Url::parse(&format!("{}{}", url.as_str(), encoding.extension()))
+            else {
                 continue;
             };
             if let ProbeOutcome::File { canonical, stats } =
@@ -407,13 +416,25 @@ impl StaticState {
         let filename = decode_uri_component(raw_name);
         let known_mime = content_type(&filename);
 
-        let precompressed = self.probe_precompressed(url, &filename, req).await;
+        let is_already_compressed = {
+            let lower = filename.to_ascii_lowercase();
+            lower.ends_with(".br") || lower.ends_with(".gz")
+        };
+        let negotiable = self.config.precompressed
+            && !is_already_compressed
+            && req.headers().get("range").is_none();
+        let precompressed = if negotiable {
+            headers.set("vary", "Accept-Encoding");
+            self.probe_precompressed(url, req).await
+        } else {
+            None
+        };
         let (serve_url, serve_stats, content_encoding): (&Url, &Stats, Option<&'static str>) =
             match &precompressed {
                 Some((comp_url, comp_stats, enc)) => {
-                    headers.set("content-encoding", *enc);
-                    headers.set("vary", "Accept-Encoding");
-                    (comp_url, comp_stats, Some(*enc))
+                    let token = enc.content_encoding();
+                    headers.set("content-encoding", token);
+                    (comp_url, comp_stats, Some(token))
                 }
                 None => (url, stats, None),
             };
@@ -642,7 +663,7 @@ impl StaticState {
             let Some(base) = results.first().and_then(|o| o.as_ref()) else {
                 return false;
             };
-            if matches!(base, ProbeOutcome::File { .. }) {
+            if matches!(base, ProbeOutcome::File { .. } | ProbeOutcome::Denied) {
                 return true;
             }
             if matches!(base, ProbeOutcome::Error(err) if err.code == FsErrorCode::IsADirectory) {
@@ -665,6 +686,15 @@ impl StaticState {
         let mut excluded = false;
 
         match base_outcome {
+            ProbeOutcome::Denied => {
+                return TryFileResult {
+                    response: None,
+                    error: None,
+                    excluded: true,
+                    denied: true,
+                    spa_fallback_outcome: None,
+                };
+            }
             ProbeOutcome::Excluded => excluded = true,
             ProbeOutcome::File { canonical, stats } => {
                 match self
@@ -688,6 +718,7 @@ impl StaticState {
                             response: Some(()),
                             error: None,
                             excluded: false,
+                            denied: false,
                             spa_fallback_outcome: None,
                         };
                     }
@@ -700,6 +731,7 @@ impl StaticState {
                         response: None,
                         error: Some(err),
                         excluded: false,
+                        denied: false,
                         spa_fallback_outcome: if has_spa_probe {
                             outcomes.get(ext_count).cloned().flatten()
                         } else {
@@ -738,6 +770,7 @@ impl StaticState {
                         response: Some(()),
                         error: None,
                         excluded: false,
+                        denied: false,
                         spa_fallback_outcome: None,
                     };
                 }
@@ -748,6 +781,7 @@ impl StaticState {
             response: None,
             error: err_result,
             excluded,
+            denied: false,
             spa_fallback_outcome: if has_spa_probe {
                 outcomes.get(ext_count).cloned().flatten()
             } else {
@@ -767,8 +801,8 @@ impl StaticState {
         let stripped_param = raw_param.trim_start_matches('/');
         let url = self.locate(stripped_param, None);
 
-        let status: u16;
-        let status_text: &'static str;
+        let mut status: u16;
+        let mut status_text: &'static str;
         let mut excluded = false;
         let mut spa_fallback_outcome: Option<ProbeOutcome> = None;
         let can_spa_route =
@@ -782,7 +816,13 @@ impl StaticState {
             Some(url) if url.path().ends_with('/') => {
                 (status, status_text) = fs_error_status(None);
                 let rel = self.relative_path(&url, None);
-                if !rel.is_empty() && self.exclude.is_match(&rel) {
+                if let Some(dotfile_outcome) = self.check_dotfiles(&rel) {
+                    excluded = true;
+                    if matches!(dotfile_outcome, ProbeOutcome::Denied) {
+                        status = 403;
+                        status_text = "Forbidden";
+                    }
+                } else if !rel.is_empty() && self.exclude.is_match(&rel) {
                     excluded = true;
                 } else {
                     struct IndexGroup {
@@ -865,6 +905,7 @@ impl StaticState {
                     .await;
 
                     let mut all_excluded = !self.config.index.is_empty();
+                    let mut any_denied = false;
                     for group in &groups {
                         if !group.valid {
                             all_excluded = false;
@@ -909,6 +950,10 @@ impl StaticState {
                             ProbeOutcome::Excluded => {
                                 group_excluded = true;
                             }
+                            ProbeOutcome::Denied => {
+                                group_excluded = true;
+                                any_denied = true;
+                            }
                             ProbeOutcome::Error(_) => {}
                         }
 
@@ -948,7 +993,11 @@ impl StaticState {
                             all_excluded = false;
                         }
                     }
-                    if all_excluded {
+                    if any_denied {
+                        excluded = true;
+                        status = 403;
+                        status_text = "Forbidden";
+                    } else if all_excluded {
                         excluded = true;
                     }
                     if has_spa_probe {
@@ -958,7 +1007,7 @@ impl StaticState {
             }
             Some(url) => {
                 let include_spa =
-                    can_spa_route && !self.exclude.is_match(&self.relative_path(&url, None));
+                    can_spa_route && !self.is_blocked_path(&self.relative_path(&url, None));
                 let attempt = self
                     .try_file(url.clone(), &req, &res, is_head, include_spa)
                     .await;
@@ -967,21 +1016,26 @@ impl StaticState {
                 }
                 excluded = attempt.excluded;
                 spa_fallback_outcome = attempt.spa_fallback_outcome;
-                (status, status_text) = fs_error_status(attempt.error.as_ref());
-                if attempt
-                    .error
-                    .as_ref()
-                    .is_some_and(|e| e.code == FsErrorCode::IsADirectory)
-                    && self.config.redirect
-                    && !req.path().ends_with('/')
-                {
-                    let rel_encoded = url.path().get(self.root.path().len()..).unwrap_or("");
-                    let location = build_redirect_location(&self.route_prefix, rel_encoded);
-                    return Ok(Some(
-                        HttpResponseData::empty(301)
-                            .with_status_text("Moved Permanently")
-                            .with_header("location", location),
-                    ));
+                if attempt.denied {
+                    status = 403;
+                    status_text = "Forbidden";
+                } else {
+                    (status, status_text) = fs_error_status(attempt.error.as_ref());
+                    if attempt
+                        .error
+                        .as_ref()
+                        .is_some_and(|e| e.code == FsErrorCode::IsADirectory)
+                        && self.config.redirect
+                        && !req.path().ends_with('/')
+                    {
+                        let rel_encoded = url.path().get(self.root.path().len()..).unwrap_or("");
+                        let location = build_redirect_location(&self.route_prefix, rel_encoded);
+                        return Ok(Some(
+                            HttpResponseData::empty(301)
+                                .with_status_text("Moved Permanently")
+                                .with_header("location", location),
+                        ));
+                    }
                 }
             }
         }
@@ -1110,7 +1164,7 @@ pub fn register(ctx: &Context, config: StaticConfig) -> Result<StaticHandle, Sta
     if let Some(spa) = state.config.spa_fallback.clone() {
         if let Some(loc) = state.locate(&spa, None) {
             let rel = state.relative_path(&loc, None);
-            state.spa_fallback_eligible = !state.exclude.is_match(&rel);
+            state.spa_fallback_eligible = !state.is_blocked_path(&rel);
             state.spa_fallback_location = Some(loc);
         }
     }

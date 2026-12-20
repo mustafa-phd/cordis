@@ -17,7 +17,7 @@ use cordis_http::{Http, HttpConfig, RedirectMode, RequestConfig};
 use cordis_server::{
     HttpResponseData, RouteOptions, Server, ServerConfig, ServerIntercept, ServerLogger,
 };
-use cordis_server_static::{register, Disposition, StaticConfig};
+use cordis_server_static::{register, Disposition, DotfilesPolicy, StaticConfig};
 use futures_util::stream::{self, StreamExt};
 use url::Url;
 
@@ -2392,9 +2392,12 @@ async fn static_66_precompressed_br_gz_negotiation_and_fallback() {
         MemoryTree::bytes(b"SHOULD-NOT-BE-SERVED".to_vec()),
     );
 
-    let env = TestEnv::setup_files(StaticConfig::new("memory:///site/"), files.clone()).await;
+    let mut cfg = StaticConfig::new("memory:///site/");
+    cfg.precompressed = true;
+    cfg.disposition = Some(Disposition::Attachment);
+    let env = TestEnv::setup_files(cfg, files.clone()).await;
 
-    // 1. Accept-Encoding: br, gzip -> prefers .br, preserves original Content-Type, sets Vary
+    // 1. Accept-Encoding: gzip, br -> prefers .br, preserves original Content-Type and Content-Disposition, sets Vary
     let r_br = env
         .req("GET", "/app.js", &[("accept-encoding", "gzip, br")])
         .await;
@@ -2406,12 +2409,29 @@ async fn static_66_precompressed_br_gz_negotiation_and_fallback() {
         Some("text/javascript; charset=utf-8")
     );
     assert_eq!(
+        r_br.headers.get("content-disposition"),
+        Some("attachment; filename*=UTF-8''app.js")
+    );
+    assert_eq!(
         r_br.headers.get("content-length"),
         Some(fake_br.len().to_string().as_str())
     );
     assert_eq!(r_br.bytes().await.unwrap().as_ref(), fake_br.as_slice());
 
-    // 2. Client q-value preference: gzip;q=1.0, br;q=0.5 -> serves .gz
+    // 2. Client q-value preference: br;q=0, gzip;q=0.8 -> serves .gz
+    let r_gz_q0 = env
+        .req(
+            "GET",
+            "/app.js",
+            &[("accept-encoding", "br;q=0, gzip;q=0.8")],
+        )
+        .await;
+    assert_eq!(r_gz_q0.status, 200);
+    assert_eq!(r_gz_q0.headers.get("content-encoding"), Some("gzip"));
+    assert_eq!(r_gz_q0.headers.get("vary"), Some("Accept-Encoding"));
+    assert_eq!(r_gz_q0.bytes().await.unwrap().as_ref(), fake_gz.as_slice());
+
+    // 3. Client q-value preference: gzip;q=1.0, br;q=0.5 -> serves .gz
     let r_gz = env
         .req(
             "GET",
@@ -2424,7 +2444,16 @@ async fn static_66_precompressed_br_gz_negotiation_and_fallback() {
     assert_eq!(r_gz.headers.get("vary"), Some("Accept-Encoding"));
     assert_eq!(r_gz.bytes().await.unwrap().as_ref(), fake_gz.as_slice());
 
-    // 3. Fallback from missing .br to available .gz
+    // 4. No matching encoding -> serves uncompressed with Vary: Accept-Encoding
+    let r_plain = env
+        .req("GET", "/app.js", &[("accept-encoding", "identity")])
+        .await;
+    assert_eq!(r_plain.status, 200);
+    assert_eq!(r_plain.headers.get("content-encoding"), None);
+    assert_eq!(r_plain.headers.get("vary"), Some("Accept-Encoding"));
+    assert_eq!(r_plain.text().await.unwrap(), raw_js);
+
+    // 5. Fallback from missing .br to available .gz
     let r_fallback = env
         .req("GET", "/only-gz.css", &[("accept-encoding", "br, gzip")])
         .await;
@@ -2437,25 +2466,25 @@ async fn static_66_precompressed_br_gz_negotiation_and_fallback() {
     );
     assert_eq!(r_fallback.bytes().await.unwrap().as_ref(), b"GZIP-CSS");
 
-    // 4. Filename already ending in .gz skips precompressed sibling lookup
+    // 6. Filename already ending in .gz skips precompressed sibling lookup
     let r_already = env
         .req("GET", "/archive.gz", &[("accept-encoding", "br, gzip")])
         .await;
     assert_eq!(r_already.status, 200);
     assert_eq!(r_already.headers.get("content-encoding"), None);
+    assert_eq!(r_already.headers.get("vary"), None);
     assert_eq!(r_already.bytes().await.unwrap().as_ref(), b"RAW-GZ-ARCHIVE");
 
     env.dispose().await;
 
-    // 5. pre_compressed = false disables sibling lookup
-    let mut disabled_cfg = StaticConfig::new("memory:///site/");
-    disabled_cfg.pre_compressed = false;
-    let env_off = TestEnv::setup_files(disabled_cfg, files).await;
+    // 7. Default precompressed = false disables sibling lookup and omits Vary
+    let env_off = TestEnv::setup_files(StaticConfig::new("memory:///site/"), files).await;
     let r_off = env_off
         .req("GET", "/only-gz.css", &[("accept-encoding", "gzip")])
         .await;
     assert_eq!(r_off.status, 200);
     assert_eq!(r_off.headers.get("content-encoding"), None);
+    assert_eq!(r_off.headers.get("vary"), None);
     assert_eq!(r_off.text().await.unwrap(), "body{color:red}");
     env_off.dispose().await;
 }
@@ -2473,7 +2502,9 @@ async fn static_67_precompressed_range_bypass_and_encoding_distinct_etags() {
         MemoryTree::bytes(b"GZIP-PAYLOAD-123".to_vec()),
     );
 
-    let env = TestEnv::setup_files(StaticConfig::new("memory:///site/"), files).await;
+    let mut cfg = StaticConfig::new("memory:///site/");
+    cfg.precompressed = true;
+    let env = TestEnv::setup_files(cfg, files).await;
 
     // 1. Range header bypasses precompressed sibling and serves 206 from uncompressed file
     let r_range = env
@@ -2550,6 +2581,7 @@ async fn static_68_precompressed_preserves_exclude_and_root_containment() {
     );
 
     let mut cfg = StaticConfig::new("memory:///site/");
+    cfg.precompressed = true;
     cfg.exclude = vec!["*.br".to_owned()];
     let env = TestEnv::setup_files(cfg, files).await;
 
@@ -2572,13 +2604,176 @@ async fn static_68_precompressed_preserves_exclude_and_root_containment() {
         std::fs::write(tmp.0.join("secret.br"), "OUTSIDE-SECRET").unwrap();
         symlink("../secret.br", root_dir.join("safe.txt.br")).unwrap();
 
-        let env_local = TestEnv::setup_local(&root_dir, StaticConfig::new("")).await;
+        let mut cfg_local = StaticConfig::new("");
+        cfg_local.precompressed = true;
+        let env_local = TestEnv::setup_local(&root_dir, cfg_local).await;
         let r = env_local
             .req("GET", "/safe.txt", &[("accept-encoding", "br")])
             .await;
         assert_eq!(r.status, 200);
         assert_eq!(r.headers.get("content-encoding"), None);
+        assert_eq!(r.headers.get("vary"), Some("Accept-Encoding"));
         assert_eq!(r.text().await.unwrap(), "SAFE-PLAIN");
         env_local.dispose().await;
     }
+}
+
+// ============================================================================
+// 21. DotfilesPolicy (Ignore / Deny / Allow) + symlink & SPA fallback checks
+// ============================================================================
+
+#[tokio::test]
+async fn static_69_dotfiles_policy_ignore_deny_allow_and_no_spa_fallback() {
+    let mut files = BTreeMap::new();
+    files.insert("index.html".to_owned(), MemoryTree::text("<h1>SPA</h1>\n"));
+    files.insert(".env".to_owned(), MemoryTree::text("SECRET=1\n"));
+    files.insert(
+        "nested/.git/config".to_owned(),
+        MemoryTree::text("[core]\n"),
+    );
+    files.insert(
+        ".well-known/security.txt".to_owned(),
+        MemoryTree::text("Contact: mailto:sec@example.com\n"),
+    );
+
+    // 1. Default policy (DotfilesPolicy::Ignore) returns 404 and does NOT trigger spa_fallback
+    let mut ignore_cfg = StaticConfig::new("memory:///site/");
+    assert_eq!(ignore_cfg.dotfiles, DotfilesPolicy::Ignore);
+    ignore_cfg.spa_fallback = Some("index.html".to_owned());
+    let env_ignore = TestEnv::setup_files(ignore_cfg, files.clone()).await;
+
+    for path in [
+        "/.env",
+        "/nested/.git/config",
+        "/.well-known/security.txt",
+        "/nested/.git/",
+    ] {
+        let r = env_ignore
+            .req("GET", path, &[("accept", "text/html")])
+            .await;
+        assert_eq!(r.status, 404, "Ignore should 404 on {path}");
+        assert_eq!(
+            r.text().await.unwrap(),
+            "",
+            "Ignore must not trigger spa_fallback on {path}"
+        );
+    }
+    // Regular missing SPA route still triggers spa_fallback
+    let r_spa = env_ignore
+        .req("GET", "/app/dashboard", &[("accept", "text/html")])
+        .await;
+    assert_eq!(r_spa.status, 200);
+    assert_eq!(r_spa.text().await.unwrap(), "<h1>SPA</h1>\n");
+    env_ignore.dispose().await;
+
+    // 2. DotfilesPolicy::Deny returns 403 and does NOT trigger spa_fallback
+    let mut deny_cfg = StaticConfig::new("memory:///site/");
+    deny_cfg.dotfiles = DotfilesPolicy::Deny;
+    deny_cfg.spa_fallback = Some("index.html".to_owned());
+    let env_deny = TestEnv::setup_files(deny_cfg, files.clone()).await;
+
+    for path in [
+        "/.env",
+        "/nested/.git/config",
+        "/.well-known/security.txt",
+        "/nested/.git/",
+    ] {
+        let r = env_deny.req("GET", path, &[("accept", "text/html")]).await;
+        assert_eq!(r.status, 403, "Deny should 403 on {path}");
+        assert_eq!(
+            r.text().await.unwrap(),
+            "",
+            "Deny must not trigger spa_fallback on {path}"
+        );
+    }
+    env_deny.dispose().await;
+
+    // 3. DotfilesPolicy::Allow serves dotfiles normally
+    let mut allow_cfg = StaticConfig::new("memory:///site/");
+    allow_cfg.dotfiles = DotfilesPolicy::Allow;
+    let env_allow = TestEnv::setup_files(allow_cfg, files).await;
+
+    let r_env = env_allow.get("/.env").await;
+    assert_eq!(r_env.status, 200);
+    assert_eq!(r_env.text().await.unwrap(), "SECRET=1\n");
+
+    let r_git = env_allow.get("/nested/.git/config").await;
+    assert_eq!(r_git.status, 200);
+    assert_eq!(r_git.text().await.unwrap(), "[core]\n");
+
+    let r_wk = env_allow.get("/.well-known/security.txt").await;
+    assert_eq!(r_wk.status, 200);
+    assert_eq!(
+        r_wk.text().await.unwrap(),
+        "Contact: mailto:sec@example.com\n"
+    );
+    env_allow.dispose().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn static_70_dotfiles_policy_enforced_after_symlink_realpath() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDirGuard(make_temp_dir("dotfiles-symlink"));
+    let root_dir = tmp.0.join("root");
+    std::fs::create_dir_all(root_dir.join("nested/.git")).unwrap();
+    std::fs::write(root_dir.join("index.html"), "<h1>SPA</h1>\n").unwrap();
+    std::fs::write(root_dir.join(".env"), "TOP_SECRET=1\n").unwrap();
+    std::fs::write(root_dir.join("nested/.git/config"), "[core]\n").unwrap();
+    std::fs::write(root_dir.join("nested/.git/index.html"), "<h1>GIT</h1>\n").unwrap();
+
+    symlink(".env", root_dir.join("public-env.txt")).unwrap();
+    symlink("nested/.git", root_dir.join("public-git")).unwrap();
+
+    // 1. Ignore -> 404 without spa_fallback or 301 redirect
+    let mut ignore_cfg = StaticConfig::new("");
+    ignore_cfg.spa_fallback = Some("index.html".to_owned());
+    let env_ignore = TestEnv::setup_local(&root_dir, ignore_cfg).await;
+
+    for path in [
+        "/public-env.txt",
+        "/public-git/config",
+        "/public-git/",
+        "/public-git",
+    ] {
+        let r = env_ignore
+            .req("GET", path, &[("accept", "text/html")])
+            .await;
+        assert_eq!(r.status, 404, "Ignore should 404 symlink {path}");
+        assert_eq!(r.text().await.unwrap(), "");
+    }
+    env_ignore.dispose().await;
+
+    // 2. Deny -> 403 without spa_fallback or 301 redirect
+    let mut deny_cfg = StaticConfig::new("");
+    deny_cfg.dotfiles = DotfilesPolicy::Deny;
+    deny_cfg.spa_fallback = Some("index.html".to_owned());
+    let env_deny = TestEnv::setup_local(&root_dir, deny_cfg).await;
+
+    for path in [
+        "/public-env.txt",
+        "/public-git/config",
+        "/public-git/",
+        "/public-git",
+    ] {
+        let r = env_deny.req("GET", path, &[("accept", "text/html")]).await;
+        assert_eq!(r.status, 403, "Deny should 403 symlink {path}");
+        assert_eq!(r.text().await.unwrap(), "");
+    }
+    env_deny.dispose().await;
+
+    // 3. Allow -> 200
+    let mut allow_cfg = StaticConfig::new("");
+    allow_cfg.dotfiles = DotfilesPolicy::Allow;
+    let env_allow = TestEnv::setup_local(&root_dir, allow_cfg).await;
+
+    let r_env = env_allow.get("/public-env.txt").await;
+    assert_eq!(r_env.status, 200);
+    assert_eq!(r_env.text().await.unwrap(), "TOP_SECRET=1\n");
+
+    let r_cfg = env_allow.get("/public-git/config").await;
+    assert_eq!(r_cfg.status, 200);
+    assert_eq!(r_cfg.text().await.unwrap(), "[core]\n");
+    env_allow.dispose().await;
 }

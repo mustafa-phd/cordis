@@ -13,6 +13,8 @@
 //! compiled so workspace-wide `wasm32-unknown-unknown` builds succeed cleanly.
 
 pub mod abi;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod bridges;
 pub mod error;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod host;
@@ -24,8 +26,18 @@ pub mod limits;
 pub mod loader;
 
 pub use abi::{
-    decode_postcard, encode_postcard, HttpErrorEnvelope, HttpRequestEnvelope, HttpResponseEnvelope,
-    WasmEventEnvelope, WasmPluginConfig, POSTCARD_CONTENT_TYPE,
+    decode_postcard, encode_postcard, CancelTimerRequest, CancelTimerResponse, EnvGetRequest,
+    EnvGetResponse, EnvListResponse, HttpErrorEnvelope, HttpRequestEnvelope, HttpResponseEnvelope,
+    HttpRpcRequest, HttpRpcResponse, LogRpcLevel, LogRpcRequest, RegisterRouteRequest,
+    RegisterRouteResponse, ScheduleTimerRequest, ScheduleTimerResponse, UnregisterRouteRequest,
+    UnregisterRouteResponse, WasmEventEnvelope, WasmPluginConfig, POSTCARD_CONTENT_TYPE,
+    SERVICE_ENV, SERVICE_HTTP, SERVICE_LOGGER, SERVICE_SERVER, SERVICE_TIMER,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use bridges::{
+    env_rpc_service, env_rpc_service_from_map, env_rpc_service_process, http_rpc_service,
+    logger_rpc_service, logger_rpc_service_with_sink, server_rpc_service, timer_rpc_service,
+    HttpRpcExecutor, RegisteredWasmRoute, ServerRouteRegistry,
 };
 pub use error::{WasmErrorContext, WasmHostError, WasmLifecycleStage, WasmTrapKind};
 #[cfg(not(target_arch = "wasm32"))]

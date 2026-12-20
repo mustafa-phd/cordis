@@ -1844,3 +1844,419 @@ async fn proxy_32_streams_upstream_chunks_before_upstream_eof() {
 
     env.dispose().await;
 }
+
+#[tokio::test]
+async fn proxy_33_preserves_multi_value_request_and_response_headers() {
+    let env = TestEnv::new().await;
+
+    // 1. Upstream echoes repeated request headers and returns two Set-Cookie headers.
+    env.upstream
+        .get(
+            &env.upstream_ctx,
+            "/multi-headers",
+            Arc::new(|req, res, _next| {
+                Box::pin(async move {
+                    let cookies: Vec<String> = req
+                        .headers()
+                        .iter()
+                        .filter(|(k, _)| *k == "cookie")
+                        .map(|(_, v)| v.to_owned())
+                        .collect();
+                    let accepts: Vec<String> = req
+                        .headers()
+                        .iter()
+                        .filter(|(k, _)| *k == "accept")
+                        .map(|(_, v)| v.to_owned())
+                        .collect();
+                    res.append_header("set-cookie", "sid=one; Path=/");
+                    res.append_header("set-cookie", "prefs=dark; HttpOnly");
+                    let _ = res.json(&serde_json::json!({
+                        "cookies": cookies,
+                        "accepts": accepts,
+                    }));
+                    Ok(None)
+                })
+            }),
+            RouteOptions::new(),
+        )
+        .unwrap();
+
+    let resp = raw_request(
+        env.proxy.port(),
+        "GET",
+        "/multi-headers",
+        &[
+            ("Cookie", "a=1"),
+            ("Cookie", "b=2"),
+            ("Accept", "text/html"),
+            ("Accept", "application/json"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(resp.status, 200);
+    let set_cookies: Vec<&str> = resp
+        .headers
+        .iter()
+        .filter(|(k, _)| k == "set-cookie")
+        .map(|(_, v)| v.as_str())
+        .collect();
+    assert_eq!(set_cookies, vec!["sid=one; Path=/", "prefs=dark; HttpOnly"]);
+
+    let json: serde_json::Value = serde_json::from_str(&resp.body).unwrap();
+    let cookie_joined = json["cookies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect::<Vec<_>>()
+        .join("; ");
+    assert!(
+        cookie_joined.contains("a=1") && cookie_joined.contains("b=2"),
+        "expected both cookies upstream, got {json}"
+    );
+    let accept_joined = json["accepts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    assert!(
+        accept_joined.contains("text/html") && accept_joined.contains("application/json"),
+        "expected both accept values upstream, got {json}"
+    );
+
+    // 2. With isolate_origin: true, Set-Cookie headers are stripped.
+    let mut iso_cfg = ProxyConfig::new(format!("{}/", env.upstream.public_url()));
+    iso_cfg.isolate_origin = true;
+    env.handle.update(iso_cfg).unwrap();
+
+    let iso_resp = raw_request(env.proxy.port(), "GET", "/multi-headers", &[], None).await;
+    assert_eq!(iso_resp.status, 200);
+    assert!(iso_resp.header("set-cookie").is_none());
+
+    // Restore default config for WS test
+    env.handle
+        .update(ProxyConfig::new(format!("{}/", env.upstream.public_url())))
+        .unwrap();
+
+    // 3. Repeated headers on WebSocket handshake through proxy
+    let seen_ws_headers = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let seen_clone = Arc::clone(&seen_ws_headers);
+    env.upstream
+        .ws(
+            &env.upstream_ctx,
+            "/ws-multi",
+            Some(Arc::new(move |req, accept| {
+                let seen = Arc::clone(&seen_clone);
+                Box::pin(async move {
+                    *seen.lock().unwrap() = req.headers().to_vec();
+                    let _ws = accept().await?;
+                    Ok(None)
+                })
+            })),
+            RouteOptions::new(),
+        )
+        .unwrap();
+
+    let mut sock = TcpStream::connect(("127.0.0.1", env.proxy.port()))
+        .await
+        .unwrap();
+    let upgrade_req = format!(
+        "GET /ws-multi HTTP/1.1\r\n\
+         Host: 127.0.0.1:{}\r\n\
+         Connection: Upgrade\r\n\
+         Upgrade: websocket\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+         Sec-WebSocket-Version: 13\r\n\
+         Cookie: w1=1\r\n\
+         Cookie: w2=2\r\n\
+         Accept: text/plain\r\n\
+         Accept: application/octet-stream\r\n\r\n",
+        env.proxy.port()
+    );
+    sock.write_all(upgrade_req.as_bytes()).await.unwrap();
+    let mut head_buf = [0u8; 1024];
+    let n = sock.read(&mut head_buf).await.unwrap();
+    let head_str = String::from_utf8_lossy(&head_buf[..n]);
+    assert!(
+        head_str.starts_with("HTTP/1.1 101"),
+        "expected 101 upgrade, got: {head_str}"
+    );
+    let captured = seen_ws_headers.lock().unwrap().clone();
+    let ws_cookie: String = captured
+        .iter()
+        .filter(|(k, _)| k == "cookie")
+        .map(|(_, v)| v.as_str())
+        .collect::<Vec<_>>()
+        .join("; ");
+    let ws_accept: String = captured
+        .iter()
+        .filter(|(k, _)| k == "accept")
+        .map(|(_, v)| v.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    assert!(
+        ws_cookie.contains("w1=1") && ws_cookie.contains("w2=2"),
+        "expected both WS cookies upstream, got {captured:?}"
+    );
+    assert!(
+        ws_accept.contains("text/plain") && ws_accept.contains("application/octet-stream"),
+        "expected both WS accept headers upstream, got {captured:?}"
+    );
+    drop(sock);
+
+    env.dispose().await;
+}
+
+/// Writes an unmasked server->client RFC 6455 frame.
+async fn write_raw_server_frame(sock: &mut TcpStream, fin: bool, opcode: u8, payload: &[u8]) {
+    let mut frame = Vec::with_capacity(payload.len() + 10);
+    frame.push((if fin { 0x80 } else { 0x00 }) | (opcode & 0x0f));
+    if payload.len() < 126 {
+        frame.push(payload.len() as u8);
+    } else if payload.len() <= u16::MAX as usize {
+        frame.push(126);
+        frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    } else {
+        frame.push(127);
+        frame.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+    }
+    frame.extend_from_slice(payload);
+    sock.write_all(&frame).await.unwrap();
+    sock.flush().await.unwrap();
+}
+
+/// Reads a single RFC 6455 frame (unmasked or masked) from a TCP stream.
+async fn read_raw_ws_frame(sock: &mut TcpStream) -> Option<(u8, Vec<u8>)> {
+    let mut header = [0u8; 2];
+    if sock.read_exact(&mut header).await.is_err() {
+        return None;
+    }
+    let opcode = header[0] & 0x0f;
+    let masked = (header[1] & 0x80) != 0;
+    let mut len = (header[1] & 0x7f) as usize;
+    if len == 126 {
+        let mut ext = [0u8; 2];
+        sock.read_exact(&mut ext).await.ok()?;
+        len = u16::from_be_bytes(ext) as usize;
+    } else if len == 127 {
+        let mut ext = [0u8; 8];
+        sock.read_exact(&mut ext).await.ok()?;
+        len = u64::from_be_bytes(ext) as usize;
+    }
+    let mut mask = [0u8; 4];
+    if masked {
+        sock.read_exact(&mut mask).await.ok()?;
+    }
+    let mut payload = vec![0u8; len];
+    sock.read_exact(&mut payload).await.ok()?;
+    if masked {
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b ^= mask[i % 4];
+        }
+    }
+    Some((opcode, payload))
+}
+
+/// Performs a raw RFC 6455 server handshake on `sock`, optionally echoing `negotiated_protocol`.
+async fn accept_raw_ws_handshake(sock: &mut TcpStream, negotiated_protocol: Option<&str>) {
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 1024];
+    loop {
+        let n = sock.read(&mut tmp).await.unwrap();
+        assert!(n > 0, "unexpected EOF during raw WS handshake");
+        buf.extend_from_slice(&tmp[..n]);
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+    }
+    let req_str = String::from_utf8_lossy(&buf);
+    let key = req_str
+        .lines()
+        .find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.trim()
+                .eq_ignore_ascii_case("sec-websocket-key")
+                .then(|| v.trim().to_owned())
+        })
+        .expect("missing Sec-WebSocket-Key");
+
+    // Compute Sec-WebSocket-Accept using ntex's built-in RFC 6455 helper.
+    let accept_val = ntex::ws::hash_key(key.as_bytes()).unwrap();
+    let mut resp = format!(
+        "HTTP/1.1 101 Switching Protocols\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Accept: {accept_val}\r\n"
+    );
+    if let Some(proto) = negotiated_protocol {
+        resp.push_str(&format!("Sec-WebSocket-Protocol: {proto}\r\n"));
+    }
+    resp.push_str("\r\n");
+    sock.write_all(resp.as_bytes()).await.unwrap();
+    sock.flush().await.unwrap();
+}
+
+#[tokio::test]
+async fn proxy_34_ws_continuation_frames_max_payload_ping_pong_subprotocol_and_abrupt_eof() {
+    // Raw TCP upstream WS server exercising:
+    // Conn 1: subprotocol negotiation + fragmented text & binary continuation frames + Ping->Pong + abrupt EOF
+    // Conn 2: oversized fragmented message exceeding proxy max_payload -> 1009 close
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_port = listener.local_addr().unwrap().port();
+    let pong_received = Arc::new(Mutex::new(None::<Vec<u8>>));
+    let pong_clone = Arc::clone(&pong_received);
+
+    let upstream_task = tokio::spawn(async move {
+        // Connection 1
+        let (mut s1, _) = listener.accept().await.unwrap();
+        accept_raw_ws_handshake(&mut s1, Some("chat.v2")).await;
+
+        // Send upstream Ping and expect Pong with matching payload
+        write_raw_server_frame(&mut s1, true, 0x9, b"hb-ping").await;
+        let pong = tokio::time::timeout(Duration::from_secs(2), read_raw_ws_frame(&mut s1))
+            .await
+            .expect("timed out waiting for Pong")
+            .expect("EOF waiting for Pong");
+        assert_eq!(pong.0, 0xA, "expected Pong opcode 0xA");
+        *pong_clone.lock().unwrap() = Some(pong.1);
+
+        // Send fragmented text message across 3 frames
+        write_raw_server_frame(&mut s1, false, 0x1, b"hello ").await;
+        write_raw_server_frame(&mut s1, false, 0x0, b"frag ").await;
+        write_raw_server_frame(&mut s1, true, 0x0, b"world").await;
+
+        // Send fragmented binary message across 2 frames
+        write_raw_server_frame(&mut s1, false, 0x2, &[1, 2, 3]).await;
+        write_raw_server_frame(&mut s1, true, 0x0, &[4, 5, 6]).await;
+
+        // Wait briefly so downstream reads both messages, then abruptly drop TCP socket (no Close frame)
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        drop(s1);
+
+        // Connection 2: oversized fragmented message (> 32 bytes max_payload)
+        let (mut s2, _) = listener.accept().await.unwrap();
+        accept_raw_ws_handshake(&mut s2, None).await;
+        write_raw_server_frame(&mut s2, false, 0x1, &[b'a'; 20]).await;
+        write_raw_server_frame(&mut s2, true, 0x0, &[b'b'; 20]).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), read_raw_ws_frame(&mut s2)).await;
+        drop(s2);
+    });
+
+    let ctx = Context::new();
+    let proxy_srv = Server::start(
+        &ctx,
+        ServerConfig {
+            max_payload: 32,
+            ..ServerConfig::new(0)
+        },
+    )
+    .await
+    .unwrap();
+    let _http = Http::register(&ctx, HttpConfig::default()).unwrap();
+    let _handle = register(
+        &ctx,
+        ProxyConfig::new(format!("http://127.0.0.1:{upstream_port}/")),
+    )
+    .unwrap();
+
+    // --- Connection 1: subprotocol, ping/pong, fragmented text & binary, abrupt EOF ---
+    let mut ds1 = TcpStream::connect(("127.0.0.1", proxy_srv.port()))
+        .await
+        .unwrap();
+    let req1 = format!(
+        "GET /ws HTTP/1.1\r\n\
+         Host: 127.0.0.1:{}\r\n\
+         Connection: Upgrade\r\n\
+         Upgrade: websocket\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+         Sec-WebSocket-Version: 13\r\n\
+         Sec-WebSocket-Protocol: chat.v1, chat.v2\r\n\r\n",
+        proxy_srv.port()
+    );
+    ds1.write_all(req1.as_bytes()).await.unwrap();
+
+    // Read HTTP 101 response headers carefully (without eating subsequent WS frames)
+    let mut head_bytes = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head_bytes.ends_with(b"\r\n\r\n") {
+        let n = ds1.read(&mut byte).await.unwrap();
+        assert!(n > 0);
+        head_bytes.push(byte[0]);
+    }
+    let head1 = String::from_utf8_lossy(&head_bytes);
+    assert!(
+        head1.starts_with("HTTP/1.1 101"),
+        "expected 101, got {head1}"
+    );
+    assert!(
+        head1
+            .to_ascii_lowercase()
+            .contains("sec-websocket-protocol: chat.v2"),
+        "expected negotiated Sec-WebSocket-Protocol: chat.v2, got {head1}"
+    );
+
+    let f1 = tokio::time::timeout(Duration::from_secs(2), read_raw_ws_frame(&mut ds1))
+        .await
+        .expect("timed out waiting for reassembled text")
+        .expect("EOF waiting for reassembled text");
+    assert_eq!(f1.0, 0x1);
+    assert_eq!(String::from_utf8_lossy(&f1.1), "hello frag world");
+
+    let f2 = tokio::time::timeout(Duration::from_secs(2), read_raw_ws_frame(&mut ds1))
+        .await
+        .expect("timed out waiting for reassembled binary")
+        .expect("EOF waiting for reassembled binary");
+    assert_eq!(f2.0, 0x2);
+    assert_eq!(f2.1, vec![1, 2, 3, 4, 5, 6]);
+
+    // After upstream abruptly drops TCP, downstream must receive a Close frame or EOF promptly
+    let closed_on_eof = tokio::time::timeout(Duration::from_secs(2), async {
+        matches!(read_raw_ws_frame(&mut ds1).await, Some((0x8, _)) | None)
+    })
+    .await
+    .unwrap_or(false);
+    assert!(
+        closed_on_eof,
+        "downstream socket should close promptly on abrupt upstream EOF"
+    );
+    assert_eq!(
+        *pong_received.lock().unwrap(),
+        Some(b"hb-ping".to_vec()),
+        "proxy must reply to upstream Ping with matching Pong"
+    );
+
+    // --- Connection 2: oversized fragmented upstream payload -> 1009 ---
+    let mut ds2 = TcpStream::connect(("127.0.0.1", proxy_srv.port()))
+        .await
+        .unwrap();
+    let req2 = format!(
+        "GET /ws-big HTTP/1.1\r\n\
+         Host: 127.0.0.1:{}\r\n\
+         Connection: Upgrade\r\n\
+         Upgrade: websocket\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+         Sec-WebSocket-Version: 13\r\n\r\n",
+        proxy_srv.port()
+    );
+    ds2.write_all(req2.as_bytes()).await.unwrap();
+    let mut head2_bytes = Vec::new();
+    while !head2_bytes.ends_with(b"\r\n\r\n") {
+        let n = ds2.read(&mut byte).await.unwrap();
+        assert!(n > 0);
+        head2_bytes.push(byte[0]);
+    }
+    let f_close = tokio::time::timeout(Duration::from_secs(2), read_raw_ws_frame(&mut ds2))
+        .await
+        .expect("timed out waiting for 1009 close")
+        .expect("EOF waiting for 1009 close");
+    assert_eq!(f_close.0, 0x8, "expected Close frame on payload overflow");
+    assert!(f_close.1.len() >= 2);
+    let close_code = u16::from_be_bytes([f_close.1[0], f_close.1[1]]);
+    assert_eq!(close_code, 1009, "expected 1009 Message Too Big");
+
+    upstream_task.await.unwrap();
+    ctx.fiber().dispose().await.unwrap();
+}

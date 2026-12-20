@@ -1391,4 +1391,41 @@ mod tests {
         );
         include.dispose().await.unwrap();
     }
+
+    #[tokio::test]
+    async fn invalid_yaml_propagates_file_location_and_code_frame() {
+        let broken = "- id: a\n  name: [unclosed\n  extra: true\n";
+        let (fs, _mem) = setup_memory_fs(vec![("broken.yml", broken)]);
+        let components = ComponentMap::new();
+        let ctx = Context::new();
+
+        let err = match Include::start(
+            ctx,
+            fs,
+            IncludeConfig {
+                path: "memory:///broken.yml".to_owned(),
+                ..IncludeConfig::default()
+            },
+            components,
+        )
+        .await
+        {
+            Ok(_) => panic!("expected invalid YAML to fail Include::start"),
+            Err(err) => err,
+        };
+
+        let rendered = err.to_string();
+        assert!(
+            rendered.starts_with("config load/reconcile error: memory:///broken.yml:"),
+            "expected IncludeError prefix with filename, got:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("2 |   name: [unclosed"),
+            "expected code frame line, got:\n{rendered}"
+        );
+        assert!(
+            rendered.contains('^'),
+            "expected caret pointer in code frame, got:\n{rendered}"
+        );
+    }
 }

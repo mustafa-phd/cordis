@@ -11,9 +11,6 @@ sidebar:
       items:
         - advanced/fiber.md
         - advanced/rust-wasm-plugins.md
-    - text: Migration
-      items:
-        - migration/typescript-to-rust.md
   reference:
     - link: cordis/index.md
       items:
