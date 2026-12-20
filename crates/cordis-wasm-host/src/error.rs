@@ -2,6 +2,123 @@ use cordis_core::CoreError;
 use std::fmt;
 use std::path::PathBuf;
 
+/// Lifecycle stage in which a WASM plugin host error occurred.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WasmLifecycleStage {
+    /// Compiling `.wasm` bytes into a Wasmtime component.
+    Compile,
+    /// Instantiating a compiled component inside a Wasmtime store.
+    Instantiate,
+    /// Executing guest `lifecycle.init`.
+    Init,
+    /// Executing guest `lifecycle.on-event`.
+    Event,
+    /// Executing guest `lifecycle.dispose`.
+    Dispose,
+    /// Decoding a `postcard` payload returned by the guest.
+    Decode,
+}
+
+impl fmt::Display for WasmLifecycleStage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Compile => f.write_str("compile"),
+            Self::Instantiate => f.write_str("instantiate"),
+            Self::Init => f.write_str("init"),
+            Self::Event => f.write_str("on-event"),
+            Self::Dispose => f.write_str("dispose"),
+            Self::Decode => f.write_str("decode"),
+        }
+    }
+}
+
+/// Classified cause of a WebAssembly runtime trap or resource limit violation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WasmTrapKind {
+    /// Guest execution exhausted its configured fuel budget.
+    OutOfFuel {
+        /// Configured fuel budget for the failing stage, if any.
+        budget: Option<u64>,
+    },
+    /// Guest execution was interrupted because its epoch deadline expired or the fiber aborted.
+    EpochInterrupted {
+        /// Configured epoch deadline in ticks, if any.
+        deadline_ticks: Option<u64>,
+    },
+    /// Guest attempted to allocate or grow linear memory beyond `StoreLimits`.
+    MemoryLimitExceeded {
+        /// Configured maximum linear memory in bytes.
+        max_memory_bytes: usize,
+    },
+    /// Guest executed a WebAssembly `unreachable` instruction.
+    Unreachable,
+    /// Any other Wasmtime trap or runtime error.
+    Other {
+        /// Plain description of the trap or runtime error.
+        detail: String,
+    },
+}
+
+impl fmt::Display for WasmTrapKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::OutOfFuel {
+                budget: Some(limit),
+            } => write!(f, "out of fuel (fuel budget: {limit})"),
+            Self::OutOfFuel { budget: None } => f.write_str("out of fuel"),
+            Self::EpochInterrupted {
+                deadline_ticks: Some(ticks),
+            } => write!(f, "epoch interrupted (epoch deadline: {ticks} ticks)"),
+            Self::EpochInterrupted {
+                deadline_ticks: None,
+            } => f.write_str("epoch interrupted"),
+            Self::MemoryLimitExceeded { max_memory_bytes } => write!(
+                f,
+                "memory limit exceeded (max_memory_bytes: {max_memory_bytes} bytes)"
+            ),
+            Self::Unreachable => f.write_str("unreachable instruction executed"),
+            Self::Other { detail } => f.write_str(detail),
+        }
+    }
+}
+
+/// Structured diagnostic context attached to a [`WasmHostError`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WasmErrorContext {
+    /// Logical name of the plugin that failed.
+    pub plugin_name: String,
+    /// Lifecycle stage during which the failure occurred.
+    pub stage: WasmLifecycleStage,
+    /// Optional event name when failing during event dispatch or decoding.
+    pub event_name: Option<String>,
+    /// Optional classified trap details when a Wasmtime trap or limit violation occurred.
+    pub trap: Option<WasmTrapKind>,
+}
+
+impl WasmErrorContext {
+    /// Creates a new [`WasmErrorContext`] for the given plugin and lifecycle stage.
+    pub fn new(plugin_name: impl Into<String>, stage: WasmLifecycleStage) -> Self {
+        Self {
+            plugin_name: plugin_name.into(),
+            stage,
+            event_name: None,
+            trap: None,
+        }
+    }
+
+    /// Attaches the logical event name associated with the failure.
+    pub fn with_event(mut self, event_name: impl Into<String>) -> Self {
+        self.event_name = Some(event_name.into());
+        self
+    }
+
+    /// Attaches classified trap details to this context.
+    pub fn with_trap(mut self, trap: WasmTrapKind) -> Self {
+        self.trap = Some(trap);
+        self
+    }
+}
+
 /// Errors produced by the Cordis WebAssembly Component Model host runtime.
 #[derive(Debug)]
 pub enum WasmHostError {
@@ -29,6 +146,54 @@ pub enum WasmHostError {
     TaskJoin(String),
     /// A `cordis-core` runtime error occurred.
     Core(CoreError),
+    /// A contextualized plugin error carrying plugin name, lifecycle stage, and optional trap details.
+    Plugin {
+        context: WasmErrorContext,
+        source: Box<WasmHostError>,
+    },
+}
+
+impl WasmHostError {
+    /// Wraps this error with structured plugin diagnostic context.
+    pub fn with_context(self, context: WasmErrorContext) -> Self {
+        Self::Plugin {
+            context,
+            source: Box::new(self),
+        }
+    }
+
+    /// Returns the structured [`WasmErrorContext`], if present.
+    pub fn context(&self) -> Option<&WasmErrorContext> {
+        match self {
+            Self::Plugin { context, .. } => Some(context),
+            _ => None,
+        }
+    }
+
+    /// Returns the failing plugin name, if attached.
+    pub fn plugin_name(&self) -> Option<&str> {
+        self.context().map(|ctx| ctx.plugin_name.as_str())
+    }
+
+    /// Returns the lifecycle stage, if attached.
+    pub fn stage(&self) -> Option<WasmLifecycleStage> {
+        self.context().map(|ctx| ctx.stage)
+    }
+
+    /// Returns the classified [`WasmTrapKind`], if attached.
+    pub fn trap_kind(&self) -> Option<&WasmTrapKind> {
+        self.context().and_then(|ctx| ctx.trap.as_ref())
+    }
+
+    /// Returns `true` if this error (or its wrapped source) originates from Wasmtime.
+    pub fn is_wasmtime(&self) -> bool {
+        match self {
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Wasmtime(_) => true,
+            Self::Plugin { source, .. } => source.is_wasmtime(),
+            _ => false,
+        }
+    }
 }
 
 impl fmt::Display for WasmHostError {
@@ -54,6 +219,21 @@ impl fmt::Display for WasmHostError {
             Self::CapabilityDenied(msg) => write!(f, "capability denied: {msg}"),
             Self::TaskJoin(msg) => write!(f, "wasm host task join error: {msg}"),
             Self::Core(err) => write!(f, "cordis core error: {err}"),
+            Self::Plugin { context, source } => {
+                write!(
+                    f,
+                    "plugin \"{}\" failed during {}",
+                    context.plugin_name, context.stage
+                )?;
+                if let Some(event_name) = &context.event_name {
+                    write!(f, " (event \"{event_name}\")")?;
+                }
+                if let Some(trap) = &context.trap {
+                    write!(f, ": {trap}")
+                } else {
+                    write!(f, ": {source}")
+                }
+            }
         }
     }
 }
@@ -63,7 +243,10 @@ impl std::error::Error for WasmHostError {
         match self {
             Self::Io { source, .. } => Some(source),
             Self::Postcard(err) => Some(err),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Wasmtime(err) => Some(err.as_ref()),
             Self::Core(err) => Some(err),
+            Self::Plugin { source, .. } => Some(source.as_ref()),
             _ => None,
         }
     }

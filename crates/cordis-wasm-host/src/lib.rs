@@ -24,14 +24,14 @@ pub mod limits;
 pub mod loader;
 
 pub use abi::{
-    decode_postcard, encode_postcard, HttpRequestEnvelope, HttpResponseEnvelope, WasmEventEnvelope,
-    WasmPluginConfig, POSTCARD_CONTENT_TYPE,
+    decode_postcard, encode_postcard, HttpErrorEnvelope, HttpRequestEnvelope, HttpResponseEnvelope,
+    WasmEventEnvelope, WasmPluginConfig, POSTCARD_CONTENT_TYPE,
 };
-pub use error::WasmHostError;
+pub use error::{WasmErrorContext, WasmHostError, WasmLifecycleStage, WasmTrapKind};
 #[cfg(not(target_arch = "wasm32"))]
 pub use host::{WasmEvent, WasmFsScope, WasmRpcHandler, WasmRpcService, WasmStoreState};
 #[cfg(all(not(target_arch = "wasm32"), feature = "ntex"))]
-pub use http::{WasmHttpBridge, WasmRouteHandler};
+pub use http::{WasmHttpBridge, WasmHttpErrorHook, WasmRouteHandler};
 #[cfg(not(target_arch = "wasm32"))]
 pub use limits::{StoreDropTracker, WasmResourceLimits};
 #[cfg(not(target_arch = "wasm32"))]
