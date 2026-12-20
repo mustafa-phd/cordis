@@ -22,8 +22,7 @@
   "types": "lib/index.d.ts",
   "dependencies": {
     "@cordisjs/spec": "^1.0.0-rc.0",
-    "@standard-schema/spec": "^1.1.0",
-    "cosmokit": "^1.8.1"
+    "@standard-schema/spec": "^1.1.0"
   },
   "devDependencies": {
     "@cordisjs/fs": "^2.0.0-rc.2",
