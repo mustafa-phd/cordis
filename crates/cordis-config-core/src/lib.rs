@@ -4,6 +4,7 @@ pub mod isolate;
 pub mod journal;
 pub mod patch;
 pub mod value;
+pub mod wire;
 pub mod yaml;
 
 #[cfg(target_arch = "wasm32")]

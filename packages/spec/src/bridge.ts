@@ -1,19 +1,35 @@
 import { createWasmLoader } from '@cordisjs/wasm-loader'
 import { isJsExpr, isRawValue } from './expression.ts'
 
+export interface ParsedYamlHandle {
+  free(): void
+  seek_bytes(bytes: Uint8Array): Uint8Array
+  seek_expr_bytes(bytes: Uint8Array): Uint8Array
+  seek_expr_batch_bytes(bytes: Uint8Array): Uint8Array
+}
+
 export interface ConfigCoreWasm {
   diff_group_wasm(request: unknown): unknown
   diff_group_bytes(bytes: Uint8Array): Uint8Array
   plan_isolate_wasm(request: unknown): unknown
   plan_isolate_bytes(bytes: Uint8Array): Uint8Array
   apply_journal_wasm(request: unknown): unknown
+  apply_journal_bytes(bytes: Uint8Array): Uint8Array
   reconcile_journal_wasm(request: unknown): unknown
+  reconcile_journal_bytes(bytes: Uint8Array): Uint8Array
   apply_patches_wasm(request: unknown): unknown
+  apply_patches_bytes(bytes: Uint8Array): Uint8Array
   route_journal_wasm(request: unknown): unknown
+  route_journal_bytes(bytes: Uint8Array): Uint8Array
   parse_yaml_wasm(content: string): unknown
+  parse_yaml_bytes(bytes: Uint8Array): Uint8Array
   dump_yaml_wasm(value: unknown): string
+  dump_yaml_bytes(bytes: Uint8Array): Uint8Array
   seek_wasm(request: unknown): unknown
+  seek_bytes(bytes: Uint8Array): Uint8Array
   seek_expr_wasm(request: unknown): unknown
+  seek_expr_bytes(bytes: Uint8Array): Uint8Array
+  ParsedYamlHandle: new (content: string) => ParsedYamlHandle
   config_core_version(): string
 }
 
@@ -43,10 +59,384 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return proto === Object.prototype || proto === null
 }
 
+const textEncoder = new TextEncoder()
+const textDecoder = new TextDecoder()
+
 /**
- * Per-call bidirectional marshaler between JS values (including `{ __jsExpr }`,
- * `{ __rawValue }`, and opaque non-JSON JS values like functions/symbols/class instances)
- * and Rust's `ConfigValue` serde representation.
+ * Direct binary `postcard` wire encoder writing into a growable `Uint8Array`.
+ * Matches Rust `postcard` 1.x serialization (LEB128 unsigned varints, ZigZag
+ * signed varints, little-endian IEEE 754 floats, length-prefixed UTF-8 strings).
+ */
+export class PostcardWriter {
+  private buf: Uint8Array
+  private view: DataView
+  private pos = 0
+
+  constructor(initialCapacity = 256) {
+    this.buf = new Uint8Array(initialCapacity)
+    this.view = new DataView(this.buf.buffer)
+  }
+
+  private ensure(extra: number) {
+    const needed = this.pos + extra
+    if (needed <= this.buf.length) return
+    let nextCap = this.buf.length * 2
+    while (nextCap < needed) nextCap *= 2
+    const next = new Uint8Array(nextCap)
+    next.set(this.buf.subarray(0, this.pos))
+    this.buf = next
+    this.view = new DataView(this.buf.buffer)
+  }
+
+  writeByte(b: number) {
+    this.ensure(1)
+    this.buf[this.pos++] = b
+  }
+
+  writeBool(value: boolean) {
+    this.ensure(1)
+    this.buf[this.pos++] = value ? 1 : 0
+  }
+
+  /** Encode an unsigned 32-bit integer / usize / length / enum discriminant as LEB128 varint. */
+  writeU32(value: number) {
+    if (value < 0x80) {
+      this.ensure(1)
+      this.buf[this.pos++] = value
+      return
+    }
+    this.ensure(5)
+    let v = value >>> 0
+    while (v >= 0x80) {
+      this.buf[this.pos++] = (v & 0x7f) | 0x80
+      v >>>= 7
+    }
+    this.buf[this.pos++] = v
+  }
+
+  /** Encode an unsigned 64-bit integer as LEB128 varint without 32-bit truncation. */
+  writeU64(value: number | bigint) {
+    if (typeof value === 'number' && value >= 0 && value < 0x80) {
+      this.ensure(1)
+      this.buf[this.pos++] = value
+      return
+    }
+    this.ensure(10)
+    let v = typeof value === 'bigint' ? value : BigInt(value)
+    while (v >= 0x80n) {
+      this.buf[this.pos++] = Number(v & 0x7fn) | 0x80
+      v >>= 7n
+    }
+    this.buf[this.pos++] = Number(v)
+  }
+
+  /** Encode a signed 64-bit integer as ZigZag + LEB128 varint. */
+  writeI64(value: number | bigint) {
+    if (typeof value === 'number' && value >= -64 && value <= 63) {
+      this.ensure(1)
+      this.buf[this.pos++] = value >= 0 ? value << 1 : (-value << 1) - 1
+      return
+    }
+    this.ensure(10)
+    const b = typeof value === 'bigint' ? value : BigInt(value)
+    let z = b >= 0n ? b << 1n : (-b << 1n) - 1n
+    while (z >= 0x80n) {
+      this.buf[this.pos++] = Number(z & 0x7fn) | 0x80
+      z >>= 7n
+    }
+    this.buf[this.pos++] = Number(z)
+  }
+
+  /** Encode an IEEE 754 f64 in little-endian byte order. */
+  writeF64(value: number) {
+    this.ensure(8)
+    this.view.setFloat64(this.pos, value, true)
+    this.pos += 8
+  }
+
+  /** Encode a UTF-8 string with varint byte-length prefix. */
+  writeString(value: string) {
+    const len = value.length
+    if (len === 0) {
+      this.writeByte(0)
+      return
+    }
+    // Fast path for pure-ASCII strings (avoids intermediate Uint8Array allocation)
+    let ascii = true
+    for (let i = 0; i < len; i++) {
+      if (value.charCodeAt(i) >= 0x80) {
+        ascii = false
+        break
+      }
+    }
+    if (ascii) {
+      this.writeU32(len)
+      this.ensure(len)
+      const buf = this.buf
+      let pos = this.pos
+      for (let i = 0; i < len; i++) {
+        buf[pos++] = value.charCodeAt(i)
+      }
+      this.pos = pos
+      return
+    }
+    const bytes = textEncoder.encode(value)
+    this.writeU32(bytes.length)
+    this.ensure(bytes.length)
+    this.buf.set(bytes, this.pos)
+    this.pos += bytes.length
+  }
+
+  writeOption<T>(value: T | null | undefined, writeInner: (inner: T) => void) {
+    if (value === null || value === undefined) {
+      this.writeByte(0)
+    } else {
+      this.writeByte(1)
+      writeInner(value)
+    }
+  }
+
+  finish(): Uint8Array {
+    return this.buf.subarray(0, this.pos)
+  }
+}
+
+/**
+ * Direct binary `postcard` wire decoder reading from a `Uint8Array`.
+ */
+export class PostcardReader {
+  private readonly buf: Uint8Array
+  private view?: DataView
+  private pos = 0
+
+  constructor(bytes: Uint8Array) {
+    this.buf = bytes
+  }
+
+  get remaining(): number {
+    return this.buf.length - this.pos
+  }
+
+  readByte(): number {
+    if (this.pos >= this.buf.length) {
+      throw new RangeError('Unexpected end of postcard buffer')
+    }
+    return this.buf[this.pos++]
+  }
+
+  readBool(): boolean {
+    const b = this.readByte()
+    if (b === 0) return false
+    if (b === 1) return true
+    throw new RangeError(`Invalid postcard bool byte: ${b}`)
+  }
+
+  readU32(): number {
+    const first = this.readByte()
+    if (first < 0x80) return first
+    let result = first & 0x7f
+    let shift = 7
+    while (true) {
+      const b = this.readByte()
+      result |= (b & 0x7f) << shift
+      if (b < 0x80) return result >>> 0
+      shift += 7
+      if (shift > 35) throw new RangeError('Postcard u32 varint overflow')
+    }
+  }
+
+  readU64(): number {
+    const first = this.readByte()
+    if (first < 0x80) return first
+    let result = BigInt(first & 0x7f)
+    let shift = 7n
+    while (true) {
+      const b = this.readByte()
+      result |= BigInt(b & 0x7f) << shift
+      if (b < 0x80) return Number(result)
+      shift += 7n
+      if (shift > 70n) throw new RangeError('Postcard u64 varint overflow')
+    }
+  }
+
+  readI64(): number {
+    const first = this.readByte()
+    if (first < 0x80) {
+      return (first & 1) === 0 ? first >>> 1 : -((first >>> 1) + 1)
+    }
+    let z = BigInt(first & 0x7f)
+    let shift = 7n
+    while (true) {
+      const b = this.readByte()
+      z |= BigInt(b & 0x7f) << shift
+      if (b < 0x80) break
+      shift += 7n
+      if (shift > 70n) throw new RangeError('Postcard i64 varint overflow')
+    }
+    const decoded = (z & 1n) === 0n ? z >> 1n : -((z >> 1n) + 1n)
+    return Number(decoded)
+  }
+
+  readF64(): number {
+    if (this.pos + 8 > this.buf.length) {
+      throw new RangeError('Unexpected end of postcard buffer reading f64')
+    }
+    this.view ??= new DataView(this.buf.buffer, this.buf.byteOffset, this.buf.byteLength)
+    const val = this.view.getFloat64(this.pos, true)
+    this.pos += 8
+    return val
+  }
+
+  readString(): string {
+    const len = this.readU32()
+    if (len === 0) return ''
+    if (this.pos + len > this.buf.length) {
+      throw new RangeError('Unexpected end of postcard buffer reading string')
+    }
+    const start = this.pos
+    this.pos += len
+    return textDecoder.decode(this.buf.subarray(start, this.pos))
+  }
+
+  readOption<T>(readInner: () => T): T | undefined {
+    const tag = this.readByte()
+    if (tag === 0) return undefined
+    if (tag === 1) return readInner()
+    throw new RangeError(`Invalid postcard Option tag: ${tag}`)
+  }
+}
+
+/**
+ * Direct binary `postcard` codec for Rust `ConfigValue` values.
+ * Serializes plain JS values, `{ __jsExpr }`, `{ __rawValue }`, and opaque
+ * non-JSON JS values directly to/from `PostcardWriter`/`PostcardReader`
+ * without allocating intermediate `ConfigValueCodec` wrapper objects.
+ */
+export class PostcardConfigCodec {
+  private opaqueToId = new Map<unknown, number>()
+  private idToOpaque = new Map<number, unknown>()
+  private nextOpaqueId = 1
+
+  writeValue(writer: PostcardWriter, value: unknown): void {
+    if (value === null || value === undefined) {
+      writer.writeByte(0) // ConfigValue::Null
+      return
+    }
+    const type = typeof value
+    if (type === 'boolean') {
+      writer.writeByte(1) // ConfigValue::Bool
+      writer.writeBool(value as boolean)
+      return
+    }
+    if (type === 'number') {
+      const n = value as number
+      if (Number.isInteger(n) && Number.isSafeInteger(n)) {
+        writer.writeByte(2) // ConfigValue::Int
+        writer.writeI64(n)
+      } else {
+        writer.writeByte(3) // ConfigValue::Float
+        writer.writeF64(n)
+      }
+      return
+    }
+    if (type === 'string') {
+      writer.writeByte(4) // ConfigValue::String
+      writer.writeString(value as string)
+      return
+    }
+    if (isJsExpr(value)) {
+      writer.writeByte(7) // ConfigValue::JsExpr
+      writer.writeString(value.__jsExpr)
+      return
+    }
+    if (isRawValue(value)) {
+      writer.writeByte(8) // ConfigValue::RawValue
+      this.writeValue(writer, value.__rawValue)
+      return
+    }
+    if (Array.isArray(value)) {
+      writer.writeByte(5) // ConfigValue::Array
+      writer.writeU32(value.length)
+      for (let i = 0; i < value.length; i++) {
+        this.writeValue(writer, value[i])
+      }
+      return
+    }
+    if (isPlainObject(value)) {
+      writer.writeByte(6) // ConfigValue::Object
+      const keys = Object.keys(value)
+      let count = 0
+      for (let i = 0; i < keys.length; i++) {
+        if (value[keys[i]] !== undefined) count++
+      }
+      writer.writeU32(count)
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i]
+        const v = value[k]
+        if (v !== undefined) {
+          writer.writeString(k)
+          this.writeValue(writer, v)
+        }
+      }
+      return
+    }
+    // ConfigValue::Opaque(u64)
+    let id = this.opaqueToId.get(value)
+    if (id === undefined) {
+      id = this.nextOpaqueId++
+      this.opaqueToId.set(value, id)
+      this.idToOpaque.set(id, value)
+    }
+    writer.writeByte(9)
+    writer.writeU64(id)
+  }
+
+  readValue(reader: PostcardReader): any {
+    const tag = reader.readU32()
+    switch (tag) {
+      case 0:
+        return null
+      case 1:
+        return reader.readBool()
+      case 2:
+        return reader.readI64()
+      case 3:
+        return reader.readF64()
+      case 4:
+        return reader.readString()
+      case 5: {
+        const len = reader.readU32()
+        const arr = new Array(len)
+        for (let i = 0; i < len; i++) {
+          arr[i] = this.readValue(reader)
+        }
+        return arr
+      }
+      case 6: {
+        const len = reader.readU32()
+        const obj: Record<string, any> = {}
+        for (let i = 0; i < len; i++) {
+          const key = reader.readString()
+          obj[key] = this.readValue(reader)
+        }
+        return obj
+      }
+      case 7:
+        return { __jsExpr: reader.readString() }
+      case 8:
+        return { __rawValue: this.readValue(reader) }
+      case 9:
+        return this.idToOpaque.get(reader.readU64())
+      default:
+        throw new RangeError(`Unknown ConfigValue variant tag: ${tag}`)
+    }
+  }
+}
+
+/**
+ * Legacy per-call bidirectional marshaler between JS values and Rust's `ConfigValue`
+ * `serde-wasm-bindgen` representation. Retained for compatibility; hot paths use
+ * `PostcardConfigCodec` over binary `Uint8Array` payloads.
  */
 export class ConfigValueCodec {
   private opaqueToId = new Map<unknown, number>()
@@ -118,38 +508,54 @@ export interface GroupDiffAction {
 }
 
 /**
- * Delegates keyed group diffing to `cordis-config-core` over WASM + `serde-wasm-bindgen`.
+ * Delegates keyed group diffing to `cordis-config-core` over binary `postcard` WASM wire format.
  */
 export function diffGroupViaWasm(prev: readonly any[], next: readonly any[]): GroupDiffAction[] {
   const wasm = requireConfigCoreWasm()
-  const codec = new ConfigValueCodec()
-  const rawActions = wasm.diff_group_wasm({
-    prev: prev.map((item) => codec.encode(item)),
-    next: next.map((item) => codec.encode(item)),
-  }) as WasmGroupAction[]
+  const codec = new PostcardConfigCodec()
+  const writer = new PostcardWriter()
+
+  writer.writeU32(prev.length)
+  for (let i = 0; i < prev.length; i++) {
+    codec.writeValue(writer, prev[i])
+  }
+  writer.writeU32(next.length)
+  for (let i = 0; i < next.length; i++) {
+    codec.writeValue(writer, next[i])
+  }
+
+  const resBytes = wasm.diff_group_bytes(writer.finish())
+  const reader = new PostcardReader(resBytes)
 
   const nextById = new Map<string, any>()
-  for (const decl of next) {
+  for (let i = 0; i < next.length; i++) {
+    const decl = next[i]
     if (decl?.id) nextById.set(decl.id, decl)
   }
 
-  return rawActions.map((action) => {
-    if ('Create' in action) {
-      return {
-        type: 'create',
-        id: action.Create.id,
-        config: nextById.get(action.Create.id) ?? codec.decode(action.Create.config),
-      }
+  const count = reader.readU32()
+  const actions: GroupDiffAction[] = new Array(count)
+  for (let i = 0; i < count; i++) {
+    const tag = reader.readU32()
+    if (tag === 0) {
+      // GroupAction::Create { id, config }
+      const id = reader.readString()
+      const decoded = codec.readValue(reader)
+      actions[i] = { type: 'create', id, config: nextById.get(id) ?? decoded }
+    } else if (tag === 1) {
+      // GroupAction::Update { id, config }
+      const id = reader.readString()
+      const decoded = codec.readValue(reader)
+      actions[i] = { type: 'update', id, config: nextById.get(id) ?? decoded }
+    } else if (tag === 2) {
+      // GroupAction::Remove { id }
+      const id = reader.readString()
+      actions[i] = { type: 'remove', id }
+    } else {
+      throw new RangeError(`Unknown GroupAction variant tag: ${tag}`)
     }
-    if ('Update' in action) {
-      return {
-        type: 'update',
-        id: action.Update.id,
-        config: nextById.get(action.Update.id) ?? codec.decode(action.Update.config),
-      }
-    }
-    return { type: 'remove', id: action.Remove.id }
-  })
+  }
+  return actions
 }
 
 export interface WasmIsolatePlan {
@@ -166,8 +572,19 @@ export interface WasmIsolatePlan {
   warnings: string[]
 }
 
+function writeStringU32Record(writer: PostcardWriter, record: Record<string, number>) {
+  const keys = Object.keys(record)
+  writer.writeU32(keys.length)
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i]
+    writer.writeString(k)
+    writer.writeU32(record[k])
+  }
+}
+
 /**
- * Delegates isolation map diffing and realm transfer planning to `cordis-config-core` over WASM.
+ * Delegates isolation map diffing and realm transfer planning to `cordis-config-core`
+ * over binary `postcard` WASM wire format.
  */
 export function planIsolateViaWasm(snapshot: {
   parent_map: Record<string, number>
@@ -180,5 +597,107 @@ export function planIsolateViaWasm(snapshot: {
   providers: Map<[string, number], { has_fiber: boolean; inside: boolean }>
 }): WasmIsolatePlan {
   const wasm = requireConfigCoreWasm()
-  return wasm.plan_isolate_wasm(snapshot) as WasmIsolatePlan
+  const writer = new PostcardWriter()
+
+  writeStringU32Record(writer, snapshot.parent_map)
+  writeStringU32Record(writer, snapshot.old_map)
+
+  const isolateKeys = Object.keys(snapshot.spec_isolate)
+  writer.writeU32(isolateKeys.length)
+  for (let i = 0; i < isolateKeys.length; i++) {
+    const k = isolateKeys[i]
+    writer.writeString(k)
+    const target = snapshot.spec_isolate[k]
+    if (target === 'Local') {
+      writer.writeByte(0)
+    } else {
+      writer.writeByte(1)
+      writer.writeString(target.Global)
+    }
+  }
+
+  writeStringU32Record(writer, snapshot.existing_local_realms)
+
+  writer.writeU32(snapshot.existing_global_realms.size)
+  for (const [[name, label], realmId] of snapshot.existing_global_realms) {
+    writer.writeString(name)
+    writer.writeString(label)
+    writer.writeU32(realmId)
+  }
+
+  writer.writeU32(snapshot.spec_realm)
+  writer.writeU32(snapshot.next_realm_id)
+
+  writer.writeU32(snapshot.providers.size)
+  for (const [[name, realmId], provider] of snapshot.providers) {
+    writer.writeString(name)
+    writer.writeU32(realmId)
+    writer.writeBool(provider.has_fiber)
+    writer.writeBool(provider.inside)
+  }
+
+  const resBytes = wasm.plan_isolate_bytes(writer.finish())
+  const reader = new PostcardReader(resBytes)
+
+  const newLocalLen = reader.readU32()
+  const new_local_realms: { name: string; realm_id: number }[] = new Array(newLocalLen)
+  for (let i = 0; i < newLocalLen; i++) {
+    new_local_realms[i] = { name: reader.readString(), realm_id: reader.readU32() }
+  }
+
+  const newGlobalLen = reader.readU32()
+  const new_global_realms: { name: string; label: string; realm_id: number }[] = new Array(
+    newGlobalLen,
+  )
+  for (let i = 0; i < newGlobalLen; i++) {
+    new_global_realms[i] = {
+      name: reader.readString(),
+      label: reader.readString(),
+      realm_id: reader.readU32(),
+    }
+  }
+
+  const newOwnLen = reader.readU32()
+  const new_own_entries: Record<string, number> = {}
+  for (let i = 0; i < newOwnLen; i++) {
+    new_own_entries[reader.readString()] = reader.readU32()
+  }
+
+  const transfersLen = reader.readU32()
+  const transfers: { name: string; from_realm: number; to_realm: number }[] = new Array(
+    transfersLen,
+  )
+  for (let i = 0; i < transfersLen; i++) {
+    transfers[i] = {
+      name: reader.readString(),
+      from_realm: reader.readU32(),
+      to_realm: reader.readU32(),
+    }
+  }
+
+  const notifLen = reader.readU32()
+  const notifications: WasmIsolatePlan['notifications'] = new Array(notifLen)
+  for (let i = 0; i < notifLen; i++) {
+    notifications[i] = {
+      name: reader.readString(),
+      old_realm: reader.readOption(() => reader.readU32()) ?? null,
+      new_realm: reader.readOption(() => reader.readU32()) ?? null,
+      inside: reader.readBool(),
+    }
+  }
+
+  const warningsLen = reader.readU32()
+  const warnings: string[] = new Array(warningsLen)
+  for (let i = 0; i < warningsLen; i++) {
+    warnings[i] = reader.readString()
+  }
+
+  return {
+    new_local_realms,
+    new_global_realms,
+    new_own_entries,
+    transfers,
+    notifications,
+    warnings,
+  }
 }

@@ -20,8 +20,13 @@ import {
   YAMLSeq,
 } from 'yaml'
 import { stringifyString } from 'yaml/util'
-import { isJsExpr, isRawValue } from '@cordisjs/spec'
-import { dumpYamlViaWasm, seekExprViaWasm } from './wasm-bridge.ts'
+import { isJsExpr, isRawValue, ParsedYamlHandle } from '@cordisjs/spec'
+import {
+  dumpYamlViaWasm,
+  seekExprViaWasm,
+  seekExprWithHandle,
+  seekWithHandle,
+} from './wasm-bridge.ts'
 
 const RAW = 'tag:yaml.org,2002:raw'
 
@@ -191,7 +196,15 @@ function walk(document: Document, path: PropertyKey[]) {
   return { node, anchor, complete }
 }
 
-export function seek(document: Document, path: PropertyKey[]): Range | null | undefined {
+export function seek(
+  document: Document,
+  path: PropertyKey[],
+  handle?: ParsedYamlHandle,
+): Range | null | undefined {
+  if (handle) {
+    const range = seekWithHandle(handle, path)
+    return range ? [range[0], range[1], range[1]] : undefined
+  }
   return walk(document, path).anchor
 }
 
@@ -202,6 +215,10 @@ export function seekExpr(
   path: PropertyKey[],
   expr: string,
   offset: number,
+  handle?: ParsedYamlHandle,
 ) {
+  if (handle) {
+    return seekExprWithHandle(handle, path, expr, offset)
+  }
   return seekExprViaWasm(content, path, expr, offset)
 }

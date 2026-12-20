@@ -26,9 +26,17 @@ export {
   getConfigCoreWasm,
   isConfigCoreWasmLoaded,
   planIsolateViaWasm,
+  PostcardConfigCodec,
+  PostcardReader,
+  PostcardWriter,
   requireConfigCoreWasm,
 } from './bridge.ts'
-export type { ConfigCoreWasm, GroupDiffAction, WasmIsolatePlan } from './bridge.ts'
+export type {
+  ConfigCoreWasm,
+  GroupDiffAction,
+  ParsedYamlHandle,
+  WasmIsolatePlan,
+} from './bridge.ts'
 export { defaultJsHostAdapter } from './host.ts'
 export type { SpecHostBoundary } from './host.ts'
 
