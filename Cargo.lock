@@ -465,7 +465,6 @@ dependencies = [
  "futures-util",
  "ntex",
  "postcard",
- "regex",
  "serde",
  "serde_json",
  "tokio",
