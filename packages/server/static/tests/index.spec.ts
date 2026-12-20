@@ -1095,6 +1095,93 @@ describe('@cordisjs/server-static', () => {
       expect(await headPng.text()).to.equal('')
       expect(reads).to.equal(1)
     })
+
+    it('should match GET headers for unknown-MIME files, avoid reads on zero-byte HEAD, and cancel HEAD probe streams', async () => {
+      let reads = 0
+      let active = 0
+      const largePng = Buffer.concat([png, Buffer.alloc(64 * 1024, 0x42)])
+      class ChunkedCountingFs extends MemoryFs {
+        async read(target: URL, options?: Parameters<MemoryFs['read']>[1]) {
+          reads++
+          const { stream } = await super.read(target, options)
+          const reader = stream.getReader()
+          const chunks: Uint8Array[] = []
+          for (;;) {
+            const { done, value } = await reader.read()
+            if (done) break
+            chunks.push(value)
+          }
+          const data = Buffer.concat(chunks)
+          let offset = 0
+          active++
+          let closed = false
+          const release = () => {
+            if (!closed) {
+              closed = true
+              active--
+            }
+          }
+          return {
+            stream: new ReadableStream<Uint8Array>({
+              pull(controller) {
+                if (offset >= data.length) {
+                  release()
+                  controller.close()
+                  return
+                }
+                const end = Math.min(offset + 1024, data.length)
+                controller.enqueue(data.subarray(offset, end))
+                offset = end
+              },
+              cancel() {
+                release()
+              },
+            }),
+          }
+        }
+      }
+
+      ;({ ctx, url } = await setup(
+        {},
+        { files: { image: largePng, empty: '' }, Provider: ChunkedCountingFs },
+      ))
+
+      // Extensionless binary file: GET vs HEAD parity and reader cancellation on HEAD
+      const getRes = await fetch(`${url}/image`)
+      expect(getRes.status).to.equal(200)
+      expect(getRes.headers.get('content-type')).to.equal('image/png')
+      expect(Buffer.from(await getRes.arrayBuffer())).to.deep.equal(largePng)
+      expect(reads).to.equal(1)
+      expect(active).to.equal(0)
+
+      reads = 0
+      const headRes = await fetch(`${url}/image`, { method: 'HEAD' })
+      expect(headRes.status).to.equal(200)
+      expect(headRes.headers.get('content-type')).to.equal(getRes.headers.get('content-type'))
+      expect(headRes.headers.get('content-length')).to.equal(String(largePng.length))
+      expect(headRes.headers.get('etag')).to.equal(getRes.headers.get('etag'))
+      expect(await headRes.text()).to.equal('')
+      expect(reads).to.equal(1)
+      expect(active).to.equal(0)
+
+      // Zero-byte extensionless file: HEAD performs zero reads, GET returns empty closed stream
+      reads = 0
+      const headEmpty = await fetch(`${url}/empty`, { method: 'HEAD' })
+      expect(headEmpty.status).to.equal(200)
+      expect(headEmpty.headers.get('content-type')).to.equal('application/octet-stream')
+      expect(headEmpty.headers.get('content-length')).to.equal('0')
+      expect(await headEmpty.text()).to.equal('')
+      expect(reads).to.equal(0)
+
+      reads = 0
+      const getEmpty = await fetch(`${url}/empty`)
+      expect(getEmpty.status).to.equal(200)
+      expect(getEmpty.headers.get('content-type')).to.equal('application/octet-stream')
+      expect(getEmpty.headers.get('content-length')).to.equal('0')
+      expect(await getEmpty.text()).to.equal('')
+      expect(reads).to.equal(1)
+      expect(active).to.equal(0)
+    })
   })
 
   describe('SPA fallback', () => {
@@ -1481,6 +1568,91 @@ describe('@cordisjs/server-static', () => {
         await ctx?.fiber.dispose()
         await fs.rm(baseDir, { recursive: true, force: true })
       }
+    })
+  })
+
+  describe('FsError logging and root invalidation', () => {
+    it('should log 500-status FsErrors via std:logger and invalidate cached root across realpath, stat, and stream reads', async () => {
+      const warnings: unknown[] = []
+      let realpathRootCalls = 0
+      let failRealpath = false
+      let failStat = false
+      let failRead = false
+
+      class FailingFs extends MemoryFs {
+        async realpath(target: URL) {
+          if (target.href === 'memory:///site/') {
+            realpathRootCalls++
+          }
+          if (failRealpath && target.href.endsWith('/noext')) {
+            throw new FsError('Unknown', target, 'realpath failure')
+          }
+          return { url: target }
+        }
+
+        async stat(target: URL, options: Parameters<MemoryFs['stat']>[1]) {
+          if (failStat && target.href.endsWith('/noext')) {
+            throw new FsError('Unknown', target, 'stat failure')
+          }
+          return super.stat(target, options)
+        }
+
+        async read(target: URL, options?: Parameters<MemoryFs['read']>[1]) {
+          if (failRead && target.href.endsWith('/noext')) {
+            throw new FsError('Unknown', target, 'read failure')
+          }
+          return super.read(target, options)
+        }
+      }
+
+      const localCtx = new Context()
+      const fakeLogger = Object.assign(() => fakeLogger, {
+        debug: () => {},
+        info: () => {},
+        warn: (err: unknown) => {
+          warnings.push(err)
+        },
+        error: () => {},
+      })
+      localCtx.provide('std:logger', fakeLogger as any)
+      await localCtx.use(Fs, { baseUrl: 'memory:///' })
+      await localCtx.use(FailingFs, { files: { site } })
+      await localCtx.use(Server, { host: '127.0.0.1', port: 0 })
+      await localCtx.use(Static, { root: 'memory:///site/' } as Static.Config)
+      ctx = localCtx
+      url = localCtx.std.server.publicUrl
+
+      // Warm canonical root cache
+      expect((await fetch(`${url}/hello.html`)).status).to.equal(200)
+      expect(realpathRootCalls).to.equal(1)
+
+      // 404 does not log a warning
+      expect((await fetch(`${url}/does-not-exist`)).status).to.equal(404)
+      expect(warnings).to.have.lengthOf(0)
+
+      // 500 from realpath logs warning and invalidates cached root
+      failRealpath = true
+      expect((await fetch(`${url}/noext`)).status).to.equal(500)
+      failRealpath = false
+      expect(warnings).to.have.lengthOf(1)
+      expect(warnings[0]).to.be.instanceOf(FsError)
+      expect((await fetch(`${url}/hello.html`)).status).to.equal(200)
+      expect(realpathRootCalls).to.equal(2)
+
+      // 500 from stat logs warning and invalidates cached root
+      failStat = true
+      expect((await fetch(`${url}/noext`)).status).to.equal(500)
+      failStat = false
+      expect(warnings).to.have.lengthOf(2)
+      expect((await fetch(`${url}/hello.html`)).status).to.equal(200)
+      expect(realpathRootCalls).to.equal(3)
+
+      // 500 from stream read on unknown-MIME GET and HEAD logs warning for both
+      failRead = true
+      expect((await fetch(`${url}/noext`)).status).to.equal(500)
+      expect((await fetch(`${url}/noext`, { method: 'HEAD' })).status).to.equal(500)
+      failRead = false
+      expect(warnings).to.have.lengthOf(4)
     })
   })
 })

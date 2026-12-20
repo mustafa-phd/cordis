@@ -498,6 +498,16 @@ const Static = Component.define({
       return canonicalRootPromise
     }
 
+    // Rethrows non-`FsError` values, invalidates cached root and logs on 500-class errors, and returns the `FsError`.
+    function handleFsError(error: unknown, expectedRoot?: Promise<URL>): FsError {
+      if (!(error instanceof FsError)) throw error
+      if (getStatus(error)[0] === 500) {
+        invalidateCanonicalRoot(expectedRoot)
+        ctx.get('std:logger')?.warn(error)
+      }
+      return error
+    }
+
     // Resolves `url` to its canonical location and enforces canonical root
     // containment (and `config.exclude` when `checkExclude` is true).
     async function resolveTarget(
@@ -515,14 +525,11 @@ const Static = Component.define({
       } catch (error) {
         rootPromise.catch(() => {})
         targetPromise.catch(() => {})
-        if (!(error instanceof FsError)) throw error
-        if (getStatus(error)[0] === 500) {
-          invalidateCanonicalRoot(rootPromise)
-          ctx.get('std:logger')?.warn(error)
-        } else if (url.href === root.href) {
+        const fsError = handleFsError(error, rootPromise)
+        if (url.href === root.href) {
           invalidateCanonicalRoot(rootPromise)
         }
-        return error
+        return fsError
       }
       canonical.pathname = collapseSlashes(canonical.pathname)
       if (!isWithinRoot(canonical, canonicalRoot)) {
@@ -531,9 +538,7 @@ const Static = Component.define({
         try {
           canonicalRoot = await getCanonicalRoot()
         } catch (error) {
-          if (!(error instanceof FsError)) throw error
-          if (getStatus(error)[0] === 500) ctx.get('std:logger')?.warn(error)
-          return error
+          return handleFsError(error)
         }
         if (!isWithinRoot(canonical, canonicalRoot)) {
           return new FsError(
@@ -570,12 +575,7 @@ const Static = Component.define({
       try {
         stats = await ctx.std.fs.stat(target)
       } catch (error) {
-        if (!(error instanceof FsError)) throw error
-        if (getStatus(error)[0] === 500) {
-          invalidateCanonicalRoot()
-          ctx.get('std:logger')?.warn(error)
-        }
-        return { kind: 'error', error }
+        return { kind: 'error', error: handleFsError(error) }
       }
       if (stats.type === 'directory') {
         return {
@@ -667,36 +667,13 @@ const Static = Component.define({
         ? ctx.std.fs.file(url).slice(byteRange.start, byteRange.end + 1)
         : ctx.std.fs.file(url)
 
-      if (head) {
-        if (knownMime || contentLength === 0) {
-          headers.set('content-type', knownMime || 'application/octet-stream')
-          return new Response(null, { status, statusText, headers })
-        }
-        let reader: ReadableStreamDefaultReader<Uint8Array>
-        let first: ReadableStreamReadResult<Uint8Array>
-        try {
-          reader = fileRef.stream().getReader()
-          first = await reader.read()
-        } catch (error) {
-          if (!(error instanceof FsError)) throw error
-          if (getStatus(error)[0] === 500) ctx.get('std:logger')?.warn(error)
-          return error
-        }
-        let mime: string | undefined
-        if (!first.done) {
-          const probe = await probeStreamMime(reader, first.value)
-          mime = probe.mime
-          if (!probe.eof && !probe.hasError) {
-            await reader.cancel().catch(() => {})
-          }
-        }
-        headers.set('content-type', mime || 'application/octet-stream')
-        return new Response(null, { status, statusText, headers })
-      }
-
       if (knownMime) {
         headers.set('content-type', knownMime)
-        return new Response(fileRef.stream(), { status, statusText, headers })
+        return new Response(head ? null : fileRef.stream(), { status, statusText, headers })
+      }
+      if (head && contentLength === 0) {
+        headers.set('content-type', 'application/octet-stream')
+        return new Response(null, { status, statusText, headers })
       }
 
       let reader: ReadableStreamDefaultReader<Uint8Array>
@@ -705,24 +682,26 @@ const Static = Component.define({
         reader = fileRef.stream().getReader()
         first = await reader.read()
       } catch (error) {
-        if (!(error instanceof FsError)) throw error
-        if (getStatus(error)[0] === 500) ctx.get('std:logger')?.warn(error)
-        return error
+        return handleFsError(error)
       }
-      let mime: string | undefined
-      let body: ReadableStream<Uint8Array>
-      if (first.done) {
-        body = new ReadableStream<Uint8Array>({
-          start(controller) {
-            controller.close()
-          },
-        })
-      } else {
-        const probe = await probeStreamMime(reader, first.value)
-        mime = probe.mime
-        body = createReplayStream(reader, probe)
+
+      const probe = first.done ? undefined : await probeStreamMime(reader, first.value)
+      headers.set('content-type', probe?.mime || 'application/octet-stream')
+
+      if (head) {
+        if (probe && !probe.eof && !probe.hasError) {
+          await reader.cancel().catch(() => {})
+        }
+        return new Response(null, { status, statusText, headers })
       }
-      headers.set('content-type', mime || 'application/octet-stream')
+
+      const body = probe
+        ? createReplayStream(reader, probe)
+        : new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.close()
+            },
+          })
       return new Response(body, { status, statusText, headers })
     }
 
