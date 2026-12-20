@@ -5,15 +5,16 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use cordis_fs::{
-    BoxFuture, Capabilities, ConditionalCapabilities, CopyOptions, Fs, FsErrorCode, FsProvider,
-    RangeCapability, ReadOptions, RemoveOptions, StatOptions, WatchFilter, WatchOptions,
-    WriteOptions,
+    bytes_stream, AccessMode, BoxFuture, Capabilities, ConditionalCapabilities, CopyOptions,
+    EntryType, Fs, FsErrorCode, FsProvider, RangeCapability, ReadOptions, RemoveOptions,
+    StatOptions, TransferOptions, WatchFilter, WatchOptions, WriteOptions,
 };
 use cordis_fs_conformance::{
     define_conformance_tests, ConformanceCapabilities, ConformanceConditional, ConformanceFixture,
     ConformanceHarness,
 };
 use cordis_fs_memory::{MemoryFs, MemoryTree};
+use futures_util::TryStreamExt;
 use url::Url;
 
 struct MemoryFullHarness;
@@ -314,4 +315,283 @@ async fn memory_cross_mount_copy_and_opaque_url_rejection() {
         .await
         .unwrap_err();
     assert_eq!(err.code, FsErrorCode::NoProvider);
+}
+
+#[tokio::test]
+async fn memory_root_directory_operations_and_if_match() {
+    let clock = Arc::new(AtomicI64::new(1000));
+    let clock_clone = Arc::clone(&clock);
+    let mem =
+        Arc::new(MemoryFs::new().with_clock(Arc::new(move || clock_clone.load(Ordering::SeqCst))));
+    let tree = BTreeMap::from([
+        ("dir/a.txt".to_owned(), MemoryTree::text("hello")),
+        ("top.txt".to_owned(), MemoryTree::text("world")),
+    ]);
+    mem.populate("memory:", &tree).unwrap();
+
+    let root_url = Url::parse("memory:///").unwrap();
+    let stats = mem.stat(root_url.clone(), false).await.unwrap();
+    assert_eq!(stats.entry_type, EntryType::Directory);
+    assert_eq!(stats.size, 0);
+    assert_eq!(stats.mtime_ms, 1000);
+    assert_eq!(stats.version, None);
+
+    mem.access(root_url.clone(), AccessMode::Write)
+        .await
+        .unwrap();
+
+    let entries: Vec<_> = mem
+        .readdir(root_url.clone())
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    let names: Vec<_> = entries
+        .iter()
+        .map(|e| (e.name.as_str(), e.entry_type))
+        .collect();
+    assert_eq!(
+        names,
+        vec![("dir", EntryType::Directory), ("top.txt", EntryType::File)]
+    );
+
+    assert_eq!(
+        mem.remove(root_url.clone(), true).await.unwrap_err().code,
+        FsErrorCode::PermissionDenied
+    );
+    assert_eq!(
+        mem.rename(root_url.clone(), Url::parse("memory:///moved").unwrap())
+            .await
+            .unwrap_err()
+            .code,
+        FsErrorCode::PermissionDenied
+    );
+    assert_eq!(
+        mem.rename(Url::parse("memory:///dir").unwrap(), root_url.clone())
+            .await
+            .unwrap_err()
+            .code,
+        FsErrorCode::PermissionDenied
+    );
+
+    // Non-trailing-slash root URL exercises check_write_target with names.is_empty().
+    let host_root = Url::parse("memory://host").unwrap();
+    let write_if_match_err = mem
+        .write(
+            host_root.clone(),
+            bytes_stream(b"x".to_vec()),
+            TransferOptions {
+                if_match: Some("1".to_owned()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(write_if_match_err.code, FsErrorCode::VersionMismatch);
+
+    let write_root_err = mem
+        .write(
+            host_root,
+            bytes_stream(b"x".to_vec()),
+            TransferOptions::default(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(write_root_err.code, FsErrorCode::IsADirectory);
+
+    let dir_url = Url::parse("memory:///dir").unwrap();
+    let read_if_match_err = mem
+        .read(
+            dir_url.clone(),
+            ReadOptions {
+                if_match: Some("1".to_owned()),
+                ..Default::default()
+            },
+        )
+        .await
+        .err()
+        .expect("reading directory with if_match should fail");
+    assert_eq!(read_if_match_err.code, FsErrorCode::VersionMismatch);
+
+    let read_dir_err = mem
+        .read(dir_url, ReadOptions::default())
+        .await
+        .err()
+        .expect("reading directory should fail");
+    assert_eq!(read_dir_err.code, FsErrorCode::IsADirectory);
+}
+
+#[tokio::test]
+async fn memory_rename_subtree_preserves_contents_mtime_and_watcher_order() {
+    let clock = Arc::new(AtomicI64::new(1000));
+    let clock_clone = Arc::clone(&clock);
+    let mem =
+        Arc::new(MemoryFs::new().with_clock(Arc::new(move || clock_clone.load(Ordering::SeqCst))));
+    let tree = BTreeMap::from([
+        ("src/a/1.txt".to_owned(), MemoryTree::text("one")),
+        ("src/a/2.txt".to_owned(), MemoryTree::text("two")),
+        ("src/b/3.txt".to_owned(), MemoryTree::text("three")),
+        ("dst/".to_owned(), MemoryTree::empty_dir()),
+        ("occupied/keep.txt".to_owned(), MemoryTree::text("keep")),
+    ]);
+    mem.populate("memory:", &tree).unwrap();
+
+    let fs = Fs::with_base_url("memory:///").unwrap();
+    fs.mount("memory:", mem).unwrap().detach();
+
+    let orig_stat = fs
+        .stat("src/a/1.txt", StatOptions::default())
+        .await
+        .unwrap();
+
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_cb = Arc::clone(&seen);
+    let watcher = fs.watch("memory:///", WatchOptions::default()).unwrap();
+    let _unsub = watcher.on_change(move |url| {
+        seen_cb.lock().unwrap().push(url.to_string());
+    });
+
+    clock.store(2500, Ordering::SeqCst);
+    fs.rename("src", "dst").await.unwrap();
+
+    assert_eq!(
+        fs.stat("src", StatOptions::default())
+            .await
+            .unwrap_err()
+            .code,
+        FsErrorCode::NotFound
+    );
+    assert_eq!(
+        fs.file("dst/a/1.txt").unwrap().text(None).await.unwrap(),
+        "one"
+    );
+    assert_eq!(
+        fs.file("dst/a/2.txt").unwrap().text(None).await.unwrap(),
+        "two"
+    );
+    assert_eq!(
+        fs.file("dst/b/3.txt").unwrap().text(None).await.unwrap(),
+        "three"
+    );
+
+    let moved_stat = fs
+        .stat("dst/a/1.txt", StatOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(moved_stat.version, orig_stat.version);
+    assert_eq!(moved_stat.mtime_ms, 1000);
+    assert_eq!(
+        fs.stat("memory:///", StatOptions::default())
+            .await
+            .unwrap()
+            .mtime_ms,
+        2500
+    );
+
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![
+            "memory:///dst/a/1.txt",
+            "memory:///dst/a/2.txt",
+            "memory:///dst/b/3.txt",
+        ]
+    );
+
+    // Renaming onto a non-empty directory fails without mutating either side.
+    assert_eq!(
+        fs.rename("dst", "occupied").await.unwrap_err().code,
+        FsErrorCode::DirectoryNotEmpty
+    );
+    assert_eq!(
+        fs.file("dst/a/1.txt").unwrap().text(None).await.unwrap(),
+        "one"
+    );
+    assert_eq!(
+        fs.file("occupied/keep.txt")
+            .unwrap()
+            .text(None)
+            .await
+            .unwrap(),
+        "keep"
+    );
+
+    // Non-recursive remove rejects non-empty directory; recursive succeeds.
+    assert_eq!(
+        fs.remove("dst", RemoveOptions::default())
+            .await
+            .unwrap_err()
+            .code,
+        FsErrorCode::DirectoryNotEmpty
+    );
+    fs.remove(
+        "dst",
+        RemoveOptions {
+            recursive: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        fs.stat("dst", StatOptions::default())
+            .await
+            .unwrap_err()
+            .code,
+        FsErrorCode::NotFound
+    );
+}
+
+#[tokio::test]
+async fn memory_directory_ops_on_large_subtree() {
+    let mem = Arc::new(MemoryFs::new());
+    let mut subdirs = BTreeMap::new();
+    for d in 0..10 {
+        let mut files = BTreeMap::new();
+        for f in 0..200 {
+            files.insert(format!("file_{f:04}.txt"), MemoryTree::text("payload"));
+        }
+        subdirs.insert(format!("sub_{d:02}"), MemoryTree::Dir(files));
+    }
+    let tree = BTreeMap::from([("tree_a".to_owned(), MemoryTree::Dir(subdirs))]);
+    mem.populate("memory:", &tree).unwrap();
+
+    let tree_a = Url::parse("memory:///tree_a").unwrap();
+    let tree_b = Url::parse("memory:///tree_b").unwrap();
+
+    assert_eq!(
+        mem.stat(tree_a.clone(), false).await.unwrap().entry_type,
+        EntryType::Directory
+    );
+    mem.access(tree_a.clone(), AccessMode::Write).await.unwrap();
+
+    let direct: Vec<_> = mem
+        .readdir(tree_a.clone())
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(direct.len(), 10);
+
+    assert_eq!(
+        mem.remove(tree_a.clone(), false).await.unwrap_err().code,
+        FsErrorCode::DirectoryNotEmpty
+    );
+
+    mem.rename(tree_a.clone(), tree_b.clone()).await.unwrap();
+    assert_eq!(
+        mem.stat(tree_a, false).await.unwrap_err().code,
+        FsErrorCode::NotFound
+    );
+    assert_eq!(
+        mem.stat(
+            Url::parse("memory:///tree_b/sub_09/file_0199.txt").unwrap(),
+            false
+        )
+        .await
+        .unwrap()
+        .size,
+        7
+    );
 }
