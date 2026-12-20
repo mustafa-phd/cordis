@@ -1,8 +1,4 @@
-import {
-  parseDepPathBatchViaWasm,
-  parseDepPathViaWasm,
-  requirePackageManagerWasm,
-} from '../wasm.ts'
+import { parseDepPathViaWasm, requirePackageManagerWasm } from '../wasm.ts'
 
 /**
  * The rules of pnpm for dependency paths, i.e. the keys of `snapshots` and
@@ -25,10 +21,6 @@ export interface ParsedDepPath {
 
 export function parseDepPath(depPath: string): ParsedDepPath | undefined {
   return parseDepPathViaWasm(depPath)
-}
-
-export function parseDepPathBatch(depPaths: readonly string[]): (ParsedDepPath | undefined)[] {
-  return parseDepPathBatchViaWasm(depPaths)
 }
 
 /**

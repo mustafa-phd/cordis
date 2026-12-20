@@ -38,7 +38,7 @@ export async function readYarnClassicState(root: string): Promise<InstallState> 
   const localNames = new Set<string>(integrity.linkedModules ?? [])
   for (const [pattern, url] of Object.entries(integrity.lockfileEntries ?? {})) {
     const [name, range] = splitName(pattern)
-    if (!url || range.startsWith('file:') || range.startsWith('link:')) localNames.add(name)
+    if (!url || /^(file|link):/.test(range)) localNames.add(name)
     if (!resolved.has(name)) resolved.set(name, new Map())
     const byVersion = resolved.get(name)!
     const version = versions.get(pattern)

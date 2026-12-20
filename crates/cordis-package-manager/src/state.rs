@@ -65,9 +65,9 @@ pub fn name_of(location: &str) -> String {
     name_of_str(location).to_string()
 }
 
-/// Sort entries by location key and deduplicate equal keys keeping the last value
+/// Sort entries by key and deduplicate equal keys keeping the last value
 /// (matching `Map` / `BTreeMap::from_iter` semantics) without cloning keys.
-fn sort_entries(mut entries: Vec<(String, PackageState)>) -> Vec<(String, PackageState)> {
+pub(crate) fn sort_dedup_last<K: Ord, V>(mut entries: Vec<(K, V)>) -> Vec<(K, V)> {
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     if entries.len() > 1 {
         let mut write = 0;
@@ -91,8 +91,8 @@ pub fn diff_state(
     before: Vec<(String, PackageState)>,
     after: Vec<(String, PackageState)>,
 ) -> RawStateDiff {
-    let mut before_iter = sort_entries(before).into_iter().peekable();
-    let mut after_iter = sort_entries(after).into_iter().peekable();
+    let mut before_iter = sort_dedup_last(before).into_iter().peekable();
+    let mut after_iter = sort_dedup_last(after).into_iter().peekable();
 
     let mut diff = RawStateDiff {
         added: Vec::new(),

@@ -7,7 +7,9 @@ use serde_json::{Map, Number, Value};
 
 use crate::manifest::{apply_changes, normalize_changes, stringify_manifest, ManifestError};
 use crate::pnpm_path::{parse_dep_path, ParsedDepPath};
-use crate::state::{name_of_str, split_name, PackageState, RawPackageChange, RawStateDiff};
+use crate::state::{
+    name_of_str, sort_dedup_last, split_name, PackageState, RawPackageChange, RawStateDiff,
+};
 use crate::yarn_classic::parse_lock_versions_pairs;
 
 /// Positional wire representation of [`ParsedDepPath`] compatible with binary `postcard`.
@@ -196,6 +198,13 @@ pub struct StringifyManifestRequest {
     pub original: String,
 }
 
+/// Request payload for state diffing over `serde-wasm-bindgen`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffStateRequest {
+    pub before: Vec<(String, PackageState)>,
+    pub after: Vec<(String, PackageState)>,
+}
+
 /// Wire-level error distinguishing binary `postcard` codec errors from domain validation errors.
 #[derive(Debug)]
 pub enum WireError {
@@ -315,32 +324,11 @@ struct WireDiffStateRequestRef<'a> {
     after: Vec<(&'a str, WirePackageStateRef<'a>)>,
 }
 
-fn sort_borrowed_entries<'a>(
-    mut entries: Vec<(&'a str, WirePackageStateRef<'a>)>,
-) -> Vec<(&'a str, WirePackageStateRef<'a>)> {
-    entries.sort_by(|a, b| a.0.cmp(b.0));
-    if entries.len() > 1 {
-        let mut write = 0;
-        for read in 1..entries.len() {
-            if entries[read].0 == entries[write].0 {
-                entries.swap(write, read);
-            } else {
-                write += 1;
-                if write != read {
-                    entries.swap(write, read);
-                }
-            }
-        }
-        entries.truncate(write + 1);
-    }
-    entries
-}
-
 /// Binary `postcard` endpoint for `diff_state` using zero-copy borrowed strings.
 pub fn diff_state_bytes(bytes: &[u8]) -> Result<Vec<u8>, postcard::Error> {
     let req: WireDiffStateRequestRef<'_> = postcard::from_bytes(bytes)?;
-    let mut before_iter = sort_borrowed_entries(req.before).into_iter().peekable();
-    let mut after_iter = sort_borrowed_entries(req.after).into_iter().peekable();
+    let mut before_iter = sort_dedup_last(req.before).into_iter().peekable();
+    let mut after_iter = sort_dedup_last(req.after).into_iter().peekable();
 
     let mut diff = WireStateDiffRef {
         added: Vec::new(),

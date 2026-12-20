@@ -15,9 +15,7 @@ import { compareVersions, isInRange } from '../version.ts'
 import {
   createDepPathToFilename,
   mayBeFileDirectory,
-  ParsedDepPath,
   parseDepPath,
-  parseDepPathBatch,
   refToRelative,
 } from './pnpm-path.ts'
 
@@ -232,25 +230,11 @@ function createVirtualStore(
   const maxLength = modules.virtualStoreDirMaxLength
   const skipped = new Set(modules.skipped)
 
-  const parsedCache = new Map<string, ParsedDepPath | undefined>()
-  if (toFilename) {
-    const uniqueDepPaths = [
-      ...new Set([...Object.keys(lock.snapshots ?? {}), ...Object.keys(lock.packages ?? {})]),
-    ]
-    if (uniqueDepPaths.length > 0) {
-      const batch = parseDepPathBatch(uniqueDepPaths)
-      for (let i = 0; i < uniqueDepPaths.length; i++) {
-        parsedCache.set(uniqueDepPaths[i], batch[i])
-      }
-    }
-  }
-
   const entries = new Map<string, StoreEntry | undefined>()
   const describe = (depPath: string) => {
     if (entries.has(depPath)) return entries.get(depPath)
     let entry: StoreEntry | undefined
-    const parsed =
-      toFilename && (parsedCache.has(depPath) ? parsedCache.get(depPath) : parseDepPath(depPath))
+    const parsed = toFilename && parseDepPath(depPath)
     if (parsed) {
       const directory = toFilename(depPath, maxLength)
       const dependenciesLocation = join(store, directory, 'node_modules')

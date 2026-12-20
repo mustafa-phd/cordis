@@ -28,8 +28,8 @@ fn match_lockfile_strings(line: &str) -> Vec<&str> {
     let mut i = 0;
 
     while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'"' {
+        let ch = line[i..].chars().next().unwrap();
+        if ch == '"' {
             let start = i;
             i += 1;
             let mut closed = false;
@@ -38,11 +38,8 @@ fn match_lockfile_strings(line: &str) -> Vec<&str> {
                     b'\\' => {
                         i += 1;
                         if i < bytes.len() {
-                            if bytes[i] < 0x80 {
-                                i += 1;
-                            } else {
-                                i += line[i..].chars().next().unwrap().len_utf8();
-                            }
+                            let escaped = line[i..].chars().next().unwrap();
+                            i += escaped.len_utf8();
                         }
                     }
                     b'"' => {
@@ -50,11 +47,9 @@ fn match_lockfile_strings(line: &str) -> Vec<&str> {
                         closed = true;
                         break;
                     }
-                    c if c < 0x80 => {
-                        i += 1;
-                    }
                     _ => {
-                        i += line[i..].chars().next().unwrap().len_utf8();
+                        let c = line[i..].chars().next().unwrap();
+                        i += c.len_utf8();
                     }
                 }
             }
@@ -64,46 +59,18 @@ fn match_lockfile_strings(line: &str) -> Vec<&str> {
                 // Unterminated quote: match nothing for the opening `"` and advance past it
                 i = start + 1;
             }
-        } else if b < 0x80 {
-            if b.is_ascii_whitespace() || matches!(b, b',' | b':' | b'[' | b']' | b'\\') {
-                i += 1;
-            } else {
-                let start = i;
-                while i < bytes.len() {
-                    let c = bytes[i];
-                    if c < 0x80 {
-                        if c.is_ascii_whitespace()
-                            || matches!(c, b'"' | b',' | b':' | b'[' | b']' | b'\\')
-                        {
-                            break;
-                        }
-                        i += 1;
-                    } else {
-                        let ch = line[i..].chars().next().unwrap();
-                        if ch.is_whitespace() {
-                            break;
-                        }
-                        i += ch.len_utf8();
-                    }
-                }
-                tokens.push(&line[start..i]);
-            }
+        } else if ch.is_whitespace() || matches!(ch, ',' | ':' | '[' | ']' | '\\') {
+            i += ch.len_utf8();
         } else {
-            let ch = line[i..].chars().next().unwrap();
-            if ch.is_whitespace() {
-                i += ch.len_utf8();
-            } else {
-                let start = i;
-                i += ch.len_utf8();
-                while i < bytes.len() {
-                    let c = line[i..].chars().next().unwrap();
-                    if c.is_whitespace() || matches!(c, '"' | ',' | ':' | '[' | ']' | '\\') {
-                        break;
-                    }
-                    i += c.len_utf8();
+            let start = i;
+            while i < bytes.len() {
+                let c = line[i..].chars().next().unwrap();
+                if c.is_whitespace() || matches!(c, '"' | ',' | ':' | '[' | ']' | '\\') {
+                    break;
                 }
-                tokens.push(&line[start..i]);
+                i += c.len_utf8();
             }
+            tokens.push(&line[start..i]);
         }
     }
 
