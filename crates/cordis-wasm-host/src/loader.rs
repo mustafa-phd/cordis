@@ -15,7 +15,7 @@ use wasmtime::component::{Component as WasmComponent, Linker};
 use wasmtime::{Config, Engine, Store, Trap, UpdateDeadline};
 
 /// File extensions forbidden across all Cordis plugin loaders (native addons).
-pub const FORBIDDEN_NATIVE_EXTENSIONS: &[&str] = &["node", "so", "dylib", "dll"];
+pub const FORBIDDEN_NATIVE_EXTENSIONS: &[&str] = &["node", "so", "dylib", "dll", "pyd", "sl"];
 
 /// Rejects forbidden native addon file paths.
 fn reject_native_addon_path(path: &Path) -> Result<(), WasmHostError> {

@@ -32,6 +32,8 @@ pub use host::{
     build_spec_spawner, is_native_dynamic_library, is_wasm_specifier, ComponentMap, NativeSpecHost,
     WasmExprEvaluator,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use host::{build_spec_spawner_with_wasm, ActiveWasmPlugin, WasmPluginTable};
 
 const RENAME_RETRIES: usize = 10;
 const RENAME_BACKOFF_MS: u64 = 20;
@@ -208,11 +210,76 @@ impl Include {
         components: ComponentMap,
         expr_evaluator: Option<WasmExprEvaluator>,
     ) -> Result<Self, IncludeError> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Self::start_internal(ctx, fs, config, components, expr_evaluator, None).await
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            Self::start_internal(ctx, fs, config, components, expr_evaluator).await
+        }
+    }
+
+    /// Start a new [`Include`] instance with an explicit [`cordis_wasm_host::WasmPluginLoader`]
+    /// and optional WASM `!!js` expression evaluator.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn start_with_wasm_loader(
+        ctx: Context,
+        fs: Fs,
+        config: IncludeConfig,
+        components: ComponentMap,
+        wasm_loader: cordis_wasm_host::WasmPluginLoader,
+        expr_evaluator: Option<WasmExprEvaluator>,
+    ) -> Result<Self, IncludeError> {
+        Self::start_internal(
+            ctx,
+            fs,
+            config,
+            components,
+            expr_evaluator,
+            Some(wasm_loader),
+        )
+        .await
+    }
+
+    async fn start_internal(
+        ctx: Context,
+        fs: Fs,
+        config: IncludeConfig,
+        components: ComponentMap,
+        expr_evaluator: Option<WasmExprEvaluator>,
+        #[cfg(not(target_arch = "wasm32"))] wasm_loader: Option<cordis_wasm_host::WasmPluginLoader>,
+    ) -> Result<Self, IncludeError> {
         let url = fs.resolve(PathInput::from(config.path.as_str()))?;
         let format = ConfigFormat::from_url(&url)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let wasm_plugins = WasmPluginTable::new();
+        #[cfg(not(target_arch = "wasm32"))]
+        let base_dir = url
+            .to_file_path()
+            .ok()
+            .and_then(|p| p.parent().map(std::path::Path::to_path_buf));
+        #[cfg(not(target_arch = "wasm32"))]
+        let spawner = build_spec_spawner_with_wasm(
+            components.clone(),
+            wasm_loader.clone(),
+            wasm_plugins.clone(),
+            base_dir.clone(),
+        );
+        #[cfg(target_arch = "wasm32")]
         let spawner = build_spec_spawner(components.clone());
         let group = cordis_group::Group::new(ctx.clone(), spawner);
         let mut host = NativeSpecHost::new(group, components);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            host = host.with_wasm_plugins(wasm_plugins);
+            if let Some(loader) = wasm_loader {
+                host = host.with_wasm_loader(loader);
+            }
+            if let Some(dir) = base_dir {
+                host = host.with_base_dir(dir);
+            }
+        }
         if let Some(eval) = expr_evaluator {
             host = host.with_expr_evaluator(eval);
         }
@@ -268,6 +335,18 @@ impl Include {
     /// Context owning this include's root group.
     pub fn ctx(&self) -> &Context {
         &self.ctx
+    }
+
+    /// Returns the active [`WasmPluginTable`] recording all declarative `.wasm` plugins
+    /// spawned by this [`Include`] instance.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn wasm_plugins(&self) -> WasmPluginTable {
+        self.inner.lock().unwrap().host.wasm_plugins().clone()
+    }
+
+    /// Returns a snapshot of child fibers managed by this [`Include`]'s root [`cordis_group::Group`].
+    pub fn children(&self) -> Vec<(String, cordis_core::Fiber)> {
+        self.inner.lock().unwrap().host.group().children()
     }
 
     /// Returns the number of stale-write retries that have occurred.
