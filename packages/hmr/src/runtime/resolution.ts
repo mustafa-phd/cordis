@@ -2,10 +2,9 @@ import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import Module from 'node:module'
 import { basename, dirname, resolve } from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { ModuleLoader, requireInternal } from './internal.ts'
 import { invalidateManifests } from './patches.ts'
-import { toPath, within } from './utils.ts'
 
 /** Node's private resolution caches. */
 interface Captured {
@@ -87,14 +86,6 @@ export function invalidateResolution(paths: Iterable<string>): Resolution[] {
   return resolve ? removeResolutions(resolve, list) : []
 }
 
-const ATTRIBUTE_PAIR = /"(?:[^"\\]|\\.)*""(?:[^"\\]|\\.)*"/
-const ATTRIBUTES_FORMAT = new RegExp(
-  `^(?:${ATTRIBUTE_PAIR.source}(?:,${ATTRIBUTE_PAIR.source})*)?$`,
-)
-const ATTRIBUTE_PAIR_MATCH = /("(?:[^"\\]|\\.)*")("(?:[^"\\]|\\.)*")/g
-const NON_BARE_SPECIFIER = /^(?:[./#]|[a-z][a-z\d+.-]*:)/i
-const NON_CANONICAL_FILE_URL = /[^A-Za-z0-9\-._!$&'()*+,;=:@/]|\/(?:\.\.?\/|\.\.?$)/
-
 /**
  * Remove the entries that a change below `paths` can affect. The resolve
  * cache maps a parent URL to an object from a serialized request to a
@@ -111,46 +102,27 @@ function removeResolutions(cache: Map<unknown, unknown>, paths: string[]) {
     const location = locatePackage(path)
     if (!location) continue
     let dirs = locations.get(location.name)
-    if (!dirs) locations.set(location.name, (dirs = new Set()))
+    if (!dirs) locations.set(location.name, dirs = new Set())
     dirs.add(location.dir)
   }
-  const rootMatcher = createRootMatcher(roots)
-  const locationMatchers =
-    locations.size > 0
-      ? [...locations].map(([name, dirs]) => [name, createRootMatcher(dirs)] as const)
-      : undefined
+  const affects = (parentURL: unknown, request: { specifier: string } | undefined, url: unknown) => {
+    // a result that cannot be read is removed
+    if (typeof url !== 'string' || within(roots, toPath(url))) return true
+    const parent = typeof parentURL === 'string' ? toPath(parentURL) : undefined
+    if (within(roots, parent)) return true
+    const dirs = request && locations.get(packageName(request.specifier)!)
+    return !!dirs && within(dirs, parent)
+  }
   const removed: Resolution[] = []
-  for (const [parentURL, imports] of Map.prototype.entries.call(cache) as IterableIterator<
-    [unknown, Record<string, any>]
-  >) {
-    const parentIsString = typeof parentURL === 'string'
-    const parentAffected = parentIsString && rootMatcher(parentURL)
-    let activePackages: Set<string> | undefined
-    if (!parentAffected && locationMatchers && parentIsString) {
-      for (let i = 0; i < locationMatchers.length; i++) {
-        const [name, matcher] = locationMatchers[i]
-        if (matcher(parentURL)) {
-          ;(activePackages ??= new Set()).add(name)
-        }
-      }
-    }
-    for (const key in imports) {
-      if (!Object.hasOwn(imports, key)) continue
+  for (const [parentURL, imports] of [...Map.prototype.entries.call(cache)] as [unknown, Record<string, any>][]) {
+    for (const key of Object.keys(imports)) {
+      const url: unknown = imports[key]?.url
+      const request = parseKey(key)
+      if (!affects(parentURL, request, url)) continue
       const result = imports[key]
-      const url: unknown = result?.url
-      let request: ReturnType<typeof parseKey>
-      if (!parentAffected && typeof url === 'string' && !rootMatcher(url)) {
-        if (!activePackages) continue
-        request = parseKey(key)
-        const name = request && packageName(request.specifier)
-        if (!name || !activePackages.has(name)) continue
-      }
       delete imports[key]
-      if (typeof url === 'string' && parentIsString) {
-        request ??= parseKey(key)
-        if (request) {
-          removed.push({ ...request, parentURL, url, key, result })
-        }
+      if (request && typeof url === 'string' && typeof parentURL === 'string') {
+        removed.push({ ...request, parentURL, url, key, result })
       }
     }
   }
@@ -167,7 +139,7 @@ export function restoreResolutions(resolutions: Iterable<Resolution>) {
   if (!cache) return
   for (const { parentURL, key, result } of resolutions) {
     let imports = Map.prototype.get.call(cache, parentURL) as Record<string, unknown> | undefined
-    if (!imports) Map.prototype.set.call(cache, parentURL, (imports = { __proto__: null }))
+    if (!imports) Map.prototype.set.call(cache, parentURL, imports = { __proto__: null })
     imports[key] = result
   }
 }
@@ -177,18 +149,13 @@ export function restoreResolutions(resolutions: Iterable<Resolution>) {
  * are sorted pairs of JSON strings joined by commas.
  */
 function parseKey(key: string) {
-  if (key.endsWith('::')) {
-    return { specifier: key.slice(0, -2), attributes: {} as Record<string, string> }
-  }
-  for (
-    let index = key.lastIndexOf('::');
-    index !== -1;
-    index = index > 0 ? key.lastIndexOf('::', index - 1) : -1
-  ) {
+  const pair = /"(?:[^"\\]|\\.)*""(?:[^"\\]|\\.)*"/
+  const format = new RegExp(`^(?:${pair.source}(?:,${pair.source})*)?$`)
+  for (let index = key.lastIndexOf('::'); index !== -1; index = key.lastIndexOf('::', index - 1)) {
     const serialized = key.slice(index + 2)
-    if (!ATTRIBUTES_FORMAT.test(serialized)) continue
+    if (!format.test(serialized)) continue
     const attributes: Record<string, string> = {}
-    for (const [, name, value] of serialized.matchAll(ATTRIBUTE_PAIR_MATCH)) {
+    for (const [, name, value] of serialized.matchAll(/("(?:[^"\\]|\\.)*")("(?:[^"\\]|\\.)*")/g)) {
       attributes[JSON.parse(name)] = JSON.parse(value)
     }
     return { specifier: key.slice(0, index), attributes }
@@ -210,44 +177,31 @@ export function locatePackage(path: string) {
 
 /** The package name of a bare specifier. */
 function packageName(specifier: string) {
-  if (NON_BARE_SPECIFIER.test(specifier)) return
+  if (/^(?:[./#]|[a-z][a-z\d+.-]*:)/i.test(specifier)) return
   const [scope, name] = specifier.split('/', 2)
   return scope.startsWith('@') ? name && `${scope}/${name}` : scope
 }
 
-function isCanonicalFileURL(url: string) {
-  return (
-    url.startsWith('file:///') &&
-    !url.endsWith('/') &&
-    !NON_CANONICAL_FILE_URL.test(url) &&
-    !url.includes('//', 8)
-  )
+function toPath(url: string) {
+  if (!url.startsWith('file:')) return
+  try {
+    return fileURLToPath(url)
+  } catch {}
 }
 
-function createRootMatcher(roots: Set<string>) {
-  const exact = new Set<string>()
-  const prefixes: string[] = []
-  for (const root of roots) {
-    const href = pathToFileURL(root).href
-    exact.add(href)
-    prefixes.push(href.endsWith('/') ? href : `${href}/`)
+/** Whether `path` is one of `roots` or lies below one, along whole path segments. */
+function within(roots: Set<string>, path: string | undefined) {
+  while (path) {
+    if (roots.has(path)) return true
+    const parent = dirname(path)
+    if (parent === path) return false
+    path = parent
   }
-  return (url: string) => {
-    if (!url.startsWith('file:')) return false
-    if (!isCanonicalFileURL(url)) return within(roots, toPath(url))
-    if (exact.has(url)) return true
-    for (let i = 0; i < prefixes.length; i++) {
-      if (url.startsWith(prefixes[i])) return true
-    }
-    return false
-  }
+  return false
 }
 
 /** Resolve a recorded request again, with the synchronous hooks. */
-export function resolveRequest(
-  loader: ModuleLoader,
-  { specifier, attributes, parentURL }: Pick<Resolution, 'specifier' | 'attributes' | 'parentURL'>,
-): string {
+export function resolveRequest(loader: ModuleLoader, { specifier, attributes, parentURL }: Pick<Resolution, 'specifier' | 'attributes' | 'parentURL'>): string {
   return loader.version === 'v2'
     ? loader.resolveSync(parentURL, { specifier, attributes }).url
     : loader.resolveSync(specifier, parentURL, attributes).url
@@ -262,14 +216,11 @@ function capture(loader: ModuleLoader) {
   const key: symbol | undefined = requireInternal('internal/fs/utils')?.realpathCacheKey
   const { realpathSync } = fs
   let realpathCache: Map<unknown, unknown> | undefined
-  fs.realpathSync = Object.assign(
-    function (this: unknown, ...args: Parameters<typeof realpathSync>) {
-      const options: any = args[1]
-      if (key && options?.[key]) realpathCache ??= options[key]
-      return realpathSync.apply(this, args)
-    },
-    { native: realpathSync.native },
-  ) as typeof realpathSync
+  fs.realpathSync = Object.assign(function (this: unknown, ...args: Parameters<typeof realpathSync>) {
+    const options: any = args[1]
+    if (key && options?.[key]) realpathCache ??= options[key]
+    return realpathSync.apply(this, args)
+  }, { native: realpathSync.native }) as typeof realpathSync
   try {
     const esm = captureESM(loader)
     captured.resolve = esm.resolveCache
@@ -292,20 +243,21 @@ function captureESM(loader: ModuleLoader) {
   const prototype = requireInternal('internal/modules/esm/module_map')?.ResolveCache?.prototype
   if (typeof prototype?.get !== 'function') return { complete: true }
   const { get } = prototype
-  const hooks: unknown[] | undefined = requireInternal(
-    'internal/modules/customization_hooks',
-  )?.resolveHooks
+  const hooks: unknown[] | undefined = requireInternal('internal/modules/customization_hooks')?.resolveHooks
   const registered = Array.isArray(hooks) ? hooks.splice(0) : []
   let resolveCache: Map<unknown, unknown> | undefined
   prototype.get = function (this: Map<unknown, unknown>, ...args: unknown[]) {
-    // oxlint-disable-next-line typescript/no-this-alias
     resolveCache ??= this
     return get.apply(this, args)
   }
   const specifier = `${pathToFileURL(process.execPath).href}?cordis-hmr-capture=${randomUUID()}`
   let complete = true
   try {
-    resolveRequest(loader, { specifier, parentURL: specifier, attributes: {} })
+    if (loader.version === 'v2') {
+      loader.resolveSync(specifier, { specifier, attributes: {} })
+    } else {
+      loader.resolveSync(specifier, specifier, {})
+    }
   } catch {
     complete = false
   } finally {
@@ -324,6 +276,6 @@ function captureCJS() {
   } catch {
     return false
   } finally {
-    ;(Module as any)._pathCache = pathCache
+    (Module as any)._pathCache = pathCache
   }
 }

@@ -1,35 +1,11 @@
 import {
-  AccessMode,
-  BaseFs,
-  EntryType,
-  FsError,
-  FsProvider,
-  Stats as FsStats,
-  ReadlinkResult,
-  ReadOptions,
-  ReadResult,
-  RealpathResult,
-  Watcher,
-  WriteOptions,
-  WriteResult,
+  AccessMode, BaseFs, EntryType, FsError, FsProvider, Stats as FsStats,
+  ReadlinkResult, ReadOptions, ReadResult, RealpathResult, Watcher, WriteOptions, WriteResult,
 } from '@cordisjs/fs'
 import { Context } from 'cordis'
 import {
-  access,
-  constants,
-  copyFile,
-  lstat,
-  mkdir,
-  open,
-  opendir,
-  readlink,
-  realpath,
-  rename,
-  rm,
-  rmdir,
-  stat,
-  symlink,
-  unlink,
+  access, constants, copyFile, lstat, mkdir, open, opendir,
+  readlink, realpath, rename, rm, rmdir, stat, symlink, unlink,
 } from 'node:fs/promises'
 import type { BigIntStats, Dirent, Stats } from 'node:fs'
 import type { FileHandle } from 'node:fs/promises'
@@ -54,10 +30,7 @@ function toPath(url: URL) {
     throw invalidPath(url, `invalid file URL ${JSON.stringify(url.href)}`, error)
   }
   if (process.platform === 'win32' && driveRelative.test(filename)) {
-    throw invalidPath(
-      url,
-      `expected an absolute path, got the drive-relative form ${JSON.stringify(filename)} from ${JSON.stringify(url.href)}`,
-    )
+    throw invalidPath(url, `expected an absolute path, got the drive-relative form ${JSON.stringify(filename)} from ${JSON.stringify(url.href)}`)
   }
   // A trailing separator is kept, so that `node:fs` rejects a non-directory with `ENOTDIR`.
   // The path is absolute, and URL parsing has removed the dot segments.
@@ -135,19 +108,12 @@ function toStats(info: BigIntStats): FsStats {
 }
 
 function mismatch(url: URL, ifMatch: string, found: string, cause?: unknown) {
-  return new FsError(
-    'VersionMismatch',
-    url,
-    `expected a file of version ${JSON.stringify(ifMatch)} at ${url.href}, found ${found}`,
-    { cause },
-  )
+  return new FsError('VersionMismatch', url, `expected a file of version ${JSON.stringify(ifMatch)} at ${url.href}, found ${found}`, { cause })
 }
 
 // Fails unless the opened entry is a file of the version `ifMatch`.
 function matchFile(url: URL, info: BigIntStats, ifMatch: string) {
-  if (!info.isFile()) {
-    throw mismatch(url, ifMatch, info.isDirectory() ? 'a directory' : 'an entry of another type')
-  }
+  if (!info.isFile()) throw mismatch(url, ifMatch, info.isDirectory() ? 'a directory' : 'an entry of another type')
   const version = toVersion(info)
   if (version !== ifMatch) throw mismatch(url, ifMatch, `version ${JSON.stringify(version)}`)
 }
@@ -201,12 +167,7 @@ function decodePath(bytes: Buffer, url: URL) {
   try {
     return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes)
   } catch (cause) {
-    throw new FsError(
-      'InvalidPath',
-      url,
-      `cannot represent a path below ${url.href}, which is not valid UTF-8`,
-      { cause },
-    )
+    throw new FsError('InvalidPath', url, `cannot represent a path below ${url.href}, which is not valid UTF-8`, { cause })
   }
 }
 
@@ -226,29 +187,21 @@ class NodeFs extends BaseFs {
   }
 
   // The version is checked on the handle that the stream reads.
-  async read(
-    url: URL,
-    { start = 0, end = Infinity, ifMatch }: ReadOptions = {},
-  ): Promise<ReadResult> {
+  async read(url: URL, { start = 0, end = Infinity, ifMatch }: ReadOptions = {}): Promise<ReadResult> {
     const filename = toPath(url)
     assertFile(filename, url)
-    const opening = call(url, 'read', () =>
-      open(filename, ifMatch === undefined ? 'r' : constants.O_RDONLY | nonblock),
-    )
+    const opening = call(url, 'read', () => open(filename, ifMatch === undefined ? 'r' : constants.O_RDONLY | nonblock))
     let closing: Promise<void> | undefined
-    const close = () =>
-      (closing ??= opening.then(
-        (handle) => call(url, 'read', () => handle.close()),
-        () => {},
-      ))
+    const close = () => closing ??= opening.then(
+      handle => call(url, 'read', () => handle.close()),
+      () => {},
+    )
     // the metadata of the opened file, if it has been queried for a version
     let checked: BigIntStats | undefined
     if (ifMatch !== undefined) {
       try {
         const handle = await opening.catch((error) => {
-          throw error instanceof FsError && error.code === 'IsADirectory'
-            ? mismatch(url, ifMatch, 'a directory', error)
-            : error
+          throw error instanceof FsError && error.code === 'IsADirectory' ? mismatch(url, ifMatch, 'a directory', error) : error
         })
         checked = await call(url, 'read', () => handle.stat({ bigint: true }))
         matchFile(url, checked, ifMatch)
@@ -259,73 +212,61 @@ class NodeFs extends BaseFs {
     }
     let offset = 0
     let positioned = false
-    const stream = new ReadableStream(
-      {
-        async start(controller) {
-          const handle = await opening
-          if (start === 0 && end > 0) return
-          try {
-            // Empty ranges still reject directories. A nonzero start seeks in a
-            // regular file and skips bytes sequentially in a FIFO.
-            const info = checked ?? (await call(url, 'read', () => handle.stat()))
-            if (info.isDirectory()) {
-              throw new FsError('IsADirectory', url, `is a directory: ${url.href}`)
-            }
-            if (end <= start) {
-              await close()
-              controller.close()
-            } else if (info.isFile()) {
-              positioned = true
-              offset = start
-            }
-          } catch (error) {
-            await close().catch(() => {})
-            throw error
-          }
-        },
-        async pull(controller) {
-          try {
-            const handle = await opening
-            while (offset < end) {
-              const buffer = new Uint8Array(Math.min(CHUNK_SIZE, end - offset))
-              const { bytesRead } = await call(url, 'read', () =>
-                handle.read(buffer, 0, buffer.length, positioned ? offset : null),
-              )
-              if (!bytesRead) break
-              const from = Math.max(0, start - offset)
-              offset += bytesRead
-              if (from < bytesRead) {
-                controller.enqueue(buffer.subarray(from, bytesRead))
-                if (offset < end) return
-              }
-            }
+    const stream = new ReadableStream({
+      async start(controller) {
+        const handle = await opening
+        if (start === 0 && end > 0) return
+        try {
+          // Empty ranges still reject directories. A nonzero start seeks in a
+          // regular file and skips bytes sequentially in a FIFO.
+          const info = checked ?? await call(url, 'read', () => handle.stat())
+          if (info.isDirectory()) throw new FsError('IsADirectory', url, `is a directory: ${url.href}`)
+          if (end <= start) {
             await close()
             controller.close()
-          } catch (error) {
-            await close().catch(() => {})
-            throw error
+          } else if (info.isFile()) {
+            positioned = true
+            offset = start
           }
-        },
-        cancel: close,
+        } catch (error) {
+          await close().catch(() => {})
+          throw error
+        }
       },
-      { highWaterMark: 0 },
-    )
+      async pull(controller) {
+        try {
+          const handle = await opening
+          while (offset < end) {
+            const buffer = new Uint8Array(Math.min(CHUNK_SIZE, end - offset))
+            const { bytesRead } = await call(url, 'read', () => handle.read(buffer, 0, buffer.length, positioned ? offset : null))
+            if (!bytesRead) break
+            const from = Math.max(0, start - offset)
+            offset += bytesRead
+            if (from < bytesRead) {
+              controller.enqueue(buffer.subarray(from, bytesRead))
+              if (offset < end) return
+            }
+          }
+          await close()
+          controller.close()
+        } catch (error) {
+          await close().catch(() => {})
+          throw error
+        }
+      },
+      cancel: close,
+    }, { highWaterMark: 0 })
     return { stream }
   }
 
   // A conditional write opens the existing file without truncating it,
   // checks its version on the handle, and truncates it then.
-  async write(
-    url: URL,
-    body: ReadableStream<Uint8Array>,
-    { mode, exclusive, ifMatch }: WriteOptions,
-  ): Promise<WriteResult> {
+  async write(url: URL, body: ReadableStream<Uint8Array>, { mode, exclusive, ifMatch }: WriteOptions): Promise<WriteResult> {
     const filename = toPath(url)
     assertFile(filename, url)
-    const handle =
-      ifMatch === undefined
-        ? await call(url, 'write', () => open(filename, exclusive ? 'wx' : 'w', mode))
-        : await openMatching(filename, url, ifMatch)
+    const handle = ifMatch === undefined
+      ? await call(url, 'write', () => open(filename, exclusive ? 'wx' : 'w', mode))
+      : await openMatching(filename, url, ifMatch)
     try {
       // before the content and without the umask, as `copyFile()` gives it
       if (mode !== undefined) await call(url, 'write', () => handle.chmod(mode))
@@ -342,15 +283,11 @@ class NodeFs extends BaseFs {
       await call(url, 'write', () => handle.close())
     } catch (error) {
       body.cancel(error).catch(() => {})
-      const created = exclusive
-        ? await handle.stat({ bigint: true }).catch(() => undefined)
-        : undefined
+      const created = exclusive ? await handle.stat({ bigint: true }).catch(() => undefined) : undefined
       await handle.close().catch(() => {})
       if (created) {
         const entry = await lstat(filename, { bigint: true }).catch(() => undefined)
-        if (entry?.dev === created.dev && entry.ino === created.ino) {
-          await unlink(filename).catch(() => {})
-        }
+        if (entry?.dev === created.dev && entry.ino === created.ino) await unlink(filename).catch(() => {})
       }
       throw error
     }
@@ -405,21 +342,17 @@ class NodeFs extends BaseFs {
         await assertDirectory(entry, info, url)
         return toStats(info)
       }
-      return toStats(
-        options.follow ? await stat(entry, { bigint: true }) : await lstat(entry, { bigint: true }),
-      )
+      return toStats(options.follow ? await stat(entry, { bigint: true }) : await lstat(entry, { bigint: true }))
     })
   }
 
-  async *readdir(url: URL) {
+  async* readdir(url: URL) {
     const filename = toPath(url)
     // The `node:fs` type declarations omit `'buffer'` from `opendir()` and type `Dir.read()` as `Dirent<string>`.
     const dir = await call(url, 'readdir', () => opendir(filename, { encoding: 'buffer' } as any))
     try {
       while (true) {
-        const dirent = (await call(url, 'readdir', () =>
-          dir.read(),
-        )) as unknown as Dirent<Buffer> | null
+        const dirent = await call(url, 'readdir', () => dir.read()) as unknown as Dirent<Buffer> | null
         if (!dirent) return
         // `node:fs` obtains through `lstat()` a type that the file system does not report
         yield { name: decodePath(dirent.name, url), type: getType(dirent) }
@@ -450,11 +383,7 @@ class NodeFs extends BaseFs {
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code
       // Windows reports a directory at the destination as `EPERM`
-      if (
-        process.platform === 'win32' &&
-        code === 'EPERM' &&
-        (await stat(to).catch(() => undefined))?.isDirectory()
-      ) {
+      if (process.platform === 'win32' && code === 'EPERM' && (await stat(to).catch(() => undefined))?.isDirectory()) {
         throw new FsError('IsADirectory', dest, `is a directory: ${dest.href}`, { cause: error })
       }
       throw toFsError(error, code === 'EEXIST' ? dest : src, 'copy')
@@ -476,16 +405,12 @@ class NodeFs extends BaseFs {
       } catch (error) {
         // A link to a directory requires a privilege on Windows, which a
         // junction does not. A junction stores the absolute target.
-        if (process.platform !== 'win32' || (error as NodeJS.ErrnoException).code !== 'EPERM') {
-          throw error
-        }
+        if (process.platform !== 'win32' || (error as NodeJS.ErrnoException).code !== 'EPERM') throw error
         const info = await stat(resolve(dirname(entry), target)).catch(() => undefined)
         if (info?.isDirectory()) return symlink(target, entry, 'junction')
         // Without the file-link privilege Windows may report EPERM even when the link name is occupied.
         if (await lstat(entry).catch(() => undefined)) {
-          throw new FsError('AlreadyExists', url, `an entry exists at ${url.href}`, {
-            cause: error,
-          })
+          throw new FsError('AlreadyExists', url, `an entry exists at ${url.href}`, { cause: error })
         }
         throw error
       }
@@ -529,9 +454,7 @@ class NodeFs extends BaseFs {
           if (error.code !== 'ENOENT') throw error
         })
         if (info?.isSymbolicLink()) {
-          if (links === MAX_LINKS) {
-            throw new FsError('InvalidPath', url, `too many symbolic links at ${url.href}`)
-          }
+          if (links === MAX_LINKS) throw new FsError('InvalidPath', url, `too many symbolic links at ${url.href}`)
           const target = decodePath(await readlink(entry, { encoding: 'buffer' }), url)
           if (trailingSeparators.test(target)) directory = true
           entry = toEntry(linkTarget(entry, target))
@@ -539,9 +462,7 @@ class NodeFs extends BaseFs {
         }
         // an entry created since the first query
         if (info) {
-          if (directory && !info.isDirectory()) {
-            throw new FsError('NotADirectory', url, `expected a directory at ${url.href}`)
-          }
+          if (directory && !info.isDirectory()) throw new FsError('NotADirectory', url, `expected a directory at ${url.href}`)
           return pathToFileURL(decodePath(await realpath(entry, { encoding: 'buffer' }), url))
         }
         const parent = decodePath(await realpath(dirname(entry), { encoding: 'buffer' }), url)

@@ -1,6 +1,6 @@
 import { access, copyFile, mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { execSync } from 'node:child_process'
-import { basename, isAbsolute, join, relative, resolve as resolvePath, sep } from 'node:path'
+import { basename, join, relative } from 'node:path'
 import { Readable } from 'node:stream'
 import * as tar from 'tar'
 import * as yaml from 'js-yaml'
@@ -16,25 +16,17 @@ const paths = envPaths('create-cordis', { suffix: '' })
 let project: string
 let rootDir: string
 
-const PACKAGE_MANAGERS = ['npm', 'yarn', 'pnpm', 'bun'] as const
-type PackageManager = (typeof PACKAGE_MANAGERS)[number]
-
 const cwd = process.cwd()
 const argv = parse(process.argv.slice(2), {
   alias: {
+    ref: ['r'],
     forced: ['f'],
     git: ['g'],
-    help: ['h'],
     mirror: ['m'],
-    'package-manager': ['pm'],
     prod: ['p'],
-    ref: ['r'],
     template: ['t'],
-    version: ['v'],
     yes: ['y'],
   },
-  boolean: ['forced', 'git', 'help', 'prod', 'skip-install', 'version', 'yes'],
-  string: ['mirror', 'package-manager', 'ref', 'template'],
 })
 
 function supports(command: string) {
@@ -50,37 +42,14 @@ function isENOENT(error: unknown) {
   return (error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT'
 }
 
-const promptOptions: prompts.Options = {
-  onCancel() {
-    console.log(kleur.red('✖') + ' Operation cancelled')
-    process.exit(0)
-  },
-}
-
-function isValidPackageName(projectName: string) {
-  return /^(?:@[a-z\d\-*~][a-z\d\-*._~]*\/)?[a-z\d\-~][a-z\d\-._~]*$/.test(projectName)
-}
-
-function toValidPackageName(projectName: string) {
-  return projectName
-    .trim()
-    .toLowerCase()
-    .replace(/\s+/g, '-')
-    .replace(/^[._]+/, '')
-    .replace(/[^a-z\d\-~]+/g, '-')
-}
-
 async function confirm(message: string) {
-  const { yes } = await prompts(
-    {
-      type: 'confirm',
-      name: 'yes',
-      initial: true,
-      message,
-    },
-    promptOptions,
-  )
-  return Boolean(yes)
+  const { yes } = await prompts({
+    type: 'confirm',
+    name: 'yes',
+    initial: 'Y',
+    message,
+  })
+  return yes as boolean
 }
 
 interface YarnRc {
@@ -100,78 +69,6 @@ interface StageYarnOptions {
   cacheDir?: string
   tempDir?: string
   fetcher?: typeof fetch
-}
-
-const YARN_PATH_PREFIX = '.yarn/releases/yarn-'
-const YARN_PATH_SUFFIX = '.cjs'
-
-function isAsciiAlnum(code: number): boolean {
-  return (
-    (code >= 48 && code <= 57) || // 0-9
-    (code >= 65 && code <= 90) || // A-Z
-    (code >= 97 && code <= 122) // a-z
-  )
-}
-
-/** Validates a Yarn version string using strict ASCII checks without regexes. */
-export function isValidYarnVersion(version: string): boolean {
-  if (version.length === 0) return false
-  if (!isAsciiAlnum(version.charCodeAt(0))) return false
-  let prevDot = false
-  for (let i = 1; i < version.length; i++) {
-    const code = version.charCodeAt(i)
-    if (code === 46) {
-      // '.'
-      if (prevDot) return false
-      prevDot = true
-    } else if (isAsciiAlnum(code) || code === 95 || code === 45) {
-      // alphanumeric, '_', '-'
-      prevDot = false
-    } else {
-      return false
-    }
-  }
-  return true
-}
-
-/** Extracts `<version>` from a standard `.yarn/releases/yarn-<version>.cjs` path. */
-export function parsePinnedYarnVersion(yarnPath: string): string | undefined {
-  if (!yarnPath.startsWith(YARN_PATH_PREFIX) || !yarnPath.endsWith(YARN_PATH_SUFFIX)) {
-    return undefined
-  }
-  const start = YARN_PATH_PREFIX.length
-  const end = yarnPath.length - YARN_PATH_SUFFIX.length
-  if (end <= start) return undefined
-  const version = yarnPath.slice(start, end)
-  return isValidYarnVersion(version) ? version : undefined
-}
-
-function resolveContainedChild(parentDir: string, fileName: string): string {
-  if (
-    !fileName ||
-    fileName === '.' ||
-    fileName === '..' ||
-    fileName.includes('/') ||
-    fileName.includes('\\')
-  ) {
-    throw new Error(`unsafe yarn path: ${fileName}`)
-  }
-  const base = resolvePath(parentDir)
-  const target = resolvePath(base, fileName)
-  const rel = relative(base, target)
-  if (
-    !rel ||
-    rel !== fileName ||
-    rel === '.' ||
-    rel === '..' ||
-    rel.startsWith(`..${sep}`) ||
-    rel.includes('/') ||
-    rel.includes('\\') ||
-    isAbsolute(rel)
-  ) {
-    throw new Error(`unsafe yarn path: ${fileName}`)
-  }
-  return target
 }
 
 /**
@@ -219,8 +116,7 @@ async function stageYarnBin(options: StageYarnOptions): Promise<void> {
     if (!isENOENT(error)) return
   }
 
-  const pinned = typeof rc.yarnPath === 'string' ? parsePinnedYarnVersion(rc.yarnPath) : undefined
-  const targetDir = join(dir, '.yarn/releases')
+  const pinned = rc.yarnPath?.match(/^\.yarn\/releases\/yarn-([^/]+)\.cjs$/)?.[1]
   let version: string
   let writeRc = false
 
@@ -228,7 +124,7 @@ async function stageYarnBin(options: StageYarnOptions): Promise<void> {
     // Rule 3. Non-standard yarnPath — we can't know which cli-dist version to
     // fetch, so stay hands off.
     if (!pinned) return
-    const targetFile = resolveContainedChild(targetDir, `yarn-${pinned}.cjs`)
+    const targetFile = join(dir, rc.yarnPath)
     try {
       await access(targetFile)
       return
@@ -241,26 +137,17 @@ async function stageYarnBin(options: StageYarnOptions): Promise<void> {
     const url = `${registry}/@yarnpkg/cli-dist`
     const resp = await fetcher(url)
     if (!resp.ok) {
-      throw new Error(
-        `request failed with status code ${resp.status} ${resp.statusText} from ${url}`,
-      )
+      throw new Error(`request failed with status code ${resp.status} ${resp.statusText} from ${url}`)
     }
-    const meta = (await resp.json()) as any
+    const meta = await resp.json() as any
     version = meta?.['dist-tags']?.latest
-    if (typeof version !== 'string' || !version) {
-      throw new Error('no latest version from @yarnpkg/cli-dist')
-    }
-    if (!isValidYarnVersion(version)) {
-      throw new Error(`invalid yarn version from @yarnpkg/cli-dist: ${version}`)
-    }
+    if (typeof version !== 'string' || !version) throw new Error('no latest version from @yarnpkg/cli-dist')
     rc.yarnPath = `.yarn/releases/yarn-${version}.cjs`
     writeRc = true
   }
 
   // Shared cache so we don't redownload across scaffolds.
-  const fileName = `yarn-${version}.cjs`
-  const cacheFile = resolveContainedChild(cacheDir, fileName)
-  const targetFile = resolveContainedChild(targetDir, fileName)
+  const cacheFile = join(cacheDir, `yarn-${version}.cjs`)
   try {
     await access(cacheFile)
   } catch {
@@ -269,33 +156,25 @@ async function stageYarnBin(options: StageYarnOptions): Promise<void> {
     const url = `${registry}/@yarnpkg/cli-dist/-/cli-dist-${version}.tgz`
     const resp = await fetcher(url)
     if (!resp.ok) {
-      throw new Error(
-        `request failed with status code ${resp.status} ${resp.statusText} from ${url}`,
-      )
+      throw new Error(`request failed with status code ${resp.status} ${resp.statusText} from ${url}`)
     }
     await new Promise<void>((resolve, reject) => {
       // an aborted body errors on the source, which `pipe` does not forward
-      const stream = Readable.fromWeb(resp.body as any)
-        .on('error', reject)
-        .pipe(
-          tar.extract(
-            {
-              cwd: tempDir,
-              strip: 2,
-            },
-            ['package/bin/yarn.js'],
-          ),
-        )
+      const stream = Readable.fromWeb(resp.body as any).on('error', reject).pipe(tar.extract({
+        cwd: tempDir,
+        strip: 2,
+      }, ['package/bin/yarn.js']))
       stream.on('finish', resolve)
       stream.on('error', reject)
     })
     // https://github.com/satorijs/satori/issues/305
-    await copyFile(resolveContainedChild(tempDir, 'yarn.js'), cacheFile)
+    await copyFile(join(tempDir, 'yarn.js'), cacheFile)
     await rm(tempDir, { recursive: true })
   }
 
+  const targetDir = join(dir, '.yarn/releases')
   await mkdir(targetDir, { recursive: true })
-  await copyFile(cacheFile, targetFile)
+  await copyFile(cacheFile, join(targetDir, `yarn-${version}.cjs`))
 
   if (writeRc) {
     await writeFile(rcPath, yaml.dump(rc))
@@ -304,11 +183,8 @@ async function stageYarnBin(options: StageYarnOptions): Promise<void> {
 
 function isTimeoutError(error: unknown) {
   const cause = (error as { cause?: { name?: string } } | undefined)?.cause?.name
-  return (
-    (error as Error | undefined)?.name === 'TimeoutError' ||
-    cause === 'HeadersTimeoutError' ||
-    cause === 'BodyTimeoutError'
-  )
+  return (error as Error | undefined)?.name === 'TimeoutError'
+    || cause === 'HeadersTimeoutError' || cause === 'BodyTimeoutError'
 }
 
 export interface ScaffoldOptions {
@@ -324,107 +200,57 @@ export interface ScaffoldOptions {
 
 class Scaffold {
   registry?: string
-  explicitPackageManager?: PackageManager
 
   constructor(public options: ScaffoldOptions = {}) {}
 
-  private defaultProjectName() {
-    return `${this.options.name || 'cordis'}-app`
-  }
-
-  private resolveExplicitPackageManager(): PackageManager | undefined {
-    if (argv.packageManager === undefined) return undefined
-    const raw = Array.isArray(argv.packageManager)
-      ? argv.packageManager.at(-1)
-      : argv.packageManager
-    const pm = String(raw).trim()
-    if (!PACKAGE_MANAGERS.includes(pm as PackageManager)) {
-      console.log(
-        kleur.red('error') +
-          ` unsupported package manager${pm ? ` ${pm}` : ''}. Supported: ${PACKAGE_MANAGERS.join(', ')}`,
-      )
-      process.exit(1)
-    }
-    return pm as PackageManager
-  }
-
-  private getPackageManager() {
-    return this.explicitPackageManager ?? which()?.name ?? 'npm'
-  }
-
   async getName() {
     if (argv._[0]) return '' + argv._[0]
-    const defaultName = this.defaultProjectName()
-    if (argv.yes) return defaultName
-    const { name } = await prompts(
-      {
-        type: 'text',
-        name: 'name',
-        message: 'Project name:',
-        initial: defaultName,
-      },
-      promptOptions,
-    )
-    if (typeof name !== 'string' || !name.trim()) {
-      process.exit(0)
-    }
-    return name.trim()
+    const { name } = await prompts({
+      type: 'text',
+      name: 'name',
+      message: 'Project name:',
+      initial: `${this.options.name}-app`,
+    })
+    return name.trim() as string
   }
 
   async prepare() {
     const stats = await stat(rootDir).catch(() => null)
     if (!stats) return mkdir(rootDir, { recursive: true })
 
-    const isDir = stats.isDirectory()
     let message: string
-    let errorMessage: string
-    if (isDir) {
+    if (stats.isDirectory()) {
       const files = await readdir(rootDir)
-      if (!files.length || (files.length === 1 && files[0] === '.git')) return
+      if (!files.length) return
       message = `  Target directory "${project}" is not empty.`
-      errorMessage = ` target directory "${project}" is not empty. Pass --forced to overwrite.`
     } else {
       message = `  Target "${project}" is not a directory.`
-      errorMessage = ` target "${project}" is not a directory. Pass --forced to overwrite.`
     }
 
-    if (!argv.forced) {
-      if (argv.yes) {
-        console.log(kleur.red('error') + errorMessage)
-        process.exit(1)
-      }
+    if (!argv.forced && !argv.yes) {
       console.log(kleur.yellow(message))
       const yes = await confirm('Remove existing files and continue?')
       if (!yes) process.exit(0)
     }
 
-    if (isDir) {
-      for (const file of await readdir(rootDir)) {
-        if (file === '.git') continue
-        await rm(join(rootDir, file), { recursive: true, force: true })
-      }
-    } else {
-      await rm(rootDir, { recursive: true })
-      await mkdir(rootDir, { recursive: true })
-    }
+    await rm(rootDir, { recursive: true })
+    await mkdir(rootDir)
   }
 
   async scaffold() {
-    const hasMirror = argv.mirror !== undefined
-    const rawMirror = Array.isArray(argv.mirror) ? argv.mirror.at(-1) : argv.mirror
-    const registry = hasMirror ? String(rawMirror).trim() : await getRegistry()
-    if (!hasMirror && !registry) {
+    const registry = await getRegistry()
+    if (!registry) {
       console.log(kleur.red('error') + ' unable to detect npm registry')
       process.exit(1)
     }
     // A registry without a scheme can still parse as a url, with its host read
     // as the scheme (`localhost:4873`).
-    if (!registry || !/^https?:\/\//i.test(registry)) {
-      console.log(kleur.red('error') + ` invalid npm registry${registry ? ` ${registry}` : ''}`)
+    if (!/^https?:\/\//i.test(registry)) {
+      console.log(kleur.red('error') + ` invalid npm registry ${registry}`)
       process.exit(1)
     }
 
-    this.registry = registry.replace(/\/+$/, '')
+    this.registry = registry.replace(/\/$/, '')
     console.log(kleur.dim('  Registry server: ') + this.registry)
 
     console.log(kleur.dim('  Scaffolding project in ') + project + kleur.dim(' ...'))
@@ -434,10 +260,7 @@ class Scaffold {
     const resp1 = await this.fetchOrExit(metaUrl)
     const remote = await resp1.json().catch((error) => {
       if (error instanceof SyntaxError) return null
-      console.log(
-        kleur.red('error') +
-          ` ${isTimeoutError(error) ? 'timed out downloading' : 'unable to download'} ${metaUrl}`,
-      )
+      console.log(kleur.red('error') + ` ${isTimeoutError(error) ? 'timed out downloading' : 'unable to download'} ${metaUrl}`)
       process.exit(1)
     })
     if (!remote) {
@@ -459,17 +282,13 @@ class Scaffold {
       // an aborted body errors on the source, which `pipe` does not forward;
       // it is a failed download, while an error from tar is a bad archive
       source.on('error', (error) => {
-        resolve(
-          `${isTimeoutError(error) ? 'timed out downloading' : 'unable to download'} ${tarball}`,
-        )
+        resolve(`${isTimeoutError(error) ? 'timed out downloading' : 'unable to download'} ${tarball}`)
       })
-      const stream = source.pipe(
-        tar.extract({
-          cwd: rootDir,
-          newer: true,
-          strip: 1,
-        }),
-      )
+      const stream = source.pipe(tar.extract({
+        cwd: rootDir,
+        newer: true,
+        strip: 1,
+      }))
       stream.on('finish', () => resolve(undefined))
       stream.on('error', () => resolve(`invalid tarball from ${tarball}`))
     }).catch(() => `invalid tarball from ${tarball}`)
@@ -479,29 +298,14 @@ class Scaffold {
     }
 
     try {
-      const detectedAgent = which()
-      const agent = this.explicitPackageManager
-        ? this.explicitPackageManager === 'yarn'
-          ? detectedAgent?.name === 'yarn'
-            ? detectedAgent
-            : { name: 'yarn' }
-          : { name: this.explicitPackageManager }
-        : detectedAgent
       await stageYarnBin({
         rootDir,
         registry: this.registry,
-        agent,
-        fetcher: (url, init) =>
-          fetch(url, {
-            ...init,
-            signal: this.options.timeout ? AbortSignal.timeout(this.options.timeout) : undefined,
-          }),
+        agent: which(),
+        fetcher: (url, init) => fetch(url, { ...init, signal: this.options.timeout ? AbortSignal.timeout(this.options.timeout) : undefined }),
       })
     } catch (error) {
-      console.log(
-        kleur.red('error') +
-          ` unable to set up yarn: ${isTimeoutError(error) ? 'timed out' : (error as Error).message}`,
-      )
+      console.log(kleur.red('error') + ` unable to set up yarn: ${isTimeoutError(error) ? 'timed out' : (error as Error).message}`)
       process.exit(1)
     }
     await this.writePackageJson(template)
@@ -518,23 +322,16 @@ class Scaffold {
     try {
       // A registry that accepts the request and never answers is bounded by fetch's own
       // 5-minute default (UND_ERR_HEADERS_TIMEOUT), so the CLI names it rather than the bare cause.
-      resp = await fetch(url, {
-        signal: this.options.timeout ? AbortSignal.timeout(this.options.timeout) : undefined,
-      })
+      resp = await fetch(url, { signal: this.options.timeout ? AbortSignal.timeout(this.options.timeout) : undefined })
     } catch (error) {
       // A timeout and an unreachable host are different causes
-      console.log(
-        kleur.red('error') +
-          ` ${isTimeoutError(error) ? 'timed out waiting for' : 'unable to reach'} ${url}`,
-      )
+      console.log(kleur.red('error') + ` ${isTimeoutError(error) ? 'timed out waiting for' : 'unable to reach'} ${url}`)
       process.exit(1)
     }
     // Name the url: the registry and the tarball host share this message.
     if (!resp.ok) {
       const { status, statusText } = resp
-      console.log(
-        `${kleur.red('error')} request failed with status code ${status} ${statusText} from ${url}`,
-      )
+      console.log(`${kleur.red('error')} request failed with status code ${status} ${statusText} from ${url}`)
       process.exit(1)
     }
     return resp
@@ -549,30 +346,7 @@ class Scaffold {
       console.log(kleur.red('error') + ` invalid package.json from ${template}`)
       process.exit(1)
     }
-    let packageName = project
-    if (!isValidPackageName(packageName)) {
-      const sanitized = toValidPackageName(packageName)
-      const fallback = isValidPackageName(sanitized) ? sanitized : this.defaultProjectName()
-      if (argv.yes) {
-        packageName = fallback
-      } else {
-        const res = await prompts(
-          {
-            type: 'text',
-            name: 'packageName',
-            message: 'Package name:',
-            initial: fallback,
-            validate: (dir: string) => isValidPackageName(dir) || 'Invalid package.json name',
-          },
-          promptOptions,
-        )
-        if (typeof res.packageName !== 'string' || !res.packageName.trim()) {
-          process.exit(0)
-        }
-        packageName = res.packageName.trim()
-      }
-    }
-    meta.name = packageName
+    meta.name = project
     if (argv.prod) {
       // https://github.com/koishijs/koishi/issues/994
       // Do not use `NODE_ENV` or `--production` flag.
@@ -585,85 +359,34 @@ class Scaffold {
 
   async initGit() {
     if (!argv.git || !supports('git --version')) return
-    console.log(kleur.dim('  Initializing git repository ...'))
     execSync('git init', { stdio: 'ignore', cwd: rootDir })
     console.log(kleur.green('  Done.\n'))
   }
 
-  private printNextSteps(agent: string, installed: boolean) {
-    console.log(kleur.dim('  You can start it later by:\n'))
-    if (rootDir !== cwd) {
-      const related = relative(cwd, rootDir)
-      console.log(kleur.blue(`  cd ${kleur.bold(related)}`))
-    }
-    if (!installed) {
-      console.log(kleur.blue(`  ${agent === 'yarn' ? 'yarn' : `${agent} install`}`))
-    }
-    console.log(kleur.blue(`  ${agent === 'yarn' ? 'yarn start' : `${agent} run start`}`))
-    console.log()
-  }
-
   async install() {
-    const agent = this.getPackageManager()
-    if (argv.skipInstall || argv.yes) {
-      this.printNextSteps(agent, false)
-      return
-    }
+    // with `-y` option, we don't install dependencies
+    if (argv.yes) return
 
-    const shouldInstall = await confirm('Install dependencies now?')
-    if (!shouldInstall) {
-      this.printNextSteps(agent, false)
-      return
-    }
-
-    execSync([agent, 'install'].join(' '), { stdio: 'inherit', cwd: rootDir })
-
-    const shouldStart = await confirm('Start the application now?')
-    if (shouldStart) {
+    const agent = which()?.name || 'npm'
+    const yes = await confirm('Install and start it now?')
+    if (yes) {
+      execSync([agent, 'install'].join(' '), { stdio: 'inherit', cwd: rootDir })
       execSync([agent, 'run', 'start'].join(' '), { stdio: 'inherit', cwd: rootDir })
     } else {
-      this.printNextSteps(agent, true)
+      console.log(kleur.dim('  You can start it later by:\n'))
+      if (rootDir !== cwd) {
+        const related = relative(cwd, rootDir)
+        console.log(kleur.blue(`  cd ${kleur.bold(related)}`))
+      }
+      console.log(kleur.blue(`  ${agent === 'yarn' ? 'yarn' : `${agent} install`}`))
+      console.log(kleur.blue(`  ${agent === 'yarn' ? 'yarn start' : `${agent} run start`}`))
+      console.log()
     }
-  }
-
-  printHelp() {
-    const cmd = this.options.name ? `create-${this.options.name}` : 'create-cordis'
-    console.log(
-      [
-        `Usage: ${cmd} [options] [project-name]`,
-        '',
-        'Options:',
-        '  -f, --forced                      Overwrite target directory if it exists',
-        '  -g, --git                         Initialize a git repository',
-        '  -h, --help                        Display this help message',
-        '  -m, --mirror <url>                Specify a custom npm registry mirror',
-        '  -p, --prod                        Remove devDependencies and workspaces from package.json',
-        '      --pm, --package-manager <pm>  Specify package manager (npm, yarn, pnpm, bun)',
-        '  -r, --ref <tag>                   Specify a template dist-tag (default: latest)',
-        '      --skip-install                Skip dependency installation',
-        '  -t, --template <pkg>              Specify a template package name',
-        '  -v, --version                     Display version number',
-        '  -y, --yes                         Skip interactive prompts and skip installation',
-      ].join('\n'),
-    )
   }
 
   async start() {
-    if (argv.help) {
-      this.printHelp()
-      return
-    }
-    if (argv.version) {
-      console.log(this.options.version ?? '')
-      return
-    }
-
-    this.explicitPackageManager = this.resolveExplicitPackageManager()
-
     console.log()
-    console.log(
-      `  ${kleur.bold(`create ${this.options.name}`)}  ${kleur.blue(`v${this.options.version}`)}`,
-    )
+    console.log(`  ${kleur.bold(`create ${this.options.name}`)}  ${kleur.blue(`v${this.options.version}`)}`)
     console.log()
 
     const name = await this.getName()

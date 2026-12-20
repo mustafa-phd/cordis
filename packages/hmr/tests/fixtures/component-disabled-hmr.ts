@@ -8,7 +8,7 @@ declare module 'cordis' {
 
 export const name = 'component-disabled-hmr'
 
-export const value = 'initial'
+export let value = 'initial'
 
 type Gate = {
   acquired: number

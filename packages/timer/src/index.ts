@@ -1,10 +1,7 @@
 import { Context, Service } from 'cordis'
 
 declare module 'cordis' {
-  interface Context extends Pick<
-    TimerService,
-    'interval' | 'timeout' | 'throttle' | 'debounce' | 'setTimeout' | 'setInterval'
-  > {
+  interface Context extends Pick<TimerService, 'interval' | 'timeout' | 'throttle' | 'debounce' | 'setTimeout' | 'setInterval'> {
     /**
      * Scoped timer service providing timeout, interval, throttle and debounce helpers.
      * @rename std.timer
@@ -13,9 +10,9 @@ declare module 'cordis' {
   }
 }
 
-export type Scheduled<F extends (...args: any[]) => any> = ((...args: Parameters<F>) => void) & {
-  dispose: () => void
-}
+export type Scheduled<F extends (...args: any[]) => any> =
+  & ((...args: Parameters<F>) => void)
+  & { dispose: () => void }
 
 /**
  * Service managing context-scoped timers that automatically clear when the calling fiber is disposed.
@@ -25,14 +22,7 @@ export class TimerService extends Service {
   /** Component constructor of the `std:timer` service. */
   constructor(ctx: Context) {
     super(ctx, 'std:timer')
-    ctx[Context.services].mixin('std:timer', [
-      'timeout',
-      'interval',
-      'throttle',
-      'debounce',
-      'setTimeout',
-      'setInterval',
-    ])
+    ctx[Context.services].mixin('std:timer', ['timeout', 'interval', 'throttle', 'debounce', 'setTimeout', 'setInterval'])
   }
 
   /**
@@ -138,14 +128,11 @@ export class TimerService extends Service {
   private _schedule(label: string, trigger: (args: any[]) => number | NodeJS.Timeout | undefined) {
     let timer: number | NodeJS.Timeout | undefined
     let isDisposed = false
-    const dispose = this.ctx.effect(
-      () => () => {
-        isDisposed = true
-        clearTimeout(timer)
-        timer = undefined
-      },
-      label,
-    )
+    const dispose = this.ctx.effect(() => () => {
+      isDisposed = true
+      clearTimeout(timer)
+      timer = undefined
+    }, label)
     const wrapper: any = (...args: any[]) => {
       if (isDisposed) return
       clearTimeout(timer)
@@ -162,11 +149,7 @@ export class TimerService extends Service {
    * Wrap `callback` so it executes at most once per `delay` milliseconds, scheduling a trailing call unless `noTrailing` is set.
    * @expandType Scheduled
    */
-  throttle<F extends (...args: any[]) => any>(
-    callback: F,
-    delay: number,
-    noTrailing?: boolean,
-  ): Scheduled<F> {
+  throttle<F extends (...args: any[]) => any>(callback: F, delay: number, noTrailing?: boolean): Scheduled<F> {
     let lastCall = -Infinity
     const execute = (...args: any[]) => {
       lastCall = performance.now()

@@ -2,7 +2,7 @@
 
 Transactional hot module replacement for Cordis. After files or packages change, HMR imports the new modules of the affected components and replaces the running components in place: a fiber keeps its identity and config, so that a reference to it, such as the return value of `ctx.use()`, stays valid.
 
-HMR reaches Node.js internals through `--expose-internals`, and fails to start without it.
+HMR reaches Node.js internals through `--expose-internals` or [`node-addon-require-builtin`](https://www.npmjs.com/package/node-addon-require-builtin), and fails to start without them.
 
 ## Usage
 
@@ -13,9 +13,7 @@ ctx.use(Hmr, { watch: { enabled: true } })
 // reconcile programmatically, e.g. after a package installation
 const result = await ctx.std.hmr.reconcile(async () => {
   const { added, removed, updated } = await ctx.std.packageManager.install({ foo: '^2.0.0' })
-  return [...added, ...removed, ...updated].flatMap(({ path, before }) =>
-    before ? [path, before.realpath] : [path],
-  )
+  return [...added, ...removed, ...updated].flatMap(({ path, before }) => before ? [path, before.realpath] : [path])
 })
 ```
 
@@ -36,13 +34,13 @@ A transaction runs the following steps. Transactions run one at a time, and one 
    - an entry of the ESM resolve cache is removed if its result or its parent lies below a root, or if it resolves a package name from below a directory to which a root adds that package as `node_modules/<name>`; a root that is a `package.json` stands for its directory;
    - the CJS path cache and the realpath caches are cleared as a whole;
    - a `package.json` at or below a root, as spelled or at the real path of its directory, is read from disk from then on.
-3. **Matching.** The loaded modules of the ESM load cache and of the CJS module cache whose files are a root or lie below one are changed. A removed ESM resolution whose request now resolves to another module changes the module that it led to: its parent if the parent links it, so that the parent resolves its imports again, and otherwise the module itself, such as a component entry. If a root adds a package as `<dir>/node_modules/<name>`, a CJS module below `<dir>` with a child in a package `<name>` above `<dir>` is changed too. A changed host module, i.e. a module that the main entry point reaches statically, is skipped; native addon plugins are forbidden under the WASM-only plugin policy and are rejected (aborted) instead.
+3. **Matching.** The loaded modules of the ESM load cache and of the CJS module cache whose files are a root or lie below one are changed. A removed ESM resolution whose request now resolves to another module changes the module that it led to: its parent if the parent links it, so that the parent resolves its imports again, and otherwise the module itself, such as a component entry. If a root adds a package as `<dir>/node_modules/<name>`, a CJS module below `<dir>` with a child in a package `<name>` above `<dir>` is changed too. A changed host module, i.e. a module that the main entry point reaches statically, and a changed native addon are skipped.
 4. **Module graph.** The edges of a module are the modules linked by its ESM jobs of every `type` attribute and the children of its CJS module. The changed modules and every non-host module that imports one are evicted; the graph is traversed through `node_modules`. Host modules are never evicted.
 5. **Component discovery.** A module exports a component if its ESM namespace, or the exports of its CJS module that has finished loading, unwrap to a registered component. A component is stale if its module graph contains an evicted module. Stale components whose closures share an evicted module form a unit.
 6. **Import.** The new modules of every stale component are imported. A module of a component with a removed resolution is imported through the imports that resolved to it from modules that are not evicted, resolved again, so that an entry that has moved is followed, e.g. after a package exports another entry or a link is retargeted. The closure of a component in the new module graph starts from the modules imported for it. If an import fails, its unit is aborted. If the imports of a component module now resolve to different modules, or the modules that exported a component now export different values, its unit is skipped. The module caches of an aborted or skipped unit are restored together with the removed resolutions of its modules, and its old components keep running. A later transaction retries an aborted unit if its roots include those that changed the unit.
 7. **Replacement.** The components of the other units are replaced through `ctx[Context.components].replace()`, in one synchronous step, and their fibers are awaited together.
 
-With `watch.enabled` and the `std:fs` service, changes below `ctx.std.fs.baseUrl` that match `watch.files` are collected over `watch.debounce` milliseconds and reconciled. Additional WebAssembly plugin/crate output patterns (such as compiled `.wasm` files or Cargo output directories) can be watched via `watch.wasmFiles`, sharing the same debounce window and ignoring non-`.wasm` artifacts. Compiled `.wasm` updates are delegated to the Rust WASM host via `hmr/wasm-reload` for in-place fiber hot reload rather than triggering a process restart. By default, `watch.restartOnSkip` is `true` (enabling restarts for `HostModule`, `AmbiguousImport`, and `AmbiguousExport`, or an explicit list of `Hmr.SkipReason` values): HMR dispatches `hmr/restart` via `ctx.bail()` so a supervisor (such as `@cordisjs/cli-cordis`) can perform a graceful worker restart; if no supervisor handles the event or `watch.restartOnSkip` is `false`, HMR logs a warning and keeps running. The files of a batch that concern an aborted unit are retained for the next batch: those at or above a module of the unit, a `package.json` whose directory contains one, and a `node_modules/<name>` whose package the modules of the unit may import.
+With `watch.enabled` and the `std:fs` service, changes below `ctx.std.fs.baseUrl` that match `watch.files` are collected over `watch.debounce` milliseconds and reconciled. The files of a batch that concern an aborted unit are retained for the next batch: those at or above a module of the unit, a `package.json` whose directory contains one, and a `node_modules/<name>` whose package the modules of the unit may import.
 
 ### Replacements of Node.js methods
 
@@ -55,7 +53,7 @@ Node.js caches package manifests in native code and caches the file of a CJS req
 Some changes cannot be applied in place. HMR detects them, restores the affected modules and reports them in `skipped`, so that the caller can decide whether to restart the process. `Hmr.SkipReason` tells them apart:
 
 - `HostModule`: a module that the main entry point reaches statically, which runs once;
-- `WasmModule`: legacy skip reason; `.wasm` updates are delegated to the Rust WASM host via `hmr/wasm-reload`;
+- `NativeAddon`: a native addon, which a process cannot load again;
 - `AmbiguousImport`: the imports that resolved to a component module now resolve to different modules. For example, two importers resolve `foo` to `foo@1` through their own links, and an update retargets only one of them to `foo@2`;
 - `AmbiguousExport`: the modules that exported one component now export different values. For example, `a.mjs` and `b.mjs` re-exported one component, and `b.mjs` now exports another one.
 
@@ -71,7 +69,7 @@ The following case is detectable as well, but is currently applied without a rep
 
 ### Requirements
 
-- Node.js internals are reachable through `--expose-internals`; otherwise HMR fails to start.
+- Node.js internals are reachable through `--expose-internals` or `node-addon-require-builtin`; otherwise HMR fails to start.
 - ESM resolution through a retargeted link observes the new target on Node.js 22.23.3+, 24.16+ and 26.1+. On earlier versions, the ESM realpath cache cannot be obtained, and an update that retargets a link, which is every update in an isolated layout, may keep importing the previous target.
 - Node.js runs without `--preserve-symlinks` and `--preserve-symlinks-main`, so that module URLs are real paths. Roots are matched against them, and a module loaded through two links would otherwise have two URLs.
 - Module hooks are synchronous, registered with `module.registerHooks()`. Asynchronous hooks registered with `module.register()` move ESM resolution to a separate thread, whose caches HMR cannot reach.

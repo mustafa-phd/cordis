@@ -1,42 +1,33 @@
 {
   "name": "@cordisjs/fs-memory",
-  "version": "1.0.0-rc.0",
   "description": "In-memory file system provider for Cordis",
-  "keywords": [
-    "component",
-    "cordis",
-    "file",
-    "fs",
-    "memory",
-    "test"
+  "version": "1.0.0-rc.0",
+  "sideEffects": false,
+  "type": "module",
+  "main": "lib/index.js",
+  "types": "lib/index.d.ts",
+  "files": [
+    "lib"
   ],
-  "homepage": "https://cordis.io/",
-  "bugs": {
-    "url": "https://github.com/cordiverse/cordis/issues"
-  },
-  "license": "MIT",
   "author": "Shigma <shigma10826@gmail.com>",
+  "license": "MIT",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/cordiverse/cordis.git",
     "directory": "packages/fs/memory"
   },
-  "files": [
-    "lib"
+  "bugs": {
+    "url": "https://github.com/cordiverse/cordis/issues"
+  },
+  "homepage": "https://cordis.io/",
+  "keywords": [
+    "cordis",
+    "component",
+    "fs",
+    "memory",
+    "file",
+    "test"
   ],
-  "type": "module",
-  "sideEffects": false,
-  "main": "lib/index.js",
-  "types": "lib/index.d.ts",
-  "devDependencies": {
-    "@cordisjs/fs": "^2.0.0-rc.2",
-    "@cordisjs/fs-conformance": "^0.0.0",
-    "cordis": "^4.0.0-rc.15"
-  },
-  "peerDependencies": {
-    "@cordisjs/fs": "^2.0.0-rc.2",
-    "cordis": "^4.0.0-rc.15"
-  },
   "cordis": {
     "description": {
       "en": "In-Memory File System",
@@ -47,5 +38,14 @@
         "std:fs"
       ]
     }
+  },
+  "peerDependencies": {
+    "@cordisjs/fs": "^2.0.0-rc.2",
+    "cordis": "^4.0.0-rc.15"
+  },
+  "devDependencies": {
+    "@cordisjs/fs": "^2.0.0-rc.2",
+    "@cordisjs/fs-conformance": "^0.0.0",
+    "cordis": "^4.0.0-rc.15"
   }
 }

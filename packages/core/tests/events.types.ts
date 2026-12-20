@@ -10,7 +10,7 @@ declare module '../src/events.ts' {
 }
 
 ctx.bail(ready, 1).toUpperCase()
-ctx.on(ready, (count) => count.toFixed())
+ctx.on(ready, count => count.toFixed())
 
 // @ts-expect-error registered symbol events retain their declared parameters
 ctx.bail(ready, 'wrong')

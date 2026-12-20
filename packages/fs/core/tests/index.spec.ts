@@ -2,20 +2,7 @@ import { Context, Fiber, FiberState } from 'cordis'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import Fs, {
-  BaseFs,
-  CopyOptions,
-  DirEntryRef,
-  DirRef,
-  EntryRef,
-  FileRef,
-  FsError,
-  FsProvider,
-  StatOptions,
-  Stats,
-  Watcher,
-  WriteOptions,
-} from '../src/index.ts'
+import Fs, { BaseFs, CopyOptions, DirEntryRef, DirRef, EntryRef, FileRef, FsError, FsProvider, StatOptions, Stats, Watcher, WriteOptions } from '../src/index.ts'
 
 interface FakeWatch {
   watcher: Watcher
@@ -61,7 +48,7 @@ describe('Fs', () => {
     const root = new Context()
     vi.stubGlobal('process', undefined)
     try {
-      const fiber = root.use(Fs, config)
+      const fiber = root.plugin(Fs, config)
       fibers.push(fiber)
       await fiber.then(undefined, () => {})
       return { root, fiber }
@@ -74,9 +61,7 @@ describe('Fs', () => {
     it('rejects a prefix that is not a location', async () => {
       const ctx = await setup()
       for (const prefix of ['mem://bucket/%2F', 'mem://bucket/a?x']) {
-        expect(() => ctx.std.fs.mount(prefix, fakeProvider()))
-          .to.throw(FsError)
-          .with.property('code', 'InvalidPath')
+        expect(() => ctx.std.fs.mount(prefix, fakeProvider())).to.throw(FsError).with.property('code', 'InvalidPath')
       }
     })
 
@@ -90,11 +75,8 @@ describe('Fs', () => {
       ctx.std.fs.watch('file:///data/a.txt')
       ctx.std.fs.watch('file:///data')
       ctx.std.fs.watch('file:///database/a.txt')
-      expect(data.calls.map((call) => call.url.href)).to.deep.equal([
-        'file:///data/a.txt',
-        'file:///data',
-      ])
-      expect(database.calls.map((call) => call.url.href)).to.deep.equal(['file:///database/a.txt'])
+      expect(data.calls.map(call => call.url.href)).to.deep.equal(['file:///data/a.txt', 'file:///data'])
+      expect(database.calls.map(call => call.url.href)).to.deep.equal(['file:///database/a.txt'])
     })
 
     it.each([
@@ -118,7 +100,7 @@ describe('Fs', () => {
       ctx.std.fs.mount('mem:', provider)
 
       ctx.std.fs.watch('mem://bucket/a.txt')
-      expect(provider.calls.map((call) => call.url.href)).to.deep.equal(['mem://bucket/a.txt'])
+      expect(provider.calls.map(call => call.url.href)).to.deep.equal(['mem://bucket/a.txt'])
     })
 
     it('forwards every location to the provider mounted at the empty string', async () => {
@@ -129,11 +111,7 @@ describe('Fs', () => {
       ctx.std.fs.watch('mem://bucket/a.txt')
       ctx.std.fs.watch('file:///a.txt')
       ctx.std.fs.watch('https://example.com/a.txt')
-      expect(provider.calls.map((call) => call.url.href)).to.deep.equal([
-        'mem://bucket/a.txt',
-        'file:///a.txt',
-        'https://example.com/a.txt',
-      ])
+      expect(provider.calls.map(call => call.url.href)).to.deep.equal(['mem://bucket/a.txt', 'file:///a.txt', 'https://example.com/a.txt'])
     })
 
     it('throws `NoProvider` for a location without a provider', async () => {
@@ -153,9 +131,7 @@ describe('Fs', () => {
     it('throws `NotSupported` for an operation the provider does not implement', async () => {
       const ctx = await setup()
       ctx.std.fs.mount('file:///', {})
-      expect(() => ctx.std.fs.watch('file:///a.txt'))
-        .to.throw(FsError)
-        .with.property('code', 'NotSupported')
+      expect(() => ctx.std.fs.watch('file:///a.txt')).to.throw(FsError).with.property('code', 'NotSupported')
     })
 
     it('stops the watches of a mount with the calling fiber, and keeps them', async () => {
@@ -167,12 +143,10 @@ describe('Fs', () => {
       })
       await mount
       const watcher = ctx.std.fs.watch('file:///a.txt')
-      watcher.on('error', (error) => {
-        errors.push(error)
-      })
+      watcher.on('error', (error) => { errors.push(error) })
 
       await mount.dispose()
-      expect(provider.calls.map((call) => call.stopped)).to.deep.equal([true])
+      expect(provider.calls.map(call => call.stopped)).to.deep.equal([true])
       expect(errors).to.deep.equal([])
       expect(() => ctx.std.fs.watch('file:///b.txt')).to.throw(FsError)
     })
@@ -189,15 +163,13 @@ describe('Fs', () => {
       const ready = vi.fn()
       const changes: string[] = []
       watcher.on('ready', ready)
-      watcher.on('change', (url) => {
-        changes.push(url.href)
-      })
+      watcher.on('change', (url) => { changes.push(url.href) })
       first.calls[0].watcher.emit('ready')
       await vi.waitFor(() => expect(ready).toHaveBeenCalledTimes(1))
 
       await mount.dispose()
       ctx.std.fs.mount('mem:', second)
-      expect(second.calls.map((call) => call.url.href)).to.deep.equal(['mem://bucket/a.txt'])
+      expect(second.calls.map(call => call.url.href)).to.deep.equal(['mem://bucket/a.txt'])
       second.calls[0].watcher.emit('ready')
       second.calls[0].watcher.emit('change', new URL('mem://bucket/a.txt'))
       await vi.waitFor(() => expect(changes).to.deep.equal(['mem://bucket/a.txt']))
@@ -212,9 +184,7 @@ describe('Fs', () => {
       await mount
       const watcher = ctx.std.fs.watch('mem://a.txt')
       const errors: unknown[] = []
-      watcher.on('error', (error) => {
-        errors.push(error)
-      })
+      watcher.on('error', (error) => { errors.push(error) })
       await mount.dispose()
 
       ctx.std.fs.mount('mem:', {})
@@ -234,7 +204,7 @@ describe('Fs', () => {
       })
       await fiber
       await fiber.dispose()
-      expect(provider.calls.map((call) => call.stopped)).to.deep.equal([true])
+      expect(provider.calls.map(call => call.stopped)).to.deep.equal([true])
 
       await mount.dispose()
       const next = fakeProvider()
@@ -253,7 +223,7 @@ describe('Fs', () => {
 
       ctx.std.fs.watch('file:///a.txt')
       ctx.std.fs.watch('mem://a.txt')
-      expect(calls.map((call) => call.url.href)).to.deep.equal(['file:///a.txt', 'mem://a.txt'])
+      expect(calls.map(call => call.url.href)).to.deep.equal(['file:///a.txt', 'mem://a.txt'])
     })
   })
 
@@ -269,9 +239,7 @@ describe('Fs', () => {
 
     it('takes every character of a name in a path literally', async () => {
       const ctx = await setup('mem://bucket/')
-      expect(ctx.std.fs.resolve('a#b?c%41 .txt').href).to.equal(
-        'mem://bucket/a%23b%3Fc%2541%20.txt',
-      )
+      expect(ctx.std.fs.resolve('a#b?c%41 .txt').href).to.equal('mem://bucket/a%23b%3Fc%2541%20.txt')
       expect(ctx.std.fs.resolve(' a\tb\n').href).to.equal('mem://bucket/%20a%09b%0A')
       // a name that looks like a scheme follows `./`
       expect(ctx.std.fs.resolve('./ab:c').href).to.equal('mem://bucket/ab:c')
@@ -293,9 +261,7 @@ describe('Fs', () => {
 
     it('takes two leading separators and a host as a path on that host', async () => {
       const ctx = await setup('file:///C:/app/')
-      expect(ctx.std.fs.resolve('\\\\fileserver\\team\\a.txt').href).to.equal(
-        'file://fileserver/team/a.txt',
-      )
+      expect(ctx.std.fs.resolve('\\\\fileserver\\team\\a.txt').href).to.equal('file://fileserver/team/a.txt')
       expect(ctx.std.fs.resolve('//fileserver/team/').href).to.equal('file://fileserver/team/')
       const memory = await setup('mem://bucket/')
       expect(memory.std.fs.resolve('//other/a.txt').href).to.equal('mem://other/a.txt')
@@ -303,46 +269,27 @@ describe('Fs', () => {
 
     it('takes each element of an array as a literal name', async () => {
       const ctx = await setup('mem://bucket/')
-      expect(ctx.std.fs.resolve(['dir', 'a\\b#1.txt']).href).to.equal(
-        'mem://bucket/dir/a%5Cb%231.txt',
-      )
-      expect(ctx.std.fs.resolve(['a.txt'], new URL('mem://bucket/dir')).href).to.equal(
-        'mem://bucket/dir/a.txt',
-      )
+      expect(ctx.std.fs.resolve(['dir', 'a\\b#1.txt']).href).to.equal('mem://bucket/dir/a%5Cb%231.txt')
+      expect(ctx.std.fs.resolve(['a.txt'], new URL('mem://bucket/dir')).href).to.equal('mem://bucket/dir/a.txt')
       for (const names of [[''], ['.'], ['..'], ['a/b']]) {
-        expect(() => ctx.std.fs.resolve(names))
-          .to.throw(FsError)
-          .with.property('code', 'InvalidPath')
+        expect(() => ctx.std.fs.resolve(names)).to.throw(FsError).with.property('code', 'InvalidPath')
       }
     })
 
     // a file URL reads a first segment `C|` as the drive `C:`
     it('keeps the name `C|` in every segment', async () => {
       const ctx = await setup('mem://bucket/')
-      expect(decodeURIComponent(ctx.std.fs.resolve(['C|'], new URL('file:///')).pathname)).to.equal(
-        '/C|',
-      )
+      expect(decodeURIComponent(ctx.std.fs.resolve(['C|'], new URL('file:///')).pathname)).to.equal('/C|')
       expect(ctx.std.fs.resolve('C|/a', new URL('file:///app/')).href).to.equal('file:///app/C|/a')
       expect(ctx.std.fs.resolve('../C|/a', new URL('file:///D:/')).href).to.equal('file:///D:/C|/a')
-      expect(ctx.std.fs.resolve('C|/a', new URL('mem://bucket/app/')).href).to.equal(
-        'mem://bucket/app/C|/a',
-      )
+      expect(ctx.std.fs.resolve('C|/a', new URL('mem://bucket/app/')).href).to.equal('mem://bucket/app/C|/a')
     })
 
     it('rejects a URL that is not a location, and leaves an opaque URL to its provider', async () => {
       const ctx = await setup('mem://bucket/')
-      for (const location of [
-        'mem://bucket/a?x',
-        'mem://bucket/a#x',
-        'mem://bucket/a%2Fb',
-        'mem://bucket/100%.txt',
-      ]) {
-        expect(() => ctx.std.fs.file(location))
-          .to.throw(FsError)
-          .with.property('code', 'InvalidPath')
-        expect(() => ctx.std.fs.resolve(new URL(location)))
-          .to.throw(FsError)
-          .with.property('code', 'InvalidPath')
+      for (const location of ['mem://bucket/a?x', 'mem://bucket/a#x', 'mem://bucket/a%2Fb', 'mem://bucket/100%.txt']) {
+        expect(() => ctx.std.fs.file(location)).to.throw(FsError).with.property('code', 'InvalidPath')
+        expect(() => ctx.std.fs.resolve(new URL(location))).to.throw(FsError).with.property('code', 'InvalidPath')
       }
       expect(ctx.std.fs.resolve('data:,a#b').href).to.equal('data:,a#b')
     })
@@ -356,26 +303,18 @@ describe('Fs', () => {
 
     it('resolves a path against the working directory by default', async () => {
       const ctx = await setup()
-      expect(ctx.std.fs.resolve('a.txt').href).to.equal(
-        pathToFileURL(join(process.cwd(), 'a.txt')).href,
-      )
+      expect(ctx.std.fs.resolve('a.txt').href).to.equal(pathToFileURL(join(process.cwd(), 'a.txt')).href)
     })
 
     it('takes only absolute URLs as locations without a base URL', async () => {
       const { root } = await startWithoutCwd()
-      expect(root.std.fs.baseUrl).toBeUndefined()
+      expect(root.std.fs.baseUrl).to.be.undefined
       expect(root.std.fs.resolve('mem://bucket/a.txt').href).to.equal('mem://bucket/a.txt')
       for (const path of ['a.txt', ['a.txt']]) {
-        expect(() => root.std.fs.resolve(path))
-          .to.throw(FsError)
-          .with.property('code', 'InvalidPath')
+        expect(() => root.std.fs.resolve(path)).to.throw(FsError).with.property('code', 'InvalidPath')
       }
-      expect(
-        root.intercept('std:fs', { baseUrl: 'mem://bucket/' }).std.fs.resolve('a.txt').href,
-      ).to.equal('mem://bucket/a.txt')
-      expect(() => root.intercept('std:fs', { baseUrl: 'data/' }).std.fs.baseUrl).to.throw(
-        TypeError,
-      )
+      expect(root.intercept('std:fs', { baseUrl: 'mem://bucket/' }).std.fs.resolve('a.txt').href).to.equal('mem://bucket/a.txt')
+      expect(() => root.intercept('std:fs', { baseUrl: 'data/' }).std.fs.baseUrl).to.throw(TypeError)
     })
 
     it('fails to start with a path as the base URL on a runtime without a working directory', async () => {
@@ -399,41 +338,32 @@ describe('Fs', () => {
 
     it('resolves a path of the config against the working directory', async () => {
       const ctx = await setup('data')
-      expect(ctx.std.fs.baseUrl?.href).to.equal(
-        pathToFileURL(join(process.cwd(), 'data')).href + '/',
-      )
+      expect(ctx.std.fs.baseUrl?.href).to.equal(pathToFileURL(join(process.cwd(), 'data')).href + '/')
     })
 
     it('takes the base URL of the innermost intercept', async () => {
       const ctx = await setup('file:///app/')
-      const inner = ctx
-        .intercept('std:fs', { baseUrl: 'mem://bucket/' })
-        .intercept('std:fs', { baseUrl: 'file:///data/' })
+      const inner = ctx.intercept('std:fs', { baseUrl: 'mem://bucket/' }).intercept('std:fs', { baseUrl: 'file:///data/' })
       expect(inner.std.fs.resolve('a.txt').href).to.equal('file:///data/a.txt')
       expect(ctx.std.fs.resolve('a.txt').href).to.equal('file:///app/a.txt')
     })
 
     it('resolves a relative base URL against the outer one', async () => {
       const ctx = await setup('file:///app/')
-      const inner = ctx
-        .intercept('std:fs', { baseUrl: 'data/' })
-        .intercept('std:fs', { baseUrl: '../logs/' })
+      const inner = ctx.intercept('std:fs', { baseUrl: 'data/' }).intercept('std:fs', { baseUrl: '../logs/' })
       expect(inner.std.fs.baseUrl?.href).to.equal('file:///app/logs/')
       expect(inner.std.fs.resolve('a.txt').href).to.equal('file:///app/logs/a.txt')
     })
 
-    it.each(['mem:bucket', 'mem:bucket/'])(
-      'rejects a base URL with an opaque path, such as %s',
-      async (baseUrl) => {
-        const root = new Context()
-        const fiber = root.use(Fs, { baseUrl })
-        fibers.push(fiber)
-        await fiber.then(undefined, () => {})
-        expect(fiber.state).to.equal(FiberState.FAILED)
-        const ctx = await setup('file:///app/')
-        expect(() => ctx.intercept('std:fs', { baseUrl }).std.fs.baseUrl).to.throw(TypeError)
-      },
-    )
+    it.each(['mem:bucket', 'mem:bucket/'])('rejects a base URL with an opaque path, such as %s', async (baseUrl) => {
+      const root = new Context()
+      const fiber = root.plugin(Fs, { baseUrl })
+      fibers.push(fiber)
+      await fiber.then(undefined, () => {})
+      expect(fiber.state).to.equal(FiberState.FAILED)
+      const ctx = await setup('file:///app/')
+      expect(() => ctx.intercept('std:fs', { baseUrl }).std.fs.baseUrl).to.throw(TypeError)
+    })
 
     it('takes a base URL as a directory without a query or fragment', async () => {
       const ctx = await setup('file:///app?x#y')
@@ -449,74 +379,48 @@ describe('Fs', () => {
       await fiber.then(undefined, () => {})
       expect(fiber.state).to.equal(FiberState.FAILED)
       const ctx = await setup('mem://bucket/')
-      expect(
-        () => ctx.intercept('std:fs', { baseUrl: 'mem://bucket/100%/' }).std.fs.baseUrl,
-      ).to.throw(TypeError)
+      expect(() => ctx.intercept('std:fs', { baseUrl: 'mem://bucket/100%/' }).std.fs.baseUrl).to.throw(TypeError)
     })
 
     it('rejects a URL that cannot be parsed with `InvalidPath`', async () => {
       const ctx = await setup('file:///app/')
-      expect(() => ctx.std.fs.resolve('http://['))
-        .to.throw(FsError)
-        .with.property('code', 'InvalidPath')
+      expect(() => ctx.std.fs.resolve('http://[')).to.throw(FsError).with.property('code', 'InvalidPath')
     })
 
-    it('watches the resolved location', async () => {
+        it('watches the resolved location', async () => {
       const ctx = await setup('mem://bucket/dir/')
       const provider = fakeProvider()
       ctx.std.fs.mount('mem:', provider)
       ctx.std.fs.watch('a.txt')
-      expect(provider.calls.map((call) => call.url.href)).to.deep.equal(['mem://bucket/dir/a.txt'])
+      expect(provider.calls.map(call => call.url.href)).to.deep.equal(['mem://bucket/dir/a.txt'])
     })
   })
 
   function recorder() {
     const calls: [string, ...any[]][] = []
     const provider: FsProvider = {
-      async read(url) {
-        calls.push(['read', url.href])
-        return { stream: new Blob(['foo']).stream() }
-      },
-      async write(url, body) {
-        calls.push(['write', url.href, await new Response(body).text()])
-        return {}
-      },
-      async access(url, mode) {
-        calls.push(['access', url.href, mode])
-      },
-      async rename(src, dest) {
-        calls.push(['rename', src.href, dest.href])
-      },
-      async remove(url, options) {
-        calls.push(['remove', url.href, options])
-      },
+      async read(url) { calls.push(['read', url.href]); return { stream: new Blob(['foo']).stream() } },
+      async write(url, body) { calls.push(['write', url.href, await new Response(body).text()]); return {} },
+      async access(url, mode) { calls.push(['access', url.href, mode]) },
+      async rename(src, dest) { calls.push(['rename', src.href, dest.href]) },
+      async remove(url, options) { calls.push(['remove', url.href, options]) },
       async stat(url, options) {
         calls.push(['stat', url.href, options])
         return { type: 'file', size: 0, mtime: new Date(0) }
       },
-      async *readdir(url) {
+      async* readdir(url) {
         calls.push(['readdir', url.href])
         yield { name: 'a.txt', type: 'file' }
       },
-      async mkdir(url, options) {
-        calls.push(['mkdir', url.href, options])
-      },
-      async symlink(target, url) {
-        calls.push(['symlink', target, url.href])
-      },
-      async readlink(url) {
-        calls.push(['readlink', url.href])
-        return { target: 'a.txt' }
-      },
+      async mkdir(url, options) { calls.push(['mkdir', url.href, options]) },
+      async symlink(target, url) { calls.push(['symlink', target, url.href]) },
+      async readlink(url) { calls.push(['readlink', url.href]); return { target: 'a.txt' } },
     }
     return { calls, provider }
   }
 
   async function code(promise: Promise<unknown>) {
-    const error = await promise.then(
-      () => undefined,
-      (error) => error,
-    )
+    const error = await promise.then(() => undefined, error => error)
     expect(error).to.be.instanceOf(FsError)
     return error.code
   }
@@ -537,10 +441,7 @@ describe('Fs', () => {
       await ctx.std.fs.remove('b.txt', { recursive: true })
       await ctx.std.fs.stat('a.txt')
       await ctx.std.fs.stat('a.txt', { follow: false })
-      const readdir = ctx.std.fs.readdir('.')[Symbol.asyncIterator]()
-      while (!(await readdir.next()).done) {
-        // drain readdir
-      }
+      for await (const _ of ctx.std.fs.readdir('.')) {}
       await ctx.std.fs.mkdir('sub')
       await ctx.std.fs.mkdir('sub', { recursive: true })
       await ctx.std.fs.symlink('../a.txt', 'link')
@@ -572,10 +473,7 @@ describe('Fs', () => {
       ctx.std.fs.mount('mem:', provider)
       await file.text()
       expect((await entries.next()).value?.name).to.equal('a.txt')
-      expect(calls).to.deep.equal([
-        ['read', 'mem://bucket/a.txt'],
-        ['readdir', 'mem://bucket/'],
-      ])
+      expect(calls).to.deep.equal([['read', 'mem://bucket/a.txt'], ['readdir', 'mem://bucket/']])
     })
 
     it('rejects with `NotSupported` for an operation the provider does not implement', async () => {
@@ -588,32 +486,11 @@ describe('Fs', () => {
       expect(await code(ctx.std.fs.remove('mem://a.txt'))).to.equal('NotSupported')
       expect(await code(ctx.std.fs.stat('mem://a.txt'))).to.equal('NotSupported')
       expect(await code(ctx.std.fs.exists('mem://a.txt'))).to.equal('NotSupported')
-      expect(await code(ctx.std.fs.readdir('mem://dir')[Symbol.asyncIterator]().next())).to.equal(
-        'NotSupported',
-      )
+      expect(await code(ctx.std.fs.readdir('mem://dir')[Symbol.asyncIterator]().next())).to.equal('NotSupported')
       expect(await code(ctx.std.fs.mkdir('mem://dir'))).to.equal('NotSupported')
       expect(await code(ctx.std.fs.copy('mem://a.txt', 'mem://b.txt'))).to.equal('NotSupported')
       expect(await code(ctx.std.fs.symlink('a.txt', 'mem://link'))).to.equal('NotSupported')
       expect(await code(ctx.std.fs.readlink('mem://link'))).to.equal('NotSupported')
-    })
-
-    it('resolves `realpath()` through the provider when implemented and falls back to the resolved URL otherwise', async () => {
-      const ctx = await setup('mem://bucket/dir/')
-      expect(await code(ctx.std.fs.realpath('link'))).to.equal('NoProvider')
-
-      const disposeFallback = ctx.std.fs.mount('mem:', {})
-      expect((await ctx.std.fs.realpath('link')).href).to.equal('mem://bucket/dir/link')
-      await disposeFallback()
-
-      const calls: string[] = []
-      ctx.std.fs.mount('mem:', {
-        async realpath(url) {
-          calls.push(url.href)
-          return { url: new URL('mem://real/target.txt') }
-        },
-      })
-      expect((await ctx.std.fs.realpath('link')).href).to.equal('mem://real/target.txt')
-      expect(calls).to.deep.equal(['mem://bucket/dir/link'])
     })
 
     it('resolves `exists()` to `false` only for `NotFound` and `NotADirectory`', async () => {
@@ -625,9 +502,9 @@ describe('Fs', () => {
           return { type: 'directory', size: 0, mtime: new Date(0) }
         },
       })
-      expect(await ctx.std.fs.exists('mem:///')).toBe(true)
-      expect(await ctx.std.fs.exists('mem:///NotFound')).toBe(false)
-      expect(await ctx.std.fs.exists('mem:///NotADirectory')).toBe(false)
+      expect(await ctx.std.fs.exists('mem:///')).to.be.true
+      expect(await ctx.std.fs.exists('mem:///NotFound')).to.be.false
+      expect(await ctx.std.fs.exists('mem:///NotADirectory')).to.be.false
       expect(await code(ctx.std.fs.exists('mem:///PermissionDenied'))).to.equal('PermissionDenied')
     })
 
@@ -635,9 +512,7 @@ describe('Fs', () => {
       const ctx = await setup()
       const { calls, provider } = recorder()
       ctx.std.fs.mount('mem:', provider)
-      const error = await ctx.std.fs
-        .symlink(new URL('mem://a.txt') as any, 'mem://link')
-        .catch((error) => error)
+      const error = await ctx.std.fs.symlink(new URL('mem://a.txt') as any, 'mem://link').catch(error => error)
       expect(error).to.be.instanceOf(TypeError)
       expect(calls).to.deep.equal([])
     })
@@ -645,7 +520,7 @@ describe('Fs', () => {
       const ctx = await setup()
       const { calls, provider } = recorder()
       ctx.std.fs.mount('mem:', provider)
-      const error = await ctx.std.fs.access('mem://a.txt', 'execute' as any).catch((error) => error)
+      const error = await ctx.std.fs.access('mem://a.txt', 'execute' as any).catch(error => error)
       expect(error).to.be.instanceOf(TypeError)
       expect(calls).to.deep.equal([])
     })
@@ -656,9 +531,7 @@ describe('Fs', () => {
       const inner = recorder()
       ctx.std.fs.mount('mem://other/', outer.provider)
       ctx.std.fs.mount('mem://bucket/', inner.provider)
-      expect(await code(ctx.std.fs.rename('mem://other/a.txt', 'mem://bucket/a.txt'))).to.equal(
-        'CrossesDevices',
-      )
+      expect(await code(ctx.std.fs.rename('mem://other/a.txt', 'mem://bucket/a.txt'))).to.equal('CrossesDevices')
       expect([...outer.calls, ...inner.calls]).to.deep.equal([])
     })
 
@@ -666,23 +539,19 @@ describe('Fs', () => {
       const ctx = await setup()
       let failure: FsError.Code = 'NotFound'
       ctx.std.fs.mount('mem:', {
-        async remove(url) {
-          throw new FsError(failure, url, failure)
-        },
+        async remove(url) { throw new FsError(failure, url, failure) },
       })
       expect(await code(ctx.std.fs.remove('mem://a.txt'))).to.equal('NotFound')
       await ctx.std.fs.remove('mem://a.txt', { force: true })
       failure = 'PermissionDenied'
-      expect(await code(ctx.std.fs.remove('mem://a.txt', { force: true }))).to.equal(
-        'PermissionDenied',
-      )
+      expect(await code(ctx.std.fs.remove('mem://a.txt', { force: true }))).to.equal('PermissionDenied')
     })
   })
 
   describe('dir', () => {
     function lister(names: string[]): FsProvider {
       return {
-        async *readdir() {
+        async* readdir() {
           for (const name of names) yield { name, type: 'file' }
         },
       }
@@ -721,15 +590,9 @@ describe('Fs', () => {
 
     it('rejects a URL with an opaque path with `InvalidPath`', async () => {
       const ctx = await setup()
-      expect(() => ctx.std.fs.dir('doc:record'))
-        .to.throw(FsError)
-        .with.property('code', 'InvalidPath')
-      expect(() => new DirRef(ctx.std.fs, new URL('doc:record')))
-        .to.throw(FsError)
-        .with.property('code', 'InvalidPath')
-      expect(await code(ctx.std.fs.readdir('doc:record')[Symbol.asyncIterator]().next())).to.equal(
-        'InvalidPath',
-      )
+      expect(() => ctx.std.fs.dir('doc:record')).to.throw(FsError).with.property('code', 'InvalidPath')
+      expect(() => new DirRef(ctx.std.fs, new URL('doc:record'))).to.throw(FsError).with.property('code', 'InvalidPath')
+      expect(await code(ctx.std.fs.readdir('doc:record')[Symbol.asyncIterator]().next())).to.equal('InvalidPath')
     })
 
     it('gives the location of each entry below the listed directory', async () => {
@@ -760,7 +623,7 @@ describe('Fs', () => {
     it('lists a file and a directory as references to them, and another entry as a reference with its type', async () => {
       const ctx = await setup()
       ctx.std.fs.mount('mem:', {
-        async *readdir() {
+        async* readdir() {
           yield { name: 'a #.txt', type: 'file' }
           yield { name: 'dir', type: 'directory' }
           yield { name: 'link', type: 'symlink' }
@@ -778,9 +641,7 @@ describe('Fs', () => {
       expect(dir.type).to.equal('directory')
       expect(dir).to.be.instanceOf(DirRef)
       expect(dir.url.href).to.equal('mem://bucket/dir/')
-      if (dir.type === 'directory') {
-        expect(dir.file('b.txt').url.href).to.equal('mem://bucket/dir/b.txt')
-      }
+      if (dir.type === 'directory') expect(dir.file('b.txt').url.href).to.equal('mem://bucket/dir/b.txt')
       expect(link.type).to.equal('symlink')
       expect(fifo.type).to.equal('other')
       for (const entry of [link, fifo]) {
@@ -793,7 +654,7 @@ describe('Fs', () => {
     it('serializes a reference as its location and name, and an entry of a listing also with its type', async () => {
       const ctx = await setup()
       ctx.std.fs.mount('mem:', {
-        async *readdir() {
+        async* readdir() {
           yield { name: 'a b.txt', type: 'file' }
           yield { name: 'dir', type: 'directory' }
           yield { name: 'link', type: 'symlink' }
@@ -803,9 +664,7 @@ describe('Fs', () => {
         url: 'mem://bucket/a%20b/',
         name: 'a b',
       })
-      expect(
-        JSON.parse(JSON.stringify(ctx.std.fs.file('mem://bucket/a b.txt').slice(1))),
-      ).to.deep.equal({
+      expect(JSON.parse(JSON.stringify(ctx.std.fs.file('mem://bucket/a b.txt').slice(1)))).to.deep.equal({
         url: 'mem://bucket/a%20b.txt',
         name: 'a b.txt',
       })
@@ -832,12 +691,8 @@ describe('Fs', () => {
     it('throws a failure from the iteration', async () => {
       const ctx = await setup()
       ctx.std.fs.mount('mem:', {
-        readdir(url) {
-          return {
-            [Symbol.asyncIterator]: () => ({
-              next: () => Promise.reject(new FsError('NotFound', url, 'NotFound')),
-            }),
-          }
+        async* readdir(url) {
+          throw new FsError('NotFound', url, 'NotFound')
         },
       })
       const iterable = ctx.std.fs.dir('mem://bucket/dir').list()
@@ -847,10 +702,7 @@ describe('Fs', () => {
 
   describe('copy', () => {
     // a provider of a tree of files and directories, which records the operations
-    function tree(
-      entries: Record<string, string | null>,
-      options: { copy?: boolean; symlink?: boolean } = {},
-    ) {
+    function tree(entries: Record<string, string | null>, options: { copy?: boolean, symlink?: boolean } = {}) {
       const calls: string[] = []
       const links: Record<string, string> = {}
       const find = (url: URL) => url.pathname.replace(/\/+$/, '')
@@ -864,20 +716,13 @@ describe('Fs', () => {
             throw missing(url)
           }
           if (!(path in entries)) throw missing(url)
-          return {
-            type: entries[path] === null ? 'directory' : 'file',
-            size: 0,
-            mtime: new Date(0),
-          }
+          return { type: entries[path] === null ? 'directory' : 'file', size: 0, mtime: new Date(0) }
         },
-        async *readdir(url) {
+        async* readdir(url) {
           const path = find(url)
           for (const key of [...Object.keys(entries), ...Object.keys(links)]) {
             if (key.startsWith(path + '/') && !key.slice(path.length + 1).includes('/')) {
-              yield {
-                name: key.slice(path.length + 1),
-                type: key in links ? 'symlink' : entries[key] === null ? 'directory' : 'file',
-              }
+              yield { name: key.slice(path.length + 1), type: key in links ? 'symlink' : entries[key] === null ? 'directory' : 'file' }
             }
           }
         },
@@ -925,14 +770,9 @@ describe('Fs', () => {
       const ctx = await setup()
       const written: string[] = []
       ctx.std.fs.mount('doc:', {
-        async stat(url) {
-          return { type: 'file', size: 6, mtime: new Date(0) }
-        },
+        async stat(url) { return { type: 'file', size: 6, mtime: new Date(0) } },
         read: async () => ({ stream: new Blob(['source']).stream() }),
-        async write(url) {
-          written.push(url.href)
-          return {}
-        },
+        async write(url) { written.push(url.href); return {} },
       })
       await ctx.std.fs.copy('doc:entry', 'doc:entry/')
       await ctx.std.fs.copy('doc:entry', 'doc:entry/child')
@@ -956,15 +796,11 @@ describe('Fs', () => {
       const source = tree({ '/file': 'new' })
       const target = tree({ '/file': 'old' })
       target.links['/link'] = 'file'
-      const write = vi.fn(async (url: URL) => {
-        throw new FsError('AlreadyExists', url, 'occupied')
-      })
+      const write = vi.fn(async (url: URL) => { throw new FsError('AlreadyExists', url, 'occupied') })
       ctx.std.fs.mount('src:', source.provider)
       const realpath = async (url: URL) => ({ url: new URL(url.href.replace(/\/link$/, '/file')) })
       ctx.std.fs.mount('dest:', { ...target.provider, write, realpath })
-      expect(
-        await code(ctx.std.fs.copy('src:///file', 'dest:///link', { exclusive: true })),
-      ).to.equal('AlreadyExists')
+      expect(await code(ctx.std.fs.copy('src:///file', 'dest:///link', { exclusive: true }))).to.equal('AlreadyExists')
       expect(source.calls).to.deep.equal([])
       expect(write).not.toHaveBeenCalled()
     })
@@ -975,8 +811,7 @@ describe('Fs', () => {
         const scheme = atomic ? 'native:' : 'staged:'
         const target = tree({ '/a': 'new', '/b': 'old' }, { copy: true })
         ctx.std.fs.mount(scheme, {
-          stat: target.provider.stat,
-          capabilities: { atomic, exclusive: true },
+          stat: target.provider.stat, capabilities: { atomic, exclusive: true },
           async copy(src, dest, options) {
             if (atomic) expect(options.atomic).to.equal(true)
             else expect(target.entries['/b']).to.equal('old')
@@ -986,9 +821,7 @@ describe('Fs', () => {
             target.entries[dest.pathname] = target.entries[src.pathname]
             delete target.entries[src.pathname]
           },
-          async remove(url) {
-            delete target.entries[url.pathname]
-          },
+          async remove(url) { delete target.entries[url.pathname] },
         })
         await ctx.std.fs.copy(scheme + '///a', scheme + '///b', { atomic: true })
         expect(target.entries).to.deep.equal({ '/a': 'new', '/b': 'new' })
@@ -1015,18 +848,14 @@ describe('Fs', () => {
     it('releases the source reader when a cross-mount copy fails after opening a tee branch', async () => {
       const ctx = await setup()
       const [stream, sibling] = new ReadableStream<Uint8Array>({
-        start(controller) {
-          controller.enqueue(new Uint8Array([1]))
-        },
+        start(controller) { controller.enqueue(new Uint8Array([1])) },
       }).tee()
       ctx.std.fs.mount('src:', {
         stat: async () => ({ type: 'file', size: 1, mtime: new Date(0) }),
         read: async () => ({ stream }),
       })
       ctx.std.fs.mount('dest:', {
-        async write(url) {
-          throw new FsError('PermissionDenied', url, 'denied')
-        },
+        async write(url) { throw new FsError('PermissionDenied', url, 'denied') },
       })
       const copy = code(ctx.std.fs.copy('src:///file', 'dest:///file'))
       try {
@@ -1041,31 +870,22 @@ describe('Fs', () => {
       const ctx = await setup()
       const target = tree({})
       ctx.std.fs.mount('mem:', {
-        async stat() {
-          return { type: 'file', size: 0, mtime: new Date(0) }
-        },
+        async stat() { return { type: 'file', size: 0, mtime: new Date(0) } },
         async read(url) {
-          return {
-            stream: new ReadableStream({
-              start() {
-                throw new FsError('PermissionDenied', url, 'PermissionDenied')
-              },
-            }),
-          }
+          return { stream: new ReadableStream({
+            start() { throw new FsError('PermissionDenied', url, 'PermissionDenied') },
+          }) }
         },
       })
       ctx.std.fs.mount('other:', target.provider)
-      expect(await code(ctx.std.fs.copy('mem:///a.txt', 'other:///b.txt'))).to.equal(
-        'PermissionDenied',
-      )
+      expect(await code(ctx.std.fs.copy('mem:///a.txt', 'other:///b.txt'))).to.equal('PermissionDenied')
       expect(target.calls).to.deep.equal([])
     })
 
     it('does not open the source for a destination that cannot be written', async () => {
       const ctx = await setup()
       const source = tree({ '/a.txt': 'foo' })
-      const target = { ...tree({}).provider }
-      delete target.write
+      const { write: _, ...target } = tree({}).provider
       ctx.std.fs.mount('mem:', source.provider)
       ctx.std.fs.mount('other:', target)
       expect(await code(ctx.std.fs.copy('mem:///a.txt', 'other:///b.txt'))).to.equal('NotSupported')
@@ -1102,190 +922,6 @@ describe('Fs', () => {
       await ctx.std.fs.copy('mem://bucket/dir', 'mem://bucket/dir2')
     })
 
-    it('copies sibling files concurrently within the concurrency bound for flat and nested trees', async () => {
-      const ctx = await setup()
-      const makeConcurrentProvider = (entries: Record<string, string | null>, delayMs: number) => {
-        const base = tree(entries)
-        let inFlight = 0
-        let peak = 0
-        const provider: FsProvider = {
-          ...base.provider,
-          async copy(src, dest) {
-            inFlight++
-            if (inFlight > peak) peak = inFlight
-            try {
-              await new Promise<void>((resolve) => setTimeout(resolve, delayMs))
-              const srcPath = src.pathname.replace(/\/+$/, '')
-              const destPath = dest.pathname.replace(/\/+$/, '')
-              base.entries[destPath] = base.entries[srcPath]
-            } finally {
-              inFlight--
-            }
-          },
-        }
-        return { provider, entries: base.entries, getPeak: () => peak }
-      }
-
-      const flatEntries: Record<string, string | null> = { '/src': null }
-      for (let i = 0; i < 40; i++) {
-        flatEntries[`/src/f${String(i).padStart(2, '0')}.txt`] = `data-${i}`
-      }
-      const flat = makeConcurrentProvider(flatEntries, 15)
-      ctx.std.fs.mount('flat:', flat.provider)
-      await ctx.std.fs.copy('flat:///src', 'flat:///dest', { recursive: true })
-      expect(flat.getPeak()).toBeGreaterThan(1)
-      expect(flat.getPeak()).toBeLessThanOrEqual(16)
-      for (let i = 0; i < 40; i++) {
-        expect(flat.entries[`/dest/f${String(i).padStart(2, '0')}.txt`]).toBe(`data-${i}`)
-      }
-
-      const nestedEntries: Record<string, string | null> = { '/root': null }
-      for (let d = 0; d < 20; d++) {
-        const dir = `/root/d${String(d).padStart(2, '0')}`
-        nestedEntries[dir] = null
-        for (let f = 0; f < 3; f++) {
-          nestedEntries[`${dir}/f${f}.txt`] = `nested-${d}-${f}`
-        }
-      }
-      const nested = makeConcurrentProvider(nestedEntries, 10)
-      ctx.std.fs.mount('nested:', nested.provider)
-      await ctx.std.fs.copy('nested:///root', 'nested:///out', { recursive: true })
-      expect(nested.getPeak()).toBeGreaterThan(1)
-      expect(nested.getPeak()).toBeLessThanOrEqual(16)
-      for (let d = 0; d < 20; d++) {
-        const dir = `/out/d${String(d).padStart(2, '0')}`
-        for (let f = 0; f < 3; f++) {
-          expect(nested.entries[`${dir}/f${f}.txt`]).toBe(`nested-${d}-${f}`)
-        }
-      }
-    })
-
-    it('handles dereference symlinks and exclusive conflicts during concurrent directory copy', async () => {
-      const ctx = await setup()
-      const entries: Record<string, string | null> = {
-        '/target.txt': 'resolved-file',
-        '/target-dir': null,
-        '/target-dir/inner.txt': 'resolved-inner',
-        '/src': null,
-        '/src/plain.txt': 'plain',
-      }
-      const links: Record<string, string> = {
-        '/src/file-link': '/target.txt',
-        '/src/dir-link': '/target-dir',
-      }
-      const norm = (url: URL) => url.pathname.replace(/\/+$/, '')
-      const resolveLink = (path: string) => {
-        if (path in links) return links[path]
-        for (const [link, target] of Object.entries(links)) {
-          if (path.startsWith(link + '/')) return target + path.slice(link.length)
-        }
-        return path
-      }
-      const provider: FsProvider = {
-        capabilities: { exclusive: true },
-        async stat(url, { follow }) {
-          let path = norm(url)
-          if (path in links && !follow) {
-            return { type: 'symlink', size: 0, mtime: new Date(0) }
-          }
-          path = resolveLink(path)
-          if (!(path in entries)) throw new FsError('NotFound', url, 'NotFound')
-          return {
-            type: entries[path] === null ? 'directory' : 'file',
-            size: 0,
-            mtime: new Date(0),
-          }
-        },
-        async *readdir(url) {
-          const path = resolveLink(norm(url))
-          for (const key of [...Object.keys(entries), ...Object.keys(links)]) {
-            if (key.startsWith(path + '/') && !key.slice(path.length + 1).includes('/')) {
-              yield {
-                name: key.slice(path.length + 1),
-                type: key in links ? 'symlink' : entries[key] === null ? 'directory' : 'file',
-              }
-            }
-          }
-        },
-        async mkdir(url) {
-          entries[norm(url)] = null
-        },
-        async copy(src, dest, options) {
-          const srcPath = resolveLink(norm(src))
-          const destPath = norm(dest)
-          if (options.exclusive && destPath in entries) {
-            throw new FsError('AlreadyExists', dest, 'exists')
-          }
-          entries[destPath] = entries[srcPath]
-        },
-      }
-      ctx.std.fs.mount('sym:', provider)
-
-      await ctx.std.fs.copy('sym:///src', 'sym:///dest', { recursive: true, dereference: true })
-      expect(entries['/dest/plain.txt']).toBe('plain')
-      expect(entries['/dest/file-link']).toBe('resolved-file')
-      expect(entries['/dest/dir-link/inner.txt']).toBe('resolved-inner')
-
-      expect(
-        await code(
-          ctx.std.fs.copy('sym:///src', 'sym:///dest', {
-            recursive: true,
-            dereference: true,
-            exclusive: true,
-          }),
-        ),
-      ).toBe('AlreadyExists')
-    })
-
-    it('fails fast on error, settles in-flight workers cleanly, and stops starting new entries', async () => {
-      const ctx = await setup()
-      const entries: Record<string, string | null> = { '/src': null }
-      for (let i = 0; i < 40; i++) {
-        entries[`/src/f${String(i).padStart(2, '0')}.txt`] = `v${i}`
-      }
-      const base = tree(entries)
-      let started = 0
-      let settled = 0
-      const unhandled: unknown[] = []
-      const onUnhandled = (reason: unknown) => {
-        unhandled.push(reason)
-      }
-      process.on('unhandledRejection', onUnhandled)
-      try {
-        ctx.std.fs.mount('fail:', {
-          ...base.provider,
-          async copy(src, dest) {
-            started++
-            const path = src.pathname.replace(/\/+$/, '')
-            try {
-              if (path === '/src/f00.txt') {
-                await new Promise<void>((resolve) => setTimeout(resolve, 5))
-                throw new FsError('PermissionDenied', src, 'first failure')
-              }
-              if (path === '/src/f01.txt') {
-                await new Promise<void>((resolve) => setTimeout(resolve, 20))
-                throw new FsError('Busy', src, 'second failure')
-              }
-              await new Promise<void>((resolve) => setTimeout(resolve, 15))
-              base.entries[dest.pathname.replace(/\/+$/, '')] = base.entries[path]
-            } finally {
-              settled++
-            }
-          },
-        })
-
-        expect(
-          await code(ctx.std.fs.copy('fail:///src', 'fail:///dest', { recursive: true })),
-        ).toBe('PermissionDenied')
-        expect(started).toBeLessThan(40)
-        expect(settled).toBe(started)
-        // Give the event loop a tick to surface any stray unhandled rejections
-        await new Promise<void>((resolve) => setTimeout(resolve, 10))
-        expect(unhandled).toEqual([])
-      } finally {
-        process.off('unhandledRejection', onUnhandled)
-      }
-    })
   })
 
   describe('file', () => {
@@ -1299,7 +935,7 @@ describe('Fs', () => {
             stream: new ReadableStream({
               pull(controller) {
                 if (offset >= content.byteLength) return controller.close()
-                controller.enqueue(content.slice(offset, (offset += size)))
+                controller.enqueue(content.slice(offset, offset += size))
               },
             }),
           }
@@ -1335,25 +971,22 @@ describe('Fs', () => {
       expect(source.locked).to.equal(false)
     })
 
-    it.each([false, true])(
-      'releases the stream consumed by `bytes()` (read fails: %s)',
-      async (fail) => {
-        const ctx = await setup()
-        const error = new Error('read failed')
-        const source = new ReadableStream<Uint8Array>({
-          start(controller) {
-            if (fail) controller.error(error)
-            else controller.close()
-          },
-        })
-        const file = ctx.std.fs.file('mem://a.txt')
-        vi.spyOn(file, 'stream').mockReturnValue(source)
+    it.each([false, true])('releases the stream consumed by `bytes()` (read fails: %s)', async (fail) => {
+      const ctx = await setup()
+      const error = new Error('read failed')
+      const source = new ReadableStream<Uint8Array>({
+        start(controller) {
+          if (fail) controller.error(error)
+          else controller.close()
+        },
+      })
+      const file = ctx.std.fs.file('mem://a.txt')
+      vi.spyOn(file, 'stream').mockReturnValue(source)
 
-        if (fail) await expect(file.bytes()).rejects.toBe(error)
-        else expect(await file.bytes()).to.deep.equal(new Uint8Array())
-        expect(source.locked).to.equal(false)
-      },
-    )
+      if (fail) await expect(file.bytes()).rejects.toBe(error)
+      else expect(await file.bytes()).to.deep.equal(new Uint8Array())
+      expect(source.locked).to.equal(false)
+    })
 
     it('writes each kind of data as a stream', async () => {
       const ctx = await setup()
@@ -1376,7 +1009,7 @@ describe('Fs', () => {
       ctx.std.fs.mount('mem:', provider)
       const file = ctx.std.fs.file('mem://a.txt')
       for (const slice of [file.slice(), file.slice(0), file.slice(1)]) {
-        expect(await slice.write('foo').catch((error) => error)).to.be.instanceOf(TypeError)
+        expect(await slice.write('foo').catch(error => error)).to.be.instanceOf(TypeError)
       }
       expect(written).to.deep.equal([])
     })
@@ -1385,20 +1018,9 @@ describe('Fs', () => {
       const ctx = await setup()
       const error = new FsError('NotFound', new URL('mem://a.txt'), 'missing')
       ctx.std.fs.mount('mem:', {
-        read: async () => ({
-          stream: new ReadableStream({
-            start(controller) {
-              controller.error(error)
-            },
-          }),
-        }),
+        read: async () => ({ stream: new ReadableStream({ start(controller) { controller.error(error) } }) }),
       })
-      expect(
-        await ctx.std.fs
-          .file('mem://a.txt')
-          .text()
-          .catch((error) => error),
-      ).to.equal(error)
+      expect(await ctx.std.fs.file('mem://a.txt').text().catch(error => error)).to.equal(error)
     })
   })
 
@@ -1412,7 +1034,7 @@ describe('Fs', () => {
     watcher.on('ready', ready)
 
     await watcher.dispose()
-    await new Promise((resolve) => setImmediate(resolve))
+    await new Promise(resolve => setImmediate(resolve))
     expect(ready).not.toHaveBeenCalled()
   })
 
@@ -1495,19 +1117,11 @@ describe('Fs', () => {
 
     it('checks the operations of a copy between two mounts before any change of the destination', async () => {
       const ctx = await setup()
-      ctx.std.fs.mount('src:', {
-        stat: async () => ({ type: 'file', size: 4, mtime: new Date(0) }),
-      })
-      const { calls, provider } = directory({
-        stat: async (url) => {
-          throw new FsError('NotFound', url, 'missing')
-        },
-      })
+      ctx.std.fs.mount('src:', { stat: async () => ({ type: 'file', size: 4, mtime: new Date(0) }) })
+      const { calls, provider } = directory({ stat: async url => { throw new FsError('NotFound', url, 'missing') } })
       ctx.std.fs.mount('mem:', provider)
       for (const atomic of [false, true]) {
-        expect(await code(ctx.std.fs.copy('src:///a', 'mem://vol/dir/b', { atomic }))).to.equal(
-          'NotSupported',
-        )
+        expect(await code(ctx.std.fs.copy('src:///a', 'mem://vol/dir/b', { atomic }))).to.equal('NotSupported')
       }
       expect(calls).to.deep.equal([])
     })
@@ -1515,19 +1129,10 @@ describe('Fs', () => {
     it('retries only an `AlreadyExists` of the temporary file itself', async () => {
       const ctx = await setup()
       const failure = new FsError('AlreadyExists', new URL('mem://vol/dir/a'), 'of the source')
-      const copy = vi.fn(async () => {
-        throw failure
-      })
-      const { calls, provider } = directory({
-        copy,
-        stat: async () => ({ type: 'file', size: 0, mtime: new Date(0) }),
-      })
+      const copy = vi.fn(async () => { throw failure })
+      const { calls, provider } = directory({ copy, stat: async () => ({ type: 'file', size: 0, mtime: new Date(0) }) })
       ctx.std.fs.mount('mem:', provider)
-      expect(
-        await ctx.std.fs
-          .copy('mem://vol/dir/a', 'mem://vol/dir/b', { atomic: true })
-          .catch((error) => error),
-      ).to.equal(failure)
+      expect(await ctx.std.fs.copy('mem://vol/dir/a', 'mem://vol/dir/b', { atomic: true }).catch(error => error)).to.equal(failure)
       expect(copy).toHaveBeenCalledOnce()
       expect(calls).to.deep.equal([])
     })
@@ -1544,17 +1149,11 @@ describe('Fs', () => {
       const write = provider.write!
       provider.write = async (url, body, options) => {
         // the first creation of each of the two attempts finds its name occupied
-        if (options.exclusive && ++creations % 2) {
-          throw new FsError('AlreadyExists', url, 'occupied')
-        }
+        if (options.exclusive && ++creations % 2) throw new FsError('AlreadyExists', url, 'occupied')
         return write(url, body, options)
       }
       ctx.std.fs.mount('mem:', provider)
-      expect(
-        await code(
-          ctx.std.fs.file('mem://vol/dir/a').write(new Blob(['data']).stream(), { atomic: true }),
-        ),
-      ).to.equal('AlreadyExists')
+      expect(await code(ctx.std.fs.file('mem://vol/dir/a').write(new Blob(['data']).stream(), { atomic: true }))).to.equal('AlreadyExists')
       expect(creations).to.equal(3)
     })
 
@@ -1579,12 +1178,7 @@ describe('Fs', () => {
       try {
         // a blob of two parts, which a stream reads as two chunks
         const data = new Blob([new Uint8Array(4), new Uint8Array(4)])
-        expect(
-          await ctx.std.fs
-            .file('mem://vol/dir/a')
-            .write(data)
-            .catch((error) => error),
-        ).to.equal(failure)
+        expect(await ctx.std.fs.file('mem://vol/dir/a').write(data).catch(error => error)).to.equal(failure)
         expect((await streams.at(-1)!.getReader().read()).done).to.equal(true)
       } finally {
         vi.restoreAllMocks()
@@ -1596,9 +1190,7 @@ describe('Fs', () => {
       const { files, provider } = directory()
       ctx.std.fs.mount('mem:', provider)
       class Other extends Blob {
-        stream() {
-          return new Blob(['other']).stream()
-        }
+        stream() { return new Blob(['other']).stream() }
       }
       await ctx.std.fs.file('mem://vol/dir/a').write(new Other(['fixed']), { atomic: true })
       expect([...files.values()]).to.deep.equal(['fixed'])
@@ -1629,7 +1221,7 @@ describe('Fs', () => {
       files.set(dest.url.href, 'old')
       const pull = vi.fn()
       const body = new ReadableStream<Uint8Array>({ pull }, { highWaterMark: 0 })
-      const error = await dest.write(body, { atomic: true }).catch((error) => error)
+      const error = await dest.write(body, { atomic: true }).catch(error => error)
       expect(collisions).to.have.length(2)
       expect(error).to.equal(collisions[1])
       expect([...files.values()]).to.deep.equal(['old', 'occupied', 'occupied'])
@@ -1641,12 +1233,7 @@ describe('Fs', () => {
       const failure = new FsError('PermissionDenied', new URL('mem://vol/dir/a.txt'), 'denied')
       const { files, provider } = directory({}, [failure])
       ctx.std.fs.mount('mem:', provider)
-      expect(
-        await ctx.std.fs
-          .file('mem://vol/dir/a.txt')
-          .write('foo', { atomic: true })
-          .catch((error) => error),
-      ).to.equal(failure)
+      expect(await ctx.std.fs.file('mem://vol/dir/a.txt').write('foo', { atomic: true }).catch(error => error)).to.equal(failure)
       expect([...files]).to.deep.equal([])
     })
 
@@ -1662,9 +1249,7 @@ describe('Fs', () => {
       provider.remove = vi.fn(provider.remove!).mockRejectedValueOnce(failure)
       ctx.std.fs.mount('mem:', provider)
       const body = new Blob(['data']).stream()
-      await expect(
-        ctx.std.fs.file('mem://vol/dir/a.txt').write(body, { atomic: true }),
-      ).rejects.toBe(failure)
+      await expect(ctx.std.fs.file('mem://vol/dir/a.txt').write(body, { atomic: true })).rejects.toBe(failure)
       expect(files.size).to.equal(0)
     })
 
@@ -1685,9 +1270,7 @@ describe('Fs', () => {
       })
       ctx.std.fs.mount('mem:', provider)
       const body = new Blob(['data']).stream()
-      await expect(
-        ctx.std.fs.file('mem://vol/dir/a.txt').write(body, { atomic: true }),
-      ).rejects.toBe(failure)
+      await expect(ctx.std.fs.file('mem://vol/dir/a.txt').write(body, { atomic: true })).rejects.toBe(failure)
       expect([...files.values()]).to.deep.equal(['replacement'])
     })
 
@@ -1699,9 +1282,7 @@ describe('Fs', () => {
       ctx.std.fs.mount('mem:', provider)
       await ctx.std.fs.file('mem://vol/dir/a.txt').write('foo', { atomic: true })
       await ctx.std.fs.file('mem://vol/dir/a.txt').write('foo', { atomic: true, mode: 0o644 })
-      const writes = calls
-        .filter(([name]) => name === 'write')
-        .map((call) => (call[2] as WriteOptions).mode)
+      const writes = calls.filter(([name]) => name === 'write').map(call => (call[2] as WriteOptions).mode)
       expect(writes).to.deep.equal([0o600, 0o644])
     })
 
@@ -1710,28 +1291,17 @@ describe('Fs', () => {
       const denied = new FsError('PermissionDenied', new URL('mem://vol/dir/a.txt'), 'denied')
       const { calls, provider } = directory({
         stat: async () => ({ type: 'file', size: 0, mtime: new Date(0) }),
-        access: async () => {
-          throw denied
-        },
+        access: async () => { throw denied },
       })
       ctx.std.fs.mount('mem:', provider)
-      expect(
-        await ctx.std.fs
-          .file('mem://vol/dir/a.txt')
-          .write('foo', { atomic: true })
-          .catch((error) => error),
-      ).to.equal(denied)
+      expect(await ctx.std.fs.file('mem://vol/dir/a.txt').write('foo', { atomic: true }).catch(error => error)).to.equal(denied)
       expect(calls).to.deep.equal([])
     })
 
     it('fails with `NotSupported` before any call without the capability `exclusive`', async () => {
       const ctx = await setup()
       const stat = vi.fn(async () => ({ type: 'file' as const, size: 0, mtime: new Date(0) }))
-      const { calls, provider } = directory({
-        capabilities: { exclusive: false },
-        stat,
-        copy: vi.fn(),
-      })
+      const { calls, provider } = directory({ capabilities: { exclusive: false }, stat, copy: vi.fn() })
       ctx.std.fs.mount('mem:', provider)
       for (const pending of [
         ctx.std.fs.file('mem://vol/dir/a').write('data', { exclusive: true }),
@@ -1746,22 +1316,17 @@ describe('Fs', () => {
       expect(stat).toHaveBeenCalledOnce()
     })
 
-    it.each(['rename', 'remove'] as const)(
-      'fails with `NotSupported` without `%s()` before any change, and cancels the body',
-      async (name) => {
-        const ctx = await setup()
-        const cancel = vi.fn()
-        const { calls, provider } = directory()
-        delete provider[name]
-        ctx.std.fs.mount('mem:', provider)
-        const body = new ReadableStream({ cancel })
-        expect(
-          await code(ctx.std.fs.file('mem://vol/dir/a.txt').write(body, { atomic: true })),
-        ).to.equal('NotSupported')
-        expect(calls).to.deep.equal([])
-        expect(cancel).toHaveBeenCalled()
-      },
-    )
+    it.each(['rename', 'remove'] as const)('fails with `NotSupported` without `%s()` before any change, and cancels the body', async (name) => {
+      const ctx = await setup()
+      const cancel = vi.fn()
+      const { calls, provider } = directory()
+      delete provider[name]
+      ctx.std.fs.mount('mem:', provider)
+      const body = new ReadableStream({ cancel })
+      expect(await code(ctx.std.fs.file('mem://vol/dir/a.txt').write(body, { atomic: true }))).to.equal('NotSupported')
+      expect(calls).to.deep.equal([])
+      expect(cancel).toHaveBeenCalled()
+    })
 
     // a provider of the directory `mem://vol/dir/` whose links are the given entries
     function links(entries: Record<string, string>, overrides?: Partial<FsProvider>) {
@@ -1769,12 +1334,10 @@ describe('Fs', () => {
       const result = directory({
         async stat(url) {
           lookups.push(url.href)
-          if (entries[url.href] !== undefined) {
-            return { type: 'symlink', size: 0, mtime: new Date(0) }
-          }
+          if (entries[url.href] !== undefined) return { type: 'symlink', size: 0, mtime: new Date(0) }
           throw new FsError('NotFound', url, 'missing')
         },
-        readlink: async (url) => ({ target: entries[url.href] }),
+        readlink: async url => ({ target: entries[url.href] }),
         ...overrides,
       })
       return { ...result, lookups }
@@ -1792,39 +1355,26 @@ describe('Fs', () => {
       expect([...files]).to.deep.equal([['mem://vol/dir/a.txt', 'foo']])
     })
 
-    it.each([false, true])(
-      'fails with `NotSupported` before any query to stage a location without a hierarchical path (realpath: %s)',
-      async (resolve) => {
-        const ctx = await setup()
-        const stat = vi.fn(async (url: URL): Promise<never> => {
-          throw new FsError('PermissionDenied', url, 'denied')
-        })
-        const realpath = resolve ? async () => ({ url: new URL('mem:record') }) : undefined
-        ctx.std.fs.mount('mem:', { ...directory().provider, stat, realpath })
-        const url = resolve ? 'mem://vol/dir/a' : 'mem:record'
-        expect(await code(ctx.std.fs.file(url).write('foo', { atomic: true }))).to.equal(
-          'NotSupported',
-        )
-        expect(stat).not.toHaveBeenCalled()
-      },
-    )
+    it.each([false, true])('fails with `NotSupported` before any query to stage a location without a hierarchical path (realpath: %s)', async (resolve) => {
+      const ctx = await setup()
+      const stat = vi.fn(async (url: URL): Promise<never> => { throw new FsError('PermissionDenied', url, 'denied') })
+      const realpath = resolve ? async () => ({ url: new URL('mem:record') }) : undefined
+      ctx.std.fs.mount('mem:', { ...directory().provider, stat, realpath })
+      const url = resolve ? 'mem://vol/dir/a' : 'mem:record'
+      expect(await code(ctx.std.fs.file(url).write('foo', { atomic: true }))).to.equal('NotSupported')
+      expect(stat).not.toHaveBeenCalled()
+    })
 
-    it.each(['stat, readlink', 'stat', 'none'])(
-      'writes through a link resolved by `realpath()` (other operations: %s)',
-      async (operations) => {
-        const ctx = await setup()
-        const realpath = vi.fn(async (url: URL) => ({ url: new URL('../other/c.txt', url) }))
-        const { files, provider } = links(
-          { 'mem://vol/dir/a.txt': '../x/../other/c.txt' },
-          { realpath },
-        )
-        if (!operations.includes('readlink')) delete provider.readlink
-        if (!operations.includes('stat')) delete provider.stat
-        ctx.std.fs.mount('mem:', provider)
-        await ctx.std.fs.file('mem://vol/dir/a.txt').write('foo', { atomic: true })
-        expect([...files]).to.deep.equal([['mem://vol/other/c.txt', 'foo']])
-      },
-    )
+    it.each(['stat, readlink', 'stat', 'none'])('writes through a link resolved by `realpath()` (other operations: %s)', async (operations) => {
+      const ctx = await setup()
+      const realpath = vi.fn(async (url: URL) => ({ url: new URL('../other/c.txt', url) }))
+      const { files, provider } = links({ 'mem://vol/dir/a.txt': '../x/../other/c.txt' }, { realpath })
+      if (!operations.includes('readlink')) delete provider.readlink
+      if (!operations.includes('stat')) delete provider.stat
+      ctx.std.fs.mount('mem:', provider)
+      await ctx.std.fs.file('mem://vol/dir/a.txt').write('foo', { atomic: true })
+      expect([...files]).to.deep.equal([['mem://vol/other/c.txt', 'foo']])
+    })
 
     it('queries only the last component of the only mount at the empty prefix', async () => {
       const ctx = await setup()
@@ -1837,25 +1387,14 @@ describe('Fs', () => {
 
     it('names a location resolved by `realpath()` through the prefix of a mount at a path', async () => {
       const ctx = await setup()
-      const targets: Record<string, string> = {
-        'mem://vol/app/link': 'mem://real/app/target',
-        'mem://vol/app/root': 'mem://real/app',
-      }
+      const targets: Record<string, string> = { 'mem://vol/app/link': 'mem://real/app/target', 'mem://vol/app/root': 'mem://real/app' }
       const { files, provider } = links(targets, {
-        async realpath(url) {
-          return {
-            url: new URL(
-              targets[url.href] ?? url.href.replace('mem://vol/app/', 'mem://real/app/'),
-            ),
-          }
-        },
+        async realpath(url) { return { url: new URL(targets[url.href] ?? url.href.replace('mem://vol/app/', 'mem://real/app/')) } },
       })
       ctx.std.fs.mount('mem://vol/app/', provider)
       await ctx.std.fs.file('mem://vol/app/link').write('data', { atomic: true })
       expect([...files]).to.deep.equal([['mem://vol/app/target', 'data']])
-      expect(
-        await code(ctx.std.fs.file('mem://vol/app/root').write('data', { exclusive: true })),
-      ).to.equal('IsADirectory')
+      expect(await code(ctx.std.fs.file('mem://vol/app/root').write('data', { exclusive: true }))).to.equal('IsADirectory')
     })
 
     it.each([
@@ -1863,39 +1402,30 @@ describe('Fs', () => {
       [['mem://one/', 'mem://two/'], 'mem://one/alias/file', 'mem://two/file'],
       [['view:', 'store:'], 'view://vol/alias/file', 'store://vol/file'],
       [['view:'], 'view://vol/alias/file', 'store://vol/file'],
-    ])(
-      'fails with `CrossesDevices` where `realpath()` leads out of the mount (%j)',
-      async ([prefix, ...others], url, real) => {
-        const ctx = await setup()
-        const { files, provider } = links(
-          { [url]: 'link' },
-          {
-            async realpath(location) {
-              // the root of a host is not a path of a directory on every storage
-              if (location.pathname === '/') {
-                throw new FsError('InvalidPath', location, 'not a directory')
-              }
-              return { url: new URL(real) }
-            },
-          },
-        )
-        const other = directory({ capabilities: { atomic: true } })
-        ctx.std.fs.mount(prefix, provider)
-        for (const key of others) ctx.std.fs.mount(key, other.provider)
-        for (const options of [{ atomic: true }, { exclusive: true }]) {
-          expect(await code(ctx.std.fs.file(url).write('data', options))).to.equal('CrossesDevices')
-        }
-        expect(files.size + other.files.size).to.equal(0)
-      },
-    )
+    ])('fails with `CrossesDevices` where `realpath()` leads out of the mount (%j)', async ([prefix, ...others], url, real) => {
+      const ctx = await setup()
+      const { files, provider } = links({ [url]: 'link' }, {
+        async realpath(location) {
+          // the root of a host is not a path of a directory on every storage
+          if (location.pathname === '/') throw new FsError('InvalidPath', location, 'not a directory')
+          return { url: new URL(real) }
+        },
+      })
+      const other = directory({ capabilities: { atomic: true } })
+      ctx.std.fs.mount(prefix, provider)
+      for (const key of others) ctx.std.fs.mount(key, other.provider)
+      for (const options of [{ atomic: true }, { exclusive: true }]) {
+        expect(await code(ctx.std.fs.file(url).write('data', options))).to.equal('CrossesDevices')
+      }
+      expect(files.size + other.files.size).to.equal(0)
+    })
 
     it('reports the destination of an atomic write named like a temporary file, and not its temporary file', async () => {
       const ctx = await setup()
       const { provider } = directory()
       const url = new URL('mem://vol/dir/.notes.0123456789ab.tmp')
       ctx.std.fs.mount('mem:', {
-        ...provider,
-        ...fakeProvider(),
+        ...provider, ...fakeProvider(),
         async write(dest, body, options) {
           const result = await provider.write!(dest, body, options)
           watcher.emit('change', dest)
@@ -1908,9 +1438,7 @@ describe('Fs', () => {
       })
       const watcher = ctx.std.fs.watch('mem://vol/dir')
       const seen: string[] = []
-      watcher.on('change', (dest) => {
-        seen.push(dest.href)
-      })
+      watcher.on('change', dest => { seen.push(dest.href) })
       await ctx.std.fs.file(url).write('content', { atomic: true })
       expect(seen).to.deep.equal([url.href])
     })
@@ -1920,16 +1448,13 @@ describe('Fs', () => {
       const written: string[] = []
       ctx.std.fs.mount('doc:', {
         capabilities: { atomic: true, exclusive: true },
-        realpath: async (url) => ({ url }),
+        realpath: async url => ({ url }),
         async stat(url) {
           if (url.href === 'doc:source') return { type: 'file', size: 6, mtime: new Date(0) }
           throw new FsError('NotFound', url, 'missing')
         },
         read: async () => ({ stream: new Blob(['source']).stream() }),
-        async write(url, body) {
-          written.push(url.href + ' ' + (await new Response(body).text()))
-          return {}
-        },
+        async write(url, body) { written.push(url.href + ' ' + await new Response(body).text()); return {} },
       })
       await ctx.std.fs.file('doc:entry/').write('data', { atomic: true, exclusive: true })
       await ctx.std.fs.copy('doc:source', 'doc:copy/', { atomic: true, exclusive: true })
@@ -1938,11 +1463,7 @@ describe('Fs', () => {
 
     it('reports an unsupported write while the other branch of a tee is still open', async () => {
       const ctx = await setup()
-      ctx.std.fs.mount('mem:', {
-        async write() {
-          return {}
-        },
-      })
+      ctx.std.fs.mount('mem:', { async write() { return {} } })
       const [body, sibling] = new ReadableStream<Uint8Array>().tee()
       const pending = code(ctx.std.fs.file('mem://vol/a').write(body, { atomic: true }))
       try {
@@ -1967,40 +1488,31 @@ describe('Fs', () => {
       return { options, provider }
     }
 
-    it.each(['unsigned', 'signed'] as const)(
-      'forwards supported bounds without stat (%s)',
-      async (range) => {
-        const ctx = await setup()
-        const { options, provider } = single({ range })
-        const stat = vi.fn(async () => ({ type: 'file' as const, size: 10, mtime: new Date(0) }))
-        ctx.std.fs.mount('mem:', { ...provider, stat })
-        const file = ctx.std.fs.file('mem://a.txt')
-        const start = range === 'signed' ? -3 : 3
-        await file.text()
-        await file.slice(start, 8).text()
-        expect(options).to.deep.equal([{}, { start, end: 8 }])
-        expect(stat).not.toHaveBeenCalled()
-      },
-    )
+    it.each(['unsigned', 'signed'] as const)('forwards supported bounds without stat (%s)', async (range) => {
+      const ctx = await setup()
+      const { options, provider } = single({ range })
+      const stat = vi.fn(async () => ({ type: 'file' as const, size: 10, mtime: new Date(0) }))
+      ctx.std.fs.mount('mem:', { ...provider, stat })
+      const file = ctx.std.fs.file('mem://a.txt')
+      const start = range === 'signed' ? -3 : 3
+      await file.text()
+      await file.slice(start, 8).text()
+      expect(options).to.deep.equal([{}, { start, end: 8 }])
+      expect(stat).not.toHaveBeenCalled()
+    })
 
-    it.each(['unsigned', 'signed'] as const)(
-      'resolves a slice chain to one range using the file size (%s)',
-      async (range) => {
-        const ctx = await setup()
-        const { options, provider } = single({ range })
-        ctx.std.fs.mount('mem:', {
-          ...provider,
-          stat: async () => ({ type: 'file', size: 10, mtime: new Date(0) }),
-        })
-        const file = ctx.std.fs.file('mem://a.txt')
-        expect(await file.slice(1).slice(-1).text()).to.equal('9')
-        expect(await file.slice(7, 20).slice(-2, -1).text()).to.equal('8')
-        expect(options).to.deep.equal([
-          { start: 9, end: 10 },
-          { start: 8, end: 9 },
-        ])
-      },
-    )
+    it.each(['unsigned', 'signed'] as const)('resolves a slice chain to one range using the file size (%s)', async (range) => {
+      const ctx = await setup()
+      const { options, provider } = single({ range })
+      ctx.std.fs.mount('mem:', {
+        ...provider,
+        stat: async () => ({ type: 'file', size: 10, mtime: new Date(0) }),
+      })
+      const file = ctx.std.fs.file('mem://a.txt')
+      expect(await file.slice(1).slice(-1).text()).to.equal('9')
+      expect(await file.slice(7, 20).slice(-2, -1).text()).to.equal('8')
+      expect(options).to.deep.equal([{ start: 9, end: 10 }, { start: 8, end: 9 }])
+    })
 
     it('resolves a single negative bound for an unsigned provider', async () => {
       const ctx = await setup()
@@ -2037,47 +1549,36 @@ describe('Fs', () => {
     it('reads sequentially without querying metadata when the provider declares no range capability', async () => {
       const ctx = await setup()
       const { options, provider } = single({})
-      const stat = vi.fn(async () => {
-        throw new Error('unexpected stat')
-      })
+      const stat = vi.fn(async () => { throw new Error('unexpected stat') })
       ctx.std.fs.mount('mem:', { ...provider, stat })
       expect(await ctx.std.fs.file('mem://a.txt').slice(-3, 9).text()).to.equal('78')
       expect(options).to.deep.equal([{}])
       expect(stat).not.toHaveBeenCalled()
     })
 
-    it.each(['unsigned', 'signed'] as const)(
-      'uses only supported bounds when stat fails (%s)',
-      async (range) => {
-        const ctx = await setup()
-        const { options, provider } = single({ range })
-        ctx.std.fs.mount('mem:', {
-          ...provider,
-          async stat() {
-            throw new Error('metadata unavailable')
-          },
-        })
-        const file = ctx.std.fs.file('mem://a.txt')
-        expect(await file.slice(-3).slice(1, 2).text()).to.equal('8')
-        expect(await file.slice(1).slice(-1).text()).to.equal('9')
-        expect(options).to.deep.equal([range === 'signed' ? { start: -3 } : {}, { start: 1 }])
-      },
-    )
+    it.each(['unsigned', 'signed'] as const)('uses only supported bounds when stat fails (%s)', async (range) => {
+      const ctx = await setup()
+      const { options, provider } = single({ range })
+      ctx.std.fs.mount('mem:', {
+        ...provider,
+        async stat() { throw new Error('metadata unavailable') },
+      })
+      const file = ctx.std.fs.file('mem://a.txt')
+      expect(await file.slice(-3).slice(1, 2).text()).to.equal('8')
+      expect(await file.slice(1).slice(-1).text()).to.equal('9')
+      expect(options).to.deep.equal([range === 'signed' ? { start: -3 } : {}, { start: 1 }])
+    })
 
     it('propagates a read error after an unsuccessful stat', async () => {
       const ctx = await setup()
       const failure = new Error('open failed')
       ctx.std.fs.mount('mem:', {
         capabilities: { range: 'unsigned' },
-        async stat() {
-          throw new Error('metadata unavailable')
-        },
-        read: async () => ({
-          stream: new ReadableStream({ start: (controller) => controller.error(failure) }),
-        }),
+        async stat() { throw new Error('metadata unavailable') },
+        read: async () => ({ stream: new ReadableStream({ start: controller => controller.error(failure) }) }),
       })
       const reader = ctx.std.fs.file('mem://a.txt').slice(1).slice(-1).stream().getReader()
-      expect(await reader.read().catch((error) => error)).to.equal(failure)
+      expect(await reader.read().catch(error => error)).to.equal(failure)
     })
 
     it('leaves the source unopened when cancelled during stat', async () => {
@@ -2096,7 +1597,7 @@ describe('Fs', () => {
       await reader.cancel()
       pending.resolve()
       await reading
-      await new Promise((resolve) => setImmediate(resolve))
+      await new Promise(resolve => setImmediate(resolve))
       expect(options).to.deep.equal([])
     })
   })
@@ -2104,9 +1605,7 @@ describe('Fs', () => {
   describe('range', () => {
     it('cuts a range with a negative bound from the whole content without `stat`', async () => {
       const ctx = await setup()
-      ctx.std.fs.mount('mem:', {
-        read: async () => ({ stream: new Blob(['0123456789']).stream() }),
-      })
+      ctx.std.fs.mount('mem:', { read: async () => ({ stream: new Blob(['0123456789']).stream() }) })
       const file = ctx.std.fs.file('mem://a.txt')
       expect(await file.slice(-3).text()).to.equal('789')
       expect(await file.slice(2, -2).slice(-3, -1).text()).to.equal('56')
@@ -2117,23 +1616,18 @@ describe('Fs', () => {
       const ctx = await setup()
       let content = ''
       ctx.std.fs.mount('mem:', {
-        read: async () => ({
-          stream: new ReadableStream({
-            start(controller) {
-              const bytes = new TextEncoder().encode(content)
-              for (let i = 0; i < bytes.length; i += 3) controller.enqueue(bytes.subarray(i, i + 3))
-              controller.close()
-            },
-          }),
-        }),
+        read: async () => ({ stream: new ReadableStream({
+          start(controller) {
+            const bytes = new TextEncoder().encode(content)
+            for (let i = 0; i < bytes.length; i += 3) controller.enqueue(bytes.subarray(i, i + 3))
+            controller.close()
+          },
+        }) }),
       })
       const file = ctx.std.fs.file('mem://a.txt')
       for (const input of ['a', 'abcd', 'abcde', 'abcdef', 'abcdefgh']) {
         content = input
-        for (const [start, end] of [
-          [-4, 2],
-          [-2, 5],
-        ]) {
+        for (const [start, end] of [[-4, 2], [-2, 5]]) {
           const bytes = await file.slice(start, end).arrayBuffer()
           expect(new TextDecoder().decode(bytes)).to.equal(content.slice(start, end))
         }
@@ -2144,40 +1638,30 @@ describe('Fs', () => {
       [1, 3, '12'],
       [-2, undefined, '45'],
       [0, 0, ''],
-    ] as const)(
-      'releases the provider stream after reading slice(%s, %s)',
-      async (start, end, expected) => {
-        const ctx = await setup()
-        const source = new Blob(['012345']).stream()
-        ctx.std.fs.mount('mem:', { read: async () => ({ stream: source }) })
-        const file = ctx.std.fs.file('mem://a.txt')
+    ] as const)('releases the provider stream after reading slice(%s, %s)', async (start, end, expected) => {
+      const ctx = await setup()
+      const source = new Blob(['012345']).stream()
+      ctx.std.fs.mount('mem:', { read: async () => ({ stream: source }) })
+      const file = ctx.std.fs.file('mem://a.txt')
 
-        expect(await file.slice(start, end).text()).to.equal(expected)
-        expect(source.locked).to.equal(false)
-      },
-    )
+      expect(await file.slice(start, end).text()).to.equal(expected)
+      expect(source.locked).to.equal(false)
+    })
 
     it('stops reading the source at the end of a range', async () => {
       const ctx = await setup()
       let pulls = 0
       const cancel = vi.fn()
       ctx.std.fs.mount('mem:', {
-        read: async () => ({
-          stream: new ReadableStream(
-            {
-              cancel,
-              pull(controller) {
-                pulls++
-                controller.enqueue(new Uint8Array(4).fill(pulls))
-              },
-            },
-            { highWaterMark: 0 },
-          ),
-        }),
+        read: async () => ({ stream: new ReadableStream({
+          cancel,
+          pull(controller) {
+            pulls++
+            controller.enqueue(new Uint8Array(4).fill(pulls))
+          },
+        }, { highWaterMark: 0 }) }),
       })
-      expect(await ctx.std.fs.file('mem://a.bin').slice(2, 6).bytes()).to.deep.equal(
-        new Uint8Array([1, 1, 2, 2]),
-      )
+      expect(await ctx.std.fs.file('mem://a.bin').slice(2, 6).bytes()).to.deep.equal(new Uint8Array([1, 1, 2, 2]))
       expect(pulls).to.equal(2)
       expect(cancel).toHaveBeenCalledOnce()
     })
@@ -2211,16 +1695,9 @@ describe('Fs', () => {
       const content = new Uint8Array(1 << 20).fill(1)
       ctx.std.fs.mount('mem:', {
         capabilities: { range: 'signed' },
-        read: async (url, { start, end }) => ({
-          stream: new Blob([content.subarray(start, end)]).stream(),
-        }),
+        read: async (url, { start, end }) => ({ stream: new Blob([content.subarray(start, end)]).stream() }),
       })
-      const reader = ctx.std.fs
-        .file('mem://a.bin')
-        .slice(0, 1 << 20)
-        .slice(-1)
-        .stream()
-        .getReader()
+      const reader = ctx.std.fs.file('mem://a.bin').slice(0, 1 << 20).slice(-1).stream().getReader()
       const { value } = await reader.read()
       expect(value).to.deep.equal(new Uint8Array([1]))
       expect(value!.buffer.byteLength).to.equal(1)
@@ -2230,12 +1707,10 @@ describe('Fs', () => {
       const ctx = await setup()
       ctx.std.fs.mount('mem:', {
         capabilities: { range: 'signed' },
-        read: async (url) => ({
-          stream: new ReadableStream({
-            start: (controller) => controller.enqueue(new TextEncoder().encode('a')),
-            pull: (controller) => controller.error(new FsError('Unknown', url, 'Unknown')),
-          }),
-        }),
+        read: async url => ({ stream: new ReadableStream({
+          start: controller => controller.enqueue(new TextEncoder().encode('a')),
+          pull: controller => controller.error(new FsError('Unknown', url, 'Unknown')),
+        }) }),
       })
       expect(await ctx.std.fs.file('mem://a.txt').slice(-1000).slice(0, 1).text()).to.equal('a')
     })
@@ -2245,18 +1720,13 @@ describe('Fs', () => {
       ctx.std.fs.mount('mem:', {
         async read() {
           const chunks = ['ab', 'cde']
-          return {
-            stream: new ReadableStream(
-              {
-                pull(controller) {
-                  const chunk = chunks.shift()
-                  if (chunk === undefined) throw new Error('read past the required bytes')
-                  controller.enqueue(new TextEncoder().encode(chunk))
-                },
-              },
-              { highWaterMark: 0 },
-            ),
-          }
+          return { stream: new ReadableStream({
+            pull(controller) {
+              const chunk = chunks.shift()
+              if (chunk === undefined) throw new Error('read past the required bytes')
+              controller.enqueue(new TextEncoder().encode(chunk))
+            },
+          }, { highWaterMark: 0 }) }
         },
       })
       const file = ctx.std.fs.file('mem://a.txt')
@@ -2266,16 +1736,12 @@ describe('Fs', () => {
     it('preserves pending bytes when a consumer transfers an emitted chunk', async () => {
       const ctx = await setup()
       ctx.std.fs.mount('mem:', {
-        read: async () => ({
-          stream: new ReadableStream({
-            start(controller) {
-              for (const chunk of ['abc', 'de', 'fgh']) {
-                controller.enqueue(new TextEncoder().encode(chunk))
-              }
-              controller.close()
-            },
-          }),
-        }),
+        read: async () => ({ stream: new ReadableStream({
+          start(controller) {
+            for (const chunk of ['abc', 'de', 'fgh']) controller.enqueue(new TextEncoder().encode(chunk))
+            controller.close()
+          },
+        }) }),
       })
       const reader = ctx.std.fs.file('mem://a.txt').slice(0, -3).stream().getReader()
       let text = ''
@@ -2291,24 +1757,13 @@ describe('Fs', () => {
     it('ends a range once it is known to be empty, after the first read', async () => {
       const ctx = await setup()
       ctx.std.fs.mount('mem:', {
-        read: async (url) => ({
-          stream: new ReadableStream({
-            start: (controller) => controller.enqueue(new Uint8Array(5)),
-            pull: (controller) => controller.error(new FsError('Unknown', url, 'Unknown')),
-          }),
-        }),
+        read: async url => ({ stream: new ReadableStream({
+          start: controller => controller.enqueue(new Uint8Array(5)),
+          pull: controller => controller.error(new FsError('Unknown', url, 'Unknown')),
+        }) }),
       })
-      for (const [start, end] of [
-        [4, 4],
-        [6, 2],
-        [-2, -2],
-        [-1, 0],
-        [-2, 3],
-      ]) {
-        expect(
-          await ctx.std.fs.file('mem://a.txt').slice(start, end).text(),
-          `slice(${start}, ${end})`,
-        ).to.equal('')
+      for (const [start, end] of [[4, 4], [6, 2], [-2, -2], [-1, 0], [-2, 3]]) {
+        expect(await ctx.std.fs.file('mem://a.txt').slice(start, end).text(), `slice(${start}, ${end})`).to.equal('')
       }
       expect(await ctx.std.fs.file('mem://a.txt').slice(1).slice(-2, -2).text()).to.equal('')
     })
@@ -2317,22 +1772,17 @@ describe('Fs', () => {
       const ctx = await setup()
       const cancel = vi.fn()
       ctx.std.fs.mount('mem:', {
-        read: async () => ({
-          stream: new ReadableStream(
-            {
-              async pull(controller) {
-                await new Promise((resolve) => setTimeout(resolve, 1))
-                controller.enqueue(new Uint8Array(4))
-              },
-              cancel,
-            },
-            { highWaterMark: 0 },
-          ),
-        }),
+        read: async () => ({ stream: new ReadableStream({
+          async pull(controller) {
+            await new Promise(resolve => setTimeout(resolve, 1))
+            controller.enqueue(new Uint8Array(4))
+          },
+          cancel,
+        }, { highWaterMark: 0 }) }),
       })
       const reader = ctx.std.fs.file('mem://a.bin').slice(-4).stream().getReader()
       const reading = reader.read()
-      await new Promise((resolve) => setTimeout(resolve, 10))
+      await new Promise(resolve => setTimeout(resolve, 10))
       await reader.cancel('reason')
       await reading
       expect(cancel).toHaveBeenCalledWith('reason')
@@ -2342,13 +1792,10 @@ describe('Fs', () => {
       const ctx = await setup()
       const error = new Error('cancel failed')
       const cancel = vi.fn(() => Promise.reject(error))
-      const source = new ReadableStream<Uint8Array>(
-        {
-          pull: (controller) => controller.enqueue(new Uint8Array([1, 2])),
-          cancel,
-        },
-        { highWaterMark: 0 },
-      )
+      const source = new ReadableStream<Uint8Array>({
+        pull: controller => controller.enqueue(new Uint8Array([1, 2])),
+        cancel,
+      }, { highWaterMark: 0 })
       ctx.std.fs.mount('mem:', { read: async () => ({ stream: source }) })
       const reader = ctx.std.fs.file('mem://a.txt').slice(1).stream().getReader()
       await reader.read()
@@ -2362,12 +1809,9 @@ describe('Fs', () => {
     it('reports a failure of the first read of an empty range', async () => {
       const ctx = await setup()
       const error = new FsError('NotFound', new URL('mem://a.txt'), 'NotFound')
-      const source = new ReadableStream<Uint8Array>(
-        {
-          pull: (controller) => controller.error(error),
-        },
-        { highWaterMark: 0 },
-      )
+      const source = new ReadableStream<Uint8Array>({
+        pull: controller => controller.error(error),
+      }, { highWaterMark: 0 })
       ctx.std.fs.mount('mem:', { read: async () => ({ stream: source }) })
       await expect(ctx.std.fs.file('mem://a.txt').slice(0, 0).text()).rejects.toBe(error)
       expect(source.locked).to.equal(false)
@@ -2383,20 +1827,12 @@ describe('Fs', () => {
 
     it('converts the bounds as `[Clamp] long long`', async () => {
       const ctx = await setup()
-      ctx.std.fs.mount('mem:', {
-        read: async () => ({ stream: new Blob(['0123456789']).stream() }),
-      })
+      ctx.std.fs.mount('mem:', { read: async () => ({ stream: new Blob(['0123456789']).stream() }) })
       const file = ctx.std.fs.file('mem://a.txt')
       const ranges: [number, number?, string?][] = [
-        [0, Infinity, '0123456789'],
-        [Infinity, undefined, ''],
-        [-Infinity, undefined, '0123456789'],
-        [NaN, 3, '012'],
-        [1.5, undefined, '23456789'],
-        [2.5, undefined, '23456789'],
-        [-1.5, undefined, '89'],
-        [0.5, 3.5, '0123'],
-        [-0.5, undefined, '0123456789'],
+        [0, Infinity, '0123456789'], [Infinity, undefined, ''], [-Infinity, undefined, '0123456789'],
+        [NaN, 3, '012'], [1.5, undefined, '23456789'], [2.5, undefined, '23456789'],
+        [-1.5, undefined, '89'], [0.5, 3.5, '0123'], [-0.5, undefined, '0123456789'],
       ]
       for (const [start, end, expected] of ranges) {
         expect(await file.slice(start, end).text(), `slice(${start}, ${end})`).to.equal(expected)
@@ -2432,10 +1868,7 @@ describe('Fs', () => {
 
     it('forwards the version to a provider with `conditional.read`, without `stat()`', async () => {
       const ctx = await setup()
-      const { calls, provider } = versioned({
-        range: 'signed',
-        conditional: { stat: true, read: true },
-      })
+      const { calls, provider } = versioned({ range: 'signed', conditional: { stat: true, read: true } })
       ctx.std.fs.mount('mem:', provider)
       const file = ctx.std.fs.file('mem://a.txt')
       expect(await file.slice(2, 8).text({ ifMatch: 'v1' })).to.equal('234567')
@@ -2452,30 +1885,21 @@ describe('Fs', () => {
       ctx.std.fs.mount('mem:', provider)
       const file = ctx.std.fs.file('mem://a.txt')
       expect(await file.slice(2, 8).text({ ifMatch: 'v1' })).to.equal('234567')
-      expect(calls).to.deep.equal([
-        ['stat', { follow: true }],
-        ['read', { start: 2, end: 8 }],
-      ])
+      expect(calls).to.deep.equal([['stat', { follow: true }], ['read', { start: 2, end: 8 }]])
       calls.length = 0
       expect(await code(file.slice(2, 8).text({ ifMatch: 'v2' }))).to.equal('VersionMismatch')
       expect(calls).to.deep.equal([['stat', { follow: true }]])
     })
 
     it('throws `NotSupported` before any I/O without a way to check the version, also for an empty range', async () => {
-      const cases: FsProvider.Capabilities[] = [
-        {},
-        { range: 'signed' },
-        { conditional: { write: true } },
-      ]
+      const cases: FsProvider.Capabilities[] = [{}, { range: 'signed' }, { conditional: { write: true } }]
       for (const capabilities of cases) {
         const ctx = await setup()
         const { calls, provider } = versioned(capabilities)
         ctx.std.fs.mount('mem:', provider)
         const file = ctx.std.fs.file('mem://a.txt')
         for (const ref of [file, file.slice(0, 0), file.slice(-2)]) {
-          expect(() => ref.stream({ ifMatch: 'v1' }))
-            .to.throw(FsError)
-            .with.property('code', 'NotSupported')
+          expect(() => ref.stream({ ifMatch: 'v1' })).to.throw(FsError).with.property('code', 'NotSupported')
         }
         expect(await file.text()).to.equal('0123456789')
         expect(calls.filter(([name]) => name === 'stat')).to.deep.equal([])
@@ -2488,9 +1912,7 @@ describe('Fs', () => {
       const { calls, provider } = versioned({ conditional: { stat: true } })
       delete provider.stat
       ctx.std.fs.mount('mem:', provider)
-      expect(() => ctx.std.fs.file('mem://a.txt').stream({ ifMatch: 'v1' }))
-        .to.throw(FsError)
-        .with.property('code', 'NotSupported')
+      expect(() => ctx.std.fs.file('mem://a.txt').stream({ ifMatch: 'v1' })).to.throw(FsError).with.property('code', 'NotSupported')
       expect(calls).to.deep.equal([])
     })
 
@@ -2500,9 +1922,7 @@ describe('Fs', () => {
       ctx.std.fs.mount('mem:', provider)
       const file = ctx.std.fs.file('mem://a.txt')
       expect(() => file.stream({ ifMatch: null as any })).to.throw(TypeError)
-      expect(await file.text({ ifMatch: 1 as any }).catch((error) => error)).to.be.instanceOf(
-        TypeError,
-      )
+      expect(await file.text({ ifMatch: 1 as any }).catch(error => error)).to.be.instanceOf(TypeError)
       expect(calls).to.deep.equal([])
     })
 
@@ -2510,9 +1930,7 @@ describe('Fs', () => {
       const ctx = await setup()
       const { calls, provider } = versioned({ conditional: { stat: true } }, { type: 'directory' })
       ctx.std.fs.mount('mem:', provider)
-      expect(await code(ctx.std.fs.file('mem://a.txt').text({ ifMatch: 'v1' }))).to.equal(
-        'VersionMismatch',
-      )
+      expect(await code(ctx.std.fs.file('mem://a.txt').text({ ifMatch: 'v1' }))).to.equal('VersionMismatch')
       expect(calls.map(([name]) => name)).to.deep.equal(['stat'])
     })
 
@@ -2526,34 +1944,23 @@ describe('Fs', () => {
 
     it('propagates a failure of the check of the version without reading', async () => {
       const ctx = await setup()
-      const { calls, provider } = versioned({
-        range: 'unsigned',
-        conditional: { stat: true, read: true },
-      })
+      const { calls, provider } = versioned({ range: 'unsigned', conditional: { stat: true, read: true } })
       provider.stat = async (url) => {
         calls.push(['stat'])
         throw new FsError('PermissionDenied', url, 'denied')
       }
       ctx.std.fs.mount('mem:', provider)
-      expect(await code(ctx.std.fs.file('mem://a.txt').slice(-3).text({ ifMatch: 'v1' }))).to.equal(
-        'PermissionDenied',
-      )
+      expect(await code(ctx.std.fs.file('mem://a.txt').slice(-3).text({ ifMatch: 'v1' }))).to.equal('PermissionDenied')
       expect(calls).to.deep.equal([['stat']])
     })
 
     it('resolves a range by the size of a matching version', async () => {
       const ctx = await setup()
-      const { calls, provider } = versioned({
-        range: 'unsigned',
-        conditional: { stat: true, read: true },
-      })
+      const { calls, provider } = versioned({ range: 'unsigned', conditional: { stat: true, read: true } })
       ctx.std.fs.mount('mem:', provider)
       const file = ctx.std.fs.file('mem://a.txt')
       expect(await file.slice(-3).text({ ifMatch: 'v1' })).to.equal('789')
-      expect(calls).to.deep.equal([
-        ['stat', { follow: true }],
-        ['read', { start: 7, end: 10, ifMatch: 'v1' }],
-      ])
+      expect(calls).to.deep.equal([['stat', { follow: true }], ['read', { start: 7, end: 10, ifMatch: 'v1' }]])
       calls.length = 0
       expect(await code(file.slice(-3).text({ ifMatch: 'v2' }))).to.equal('VersionMismatch')
       expect(calls).to.deep.equal([['stat', { follow: true }]])
@@ -2561,58 +1968,38 @@ describe('Fs', () => {
 
     it('slices the stream of a matching version whose size cannot resolve a range', async () => {
       const ctx = await setup()
-      const { calls, provider } = versioned(
-        { range: 'unsigned', conditional: { stat: true } },
-        { size: NaN },
-      )
+      const { calls, provider } = versioned({ range: 'unsigned', conditional: { stat: true } }, { size: NaN })
       ctx.std.fs.mount('mem:', provider)
       expect(await ctx.std.fs.file('mem://a.txt').slice(-3).text({ ifMatch: 'v1' })).to.equal('789')
-      expect(calls).to.deep.equal([
-        ['stat', { follow: true }],
-        ['read', {}],
-      ])
+      expect(calls).to.deep.equal([['stat', { follow: true }], ['read', {}]])
     })
 
     it('does not query a size that is not checked against the version', async () => {
       const ctx = await setup()
       const { calls, provider } = versioned({ range: 'unsigned', conditional: { read: true } })
       ctx.std.fs.mount('mem:', provider)
-      expect(
-        await ctx.std.fs.file('mem://a.txt').slice(2, 8).slice(-2).text({ ifMatch: 'v1' }),
-      ).to.equal('67')
+      expect(await ctx.std.fs.file('mem://a.txt').slice(2, 8).slice(-2).text({ ifMatch: 'v1' })).to.equal('67')
       expect(calls).to.deep.equal([['read', { start: 2, end: 8, ifMatch: 'v1' }]])
     })
 
     it('reports a rejected read of the provider through the stream', async () => {
       const ctx = await setup()
       const failure = new FsError('NotFound', new URL('mem://a.txt'), 'missing')
-      ctx.std.fs.mount('mem:', {
-        read() {
-          throw failure
-        },
-      })
+      ctx.std.fs.mount('mem:', { read() { throw failure } })
       const stream = ctx.std.fs.file('mem://a.txt').stream()
-      expect(
-        await stream
-          .getReader()
-          .read()
-          .catch((error) => error),
-      ).to.equal(failure)
+      expect(await stream.getReader().read().catch(error => error)).to.equal(failure)
     })
 
     it('closes the stream with the source once its last chunk is read', async () => {
       const ctx = await setup()
       // a source that closes once its chunks are enqueued
-      const source = (chunks: string[]) =>
-        new ReadableStream<Uint8Array>({
-          start(controller) {
-            for (const chunk of chunks) controller.enqueue(new TextEncoder().encode(chunk))
-            controller.close()
-          },
-        })
-      ctx.std.fs.mount('mem:', {
-        read: async (url) => ({ stream: source(url.pathname ? [url.pathname] : []) }),
+      const source = (chunks: string[]) => new ReadableStream<Uint8Array>({
+        start(controller) {
+          for (const chunk of chunks) controller.enqueue(new TextEncoder().encode(chunk))
+          controller.close()
+        },
       })
+      ctx.std.fs.mount('mem:', { read: async url => ({ stream: source(url.pathname ? [url.pathname] : []) }) })
       const reader = ctx.std.fs.file('mem:foo').stream().getReader()
       expect(new TextDecoder().decode((await reader.read()).value)).to.equal('foo')
       await reader.closed
@@ -2632,18 +2019,14 @@ describe('Fs', () => {
       })
       const cancelled = ctx.std.fs.file('mem://a.txt').stream().cancel('reason')
       opened.resolve()
-      expect(await cancelled.catch((error) => error)).to.equal(failure)
+      expect(await cancelled.catch(error => error)).to.equal(failure)
       expect(cancel).toHaveBeenCalledWith('reason')
     })
   })
 
   describe('conditional write', () => {
     // a provider of files, whose versions are their contents, which records its operations
-    function versioned(
-      capabilities: FsProvider.Capabilities,
-      entries: Record<string, string | null> = {},
-      failures: FsError[] = [],
-    ) {
+    function versioned(capabilities: FsProvider.Capabilities, entries: Record<string, string | null> = {}, failures: FsError[] = []) {
       const files = new Map<string, string | null>(Object.entries(entries))
       const calls: [string, ...unknown[]][] = []
       const missing = (url: URL) => new FsError('NotFound', url, 'missing')
@@ -2680,31 +2063,19 @@ describe('Fs', () => {
 
     it('forwards the version to a provider with `conditional.write`, with `atomic`', async () => {
       const ctx = await setup()
-      const { calls, provider } = versioned(
-        { atomic: true, conditional: { stat: true, write: true } },
-        { [target]: 'old' },
-      )
+      const { calls, provider } = versioned({ atomic: true, conditional: { stat: true, write: true } }, { [target]: 'old' })
       ctx.std.fs.mount('mem:', provider)
-      expect(
-        await ctx.std.fs.file(target).write('new', { ifMatch: 'old', atomic: true }),
-      ).to.deep.equal({ version: 'written' })
-      expect(calls).to.deep.equal([
-        ['write', target, { exclusive: false, atomic: true, ifMatch: 'old' }],
-      ])
+      expect(await ctx.std.fs.file(target).write('new', { ifMatch: 'old', atomic: true })).to.deep.equal({ version: 'written' })
+      expect(calls).to.deep.equal([['write', target, { exclusive: false, atomic: true, ifMatch: 'old' }]])
     })
 
     it('checks the version by `stat()` before a direct write without the version', async () => {
       const ctx = await setup()
-      const { files, calls, provider } = versioned(
-        { conditional: { stat: true } },
-        { [target]: 'old' },
-      )
+      const { files, calls, provider } = versioned({ conditional: { stat: true } }, { [target]: 'old' })
       ctx.std.fs.mount('mem:', provider)
       const file = ctx.std.fs.file(target)
       expect(await code(file.write('new', { ifMatch: 'other' }))).to.equal('VersionMismatch')
-      expect(
-        await code(ctx.std.fs.file('mem://vol/b.txt').write('new', { ifMatch: 'old' })),
-      ).to.equal('VersionMismatch')
+      expect(await code(ctx.std.fs.file('mem://vol/b.txt').write('new', { ifMatch: 'old' }))).to.equal('VersionMismatch')
       expect(calls.map(([name]) => name)).to.deep.equal(['stat', 'stat'])
       calls.length = 0
       expect(await file.write('new', { ifMatch: 'old' })).to.deep.equal({ version: 'written' })
@@ -2718,14 +2089,10 @@ describe('Fs', () => {
     it('treats a `NotFound` thrown by `stat()` as a missing destination', async () => {
       const ctx = await setup()
       const { calls, provider } = versioned({ conditional: { stat: true } }, { [target]: 'old' })
-      provider.stat = (url) => {
-        throw new FsError('NotFound', url, 'missing')
-      }
+      provider.stat = (url) => { throw new FsError('NotFound', url, 'missing') }
       ctx.std.fs.mount('mem:', provider)
       for (const atomic of [false, true]) {
-        expect(
-          await code(ctx.std.fs.file(target).write('new', { ifMatch: 'old', atomic })),
-        ).to.equal('VersionMismatch')
+        expect(await code(ctx.std.fs.file(target).write('new', { ifMatch: 'old', atomic }))).to.equal('VersionMismatch')
       }
       expect(calls).to.deep.equal([])
     })
@@ -2733,54 +2100,37 @@ describe('Fs', () => {
     it('fails on an entry other than a file, also with the same version', async () => {
       const ctx = await setup()
       const { calls, provider } = versioned({ conditional: { stat: true } })
-      provider.stat = async () => ({
-        type: 'directory',
-        size: 0,
-        mtime: new Date(0),
-        version: 'old',
-      })
+      provider.stat = async () => ({ type: 'directory', size: 0, mtime: new Date(0), version: 'old' })
       ctx.std.fs.mount('mem:', provider)
-      expect(await code(ctx.std.fs.file(target).write('new', { ifMatch: 'old' }))).to.equal(
-        'VersionMismatch',
-      )
-      expect(
-        await code(ctx.std.fs.file(target).write('new', { ifMatch: 'old', atomic: true })),
-      ).to.equal('VersionMismatch')
+      expect(await code(ctx.std.fs.file(target).write('new', { ifMatch: 'old' }))).to.equal('VersionMismatch')
+      expect(await code(ctx.std.fs.file(target).write('new', { ifMatch: 'old', atomic: true }))).to.equal('VersionMismatch')
       expect(calls).to.deep.equal([])
     })
 
     it('checks the destination of a composed atomic write before the temporary file and before each rename', async () => {
       const ctx = await setup()
-      const { files, calls, provider } = versioned(
-        { conditional: { stat: true, write: true } },
-        { [target]: 'old' },
-        [new FsError('Busy', new URL(target), 'busy')],
-      )
+      const { files, calls, provider } = versioned({ conditional: { stat: true, write: true } }, { [target]: 'old' }, [
+        new FsError('Busy', new URL(target), 'busy'),
+      ])
       ctx.std.fs.mount('mem:', provider)
       const file = ctx.std.fs.file(target)
-      expect(await code(file.write('new', { ifMatch: 'other', atomic: true }))).to.equal(
-        'VersionMismatch',
-      )
+      expect(await code(file.write('new', { ifMatch: 'other', atomic: true }))).to.equal('VersionMismatch')
       expect(calls.map(([name]) => name)).to.deep.equal(['stat'])
       calls.length = 0
       await file.write('new', { ifMatch: 'old', atomic: true })
       expect(files.get(target)).to.equal('new')
-      expect(
-        calls.map(([name, , options]) =>
-          name === 'stat' ? `stat ${(options as StatOptions).follow}` : name,
-        ),
-      ).to.deep.equal(['stat false', 'write', 'stat false', 'rename', 'stat false', 'rename'])
+      expect(calls.map(([name, , options]) => name === 'stat' ? `stat ${(options as StatOptions).follow}` : name)).to.deep.equal([
+        'stat false', 'write', 'stat false', 'rename', 'stat false', 'rename',
+      ])
       // the temporary file is written without the version of the destination
       expect(calls[1][2]).not.to.have.property('ifMatch')
     })
 
     it('keeps a destination that becomes a link while a composed atomic write waits to retry', async () => {
       const ctx = await setup()
-      const { files, calls, provider } = versioned(
-        { conditional: { stat: true } },
-        { [target]: 'old' },
-        [new FsError('Busy', new URL(target), 'busy')],
-      )
+      const { files, calls, provider } = versioned({ conditional: { stat: true } }, { [target]: 'old' }, [
+        new FsError('Busy', new URL(target), 'busy'),
+      ])
       const rename = provider.rename!
       provider.rename = async (src, dest) => {
         try {
@@ -2790,9 +2140,7 @@ describe('Fs', () => {
         }
       }
       ctx.std.fs.mount('mem:', provider)
-      expect(
-        await code(ctx.std.fs.file(target).write('new', { ifMatch: 'old', atomic: true })),
-      ).to.equal('VersionMismatch')
+      expect(await code(ctx.std.fs.file(target).write('new', { ifMatch: 'old', atomic: true }))).to.equal('VersionMismatch')
       expect([...files]).to.deep.equal([[target, null]])
       expect(calls.at(-1)?.[0]).to.equal('remove')
     })
@@ -2806,10 +2154,7 @@ describe('Fs', () => {
         // `conditional.write` serves only a direct write
         const atomic = !!capabilities.conditional
         const cancel = vi.fn()
-        const error = await ctx.std.fs
-          .file(target)
-          .write(new ReadableStream({ cancel }), { ifMatch: 'old', atomic })
-          .catch((error) => error)
+        const error = await ctx.std.fs.file(target).write(new ReadableStream({ cancel }), { ifMatch: 'old', atomic }).catch(error => error)
         expect(error).to.have.property('code', 'NotSupported')
         expect(cancel).toHaveBeenCalledWith(error)
         expect(calls).to.deep.equal([])
@@ -2822,26 +2167,18 @@ describe('Fs', () => {
       delete provider.stat
       ctx.std.fs.mount('mem:', provider)
       for (const atomic of [false, true]) {
-        expect(
-          await code(ctx.std.fs.file(target).write('new', { ifMatch: 'old', atomic })),
-        ).to.equal('NotSupported')
+        expect(await code(ctx.std.fs.file(target).write('new', { ifMatch: 'old', atomic }))).to.equal('NotSupported')
       }
       expect(calls).to.deep.equal([])
     })
 
     it('rejects an invalid version, or one with `exclusive`, with a `TypeError` that cancels the stream', async () => {
       const ctx = await setup()
-      const { calls, provider } = versioned(
-        { conditional: { stat: true, write: true } },
-        { [target]: 'old' },
-      )
+      const { calls, provider } = versioned({ conditional: { stat: true, write: true } }, { [target]: 'old' })
       ctx.std.fs.mount('mem:', provider)
       for (const options of [{ ifMatch: null as any }, { ifMatch: 'old', exclusive: true }]) {
         const cancel = vi.fn()
-        const error = await ctx.std.fs
-          .file(target)
-          .write(new ReadableStream({ cancel }), options)
-          .catch((error) => error)
+        const error = await ctx.std.fs.file(target).write(new ReadableStream({ cancel }), options).catch(error => error)
         expect(error).to.be.instanceOf(TypeError)
         expect(cancel).toHaveBeenCalledWith(error)
       }
@@ -2850,14 +2187,9 @@ describe('Fs', () => {
 
     it('rejects a copy with a version with a `TypeError` before any I/O', async () => {
       const ctx = await setup()
-      const { calls, provider } = versioned(
-        { conditional: { stat: true, write: true } },
-        { [target]: 'old' },
-      )
+      const { calls, provider } = versioned({ conditional: { stat: true, write: true } }, { [target]: 'old' })
       ctx.std.fs.mount('mem:', provider)
-      const error = await ctx.std.fs
-        .copy(target, 'mem://vol/b.txt', { ifMatch: 'old' } as CopyOptions)
-        .catch((error) => error)
+      const error = await ctx.std.fs.copy(target, 'mem://vol/b.txt', { ifMatch: 'old' } as CopyOptions).catch(error => error)
       expect(error).to.be.instanceOf(TypeError)
       expect(calls).to.deep.equal([])
     })

@@ -10,7 +10,7 @@ const stats: any = ((globalThis as any).__hmrTest ??= {})
 
 export const name = 'component-multi'
 
-export const version = 'multi-v1'
+export let version = 'multi-v1'
 
 /**
  * Loaded by two entries at once, so its runtime holds two fibers. Each

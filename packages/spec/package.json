@@ -1,30 +1,9 @@
 {
   "name": "@cordisjs/spec",
-  "version": "1.0.0-rc.0",
   "description": "Component spec plugin for Cordis",
-  "keywords": [
-    "component",
-    "config",
-    "cordis",
-    "spec"
-  ],
-  "homepage": "https://cordis.io/",
-  "bugs": {
-    "url": "https://github.com/cordiverse/cordis/issues"
-  },
-  "license": "MIT",
-  "author": "Shigma <shigma10826@gmail.com>",
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/cordiverse/cordis.git",
-    "directory": "packages/spec"
-  },
-  "files": [
-    "lib",
-    "wasm"
-  ],
-  "type": "module",
+  "version": "1.0.0-rc.0",
   "sideEffects": false,
+  "type": "module",
   "main": "lib/index.js",
   "types": "lib/index.d.ts",
   "exports": {
@@ -35,15 +14,30 @@
     "./src/*": "./src/*",
     "./package.json": "./package.json"
   },
-  "dependencies": {
-    "@cordisjs/postcard": "^1.0.0-rc.0",
-    "@cordisjs/wasm-loader": "^1.0.0-rc.0",
-    "@standard-schema/spec": "^1.1.0",
-    "cosmokit": "^1.8.1"
+  "files": [
+    "lib"
+  ],
+  "author": "Shigma <shigma10826@gmail.com>",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/cordiverse/cordis.git",
+    "directory": "packages/spec"
   },
+  "bugs": {
+    "url": "https://github.com/cordiverse/cordis/issues"
+  },
+  "homepage": "https://cordis.io/",
+  "keywords": [
+    "cordis",
+    "spec",
+    "component",
+    "config"
+  ],
   "devDependencies": {
     "@cordisjs/fs": "^2.0.0-rc.2",
     "@cordisjs/logger": "^1.0.0-rc.0",
+    "@standard-schema/spec": "^1.1.0",
     "cordis": "^4.0.0-rc.15"
   },
   "peerDependencies": {
@@ -55,5 +49,9 @@
     "node-addon-require-builtin": {
       "optional": true
     }
+  },
+  "dependencies": {
+    "@standard-schema/spec": "^1.1.0",
+    "cosmokit": "^1.8.1"
   }
 }

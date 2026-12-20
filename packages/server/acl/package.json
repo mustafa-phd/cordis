@@ -1,46 +1,47 @@
 {
   "name": "@cordisjs/server-acl",
-  "version": "2.0.0-rc.1",
   "description": "Access control list for @cordisjs/server",
-  "keywords": [
-    "acl",
-    "component",
-    "cordis",
-    "http",
-    "router",
-    "server",
-    "service"
+  "version": "2.0.0-rc.1",
+  "sideEffects": false,
+  "type": "module",
+  "main": "lib/index.js",
+  "types": "lib/index.d.ts",
+  "files": [
+    "lib"
   ],
-  "homepage": "https://github.com/cordiverse/cordis",
-  "bugs": {
-    "url": "https://github.com/cordiverse/cordis/issues"
-  },
-  "license": "MIT",
   "author": "Shigma <shigma10826@gmail.com>",
+  "license": "MIT",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/cordiverse/cordis.git",
     "directory": "packages/server/acl"
   },
-  "files": [
-    "lib"
+  "bugs": {
+    "url": "https://github.com/cordiverse/cordis/issues"
+  },
+  "homepage": "https://github.com/cordiverse/cordis",
+  "keywords": [
+    "cordis",
+    "router",
+    "http",
+    "acl",
+    "server",
+    "service",
+    "component"
   ],
-  "type": "module",
-  "sideEffects": false,
-  "main": "lib/index.js",
-  "types": "lib/index.d.ts",
-  "dependencies": {
-    "schemastery": "^3.18.0"
+  "peerDependencies": {
+    "@cordisjs/server": "^2.0.0-rc.1",
+    "cordis": "^4.0.0-rc.15"
   },
   "devDependencies": {
     "@cordisjs/logger": "^1.0.0-rc.0",
+    "@cordisjs/logger-console": "^2.0.0-rc.0",
     "@cordisjs/server": "^2.0.0-rc.1",
     "@types/ws": "^8.18.1",
     "cordis": "^4.0.0-rc.15",
     "ws": "^8.19.0"
   },
-  "peerDependencies": {
-    "@cordisjs/server": "^2.0.0-rc.1",
-    "cordis": "^4.0.0-rc.15"
+  "dependencies": {
+    "schemastery": "^3.18.0"
   }
 }

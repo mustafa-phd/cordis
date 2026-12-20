@@ -1,7 +1,15 @@
 import { createRequire } from 'node:module'
-import { pathToFileURL } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { getModuleJobs, ModuleJob, ModuleLoader, ModuleStatus } from './internal.ts'
-import { isBuiltin, toPath } from './utils.ts'
+
+// a builtin has no file and no dependencies to follow
+function isBuiltin(url: string) {
+  return url.startsWith('node:')
+}
+
+function toPath(url: string) {
+  if (url.startsWith('file:')) return fileURLToPath(url)
+}
 
 // whether a linked job has an uninstantiated module that fails to instantiate
 function failsToInstantiate(job: ModuleJob) {
@@ -76,17 +84,15 @@ export class ModuleCaches {
    */
   async edges(url: string) {
     const edges = new Set<string>()
-    await Promise.all(
-      getModuleJobs(this._loader.loadCache, url).map(async (job) => {
-        let linked: ModuleJob[]
-        try {
-          linked = Array.from((await job.linked) ?? [])
-        } catch {
-          return
-        }
-        for (const child of linked) edges.add(child.url)
-      }),
-    )
+    await Promise.all(getModuleJobs(this._loader.loadCache, url).map(async (job) => {
+      let linked: ModuleJob[]
+      try {
+        linked = Array.from(await job.linked ?? [])
+      } catch {
+        return
+      }
+      for (const child of linked) edges.add(child.url)
+    }))
     for (const child of this.children(url)) edges.add(child)
     return edges
   }
@@ -94,9 +100,7 @@ export class ModuleCaches {
   /** The URLs of the children of the CJS module of `url`. */
   children(url: string) {
     const path = toPath(url)
-    return ((path && this._cjs[path]?.children) || []).map(
-      (child) => pathToFileURL(child.filename).href,
-    )
+    return ((path && this._cjs[path]?.children) || []).map(child => pathToFileURL(child.filename).href)
   }
 
   /**
@@ -151,22 +155,16 @@ export class ModuleCaches {
       for (const type in entry) {
         const job = entry[type]
         if (!job) continue
-        const check = {
-          url,
-          entry,
-          type,
-          job,
-          failed: job.module?.getStatus() === ModuleStatus.Errored,
-        }
+        const check = { url, entry, type, job, failed: job.module?.getStatus() === ModuleStatus.Errored }
         if (job.linked && !Array.isArray(job.linked)) asyncLinked = true
         for (const promise of [job.modulePromise, job.linked, job.instantiated]) {
           if (!promise || Array.isArray(promise)) continue
-          promise.then(undefined, () => (check.failed = true))
+          promise.then(undefined, () => check.failed = true)
         }
         checks.push(check)
       }
     }
-    await new Promise((resolve) => setImmediate(resolve))
+    await new Promise(resolve => setImmediate(resolve))
     for (const { url, entry, type, job, failed } of checks) {
       if (entry[type] !== job) continue
       if (!failed && (asyncLinked || !failsToInstantiate(job))) continue

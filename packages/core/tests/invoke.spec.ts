@@ -1,26 +1,22 @@
-import { describe, expect, it } from 'vitest'
+import { expect, describe, it } from 'vitest'
 import { Context, Service } from '../src/index.ts'
 
 describe('Functional Service', () => {
   it('functional service', async () => {
     interface Config {}
 
-    // oxlint-disable-next-line typescript/no-unsafe-declaration-merging
     interface Foo {
       (init?: Config): Config
     }
 
     class Foo extends Service {
-      constructor(
-        ctx: Context,
-        public config: Config,
-      ) {
+      constructor(ctx: Context, public config: Config) {
         super(ctx, 'foo')
       }
 
       protected [Service.invoke](init?: Config) {
         expect(this.ctx).to.be.instanceof(Context)
-        const result = { ...this.config }
+        let result = { ...this.config }
         let intercept = this.ctx[Context.intercept]
         while (intercept) {
           Object.assign(result, intercept.foo)
@@ -70,7 +66,6 @@ describe('Functional Service', () => {
       }
     }
 
-    // oxlint-disable-next-line typescript/no-unsafe-declaration-merging
     interface Callable {
       (): Dependency
       extend(): Callable

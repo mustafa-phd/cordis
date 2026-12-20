@@ -1,29 +1,9 @@
 {
   "name": "@cordisjs/timer",
-  "version": "2.0.0-rc.1",
   "description": "Timer service for Cordis",
-  "keywords": [
-    "component",
-    "cordis",
-    "service",
-    "timer"
-  ],
-  "homepage": "https://github.com/cordiverse/cordis",
-  "bugs": {
-    "url": "https://github.com/cordiverse/cordis/issues"
-  },
-  "license": "MIT",
-  "author": "Shigma <shigma10826@gmail.com>",
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/cordiverse/cordis.git",
-    "directory": "packages/timer"
-  },
-  "files": [
-    "lib"
-  ],
-  "type": "module",
+  "version": "2.0.0-rc.1",
   "sideEffects": false,
+  "type": "module",
   "main": "lib/index.js",
   "types": "lib/index.d.ts",
   "exports": {
@@ -34,10 +14,33 @@
     "./src/*": "./src/*",
     "./package.json": "./package.json"
   },
+  "files": [
+    "lib"
+  ],
+  "author": "Shigma <shigma10826@gmail.com>",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/cordiverse/cordis.git",
+    "directory": "packages/timer"
+  },
+  "bugs": {
+    "url": "https://github.com/cordiverse/cordis/issues"
+  },
+  "homepage": "https://github.com/cordiverse/cordis",
+  "keywords": [
+    "cordis",
+    "timer",
+    "service",
+    "component"
+  ],
   "devDependencies": {
     "cordis": "^4.0.0-rc.15"
   },
   "peerDependencies": {
     "cordis": "^4.0.0-rc.15"
+  },
+  "dependencies": {
+    "cosmokit": "^1.8.1"
   }
 }

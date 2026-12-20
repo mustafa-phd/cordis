@@ -6,23 +6,16 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import z from 'schemastery'
 import type {} from '@cordisjs/fs'
-import { Agent, AgentInfo, detectAgent } from './agent.ts'
+import { AgentInfo, detectAgent } from './agent.ts'
 import { applyChanges, DependencyChanges, normalizeChanges, stringifyManifest } from './manifest.ts'
-import { clearPathCache, createEnv, Env, run } from './process.ts'
+import { createEnv, run } from './process.ts'
 import { FileBackup } from './backup.ts'
 import { realpath } from './files.ts'
 import { diffState, StateDiff } from './state.ts'
 
 export type { AgentInfo, AgentKind, AgentLayout, AgentName } from './agent.ts'
 export type { DependencyChanges } from './manifest.ts'
-export { RunError } from './process.ts'
 export type { InstallState, PackageChange, PackageState, StateDiff } from './state.ts'
-export {
-  getPackageManagerWasm,
-  isPackageManagerWasmLoaded,
-  requirePackageManagerWasm,
-} from './wasm.ts'
-export type { PackageManagerWasm } from './wasm.ts'
 
 declare module 'cordis' {
   interface Context {
@@ -43,7 +36,6 @@ class PackageManager extends Service {
   protected root!: string
 
   private _queue: Promise<unknown> = Promise.resolve()
-  private _agentCache = new Map<string, Promise<{ agent: Agent; env: Env }>>()
 
   constructor(
     ctx: Context,
@@ -56,7 +48,7 @@ class PackageManager extends Service {
     super(ctx, 'std:packageManager')
   }
 
-  async [Service.init]() {
+  async* [Service.init]() {
     // Node.js has a working directory, so `baseUrl` is set
     const start = fileURLToPath(this.ctx.std.fs.baseUrl!)
     let root = await realpath(start)
@@ -68,125 +60,56 @@ class PackageManager extends Service {
     this.root = root
   }
 
-  private _detectAgent(): Promise<{ agent: Agent; env: Env }> {
-    const root = this.root
-    let entry = this._agentCache.get(root)
-    if (!entry) {
-      entry = (async () => {
-        const env = await createEnv()
-        const agent = await detectAgent(root, env)
-        return { agent, env }
-      })()
-      this._agentCache.set(root, entry)
-      entry.catch(() => {
-        if (this._agentCache.get(root) === entry) {
-          this._agentCache.delete(root)
-        }
-      })
-    }
-    return entry
-  }
-
-  /** Clear the cached package manager detection result and PATH lookup cache. */
-  invalidateAgent() {
-    this._agentCache.clear()
-    clearPathCache()
-  }
-
   /** Detect and return metadata for the active package manager at `root`. */
   async agent(): Promise<AgentInfo> {
-    return (await this._detectAgent()).agent.info
+    return (await detectAgent(this.root, createEnv())).info
   }
 
   /**
    * Apply dependency changes to `package.json` and run the package manager install.
    * Concurrent calls are serialized, and failures restore `package.json`, lockfiles and `node_modules`.
    */
-  install(
-    changes: DependencyChanges | [string, string | null][],
-    options: PackageManager.InstallOptions = {},
-  ) {
+  install(changes: DependencyChanges | [string, string | null][], options: PackageManager.InstallOptions = {}) {
     const entries = normalizeChanges(changes)
     const task = this._queue.then(() => this._install(entries, options))
     this._queue = task.catch(() => {})
     return task
   }
 
-  private async _install(
-    changes: [string, string | null][],
-    options: PackageManager.InstallOptions,
-  ): Promise<PackageManager.InstallResult> {
+  private async _install(changes: [string, string | null][], options: PackageManager.InstallOptions): Promise<PackageManager.InstallResult> {
     options.signal?.throwIfAborted()
     const root = this.root
-    const {
-      agent: { info: agent, adapter, readState },
-      env,
-    } = await this._detectAgent()
-    if (!adapter.lockfiles.some((file) => existsSync(resolve(root, file)))) {
+    const env = createEnv()
+    const { info: agent, adapter, readState } = await detectAgent(root, env)
+    if (!adapter.lockfiles.some(file => existsSync(resolve(root, file)))) {
       throw new Error(`${root} has no lockfile, expected ${adapter.lockfiles.join(' or ')}`)
     }
 
     const manifestPath = resolve(root, 'package.json')
-    const [original, before, backup] = await Promise.all([
-      readFile(manifestPath, 'utf8'),
-      readState(),
-      FileBackup.create(
-        ['package.json', ...adapter.lockfiles, ...adapter.restoredFiles].map((file) =>
-          resolve(root, file),
-        ),
-      ),
-    ])
+    const original = await readFile(manifestPath, 'utf8')
     const manifest = JSON.parse(original)
+    const before = await readState()
+    const backup = await FileBackup.create(['package.json', ...adapter.lockfiles, ...adapter.restoredFiles].map(file => resolve(root, file)))
     options.signal?.throwIfAborted()
 
     const runOptions = {
       cwd: root,
       env,
       timeout: this.config.timeout,
-      onOutput: (chunk: string) => {
-        this.ctx.get('std:logger')?.debug(chunk.trimEnd())
-        if (!options.onOutput) return
-        try {
-          options.onOutput(chunk)
-        } catch (callbackError) {
-          this.ctx
-            .get('std:logger')
-            ?.warn(
-              'install onOutput callback failed: %s',
-              callbackError instanceof Error ? callbackError.message : String(callbackError),
-            )
-        }
-      },
+      onOutput: (chunk: string) => this.ctx.get('std:logger')?.debug(chunk.trimEnd()),
     }
-    this.ctx.get('std:logger')?.info('installing dependencies with %s in %s', agent.spec, root)
     try {
       await writeFile(manifestPath, stringifyManifest(applyChanges(manifest, changes), original))
       await run(agent.executable, adapter.installArgs, { ...runOptions, signal: options.signal })
-      const diff = diffState(root, before, await readState())
-      this.ctx
-        .get('std:logger')
-        ?.info(
-          'installed dependencies with %s (added: %d, removed: %d, updated: %d)',
-          agent.spec,
-          diff.added.length,
-          diff.removed.length,
-          diff.updated.length,
-        )
-      return { agent, ...diff }
+      return { agent, ...diffState(root, before, await readState()) }
     } catch (error) {
-      this.ctx.get('std:logger')?.warn('installation with %s failed, rolling back', agent.spec)
       try {
         await backup.restore()
         // not cancellable, since it restores the state before the call
         await run(agent.executable, adapter.recoverArgs, runOptions)
       } catch (recoverError) {
-        this.ctx.get('std:logger')?.warn('rollback failed for %s', root)
-        throw new AggregateError(
-          [error, recoverError],
-          'installation failed, and node_modules could not be restored from the lockfile',
-        )
+        throw new AggregateError([error, recoverError], 'installation failed, and node_modules could not be restored from the lockfile')
       }
-      this.ctx.get('std:logger')?.warn('rollback completed for %s', root)
       throw error
     }
   }
@@ -207,20 +130,12 @@ namespace PackageManager {
    * @experimental
    */
   export const Config: z<Config> = z.object({
-    timeout: z
-      .natural()
-      .role('ms')
-      .default(600000)
-      .description(
-        'Terminate the agent after it produces no output for this long, in milliseconds.',
-      ),
+    timeout: z.natural().role('ms').default(600000).description('Terminate the agent after it produces no output for this long, in milliseconds.'),
   })
 
   export interface InstallOptions {
     /** Abort signal to cancel installation before or during package manager execution. */
     signal?: AbortSignal
-    /** Callback invoked with each UTF-8 output chunk emitted by the package manager subprocess. */
-    onOutput?: (chunk: string) => void
   }
 
   export interface InstallResult extends StateDiff {

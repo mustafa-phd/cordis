@@ -28,10 +28,7 @@ function toPath(url: string) {
 export class ModuleNotFoundError extends Error {
   code = 'ERR_MODULE_NOT_FOUND'
 
-  constructor(
-    public specifier: string,
-    message: string,
-  ) {
+  constructor(public specifier: string, message: string) {
     super(message)
   }
 }
@@ -46,11 +43,7 @@ Object.defineProperty(ModuleNotFoundError.prototype, 'name', {
  * The `import` method of Node's internal ESM loader.
  * @experimental
  */
-export type Importer = (
-  specifier: string,
-  parentURL: string | undefined,
-  importAttributes: ImportAttributes,
-) => Promise<any>
+export type Importer = (specifier: string, parentURL: string | undefined, importAttributes: ImportAttributes) => Promise<any>
 
 /**
  * Get the importer of Node's internal ESM loader, through `--expose-internals`
@@ -136,27 +129,20 @@ export function importModule(
     // internal.import
     info.offset += 3
     const current = getImporter()
-    const anchor =
-      baseUrl ??
-      (typeof process === 'undefined' ? undefined : pathToFileURL(process.cwd() + '/').href)
+    const anchor = baseUrl ?? (typeof process === 'undefined' ? undefined : pathToFileURL(process.cwd() + '/').href)
     if (current) {
       parent = anchor
       return await current(name, baseUrl, {})
     } else {
       // An `import()` written here resolves a bare name from this file.
       parent = import.meta.url
-      return await import(
-        /* @vite-ignore */ name.startsWith('.') ? new URL(name, anchor).href : name
-      )
+      return await import(/* @vite-ignore */ name.startsWith('.') ? new URL(name, anchor).href : name)
     }
   }, getStack).catch((error: unknown) => {
     const notFound = parseNotFound(error)
     if (!notFound) throw error
     if (!parent || toPath(notFound.parent) !== toPath(parent)) throw error
-    const result = new ModuleNotFoundError(
-      name,
-      [notFound.description, ...notFound.hints].join('\n'),
-    )
+    const result = new ModuleNotFoundError(name, [notFound.description, ...notFound.hints].join('\n'))
     const frames = getStack?.() ?? []
     // Node's frames are those of its resolver
     if (frames.length) result.stack = [`${result.name}: ${result.message}`, ...frames].join('\n')

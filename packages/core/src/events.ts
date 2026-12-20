@@ -1,7 +1,7 @@
 import { Awaitable, defineProperty, isNullable, Promisify } from 'cosmokit'
 import type { Context } from './context.ts'
 import type { Disposable, Fiber, FiberState } from './fiber.ts'
-import { getTraceable, getUseSite, isObject, isTraceable, symbols } from './utils.ts'
+import { getUseSite, isObject, symbols } from './utils.ts'
 
 function aggregate(name: string | symbol, errors: any[]) {
   if (!errors.length) return
@@ -9,90 +9,12 @@ function aggregate(name: string | symbol, errors: any[]) {
   throw new AggregateError(errors, `one or more listeners of event ${label} failed`)
 }
 
-function hasTraceableArgs(args: ArrayLike<any>, start: number, end: number): boolean {
-  for (let i = start; i < end; i++) {
-    if (isTraceable(args[i])) return true
-  }
-  return false
-}
-
-function sliceArgs(args: ArrayLike<any>, start: number, end: number): any[] {
-  const len = end - start
-  const result = new Array(len)
-  for (let i = 0; i < len; i++) {
-    result[i] = args[start + i]
-  }
-  return result
-}
-
-function invokeUntracked(
-  callback: (...args: any[]) => any,
-  thisArg: any,
-  args: ArrayLike<any>,
-  offset: number,
-  argc: number,
-  callArgs: any[] | undefined,
-) {
-  if (callArgs) return Reflect.apply(callback, thisArg, callArgs)
-  switch (argc) {
-    case 0:
-      return callback.call(thisArg)
-    case 1:
-      return callback.call(thisArg, args[offset])
-    case 2:
-      return callback.call(thisArg, args[offset], args[offset + 1])
-    case 3:
-      return callback.call(thisArg, args[offset], args[offset + 1], args[offset + 2])
-    default:
-      return Reflect.apply(callback, thisArg, sliceArgs(args, offset, offset + argc))
-  }
-}
-
-function invokeHook(
-  hook: Hook,
-  thisArg: any,
-  args: ArrayLike<any>,
-  offset: number,
-  argc: number,
-  callArgs: any[] | undefined,
-  thisTraceable: boolean,
-  anyArgTraceable: boolean,
-  tracedArgs: any[] | undefined,
-) {
-  const tracedThis = thisTraceable ? getTraceable(hook.ctx, thisArg) : thisArg
-  if (!anyArgTraceable) {
-    return invokeUntracked(hook.callback, tracedThis, args, offset, argc, callArgs)
-  }
-  for (let i = 0; i < argc; i++) {
-    tracedArgs![i] = getTraceable(hook.ctx, args[offset + i])
-  }
-  return Reflect.apply(hook.callback, tracedThis, tracedArgs!)
-}
-
-function createTracedListener(ctx: Context, listener: (...args: any[]) => any) {
-  return function (this: any, ...args: any[]) {
-    const tracedThis = getTraceable(ctx, this)
-    let tracedArgs: any[] | undefined
-    for (let i = 0; i < args.length; i++) {
-      const arg = args[i]
-      if (isTraceable(arg)) {
-        tracedArgs ??= args.slice()
-        tracedArgs[i] = getTraceable(ctx, arg)
-      }
-    }
-    return Reflect.apply(listener, tracedThis, tracedArgs ?? args)
-  }
-}
-
 export type Parameters<F> = F extends (...args: infer P) => any ? P : never
 export type ReturnType<F> = F extends (...args: any) => infer R ? R : never
 export type ThisType<F> = F extends (this: infer T, ...args: any) => any ? T : never
 
 declare module './context.ts' {
-  export interface Context extends Pick<
-    EventEmitter<Events>,
-    EventEmitter.Method | 'parallel' | 'serial' | 'waterfall'
-  > {}
+  export interface Context extends Pick<EventEmitter<Events>, EventEmitter.Method | 'parallel' | 'serial' | 'waterfall'> {}
 }
 
 /**
@@ -114,28 +36,6 @@ export interface Hook extends EventOptions {
   ctx: Context
   callback: (...args: any[]) => any
   removed?: boolean
-  /** @internal */
-  prev?: Hook
-  /** @internal */
-  next?: Hook
-}
-
-interface HookList {
-  head?: Hook
-  tail?: Hook
-  length: number
-  snapshot?: Hook[]
-}
-
-function getHookSnapshot(bucket: HookList): readonly Hook[] {
-  if (bucket.snapshot) return bucket.snapshot
-  const hooks = new Array<Hook>(bucket.length)
-  let i = 0
-  for (let curr = bucket.head; curr; curr = curr.next) {
-    hooks[i++] = curr
-  }
-  bucket.snapshot = hooks
-  return hooks
 }
 
 export namespace EventEmitter {
@@ -172,7 +72,7 @@ export namespace EventEmitter {
  * @instance events
  */
 export class EventEmitter<E = Events> {
-  private _hooks: Record<keyof any, HookList> = Object.create(null)
+  private _hooks: Record<keyof any, Hook[]> = Object.create(null)
 
   /**
    * Create an `EventEmitter` scoped to `ctx`.
@@ -207,63 +107,13 @@ export class EventEmitter<E = Events> {
     }
   }
 
-  /** @internal */
-  _hasHooks(name: keyof any): boolean {
-    const hooks = this._hooks[name]
-    return !!hooks && hooks.length > 0
-  }
-
-  /** @internal */
-  _getHooks(name: keyof any): readonly Hook[] | undefined {
-    const bucket = this._hooks[name]
-    if (!bucket || !bucket.length) return
-    return getHookSnapshot(bucket)
-  }
-
-  /** @internal */
-  _emit(args: ArrayLike<any>) {
-    const hasThisArg = typeof args[0] === 'object' || typeof args[0] === 'function'
-    const name: string | symbol = hasThisArg ? args[1] : args[0]
-    const bucket = this._hooks[name]
-    if (!bucket || !bucket.length) return
-    const hooks = getHookSnapshot(bucket)
-
-    const thisArg = hasThisArg ? args[0] : null
-    const offset = hasThisArg ? 2 : 1
-    const argc = args.length - offset
+  private _resolve(args: any[]) {
+    const thisArg = typeof args[0] === 'object' || typeof args[0] === 'function' ? args.shift() : null
+    const name: string | symbol = args.shift()
     const filter = thisArg?.[symbols.filter]
-    const thisTraceable = isTraceable(thisArg)
-    const anyArgTraceable = hasTraceableArgs(args, offset, args.length)
-    const callArgs = !anyArgTraceable && argc > 3 ? sliceArgs(args, offset, args.length) : undefined
-    const tracedArgs = anyArgTraceable ? new Array(argc) : undefined
-
-    let errors: any[] | undefined
-    for (let i = 0; i < hooks.length; i++) {
-      const hook = hooks[i]
-      if (hook.removed) continue
-      if (!hook.global && filter && !filter.call(thisArg, hook.ctx)) continue
-      try {
-        const result = invokeHook(
-          hook,
-          thisArg,
-          args,
-          offset,
-          argc,
-          callArgs,
-          thisTraceable,
-          anyArgTraceable,
-          tracedArgs,
-        )
-        if (isObject(result)) {
-          Promise.resolve(result).catch((error) =>
-            hook.ctx[symbols.components]._reportError(hook.ctx.fiber, error),
-          )
-        }
-      } catch (error) {
-        ;(errors ??= []).push(error)
-      }
-    }
-    if (errors) aggregate(name, errors)
+    const hooks = (this._hooks[name] || [])
+      .filter(hook => hook.global || !filter || filter.call(thisArg, hook.ctx))
+    return [thisArg, hooks, name] as const
   }
 
   /**
@@ -274,62 +124,22 @@ export class EventEmitter<E = Events> {
    */
   emit<K extends keyof E>(name: K, ...args: Parameters<E[K]>): void
   /** @hidden */
-  emit<K extends keyof E>(
-    thisArg: NoInfer<ThisType<E[K]>>,
-    name: K,
-    ...args: Parameters<E[K]>
-  ): void
-  emit() {
-    this._emit(arguments)
-  }
-
-  /** @internal */
-  async _emitAsync(args: ArrayLike<any>) {
-    const hasThisArg = typeof args[0] === 'object' || typeof args[0] === 'function'
-    const name: string | symbol = hasThisArg ? args[1] : args[0]
-    const bucket = this._hooks[name]
-    if (!bucket || !bucket.length) return
-    const hooks = getHookSnapshot(bucket)
-
-    const thisArg = hasThisArg ? args[0] : null
-    const offset = hasThisArg ? 2 : 1
-    const argc = args.length - offset
-    const filter = thisArg?.[symbols.filter]
-    const thisTraceable = isTraceable(thisArg)
-    const anyArgTraceable = hasTraceableArgs(args, offset, args.length)
-    const callArgs = !anyArgTraceable && argc > 3 ? sliceArgs(args, offset, args.length) : undefined
-    const tracedArgs = anyArgTraceable ? new Array(argc) : undefined
-
-    const promises: Promise<any>[] = []
-    for (let i = 0; i < hooks.length; i++) {
-      const hook = hooks[i]
+  emit<K extends keyof E>(thisArg: NoInfer<ThisType<E[K]>>, name: K, ...args: Parameters<E[K]>): void
+  emit(...args: any[]) {
+    const [thisArg, hooks, name] = this._resolve(args)
+    const errors: any[] = []
+    for (const hook of hooks) {
       if (hook.removed) continue
-      if (!hook.global && filter && !filter.call(thisArg, hook.ctx)) continue
       try {
-        const result = invokeHook(
-          hook,
-          thisArg,
-          args,
-          offset,
-          argc,
-          callArgs,
-          thisTraceable,
-          anyArgTraceable,
-          tracedArgs,
-        )
-        promises.push(Promise.resolve(result))
+        const result = Reflect.apply(hook.callback, thisArg, args)
+        if (isObject(result)) {
+          Promise.resolve(result).catch((error) => hook.ctx[symbols.components]._reportError(hook.ctx.fiber, error))
+        }
       } catch (error) {
-        promises.push(Promise.reject(error))
+        errors.push(error)
       }
     }
-    if (!promises.length) return
-    const results = await Promise.allSettled(promises)
-    let errors: any[] | undefined
-    for (let i = 0; i < results.length; i++) {
-      const result = results[i]
-      if (result.status === 'rejected') (errors ??= []).push(result.reason)
-    }
-    if (errors) aggregate(name, errors)
+    aggregate(name, errors)
   }
 
   /**
@@ -340,49 +150,14 @@ export class EventEmitter<E = Events> {
    */
   emitAsync<K extends keyof E>(name: K, ...args: Parameters<E[K]>): Promise<void>
   /** @hidden */
-  emitAsync<K extends keyof E>(
-    thisArg: NoInfer<ThisType<E[K]>>,
-    name: K,
-    ...args: Parameters<E[K]>
-  ): Promise<void>
-  emitAsync() {
-    return this._emitAsync(arguments)
-  }
-
-  /** @internal */
-  _bail(args: ArrayLike<any>) {
-    const hasThisArg = typeof args[0] === 'object' || typeof args[0] === 'function'
-    const name: string | symbol = hasThisArg ? args[1] : args[0]
-    const bucket = this._hooks[name]
-    if (!bucket || !bucket.length) return
-    const hooks = getHookSnapshot(bucket)
-
-    const thisArg = hasThisArg ? args[0] : null
-    const offset = hasThisArg ? 2 : 1
-    const argc = args.length - offset
-    const filter = thisArg?.[symbols.filter]
-    const thisTraceable = isTraceable(thisArg)
-    const anyArgTraceable = hasTraceableArgs(args, offset, args.length)
-    const callArgs = !anyArgTraceable && argc > 3 ? sliceArgs(args, offset, args.length) : undefined
-    const tracedArgs = anyArgTraceable ? new Array(argc) : undefined
-
-    for (let i = 0; i < hooks.length; i++) {
-      const hook = hooks[i]
-      if (hook.removed) continue
-      if (!hook.global && filter && !filter.call(thisArg, hook.ctx)) continue
-      const result = invokeHook(
-        hook,
-        thisArg,
-        args,
-        offset,
-        argc,
-        callArgs,
-        thisTraceable,
-        anyArgTraceable,
-        tracedArgs,
-      )
-      if (!isNullable(result)) return result
-    }
+  emitAsync<K extends keyof E>(thisArg: NoInfer<ThisType<E[K]>>, name: K, ...args: Parameters<E[K]>): Promise<void>
+  async emitAsync(...args: any[]) {
+    const [thisArg, hooks, name] = this._resolve(args)
+    const results = await Promise.allSettled(hooks.map(async (hook) => {
+      if (!hook.removed) return Reflect.apply(hook.callback, thisArg, args)
+    }))
+    const errors = results.filter((result): result is PromiseRejectedResult => result.status === 'rejected')
+    aggregate(name, errors.map(error => error.reason))
   }
 
   /**
@@ -392,47 +167,12 @@ export class EventEmitter<E = Events> {
    */
   bail<K extends keyof E>(name: K, ...args: Parameters<E[K]>): ReturnType<E[K]>
   /** @hidden */
-  bail<K extends keyof E>(
-    thisArg: NoInfer<ThisType<E[K]>>,
-    name: K,
-    ...args: Parameters<E[K]>
-  ): ReturnType<E[K]>
-  bail() {
-    return this._bail(arguments)
-  }
-
-  /** @internal */
-  async _bailAsync(args: ArrayLike<any>) {
-    const hasThisArg = typeof args[0] === 'object' || typeof args[0] === 'function'
-    const name: string | symbol = hasThisArg ? args[1] : args[0]
-    const bucket = this._hooks[name]
-    if (!bucket || !bucket.length) return
-    const hooks = getHookSnapshot(bucket)
-
-    const thisArg = hasThisArg ? args[0] : null
-    const offset = hasThisArg ? 2 : 1
-    const argc = args.length - offset
-    const filter = thisArg?.[symbols.filter]
-    const thisTraceable = isTraceable(thisArg)
-    const anyArgTraceable = hasTraceableArgs(args, offset, args.length)
-    const callArgs = !anyArgTraceable && argc > 3 ? sliceArgs(args, offset, args.length) : undefined
-    const tracedArgs = anyArgTraceable ? new Array(argc) : undefined
-
-    for (let i = 0; i < hooks.length; i++) {
-      const hook = hooks[i]
+  bail<K extends keyof E>(thisArg: NoInfer<ThisType<E[K]>>, name: K, ...args: Parameters<E[K]>): ReturnType<E[K]>
+  bail(...args: any[]) {
+    const [thisArg, hooks] = this._resolve(args)
+    for (const hook of hooks) {
       if (hook.removed) continue
-      if (!hook.global && filter && !filter.call(thisArg, hook.ctx)) continue
-      const result = await invokeHook(
-        hook,
-        thisArg,
-        args,
-        offset,
-        argc,
-        callArgs,
-        thisTraceable,
-        anyArgTraceable,
-        tracedArgs,
-      )
+      const result = Reflect.apply(hook.callback, thisArg, args)
       if (!isNullable(result)) return result
     }
   }
@@ -444,76 +184,14 @@ export class EventEmitter<E = Events> {
    */
   bailAsync<K extends keyof E>(name: K, ...args: Parameters<E[K]>): Promisify<ReturnType<E[K]>>
   /** @hidden */
-  bailAsync<K extends keyof E>(
-    thisArg: NoInfer<ThisType<E[K]>>,
-    name: K,
-    ...args: Parameters<E[K]>
-  ): Promisify<ReturnType<E[K]>>
-  bailAsync() {
-    return this._bailAsync(arguments)
-  }
-
-  /** @internal */
-  _cascade(args: ArrayLike<any>) {
-    const hasThisArg = typeof args[0] === 'object' || typeof args[0] === 'function'
-    const name: string | symbol = hasThisArg ? args[1] : args[0]
-    const inner = args[args.length - 1]
-    const bucket = this._hooks[name]
-    if (!bucket || !bucket.length) return inner()
-    const hooks = getHookSnapshot(bucket)
-
-    const thisArg = hasThisArg ? args[0] : null
-    const offset = hasThisArg ? 2 : 1
-    const end = args.length - 1
-    const argc = end - offset
-    const filter = thisArg?.[symbols.filter]
-    const thisTraceable = isTraceable(thisArg)
-    const anyArgTraceable = hasTraceableArgs(args, offset, end)
-    const useCallArgs = anyArgTraceable || argc > 2
-    const callArgs = useCallArgs ? new Array(argc + 1) : undefined
-    const origArgs = anyArgTraceable ? sliceArgs(args, offset, end) : undefined
-    const arg0 = !useCallArgs && argc >= 1 ? args[offset] : undefined
-    const arg1 = !useCallArgs && argc >= 2 ? args[offset + 1] : undefined
-    if (callArgs && !anyArgTraceable) {
-      for (let i = 0; i < argc; i++) {
-        callArgs[i] = args[offset + i]
-      }
+  bailAsync<K extends keyof E>(thisArg: NoInfer<ThisType<E[K]>>, name: K, ...args: Parameters<E[K]>): Promisify<ReturnType<E[K]>>
+  async bailAsync(...args: any[]) {
+    const [thisArg, hooks] = this._resolve(args)
+    for (const hook of hooks) {
+      if (hook.removed) continue
+      const result = await Reflect.apply(hook.callback, thisArg, args)
+      if (!isNullable(result)) return result
     }
-
-    let index = 0
-    const dispatch = () => {
-      while (index < hooks.length) {
-        const hook = hooks[index++]
-        if (hook.removed) continue
-        if (!hook.global && filter && !filter.call(thisArg, hook.ctx)) continue
-        let called = false
-        const next = () => {
-          if (called) throw new Error('next() called multiple times')
-          called = true
-          return dispatch()
-        }
-        const tracedThis = thisTraceable ? getTraceable(hook.ctx, thisArg) : thisArg
-        if (callArgs) {
-          if (origArgs) {
-            for (let i = 0; i < argc; i++) {
-              callArgs[i] = getTraceable(hook.ctx, origArgs[i])
-            }
-          }
-          callArgs[argc] = next
-          return Reflect.apply(hook.callback, tracedThis, callArgs)
-        }
-        switch (argc) {
-          case 0:
-            return hook.callback.call(tracedThis, next)
-          case 1:
-            return hook.callback.call(tracedThis, arg0, next)
-          default:
-            return hook.callback.call(tracedThis, arg0, arg1, next)
-        }
-      }
-      return inner()
-    }
-    return dispatch()
   }
 
   /**
@@ -524,13 +202,24 @@ export class EventEmitter<E = Events> {
    */
   cascade<K extends keyof E>(name: K, ...args: Parameters<E[K]>): ReturnType<E[K]>
   /** @hidden */
-  cascade<K extends keyof E>(
-    thisArg: NoInfer<ThisType<E[K]>>,
-    name: K,
-    ...args: Parameters<E[K]>
-  ): ReturnType<E[K]>
-  cascade() {
-    return this._cascade(arguments)
+  cascade<K extends keyof E>(thisArg: NoInfer<ThisType<E[K]>>, name: K, ...args: Parameters<E[K]>): ReturnType<E[K]>
+  cascade(...args: any[]) {
+    const [thisArg, hooks] = this._resolve(args)
+    const inner = args.pop()
+    let index = 0
+    const dispatch = () => {
+      while (hooks[index]?.removed) index++
+      const hook = hooks[index++]
+      if (!hook) return inner()
+      let called = false
+      const next = () => {
+        if (called) throw new Error('next() called multiple times')
+        called = true
+        return dispatch()
+      }
+      return Reflect.apply(hook.callback, thisArg, [...args, next])
+    }
+    return dispatch()
   }
 
   /**
@@ -542,13 +231,9 @@ export class EventEmitter<E = Events> {
    * @deprecated Use `emitAsync()` instead.
    * @hidden
    */
-  parallel<K extends keyof E>(
-    thisArg: NoInfer<ThisType<E[K]>>,
-    name: K,
-    ...args: Parameters<E[K]>
-  ): Promise<void>
-  parallel() {
-    return this._emitAsync(arguments)
+  parallel<K extends keyof E>(thisArg: NoInfer<ThisType<E[K]>>, name: K, ...args: Parameters<E[K]>): Promise<void>
+  parallel(...args: any[]) {
+    return Reflect.apply(this.emitAsync, this, args)
   }
 
   /**
@@ -560,13 +245,9 @@ export class EventEmitter<E = Events> {
    * @deprecated Use `bailAsync()` instead.
    * @hidden
    */
-  serial<K extends keyof E>(
-    thisArg: NoInfer<ThisType<E[K]>>,
-    name: K,
-    ...args: Parameters<E[K]>
-  ): Promisify<ReturnType<E[K]>>
-  serial() {
-    return this._bailAsync(arguments)
+  serial<K extends keyof E>(thisArg: NoInfer<ThisType<E[K]>>, name: K, ...args: Parameters<E[K]>): Promisify<ReturnType<E[K]>>
+  serial(...args: any[]) {
+    return Reflect.apply(this.bailAsync, this, args)
   }
 
   /**
@@ -578,105 +259,31 @@ export class EventEmitter<E = Events> {
    * @deprecated Use `cascade()` instead.
    * @hidden
    */
-  waterfall<K extends keyof E>(
-    thisArg: NoInfer<ThisType<E[K]>>,
-    name: K,
-    ...args: Parameters<E[K]>
-  ): ReturnType<E[K]>
-  waterfall() {
-    return this._cascade(arguments)
+  waterfall<K extends keyof E>(thisArg: NoInfer<ThisType<E[K]>>, name: K, ...args: Parameters<E[K]>): ReturnType<E[K]>
+  waterfall(...args: any[]) {
+    return Reflect.apply(this.cascade, this, args)
   }
 
-  private _register(
-    ctx: Context,
-    label: string,
-    name: keyof any,
-    callback: any,
-    options: EventOptions,
-  ): Disposable<void> {
-    return ctx.fiber.effect(() => {
-      const hook: Hook = {
-        ctx,
-        callback,
-        prepend: options.prepend,
-        global: options.global,
-        removed: false,
-        prev: undefined,
-        next: undefined,
-      }
-      const bucket = this._hooks[name]
-      if (!bucket) {
-        this._hooks[name] = { head: hook, tail: hook, length: 1, snapshot: undefined }
-      } else {
-        if (options.prepend) {
-          const head = bucket.head
-          hook.next = head
-          if (head) head.prev = hook
-          bucket.head = hook
-          if (!bucket.tail) bucket.tail = hook
-        } else {
-          const tail = bucket.tail
-          hook.prev = tail
-          if (tail) tail.next = hook
-          bucket.tail = hook
-          if (!bucket.head) bucket.head = hook
-        }
-        bucket.length++
-        bucket.snapshot = undefined
-      }
+  private _register(label: string, name: keyof any, callback: any, options: EventOptions): Disposable<void> {
+    const method = options.prepend ? 'unshift' : 'push'
+    return this.ctx.fiber.effect(() => {
+      const hooks = this._hooks[name] ??= []
+      const hook = { ctx: this.ctx, callback, ...options }
+      hooks[method](hook)
       return () => this._unregister(name, hook)
     }, label)
   }
 
   private _unregister(name: keyof any, hook: Hook) {
-    if (hook.removed) return
     hook.removed = true
-    const bucket = this._hooks[name]
-    if (!bucket) return
-    const { prev, next } = hook
-    if (prev) {
-      prev.next = next
-    } else {
-      bucket.head = next
+    const hooks = this._hooks[name]
+    if (!hooks) return
+    const index = hooks.indexOf(hook)
+    if (index >= 0) {
+      hooks.splice(index, 1)
+      if (!hooks.length) delete this._hooks[name]
+      return true
     }
-    if (next) {
-      next.prev = prev
-    } else {
-      bucket.tail = prev
-    }
-    hook.prev = undefined
-    hook.next = undefined
-    bucket.length--
-    bucket.snapshot = undefined
-    if (bucket.length === 0) {
-      delete this._hooks[name]
-    }
-    return true
-  }
-
-  /** @internal */
-  _on(ctx: Context, name: keyof any, listener: any, options: EventOptions = {}) {
-    ctx.fiber.assertRunning()
-    const label = `${this.options.label ?? 'ctx'}.on(${typeof name === 'symbol' ? name.toString() : JSON.stringify(name)})`
-    if (!this.options.register) {
-      return this._register(ctx, label, name, listener, options)
-    }
-    if (this.options.register === forwardInternal) {
-      const next = (callback = listener, _options = options) =>
-        this._register(ctx, label, name, callback, _options)
-      return forwardInternal.call(ctx, name, listener, options, next)
-    }
-    const tracedListener = createTracedListener(ctx, listener)
-    const next = (callback = listener, _options = options) => {
-      return this._register(
-        ctx,
-        label,
-        name,
-        callback === tracedListener ? listener : callback,
-        _options,
-      )
-    }
-    return this.options.register.call(ctx, name, tracedListener, options, next)
   }
 
   /**
@@ -684,29 +291,13 @@ export class EventEmitter<E = Events> {
    * @returns a disposer that unregisters the listener.
    */
   on<K extends keyof E>(name: K, listener: E[K], options?: EventOptions): Disposable<void>
-  on(name: keyof any, listener: any, options?: EventOptions) {
-    return this._on(this.ctx, name, listener, options)
-  }
-
-  /** @internal */
-  _once(ctx: Context, name: keyof any, listener: any, options?: EventOptions) {
-    let called = false
-    let registering = true
-    const dispose = this._on(
-      ctx,
-      name,
-      function (this: any, ...args: any[]) {
-        if (called) return
-        called = true
-        if (!registering) dispose()
-        return listener.apply(this, args)
-      },
-      options,
-    )
-    registering = false
-    // the listener was called during registration, e.g. by a replay in `register`
-    if (called) dispose()
-    return dispose
+  on(name: keyof any, listener: any, options: EventOptions = {}) {
+    this.ctx.fiber.assertRunning()
+    listener = this.ctx[symbols.services]._bind(listener)
+    const label = `${this.options.label ?? 'ctx'}.on(${typeof name === 'symbol' ? name.toString() : JSON.stringify(name)})`
+    const next = (callback = listener, _options = options) => this._register(label, name, callback, _options)
+    if (!this.options.register) return next()
+    return this.options.register.call(this.ctx, name, listener, options, next)
   }
 
   /**
@@ -715,14 +306,22 @@ export class EventEmitter<E = Events> {
    */
   once<K extends keyof E>(name: K, listener: E[K], options?: EventOptions): Disposable<void>
   once(name: keyof any, listener: any, options?: EventOptions) {
-    return this._once(this.ctx, name, listener, options)
+    let called = false
+    let registering = true
+    const dispose = this.on(name as any, function (this: any, ...args: any[]) {
+      if (called) return
+      called = true
+      if (!registering) dispose()
+      return listener.apply(this, args)
+    } as any, options)
+    registering = false
+    // the listener was called during registration, e.g. by a replay in `register`
+    if (called) dispose()
+    return dispose
   }
 }
 
-const forwarded: Record<
-  string,
-  [host: 'fiber' | typeof symbols.components | typeof symbols.services, name: string]
-> = {
+const forwarded: Record<string, [host: 'fiber' | typeof symbols.components | typeof symbols.services, name: string]> = {
   'internal/update': ['fiber', 'update'],
   'internal/fiber': [symbols.components, 'fiber'],
   'internal/replace': [symbols.components, 'replace'],
@@ -736,13 +335,7 @@ const forwarded: Record<
  * Forward a listener of a deprecated `internal/*` event to the host that dispatches the event.
  * @internal
  */
-export function forwardInternal(
-  this: Context,
-  name: keyof any,
-  listener: any,
-  options: EventOptions,
-  next: () => Disposable<void>,
-) {
+export function forwardInternal(this: Context, name: keyof any, listener: any, options: EventOptions, next: () => Disposable<void>) {
   if (typeof name !== 'string' || !Object.hasOwn(forwarded, name)) return next()
   const [host, event] = forwarded[name]
   return (this[host] as any).on(event, listener, options)

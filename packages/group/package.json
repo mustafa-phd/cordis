@@ -2,34 +2,35 @@
   "name": "@cordisjs/group",
   "version": "2.0.0-rc.0",
   "description": "Entry group plugin for Cordis",
-  "homepage": "https://cordis.io/",
-  "bugs": {
-    "url": "https://github.com/cordiverse/cordis/issues"
-  },
-  "license": "MIT",
+  "sideEffects": false,
+  "type": "module",
+  "main": "lib/index.js",
+  "types": "lib/index.d.ts",
+  "files": [
+    "lib"
+  ],
   "author": "Shigma <shigma10826@gmail.com>",
+  "license": "MIT",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/cordiverse/cordis.git",
     "directory": "packages/group"
   },
-  "files": [
-    "lib"
-  ],
-  "type": "module",
-  "sideEffects": false,
-  "main": "lib/index.js",
-  "types": "lib/index.d.ts",
-  "dependencies": {
-    "@cordisjs/spec": "^1.0.0-rc.0",
-    "@standard-schema/spec": "^1.1.0"
+  "bugs": {
+    "url": "https://github.com/cordiverse/cordis/issues"
+  },
+  "homepage": "https://cordis.io/",
+  "peerDependencies": {
+    "cordis": "^4.0.0-rc.15"
   },
   "devDependencies": {
     "@cordisjs/fs": "^2.0.0-rc.2",
     "@cordisjs/logger": "^1.0.0-rc.0",
     "cordis": "^4.0.0-rc.15"
   },
-  "peerDependencies": {
-    "cordis": "^4.0.0-rc.15"
+  "dependencies": {
+    "@cordisjs/spec": "^1.0.0-rc.0",
+    "@standard-schema/spec": "^1.1.0",
+    "cosmokit": "^1.8.1"
   }
 }

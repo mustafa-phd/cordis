@@ -28,16 +28,12 @@ export namespace Input {
     }
 
     drain(): string {
-      const parts: string[] = []
-      while (this.buffer.length > 0) {
-        const { content, quotes } = this.buffer.pop()!
-        parts.push(quotes ? `${quotes[0]}${content}${quotes[1]}` : content)
-      }
-      if (this.input.length > 0) {
-        parts.push(this.input)
-        this.input = ''
-      }
-      return parts.join(' ')
+      const content = this.buffer.map(({ content, quotes }) => {
+        return quotes ? `${quotes[0]}${content}${quotes[1]} ` : content + ' '
+      }).join('') + this.input
+      this.input = ''
+      this.buffer = []
+      return content
     }
 
     next(): Token {
@@ -74,15 +70,9 @@ export namespace Input {
     }
 
     drain(): string {
-      const tokens: string[] = []
-      while (this.buffer.length > 0) {
-        tokens.push(this.buffer.pop()!.content)
-      }
-      if (this.input.length > 0) {
-        tokens.push(...this.input)
-        this.input = []
-      }
-      return tokens.join(' ')
+      const input = this.input
+      this.input = []
+      return input.join(' ')
     }
 
     next(): Token {

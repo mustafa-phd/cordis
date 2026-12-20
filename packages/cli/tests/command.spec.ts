@@ -1,6 +1,6 @@
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from 'vitest'
 import { Context } from 'cordis'
-import { Cli, CliSyntaxError, Command, Input } from '@cordisjs/cli'
+import { Cli, Command, Input } from '@cordisjs/cli'
 
 const ctx = new Context()
 
@@ -17,20 +17,20 @@ describe('CLI Service', () => {
 
     it('should have text type (greedy)', () => {
       const type = ctx.std.cli['_builtin']['text']!
-      expect(type.greedy).toBe(true)
+      expect(type.greedy).to.be.true
       expect(type.parse('hello world')).to.equal('hello world')
     })
 
     it('should have boolean type', () => {
       const type = ctx.std.cli['_builtin']['boolean']!
-      expect(type.parse('')).toBe(true)
+      expect(type.parse('')).to.be.true
     })
 
     it('should have number type', () => {
       const type = ctx.std.cli['_builtin']['number']!
       expect(type.parse('42')).to.equal(42)
       expect(type.parse('-3.14')).to.equal(-3.14)
-      expect(type.numeric).toBe(true)
+      expect(type.numeric).to.be.true
       expect(() => type.parse('abc')).to.throw()
     })
 
@@ -60,22 +60,6 @@ describe('CLI Service', () => {
       const type = ctx.std.cli['_builtin']['date']!
       const result = type.parse('2026-01-01')
       expect(result).to.be.instanceOf(Date)
-      expect(() => type.parse('not-a-date')).to.throw(CliSyntaxError, /invalid date/)
-    })
-
-    it('should throw CliSyntaxError with descriptive messages on invalid values', () => {
-      const builtin = ctx.std.cli['_builtin']
-      expect(() => builtin['number']!.parse('abc')).to.throw(CliSyntaxError, /invalid number/)
-      expect(() => builtin['integer']!.parse('3.14')).to.throw(CliSyntaxError, /invalid integer/)
-      expect(() => builtin['posint']!.parse('0')).to.throw(
-        CliSyntaxError,
-        /invalid positive integer/,
-      )
-      expect(() => builtin['natural']!.parse('-1')).to.throw(
-        CliSyntaxError,
-        /invalid natural number/,
-      )
-      expect(() => builtin['date']!.parse('invalid')).to.throw(CliSyntaxError, /invalid date/)
     })
   })
 
@@ -85,7 +69,7 @@ describe('CLI Service', () => {
       expect(ctx.std.cli['_builtin']['string']!.parse('hello')).to.equal('HELLO')
       dispose()
       // after dispose, string type should be removed
-      expect(ctx.std.cli['_builtin']['string']).toBeUndefined()
+      expect(ctx.std.cli['_builtin']['string']).to.be.undefined
     })
   })
 
@@ -93,17 +77,13 @@ describe('CLI Service', () => {
     it('should handle regex type', () => {
       const type = ctx.std.cli['parseType'](/^\d+$/)
       expect(type.parse('123')).to.equal('123')
-      expect(() => type.parse('abc')).to.throw(CliSyntaxError, /invalid value/)
+      expect(() => type.parse('abc')).to.throw()
     })
 
     it('should handle array type (enum)', () => {
       const type = ctx.std.cli['parseType'](['foo', 'bar', 'baz'] as const)
       expect(type.parse('foo')).to.equal('foo')
-      expect(() => type.parse('qux')).to.throw(CliSyntaxError, /expected one of: foo, bar, baz/)
-    })
-
-    it('should report the requested name for unknown types', () => {
-      expect(() => ctx.std.cli.command('demo <x:bogus>')).to.throw('unknown type "bogus"')
+      expect(() => type.parse('qux')).to.throw()
     })
 
     it('should handle function type', () => {
@@ -121,13 +101,13 @@ describe('CLI Service', () => {
 describe('Command Registration', () => {
   it('should register a command', () => {
     const cmd = ctx.std.cli.command('test-reg-1')
-    expect(ctx.std.cli['_aliases']['test-reg-1']).toBeDefined()
+    expect(ctx.std.cli['_aliases']['test-reg-1']).to.exist
     cmd.dispose()
   })
 
   it('should hyphenate command name', () => {
     const cmd = ctx.std.cli.command('fooBar')
-    expect(ctx.std.cli['_aliases']['foo-bar']).toBeDefined()
+    expect(ctx.std.cli['_aliases']['foo-bar']).to.exist
     cmd.dispose()
   })
 
@@ -135,23 +115,23 @@ describe('Command Registration', () => {
     const cmd = ctx.std.cli.command('greet <name> [greeting]')
     expect(cmd['_arguments']).to.have.length(2)
     expect(cmd['_arguments'][0].name).to.equal('name')
-    expect(cmd['_arguments'][0].required).toBe(true)
+    expect(cmd['_arguments'][0].required).to.be.true
     expect(cmd['_arguments'][1].name).to.equal('greeting')
-    expect(cmd['_arguments'][1].required).toBe(false)
+    expect(cmd['_arguments'][1].required).to.be.false
     cmd.dispose()
   })
 
   it('should register variadic arguments', () => {
     const cmd = ctx.std.cli.command('echo [...messages]')
     expect(cmd['_arguments']).to.have.length(1)
-    expect(cmd['_arguments'][0].variadic).toBe(true)
+    expect(cmd['_arguments'][0].variadic).to.be.true
     cmd.dispose()
   })
 
   it('should register typed arguments', () => {
     const cmd = ctx.std.cli.command('add <a:number> <b:number>')
     expect(cmd['_arguments']).to.have.length(2)
-    expect(cmd['_arguments'][0].numeric).toBe(true)
+    expect(cmd['_arguments'][0].numeric).to.be.true
     cmd.dispose()
   })
 })
@@ -169,29 +149,27 @@ describe('Command Options', () => {
 
   it('should register boolean option', () => {
     cmd.option('-v, --verbose')
-    expect(cmd['_optionDict']['verbose']).toBeDefined()
-    expect(cmd['_optionDict']['v']).toBeDefined()
+    expect(cmd['_optionDict']['verbose']).to.exist
+    expect(cmd['_optionDict']['v']).to.exist
   })
 
   it('should register option with argument', () => {
     cmd.option('-o, --output <path>')
     const opt = cmd['_optionDict']['output']!
-    expect(opt.param).toBeDefined()
+    expect(opt.param).to.exist
     expect(opt.param!.name).to.equal('path')
   })
 
   it('should register typed option', () => {
     cmd.option('-n, --count <n:number>')
     const opt = cmd['_optionDict']['count']!
-    expect(opt.param!.numeric).toBe(true)
+    expect(opt.param!.numeric).to.be.true
   })
 
   it('should register option with explicit type', () => {
     cmd.option('-p, --port <port>', { type: 'number' })
     const opt = cmd['_optionDict']['port']!
-    expect(opt.param!.numeric).toBe(true)
-    expect(opt.param!.name).to.equal('port')
-    expect(opt.param!.type).to.equal('number')
+    expect(opt.param!.numeric).to.be.true
   })
 
   it('should reject duplicate options', () => {
@@ -204,15 +182,11 @@ describe('Command Options', () => {
   })
 
   it('should reject option with multiple arguments', () => {
-    expect(() => cmd.option('--range <start> <end>')).to.throw(
-      'option accepts at most one argument',
-    )
+    expect(() => cmd.option('--range <start> <end>')).to.throw('option accepts at most one argument')
   })
 
   it('should require argument for typed option', () => {
-    expect(() => cmd.option('--verbose', { type: 'number' })).to.throw(
-      'option with type requires argument',
-    )
+    expect(() => cmd.option('--verbose', { type: 'number' })).to.throw('option with type requires argument')
   })
 
   it('should register option with default', () => {
@@ -278,7 +252,7 @@ describe('Command Parsing', () => {
       cmd.option('--verbose')
       const input = new Input.String('--verbose')
       const { options } = cmd.parse(input)
-      expect(options['verbose']).toBe(true)
+      expect(options['verbose']).to.be.true
       cmd.dispose()
     })
 
@@ -287,7 +261,7 @@ describe('Command Parsing', () => {
       cmd.option('-v, --verbose')
       const input = new Input.String('-v')
       const { options } = cmd.parse(input)
-      expect(options['verbose']).toBe(true)
+      expect(options['verbose']).to.be.true
       cmd.dispose()
     })
 
@@ -333,7 +307,7 @@ describe('Command Parsing', () => {
       cmd.option('-b, --beta <val:number>')
       const input = new Input.String('-ab 42')
       const { options } = cmd.parse(input)
-      expect(options['alpha']).toBe(true)
+      expect(options['alpha']).to.be.true
       expect(options['beta']).to.equal(42)
       cmd.dispose()
     })
@@ -344,7 +318,7 @@ describe('Command Parsing', () => {
       cmd.option('-b, --beta <val:number>')
       const input = new Input.String('-ab=42')
       const { options } = cmd.parse(input)
-      expect(options['alpha']).toBe(true)
+      expect(options['alpha']).to.be.true
       expect(options['beta']).to.equal(42)
       cmd.dispose()
     })
@@ -372,60 +346,6 @@ describe('Command Parsing', () => {
       cmd.dispose()
     })
 
-    it('should throw CliSyntaxError on trailing valued option without value', () => {
-      const cmd = ctx.std.cli.command('opt-parse-trailing')
-      cmd.option('--port <port:number>')
-      expect(() => cmd.parse(new Input.Argv(['--port']))).to.throw(
-        CliSyntaxError,
-        /requires a value/,
-      )
-      expect(() => cmd.parse(new Input.String('--port'))).to.throw(
-        CliSyntaxError,
-        /requires a value/,
-      )
-      cmd.dispose()
-    })
-
-    it('should parse optional-value option with and without value', () => {
-      const cmd = ctx.std.cli.command('opt-parse-optional')
-      cmd.option('--inspect [address]')
-      cmd.option('-w, --watch')
-
-      expect(cmd.parse(new Input.String('--inspect')).options['inspect']).toBe(true)
-      expect(cmd.parse(new Input.String('--inspect --watch')).options).to.deep.equal({
-        inspect: true,
-        watch: true,
-        w: true,
-      })
-      expect(cmd.parse(new Input.String('--inspect 127.0.0.1:9229')).options['inspect']).to.equal(
-        '127.0.0.1:9229',
-      )
-      expect(cmd.parse(new Input.String('--inspect=0.0.0.0:9229')).options['inspect']).to.equal(
-        '0.0.0.0:9229',
-      )
-      cmd.dispose()
-    })
-
-    it('should include closest-match suggestion for unknown option typos', () => {
-      const cmd = ctx.std.cli.command('opt-parse-suggest')
-      cmd.option('-w, --watch')
-      cmd.option('--log-level <level>', { default: 'info' })
-
-      expect(() => cmd.parse(new Input.String('--watc'))).to.throw(
-        CliSyntaxError,
-        /unknown option: "--watc"\. Did you mean "--watch"\?/,
-      )
-      expect(() => cmd.parse(new Input.String('--log-levl debug'))).to.throw(
-        CliSyntaxError,
-        /unknown option: "--log-levl"\. Did you mean "--log-level"\?/,
-      )
-      expect(() => cmd.parse(new Input.String('--completely-unrelated'))).to.throw(
-        CliSyntaxError,
-        /^unknown option: "--completely-unrelated"$/,
-      )
-      cmd.dispose()
-    })
-
     it('should parse greedy option', () => {
       const cmd = ctx.std.cli.command('opt-parse-12')
       cmd.option('--message <msg:text>')
@@ -449,7 +369,7 @@ describe('Command Parsing', () => {
       cmd.option('-d, --daemon')
       const input = new Input.String('--no-daemon')
       const { options } = cmd.parse(input)
-      expect(options['daemon']).toBeUndefined()
+      expect(options['daemon']).to.be.undefined
       cmd.dispose()
     })
 
@@ -458,7 +378,7 @@ describe('Command Parsing', () => {
       cmd.option('-d, --daemon', { default: true })
       const input = new Input.String('--no-daemon')
       const { options } = cmd.parse(input)
-      expect(options['daemon']).toBeUndefined()
+      expect(options['daemon']).to.be.undefined
       cmd.dispose()
     })
 
@@ -467,7 +387,7 @@ describe('Command Parsing', () => {
       cmd.option('--auto-restart')
       const input = new Input.String('--no-auto-restart')
       const { options } = cmd.parse(input)
-      expect(options['autoRestart']).toBeUndefined()
+      expect(options['autoRestart']).to.be.undefined
       cmd.dispose()
     })
 
@@ -477,8 +397,8 @@ describe('Command Parsing', () => {
       cmd.option('--color')
       const input = new Input.String('--no-color')
       const { options } = cmd.parse(input)
-      expect(options['noColor']).toBe(true)
-      expect(options['color']).toBeUndefined()
+      expect(options['noColor']).to.be.true
+      expect(options['color']).to.be.undefined
       cmd.dispose()
     })
   })
@@ -490,7 +410,7 @@ describe('Command Parsing', () => {
       const input = new Input.String('foo.txt -v')
       const { args, options } = cmd.parse(input)
       expect(args).to.deep.equal(['foo.txt'])
-      expect(options['verbose']).toBe(true)
+      expect(options['verbose']).to.be.true
       cmd.dispose()
     })
 
@@ -500,7 +420,7 @@ describe('Command Parsing', () => {
       const input = new Input.String('-v foo.txt')
       const { args, options } = cmd.parse(input)
       expect(args).to.deep.equal(['foo.txt'])
-      expect(options['verbose']).toBe(true)
+      expect(options['verbose']).to.be.true
       cmd.dispose()
     })
 
@@ -518,8 +438,8 @@ describe('Command Aliases', () => {
   it('should register aliases', () => {
     const cmd = ctx.std.cli.command('install-test')
     cmd.alias('i-test', {})
-    expect(ctx.std.cli['_aliases']['i-test']).toBeDefined()
-    expect(ctx.std.cli['_aliases']['install-test']).toBeDefined()
+    expect(ctx.std.cli['_aliases']['i-test']).to.exist
+    expect(ctx.std.cli['_aliases']['install-test']).to.exist
     cmd.dispose()
   })
 
@@ -533,18 +453,18 @@ describe('Command Aliases', () => {
   it('dot-prefixed aliases should not register globally', () => {
     const cmd = ctx.std.cli.command('alias-test-3')
     cmd.alias('.hidden', {})
-    expect(ctx.std.cli['_aliases']['.hidden']).toBeUndefined()
-    expect(cmd['_aliases']['.hidden']).toBeDefined()
+    expect(ctx.std.cli['_aliases']['.hidden']).to.be.undefined
+    expect(cmd['_aliases']['.hidden']).to.exist
     cmd.dispose()
   })
 
   it('should clean up aliases on dispose', () => {
     const cmd = ctx.std.cli.command('alias-test-4')
     cmd.alias('at4', {})
-    expect(ctx.std.cli['_aliases']['at4']).toBeDefined()
+    expect(ctx.std.cli['_aliases']['at4']).to.exist
     cmd.dispose()
-    expect(ctx.std.cli['_aliases']['at4']).toBeUndefined()
-    expect(ctx.std.cli['_aliases']['alias-test-4']).toBeUndefined()
+    expect(ctx.std.cli['_aliases']['at4']).to.be.undefined
+    expect(ctx.std.cli['_aliases']['alias-test-4']).to.be.undefined
   })
 })
 
@@ -593,14 +513,14 @@ describe('Command Execution', () => {
     const cmd = ctx.std.cli.command('exec-noop')
     const input = new Input.String('exec-noop')
     const result = await ctx.std.cli.execute(input)
-    expect(result).toBeUndefined()
+    expect(result).to.be.undefined
     cmd.dispose()
   })
 
   it('should support async actions', async () => {
     const cmd = ctx.std.cli.command('exec-async')
     cmd.action(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 10))
+      await new Promise(r => setTimeout(r, 10))
       return 'done'
     })
     const input = new Input.String('exec-async')
@@ -616,79 +536,6 @@ describe('Command Execution', () => {
     const result = await ctx.std.cli.execute(input)
     expect(result).to.equal('hello')
     cmd.dispose()
-  })
-
-  it('should preserve greedy text argument via Input.Argv and Input.String with cli-help active', async () => {
-    const cmd = ctx.std.cli.command('exec-greedy <msg:text>')
-    cmd.action((argv) => argv.args[0] as string)
-    expect(
-      await ctx.std.cli.execute(new Input.Argv(['exec-greedy', 'hello', 'world', 'again'])),
-    ).to.equal('hello world again')
-    expect(await ctx.std.cli.execute(new Input.String('exec-greedy hello world again'))).to.equal(
-      'hello world again',
-    )
-    cmd.dispose()
-  })
-
-  it('should preserve greedy text option via Input.Argv and Input.String with cli-help active', async () => {
-    const cmd = ctx.std.cli.command('exec-greedy-opt')
-    cmd.option('-m, --message <msg:text>')
-    cmd.action((argv) => argv.options['message'] as string)
-    expect(
-      await ctx.std.cli.execute(
-        new Input.Argv(['exec-greedy-opt', '--message', 'one', 'two', 'three']),
-      ),
-    ).to.equal('one two three')
-    expect(
-      await ctx.std.cli.execute(new Input.String('exec-greedy-opt --message one two three')),
-    ).to.equal('one two three')
-    cmd.dispose()
-  })
-
-  it('should format type validation CliSyntaxError in executeArgv without stack trace', async () => {
-    const cmd = ctx.std.cli.command('exec-argv-num <count:number>')
-    cmd.action((argv) => String(argv.args[0]))
-    const origArgv = process.argv
-    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
-    const exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never)
-    try {
-      process.argv = ['node', 'cli', 'exec-argv-num', 'not-a-num']
-      await ctx.std.cli.executeArgv()
-      expect(exitSpy).toHaveBeenCalledWith(1)
-      expect(errorSpy).toHaveBeenCalledTimes(1)
-      const output = errorSpy.mock.calls[0][0]
-      expect(output).to.be.a('string')
-      expect(output).to.include('invalid number')
-      expect(output).to.include('Usage:')
-      expect(output).to.include('--help')
-    } finally {
-      process.argv = origArgv
-      errorSpy.mockRestore()
-      exitSpy.mockRestore()
-      cmd.dispose()
-    }
-  })
-
-  it('should print raw error for runtime exceptions thrown inside action handlers', async () => {
-    const boom = new Error('runtime boom')
-    const cmd = ctx.std.cli.command('exec-argv-crash')
-    cmd.action(() => {
-      throw boom
-    })
-    const origArgv = process.argv
-    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
-    const exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never)
-    try {
-      process.argv = ['node', 'cli', 'exec-argv-crash']
-      await ctx.std.cli.executeArgv()
-      expect(exitSpy).toHaveBeenCalledWith(1)
-      expect(errorSpy).toHaveBeenCalledWith(boom)
-    } finally {
-      process.argv = origArgv
-      errorSpy.mockRestore()
-      exitSpy.mockRestore()
-      cmd.dispose()
-    }
   })
 
   it('should pass spread args to action', async () => {
@@ -708,11 +555,11 @@ describe('Command Dispose', () => {
   it('should remove command and aliases on dispose', () => {
     const cmd = ctx.std.cli.command('dispose-1')
     cmd.alias('d1', {})
-    expect(ctx.std.cli['_aliases']['dispose-1']).toBeDefined()
-    expect(ctx.std.cli['_aliases']['d1']).toBeDefined()
+    expect(ctx.std.cli['_aliases']['dispose-1']).to.exist
+    expect(ctx.std.cli['_aliases']['d1']).to.exist
     cmd.dispose()
-    expect(ctx.std.cli['_aliases']['dispose-1']).toBeUndefined()
-    expect(ctx.std.cli['_aliases']['d1']).toBeUndefined()
+    expect(ctx.std.cli['_aliases']['dispose-1']).to.be.undefined
+    expect(ctx.std.cli['_aliases']['d1']).to.be.undefined
   })
 })
 
@@ -779,7 +626,7 @@ describe('Multi-level Command Execution', () => {
     const parent = ctx.std.cli.command('ml-opts')
     const child = ctx.std.cli.command('ml-opts.run')
     child.option('-v, --verbose')
-    child.action((argv) => (argv.options['verbose'] ? 'verbose' : 'quiet'))
+    child.action((argv) => argv.options['verbose'] ? 'verbose' : 'quiet')
 
     const input = new Input.String('ml-opts run -v')
     const result = await ctx.std.cli.execute(input)
@@ -846,50 +693,5 @@ describe('host settle', () => {
 
     await f1.dispose()
     await f2.dispose()
-  })
-})
-
-describe('Typo suggestions and token preservation', () => {
-  it('should suggest closest top-level command when unknown command is mistyped', async () => {
-    const localCtx = new Context()
-    await localCtx.use(Cli)
-    localCtx.std.cli.command('deploy', 'Deploy app')
-    localCtx.std.cli.command('build', 'Build app')
-
-    await expect(localCtx.std.cli.execute(new Input.String('deply'))).rejects.toThrow(
-      /command "deply" not found\. Did you mean "deploy"\?/,
-    )
-    await expect(localCtx.std.cli.execute(new Input.String('zzzzzz'))).rejects.toThrow(
-      /^command "zzzzzz" not found$/,
-    )
-    await localCtx.fiber.dispose()
-  })
-
-  it('should preserve mistyped subcommand token and suggest closest subcommand', async () => {
-    const localCtx = new Context()
-    await localCtx.use(Cli)
-    localCtx.std.cli.command('pkg', 'Package manager')
-    localCtx.std.cli.command('pkg.build', 'Build packages')
-    localCtx.std.cli.command('pkg.test', 'Test packages')
-
-    await expect(localCtx.std.cli.execute(new Input.String('pkg bulid'))).rejects.toThrow(
-      /unknown command "bulid"\. Did you mean "build"\?/,
-    )
-    await expect(localCtx.std.cli.execute(new Input.String('pkg zzzzzz'))).rejects.toThrow(
-      /^unknown command "zzzzzz"$/,
-    )
-    await localCtx.fiber.dispose()
-  })
-
-  it('should preserve mistyped subcommand token and suggest closest command when root command exists', async () => {
-    const localCtx = new Context()
-    await localCtx.use(Cli)
-    localCtx.std.cli.command('', 'Root app')
-    localCtx.std.cli.command('run', 'Start app')
-
-    await expect(localCtx.std.cli.execute(new Input.String('rnu'))).rejects.toThrow(
-      /unknown command "rnu"\. Did you mean "run"\?/,
-    )
-    await localCtx.fiber.dispose()
   })
 })

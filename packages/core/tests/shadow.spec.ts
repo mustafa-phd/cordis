@@ -194,10 +194,7 @@ describe('Traceable caller', () => {
     const first = Symbol('first')
     const second = Symbol('second')
     class Probe extends Service {
-      constructor(
-        ctx: Context,
-        public tag: string,
-      ) {
+      constructor(ctx: Context, public tag: string) {
         super(ctx, 'foo')
       }
 
@@ -310,7 +307,6 @@ describe('Traceable caller', () => {
   it('exposes the caller to callable services', async () => {
     let outerOrigin: Context
 
-    // oxlint-disable-next-line typescript/no-unsafe-declaration-merging
     interface Callable {
       (): Context
     }
@@ -418,8 +414,8 @@ describe('Traceable caller', () => {
     }
 
     const root = new Context()
-    await root.use(Inner)
-    await root.use(Outer)
+    await root.plugin(Inner)
+    await root.plugin(Outer)
 
     let result!: ReturnType<Outer['derive']>
     await root.inject(['outer'], (ctx) => {

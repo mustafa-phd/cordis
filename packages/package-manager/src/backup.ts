@@ -1,16 +1,4 @@
-import {
-  chmod,
-  lstat,
-  mkdir,
-  readFile,
-  readlink,
-  realpath,
-  rename,
-  rm,
-  stat,
-  symlink,
-  writeFile,
-} from 'node:fs/promises'
+import { chmod, lstat, mkdir, readFile, readlink, realpath, rename, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
 
 interface Snapshot {
@@ -45,13 +33,9 @@ export class FileBackup {
   private constructor(private files: Map<string, Snapshot | undefined>) {}
 
   static async create(paths: Iterable<string>) {
-    const entries = await Promise.all(
-      Array.from(paths, async (path): Promise<[string, Snapshot | undefined]> => [
-        path,
-        await snapshot(path),
-      ]),
-    )
-    return new FileBackup(new Map(entries))
+    const files = new Map<string, Snapshot | undefined>()
+    for (const path of paths) files.set(path, await snapshot(path))
+    return new FileBackup(files)
   }
 
   async restore() {
@@ -62,7 +46,7 @@ export class FileBackup {
       }
       let target = path
       if (file.link !== undefined) {
-        if ((await readlink(path).catch(() => undefined)) !== file.link) {
+        if (await readlink(path).catch(() => undefined) !== file.link) {
           await rm(path, { force: true })
           await symlink(file.link, path)
         }

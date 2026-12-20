@@ -1,37 +1,56 @@
 {
   "name": "@cordisjs/hmr",
-  "version": "2.0.0-rc.2",
   "description": "Hot module replacement for Cordis",
-  "keywords": [
-    "component",
-    "cordis",
-    "hmr",
-    "hot",
-    "module",
-    "reload",
-    "replacement"
+  "version": "2.0.0-rc.2",
+  "sideEffects": false,
+  "type": "module",
+  "main": "lib/index.js",
+  "types": "lib/index.d.ts",
+  "files": [
+    "lib"
   ],
-  "homepage": "https://cordis.io/",
-  "bugs": {
-    "url": "https://github.com/cordiverse/cordis/issues"
-  },
-  "license": "MIT",
   "author": "Shigma <shigma10826@gmail.com>",
+  "license": "MIT",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/cordiverse/cordis.git",
     "directory": "packages/hmr"
   },
-  "files": [
-    "lib"
+  "bugs": {
+    "url": "https://github.com/cordiverse/cordis/issues"
+  },
+  "homepage": "https://cordis.io/",
+  "keywords": [
+    "cordis",
+    "component",
+    "hmr",
+    "hot",
+    "module",
+    "replacement",
+    "reload"
   ],
-  "type": "module",
-  "sideEffects": false,
-  "main": "lib/index.js",
-  "types": "lib/index.d.ts",
-  "dependencies": {
-    "@babel/code-frame": "^7.29.0",
-    "schemastery": "^3.18.0"
+  "yakumo": {
+    "tsc": {
+      "ignore": [
+        "@cordisjs/include"
+      ]
+    }
+  },
+  "cordis": {
+    "description": {
+      "en": "Hot Module Replacement",
+      "zh": "模块热替换"
+    }
+  },
+  "peerDependencies": {
+    "@cordisjs/fs": "^2.0.0-rc.2",
+    "cordis": "^4.0.0-rc.15",
+    "node-addon-require-builtin": "^0.1.0"
+  },
+  "peerDependenciesMeta": {
+    "node-addon-require-builtin": {
+      "optional": true
+    }
   },
   "devDependencies": {
     "@cordisjs/fs": "^2.0.0-rc.2",
@@ -45,21 +64,8 @@
     "cordis": "^4.0.0-rc.15",
     "esbuild": "^0.27.3"
   },
-  "peerDependencies": {
-    "@cordisjs/fs": "^2.0.0-rc.2",
-    "cordis": "^4.0.0-rc.15"
-  },
-  "cordis": {
-    "description": {
-      "en": "Hot Module Replacement",
-      "zh": "模块热替换"
-    }
-  },
-  "yakumo": {
-    "tsc": {
-      "ignore": [
-        "@cordisjs/include"
-      ]
-    }
+  "dependencies": {
+    "@babel/code-frame": "^7.29.0",
+    "schemastery": "^3.18.0"
   }
 }

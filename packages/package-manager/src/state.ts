@@ -1,5 +1,4 @@
 import { relative, resolve, sep } from 'node:path'
-import { diffStateViaWasm, RawPackageChange } from './wasm.ts'
 
 /** A package installed at a location. */
 export interface PackageState {
@@ -36,18 +35,15 @@ export type InstallState = Map<string, PackageState>
 
 /** Split a specifier `<name>@<rest>`, whose name may be scoped. */
 export function splitName(spec: string): [string, string] {
-  const start = spec.startsWith('@') ? 1 : 0
-  const index = spec.indexOf('@', start)
+  const index = spec.indexOf('@', spec.startsWith('@') ? 1 : 0)
   if (index <= 0) return [spec, '']
   return [spec.slice(0, index), spec.slice(index + 1)]
 }
 
-const NODE_MODULES_MARKER = 'node_modules/'
-
 /** the dependency name of a location, i.e. the path below its last `node_modules` folder */
 export function nameOf(location: string) {
-  const index = location.lastIndexOf(NODE_MODULES_MARKER)
-  return index < 0 ? location : location.slice(index + NODE_MODULES_MARKER.length)
+  const index = location.lastIndexOf('node_modules/')
+  return index < 0 ? location : location.slice(index + 'node_modules/'.length)
 }
 
 /** The package that a location resolves to in an isolated layout. */
@@ -67,13 +63,7 @@ export function createIsolatedState(realRoot: string) {
   const state: InstallState = new Map()
   const add = (path: string, { name, version, realpath, local }: Target) => {
     const location = relative(realRoot, path).split(sep).join('/')
-    state.set(location, {
-      name,
-      version,
-      resolution: local ? `link:${realpath}` : realpath,
-      local,
-      realpath,
-    })
+    state.set(location, { name, version, resolution: local ? `link:${realpath}` : realpath, local, realpath })
   }
   return { state, add }
 }
@@ -99,16 +89,25 @@ export interface StateDiff {
 }
 
 export function diffState(root: string, before: InstallState, after: InstallState): StateDiff {
-  const raw = diffStateViaWasm(before, after)
-  const toChange = (entry: RawPackageChange): PackageChange => ({
-    name: entry.name,
-    path: resolve(root, entry.location),
-    before: entry.before,
-    after: entry.after,
-  })
-  return {
-    added: raw.added.map(toChange),
-    removed: raw.removed.map(toChange),
-    updated: raw.updated.map(toChange),
+  const diff: StateDiff = { added: [], removed: [], updated: [] }
+  const locations = [...new Set([...before.keys(), ...after.keys()])].sort()
+  for (const location of locations) {
+    const change: PackageChange = {
+      name: nameOf(location),
+      path: resolve(root, location),
+      before: before.get(location),
+      after: after.get(location),
+    }
+    if (!change.before) {
+      diff.added.push(change)
+    } else if (!change.after) {
+      diff.removed.push(change)
+    } else if (change.after.local || change.before.resolution !== change.after.resolution) {
+      diff.updated.push(change)
+    } else if (change.before.realpath !== change.after.realpath) {
+      // the same content at another real directory, e.g. below a replaced link
+      diff.updated.push(change)
+    }
   }
+  return diff
 }

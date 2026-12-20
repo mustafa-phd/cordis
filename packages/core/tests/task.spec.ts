@@ -28,7 +28,7 @@ describe('Fiber tasks', () => {
     const root = new Context()
     const gate = Promise.withResolvers<void>()
     const timeline: string[] = []
-    const provider = root.use((ctx) => {
+    const provider = root.plugin((ctx) => {
       ctx.provide('foo', {
         async run() {
           await gate.promise
@@ -52,7 +52,7 @@ describe('Fiber tasks', () => {
   it('aborts the signal after the fiber stops running', async () => {
     const root = new Context()
     const timeline: string[] = []
-    const fiber = root.use((ctx) => {
+    const fiber = root.plugin((ctx) => {
       ctx.effect(() => () => timeline.push('disposed'))
     })
     await fiber
@@ -65,7 +65,7 @@ describe('Fiber tasks', () => {
       timeline.push('aborted')
       running = fiber.isRunning
       try {
-        fiber.task(() => (called = true))
+        fiber.task(() => called = true)
       } catch (reason) {
         error = reason
       }
@@ -85,7 +85,7 @@ describe('Fiber tasks', () => {
   it('allows abort listeners to restart the fiber', async () => {
     const root = new Context()
     let count = 0
-    const fiber = root.use(() => {
+    const fiber = root.plugin(() => {
       count++
     })
     await fiber
@@ -98,7 +98,7 @@ describe('Fiber tasks', () => {
 
   it('allows abort listeners to dispose the fiber', async () => {
     const root = new Context()
-    const fiber = root.use(() => {})
+    const fiber = root.plugin(() => {})
     await fiber
     fiber.signal.addEventListener('abort', () => fiber.dispose())
     fiber.restart()
@@ -109,12 +109,9 @@ describe('Fiber tasks', () => {
 
   it('keeps the signal during an in-place update', async () => {
     const root = new Context()
-    const fiber = root.use(
-      (ctx, _config: { value: number }) => {
-        ctx.fiber.on('update', () => {})
-      },
-      { value: 1 },
-    )
+    const fiber = root.plugin((ctx, _config: { value: number }) => {
+      ctx.fiber.on('update', () => {})
+    }, { value: 1 })
     await fiber
     const signal = fiber.signal
     await fiber.update({ value: 2 })
@@ -127,10 +124,10 @@ describe('Fiber tasks', () => {
     const gate = Promise.withResolvers<void>()
     const errors: unknown[] = []
     let called = false
-    const fiber = root.use((ctx) => {
+    const fiber = root.plugin((ctx) => {
       ctx.on(event, () => {
         try {
-          ctx.fiber.task(() => (called = true))
+          ctx.fiber.task(() => called = true)
         } catch (error) {
           errors.push(error)
         }
@@ -147,9 +144,7 @@ describe('Fiber tasks', () => {
     expect(fiber.signal.aborted).toBe(true)
     gate.resolve()
     await disposing
-    expect(() => fiber.task(() => {}))
-      .to.throw(FiberError)
-      .with.property('code', 'NOT_RUNNING')
+    expect(() => fiber.task(() => {})).to.throw(FiberError).with.property('code', 'NOT_RUNNING')
     expect(fiber.signal.aborted).toBe(true)
   })
 
@@ -175,15 +170,13 @@ describe('Fiber tasks', () => {
 
   it('passes the result and the error of a task to the caller', async () => {
     const root = new Context()
-    const fiber = root.use(() => {})
+    const fiber = root.plugin(() => {})
     await fiber
     await expect(fiber.task(() => 1)).resolves.toBe(1)
     await expect(fiber.task(async () => 2)).resolves.toBe(2)
-    expect(() =>
-      fiber.task(() => {
-        throw new Error('sync')
-      }),
-    ).toThrow('sync')
+    expect(() => fiber.task(() => {
+      throw new Error('sync')
+    })).toThrow('sync')
     const failure = fiber.task(async () => {
       await sleep()
       throw new Error('async')

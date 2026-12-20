@@ -4,7 +4,9 @@
     "rootDir": "src",
     "outDir": "lib",
     "noImplicitAny": false,
-    "strictFunctionTypes": false
+    "strictFunctionTypes": false,
   },
-  "include": ["src"]
+  "include": [
+    "src",
+  ],
 }

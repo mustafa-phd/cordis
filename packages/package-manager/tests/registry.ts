@@ -32,11 +32,7 @@ export function pack(files: Record<string, string>) {
   const chunks: Buffer[] = []
   for (const [name, content] of Object.entries(files)) {
     const data = Buffer.from(content)
-    chunks.push(
-      header(`package/${name}`, data.length),
-      data,
-      Buffer.alloc((512 - (data.length % 512)) % 512),
-    )
+    chunks.push(header(`package/${name}`, data.length), data, Buffer.alloc((512 - data.length % 512) % 512))
   }
   chunks.push(Buffer.alloc(1024))
   return gzipSync(Buffer.concat(chunks))
@@ -77,7 +73,7 @@ export class Registry {
   }
 
   async start() {
-    await new Promise<void>((resolve) => this.server.listen(0, '127.0.0.1', resolve))
+    await new Promise<void>(resolve => this.server.listen(0, '127.0.0.1', resolve))
     this.url = `http://127.0.0.1:${(this.server.address() as AddressInfo).port}/`
     for (const [index, meta] of this.versions.entries()) {
       const manifest = { ...meta, main: 'index.js' }
@@ -93,10 +89,10 @@ export class Registry {
       const path = `${meta.name}/-/${meta.name.split('/').pop()}-${meta.version}.tgz`
       this.tarballs.set(path, tarball)
       const packument = this.packuments.get(meta.name) ?? {
-        name: meta.name,
+        'name': meta.name,
         'dist-tags': {},
-        versions: {},
-        time: { created: '2020-01-01T00:00:00.000Z', modified: '2020-01-01T00:00:00.000Z' },
+        'versions': {},
+        'time': { created: '2020-01-01T00:00:00.000Z', modified: '2020-01-01T00:00:00.000Z' },
       }
       packument.versions[meta.version] = {
         ...manifest,
@@ -114,6 +110,6 @@ export class Registry {
 
   stop() {
     this.server.closeAllConnections()
-    return new Promise<void>((resolve) => this.server.close(() => resolve()))
+    return new Promise<void>(resolve => this.server.close(() => resolve()))
   }
 }

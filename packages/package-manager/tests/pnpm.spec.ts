@@ -1,7 +1,7 @@
 import { mkdirSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { readPnpmHoistedState, readPnpmIsolatedState } from '../src/readers/pnpm.ts'
+import { readPnpmIsolatedState } from '../src/readers/pnpm.ts'
 import { createDepPathToFilename } from '../src/readers/pnpm-path.ts'
 import { diffState } from '../src/state.ts'
 import { createProject } from './utils.ts'
@@ -23,64 +23,25 @@ describe('pnpm isolated', () => {
   }
 
   /** the store directory of a simple dependency path `<name>@<version>` */
-  const depPathDir = (depPath: string) =>
-    `node_modules/.pnpm/${depPath}/node_modules/${depPath.split('@')[0]}`
+  const depPathDir = (depPath: string) => `node_modules/.pnpm/${depPath}/node_modules/${depPath.split('@')[0]}`
 
   /** a project installed with the current lockfile, by importer and by snapshot */
-  function pnpmProject(
-    importers: Record<string, Record<string, string>>,
-    snapshots: Record<string, Record<string, string>>,
-    options: PnpmOptions = {},
-  ) {
-    const {
-      files = {},
-      dir,
-      modules,
-      workspaceState,
-      snapshotFields = {},
-      installedLinks,
-    } = options
-    const root = createProject(
-      {
-        ...(modules === null
-          ? {}
-          : {
-              'node_modules/.modules.yaml': JSON.stringify({
-                packageManager: 'pnpm@10.33.0',
-                virtualStoreDir: '.pnpm',
-                virtualStoreDirMaxLength: 120,
-                ...modules,
-              }),
-            }),
-        'node_modules/.pnpm/lock.yaml': JSON.stringify({
-          lockfileVersion: '9.0',
-          importers: Object.fromEntries(
-            Object.entries(importers).map(([id, deps]) => [
-              id,
-              {
-                dependencies: Object.fromEntries(
-                  Object.entries(deps).map(([alias, version]) => [
-                    alias,
-                    { specifier: version, version },
-                  ]),
-                ),
-              },
-            ]),
-          ),
-          snapshots: Object.fromEntries(
-            Object.entries(snapshots).map(([depPath, dependencies]) => [
-              depPath,
-              { dependencies, ...snapshotFields[depPath] },
-            ]),
-          ),
-        }),
-        ...(workspaceState
-          ? { 'node_modules/.pnpm-workspace-state-v1.json': JSON.stringify(workspaceState) }
-          : {}),
-        ...files,
+  function pnpmProject(importers: Record<string, Record<string, string>>, snapshots: Record<string, Record<string, string>>, options: PnpmOptions = {}) {
+    const { files = {}, dir, modules, workspaceState, snapshotFields = {}, installedLinks } = options
+    const root = createProject({
+      ...modules === null ? {} : {
+        'node_modules/.modules.yaml': JSON.stringify({ packageManager: 'pnpm@10.33.0', virtualStoreDir: '.pnpm', virtualStoreDirMaxLength: 120, ...modules }),
       },
-      dir,
-    )
+      'node_modules/.pnpm/lock.yaml': JSON.stringify({
+        lockfileVersion: '9.0',
+        importers: Object.fromEntries(Object.entries(importers).map(([id, deps]) => [id, {
+          dependencies: Object.fromEntries(Object.entries(deps).map(([alias, version]) => [alias, { specifier: version, version }])),
+        }])),
+        snapshots: Object.fromEntries(Object.entries(snapshots).map(([depPath, dependencies]) => [depPath, { dependencies, ...snapshotFields[depPath] }])),
+      }),
+      ...workspaceState ? { 'node_modules/.pnpm-workspace-state-v1.json': JSON.stringify(workspaceState) } : {},
+      ...files,
+    }, dir)
     // the links a filtered installation created, each to a store directory,
     // to a local directory (`local:<dir>`), or nowhere (`null`)
     for (const [location, depPath] of Object.entries(installedLinks ?? {})) {
@@ -93,10 +54,7 @@ describe('pnpm isolated', () => {
       } else {
         const target = join(root, depPathDir(depPath))
         mkdirSync(target, { recursive: true })
-        writeFileSync(
-          join(target, 'package.json'),
-          JSON.stringify({ name: depPath.split('@')[0], version: depPath.split('@')[1] }),
-        )
+        writeFileSync(join(target, 'package.json'), JSON.stringify({ name: depPath.split('@')[0], version: depPath.split('@')[1] }))
         symlinkSync(target, link, 'junction')
       }
     }
@@ -104,26 +62,15 @@ describe('pnpm isolated', () => {
   }
 
   it('updates a dependency whose link between packages is retargeted', async () => {
-    const dir = pnpmProject(
-      { '.': { beta: '1.0.0' } },
-      { 'beta@1.0.0': { alpha: '1.0.0' }, 'alpha@1.0.0': {} },
-    )
+    const dir = pnpmProject({ '.': { beta: '1.0.0' } }, { 'beta@1.0.0': { alpha: '1.0.0' }, 'alpha@1.0.0': {} })
     const before = await readPnpmIsolatedState(dir)
-    pnpmProject(
-      { '.': { beta: '1.0.0' } },
-      { 'beta@1.0.0': { alpha: '1.1.0' }, 'alpha@1.1.0': {} },
-      { dir },
-    )
+    pnpmProject({ '.': { beta: '1.0.0' } }, { 'beta@1.0.0': { alpha: '1.1.0' }, 'alpha@1.1.0': {} }, { dir })
     const after = await readPnpmIsolatedState(dir)
     const location = 'node_modules/.pnpm/beta@1.0.0/node_modules/alpha'
     const diff = diffState(dir, before, after)
-    expect(diff.updated.map((change) => change.path)).to.deep.equal([join(dir, location)])
-    expect(
-      diff.updated[0].before?.realpath.endsWith(join('.pnpm/alpha@1.0.0/node_modules/alpha')),
-    ).to.equal(true)
-    expect(
-      diff.updated[0].after?.realpath.endsWith(join('.pnpm/alpha@1.1.0/node_modules/alpha')),
-    ).to.equal(true)
+    expect(diff.updated.map(change => change.path)).to.deep.equal([join(dir, location)])
+    expect(diff.updated[0].before?.realpath.endsWith(join('.pnpm/alpha@1.0.0/node_modules/alpha'))).to.equal(true)
+    expect(diff.updated[0].after?.realpath.endsWith(join('.pnpm/alpha@1.1.0/node_modules/alpha'))).to.equal(true)
     expect(before.get(location)).to.include({ version: '1.0.0', local: false })
     expect(after.get(location)).to.include({ version: '1.1.0', local: false })
   })
@@ -139,85 +86,51 @@ describe('pnpm isolated', () => {
   })
 
   it('treats a package from a local directory as local', async () => {
-    const dir = pnpmProject(
-      { '.': { copied: 'local@file:local', linked: 'link:local' } },
-      { 'local@file:local': {} },
-      {
-        files: { 'local/package.json': { name: 'local', version: '1.0.0' } },
-      },
-    )
+    const dir = pnpmProject({ '.': { copied: 'local@file:local', linked: 'link:local' } }, { 'local@file:local': {} }, {
+      files: { 'local/package.json': { name: 'local', version: '1.0.0' } },
+    })
     const state = await readPnpmIsolatedState(dir)
     expect(state.get('node_modules/copied')).to.include({ name: 'local', local: true })
-    expect(state.get('node_modules/linked')).to.include({
-      name: 'local',
-      local: true,
-      realpath: join(realpathSync(dir), 'local'),
-    })
+    expect(state.get('node_modules/linked')).to.include({ name: 'local', local: true, realpath: join(realpathSync(dir), 'local') })
   })
 
   it('reads a link against a project without `.modules.yaml`', async () => {
-    const dir = pnpmProject(
-      { '.': { linked: 'link:local' } },
-      {},
-      {
-        modules: null,
-        files: { 'local/package.json': { name: 'local', version: '1.0.0' } },
-      },
-    )
-    const state = await readPnpmIsolatedState(dir)
-    expect(state.get('node_modules/linked')).to.include({
-      name: 'local',
-      local: true,
-      realpath: join(realpathSync(dir), 'local'),
+    const dir = pnpmProject({ '.': { linked: 'link:local' } }, {}, {
+      modules: null,
+      files: { 'local/package.json': { name: 'local', version: '1.0.0' } },
     })
+    const state = await readPnpmIsolatedState(dir)
+    expect(state.get('node_modules/linked')).to.include({ name: 'local', local: true, realpath: join(realpathSync(dir), 'local') })
   })
 
   it('omits an optional dependency that the installation excludes', async () => {
-    const dir = pnpmProject(
-      { '.': { opt: '1.0.0' } },
-      { 'opt@1.0.0': {}, 'alpha@1.0.0': {} },
-      {
-        modules: {
-          included: { dependencies: true, devDependencies: true, optionalDependencies: false },
-        },
-        snapshotFields: { 'opt@1.0.0': { optionalDependencies: { alpha: '1.0.0' } } },
-      },
-    )
+    const dir = pnpmProject({ '.': { opt: '1.0.0' } }, { 'opt@1.0.0': {}, 'alpha@1.0.0': {} }, {
+      modules: { included: { dependencies: true, devDependencies: true, optionalDependencies: false } },
+      snapshotFields: { 'opt@1.0.0': { optionalDependencies: { alpha: '1.0.0' } } },
+    })
     const state = await readPnpmIsolatedState(dir)
     expect(state.has('node_modules/.pnpm/opt@1.0.0/node_modules/alpha')).to.equal(false)
     expect(state.has('node_modules/.pnpm/opt@1.0.0/node_modules/opt')).to.equal(true)
   })
 
   it('omits the links that a filtered installation did not create', async () => {
-    const dir = pnpmProject(
-      { '.': {}, 'packages/wsp': { alpha: '1.0.0' }, 'packages/other': { beta: '1.0.0' } },
-      { 'alpha@1.0.0': {}, 'beta@1.0.0': {} },
-      {
-        workspaceState: { filteredInstall: true, projects: {} },
-        // only `wsp` was installed; the uninstalled importer has an unrelated folder
-        installedLinks: { 'packages/wsp/node_modules/alpha': 'alpha@1.0.0' },
-        files: { 'packages/other/node_modules/.cache/x': '' },
-      },
-    )
-    const state = await readPnpmIsolatedState(dir)
-    expect(state.get('packages/wsp/node_modules/alpha')).to.include({
-      name: 'alpha',
-      version: '1.0.0',
-      local: false,
+    const dir = pnpmProject({ '.': {}, 'packages/wsp': { alpha: '1.0.0' }, 'packages/other': { beta: '1.0.0' } }, { 'alpha@1.0.0': {}, 'beta@1.0.0': {} }, {
+      workspaceState: { filteredInstall: true, projects: {} },
+      // only `wsp` was installed; the uninstalled importer has an unrelated folder
+      installedLinks: { 'packages/wsp/node_modules/alpha': 'alpha@1.0.0' },
+      files: { 'packages/other/node_modules/.cache/x': '' },
     })
+    const state = await readPnpmIsolatedState(dir)
+    expect(state.get('packages/wsp/node_modules/alpha')).to.include({ name: 'alpha', version: '1.0.0', local: false })
     expect(state.has('packages/other/node_modules/beta')).to.equal(false)
   })
 
   it('reads the actual target of a link a filtered installation left unchanged', async () => {
     // the lockfile records `beta@2.0.0`, but the link still points to `beta@1.0.0`
-    const dir = pnpmProject(
-      { '.': {}, 'packages/other': { beta: '2.0.0' } },
-      { 'beta@2.0.0': {} },
-      {
-        workspaceState: { filteredInstall: true, projects: {} },
-        installedLinks: { 'packages/other/node_modules/beta': 'beta@1.0.0' },
-      },
-    )
+    const dir = pnpmProject({ '.': {}, 'packages/other': { beta: '2.0.0' } }, { 'beta@2.0.0': {} }, {
+      workspaceState: { filteredInstall: true, projects: {} },
+      installedLinks: { 'packages/other/node_modules/beta': 'beta@1.0.0' },
+    })
     const state = await readPnpmIsolatedState(dir)
     expect(state.get('packages/other/node_modules/beta')).to.include({
       name: 'beta',
@@ -228,15 +141,11 @@ describe('pnpm isolated', () => {
 
   it('reads the actual target of a local link a filtered installation left unchanged', async () => {
     // the lockfile declares a registry dependency, but the link still points to a local directory
-    const dir = pnpmProject(
-      { '.': {}, 'packages/other': { dep: '1.0.0' } },
-      { 'dep@1.0.0': {} },
-      {
-        workspaceState: { filteredInstall: true, projects: {} },
-        installedLinks: { 'packages/other/node_modules/dep': 'local:local' },
-        files: { 'local/package.json': { name: 'old-package', version: '9.9.9' } },
-      },
-    )
+    const dir = pnpmProject({ '.': {}, 'packages/other': { dep: '1.0.0' } }, { 'dep@1.0.0': {} }, {
+      workspaceState: { filteredInstall: true, projects: {} },
+      installedLinks: { 'packages/other/node_modules/dep': 'local:local' },
+      files: { 'local/package.json': { name: 'old-package', version: '9.9.9' } },
+    })
     const state = await readPnpmIsolatedState(dir)
     expect(state.get('packages/other/node_modules/dep')).to.include({
       name: 'old-package',
@@ -247,14 +156,10 @@ describe('pnpm isolated', () => {
 
   it('treats a store entry of a `file:` dependency a filtered installation left unchanged as local', async () => {
     // pnpm copies a `file:` directory into the store and updates the copy in place
-    const dir = pnpmProject(
-      { '.': {}, 'packages/other': { dep: '1.0.0' } },
-      { 'dep@1.0.0': {} },
-      {
-        workspaceState: { filteredInstall: true, projects: {} },
-        installedLinks: { 'packages/other/node_modules/dep': 'dep@file+local' },
-      },
-    )
+    const dir = pnpmProject({ '.': {}, 'packages/other': { dep: '1.0.0' } }, { 'dep@1.0.0': {} }, {
+      workspaceState: { filteredInstall: true, projects: {} },
+      installedLinks: { 'packages/other/node_modules/dep': 'dep@file+local' },
+    })
     const state = await readPnpmIsolatedState(dir)
     expect(state.get('packages/other/node_modules/dep')).to.include({
       local: true,
@@ -267,10 +172,7 @@ describe('pnpm isolated', () => {
     const toFilename = createDepPathToFilename('10.33.0')
 
     /** a filtered installation that left a link to the store entry of a dependency path */
-    async function readLeftLink(
-      depPath: string,
-      snapshots: Record<string, Record<string, string>>,
-    ) {
+    async function readLeftLink(depPath: string, snapshots: Record<string, Record<string, string>>) {
       const dir = pnpmProject({ '.': {}, 'packages/other': { [name]: '1.0.0' } }, snapshots, {
         modules: { virtualStoreDirMaxLength: 60 },
         workspaceState: { filteredInstall: true, projects: {} },
@@ -287,9 +189,7 @@ describe('pnpm isolated', () => {
       const depPath = `${name}@file:local`
       // the truncated name does not contain the protocol
       expect(toFilename(depPath, 60)).not.to.match(/file\+/)
-      expect(await readLeftLink(depPath, { [depPath]: {}, [`${name}@1.0.0`]: {} })).to.include({
-        local: true,
-      })
+      expect(await readLeftLink(depPath, { [depPath]: {}, [`${name}@1.0.0`]: {} })).to.include({ local: true })
     })
 
     it('is not local for a registry dependency path of the lockfile', async () => {
@@ -298,93 +198,50 @@ describe('pnpm isolated', () => {
     })
 
     it('is local without a dependency path of the lockfile', async () => {
-      expect(await readLeftLink(`${name}@file:local`, { [`${name}@1.0.0`]: {} })).to.include({
-        local: true,
-      })
+      expect(await readLeftLink(`${name}@file:local`, { [`${name}@1.0.0`]: {} })).to.include({ local: true })
     })
   })
 
   it('reads a workspace that a filtered installation hoisted', async () => {
-    const dir = pnpmProject(
-      { '.': {}, 'packages/wsp': {} },
-      {},
-      {
-        modules: { hoistPattern: ['*'] },
-        workspaceState: {
-          filteredInstall: true,
-          settings: { hoistWorkspacePackages: true },
-          projects: { 'packages/wsp': { name: 'wsp' }, 'packages/other': { name: 'other' } },
-        },
-        files: { 'packages/wsp/package.json': { name: 'wsp', version: '1.0.0' } },
+    const dir = pnpmProject({ '.': {}, 'packages/wsp': {} }, {}, {
+      modules: { hoistPattern: ['*'] },
+      workspaceState: {
+        filteredInstall: true,
+        settings: { hoistWorkspacePackages: true },
+        projects: { 'packages/wsp': { name: 'wsp' }, 'packages/other': { name: 'other' } },
       },
-    )
+      files: { 'packages/wsp/package.json': { name: 'wsp', version: '1.0.0' } },
+    })
     // only `wsp` is hoisted into the shared store folder
     mkdirSync(join(dir, 'node_modules/.pnpm/node_modules'), { recursive: true })
-    symlinkSync(
-      join(dir, 'packages/wsp'),
-      join(dir, 'node_modules/.pnpm/node_modules/wsp'),
-      'junction',
-    )
+    symlinkSync(join(dir, 'packages/wsp'), join(dir, 'node_modules/.pnpm/node_modules/wsp'), 'junction')
     const state = await readPnpmIsolatedState(dir)
-    expect(state.get('node_modules/.pnpm/node_modules/wsp')).to.include({
-      name: 'wsp',
-      local: true,
-    })
+    expect(state.get('node_modules/.pnpm/node_modules/wsp')).to.include({ name: 'wsp', local: true })
     expect(state.has('node_modules/.pnpm/node_modules/other')).to.equal(false)
   })
 
   it('resolves the real directory of a link through a symlink', async () => {
-    const dir = pnpmProject(
-      { '.': { linked: 'link:aliased' } },
-      {},
-      {
-        modules: null,
-        files: { 'real/package.json': { name: 'local', version: '1.0.0' } },
-      },
-    )
+    const dir = pnpmProject({ '.': { linked: 'link:aliased' } }, {}, {
+      modules: null,
+      files: { 'real/package.json': { name: 'local', version: '1.0.0' } },
+    })
     symlinkSync(join(dir, 'real'), join(dir, 'aliased'), 'junction')
     const state = await readPnpmIsolatedState(dir)
-    expect(state.get('node_modules/linked')).to.include({
-      name: 'local',
-      realpath: realpathSync(join(dir, 'real')),
-    })
+    expect(state.get('node_modules/linked')).to.include({ name: 'local', realpath: realpathSync(join(dir, 'real')) })
   })
 
   it('resolves each link to the store as Node does, whether absolute or relative', async () => {
-    const dir = pnpmProject(
-      { '.': { alpha: '1.0.0', beta: '1.0.0' } },
-      { 'alpha@1.0.0': {}, 'beta@1.0.0': { alpha: '1.0.0' } },
-    )
+    const dir = pnpmProject({ '.': { alpha: '1.0.0', beta: '1.0.0' } }, { 'alpha@1.0.0': {}, 'beta@1.0.0': { alpha: '1.0.0' } })
     for (const depPath of ['alpha@1.0.0', 'beta@1.0.0']) {
-      createProject(
-        {
-          [`${depPathDir(depPath)}/package.json`]: {
-            name: depPath.split('@')[0],
-            version: '1.0.0',
-          },
-        },
-        dir,
-      )
+      createProject({ [`${depPathDir(depPath)}/package.json`]: { name: depPath.split('@')[0], version: '1.0.0' } }, dir)
     }
     // an absolute link in the native spelling, which may differ from the
     // project root on Windows, and relative links, which pnpm may mix
-    symlinkSync(
-      join(realpathSync.native(dir), depPathDir('alpha@1.0.0')),
-      join(dir, 'node_modules/alpha'),
-      'junction',
-    )
+    symlinkSync(join(realpathSync.native(dir), depPathDir('alpha@1.0.0')), join(dir, 'node_modules/alpha'), 'junction')
     symlinkSync(join('.pnpm/beta@1.0.0/node_modules/beta'), join(dir, 'node_modules/beta'), 'dir')
-    symlinkSync(
-      join('../../alpha@1.0.0/node_modules/alpha'),
-      join(dir, 'node_modules/.pnpm/beta@1.0.0/node_modules/alpha'),
-      'dir',
-    )
+    symlinkSync(join('../../alpha@1.0.0/node_modules/alpha'), join(dir, 'node_modules/.pnpm/beta@1.0.0/node_modules/alpha'), 'dir')
     const state = await readPnpmIsolatedState(dir)
-    for (const location of [
-      'node_modules/alpha',
-      'node_modules/beta',
-      'node_modules/.pnpm/beta@1.0.0/node_modules/alpha',
-    ]) {
+    for (const location of ['node_modules/alpha', 'node_modules/beta', 'node_modules/.pnpm/beta@1.0.0/node_modules/alpha']) {
       expect(state.get(location)?.realpath).to.equal(realpathSync(join(dir, location)))
     }
   })
@@ -397,109 +254,11 @@ describe('pnpm isolated', () => {
   it('names a store entry as pnpm does', () => {
     for (const version of ['10.33.0', '11.28.5']) {
       const toFilename = createDepPathToFilename(version)
-      expect(toFilename('peer-user@1.0.0(alpha@2.0.0)', 120)).to.equal(
-        'peer-user@1.0.0_alpha@2.0.0',
-      )
-      expect(toFilename('Upper@1.0.0', 120)).to.equal(
-        'Upper@1.0.0_2f38233065cbb506de7089bd7fce2421',
-      )
+      expect(toFilename('peer-user@1.0.0(alpha@2.0.0)', 120)).to.equal('peer-user@1.0.0_alpha@2.0.0')
+      expect(toFilename('Upper@1.0.0', 120)).to.equal('Upper@1.0.0_2f38233065cbb506de7089bd7fce2421')
     }
     // since pnpm 11.28.5, locations that escape to the same name are told apart
     const toFilename = createDepPathToFilename('11.28.5')
-    expect(toFilename('foo@https://example.com/a#b.tgz', 120)).not.to.equal(
-      toFilename('foo@https://example.com/a+b.tgz', 120),
-    )
-  })
-})
-
-describe('pnpm hoisted', () => {
-  it('resolves scoped, nested, and linked packages while preserving importer link overwrite precedence', async () => {
-    const dir = createProject({
-      'node_modules/@scope/alpha/package.json': { name: '@scope/alpha', version: '1.0.0' },
-      'node_modules/@scope/alpha/node_modules/nested/package.json': {
-        name: 'nested',
-        version: '2.0.0',
-      },
-      'packages/override/package.json': { name: '@local/override-pkg', version: '0.1.0' },
-      'packages/app-dep/package.json': { name: '@local/app-dep', version: '0.2.0' },
-      'node_modules/.modules.yaml': JSON.stringify({
-        hoistedLocations: {
-          '@scope/alpha@1.0.0': ['node_modules/@scope/alpha'],
-          'nested@2.0.0': ['node_modules/@scope/alpha/node_modules/nested'],
-          'shared@1.0.0': ['node_modules/shared'],
-        },
-      }),
-      'node_modules/.pnpm/lock.yaml': JSON.stringify({
-        packages: {
-          '@scope/alpha@1.0.0': { resolution: { integrity: 'sha512-alpha' } },
-          'nested@2.0.0': { resolution: { integrity: 'sha512-nested' } },
-          'shared@1.0.0': { resolution: { integrity: 'sha512-shared' } },
-        },
-        importers: {
-          '.': {
-            dependencies: {
-              shared: { version: 'link:packages/override' },
-            },
-          },
-          'packages/app': {
-            devDependencies: {
-              dep: 'link:../app-dep',
-            },
-          },
-        },
-      }),
-    })
-    mkdirSync(join(dir, 'packages/app/node_modules'), { recursive: true })
-    symlinkSync(join(dir, 'packages/override'), join(dir, 'node_modules/shared'), 'junction')
-    symlinkSync(
-      join(dir, 'packages/app-dep'),
-      join(dir, 'packages/app/node_modules/dep'),
-      'junction',
-    )
-
-    const state = await readPnpmHoistedState(dir)
-    const realRoot = realpathSync(dir)
-
-    expect([...state.entries()]).to.deep.equal([
-      [
-        'node_modules/@scope/alpha',
-        {
-          name: '@scope/alpha',
-          version: '1.0.0',
-          resolution: '@scope/alpha@1.0.0 {"integrity":"sha512-alpha"}',
-          local: false,
-          realpath: join(realRoot, 'node_modules/@scope/alpha'),
-        },
-      ],
-      [
-        'node_modules/@scope/alpha/node_modules/nested',
-        {
-          name: 'nested',
-          version: '2.0.0',
-          resolution: 'nested@2.0.0 {"integrity":"sha512-nested"}',
-          local: false,
-          realpath: join(realRoot, 'node_modules/@scope/alpha/node_modules/nested'),
-        },
-      ],
-      // Importer link: entry overwrites the hoistedLocations entry at 'node_modules/shared'
-      [
-        'node_modules/shared',
-        {
-          name: '@local/override-pkg',
-          resolution: 'link:packages/override',
-          local: true,
-          realpath: join(realRoot, 'packages/override'),
-        },
-      ],
-      [
-        'packages/app/node_modules/dep',
-        {
-          name: '@local/app-dep',
-          resolution: 'link:../app-dep',
-          local: true,
-          realpath: join(realRoot, 'packages/app-dep'),
-        },
-      ],
-    ])
+    expect(toFilename('foo@https://example.com/a#b.tgz', 120)).not.to.equal(toFilename('foo@https://example.com/a+b.tgz', 120))
   })
 })

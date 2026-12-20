@@ -2,7 +2,7 @@ import MemoryFs from '@cordisjs/fs-memory'
 import { Watcher } from '@cordisjs/fs'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { fileURLToPath } from 'node:url'
-import { component, dump, harness } from './utils.ts'
+import { harness, component, dump } from './utils.ts'
 
 // records the watches that it serves
 class WatchedFs extends MemoryFs {
@@ -59,7 +59,7 @@ describe('Include watch', () => {
 
     // and the writes of the include itself do not start a feedback loop
     const calls = refresh.mock.calls.length
-    await new Promise((resolve) => setTimeout(resolve, 50))
+    await new Promise(resolve => setTimeout(resolve, 50))
     expect(refresh.mock.calls.length).toBe(calls)
     expect(await app.text()).toBe(external)
   }, 10000)

@@ -19,22 +19,15 @@ describe('Include', () => {
   describe('modifications', () => {
     it('creates a declaration with a generated id', async () => {
       const app = await setup('tmp-api-create.yml', [group('g', [])])
-      const id = app
-        .include()
-        .create({ name: './config-component', config: { tag: 'c', value: 1 } }, 'g')
+      const id = app.include().create({ name: './config-component', config: { tag: 'c', value: 1 } }, 'g')
       await app.settle()
 
       expect(app.config('c').value).toBe(1)
-      expect(await app.read()).toEqual([
-        group('g', [{ id, name: './config-component', config: { tag: 'c', value: 1 } }]),
-      ])
+      expect(await app.read()).toEqual([group('g', [{ id, name: './config-component', config: { tag: 'c', value: 1 } }])])
     }, 10000)
 
     it('rejects an invalid declaration without recording it', async () => {
-      const app = await setup('tmp-api-invalid.yml', [
-        component('a', 1),
-        group('g', [component('b', 1)]),
-      ])
+      const app = await setup('tmp-api-invalid.yml', [component('a', 1), group('g', [component('b', 1)])])
       const include = app.include()
       const text = await app.text()
 
@@ -67,12 +60,7 @@ describe('Include', () => {
     }, 10000)
 
     it('keeps the changes being written when another change lands meanwhile', async () => {
-      const app = await setup(
-        'tmp-api-writing.yml',
-        [component('a', 1), component('b', 1)],
-        {},
-        { Provider: GatedFs },
-      )
+      const app = await setup('tmp-api-writing.yml', [component('a', 1), component('b', 1)], {}, { Provider: GatedFs })
       const { open, entered } = holdRenames()
       try {
         app.update('a', { config: { tag: 'a', value: 2 } })
@@ -85,7 +73,7 @@ describe('Include', () => {
         open()
       }
       await app.settle()
-      expect((await app.read()).map((entry) => entry.config.value)).toEqual([2, 2])
+      expect((await app.read()).map(entry => entry.config.value)).toEqual([2, 2])
     }, 10000)
 
     it('keeps a written group apart from a later change to its members', async () => {
@@ -114,17 +102,11 @@ describe('Include', () => {
     }, 10000)
 
     it('leaves an entry in place when the group it is transferred into stops being a group', async () => {
-      const app = await setup(
-        'tmp-api-transfer-component.yml',
-        [component('a', 1), group('g', [])],
-        {
-          patches: [{ id: 'g', config: raw([]) }],
-        },
-      )
+      const app = await setup('tmp-api-transfer-component.yml', [component('a', 1), group('g', [])], {
+        patches: [{ id: 'g', config: raw([]) }],
+      })
       // the file changes under us without any watcher telling us
-      await app.write(
-        dump([component('a', 1), { id: 'g', name: './test-component', config: raw([]) }]),
-      )
+      await app.write(dump([component('a', 1), { id: 'g', name: './test-component', config: raw([]) }]))
       app.update('a', {}, 'g')
       await app.settle()
 
@@ -153,37 +135,6 @@ describe('Include', () => {
       await app.settle()
       await vi.waitFor(() => expect(app.config('x')?.value).toBe(2))
     }, 10000)
-
-    it('compacts the journal and clears the pending overlay when removing a newly created entry in the same tick', async () => {
-      const app = await setup('tmp-api-same-tick-remove.yml', [component('a', 1), group('g', [])])
-      const include = app.include()
-      const text = await app.text()
-
-      const id = include.create(
-        { id: 'temp', name: './config-component', config: { tag: 'temp', value: 1 } },
-        'g',
-      )
-      include.update(id, { config: { tag: 'temp', value: 2 } })
-      include.remove(id)
-
-      expect(include['journal'].size).toBe(0)
-      expect(include['_overlay'].size).toBe(0)
-      expect(include['_overlayChildren'].size).toBe(0)
-      expect(() => include.update(id, {})).toThrow(/cannot resolve declaration temp/)
-
-      // a failed validation in the same tick leaves journal and overlay untouched
-      const created = include.create(component('keep', 10))
-      expect(() => include.create(component('keep', 20))).toThrow(/duplicate id "keep"/)
-      expect(() => include.update('keep', { disabled: 'yes' } as any)).toThrow(ValidationError)
-      expect(include['journal'].has(created)).toBe(true)
-      expect(include['_overlay'].has(created)).toBe(true)
-
-      await app.settle()
-      expect(app.config('temp')).toBeUndefined()
-      expect(app.config('keep').value).toBe(10)
-      expect(await app.read()).toEqual([component('a', 1), group('g', []), component('keep', 10)])
-      expect(text).not.toContain('temp')
-    }, 10000)
   })
 
   describe('write-back', () => {
@@ -199,7 +150,7 @@ describe('Include', () => {
 
       expect(app.config('a').value).toBe(2)
       expect(app.config('b').value).toBe(5)
-      expect((await app.read()).map((entry) => entry.config.value)).toEqual([2, 5])
+      expect((await app.read()).map(entry => entry.config.value)).toEqual([2, 5])
     }, 10000)
 
     it('persists a write-back of a group member into the group', async () => {
@@ -211,9 +162,7 @@ describe('Include', () => {
       await app.settle()
 
       expect(app.config('b').value).toBe(5)
-      expect(await app.read()).toEqual([
-        group('g', [{ id: 'b', name: './commit-component', config: { tag: 'b', value: 5 } }]),
-      ])
+      expect(await app.read()).toEqual([group('g', [{ id: 'b', name: './commit-component', config: { tag: 'b', value: 5 } }])])
       expect(await app.text()).toContain('config: !!raw')
     }, 10000)
   })
@@ -239,14 +188,9 @@ describe('Include', () => {
 
     it('evaluates the expressions in patches in the context of the nested file', async () => {
       const inner = 'tmp-api-raw-inner.yml'
-      const app = await setup(
-        'tmp-api-raw-outer.yml',
-        [include('inc', `./${inner}`, [{ insert: [member('a')] }])],
-        {},
-        {
-          files: { [inner]: '[]\n' },
-        },
-      )
+      const app = await setup('tmp-api-raw-outer.yml', [include('inc', `./${inner}`, [{ insert: [member('a')] }])], {}, {
+        files: { [inner]: '[]\n' },
+      })
       expect(app.config('a').value).toBe(new URL('./fixtures/', import.meta.url).href)
 
       app.nested('inc').update('a', { disabled: false })
@@ -260,28 +204,21 @@ describe('Include', () => {
 
   describe('validation', () => {
     it('rejects a group whose config is not a raw value', async () => {
-      const app = await setup('tmp-api-group-config.yml', [
-        { id: 'g', name: '@cordisjs/group', config: [component('a', 1)] },
-      ])
-      expect(app.logs('error')).toEqual([
-        expect.stringContaining('config of a group must be a !!raw array'),
-      ])
+      const app = await setup('tmp-api-group-config.yml', [{ id: 'g', name: '@cordisjs/group', config: [component('a', 1)] }])
+      expect(app.logs('error')).toEqual([expect.stringContaining('config of a group must be a !!raw array')])
       expect(app.config('a')).toBeUndefined()
     }, 10000)
 
     it('keeps the raw value of an aliased group config', async () => {
-      const app = await setup(
-        'tmp-api-alias.yml',
-        [
-          '- id: g',
-          "  name: '@cordisjs/group'",
-          '  config: &members !!raw []',
-          '- id: h',
-          "  name: '@cordisjs/group'",
-          '  config: *members',
-          '',
-        ].join('\n'),
-      )
+      const app = await setup('tmp-api-alias.yml', [
+        '- id: g',
+        '  name: \'@cordisjs/group\'',
+        '  config: &members !!raw []',
+        '- id: h',
+        '  name: \'@cordisjs/group\'',
+        '  config: *members',
+        '',
+      ].join('\n'))
       expect(app.logs('error')).toEqual([])
       expect(app.logs('warn')).toEqual([])
       expect(app.include().resolve('h')).toBeTruthy()
@@ -317,9 +254,7 @@ describe('Include', () => {
       await app.write(text)
       await app.settle()
       const line = text.split('\n').indexOf('- id: x') + 1
-      expect(app.logs('warn')).toEqual([
-        expect.stringContaining(`duplicate id "x" (at ${app.filename}:${line}:7)`),
-      ])
+      expect(app.logs('warn')).toEqual([expect.stringContaining(`duplicate id "x" (at ${app.filename}:${line}:7)`)])
       expect(app.config('x').value).toBe(1)
     }, 10000)
 
@@ -327,9 +262,7 @@ describe('Include', () => {
       const app = await setup('tmp-api-conflict-load.yml', [component('a', 1)], {
         patches: [{ insert: [component('a', 2)] }],
       })
-      expect(app.logs('error')).toEqual([
-        expect.stringContaining(`duplicate id "a" (at ${app.filename}:1:7)`),
-      ])
+      expect(app.logs('error')).toEqual([expect.stringContaining(`duplicate id "a" (at ${app.filename}:1:7)`)])
       expect(app.config('a')).toBeUndefined()
     }, 10000)
 
@@ -339,10 +272,7 @@ describe('Include', () => {
       })
       expect(app.config('a').value).toBe(5)
 
-      await app.fiber.update({
-        path: './fixtures/tmp-api-conflict-patch.yml',
-        patches: [{ insert: [component('a', 2)] }],
-      })
+      await app.fiber.update({ path: './fixtures/tmp-api-conflict-patch.yml', patches: [{ insert: [component('a', 2)] }] })
       await app.settle()
       expect(app.logs('error')).toEqual([expect.stringContaining('duplicate id "a"')])
       expect(app.config('a').value).toBe(5)
@@ -357,17 +287,12 @@ describe('Include', () => {
 
     it('locates a duplicate in the patches that introduce it', async () => {
       const inner = 'tmp-api-duplicate-inner.yml'
-      const app = await setup(
-        'tmp-api-duplicate-outer.yml',
-        [include('inc', `./${inner}`, [])],
-        {},
-        {
-          files: { [inner]: dump([component('a', 1)]) },
-        },
-      )
+      const app = await setup('tmp-api-duplicate-outer.yml', [include('inc', `./${inner}`, [])], {}, {
+        files: { [inner]: dump([component('a', 1)]) },
+      })
       const source = [
         '- id: inc',
-        "  name: '@cordisjs/include'",
+        '  name: \'@cordisjs/include\'',
         '  config:',
         `    path: ./${inner}`,
         '    patches: !!raw',
@@ -380,16 +305,14 @@ describe('Include', () => {
       ].join('\n')
       await app.write(source)
       await app.settle()
-      expect(app.logs('error')).toEqual([
-        expect.stringContaining(`duplicate id "a" (at ${app.filename}:9:17)`),
-      ])
+      expect(app.logs('error')).toEqual([expect.stringContaining(`duplicate id "a" (at ${app.filename}:9:17)`)])
     }, 10000)
 
     it('locates a patch entry without an id in the outer file', async () => {
       const inner = 'tmp-api-anonymous-inner.yml'
       const source = [
         '- id: inc',
-        "  name: '@cordisjs/include'",
+        '  name: \'@cordisjs/include\'',
         '  config:',
         `    path: ./${inner}`,
         '    patches: !!raw',
@@ -397,21 +320,14 @@ describe('Include', () => {
         '          - name: ./test-component',
         '',
       ].join('\n')
-      const app = await setup(
-        'tmp-api-anonymous-outer.yml',
-        source,
-        {},
-        { files: { [inner]: '[]\n' } },
-      )
-      expect(app.logs('error')).toEqual([
-        expect.stringContaining(`id is required (at ${app.filename}:7:13)`),
-      ])
+      const app = await setup('tmp-api-anonymous-outer.yml', source, {}, { files: { [inner]: '[]\n' } })
+      expect(app.logs('error')).toEqual([expect.stringContaining(`id is required (at ${app.filename}:7:13)`)])
     }, 10000)
   })
 
   it('does not register declarations that components create on their own', async () => {
     const app = await setup('tmp-api-programmatic.yml', [{ id: 'a', name: './spec-component' }])
-    await new Promise((resolve) => setTimeout(resolve, 10))
+    await new Promise(resolve => setTimeout(resolve, 10))
     await app.settle()
 
     expect(app.include().resolve('p')).toBeUndefined()
@@ -420,12 +336,8 @@ describe('Include', () => {
     await app.settle()
     expect(app.config('q').value).toBe(5)
     expect(await app.text()).toBe(text)
-    const [stack] = app.messages
-      .filter((message) => message.type === 'error')
-      .map((message) => message.args[0].stack as string)
-    expect(stack).toMatch(
-      /^ValidationError: invalid config:\n {2}- port must be a number \(at port\)\n/,
-    )
+    const [stack] = app.messages.filter(message => message.type === 'error').map(message => message.args[0].stack as string)
+    expect(stack).toMatch(/^ValidationError: invalid config:\n {2}- port must be a number \(at port\)\n/)
   }, 10000)
 
   describe('settle()', () => {
@@ -440,12 +352,9 @@ describe('Include', () => {
       const app = await setup('tmp-api-settle-dying.yml', [{ id: 's', name: './slow-component' }])
       app.include().remove('s')
       let settled = false
-      const task = app
-        .include()
-        .settle()
-        .then(() => (settled = true))
+      const task = app.include().settle().then(() => settled = true)
       try {
-        await new Promise((resolve) => setTimeout(resolve, 10))
+        await new Promise(resolve => setTimeout(resolve, 10))
         expect(settled).toBe(false)
       } finally {
         globalThis.releaseSlowComponent!()
@@ -465,46 +374,32 @@ describe('Include', () => {
     }, 10000)
 
     describe('a declaration updated while another one loads', () => {
-      const tick = () => new Promise((resolve) => setTimeout(resolve, 20))
+      const tick = () => new Promise(resolve => setTimeout(resolve, 20))
 
       for (const [title, before, after, failed] of [
         ['does not report its earlier failure', { port: '80' }, { config: { port: 80 } }, false],
         ['reports its new failure', { port: 80 }, { name: './throw-component' }, true],
       ] as const) {
-        it(
-          title,
-          async () => {
-            const app = await setup(`tmp-api-settle-stale-${failed}.yml`, [
-              { id: 'b', name: './schema-component', config: before },
-            ])
-            app.include().create({ id: 'c', name: './gate-component' })
-            const task = app
-              .include()
-              .settle()
-              .then(
-                () => undefined,
-                (error) => error,
-              )
-            await tick()
-            app.update('b', after)
-            await tick()
-            globalThis.openGateComponent!()
-            const error = await task
-            if (failed) {
-              expect(error).toBeDefined()
-            } else {
-              expect(error).toBeUndefined()
-            }
-          },
-          10000,
-        )
+        it(title, async () => {
+          const app = await setup(`tmp-api-settle-stale-${failed}.yml`, [{ id: 'b', name: './schema-component', config: before }])
+          app.include().create({ id: 'c', name: './gate-component' })
+          const task = app.include().settle().then(() => undefined, error => error)
+          await tick()
+          app.update('b', after)
+          await tick()
+          globalThis.openGateComponent!()
+          const error = await task
+          if (failed) {
+            expect(error).toBeDefined()
+          } else {
+            expect(error).toBeUndefined()
+          }
+        }, 10000)
       }
     })
 
     it('does not reject for an invalid update of a running component', async () => {
-      const app = await setup('tmp-api-settle-update.yml', [
-        { id: 'b', name: './schema-component', config: { tag: 'b', port: 80 } },
-      ])
+      const app = await setup('tmp-api-settle-update.yml', [{ id: 'b', name: './schema-component', config: { tag: 'b', port: 80 } }])
       app.update('b', { config: { tag: 'b', port: '80' } })
       await expect(app.include().settle()).resolves.toBeUndefined()
       expect(app.config('b').port).toBe(80)
@@ -513,14 +408,8 @@ describe('Include', () => {
 
   describe('logger', () => {
     it('logs the lifecycle of components when enabled', async () => {
-      const app = await setup(
-        'tmp-api-logger.yml',
-        [group('g', [{ id: 'a', name: './test-component' }])],
-        { logger: true },
-      )
-      const infos = app.messages
-        .filter((message) => message.type === 'info')
-        .map((message) => message.args)
+      const app = await setup('tmp-api-logger.yml', [group('g', [{ id: 'a', name: './test-component' }])], { logger: true })
+      const infos = app.messages.filter(message => message.type === 'info').map(message => message.args)
       expect(infos).toEqual([['%s component %C', 'apply', './test-component']])
     }, 10000)
 

@@ -1,35 +1,37 @@
 {
   "name": "@cordisjs/server-proxy",
-  "version": "2.0.0-rc.2",
   "description": "Reverse proxy for @cordisjs/server",
-  "keywords": [
-    "component",
-    "cordis",
-    "http",
-    "proxy",
-    "router",
-    "server"
+  "version": "2.0.0-rc.2",
+  "sideEffects": false,
+  "type": "module",
+  "main": "lib/index.js",
+  "types": "lib/index.d.ts",
+  "files": [
+    "lib"
   ],
-  "homepage": "https://github.com/cordiverse/cordis",
-  "bugs": {
-    "url": "https://github.com/cordiverse/cordis/issues"
-  },
-  "license": "MIT",
   "author": "Shigma <shigma10826@gmail.com>",
+  "license": "MIT",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/cordiverse/cordis.git",
     "directory": "packages/server/proxy"
   },
-  "files": [
-    "lib"
+  "bugs": {
+    "url": "https://github.com/cordiverse/cordis/issues"
+  },
+  "homepage": "https://github.com/cordiverse/cordis",
+  "keywords": [
+    "cordis",
+    "router",
+    "http",
+    "proxy",
+    "server",
+    "component"
   ],
-  "type": "module",
-  "sideEffects": false,
-  "main": "lib/index.js",
-  "types": "lib/index.d.ts",
-  "dependencies": {
-    "schemastery": "^3.18.0"
+  "peerDependencies": {
+    "@cordisjs/http": "^2.0.0-rc.1",
+    "@cordisjs/server": "^2.0.0-rc.1",
+    "cordis": "^4.0.0-rc.15"
   },
   "devDependencies": {
     "@cordisjs/http": "^2.0.0-rc.1",
@@ -39,9 +41,7 @@
     "cordis": "^4.0.0-rc.15",
     "undici": "^8.1.0"
   },
-  "peerDependencies": {
-    "@cordisjs/http": "^2.0.0-rc.1",
-    "@cordisjs/server": "^2.0.0-rc.1",
-    "cordis": "^4.0.0-rc.15"
+  "dependencies": {
+    "schemastery": "^3.18.0"
   }
 }

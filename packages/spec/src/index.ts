@@ -3,44 +3,13 @@ import type {} from '@cordisjs/logger'
 import type {} from '@cordisjs/fs'
 import type { StandardSchemaV1 } from '@standard-schema/spec'
 import { deepEqual, Dict, isNullable, noop } from 'cosmokit'
-import {
-  evaluate,
-  formatLocation,
-  interpolate,
-  isJsExpr,
-  isRawValue,
-  JsExpr,
-  SourceLocation,
-  swap,
-} from './expression.ts'
-import { callHost, isObject, reportError, reportWarn, SpecRuntime } from './runtime.ts'
-import { planIsolateViaWasm } from './bridge.ts'
+import { evaluate, formatLocation, interpolate, isJsExpr, isRawValue, JsExpr, SourceLocation, swap } from './expression.ts'
+import { callHost, isObject, SpecRuntime } from './runtime.ts'
 
 export { isJsExpr, isRawValue } from './expression.ts'
 export type { JsExpr, RawValue, SourceLocation } from './expression.ts'
 export { getImporter, importModule, setImporter, unwrapExports } from './import.ts'
 export type { Importer } from './import.ts'
-export {
-  diffGroupViaWasm,
-  getConfigCoreWasm,
-  interpolateEnvViaWasm,
-  isConfigCoreWasmLoaded,
-  planIsolateViaWasm,
-  PostcardConfigCodec,
-  PostcardReader,
-  PostcardWriter,
-  requireConfigCoreWasm,
-} from './bridge.ts'
-export type {
-  ConfigCoreWasm,
-  GroupDiffAction,
-  InterpolateEnvResult,
-  InterpolationIssue,
-  ParsedYamlHandle,
-  WasmIsolatePlan,
-} from './bridge.ts'
-export { defaultJsHostAdapter } from './host.ts'
-export type { SpecHostBoundary } from './host.ts'
 
 declare module 'cordis' {
   interface Context {
@@ -117,11 +86,11 @@ export function validateSpecConfig(value: unknown): StandardSchemaV1.Issue[] {
       issues.push({ message: `${key} must be ${expected}`, path: [key] })
     }
   }
-  check('id', 'a non-empty string', (val) => typeof val === 'string' && !!val)
-  check('name', 'a string', (val) => typeof val === 'string', true)
-  check('disabled', 'a boolean', (val) => typeof val === 'boolean' || isJsExpr(val))
+  check('id', 'a non-empty string', val => typeof val === 'string' && !!val)
+  check('name', 'a string', val => typeof val === 'string', true)
+  check('disabled', 'a boolean', val => typeof val === 'boolean' || isJsExpr(val))
   check('intercept', 'an object', isObject)
-  check('inject', 'an array or an object', (val) => Array.isArray(val) || isObject(val))
+  check('inject', 'an array or an object', val => Array.isArray(val) || isObject(val))
   if (Array.isArray(value.inject)) {
     // indexed, so that the holes of a sparse array are reported
     for (let index = 0; index < value.inject.length; index++) {
@@ -185,7 +154,7 @@ export class Spec {
       validate(value) {
         const issues = validateSpecConfig(value)
         // Write-back changes the resolved declaration without mutating the caller’s input.
-        return issues.length ? { issues } : { value: { ...(value as SpecConfig) } }
+        return issues.length ? { issues } : { value: { ...value as SpecConfig } }
       },
     },
   }
@@ -231,7 +200,7 @@ export class Spec {
     const host = ctx[Spec.hostKey]
     if (!host) throw new TypeError('spec host is not available on the context')
     this.host = host
-    this._baseUrl = host.ctx.get('std:fs')?.baseUrl?.href
+    this._baseUrl = host.ctx.std.fs.baseUrl?.href
     if (host.locate) {
       this._locate = (path, offset) => host.locate!(this, path, offset)
     }
@@ -241,26 +210,24 @@ export class Spec {
     isolate.spec = this._specRealm
     this.ctx = ctx.extend({ [Context.isolate]: isolate })
 
+    const self = this
     // The disposers of an effect iterator are drained serially in reverse order,
     // so the `spec` service is withdrawn after the inner fiber has unloaded.
-    ctx.effect(
-      function* (this: Spec) {
-        yield this.ctx[Context.services].provide('spec', this)
-        // on the context of the spec fiber, so that `fiber.ctx[Spec.key]` reads it
-        ctx[Spec.key] = this
-        // before the first evaluation, whose errors the host may locate
-        callHost(host, host.attach, this)
-        yield () => {
-          if (ctx[Spec.key] === this) delete ctx[Spec.key]
-          this._failure = undefined
-          this._stop()
-          const task = this._innerFiber?.settle().then(noop) ?? Promise.resolve()
-          callHost(host, host.detach, this, task)
-          return task
-        }
-      }.bind(this),
-      'spec',
-    )
+    ctx.effect(function* () {
+      yield self.ctx[Context.services].provide('spec', self)
+      // on the context of the spec fiber, so that `fiber.ctx[Spec.key]` reads it
+      ctx[Spec.key] = self
+      // before the first evaluation, whose errors the host may locate
+      callHost(host, host.attach, self)
+      yield () => {
+        if (ctx[Spec.key] === self) delete ctx[Spec.key]
+        self._failure = undefined
+        self._stop()
+        const task = self._innerFiber?.settle().then(noop) ?? Promise.resolve()
+        callHost(host, host.detach, self, task)
+        return task
+      }
+    }, 'spec')
 
     ctx.fiber.on('update', (next: SpecConfig) => {
       this._update(next)
@@ -285,7 +252,7 @@ export class Spec {
   path(): Spec[] | undefined {
     if (this.id === undefined) return
     const outer = this.host.ctx.get('spec')
-    return [...(outer?.path() ?? []), this]
+    return [...outer?.path() ?? [], this]
   }
 
   /**
@@ -333,9 +300,7 @@ export class Spec {
     // may already report a settled state, e.g. a failure or the outer fiber in `PENDING`.
     // It never coexists with a live inner fiber.
     const inner = this._innerFiber
-    if (inner && !inner.runtime!.fibers.has(inner) && inner.state !== FiberState.DISPOSED) {
-      return inner.snapshot
-    }
+    if (inner && !inner.runtime!.fibers.has(inner) && inner.state !== FiberState.DISPOSED) return inner.snapshot
 
     // The failure of `inject`, settled, hence after a detached inner fiber.
     // It removes the outer fiber and the runtime, so it excludes the stages below.
@@ -350,12 +315,8 @@ export class Spec {
     // - a failure stops the import and the inner fiber;
     // - an import starts without a live inner fiber, and ends as it creates one.
     const runtime = this._runtime
-    if (runtime?.['_failure']) {
-      return { state: FiberState.FAILED, reason: runtime['_failure'].error }
-    }
-    if (runtime?.['_importTask']) {
-      return { state: FiberState.LOADING, inertia: runtime['_importTask'].promise }
-    }
+    if (runtime?.['_failure']) return { state: FiberState.FAILED, reason: runtime['_failure'].error }
+    if (runtime?.['_importTask']) return { state: FiberState.LOADING, inertia: runtime['_importTask'].promise }
     if (inner && inner.runtime!.fibers.has(inner)) return inner.snapshot
   }
 
@@ -390,7 +351,7 @@ export class Spec {
     const location = this._locate?.([])
     const label = this.config.id ?? this.config.name
     const frames = location ? [`    at ${label} (${formatLocation(location)})`] : []
-    return [...frames, ...(this.ctx.fiber.options.getStack?.() ?? [])]
+    return [...frames, ...this.ctx.fiber.options.getStack?.() ?? []]
   }
 
   private _update(next: SpecConfig) {
@@ -446,7 +407,7 @@ export class Spec {
       }
       this._inject = Inject.resolve(value)
     } catch (error) {
-      reportError(this.host.ctx, error)
+      this.host.ctx.get('std:logger')?.error(error)
       this._failure = { error }
       this._inject = undefined
     }
@@ -457,18 +418,14 @@ export class Spec {
       new SpecRuntime(this.ctx)
       return
     }
-    this._outerFiber = this.ctx[Context.components].use(
-      {
-        name: 'spec:inner',
-        inject: this._inject,
-        apply: (ctx: Context) => {
-          const runtime = new SpecRuntime(ctx)
-          return () => runtime.dispose()
-        },
+    this._outerFiber = this.ctx[Context.components].use({
+      name: 'spec:inner',
+      inject: this._inject,
+      apply: (ctx: Context) => {
+        const runtime = new SpecRuntime(ctx)
+        return () => runtime.dispose()
       },
-      undefined,
-      { getStack: this._getStack },
-    ).ctx.fiber
+    }, undefined, { getStack: this._getStack }).ctx.fiber
   }
 
   private _stop() {
@@ -480,166 +437,77 @@ export class Spec {
   }
 
   /**
-   * Apply `isolate` to the isolation boundary: delegate isolation map diffing and
-   * realm transfer planning to `cordis-config-core` over WASM, then apply the
-   * returned instructions to the live isolate map, service registry, and fibers.
+   * Apply `isolate` to the isolation boundary: swap its isolate map, transfer
+   * the impls that go with the boundary, and notify the affected fibers.
    * The change is completed synchronously, so that a later change of the
    * isolation computes its diff from a consistent registry.
    */
   private _updateIsolate() {
     const ctx = this.ctx
     const parent = this.ctx.fiber.ctx
-    const oldMap = ctx[Context.isolate]
-    const parentIsolate = parent[Context.isolate]
 
-    // Assign ephemeral numeric RealmIds to live JS Symbols for serializable WASM snapshot.
-    const symbolToId = new Map<symbol, number>()
-    const idToSymbol = new Map<number, symbol>()
-    let nextRealmId = 1
-    const intern = (sym: symbol): number => {
-      let id = symbolToId.get(sym)
-      if (id === undefined) {
-        id = nextRealmId++
-        symbolToId.set(sym, id)
-        idToSymbol.set(id, sym)
-      }
-      return id
-    }
-
-    const parentMap: Record<string, number> = Object.create(null)
-    for (const name in parentIsolate) {
-      if (parentIsolate[name]) parentMap[name] = intern(parentIsolate[name])
-    }
-
-    const oldMapSnapshot: Record<string, number> = Object.create(null)
-    for (const name in oldMap) {
-      if (oldMap[name]) oldMapSnapshot[name] = intern(oldMap[name])
-    }
-
-    const specIsolate: Record<string, 'Local' | { Global: string }> = Object.create(null)
-    const existingLocalRealms: Record<string, number> = Object.create(null)
-    const existingGlobalRealms = new Map<[string, string], number>()
-
-    for (const [name, sym] of Object.entries(this._realm)) {
-      existingLocalRealms[name] = intern(sym)
-    }
-
-    // Pre-register global symbols referenced by `this.config.isolate` so their identity
-    // matches existing providers in `ServiceRegistry.store`.
-    const candidateNames = new Set<string>([
-      ...Object.keys(oldMapSnapshot),
-      ...Object.keys(parentMap),
-    ])
+    // step 1: generate new isolate map
+    const newMap: Dict<symbol> = Object.create(parent[Context.isolate])
     for (const [name, label] of Object.entries(this.config.isolate ?? {})) {
-      candidateNames.add(name)
-      if (label === true) {
-        specIsolate[name] = 'Local'
-      } else {
-        specIsolate[name] = { Global: label }
-        existingGlobalRealms.set([name, label], intern(accessGlobal(name, label)))
-      }
+      newMap[name] = label === true
+        ? this._realm[name] ??= Symbol(`${name}#${this.config.id ?? this.config.name}`)
+        : accessGlobal(name, label)
     }
+    // the realm of the `spec` service is fixed, so it never takes part in the diff
+    newMap.spec = this._specRealm
 
-    const specRealmId = intern(this._specRealm)
-
-    // Snapshot active service providers for every candidate `(name, realmId)`.
-    const providers = new Map<[string, number], { has_fiber: boolean; inside: boolean }>()
-    const seenProviders = new Set<string>()
-    for (const name of candidateNames) {
-      const candidateSyms = new Set<symbol>()
-      if (oldMap[name]) candidateSyms.add(oldMap[name])
-      if (parentIsolate[name]) candidateSyms.add(parentIsolate[name])
-      if (this._realm[name]) candidateSyms.add(this._realm[name])
-      const declared = this.config.isolate?.[name]
-      if (typeof declared === 'string') candidateSyms.add(accessGlobal(name, declared))
-      for (const sym of candidateSyms) {
-        const impl = ctx[Context.services].store[sym]
+    // step 2: generate service diff
+    // `inside`: whether the provider resolves the name through the boundary
+    const diff: Dict<[symbol, symbol, boolean]> = Object.create(null)
+    const oldMap = ctx[Context.isolate]
+    // `for...in` includes the names inherited from the old and new parents
+    const names = new Set<string>()
+    for (const name in oldMap) names.add(name)
+    for (const name in newMap) names.add(name)
+    for (const name of names) {
+      if (newMap[name] === oldMap[name]) continue
+      for (const symbol of [oldMap[name], newMap[name]]) {
+        const impl = symbol && ctx[Context.services].store[symbol]
         if (!impl) continue
-        const realmId = intern(sym)
-        const dedupeKey = `${name}\0${realmId}`
-        if (seenProviders.has(dedupeKey)) continue
-        seenProviders.add(dedupeKey)
-        const hasFiber = (impl.ctx.fiber as unknown) != null
-        providers.set([name, realmId], {
-          has_fiber: hasFiber,
-          inside: hasFiber ? within(impl.ctx[Context.isolate], oldMap, name) : false,
-        })
+        if (!impl.ctx.fiber) {
+          this.host.ctx.get('std:logger')?.warn(new Error(`expected service ${name} to be implemented`))
+          continue
+        }
+        // the provision context, which may isolate the name apart from its fiber
+        const inside = within(impl.ctx[Context.isolate], oldMap, name)
+        diff[name] = [oldMap[name], newMap[name], inside]
+        if (!inside) break
       }
     }
 
-    const plan = planIsolateViaWasm({
-      parent_map: parentMap,
-      old_map: oldMapSnapshot,
-      spec_isolate: specIsolate,
-      existing_local_realms: existingLocalRealms,
-      existing_global_realms: existingGlobalRealms,
-      spec_realm: specRealmId,
-      next_realm_id: nextRealmId,
-      providers,
-    })
+    // step 3: set prototype for transferred context
+    Object.setPrototypeOf(ctx[Context.isolate], parent[Context.isolate])
+    swap(ctx[Context.isolate], newMap)
 
-    for (const warning of plan.warnings) {
-      reportWarn(this.host.ctx, new Error(warning))
-    }
-
-    // Instantiate newly requested local and global symbols.
-    for (const { name, realm_id } of plan.new_local_realms) {
-      const sym = Symbol(`${name}#${this.config.id ?? this.config.name}`)
-      this._realm[name] = sym
-      idToSymbol.set(realm_id, sym)
-    }
-    for (const { name, label, realm_id } of plan.new_global_realms) {
-      idToSymbol.set(realm_id, accessGlobal(name, label))
-    }
-
-    // step 3: set prototype and swap own isolate entries in place
-    const newOwn: Dict<symbol> = Object.create(null)
-    for (const [name, realmId] of Object.entries(plan.new_own_entries)) {
-      const sym = idToSymbol.get(realmId)
-      if (sym) newOwn[name] = sym
-    }
-    Object.setPrototypeOf(ctx[Context.isolate], parentIsolate)
-    swap(ctx[Context.isolate], newOwn)
-
-    // step 4: apply explicit realm transfers to ServiceRegistry.store
-    for (const transfer of plan.transfers) {
-      const sym1 = idToSymbol.get(transfer.from_realm)
-      const sym2 = idToSymbol.get(transfer.to_realm)
-      if (!sym1 || !sym2) continue
-      const impl = ctx[Context.services].store[sym1]
-      if (impl && !ctx[Context.services].store[sym2]) {
-        ctx[Context.services].store[sym2] = impl
-        delete ctx[Context.services].store[sym1]
-        impl.isolate = sym2
+    // step 4: replace service impl
+    for (const [symbol1, symbol2, inside] of Object.values(diff)) {
+      const impl = ctx[Context.services].store[symbol1]
+      if (inside && impl && !ctx[Context.services].store[symbol2]) {
+        ctx[Context.services].store[symbol2] = impl
+        delete ctx[Context.services].store[symbol1]
+        impl.isolate = symbol2
       }
     }
 
-    // step 5: reflect notify on both sides of the transfer
-    const diffEntries = plan.notifications.map((n) => ({
-      name: n.name,
-      symbols: [
-        n.old_realm != null ? idToSymbol.get(n.old_realm) : undefined,
-        n.new_realm != null ? idToSymbol.get(n.new_realm) : undefined,
-      ] as const,
-      inside: n.inside,
-    }))
-    const diffByName = new Map(diffEntries.map((entry) => [entry.name, entry]))
-    const diffNames = diffEntries.map((entry) => entry.name)
-
+    // step 5: reflect notify
+    // The fibers on each side of the transfer are notified from a context that
+    // resolves the names to that side, which reports the service of that side.
+    // The isolate map is swapped in place, so `oldMap` is still the boundary;
+    // a context is affected if it lies on the other side of it.
     for (const side of [0, 1] as const) {
       let notifier = ctx
-      for (const entry of diffEntries) {
-        const sym = entry.symbols[side]
-        if (sym) notifier = notifier.isolate(entry.name, sym)
+      for (const [name, symbols] of Object.entries(diff)) {
+        if (symbols[side]) notifier = notifier.isolate(name, symbols[side])
       }
-      notifier[Context.services].notify(diffNames, (targetCtx, name) => {
-        const entry = diffByName.get(name)!
-        const symbol = entry.symbols[side]
-        return (
-          !!symbol &&
-          targetCtx[Context.isolate][name] === symbol &&
-          within(targetCtx[Context.isolate], oldMap, name) !== entry.inside
-        )
+      notifier[Context.services].notify(Object.keys(diff), (ctx, name) => {
+        const [, , inside] = diff[name]
+        const symbol = diff[name][side]
+        return !!symbol && ctx[Context.isolate][name] === symbol && within(ctx[Context.isolate], oldMap, name) !== inside
       })
     }
   }
@@ -650,15 +518,11 @@ export class Spec {
    */
   get inertia(): Promise<unknown> | undefined {
     const inner = this._innerFiber
-    return (
-      this.ctx.fiber.inertia ??
-      this._outerFiber?.inertia ??
+    return this.ctx.fiber.inertia
+      ?? this._outerFiber?.inertia
       // a detached inner fiber stays in place for a few microtasks after it settles
-      (inner && !inner.runtime!.fibers.has(inner) && inner.state !== FiberState.DISPOSED
-        ? inner.settle()
-        : undefined) ??
-      this._runtime?._pending()
-    )
+      ?? (inner && !inner.runtime!.fibers.has(inner) && inner.state !== FiberState.DISPOSED ? inner.settle() : undefined)
+      ?? this._runtime?._pending()
   }
 
   private async _settle(): Promise<Fiber.Snapshot | undefined> {
@@ -690,7 +554,7 @@ export class Spec {
         return onRejected(snapshot.reason)
       }
       const value = snapshot?.state === FiberState.ACTIVE ? snapshot.value : undefined
-      return onFulfilled ? onFulfilled(value) : (value as R1)
+      return onFulfilled ? onFulfilled(value) : value as R1
     }) as Promise<Awaited<R1 | R2>>
   }
 }
