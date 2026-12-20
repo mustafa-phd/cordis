@@ -1,0 +1,22 @@
+[package]
+name = "cordis-forwarded"
+description = "Shared Rust and WASM forwarded-header parser and CIDR trust-proxy evaluator for Cordis"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+postcard = { workspace = true }
+serde = { workspace = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+cordis-wasm-bridge = { workspace = true }
+wasm-bindgen = { workspace = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+ntex = { workspace = true, features = ["tokio"] }
+tokio = { workspace = true, features = ["macros", "rt"] }

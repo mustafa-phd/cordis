@@ -18,6 +18,10 @@ const WASM_TARGETS = [
     crateName: 'cordis_package_manager',
     wasmRoot: join(rootDir, 'packages', 'package-manager', 'wasm'),
   },
+  {
+    crateName: 'cordis_forwarded',
+    wasmRoot: join(rootDir, 'packages', 'server', 'core', 'wasm'),
+  },
 ]
 
 function run(command, args) {

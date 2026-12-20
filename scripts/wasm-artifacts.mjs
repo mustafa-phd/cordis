@@ -6,6 +6,7 @@ export const defaultRootDir = resolve(import.meta.dirname, '..')
 export const REQUIRED_ARTIFACTS = [
   'packages/env/wasm/cordis_env/cordis_env.js',
   'packages/package-manager/wasm/cordis_package_manager/cordis_package_manager.js',
+  'packages/server/core/wasm/cordis_forwarded/cordis_forwarded.js',
   'packages/spec/wasm/cordis_config_core/cordis_config_core.js',
 ]
 

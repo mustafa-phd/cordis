@@ -10,6 +10,7 @@ import {
   DEFAULT_COMPRESSION_THRESHOLD,
 } from './compression.ts'
 import { DEFAULT_BODY_LIMIT, HttpError } from './error.ts'
+import { compileTrustProxy, dropTrustProxy, type TrustProxyConfig } from './forwarded.ts'
 import {
   createNodeServerTransport,
   DEFAULT_CLOSE_TIMEOUT,
@@ -32,6 +33,18 @@ export {
   DEFAULT_COMPRESSION_THRESHOLD,
 } from './compression.ts'
 export * from './error.ts'
+export {
+  compileTrustProxy,
+  dropTrustProxy,
+  evaluateForwarded,
+  type ForwardedEvalInput,
+  type ForwardedEvalResult,
+  type ForwardedWasm,
+  getForwardedWasm,
+  isForwardedWasmLoaded,
+  requireForwardedWasm,
+  type TrustProxyConfig,
+} from './forwarded.ts'
 export { getBlockedHeaders, HOP_BY_HOP_HEADERS } from './headers.ts'
 export {
   DEFAULT_CLOSE_TIMEOUT,
@@ -330,6 +343,7 @@ class Server extends Service<Server.Intercept> {
   })
 
   private _transport: ServerTransport
+  private _trustProxyHandle = 0
   private _closing = false
   private _routeSeq = 0
   private _httpIndex?: RouteIndex<HttpRoute>
@@ -360,6 +374,8 @@ class Server extends Service<Server.Intercept> {
     private config: Server.Config,
   ) {
     super(ctx, 'std:server')
+
+    this._trustProxyHandle = compileTrustProxy(this.config.trustProxy)
 
     this._transport = createNodeServerTransport(
       {
@@ -501,6 +517,7 @@ class Server extends Service<Server.Intercept> {
         requestIdHeader: this.config.requestIdHeader,
         genReqId: this.config.genReqId,
         compression: this.config.compression,
+        trustProxyHandle: () => this._trustProxyHandle,
       },
     )
 
@@ -761,12 +778,18 @@ class Server extends Service<Server.Intercept> {
 
   async *[Service.init]() {
     this._closing = false
+    if (this._trustProxyHandle === 0 && this.config.trustProxy) {
+      this._trustProxyHandle = compileTrustProxy(this.config.trustProxy)
+    }
     this.host = this.config.host
     this.port = await this._transport.listen(this.config)
     this._startHeartbeat()
     yield () => {
       this._closing = true
       this._stopHeartbeat()
+      const handle = this._trustProxyHandle
+      this._trustProxyHandle = 0
+      dropTrustProxy(handle)
       return this._transport.close({
         forceCloseConnections: this.config.forceCloseConnections,
         closeTimeout: this.config.closeTimeout,
@@ -864,6 +887,8 @@ namespace Server {
     genReqId?: (req: Request) => string
     /** Enable or configure automatic HTTP response compression (`br`, `gzip`, `deflate`). Defaults to `true`. */
     compression?: CompressionConfig
+    /** Configure trusted reverse proxies (`false`, `true`, hop count, IP/CIDR/subnet name, or list). Defaults to `false`. */
+    trustProxy?: TrustProxyConfig
   }
 
   /** Configuration schema for the `Server` service. */
@@ -958,6 +983,12 @@ namespace Server {
       ])
       .default(true)
       .description('Enable or configure automatic HTTP response compression.'),
+    trustProxy: z
+      .union([z.boolean(), z.natural(), z.string(), z.array(z.string())])
+      .default(false)
+      .description(
+        'Configure trusted reverse proxies (`false`, `true`, hop count, IP/CIDR/subnet name, or list of IPs/CIDRs/subnet names).',
+      ),
   })
 }
 
