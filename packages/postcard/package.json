@@ -1,0 +1,37 @@
+{
+  "name": "@cordisjs/postcard",
+  "version": "1.0.0-rc.0",
+  "description": "Zero-dependency binary postcard 1.x wire codec for Cordis packages",
+  "keywords": [
+    "binary",
+    "codec",
+    "cordis",
+    "postcard"
+  ],
+  "homepage": "https://cordis.io/",
+  "bugs": {
+    "url": "https://github.com/cordiverse/cordis/issues"
+  },
+  "license": "MIT",
+  "author": "Shigma <shigma10826@gmail.com>",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/cordiverse/cordis.git",
+    "directory": "packages/postcard"
+  },
+  "files": [
+    "lib"
+  ],
+  "type": "module",
+  "sideEffects": false,
+  "main": "lib/index.js",
+  "types": "lib/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./lib/index.d.ts",
+      "default": "./lib/index.js"
+    },
+    "./src/*": "./src/*",
+    "./package.json": "./package.json"
+  }
+}

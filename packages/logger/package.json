@@ -36,6 +36,7 @@
     "./package.json": "./package.json"
   },
   "dependencies": {
+    "@cordisjs/postcard": "^1.0.0-rc.0",
     "cosmokit": "^1.8.1"
   },
   "devDependencies": {
