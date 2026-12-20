@@ -291,10 +291,10 @@ dependencies = [
 name = "cordis-config-core"
 version = "0.1.0"
 dependencies = [
+ "cordis-wasm-bridge",
  "postcard",
  "saphyr-parser",
  "serde",
- "serde-wasm-bindgen",
  "wasm-bindgen",
 ]
 
@@ -376,8 +376,8 @@ dependencies = [
 name = "cordis-package-manager"
 version = "0.1.0"
 dependencies = [
+ "cordis-wasm-bridge",
  "serde",
- "serde-wasm-bindgen",
  "serde_json",
  "sha2",
  "wasm-bindgen",
@@ -405,6 +405,17 @@ dependencies = [
  "postcard",
  "serde",
  "tokio",
+]
+
+[[package]]
+name = "cordis-wasm-bridge"
+version = "0.1.0"
+dependencies = [
+ "js-sys",
+ "postcard",
+ "serde",
+ "serde-wasm-bindgen",
+ "wasm-bindgen",
 ]
 
 [[package]]

@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest'
+import { WasmLoadError, WasmNotFoundError } from '@cordisjs/wasm-loader'
+import { describe, expect, it, vi } from 'vitest'
 import { applyChanges, normalizeChanges, stringifyManifest } from '../src/manifest.ts'
 
 describe('manifest', () => {
@@ -42,8 +43,51 @@ describe('manifest', () => {
     expect(stringifyManifest(JSON.parse(original), original)).to.equal(original)
   })
 
-  it('rejects invalid input', () => {
-    expect(() => normalizeChanges({ '../a': '1' })).to.throw(TypeError)
-    expect(() => normalizeChanges({ a: '' })).to.throw(TypeError)
+  it('rejects invalid input with TypeError and stack trace', () => {
+    for (const input of [{ '../a': '1' }, { a: '' }] as Record<string, string>[]) {
+      let thrown: unknown
+      try {
+        normalizeChanges(input)
+      } catch (error) {
+        thrown = error
+      }
+      expect(thrown).toBeInstanceOf(TypeError)
+      expect(thrown).toBeInstanceOf(Error)
+      expect(typeof (thrown as Error).stack).toBe('string')
+      expect((thrown as Error).stack!.length).toBeGreaterThan(0)
+    }
+  })
+
+  it('propagates WASM loader errors without wrapping them in TypeError', async () => {
+    const notFound = new WasmNotFoundError('cordis_package_manager', ['/missing/wasm.js'])
+    const loadFailed = new WasmLoadError(
+      'cordis_package_manager',
+      '/broken/wasm.js',
+      ['/broken/wasm.js'],
+      new Error('corrupt binary'),
+    )
+
+    for (const loaderError of [notFound, loadFailed]) {
+      vi.resetModules()
+      vi.doMock('../src/wasm.ts', () => ({
+        requirePackageManagerWasm: () => {
+          throw loaderError
+        },
+      }))
+      try {
+        const mod = await import('../src/manifest.ts')
+        let thrown: unknown
+        try {
+          mod.normalizeChanges({ pkg: '^1.0.0' })
+        } catch (error) {
+          thrown = error
+        }
+        expect(thrown).toBe(loaderError)
+        expect(thrown).not.toBeInstanceOf(TypeError)
+      } finally {
+        vi.doUnmock('../src/wasm.ts')
+        vi.resetModules()
+      }
+    }
   })
 })
