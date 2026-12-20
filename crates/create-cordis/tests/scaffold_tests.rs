@@ -289,7 +289,13 @@ fn scaffolds_default_template_and_prod_flag() {
 
     let res = run_cli(
         Some(&reg.url),
-        &["myapp", "--yes", "--prod"],
+        &[
+            "myapp",
+            "--template",
+            "@cordisjs/boilerplate",
+            "--yes",
+            "--prod",
+        ],
         None,
         "npm/10.0.0 node/v22.0.0",
         None,
@@ -311,7 +317,7 @@ fn reports_registry_and_template_errors() {
     // Registry without scheme
     let r = run_cli(
         Some("localhost:4873"),
-        &["myapp", "--yes"],
+        &["myapp", "--template", "@cordisjs/boilerplate", "--yes"],
         None,
         "npm/10.0.0",
         None,
@@ -337,7 +343,7 @@ fn reports_registry_and_template_errors() {
     // Failed tarball 404
     let r = run_cli(
         Some(&reg.url),
-        &["myapp", "--yes"],
+        &["myapp", "--template", "@cordisjs/boilerplate", "--yes"],
         None,
         "npm/10.0.0",
         None,
@@ -369,7 +375,7 @@ fn reports_invalid_json_tarball_204_and_missing_package_json() {
     let reg = MockRegistry::start(routes);
     let r = run_cli(
         Some(&reg.url),
-        &["myapp", "--yes"],
+        &["myapp", "--template", "@cordisjs/boilerplate", "--yes"],
         None,
         "npm/10.0.0",
         None,
@@ -388,7 +394,7 @@ fn reports_invalid_json_tarball_204_and_missing_package_json() {
     let reg2 = MockRegistry::start(routes2);
     let r = run_cli(
         Some(&reg2.url),
-        &["myapp", "--yes"],
+        &["myapp", "--template", "@cordisjs/boilerplate", "--yes"],
         None,
         "npm/10.0.0",
         None,
@@ -408,7 +414,7 @@ fn reports_invalid_json_tarball_204_and_missing_package_json() {
     let reg3 = MockRegistry::start(routes3);
     let r = run_cli(
         Some(&reg3.url),
-        &["myapp", "--yes"],
+        &["myapp", "--template", "@cordisjs/boilerplate", "--yes"],
         None,
         "npm/10.0.0",
         None,
@@ -424,7 +430,7 @@ fn reports_invalid_json_tarball_204_and_missing_package_json() {
     let reg4 = MockRegistry::start(routes4);
     let r = run_cli(
         Some(&reg4.url),
-        &["myapp", "--yes"],
+        &["myapp", "--template", "@cordisjs/boilerplate", "--yes"],
         None,
         "npm/10.0.0",
         None,
@@ -446,7 +452,7 @@ fn reports_header_timeout_body_timeout_and_dropped_download() {
     let reg1 = MockRegistry::start(routes1);
     let r = run_cli(
         Some(&reg1.url),
-        &["myapp", "--yes"],
+        &["myapp", "--template", "@cordisjs/boilerplate", "--yes"],
         Some(400),
         "npm/10.0.0",
         None,
@@ -466,7 +472,7 @@ fn reports_header_timeout_body_timeout_and_dropped_download() {
     let reg2 = MockRegistry::start(routes2);
     let r = run_cli(
         Some(&reg2.url),
-        &["myapp", "--yes"],
+        &["myapp", "--template", "@cordisjs/boilerplate", "--yes"],
         Some(400),
         "npm/10.0.0",
         None,
@@ -486,7 +492,7 @@ fn reports_header_timeout_body_timeout_and_dropped_download() {
     let reg3 = MockRegistry::start(routes3);
     let r = run_cli(
         Some(&reg3.url),
-        &["myapp", "--yes"],
+        &["myapp", "--template", "@cordisjs/boilerplate", "--yes"],
         None,
         "npm/10.0.0",
         None,
@@ -1055,15 +1061,21 @@ fn help_lists_new_ci_flags_and_unknown_or_invalid_flags_fail_on_stderr() {
     for flag in ["--help", "-h"] {
         let r = run_cli(None, &[flag], None, "npm/10.0.0", None);
         assert_eq!(r.code, 0);
+        assert!(r.stdout.contains("--dry-run"));
+        assert!(r.stdout.contains("--force"));
+        assert!(r.stdout.contains("--overwrite"));
+        assert!(r.stdout.contains("rust-server"));
+        assert!(r.stdout.contains("wasm-plugin"));
+        assert!(r.stdout.contains("ts-app"));
         assert!(r.stdout.contains("--pm, --package-manager <pm>"));
         assert!(r.stdout.contains("--skip-install"));
     }
 
     // Unknown long flag
-    let r = run_cli(None, &["--force"], None, "npm/10.0.0", None);
+    let r = run_cli(None, &["--unknown-flag"], None, "npm/10.0.0", None);
     assert_eq!(r.code, 1);
     assert!(
-        r.stderr.contains("error unknown option --force"),
+        r.stderr.contains("error unknown option --unknown-flag"),
         "stderr: {}",
         r.stderr
     );
@@ -1106,7 +1118,13 @@ fn yes_and_empty_enter_default_to_cordis_app_and_print_next_steps() {
     let reg = MockRegistry::start(routes);
 
     // --yes without positional name picks cordis-app without reading stdin and prints next steps
-    let r = run_cli(Some(&reg.url), &["--yes"], None, "npm/10.0.0", None);
+    let r = run_cli(
+        Some(&reg.url),
+        &["--template", "@cordisjs/boilerplate", "--yes"],
+        None,
+        "npm/10.0.0",
+        None,
+    );
     assert_eq!(r.code, 0, "output: {}", r.output);
     let pkg: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(r.cwd.join("cordis-app/package.json")).unwrap(),
@@ -1121,7 +1139,7 @@ fn yes_and_empty_enter_default_to_cordis_app_and_print_next_steps() {
     // Interactive empty Enter selects cordis-app
     let r2 = run_cli(
         Some(&reg.url),
-        &["--skip-install"],
+        &["--template", "@cordisjs/boilerplate", "--skip-install"],
         None,
         "npm/10.0.0",
         Some("\n"),
@@ -1153,7 +1171,7 @@ fn prepare_dir_safety_guards_and_git_preservation() {
         cwd: cwd1,
         cleanup: true,
         registry: Some(&reg.url),
-        args: &["my-app", "--yes"],
+        args: &["my-app", "--template", "@cordisjs/boilerplate", "--yes"],
         timeout_ms: None,
         user_agent: "npm/10.0.0",
         stdin_data: None,
@@ -1230,7 +1248,13 @@ fn prepare_dir_safety_guards_and_git_preservation() {
         cwd: cwd4,
         cleanup: true,
         registry: Some(&reg.url),
-        args: &["my-app", "--yes", "--forced"],
+        args: &[
+            "my-app",
+            "--template",
+            "@cordisjs/boilerplate",
+            "--yes",
+            "--forced",
+        ],
         timeout_ms: None,
         user_agent: "npm/10.0.0",
         stdin_data: None,
@@ -1254,7 +1278,12 @@ fn prepare_dir_safety_guards_and_git_preservation() {
         cwd: cwd5.clone(),
         cleanup: false,
         registry: Some(&reg.url),
-        args: &["my-app", "--skip-install"],
+        args: &[
+            "my-app",
+            "--template",
+            "@cordisjs/boilerplate",
+            "--skip-install",
+        ],
         timeout_ms: None,
         user_agent: "npm/10.0.0",
         stdin_data: Some("n\n"),
@@ -1267,7 +1296,12 @@ fn prepare_dir_safety_guards_and_git_preservation() {
         cwd: cwd5,
         cleanup: true,
         registry: Some(&reg.url),
-        args: &["my-app", "--skip-install"],
+        args: &[
+            "my-app",
+            "--template",
+            "@cordisjs/boilerplate",
+            "--skip-install",
+        ],
         timeout_ms: None,
         user_agent: "npm/10.0.0",
         stdin_data: Some("y\n"),
@@ -1284,7 +1318,7 @@ fn prepare_dir_safety_guards_and_git_preservation() {
         cwd: cwd6,
         cleanup: true,
         registry: Some(&reg.url),
-        args: &[".", "--yes"],
+        args: &[".", "--template", "@cordisjs/boilerplate", "--yes"],
         timeout_ms: None,
         user_agent: "npm/10.0.0",
         stdin_data: None,
@@ -1342,7 +1376,7 @@ fn package_name_sanitization_under_yes_and_interactive_prompt() {
     // Auto-sanitize "My App" -> "my-app" under --yes
     let r1 = run_cli(
         Some(&reg.url),
-        &["My App", "--yes"],
+        &["My App", "--template", "@cordisjs/boilerplate", "--yes"],
         None,
         "npm/10.0.0",
         None,
@@ -1354,7 +1388,13 @@ fn package_name_sanitization_under_yes_and_interactive_prompt() {
     assert_eq!(pkg1["name"], "my-app");
 
     // Fully invalid characters fall back to cordis-app under --yes
-    let r2 = run_cli(Some(&reg.url), &["___", "--yes"], None, "npm/10.0.0", None);
+    let r2 = run_cli(
+        Some(&reg.url),
+        &["___", "--template", "@cordisjs/boilerplate", "--yes"],
+        None,
+        "npm/10.0.0",
+        None,
+    );
     assert_eq!(r2.code, 0, "output: {}", r2.output);
     let pkg2: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(r2.cwd.join("___/package.json")).unwrap())
@@ -1364,7 +1404,12 @@ fn package_name_sanitization_under_yes_and_interactive_prompt() {
     // Interactive mode rejects invalid entry and accepts sanitized fallback on empty Enter
     let r3 = run_cli(
         Some(&reg.url),
-        &["My App", "--skip-install"],
+        &[
+            "My App",
+            "--template",
+            "@cordisjs/boilerplate",
+            "--skip-install",
+        ],
         None,
         "npm/10.0.0",
         Some("Bad Name\n\n"),
@@ -1402,7 +1447,7 @@ fn detects_registry_from_home_npmrc_fallback_and_respects_cwd_precedence() {
         cwd: cwd1,
         cleanup: true,
         registry: None,
-        args: &["my-app", "--yes"],
+        args: &["my-app", "--template", "@cordisjs/boilerplate", "--yes"],
         timeout_ms: None,
         user_agent: "npm/10.0.0",
         stdin_data: None,
@@ -1423,7 +1468,7 @@ fn detects_registry_from_home_npmrc_fallback_and_respects_cwd_precedence() {
         cwd: cwd2,
         cleanup: true,
         registry: None,
-        args: &["my-app", "--yes"],
+        args: &["my-app", "--template", "@cordisjs/boilerplate", "--yes"],
         timeout_ms: None,
         user_agent: "npm/10.0.0",
         stdin_data: None,
@@ -1458,7 +1503,14 @@ fn pm_override_controls_yarn_staging_and_next_steps() {
     // --pm pnpm overrides yarn user agent -> skips yarn staging and prints pnpm next steps
     let r1 = run_cli(
         Some(&reg.url),
-        &["my-app", "--yes", "--pm", "pnpm"],
+        &[
+            "my-app",
+            "--template",
+            "@cordisjs/boilerplate",
+            "--yes",
+            "--pm",
+            "pnpm",
+        ],
         None,
         "yarn/1.22.19 node/v22.0.0",
         None,
@@ -1471,7 +1523,14 @@ fn pm_override_controls_yarn_staging_and_next_steps() {
     // --pm yarn overrides npm user agent -> stages pinned yarn binary and prints yarn next steps
     let r2 = run_cli(
         Some(&reg.url),
-        &["my-app", "--package-manager", "yarn", "--skip-install"],
+        &[
+            "my-app",
+            "--template",
+            "@cordisjs/boilerplate",
+            "--package-manager",
+            "yarn",
+            "--skip-install",
+        ],
         None,
         "npm/10.0.0 node/v22.0.0",
         None,
@@ -1554,7 +1613,13 @@ fn install_and_start_prompts_are_decoupled_and_check_exit_codes() {
         cwd: cwd1,
         cleanup: true,
         registry: Some(&reg.url),
-        args: &["my-app", "--pm", "pnpm"],
+        args: &[
+            "my-app",
+            "--template",
+            "@cordisjs/boilerplate",
+            "--pm",
+            "pnpm",
+        ],
         timeout_ms: None,
         user_agent: "npm/10.0.0",
         stdin_data: Some("y\nn\n"),
@@ -1574,7 +1639,13 @@ fn install_and_start_prompts_are_decoupled_and_check_exit_codes() {
         cwd: cwd2,
         cleanup: true,
         registry: Some(&reg.url),
-        args: &["my-app", "--pm", "pnpm"],
+        args: &[
+            "my-app",
+            "--template",
+            "@cordisjs/boilerplate",
+            "--pm",
+            "pnpm",
+        ],
         timeout_ms: None,
         user_agent: "npm/10.0.0",
         stdin_data: Some("y\ny\n"),
@@ -1592,7 +1663,13 @@ fn install_and_start_prompts_are_decoupled_and_check_exit_codes() {
         cwd: cwd3,
         cleanup: true,
         registry: Some(&reg.url),
-        args: &["my-app", "--pm", "pnpm"],
+        args: &[
+            "my-app",
+            "--template",
+            "@cordisjs/boilerplate",
+            "--pm",
+            "pnpm",
+        ],
         timeout_ms: None,
         user_agent: "npm/10.0.0",
         stdin_data: Some("y\ny\n"),
@@ -1681,7 +1758,7 @@ fn rejects_yarn_version_traversal_from_registry_and_ignores_unsafe_yarn_path() {
     let reg = MockRegistry::start(routes);
     let res = run_cli(
         Some(&reg.url),
-        &["my-app", "--yes"],
+        &["my-app", "--template", "@cordisjs/boilerplate", "--yes"],
         None,
         "yarn/1.22.19 npm/? node/v22.0.0",
         None,
@@ -1760,4 +1837,267 @@ fn cli_rejects_oversized_template_and_yarn_gzip_bombs() {
         r2.stderr
     );
     assert!(!r2.cwd.join("app2/.yarn/releases/yarn-4.9.9.cjs").exists());
+}
+
+#[test]
+fn offline_builtin_templates_scaffold_without_network_and_print_template_next_steps() {
+    // Unreachable registry ensures zero HTTP calls are made for built-in templates.
+    let dead_registry = Some("http://127.0.0.1:1");
+
+    // 1. rust-server explicit template
+    let r1 = run_cli(
+        dead_registry,
+        &["demo", "--template", "rust-server", "--yes"],
+        None,
+        "yarn/1.22.19 node/v22.0.0",
+        None,
+    );
+    assert_eq!(r1.code, 0, "output: {}", r1.output);
+    let cargo1 = std::fs::read_to_string(r1.cwd.join("demo/Cargo.toml")).unwrap();
+    let main1 = std::fs::read_to_string(r1.cwd.join("demo/src/main.rs")).unwrap();
+    let tc1 = std::fs::read_to_string(r1.cwd.join("demo/rust-toolchain.toml")).unwrap();
+    assert!(cargo1.contains("name = \"demo\""));
+    assert!(cargo1.contains("ntex"));
+    assert!(cargo1.contains("tokio"));
+    assert!(cargo1.contains("serde"));
+    assert!(cargo1.contains("futures-util"));
+    assert!(cargo1.contains("postcard"));
+    assert!(cargo1.contains("wasmtime"));
+    assert!(main1.contains("#![forbid(unsafe_code)]"));
+    assert!(main1.contains("demo"));
+    assert!(tc1.contains("1.99.1"));
+    assert!(!r1.cwd.join("demo/package.json").exists());
+    assert!(!r1.cwd.join("demo/.yarn").exists());
+    assert!(r1.stdout.contains("  cd demo"));
+    assert!(r1.stdout.contains("  cargo run"));
+    assert!(!r1.stdout.contains("npm install"));
+
+    // 2. --yes without --template defaults to rust-server offline
+    let r_default = run_cli(
+        dead_registry,
+        &["default-srv", "--yes"],
+        None,
+        "npm/10.0.0",
+        None,
+    );
+    assert_eq!(r_default.code, 0, "output: {}", r_default.output);
+    let cargo_def = std::fs::read_to_string(r_default.cwd.join("default-srv/Cargo.toml")).unwrap();
+    assert!(cargo_def.contains("name = \"default-srv\""));
+    assert!(r_default.cwd.join("default-srv/src/main.rs").exists());
+    assert!(r_default.stdout.contains("  cargo run"));
+
+    // 3. wasm-plugin template
+    let r2 = run_cli(
+        dead_registry,
+        &["my-plugin", "--template", "wasm-plugin", "--yes"],
+        None,
+        "npm/10.0.0",
+        None,
+    );
+    assert_eq!(r2.code, 0, "output: {}", r2.output);
+    let cargo2 = std::fs::read_to_string(r2.cwd.join("my-plugin/Cargo.toml")).unwrap();
+    let lib2 = std::fs::read_to_string(r2.cwd.join("my-plugin/src/lib.rs")).unwrap();
+    let tc2 = std::fs::read_to_string(r2.cwd.join("my-plugin/rust-toolchain.toml")).unwrap();
+    assert!(cargo2.contains("name = \"my-plugin\""));
+    assert!(cargo2.contains("cdylib"));
+    assert!(cargo2.contains("serde"));
+    assert!(cargo2.contains("postcard"));
+    assert!(lib2.contains("postcard::from_bytes"));
+    assert!(lib2.contains("my-plugin"));
+    assert!(tc2.contains("wasm32-unknown-unknown"));
+    assert!(!r2.cwd.join("my-plugin/package.json").exists());
+    assert!(r2.stdout.contains("  cd my-plugin"));
+    assert!(r2
+        .stdout
+        .contains("  cargo build --target wasm32-unknown-unknown --release"));
+
+    // 4. ts-app offline template (including --prod stripping devDependencies)
+    let r3 = run_cli(
+        dead_registry,
+        &[
+            "web",
+            "--template",
+            "ts-app",
+            "--yes",
+            "--prod",
+            "--pm",
+            "pnpm",
+        ],
+        None,
+        "npm/10.0.0",
+        None,
+    );
+    assert_eq!(r3.code, 0, "output: {}", r3.output);
+    let pkg3: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(r3.cwd.join("web/package.json")).unwrap())
+            .unwrap();
+    assert_eq!(pkg3["name"], "web");
+    assert!(pkg3.get("devDependencies").is_none());
+    assert!(r3.cwd.join("web/tsconfig.json").exists());
+    let index3 = std::fs::read_to_string(r3.cwd.join("web/src/index.ts")).unwrap();
+    assert!(index3.contains("'web'"));
+    assert!(r3.stdout.contains("  cd web"));
+    assert!(r3.stdout.contains("  pnpm install"));
+    assert!(r3.stdout.contains("  pnpm run start"));
+}
+
+#[test]
+fn interactive_template_picker_selects_templates_and_handles_eof_cleanly() {
+    let dead_registry = Some("http://127.0.0.1:1");
+
+    // 1. Numeric selection (2 -> wasm-plugin)
+    let r1 = run_cli(dead_registry, &["demo"], None, "npm/10.0.0", Some("2\n"));
+    assert_eq!(r1.code, 0, "output: {}", r1.output);
+    assert!(r1.stdout.contains("Select a template:"));
+    assert!(r1.stdout.contains("rust-server"));
+    assert!(r1.stdout.contains("wasm-plugin"));
+    assert!(r1.stdout.contains("ts-app"));
+    assert!(r1.cwd.join("demo/src/lib.rs").exists());
+    assert!(r1
+        .stdout
+        .contains("  cargo build --target wasm32-unknown-unknown --release"));
+
+    // 2. Invalid input followed by valid template name (ts-app) + skip-install
+    let r2 = run_cli(
+        dead_registry,
+        &["web-app", "--skip-install"],
+        None,
+        "npm/10.0.0",
+        Some("unknown\nts-app\n"),
+    );
+    assert_eq!(r2.code, 0, "output: {}", r2.output);
+    assert!(r2.stderr.contains("Invalid template selection"));
+    assert!(r2.cwd.join("web-app/package.json").exists());
+    assert!(r2.stdout.contains("  npm install"));
+
+    // 3. Empty Enter defaults to rust-server
+    let r3 = run_cli(dead_registry, &["srv"], None, "npm/10.0.0", Some("\n"));
+    assert_eq!(r3.code, 0, "output: {}", r3.output);
+    assert!(r3.cwd.join("srv/src/main.rs").exists());
+    assert!(r3.stdout.contains("  cargo run"));
+
+    // 4. EOF cancels cleanly without creating target directory
+    let r4 = run_cli(dead_registry, &["cancelled"], None, "npm/10.0.0", Some(""));
+    assert_eq!(r4.code, 0, "output: {}", r4.output);
+    assert!(!r4.cwd.join("cancelled").exists());
+}
+
+#[test]
+fn dry_run_prints_planned_actions_and_leaves_disk_untouched() {
+    let dead_registry = Some("http://127.0.0.1:1");
+
+    // 1. Built-in rust-server dry run with --dry-run (no --yes needed)
+    let r1 = run_cli(
+        dead_registry,
+        &["demo", "--template", "rust-server", "--dry-run", "--git"],
+        None,
+        "npm/10.0.0",
+        None,
+    );
+    assert_eq!(r1.code, 0, "output: {}", r1.output);
+    assert!(r1.stdout.contains("Dry run (no files will be modified)"));
+    assert!(r1
+        .stdout
+        .contains("Template: rust-server (built-in offline)"));
+    assert!(r1.stdout.contains("demo/Cargo.toml"));
+    assert!(r1.stdout.contains("demo/src/main.rs"));
+    assert!(r1.stdout.contains("Planned git: git init"));
+    assert!(!r1.cwd.join("demo").exists());
+
+    // 2. Short -d flag on existing non-empty directory with --overwrite leaves files untouched
+    let cwd2 = make_temp_dir("dry-run-existing");
+    std::fs::create_dir_all(cwd2.join("demo/.git")).unwrap();
+    std::fs::write(cwd2.join("demo/keep.txt"), "do-not-delete").unwrap();
+    let r2 = run_cli_with(CliRunOptions {
+        cwd: cwd2,
+        cleanup: true,
+        registry: dead_registry,
+        args: &["demo", "--template", "wasm-plugin", "-d", "--overwrite"],
+        timeout_ms: None,
+        user_agent: "npm/10.0.0",
+        stdin_data: None,
+        extra_env: &[],
+    });
+    assert_eq!(r2.code, 0, "output: {}", r2.output);
+    assert!(r2.stdout.contains("overwrite non-empty directory \"demo\""));
+    assert!(r2.stdout.contains("demo/src/lib.rs"));
+    assert_eq!(
+        std::fs::read_to_string(r2.cwd.join("demo/keep.txt")).unwrap(),
+        "do-not-delete"
+    );
+    assert!(!r2.cwd.join("demo/Cargo.toml").exists());
+
+    // 3. Dry run with --yes on non-empty dir without --forced fails validation without modifying disk
+    let cwd3 = make_temp_dir("dry-run-non-empty-fail");
+    std::fs::create_dir_all(cwd3.join("demo")).unwrap();
+    std::fs::write(cwd3.join("demo/keep.txt"), "safe").unwrap();
+    let r3 = run_cli_with(CliRunOptions {
+        cwd: cwd3,
+        cleanup: true,
+        registry: dead_registry,
+        args: &["demo", "--template", "ts-app", "--yes", "--dry-run"],
+        timeout_ms: None,
+        user_agent: "npm/10.0.0",
+        stdin_data: None,
+        extra_env: &[],
+    });
+    assert_eq!(r3.code, 1);
+    assert!(r3.stderr.contains("is not empty"));
+    assert_eq!(
+        std::fs::read_to_string(r3.cwd.join("demo/keep.txt")).unwrap(),
+        "safe"
+    );
+
+    // 4. Dry run for remote npm template validates registry and does not download or create files
+    let r4 = run_cli(
+        Some("https://registry.example.test"),
+        &[
+            "remote-app",
+            "--template",
+            "@cordisjs/boilerplate",
+            "--dry-run",
+        ],
+        None,
+        "npm/10.0.0",
+        None,
+    );
+    assert_eq!(r4.code, 0, "output: {}", r4.output);
+    assert!(r4
+        .stdout
+        .contains("Template: @cordisjs/boilerplate (remote npm"));
+    assert!(r4
+        .stdout
+        .contains("Registry server: https://registry.example.test"));
+    assert!(!r4.cwd.join("remote-app").exists());
+}
+
+#[test]
+fn force_and_overwrite_aliases_clear_non_git_entries_and_preserve_git() {
+    let dead_registry = Some("http://127.0.0.1:1");
+
+    for flag in ["--force", "--overwrite"] {
+        let cwd = make_temp_dir("force-alias");
+        std::fs::create_dir_all(cwd.join("demo/.git")).unwrap();
+        std::fs::write(cwd.join("demo/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(cwd.join("demo/stale.txt"), "old").unwrap();
+
+        let r = run_cli_with(CliRunOptions {
+            cwd,
+            cleanup: true,
+            registry: dead_registry,
+            args: &["demo", "--template", "rust-server", "--yes", flag],
+            timeout_ms: None,
+            user_agent: "npm/10.0.0",
+            stdin_data: None,
+            extra_env: &[],
+        });
+        assert_eq!(r.code, 0, "flag {flag} failed: {}", r.output);
+        assert!(!r.cwd.join("demo/stale.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(r.cwd.join("demo/.git/HEAD")).unwrap(),
+            "ref: refs/heads/main\n"
+        );
+        assert!(r.cwd.join("demo/Cargo.toml").exists());
+        assert!(r.cwd.join("demo/src/main.rs").exists());
+    }
 }
