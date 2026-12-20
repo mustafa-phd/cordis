@@ -34,6 +34,9 @@ pub const DEFAULT_MAX_LENGTH: usize = 10_240;
 /// Default bounded buffer capacity in [`LoggerService`].
 pub const DEFAULT_BUFFER_SIZE: usize = 1_000;
 
+/// Default replacement string for redacted values.
+pub const DEFAULT_REDACT_CENSOR: &str = "[Redacted]";
+
 /// Numeric severity thresholds for log filtering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[repr(u8)]
@@ -48,6 +51,339 @@ impl LoggerLevel {
     pub const fn as_u8(self) -> u8 {
         self as u8
     }
+
+    /// Parses a readable log level name (`error`, `warn`, `info`, `debug`, case-insensitive).
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "error" => Some(Self::Error),
+            "warn" => Some(Self::Warn),
+            "info" => Some(Self::Info),
+            "debug" => Some(Self::Debug),
+            _ => None,
+        }
+    }
+}
+
+impl From<LoggerLevel> for u8 {
+    fn from(level: LoggerLevel) -> Self {
+        level.as_u8()
+    }
+}
+
+impl std::str::FromStr for LoggerLevel {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s).ok_or_else(|| format!("invalid log level: {s:?}"))
+    }
+}
+
+/// Parses a string log level name (`error`, `warn`, `info`, `debug`) or numeric integer string into `u8`.
+pub fn parse_log_level(value: &str) -> Option<u8> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(level) = LoggerLevel::parse(trimmed) {
+        return Some(level.as_u8());
+    }
+    trimmed.parse::<u8>().ok()
+}
+
+/// Resolves default log level from `CORDIS_LOG_LEVEL` first and `LOG_LEVEL` second using a custom lookup.
+pub fn resolve_env_log_level_from<F>(get_var: F) -> Option<u8>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    get_var("CORDIS_LOG_LEVEL")
+        .and_then(|v| parse_log_level(&v))
+        .or_else(|| get_var("LOG_LEVEL").and_then(|v| parse_log_level(&v)))
+}
+
+/// Resolves default log level from process environment variables (`CORDIS_LOG_LEVEL`, then `LOG_LEVEL`).
+/// Always returns `None` on `wasm32` targets.
+pub fn resolve_env_log_level() -> Option<u8> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        resolve_env_log_level_from(|key| std::env::var(key).ok())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        None
+    }
+}
+
+/// Output format mode for log exporters.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OutputFormat {
+    /// Human-readable console text (default).
+    #[default]
+    Pretty,
+    /// Single-line NDJSON for external stdout log collectors.
+    Json,
+    /// Compact binary `postcard` records for internal and WASM consumers.
+    Postcard,
+}
+
+/// Encoded log record returned by [`Logger::encode`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EncodedRecord {
+    Text(String),
+    Binary(Vec<u8>),
+}
+
+fn default_redact_censor() -> String {
+    DEFAULT_REDACT_CENSOR.to_string()
+}
+
+/// Declarative path-based redaction configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RedactConfig {
+    /// Dot-separated paths (supporting `*` and `**` wildcards) to redact.
+    #[serde(default)]
+    pub paths: Vec<String>,
+    /// Replacement string for redacted values (defaults to `"[Redacted]"`).
+    #[serde(default = "default_redact_censor")]
+    pub censor: String,
+    /// When `true`, omit matched keys instead of replacing them with `censor`.
+    #[serde(default)]
+    pub remove: bool,
+}
+
+impl Default for RedactConfig {
+    fn default() -> Self {
+        Self {
+            paths: Vec::new(),
+            censor: default_redact_censor(),
+            remove: false,
+        }
+    }
+}
+
+impl RedactConfig {
+    pub fn new<I, S>(paths: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self {
+            paths: paths.into_iter().map(Into::into).collect(),
+            censor: default_redact_censor(),
+            remove: false,
+        }
+    }
+
+    pub fn with_censor(mut self, censor: impl Into<String>) -> Self {
+        self.censor = censor.into();
+        self
+    }
+
+    pub fn with_remove(mut self, remove: bool) -> Self {
+        self.remove = remove;
+        self
+    }
+}
+
+/// Immutably merges two binding maps, recursively merging nested [`LogValue::Object`] entries.
+pub fn merge_bindings(
+    base: &BTreeMap<String, LogValue>,
+    overrides: &BTreeMap<String, LogValue>,
+) -> BTreeMap<String, LogValue> {
+    let mut merged = base.clone();
+    for (key, next_val) in overrides {
+        match (merged.get(key), next_val) {
+            (Some(LogValue::Object(prev_obj)), LogValue::Object(next_obj)) => {
+                merged.insert(
+                    key.clone(),
+                    LogValue::Object(merge_bindings(prev_obj, next_obj)),
+                );
+            }
+            _ => {
+                merged.insert(key.clone(), next_val.clone());
+            }
+        }
+    }
+    merged
+}
+
+fn parse_redact_path(path: &str) -> Vec<String> {
+    let mut segments = Vec::new();
+    let mut current = String::new();
+    let bytes = path.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let ch = path[i..].chars().next().unwrap();
+        if ch == '.' {
+            if !current.is_empty() {
+                segments.push(std::mem::take(&mut current));
+            }
+            i += 1;
+        } else if ch == '[' {
+            if !current.is_empty() {
+                segments.push(std::mem::take(&mut current));
+            }
+            if let Some(rel_close) = path[i + 1..].find(']') {
+                let mut inner = path[i + 1..i + 1 + rel_close].trim();
+                if (inner.starts_with('"') && inner.ends_with('"') && inner.len() >= 2)
+                    || (inner.starts_with('\'') && inner.ends_with('\'') && inner.len() >= 2)
+                {
+                    inner = &inner[1..inner.len() - 1];
+                }
+                if !inner.is_empty() {
+                    segments.push(inner.to_string());
+                }
+                i += rel_close + 2;
+            } else {
+                current.push_str(&path[i..]);
+                break;
+            }
+        } else {
+            current.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    if !current.is_empty() {
+        segments.push(current);
+    }
+    segments
+}
+
+fn match_next_patterns<'a>(patterns: &[&'a [String]], key: &str) -> (bool, Vec<&'a [String]>) {
+    let mut matched = false;
+    let mut next = Vec::new();
+    for &pattern in patterns {
+        let Some((head, rest)) = pattern.split_first() else {
+            continue;
+        };
+        if head == "**" {
+            if rest.is_empty() {
+                matched = true;
+            } else {
+                let (sub_matched, sub_next) = match_next_patterns(&[rest], key);
+                if sub_matched {
+                    matched = true;
+                }
+                next.extend(sub_next);
+                next.push(pattern);
+            }
+        } else if head == "*" || head == key {
+            if rest.is_empty() {
+                matched = true;
+            } else {
+                next.push(rest);
+            }
+        }
+    }
+    (matched, next)
+}
+
+fn redact_value_inner(
+    value: &LogValue,
+    patterns: &[&[String]],
+    censor: &str,
+    remove: bool,
+) -> LogValue {
+    if patterns.is_empty() {
+        return value.clone();
+    }
+    match value {
+        LogValue::Object(map) => LogValue::Object(redact_map_inner(map, patterns, censor, remove)),
+        LogValue::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for (idx, item) in items.iter().enumerate() {
+                let key = idx.to_string();
+                let (matched, next) = match_next_patterns(patterns, &key);
+                if matched {
+                    if !remove {
+                        out.push(LogValue::String(censor.to_string()));
+                    }
+                } else if !next.is_empty() {
+                    out.push(redact_value_inner(item, &next, censor, remove));
+                } else {
+                    out.push(item.clone());
+                }
+            }
+            LogValue::Array(out)
+        }
+        other => other.clone(),
+    }
+}
+
+fn redact_map_inner(
+    map: &BTreeMap<String, LogValue>,
+    patterns: &[&[String]],
+    censor: &str,
+    remove: bool,
+) -> BTreeMap<String, LogValue> {
+    let mut out = BTreeMap::new();
+    for (key, val) in map {
+        let (matched, next) = match_next_patterns(patterns, key);
+        if matched {
+            if !remove {
+                out.insert(key.clone(), LogValue::String(censor.to_string()));
+            }
+        } else if !next.is_empty() {
+            out.insert(key.clone(), redact_value_inner(val, &next, censor, remove));
+        } else {
+            out.insert(key.clone(), val.clone());
+        }
+    }
+    out
+}
+
+/// Applies declarative path-based redaction to a [`LogValue`] without mutating the input.
+pub fn redact_value(value: &LogValue, config: &RedactConfig) -> LogValue {
+    if config.paths.is_empty() {
+        return value.clone();
+    }
+    let parsed: Vec<Vec<String>> = config
+        .paths
+        .iter()
+        .map(|p| parse_redact_path(p))
+        .filter(|p| !p.is_empty())
+        .collect();
+    if parsed.is_empty() {
+        return value.clone();
+    }
+    let refs: Vec<&[String]> = parsed.iter().map(Vec::as_slice).collect();
+    redact_value_inner(value, &refs, &config.censor, config.remove)
+}
+
+/// Applies declarative path-based redaction to a binding map without mutating the input.
+pub fn redact_map(
+    map: &BTreeMap<String, LogValue>,
+    config: &RedactConfig,
+) -> BTreeMap<String, LogValue> {
+    if config.paths.is_empty() {
+        return map.clone();
+    }
+    let parsed: Vec<Vec<String>> = config
+        .paths
+        .iter()
+        .map(|p| parse_redact_path(p))
+        .filter(|p| !p.is_empty())
+        .collect();
+    if parsed.is_empty() {
+        return map.clone();
+    }
+    let refs: Vec<&[String]> = parsed.iter().map(Vec::as_slice).collect();
+    redact_map_inner(map, &refs, &config.censor, config.remove)
+}
+
+/// Applies declarative path-based redaction to a [`Message`] (`args` and `bindings`).
+pub fn redact_message(message: &Message, config: &RedactConfig) -> Message {
+    if config.paths.is_empty() {
+        return message.clone();
+    }
+    let mut cloned = message.clone();
+    cloned.args = cloned
+        .args
+        .iter()
+        .map(|arg| redact_value(arg, config))
+        .collect();
+    cloned.bindings = redact_map(&cloned.bindings, config);
+    cloned
 }
 
 /// Severity method name (`error`, `warn`, `info`, `debug`).
@@ -379,6 +715,9 @@ pub struct Message {
     pub args: Vec<LogValue>,
     /// Optional originating fiber identifier.
     pub fiber: Option<String>,
+    /// Structured key-value bindings inherited from parent and child loggers.
+    #[serde(default)]
+    pub bindings: BTreeMap<String, LogValue>,
 }
 
 impl Message {
@@ -397,6 +736,57 @@ impl Message {
 pub type FormatterFn =
     Arc<dyn Fn(&LogValue, &ExporterConfig, &Message) -> Result<String, String> + Send + Sync>;
 
+fn deserialize_levels<'de, D>(deserializer: D) -> Result<Option<BTreeMap<String, u8>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    if !deserializer.is_human_readable() {
+        return Option::<BTreeMap<String, u8>>::deserialize(deserializer);
+    }
+
+    struct LevelEntry(u8);
+
+    impl<'de> serde::Deserialize<'de> for LevelEntry {
+        fn deserialize<D2>(deserializer: D2) -> Result<Self, D2::Error>
+        where
+            D2: serde::Deserializer<'de>,
+        {
+            struct Visitor;
+            impl serde::de::Visitor<'_> for Visitor {
+                type Value = LevelEntry;
+
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str(
+                        "a numeric log level (0-255) or level name (error, warn, info, debug)",
+                    )
+                }
+
+                fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                    u8::try_from(v)
+                        .map(LevelEntry)
+                        .map_err(|_| E::custom(format!("log level out of u8 range: {v}")))
+                }
+
+                fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                    u8::try_from(v)
+                        .map(LevelEntry)
+                        .map_err(|_| E::custom(format!("log level out of u8 range: {v}")))
+                }
+
+                fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                    parse_log_level(v)
+                        .map(LevelEntry)
+                        .ok_or_else(|| E::custom(format!("invalid log level: {v:?}")))
+                }
+            }
+            deserializer.deserialize_any(Visitor)
+        }
+    }
+
+    let opt = Option::<BTreeMap<String, LevelEntry>>::deserialize(deserializer)?;
+    Ok(opt.map(|m| m.into_iter().map(|(k, v)| (k, v.0)).collect()))
+}
+
 /// Serializable configuration subset for an exporter.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExporterMeta {
@@ -405,7 +795,15 @@ pub struct ExporterMeta {
     /// Maximum characters per formatted line before truncation (default `10240`).
     pub max_length: Option<usize>,
     /// Per-logger severity thresholds, with `"default"` as the fallback key.
+    /// Accepts numeric integers or string level names (`error`, `warn`, `info`, `debug`) in human-readable formats.
+    #[serde(default, deserialize_with = "deserialize_levels")]
     pub levels: Option<BTreeMap<String, u8>>,
+    /// Output format mode (`pretty` [default], `json`, or `postcard`).
+    #[serde(default)]
+    pub format: OutputFormat,
+    /// Optional declarative path-based redaction configuration.
+    #[serde(default)]
+    pub redact: Option<RedactConfig>,
 }
 
 /// Full exporter configuration including optional custom placeholder formatters.
@@ -438,11 +836,33 @@ impl ExporterConfig {
         self
     }
 
+    pub fn with_default_level_name(self, level: &str) -> Result<Self, String> {
+        let parsed =
+            parse_log_level(level).ok_or_else(|| format!("invalid log level: {level:?}"))?;
+        Ok(self.with_default_level(parsed))
+    }
+
     pub fn with_level(mut self, name: impl Into<String>, level: u8) -> Self {
         self.meta
             .levels
             .get_or_insert_with(BTreeMap::new)
             .insert(name.into(), level);
+        self
+    }
+
+    pub fn with_level_name(self, name: impl Into<String>, level: &str) -> Result<Self, String> {
+        let parsed =
+            parse_log_level(level).ok_or_else(|| format!("invalid log level: {level:?}"))?;
+        Ok(self.with_level(name, parsed))
+    }
+
+    pub fn with_format(mut self, format: OutputFormat) -> Self {
+        self.meta.format = format;
+        self
+    }
+
+    pub fn with_redact(mut self, redact: RedactConfig) -> Self {
+        self.meta.redact = Some(redact);
         self
     }
 
@@ -477,6 +897,7 @@ pub struct Logger {
     pub name: String,
     pub level: Option<u8>,
     pub fiber: Option<String>,
+    pub bindings: BTreeMap<String, LogValue>,
     service: LoggerService,
 }
 
@@ -523,8 +944,18 @@ impl Logger {
 
     /// Format `message` into text using `exporter.formatters` (falling back to
     /// built-in formatters) and truncating each line to `exporter.meta.max_length`
-    /// (default `10240`).
+    /// (default `10240`). Applies `exporter.meta.redact` before formatting when configured.
     pub fn format(exporter: &ExporterConfig, message: &Message) -> String {
+        let effective = match &exporter.meta.redact {
+            Some(redact) if !redact.paths.is_empty() => {
+                std::borrow::Cow::Owned(redact_message(message, redact))
+            }
+            _ => std::borrow::Cow::Borrowed(message),
+        };
+        Self::format_redacted(exporter, &effective)
+    }
+
+    fn format_redacted(exporter: &ExporterConfig, message: &Message) -> String {
         let mut args: VecDeque<LogValue> = message.args.iter().cloned().collect();
         match args.front() {
             Some(LogValue::Error(err)) => {
@@ -611,47 +1042,123 @@ impl Logger {
             .join("\n")
     }
 
+    /// Formats `message` as a single-line NDJSON record containing `ts`, `level`, `type`, `name`,
+    /// `msg`, and merged `bindings`, applying `exporter.meta.redact` before encoding.
+    pub fn format_json(exporter: &ExporterConfig, message: &Message) -> String {
+        let effective = match &exporter.meta.redact {
+            Some(redact) if !redact.paths.is_empty() => {
+                std::borrow::Cow::Owned(redact_message(message, redact))
+            }
+            _ => std::borrow::Cow::Borrowed(message),
+        };
+        let mut plain_cfg = exporter.clone();
+        plain_cfg.meta.colors = None;
+        plain_cfg.meta.redact = None;
+        let msg = Self::format_redacted(&plain_cfg, &effective);
+        let bindings_json = LogValue::Object(effective.bindings.clone())
+            .stringify()
+            .unwrap_or_else(|_| "{}".to_string());
+        format!(
+            "{{\"ts\":{},\"level\":{},\"type\":{},\"name\":{},\"msg\":{},\"bindings\":{}}}",
+            effective.ts,
+            effective.level,
+            escape_json_string(effective.kind.as_str()),
+            escape_json_string(&effective.name),
+            escape_json_string(&msg),
+            bindings_json,
+        )
+    }
+
+    /// Encodes `message` according to `exporter.meta.format` (`Pretty`, `Json`, or `Postcard`),
+    /// applying `exporter.meta.redact` before formatting or encoding.
+    pub fn encode(
+        exporter: &ExporterConfig,
+        message: &Message,
+    ) -> Result<EncodedRecord, postcard::Error> {
+        let effective = match &exporter.meta.redact {
+            Some(redact) if !redact.paths.is_empty() => {
+                std::borrow::Cow::Owned(redact_message(message, redact))
+            }
+            _ => std::borrow::Cow::Borrowed(message),
+        };
+        match exporter.meta.format {
+            OutputFormat::Pretty => Ok(EncodedRecord::Text(Self::format_redacted(
+                exporter, &effective,
+            ))),
+            OutputFormat::Json => {
+                let mut plain_cfg = exporter.clone();
+                plain_cfg.meta.redact = None;
+                Ok(EncodedRecord::Text(Self::format_json(
+                    &plain_cfg, &effective,
+                )))
+            }
+            OutputFormat::Postcard => Ok(EncodedRecord::Binary(effective.to_postcard()?)),
+        }
+    }
+
+    /// Creates a child [`Logger`] that inherits this logger's bindings and merges `bindings`
+    /// without mutating the parent logger.
+    pub fn child<K, I>(&self, bindings: I) -> Self
+    where
+        K: Into<String>,
+        I: IntoIterator<Item = (K, LogValue)>,
+    {
+        let overrides: BTreeMap<String, LogValue> =
+            bindings.into_iter().map(|(k, v)| (k.into(), v)).collect();
+        Self {
+            name: self.name.clone(),
+            level: self.level,
+            fiber: self.fiber.clone(),
+            bindings: merge_bindings(&self.bindings, &overrides),
+            service: self.service.clone(),
+        }
+    }
+
     pub fn error(&self, args: Vec<LogValue>) {
-        self.service.log(
+        self.service.log_with_bindings(
             LoggerType::Error,
             LoggerLevel::Error.as_u8(),
             args,
             &self.name,
             self.level,
             self.fiber.as_deref(),
+            &self.bindings,
         );
     }
 
     pub fn warn(&self, args: Vec<LogValue>) {
-        self.service.log(
+        self.service.log_with_bindings(
             LoggerType::Warn,
             LoggerLevel::Warn.as_u8(),
             args,
             &self.name,
             self.level,
             self.fiber.as_deref(),
+            &self.bindings,
         );
     }
 
     pub fn info(&self, args: Vec<LogValue>) {
-        self.service.log(
+        self.service.log_with_bindings(
             LoggerType::Info,
             LoggerLevel::Info.as_u8(),
             args,
             &self.name,
             self.level,
             self.fiber.as_deref(),
+            &self.bindings,
         );
     }
 
     pub fn debug(&self, args: Vec<LogValue>) {
-        self.service.log(
+        self.service.log_with_bindings(
             LoggerType::Debug,
             LoggerLevel::Debug.as_u8(),
             args,
             &self.name,
             self.level,
             self.fiber.as_deref(),
+            &self.bindings,
         );
     }
 }
@@ -767,6 +1274,7 @@ struct ServiceInner {
     sn_exporter: u64,
     exporters: Vec<RegisteredExporter>,
     clock: ClockFn,
+    redact: Option<RedactConfig>,
 }
 
 /// Central logging service managing registered exporters, bounded message buffering,
@@ -798,6 +1306,7 @@ impl LoggerService {
                 sn_exporter: 0,
                 exporters: Vec::new(),
                 clock,
+                redact: None,
             })),
         };
 
@@ -826,12 +1335,19 @@ impl LoggerService {
         service
     }
 
+    /// Configures service-wide declarative path redaction applied before dispatch to all
+    /// exporters (including the built-in in-memory ring buffer).
+    pub fn set_redact(&self, config: Option<RedactConfig>) {
+        self.inner.lock().unwrap().redact = config;
+    }
+
     /// Creates a named [`Logger`] backed by this service.
     pub fn logger(&self, name: impl Into<String>) -> Logger {
         Logger {
             name: name.into(),
             level: None,
             fiber: None,
+            bindings: BTreeMap::new(),
             service: self.clone(),
         }
     }
@@ -847,6 +1363,7 @@ impl LoggerService {
             name: name.into(),
             level,
             fiber,
+            bindings: BTreeMap::new(),
             service: self.clone(),
         }
     }
@@ -934,6 +1451,28 @@ impl LoggerService {
         logger_level: Option<u8>,
         fiber: Option<&str>,
     ) {
+        self.log_with_bindings(
+            kind,
+            level,
+            args,
+            name,
+            logger_level,
+            fiber,
+            &BTreeMap::new(),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn log_with_bindings(
+        &self,
+        kind: LoggerType,
+        level: u8,
+        args: Vec<LogValue>,
+        name: &str,
+        logger_level: Option<u8>,
+        fiber: Option<&str>,
+        bindings: &BTreeMap<String, LogValue>,
+    ) {
         if args.len() == 1 {
             if let LogValue::Error(err) = &args[0] {
                 for expanded in expand_error(err) {
@@ -945,15 +1484,26 @@ impl LoggerService {
                         name,
                         logger_level,
                         fiber,
+                        bindings,
                     );
                 }
                 return;
             }
         }
-        self.dispatch(kind, level, args, false, name, logger_level, fiber);
+        self.dispatch(
+            kind,
+            level,
+            args,
+            false,
+            name,
+            logger_level,
+            fiber,
+            bindings,
+        );
     }
 
     fn report_error(&self, error: &LogError) {
+        let empty = BTreeMap::new();
         for expanded in expand_error(error) {
             self.dispatch(
                 LoggerType::Error,
@@ -963,6 +1513,7 @@ impl LoggerService {
                 "logger",
                 None,
                 None,
+                &empty,
             );
         }
     }
@@ -977,21 +1528,26 @@ impl LoggerService {
         name: &str,
         logger_level: Option<u8>,
         fiber: Option<&str>,
+        bindings: &BTreeMap<String, LogValue>,
     ) {
-        // Snapshot exporter list so exporters can run without holding the service lock
-        // (allowing re-entrant buffer exporter writes).
-        let exporters: Vec<(u64, Arc<dyn Exporter>)> = {
+        // Snapshot exporter list and service-level redaction config so exporters can run
+        // without holding the service lock (allowing re-entrant buffer exporter writes).
+        let (exporters, service_redact) = {
             let guard = self.inner.lock().unwrap();
-            guard
+            let list: Vec<(u64, Arc<dyn Exporter>)> = guard
                 .exporters
                 .iter()
                 .map(|e| (e.id, Arc::clone(&e.exporter)))
-                .collect()
+                .collect();
+            (list, guard.redact.clone())
         };
 
+        let env_level = resolve_env_log_level();
         let mut sn: Option<u64> = None;
         let mut ts: Option<u64> = None;
         let mut errors: Vec<LogError> = Vec::new();
+        let mut prepared_args: Option<Vec<LogValue>> = None;
+        let mut prepared_bindings: Option<BTreeMap<String, LogValue>> = None;
 
         let alloc_sn_ts = |sn: &mut Option<u64>, ts: &mut Option<u64>| {
             if sn.is_none() {
@@ -1023,6 +1579,7 @@ impl LoggerService {
                 .as_ref()
                 .and_then(|map| map.get(name).or_else(|| map.get("default")).copied())
                 .or(logger_level)
+                .or(env_level)
                 .unwrap_or(LoggerLevel::Info.as_u8());
 
             if target_level < level {
@@ -1031,14 +1588,35 @@ impl LoggerService {
 
             alloc_sn_ts(&mut sn, &mut ts);
             let cur_sn = sn.unwrap();
-            let message = Message {
+
+            if prepared_args.is_none() {
+                if let Some(redact) = &service_redact {
+                    if !redact.paths.is_empty() {
+                        prepared_args =
+                            Some(args.iter().map(|arg| redact_value(arg, redact)).collect());
+                        prepared_bindings = Some(redact_map(bindings, redact));
+                    }
+                }
+                if prepared_args.is_none() {
+                    prepared_args = Some(args.clone());
+                    prepared_bindings = Some(bindings.clone());
+                }
+            }
+
+            let base_message = Message {
                 sn: cur_sn,
                 ts: ts.unwrap(),
                 name: name.to_string(),
                 kind,
                 level,
-                args: args.clone(),
+                args: prepared_args.as_ref().unwrap().clone(),
                 fiber: fiber.map(ToString::to_string),
+                bindings: prepared_bindings.as_ref().unwrap().clone(),
+            };
+
+            let message = match &cfg.meta.redact {
+                Some(redact) if !redact.paths.is_empty() => redact_message(&base_message, redact),
+                _ => base_message,
             };
 
             match exporter.export(&message) {

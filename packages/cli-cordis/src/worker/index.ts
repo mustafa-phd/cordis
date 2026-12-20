@@ -3,20 +3,13 @@ import { noop } from 'cosmokit'
 import Fs from '@cordisjs/fs'
 import NodeFs from '@cordisjs/fs-node'
 import Include from '@cordisjs/include'
-import Logger from '@cordisjs/logger'
+import Logger, { parseLogLevel, resolveEnvLogLevel } from '@cordisjs/logger'
 import { Spec, SpecConfig } from '@cordisjs/spec'
 import daemon, { createShutdown, DaemonConfig, sendIpc, shutdownKey } from './daemon.ts'
 
 export type { DaemonConfig }
 
 export type LogLevelName = 'error' | 'warn' | 'info' | 'debug'
-
-const LOG_LEVELS: Record<LogLevelName, number> = {
-  error: 0,
-  warn: 1,
-  info: 2,
-  debug: 3,
-}
 
 export interface Config {
   /** Base URL used to initialize the filesystem service. */
@@ -47,7 +40,7 @@ export async function start(config: Config) {
   const ctx = new Context()
   await ctx.use(Logger)
 
-  const numericLogLevel = config.logLevel ? LOG_LEVELS[config.logLevel] : undefined
+  const numericLogLevel = parseLogLevel(config.logLevel) ?? resolveEnvLogLevel()
   const appCtx =
     numericLogLevel !== undefined ? ctx.intercept('std:logger', { level: numericLogLevel }) : ctx
 

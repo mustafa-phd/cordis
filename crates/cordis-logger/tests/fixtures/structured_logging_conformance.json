@@ -1,0 +1,134 @@
+{
+  "redaction": [
+    {
+      "name": "nested authorization header default censor",
+      "paths": ["req.headers.authorization"],
+      "censor": "[Redacted]",
+      "remove": false,
+      "input": {
+        "req": {
+          "method": "GET",
+          "headers": {
+            "authorization": "Bearer super-secret",
+            "host": "example.com"
+          }
+        }
+      },
+      "expected": {
+        "req": {
+          "method": "GET",
+          "headers": {
+            "authorization": "[Redacted]",
+            "host": "example.com"
+          }
+        }
+      }
+    },
+    {
+      "name": "wildcard segment masks nested password",
+      "paths": ["*.password"],
+      "censor": "[Redacted]",
+      "remove": false,
+      "input": {
+        "user": { "name": "alice", "password": "pw1" },
+        "db": { "host": "localhost", "password": "pw2" },
+        "password": "top-level-unchanged"
+      },
+      "expected": {
+        "user": { "name": "alice", "password": "[Redacted]" },
+        "db": { "host": "localhost", "password": "[Redacted]" },
+        "password": "top-level-unchanged"
+      }
+    },
+    {
+      "name": "remove omits matched keys instead of censoring",
+      "paths": ["req.headers.cookie", "users.*.token"],
+      "censor": "[Redacted]",
+      "remove": true,
+      "input": {
+        "req": {
+          "headers": {
+            "cookie": "sid=abc",
+            "accept": "application/json"
+          }
+        },
+        "users": [
+          { "id": 1, "token": "t1" },
+          { "id": 2, "token": "t2" }
+        ]
+      },
+      "expected": {
+        "req": {
+          "headers": {
+            "accept": "application/json"
+          }
+        },
+        "users": [{ "id": 1 }, { "id": 2 }]
+      }
+    },
+    {
+      "name": "custom censor string",
+      "paths": ["apiKey", "nested.secret"],
+      "censor": "***",
+      "remove": false,
+      "input": {
+        "apiKey": "k-123",
+        "nested": { "secret": "s-456", "public": "ok" }
+      },
+      "expected": {
+        "apiKey": "***",
+        "nested": { "secret": "***", "public": "ok" }
+      }
+    }
+  ],
+  "childBindings": [
+    {
+      "name": "chained child loggers merge flat and nested bindings",
+      "steps": [
+        { "reqId": "1", "meta": { "region": "us-east", "version": 1 } },
+        { "user": "a", "meta": { "version": 2, "tenant": "acme" } }
+      ],
+      "expected": {
+        "reqId": "1",
+        "user": "a",
+        "meta": { "region": "us-east", "version": 2, "tenant": "acme" }
+      }
+    }
+  ],
+  "levelParsing": [
+    { "input": "error", "expected": 0 },
+    { "input": "WARN", "expected": 1 },
+    { "input": " info ", "expected": 2 },
+    { "input": "Debug", "expected": 3 },
+    { "input": "0", "expected": 0 },
+    { "input": "3", "expected": 3 },
+    { "input": "trace", "expected": null },
+    { "input": "", "expected": null }
+  ],
+  "envPrecedence": [
+    {
+      "name": "CORDIS_LOG_LEVEL overrides LOG_LEVEL",
+      "cordisLogLevel": "debug",
+      "logLevel": "error",
+      "expected": 3
+    },
+    {
+      "name": "LOG_LEVEL used when CORDIS_LOG_LEVEL unset",
+      "cordisLogLevel": null,
+      "logLevel": "warn",
+      "expected": 1
+    },
+    {
+      "name": "LOG_LEVEL used when CORDIS_LOG_LEVEL invalid",
+      "cordisLogLevel": "invalid",
+      "logLevel": "debug",
+      "expected": 3
+    },
+    {
+      "name": "none when both unset",
+      "cordisLogLevel": null,
+      "logLevel": null,
+      "expected": null
+    }
+  ]
+}

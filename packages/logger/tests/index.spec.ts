@@ -1,6 +1,17 @@
+import { readFileSync } from 'node:fs'
 import * as core from 'cordis'
 import { Context, Service } from 'cordis'
-import { Exporter, Logger, LoggerService, Message } from '../src/index.ts'
+import {
+  encodeMessagePostcard,
+  Exporter,
+  Logger,
+  LoggerService,
+  Message,
+  parseLogLevel,
+  redactValue,
+  resolveEnvLogLevel,
+  sanitizeForJson,
+} from '../src/index.ts'
 import { describe, expect, it, vi } from 'vitest'
 
 declare module 'cordis' {
@@ -680,6 +691,155 @@ describe('Logger', () => {
 
       dispose()
       expect(intercepted.get('std:logger')?.hasExternalExporter).toBe(false)
+    })
+  })
+
+  describe('child bindings, redaction, string/env levels, and conformance', () => {
+    it('inherits and merges child bindings without mutating parent loggers', async () => {
+      const { ctx, captured } = await setup()
+      const parent = ctx['std:logger']('http')
+      const reqLogger = parent.child({ reqId: '1' })
+      const userLogger = reqLogger.child({ user: 'a' })
+
+      parent.info('parent')
+      reqLogger.info('req')
+      userLogger.info('user')
+
+      expect(captured[0].bindings).toBeUndefined()
+      expect(captured[1].bindings).toEqual({ reqId: '1' })
+      expect(captured[2].bindings).toEqual({ reqId: '1', user: 'a' })
+    })
+
+    it('applies service-level redaction before ring buffer and exporters without mutating inputs', async () => {
+      const { ctx, captured } = await setup()
+      ctx['std:logger'].setRedact({
+        paths: ['req.headers.authorization', '*.password'],
+      })
+
+      const payload = {
+        req: { headers: { authorization: 'Bearer secret-token', host: 'example.com' } },
+      }
+      const logger = ctx['std:logger']('auth').child({ creds: { password: 'pw', user: 'alice' } })
+      logger.info('request %o', payload)
+
+      // Original input is never mutated
+      expect(payload.req.headers.authorization).toBe('Bearer secret-token')
+
+      // Exporter and built-in ring buffer both receive redacted records
+      expect(captured).toHaveLength(1)
+      expect(captured[0].args[1]).toEqual({
+        req: { headers: { authorization: '[Redacted]', host: 'example.com' } },
+      })
+      expect(captured[0].bindings).toEqual({
+        creds: { password: '[Redacted]', user: 'alice' },
+      })
+      const buffered = ctx['std:logger']['buffer']
+      expect(buffered[0].args[1]).toEqual(captured[0].args[1])
+      expect(buffered[0].bindings).toEqual(captured[0].bindings)
+    })
+
+    it('supports string log levels and CORDIS_LOG_LEVEL / LOG_LEVEL environment overrides', async () => {
+      const prevCordis = process.env.CORDIS_LOG_LEVEL
+      const prevLog = process.env.LOG_LEVEL
+      try {
+        process.env.CORDIS_LOG_LEVEL = 'debug'
+        process.env.LOG_LEVEL = 'error'
+
+        const ctx = await create()
+        const captured: Message[] = []
+        ctx['std:logger'].exporter({
+          levels: { quiet: 'error' },
+          export: (msg) => captured.push(msg),
+        })
+
+        ctx['std:logger']('app').debug('debug-visible')
+        ctx['std:logger']('quiet').info('info-suppressed')
+        ctx['std:logger']('quiet').error('error-visible')
+
+        expect(captured.map((m) => [m.name, m.args[0]])).toEqual([
+          ['app', 'debug-visible'],
+          ['quiet', 'error-visible'],
+        ])
+      } finally {
+        if (prevCordis === undefined) delete process.env.CORDIS_LOG_LEVEL
+        else process.env.CORDIS_LOG_LEVEL = prevCordis
+        if (prevLog === undefined) delete process.env.LOG_LEVEL
+        else process.env.LOG_LEVEL = prevLog
+      }
+    })
+
+    it('sanitizes cyclic objects, deep nesting, and cyclic Error chains for JSON', () => {
+      const cyclic: Record<string, any> = { a: 1 }
+      cyclic.self = cyclic
+      const err: any = new Error('boom')
+      err.cause = err
+      const deep = { l1: { l2: { l3: { l4: 'leaf' } } } }
+
+      expect(sanitizeForJson(cyclic)).toEqual({ a: 1, self: '[Circular]' })
+      const sanitizedErr = sanitizeForJson(err)
+      expect(sanitizedErr.name).toBe('Error')
+      expect(sanitizedErr.message).toBe('boom')
+      expect(sanitizedErr.cause).toBe('[Circular]')
+      expect(sanitizeForJson(deep, { maxDepth: 2 })).toEqual({ l1: { l2: '[Object]' } })
+    })
+
+    it('encodes redacted Message with bindings to binary postcard bytes', () => {
+      const bytes = encodeMessagePostcard(
+        {
+          sn: 1,
+          ts: 1700000000000,
+          name: 'svc',
+          type: 'info',
+          level: 2,
+          args: ['hello', { secret: 'hide-me' }],
+          bindings: { reqId: '1', token: 'secret-token-val' },
+        },
+        { redact: { paths: ['secret', 'token'] } },
+      )
+      expect(bytes).toBeInstanceOf(Uint8Array)
+      const text = new TextDecoder().decode(bytes)
+      expect(text).not.toContain('hide-me')
+      expect(text).not.toContain('secret-token-val')
+      expect(text).toContain('[Redacted]')
+    })
+
+    it('matches the shared cross-runtime structured logging conformance fixture', async () => {
+      const fixtureUrl = new URL(
+        '../../../crates/cordis-logger/tests/fixtures/structured_logging_conformance.json',
+        import.meta.url,
+      )
+      const fixture = JSON.parse(readFileSync(fixtureUrl, 'utf8'))
+
+      for (const tc of fixture.redaction) {
+        const actual = redactValue(tc.input, {
+          paths: tc.paths,
+          censor: tc.censor,
+          remove: tc.remove,
+        })
+        expect(actual, tc.name).toEqual(tc.expected)
+      }
+
+      for (const tc of fixture.childBindings) {
+        const { ctx, captured } = await setup()
+        let logger = ctx['std:logger']('conformance')
+        for (const step of tc.steps) {
+          logger = logger.child(step)
+        }
+        logger.info('hello')
+        expect(captured[0].bindings, tc.name).toEqual(tc.expected)
+      }
+
+      for (const tc of fixture.levelParsing) {
+        expect(parseLogLevel(tc.input), String(tc.input)).toBe(tc.expected ?? undefined)
+      }
+
+      for (const tc of fixture.envPrecedence) {
+        const actual = resolveEnvLogLevel({
+          CORDIS_LOG_LEVEL: tc.cordisLogLevel ?? undefined,
+          LOG_LEVEL: tc.logLevel ?? undefined,
+        })
+        expect(actual, tc.name).toBe(tc.expected ?? undefined)
+      }
     })
   })
 })
