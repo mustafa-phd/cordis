@@ -767,9 +767,8 @@ fn package_json_output_matches_shared_json_parity_fixture() {
     }
 }
 
-#[allow(deprecated)]
 fn test_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
 
 struct MockHttpsRegistry {

@@ -58,9 +58,8 @@ pub fn is_valid_http_url(url: &str) -> bool {
     !host_port.is_empty() && !host_port.contains(char::is_whitespace)
 }
 
-#[allow(deprecated)]
 fn crypto_provider() -> rustls::crypto::CryptoProvider {
-    rustls::crypto::ring::default_provider()
+    rustls::crypto::aws_lc_rs::default_provider()
 }
 
 fn ensure_crypto_provider() {
@@ -76,7 +75,7 @@ fn default_tls_config() -> rustls::ClientConfig {
         webpki_roots::TLS_SERVER_ROOTS.iter().cloned().collect();
     let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(crypto_provider()))
         .with_safe_default_protocol_versions()
-        .expect("rustls ring provider supports default TLS protocol versions")
+        .expect("rustls aws_lc_rs provider supports default TLS protocol versions")
         .with_root_certificates(root_store)
         .with_no_client_auth();
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
