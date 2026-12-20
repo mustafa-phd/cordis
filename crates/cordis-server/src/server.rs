@@ -1003,8 +1003,9 @@ async fn handle_ntex_request(
         return HttpResponse::Ok().build();
     }
 
-    let url = ntex_req.uri().to_string();
+    let url = ntex_req.uri().path_and_query().as_str().to_owned();
     let method = ntex_req.method().as_str().to_owned();
+    let is_head = method == "HEAD";
     let headers = ntex_headers_to_headers(&ntex_req);
     let body_limit = state.config.lock().unwrap().body_limit;
     let stream = payload_to_stream(payload);
@@ -1016,7 +1017,7 @@ async fn handle_ntex_request(
         res.set_status(503);
         res.set_status_text("Service Unavailable");
         res.set_header("connection", "close");
-        return build_ntex_response(&res, true).await;
+        return build_ntex_response(&res, true, is_head).await;
     }
 
     let request_result: Result<(), ServerError> = if is_encoded(req.path()) {
@@ -1065,10 +1066,10 @@ async fn handle_ntex_request(
         }
     }
 
-    build_ntex_response(&res, false).await
+    build_ntex_response(&res, false, is_head).await
 }
 
-async fn build_ntex_response(res: &Response, force_close: bool) -> HttpResponse {
+async fn build_ntex_response(res: &Response, force_close: bool, is_head: bool) -> HttpResponse {
     let (status, _status_text, headers, body) = match res.into_parts().await {
         Ok(parts) => parts,
         Err(_) => (
@@ -1096,7 +1097,25 @@ async fn build_ntex_response(res: &Response, force_close: bool) -> HttpResponse 
     }
 
     let mut resp = if body.is_empty() {
-        builder.build()
+        if is_head {
+            if let Some(len) = headers
+                .get("content-length")
+                .and_then(|v| v.parse::<u64>().ok())
+            {
+                builder.body(ntex::http::body::Body::from_message(
+                    ntex::http::body::SizedStream::new(
+                        len,
+                        futures_util::stream::empty::<
+                            Result<ntex::util::Bytes, std::rc::Rc<dyn std::error::Error>>,
+                        >(),
+                    ),
+                ))
+            } else {
+                builder.body(ntex::http::body::Body::None)
+            }
+        } else {
+            builder.build()
+        }
     } else {
         builder.body(body)
     };
@@ -1112,7 +1131,7 @@ enum UpgradeAction {
 }
 
 async fn handle_upgrade(state: Arc<ServerState>, ntex_req: HttpRequest) {
-    let url = ntex_req.uri().to_string();
+    let url = ntex_req.uri().path_and_query().as_str().to_owned();
     let method = ntex_req.method().as_str().to_owned();
     let headers = ntex_headers_to_headers(&ntex_req);
     let body_limit = state.config.lock().unwrap().body_limit;
