@@ -9,16 +9,15 @@ This repository is incrementally migrating components to Rust alongside the exis
 
 ## Yarn / TypeScript Verification
 
-Matches `.github/workflows/build.yml` (`yarn wasm:build` is required before running `yarn test` or `yarn wasm:verify`):
+Matches `.github/workflows/build.yml`:
 
 ```bash
 yarn format:check
 yarn lint
-yarn wasm:build
 yarn build core
 yarn build
 yarn typecheck
-yarn wasm:verify
+yarn examples:smoke
 yarn test
 ```
 
@@ -39,4 +38,8 @@ cargo clippy --locked --workspace --target wasm32-unknown-unknown -- -D warnings
 cargo check --locked --workspace --all-targets
 cargo test --locked --workspace --all-targets
 cargo test --locked --workspace --doc
+cargo fmt --manifest-path examples/wasm-plugin/Cargo.toml -- --check
+cargo clippy --locked --manifest-path examples/wasm-plugin/Cargo.toml --all-targets -- -D warnings
+cargo clippy --locked --manifest-path examples/wasm-plugin/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
+cargo test --locked --manifest-path examples/wasm-plugin/Cargo.toml --all-targets
 ```
