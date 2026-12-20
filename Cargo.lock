@@ -416,7 +416,6 @@ dependencies = [
  "cordis-core",
  "cordis-http",
  "percent-encoding",
- "postcard",
  "tokio",
  "url",
 ]
@@ -462,7 +461,6 @@ dependencies = [
 name = "cordis-server"
 version = "0.1.0"
 dependencies = [
- "bytes",
  "cordis-core",
  "futures-util",
  "ntex",
