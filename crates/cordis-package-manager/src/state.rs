@@ -1,6 +1,6 @@
 //! Install state helpers and deterministic state diffing.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::cmp::Ordering;
 
 use serde::{Deserialize, Serialize};
 
@@ -50,30 +50,49 @@ pub fn split_name(spec: &str) -> (String, String) {
     (spec[..index].to_string(), spec[index + 1..].to_string())
 }
 
-/// The dependency name of a location, i.e. the path below its last `node_modules/` folder.
-pub fn name_of(location: &str) -> String {
+/// The dependency name slice of a location, i.e. the path below its last `node_modules/` folder.
+#[inline]
+pub fn name_of_str(location: &str) -> &str {
     const MARKER: &str = "node_modules/";
     match location.rfind(MARKER) {
-        Some(index) => location[index + MARKER.len()..].to_string(),
-        None => location.to_string(),
+        Some(index) => &location[index + MARKER.len()..],
+        None => location,
     }
 }
 
-/// Compute the deterministic diff between two install states.
+/// The dependency name of a location, i.e. the path below its last `node_modules/` folder.
+pub fn name_of(location: &str) -> String {
+    name_of_str(location).to_string()
+}
+
+/// Sort entries by location key and deduplicate equal keys keeping the last value
+/// (matching `Map` / `BTreeMap::from_iter` semantics) without cloning keys.
+fn sort_entries(mut entries: Vec<(String, PackageState)>) -> Vec<(String, PackageState)> {
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    if entries.len() > 1 {
+        let mut write = 0;
+        for read in 1..entries.len() {
+            if entries[read].0 == entries[write].0 {
+                entries.swap(write, read);
+            } else {
+                write += 1;
+                if write != read {
+                    entries.swap(write, read);
+                }
+            }
+        }
+        entries.truncate(write + 1);
+    }
+    entries
+}
+
+/// Compute the deterministic diff between two install states via a single-pass sorted merge.
 pub fn diff_state(
     before: Vec<(String, PackageState)>,
     after: Vec<(String, PackageState)>,
 ) -> RawStateDiff {
-    let mut before_map: BTreeMap<String, PackageState> = before.into_iter().collect();
-    let mut after_map: BTreeMap<String, PackageState> = after.into_iter().collect();
-
-    let mut locations = BTreeSet::new();
-    for k in before_map.keys() {
-        locations.insert(k.clone());
-    }
-    for k in after_map.keys() {
-        locations.insert(k.clone());
-    }
+    let mut before_iter = sort_entries(before).into_iter().peekable();
+    let mut after_iter = sort_entries(after).into_iter().peekable();
 
     let mut diff = RawStateDiff {
         added: Vec::new(),
@@ -81,42 +100,71 @@ pub fn diff_state(
         updated: Vec::new(),
     };
 
-    for location in locations {
-        let before_pkg = before_map.remove(&location);
-        let after_pkg = after_map.remove(&location);
-        let name = name_of(&location);
-
-        match (before_pkg, after_pkg) {
-            (None, Some(after_pkg)) => {
-                diff.added.push(RawPackageChange {
-                    location,
-                    name,
-                    before: None,
-                    after: Some(after_pkg),
-                });
-            }
-            (Some(before_pkg), None) => {
-                diff.removed.push(RawPackageChange {
-                    location,
-                    name,
-                    before: Some(before_pkg),
-                    after: None,
-                });
-            }
-            (Some(before_pkg), Some(after_pkg)) => {
-                if after_pkg.local
-                    || before_pkg.resolution != after_pkg.resolution
-                    || before_pkg.realpath != after_pkg.realpath
-                {
-                    diff.updated.push(RawPackageChange {
+    loop {
+        match (before_iter.peek(), after_iter.peek()) {
+            (Some((bk, _)), Some((ak, _))) => match bk.cmp(ak) {
+                Ordering::Less => {
+                    let (location, before_pkg) = before_iter.next().unwrap();
+                    let name = name_of(&location);
+                    diff.removed.push(RawPackageChange {
                         location,
                         name,
                         before: Some(before_pkg),
+                        after: None,
+                    });
+                }
+                Ordering::Greater => {
+                    let (location, after_pkg) = after_iter.next().unwrap();
+                    let name = name_of(&location);
+                    diff.added.push(RawPackageChange {
+                        location,
+                        name,
+                        before: None,
                         after: Some(after_pkg),
                     });
                 }
+                Ordering::Equal => {
+                    let (location, before_pkg) = before_iter.next().unwrap();
+                    let (_, after_pkg) = after_iter.next().unwrap();
+                    if after_pkg.local
+                        || before_pkg.resolution != after_pkg.resolution
+                        || before_pkg.realpath != after_pkg.realpath
+                    {
+                        let name = name_of(&location);
+                        diff.updated.push(RawPackageChange {
+                            location,
+                            name,
+                            before: Some(before_pkg),
+                            after: Some(after_pkg),
+                        });
+                    }
+                }
+            },
+            (Some(_), None) => {
+                for (location, before_pkg) in before_iter {
+                    let name = name_of(&location);
+                    diff.removed.push(RawPackageChange {
+                        location,
+                        name,
+                        before: Some(before_pkg),
+                        after: None,
+                    });
+                }
+                break;
             }
-            (None, None) => {}
+            (None, Some(_)) => {
+                for (location, after_pkg) in after_iter {
+                    let name = name_of(&location);
+                    diff.added.push(RawPackageChange {
+                        location,
+                        name,
+                        before: None,
+                        after: Some(after_pkg),
+                    });
+                }
+                break;
+            }
+            (None, None) => break,
         }
     }
 
@@ -205,5 +253,78 @@ mod tests {
         assert_eq!(diff.removed[0].name, "removed");
         let updated_names: Vec<&str> = diff.updated.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(updated_names, vec!["local", "moved"]);
+    }
+
+    #[test]
+    fn preserves_lexicographical_order_and_last_value_for_duplicates() {
+        let before = vec![
+            (
+                "node_modules/z-pkg".into(),
+                pkg("z-pkg", "sha-z", "/p/node_modules/z-pkg", false),
+            ),
+            (
+                "node_modules/@scope/a".into(),
+                pkg("@scope/a", "sha-1", "/p/node_modules/@scope/a", false),
+            ),
+            (
+                "node_modules/@scope/a".into(),
+                pkg("@scope/a", "sha-2", "/p/node_modules/@scope/a", false),
+            ),
+            (
+                "node_modules/parent/node_modules/bundled".into(),
+                pkg(
+                    "bundled",
+                    "1.0.0 sha-p1",
+                    "/p/node_modules/parent/node_modules/bundled",
+                    false,
+                ),
+            ),
+        ];
+        let after = vec![
+            (
+                "node_modules/m-pkg".into(),
+                pkg("m-pkg", "sha-m", "/p/node_modules/m-pkg", false),
+            ),
+            (
+                "node_modules/@scope/a".into(),
+                pkg("@scope/a", "sha-2", "/p/node_modules/@scope/a", false),
+            ),
+            (
+                "node_modules/@scope/b".into(),
+                pkg("@scope/b", "sha-b", "/p/node_modules/@scope/b", false),
+            ),
+            (
+                "node_modules/parent/node_modules/bundled".into(),
+                pkg(
+                    "bundled",
+                    "1.0.0 sha-p2",
+                    "/p/node_modules/parent/node_modules/bundled",
+                    false,
+                ),
+            ),
+        ];
+
+        let diff = diff_state(before, after);
+        let added_locs: Vec<&str> = diff.added.iter().map(|c| c.location.as_str()).collect();
+        assert_eq!(
+            added_locs,
+            vec!["node_modules/@scope/b", "node_modules/m-pkg"]
+        );
+        let removed_locs: Vec<&str> = diff.removed.iter().map(|c| c.location.as_str()).collect();
+        assert_eq!(removed_locs, vec!["node_modules/z-pkg"]);
+        // `@scope/a` last-wins value matches `after` so it must NOT be in `updated`.
+        let updated_locs: Vec<&str> = diff.updated.iter().map(|c| c.location.as_str()).collect();
+        assert_eq!(
+            updated_locs,
+            vec!["node_modules/parent/node_modules/bundled"]
+        );
+    }
+
+    #[test]
+    fn handles_empty_states() {
+        let empty = diff_state(Vec::new(), Vec::new());
+        assert!(empty.added.is_empty());
+        assert!(empty.removed.is_empty());
+        assert!(empty.updated.is_empty());
     }
 }
