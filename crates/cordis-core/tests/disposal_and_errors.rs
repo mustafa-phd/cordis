@@ -1,0 +1,388 @@
+use cordis_core::{
+    Component, Context, CoreError, EffectOutput, EventKey, EventOptions, FiberErrorCode,
+    FiberState, Service,
+};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+struct DummyService;
+impl Service for DummyService {
+    const NAME: &'static str = "dummy";
+    type Metadata = ();
+}
+
+struct PingEvent;
+impl EventKey for PingEvent {
+    const NAME: &'static str = "test/ping";
+    type Payload = ();
+    type Output = ();
+}
+
+#[tokio::test]
+async fn service_handle_rejects_dispose_sync_and_recovers_with_dispose_await() {
+    let root = Context::new();
+    let handle = root.provide(Arc::new(DummyService)).unwrap();
+
+    assert!(root.services().get::<DummyService>().is_some());
+
+    let err = handle
+        .dispose_sync()
+        .expect_err("service handle must reject dispose_sync");
+    match err {
+        CoreError::Fiber(fe) => assert_eq!(fe.code, FiberErrorCode::AsyncDisposalRequired),
+        other => panic!("expected Fiber(AsyncDisposalRequired), got {other:?}"),
+    }
+
+    // Service and effect remain intact after rejected dispose_sync.
+    assert!(root.services().get::<DummyService>().is_some());
+    assert!(!root.fiber().get_effects().is_empty());
+
+    // Subsequent dispose().await performs full teardown and on_finalize.
+    handle.dispose().await.unwrap();
+    assert!(root.services().get::<DummyService>().is_none());
+    assert!(root.fiber().get_effects().is_empty());
+}
+
+#[tokio::test]
+async fn nested_async_disposer_rejects_dispose_sync_without_running_siblings_and_recovers() {
+    let root = Context::new();
+    let order = Arc::new(Mutex::new(Vec::new()));
+
+    let o1 = Arc::clone(&order);
+    let sync_child = root
+        .fiber()
+        .effect(
+            move || {
+                let o = Arc::clone(&o1);
+                Ok(EffectOutput::sync(move || {
+                    o.lock().unwrap().push("sync-child");
+                    Ok(())
+                }))
+            },
+            Some("sync-child"),
+        )
+        .unwrap();
+
+    let o2 = Arc::clone(&order);
+    let async_child = root
+        .fiber()
+        .effect(
+            move || {
+                let o = Arc::clone(&o2);
+                Ok(EffectOutput::async_disposer(move || {
+                    Box::pin(async move {
+                        o.lock().unwrap().push("async-child");
+                        Ok(())
+                    })
+                }))
+            },
+            Some("async-child"),
+        )
+        .unwrap();
+
+    let o3 = Arc::clone(&order);
+    let tail_sync_child = root
+        .fiber()
+        .effect(
+            move || {
+                let o = Arc::clone(&o3);
+                Ok(EffectOutput::sync(move || {
+                    o.lock().unwrap().push("tail-sync-child");
+                    Ok(())
+                }))
+            },
+            Some("tail-sync-child"),
+        )
+        .unwrap();
+
+    let composite = root
+        .fiber()
+        .effect(
+            move || {
+                Ok(EffectOutput::children(vec![
+                    sync_child,
+                    async_child,
+                    tail_sync_child,
+                ]))
+            },
+            Some("composite"),
+        )
+        .unwrap();
+
+    let err = composite
+        .dispose_sync()
+        .expect_err("composite containing async child must reject dispose_sync");
+    match err {
+        CoreError::Fiber(fe) => assert_eq!(fe.code, FiberErrorCode::AsyncDisposalRequired),
+        other => panic!("expected Fiber(AsyncDisposalRequired), got {other:?}"),
+    }
+
+    // No sibling sync disposer ran and composite is still registered on the fiber.
+    assert!(order.lock().unwrap().is_empty());
+    assert_eq!(root.fiber().get_effects().len(), 1);
+
+    // Subsequent dispose().await runs all children in LIFO order and finalizes.
+    composite.dispose().await.unwrap();
+    assert_eq!(
+        *order.lock().unwrap(),
+        vec!["tail-sync-child", "async-child", "sync-child"]
+    );
+    assert!(root.fiber().get_effects().is_empty());
+}
+
+#[tokio::test]
+async fn sync_only_effect_tree_and_event_listeners_dispose_in_lifo_order() {
+    let root = Context::new();
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let hits = Arc::new(AtomicUsize::new(0));
+
+    let o1 = Arc::clone(&order);
+    let child_a = root
+        .fiber()
+        .effect(
+            move || {
+                let o = Arc::clone(&o1);
+                Ok(EffectOutput::sync(move || {
+                    o.lock().unwrap().push("a");
+                    Ok(())
+                }))
+            },
+            Some("a"),
+        )
+        .unwrap();
+
+    let hits_cb = Arc::clone(&hits);
+    let listener = root
+        .on::<PingEvent, _>(
+            move |_| {
+                hits_cb.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+            EventOptions::default(),
+        )
+        .unwrap();
+
+    let o2 = Arc::clone(&order);
+    let child_b = root
+        .fiber()
+        .effect(
+            move || {
+                let o = Arc::clone(&o2);
+                Ok(EffectOutput::sync(move || {
+                    o.lock().unwrap().push("b");
+                    Ok(())
+                }))
+            },
+            Some("b"),
+        )
+        .unwrap();
+
+    let parent = root
+        .fiber()
+        .effect(
+            move || Ok(EffectOutput::children(vec![child_a, listener, child_b])),
+            Some("parent"),
+        )
+        .unwrap();
+
+    root.emit::<PingEvent>(&()).unwrap();
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    parent.dispose_sync().unwrap();
+    assert_eq!(*order.lock().unwrap(), vec!["b", "a"]);
+    assert!(root.fiber().get_effects().is_empty());
+
+    // Listener was synchronously unregistered.
+    root.emit::<PingEvent>(&()).unwrap();
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // Second dispose_sync is an idempotent no-op.
+    parent.dispose_sync().unwrap();
+}
+
+#[tokio::test]
+async fn dispose_sync_succeeds_after_async_child_was_already_disposed() {
+    let root = Context::new();
+    let ran = Arc::new(AtomicBool::new(false));
+    let ran_cb = Arc::clone(&ran);
+
+    let async_child = root
+        .fiber()
+        .effect(
+            move || {
+                let r = Arc::clone(&ran_cb);
+                Ok(EffectOutput::async_disposer(move || {
+                    Box::pin(async move {
+                        r.store(true, Ordering::SeqCst);
+                        Ok(())
+                    })
+                }))
+            },
+            Some("async-child"),
+        )
+        .unwrap();
+
+    let async_child_ref = async_child.clone();
+    let parent = root
+        .fiber()
+        .effect(
+            move || Ok(EffectOutput::children(vec![async_child])),
+            Some("parent"),
+        )
+        .unwrap();
+
+    // Dispose the async child first.
+    async_child_ref.dispose().await.unwrap();
+    assert!(ran.load(Ordering::SeqCst));
+
+    // Parent no longer has any undisposed async disposer, so dispose_sync succeeds.
+    parent.dispose_sync().unwrap();
+    assert!(root.fiber().get_effects().is_empty());
+}
+
+const SUBPROCESS_ENV: &str = "CORDIS_TEST_REPORT_ERROR_SUBPROCESS";
+
+fn run_stderr_subprocess(test_name: &str) -> String {
+    let exe = std::env::current_exe().expect("failed to locate test binary");
+    let output = Command::new(exe)
+        .env(SUBPROCESS_ENV, "1")
+        .arg("--exact")
+        .arg(test_name)
+        .arg("--nocapture")
+        .output()
+        .expect("failed to spawn test subprocess");
+    assert!(
+        output.status.success(),
+        "subprocess {test_name} failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+#[tokio::test]
+async fn report_error_writes_to_stderr_when_no_listener_is_registered() {
+    if std::env::var_os(SUBPROCESS_ENV).is_none() {
+        let stderr =
+            run_stderr_subprocess("report_error_writes_to_stderr_when_no_listener_is_registered");
+        assert!(
+            stderr.contains("failing-plugin"),
+            "expected fiber name in stderr, got: {stderr:?}"
+        );
+        assert!(
+            stderr.contains("fiber #"),
+            "expected fiber id in stderr, got: {stderr:?}"
+        );
+        assert!(
+            stderr.contains("boom without listener"),
+            "expected error message in stderr, got: {stderr:?}"
+        );
+        return;
+    }
+
+    let root = Context::new();
+    let fiber = root
+        .use_component(
+            Component::new(|_ctx| Err(CoreError::custom("boom without listener")))
+                .with_name("failing-plugin"),
+        )
+        .unwrap();
+    root.flush().await;
+    assert_eq!(fiber.state(), FiberState::Failed);
+}
+
+#[tokio::test]
+async fn report_error_suppresses_stderr_when_listener_succeeds_and_falls_back_after_dispose() {
+    if std::env::var_os(SUBPROCESS_ENV).is_none() {
+        let stderr = run_stderr_subprocess(
+            "report_error_suppresses_stderr_when_listener_succeeds_and_falls_back_after_dispose",
+        );
+        assert!(
+            !stderr.contains("handled error"),
+            "stderr should be suppressed when on_error succeeds, got: {stderr:?}"
+        );
+        assert!(
+            stderr.contains("after-dispose-plugin") && stderr.contains("unhandled after dispose"),
+            "stderr should log error after on_error listener is disposed, got: {stderr:?}"
+        );
+        return;
+    }
+
+    let root = Context::new();
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let captured_cb = Arc::clone(&captured);
+
+    let err_disp = root
+        .components()
+        .on_error(move |report| {
+            captured_cb
+                .lock()
+                .unwrap()
+                .push(format!("{}: {}", report.fiber.name(), report.error));
+            Ok(())
+        })
+        .unwrap();
+
+    let f1 = root
+        .use_component(
+            Component::new(|_ctx| Err(CoreError::custom("handled error")))
+                .with_name("handled-plugin"),
+        )
+        .unwrap();
+    root.flush().await;
+    assert_eq!(f1.state(), FiberState::Failed);
+    assert_eq!(
+        *captured.lock().unwrap(),
+        vec!["handled-plugin: handled error"]
+    );
+
+    // Dispose the on_error listener; subsequent errors must fall back to stderr.
+    err_disp.dispose_sync().unwrap();
+
+    let f2 = root
+        .use_component(
+            Component::new(|_ctx| Err(CoreError::custom("unhandled after dispose")))
+                .with_name("after-dispose-plugin"),
+        )
+        .unwrap();
+    root.flush().await;
+    assert_eq!(f2.state(), FiberState::Failed);
+}
+
+#[tokio::test]
+async fn report_error_writes_original_and_listener_failure_to_stderr_when_listener_errors() {
+    if std::env::var_os(SUBPROCESS_ENV).is_none() {
+        let stderr = run_stderr_subprocess(
+            "report_error_writes_original_and_listener_failure_to_stderr_when_listener_errors",
+        );
+        assert!(
+            stderr.contains("broken-listener-plugin"),
+            "expected fiber name in stderr, got: {stderr:?}"
+        );
+        assert!(
+            stderr.contains("original failure"),
+            "expected original error in stderr, got: {stderr:?}"
+        );
+        assert!(
+            stderr.contains("listener crashed"),
+            "expected listener error in stderr, got: {stderr:?}"
+        );
+        return;
+    }
+
+    let root = Context::new();
+    let _err_disp = root
+        .components()
+        .on_error(|_report| Err(CoreError::custom("listener crashed")))
+        .unwrap();
+
+    let fiber = root
+        .use_component(
+            Component::new(|_ctx| Err(CoreError::custom("original failure")))
+                .with_name("broken-listener-plugin"),
+        )
+        .unwrap();
+    root.flush().await;
+    assert_eq!(fiber.state(), FiberState::Failed);
+}

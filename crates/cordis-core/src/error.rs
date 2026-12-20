@@ -11,6 +11,8 @@ pub enum FiberErrorCode {
     Disposed,
     /// The fiber settled in `Pending` because required services are unavailable.
     Pending,
+    /// Synchronous disposal was requested on an effect tree containing an asynchronous disposer.
+    AsyncDisposalRequired,
 }
 
 impl FiberErrorCode {
@@ -20,6 +22,9 @@ impl FiberErrorCode {
             Self::NotRunning => "fiber is not running",
             Self::Disposed => "fiber has been disposed",
             Self::Pending => "fiber is pending",
+            Self::AsyncDisposalRequired => {
+                "async disposal required: call dispose().await instead of dispose_sync()"
+            }
         }
     }
 }
