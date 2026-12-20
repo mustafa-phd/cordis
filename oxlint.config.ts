@@ -1,6 +1,7 @@
 import { defineConfig } from 'oxlint'
 
 export default defineConfig({
+  ignorePatterns: ['packages/**'],
   plugins: ['typescript', 'import', 'node', 'promise'],
   categories: {
     correctness: 'error',
@@ -126,12 +127,6 @@ export default defineConfig({
     'promise/param-names': 'error',
   },
   overrides: [
-    {
-      files: ['packages/create/**'],
-      rules: {
-        'no-console': 'off',
-      },
-    },
     {
       files: ['.github/scripts/**', 'scripts/**'],
       rules: {
