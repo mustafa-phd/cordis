@@ -1,6 +1,6 @@
 import { access, copyFile, mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { execSync } from 'node:child_process'
-import { basename, join, relative } from 'node:path'
+import { basename, isAbsolute, join, relative, resolve as resolvePath, sep } from 'node:path'
 import { Readable } from 'node:stream'
 import * as tar from 'tar'
 import * as yaml from 'js-yaml'
@@ -102,6 +102,78 @@ interface StageYarnOptions {
   fetcher?: typeof fetch
 }
 
+const YARN_PATH_PREFIX = '.yarn/releases/yarn-'
+const YARN_PATH_SUFFIX = '.cjs'
+
+function isAsciiAlnum(code: number): boolean {
+  return (
+    (code >= 48 && code <= 57) || // 0-9
+    (code >= 65 && code <= 90) || // A-Z
+    (code >= 97 && code <= 122) // a-z
+  )
+}
+
+/** Validates a Yarn version string using strict ASCII checks without regexes. */
+export function isValidYarnVersion(version: string): boolean {
+  if (version.length === 0) return false
+  if (!isAsciiAlnum(version.charCodeAt(0))) return false
+  let prevDot = false
+  for (let i = 1; i < version.length; i++) {
+    const code = version.charCodeAt(i)
+    if (code === 46) {
+      // '.'
+      if (prevDot) return false
+      prevDot = true
+    } else if (isAsciiAlnum(code) || code === 95 || code === 45) {
+      // alphanumeric, '_', '-'
+      prevDot = false
+    } else {
+      return false
+    }
+  }
+  return true
+}
+
+/** Extracts `<version>` from a standard `.yarn/releases/yarn-<version>.cjs` path. */
+export function parsePinnedYarnVersion(yarnPath: string): string | undefined {
+  if (!yarnPath.startsWith(YARN_PATH_PREFIX) || !yarnPath.endsWith(YARN_PATH_SUFFIX)) {
+    return undefined
+  }
+  const start = YARN_PATH_PREFIX.length
+  const end = yarnPath.length - YARN_PATH_SUFFIX.length
+  if (end <= start) return undefined
+  const version = yarnPath.slice(start, end)
+  return isValidYarnVersion(version) ? version : undefined
+}
+
+function resolveContainedChild(parentDir: string, fileName: string): string {
+  if (
+    !fileName ||
+    fileName === '.' ||
+    fileName === '..' ||
+    fileName.includes('/') ||
+    fileName.includes('\\')
+  ) {
+    throw new Error(`unsafe yarn path: ${fileName}`)
+  }
+  const base = resolvePath(parentDir)
+  const target = resolvePath(base, fileName)
+  const rel = relative(base, target)
+  if (
+    !rel ||
+    rel !== fileName ||
+    rel === '.' ||
+    rel === '..' ||
+    rel.startsWith(`..${sep}`) ||
+    rel.includes('/') ||
+    rel.includes('\\') ||
+    isAbsolute(rel)
+  ) {
+    throw new Error(`unsafe yarn path: ${fileName}`)
+  }
+  return target
+}
+
 /**
  * Set up a yarn binary in `rootDir` per the following spec.
  * Once setup is required, failures reject instead of silently skipping it.
@@ -147,7 +219,8 @@ async function stageYarnBin(options: StageYarnOptions): Promise<void> {
     if (!isENOENT(error)) return
   }
 
-  const pinned = rc.yarnPath?.match(/^\.yarn\/releases\/yarn-([^/]+)\.cjs$/)?.[1]
+  const pinned = typeof rc.yarnPath === 'string' ? parsePinnedYarnVersion(rc.yarnPath) : undefined
+  const targetDir = join(dir, '.yarn/releases')
   let version: string
   let writeRc = false
 
@@ -155,7 +228,7 @@ async function stageYarnBin(options: StageYarnOptions): Promise<void> {
     // Rule 3. Non-standard yarnPath — we can't know which cli-dist version to
     // fetch, so stay hands off.
     if (!pinned) return
-    const targetFile = join(dir, rc.yarnPath)
+    const targetFile = resolveContainedChild(targetDir, `yarn-${pinned}.cjs`)
     try {
       await access(targetFile)
       return
@@ -177,12 +250,17 @@ async function stageYarnBin(options: StageYarnOptions): Promise<void> {
     if (typeof version !== 'string' || !version) {
       throw new Error('no latest version from @yarnpkg/cli-dist')
     }
+    if (!isValidYarnVersion(version)) {
+      throw new Error(`invalid yarn version from @yarnpkg/cli-dist: ${version}`)
+    }
     rc.yarnPath = `.yarn/releases/yarn-${version}.cjs`
     writeRc = true
   }
 
   // Shared cache so we don't redownload across scaffolds.
-  const cacheFile = join(cacheDir, `yarn-${version}.cjs`)
+  const fileName = `yarn-${version}.cjs`
+  const cacheFile = resolveContainedChild(cacheDir, fileName)
+  const targetFile = resolveContainedChild(targetDir, fileName)
   try {
     await access(cacheFile)
   } catch {
@@ -212,13 +290,12 @@ async function stageYarnBin(options: StageYarnOptions): Promise<void> {
       stream.on('error', reject)
     })
     // https://github.com/satorijs/satori/issues/305
-    await copyFile(join(tempDir, 'yarn.js'), cacheFile)
+    await copyFile(resolveContainedChild(tempDir, 'yarn.js'), cacheFile)
     await rm(tempDir, { recursive: true })
   }
 
-  const targetDir = join(dir, '.yarn/releases')
   await mkdir(targetDir, { recursive: true })
-  await copyFile(cacheFile, join(targetDir, `yarn-${version}.cjs`))
+  await copyFile(cacheFile, targetFile)
 
   if (writeRc) {
     await writeFile(rcPath, yaml.dump(rc))
