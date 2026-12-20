@@ -5,16 +5,19 @@ use crate::context::{Context, RealmId, RootState};
 use crate::error::{CoreError, FiberError, FiberErrorCode, UpdateSupersededError};
 use crate::events::{AsyncCascadeMode, EventEmitter, EventEmitterInner, EventKey, EventOptions};
 use crate::reflect::{ServiceImpl, ServiceRegistry};
-use crate::scheduler::{oneshot, OneshotReceiver, OneshotSender, YieldNow};
-use futures_util::future::{join_all, BoxFuture};
+use crate::scheduler::{oneshot, push_waker_dedup, OneshotReceiver, OneshotSender, YieldNow};
+use futures_util::future::{join_all, select, BoxFuture, Either};
+use futures_util::FutureExt;
 use serde::{Deserialize, Serialize};
 use std::any::Any;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
+use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context as TaskContext, Poll, Waker};
+use std::time::Duration;
 
 static NEXT_EFFECT_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_UPDATE_ID: AtomicU64 = AtomicU64::new(1);
@@ -194,7 +197,11 @@ impl EffectEntry {
         }
         let disposer = self.disposer.lock().unwrap().take();
         if let Some(DisposerFn::Sync(f)) = disposer {
-            if let Err(err) = f() {
+            let res = match std::panic::catch_unwind(AssertUnwindSafe(f)) {
+                Ok(res) => res,
+                Err(payload) => Err(CoreError::from_panic(payload, "sync disposer")),
+            };
+            if let Err(err) = res {
                 if first_err.is_none() {
                     first_err = Some(err);
                 }
@@ -229,8 +236,17 @@ impl EffectEntry {
             let disposer = self.disposer.lock().unwrap().take();
             if let Some(d) = disposer {
                 let res = match d {
-                    DisposerFn::Sync(f) => f(),
-                    DisposerFn::Async(f) => f().await,
+                    DisposerFn::Sync(f) => match std::panic::catch_unwind(AssertUnwindSafe(f)) {
+                        Ok(res) => res,
+                        Err(payload) => Err(CoreError::from_panic(payload, "sync disposer")),
+                    },
+                    DisposerFn::Async(f) => match std::panic::catch_unwind(AssertUnwindSafe(f)) {
+                        Ok(fut) => match AssertUnwindSafe(fut).catch_unwind().await {
+                            Ok(res) => res,
+                            Err(payload) => Err(CoreError::from_panic(payload, "async disposer")),
+                        },
+                        Err(payload) => Err(CoreError::from_panic(payload, "async disposer")),
+                    },
                 };
                 if let Err(err) = res {
                     if first_err.is_none() {
@@ -389,7 +405,7 @@ impl AbortSignal {
         let listeners = std::mem::take(&mut *self.inner.listeners.lock().unwrap());
         let wakers = std::mem::take(&mut *self.inner.wakers.lock().unwrap());
         for listener in listeners {
-            listener();
+            let _ = std::panic::catch_unwind(AssertUnwindSafe(listener));
         }
         for waker in wakers {
             waker.wake();
@@ -409,7 +425,7 @@ impl Future for AbortedFuture {
         if self.inner.aborted.load(Ordering::SeqCst) {
             return Poll::Ready(());
         }
-        self.inner.wakers.lock().unwrap().push(cx.waker().clone());
+        push_waker_dedup(&mut self.inner.wakers.lock().unwrap(), cx.waker());
         if self.inner.aborted.load(Ordering::SeqCst) {
             Poll::Ready(())
         } else {
@@ -457,7 +473,13 @@ pub type FiberCommitHook = Arc<dyn Fn(&Fiber, &Arc<dyn Any + Send + Sync>) + Sen
 /// Dispose hook invoked synchronously during fiber disposal.
 pub type FiberDisposeHook = Arc<dyn Fn(&Fiber) + Send + Sync>;
 
-/// Lifecycle hooks for a [`Fiber`].
+/// Runtime-agnostic sleep factory returning a future that resolves after the given [`Duration`].
+///
+/// Native hosts using Tokio can pass `Arc::new(|d| Box::pin(tokio::time::sleep(d)))`
+/// without introducing a `tokio` dependency into `cordis-core`.
+pub type SleepFn = Arc<dyn Fn(Duration) -> BoxFuture<'static, ()> + Send + Sync>;
+
+/// Lifecycle hooks and optional timeout configuration for a [`Fiber`].
 #[derive(Clone, Default)]
 pub struct FiberOptions {
     /// Custom configuration validator wrapping the component's default validation step.
@@ -466,6 +488,44 @@ pub struct FiberOptions {
     pub commit: Option<FiberCommitHook>,
     /// Callback invoked synchronously during fiber disposal.
     pub dispose: Option<FiberDisposeHook>,
+    /// Optional deadline for component activation (`apply`). Requires `sleep` to be set.
+    pub apply_timeout: Option<Duration>,
+    /// Optional deadline for effect teardown (`dispose`). Requires `sleep` to be set.
+    pub dispose_timeout: Option<Duration>,
+    /// Runtime-agnostic sleep factory used to enforce `apply_timeout` and `dispose_timeout`.
+    pub sleep: Option<SleepFn>,
+}
+
+impl FiberOptions {
+    /// Configures a bounded deadline for component activation using `sleep`.
+    pub fn with_apply_timeout(mut self, timeout: Duration, sleep: SleepFn) -> Self {
+        self.apply_timeout = Some(timeout);
+        self.sleep = Some(sleep);
+        self
+    }
+
+    /// Configures a bounded deadline for fiber teardown/disposal using `sleep`.
+    pub fn with_dispose_timeout(mut self, timeout: Duration, sleep: SleepFn) -> Self {
+        self.dispose_timeout = Some(timeout);
+        self.sleep = Some(sleep);
+        self
+    }
+}
+
+async fn run_with_timeout<T>(
+    fut: BoxFuture<'static, Result<T, CoreError>>,
+    timeout: Option<Duration>,
+    sleep: Option<&SleepFn>,
+    phase: &'static str,
+) -> Result<T, CoreError> {
+    let (Some(duration), Some(sleep_fn)) = (timeout, sleep) else {
+        return fut.await;
+    };
+    let timer = sleep_fn(duration);
+    match select(fut, timer).await {
+        Either::Left((res, _timer)) => res,
+        Either::Right(((), _dropped_fut)) => Err(CoreError::Fiber(FiberError::timeout(phase))),
+    }
 }
 
 #[derive(Clone)]
@@ -507,6 +567,7 @@ struct FiberData {
     inertia_waiters: Vec<Waker>,
     failure: Option<CoreError>,
     epoch: u64,
+    generation: u64,
     runtime: Option<Arc<ComponentRuntime>>,
 
     // Configuration & updates
@@ -525,7 +586,7 @@ struct FiberData {
     release_waiters: Vec<Waker>,
 
     // Effects, tasks & abort controller
-    disposables: Vec<Arc<EffectEntry>>,
+    disposables: BTreeMap<u64, Arc<EffectEntry>>,
     signal: Option<AbortSignal>,
     active_tasks: usize,
     task_waiters: Vec<Waker>,
@@ -567,6 +628,7 @@ impl Fiber {
                 inertia_waiters: Vec::new(),
                 failure: None,
                 epoch: 0,
+                generation: 1,
                 runtime: None,
                 validation: ValidationState::Fulfilled {
                     raw: Arc::clone(&initial_cfg),
@@ -580,7 +642,7 @@ impl Fiber {
                 committed: Some(HashMap::new()),
                 provisions: HashMap::new(),
                 release_waiters: Vec::new(),
-                disposables: Vec::new(),
+                disposables: BTreeMap::new(),
                 signal: None,
                 active_tasks: 0,
                 task_waiters: Vec::new(),
@@ -625,6 +687,7 @@ impl Fiber {
                     inertia_waiters: Vec::new(),
                     failure: None,
                     epoch: 0,
+                    generation: 0,
                     runtime: Some(Arc::clone(&runtime)),
                     validation: ValidationState::Pending {
                         raw: Arc::clone(&config),
@@ -638,7 +701,7 @@ impl Fiber {
                     committed: None,
                     provisions: HashMap::new(),
                     release_waiters: Vec::new(),
-                    disposables: Vec::new(),
+                    disposables: BTreeMap::new(),
                     signal: None,
                     active_tasks: 0,
                     task_waiters: Vec::new(),
@@ -654,7 +717,8 @@ impl Fiber {
         fiber.inner.data.lock().unwrap().ctx = Some(fiber_ctx);
 
         let fiber_for_setup = fiber.clone();
-        let disposer = parent.fiber().effect(
+        let disposer = parent.fiber().effect_in_context(
+            &parent,
             move || {
                 runtime.add_fiber(fiber_for_setup.clone());
                 fiber_for_setup.set_inject_internal(inject);
@@ -711,7 +775,9 @@ impl Fiber {
             self.emit_fiber_event();
             self.bump();
             if let Some(cb) = &self.inner.options.dispose {
-                cb(self);
+                if let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(|| cb(self))) {
+                    self.report_error(CoreError::from_panic(payload, "fiber dispose hook"));
+                }
             }
         }
 
@@ -846,12 +912,47 @@ impl Fiber {
         matches!(self.state(), FiberState::Active | FiberState::Updating)
     }
 
+    /// Returns the monotonic activation generation counter of this fiber.
+    pub fn generation(&self) -> u64 {
+        self.inner.data.lock().unwrap().generation
+    }
+
     /// Returns `Err(FiberError::new(FiberErrorCode::NotRunning))` if this fiber is not running.
     pub fn assert_running(&self) -> Result<(), FiberError> {
         if self.is_running() {
             Ok(())
         } else {
             Err(FiberError::new(FiberErrorCode::NotRunning))
+        }
+    }
+
+    /// Verifies that this fiber is running AND its active generation matches `generation`.
+    pub fn assert_running_generation(&self, generation: u64) -> Result<(), FiberError> {
+        let data = self.inner.data.lock().unwrap();
+        let running = !data.disposed
+            && matches!(
+                data.state,
+                FiberState::Loading | FiberState::Active | FiberState::Updating
+            );
+        if !running {
+            return Err(FiberError::new(FiberErrorCode::NotRunning));
+        }
+        if data.generation != generation {
+            return Err(FiberError::stale_context(data.generation, generation));
+        }
+        Ok(())
+    }
+
+    fn advance_generation(&self) {
+        let mut data = self.inner.data.lock().unwrap();
+        data.generation += 1;
+        let next_gen = data.generation;
+        if let Some(ctx) = data.ctx.take() {
+            let fresh = ctx.with_generation(next_gen);
+            if self.is_root() {
+                data.root_ctx = Some(fresh.clone());
+            }
+            data.ctx = Some(fresh);
         }
     }
 
@@ -1049,7 +1150,29 @@ impl Fiber {
         F: FnOnce() -> Result<EffectOutput, CoreError>,
     {
         self.assert_running()?;
-        let output = setup()?;
+        let output = match std::panic::catch_unwind(AssertUnwindSafe(setup)) {
+            Ok(res) => res?,
+            Err(payload) => return Err(CoreError::from_panic(payload, "effect setup")),
+        };
+        Ok(self.register_effect_output(output, label.map(str::to_owned)))
+    }
+
+    /// Registers a revertible effect on this fiber after validating that `ctx` matches
+    /// the fiber's current activation generation.
+    pub fn effect_in_context<F>(
+        &self,
+        ctx: &Context,
+        setup: F,
+        label: Option<&str>,
+    ) -> Result<Disposable, CoreError>
+    where
+        F: FnOnce() -> Result<EffectOutput, CoreError>,
+    {
+        self.assert_running_generation(ctx.generation())?;
+        let output = match std::panic::catch_unwind(AssertUnwindSafe(setup)) {
+            Ok(res) => res?,
+            Err(payload) => return Err(CoreError::from_panic(payload, "effect setup")),
+        };
         Ok(self.register_effect_output(output, label.map(str::to_owned)))
     }
 
@@ -1082,7 +1205,7 @@ impl Fiber {
                     .lock()
                     .unwrap()
                     .disposables
-                    .retain(|e| e.id != id);
+                    .remove(&id);
             }))),
         });
 
@@ -1091,7 +1214,7 @@ impl Fiber {
             .lock()
             .unwrap()
             .disposables
-            .push(Arc::clone(&entry));
+            .insert(id, Arc::clone(&entry));
 
         Disposable {
             entry,
@@ -1106,12 +1229,20 @@ impl Fiber {
             .lock()
             .unwrap()
             .disposables
-            .retain(|e| e.id != disposable.entry.id);
+            .remove(&disposable.entry.id);
     }
 
     /// Returns diagnostic [`EffectMetadata`] trees for all effects currently registered on this fiber.
     pub fn get_effects(&self) -> Vec<EffectMetadata> {
-        let entries = self.inner.data.lock().unwrap().disposables.clone();
+        let entries: Vec<Arc<EffectEntry>> = self
+            .inner
+            .data
+            .lock()
+            .unwrap()
+            .disposables
+            .values()
+            .cloned()
+            .collect();
         entries.iter().map(|e| e.metadata()).collect()
     }
 
@@ -1467,6 +1598,7 @@ impl Fiber {
             !data.disposed && data.failure.is_none()
         };
         if can_load && self.try_commit() {
+            self.advance_generation();
             self.transition_state(Some(FiberState::Loading), true);
             let fiber = self.clone();
             self.inner
@@ -1576,7 +1708,30 @@ impl Fiber {
                         ValidationState::Rejected { reason, .. } => return Err(reason),
                         ValidationState::Fulfilled { value, .. } => {
                             let ctx = self.ctx();
-                            let output = (runtime.spec.executor)(ctx, value).await?;
+                            let exec_fut = match std::panic::catch_unwind(AssertUnwindSafe(|| {
+                                (runtime.spec.executor)(ctx, value)
+                            })) {
+                                Ok(fut) => fut,
+                                Err(payload) => {
+                                    return Err(CoreError::from_panic(payload, "plugin executor"));
+                                }
+                            };
+                            let guarded: BoxFuture<'static, Result<EffectOutput, CoreError>> =
+                                Box::pin(async move {
+                                    match AssertUnwindSafe(exec_fut).catch_unwind().await {
+                                        Ok(res) => res,
+                                        Err(payload) => {
+                                            Err(CoreError::from_panic(payload, "plugin executor"))
+                                        }
+                                    }
+                                });
+                            let output = run_with_timeout(
+                                guarded,
+                                self.inner.options.apply_timeout,
+                                self.inner.options.sleep.as_ref(),
+                                "apply",
+                            )
+                            .await?;
                             if !matches!(output, EffectOutput::None) {
                                 self.register_effect_output(output, Some("apply".to_owned()));
                             }
@@ -1612,36 +1767,65 @@ impl Fiber {
             sig.trigger();
         }
 
-        // Wait for every dependent fiber holding one of our provisions to unload.
-        while self.has_provision_dependents() {
-            WaitRelease {
-                fiber: self.clone(),
+        let dispose_timeout = self.inner.options.dispose_timeout;
+        let sleep = self.inner.options.sleep.as_ref();
+        let mut timeout_err: Option<CoreError> = None;
+
+        // Wait for dependent fibers and active tasks to settle before reverting effects.
+        let fiber_for_wait = self.clone();
+        let wait_fut: BoxFuture<'static, Result<(), CoreError>> = Box::pin(async move {
+            while fiber_for_wait.has_provision_dependents() {
+                WaitRelease {
+                    fiber: fiber_for_wait.clone(),
+                }
+                .await;
+            }
+            WaitTasks {
+                fiber: fiber_for_wait,
             }
             .await;
+            Ok(())
+        });
+        if let Err(err) = run_with_timeout(wait_fut, dispose_timeout, sleep, "dispose").await {
+            self.report_error(err.clone());
+            timeout_err = Some(err);
         }
 
-        // Wait for all active tasks to settle before reverting effects.
-        WaitTasks {
-            fiber: self.clone(),
-        }
-        .await;
-
-        // Disposers are started in reverse registration order and run concurrently.
+        // Disposers are started in reverse registration order (LIFO) and run concurrently.
         let disposables: Vec<Arc<EffectEntry>> = {
             let mut data = self.inner.data.lock().unwrap();
-            let list = std::mem::take(&mut data.disposables);
-            list.into_iter().rev().collect()
+            std::mem::take(&mut data.disposables)
+                .into_values()
+                .rev()
+                .collect()
         };
 
-        let futs = disposables.into_iter().map(|entry| {
-            let fiber = self.clone();
-            async move {
-                if let Err(err) = entry.dispose_async().await {
-                    fiber.report_error(err);
+        let fiber_for_dispose = self.clone();
+        let dispose_fut: BoxFuture<'static, Result<(), CoreError>> = Box::pin(async move {
+            let futs = disposables.into_iter().map(|entry| {
+                let fiber = fiber_for_dispose.clone();
+                async move {
+                    if let Err(err) = entry.dispose_async().await {
+                        fiber.report_error(err);
+                    }
                 }
-            }
+            });
+            join_all(futs).await;
+            Ok(())
         });
-        join_all(futs).await;
+        if let Err(err) = run_with_timeout(dispose_fut, dispose_timeout, sleep, "dispose").await {
+            self.report_error(err.clone());
+            if timeout_err.is_none() {
+                timeout_err = Some(err);
+            }
+        }
+
+        if let Some(err) = timeout_err {
+            let mut data = self.inner.data.lock().unwrap();
+            if !data.disposed && data.failure.is_none() {
+                data.failure = Some(err);
+            }
+        }
 
         self.clear_commit();
         self.advance_inactive();
@@ -1710,7 +1894,11 @@ impl Fiber {
             }
         }
         if let Some(cb) = &self.inner.options.commit {
-            cb(self, &committed_raw);
+            if let Err(payload) =
+                std::panic::catch_unwind(AssertUnwindSafe(|| cb(self, &committed_raw)))
+            {
+                self.report_error(CoreError::from_panic(payload, "fiber commit hook"));
+            }
         }
         if let Some(tx) = winning_tx {
             let _ = tx.send(Ok(()));
@@ -1827,10 +2015,19 @@ impl Fiber {
             None => Box::pin(async move { Ok(cfg) }),
         });
 
-        if let Some(hook) = &self.inner.options.config {
-            hook(self.clone(), raw, validate).await
-        } else {
-            validate(raw).await
+        let fut = match std::panic::catch_unwind(AssertUnwindSafe(|| {
+            if let Some(hook) = &self.inner.options.config {
+                hook(self.clone(), raw, validate)
+            } else {
+                validate(raw)
+            }
+        })) {
+            Ok(fut) => fut,
+            Err(payload) => return Err(CoreError::from_panic(payload, "config validator")),
+        };
+        match AssertUnwindSafe(fut).catch_unwind().await {
+            Ok(res) => res,
+            Err(payload) => Err(CoreError::from_panic(payload, "config validator")),
         }
     }
 
@@ -1895,7 +2092,7 @@ impl Future for SettleFuture {
             if !data.has_inertia {
                 return Poll::Ready(self.fiber.snapshot());
             }
-            data.inertia_waiters.push(cx.waker().clone());
+            push_waker_dedup(&mut data.inertia_waiters, cx.waker());
         }
         self.fiber.inner.root.scheduler.register_waker(cx.waker());
         self.fiber.inner.root.scheduler.poll_pending(cx);
@@ -1924,7 +2121,7 @@ impl Future for WaitInertia {
             if !data.has_inertia {
                 return Poll::Ready(());
             }
-            data.inertia_waiters.push(cx.waker().clone());
+            push_waker_dedup(&mut data.inertia_waiters, cx.waker());
         }
         self.fiber.inner.root.scheduler.register_waker(cx.waker());
         Poll::Pending
@@ -1989,13 +2186,10 @@ impl Future for WaitRelease {
         if !self.fiber.has_provision_dependents() {
             return Poll::Ready(());
         }
-        self.fiber
-            .inner
-            .data
-            .lock()
-            .unwrap()
-            .release_waiters
-            .push(cx.waker().clone());
+        push_waker_dedup(
+            &mut self.fiber.inner.data.lock().unwrap().release_waiters,
+            cx.waker(),
+        );
         if !self.fiber.has_provision_dependents() {
             Poll::Ready(())
         } else {
@@ -2016,7 +2210,7 @@ impl Future for WaitTasks {
         if data.active_tasks == 0 {
             Poll::Ready(())
         } else {
-            data.task_waiters.push(cx.waker().clone());
+            push_waker_dedup(&mut data.task_waiters, cx.waker());
             Poll::Pending
         }
     }
@@ -2073,5 +2267,135 @@ mod tests {
         parent_disposer.dispose().await.unwrap();
         assert_eq!(child.state(), FiberState::Disposed);
         assert!(cleaned.load(Ordering::SeqCst));
+    }
+
+    struct CountingWake(std::sync::atomic::AtomicUsize);
+    impl std::task::Wake for CountingWake {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn custom_futures_deduplicate_repeated_waker_polls() {
+        let waker = Waker::from(Arc::new(CountingWake(std::sync::atomic::AtomicUsize::new(
+            0,
+        ))));
+        let mut cx = TaskContext::from_waker(&waker);
+
+        // 1. AbortedFuture
+        let signal = AbortSignal::new();
+        let mut aborted_fut = signal.aborted();
+        for _ in 0..100 {
+            assert!(Pin::new(&mut aborted_fut).poll(&mut cx).is_pending());
+        }
+        assert_eq!(signal.inner.wakers.lock().unwrap().len(), 1);
+
+        // 2. SettleFuture & 3. WaitInertia (fiber with inertia)
+        let root = Context::new();
+        let child = root
+            .use_component(Component::new_async(|_ctx| {
+                Box::pin(futures_util::future::pending::<
+                    Result<EffectOutput, CoreError>,
+                >())
+            }))
+            .unwrap();
+        // Drive initial YieldNow so the fiber is actively Loading with inertia.
+        let mut settle_fut = child.settle();
+        for _ in 0..100 {
+            assert!(Pin::new(&mut settle_fut).poll(&mut cx).is_pending());
+        }
+        assert_eq!(child.inner.data.lock().unwrap().inertia_waiters.len(), 1);
+
+        let mut wait_inertia = child.wait_inertia();
+        for _ in 0..100 {
+            assert!(Pin::new(&mut wait_inertia).poll(&mut cx).is_pending());
+        }
+        assert_eq!(child.inner.data.lock().unwrap().inertia_waiters.len(), 1);
+
+        // 4. WaitTasks (fiber with an active task)
+        let _task = child
+            .task(futures_util::future::pending::<()>())
+            .expect("loading fiber accepts task");
+        let mut wait_tasks = WaitTasks {
+            fiber: child.clone(),
+        };
+        for _ in 0..100 {
+            assert!(Pin::new(&mut wait_tasks).poll(&mut cx).is_pending());
+        }
+        assert_eq!(child.inner.data.lock().unwrap().task_waiters.len(), 1);
+
+        // 5. WaitRelease (provider fiber with a dependent fiber)
+        let provider_root = Context::new();
+        provider_root
+            .provide_named("dep_svc", Arc::new(1u32))
+            .unwrap();
+        let consumer = provider_root
+            .inject(["dep_svc"], |_ctx| Ok(EffectOutput::None))
+            .unwrap();
+        // Poll consumer's settle until active so it attaches as a dependent on `dep_svc`.
+        let mut consumer_settle = consumer.settle();
+        let mut settled = false;
+        for _ in 0..10 {
+            if Pin::new(&mut consumer_settle).poll(&mut cx).is_ready() {
+                settled = true;
+                break;
+            }
+        }
+        assert!(settled);
+        assert!(provider_root.fiber().has_provision_dependents());
+        let mut wait_release = WaitRelease {
+            fiber: provider_root.fiber().clone(),
+        };
+        for _ in 0..100 {
+            assert!(Pin::new(&mut wait_release).poll(&mut cx).is_pending());
+        }
+        assert_eq!(
+            provider_root
+                .fiber()
+                .inner
+                .data
+                .lock()
+                .unwrap()
+                .release_waiters
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn fiber_disposables_btree_preserves_lifo_after_out_of_order_removals() {
+        let root = Context::new();
+        let order = Arc::new(Mutex::new(Vec::<usize>::new()));
+
+        let mut handles = Vec::new();
+        for i in 1..=6 {
+            let ord = Arc::clone(&order);
+            let d = root
+                .effect(
+                    move || {
+                        Ok(EffectOutput::sync(move || {
+                            ord.lock().unwrap().push(i);
+                            Ok(())
+                        }))
+                    },
+                    Some("item"),
+                )
+                .unwrap();
+            handles.push(d);
+        }
+
+        // Remove entries out of order: dispose #3 early, leak #5, dispose #1 early.
+        handles[2].dispose_sync().unwrap();
+        root.fiber().leak(&handles[4]);
+        handles[0].dispose_sync().unwrap();
+
+        // Early disposals recorded 3 then 1; remaining keys in BTreeMap are 2, 4, 6.
+        assert_eq!(*order.lock().unwrap(), vec![3, 1]);
+        assert_eq!(root.fiber().inner.data.lock().unwrap().disposables.len(), 3);
+
+        // Unloading root must dispose remaining entries in strict LIFO order: 6, 4, 2.
+        root.fiber().dispose().await.unwrap();
+        assert_eq!(*order.lock().unwrap(), vec![3, 1, 6, 4, 2]);
     }
 }

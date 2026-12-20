@@ -585,7 +585,9 @@ impl ComponentRegistry {
         options: FiberOptions,
     ) -> Result<Fiber, CoreError> {
         let parent_ctx = self.ctx.use_site();
-        parent_ctx.fiber().assert_running()?;
+        parent_ctx
+            .fiber()
+            .assert_running_generation(parent_ctx.generation())?;
 
         let target = self.inner.forward(component);
         let existing = {

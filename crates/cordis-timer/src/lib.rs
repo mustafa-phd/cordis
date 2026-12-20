@@ -11,6 +11,7 @@
 //!   - `debounce` (re-entrant safe)
 //! - Core configuration, error, and scope types compile cleanly on `wasm32-unknown-unknown`.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
@@ -57,7 +58,7 @@ type DisposeCallback = Box<dyn FnOnce() + Send>;
 
 struct ScopeInner {
     disposed: bool,
-    callbacks: Vec<(u64, DisposeCallback)>,
+    callbacks: BTreeMap<u64, DisposeCallback>,
     next_id: u64,
 }
 
@@ -78,7 +79,7 @@ impl CancellationScope {
         Self {
             inner: Arc::new(Mutex::new(ScopeInner {
                 disposed: false,
-                callbacks: Vec::new(),
+                callbacks: BTreeMap::new(),
                 next_id: 0,
             })),
         }
@@ -110,14 +111,14 @@ impl CancellationScope {
         }
         guard.next_id += 1;
         let id = guard.next_id;
-        guard.callbacks.push((id, Box::new(callback)));
+        guard.callbacks.insert(id, Box::new(callback));
         Some(id)
     }
 
     /// Unregisters a previously registered disposal callback by ID.
     pub fn remove_disposer(&self, id: u64) {
         let mut guard = self.inner.lock().unwrap();
-        guard.callbacks.retain(|(cb_id, _)| *cb_id != id);
+        guard.callbacks.remove(&id);
     }
 
     /// Disposes this scope and runs all registered cleanup callbacks in reverse order.
@@ -130,7 +131,7 @@ impl CancellationScope {
             guard.disposed = true;
             std::mem::take(&mut guard.callbacks)
         };
-        for (_, cb) in callbacks.into_iter().rev() {
+        for cb in callbacks.into_values().rev() {
             cb();
         }
     }
@@ -803,6 +804,32 @@ mod native {
                 state.lock().unwrap().done,
                 Some(StreamDone::Returned)
             ));
+        }
+
+        #[test]
+        fn cancellation_scope_disposes_remaining_callbacks_in_strict_lifo_after_removals() {
+            let scope = CancellationScope::new();
+            let order = Arc::new(Mutex::new(Vec::<usize>::new()));
+
+            let mut ids = Vec::new();
+            for i in 1..=6 {
+                let ord = Arc::clone(&order);
+                let id = scope
+                    .on_dispose(move || {
+                        ord.lock().unwrap().push(i);
+                    })
+                    .unwrap();
+                ids.push(id);
+            }
+
+            // Remove callbacks out of order: #4, #1, #5.
+            scope.remove_disposer(ids[3]);
+            scope.remove_disposer(ids[0]);
+            scope.remove_disposer(ids[4]);
+
+            // Remaining callbacks (#2, #3, #6) must run in strict LIFO order: 6, 3, 2.
+            scope.dispose();
+            assert_eq!(*order.lock().unwrap(), vec![6, 3, 2]);
         }
     }
 }

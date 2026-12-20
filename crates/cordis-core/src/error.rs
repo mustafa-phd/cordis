@@ -15,6 +15,10 @@ pub enum FiberErrorCode {
     Pending,
     /// Synchronous disposal was requested on an effect tree containing an asynchronous disposer.
     AsyncDisposalRequired,
+    /// The context belongs to a previous activation generation of its owning fiber.
+    StaleContext,
+    /// A fiber lifecycle phase (apply or dispose) exceeded its configured timeout.
+    Timeout,
 }
 
 impl FiberErrorCode {
@@ -27,6 +31,8 @@ impl FiberErrorCode {
             Self::AsyncDisposalRequired => {
                 "async disposal required: call dispose().await instead of dispose_sync()"
             }
+            Self::StaleContext => "stale context: fiber has moved to a newer generation",
+            Self::Timeout => "fiber lifecycle operation timed out",
         }
     }
 }
@@ -109,6 +115,32 @@ impl FiberError {
             component,
             suggestions: Some(Box::new(suggestions)),
             cycle,
+        }
+    }
+
+    /// Creates a `STALE_CONTEXT` [`FiberError`] when a context generation lags behind its fiber.
+    pub fn stale_context(expected: u64, actual: u64) -> Self {
+        Self {
+            code: FiberErrorCode::StaleContext,
+            message: format!(
+                "stale context: fiber is at generation {expected}, but context has generation {actual}"
+            ),
+            missing: None,
+            component: None,
+            suggestions: None,
+            cycle: None,
+        }
+    }
+
+    /// Creates a `TIMEOUT` [`FiberError`] when a lifecycle phase exceeds its deadline.
+    pub fn timeout(phase: &str) -> Self {
+        Self {
+            code: FiberErrorCode::Timeout,
+            message: format!("fiber {phase} timed out"),
+            missing: None,
+            component: None,
+            suggestions: None,
+            cycle: None,
         }
     }
 }
@@ -372,12 +404,25 @@ pub enum CoreError {
     Validation(ValidationError),
     Access(AccessError),
     Aggregate(AggregateError),
+    Panic(String),
     Custom(String),
 }
 
 impl CoreError {
     pub fn custom(msg: impl Into<String>) -> Self {
         Self::Custom(msg.into())
+    }
+
+    /// Converts a caught unwind panic payload into a structured [`CoreError::Panic`].
+    pub fn from_panic(payload: Box<dyn std::any::Any + Send>, context: &str) -> Self {
+        let detail = if let Some(s) = payload.downcast_ref::<&str>() {
+            (*s).to_owned()
+        } else if let Some(s) = payload.downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "non-string panic payload".to_owned()
+        };
+        Self::Panic(format!("{context} panicked: {detail}"))
     }
 }
 
@@ -431,6 +476,7 @@ impl fmt::Display for CoreError {
             Self::Validation(err) => err.fmt(f),
             Self::Access(err) => err.fmt(f),
             Self::Aggregate(err) => err.fmt(f),
+            Self::Panic(msg) => f.write_str(msg),
             Self::Custom(msg) => f.write_str(msg),
         }
     }

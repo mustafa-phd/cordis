@@ -4,6 +4,14 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context as TaskContext, Poll, Waker};
 
+/// Pushes `waker` into `wakers` only if no existing entry satisfies `Waker::will_wake`.
+#[inline]
+pub(crate) fn push_waker_dedup(wakers: &mut Vec<Waker>, waker: &Waker) {
+    if !wakers.iter().any(|existing| existing.will_wake(waker)) {
+        wakers.push(waker.clone());
+    }
+}
+
 /// Optional external task spawner for driving background fiber lifecycle phases.
 ///
 /// When no external [`Spawner`] is configured, [`Scheduler`] drives queued
@@ -69,7 +77,7 @@ impl Scheduler {
     /// Register a waker to be notified when new tasks are scheduled or state changes.
     pub(crate) fn register_waker(&self, waker: &Waker) {
         let mut inner = self.inner.lock().unwrap();
-        inner.waiters.push(waker.clone());
+        push_waker_dedup(&mut inner.waiters, waker);
     }
 
     /// Drive all queued tasks until every remaining task returns `Poll::Pending`.
@@ -283,4 +291,28 @@ pub(crate) fn oneshot<T>() -> (OneshotSender<T>, OneshotReceiver<T>) {
         },
         OneshotReceiver { state },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct CountingWake(std::sync::atomic::AtomicUsize);
+    impl std::task::Wake for CountingWake {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn scheduler_register_waker_deduplicates_repeated_registrations() {
+        let scheduler = Scheduler::new(None);
+        let waker = Waker::from(Arc::new(CountingWake(std::sync::atomic::AtomicUsize::new(
+            0,
+        ))));
+        for _ in 0..100 {
+            scheduler.register_waker(&waker);
+        }
+        assert_eq!(scheduler.inner.lock().unwrap().waiters.len(), 1);
+    }
 }

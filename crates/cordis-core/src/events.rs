@@ -2,9 +2,11 @@ use crate::context::{Context, ContextFilter};
 use crate::error::{AggregateError, CoreError};
 use crate::fiber::{Disposable, EffectOutput};
 use futures_util::future::{join_all, BoxFuture};
+use futures_util::FutureExt;
 use serde::{Deserialize, Serialize};
 use std::any::Any;
 use std::collections::{BTreeMap, HashMap};
+use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -553,11 +555,15 @@ impl EventEmitterInner {
         callback: HookCallback,
     ) -> Result<Disposable, CoreError> {
         let owner = ctx.use_site();
-        owner.fiber().assert_running()?;
+        owner
+            .fiber()
+            .assert_running_generation(owner.generation())?;
         let label = format!("{}.on({name:?})", self.label);
         let name_owned = name.to_owned();
         let inner = Arc::clone(self);
-        owner.clone().fiber().effect(
+        let owner_for_check = owner.clone();
+        owner_for_check.fiber().effect_in_context(
+            &owner_for_check,
             move || {
                 let entry = Arc::new(HookEntry {
                     id: NEXT_HOOK_ID.fetch_add(1, Ordering::Relaxed),
@@ -900,17 +906,26 @@ impl EventEmitter {
                 continue;
             }
             match &hook.callback {
-                HookCallback::Sync(cb) => match cb(payload) {
-                    Ok(_) => {
-                        matched += 1;
-                    }
-                    Err(err) => {
-                        if !is_once_skip(&err) {
+                HookCallback::Sync(cb) => {
+                    let res = match std::panic::catch_unwind(AssertUnwindSafe(|| cb(payload))) {
+                        Ok(res) => res,
+                        Err(panic_payload) => Err(CoreError::from_panic(
+                            panic_payload,
+                            &format!("sync listener for event {:?}", E::NAME),
+                        )),
+                    };
+                    match res {
+                        Ok(_) => {
                             matched += 1;
-                            errors.push(err.to_string());
+                        }
+                        Err(err) => {
+                            if !is_once_skip(&err) {
+                                matched += 1;
+                                errors.push(err.to_string());
+                            }
                         }
                     }
-                },
+                }
                 other => {
                     errors.push(incompatible_listener_message(E::NAME, "sync", other));
                 }
@@ -968,7 +983,13 @@ impl EventEmitter {
                         if hook.removed.load(Ordering::SeqCst) {
                             return Ok(());
                         }
-                        cb(&*payload).map(|_| ())
+                        match std::panic::catch_unwind(AssertUnwindSafe(|| cb(&*payload))) {
+                            Ok(res) => res.map(|_| ()),
+                            Err(panic_payload) => Err(CoreError::from_panic(
+                                panic_payload,
+                                &format!("sync listener for event {:?}", E::NAME),
+                            )),
+                        }
                     }));
                 }
                 HookCallback::Async(cb) => {
@@ -979,7 +1000,19 @@ impl EventEmitter {
                         if hook.removed.load(Ordering::SeqCst) {
                             return Ok(());
                         }
-                        cb(payload).await.map(|_| ())
+                        match std::panic::catch_unwind(AssertUnwindSafe(|| cb(payload))) {
+                            Ok(fut) => match AssertUnwindSafe(fut).catch_unwind().await {
+                                Ok(res) => res.map(|_| ()),
+                                Err(panic_payload) => Err(CoreError::from_panic(
+                                    panic_payload,
+                                    &format!("async listener for event {:?}", E::NAME),
+                                )),
+                            },
+                            Err(panic_payload) => Err(CoreError::from_panic(
+                                panic_payload,
+                                &format!("async listener for event {:?}", E::NAME),
+                            )),
+                        }
                     }));
                 }
                 other => {
@@ -1028,18 +1061,27 @@ impl EventEmitter {
                 continue;
             }
             match &hook.callback {
-                HookCallback::Sync(cb) => match cb(payload) {
-                    Ok(boxed) => {
-                        let out = boxed.downcast::<Option<R>>().map(|b| *b).map_err(|_| {
-                            event_type_mismatch::<Option<R>>(E::NAME, "bail output")
-                        })?;
-                        if out.is_some() {
-                            return Ok(out);
+                HookCallback::Sync(cb) => {
+                    let res = match std::panic::catch_unwind(AssertUnwindSafe(|| cb(payload))) {
+                        Ok(res) => res,
+                        Err(panic_payload) => Err(CoreError::from_panic(
+                            panic_payload,
+                            &format!("sync bail listener for event {:?}", E::NAME),
+                        )),
+                    };
+                    match res {
+                        Ok(boxed) => {
+                            let out = boxed.downcast::<Option<R>>().map(|b| *b).map_err(|_| {
+                                event_type_mismatch::<Option<R>>(E::NAME, "bail output")
+                            })?;
+                            if out.is_some() {
+                                return Ok(out);
+                            }
                         }
+                        Err(err) if is_once_skip(&err) => continue,
+                        Err(err) => return Err(err),
                     }
-                    Err(err) if is_once_skip(&err) => continue,
-                    Err(err) => return Err(err),
-                },
+                }
                 other => {
                     return Err(CoreError::custom(incompatible_listener_message(
                         E::NAME,
@@ -1082,10 +1124,30 @@ impl EventEmitter {
                 continue;
             }
             let res = match &hook.callback {
-                HookCallback::Sync(cb) => cb(&*payload),
+                HookCallback::Sync(cb) => {
+                    match std::panic::catch_unwind(AssertUnwindSafe(|| cb(&*payload))) {
+                        Ok(res) => res,
+                        Err(panic_payload) => Err(CoreError::from_panic(
+                            panic_payload,
+                            &format!("sync bail listener for event {:?}", E::NAME),
+                        )),
+                    }
+                }
                 HookCallback::Async(cb) => {
                     let any_payload: Arc<dyn Any + Send + Sync> = payload.clone();
-                    cb(any_payload).await
+                    match std::panic::catch_unwind(AssertUnwindSafe(|| cb(any_payload))) {
+                        Ok(fut) => match AssertUnwindSafe(fut).catch_unwind().await {
+                            Ok(res) => res,
+                            Err(panic_payload) => Err(CoreError::from_panic(
+                                panic_payload,
+                                &format!("async bail listener for event {:?}", E::NAME),
+                            )),
+                        },
+                        Err(panic_payload) => Err(CoreError::from_panic(
+                            panic_payload,
+                            &format!("async bail listener for event {:?}", E::NAME),
+                        )),
+                    }
                 }
                 other => {
                     return Err(CoreError::custom(incompatible_listener_message(
@@ -1241,7 +1303,13 @@ fn dispatch_cascade_sync(
         index += 1;
     }
     if index >= hooks.len() {
-        return inner();
+        return match std::panic::catch_unwind(AssertUnwindSafe(inner)) {
+            Ok(res) => res,
+            Err(panic_payload) => Err(CoreError::from_panic(
+                panic_payload,
+                &format!("cascade inner handler for event {event_name:?}"),
+            )),
+        };
     }
     let hook = &hooks[index];
     match &hook.callback {
@@ -1262,7 +1330,13 @@ fn dispatch_cascade_sync(
                     inner,
                 )
             };
-            cb(payload, &mut next)
+            match std::panic::catch_unwind(AssertUnwindSafe(|| cb(payload, &mut next))) {
+                Ok(res) => res,
+                Err(panic_payload) => Err(CoreError::from_panic(
+                    panic_payload,
+                    &format!("sync cascade listener for event {event_name:?}"),
+                )),
+            }
         }
         other => Err(CoreError::custom(incompatible_listener_message(
             event_name, "cascade", other,
@@ -1301,7 +1375,19 @@ fn dispatch_cascade_async(
                 .unwrap()
                 .take()
                 .ok_or_else(|| CoreError::custom("next() called multiple times"))?;
-            return f().await;
+            return match std::panic::catch_unwind(AssertUnwindSafe(f)) {
+                Ok(fut) => match AssertUnwindSafe(fut).catch_unwind().await {
+                    Ok(res) => res,
+                    Err(panic_payload) => Err(CoreError::from_panic(
+                        panic_payload,
+                        &format!("async cascade inner handler for event {event_name:?}"),
+                    )),
+                },
+                Err(panic_payload) => Err(CoreError::from_panic(
+                    panic_payload,
+                    &format!("async cascade inner handler for event {event_name:?}"),
+                )),
+            };
         }
         let hook = Arc::clone(&hooks[index]);
         match &hook.callback {
@@ -1326,7 +1412,19 @@ fn dispatch_cascade_async(
                         Arc::clone(&inner_next),
                     )
                 });
-                cb(payload, next).await
+                match std::panic::catch_unwind(AssertUnwindSafe(|| cb(payload, next))) {
+                    Ok(fut) => match AssertUnwindSafe(fut).catch_unwind().await {
+                        Ok(res) => res,
+                        Err(panic_payload) => Err(CoreError::from_panic(
+                            panic_payload,
+                            &format!("async cascade listener for event {event_name:?}"),
+                        )),
+                    },
+                    Err(panic_payload) => Err(CoreError::from_panic(
+                        panic_payload,
+                        &format!("async cascade listener for event {event_name:?}"),
+                    )),
+                }
             }
             other => Err(CoreError::custom(incompatible_listener_message(
                 event_name,
