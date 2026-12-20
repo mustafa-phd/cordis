@@ -106,6 +106,7 @@ export interface ServerRequestInit {
   headers?: HeadersInit
   body?: BodyInit | null
   bodyLimit?: number
+  id?: string
 }
 
 // oxlint-disable-next-line typescript/no-unsafe-declaration-merging
@@ -128,6 +129,8 @@ export interface Request {
 
 /** Incoming HTTP request wrapper exposing URL metadata, headers, content negotiation and body readers. */
 export class Request {
+  /** Unique correlation identifier for this request. */
+  readonly id: string
   /** Raw request target URL as received from the HTTP server (path and query string). */
   readonly url: string
   /** Uppercase HTTP request method (for example, `GET` or `POST`). */
@@ -146,6 +149,7 @@ export class Request {
 
   constructor(init: ServerRequestInit) {
     defineProperty(this, Service.tracker, { associate: 'std:server:request' })
+    this.id = init.id || crypto.randomUUID()
     this.url = init.url
     this.method = init.method
     this.path = this.url.split('?')[0]
@@ -155,6 +159,11 @@ export class Request {
     this._bodyImpl = new globalThis.Response(init.body ?? null, {
       headers: this.headers,
     })
+  }
+
+  /** @internal */
+  _setId(id: string) {
+    ;(this as { id: string }).id = id
   }
 
   /** @internal */
