@@ -341,6 +341,92 @@ describe('headers', () => {
     expect(receivedHeaders[2]['x-default']).to.equal('default')
   })
 
+  it('merges empty and non-empty tuple array headers', async () => {
+    await ctx.std.http.get(url, { headers: [] as any })
+    expect(receivedHeaders[0]).to.include({
+      authorization: 'Bearer old',
+      'x-default': 'default',
+    })
+
+    await ctx.std.http.get(url, {
+      headers: [
+        ['authorization', 'Bearer tuple'],
+        ['X-Tuple', '1'],
+      ] as any,
+    })
+    expect(receivedHeaders[1]).to.include({
+      authorization: 'Bearer tuple',
+      'x-default': 'default',
+      'x-tuple': '1',
+    })
+
+    await ctx.std.http.get(url, { headers: [['Authorization', null]] as any })
+    expect(receivedHeaders[2]).to.not.have.property('authorization')
+    expect(receivedHeaders[2]['x-default']).to.equal('default')
+
+    const fresh = new Context()
+    await fresh.use(Http)
+    try {
+      await fresh.std.http.get(url, { headers: [] as any })
+      expect(receivedHeaders[3]).to.not.have.property('x-single-tuple')
+
+      await fresh.std.http.get(url, { headers: [['X-Single-Tuple', 'ok']] as any })
+      expect(receivedHeaders[4]['x-single-tuple']).to.equal('ok')
+    } finally {
+      await fresh.fiber.dispose()
+    }
+  })
+
+  it('handles null-prototype header objects and shadowed hasOwnProperty keys', async () => {
+    const emptyNullProto = Object.create(null)
+    await ctx.std.http.get(url, { headers: emptyNullProto })
+    expect(receivedHeaders[0]).to.include({
+      authorization: 'Bearer old',
+      'x-default': 'default',
+    })
+
+    const nullProto = Object.assign(Object.create(null), {
+      authorization: 'Bearer null-proto',
+      'X-Null-Proto': '1',
+    })
+    await ctx.std.http.get(url, { headers: nullProto })
+    expect(receivedHeaders[1]).to.include({
+      authorization: 'Bearer null-proto',
+      'x-default': 'default',
+      'x-null-proto': '1',
+    })
+
+    const inheritedOnly = Object.create({ 'X-Inherited': 'ignored' })
+    await ctx.std.http.get(url, { headers: inheritedOnly })
+    expect(receivedHeaders[2]).to.not.have.property('x-inherited')
+    expect(receivedHeaders[2]).to.include({
+      authorization: 'Bearer old',
+      'x-default': 'default',
+    })
+
+    const shadowed = { hasOwnProperty: 'shadowed', 'X-Shadow': 'ok' }
+    await ctx.std.http.get(url, { headers: shadowed })
+    expect(receivedHeaders[3]).to.include({
+      authorization: 'Bearer old',
+      'x-default': 'default',
+      hasownproperty: 'shadowed',
+      'x-shadow': 'ok',
+    })
+
+    const fresh = new Context()
+    await fresh.use(Http)
+    try {
+      const singleNullProto = Object.assign(Object.create(null), { 'X-Solo': 'solo' })
+      await fresh.std.http.get(url, { headers: singleNullProto })
+      expect(receivedHeaders[4]['x-solo']).to.equal('solo')
+
+      await fresh.std.http.get(url, { headers: { hasOwnProperty: 'single-shadow' } })
+      expect(receivedHeaders[5].hasownproperty).to.equal('single-shadow')
+    } finally {
+      await fresh.fiber.dispose()
+    }
+  })
+
   it('preserves JSON content-type auto-detection', async () => {
     await ctx.std.http.post(url, { hello: 'world' })
     expect(receivedHeaders[0]['content-type']).to.equal('application/json')

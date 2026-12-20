@@ -48,7 +48,9 @@ function normalizeHttpProxyUrl(href: string): string {
   return normalized
 }
 
-function hasAnyHeader(headers: globalThis.HeadersInit | undefined): boolean {
+export function hasAnyHeader(
+  headers: globalThis.HeadersInit | Record<string, any> | undefined,
+): boolean {
   if (!headers) return false
   if (Array.isArray(headers)) return headers.length > 0
   if (typeof (headers as any)[Symbol.iterator] === 'function') {
@@ -61,7 +63,7 @@ function hasAnyHeader(headers: globalThis.HeadersInit | undefined): boolean {
     return false
   }
   for (const key in headers) {
-    if (Object.prototype.hasOwnProperty.call(headers, key)) return true
+    if (Object.hasOwn(headers, key)) return true
   }
   return false
 }
