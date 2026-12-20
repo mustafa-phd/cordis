@@ -803,6 +803,149 @@ describe('Logger', () => {
       expect(text).toContain('[Redacted]')
     })
 
+    it('redacts non-enumerable Error.cause with and without enumerable keys without mutating inputs', () => {
+      const causeObj = { token: 'CANARY_CAUSE_TOKEN', safe: 'ok' }
+      const errNoEnum = new Error('request failed', { cause: causeObj })
+
+      const redactedNoEnum = redactValue(errNoEnum, { paths: ['**.token', 'cause.token'] })
+      expect(redactedNoEnum).not.toBe(errNoEnum)
+      expect(redactedNoEnum).toBeInstanceOf(Error)
+      expect((redactedNoEnum as any).cause).toEqual({ token: '[Redacted]', safe: 'ok' })
+      expect(Object.getOwnPropertyDescriptor(redactedNoEnum, 'cause')).toMatchObject({
+        enumerable: false,
+        writable: true,
+        configurable: true,
+      })
+      // Original error and cause object must remain untouched
+      expect((errNoEnum as any).cause).toBe(causeObj)
+      expect(causeObj.token).toBe('CANARY_CAUSE_TOKEN')
+
+      const sanitizedNoEnum = sanitizeForJson(errNoEnum, {
+        redact: { paths: ['**.token', 'cause.token'] },
+      })
+      expect(sanitizedNoEnum.cause).toEqual({ token: '[Redacted]', safe: 'ok' })
+
+      const errWithEnum = Object.assign(new Error('with enum', { cause: { token: 'SECRET_2' } }), {
+        token: 'SECRET_1',
+        code: 'E_FAIL',
+      })
+      const sanitizedWithEnum = sanitizeForJson(errWithEnum, {
+        redact: { paths: ['**.token'] },
+      })
+      expect(sanitizedWithEnum.token).toBe('[Redacted]')
+      expect(sanitizedWithEnum.code).toBe('E_FAIL')
+      expect(sanitizedWithEnum.cause).toEqual({ token: '[Redacted]' })
+      expect((errWithEnum as any).token).toBe('SECRET_1')
+      expect((errWithEnum as any).cause.token).toBe('SECRET_2')
+
+      // Direct match with remove: true omits cause from cloned Error and JSON output
+      const removed = redactValue(errNoEnum, { paths: ['cause'], remove: true })
+      expect(removed).not.toBe(errNoEnum)
+      expect('cause' in removed).toBe(false)
+      expect((errNoEnum as any).cause).toBe(causeObj)
+      const sanitizedRemoved = sanitizeForJson(errNoEnum, {
+        redact: { paths: ['cause'], remove: true },
+      })
+      expect('cause' in sanitizedRemoved).toBe(false)
+
+      // Broad single-segment wildcard '*' redacts chain properties but preserves name, message, stack
+      const wildcardRedacted = redactValue(errNoEnum, { paths: ['*'] })
+      expect(wildcardRedacted.name).toBe('Error')
+      expect(wildcardRedacted.message).toBe('request failed')
+      expect(wildcardRedacted.stack).toBe(errNoEnum.stack)
+      expect((wildcardRedacted as any).cause).toBe('[Redacted]')
+      expect(Object.getOwnPropertyDescriptor(wildcardRedacted, 'cause')).toMatchObject({
+        enumerable: false,
+        writable: true,
+        configurable: true,
+      })
+
+      // Fast path: plain Error without enumerable or chain keys is returned as-is
+      const plainErr = new Error('plain')
+      expect(redactValue(plainErr, { paths: ['**.token'] })).toBe(plainErr)
+    })
+
+    it('redacts non-enumerable AggregateError.errors without mutating inputs', () => {
+      const inner = { token: 'CANARY_AGGREGATE_TOKEN', ok: 1 }
+      const aggErr = new AggregateError([inner], 'batch failed')
+
+      const redacted = redactValue(aggErr, { paths: ['**.token'] })
+      expect(redacted).not.toBe(aggErr)
+      expect(redacted).toBeInstanceOf(AggregateError)
+      expect(redacted.errors).toEqual([{ token: '[Redacted]', ok: 1 }])
+      expect(Object.getOwnPropertyDescriptor(redacted, 'errors')).toMatchObject({
+        enumerable: false,
+        writable: true,
+        configurable: true,
+      })
+      expect(inner.token).toBe('CANARY_AGGREGATE_TOKEN')
+      expect(aggErr.errors[0]).toBe(inner)
+
+      const sanitized = sanitizeForJson(aggErr, { redact: { paths: ['**.token'] } })
+      expect(sanitized.errors).toEqual([{ token: '[Redacted]', ok: 1 }])
+    })
+
+    it('redacts non-enumerable SuppressedError error and suppressed properties without mutating inputs', () => {
+      const primary = Object.assign(new Error('primary'), { token: 'PRIMARY_SECRET' })
+      const suppressed = { token: 'SUPPRESSED_SECRET', keep: true }
+      const supErr = new SuppressedError(primary, suppressed, 'suppressed failure')
+
+      const redacted = redactValue(supErr, { paths: ['**.token'] })
+      expect(redacted).not.toBe(supErr)
+      expect(redacted.error).not.toBe(primary)
+      expect(redacted.error.token).toBe('[Redacted]')
+      expect(redacted.suppressed).toEqual({ token: '[Redacted]', keep: true })
+      expect(Object.getOwnPropertyDescriptor(redacted, 'error')?.enumerable).toBe(false)
+      expect(Object.getOwnPropertyDescriptor(redacted, 'suppressed')?.enumerable).toBe(false)
+      expect((primary as any).token).toBe('PRIMARY_SECRET')
+      expect(suppressed.token).toBe('SUPPRESSED_SECRET')
+
+      const sanitized = sanitizeForJson(supErr, { redact: { paths: ['**.token'] } })
+      expect(sanitized.error.token).toBe('[Redacted]')
+      expect(sanitized.suppressed).toEqual({ token: '[Redacted]', keep: true })
+    })
+
+    it('handles cyclic Error.cause references during redaction without mutating inputs', () => {
+      const cyclic: any = new Error('cyclic boom')
+      Object.defineProperty(cyclic, 'cause', {
+        value: cyclic,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+      })
+
+      const redacted = redactValue(cyclic, { paths: ['**.token'] })
+      expect(redacted).not.toBe(cyclic)
+      expect(redacted.cause).toBe('[Circular]')
+      expect(cyclic.cause).toBe(cyclic)
+
+      const sanitized = sanitizeForJson(cyclic, { redact: { paths: ['**.token'] } })
+      expect(sanitized.name).toBe('Error')
+      expect(sanitized.message).toBe('cyclic boom')
+      expect(sanitized.cause).toBe('[Circular]')
+    })
+
+    it('redacts non-enumerable Error chain properties in encodeMessagePostcard', () => {
+      const nestedCauseErr = new Error('outer failure', {
+        cause: new Error('CANARY_POSTCARD_CAUSE_SECRET'),
+      })
+      const bytes = encodeMessagePostcard(
+        {
+          sn: 1,
+          ts: 1700000000000,
+          name: 'svc',
+          type: 'error',
+          level: 0,
+          args: [nestedCauseErr],
+        },
+        { redact: { paths: ['cause', '**.cause'] } },
+      )
+      const decoded = new TextDecoder().decode(bytes)
+      expect(decoded).toContain('outer failure')
+      expect(decoded).not.toContain('CANARY_POSTCARD_CAUSE_SECRET')
+      expect((nestedCauseErr.cause as Error).message).toBe('CANARY_POSTCARD_CAUSE_SECRET')
+    })
+
     it('matches the shared cross-runtime structured logging conformance fixture', async () => {
       const fixtureUrl = new URL(
         '../../../crates/cordis-logger/tests/fixtures/structured_logging_conformance.json',
