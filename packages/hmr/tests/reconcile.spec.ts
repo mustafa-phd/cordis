@@ -812,7 +812,7 @@ export const derived = value + extra
     expect(ctx.bail('reconcile/other' as any)).to.equal('v2')
   })
 
-  it('skips a changed native addon', async () => {
+  it('rejects a changed native addon', async () => {
     await setup()
     // A loaded addon is represented by its cache entry, which `require()`
     // returns without opening the file.
@@ -837,10 +837,10 @@ exports.apply = (ctx) => ctx.on('reconcile/addon', () => value)
 
       const result = await ctx.std.hmr.reconcile(() => [addon])
 
-      expect(result.skipped).to.deep.equal([
-        { urls: [pathToFileURL(addon).href], reason: Hmr.SkipReason.NativeAddon },
-      ])
-      expect(result.aborted).to.deep.equal([])
+      expect(result.skipped).to.deep.equal([])
+      expect(result.aborted).to.have.lengthOf(1)
+      expect(result.aborted[0].urls).to.deep.equal([pathToFileURL(addon).href])
+      expect(String(result.aborted[0].error)).to.include('native addon plugin loading is forbidden')
       expect(ctx.bail('reconcile/addon' as any)).to.equal('v1')
     } finally {
       delete cache[addon]

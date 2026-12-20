@@ -166,8 +166,7 @@ export interface ModuleLoaderV2 {
 export type ModuleLoader = ModuleLoaderV1 | ModuleLoaderV2
 
 /**
- * Load an internal module of Node, through `--expose-internals` or
- * `node-addon-require-builtin`.
+ * Load an internal module of Node through `--expose-internals`.
  * @returns the module, or `undefined` when it is unreachable.
  */
 export function requireInternal(id: string): any {
@@ -177,9 +176,6 @@ export function requireInternal(id: string): any {
       return require(id)
     } catch {}
   }
-  try {
-    return require('node-addon-require-builtin').requireBuiltin(id)
-  } catch {}
 }
 
 /**

@@ -1,0 +1,27 @@
+[package]
+name = "cordis-wasm-host"
+description = "Wasmtime Component Model host runtime for Cordis with versioned WIT interfaces, postcard binary framing, capability-scoped host imports, and in-process hot reload"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = ["ntex"]
+ntex = ["dep:ntex"]
+
+[dependencies]
+cordis-core = { path = "../cordis-core" }
+cordis-fs = { path = "../cordis-fs" }
+futures-util = { workspace = true }
+ntex = { workspace = true, features = ["tokio"], optional = true }
+postcard = { workspace = true }
+serde = { workspace = true }
+tokio = { workspace = true, features = ["fs", "rt", "sync", "time"] }
+url = { version = "2", features = ["serde"] }
+wasmtime = { workspace = true }
+
+[dev-dependencies]
+cordis-fs-memory = { path = "../cordis-fs-memory" }
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
+wat = "1"
