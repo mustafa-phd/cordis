@@ -21,8 +21,10 @@ serde_json = "1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 flate2 = "1"
-futures-util = { workspace = true }
 ntex = { workspace = true, features = ["tokio"] }
 serde_yaml = "0.9"
 tar = "0.4"
-tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt", "time"] }
+tokio = { workspace = true, features = ["time"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+tokio = { workspace = true, features = ["io-util", "net", "rt", "time"] }

@@ -9,12 +9,11 @@ repository.workspace = true
 [dependencies]
 cordis-fs = { path = "../cordis-fs" }
 futures-util = { workspace = true }
-serde = { workspace = true }
 url = { version = "2", features = ["serde"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 notify = "8"
-tokio = { workspace = true, features = ["fs", "io-util", "macros", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["fs", "io-util", "rt"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
