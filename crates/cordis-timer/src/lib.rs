@@ -66,6 +66,8 @@ struct ScopeInner {
 #[derive(Clone)]
 pub struct CancellationScope {
     inner: Arc<Mutex<ScopeInner>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    notify: Arc<tokio::sync::Notify>,
 }
 
 impl Default for CancellationScope {
@@ -82,6 +84,8 @@ impl CancellationScope {
                 callbacks: BTreeMap::new(),
                 next_id: 0,
             })),
+            #[cfg(not(target_arch = "wasm32"))]
+            notify: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
@@ -131,6 +135,8 @@ impl CancellationScope {
             guard.disposed = true;
             std::mem::take(&mut guard.callbacks)
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        self.notify.notify_waiters();
         for cb in callbacks.into_values().rev() {
             cb();
         }
@@ -140,7 +146,10 @@ impl CancellationScope {
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
     use std::collections::VecDeque;
+    use std::future::{poll_fn, Future};
+    use std::pin::pin;
     use std::sync::{Arc, Mutex, PoisonError};
+    use std::task::Poll;
     use std::time::Duration;
 
     use tokio::sync::oneshot;
@@ -248,34 +257,31 @@ mod native {
                 return Err(TimerError::Disposed);
             }
 
-            let (tx, rx) = oneshot::channel::<Result<(), TimerError>>();
-            let tx = Arc::new(Mutex::new(Some(tx)));
-            let tx_timer = Arc::clone(&tx);
-            let tx_dispose = Arc::clone(&tx);
-
             let deadline = Instant::now() + delay;
-            let join = tokio::spawn(async move {
-                tokio::time::sleep_until(deadline).await;
-                if let Some(sender) = tx_timer.lock().unwrap().take() {
-                    let _ = sender.send(Ok(()));
-                }
-            });
+            let mut notified = pin!(self.scope.notify.notified());
+            notified.as_mut().enable();
 
-            let abort = join.abort_handle();
-            let abort_dispose = abort.clone();
-            let disposer_id = self.scope.on_dispose(move || {
-                abort_dispose.abort();
-                if let Some(sender) = tx_dispose.lock().unwrap().take() {
-                    let _ = sender.send(Err(TimerError::Disposed));
-                }
-            });
-
-            let result = rx.await.unwrap_or(Err(TimerError::Disposed));
-            abort.abort();
-            if let Some(id) = disposer_id {
-                self.scope.remove_disposer(id);
+            if self.scope.is_disposed() {
+                return Err(TimerError::Disposed);
             }
-            result
+
+            let mut sleep = pin!(tokio::time::sleep_until(deadline));
+            let result = poll_fn(|cx| {
+                if notified.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(Err(TimerError::Disposed));
+                }
+                if sleep.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(Ok(()));
+                }
+                Poll::Pending
+            })
+            .await;
+
+            if result.is_err() || self.scope.is_disposed() {
+                Err(TimerError::Disposed)
+            } else {
+                Ok(())
+            }
         }
 
         /// Invoke `callback` repeatedly every `delay`, returning a [`TimerHandle`] that stops it.

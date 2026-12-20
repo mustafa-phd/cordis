@@ -366,3 +366,89 @@ fn timer_config_postcard_round_trip() {
     let back = TimerConfig::from_postcard(&bytes).unwrap();
     assert_eq!(back, cfg);
 }
+
+#[tokio::test(start_paused = true)]
+async fn timeout_concurrent_cancellation_wakes_all_waiters_on_scope_and_parent_dispose() {
+    let parent = CancellationScope::new();
+    let child = parent.child();
+    let timer = TimerService::new(child);
+
+    let mut handles = Vec::with_capacity(64);
+    for _ in 0..64 {
+        let t = timer.clone();
+        handles.push(tokio::spawn(async move {
+            t.timeout(Duration::from_secs(60)).await
+        }));
+    }
+    tokio::task::yield_now().await;
+
+    parent.dispose();
+    for handle in handles {
+        assert_eq!(handle.await.unwrap(), Err(TimerError::Disposed));
+    }
+
+    // Already-disposed scope rejects even zero-delay timeouts immediately.
+    assert_eq!(
+        timer.timeout(Duration::ZERO).await,
+        Err(TimerError::Disposed)
+    );
+}
+
+#[tokio::test]
+async fn timeout_race_free_concurrent_disposal_never_hangs() {
+    for _ in 0..200 {
+        let scope = CancellationScope::new();
+        let timer = TimerService::new(scope.clone());
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+
+        let b = Arc::clone(&barrier);
+        let dispose_thread = std::thread::spawn(move || {
+            b.wait();
+            scope.dispose();
+        });
+
+        barrier.wait();
+        let res = tokio::time::timeout(
+            Duration::from_secs(5),
+            timer.timeout(Duration::from_secs(30)),
+        )
+        .await
+        .expect("timeout future must never hang on concurrent dispose");
+        dispose_thread.join().unwrap();
+        assert_eq!(res, Err(TimerError::Disposed));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn timeout_dropped_futures_leave_scope_healthy() {
+    let scope = CancellationScope::new();
+    let timer = TimerService::new(scope.clone());
+
+    // Start and drop many pending timeout futures before they complete.
+    for _ in 0..100 {
+        let t = timer.clone();
+        let dropped =
+            tokio::time::timeout(Duration::from_millis(1), t.timeout(Duration::from_secs(60)));
+        let res = dropped.await;
+        assert!(
+            res.is_err(),
+            "outer 1ms timeout should drop inner 60s timeout"
+        );
+    }
+
+    // Subsequent timeouts on the same scope still resolve normally.
+    let t = timer.clone();
+    let handle = tokio::spawn(async move { t.timeout(Duration::from_millis(50)).await });
+    tokio::task::yield_now().await;
+    advance(50).await;
+    assert_eq!(handle.await.unwrap(), Ok(()));
+
+    // Scope disposal still runs registered callbacks cleanly.
+    let disposed = Arc::new(AtomicUsize::new(0));
+    let d = Arc::clone(&disposed);
+    scope.on_dispose(move || {
+        d.fetch_add(1, Ordering::SeqCst);
+    });
+    scope.dispose();
+    assert_eq!(disposed.load(Ordering::SeqCst), 1);
+}

@@ -444,3 +444,127 @@ async fn component_config_downcast_errors_include_component_name_and_expected_ty
         errors[1]
     );
 }
+
+#[tokio::test]
+async fn fiber_effects_preserve_ascending_metadata_and_lifo_unload_after_leaks_and_disposals() {
+    let root = Context::new();
+    let fiber = root
+        .use_component(Component::new(|_ctx| Ok(EffectOutput::None)).with_name("lifo-fiber"))
+        .unwrap();
+    root.flush().await;
+    assert_eq!(fiber.state(), FiberState::Active);
+
+    let order = Arc::new(Mutex::new(Vec::<usize>::new()));
+    let mut disposables = Vec::new();
+    for i in 1..=6 {
+        let ord = Arc::clone(&order);
+        let label = format!("e{i}");
+        let d = fiber
+            .effect(
+                move || {
+                    let ord = Arc::clone(&ord);
+                    Ok(EffectOutput::sync(move || {
+                        ord.lock().unwrap().push(i);
+                        Ok(())
+                    }))
+                },
+                Some(&label),
+            )
+            .unwrap();
+        disposables.push(d);
+    }
+
+    let labels: Vec<Option<String>> = fiber
+        .get_effects()
+        .into_iter()
+        .map(|meta| meta.label)
+        .collect();
+    assert_eq!(
+        labels,
+        vec![
+            Some("e1".to_owned()),
+            Some("e2".to_owned()),
+            Some("e3".to_owned()),
+            Some("e4".to_owned()),
+            Some("e5".to_owned()),
+            Some("e6".to_owned()),
+        ]
+    );
+
+    // Manually dispose e2 and leak e5 out of order.
+    disposables[1].dispose_sync().unwrap();
+    fiber.leak(&disposables[4]);
+
+    let remaining_labels: Vec<Option<String>> = fiber
+        .get_effects()
+        .into_iter()
+        .map(|meta| meta.label)
+        .collect();
+    assert_eq!(
+        remaining_labels,
+        vec![
+            Some("e1".to_owned()),
+            Some("e3".to_owned()),
+            Some("e4".to_owned()),
+            Some("e6".to_owned()),
+        ]
+    );
+
+    // Unloading the fiber disposes remaining effects in strict LIFO order (6, 4, 3, 1),
+    // skipping the leaked e5.
+    fiber.dispose().await.unwrap();
+    assert_eq!(*order.lock().unwrap(), vec![2, 6, 4, 3, 1]);
+
+    // Leaked e5 can still be disposed manually afterwards.
+    disposables[4].dispose_sync().unwrap();
+    assert_eq!(*order.lock().unwrap(), vec![2, 6, 4, 3, 1, 5]);
+}
+
+#[tokio::test]
+async fn batched_effect_output_children_leaks_all_children_and_disposes_lifo() {
+    let root = Context::new();
+    let order = Arc::new(Mutex::new(Vec::<usize>::new()));
+
+    let mut children = Vec::with_capacity(64);
+    for i in 0..64usize {
+        let ord = Arc::clone(&order);
+        let label = format!("child-{i}");
+        let d = root
+            .fiber()
+            .effect(
+                move || {
+                    let ord = Arc::clone(&ord);
+                    Ok(EffectOutput::sync(move || {
+                        ord.lock().unwrap().push(i);
+                        Ok(())
+                    }))
+                },
+                Some(&label),
+            )
+            .unwrap();
+        children.push(d);
+    }
+    assert_eq!(root.fiber().get_effects().len(), 64);
+
+    let parent = root
+        .fiber()
+        .effect(
+            move || Ok(EffectOutput::children(children)),
+            Some("batch-parent"),
+        )
+        .unwrap();
+
+    // All 64 children were detached from the fiber's top-level disposables in one batch
+    // and replaced by the single parent entry.
+    let effects = root.fiber().get_effects();
+    assert_eq!(effects.len(), 1);
+    assert_eq!(effects[0].label.as_deref(), Some("batch-parent"));
+    assert_eq!(effects[0].children.len(), 64);
+
+    parent.dispose_sync().unwrap();
+    assert!(root.fiber().get_effects().is_empty());
+    assert_eq!(
+        *order.lock().unwrap(),
+        (0..64usize).rev().collect::<Vec<_>>()
+    );
+}
