@@ -72,8 +72,10 @@ async fn isolates_trapping_and_infinite_loop_plugins_while_sibling_keeps_running
         other => panic!("expected Failed snapshot, got {other:?}"),
     };
     assert!(
-        trap_err.contains("wasmtime"),
-        "expected wasmtime trap error, got: {trap_err}"
+        trap_err.contains("trapping-plugin")
+            && trap_err.contains("init")
+            && trap_err.contains("unreachable"),
+        "expected plugin name, stage, and unreachable trap class, got: {trap_err}"
     );
 
     // 3. Infinite-loop plugin (fuel exhaustion).
@@ -99,8 +101,11 @@ async fn isolates_trapping_and_infinite_loop_plugins_while_sibling_keeps_running
         other => panic!("expected Failed snapshot, got {other:?}"),
     };
     assert!(
-        loop_err.contains("fuel") || loop_err.contains("wasmtime"),
-        "expected fuel exhaustion error, got: {loop_err}"
+        loop_err.contains("infinite-loop-plugin")
+            && loop_err.contains("init")
+            && loop_err.contains("out of fuel")
+            && loop_err.contains("50000"),
+        "expected plugin name, stage, out of fuel trap class, and fuel budget, got: {loop_err}"
     );
 
     // 4. Memory-bomb plugin (`StoreLimits` violation).
@@ -126,8 +131,11 @@ async fn isolates_trapping_and_infinite_loop_plugins_while_sibling_keeps_running
         other => panic!("expected Failed snapshot, got {other:?}"),
     };
     assert!(
-        mem_err.contains("wasmtime"),
-        "expected memory limit error, got: {mem_err}"
+        mem_err.contains("memory-bomb-plugin")
+            && (mem_err.contains("instantiate") || mem_err.contains("init"))
+            && mem_err.contains("memory limit exceeded")
+            && mem_err.contains("524288"),
+        "expected plugin name, stage, memory limit exceeded class, and byte budget, got: {mem_err}"
     );
 
     // ErrorEvent was emitted for each failing fiber.
@@ -376,8 +384,11 @@ async fn enforces_epoch_tick_interval_timeout_without_fuel_limit() {
         other => panic!("expected Failed snapshot, got {other:?}"),
     };
     assert!(
-        reason.contains("wasmtime") || reason.contains("interrupt") || reason.contains("epoch"),
-        "expected epoch interruption error, got: {reason}"
+        reason.contains("epoch-timeout-loop")
+            && reason.contains("init")
+            && reason.contains("epoch interrupted")
+            && reason.contains("3 ticks"),
+        "expected plugin name, stage, epoch interrupted class, and tick budget, got: {reason}"
     );
 
     ok_fiber.dispose().await.unwrap();
@@ -745,4 +756,77 @@ async fn enforces_subscription_cap_and_deny_by_default_event_gating() {
         ),
         other => panic!("expected Failed snapshot for subscription cap, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn preserves_wasmtime_error_source_and_structured_event_trap_context() {
+    use cordis_wasm_host::{WasmLifecycleStage, WasmTrapKind};
+    use std::error::Error as StdError;
+
+    let loader = WasmPluginLoader::with_defaults().unwrap();
+
+    // 1. Compilation error carries plugin name, Compile stage, and `Error::source() == Some`.
+    let compile_err = loader
+        .compile_bytes("bad-compile", b"\0asm\x01\x00\x00\x00invalid")
+        .err()
+        .expect("expected compilation failure");
+    assert_eq!(compile_err.plugin_name(), Some("bad-compile"));
+    assert_eq!(compile_err.stage(), Some(WasmLifecycleStage::Compile));
+    assert!(compile_err.is_wasmtime());
+    let inner = StdError::source(&compile_err).expect("outer Plugin error must expose source");
+    assert!(
+        inner.source().is_some(),
+        "WasmHostError::Wasmtime must return Some from Error::source"
+    );
+
+    // 2. Event trap carries plugin name, Event stage, event name, Unreachable trap kind,
+    // and preserves the underlying Wasmtime error chain.
+    let ctx = Context::new();
+    let trap_wasm = common::build_trapping_event_plugin_wasm();
+    let observer = WasmPluginObserver::new();
+    let comp = loader.into_component_with_observer(
+        loader.compile_bytes("event-trapper", &trap_wasm).unwrap(),
+        Inject::empty(),
+        Some(observer.clone()),
+    );
+    let fiber = ctx
+        .components()
+        .use_component_with(
+            comp,
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+
+    let handle = observer.latest_handle().unwrap();
+    let err = handle
+        .call_event("orders:process", Vec::new())
+        .await
+        .expect_err("expected unreachable trap in on-event");
+    assert_eq!(err.plugin_name(), Some("event-trapper"));
+    assert_eq!(err.stage(), Some(WasmLifecycleStage::Event));
+    assert_eq!(
+        err.context().and_then(|c| c.event_name.as_deref()),
+        Some("orders:process")
+    );
+    assert_eq!(err.trap_kind(), Some(&WasmTrapKind::Unreachable));
+    assert!(err.is_wasmtime());
+
+    let rendered = err.to_string();
+    assert!(
+        rendered.contains("event-trapper")
+            && rendered.contains("on-event")
+            && rendered.contains("orders:process")
+            && rendered.contains("unreachable"),
+        "unexpected rendered event trap error: {rendered}"
+    );
+    let inner_wasmtime = StdError::source(&err).expect("Plugin error must expose inner Wasmtime");
+    assert!(
+        inner_wasmtime.source().is_some(),
+        "Wasmtime variant must expose underlying wasmtime::Error via Error::source"
+    );
+
+    fiber.dispose().await.unwrap();
+    assert!(observer.drop_tracker().all_dropped());
 }

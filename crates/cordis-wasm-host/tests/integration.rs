@@ -583,6 +583,107 @@ async fn ntex_bridge_exchanges_postcard_http_envelopes() {
     fiber.dispose().await.unwrap();
 }
 
+#[cfg(feature = "ntex")]
+#[tokio::test]
+async fn ntex_bridge_sanitizes_http_500_and_reports_full_error_to_host_hook() {
+    use cordis_wasm_host::{
+        HttpErrorEnvelope, WasmHttpBridge, WasmLifecycleStage, WasmTrapKind, POSTCARD_CONTENT_TYPE,
+    };
+    use ntex::util::Bytes;
+    use ntex::web::test::TestRequest;
+    use std::error::Error as StdError;
+    use std::sync::Mutex;
+
+    let ctx = Context::new();
+    let loader = WasmPluginLoader::with_defaults().unwrap();
+    let trap_wasm = common::build_trapping_event_plugin_wasm();
+    let compiled = loader.compile_bytes("http-trapper", &trap_wasm).unwrap();
+    let observer = WasmPluginObserver::new();
+    let component =
+        loader.into_component_with_observer(compiled, Inject::empty(), Some(observer.clone()));
+
+    let fiber = ctx
+        .components()
+        .use_component_with(
+            component,
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+
+    #[derive(Debug)]
+    struct RecordedHookError {
+        correlation_id: String,
+        plugin_name: Option<String>,
+        stage: Option<WasmLifecycleStage>,
+        event_name: Option<String>,
+        trap: Option<WasmTrapKind>,
+        has_source: bool,
+    }
+
+    let recorded: Arc<Mutex<Vec<RecordedHookError>>> = Arc::new(Mutex::new(Vec::new()));
+    let recorded_clone = Arc::clone(&recorded);
+
+    let bridge = WasmHttpBridge::new().with_error_hook(move |err, correlation_id| {
+        recorded_clone.lock().unwrap().push(RecordedHookError {
+            correlation_id: correlation_id.to_owned(),
+            plugin_name: err.plugin_name().map(str::to_owned),
+            stage: err.stage(),
+            event_name: err.context().and_then(|c| c.event_name.clone()),
+            trap: err.trap_kind().cloned(),
+            has_source: StdError::source(err).and_then(StdError::source).is_some(),
+        });
+    });
+    bridge.register_route("POST", "/api/v1/trap", observer.latest_handle().unwrap());
+
+    let req = TestRequest::post().uri("/api/v1/trap").to_http_request();
+    let resp = bridge.handle_ntex_request(&req, Bytes::new()).await;
+
+    assert_eq!(resp.status(), ntex::http::StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        resp.headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some(POSTCARD_CONTENT_TYPE)
+    );
+
+    let body_bytes = match resp.body() {
+        ntex::http::body::ResponseBody::Body(ntex::http::body::Body::Bytes(bytes)) => bytes.clone(),
+        other => panic!("expected in-memory Bytes body, got: {other:?}"),
+    };
+    let raw_text = String::from_utf8_lossy(&body_bytes);
+    for forbidden in ["wasmtime", "unreachable", "backtrace", "impl_mod", "/app/"] {
+        assert!(
+            !raw_text.contains(forbidden),
+            "HTTP 500 body must not leak internal detail {forbidden:?}: {raw_text:?}"
+        );
+    }
+
+    let envelope: HttpErrorEnvelope =
+        decode_postcard(&body_bytes).expect("HTTP 500 body must decode as HttpErrorEnvelope");
+    assert_eq!(envelope.code, "wasm_plugin_error");
+    assert_eq!(envelope.message, "internal plugin error");
+    assert!(!envelope.correlation_id.is_empty());
+
+    {
+        let hooks = recorded.lock().unwrap();
+        assert_eq!(hooks.len(), 1);
+        assert_eq!(hooks[0].correlation_id, envelope.correlation_id);
+        assert_eq!(hooks[0].plugin_name.as_deref(), Some("http-trapper"));
+        assert_eq!(hooks[0].stage, Some(WasmLifecycleStage::Event));
+        assert_eq!(
+            hooks[0].event_name.as_deref(),
+            Some("http:route:POST /api/v1/trap")
+        );
+        assert_eq!(hooks[0].trap, Some(WasmTrapKind::Unreachable));
+        assert!(hooks[0].has_source);
+    }
+
+    fiber.dispose().await.unwrap();
+    assert!(observer.drop_tracker().all_dropped());
+}
+
 #[tokio::test]
 async fn delivers_subscribed_wasm_events_round_trip_and_respects_unsubscribe() {
     use cordis_wasm_host::{WasmEvent, WasmEventEnvelope};
@@ -764,15 +865,24 @@ async fn compile_bytes_async_and_compile_file_async_cache_and_validate_inputs() 
     assert_eq!(compiled_b.name(), "plugin-b");
     assert_eq!(loader.cached_component_count(), 2);
 
-    // 2. Malformed bytes return WasmHostError::Wasmtime without polluting the cache.
+    // 2. Malformed bytes return a contextualized Wasmtime error without polluting the cache.
     let bad_err = loader
         .compile_bytes_async("malformed", b"\0asm\x01\x00\x00\x00invalid".to_vec())
         .await
         .err()
         .expect("malformed bytes must fail compilation");
     assert!(
-        matches!(bad_err, WasmHostError::Wasmtime(_)),
-        "expected WasmHostError::Wasmtime, got: {bad_err:?}"
+        bad_err.is_wasmtime(),
+        "expected Wasmtime-backed error, got: {bad_err:?}"
+    );
+    assert_eq!(bad_err.plugin_name(), Some("malformed"));
+    assert_eq!(
+        bad_err.stage(),
+        Some(cordis_wasm_host::WasmLifecycleStage::Compile)
+    );
+    assert!(
+        std::error::Error::source(&bad_err).is_some(),
+        "expected Error::source to be Some"
     );
     assert_eq!(loader.cached_component_count(), 2);
 

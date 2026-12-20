@@ -147,3 +147,112 @@ async fn hot_reloads_wasm_v1_to_v2_fires_replace_event_and_drops_old_store() {
     assert!(v2_observer.drop_tracker().all_dropped());
     assert!(sibling_observer.drop_tracker().all_dropped());
 }
+
+#[tokio::test]
+async fn propagates_failing_and_fuel_exhausted_dispose_errors_while_dropping_stores() {
+    use cordis_wasm_host::WasmResourceLimits;
+    use std::sync::Mutex;
+
+    let ctx = Context::new();
+    let reported_errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let reported_clone = Arc::clone(&reported_errors);
+    let _sub = ctx
+        .components()
+        .on_error(move |report| {
+            reported_clone
+                .lock()
+                .unwrap()
+                .push(report.error.to_string());
+            Ok(())
+        })
+        .unwrap();
+
+    let limits = WasmResourceLimits {
+        dispose_fuel: Some(25_000),
+        ..WasmResourceLimits::default()
+    };
+    let loader = WasmPluginLoader::new(limits).unwrap();
+
+    // 1. Guest returns an error string from `lifecycle.dispose()` during `fiber.dispose().await`.
+    let fail_dispose_wasm = common::build_failing_dispose_plugin_wasm("flush-buffer-failed");
+    let fail_observer = WasmPluginObserver::new();
+    let fail_comp = loader.into_component_with_observer(
+        loader
+            .compile_bytes("dispose-guest-err", &fail_dispose_wasm)
+            .unwrap(),
+        Inject::empty(),
+        Some(fail_observer.clone()),
+    );
+    let fail_fiber = ctx
+        .components()
+        .use_component_with(
+            fail_comp,
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(fail_fiber.settle().await, FiberSnapshot::Active);
+
+    fail_fiber.dispose().await.unwrap();
+    assert!(
+        fail_observer.drop_tracker().all_dropped(),
+        "Wasmtime store must be dropped even when lifecycle.dispose returns Err"
+    );
+
+    // 2. Guest exhausts `dispose_fuel` during hot reload (`WasmPluginLoader::reload`).
+    let spin_dispose_wasm = common::build_infinite_dispose_plugin_wasm();
+    let v1_observer = WasmPluginObserver::new();
+    let v1_comp = loader.into_component_with_observer(
+        loader
+            .compile_bytes("dispose-fuel-hog", &spin_dispose_wasm)
+            .unwrap(),
+        Inject::empty(),
+        Some(v1_observer.clone()),
+    );
+    let reload_fiber = ctx
+        .components()
+        .use_component_with(
+            v1_comp.clone(),
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(reload_fiber.settle().await, FiberSnapshot::Active);
+
+    let ok_payload = encode_postcard(&"healthy-v2").unwrap();
+    let v2_wasm = common::build_static_plugin_wasm(&ok_payload, &ok_payload);
+    let v2_observer = WasmPluginObserver::new();
+    let v2_compiled = loader.compile_bytes("dispose-fuel-hog", &v2_wasm).unwrap();
+
+    let (_v2_comp, replaced) = loader.reload(
+        &ctx.components(),
+        &v1_comp,
+        v2_compiled,
+        Inject::empty(),
+        Some(v2_observer.clone()),
+    );
+    assert_eq!(replaced.len(), 1);
+    assert_eq!(reload_fiber.settle().await, FiberSnapshot::Active);
+    assert!(
+        v1_observer.drop_tracker().all_dropped(),
+        "old Wasmtime store must be dropped even when lifecycle.dispose exhausts dispose_fuel"
+    );
+
+    reload_fiber.dispose().await.unwrap();
+    assert!(v2_observer.drop_tracker().all_dropped());
+
+    let errors = reported_errors.lock().unwrap();
+    assert!(
+        errors.iter().any(|msg| msg.contains("dispose-guest-err")
+            && msg.contains("dispose")
+            && msg.contains("flush-buffer-failed")),
+        "expected contextualized guest dispose error, got: {errors:?}"
+    );
+    assert!(
+        errors.iter().any(|msg| msg.contains("dispose-fuel-hog")
+            && msg.contains("dispose")
+            && msg.contains("out of fuel")
+            && msg.contains("25000")),
+        "expected contextualized dispose_fuel exhaustion error, got: {errors:?}"
+    );
+}
