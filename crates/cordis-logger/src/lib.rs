@@ -40,6 +40,12 @@ pub const DEFAULT_BUFFER_SIZE: usize = 1_000;
 /// Default replacement string for redacted values.
 pub const DEFAULT_REDACT_CENSOR: &str = "[Redacted]";
 
+/// Default maximum nesting depth for [`sanitize_for_json`] and [`encode_message_postcard`].
+pub const DEFAULT_INSPECT_DEPTH: usize = 6;
+
+/// Maximum nesting depth traversed by declarative path redaction before truncating containers.
+pub const DEFAULT_REDACT_MAX_DEPTH: usize = 64;
+
 /// Numeric severity thresholds for log filtering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[repr(u8)]
@@ -286,36 +292,364 @@ fn match_next_patterns<'a>(patterns: &[&'a [String]], key: &str) -> (bool, Vec<&
     (matched, next)
 }
 
-fn redact_value_inner(
-    value: &LogValue,
+fn redact_value_cow<'a>(
+    value: &'a LogValue,
     patterns: &[&[String]],
     censor: &str,
     remove: bool,
-) -> LogValue {
+    depth: usize,
+    error_ancestors: &mut Vec<u64>,
+) -> Cow<'a, LogValue> {
     if patterns.is_empty() {
-        return value.clone();
+        return Cow::Borrowed(value);
     }
     match value {
-        LogValue::Object(map) => LogValue::Object(redact_map_inner(map, patterns, censor, remove)),
+        LogValue::Null
+        | LogValue::Bool(_)
+        | LogValue::Int(_)
+        | LogValue::Float(_)
+        | LogValue::BigInt(_)
+        | LogValue::String(_)
+        | LogValue::Date(_)
+        | LogValue::Bytes(_)
+        | LogValue::Circular
+        | LogValue::Unformattable => Cow::Borrowed(value),
+        LogValue::Array(_) if depth >= DEFAULT_REDACT_MAX_DEPTH => {
+            Cow::Owned(LogValue::String("[Array]".to_string()))
+        }
+        LogValue::Object(_) | LogValue::TaggedObject { .. } | LogValue::Error(_)
+            if depth >= DEFAULT_REDACT_MAX_DEPTH =>
+        {
+            Cow::Owned(LogValue::String("[Object]".to_string()))
+        }
+        LogValue::Object(map) => {
+            match redact_map_cow(map, patterns, censor, remove, depth + 1, error_ancestors) {
+                Cow::Borrowed(_) => Cow::Borrowed(value),
+                Cow::Owned(out) => Cow::Owned(LogValue::Object(out)),
+            }
+        }
+        LogValue::TaggedObject { fields, .. } => {
+            if fields.is_empty() {
+                return Cow::Borrowed(value);
+            }
+            match redact_map_cow(fields, patterns, censor, remove, depth + 1, error_ancestors) {
+                Cow::Borrowed(_) => Cow::Borrowed(value),
+                Cow::Owned(out) => Cow::Owned(LogValue::Object(out)),
+            }
+        }
         LogValue::Array(items) => {
-            let mut out = Vec::with_capacity(items.len());
+            if items.is_empty() {
+                return Cow::Borrowed(value);
+            }
+            let mut out: Option<Vec<LogValue>> = None;
             for (idx, item) in items.iter().enumerate() {
                 let key = idx.to_string();
                 let (matched, next) = match_next_patterns(patterns, &key);
                 if matched {
+                    let vec = out.get_or_insert_with(|| items[..idx].to_vec());
                     if !remove {
-                        out.push(LogValue::String(censor.to_string()));
+                        vec.push(LogValue::String(censor.to_string()));
                     }
                 } else if !next.is_empty() {
-                    out.push(redact_value_inner(item, &next, censor, remove));
-                } else {
-                    out.push(item.clone());
+                    match redact_value_cow(item, &next, censor, remove, depth + 1, error_ancestors)
+                    {
+                        Cow::Borrowed(_) => {
+                            if let Some(vec) = out.as_mut() {
+                                vec.push(item.clone());
+                            }
+                        }
+                        Cow::Owned(redacted) => {
+                            let vec = out.get_or_insert_with(|| items[..idx].to_vec());
+                            vec.push(redacted);
+                        }
+                    }
+                } else if let Some(vec) = out.as_mut() {
+                    vec.push(item.clone());
                 }
             }
-            LogValue::Array(out)
+            match out {
+                Some(vec) => Cow::Owned(LogValue::Array(vec)),
+                None => Cow::Borrowed(value),
+            }
         }
-        other => other.clone(),
+        LogValue::Error(err) => {
+            if let Some(id) = err.id {
+                if error_ancestors.contains(&id) {
+                    return Cow::Owned(LogValue::Circular);
+                }
+            }
+            match redact_error_cow(err, patterns, censor, remove, depth + 1, error_ancestors) {
+                Cow::Borrowed(_) => Cow::Borrowed(value),
+                Cow::Owned(redacted) => Cow::Owned(LogValue::Error(redacted)),
+            }
+        }
     }
+}
+
+fn redact_error_cow<'a>(
+    err: &'a LogError,
+    patterns: &[&[String]],
+    censor: &str,
+    remove: bool,
+    depth: usize,
+    error_ancestors: &mut Vec<u64>,
+) -> Cow<'a, LogError> {
+    if patterns.is_empty()
+        || (err.properties.is_empty()
+            && err.cause.is_none()
+            && err.errors.is_none()
+            && err.suppressed.is_none())
+    {
+        return Cow::Borrowed(err);
+    }
+
+    let pushed_id = if let Some(id) = err.id {
+        error_ancestors.push(id);
+        true
+    } else {
+        false
+    };
+
+    let mut changed = false;
+    let mut new_cause: Option<Option<Box<LogError>>> = None;
+    let mut new_errors: Option<Option<Vec<LogError>>> = None;
+    let mut new_suppressed: Option<Option<(Box<LogError>, Box<LogError>)>> = None;
+    let mut extra_props: Vec<(String, LogValue)> = Vec::new();
+
+    if let Some(cause) = &err.cause {
+        let (matched, next) = match_next_patterns(patterns, "cause");
+        if matched {
+            changed = true;
+            new_cause = Some(None);
+            if !remove {
+                extra_props.push(("cause".to_string(), LogValue::String(censor.to_string())));
+            }
+        } else if !next.is_empty() {
+            if cause.id.is_some_and(|id| error_ancestors.contains(&id)) {
+                changed = true;
+                new_cause = Some(None);
+                extra_props.push(("cause".to_string(), LogValue::Circular));
+            } else if depth >= DEFAULT_REDACT_MAX_DEPTH {
+                changed = true;
+                new_cause = Some(None);
+                extra_props.push((
+                    "cause".to_string(),
+                    LogValue::String("[Object]".to_string()),
+                ));
+            } else if let Cow::Owned(redacted_cause) =
+                redact_error_cow(cause, &next, censor, remove, depth + 1, error_ancestors)
+            {
+                changed = true;
+                new_cause = Some(Some(Box::new(redacted_cause)));
+            }
+        }
+    }
+
+    if let Some(members) = &err.errors {
+        let (matched, next) = match_next_patterns(patterns, "errors");
+        if matched {
+            changed = true;
+            new_errors = Some(None);
+            if !remove {
+                extra_props.push(("errors".to_string(), LogValue::String(censor.to_string())));
+            }
+        } else if !next.is_empty() {
+            let mut out_members: Option<Vec<LogError>> = None;
+            let mut fallback_values: Option<Vec<LogValue>> = None;
+            for (idx, member) in members.iter().enumerate() {
+                let key = idx.to_string();
+                let (sub_matched, sub_next) = match_next_patterns(&next, &key);
+                if sub_matched {
+                    let vals = fallback_values.get_or_insert_with(|| {
+                        members[..idx]
+                            .iter()
+                            .cloned()
+                            .map(LogValue::Error)
+                            .collect()
+                    });
+                    if !remove {
+                        vals.push(LogValue::String(censor.to_string()));
+                    }
+                } else if !sub_next.is_empty() {
+                    if member.id.is_some_and(|id| error_ancestors.contains(&id)) {
+                        let vals = fallback_values.get_or_insert_with(|| {
+                            members[..idx]
+                                .iter()
+                                .cloned()
+                                .map(LogValue::Error)
+                                .collect()
+                        });
+                        vals.push(LogValue::Circular);
+                    } else if depth >= DEFAULT_REDACT_MAX_DEPTH {
+                        let vals = fallback_values.get_or_insert_with(|| {
+                            members[..idx]
+                                .iter()
+                                .cloned()
+                                .map(LogValue::Error)
+                                .collect()
+                        });
+                        vals.push(LogValue::String("[Object]".to_string()));
+                    } else {
+                        match redact_error_cow(
+                            member,
+                            &sub_next,
+                            censor,
+                            remove,
+                            depth + 1,
+                            error_ancestors,
+                        ) {
+                            Cow::Borrowed(_) => {
+                                if let Some(vals) = fallback_values.as_mut() {
+                                    vals.push(LogValue::Error(member.clone()));
+                                } else if let Some(vec) = out_members.as_mut() {
+                                    vec.push(member.clone());
+                                }
+                            }
+                            Cow::Owned(redacted_member) => {
+                                if let Some(vals) = fallback_values.as_mut() {
+                                    vals.push(LogValue::Error(redacted_member));
+                                } else {
+                                    let vec =
+                                        out_members.get_or_insert_with(|| members[..idx].to_vec());
+                                    vec.push(redacted_member);
+                                }
+                            }
+                        }
+                    }
+                } else if let Some(vals) = fallback_values.as_mut() {
+                    vals.push(LogValue::Error(member.clone()));
+                } else if let Some(vec) = out_members.as_mut() {
+                    vec.push(member.clone());
+                }
+            }
+            if let Some(vals) = fallback_values {
+                changed = true;
+                new_errors = Some(None);
+                extra_props.push(("errors".to_string(), LogValue::Array(vals)));
+            } else if let Some(vec) = out_members {
+                changed = true;
+                new_errors = Some(Some(vec));
+            }
+        }
+    }
+
+    if let Some((sup, primary)) = &err.suppressed {
+        let (sup_matched, sup_next) = match_next_patterns(patterns, "suppressed");
+        let (err_matched, err_next) = match_next_patterns(patterns, "error");
+
+        enum RedactSlot<'b> {
+            Unchanged(&'b LogError),
+            Updated(LogError),
+            Replaced(LogValue),
+            Removed,
+        }
+
+        let eval_slot = |slot: &'a LogError,
+                         matched: bool,
+                         next: &[&[String]],
+                         ancestors: &mut Vec<u64>|
+         -> RedactSlot<'a> {
+            if matched {
+                if remove {
+                    RedactSlot::Removed
+                } else {
+                    RedactSlot::Replaced(LogValue::String(censor.to_string()))
+                }
+            } else if !next.is_empty() {
+                if slot.id.is_some_and(|id| ancestors.contains(&id)) {
+                    RedactSlot::Replaced(LogValue::Circular)
+                } else if depth >= DEFAULT_REDACT_MAX_DEPTH {
+                    RedactSlot::Replaced(LogValue::String("[Object]".to_string()))
+                } else {
+                    match redact_error_cow(slot, next, censor, remove, depth + 1, ancestors) {
+                        Cow::Borrowed(_) => RedactSlot::Unchanged(slot),
+                        Cow::Owned(redacted) => RedactSlot::Updated(redacted),
+                    }
+                }
+            } else {
+                RedactSlot::Unchanged(slot)
+            }
+        };
+
+        let sup_res = eval_slot(sup, sup_matched, &sup_next, error_ancestors);
+        let err_res = eval_slot(primary, err_matched, &err_next, error_ancestors);
+
+        match (sup_res, err_res) {
+            (RedactSlot::Unchanged(_), RedactSlot::Unchanged(_)) => {}
+            (RedactSlot::Unchanged(s), RedactSlot::Updated(e)) => {
+                changed = true;
+                new_suppressed = Some(Some((Box::new(s.clone()), Box::new(e))));
+            }
+            (RedactSlot::Updated(s), RedactSlot::Unchanged(e)) => {
+                changed = true;
+                new_suppressed = Some(Some((Box::new(s), Box::new(e.clone()))));
+            }
+            (RedactSlot::Updated(s), RedactSlot::Updated(e)) => {
+                changed = true;
+                new_suppressed = Some(Some((Box::new(s), Box::new(e))));
+            }
+            (s_slot, e_slot) => {
+                changed = true;
+                new_suppressed = Some(None);
+                match s_slot {
+                    RedactSlot::Unchanged(s) => {
+                        extra_props.push(("suppressed".to_string(), LogValue::Error(s.clone())));
+                    }
+                    RedactSlot::Updated(s) => {
+                        extra_props.push(("suppressed".to_string(), LogValue::Error(s)));
+                    }
+                    RedactSlot::Replaced(v) => extra_props.push(("suppressed".to_string(), v)),
+                    RedactSlot::Removed => {}
+                }
+                match e_slot {
+                    RedactSlot::Unchanged(e) => {
+                        extra_props.push(("error".to_string(), LogValue::Error(e.clone())));
+                    }
+                    RedactSlot::Updated(e) => {
+                        extra_props.push(("error".to_string(), LogValue::Error(e)));
+                    }
+                    RedactSlot::Replaced(v) => extra_props.push(("error".to_string(), v)),
+                    RedactSlot::Removed => {}
+                }
+            }
+        }
+    }
+
+    let props_cow = redact_map_cow(
+        &err.properties,
+        patterns,
+        censor,
+        remove,
+        depth,
+        error_ancestors,
+    );
+    if matches!(props_cow, Cow::Owned(_)) {
+        changed = true;
+    }
+
+    if pushed_id {
+        error_ancestors.pop();
+    }
+
+    if !changed {
+        return Cow::Borrowed(err);
+    }
+
+    let mut properties = props_cow.into_owned();
+    for (k, v) in extra_props {
+        properties.insert(k, v);
+    }
+
+    Cow::Owned(LogError {
+        id: err.id,
+        name: err.name.clone(),
+        message: err.message.clone(),
+        stack: err.stack.clone(),
+        cause: new_cause.unwrap_or_else(|| err.cause.clone()),
+        errors: new_errors.unwrap_or_else(|| err.errors.clone()),
+        suppressed: new_suppressed.unwrap_or_else(|| err.suppressed.clone()),
+        properties,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -349,70 +683,131 @@ impl CompiledRedact {
     }
 }
 
-fn redact_map_inner(
-    map: &BTreeMap<String, LogValue>,
+fn redact_map_cow<'a>(
+    map: &'a BTreeMap<String, LogValue>,
     patterns: &[&[String]],
     censor: &str,
     remove: bool,
-) -> BTreeMap<String, LogValue> {
-    if map.is_empty() {
-        return BTreeMap::new();
+    depth: usize,
+    error_ancestors: &mut Vec<u64>,
+) -> Cow<'a, BTreeMap<String, LogValue>> {
+    if map.is_empty() || patterns.is_empty() {
+        return Cow::Borrowed(map);
     }
-    let mut out = BTreeMap::new();
-    for (key, val) in map {
+    let mut out: Option<BTreeMap<String, LogValue>> = None;
+    for (idx, (key, val)) in map.iter().enumerate() {
         let (matched, next) = match_next_patterns(patterns, key);
         if matched {
+            let m = out.get_or_insert_with(|| {
+                map.iter()
+                    .take(idx)
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect()
+            });
             if !remove {
-                out.insert(key.clone(), LogValue::String(censor.to_string()));
+                m.insert(key.clone(), LogValue::String(censor.to_string()));
             }
         } else if !next.is_empty() {
-            out.insert(key.clone(), redact_value_inner(val, &next, censor, remove));
-        } else {
-            out.insert(key.clone(), val.clone());
+            match redact_value_cow(val, &next, censor, remove, depth, error_ancestors) {
+                Cow::Borrowed(_) => {
+                    if let Some(m) = out.as_mut() {
+                        m.insert(key.clone(), val.clone());
+                    }
+                }
+                Cow::Owned(redacted) => {
+                    let m = out.get_or_insert_with(|| {
+                        map.iter()
+                            .take(idx)
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect()
+                    });
+                    m.insert(key.clone(), redacted);
+                }
+            }
+        } else if let Some(m) = out.as_mut() {
+            m.insert(key.clone(), val.clone());
         }
     }
-    out
+    match out {
+        Some(m) => Cow::Owned(m),
+        None => Cow::Borrowed(map),
+    }
 }
 
-fn redact_value_compiled(value: &LogValue, compiled: &CompiledRedact) -> LogValue {
+fn redact_value_compiled<'a>(value: &'a LogValue, compiled: &CompiledRedact) -> Cow<'a, LogValue> {
     let refs = compiled.pattern_refs();
-    redact_value_inner(
+    let mut ancestors = Vec::new();
+    redact_value_cow(
         value,
         &refs,
         &compiled.source.censor,
         compiled.source.remove,
+        0,
+        &mut ancestors,
     )
 }
 
-fn redact_map_compiled(
-    map: &BTreeMap<String, LogValue>,
+fn redact_map_compiled<'a>(
+    map: &'a BTreeMap<String, LogValue>,
     compiled: &CompiledRedact,
-) -> BTreeMap<String, LogValue> {
+) -> Cow<'a, BTreeMap<String, LogValue>> {
     if map.is_empty() {
-        return BTreeMap::new();
+        return Cow::Borrowed(map);
     }
     let refs = compiled.pattern_refs();
-    redact_map_inner(map, &refs, &compiled.source.censor, compiled.source.remove)
+    let mut ancestors = Vec::new();
+    redact_map_cow(
+        map,
+        &refs,
+        &compiled.source.censor,
+        compiled.source.remove,
+        0,
+        &mut ancestors,
+    )
 }
 
-fn redact_message_compiled(message: &Message, compiled: &CompiledRedact) -> Message {
+fn redact_message_compiled<'a>(
+    message: &'a Message,
+    compiled: &CompiledRedact,
+) -> Cow<'a, Message> {
     let refs = compiled.pattern_refs();
     let censor = &compiled.source.censor;
     let remove = compiled.source.remove;
-    Message {
+    let mut ancestors = Vec::new();
+
+    let mut new_args: Option<Vec<LogValue>> = None;
+    for (idx, arg) in message.args.iter().enumerate() {
+        ancestors.clear();
+        match redact_value_cow(arg, &refs, censor, remove, 0, &mut ancestors) {
+            Cow::Borrowed(_) => {
+                if let Some(vec) = new_args.as_mut() {
+                    vec.push(arg.clone());
+                }
+            }
+            Cow::Owned(redacted) => {
+                let vec = new_args.get_or_insert_with(|| message.args[..idx].to_vec());
+                vec.push(redacted);
+            }
+        }
+    }
+
+    ancestors.clear();
+    let bindings_cow = redact_map_cow(&message.bindings, &refs, censor, remove, 0, &mut ancestors);
+
+    if new_args.is_none() && matches!(bindings_cow, Cow::Borrowed(_)) {
+        return Cow::Borrowed(message);
+    }
+
+    Cow::Owned(Message {
         sn: message.sn,
         ts: message.ts,
         name: message.name.clone(),
         kind: message.kind,
         level: message.level,
-        args: message
-            .args
-            .iter()
-            .map(|arg| redact_value_inner(arg, &refs, censor, remove))
-            .collect(),
+        args: new_args.unwrap_or_else(|| message.args.clone()),
         fiber: message.fiber.clone(),
-        bindings: redact_map_inner(&message.bindings, &refs, censor, remove),
-    }
+        bindings: bindings_cow.into_owned(),
+    })
 }
 
 /// Applies declarative path-based redaction to a [`LogValue`] without mutating the input.
@@ -420,7 +815,7 @@ pub fn redact_value(value: &LogValue, config: &RedactConfig) -> LogValue {
     let Some(compiled) = CompiledRedact::from_config(config) else {
         return value.clone();
     };
-    redact_value_compiled(value, &compiled)
+    redact_value_compiled(value, &compiled).into_owned()
 }
 
 /// Applies declarative path-based redaction to a binding map without mutating the input.
@@ -431,7 +826,7 @@ pub fn redact_map(
     let Some(compiled) = CompiledRedact::from_config(config) else {
         return map.clone();
     };
-    redact_map_compiled(map, &compiled)
+    redact_map_compiled(map, &compiled).into_owned()
 }
 
 /// Applies declarative path-based redaction to a [`Message`] (`args` and `bindings`).
@@ -439,7 +834,544 @@ pub fn redact_message(message: &Message, config: &RedactConfig) -> Message {
     let Some(compiled) = CompiledRedact::from_config(config) else {
         return message.clone();
     };
-    redact_message_compiled(message, &compiled)
+    redact_message_compiled(message, &compiled).into_owned()
+}
+
+/// Decodes a `postcard`-encoded [`LogValue`] and [`RedactConfig`], applies declarative
+/// redaction, and returns the redacted `postcard` bytes (native & `wasm32` compatible).
+pub fn redact_value_postcard(
+    value_bytes: &[u8],
+    config_bytes: &[u8],
+) -> Result<Vec<u8>, postcard::Error> {
+    let value: LogValue = postcard::from_bytes(value_bytes)?;
+    let config: RedactConfig = postcard::from_bytes(config_bytes)?;
+    let Some(compiled) = CompiledRedact::from_config(&config) else {
+        return postcard::to_allocvec(&value);
+    };
+    let redacted = redact_value_compiled(&value, &compiled);
+    postcard::to_allocvec(redacted.as_ref())
+}
+
+/// Decodes a `postcard`-encoded [`Message`] and [`RedactConfig`], applies declarative
+/// redaction, and returns the redacted `postcard` bytes (native & `wasm32` compatible).
+pub fn redact_message_postcard(
+    message_bytes: &[u8],
+    config_bytes: &[u8],
+) -> Result<Vec<u8>, postcard::Error> {
+    let message: Message = postcard::from_bytes(message_bytes)?;
+    let config: RedactConfig = postcard::from_bytes(config_bytes)?;
+    let Some(compiled) = CompiledRedact::from_config(&config) else {
+        return postcard::to_allocvec(&message);
+    };
+    let redacted = redact_message_compiled(&message, &compiled);
+    postcard::to_allocvec(redacted.as_ref())
+}
+
+/// Options for [`sanitize_for_json`] and [`encode_message_postcard`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SanitizeOptions {
+    /// Maximum nesting depth before truncating containers to `"[Array]"` / `"[Object]"`
+    /// (defaults to [`DEFAULT_INSPECT_DEPTH`]).
+    #[serde(default)]
+    pub max_depth: Option<usize>,
+    /// Optional declarative path-based redaction configuration.
+    #[serde(default)]
+    pub redact: Option<RedactConfig>,
+}
+
+impl SanitizeOptions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_max_depth(mut self, max_depth: usize) -> Self {
+        self.max_depth = Some(max_depth);
+        self
+    }
+
+    pub fn with_redact(mut self, redact: RedactConfig) -> Self {
+        self.redact = Some(redact);
+        self
+    }
+}
+
+fn sanitize_error_for_json(
+    err: &LogError,
+    depth: usize,
+    max_depth: usize,
+    ancestors: &mut Vec<u64>,
+) -> LogValue {
+    if let Some(id) = err.id {
+        if ancestors.contains(&id) {
+            return LogValue::String("[Circular]".to_string());
+        }
+    }
+    if depth >= max_depth {
+        return LogValue::String("[Object]".to_string());
+    }
+    let pushed = if let Some(id) = err.id {
+        ancestors.push(id);
+        true
+    } else {
+        false
+    };
+
+    let mut out = BTreeMap::new();
+    out.insert(
+        "name".to_string(),
+        LogValue::String(if err.name.is_empty() {
+            "Error".to_string()
+        } else {
+            err.name.clone()
+        }),
+    );
+    out.insert("message".to_string(), LogValue::String(err.message.clone()));
+    if let Some(stack) = &err.stack {
+        if !stack.is_empty() {
+            out.insert("stack".to_string(), LogValue::String(stack.clone()));
+        }
+    }
+    if let Some(cause) = &err.cause {
+        out.insert(
+            "cause".to_string(),
+            sanitize_error_for_json(cause, depth + 1, max_depth, ancestors),
+        );
+    }
+    if let Some(errors) = &err.errors {
+        out.insert(
+            "errors".to_string(),
+            LogValue::Array(
+                errors
+                    .iter()
+                    .map(|e| sanitize_error_for_json(e, depth + 1, max_depth, ancestors))
+                    .collect(),
+            ),
+        );
+    }
+    if let Some((sup, primary)) = &err.suppressed {
+        out.insert(
+            "suppressed".to_string(),
+            sanitize_error_for_json(sup, depth + 1, max_depth, ancestors),
+        );
+        out.insert(
+            "error".to_string(),
+            sanitize_error_for_json(primary, depth + 1, max_depth, ancestors),
+        );
+    }
+    for (k, v) in &err.properties {
+        if !out.contains_key(k) {
+            out.insert(
+                k.clone(),
+                sanitize_node_for_json(v, depth + 1, max_depth, ancestors),
+            );
+        }
+    }
+
+    if pushed {
+        ancestors.pop();
+    }
+    LogValue::Object(out)
+}
+
+fn sanitize_node_for_json(
+    value: &LogValue,
+    depth: usize,
+    max_depth: usize,
+    ancestors: &mut Vec<u64>,
+) -> LogValue {
+    match value {
+        LogValue::Null => LogValue::Null,
+        LogValue::Bool(b) => LogValue::Bool(*b),
+        LogValue::Int(n) => LogValue::Int(*n),
+        LogValue::Float(n) => {
+            if n.is_finite() {
+                LogValue::Float(*n)
+            } else {
+                LogValue::Null
+            }
+        }
+        LogValue::BigInt(s) => LogValue::String(format!("{s}n")),
+        LogValue::String(s) => LogValue::String(s.clone()),
+        LogValue::Date(iso) => LogValue::String(iso.clone()),
+        LogValue::Bytes(bytes) => LogValue::Bytes(bytes.clone()),
+        LogValue::Circular => LogValue::String("[Circular]".to_string()),
+        LogValue::Unformattable => LogValue::String("[unformattable]".to_string()),
+        LogValue::Error(err) => sanitize_error_for_json(err, depth, max_depth, ancestors),
+        LogValue::Array(items) => {
+            if depth >= max_depth {
+                return LogValue::String("[Array]".to_string());
+            }
+            LogValue::Array(
+                items
+                    .iter()
+                    .map(|item| sanitize_node_for_json(item, depth + 1, max_depth, ancestors))
+                    .collect(),
+            )
+        }
+        LogValue::Object(map) | LogValue::TaggedObject { fields: map, .. } => {
+            if depth >= max_depth {
+                return LogValue::String("[Object]".to_string());
+            }
+            let mut out = BTreeMap::new();
+            for (k, v) in map {
+                out.insert(
+                    k.clone(),
+                    sanitize_node_for_json(v, depth + 1, max_depth, ancestors),
+                );
+            }
+            LogValue::Object(out)
+        }
+    }
+}
+
+/// Sanitizes a [`LogValue`] for safe JSON serialization (declarative redaction, bounded depth,
+/// cycle handling, non-plain object flattening, and Error chain expansion) without mutating input.
+pub fn sanitize_for_json(value: &LogValue, options: &SanitizeOptions) -> LogValue {
+    let max_depth = options.max_depth.unwrap_or(DEFAULT_INSPECT_DEPTH);
+    let compiled = options
+        .redact
+        .as_ref()
+        .and_then(CompiledRedact::from_config);
+    let effective = match &compiled {
+        Some(c) => redact_value_compiled(value, c),
+        None => Cow::Borrowed(value),
+    };
+    let mut ancestors = Vec::new();
+    sanitize_node_for_json(effective.as_ref(), 0, max_depth, &mut ancestors)
+}
+
+fn truncate_error_for_postcard<'a>(
+    err: &'a LogError,
+    depth: usize,
+    max_depth: usize,
+    ancestors: &mut Vec<u64>,
+) -> Cow<'a, LogError> {
+    let pushed = if let Some(id) = err.id {
+        ancestors.push(id);
+        true
+    } else {
+        false
+    };
+
+    let mut changed = false;
+    let mut new_cause: Option<Option<Box<LogError>>> = None;
+    let mut new_errors: Option<Option<Vec<LogError>>> = None;
+    let mut new_suppressed: Option<Option<(Box<LogError>, Box<LogError>)>> = None;
+    let mut extra_props: Vec<(String, LogValue)> = Vec::new();
+
+    if let Some(cause) = &err.cause {
+        if cause.id.is_some_and(|id| ancestors.contains(&id)) {
+            changed = true;
+            new_cause = Some(None);
+            extra_props.push(("cause".to_string(), LogValue::Circular));
+        } else if depth + 1 >= max_depth {
+            changed = true;
+            new_cause = Some(None);
+            extra_props.push((
+                "cause".to_string(),
+                LogValue::String("[Object]".to_string()),
+            ));
+        } else if let Cow::Owned(c) =
+            truncate_error_for_postcard(cause, depth + 1, max_depth, ancestors)
+        {
+            changed = true;
+            new_cause = Some(Some(Box::new(c)));
+        }
+    }
+
+    if let Some(members) = &err.errors {
+        if depth + 1 >= max_depth {
+            changed = true;
+            new_errors = Some(None);
+            extra_props.push((
+                "errors".to_string(),
+                LogValue::String("[Array]".to_string()),
+            ));
+        } else {
+            let mut out: Option<Vec<LogError>> = None;
+            for (idx, member) in members.iter().enumerate() {
+                if member.id.is_some_and(|id| ancestors.contains(&id)) {
+                    let vec = out.get_or_insert_with(|| members[..idx].to_vec());
+                    vec.push(LogError::new("[Circular]"));
+                } else if let Cow::Owned(m) =
+                    truncate_error_for_postcard(member, depth + 1, max_depth, ancestors)
+                {
+                    let vec = out.get_or_insert_with(|| members[..idx].to_vec());
+                    vec.push(m);
+                } else if let Some(vec) = out.as_mut() {
+                    vec.push(member.clone());
+                }
+            }
+            if let Some(vec) = out {
+                changed = true;
+                new_errors = Some(Some(vec));
+            }
+        }
+    }
+
+    if let Some((sup, primary)) = &err.suppressed {
+        let sup_cyc = sup.id.is_some_and(|id| ancestors.contains(&id));
+        let pri_cyc = primary.id.is_some_and(|id| ancestors.contains(&id));
+        if sup_cyc || pri_cyc || depth + 1 >= max_depth {
+            changed = true;
+            new_suppressed = Some(None);
+            extra_props.push((
+                "suppressed".to_string(),
+                if sup_cyc {
+                    LogValue::Circular
+                } else {
+                    LogValue::String("[Object]".to_string())
+                },
+            ));
+            extra_props.push((
+                "error".to_string(),
+                if pri_cyc {
+                    LogValue::Circular
+                } else {
+                    LogValue::String("[Object]".to_string())
+                },
+            ));
+        } else {
+            let s = truncate_error_for_postcard(sup, depth + 1, max_depth, ancestors);
+            let p = truncate_error_for_postcard(primary, depth + 1, max_depth, ancestors);
+            if matches!(s, Cow::Owned(_)) || matches!(p, Cow::Owned(_)) {
+                changed = true;
+                new_suppressed = Some(Some((Box::new(s.into_owned()), Box::new(p.into_owned()))));
+            }
+        }
+    }
+
+    let mut new_props: Option<BTreeMap<String, LogValue>> = None;
+    for (idx, (k, v)) in err.properties.iter().enumerate() {
+        match truncate_value_for_postcard(v, depth + 1, max_depth, ancestors) {
+            Cow::Borrowed(_) => {
+                if let Some(m) = new_props.as_mut() {
+                    m.insert(k.clone(), v.clone());
+                }
+            }
+            Cow::Owned(tv) => {
+                let m = new_props.get_or_insert_with(|| {
+                    err.properties
+                        .iter()
+                        .take(idx)
+                        .map(|(pk, pv)| (pk.clone(), pv.clone()))
+                        .collect()
+                });
+                m.insert(k.clone(), tv);
+            }
+        }
+    }
+    if new_props.is_some() {
+        changed = true;
+    }
+
+    if pushed {
+        ancestors.pop();
+    }
+
+    if !changed {
+        return Cow::Borrowed(err);
+    }
+
+    let mut properties = new_props.unwrap_or_else(|| err.properties.clone());
+    for (k, v) in extra_props {
+        properties.insert(k, v);
+    }
+
+    Cow::Owned(LogError {
+        id: err.id,
+        name: err.name.clone(),
+        message: err.message.clone(),
+        stack: err.stack.clone(),
+        cause: new_cause.unwrap_or_else(|| err.cause.clone()),
+        errors: new_errors.unwrap_or_else(|| err.errors.clone()),
+        suppressed: new_suppressed.unwrap_or_else(|| err.suppressed.clone()),
+        properties,
+    })
+}
+
+fn truncate_value_for_postcard<'a>(
+    value: &'a LogValue,
+    depth: usize,
+    max_depth: usize,
+    ancestors: &mut Vec<u64>,
+) -> Cow<'a, LogValue> {
+    match value {
+        LogValue::Null
+        | LogValue::Bool(_)
+        | LogValue::Int(_)
+        | LogValue::Float(_)
+        | LogValue::BigInt(_)
+        | LogValue::String(_)
+        | LogValue::Date(_)
+        | LogValue::Bytes(_)
+        | LogValue::Circular
+        | LogValue::Unformattable => Cow::Borrowed(value),
+        LogValue::Array(_) if depth >= max_depth => {
+            Cow::Owned(LogValue::String("[Array]".to_string()))
+        }
+        LogValue::Object(_) | LogValue::TaggedObject { .. } | LogValue::Error(_)
+            if depth >= max_depth =>
+        {
+            Cow::Owned(LogValue::String("[Object]".to_string()))
+        }
+        LogValue::Array(items) => {
+            let mut out: Option<Vec<LogValue>> = None;
+            for (idx, item) in items.iter().enumerate() {
+                match truncate_value_for_postcard(item, depth + 1, max_depth, ancestors) {
+                    Cow::Borrowed(_) => {
+                        if let Some(vec) = out.as_mut() {
+                            vec.push(item.clone());
+                        }
+                    }
+                    Cow::Owned(tv) => {
+                        let vec = out.get_or_insert_with(|| items[..idx].to_vec());
+                        vec.push(tv);
+                    }
+                }
+            }
+            match out {
+                Some(vec) => Cow::Owned(LogValue::Array(vec)),
+                None => Cow::Borrowed(value),
+            }
+        }
+        LogValue::Object(map) => {
+            let mut out: Option<BTreeMap<String, LogValue>> = None;
+            for (idx, (k, v)) in map.iter().enumerate() {
+                match truncate_value_for_postcard(v, depth + 1, max_depth, ancestors) {
+                    Cow::Borrowed(_) => {
+                        if let Some(m) = out.as_mut() {
+                            m.insert(k.clone(), v.clone());
+                        }
+                    }
+                    Cow::Owned(tv) => {
+                        let m = out.get_or_insert_with(|| {
+                            map.iter()
+                                .take(idx)
+                                .map(|(pk, pv)| (pk.clone(), pv.clone()))
+                                .collect()
+                        });
+                        m.insert(k.clone(), tv);
+                    }
+                }
+            }
+            match out {
+                Some(m) => Cow::Owned(LogValue::Object(m)),
+                None => Cow::Borrowed(value),
+            }
+        }
+        LogValue::TaggedObject { tag, fields } => {
+            let mut out: Option<BTreeMap<String, LogValue>> = None;
+            for (idx, (k, v)) in fields.iter().enumerate() {
+                match truncate_value_for_postcard(v, depth + 1, max_depth, ancestors) {
+                    Cow::Borrowed(_) => {
+                        if let Some(m) = out.as_mut() {
+                            m.insert(k.clone(), v.clone());
+                        }
+                    }
+                    Cow::Owned(tv) => {
+                        let m = out.get_or_insert_with(|| {
+                            fields
+                                .iter()
+                                .take(idx)
+                                .map(|(pk, pv)| (pk.clone(), pv.clone()))
+                                .collect()
+                        });
+                        m.insert(k.clone(), tv);
+                    }
+                }
+            }
+            match out {
+                Some(m) => Cow::Owned(LogValue::TaggedObject {
+                    tag: tag.clone(),
+                    fields: m,
+                }),
+                None => Cow::Borrowed(value),
+            }
+        }
+        LogValue::Error(err) => {
+            if err.id.is_some_and(|id| ancestors.contains(&id)) {
+                return Cow::Owned(LogValue::Circular);
+            }
+            match truncate_error_for_postcard(err, depth, max_depth, ancestors) {
+                Cow::Borrowed(_) => Cow::Borrowed(value),
+                Cow::Owned(te) => Cow::Owned(LogValue::Error(te)),
+            }
+        }
+    }
+}
+
+/// Encodes a [`Message`] into compact `postcard` binary bytes after applying optional
+/// declarative redaction and bounded depth / cycle truncation without mutating the input.
+pub fn encode_message_postcard(
+    message: &Message,
+    options: &SanitizeOptions,
+) -> Result<Vec<u8>, postcard::Error> {
+    let max_depth = options.max_depth.unwrap_or(DEFAULT_INSPECT_DEPTH);
+    let compiled = options
+        .redact
+        .as_ref()
+        .and_then(CompiledRedact::from_config);
+    let redacted = match &compiled {
+        Some(c) => redact_message_compiled(message, c),
+        None => Cow::Borrowed(message),
+    };
+
+    let mut ancestors = Vec::new();
+    let mut new_args: Option<Vec<LogValue>> = None;
+    for (idx, arg) in redacted.args.iter().enumerate() {
+        ancestors.clear();
+        match truncate_value_for_postcard(arg, 0, max_depth, &mut ancestors) {
+            Cow::Borrowed(_) => {
+                if let Some(vec) = new_args.as_mut() {
+                    vec.push(arg.clone());
+                }
+            }
+            Cow::Owned(tv) => {
+                let vec = new_args.get_or_insert_with(|| redacted.args[..idx].to_vec());
+                vec.push(tv);
+            }
+        }
+    }
+
+    let mut new_bindings: Option<BTreeMap<String, LogValue>> = None;
+    for (idx, (k, v)) in redacted.bindings.iter().enumerate() {
+        ancestors.clear();
+        match truncate_value_for_postcard(v, 0, max_depth, &mut ancestors) {
+            Cow::Borrowed(_) => {
+                if let Some(m) = new_bindings.as_mut() {
+                    m.insert(k.clone(), v.clone());
+                }
+            }
+            Cow::Owned(tv) => {
+                let m = new_bindings.get_or_insert_with(|| {
+                    redacted
+                        .bindings
+                        .iter()
+                        .take(idx)
+                        .map(|(pk, pv)| (pk.clone(), pv.clone()))
+                        .collect()
+                });
+                m.insert(k.clone(), tv);
+            }
+        }
+    }
+
+    if new_args.is_none() && new_bindings.is_none() {
+        return redacted.to_postcard();
+    }
+
+    let prepared = Message {
+        sn: redacted.sn,
+        ts: redacted.ts,
+        name: redacted.name.clone(),
+        kind: redacted.kind,
+        level: redacted.level,
+        args: new_args.unwrap_or_else(|| redacted.args.clone()),
+        fiber: redacted.fiber.clone(),
+        bindings: new_bindings.unwrap_or_else(|| redacted.bindings.clone()),
+    };
+    prepared.to_postcard()
 }
 
 /// Severity method name (`error`, `warn`, `info`, `debug`).
@@ -478,8 +1410,9 @@ impl fmt::Display for LoggerType {
     }
 }
 
-/// Structured error representation supporting `cause`, `AggregateError`, and `SuppressedError`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Structured error representation supporting `cause`, `AggregateError`, `SuppressedError`,
+/// and own enumerable properties.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LogError {
     /// Optional identity for deduplicating shared causes or cyclic graphs.
     pub id: Option<u64>,
@@ -491,6 +1424,9 @@ pub struct LogError {
     pub errors: Option<Vec<LogError>>,
     /// Non-`None` only for `SuppressedError`: `(suppressed, error)`.
     pub suppressed: Option<(Box<LogError>, Box<LogError>)>,
+    /// Own enumerable properties attached to this error object.
+    #[serde(default)]
+    pub properties: BTreeMap<String, LogValue>,
 }
 
 impl LogError {
@@ -503,6 +1439,7 @@ impl LogError {
             cause: None,
             errors: None,
             suppressed: None,
+            properties: BTreeMap::new(),
         }
     }
 
@@ -521,6 +1458,22 @@ impl LogError {
         self
     }
 
+    pub fn with_property(mut self, key: impl Into<String>, value: LogValue) -> Self {
+        self.properties.insert(key.into(), value);
+        self
+    }
+
+    pub fn with_properties<K, I>(mut self, properties: I) -> Self
+    where
+        K: Into<String>,
+        I: IntoIterator<Item = (K, LogValue)>,
+    {
+        for (k, v) in properties {
+            self.properties.insert(k.into(), v);
+        }
+        self
+    }
+
     pub fn aggregate(errors: Vec<LogError>, message: impl Into<String>) -> Self {
         Self {
             id: None,
@@ -530,6 +1483,7 @@ impl LogError {
             cause: None,
             errors: Some(errors),
             suppressed: None,
+            properties: BTreeMap::new(),
         }
     }
 
@@ -542,6 +1496,7 @@ impl LogError {
             cause: None,
             errors: None,
             suppressed: Some((Box::new(suppressed), Box::new(error))),
+            properties: BTreeMap::new(),
         }
     }
 
@@ -586,6 +1541,15 @@ pub enum LogValue {
     Circular,
     /// Sentinel for values that fail formatting.
     Unformattable,
+    /// Non-plain structured object (class instance, custom-prototype object, or tagged map).
+    TaggedObject {
+        tag: String,
+        fields: BTreeMap<String, LogValue>,
+    },
+    /// Atomic timestamp/date value (ISO-8601 string, never traversed by path redaction).
+    Date(String),
+    /// Atomic binary byte buffer (e.g., `Uint8Array` / `ArrayBuffer`, never traversed by path redaction).
+    Bytes(Vec<u8>),
 }
 
 impl From<&str> for LogValue {
@@ -625,10 +1589,41 @@ impl From<LogError> for LogValue {
 }
 
 impl LogValue {
+    pub fn object<K, I>(fields: I) -> Self
+    where
+        K: Into<String>,
+        I: IntoIterator<Item = (K, LogValue)>,
+    {
+        Self::Object(fields.into_iter().map(|(k, v)| (k.into(), v)).collect())
+    }
+
+    pub fn tagged_object<K, I>(tag: impl Into<String>, fields: I) -> Self
+    where
+        K: Into<String>,
+        I: IntoIterator<Item = (K, LogValue)>,
+    {
+        Self::TaggedObject {
+            tag: tag.into(),
+            fields: fields.into_iter().map(|(k, v)| (k.into(), v)).collect(),
+        }
+    }
+
+    pub fn date(iso: impl Into<String>) -> Self {
+        Self::Date(iso.into())
+    }
+
+    pub fn bytes(bytes: impl Into<Vec<u8>>) -> Self {
+        Self::Bytes(bytes.into())
+    }
+
     pub fn is_object_like(&self) -> bool {
         matches!(
             self,
-            Self::Array(_) | Self::Object(_) | Self::Error(_) | Self::Circular
+            Self::Array(_)
+                | Self::Object(_)
+                | Self::TaggedObject { .. }
+                | Self::Error(_)
+                | Self::Circular
         )
     }
 
@@ -640,8 +1635,17 @@ impl LogValue {
             Self::Float(n) => format_js_number(*n),
             Self::BigInt(s) => s.clone(),
             Self::String(s) => s.clone(),
+            Self::Date(iso) => iso.clone(),
+            Self::Bytes(bytes) => format!("[Bytes({})]", bytes.len()),
             Self::Error(err) => err.to_string(),
             Self::Array(_) | Self::Object(_) => "[object Object]".to_string(),
+            Self::TaggedObject { tag, .. } => {
+                if tag.is_empty() {
+                    "[object Object]".to_string()
+                } else {
+                    format!("[object {tag}]")
+                }
+            }
             Self::Circular => "[Circular]".to_string(),
             Self::Unformattable => "[unformattable]".to_string(),
         }
@@ -682,6 +1686,20 @@ impl LogValue {
             }
             Self::BigInt(s) => Ok(format!("\"{s}n\"")),
             Self::String(s) => Ok(escape_json_string(s)),
+            Self::Date(iso) => Ok(escape_json_string(iso)),
+            Self::Bytes(bytes) => {
+                let mut out = String::with_capacity(bytes.len() * 4 + 2);
+                out.push('[');
+                for (idx, b) in bytes.iter().enumerate() {
+                    if idx > 0 {
+                        out.push(',');
+                    }
+                    use std::fmt::Write as _;
+                    let _ = write!(out, "{b}");
+                }
+                out.push(']');
+                Ok(out)
+            }
             Self::Error(err) => Ok(escape_json_string(&err.to_string())),
             Self::Circular => Ok("\"[Circular]\"".to_string()),
             Self::Unformattable => Err("unformattable"),
@@ -696,7 +1714,7 @@ impl LogValue {
                 out.push(']');
                 Ok(out)
             }
-            Self::Object(map) => {
+            Self::Object(map) | Self::TaggedObject { fields: map, .. } => {
                 let mut out = String::from("{");
                 for (idx, (k, v)) in map.iter().enumerate() {
                     if idx > 0 {
@@ -954,7 +1972,7 @@ impl ExporterConfig {
 }
 
 /// Outcome of delivering a message to an exporter.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ExportOutcome {
     /// Delivered synchronously.
     Delivered,
@@ -1320,7 +2338,7 @@ impl ConsoleExporter {
     /// `self.config.meta.redact` when configured.
     pub fn render(&self, message: &Message) -> String {
         let effective = match &self.config.compiled_redact {
-            Some(compiled) => Cow::Owned(redact_message_compiled(message, compiled)),
+            Some(compiled) => redact_message_compiled(message, compiled),
             None => Cow::Borrowed(message),
         };
         self.render_pre_redacted(&effective)
@@ -1481,7 +2499,7 @@ impl Exporter for ConsoleExporter {
 
     fn export(&self, message: &Message) -> ExportOutcome {
         let effective = match &self.config.compiled_redact {
-            Some(compiled) => Cow::Owned(redact_message_compiled(message, compiled)),
+            Some(compiled) => redact_message_compiled(message, compiled),
             None => Cow::Borrowed(message),
         };
         self.export_pre_redacted(&effective)
@@ -1556,7 +2574,7 @@ impl Logger {
     /// (default `10240`). Applies `exporter.meta.redact` before formatting when configured.
     pub fn format(exporter: &ExporterConfig, message: &Message) -> String {
         let effective = match exporter.resolve_compiled_redact() {
-            Some(compiled) => Cow::Owned(redact_message_compiled(message, &compiled)),
+            Some(compiled) => redact_message_compiled(message, &compiled),
             None => Cow::Borrowed(message),
         };
         Self::format_redacted(exporter, &effective)
@@ -1661,7 +2679,7 @@ impl Logger {
     /// `msg`, and merged `bindings`, applying `exporter.meta.redact` before encoding.
     pub fn format_json(exporter: &ExporterConfig, message: &Message) -> String {
         let effective = match exporter.resolve_compiled_redact() {
-            Some(compiled) => Cow::Owned(redact_message_compiled(message, &compiled)),
+            Some(compiled) => redact_message_compiled(message, &compiled),
             None => Cow::Borrowed(message),
         };
         Self::format_json_redacted(exporter, &effective)
@@ -1704,7 +2722,7 @@ impl Logger {
         message: &Message,
     ) -> Result<EncodedRecord, postcard::Error> {
         let effective = match exporter.resolve_compiled_redact() {
-            Some(compiled) => Cow::Owned(redact_message_compiled(message, &compiled)),
+            Some(compiled) => redact_message_compiled(message, &compiled),
             None => Cow::Borrowed(message),
         };
         Self::encode_redacted(exporter, &effective)
@@ -2278,7 +3296,23 @@ impl LoggerService {
     ) {
         if args.len() == 1 {
             if let LogValue::Error(err) = &args[0] {
-                for expanded in expand_error(err) {
+                let service_redact = self.state.registry.lock().unwrap().redact.clone();
+                let effective_err = match &service_redact {
+                    Some(compiled) => {
+                        let refs = compiled.pattern_refs();
+                        let mut ancestors = Vec::new();
+                        redact_error_cow(
+                            err,
+                            &refs,
+                            &compiled.source.censor,
+                            compiled.source.remove,
+                            0,
+                            &mut ancestors,
+                        )
+                    }
+                    None => Cow::Borrowed(err),
+                };
+                for expanded in expand_error(effective_err.as_ref()) {
                     self.dispatch(
                         kind,
                         level,
@@ -2409,13 +3443,29 @@ impl LoggerService {
                         let refs = compiled.pattern_refs();
                         let censor = &compiled.source.censor;
                         let remove = compiled.source.remove;
-                        (
-                            owned_args
-                                .iter()
-                                .map(|arg| redact_value_inner(arg, &refs, censor, remove))
-                                .collect(),
-                            redact_map_inner(bindings, &refs, censor, remove),
-                        )
+                        let mut ancestors = Vec::new();
+                        let redacted_args = owned_args
+                            .into_iter()
+                            .map(|arg| {
+                                ancestors.clear();
+                                match redact_value_cow(
+                                    &arg,
+                                    &refs,
+                                    censor,
+                                    remove,
+                                    0,
+                                    &mut ancestors,
+                                ) {
+                                    Cow::Borrowed(_) => arg,
+                                    Cow::Owned(redacted) => redacted,
+                                }
+                            })
+                            .collect();
+                        ancestors.clear();
+                        let redacted_bindings =
+                            redact_map_cow(bindings, &refs, censor, remove, 0, &mut ancestors)
+                                .into_owned();
+                        (redacted_args, redacted_bindings)
                     }
                     None => (owned_args, bindings.clone()),
                 };
@@ -2441,12 +3491,12 @@ impl LoggerService {
 
             let outcome = if let Some(compiled) = &entry.static_redact {
                 let redacted = redact_message_compiled(base_msg, compiled);
-                entry.exporter.export_pre_redacted(&redacted)
+                entry.exporter.export_pre_redacted(redacted.as_ref())
             } else if entry.static_config.is_some() {
                 entry.exporter.export_pre_redacted(base_msg)
             } else if let Some(compiled) = cfg.resolve_compiled_redact() {
                 let redacted = redact_message_compiled(base_msg, &compiled);
-                entry.exporter.export_pre_redacted(&redacted)
+                entry.exporter.export_pre_redacted(redacted.as_ref())
             } else {
                 entry.exporter.export_pre_redacted(base_msg)
             };
