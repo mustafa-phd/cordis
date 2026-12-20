@@ -49,7 +49,9 @@ pub use events::{
     WsMessage,
 };
 pub use protocol::{handle_data_url, handle_file_url};
-pub use proxy_pool::{proxy_cache_key, LruProxyPool, PROXY_DISPATCHER_CACHE_LIMIT};
+pub use proxy_pool::{
+    proxy_cache_key, LruProxyPool, ProxyKey, ProxyScopeKey, PROXY_DISPATCHER_CACHE_LIMIT,
+};
 pub use retry::{
     compute_backoff_delay, parse_retry_after, parse_retry_after_at, resolve_retry_policy,
     ResolvedRetryPolicy, DEFAULT_RETRY_BACKOFF_FACTOR, DEFAULT_RETRY_DELAY,

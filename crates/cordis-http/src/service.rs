@@ -17,9 +17,9 @@ use url::Url;
 
 use crate::body::{DecodedValue, HttpRequestMeta, HttpResponse, RequestBody};
 use crate::config::{
-    bypass_proxy, default_validate_status, merge_headers, normalize_method, resolve_url,
-    sanitize_parsed_url, HttpConfig, HttpIntercept, HttpProxyScope, ProxyDescriptor, ProxyResolver,
-    RedirectMode, RequestConfig, ResponseType,
+    default_validate_status, merge_headers, normalize_method, resolve_url, sanitize_parsed_url,
+    HttpConfig, HttpIntercept, HttpProxyScope, ProxyDescriptor, ProxyResolver, RedirectMode,
+    RequestConfig, ResponseType,
 };
 use crate::error::{HttpError, HttpErrorCode};
 use crate::events::{
@@ -52,17 +52,51 @@ struct ResolvedProxyCacheEntry {
     scope: HttpProxyScope,
 }
 
-struct SharedHttpState {
-    proxies: Mutex<HashMap<String, ProxyRegistration>>,
-    proxy_cache: Mutex<VecDeque<(String, ResolvedProxyCacheEntry)>>,
-    decoders: Mutex<HashMap<String, DecoderFn>>,
-    transport: Arc<dyn HttpTransport>,
+/// Bounded O(1)-lookup proxy resolution cache enforcing `PROXY_RESOLUTION_CACHE_LIMIT`
+/// with scope-based eviction by `(registration_id, Option<scheme>)`.
+struct ProxyResolutionCache {
+    max_entries: usize,
+    entries: HashMap<String, ResolvedProxyCacheEntry>,
+    order: VecDeque<String>,
 }
 
-impl SharedHttpState {
-    fn evict_proxy_cache(&self, registration_id: u64, scheme: Option<&str>) {
-        let mut cache = self.proxy_cache.lock().unwrap();
-        cache.retain(|(_, entry)| {
+impl ProxyResolutionCache {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            max_entries,
+            entries: HashMap::with_capacity(max_entries.min(PROXY_RESOLUTION_CACHE_LIMIT)),
+            order: VecDeque::with_capacity(max_entries.min(PROXY_RESOLUTION_CACHE_LIMIT)),
+        }
+    }
+
+    #[inline]
+    fn get(&self, proxy_agent: &str) -> Option<&ResolvedProxyCacheEntry> {
+        self.entries.get(proxy_agent)
+    }
+
+    fn insert(&mut self, proxy_agent: String, entry: ResolvedProxyCacheEntry) {
+        if self.max_entries == 0 {
+            return;
+        }
+        if let Some(existing) = self.entries.get_mut(&proxy_agent) {
+            *existing = entry;
+            return;
+        }
+        while self.entries.len() >= self.max_entries {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        if self.order.len() > self.max_entries.saturating_mul(2) {
+            self.order.retain(|k| self.entries.contains_key(k));
+        }
+        self.order.push_back(proxy_agent.clone());
+        self.entries.insert(proxy_agent, entry);
+    }
+
+    fn evict(&mut self, registration_id: u64, scheme: Option<&str>) {
+        self.entries.retain(|_, entry| {
             if entry.registration_id != registration_id {
                 return true;
             }
@@ -72,6 +106,43 @@ impl SharedHttpState {
                 false
             }
         });
+        self.order.retain(|k| self.entries.contains_key(k));
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+fn normalize_proxy_descriptor(proxy: ProxyDescriptor) -> ProxyDescriptor {
+    match proxy {
+        ProxyDescriptor::Http { url } => {
+            let normalized = Url::parse(&url).map(|u| u.to_string()).unwrap_or(url);
+            ProxyDescriptor::Http { url: normalized }
+        }
+        other => other,
+    }
+}
+
+struct SharedHttpState {
+    proxies: Mutex<HashMap<String, ProxyRegistration>>,
+    proxy_cache: Mutex<ProxyResolutionCache>,
+    decoders: Mutex<HashMap<String, DecoderFn>>,
+    transport: Arc<dyn HttpTransport>,
+}
+
+impl SharedHttpState {
+    fn evict_proxy_cache(&self, registration_id: u64, scheme: Option<&str>) {
+        self.proxy_cache
+            .lock()
+            .unwrap()
+            .evict(registration_id, scheme);
     }
 
     fn resolve_proxy(
@@ -82,20 +153,20 @@ impl SharedHttpState {
         let Some(ref proxy_agent) = config.proxy_agent else {
             return Ok(None);
         };
-        if bypass_proxy(url, config.no_proxy.as_deref()) {
+        if config.bypass_proxy(url) {
             return Ok(None);
         }
 
-        {
-            let cache = self.proxy_cache.lock().unwrap();
-            let proxies = self.proxies.lock().unwrap();
-            if let Some((_, entry)) = cache.iter().find(|(k, _)| k == proxy_agent) {
-                if proxies
-                    .get(&entry.scheme)
-                    .is_some_and(|reg| reg.id == entry.registration_id)
-                {
-                    return Ok(Some((entry.proxy.clone(), entry.scope.clone())));
-                }
+        let cached = self.proxy_cache.lock().unwrap().get(proxy_agent).cloned();
+        if let Some(entry) = cached {
+            let is_valid = self
+                .proxies
+                .lock()
+                .unwrap()
+                .get(&entry.scheme)
+                .is_some_and(|reg| reg.id == entry.registration_id);
+            if is_valid {
+                return Ok(Some((entry.proxy, entry.scope)));
             }
         }
 
@@ -108,7 +179,7 @@ impl SharedHttpState {
         }
         .ok_or_else(|| HttpError::invalid_url(format!("Cannot resolve proxy agent {proxy_url}")))?;
 
-        let proxy = (registration.resolver)(&proxy_url);
+        let proxy = normalize_proxy_descriptor((registration.resolver)(&proxy_url));
         let scope = HttpProxyScope {
             registration_id: registration.id,
             scheme: scheme.clone(),
@@ -120,12 +191,10 @@ impl SharedHttpState {
             scope: scope.clone(),
         };
 
-        let mut cache = self.proxy_cache.lock().unwrap();
-        cache.retain(|(k, _)| k != proxy_agent);
-        if cache.len() >= PROXY_RESOLUTION_CACHE_LIMIT {
-            cache.pop_front();
-        }
-        cache.push_back((proxy_agent.clone(), entry));
+        self.proxy_cache
+            .lock()
+            .unwrap()
+            .insert(proxy_agent.clone(), entry);
 
         Ok(Some((proxy, scope)))
     }
@@ -163,13 +232,14 @@ impl Http {
     /// Registers `std:http` on `ctx` with an explicit [`Fs`] and [`HttpTransport`].
     pub fn register_with(
         ctx: &Context,
-        config: HttpConfig,
+        mut config: HttpConfig,
         fs: Arc<Fs>,
         transport: Arc<dyn HttpTransport>,
     ) -> Result<Self, CoreError> {
+        config.precompile_no_proxy();
         let shared = Arc::new(SharedHttpState {
             proxies: Mutex::new(HashMap::new()),
-            proxy_cache: Mutex::new(VecDeque::new()),
+            proxy_cache: Mutex::new(ProxyResolutionCache::new(PROXY_RESOLUTION_CACHE_LIMIT)),
             decoders: Mutex::new(HashMap::new()),
             transport: Arc::clone(&transport),
         });
@@ -1029,5 +1099,130 @@ fn default_transport() -> Arc<dyn HttpTransport> {
     #[cfg(target_arch = "wasm32")]
     {
         Arc::new(crate::transport::WasmStubTransport)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_entry(reg_id: u64, scheme: &str, url: &str) -> ResolvedProxyCacheEntry {
+        ResolvedProxyCacheEntry {
+            registration_id: reg_id,
+            scheme: scheme.to_owned(),
+            proxy: ProxyDescriptor::Http {
+                url: url.to_owned(),
+            },
+            scope: HttpProxyScope {
+                registration_id: reg_id,
+                scheme: scheme.to_owned(),
+            },
+        }
+    }
+
+    #[test]
+    fn proxy_resolution_cache_enforces_128_cap_and_evicts_by_scope() {
+        let mut cache = ProxyResolutionCache::new(PROXY_RESOLUTION_CACHE_LIMIT);
+        for i in 0..PROXY_RESOLUTION_CACHE_LIMIT {
+            let key = format!("http://127.0.0.1:{}", 10_000 + i);
+            let scheme = if i % 2 == 0 { "http" } else { "https" };
+            let reg_id = if i < 64 { 1 } else { 2 };
+            cache.insert(key.clone(), make_entry(reg_id, scheme, &key));
+        }
+        assert_eq!(cache.len(), 128);
+        assert!(cache.get("http://127.0.0.1:10000").is_some());
+
+        // Updating an existing key does not evict anything.
+        cache.insert(
+            "http://127.0.0.1:10000".to_owned(),
+            make_entry(1, "http", "http://127.0.0.1:10000/"),
+        );
+        assert_eq!(cache.len(), 128);
+        assert_eq!(
+            cache.get("http://127.0.0.1:10000").unwrap().proxy,
+            ProxyDescriptor::Http {
+                url: "http://127.0.0.1:10000/".to_owned()
+            }
+        );
+
+        // Inserting a 129th distinct key evicts the oldest entry (10000).
+        cache.insert(
+            "http://127.0.0.1:20000".to_owned(),
+            make_entry(3, "http", "http://127.0.0.1:20000/"),
+        );
+        assert_eq!(cache.len(), 128);
+        assert!(cache.get("http://127.0.0.1:10000").is_none());
+        assert!(cache.get("http://127.0.0.1:10001").is_some());
+        assert!(cache.get("http://127.0.0.1:20000").is_some());
+
+        // Evict only (reg_id = 1, scheme = "https"): 32 entries removed.
+        cache.evict(1, Some("https"));
+        assert_eq!(cache.len(), 96);
+        assert!(cache.get("http://127.0.0.1:10001").is_none());
+        assert!(cache.get("http://127.0.0.1:10002").is_some());
+
+        // Evict all schemes for reg_id = 2: 64 entries removed.
+        cache.evict(2, None);
+        assert_eq!(cache.len(), 32);
+        assert!(cache.get("http://127.0.0.1:10064").is_none());
+        assert!(cache.get("http://127.0.0.1:20000").is_some());
+    }
+
+    #[test]
+    fn resolve_proxy_normalizes_http_descriptor_and_respects_precompiled_and_mutated_no_proxy() {
+        let ctx = Context::new();
+        let initial_cfg = HttpConfig {
+            proxy_agent: Some("myproxy://PROXY.INTERNAL:8080".to_owned()),
+            no_proxy: Some(vec!["bypass.local".to_owned()]),
+            ..HttpConfig::default()
+        };
+        let http = Http::register_with(&ctx, initial_cfg, Arc::new(Fs::new()), default_transport())
+            .unwrap();
+        assert!(http.config.compiled_no_proxy().is_some());
+
+        let child = http.extend(HttpConfig {
+            no_proxy: Some(vec!["child.local".to_owned()]),
+            ..HttpConfig::default()
+        });
+        assert!(child.config.compiled_no_proxy().is_some());
+
+        let _disp = http
+            .proxy(&["myproxy"], |url| ProxyDescriptor::Http {
+                url: format!("HTTP://{}:{}", url.host_str().unwrap(), url.port().unwrap()),
+            })
+            .unwrap();
+
+        let target = Url::parse("https://api.example.com/v1").unwrap();
+        let (proxy, _scope) = http
+            .shared
+            .resolve_proxy(&target, &http.config)
+            .unwrap()
+            .expect("should resolve proxy");
+        assert_eq!(
+            proxy,
+            ProxyDescriptor::Http {
+                url: "http://proxy.internal:8080/".to_owned()
+            }
+        );
+
+        let bypassed = Url::parse("https://svc.bypass.local/").unwrap();
+        assert!(http
+            .shared
+            .resolve_proxy(&bypassed, &http.config)
+            .unwrap()
+            .is_none());
+
+        // Direct mutation of no_proxy on a cloned config takes effect immediately.
+        let mut mutated = http.config.clone();
+        mutated
+            .no_proxy
+            .as_mut()
+            .unwrap()
+            .push("api.example.com".to_owned());
+        assert!(http
+            .shared
+            .resolve_proxy(&target, &mutated)
+            .unwrap()
+            .is_none());
     }
 }

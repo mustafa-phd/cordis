@@ -932,6 +932,7 @@ fn config_validation_and_postcard_round_trips() {
             methods: Some(vec!["GET".into(), "HEAD".into()]),
         }),
         headers: HeaderPatch::new().set("x-token", "abc").omit("x-drop"),
+        ..HttpConfig::default()
     };
     validate_http_config(&valid_cfg).unwrap();
 
