@@ -244,6 +244,41 @@ describe('@cordisjs/server-proxy', () => {
       expect(res.headers.get('proxy-authenticate')).to.equal(null)
       expect(res.headers.get('www-authenticate')).to.equal('Basic realm="upstream"')
     })
+
+    it('ignores empty Connection tokens when forwarding request and response headers', async () => {
+      upstream.std.server.get('/empty-connection-tokens', async (req) => {
+        return new Response(JSON.stringify(Object.fromEntries(req.headers)), {
+          headers: {
+            'content-type': 'application/json',
+            connection: 'keep-alive, , X-Upstream-Only , ',
+            'x-upstream-only': 'local',
+            'x-end-to-end': 'preserved',
+          },
+        })
+      })
+      await sleep()
+
+      const response = await new Promise<http.IncomingMessage>((resolve, reject) => {
+        http
+          .get(
+            `${proxyUrl}/empty-connection-tokens`,
+            {
+              headers: {
+                connection: 'keep-alive, , X-Client-Local , ',
+                'x-client-local': 'local',
+                'x-client-end-to-end': 'forwarded',
+              },
+            },
+            resolve,
+          )
+          .on('error', reject)
+      })
+      const forwardedRequestHeaders = (await json(response)) as Record<string, string>
+      expect(forwardedRequestHeaders['x-client-end-to-end']).to.equal('forwarded')
+      expect(forwardedRequestHeaders).not.to.have.property('x-client-local')
+      expect(response.headers['x-upstream-only']).toBeUndefined()
+      expect(response.headers['x-end-to-end']).to.equal('preserved')
+    })
   })
 
   describe('target', () => {

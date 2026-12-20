@@ -9,6 +9,8 @@ import Server, {
   DEFAULT_HEARTBEAT_INTERVAL,
   DEFAULT_HEARTBEAT_TIMEOUT,
   DEFAULT_MAX_PAYLOAD,
+  getBlockedHeaders,
+  HOP_BY_HOP_HEADERS,
   HttpError,
   Request,
 } from '../src/index.ts'
@@ -2546,6 +2548,58 @@ describe('@cordisjs/server', () => {
       expect(await closed).to.equal(1001)
       expect(elapsed).to.be.greaterThanOrEqual(80)
       expect(elapsed).to.be.lessThan(3000)
+    })
+  })
+
+  describe('hop-by-hop header helpers', () => {
+    it('exports the nine RFC 9110 hop-by-hop header names', () => {
+      expect([...HOP_BY_HOP_HEADERS]).to.deep.equal([
+        'connection',
+        'keep-alive',
+        'proxy-authenticate',
+        'proxy-authorization',
+        'proxy-connection',
+        'te',
+        'trailer',
+        'transfer-encoding',
+        'upgrade',
+      ])
+    })
+
+    it('parses mixed-case Connection tokens, skips empty entries, and adds extra headers without mutating HOP_BY_HOP_HEADERS', () => {
+      const headers = new Headers({
+        connection: 'keep-alive, , X-Custom-One ,  , x-custom-two,',
+      })
+      const blocked = getBlockedHeaders(headers, ['Content-Length', 'host'])
+
+      expect(blocked.has('connection')).toBe(true)
+      expect(blocked.has('x-custom-one')).toBe(true)
+      expect(blocked.has('x-custom-two')).toBe(true)
+      expect(blocked.has('content-length')).toBe(true)
+      expect(blocked.has('host')).toBe(true)
+      expect(blocked.has('')).toBe(false)
+
+      blocked.add('x-caller-mutated')
+      expect(HOP_BY_HOP_HEADERS.has('content-length')).toBe(false)
+      expect(HOP_BY_HOP_HEADERS.has('host')).toBe(false)
+      expect(HOP_BY_HOP_HEADERS.has('x-custom-one')).toBe(false)
+      expect(HOP_BY_HOP_HEADERS.has('x-caller-mutated')).toBe(false)
+      expect(HOP_BY_HOP_HEADERS.size).toBe(9)
+    })
+
+    it('strips CR and LF characters from Connection header tokens', () => {
+      const stubHeaders = {
+        get(name: string) {
+          return name.toLowerCase() === 'connection'
+            ? 'keep-alive\r\n, \r\n , \rX-Injected\n, X-Split\r\nHeader'
+            : null
+        },
+      } as Headers
+      const blocked = getBlockedHeaders(stubHeaders)
+
+      expect(blocked.has('x-injected')).toBe(true)
+      expect(blocked.has('x-splitheader')).toBe(true)
+      expect(blocked.has('')).toBe(false)
     })
   })
 })

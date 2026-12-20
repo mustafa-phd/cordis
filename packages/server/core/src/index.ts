@@ -19,6 +19,7 @@ import type { ServerWebSocket, WebSocketAcceptOptions } from './websocket.ts'
 
 export * from './body.ts'
 export * from './error.ts'
+export { getBlockedHeaders, HOP_BY_HOP_HEADERS } from './headers.ts'
 export {
   DEFAULT_CLOSE_TIMEOUT,
   DEFAULT_HEARTBEAT_INTERVAL,
