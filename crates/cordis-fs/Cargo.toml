@@ -16,3 +16,6 @@ tokio = { workspace = true, features = ["time"] }
 
 [dev-dependencies]
 postcard = { workspace = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }
