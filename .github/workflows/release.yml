@@ -34,22 +34,26 @@ jobs:
       - name: Cache Cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
-      - name: Build create-cordis release binary
-        run: cargo build --locked --release -p create-cordis --bin create-cordis
+      - name: Build CLI release binaries
+        run: cargo build --locked --release -p create-cordis --bin create-cordis -p cordis-cli-cordis --bin cordis
 
-      - name: Package create-cordis archive
+      - name: Package CLI archives
         shell: bash
         run: |
+          set -euo pipefail
           mkdir -p release-assets
-          cp target/release/create-cordis release-assets/create-cordis
-          tar -czf release-assets/create-cordis-x86_64-unknown-linux-gnu.tar.gz -C release-assets create-cordis
-          rm -f release-assets/create-cordis
-          (cd release-assets && sha256sum create-cordis-x86_64-unknown-linux-gnu.tar.gz > create-cordis-x86_64-unknown-linux-gnu.tar.gz.sha256)
+          for bin in create-cordis cordis; do
+            cp "target/release/${bin}" "release-assets/${bin}"
+            archive="${bin}-x86_64-unknown-linux-gnu.tar.gz"
+            tar -czf "release-assets/${archive}" -C release-assets "${bin}"
+            rm -f "release-assets/${bin}"
+            (cd release-assets && sha256sum "${archive}" > "${archive}.sha256" && sha256sum -c "${archive}.sha256")
+          done
 
-      - name: Upload create-cordis binary archive
+      - name: Upload CLI binary archives
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: create-cordis-release-assets
+          name: cli-release-assets
           path: release-assets
           retention-days: 7
 
@@ -131,16 +135,23 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
 
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Download create-cordis binary archive
+      - name: Download CLI binary archives
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: create-cordis-release-assets
+          name: cli-release-assets
           path: release-assets
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: release-assets/*
 
       - name: Create or update GitHub Release
         shell: bash
