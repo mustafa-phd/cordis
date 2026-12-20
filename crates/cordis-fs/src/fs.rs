@@ -12,7 +12,7 @@ use crate::entry::{
 use crate::error::{FsError, FsErrorCode, FsResult};
 use crate::path::{assert_location, is_hierarchical, resolve_path, PathInput};
 use crate::provider::{
-    bytes_stream, empty_stream, BoxFuture, ByteStream, FsProvider, RangeCapability,
+    bytes_stream, empty_stream, BoxFuture, ByteStream, FsProvider, RangeCapability, SupportedOps,
 };
 use crate::ref_::{DirEntryRef, DirRef, EntryRef, FileRef, WriteSource};
 use crate::slice::{resolve_slices, slice_stream, SliceRange};
@@ -148,11 +148,77 @@ async fn primed(mut source: ByteStream) -> FsResult<ByteStream> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum FsOp {
+    Read,
+    Write,
+    Access,
+    Rename,
+    Remove,
+    Stat,
+    Readdir,
+    Mkdir,
+    Symlink,
+    Readlink,
+    Watch,
+}
+
+impl FsOp {
+    fn is_supported(self, ops: SupportedOps) -> bool {
+        match self {
+            Self::Read => ops.read,
+            Self::Write => ops.write,
+            Self::Access => ops.access,
+            Self::Rename => ops.rename,
+            Self::Remove => ops.remove,
+            Self::Stat => ops.stat,
+            Self::Readdir => ops.readdir,
+            Self::Mkdir => ops.mkdir,
+            Self::Symlink => ops.symlink,
+            Self::Readlink => ops.readlink,
+            Self::Watch => ops.watch,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Write => "write",
+            Self::Access => "access",
+            Self::Rename => "rename",
+            Self::Remove => "remove",
+            Self::Stat => "stat",
+            Self::Readdir => "readdir",
+            Self::Mkdir => "mkdir",
+            Self::Symlink => "symlink",
+            Self::Readlink => "readlink",
+            Self::Watch => "watch",
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Mount {
     id: u64,
     prefix: String,
     provider: Arc<dyn FsProvider>,
+}
+
+impl Mount {
+    fn require_op(&self, op: FsOp, url: &Url) -> FsResult<()> {
+        if op.is_supported(self.provider.supported_ops()) {
+            return Ok(());
+        }
+        Err(FsError::new(
+            FsErrorCode::NotSupported,
+            Some(url.clone()),
+            format!(
+                "the provider mounted at {} does not support {}()",
+                self.prefix,
+                op.name()
+            ),
+        ))
+    }
 }
 
 struct WatchEntry {
@@ -358,15 +424,8 @@ impl Fs {
             dispose();
         }
         for (watcher, mount) in to_connect {
-            if !mount.provider.supported_ops().watch {
-                watcher.emit_error(FsError::new(
-                    FsErrorCode::NotSupported,
-                    Some(watcher.url().clone()),
-                    format!(
-                        "the provider mounted at {} does not support watch()",
-                        mount.prefix
-                    ),
-                ));
+            if let Err(err) = mount.require_op(FsOp::Watch, watcher.url()) {
+                watcher.emit_error(err);
                 continue;
             }
             match mount.provider.watch(Arc::clone(&watcher)) {
@@ -413,17 +472,8 @@ impl Fs {
         if_match: Option<String>,
     ) -> FsResult<ByteStream> {
         let mount = self.route(url)?;
+        mount.require_op(FsOp::Read, url)?;
         let ops = mount.provider.supported_ops();
-        if !ops.read {
-            return Err(FsError::new(
-                FsErrorCode::NotSupported,
-                Some(url.clone()),
-                format!(
-                    "the provider mounted at {} does not support read()",
-                    mount.prefix
-                ),
-            ));
-        }
         let caps = mount.provider.capabilities();
         let versioned = has_versioned_stat(mount.provider.as_ref());
         let native = if_match.is_some() && caps.conditional.read;
@@ -534,16 +584,7 @@ impl Fs {
             ));
         }
         let mount = self.route(url)?;
-        if !mount.provider.supported_ops().write {
-            return Err(FsError::new(
-                FsErrorCode::NotSupported,
-                Some(url.clone()),
-                format!(
-                    "the provider mounted at {} does not support write()",
-                    mount.prefix
-                ),
-            ));
-        }
+        mount.require_op(FsOp::Write, url)?;
 
         match source {
             WriteSource::Bytes(bytes) => {
@@ -555,16 +596,7 @@ impl Fs {
                     move |dest_mount, dest, transfer_opts| {
                         let bytes = Arc::clone(&bytes);
                         Box::pin(async move {
-                            if !dest_mount.provider.supported_ops().write {
-                                return Err(FsError::new(
-                                    FsErrorCode::NotSupported,
-                                    Some(dest.clone()),
-                                    format!(
-                                        "the provider mounted at {} does not support write()",
-                                        dest_mount.prefix
-                                    ),
-                                ));
-                            }
+                            dest_mount.require_op(FsOp::Write, &dest)?;
                             let body = bytes_stream((*bytes).clone());
                             dest_mount.provider.write(dest, body, transfer_opts).await
                         })
@@ -581,16 +613,7 @@ impl Fs {
                     move |dest_mount, dest, transfer_opts| {
                         let body_cell = Arc::clone(&body_cell);
                         Box::pin(async move {
-                            if !dest_mount.provider.supported_ops().write {
-                                return Err(FsError::new(
-                                    FsErrorCode::NotSupported,
-                                    Some(dest.clone()),
-                                    format!(
-                                        "the provider mounted at {} does not support write()",
-                                        dest_mount.prefix
-                                    ),
-                                ));
-                            }
+                            dest_mount.require_op(FsOp::Write, &dest)?;
                             let stream = body_cell
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
@@ -787,16 +810,7 @@ impl Fs {
             )
             .await?
         } else {
-            if !ops.write {
-                return Err(FsError::new(
-                    FsErrorCode::NotSupported,
-                    Some(dest.clone()),
-                    format!(
-                        "the provider mounted at {} does not support write()",
-                        mount.prefix
-                    ),
-                ));
-            }
+            mount.require_op(FsOp::Write, &dest)?;
             let reservation = reserve_file(
                 &dest,
                 provider,
@@ -842,16 +856,7 @@ impl Fs {
     pub async fn access(&self, path: impl Into<PathInput>, mode: AccessMode) -> FsResult<()> {
         let url = self.resolve(path)?;
         let mount = self.route(&url)?;
-        if !mount.provider.supported_ops().access {
-            return Err(FsError::new(
-                FsErrorCode::NotSupported,
-                Some(url),
-                format!(
-                    "the provider mounted at {} does not support access()",
-                    mount.prefix
-                ),
-            ));
-        }
+        mount.require_op(FsOp::Access, &url)?;
         mount.provider.access(url, mode).await
     }
 
@@ -871,16 +876,7 @@ impl Fs {
                 format!("cannot rename {from} to {to} of another mount"),
             ));
         }
-        if !mount.provider.supported_ops().rename {
-            return Err(FsError::new(
-                FsErrorCode::NotSupported,
-                Some(from),
-                format!(
-                    "the provider mounted at {} does not support rename()",
-                    mount.prefix
-                ),
-            ));
-        }
+        mount.require_op(FsOp::Rename, &from)?;
         mount.provider.rename(from, to).await
     }
 
@@ -888,16 +884,7 @@ impl Fs {
     pub async fn remove(&self, path: impl Into<PathInput>, options: RemoveOptions) -> FsResult<()> {
         let url = self.resolve(path)?;
         let mount = self.route(&url)?;
-        if !mount.provider.supported_ops().remove {
-            return Err(FsError::new(
-                FsErrorCode::NotSupported,
-                Some(url),
-                format!(
-                    "the provider mounted at {} does not support remove()",
-                    mount.prefix
-                ),
-            ));
-        }
+        mount.require_op(FsOp::Remove, &url)?;
         match mount.provider.remove(url, options.recursive).await {
             Ok(()) => Ok(()),
             Err(err) if options.force && err.code == FsErrorCode::NotFound => Ok(()),
@@ -909,16 +896,7 @@ impl Fs {
     pub async fn stat(&self, path: impl Into<PathInput>, options: StatOptions) -> FsResult<Stats> {
         let url = self.resolve(path)?;
         let mount = self.route(&url)?;
-        if !mount.provider.supported_ops().stat {
-            return Err(FsError::new(
-                FsErrorCode::NotSupported,
-                Some(url),
-                format!(
-                    "the provider mounted at {} does not support stat()",
-                    mount.prefix
-                ),
-            ));
-        }
+        mount.require_op(FsOp::Stat, &url)?;
         mount.provider.stat(url, options.follow).await
     }
 
@@ -940,16 +918,7 @@ impl Fs {
 
     pub(crate) async fn list_dir(&self, url: &Url) -> FsResult<Vec<DirEntryRef>> {
         let mount = self.route(url)?;
-        if !mount.provider.supported_ops().readdir {
-            return Err(FsError::new(
-                FsErrorCode::NotSupported,
-                Some(url.clone()),
-                format!(
-                    "the provider mounted at {} does not support readdir()",
-                    mount.prefix
-                ),
-            ));
-        }
+        mount.require_op(FsOp::Readdir, url)?;
         let mut stream = mount.provider.readdir(url.clone()).await?;
         let mut out = Vec::new();
         while let Some(item) = stream.next().await {
@@ -977,16 +946,7 @@ impl Fs {
     pub async fn mkdir(&self, path: impl Into<PathInput>, options: MkdirOptions) -> FsResult<()> {
         let url = self.resolve(path)?;
         let mount = self.route(&url)?;
-        if !mount.provider.supported_ops().mkdir {
-            return Err(FsError::new(
-                FsErrorCode::NotSupported,
-                Some(url),
-                format!(
-                    "the provider mounted at {} does not support mkdir()",
-                    mount.prefix
-                ),
-            ));
-        }
+        mount.require_op(FsOp::Mkdir, &url)?;
         mount.provider.mkdir(url, options.recursive).await
     }
 
@@ -998,16 +958,7 @@ impl Fs {
     ) -> FsResult<()> {
         let url = self.resolve(path)?;
         let mount = self.route(&url)?;
-        if !mount.provider.supported_ops().symlink {
-            return Err(FsError::new(
-                FsErrorCode::NotSupported,
-                Some(url),
-                format!(
-                    "the provider mounted at {} does not support symlink()",
-                    mount.prefix
-                ),
-            ));
-        }
+        mount.require_op(FsOp::Symlink, &url)?;
         mount.provider.symlink(target.into(), url).await
     }
 
@@ -1015,16 +966,7 @@ impl Fs {
     pub async fn readlink(&self, path: impl Into<PathInput>) -> FsResult<String> {
         let url = self.resolve(path)?;
         let mount = self.route(&url)?;
-        if !mount.provider.supported_ops().readlink {
-            return Err(FsError::new(
-                FsErrorCode::NotSupported,
-                Some(url),
-                format!(
-                    "the provider mounted at {} does not support readlink()",
-                    mount.prefix
-                ),
-            ));
-        }
+        mount.require_op(FsOp::Readlink, &url)?;
         Ok(mount.provider.readlink(url).await?.target)
     }
 
@@ -1106,26 +1048,8 @@ impl Fs {
         let dest_mount = self.route(&to)?;
         let retryable = dest_mount.id == source.id && source.provider.supported_ops().copy;
         if !retryable {
-            if !source.provider.supported_ops().read {
-                return Err(FsError::new(
-                    FsErrorCode::NotSupported,
-                    Some(from.clone()),
-                    format!(
-                        "the provider mounted at {} does not support read()",
-                        source.prefix
-                    ),
-                ));
-            }
-            if !dest_mount.provider.supported_ops().write {
-                return Err(FsError::new(
-                    FsErrorCode::NotSupported,
-                    Some(to.clone()),
-                    format!(
-                        "the provider mounted at {} does not support write()",
-                        dest_mount.prefix
-                    ),
-                ));
-            }
+            source.require_op(FsOp::Read, &from)?;
+            dest_mount.require_op(FsOp::Write, &to)?;
         }
 
         let write_opts = WriteOptions {
@@ -1149,16 +1073,7 @@ impl Fs {
                         .await?;
                     return Ok(WriteResult::default());
                 }
-                if !mount.provider.supported_ops().write {
-                    return Err(FsError::new(
-                        FsErrorCode::NotSupported,
-                        Some(dest.clone()),
-                        format!(
-                            "the provider mounted at {} does not support write()",
-                            mount.prefix
-                        ),
-                    ));
-                }
+                mount.require_op(FsOp::Write, &dest)?;
                 let effective_mode = match src_mode {
                     Some(m) => Some(m),
                     None => fs
@@ -1226,16 +1141,7 @@ impl Fs {
 
     async fn copy_link(&self, from: Url, to: Url, options: CopyOptions) -> FsResult<()> {
         let dest_mount = self.route(&to)?;
-        if !dest_mount.provider.supported_ops().symlink {
-            return Err(FsError::new(
-                FsErrorCode::NotSupported,
-                Some(to.clone()),
-                format!(
-                    "the provider mounted at {} does not support symlink()",
-                    dest_mount.prefix
-                ),
-            ));
-        }
+        dest_mount.require_op(FsOp::Symlink, &to)?;
         let target = self.readlink(from.clone()).await?;
         let existing = self.stat_if_exists(&to, false).await?;
         if let Some(ref s) = existing {
@@ -1274,16 +1180,7 @@ impl Fs {
     ) -> FsResult<Arc<Watcher>> {
         let url = self.resolve(path)?;
         let mount = self.route(&url)?;
-        if !mount.provider.supported_ops().watch {
-            return Err(FsError::new(
-                FsErrorCode::NotSupported,
-                Some(url),
-                format!(
-                    "the provider mounted at {} does not support watch()",
-                    mount.prefix
-                ),
-            ));
-        }
+        mount.require_op(FsOp::Watch, &url)?;
         let watcher = Arc::new(Watcher::new(url, options));
         let disposer = mount.provider.watch(Arc::clone(&watcher))?;
         watcher.set_disposer(Some(disposer));
@@ -1302,5 +1199,224 @@ impl Fs {
         Fut: Future<Output = T>,
     {
         f(self.clone()).await
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use crate::watcher::WatchDisposer;
+
+    struct MockProvider {
+        ops: SupportedOps,
+        stat_type: EntryType,
+    }
+
+    impl MockProvider {
+        fn with_ops(ops: SupportedOps) -> Arc<Self> {
+            Arc::new(Self {
+                ops,
+                stat_type: EntryType::File,
+            })
+        }
+
+        fn with_stat_type(ops: SupportedOps, stat_type: EntryType) -> Arc<Self> {
+            Arc::new(Self { ops, stat_type })
+        }
+    }
+
+    impl FsProvider for MockProvider {
+        fn supported_ops(&self) -> SupportedOps {
+            self.ops
+        }
+
+        fn stat(&self, _url: Url, _follow: bool) -> BoxFuture<'_, FsResult<Stats>> {
+            let entry_type = self.stat_type;
+            Box::pin(async move {
+                Ok(Stats {
+                    entry_type,
+                    size: 0,
+                    mtime_ms: 0,
+                    mode: None,
+                    ino: None,
+                    dev: None,
+                    version: None,
+                })
+            })
+        }
+
+        fn copy(
+            &self,
+            _src: Url,
+            _dest: Url,
+            _exclusive: bool,
+            _atomic: bool,
+        ) -> BoxFuture<'_, FsResult<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn watch(&self, _watcher: Arc<Watcher>) -> FsResult<WatchDisposer> {
+            Ok(Box::new(|| {}))
+        }
+    }
+
+    fn assert_not_supported(err: FsError, expected_url: &str, prefix: &str, op: &str) {
+        assert_eq!(err.code, FsErrorCode::NotSupported);
+        assert_eq!(err.url().map(Url::as_str), Some(expected_url));
+        assert_eq!(
+            err.message,
+            format!("the provider mounted at {prefix} does not support {op}()")
+        );
+    }
+
+    #[tokio::test]
+    async fn unsupported_returning_ops_report_exact_error() {
+        let fs = Fs::new();
+        let _guard = fs
+            .mount("mock:", MockProvider::with_ops(SupportedOps::default()))
+            .unwrap();
+
+        let err = fs.file("mock:///a").unwrap().stream(None).err().unwrap();
+        assert_not_supported(err, "mock:///a", "mock:", "read");
+
+        let err = fs
+            .file("mock:///a")
+            .unwrap()
+            .write(b"hello".to_vec(), WriteOptions::default())
+            .await
+            .unwrap_err();
+        assert_not_supported(err, "mock:///a", "mock:", "write");
+
+        let err = fs.access("mock:///a", AccessMode::Write).await.unwrap_err();
+        assert_not_supported(err, "mock:///a", "mock:", "access");
+
+        let err = fs.rename("mock:///from", "mock:///to").await.unwrap_err();
+        assert_not_supported(err, "mock:///from", "mock:", "rename");
+
+        let err = fs
+            .remove("mock:///a", RemoveOptions::default())
+            .await
+            .unwrap_err();
+        assert_not_supported(err, "mock:///a", "mock:", "remove");
+
+        let err = fs
+            .stat("mock:///a", StatOptions::default())
+            .await
+            .unwrap_err();
+        assert_not_supported(err, "mock:///a", "mock:", "stat");
+
+        let err = fs.readdir("mock:///dir").await.unwrap_err();
+        assert_not_supported(err, "mock:///dir/", "mock:", "readdir");
+
+        let err = fs
+            .mkdir("mock:///dir", MkdirOptions::default())
+            .await
+            .unwrap_err();
+        assert_not_supported(err, "mock:///dir", "mock:", "mkdir");
+
+        let err = fs.symlink("target", "mock:///link").await.unwrap_err();
+        assert_not_supported(err, "mock:///link", "mock:", "symlink");
+
+        let err = fs.readlink("mock:///link").await.unwrap_err();
+        assert_not_supported(err, "mock:///link", "mock:", "readlink");
+
+        let err = fs
+            .watch("mock:///a", WatchOptions::default())
+            .err()
+            .unwrap();
+        assert_not_supported(err, "mock:///a", "mock:", "watch");
+    }
+
+    #[tokio::test]
+    async fn copy_file_and_copy_link_capability_guards() {
+        let fs = Fs::new();
+        let src_no_read = MockProvider::with_ops(SupportedOps {
+            stat: true,
+            ..SupportedOps::default()
+        });
+        let dst_with_write = MockProvider::with_ops(SupportedOps {
+            write: true,
+            ..SupportedOps::default()
+        });
+        let _g1 = fs.mount("src1:", src_no_read).unwrap();
+        let _g2 = fs.mount("dst1:", dst_with_write).unwrap();
+
+        let err = fs
+            .copy("src1:///file", "dst1:///file", CopyOptions::default())
+            .await
+            .unwrap_err();
+        assert_not_supported(err, "src1:///file", "src1:", "read");
+
+        let src_with_read = MockProvider::with_ops(SupportedOps {
+            stat: true,
+            read: true,
+            ..SupportedOps::default()
+        });
+        let dst_no_write = MockProvider::with_ops(SupportedOps::default());
+        let _g3 = fs.mount("src2:", src_with_read).unwrap();
+        let _g4 = fs.mount("dst2:", dst_no_write).unwrap();
+
+        let err = fs
+            .copy("src2:///file", "dst2:///file", CopyOptions::default())
+            .await
+            .unwrap_err();
+        assert_not_supported(err, "dst2:///file", "dst2:", "write");
+
+        // Native same-mount copy must work without requiring ops.write or ops.read.
+        let native_copy = MockProvider::with_ops(SupportedOps {
+            stat: true,
+            copy: true,
+            ..SupportedOps::default()
+        });
+        let _g5 = fs.mount("same:", native_copy).unwrap();
+        fs.copy("same:///a", "same:///b", CopyOptions::default())
+            .await
+            .unwrap();
+
+        // copy_link guards destination symlink() and attaches `to`.
+        let src_symlink = MockProvider::with_stat_type(
+            SupportedOps {
+                stat: true,
+                ..SupportedOps::default()
+            },
+            EntryType::Symlink,
+        );
+        let dst_no_symlink = MockProvider::with_ops(SupportedOps::default());
+        let _g6 = fs.mount("lsrc:", src_symlink).unwrap();
+        let _g7 = fs.mount("ldst:", dst_no_symlink).unwrap();
+
+        let err = fs
+            .copy("lsrc:///link", "ldst:///link", CopyOptions::default())
+            .await
+            .unwrap_err();
+        assert_not_supported(err, "ldst:///link", "ldst:", "symlink");
+    }
+
+    #[test]
+    fn reroute_watchers_emits_not_supported_error() {
+        let fs = Fs::new();
+        let watch_provider = MockProvider::with_ops(SupportedOps {
+            watch: true,
+            ..SupportedOps::default()
+        });
+        let first_guard = fs.mount("mock:", watch_provider).unwrap();
+
+        let watcher = fs
+            .watch("mock:///watched", WatchOptions::default())
+            .unwrap();
+        let errors = Arc::new(Mutex::new(Vec::new()));
+        let errors_clone = Arc::clone(&errors);
+        let _unsub = watcher.on_error(move |err| {
+            errors_clone.lock().unwrap().push(err);
+        });
+
+        first_guard.unmount();
+
+        let no_watch_provider = MockProvider::with_ops(SupportedOps::default());
+        let _second_guard = fs.mount("mock:", no_watch_provider).unwrap();
+
+        let captured = errors.lock().unwrap();
+        assert_eq!(captured.len(), 1);
+        assert_not_supported(captured[0].clone(), "mock:///watched", "mock:", "watch");
     }
 }
