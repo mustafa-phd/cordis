@@ -19,22 +19,26 @@ export interface PackageManagerWasm {
   package_manager_version(): string
   compare_versions_wasm(a: string, b: string): number
   is_in_range_wasm(version: string, min: string, max: string): boolean
+  normalize_changes_bytes(bytes: Uint8Array): Uint8Array
   normalize_changes_wasm(entries: [string, string | null][]): [string, string | null][]
-  apply_changes_wasm(
-    manifest: Record<string, unknown>,
-    changes: [string, string | null][],
-  ): Record<string, unknown>
+  apply_changes_bytes(bytes: Uint8Array): Uint8Array
+  apply_changes_wasm(manifest: unknown, changes: [string, string | null][]): unknown
+  stringify_manifest_bytes(bytes: Uint8Array): Uint8Array
   stringify_manifest_wasm(manifest: unknown, original: string): string
   ref_to_relative_wasm(reference: string, alias: string): string
+  parse_dep_path_bytes(bytes: Uint8Array): Uint8Array
   parse_dep_path_wasm(depPath: string): ParsedDepPath | undefined
   dep_path_to_filename_wasm(version: string, depPath: string, maxLength: number): string
   may_be_file_directory_wasm(directory: string, maxLength: number): boolean
+  split_name_bytes(bytes: Uint8Array): Uint8Array
   split_name_wasm(spec: string): [string, string]
   name_of_wasm(location: string): string
+  diff_state_bytes(bytes: Uint8Array): Uint8Array
   diff_state_wasm(request: {
     before: [string, PackageState][]
     after: [string, PackageState][]
   }): RawStateDiff
+  parse_lock_versions_bytes(bytes: Uint8Array): Uint8Array
   parse_lock_versions_wasm(text: string): Record<string, string>
 }
 
@@ -60,4 +64,436 @@ export function isPackageManagerWasmLoaded(): boolean {
 /** Returns the cached `cordis-package-manager` WASM module, throwing if not built. */
 export function requirePackageManagerWasm(): PackageManagerWasm {
   return packageManagerLoader.require()
+}
+
+const textEncoder = new TextEncoder()
+const textDecoder = new TextDecoder()
+
+class PostcardWriter {
+  private buf: Uint8Array
+  private view: DataView
+  private pos = 0
+
+  constructor(initialCapacity = 256) {
+    this.buf = new Uint8Array(initialCapacity)
+    this.view = new DataView(this.buf.buffer)
+  }
+
+  private ensure(extra: number) {
+    const needed = this.pos + extra
+    if (needed <= this.buf.length) return
+    let nextCap = this.buf.length * 2
+    while (nextCap < needed) nextCap *= 2
+    const next = new Uint8Array(nextCap)
+    next.set(this.buf.subarray(0, this.pos))
+    this.buf = next
+    this.view = new DataView(this.buf.buffer)
+  }
+
+  writeByte(b: number) {
+    this.ensure(1)
+    this.buf[this.pos++] = b
+  }
+
+  writeBool(value: boolean) {
+    this.ensure(1)
+    this.buf[this.pos++] = value ? 1 : 0
+  }
+
+  writeU32(value: number) {
+    if (value < 0x80) {
+      this.ensure(1)
+      this.buf[this.pos++] = value
+      return
+    }
+    this.ensure(5)
+    let v = value >>> 0
+    while (v >= 0x80) {
+      this.buf[this.pos++] = (v & 0x7f) | 0x80
+      v >>>= 7
+    }
+    this.buf[this.pos++] = v
+  }
+
+  writeI64(value: number) {
+    if (value >= -64 && value <= 63) {
+      this.ensure(1)
+      this.buf[this.pos++] = value >= 0 ? value << 1 : (-value << 1) - 1
+      return
+    }
+    this.ensure(10)
+    const b = BigInt(value)
+    let z = b >= 0n ? b << 1n : (-b << 1n) - 1n
+    while (z >= 0x80n) {
+      this.buf[this.pos++] = Number(z & 0x7fn) | 0x80
+      z >>= 7n
+    }
+    this.buf[this.pos++] = Number(z)
+  }
+
+  writeF64(value: number) {
+    this.ensure(8)
+    this.view.setFloat64(this.pos, value, true)
+    this.pos += 8
+  }
+
+  writeString(value: string) {
+    const len = value.length
+    if (len === 0) {
+      this.writeByte(0)
+      return
+    }
+    let ascii = true
+    for (let i = 0; i < len; i++) {
+      if (value.charCodeAt(i) >= 0x80) {
+        ascii = false
+        break
+      }
+    }
+    if (ascii) {
+      this.writeU32(len)
+      this.ensure(len)
+      const buf = this.buf
+      let pos = this.pos
+      for (let i = 0; i < len; i++) {
+        buf[pos++] = value.charCodeAt(i)
+      }
+      this.pos = pos
+      return
+    }
+    const bytes = textEncoder.encode(value)
+    this.writeU32(bytes.length)
+    this.ensure(bytes.length)
+    this.buf.set(bytes, this.pos)
+    this.pos += bytes.length
+  }
+
+  writeOption<T>(value: T | null | undefined, writeInner: (inner: T) => void) {
+    if (value === null || value === undefined) {
+      this.writeByte(0)
+    } else {
+      this.writeByte(1)
+      writeInner(value)
+    }
+  }
+
+  finish(): Uint8Array {
+    return this.buf.subarray(0, this.pos)
+  }
+}
+
+class PostcardReader {
+  private readonly buf: Uint8Array
+  private view?: DataView
+  private pos = 0
+
+  constructor(bytes: Uint8Array) {
+    this.buf = bytes
+  }
+
+  readByte(): number {
+    if (this.pos >= this.buf.length) {
+      throw new RangeError('Unexpected end of postcard buffer')
+    }
+    return this.buf[this.pos++]
+  }
+
+  readBool(): boolean {
+    const b = this.readByte()
+    if (b === 0) return false
+    if (b === 1) return true
+    throw new RangeError(`Invalid postcard bool byte: ${b}`)
+  }
+
+  readU32(): number {
+    const first = this.readByte()
+    if (first < 0x80) return first
+    let result = first & 0x7f
+    let shift = 7
+    while (true) {
+      const b = this.readByte()
+      result |= (b & 0x7f) << shift
+      if (b < 0x80) return result >>> 0
+      shift += 7
+      if (shift > 35) throw new RangeError('Postcard u32 varint overflow')
+    }
+  }
+
+  readI64(): number {
+    const first = this.readByte()
+    if (first < 0x80) {
+      return (first & 1) === 0 ? first >>> 1 : -((first >>> 1) + 1)
+    }
+    let z = BigInt(first & 0x7f)
+    let shift = 7n
+    while (true) {
+      const b = this.readByte()
+      z |= BigInt(b & 0x7f) << shift
+      if (b < 0x80) break
+      shift += 7n
+      if (shift > 70n) throw new RangeError('Postcard i64 varint overflow')
+    }
+    const decoded = (z & 1n) === 0n ? z >> 1n : -((z >> 1n) + 1n)
+    return Number(decoded)
+  }
+
+  readF64(): number {
+    if (this.pos + 8 > this.buf.length) {
+      throw new RangeError('Unexpected end of postcard buffer reading f64')
+    }
+    this.view ??= new DataView(this.buf.buffer, this.buf.byteOffset, this.buf.byteLength)
+    const val = this.view.getFloat64(this.pos, true)
+    this.pos += 8
+    return val
+  }
+
+  readString(): string {
+    const len = this.readU32()
+    if (len === 0) return ''
+    if (this.pos + len > this.buf.length) {
+      throw new RangeError('Unexpected end of postcard buffer reading string')
+    }
+    const start = this.pos
+    this.pos += len
+    return textDecoder.decode(this.buf.subarray(start, this.pos))
+  }
+
+  readOption<T>(readInner: () => T): T | undefined {
+    const tag = this.readByte()
+    if (tag === 0) return undefined
+    if (tag === 1) return readInner()
+    throw new RangeError(`Invalid postcard Option tag: ${tag}`)
+  }
+}
+
+function writeManifestValue(writer: PostcardWriter, value: unknown): void {
+  if (value === null || value === undefined) {
+    writer.writeByte(0) // ManifestValue::Null
+    return
+  }
+  const type = typeof value
+  if (type === 'boolean') {
+    writer.writeByte(1) // ManifestValue::Bool
+    writer.writeBool(value as boolean)
+    return
+  }
+  if (type === 'number') {
+    const n = value as number
+    if (Number.isInteger(n) && Number.isSafeInteger(n)) {
+      writer.writeByte(2) // ManifestValue::Int
+      writer.writeI64(n)
+    } else {
+      writer.writeByte(3) // ManifestValue::Float
+      writer.writeF64(n)
+    }
+    return
+  }
+  if (type === 'string') {
+    writer.writeByte(4) // ManifestValue::String
+    writer.writeString(value as string)
+    return
+  }
+  if (Array.isArray(value)) {
+    writer.writeByte(5) // ManifestValue::Array
+    writer.writeU32(value.length)
+    for (let i = 0; i < value.length; i++) {
+      writeManifestValue(writer, value[i])
+    }
+    return
+  }
+  if (type === 'object') {
+    writer.writeByte(6) // ManifestValue::Object
+    const obj = value as Record<string, unknown>
+    const keys = Object.keys(obj)
+    let count = 0
+    for (let i = 0; i < keys.length; i++) {
+      if (obj[keys[i]] !== undefined) count++
+    }
+    writer.writeU32(count)
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i]
+      const v = obj[k]
+      if (v !== undefined) {
+        writer.writeString(k)
+        writeManifestValue(writer, v)
+      }
+    }
+    return
+  }
+  writer.writeByte(0)
+}
+
+function readManifestValue(reader: PostcardReader): any {
+  const tag = reader.readU32()
+  switch (tag) {
+    case 0:
+      return null
+    case 1:
+      return reader.readBool()
+    case 2:
+      return reader.readI64()
+    case 3:
+      return reader.readF64()
+    case 4:
+      return reader.readString()
+    case 5: {
+      const len = reader.readU32()
+      const arr = new Array(len)
+      for (let i = 0; i < len; i++) {
+        arr[i] = readManifestValue(reader)
+      }
+      return arr
+    }
+    case 6: {
+      const len = reader.readU32()
+      const obj: Record<string, any> = {}
+      for (let i = 0; i < len; i++) {
+        const key = reader.readString()
+        obj[key] = readManifestValue(reader)
+      }
+      return obj
+    }
+    default:
+      throw new RangeError(`Unknown ManifestValue variant tag: ${tag}`)
+  }
+}
+
+function writeChangeEntries(writer: PostcardWriter, entries: readonly [string, string | null][]) {
+  writer.writeU32(entries.length)
+  for (let i = 0; i < entries.length; i++) {
+    const [name, spec] = entries[i]
+    writer.writeString(name)
+    writer.writeOption(spec, (s) => writer.writeString(s))
+  }
+}
+
+function writePackageState(writer: PostcardWriter, pkg: PackageState) {
+  writer.writeString(pkg.name)
+  writer.writeOption(pkg.version, (v) => writer.writeString(v))
+  writer.writeString(pkg.resolution)
+  writer.writeBool(pkg.local)
+  writer.writeString(pkg.realpath)
+}
+
+function readPackageState(reader: PostcardReader): PackageState {
+  const name = reader.readString()
+  const version = reader.readOption(() => reader.readString())
+  const resolution = reader.readString()
+  const local = reader.readBool()
+  const realpath = reader.readString()
+  return version === undefined
+    ? { name, resolution, local, realpath }
+    : { name, version, resolution, local, realpath }
+}
+
+function readPackageChanges(reader: PostcardReader): RawPackageChange[] {
+  const len = reader.readU32()
+  const out: RawPackageChange[] = new Array(len)
+  for (let i = 0; i < len; i++) {
+    const location = reader.readString()
+    const name = reader.readString()
+    const before = reader.readOption(() => readPackageState(reader))
+    const after = reader.readOption(() => readPackageState(reader))
+    const change: RawPackageChange = { location, name }
+    if (before !== undefined) change.before = before
+    if (after !== undefined) change.after = after
+    out[i] = change
+  }
+  return out
+}
+
+export function normalizeChangesViaWasm(
+  entries: readonly [string, string | null][],
+): [string, string | null][] {
+  const wasm = requirePackageManagerWasm()
+  const writer = new PostcardWriter()
+  writeChangeEntries(writer, entries)
+  const reader = new PostcardReader(wasm.normalize_changes_bytes(writer.finish()))
+  const len = reader.readU32()
+  const out: [string, string | null][] = new Array(len)
+  for (let i = 0; i < len; i++) {
+    const name = reader.readString()
+    const spec = reader.readOption(() => reader.readString()) ?? null
+    out[i] = [name, spec]
+  }
+  return out
+}
+
+export function applyChangesViaWasm(
+  manifest: Record<string, unknown>,
+  changes: readonly [string, string | null][],
+): Record<string, unknown> {
+  const wasm = requirePackageManagerWasm()
+  const writer = new PostcardWriter()
+  writeManifestValue(writer, manifest)
+  writeChangeEntries(writer, changes)
+  const reader = new PostcardReader(wasm.apply_changes_bytes(writer.finish()))
+  return readManifestValue(reader)
+}
+
+export function stringifyManifestViaWasm(manifest: unknown, original: string): string {
+  const wasm = requirePackageManagerWasm()
+  const writer = new PostcardWriter()
+  writeManifestValue(writer, manifest)
+  writer.writeString(original)
+  const reader = new PostcardReader(wasm.stringify_manifest_bytes(writer.finish()))
+  return reader.readString()
+}
+
+export function parseDepPathViaWasm(depPath: string): ParsedDepPath | undefined {
+  const wasm = requirePackageManagerWasm()
+  const writer = new PostcardWriter()
+  writer.writeString(depPath)
+  const reader = new PostcardReader(wasm.parse_dep_path_bytes(writer.finish()))
+  return reader.readOption(() => {
+    const name = reader.readString()
+    const version = reader.readOption(() => reader.readString())
+    const local = reader.readBool()
+    return version === undefined ? { name, local } : { name, version, local }
+  })
+}
+
+export function splitNameViaWasm(spec: string): [string, string] {
+  const wasm = requirePackageManagerWasm()
+  const writer = new PostcardWriter()
+  writer.writeString(spec)
+  const reader = new PostcardReader(wasm.split_name_bytes(writer.finish()))
+  return [reader.readString(), reader.readString()]
+}
+
+export function diffStateViaWasm(
+  before: readonly [string, PackageState][],
+  after: readonly [string, PackageState][],
+): RawStateDiff {
+  const wasm = requirePackageManagerWasm()
+  const writer = new PostcardWriter()
+  writer.writeU32(before.length)
+  for (let i = 0; i < before.length; i++) {
+    writer.writeString(before[i][0])
+    writePackageState(writer, before[i][1])
+  }
+  writer.writeU32(after.length)
+  for (let i = 0; i < after.length; i++) {
+    writer.writeString(after[i][0])
+    writePackageState(writer, after[i][1])
+  }
+  const reader = new PostcardReader(wasm.diff_state_bytes(writer.finish()))
+  return {
+    added: readPackageChanges(reader),
+    removed: readPackageChanges(reader),
+    updated: readPackageChanges(reader),
+  }
+}
+
+export function parseLockVersionsViaWasm(text: string): Map<string, string> {
+  const wasm = requirePackageManagerWasm()
+  const writer = new PostcardWriter()
+  writer.writeString(text)
+  const reader = new PostcardReader(wasm.parse_lock_versions_bytes(writer.finish()))
+  const len = reader.readU32()
+  const map = new Map<string, string>()
+  for (let i = 0; i < len; i++) {
+    map.set(reader.readString(), reader.readString())
+  }
+  return map
 }

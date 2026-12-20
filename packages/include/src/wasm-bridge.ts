@@ -421,6 +421,112 @@ export function seekExprViaWasm(
   return reader.readOption(() => reader.readU32())
 }
 
+export type WasmYamlNode =
+  | {
+      kind: 'scalar'
+      value: any
+      rawText: string
+      style: number
+      anchor?: string
+      range: [number, number]
+    }
+  | {
+      kind: 'seq'
+      items: WasmYamlNode[]
+      raw: boolean
+      anchor?: string
+      range: [number, number]
+    }
+  | {
+      kind: 'map'
+      entries: [WasmYamlNode, WasmYamlNode][]
+      raw: boolean
+      anchor?: string
+      range: [number, number]
+    }
+  | {
+      kind: 'alias'
+      name: string
+      range: [number, number]
+    }
+
+export interface WasmYamlError {
+  message: string
+  range: [number, number]
+}
+
+export interface WasmParsedDocument {
+  root?: WasmYamlNode
+  value: any
+  lineStarts: number[]
+  errors: WasmYamlError[]
+}
+
+function readYamlNode(reader: PostcardReader, codec: PostcardConfigCodec): WasmYamlNode {
+  const tag = reader.readU32()
+  if (tag === 0) {
+    const value = codec.readValue(reader)
+    const rawText = reader.readString()
+    const style = reader.readU32()
+    const anchor = reader.readOption(() => reader.readString())
+    const range: [number, number] = [reader.readU32(), reader.readU32()]
+    return { kind: 'scalar', value, rawText, style, anchor, range }
+  }
+  if (tag === 1) {
+    const len = reader.readU32()
+    const items: WasmYamlNode[] = new Array(len)
+    for (let i = 0; i < len; i++) {
+      items[i] = readYamlNode(reader, codec)
+    }
+    const raw = reader.readBool()
+    const anchor = reader.readOption(() => reader.readString())
+    const range: [number, number] = [reader.readU32(), reader.readU32()]
+    return { kind: 'seq', items, raw, anchor, range }
+  }
+  if (tag === 2) {
+    const len = reader.readU32()
+    const entries: [WasmYamlNode, WasmYamlNode][] = new Array(len)
+    for (let i = 0; i < len; i++) {
+      entries[i] = [readYamlNode(reader, codec), readYamlNode(reader, codec)]
+    }
+    const raw = reader.readBool()
+    const anchor = reader.readOption(() => reader.readString())
+    const range: [number, number] = [reader.readU32(), reader.readU32()]
+    return { kind: 'map', entries, raw, anchor, range }
+  }
+  if (tag === 3) {
+    const name = reader.readString()
+    const range: [number, number] = [reader.readU32(), reader.readU32()]
+    return { kind: 'alias', name, range }
+  }
+  throw new RangeError(`Unknown YamlNode variant tag: ${tag}`)
+}
+
+export function parseYamlViaWasm(content: string): WasmParsedDocument {
+  const wasm = requireConfigCoreWasm()
+  const codec = new PostcardConfigCodec()
+  const writer = new PostcardWriter()
+  writer.writeString(content)
+
+  const reader = new PostcardReader(wasm.parse_yaml_bytes(writer.finish()))
+  const root = reader.readOption(() => readYamlNode(reader, codec))
+  const value = codec.readValue(reader)
+  const lineStartsLen = reader.readU32()
+  const lineStarts: number[] = new Array(lineStartsLen)
+  for (let i = 0; i < lineStartsLen; i++) {
+    lineStarts[i] = reader.readU32()
+  }
+  const errorsLen = reader.readU32()
+  const errors: WasmYamlError[] = new Array(errorsLen)
+  for (let i = 0; i < errorsLen; i++) {
+    errors[i] = {
+      message: reader.readString(),
+      range: [reader.readU32(), reader.readU32()],
+    }
+  }
+  return { root, value, lineStarts, errors }
+}
+
 export function dumpYamlViaWasm(data: unknown): string {
   const wasm = requireConfigCoreWasm()
   const codec = new PostcardConfigCodec()

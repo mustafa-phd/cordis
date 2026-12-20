@@ -5,7 +5,6 @@ import { deepEqual, Dict, omit } from 'cosmokit'
 import { extname } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
-import { LineCounter, YAMLError } from 'yaml'
 import {
   isJsExpr,
   isRawValue,
@@ -31,7 +30,16 @@ import {
 } from './journal.ts'
 import { applyPatches, embeddedList, PatchIndex, PatchOptions, routeJournal } from './patch.ts'
 import { createParsedYamlHandle, disposeParsedYamlHandle, reconcileViaWasm } from './wasm-bridge.ts'
-import { dumpYaml, parseSyntax, seek, seekExpr, Syntax, unresolvedAliases } from './yaml.ts'
+import {
+  dumpYaml,
+  LineCounter,
+  parseSyntax,
+  seek,
+  seekExpr,
+  Syntax,
+  unresolvedAliases,
+  YamlDiagnostic,
+} from './yaml.ts'
 
 export type { PatchOptions } from './patch.ts'
 
@@ -1136,7 +1144,7 @@ export class Include implements SpecHost {
       syntax = parseSyntax(content)
       const { document, lines } = syntax
       // unknown tags are only warnings to the parser, but leave the data incomplete
-      const errors: YAMLError[] = [
+      const errors: YamlDiagnostic[] = [
         ...document.errors,
         ...document.warnings,
         ...unresolvedAliases(document),

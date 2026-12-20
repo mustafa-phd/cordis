@@ -1,103 +1,109 @@
-import {
-  Alias,
-  CollectionTag,
-  Document,
-  isAlias,
-  isMap,
-  isNode,
-  isScalar,
-  isSeq,
-  LineCounter,
-  parseDocument,
-  Range,
-  Scalar,
-  ScalarTag,
-  Schema,
-  SchemaOptions,
-  visit,
-  YAMLMap,
-  YAMLParseError,
-  YAMLSeq,
-} from 'yaml'
-import { stringifyString } from 'yaml/util'
-import { isJsExpr, isRawValue, ParsedYamlHandle } from '@cordisjs/spec'
+import { ParsedYamlHandle } from '@cordisjs/spec'
 import {
   dumpYamlViaWasm,
+  parseYamlViaWasm,
   seekExprViaWasm,
   seekExprWithHandle,
+  seekViaWasm,
   seekWithHandle,
+  WasmParsedDocument,
+  WasmYamlNode,
 } from './wasm-bridge.ts'
 
-const RAW = 'tag:yaml.org,2002:raw'
+export type Range = [number, number, number]
 
-const JsExpr: ScalarTag = {
-  tag: 'tag:yaml.org,2002:js',
-  identify: isJsExpr,
-  resolve: (source) => ({ __jsExpr: source }),
-  // quoted like any other string
-  stringify: (item, ctx, onComment, onChompKeep) => {
-    const scalar = new Scalar((item.value as any).__jsExpr)
-    return stringifyString(Object.assign(scalar, { type: item.type }), ctx, onComment, onChompKeep)
-  },
+export interface YamlDiagnostic {
+  message: string
+  pos: [number, number]
 }
 
-// an alias of an anchored node resolves to what `onCreate` receives, so it receives the wrapper
-function createRawCollectionTag(
-  collection: CollectionTag['collection'],
-  Base: typeof YAMLSeq | typeof YAMLMap,
-  identify: (value: unknown) => boolean,
-): CollectionTag {
-  class RawCollection extends (Base as typeof YAMLSeq) {
-    toJSON(_?: unknown, ctx?: any): any {
-      const result: any = {}
-      ctx?.onCreate?.(result)
-      result.__rawValue = super.toJSON(_, ctx)
-      return result
+export class LineCounter {
+  readonly lineStarts: readonly number[]
+
+  constructor(lineStarts: readonly number[]) {
+    this.lineStarts = lineStarts
+  }
+
+  linePos(offset: number): { line: number; col: number } {
+    const starts = this.lineStarts
+    if (starts.length === 0) return { line: 1, col: offset + 1 }
+    let lo = 0
+    let hi = starts.length - 1
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1
+      if (starts[mid] <= offset) {
+        lo = mid + 1
+      } else {
+        hi = mid - 1
+      }
     }
-  }
-
-  return {
-    tag: RAW,
-    collection,
-    default: false,
-    nodeClass: RawCollection,
-    identify,
-    createNode: (schema: Schema, value: any, ctx: any) => {
-      const node = Base.from(schema, value.__rawValue, ctx)
-      return Object.assign(new RawCollection(schema), node, { tag: RAW })
-    },
-    resolve: (node: any) => Object.assign(new RawCollection(), node),
+    const idx = Math.max(0, hi)
+    return { line: idx + 1, col: offset - starts[idx] + 1 }
   }
 }
 
-const RawSeqTag = createRawCollectionTag(
-  'seq',
-  YAMLSeq,
-  (value) => isRawValue(value) && Array.isArray(value.__rawValue),
-)
-
-const RawMapTag = createRawCollectionTag(
-  'map',
-  YAMLMap,
-  (value) =>
-    isRawValue(value) &&
-    !!value.__rawValue &&
-    typeof value.__rawValue === 'object' &&
-    !Array.isArray(value.__rawValue),
-)
-
-const RawScalarTag: ScalarTag = {
-  tag: RAW,
-  identify: (value) =>
-    isRawValue(value) && (value.__rawValue === null || typeof value.__rawValue !== 'object'),
-  resolve: (source) => ({ __rawValue: source }),
-  // the tags share a name, so a node carries the unwrapped value and is stringified by its type
-  createNode: (_, value: any) => Object.assign(new Scalar(value.__rawValue), { tag: RAW }),
+function keyString(node: WasmYamlNode): string {
+  if (node.kind === 'scalar') {
+    const v = node.value
+    if (v === null || v === undefined) return 'null'
+    if (typeof v === 'object') return node.rawText
+    return String(v)
+  }
+  return ''
 }
 
-export const yamlOptions: SchemaOptions = {
-  schema: 'core',
-  customTags: [JsExpr, RawSeqTag, RawMapTag, RawScalarTag],
+function materializeNode(node: WasmYamlNode, anchors: Map<string, any>): any {
+  switch (node.kind) {
+    case 'scalar': {
+      const val = node.value
+      if (node.anchor) anchors.set(node.anchor, val)
+      return val
+    }
+    case 'seq': {
+      if (node.raw) {
+        const wrapper: { __rawValue: any } = { __rawValue: undefined }
+        if (node.anchor) anchors.set(node.anchor, wrapper)
+        wrapper.__rawValue = node.items.map((item) => materializeNode(item, anchors))
+        return wrapper
+      }
+      const arr: any[] = []
+      if (node.anchor) anchors.set(node.anchor, arr)
+      for (let i = 0; i < node.items.length; i++) {
+        arr.push(materializeNode(node.items[i], anchors))
+      }
+      return arr
+    }
+    case 'map': {
+      if (node.raw) {
+        const wrapper: { __rawValue: any } = { __rawValue: undefined }
+        if (node.anchor) anchors.set(node.anchor, wrapper)
+        const obj: Record<string, any> = {}
+        for (let i = 0; i < node.entries.length; i++) {
+          const [kNode, vNode] = node.entries[i]
+          obj[keyString(kNode)] = materializeNode(vNode, anchors)
+        }
+        wrapper.__rawValue = obj
+        return wrapper
+      }
+      const obj: Record<string, any> = {}
+      if (node.anchor) anchors.set(node.anchor, obj)
+      for (let i = 0; i < node.entries.length; i++) {
+        const [kNode, vNode] = node.entries[i]
+        obj[keyString(kNode)] = materializeNode(vNode, anchors)
+      }
+      return obj
+    }
+    case 'alias':
+      return anchors.get(node.name)
+  }
+}
+
+export interface SyntaxDocument {
+  readonly content: string
+  readonly contents?: { range: Range }
+  readonly errors: YamlDiagnostic[]
+  readonly warnings: YamlDiagnostic[]
+  toJS(): any
 }
 
 export function dumpYaml(data: unknown) {
@@ -106,112 +112,72 @@ export function dumpYaml(data: unknown) {
 
 /** JSON is parsed as YAML too, for node ranges and line positions. */
 export interface Syntax {
-  document: Document
+  document: SyntaxDocument
   lines: LineCounter
 }
 
-export function parseSyntax(content: string): Syntax {
-  const lines = new LineCounter()
-  const document = parseDocument(content, {
-    ...yamlOptions,
-    prettyErrors: false,
-    lineCounter: lines,
-  })
-  return { document, lines }
-}
-
-/**
- * The parser accepts an alias without a preceding anchor, which only fails in
- * `toJS()` with an unlocated `ReferenceError`. Nodes are visited in document
- * order, so an anchor is known exactly when it precedes the alias.
- */
-export function unresolvedAliases(document: Document) {
-  const anchors = new Set<string>()
-  const unresolved: Alias[] = []
-  visit(document, (_, node) => {
-    if (isAlias(node)) {
-      if (!anchors.has(node.source)) unresolved.push(node)
-    } else if (isNode(node) && node.anchor) {
-      anchors.add(node.anchor)
-    }
-  })
-  // every anchor is known once the scan ends
-  return unresolved.map((node) => {
-    const [start, end] = node.range!
-    const message = anchors.has(node.source)
-      ? `Alias *${node.source} must follow its anchor`
-      : `Unresolved alias: *${node.source}`
-    return new YAMLParseError([start, end], 'BAD_ALIAS', message)
-  })
-}
-
-function keyOf(pair: { key: unknown }) {
-  return String(isScalar(pair.key) ? pair.key.value : pair.key)
-}
-
-/**
- * Walk `path` from the root of `document`. A mapping that holds only
- * `__rawValue` (a `RawValue` written in JSON) is entered transparently, so
- * that a path addresses the same value in YAML and JSON.
- */
-function walk(document: Document, path: PropertyKey[]) {
-  let node: unknown = document.contents
-  let anchor = isNode(node) ? node.range : undefined
-  let complete = true
-  for (const key of path) {
-    if (isAlias(node)) node = node.resolve(document)
-    if (
-      isMap(node) &&
-      String(key) !== '__rawValue' &&
-      node.items.length === 1 &&
-      keyOf(node.items[0]) === '__rawValue'
-    ) {
-      node = node.items[0].value
-      if (isAlias(node)) node = node.resolve(document)
-    }
-    if (isMap(node)) {
-      const pair = node.items.find((pair) => keyOf(pair) === String(key))
-      if (!pair) {
-        complete = false
-        break
+function buildDocument(content: string, parsed: WasmParsedDocument): SyntaxDocument {
+  const contents = parsed.root
+    ? { range: [parsed.root.range[0], parsed.root.range[1], parsed.root.range[1]] as Range }
+    : undefined
+  const errors: YamlDiagnostic[] = parsed.errors.map((err) => {
+    let pos = err.range
+    const prefix = 'Unresolved tag: '
+    if (err.message.startsWith(prefix)) {
+      const tag = err.message.slice(prefix.length)
+      if (tag.length > 0) {
+        const tagStart = content.lastIndexOf(tag, err.range[0])
+        if (tagStart >= 0) {
+          pos = [tagStart, tagStart + tag.length]
+        }
       }
-      node = pair.value
-      if (isNode(pair.key)) anchor = pair.key.range
-    } else if (isSeq(node)) {
-      const item = node.items[key as number]
-      if (!isNode(item)) {
-        complete = false
-        break
-      }
-      node = item
-      anchor = item.range
-    } else {
-      complete = false
-      break
     }
+    return {
+      message: err.message,
+      pos,
+    }
+  })
+  return {
+    content,
+    contents,
+    errors,
+    warnings: [],
+    toJS() {
+      if (!parsed.root) return parsed.value
+      return materializeNode(parsed.root, new Map())
+    },
   }
-  // a value written through an alias is located at its anchor
-  if (isAlias(node)) node = node.resolve(document)
-  if (isScalar(node)) anchor = node.range
-  return { node, anchor, complete }
+}
+
+export function parseSyntax(content: string): Syntax {
+  const parsed = parseYamlViaWasm(content)
+  return {
+    document: buildDocument(content, parsed),
+    lines: new LineCounter(parsed.lineStarts),
+  }
+}
+
+/**
+ * Rust `parse_yaml_bytes` already validates unresolved and forward aliases and
+ * reports them in `document.errors`.
+ */
+export function unresolvedAliases(_document: SyntaxDocument): YamlDiagnostic[] {
+  return []
 }
 
 export function seek(
-  document: Document,
+  document: SyntaxDocument,
   path: PropertyKey[],
   handle?: ParsedYamlHandle,
 ): Range | null | undefined {
-  if (handle) {
-    const range = seekWithHandle(handle, path)
-    return range ? [range[0], range[1], range[1]] : undefined
-  }
-  return walk(document, path).anchor
+  const range = handle ? seekWithHandle(handle, path) : seekViaWasm(document.content, path)
+  return range ? [range[0], range[1], range[1]] : undefined
 }
 
 /** The position of the `offset`-th character of the expression `expr` written at `path`. */
 export function seekExpr(
   content: string,
-  document: Document,
+  _document: SyntaxDocument,
   path: PropertyKey[],
   expr: string,
   offset: number,

@@ -1,4 +1,4 @@
-import { requirePackageManagerWasm } from '../wasm.ts'
+import { parseDepPathViaWasm, requirePackageManagerWasm } from '../wasm.ts'
 
 /**
  * The rules of pnpm for dependency paths, i.e. the keys of `snapshots` and
@@ -20,7 +20,7 @@ export interface ParsedDepPath {
 }
 
 export function parseDepPath(depPath: string): ParsedDepPath | undefined {
-  return requirePackageManagerWasm().parse_dep_path_wasm(depPath)
+  return parseDepPathViaWasm(depPath)
 }
 
 /**

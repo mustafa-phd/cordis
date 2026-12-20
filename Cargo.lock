@@ -364,6 +364,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "cordis-group"
+version = "0.1.0"
+dependencies = [
+ "cordis-config-core",
+ "cordis-core",
+ "futures-util",
+ "serde",
+ "tokio",
+]
+
+[[package]]
+name = "cordis-include"
+version = "0.1.0"
+dependencies = [
+ "cordis-config-core",
+ "cordis-core",
+ "cordis-fs",
+ "cordis-fs-memory",
+ "cordis-group",
+ "futures-util",
+ "serde",
+ "serde_json",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "cordis-logger"
 version = "0.1.0"
 dependencies = [
@@ -376,6 +403,7 @@ dependencies = [
 name = "cordis-package-manager"
 version = "0.1.0"
 dependencies = [
+ "postcard",
  "serde",
  "serde-wasm-bindgen",
  "serde_json",
