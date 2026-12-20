@@ -15,6 +15,12 @@ pub const DEFAULT_CLOSE_TIMEOUT_MS: u64 = 10_000;
 /// Default minimum response body size in bytes before dynamic compression is applied.
 pub const DEFAULT_COMPRESSION_THRESHOLD: usize = 1024;
 
+/// Default HTTP header used to read and propagate request IDs.
+pub const DEFAULT_REQUEST_ID_HEADER: &str = "x-request-id";
+
+/// Default maximum incoming WebSocket message payload size in bytes (1 MiB).
+pub const DEFAULT_WS_MAX_PAYLOAD: usize = 1_048_576;
+
 /// Supported HTTP `Content-Encoding` algorithms for dynamic response compression.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CompressionEncoding {
@@ -223,6 +229,18 @@ pub struct ServerConfig {
     pub workers: Option<usize>,
     /// Dynamic HTTP response compression configuration.
     pub compression: CompressionConfig,
+    /// HTTP header name used to read and propagate request IDs.
+    /// Defaults to `Some("x-request-id")`. Set to `None` to disable header propagation.
+    pub request_id_header: Option<String>,
+    /// Maximum incoming WebSocket message payload size in bytes across single and continuation frames.
+    /// Defaults to `1_048_576` (1 MiB). `0` disables the limit.
+    pub max_payload: usize,
+    /// Optional server-side WebSocket heartbeat ping interval in milliseconds.
+    /// `None` or `Some(0)` disables server heartbeat pings.
+    pub heartbeat_interval_ms: Option<u64>,
+    /// Optional maximum time in milliseconds to wait for a WebSocket pong before terminating the peer.
+    /// When `None` and `heartbeat_interval_ms` is active, defaults to `heartbeat_interval_ms`.
+    pub heartbeat_timeout_ms: Option<u64>,
 }
 
 impl Default for ServerConfig {
@@ -238,7 +256,50 @@ impl Default for ServerConfig {
             close_timeout_ms: Some(DEFAULT_CLOSE_TIMEOUT_MS),
             workers: None,
             compression: CompressionConfig::default(),
+            request_id_header: Some(DEFAULT_REQUEST_ID_HEADER.to_owned()),
+            max_payload: DEFAULT_WS_MAX_PAYLOAD,
+            heartbeat_interval_ms: None,
+            heartbeat_timeout_ms: None,
         }
+    }
+}
+
+/// Options passed when accepting a WebSocket upgrade handshake.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WsAcceptOptions {
+    /// Optional subprotocol to negotiate via `Sec-WebSocket-Protocol`.
+    pub protocol: Option<String>,
+    /// Optional extra HTTP response headers to include on the `101 Switching Protocols` response.
+    /// CR/LF characters are stripped and hop-by-hop or reserved WebSocket handshake headers are blocked.
+    pub headers: Vec<(String, String)>,
+}
+
+impl WsAcceptOptions {
+    /// Creates empty [`WsAcceptOptions`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the `Sec-WebSocket-Protocol` subprotocol to negotiate.
+    pub fn with_protocol(mut self, protocol: impl Into<String>) -> Self {
+        self.protocol = Some(protocol.into());
+        self
+    }
+
+    /// Appends a custom handshake response header (sanitized during upgrade).
+    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.headers.push((name.into(), value.into()));
+        self
+    }
+
+    /// Serializes these WebSocket accept options to binary `postcard` format.
+    pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
+        postcard::to_allocvec(self)
+    }
+
+    /// Deserializes [`WsAcceptOptions`] from binary `postcard` bytes.
+    pub fn from_postcard(bytes: &[u8]) -> Result<Self, postcard::Error> {
+        postcard::from_bytes(bytes)
     }
 }
 

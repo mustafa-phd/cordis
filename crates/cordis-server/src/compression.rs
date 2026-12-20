@@ -21,91 +21,11 @@ pub fn negotiate_encoding(
     accept_encoding: Option<&str>,
     preferred: &[CompressionEncoding],
 ) -> Option<CompressionEncoding> {
-    let header = accept_encoding?.trim();
-    if header.is_empty() || preferred.is_empty() {
+    if preferred.is_empty() {
         return None;
     }
-
-    let mut explicit: [(Option<f32>, CompressionEncoding); 3] = [
-        (None, CompressionEncoding::Br),
-        (None, CompressionEncoding::Gzip),
-        (None, CompressionEncoding::Deflate),
-    ];
-    let mut wildcard_q: Option<f32> = None;
-
-    for raw_item in header.split(',') {
-        let item = raw_item.trim();
-        if item.is_empty() {
-            continue;
-        }
-        let mut parts = item.split(';');
-        let coding = parts.next().unwrap_or("").trim();
-        if coding.is_empty() {
-            continue;
-        }
-
-        let mut q: f32 = 1.0;
-        let mut valid_q = true;
-        for param in parts {
-            let param = param.trim();
-            if let Some((k, v)) = param.split_once('=') {
-                if k.trim().eq_ignore_ascii_case("q") {
-                    match parse_qvalue(v.trim()) {
-                        Some(parsed) => q = parsed,
-                        None => {
-                            valid_q = false;
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        if !valid_q {
-            continue;
-        }
-
-        if coding == "*" {
-            wildcard_q = Some(wildcard_q.map_or(q, |prev| prev.max(q)));
-        } else if let Some(enc) = CompressionEncoding::parse(coding) {
-            for (slot, candidate) in &mut explicit {
-                if *candidate == enc {
-                    *slot = Some(slot.map_or(q, |prev| prev.max(q)));
-                    break;
-                }
-            }
-        }
-    }
-
-    let mut best: Option<(CompressionEncoding, f32)> = None;
-    for &enc in preferred {
-        let explicit_q = explicit
-            .iter()
-            .find_map(|(q, c)| (*c == enc).then_some(*q))
-            .flatten();
-        let q = explicit_q.or(wildcard_q).unwrap_or(0.0);
-        if q <= 0.0 {
-            continue;
-        }
-        match best {
-            None => best = Some((enc, q)),
-            Some((_, best_q)) if q > best_q => best = Some((enc, q)),
-            _ => {}
-        }
-    }
-
-    best.map(|(enc, _)| enc)
-}
-
-fn parse_qvalue(raw: &str) -> Option<f32> {
-    if raw.is_empty() || raw.len() > 5 {
-        return None;
-    }
-    let val: f32 = raw.parse().ok()?;
-    if val.is_finite() && (0.0..=1.0).contains(&val) {
-        Some(val)
-    } else {
-        None
-    }
+    let names: Vec<&str> = preferred.iter().map(|e| e.as_str()).collect();
+    crate::accept::negotiate_encodings(accept_encoding, &names).and_then(CompressionEncoding::parse)
 }
 
 /// Returns `true` if `Cache-Control` contains the `no-transform` directive (case-insensitive).

@@ -205,17 +205,31 @@ struct WsClient {
 
 impl WsClient {
     async fn connect(port: u16, path: &str) -> Result<Self, RawHttpResponse> {
+        Self::connect_with_headers(port, path, &[])
+            .await
+            .map(|(client, _)| client)
+    }
+
+    async fn connect_with_headers(
+        port: u16,
+        path: &str,
+        extra_headers: &[(&str, &str)],
+    ) -> Result<(Self, RawHttpResponse), RawHttpResponse> {
         let mut stream = TcpStream::connect(("127.0.0.1", port))
             .await
             .expect("connect ws tcp");
-        let req = format!(
+        let mut req = format!(
             "GET {path} HTTP/1.1\r\n\
              Host: 127.0.0.1:{port}\r\n\
              Upgrade: websocket\r\n\
              Connection: Upgrade\r\n\
              Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
-             Sec-WebSocket-Version: 13\r\n\r\n"
+             Sec-WebSocket-Version: 13\r\n"
         );
+        for (k, v) in extra_headers {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+        req.push_str("\r\n");
         stream
             .write_all(req.as_bytes())
             .await
@@ -246,7 +260,7 @@ impl WsClient {
         let resp_head = parse_http_response(&buf[..pos + 4]);
         if resp_head.status == 101 {
             let leftover = buf[pos + 4..].to_vec();
-            Ok(Self { stream, leftover })
+            Ok((Self { stream, leftover }, resp_head))
         } else {
             let mut rest = Vec::new();
             let _ = stream.read_to_end(&mut rest).await;
@@ -255,30 +269,57 @@ impl WsClient {
         }
     }
 
-    async fn send_text(&mut self, text: &str) {
-        let payload = text.as_bytes();
+    async fn send_raw_frame(&mut self, fin: bool, opcode: u8, payload: &[u8]) {
         let mask = [0x12u8, 0x34, 0x56, 0x78];
         let mut frame = Vec::new();
-        frame.push(0x81); // FIN + text opcode
+        frame.push((if fin { 0x80 } else { 0x00 }) | (opcode & 0x0f));
         if payload.len() < 126 {
             frame.push(0x80 | (payload.len() as u8));
-        } else {
+        } else if payload.len() <= u16::MAX as usize {
             frame.push(0x80 | 126);
             frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        } else {
+            frame.push(0x80 | 127);
+            frame.extend_from_slice(&(payload.len() as u64).to_be_bytes());
         }
         frame.extend_from_slice(&mask);
         for (i, b) in payload.iter().enumerate() {
             frame.push(b ^ mask[i % 4]);
         }
-        self.stream.write_all(&frame).await.expect("write ws text");
-        self.stream.flush().await.expect("flush ws text");
+        let _ = self.stream.write_all(&frame).await;
+        let _ = self.stream.flush().await;
+    }
+
+    async fn send_text(&mut self, text: &str) {
+        self.send_raw_frame(true, 0x1, text.as_bytes()).await;
+    }
+
+    async fn send_pong(&mut self, payload: &[u8]) {
+        self.send_raw_frame(true, 0xA, payload).await;
     }
 
     async fn send_close(&mut self) {
-        let mask = [0x11u8, 0x22, 0x33, 0x44];
-        let frame = [0x88, 0x80, mask[0], mask[1], mask[2], mask[3]];
-        let _ = self.stream.write_all(&frame).await;
-        let _ = self.stream.flush().await;
+        self.send_raw_frame(true, 0x8, &[]).await;
+    }
+
+    async fn wait_close_code(&mut self) -> Option<u16> {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match self.read_frame().await {
+                    None => return None,
+                    Some((0x8, payload)) => {
+                        if payload.len() >= 2 {
+                            return Some(u16::from_be_bytes([payload[0], payload[1]]));
+                        }
+                        return None;
+                    }
+                    Some(_) => continue,
+                }
+            }
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     async fn read_frame(&mut self) -> Option<(u8, Vec<u8>)> {
@@ -3196,6 +3237,10 @@ async fn postcard_round_trips_and_wasm_plugin_route() {
         close_timeout_ms: Some(5000),
         workers: Some(4),
         compression: cordis_server::CompressionConfig::default(),
+        request_id_header: Some("x-correlation-id".to_owned()),
+        max_payload: 2_097_152,
+        heartbeat_interval_ms: Some(15_000),
+        heartbeat_timeout_ms: Some(5_000),
     };
     let encoded_cfg = cfg.to_postcard().expect("encode config");
     assert_eq!(ServerConfig::from_postcard(&encoded_cfg).unwrap(), cfg);
@@ -4186,4 +4231,596 @@ async fn workers_config_multi_worker_concurrency_disposal_and_override() {
     assert_eq!(r_unread.status, 404);
 
     ctx.fiber().dispose().await.unwrap();
+}
+
+// ============================================================================
+// 26. Accept-Encoding negotiation on Request
+// ============================================================================
+
+#[test]
+fn accept_encoding_negotiation_and_request_api() {
+    let make_req = |ae: Option<&str>| {
+        let mut headers = Headers::new();
+        if let Some(v) = ae {
+            headers.set("accept-encoding", v);
+        }
+        Request::new("GET", "/test", headers, None, BodyLimit::default())
+    };
+
+    // Absent header accepts only identity
+    let req_none = make_req(None);
+    assert_eq!(req_none.accepts_encodings(&["br", "gzip"]), None);
+    assert_eq!(
+        req_none.accepts_encodings(&["br", "identity"]),
+        Some("identity")
+    );
+    assert_eq!(req_none.accepts_encodings_all(), vec!["identity"]);
+
+    // Quality weights, x-gzip alias, server preference tie-breaking
+    let req_q = make_req(Some("gzip;q=0.8, br;q=0.9, deflate;q=0.8"));
+    assert_eq!(req_q.accepts_encodings(&["gzip", "br"]), Some("br"));
+    assert_eq!(
+        req_q.accepts_encodings(&["deflate", "gzip"]),
+        Some("deflate")
+    );
+    assert_eq!(req_q.accepts_encodings(&["gzip", "deflate"]), Some("gzip"));
+    assert_eq!(req_q.accepts_encodings_all(), vec!["br", "gzip", "deflate"]);
+
+    // x-gzip matches gzip
+    let req_xgzip = make_req(Some("x-gzip"));
+    assert_eq!(req_xgzip.accepts_encodings(&["br", "gzip"]), Some("gzip"));
+
+    // Explicit q=0 overrides wildcard
+    let req_zero = make_req(Some("br;q=0, *;q=0.5"));
+    assert_eq!(req_zero.accepts_encodings(&["br", "gzip"]), Some("gzip"));
+    assert_eq!(req_zero.accepts_encodings(&["br"]), None);
+
+    // Wildcard q=0 rejects identity too
+    let req_reject_all = make_req(Some("*;q=0"));
+    assert_eq!(
+        req_reject_all.accepts_encodings(&["br", "gzip", "identity"]),
+        None
+    );
+
+    // Invalid q-values are skipped without panicking
+    let req_bad_q = make_req(Some("br;q=invalid, gzip;q=1.5, deflate;q=0.6"));
+    assert_eq!(
+        req_bad_q.accepts_encodings(&["br", "gzip", "deflate"]),
+        Some("deflate")
+    );
+}
+
+// ============================================================================
+// 27. Request ID propagation, latency tracking, and structured error logging
+// ============================================================================
+
+#[tokio::test]
+async fn request_id_propagation_latency_and_structured_error_logging() {
+    let (ctx, server) = setup_default().await;
+
+    let req_logs = Arc::new(Mutex::new(Vec::<cordis_server::RequestLogEntry>::new()));
+    let err_logs = Arc::new(Mutex::new(Vec::<cordis_server::ErrorLogEntry>::new()));
+    let plain_err_logs = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    let rl = Arc::clone(&req_logs);
+    let el = Arc::clone(&err_logs);
+    let pl = Arc::clone(&plain_err_logs);
+    ctx.provide_named(
+        "std:logger",
+        Arc::new(
+            ServerLogger::new(move |msg| {
+                pl.lock().unwrap().push(msg.to_owned());
+            })
+            .with_request_logger(move |entry| {
+                rl.lock().unwrap().push(entry.clone());
+            })
+            .with_error_logger(move |entry| {
+                el.lock().unwrap().push(entry.clone());
+            }),
+        ),
+    )
+    .unwrap();
+
+    server
+        .get(
+            &ctx,
+            "/echo-id",
+            Arc::new(|req, res, _next| {
+                Box::pin(async move {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    res.text(req.id().to_owned());
+                    Ok(None)
+                })
+            }),
+            RouteOptions::default(),
+        )
+        .unwrap();
+
+    server
+        .get(
+            &ctx,
+            "/fail-502",
+            Arc::new(|_req, _res, _next| {
+                Box::pin(async move { Err(HttpError::new(502, Some("Bad Gateway")).into()) })
+            }),
+            RouteOptions::default(),
+        )
+        .unwrap();
+
+    server
+        .get(
+            &ctx,
+            "/fail-500",
+            Arc::new(|_req, _res, _next| {
+                Box::pin(async move { Err(ServerError::internal("unexpected failure")) })
+            }),
+            RouteOptions::default(),
+        )
+        .unwrap();
+
+    server
+        .get(
+            &ctx,
+            "/fail-400",
+            Arc::new(|_req, _res, _next| {
+                Box::pin(async move { Err(HttpError::new(400, Some("Bad Request")).into()) })
+            }),
+            RouteOptions::default(),
+        )
+        .unwrap();
+
+    let p = server.port();
+
+    // 1. Propagated X-Request-Id matches Request::id() and response header
+    let r1 = http_request(
+        p,
+        "GET",
+        "/echo-id?foo=1",
+        &[("X-Request-Id", "trace-abc-123")],
+        None,
+    )
+    .await;
+    assert_eq!(r1.status, 200);
+    assert_eq!(r1.text(), "trace-abc-123");
+    assert_eq!(r1.header("x-request-id").as_deref(), Some("trace-abc-123"));
+
+    // 2. Generated X-Request-Id when absent
+    let r2 = http_request(p, "GET", "/echo-id", &[], None).await;
+    assert_eq!(r2.status, 200);
+    let gen_id = r2.header("x-request-id").expect("generated x-request-id");
+    assert!(!gen_id.is_empty());
+    assert_eq!(r2.text(), gen_id);
+    assert_ne!(gen_id, "trace-abc-123");
+
+    // 3. 4xx does not emit structured error logs; 5xx and unexpected 500 do
+    let r400 = http_request(p, "GET", "/fail-400", &[("X-Request-Id", "req-400")], None).await;
+    assert_eq!(r400.status, 400);
+    assert_eq!(r400.header("x-request-id").as_deref(), Some("req-400"));
+    assert!(err_logs.lock().unwrap().is_empty());
+
+    let r502 = http_request(p, "GET", "/fail-502", &[("X-Request-Id", "req-502")], None).await;
+    assert_eq!(r502.status, 502);
+    assert_eq!(r502.header("x-request-id").as_deref(), Some("req-502"));
+
+    let r500 = http_request(p, "GET", "/fail-500", &[("X-Request-Id", "req-500")], None).await;
+    assert_eq!(r500.status, 500);
+    assert_eq!(r500.header("x-request-id").as_deref(), Some("req-500"));
+
+    // Verify latency and request log entries
+    {
+        let rlogs = req_logs.lock().unwrap();
+        assert_eq!(rlogs.len(), 5);
+        assert_eq!(rlogs[0].req_id, "trace-abc-123");
+        assert_eq!(rlogs[0].method, "GET");
+        assert_eq!(rlogs[0].path, "/echo-id");
+        assert_eq!(rlogs[0].status, 200);
+        assert!(rlogs[0].latency >= Duration::from_millis(4));
+
+        // Verify structured error logs
+        let elogs = err_logs.lock().unwrap();
+        assert_eq!(elogs.len(), 2);
+        assert_eq!(elogs[0].req_id, "req-502");
+        assert_eq!(elogs[0].method, "GET");
+        assert_eq!(elogs[0].path, "/fail-502");
+        assert_eq!(elogs[0].status, 502);
+        assert_eq!(elogs[1].req_id, "req-500");
+        assert_eq!(elogs[1].method, "GET");
+        assert_eq!(elogs[1].path, "/fail-500");
+        assert_eq!(elogs[1].status, 500);
+        let plain = plain_err_logs.lock().unwrap();
+        assert!(plain[1].contains("req-500"));
+        assert!(plain[1].contains("/fail-500"));
+    }
+
+    ctx.fiber().dispose().await.unwrap();
+
+    // 4. Custom request_id_header and disabled request_id_header: None
+    let (ctx_custom, srv_custom) = setup(ServerConfig {
+        request_id_header: Some("x-correlation-id".to_owned()),
+        ..ServerConfig::default()
+    })
+    .await;
+    srv_custom
+        .get(
+            &ctx_custom,
+            "/id",
+            Arc::new(|req, res, _next| {
+                Box::pin(async move {
+                    res.text(req.id().to_owned());
+                    Ok(None)
+                })
+            }),
+            RouteOptions::default(),
+        )
+        .unwrap();
+    let rc = http_request(
+        srv_custom.port(),
+        "GET",
+        "/id",
+        &[("X-Correlation-Id", "corr-99")],
+        None,
+    )
+    .await;
+    assert_eq!(rc.text(), "corr-99");
+    assert_eq!(rc.header("x-correlation-id").as_deref(), Some("corr-99"));
+    assert_eq!(rc.header("x-request-id"), None);
+    ctx_custom.fiber().dispose().await.unwrap();
+
+    let (ctx_off, srv_off) = setup(ServerConfig {
+        request_id_header: None,
+        ..ServerConfig::default()
+    })
+    .await;
+    srv_off
+        .get(
+            &ctx_off,
+            "/id",
+            Arc::new(|req, res, _next| {
+                Box::pin(async move {
+                    res.text(req.id().to_owned());
+                    Ok(None)
+                })
+            }),
+            RouteOptions::default(),
+        )
+        .unwrap();
+    let roff = http_request(srv_off.port(), "GET", "/id", &[], None).await;
+    assert!(!roff.text().is_empty());
+    assert_eq!(roff.header("x-request-id"), None);
+    ctx_off.fiber().dispose().await.unwrap();
+}
+
+// ============================================================================
+// 28. WebSocket subprotocol negotiation & sanitized WsAcceptOptions headers
+// ============================================================================
+
+#[tokio::test]
+async fn websocket_subprotocol_and_sanitized_accept_headers() {
+    // Postcard round-trip for WsAcceptOptions
+    let opts = cordis_server::WsAcceptOptions::new()
+        .with_protocol("cordis.v1")
+        .with_header("x-custom", "ok");
+    let encoded = opts.to_postcard().unwrap();
+    assert_eq!(
+        cordis_server::WsAcceptOptions::from_postcard(&encoded).unwrap(),
+        opts
+    );
+
+    // Header sanitization unit check
+    let sanitized = cordis_server::sanitize_ws_accept_headers(&[
+        ("X-Custom\r\n".to_owned(), "val\r\nInjected: bad".to_owned()),
+        ("Connection".to_owned(), "keep-alive, x-strip-me".to_owned()),
+        ("x-strip-me".to_owned(), "secret".to_owned()),
+        ("Upgrade".to_owned(), "h2c".to_owned()),
+        ("Transfer-Encoding".to_owned(), "chunked".to_owned()),
+        ("Content-Length".to_owned(), "99".to_owned()),
+        ("Sec-WebSocket-Accept".to_owned(), "forged".to_owned()),
+        ("Sec-WebSocket-Protocol".to_owned(), "forged".to_owned()),
+        ("Sec-WebSocket-Version".to_owned(), "99".to_owned()),
+        ("X-Safe".to_owned(), "allowed".to_owned()),
+    ]);
+    assert_eq!(
+        sanitized,
+        vec![
+            ("X-Custom".to_owned(), "valInjected: bad".to_owned()),
+            ("X-Safe".to_owned(), "allowed".to_owned()),
+        ]
+    );
+
+    let (ctx, server) = setup_default().await;
+    let negotiated = Arc::new(Mutex::new(Option::<String>::None));
+    let neg_clone = Arc::clone(&negotiated);
+    server
+        .ws_with_options(
+            &ctx,
+            "/ws-proto",
+            Arc::new(move |_req, accept| {
+                let neg = Arc::clone(&neg_clone);
+                Box::pin(async move {
+                    let ws = accept(
+                        cordis_server::WsAcceptOptions::new()
+                            .with_protocol("cordis.v1")
+                            .with_header("x-ws-trace", "ok\r\nignored")
+                            .with_header("sec-websocket-accept", "forged")
+                            .with_header("transfer-encoding", "chunked"),
+                    )
+                    .await?;
+                    *neg.lock().unwrap() = ws.protocol().map(str::to_owned);
+                    let ws_echo = ws.clone();
+                    ws.on_message(move |msg| ws_echo.send(msg));
+                    Ok(None)
+                })
+            }),
+            RouteOptions::default(),
+        )
+        .unwrap();
+
+    // Offered matching subprotocol -> 101 with Sec-WebSocket-Protocol + sanitized custom header
+    let (mut client, head) = WsClient::connect_with_headers(
+        server.port(),
+        "/ws-proto",
+        &[("Sec-WebSocket-Protocol", "other, cordis.v1")],
+    )
+    .await
+    .expect("ws connect with subprotocol");
+    assert_eq!(head.status, 101);
+    assert_eq!(
+        head.header("sec-websocket-protocol").as_deref(),
+        Some("cordis.v1")
+    );
+    assert_eq!(head.header("x-ws-trace").as_deref(), Some("okignored"));
+    assert_eq!(head.header("transfer-encoding"), None);
+    assert_eq!(negotiated.lock().unwrap().as_deref(), Some("cordis.v1"));
+
+    client.send_text("hello-proto").await;
+    let (op, payload) = client.read_frame().await.expect("echo frame");
+    assert_eq!(op, 0x1);
+    assert_eq!(payload, b"hello-proto");
+    client.send_close().await;
+
+    // Client did not offer required subprotocol -> rejected with 400
+    let err_resp = WsClient::connect_with_headers(
+        server.port(),
+        "/ws-proto",
+        &[("Sec-WebSocket-Protocol", "unsupported")],
+    )
+    .await
+    .err()
+    .expect("unoffered subprotocol should fail");
+    assert_eq!(err_resp.status, 400);
+
+    ctx.fiber().dispose().await.unwrap();
+}
+
+// ============================================================================
+// 29. WebSocket max_payload (single + continuation frames) & reassembly
+// ============================================================================
+
+#[tokio::test]
+async fn websocket_max_payload_single_and_continuation_frames() {
+    let (ctx, server) = setup(ServerConfig {
+        max_payload: 32,
+        ..ServerConfig::default()
+    })
+    .await;
+
+    let received = Arc::new(Mutex::new(Vec::<WsMessage>::new()));
+    let rec_clone = Arc::clone(&received);
+    server
+        .ws(
+            &ctx,
+            "/ws-limit",
+            Some(Arc::new(move |_req, accept| {
+                let rec = Arc::clone(&rec_clone);
+                Box::pin(async move {
+                    let ws = accept().await?;
+                    let ws_echo = ws.clone();
+                    ws.on_message(move |msg| {
+                        rec.lock().unwrap().push(msg.clone());
+                        ws_echo.send(msg);
+                    });
+                    Ok(None)
+                })
+            })),
+            RouteOptions::default(),
+        )
+        .unwrap();
+
+    let p = server.port();
+
+    // 1. Single frame within limit + continuation frames reassembled within limit
+    let mut c1 = WsClient::connect(p, "/ws-limit").await.unwrap();
+    c1.send_text("0123456789abcdef").await; // 16 bytes <= 32
+    let (op, payload) = c1.read_frame().await.unwrap();
+    assert_eq!(op, 0x1);
+    assert_eq!(payload, b"0123456789abcdef");
+
+    // Fragmented 30-byte text message (10 + 10 + 10 <= 32)
+    c1.send_raw_frame(false, 0x1, b"aaaaaaaaaa").await;
+    c1.send_raw_frame(false, 0x0, b"bbbbbbbbbb").await;
+    c1.send_raw_frame(true, 0x0, b"cccccccccc").await;
+    let (op2, payload2) = c1.read_frame().await.unwrap();
+    assert_eq!(op2, 0x1);
+    assert_eq!(payload2, b"aaaaaaaaaabbbbbbbbbbcccccccccc");
+    c1.send_close().await;
+
+    // 2. Single frame exceeding max_payload (33 bytes > 32) -> closed with 1009
+    let mut c2 = WsClient::connect(p, "/ws-limit").await.unwrap();
+    c2.send_text(&"x".repeat(33)).await;
+    let close_code = c2.wait_close_code().await;
+    assert_eq!(close_code, Some(1009));
+
+    // 3. Continuation frames whose cumulative payload exceeds max_payload (20 + 20 = 40 > 32) -> closed with 1009
+    let mut c3 = WsClient::connect(p, "/ws-limit").await.unwrap();
+    c3.send_raw_frame(false, 0x2, &[1u8; 20]).await;
+    c3.send_raw_frame(true, 0x0, &[2u8; 20]).await;
+    let close_code3 = c3.wait_close_code().await;
+    assert_eq!(close_code3, Some(1009));
+
+    ctx.fiber().dispose().await.unwrap();
+}
+
+// ============================================================================
+// 30. WebSocket server heartbeat ping/pong & unresponsive peer termination
+// ============================================================================
+
+#[tokio::test]
+async fn websocket_heartbeat_ping_pong_and_timeout_termination() {
+    let (ctx, server) = setup(ServerConfig {
+        heartbeat_interval_ms: Some(40),
+        heartbeat_timeout_ms: Some(80),
+        ..ServerConfig::default()
+    })
+    .await;
+
+    let closed_count = Arc::new(AtomicUsize::new(0));
+    let cc = Arc::clone(&closed_count);
+    server
+        .ws(
+            &ctx,
+            "/ws-hb",
+            Some(Arc::new(move |_req, accept| {
+                let cc = Arc::clone(&cc);
+                Box::pin(async move {
+                    let ws = accept().await?;
+                    let ws_echo = ws.clone();
+                    ws.on_message(move |msg| ws_echo.send(msg));
+                    ws.on_close(move |_, _| {
+                        cc.fetch_add(1, Ordering::SeqCst);
+                    });
+                    Ok(None)
+                })
+            })),
+            RouteOptions::default(),
+        )
+        .unwrap();
+
+    let p = server.port();
+
+    // 1. Responsive peer answers pings with pongs and stays open
+    let mut good = WsClient::connect(p, "/ws-hb").await.unwrap();
+    let mut pings_seen = 0usize;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while pings_seen < 2 && Instant::now() < deadline {
+        if let Some((op, payload)) =
+            tokio::time::timeout(Duration::from_millis(500), good.read_frame())
+                .await
+                .ok()
+                .flatten()
+        {
+            if op == 0x9 {
+                pings_seen += 1;
+                good.send_pong(&payload).await;
+            }
+        }
+    }
+    assert!(pings_seen >= 2, "expected at least 2 heartbeat pings");
+    good.send_text("still-alive").await;
+    let mut got_echo = false;
+    for _ in 0..5 {
+        if let Some((op, payload)) =
+            tokio::time::timeout(Duration::from_millis(500), good.read_frame())
+                .await
+                .ok()
+                .flatten()
+        {
+            if op == 0x9 {
+                good.send_pong(&payload).await;
+            } else if op == 0x1 && payload == b"still-alive" {
+                got_echo = true;
+                break;
+            }
+        }
+    }
+    assert!(got_echo, "responsive peer should remain open");
+    good.send_close().await;
+
+    // 2. Unresponsive peer ignores pings and is terminated after heartbeat_timeout_ms
+    let mut silent = WsClient::connect(p, "/ws-hb").await.unwrap();
+    let terminated = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match silent.read_frame().await {
+                None => return true,
+                Some((0x8, _)) => return true,
+                Some((0x9, _)) => continue, // intentionally ignore ping
+                Some(_) => continue,
+            }
+        }
+    })
+    .await
+    .unwrap_or(false);
+    assert!(
+        terminated,
+        "unresponsive peer should be terminated by heartbeat timeout"
+    );
+
+    ctx.fiber().dispose().await.unwrap();
+}
+
+// ============================================================================
+// 31. WebSocket RFC 6455 close codes: 1001, 1008, and 1011
+// ============================================================================
+
+#[tokio::test]
+async fn websocket_rfc6455_close_codes_1001_1008_1011() {
+    let (ctx, server) = setup_default().await;
+    let p = server.port();
+
+    // 1. Route disposal -> 1001 Going Away
+    let route_dispose = server
+        .ws(&ctx, "/ws-dispose", None, RouteOptions::default())
+        .unwrap();
+    let mut c_dispose = WsClient::connect(p, "/ws-dispose").await.unwrap();
+    route_dispose.dispose();
+    assert_eq!(c_dispose.wait_close_code().await, Some(1001));
+
+    // 2. Validation error after accept -> 1008 Policy Violation
+    server
+        .ws(
+            &ctx,
+            "/ws-validation",
+            Some(Arc::new(|_req, accept| {
+                Box::pin(async move {
+                    let _ws = accept().await?;
+                    Err(ServerError::Validation(ValidationError::new(vec![
+                        ValidationIssue {
+                            message: "invalid token".to_owned(),
+                            path: vec!["token".to_owned()],
+                        },
+                    ])))
+                })
+            })),
+            RouteOptions::default(),
+        )
+        .unwrap();
+    let mut c_val = WsClient::connect(p, "/ws-validation").await.unwrap();
+    assert_eq!(c_val.wait_close_code().await, Some(1008));
+
+    // 3. Internal error after accept -> 1011 Internal Error
+    server
+        .ws(
+            &ctx,
+            "/ws-internal",
+            Some(Arc::new(|_req, accept| {
+                Box::pin(async move {
+                    let _ws = accept().await?;
+                    Err(ServerError::internal("ws handler boom"))
+                })
+            })),
+            RouteOptions::default(),
+        )
+        .unwrap();
+    let mut c_int = WsClient::connect(p, "/ws-internal").await.unwrap();
+    assert_eq!(c_int.wait_close_code().await, Some(1011));
+
+    // 4. Server shutdown -> 1001 Going Away
+    let _route_shutdown = server
+        .ws(&ctx, "/ws-shutdown", None, RouteOptions::default())
+        .unwrap();
+    let mut c_shut = WsClient::connect(p, "/ws-shutdown").await.unwrap();
+    let dispose_task = tokio::spawn(async move {
+        ctx.fiber().dispose().await.unwrap();
+    });
+    assert_eq!(c_shut.wait_close_code().await, Some(1001));
+    dispose_task.await.unwrap();
 }

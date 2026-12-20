@@ -17,7 +17,7 @@ use url::Url;
 use crate::config::{Disposition, StaticConfig};
 use crate::glob::GlobMatcher;
 use crate::http::{
-    build_cache_control, build_redirect_location, collapse_slashes, compute_etag,
+    build_cache_control, build_redirect_location, collapse_slashes, compute_etag_with_encoding,
     decode_uri_component, encode_path, encode_uri_component, format_http_date, fs_error_status,
     is_fresh, is_spa_route, parse_range, ParsedRange,
 };
@@ -345,6 +345,53 @@ impl StaticState {
         }
     }
 
+    async fn probe_precompressed(
+        self: &Arc<Self>,
+        url: &Url,
+        filename: &str,
+        req: &Request,
+    ) -> Option<(Url, Stats, &'static str)> {
+        if !self.config.pre_compressed {
+            return None;
+        }
+        if req.headers().get("range").is_some() {
+            return None;
+        }
+        let lower = filename.to_ascii_lowercase();
+        if lower.ends_with(".br") || lower.ends_with(".gz") {
+            return None;
+        }
+
+        let mut candidates: Vec<(&'static str, &'static str)> = Vec::with_capacity(2);
+        match req.accepts_encodings(&["br", "gzip"]) {
+            Some("br") => {
+                candidates.push(("br", ".br"));
+                if req.accepts_encodings(&["gzip"]).is_some() {
+                    candidates.push(("gzip", ".gz"));
+                }
+            }
+            Some("gzip") => {
+                candidates.push(("gzip", ".gz"));
+                if req.accepts_encodings(&["br"]).is_some() {
+                    candidates.push(("br", ".br"));
+                }
+            }
+            _ => return None,
+        }
+
+        for (encoding, ext) in candidates {
+            let Ok(sibling_url) = Url::parse(&format!("{}{ext}", url.as_str())) else {
+                continue;
+            };
+            if let ProbeOutcome::File { canonical, stats } =
+                self.probe_candidate(sibling_url, true).await
+            {
+                return Some((canonical, stats, encoding));
+            }
+        }
+        None
+    }
+
     async fn serve_file(
         self: &Arc<Self>,
         url: &Url,
@@ -356,16 +403,31 @@ impl StaticState {
     ) -> Result<(), FsError> {
         let mut headers = Headers::new();
 
+        let raw_name = url.path().rsplit('/').next().unwrap_or("");
+        let filename = decode_uri_component(raw_name);
+        let known_mime = content_type(&filename);
+
+        let precompressed = self.probe_precompressed(url, &filename, req).await;
+        let (serve_url, serve_stats, content_encoding): (&Url, &Stats, Option<&'static str>) =
+            match &precompressed {
+                Some((comp_url, comp_stats, enc)) => {
+                    headers.set("content-encoding", *enc);
+                    headers.set("vary", "Accept-Encoding");
+                    (comp_url, comp_stats, Some(*enc))
+                }
+                None => (url, stats, None),
+            };
+
         if options.cache {
             let etag = if self.config.etag {
-                let e = compute_etag(stats);
+                let e = compute_etag_with_encoding(serve_stats, content_encoding);
                 headers.set("etag", e.clone());
                 Some(e)
             } else {
                 None
             };
             if self.config.last_modified {
-                if let Some(lm) = format_http_date(stats.mtime_ms) {
+                if let Some(lm) = format_http_date(serve_stats.mtime_ms) {
                     headers.set("last-modified", lm);
                 }
             }
@@ -373,7 +435,7 @@ impl StaticState {
                 headers.set("cache-control", cc.clone());
             }
             let mtime_opt = if self.config.last_modified {
-                Some(stats.mtime_ms)
+                Some(serve_stats.mtime_ms)
             } else {
                 None
             };
@@ -390,9 +452,9 @@ impl StaticState {
         if options.range && self.config.accept_ranges {
             headers.set("accept-ranges", "bytes");
             if let Some(range_header) = req.headers().get("range") {
-                match parse_range(&range_header, stats.size) {
+                match parse_range(&range_header, serve_stats.size) {
                     ParsedRange::Unsatisfiable => {
-                        headers.set("content-range", format!("bytes */{}", stats.size));
+                        headers.set("content-range", format!("bytes */{}", serve_stats.size));
                         apply_headers(res, &headers);
                         res.set_status(416);
                         res.set_status_text("Range Not Satisfiable");
@@ -407,18 +469,15 @@ impl StaticState {
             }
         }
 
-        let raw_name = url.path().rsplit('/').next().unwrap_or("");
-        let filename = decode_uri_component(raw_name);
-        let known_mime = content_type(&filename);
         let content_length = match byte_range {
             Some((start, end)) => end - start + 1,
-            None => stats.size,
+            None => serve_stats.size,
         };
         headers.set("content-length", content_length.to_string());
         if let Some((start, end)) = byte_range {
             headers.set(
                 "content-range",
-                format!("bytes {start}-{end}/{}", stats.size),
+                format!("bytes {start}-{end}/{}", serve_stats.size),
             );
         }
         match options.disposition {
@@ -447,14 +506,17 @@ impl StaticState {
 
         let base_file = self
             .fs
-            .file(url.clone())
+            .file(serve_url.clone())
             .map_err(|err| self.handle_fs_error(err, None))?;
         let file_ref = match byte_range {
             Some((start, end)) => base_file.slice(Some(start as i64), Some((end + 1) as i64)),
             None => base_file,
         };
 
-        if let Some(mime) = known_mime {
+        let resolved_mime =
+            known_mime.or_else(|| content_encoding.map(|_| "application/octet-stream"));
+
+        if let Some(mime) = resolved_mime {
             headers.set("content-type", mime);
             apply_headers(res, &headers);
             res.set_status(status);

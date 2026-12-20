@@ -132,11 +132,22 @@ pub fn fs_error_status(error: Option<&FsError>) -> (u16, &'static str) {
 
 /// Computes a weak `ETag` from `Stats.version` when available, or from `size` and `mtime_ms`.
 pub fn compute_etag(stats: &Stats) -> String {
-    if let Some(version) = &stats.version {
-        return format!("W/\"{}\"", encode_uri_component(version));
+    compute_etag_with_encoding(stats, None)
+}
+
+/// Computes a weak `ETag`, optionally suffixed with a content encoding (e.g. `br`, `gzip`)
+/// so precompressed representations carry encoding-distinct ETags per RFC 9110.
+pub fn compute_etag_with_encoding(stats: &Stats, encoding: Option<&str>) -> String {
+    let base = if let Some(version) = &stats.version {
+        encode_uri_component(version)
+    } else {
+        let mtime_ms = stats.mtime_ms.max(0) as u64;
+        format!("{:x}-{:x}", stats.size, mtime_ms)
+    };
+    match encoding {
+        Some(enc) if !enc.is_empty() => format!("W/\"{base}-{enc}\""),
+        _ => format!("W/\"{base}\""),
     }
-    let mtime_ms = stats.mtime_ms.max(0) as u64;
-    format!("W/\"{:x}-{:x}\"", stats.size, mtime_ms)
 }
 
 /// Formats a `Cache-Control` header value from `max_age` (seconds) and `immutable`.
