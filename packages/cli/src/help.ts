@@ -1,6 +1,7 @@
 import { Component } from 'cordis'
 import { Cli, CliSyntaxError, Command, Option, Param } from './index.ts'
 import { findClosestMatch } from './suggest.ts'
+import { getSubcommandNames, listSubcommands } from './subcommands.ts'
 import kleur from 'kleur'
 
 export default Component.define({
@@ -33,7 +34,7 @@ export default Component.define({
         // No input: show root command help if root exists with subcommands and no required arguments
         const root = cli['_aliases']['']
         if (root) {
-          const subs = getSubcommands(cli, '')
+          const subs = listSubcommands(cli, '')
           if (subs.length > 0) {
             const hasRequiredArgs = root['_arguments'].some((a) => a.required)
             if (!hasRequiredArgs) {
@@ -67,7 +68,7 @@ export default Component.define({
           if (
             matchedDepth < commandTokens.length &&
             resolved.command['_arguments'].length === 0 &&
-            getSubcommands(cli, resolved.name).length > 0
+            listSubcommands(cli, resolved.name).length > 0
           ) {
             throw createUnknownHelpError(cli, commandTokens.slice(0, matchedDepth + 1))
           }
@@ -92,7 +93,7 @@ export default Component.define({
       const resolved = resolveCommandName(cli, parts[0], parts.slice(1))
       if (resolved) {
         const displayName = getDisplayName(cli, command)
-        const subcommands = getSubcommands(cli, resolved.name)
+        const subcommands = listSubcommands(cli, resolved.name)
         output +=
           '\n\n' +
           formatUsageLine(displayName, true, subcommands.length > 0, resolved.command['_arguments'])
@@ -124,47 +125,8 @@ function resolveCommandName(
   return { command, name }
 }
 
-function listCommands(
-  cli: Cli,
-  parentName: string,
-  showHidden = false,
-  includeRoot = false,
-): { command: Command; name: string }[] {
-  const commands: { command: Command; name: string }[] = []
-  const seen = new Set<Command>()
-  const prefix = parentName ? parentName + '.' : ''
-
-  for (const cmd of cli['_commands']) {
-    if (seen.has(cmd)) continue
-    const name = Object.keys(cmd['_aliases'])[0]
-    if (name === undefined) continue
-    if (!showHidden && cmd.config.hidden) continue
-
-    if (parentName === '') {
-      if (!includeRoot && name === '') continue
-      if (name.includes('.')) continue
-    } else {
-      if (!name.startsWith(prefix)) continue
-      if (name.slice(prefix.length).includes('.')) continue
-    }
-
-    seen.add(cmd)
-    commands.push({ command: cmd, name })
-  }
-
-  return commands.sort((a, b) => a.name.localeCompare(b.name))
-}
-
-function getSubcommands(
-  cli: Cli,
-  parentName: string,
-  showHidden = false,
-): { command: Command; name: string }[] {
-  return listCommands(cli, parentName, showHidden, false)
-}
-
 function showCommandList(cli: Cli, showHidden = false): string {
-  const commands = listCommands(cli, '', showHidden, true)
+  const commands = listSubcommands(cli, '', { showHidden, includeRoot: true })
 
   const prefix = cli.config.name ? cli.config.name + ' ' : ''
   const lines: string[] = [kleur.bold().green('Usage:') + ` ${prefix}<COMMAND> [OPTIONS]`, '']
@@ -213,9 +175,7 @@ function createUnknownHelpError(cli: Cli, parts: string[]): CliSyntaxError {
       break
     }
   }
-  const siblings = getSubcommands(cli, parentName).map((sub) =>
-    parentName ? sub.name.slice(parentName.length + 1) : sub.name,
-  )
+  const siblings = getSubcommandNames(cli, parentName)
   const suggestion = findClosestMatch(unknownPart, siblings)
   const suggestedFull = suggestion
     ? parentName
@@ -231,7 +191,7 @@ function createUnknownHelpError(cli: Cli, parts: string[]): CliSyntaxError {
 function showCommandHelp(cli: Cli, command: Command, name: string, showHidden = false): string {
   const displayName = getDisplayName(cli, name)
   const optionList = Array.from(command['_optionList']).filter((opt) => showHidden || !opt.hidden)
-  const subcommands = getSubcommands(cli, name, showHidden)
+  const subcommands = listSubcommands(cli, name, { showHidden })
 
   // Description
   const lines: string[] = []
