@@ -1,6 +1,6 @@
 use cordis_core::{
     Component, Context, CoreError, EffectOutput, EventKey, EventOptions, FiberErrorCode,
-    FiberState, Service,
+    FiberState, Service, SyncMode,
 };
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -15,6 +15,7 @@ impl Service for DummyService {
 struct PingEvent;
 impl EventKey for PingEvent {
     const NAME: &'static str = "test/ping";
+    type Mode = SyncMode;
     type Payload = ();
     type Output = ();
 }

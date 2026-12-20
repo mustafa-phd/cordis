@@ -28,7 +28,10 @@ pub use error::{
     AccessError, AccessErrorKind, AggregateError, CoreError, FiberError, FiberErrorCode,
     UpdateSupersededError, ValidationError, ValidationIssue,
 };
-pub use events::{EventEmitter, EventKey, EventOptions};
+pub use events::{
+    AsyncCascadeMode, AsyncMode, CascadeMode, EventEmitter, EventKey, EventMode, EventOptions,
+    SupportsSyncListener, SyncMode,
+};
 pub use fiber::{
     AbortSignal, Disposable, DisposerFn, EffectMetadata, EffectOutput, Fiber, FiberConfigHook,
     FiberOptions, FiberSnapshot, FiberState, FiberUpdateEvent,

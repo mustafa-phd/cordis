@@ -1,5 +1,6 @@
 use cordis_core::{
     AccessErrorKind, Component, Context, EffectOutput, EventKey, EventOptions, RealmId, Service,
+    SyncMode,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -15,6 +16,7 @@ impl Service for Foo {
 struct PingEvent;
 impl EventKey for PingEvent {
     const NAME: &'static str = "ping";
+    type Mode = SyncMode;
     type Payload = ();
     type Output = ();
 }

@@ -3,7 +3,7 @@ use crate::component::{
 };
 use crate::context::{Context, RealmId, RootState};
 use crate::error::{CoreError, FiberError, FiberErrorCode, UpdateSupersededError};
-use crate::events::{EventEmitter, EventEmitterInner, EventKey, EventOptions};
+use crate::events::{AsyncCascadeMode, EventEmitter, EventEmitterInner, EventKey, EventOptions};
 use crate::reflect::{ServiceImpl, ServiceRegistry};
 use crate::scheduler::{oneshot, OneshotReceiver, OneshotSender, YieldNow};
 use futures_util::future::{join_all, BoxFuture};
@@ -426,6 +426,7 @@ impl Future for AbortedFuture {
 pub struct FiberUpdateEvent;
 impl EventKey for FiberUpdateEvent {
     const NAME: &'static str = "update";
+    type Mode = AsyncCascadeMode;
     type Payload = Arc<dyn Any + Send + Sync>;
     type Output = ();
 }
