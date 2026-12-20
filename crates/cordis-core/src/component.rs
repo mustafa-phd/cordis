@@ -3,7 +3,7 @@ use crate::diagnostics::{
     collect_pending_diagnostic, collect_pending_diagnostics, PendingDiagnostic,
 };
 use crate::error::{AggregateError, CoreError};
-use crate::events::{EventEmitter, EventEmitterInner, EventKey, EventOptions};
+use crate::events::{EventEmitter, EventEmitterInner, EventKey, EventOptions, SyncMode};
 use crate::fiber::{Disposable, EffectOutput, Fiber, FiberOptions, FiberState};
 use crate::service::Service;
 use futures_util::future::BoxFuture;
@@ -370,6 +370,7 @@ impl ComponentRuntime {
 pub struct FiberLifecycleEvent;
 impl EventKey for FiberLifecycleEvent {
     const NAME: &'static str = "fiber";
+    type Mode = SyncMode;
     type Payload = Fiber;
     type Output = ();
 }
@@ -378,6 +379,7 @@ impl EventKey for FiberLifecycleEvent {
 pub struct ReplaceEvent;
 impl EventKey for ReplaceEvent {
     const NAME: &'static str = "replace";
+    type Mode = SyncMode;
     type Payload = Fiber;
     type Output = ();
 }
@@ -393,6 +395,7 @@ pub struct StatusChange {
 pub struct StatusEvent;
 impl EventKey for StatusEvent {
     const NAME: &'static str = "status";
+    type Mode = SyncMode;
     type Payload = StatusChange;
     type Output = ();
 }
@@ -408,6 +411,7 @@ pub struct FiberErrorReport {
 pub struct ErrorEvent;
 impl EventKey for ErrorEvent {
     const NAME: &'static str = "error";
+    type Mode = SyncMode;
     type Payload = FiberErrorReport;
     type Output = ();
 }
