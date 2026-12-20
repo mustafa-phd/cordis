@@ -11,10 +11,12 @@
 //! - Error expansion (`cause`, `AggregateError`, `SuppressedError`) with cycle deduplication
 //! - Per-exporter failure suppression ordered by `sn`
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fmt;
 use std::io::Write;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 
 use serde::{Deserialize, Serialize};
 
@@ -55,12 +57,17 @@ impl LoggerLevel {
 
     /// Parses a readable log level name (`error`, `warn`, `info`, `debug`, case-insensitive).
     pub fn parse(value: &str) -> Option<Self> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "error" => Some(Self::Error),
-            "warn" => Some(Self::Warn),
-            "info" => Some(Self::Info),
-            "debug" => Some(Self::Debug),
-            _ => None,
+        let trimmed = value.trim();
+        if trimmed.eq_ignore_ascii_case("error") {
+            Some(Self::Error)
+        } else if trimmed.eq_ignore_ascii_case("warn") {
+            Some(Self::Warn)
+        } else if trimmed.eq_ignore_ascii_case("info") {
+            Some(Self::Info)
+        } else if trimmed.eq_ignore_ascii_case("debug") {
+            Some(Self::Debug)
+        } else {
+            None
         }
     }
 }
@@ -311,12 +318,46 @@ fn redact_value_inner(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CompiledRedact {
+    source: RedactConfig,
+    patterns: Vec<Vec<String>>,
+}
+
+impl CompiledRedact {
+    fn from_config(config: &RedactConfig) -> Option<Self> {
+        if config.paths.is_empty() {
+            return None;
+        }
+        let patterns: Vec<Vec<String>> = config
+            .paths
+            .iter()
+            .map(|p| parse_redact_path(p))
+            .filter(|p| !p.is_empty())
+            .collect();
+        if patterns.is_empty() {
+            return None;
+        }
+        Some(Self {
+            source: config.clone(),
+            patterns,
+        })
+    }
+
+    fn pattern_refs(&self) -> Vec<&[String]> {
+        self.patterns.iter().map(Vec::as_slice).collect()
+    }
+}
+
 fn redact_map_inner(
     map: &BTreeMap<String, LogValue>,
     patterns: &[&[String]],
     censor: &str,
     remove: bool,
 ) -> BTreeMap<String, LogValue> {
+    if map.is_empty() {
+        return BTreeMap::new();
+    }
     let mut out = BTreeMap::new();
     for (key, val) in map {
         let (matched, next) = match_next_patterns(patterns, key);
@@ -333,22 +374,53 @@ fn redact_map_inner(
     out
 }
 
+fn redact_value_compiled(value: &LogValue, compiled: &CompiledRedact) -> LogValue {
+    let refs = compiled.pattern_refs();
+    redact_value_inner(
+        value,
+        &refs,
+        &compiled.source.censor,
+        compiled.source.remove,
+    )
+}
+
+fn redact_map_compiled(
+    map: &BTreeMap<String, LogValue>,
+    compiled: &CompiledRedact,
+) -> BTreeMap<String, LogValue> {
+    if map.is_empty() {
+        return BTreeMap::new();
+    }
+    let refs = compiled.pattern_refs();
+    redact_map_inner(map, &refs, &compiled.source.censor, compiled.source.remove)
+}
+
+fn redact_message_compiled(message: &Message, compiled: &CompiledRedact) -> Message {
+    let refs = compiled.pattern_refs();
+    let censor = &compiled.source.censor;
+    let remove = compiled.source.remove;
+    Message {
+        sn: message.sn,
+        ts: message.ts,
+        name: message.name.clone(),
+        kind: message.kind,
+        level: message.level,
+        args: message
+            .args
+            .iter()
+            .map(|arg| redact_value_inner(arg, &refs, censor, remove))
+            .collect(),
+        fiber: message.fiber.clone(),
+        bindings: redact_map_inner(&message.bindings, &refs, censor, remove),
+    }
+}
+
 /// Applies declarative path-based redaction to a [`LogValue`] without mutating the input.
 pub fn redact_value(value: &LogValue, config: &RedactConfig) -> LogValue {
-    if config.paths.is_empty() {
+    let Some(compiled) = CompiledRedact::from_config(config) else {
         return value.clone();
-    }
-    let parsed: Vec<Vec<String>> = config
-        .paths
-        .iter()
-        .map(|p| parse_redact_path(p))
-        .filter(|p| !p.is_empty())
-        .collect();
-    if parsed.is_empty() {
-        return value.clone();
-    }
-    let refs: Vec<&[String]> = parsed.iter().map(Vec::as_slice).collect();
-    redact_value_inner(value, &refs, &config.censor, config.remove)
+    };
+    redact_value_compiled(value, &compiled)
 }
 
 /// Applies declarative path-based redaction to a binding map without mutating the input.
@@ -356,35 +428,18 @@ pub fn redact_map(
     map: &BTreeMap<String, LogValue>,
     config: &RedactConfig,
 ) -> BTreeMap<String, LogValue> {
-    if config.paths.is_empty() {
+    let Some(compiled) = CompiledRedact::from_config(config) else {
         return map.clone();
-    }
-    let parsed: Vec<Vec<String>> = config
-        .paths
-        .iter()
-        .map(|p| parse_redact_path(p))
-        .filter(|p| !p.is_empty())
-        .collect();
-    if parsed.is_empty() {
-        return map.clone();
-    }
-    let refs: Vec<&[String]> = parsed.iter().map(Vec::as_slice).collect();
-    redact_map_inner(map, &refs, &config.censor, config.remove)
+    };
+    redact_map_compiled(map, &compiled)
 }
 
 /// Applies declarative path-based redaction to a [`Message`] (`args` and `bindings`).
 pub fn redact_message(message: &Message, config: &RedactConfig) -> Message {
-    if config.paths.is_empty() {
+    let Some(compiled) = CompiledRedact::from_config(config) else {
         return message.clone();
-    }
-    let mut cloned = message.clone();
-    cloned.args = cloned
-        .args
-        .iter()
-        .map(|arg| redact_value(arg, config))
-        .collect();
-    cloned.bindings = redact_map(&cloned.bindings, config);
-    cloned
+    };
+    redact_message_compiled(message, &compiled)
 }
 
 /// Severity method name (`error`, `warn`, `info`, `debug`).
@@ -812,6 +867,7 @@ pub struct ExporterMeta {
 pub struct ExporterConfig {
     pub meta: ExporterMeta,
     pub formatters: BTreeMap<char, FormatterFn>,
+    compiled_redact: Option<Arc<CompiledRedact>>,
 }
 
 impl ExporterConfig {
@@ -863,6 +919,7 @@ impl ExporterConfig {
     }
 
     pub fn with_redact(mut self, redact: RedactConfig) -> Self {
+        self.compiled_redact = CompiledRedact::from_config(&redact).map(Arc::new);
         self.meta.redact = Some(redact);
         self
     }
@@ -870,6 +927,29 @@ impl ExporterConfig {
     pub fn with_formatter(mut self, specifier: char, formatter: FormatterFn) -> Self {
         self.formatters.insert(specifier, formatter);
         self
+    }
+
+    fn sync_compiled_redact(&mut self) {
+        self.compiled_redact = match &self.meta.redact {
+            Some(redact) => match &self.compiled_redact {
+                Some(compiled) if compiled.source == *redact => Some(Arc::clone(compiled)),
+                _ => CompiledRedact::from_config(redact).map(Arc::new),
+            },
+            None => None,
+        };
+    }
+
+    fn resolve_compiled_redact(&self) -> Option<Cow<'_, CompiledRedact>> {
+        let redact = self.meta.redact.as_ref()?;
+        if redact.paths.is_empty() {
+            return None;
+        }
+        if let Some(compiled) = &self.compiled_redact {
+            if compiled.source == *redact {
+                return Some(Cow::Borrowed(compiled.as_ref()));
+            }
+        }
+        CompiledRedact::from_config(redact).map(Cow::Owned)
     }
 }
 
@@ -890,6 +970,17 @@ pub trait Exporter: Send + Sync {
     #[allow(clippy::result_large_err)]
     fn config(&self) -> Result<ExporterConfig, LogError>;
     fn export(&self, message: &Message) -> ExportOutcome;
+
+    /// Returns a shared reference to the exporter's configuration to avoid per-dispatch cloning.
+    #[allow(clippy::result_large_err)]
+    fn shared_config(&self) -> Result<Arc<ExporterConfig>, LogError> {
+        self.config().map(Arc::new)
+    }
+
+    /// Exports a message that has already had service-wide and exporter-level redaction applied.
+    fn export_pre_redacted(&self, message: &Message) -> ExportOutcome {
+        self.export(message)
+    }
 }
 
 /// Default timestamp template prefixed by [`ConsoleExporter`] when `show_time` is enabled.
@@ -1120,7 +1211,7 @@ fn handle_write_result(result: std::io::Result<()>) -> ExportOutcome {
 /// `error`/`warn` to `stderr` and `info`/`debug` to `stdout` on native targets, swallows
 /// `EPIPE` (`BrokenPipe`) errors gracefully, and acts as a safe no-op on `wasm32`.
 pub struct ConsoleExporter {
-    config: ExporterConfig,
+    config: Arc<ExporterConfig>,
     target: ConsoleTarget,
     label: LabelStyle,
     show_time: Option<String>,
@@ -1151,9 +1242,10 @@ impl ConsoleExporter {
     /// Creates a `ConsoleExporter` with an explicit [`ExporterConfig`], routing
     /// `error`/`warn` to `stderr` and `info`/`debug` to `stdout` on native targets
     /// (and acting as a safe no-op on `wasm32`).
-    pub fn with_config(config: ExporterConfig) -> Self {
+    pub fn with_config(mut config: ExporterConfig) -> Self {
+        config.sync_compiled_redact();
         Self {
-            config,
+            config: Arc::new(config),
             target: ConsoleTarget::Stdio,
             label: LabelStyle::default(),
             show_time: None,
@@ -1164,9 +1256,10 @@ impl ConsoleExporter {
 
     /// Creates a `ConsoleExporter` backed by a single custom [`Write`] sink (useful for
     /// deterministic tests and custom destinations on both native and `wasm32` targets).
-    pub fn with_writer<W: Write + Send + 'static>(config: ExporterConfig, writer: W) -> Self {
+    pub fn with_writer<W: Write + Send + 'static>(mut config: ExporterConfig, writer: W) -> Self {
+        config.sync_compiled_redact();
         Self {
-            config,
+            config: Arc::new(config),
             target: ConsoleTarget::SingleWriter(Mutex::new(Box::new(writer))),
             label: LabelStyle::default(),
             show_time: None,
@@ -1178,13 +1271,14 @@ impl ConsoleExporter {
     /// Creates a `ConsoleExporter` backed by separate `stdout` and `stderr` [`Write`] sinks,
     /// routing `error`/`warn` records to `stderr` and `info`/`debug` (plus binary `postcard`
     /// records) to `stdout`.
-    pub fn with_writers<O, E>(config: ExporterConfig, stdout: O, stderr: E) -> Self
+    pub fn with_writers<O, E>(mut config: ExporterConfig, stdout: O, stderr: E) -> Self
     where
         O: Write + Send + 'static,
         E: Write + Send + 'static,
     {
+        config.sync_compiled_redact();
         Self {
-            config,
+            config: Arc::new(config),
             target: ConsoleTarget::SplitWriters {
                 stdout: Mutex::new(Box::new(stdout)),
                 stderr: Mutex::new(Box::new(stderr)),
@@ -1225,21 +1319,22 @@ impl ConsoleExporter {
     /// Formats `message` into a single console text record (`Pretty` or `Json`), applying
     /// `self.config.meta.redact` when configured.
     pub fn render(&self, message: &Message) -> String {
-        let effective = match &self.config.meta.redact {
-            Some(redact) if !redact.paths.is_empty() => {
-                std::borrow::Cow::Owned(redact_message(message, redact))
-            }
-            _ => std::borrow::Cow::Borrowed(message),
+        let effective = match &self.config.compiled_redact {
+            Some(compiled) => Cow::Owned(redact_message_compiled(message, compiled)),
+            None => Cow::Borrowed(message),
         };
+        self.render_pre_redacted(&effective)
+    }
 
+    fn render_pre_redacted(&self, message: &Message) -> String {
         if self.config.meta.format == OutputFormat::Json {
-            let mut plain_cfg = self.config.clone();
-            plain_cfg.meta.redact = None;
-            *self.last_timestamp.lock().unwrap() = Some(effective.ts);
-            return Logger::format_json(&plain_cfg, &effective);
+            if self.show_diff {
+                *self.last_timestamp.lock().unwrap() = Some(message.ts);
+            }
+            return Logger::format_json_redacted(&self.config, message);
         }
 
-        let prefix = match effective.kind {
+        let prefix = match message.kind {
             LoggerType::Error => "[E]",
             LoggerType::Warn => "[W]",
             LoggerType::Info => "[I]",
@@ -1250,7 +1345,7 @@ impl ConsoleExporter {
         let mut output = String::new();
 
         if let Some(tpl) = &self.show_time {
-            let formatted_time = format_timestamp_template(tpl, effective.ts);
+            let formatted_time = format_timestamp_template(tpl, message.ts);
             indent += formatted_time.chars().count();
             output.push_str(&Logger::color(
                 self.config.meta.colors,
@@ -1260,9 +1355,9 @@ impl ConsoleExporter {
             ));
         }
 
-        let code = Logger::code(&effective.name, self.config.meta.colors).unwrap_or(0);
-        let label = Logger::color(self.config.meta.colors, code, &effective.name, ";1");
-        let name_width = effective.name.chars().count();
+        let code = Logger::code(&message.name, self.config.meta.colors).unwrap_or(0);
+        let label = Logger::color(self.config.meta.colors, code, &message.name, ";1");
+        let name_width = message.name.chars().count();
         let pad = " ".repeat(self.label.width.saturating_sub(name_width));
 
         match self.label.align {
@@ -1284,24 +1379,24 @@ impl ConsoleExporter {
         }
 
         let indent_str = format!("\n{}", " ".repeat(indent));
-        let body = Logger::format_redacted(&self.config, &effective).replace('\n', &indent_str);
+        let body = Logger::format_redacted(&self.config, message).replace('\n', &indent_str);
         output.push_str(&body);
 
-        if !effective.bindings.is_empty() {
-            let bindings = LogValue::Object(effective.bindings.clone())
+        if !message.bindings.is_empty() {
+            let bindings = LogValue::Object(message.bindings.clone())
                 .stringify()
                 .unwrap_or_else(|_| "{}".to_string());
             output.push(' ');
             output.push_str(&bindings);
         }
 
-        let prev_ts = {
-            let mut guard = self.last_timestamp.lock().unwrap();
-            guard.replace(effective.ts)
-        };
         if self.show_diff {
+            let prev_ts = {
+                let mut guard = self.last_timestamp.lock().unwrap();
+                guard.replace(message.ts)
+            };
             if let Some(prev) = prev_ts {
-                let diff = effective.ts.saturating_sub(prev);
+                let diff = message.ts.saturating_sub(prev);
                 let diff_text = format!(" +{}", format_duration_ms(diff));
                 output.push_str(&Logger::color(
                     self.config.meta.colors,
@@ -1313,6 +1408,10 @@ impl ConsoleExporter {
         }
 
         output
+    }
+
+    fn encode_pre_redacted(&self, message: &Message) -> Result<EncodedRecord, postcard::Error> {
+        Logger::encode_redacted(&self.config, message)
     }
 
     fn write_line(&self, kind: LoggerType, line: &str) -> ExportOutcome {
@@ -1373,18 +1472,30 @@ impl ConsoleExporter {
 
 impl Exporter for ConsoleExporter {
     fn config(&self) -> Result<ExporterConfig, LogError> {
-        Ok(self.config.clone())
+        Ok((*self.config).clone())
+    }
+
+    fn shared_config(&self) -> Result<Arc<ExporterConfig>, LogError> {
+        Ok(Arc::clone(&self.config))
     }
 
     fn export(&self, message: &Message) -> ExportOutcome {
+        let effective = match &self.config.compiled_redact {
+            Some(compiled) => Cow::Owned(redact_message_compiled(message, compiled)),
+            None => Cow::Borrowed(message),
+        };
+        self.export_pre_redacted(&effective)
+    }
+
+    fn export_pre_redacted(&self, message: &Message) -> ExportOutcome {
         if self.config.meta.format == OutputFormat::Postcard {
-            return match Logger::encode(&self.config, message) {
+            return match self.encode_pre_redacted(message) {
                 Ok(EncodedRecord::Binary(bytes)) => self.write_bytes(&bytes),
                 Ok(EncodedRecord::Text(text)) => self.write_line(message.kind, &text),
                 Err(err) => ExportOutcome::Failed(LogError::new(err.to_string())),
             };
         }
-        let line = self.render(message);
+        let line = self.render_pre_redacted(message);
         self.write_line(message.kind, &line)
     }
 }
@@ -1444,16 +1555,22 @@ impl Logger {
     /// built-in formatters) and truncating each line to `exporter.meta.max_length`
     /// (default `10240`). Applies `exporter.meta.redact` before formatting when configured.
     pub fn format(exporter: &ExporterConfig, message: &Message) -> String {
-        let effective = match &exporter.meta.redact {
-            Some(redact) if !redact.paths.is_empty() => {
-                std::borrow::Cow::Owned(redact_message(message, redact))
-            }
-            _ => std::borrow::Cow::Borrowed(message),
+        let effective = match exporter.resolve_compiled_redact() {
+            Some(compiled) => Cow::Owned(redact_message_compiled(message, &compiled)),
+            None => Cow::Borrowed(message),
         };
         Self::format_redacted(exporter, &effective)
     }
 
     fn format_redacted(exporter: &ExporterConfig, message: &Message) -> String {
+        Self::format_redacted_with_colors(exporter, message, exporter.meta.colors)
+    }
+
+    fn format_redacted_with_colors(
+        exporter: &ExporterConfig,
+        message: &Message,
+        colors: Option<u8>,
+    ) -> String {
         let mut args: VecDeque<LogValue> = message.args.iter().cloned().collect();
         match args.front() {
             Some(LogValue::Error(err)) => {
@@ -1496,7 +1613,7 @@ impl Logger {
                     }
                     if is_builtin_specifier(next) {
                         let val = args.pop_front().unwrap_or(LogValue::Null);
-                        output.push_str(&format_builtin(next, &val, exporter, message));
+                        output.push_str(&format_builtin(next, &val, colors, message));
                         i += 2;
                         continue;
                     }
@@ -1516,7 +1633,7 @@ impl Logger {
                         Err(_) => output.push_str("[unformattable]"),
                     }
                 } else {
-                    output.push_str(&format_builtin('o', &arg, exporter, message));
+                    output.push_str(&format_builtin('o', &arg, colors, message));
                 }
             } else {
                 output.push_str(&arg.to_display_string());
@@ -1543,25 +1660,38 @@ impl Logger {
     /// Formats `message` as a single-line NDJSON record containing `ts`, `level`, `type`, `name`,
     /// `msg`, and merged `bindings`, applying `exporter.meta.redact` before encoding.
     pub fn format_json(exporter: &ExporterConfig, message: &Message) -> String {
-        let effective = match &exporter.meta.redact {
-            Some(redact) if !redact.paths.is_empty() => {
-                std::borrow::Cow::Owned(redact_message(message, redact))
-            }
-            _ => std::borrow::Cow::Borrowed(message),
+        let effective = match exporter.resolve_compiled_redact() {
+            Some(compiled) => Cow::Owned(redact_message_compiled(message, &compiled)),
+            None => Cow::Borrowed(message),
         };
-        let mut plain_cfg = exporter.clone();
-        plain_cfg.meta.colors = None;
-        plain_cfg.meta.redact = None;
-        let msg = Self::format_redacted(&plain_cfg, &effective);
-        let bindings_json = LogValue::Object(effective.bindings.clone())
-            .stringify()
-            .unwrap_or_else(|_| "{}".to_string());
+        Self::format_json_redacted(exporter, &effective)
+    }
+
+    fn format_json_redacted(exporter: &ExporterConfig, message: &Message) -> String {
+        let msg = if exporter.formatters.is_empty()
+            || (exporter.meta.colors.is_none() && exporter.meta.redact.is_none())
+        {
+            Self::format_redacted_with_colors(exporter, message, None)
+        } else {
+            let mut plain_cfg = exporter.clone();
+            plain_cfg.meta.colors = None;
+            plain_cfg.meta.redact = None;
+            plain_cfg.compiled_redact = None;
+            Self::format_redacted_with_colors(&plain_cfg, message, None)
+        };
+        let bindings_json = if message.bindings.is_empty() {
+            "{}".to_string()
+        } else {
+            LogValue::Object(message.bindings.clone())
+                .stringify()
+                .unwrap_or_else(|_| "{}".to_string())
+        };
         format!(
             "{{\"ts\":{},\"level\":{},\"type\":{},\"name\":{},\"msg\":{},\"bindings\":{}}}",
-            effective.ts,
-            effective.level,
-            escape_json_string(effective.kind.as_str()),
-            escape_json_string(&effective.name),
+            message.ts,
+            message.level,
+            escape_json_string(message.kind.as_str()),
+            escape_json_string(&message.name),
             escape_json_string(&msg),
             bindings_json,
         )
@@ -1573,24 +1703,25 @@ impl Logger {
         exporter: &ExporterConfig,
         message: &Message,
     ) -> Result<EncodedRecord, postcard::Error> {
-        let effective = match &exporter.meta.redact {
-            Some(redact) if !redact.paths.is_empty() => {
-                std::borrow::Cow::Owned(redact_message(message, redact))
-            }
-            _ => std::borrow::Cow::Borrowed(message),
+        let effective = match exporter.resolve_compiled_redact() {
+            Some(compiled) => Cow::Owned(redact_message_compiled(message, &compiled)),
+            None => Cow::Borrowed(message),
         };
+        Self::encode_redacted(exporter, &effective)
+    }
+
+    fn encode_redacted(
+        exporter: &ExporterConfig,
+        message: &Message,
+    ) -> Result<EncodedRecord, postcard::Error> {
         match exporter.meta.format {
             OutputFormat::Pretty => Ok(EncodedRecord::Text(Self::format_redacted(
-                exporter, &effective,
+                exporter, message,
             ))),
-            OutputFormat::Json => {
-                let mut plain_cfg = exporter.clone();
-                plain_cfg.meta.redact = None;
-                Ok(EncodedRecord::Text(Self::format_json(
-                    &plain_cfg, &effective,
-                )))
-            }
-            OutputFormat::Postcard => Ok(EncodedRecord::Binary(effective.to_postcard()?)),
+            OutputFormat::Json => Ok(EncodedRecord::Text(Self::format_json_redacted(
+                exporter, message,
+            ))),
+            OutputFormat::Postcard => Ok(EncodedRecord::Binary(message.to_postcard()?)),
         }
     }
 
@@ -1668,7 +1799,7 @@ fn is_builtin_specifier(ch: char) -> bool {
 fn format_builtin(
     specifier: char,
     value: &LogValue,
-    exporter: &ExporterConfig,
+    colors: Option<u8>,
     message: &Message,
 ) -> String {
     match specifier {
@@ -1684,8 +1815,8 @@ fn format_builtin(
         },
         'c' => String::new(),
         'C' => {
-            let code = Logger::code(&message.name, exporter.meta.colors).unwrap_or(0);
-            Logger::color(exporter.meta.colors, code, &value.to_display_string(), "")
+            let code = Logger::code(&message.name, colors).unwrap_or(0);
+            Logger::color(colors, code, &value.to_display_string(), "")
         }
         _ => format!("%{specifier}"),
     }
@@ -1753,35 +1884,88 @@ pub fn hyphenate(source: &str) -> String {
 /// Clock source for timestamping log messages (injectable for deterministic testing).
 pub type ClockFn = Arc<dyn Fn() -> u64 + Send + Sync>;
 
-#[derive(Debug, Default, Clone, Copy)]
-struct ExporterState {
-    success: u64,
-    reported: Option<u64>,
+const ENV_LEVEL_NONE: u8 = u8::MAX;
+const DYNAMIC_MAX_LEVEL: u8 = u8::MAX;
+
+fn encode_env_level(level: Option<u8>) -> u8 {
+    level.map_or(ENV_LEVEL_NONE, |v| v.min(ENV_LEVEL_NONE - 1))
+}
+
+fn decode_env_level(raw: u8) -> Option<u8> {
+    (raw != ENV_LEVEL_NONE).then_some(raw)
+}
+
+fn exporter_max_level(cfg: &ExporterConfig, env_level: Option<u8>) -> u8 {
+    let fallback = env_level.unwrap_or(LoggerLevel::Info.as_u8());
+    match &cfg.meta.levels {
+        None => fallback,
+        Some(levels) => {
+            let max_configured = levels.values().copied().max().unwrap_or(0);
+            if levels.contains_key("default") {
+                max_configured
+            } else {
+                max_configured.max(fallback)
+            }
+        }
+    }
+}
+
+fn detect_static_config(exporter: &dyn Exporter) -> Option<Arc<ExporterConfig>> {
+    let first = exporter.shared_config().ok()?;
+    let second = exporter.shared_config().ok()?;
+    Arc::ptr_eq(&first, &second).then_some(first)
+}
+
+fn recompute_max_active_level(exporters: &[Arc<RegisteredExporter>], env_level: Option<u8>) -> u8 {
+    let mut max_level = 0u8;
+    for entry in exporters {
+        match &entry.static_config {
+            Some(cfg) => {
+                max_level = max_level.max(exporter_max_level(cfg, env_level));
+            }
+            None => return DYNAMIC_MAX_LEVEL,
+        }
+    }
+    max_level
 }
 
 struct RegisteredExporter {
     id: u64,
     exporter: Arc<dyn Exporter>,
-    state: ExporterState,
+    static_config: Option<Arc<ExporterConfig>>,
+    static_redact: Option<Arc<CompiledRedact>>,
+    is_buffer: bool,
+    success: AtomicU64,
+    reported: Mutex<Option<u64>>,
 }
 
-struct ServiceInner {
-    buffer_size: usize,
-    buffer: VecDeque<Message>,
-    sn_message: u64,
+struct RingBuffer {
+    limit: usize,
+    messages: VecDeque<Arc<Message>>,
+}
+
+struct RegistryState {
     sn_exporter: u64,
     buffer_exporter_id: Option<u64>,
     console_exporter_id: Option<u64>,
-    exporters: Vec<RegisteredExporter>,
+    exporters: Arc<Vec<Arc<RegisteredExporter>>>,
+    redact: Option<Arc<CompiledRedact>>,
+}
+
+struct ServiceState {
+    sn_message: AtomicU64,
+    env_level: AtomicU8,
+    max_active_level: AtomicU8,
     clock: ClockFn,
-    redact: Option<RedactConfig>,
+    buffer: Mutex<RingBuffer>,
+    registry: Mutex<RegistryState>,
 }
 
 /// Central logging service managing registered exporters, bounded message buffering,
 /// lazy sequence allocation, and per-exporter failure suppression.
 #[derive(Clone)]
 pub struct LoggerService {
-    inner: Arc<Mutex<ServiceInner>>,
+    state: Arc<ServiceState>,
 }
 
 impl Default for LoggerService {
@@ -1799,55 +1983,94 @@ impl LoggerService {
 
     /// Creates a new `LoggerService` with a custom clock function (useful for tests & WASM).
     pub fn with_clock(clock: ClockFn) -> Self {
+        let initial_env = resolve_env_log_level();
         let service = Self {
-            inner: Arc::new(Mutex::new(ServiceInner {
-                buffer_size: DEFAULT_BUFFER_SIZE,
-                buffer: VecDeque::new(),
-                sn_message: 0,
-                sn_exporter: 0,
-                buffer_exporter_id: None,
-                console_exporter_id: None,
-                exporters: Vec::new(),
+            state: Arc::new(ServiceState {
+                sn_message: AtomicU64::new(0),
+                env_level: AtomicU8::new(encode_env_level(initial_env)),
+                max_active_level: AtomicU8::new(0),
                 clock,
-                redact: None,
-            })),
+                buffer: Mutex::new(RingBuffer {
+                    limit: DEFAULT_BUFFER_SIZE,
+                    messages: VecDeque::new(),
+                }),
+                registry: Mutex::new(RegistryState {
+                    sn_exporter: 0,
+                    buffer_exporter_id: None,
+                    console_exporter_id: None,
+                    exporters: Arc::new(Vec::new()),
+                    redact: None,
+                }),
+            }),
         };
 
         // Built-in ring-buffer exporter matching packages/logger/src/index.ts:L428-L440.
-        let weak_inner = Arc::downgrade(&service.inner);
+        let weak_state = Arc::downgrade(&service.state);
         struct BufferExporter {
-            inner: std::sync::Weak<Mutex<ServiceInner>>,
+            config: Arc<ExporterConfig>,
+            state: Weak<ServiceState>,
         }
         impl Exporter for BufferExporter {
             fn config(&self) -> Result<ExporterConfig, LogError> {
-                Ok(ExporterConfig::new().with_colors(Some(3)))
+                Ok((*self.config).clone())
+            }
+            fn shared_config(&self) -> Result<Arc<ExporterConfig>, LogError> {
+                Ok(Arc::clone(&self.config))
             }
             fn export(&self, message: &Message) -> ExportOutcome {
-                if let Some(arc) = self.inner.upgrade() {
-                    let mut guard = arc.lock().unwrap();
-                    let limit = guard.buffer_size;
-                    guard.buffer.push_back(message.clone());
-                    while guard.buffer.len() > limit {
-                        guard.buffer.pop_front();
-                    }
+                if let Some(state) = self.state.upgrade() {
+                    push_ring_buffer(&state.buffer, Arc::new(message.clone()));
                 }
                 ExportOutcome::Delivered
             }
         }
-        let buffer_id = service.register_exporter(Arc::new(BufferExporter { inner: weak_inner }));
-        let console_id = service.register_exporter(Arc::new(ConsoleExporter::new()));
+        let buffer_id = service.register_exporter_inner(
+            Arc::new(BufferExporter {
+                config: Arc::new(ExporterConfig::new().with_colors(Some(3))),
+                state: weak_state,
+            }),
+            true,
+        );
+        let console_id = service.register_exporter_inner(Arc::new(ConsoleExporter::new()), false);
         {
-            let mut guard = service.inner.lock().unwrap();
+            let mut guard = service.state.registry.lock().unwrap();
             guard.buffer_exporter_id = Some(buffer_id);
             guard.console_exporter_id = Some(console_id);
         }
         service
     }
 
+    /// Re-reads `CORDIS_LOG_LEVEL` / `LOG_LEVEL` from the process environment, updates the
+    /// cached level and atomic dispatch fast path, and returns the resolved level.
+    pub fn refresh_env_log_level(&self) -> Option<u8> {
+        self.apply_env_log_level(resolve_env_log_level())
+    }
+
+    /// Re-reads the default log level using a custom environment lookup, updates the cached
+    /// level and atomic dispatch fast path, and returns the resolved level.
+    pub fn refresh_env_log_level_from<F>(&self, get_var: F) -> Option<u8>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        self.apply_env_log_level(resolve_env_log_level_from(get_var))
+    }
+
+    fn apply_env_log_level(&self, next: Option<u8>) -> Option<u8> {
+        let guard = self.state.registry.lock().unwrap();
+        self.state
+            .env_level
+            .store(encode_env_level(next), Ordering::Release);
+        let max_level = recompute_max_active_level(&guard.exporters, next);
+        self.state
+            .max_active_level
+            .store(max_level, Ordering::Release);
+        next
+    }
+
     /// Returns `true` if at least one external log exporter (excluding the built-in
     /// in-memory buffer exporter) is currently registered.
     pub fn has_external_exporter(&self) -> bool {
-        let guard = self.inner.lock().unwrap();
+        let guard = self.state.registry.lock().unwrap();
         guard
             .exporters
             .iter()
@@ -1857,13 +2080,17 @@ impl LoggerService {
     /// Returns the numeric exporter ID of the default [`ConsoleExporter`] if it is still
     /// registered, or `None` if it has been removed or cleared.
     pub fn console_exporter_id(&self) -> Option<u64> {
-        self.inner.lock().unwrap().console_exporter_id
+        self.state.registry.lock().unwrap().console_exporter_id
     }
 
     /// Configures service-wide declarative path redaction applied before dispatch to all
     /// exporters (including the built-in in-memory ring buffer).
     pub fn set_redact(&self, config: Option<RedactConfig>) {
-        self.inner.lock().unwrap().redact = config;
+        let compiled = config
+            .as_ref()
+            .and_then(CompiledRedact::from_config)
+            .map(Arc::new);
+        self.state.registry.lock().unwrap().redact = compiled;
     }
 
     /// Creates a named [`Logger`] backed by this service.
@@ -1895,42 +2122,76 @@ impl LoggerService {
 
     /// Sets the maximum number of messages retained in the built-in ring buffer.
     pub fn set_buffer_size(&self, size: usize) {
-        let mut guard = self.inner.lock().unwrap();
-        guard.buffer_size = size;
-        while guard.buffer.len() > size {
-            guard.buffer.pop_front();
+        let mut guard = self.state.buffer.lock().unwrap();
+        guard.limit = size;
+        while guard.messages.len() > size {
+            guard.messages.pop_front();
         }
     }
 
     /// Returns a snapshot of the bounded ring buffer in chronological order.
     pub fn buffer_snapshot(&self) -> Vec<Message> {
-        self.inner.lock().unwrap().buffer.iter().cloned().collect()
+        self.state
+            .buffer
+            .lock()
+            .unwrap()
+            .messages
+            .iter()
+            .map(|msg| (**msg).clone())
+            .collect()
     }
 
     /// Returns the current sequence number (`_snMessage`).
     pub fn sequence_number(&self) -> u64 {
-        self.inner.lock().unwrap().sn_message
+        self.state.sn_message.load(Ordering::Acquire)
     }
 
     /// Registers an exporter and returns its numeric ID (pass to [`Self::remove_exporter`]).
     pub fn register_exporter(&self, exporter: Arc<dyn Exporter>) -> u64 {
-        let mut guard = self.inner.lock().unwrap();
+        self.register_exporter_inner(exporter, false)
+    }
+
+    fn register_exporter_inner(&self, exporter: Arc<dyn Exporter>, is_buffer: bool) -> u64 {
+        let static_config = detect_static_config(exporter.as_ref());
+        let static_redact = static_config.as_ref().and_then(|cfg| {
+            cfg.meta
+                .redact
+                .as_ref()
+                .and_then(|r| match &cfg.compiled_redact {
+                    Some(compiled) if compiled.source == *r => Some(Arc::clone(compiled)),
+                    _ => CompiledRedact::from_config(r).map(Arc::new),
+                })
+        });
+
+        let mut guard = self.state.registry.lock().unwrap();
         guard.sn_exporter += 1;
         let id = guard.sn_exporter;
-        guard.exporters.push(RegisteredExporter {
+        let mut next = (*guard.exporters).clone();
+        next.push(Arc::new(RegisteredExporter {
             id,
             exporter,
-            state: ExporterState::default(),
-        });
+            static_config,
+            static_redact,
+            is_buffer,
+            success: AtomicU64::new(0),
+            reported: Mutex::new(None),
+        }));
+        let env_level = decode_env_level(self.state.env_level.load(Ordering::Acquire));
+        let max_level = recompute_max_active_level(&next, env_level);
+        guard.exporters = Arc::new(next);
+        self.state
+            .max_active_level
+            .store(max_level, Ordering::Release);
         id
     }
 
     /// Removes a previously registered exporter by ID. Returns `true` if removed.
     pub fn remove_exporter(&self, id: u64) -> bool {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.state.registry.lock().unwrap();
         let before = guard.exporters.len();
-        guard.exporters.retain(|entry| entry.id != id);
-        let removed = guard.exporters.len() < before;
+        let mut next = (*guard.exporters).clone();
+        next.retain(|entry| entry.id != id);
+        let removed = next.len() < before;
         if removed {
             if guard.buffer_exporter_id == Some(id) {
                 guard.buffer_exporter_id = None;
@@ -1938,16 +2199,23 @@ impl LoggerService {
             if guard.console_exporter_id == Some(id) {
                 guard.console_exporter_id = None;
             }
+            let env_level = decode_env_level(self.state.env_level.load(Ordering::Acquire));
+            let max_level = recompute_max_active_level(&next, env_level);
+            guard.exporters = Arc::new(next);
+            self.state
+                .max_active_level
+                .store(max_level, Ordering::Release);
         }
         removed
     }
 
     /// Removes all registered exporters (including the default buffer and console exporters).
     pub fn clear_exporters(&self) {
-        let mut guard = self.inner.lock().unwrap();
-        guard.exporters.clear();
+        let mut guard = self.state.registry.lock().unwrap();
+        guard.exporters = Arc::new(Vec::new());
         guard.buffer_exporter_id = None;
         guard.console_exporter_id = None;
+        self.state.max_active_level.store(0, Ordering::Release);
     }
 
     /// Marks an asynchronous export `(exporter_id, sn)` as delivered.
@@ -1955,25 +2223,23 @@ impl LoggerService {
         if is_report {
             return;
         }
-        let mut guard = self.inner.lock().unwrap();
-        if let Some(entry) = guard.exporters.iter_mut().find(|e| e.id == exporter_id) {
-            entry.state.success = entry.state.success.max(sn);
+        let exporters = Arc::clone(&self.state.registry.lock().unwrap().exporters);
+        if let Some(entry) = exporters.iter().find(|e| e.id == exporter_id) {
+            entry.success.fetch_max(sn, Ordering::AcqRel);
         }
     }
 
     /// Marks an asynchronous export `(exporter_id, sn)` as failed and reports the error
     /// if failure suppression allows it.
     pub fn reject_export(&self, exporter_id: u64, sn: u64, is_report: bool, error: LogError) {
-        let should_report = {
-            let mut guard = self.inner.lock().unwrap();
-            if is_report {
-                false
-            } else if let Some(entry) = guard.exporters.iter_mut().find(|e| e.id == exporter_id) {
-                reject_state(&mut entry.state, sn)
-            } else {
-                false
-            }
-        };
+        if is_report {
+            return;
+        }
+        let exporters = Arc::clone(&self.state.registry.lock().unwrap().exporters);
+        let should_report = exporters
+            .iter()
+            .find(|e| e.id == exporter_id)
+            .is_some_and(|entry| reject_entry(entry, sn));
         if should_report {
             self.report_error(&error);
         }
@@ -2067,47 +2333,57 @@ impl LoggerService {
         fiber: Option<&str>,
         bindings: &BTreeMap<String, LogValue>,
     ) {
-        // Snapshot exporter list and service-level redaction config so exporters can run
-        // without holding the service lock (allowing re-entrant buffer exporter writes).
-        let (exporters, service_redact) = {
-            let guard = self.inner.lock().unwrap();
-            let list: Vec<(u64, Arc<dyn Exporter>)> = guard
-                .exporters
-                .iter()
-                .map(|e| (e.id, Arc::clone(&e.exporter)))
-                .collect();
-            (list, guard.redact.clone())
-        };
+        let max_active = self.state.max_active_level.load(Ordering::Acquire);
+        if max_active != DYNAMIC_MAX_LEVEL {
+            let effective_max = logger_level.map_or(max_active, |ll| max_active.max(ll));
+            if level > effective_max {
+                return;
+            }
+        }
 
-        let env_level = resolve_env_log_level();
+        // Snapshot immutable exporter list and pre-compiled service redaction config in one
+        // brief lock so exporters execute without holding the registry lock.
+        let (exporters, service_redact) = {
+            let guard = self.state.registry.lock().unwrap();
+            (Arc::clone(&guard.exporters), guard.redact.clone())
+        };
+        if exporters.is_empty() {
+            return;
+        }
+
+        let env_level = decode_env_level(self.state.env_level.load(Ordering::Acquire));
         let mut sn: Option<u64> = None;
         let mut ts: Option<u64> = None;
         let mut errors: Vec<LogError> = Vec::new();
-        let mut prepared_args: Option<Vec<LogValue>> = None;
-        let mut prepared_bindings: Option<BTreeMap<String, LogValue>> = None;
+        let mut raw_args = Some(args);
+        let mut base_message: Option<Arc<Message>> = None;
 
         let alloc_sn_ts = |sn: &mut Option<u64>, ts: &mut Option<u64>| {
             if sn.is_none() {
-                let mut guard = self.inner.lock().unwrap();
-                guard.sn_message += 1;
-                *sn = Some(guard.sn_message);
-                let clock = Arc::clone(&guard.clock);
-                drop(guard);
-                *ts = Some(clock());
+                let next_sn = self.state.sn_message.fetch_add(1, Ordering::AcqRel) + 1;
+                *sn = Some(next_sn);
+                *ts = Some((self.state.clock)());
             }
         };
 
-        for (id, exporter) in exporters {
-            let cfg = match exporter.config() {
-                Ok(c) => c,
-                Err(err) => {
-                    alloc_sn_ts(&mut sn, &mut ts);
-                    let cur_sn = sn.unwrap();
-                    if self.record_failure(id, cur_sn, is_report) {
-                        errors.push(err);
+        for entry in exporters.iter() {
+            let dynamic_cfg;
+            let cfg: &ExporterConfig = match &entry.static_config {
+                Some(static_cfg) => static_cfg.as_ref(),
+                None => match entry.exporter.shared_config() {
+                    Ok(c) => {
+                        dynamic_cfg = c;
+                        dynamic_cfg.as_ref()
                     }
-                    continue;
-                }
+                    Err(err) => {
+                        alloc_sn_ts(&mut sn, &mut ts);
+                        let cur_sn = sn.unwrap();
+                        if !is_report && reject_entry(entry, cur_sn) {
+                            errors.push(err);
+                        }
+                        continue;
+                    }
+                },
             };
 
             let target_level = cfg
@@ -2126,43 +2402,64 @@ impl LoggerService {
             alloc_sn_ts(&mut sn, &mut ts);
             let cur_sn = sn.unwrap();
 
-            if prepared_args.is_none() {
-                if let Some(redact) = &service_redact {
-                    if !redact.paths.is_empty() {
-                        prepared_args =
-                            Some(args.iter().map(|arg| redact_value(arg, redact)).collect());
-                        prepared_bindings = Some(redact_map(bindings, redact));
+            let base_msg = base_message.get_or_insert_with(|| {
+                let owned_args = raw_args.take().unwrap_or_default();
+                let (final_args, final_bindings) = match &service_redact {
+                    Some(compiled) => {
+                        let refs = compiled.pattern_refs();
+                        let censor = &compiled.source.censor;
+                        let remove = compiled.source.remove;
+                        (
+                            owned_args
+                                .iter()
+                                .map(|arg| redact_value_inner(arg, &refs, censor, remove))
+                                .collect(),
+                            redact_map_inner(bindings, &refs, censor, remove),
+                        )
                     }
+                    None => (owned_args, bindings.clone()),
+                };
+                Arc::new(Message {
+                    sn: cur_sn,
+                    ts: ts.unwrap(),
+                    name: name.to_string(),
+                    kind,
+                    level,
+                    args: final_args,
+                    fiber: fiber.map(ToString::to_string),
+                    bindings: final_bindings,
+                })
+            });
+
+            if entry.is_buffer {
+                push_ring_buffer(&self.state.buffer, Arc::clone(base_msg));
+                if !is_report {
+                    entry.success.fetch_max(cur_sn, Ordering::AcqRel);
                 }
-                if prepared_args.is_none() {
-                    prepared_args = Some(args.clone());
-                    prepared_bindings = Some(bindings.clone());
-                }
+                continue;
             }
 
-            let base_message = Message {
-                sn: cur_sn,
-                ts: ts.unwrap(),
-                name: name.to_string(),
-                kind,
-                level,
-                args: prepared_args.as_ref().unwrap().clone(),
-                fiber: fiber.map(ToString::to_string),
-                bindings: prepared_bindings.as_ref().unwrap().clone(),
+            let outcome = if let Some(compiled) = &entry.static_redact {
+                let redacted = redact_message_compiled(base_msg, compiled);
+                entry.exporter.export_pre_redacted(&redacted)
+            } else if entry.static_config.is_some() {
+                entry.exporter.export_pre_redacted(base_msg)
+            } else if let Some(compiled) = cfg.resolve_compiled_redact() {
+                let redacted = redact_message_compiled(base_msg, &compiled);
+                entry.exporter.export_pre_redacted(&redacted)
+            } else {
+                entry.exporter.export_pre_redacted(base_msg)
             };
 
-            let message = match &cfg.meta.redact {
-                Some(redact) if !redact.paths.is_empty() => redact_message(&base_message, redact),
-                _ => base_message,
-            };
-
-            match exporter.export(&message) {
+            match outcome {
                 ExportOutcome::Delivered => {
-                    self.resolve_export(id, cur_sn, is_report);
+                    if !is_report {
+                        entry.success.fetch_max(cur_sn, Ordering::AcqRel);
+                    }
                 }
                 ExportOutcome::Pending => {}
                 ExportOutcome::Failed(err) => {
-                    if self.record_failure(id, cur_sn, is_report) {
+                    if !is_report && reject_entry(entry, cur_sn) {
                         errors.push(err);
                     }
                 }
@@ -2173,27 +2470,26 @@ impl LoggerService {
             self.report_error(&err);
         }
     }
+}
 
-    fn record_failure(&self, exporter_id: u64, sn: u64, is_report: bool) -> bool {
-        if is_report {
-            return false;
-        }
-        let mut guard = self.inner.lock().unwrap();
-        if let Some(entry) = guard.exporters.iter_mut().find(|e| e.id == exporter_id) {
-            reject_state(&mut entry.state, sn)
-        } else {
-            false
-        }
+fn push_ring_buffer(buffer: &Mutex<RingBuffer>, message: Arc<Message>) {
+    let mut guard = buffer.lock().unwrap();
+    let limit = guard.limit;
+    guard.messages.push_back(message);
+    while guard.messages.len() > limit {
+        guard.messages.pop_front();
     }
 }
 
-fn reject_state(state: &mut ExporterState, sn: u64) -> bool {
-    if let Some(reported) = state.reported {
-        if !(reported < state.success && state.success < sn) {
+fn reject_entry(entry: &RegisteredExporter, sn: u64) -> bool {
+    let mut reported_guard = entry.reported.lock().unwrap();
+    let success = entry.success.load(Ordering::Acquire);
+    if let Some(reported) = *reported_guard {
+        if !(reported < success && success < sn) {
             return false;
         }
     }
-    state.reported = Some(sn);
+    *reported_guard = Some(sn);
     true
 }
 
