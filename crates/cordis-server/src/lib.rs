@@ -16,6 +16,7 @@ pub mod accept;
 pub mod body;
 pub mod error;
 pub mod events;
+pub mod forwarded;
 pub mod protocol;
 pub mod route;
 pub mod wasm;
@@ -37,6 +38,13 @@ pub use events::{
     ServerErrorEvent, ServerErrorPayload, ServerRequestEvent, ServerRequestPayload,
     ServerRouteCheckEvent, ServerRouteCheckPayload, ServerRouteRequestEvent,
     ServerRouteRequestPayload, ServerUpgradeEvent, ServerUpgradePayload,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use forwarded::evaluate_ntex;
+pub use forwarded::{
+    evaluate_forwarded, evaluate_forwarded_raw, expand_named_subnet, normalize_ip, parse_ip,
+    sanitize_host, sanitize_protocol, Cidr, CompiledTrustProxy, ForwardedEvalResult,
+    ForwardedInput, IpParseError, TrustProxy,
 };
 pub use protocol::{
     BodyLimit, ErrorEnvelope, ForceCloseConnections, RouteDescriptor, RouteKind, RouteOptionValue,

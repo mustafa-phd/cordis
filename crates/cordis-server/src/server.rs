@@ -26,6 +26,7 @@ use crate::events::{
     ServerRouteCheckEvent, ServerRouteCheckPayload, ServerRouteRequestEvent,
     ServerRouteRequestPayload, ServerUpgradeEvent, ServerUpgradePayload,
 };
+use crate::forwarded::CompiledTrustProxy;
 use crate::listen::{bind_port_range, BindError};
 use crate::protocol::{
     ForceCloseConnections, RouteDescriptor, RouteKind, RouteOptions, RoutePatternDescriptor,
@@ -206,6 +207,7 @@ struct NtexRuntime {
 struct ServerState {
     ctx: Context,
     config: Mutex<ServerConfig>,
+    trust_proxy: Arc<CompiledTrustProxy>,
     host: Mutex<String>,
     port: AtomicU16,
     closing: AtomicBool,
@@ -319,12 +321,19 @@ impl Server {
             *public_url = trim_trailing_slashes(public_url);
         }
 
+        let trust_proxy = Arc::new(
+            CompiledTrustProxy::compile(&config.trust_proxy).map_err(|err| {
+                ServerError::internal(format!("invalid trust_proxy config: {err}"))
+            })?,
+        );
+
         let (listener, bound_port) = bind_port_range(&config.host, config.port, config.max_port)
             .map_err(bind_to_server_err)?;
 
         let state = Arc::new(ServerState {
             ctx: ctx.use_site(),
             config: Mutex::new(config.clone()),
+            trust_proxy,
             host: Mutex::new(config.host.clone()),
             port: AtomicU16::new(bound_port),
             closing: AtomicBool::new(false),
@@ -1036,9 +1045,18 @@ async fn handle_ntex_request(
     let method = ntex_req.method().as_str().to_owned();
     let is_head = method == "HEAD";
     let headers = ntex_headers_to_headers(&ntex_req);
+    let remote_addr = ntex_req.peer_addr().map(|addr| addr.ip().to_string());
+    let encrypted = ntex_req
+        .uri()
+        .scheme_str()
+        .is_some_and(|s| s.eq_ignore_ascii_case("https"));
     let body_limit = state.config.lock().unwrap().body_limit;
     let stream = payload_to_stream(payload);
-    let req = Request::from_stream(method, url, headers, stream, body_limit);
+    let req = Request::from_stream(method, url, headers, stream, body_limit).with_connection_info(
+        remote_addr,
+        encrypted,
+        Arc::clone(&state.trust_proxy),
+    );
     let res = Response::new();
 
     let return_503 = state.config.lock().unwrap().return_503_on_closing;
@@ -1163,8 +1181,17 @@ async fn handle_upgrade(state: Arc<ServerState>, ntex_req: HttpRequest) {
     let url = ntex_req.uri().path_and_query().as_str().to_owned();
     let method = ntex_req.method().as_str().to_owned();
     let headers = ntex_headers_to_headers(&ntex_req);
+    let remote_addr = ntex_req.peer_addr().map(|addr| addr.ip().to_string());
+    let encrypted = ntex_req
+        .uri()
+        .scheme_str()
+        .is_some_and(|s| s.eq_ignore_ascii_case("https"));
     let body_limit = state.config.lock().unwrap().body_limit;
-    let req = Request::new(method, url, headers, None, body_limit);
+    let req = Request::new(method, url, headers, None, body_limit).with_connection_info(
+        remote_addr,
+        encrypted,
+        Arc::clone(&state.trust_proxy),
+    );
 
     let return_503 = state.config.lock().unwrap().return_503_on_closing;
     if state.closing.load(Ordering::SeqCst) && return_503 {

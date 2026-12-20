@@ -2,6 +2,7 @@
 
 use std::str::FromStr;
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use cordis_core::Context;
 use cordis_http::{
@@ -20,7 +21,7 @@ use url::Url;
 
 use crate::config::{ProxyConfig, ProxyError};
 use crate::headers::{
-    filter_response_headers, forward_request_headers, sanitize_ws_close_code,
+    filter_response_headers, forward_request_headers_with_forwarded, sanitize_ws_close_code,
     RESERVED_REQUEST_HEADERS, WS_HANDSHAKE_HEADERS,
 };
 use crate::policy::Policy;
@@ -87,7 +88,7 @@ pub fn register(ctx: &Context, config: ProxyConfig) -> Result<ProxyHandle, Proxy
             };
 
             let method = req.method().to_owned();
-            let has_body = matches!(method.as_str(), "POST" | "PUT" | "PATCH");
+            let has_body = matches!(method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE");
             let body = if has_body {
                 // Enforce server `bodyLimit` before contacting upstream so 413 propagates cleanly.
                 let bytes = req.bytes().await?;
@@ -101,8 +102,13 @@ pub fn register(ctx: &Context, config: ProxyConfig) -> Result<ProxyHandle, Proxy
             };
 
             let incoming_headers = req.headers();
-            let forwarded =
-                forward_request_headers(&incoming_headers, &policy, RESERVED_REQUEST_HEADERS);
+            let forwarded_info = req.forwarded_info();
+            let forwarded = forward_request_headers_with_forwarded(
+                &incoming_headers,
+                &policy,
+                RESERVED_REQUEST_HEADERS,
+                Some(&forwarded_info),
+            );
 
             let mut req_cfg = RequestConfig::new();
             req_cfg.method = Some(method);
@@ -110,6 +116,7 @@ pub fn register(ctx: &Context, config: ProxyConfig) -> Result<ProxyHandle, Proxy
             req_cfg.body = body;
             req_cfg.config = HttpConfig {
                 headers: forwarded,
+                timeout: policy.timeout,
                 ..HttpConfig::default()
             };
 
@@ -180,12 +187,19 @@ pub fn register(ctx: &Context, config: ProxyConfig) -> Result<ProxyHandle, Proxy
             convert_http_to_ws_scheme(&mut ws_url);
 
             let incoming_headers = req.headers();
-            let forwarded_patch =
-                forward_request_headers(&incoming_headers, &policy, WS_HANDSHAKE_HEADERS);
+            let forwarded_info = req.forwarded_info();
+            let forwarded_patch = forward_request_headers_with_forwarded(
+                &incoming_headers,
+                &policy,
+                WS_HANDSHAKE_HEADERS,
+                Some(&forwarded_info),
+            );
             let resolved_http_cfg = http.resolve_config(Some(&HttpConfig {
                 headers: forwarded_patch,
+                timeout: policy.timeout,
                 ..HttpConfig::default()
             }));
+            let ws_timeout_ms = policy.timeout.or(resolved_http_cfg.timeout);
             let merged_headers = merge_headers([&resolved_http_cfg.headers]);
 
             // Connect to the upstream WebSocket on the current ntex worker thread so we know
@@ -301,7 +315,21 @@ pub fn register(ctx: &Context, config: ProxyConfig) -> Result<ProxyHandle, Proxy
                 }
             });
 
-            let channels = match open_rx.await {
+            let open_res = match ws_timeout_ms {
+                Some(ms) if ms > 0 => {
+                    match tokio::time::timeout(Duration::from_millis(ms), open_rx).await {
+                        Ok(res) => res,
+                        Err(_) => {
+                            return Ok(Some(
+                                HttpResponseData::empty(504).with_status_text("Gateway Timeout"),
+                            ));
+                        }
+                    }
+                }
+                _ => open_rx.await,
+            };
+
+            let channels = match open_res {
                 Ok(Ok(ch)) => ch,
                 _ => {
                     return Ok(Some(

@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::forwarded::TrustProxy;
+
 /// Default maximum incoming request body size in bytes (1 MiB).
 pub const DEFAULT_BODY_LIMIT: usize = 1_048_576;
 
@@ -78,6 +80,9 @@ pub struct ServerConfig {
     /// Maximum time in milliseconds to wait for active connections to drain before forcefully closing them.
     /// `None` or `Some(0)` disables forced escalation. Defaults to `Some(10_000)`.
     pub close_timeout_ms: Option<u64>,
+    /// Reverse-proxy trust policy controlling `X-Forwarded-*` and RFC 7239 `Forwarded` evaluation.
+    /// Defaults to [`TrustProxy::None`] (equivalent to `false`).
+    pub trust_proxy: TrustProxy,
 }
 
 impl Default for ServerConfig {
@@ -91,6 +96,7 @@ impl Default for ServerConfig {
             force_close_connections: ForceCloseConnections::Idle,
             return_503_on_closing: true,
             close_timeout_ms: Some(DEFAULT_CLOSE_TIMEOUT_MS),
+            trust_proxy: TrustProxy::None,
         }
     }
 }
@@ -102,6 +108,12 @@ impl ServerConfig {
             port,
             ..Self::default()
         }
+    }
+
+    /// Configures the reverse-proxy trust policy (`TrustProxy`).
+    pub fn with_trust_proxy(mut self, trust_proxy: impl Into<TrustProxy>) -> Self {
+        self.trust_proxy = trust_proxy.into();
+        self
     }
 
     /// Serializes this config to binary `postcard` format.

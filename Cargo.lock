@@ -332,18 +332,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cordis-forwarded"
-version = "0.1.0"
-dependencies = [
- "cordis-wasm-bridge",
- "ntex",
- "postcard",
- "serde",
- "tokio",
- "wasm-bindgen",
-]
-
-[[package]]
 name = "cordis-fs"
 version = "0.1.0"
 dependencies = [

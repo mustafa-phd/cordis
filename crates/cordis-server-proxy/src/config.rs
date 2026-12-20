@@ -55,6 +55,9 @@ pub struct ProxyConfig {
     pub isolate_origin: bool,
     /// Maps each upstream request header name to the incoming header name to forward from.
     pub request_headers: BTreeMap<String, String>,
+    /// Optional upstream HTTP request and WebSocket handshake timeout in milliseconds.
+    /// When exceeded, the proxy responds with HTTP `504 Gateway Timeout`.
+    pub timeout: Option<u64>,
 }
 
 impl ProxyConfig {
@@ -64,6 +67,7 @@ impl ProxyConfig {
             target: target.into(),
             isolate_origin: false,
             request_headers: BTreeMap::new(),
+            timeout: None,
         }
     }
 
@@ -80,6 +84,12 @@ impl ProxyConfig {
         source: impl Into<String>,
     ) -> Self {
         self.request_headers.insert(name.into(), source.into());
+        self
+    }
+
+    /// Configures the upstream HTTP and WebSocket handshake timeout in milliseconds.
+    pub fn with_timeout(mut self, timeout_ms: u64) -> Self {
+        self.timeout = Some(timeout_ms);
         self
     }
 

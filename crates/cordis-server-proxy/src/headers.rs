@@ -4,9 +4,18 @@
 use std::collections::BTreeSet;
 
 use cordis_http::{HeaderPatch, HttpHeaders};
-use cordis_server::Headers;
+use cordis_server::{ForwardedEvalResult, Headers};
 
 use crate::policy::Policy;
+
+/// Incoming forwarded headers that are never passed through verbatim and are instead
+/// sanitized/recomputed from the server's `trust_proxy` evaluation.
+pub const FORWARDED_HEADERS: &[&str] = &[
+    "forwarded",
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "x-forwarded-proto",
+];
 
 /// RFC 9110 hop-by-hop headers stripped on proxy hops.
 pub const HOP_BY_HOP_HEADERS: &[&str] = &[
@@ -91,18 +100,34 @@ where
     blocked
 }
 
-/// Builds the outgoing upstream request headers as a [`HeaderPatch`] by stripping hop-by-hop
-/// and reserved headers, respecting `policy.skip_passthrough`, and applying `policy.header_sources`.
+/// Builds the outgoing upstream request headers as a [`HeaderPatch`] by stripping hop-by-hop,
+/// reserved, and untrusted forwarded headers, respecting `policy.skip_passthrough`, and applying
+/// `policy.header_sources`.
 pub fn forward_request_headers(
     incoming: &Headers,
     policy: &Policy,
     reserved: &[&str],
 ) -> HeaderPatch {
+    forward_request_headers_with_forwarded(incoming, policy, reserved, None)
+}
+
+/// Builds the outgoing upstream request headers as a [`HeaderPatch`], stripping untrusted incoming
+/// `Forwarded` / `X-Forwarded-*` headers and writing sanitized `X-Forwarded-For`,
+/// `X-Forwarded-Host`, and `X-Forwarded-Proto` from `forwarded` when provided.
+pub fn forward_request_headers_with_forwarded(
+    incoming: &Headers,
+    policy: &Policy,
+    reserved: &[&str],
+    forwarded: Option<&ForwardedEvalResult>,
+) -> HeaderPatch {
     let blocked = get_blocked_headers(incoming.iter(), reserved);
     let mut patch = HeaderPatch::new();
     for (name, value) in incoming.iter() {
         let lower = name.to_ascii_lowercase();
-        if !blocked.contains(&lower) && !policy.skip_passthrough.contains(&lower) {
+        if !blocked.contains(&lower)
+            && !policy.skip_passthrough.contains(&lower)
+            && !FORWARDED_HEADERS.contains(&lower.as_str())
+        {
             patch = patch.set(lower, value);
         }
     }
@@ -113,6 +138,21 @@ pub fn forward_request_headers(
         }
         if let Some(value) = incoming.get(source) {
             patch = patch.set(output.clone(), value);
+        }
+    }
+    if let Some(info) = forwarded {
+        if let Some(ref xff) = info.outbound_x_forwarded_for {
+            if !xff.is_empty() {
+                patch = patch.set("x-forwarded-for", xff.clone());
+            }
+        }
+        if let Some(ref xfh) = info.outbound_x_forwarded_host {
+            if !xfh.is_empty() {
+                patch = patch.set("x-forwarded-host", xfh.clone());
+            }
+        }
+        if !info.outbound_x_forwarded_proto.is_empty() {
+            patch = patch.set("x-forwarded-proto", info.outbound_x_forwarded_proto.clone());
         }
     }
     patch

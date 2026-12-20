@@ -1762,3 +1762,151 @@ async fn proxy_31_body_limit_enforcement_413_fixed_chunked_and_per_route_overrid
     limited_ctx.fiber().dispose().await.unwrap();
     env.dispose().await;
 }
+
+#[tokio::test]
+async fn proxy_forwarded_headers_sanitization_and_trusted_appending() {
+    let upstream_ctx = Context::new();
+    let upstream = Server::start(&upstream_ctx, ServerConfig::new(0))
+        .await
+        .unwrap();
+    let echo_headers: HttpMiddleware = Arc::new(|req, _res, _next| {
+        Box::pin(async move {
+            let body = serde_json::json!({
+                "forwarded": req.header("forwarded"),
+                "x-forwarded-for": req.header("x-forwarded-for"),
+                "x-forwarded-host": req.header("x-forwarded-host"),
+                "x-forwarded-proto": req.header("x-forwarded-proto"),
+            });
+            Ok(Some(HttpResponseData::json(200, &body)?))
+        })
+    });
+    upstream
+        .get(&upstream_ctx, "/inspect", echo_headers, RouteOptions::new())
+        .unwrap();
+
+    // 1. Default trust_proxy = None: strips spoofed Forwarded / X-Forwarded-* and sends peer IP + Host + http.
+    let untrusted_ctx = Context::new();
+    let untrusted_proxy = Server::start(&untrusted_ctx, ServerConfig::new(0))
+        .await
+        .unwrap();
+    let _http1 = Http::register(&untrusted_ctx, HttpConfig::default()).unwrap();
+    let _h1 = register(
+        &untrusted_ctx,
+        ProxyConfig::new(format!("{}/", upstream.public_url())),
+    )
+    .unwrap();
+
+    let resp1 = raw_request(
+        untrusted_proxy.port(),
+        "GET",
+        "/inspect",
+        &[
+            ("Forwarded", "for=1.2.3.4;proto=https;host=spoof.test"),
+            ("X-Forwarded-For", "1.2.3.4, 5.6.7.8"),
+            ("X-Forwarded-Host", "spoof.test"),
+            ("X-Forwarded-Proto", "https"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(resp1.status, 200);
+    let json1: serde_json::Value = serde_json::from_str(&resp1.body).unwrap();
+    assert!(json1["forwarded"].is_null());
+    assert_eq!(json1["x-forwarded-for"], "127.0.0.1");
+    assert_eq!(
+        json1["x-forwarded-host"],
+        format!("127.0.0.1:{}", untrusted_proxy.port())
+    );
+    assert_eq!(json1["x-forwarded-proto"], "http");
+
+    // 2. Trusted loopback proxy: appends peer IP to trusted chain and forwards sanitized host & proto.
+    let trusted_ctx = Context::new();
+    let trusted_proxy = Server::start(
+        &trusted_ctx,
+        ServerConfig::new(0).with_trust_proxy(cordis_server::TrustProxy::ranges(["loopback"])),
+    )
+    .await
+    .unwrap();
+    let _http2 = Http::register(&trusted_ctx, HttpConfig::default()).unwrap();
+    let _h2 = register(
+        &trusted_ctx,
+        ProxyConfig::new(format!("{}/", upstream.public_url())),
+    )
+    .unwrap();
+
+    let resp2 = raw_request(
+        trusted_proxy.port(),
+        "GET",
+        "/inspect",
+        &[
+            ("X-Forwarded-For", "203.0.113.44"),
+            ("X-Forwarded-Host", "edge.example.com:8443"),
+            ("X-Forwarded-Proto", "https"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(resp2.status, 200);
+    let json2: serde_json::Value = serde_json::from_str(&resp2.body).unwrap();
+    assert!(json2["forwarded"].is_null());
+    assert_eq!(json2["x-forwarded-for"], "203.0.113.44, 127.0.0.1");
+    assert_eq!(json2["x-forwarded-host"], "edge.example.com:8443");
+    assert_eq!(json2["x-forwarded-proto"], "https");
+
+    trusted_ctx.fiber().dispose().await.unwrap();
+    untrusted_ctx.fiber().dispose().await.unwrap();
+    upstream_ctx.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn proxy_forwards_delete_request_body() {
+    let env = TestEnv::new().await;
+    let delete_echo: HttpMiddleware = Arc::new(|req, _res, _next| {
+        Box::pin(async move {
+            let text = req.text().await?;
+            Ok(Some(HttpResponseData::text(200, format!("deleted:{text}"))))
+        })
+    });
+    env.upstream
+        .delete(&env.upstream_ctx, "/item", delete_echo, RouteOptions::new())
+        .unwrap();
+
+    let resp = raw_request(
+        env.proxy.port(),
+        "DELETE",
+        "/item",
+        &[("Content-Type", "application/json")],
+        Some(br#"{"id":42}"#),
+    )
+    .await;
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.body, r#"deleted:{"id":42}"#);
+
+    env.dispose().await;
+}
+
+#[tokio::test]
+async fn proxy_ws_handshake_timeout_returns_504_gateway_timeout() {
+    // Raw TCP listener that accepts connections and stalls without replying to the WS handshake.
+    let stalled_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let stalled_port = stalled_listener.local_addr().unwrap().port();
+    let stall_task = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = stalled_listener.accept().await {
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+    });
+
+    let (ctx, server, _http, _handle) =
+        setup_scoped_proxy(format!("http://127.0.0.1:{stalled_port}/"), |cfg| {
+            cfg.with_timeout(150)
+        })
+        .await;
+
+    let (status, _body) = raw_upgrade(server.port(), "/ws").await;
+    assert_eq!(status, 504);
+
+    ctx.fiber().dispose().await.unwrap();
+    stall_task.abort();
+}

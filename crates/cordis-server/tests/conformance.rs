@@ -3191,6 +3191,7 @@ async fn postcard_round_trips_and_wasm_plugin_route() {
         force_close_connections: ForceCloseConnections::Idle,
         return_503_on_closing: true,
         close_timeout_ms: Some(5000),
+        trust_proxy: cordis_server::TrustProxy::None,
     };
     let encoded_cfg = cfg.to_postcard().expect("encode config");
     assert_eq!(ServerConfig::from_postcard(&encoded_cfg).unwrap(), cfg);

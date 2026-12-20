@@ -32,6 +32,8 @@ pub struct Policy {
     pub header_sources: BTreeMap<String, String>,
     /// Lowercase incoming headers excluded from direct passthrough.
     pub skip_passthrough: BTreeSet<String>,
+    /// Optional upstream HTTP request and WebSocket handshake timeout in milliseconds.
+    pub timeout: Option<u64>,
 }
 
 impl Policy {
@@ -97,6 +99,7 @@ impl Policy {
             isolate_origin: config.isolate_origin,
             header_sources,
             skip_passthrough,
+            timeout: config.timeout,
         })
     }
 

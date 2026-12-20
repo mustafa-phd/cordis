@@ -22,8 +22,9 @@ pub mod service;
 
 pub use config::{is_scheme_only, is_valid_header_name, is_valid_target, ProxyConfig, ProxyError};
 pub use headers::{
-    filter_response_headers, forward_request_headers, get_blocked_headers, sanitize_ws_close_code,
-    HOP_BY_HOP_HEADERS, RESERVED_REQUEST_HEADERS, RESERVED_RESPONSE_HEADERS, WS_HANDSHAKE_HEADERS,
+    filter_response_headers, forward_request_headers, forward_request_headers_with_forwarded,
+    get_blocked_headers, sanitize_ws_close_code, FORWARDED_HEADERS, HOP_BY_HOP_HEADERS,
+    RESERVED_REQUEST_HEADERS, RESERVED_RESPONSE_HEADERS, WS_HANDSHAKE_HEADERS,
 };
 pub use policy::{replace_encoded_separators, Policy, TargetKind};
 

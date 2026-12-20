@@ -1,13 +1,389 @@
-//! Zero-regex RFC 7239 `Forwarded` and `X-Forwarded-*` parser and evaluator.
+//! Zero-regex forwarded-header parsing (`Forwarded`, `X-Forwarded-*`) and CIDR trust-proxy
+//! evaluation for `cordis-server` (`wasm32-unknown-unknown` compatible, `postcard` serializable).
 
-use std::net::IpAddr;
+use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
-use crate::ip::{is_valid_port, parse_ip};
-use crate::policy::CompiledTrustProxy;
+/// Error returned when parsing an IP address, CIDR range, or named subnet fails.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IpParseError {
+    pub input: String,
+    pub reason: &'static str,
+}
 
-/// Borrowed input for zero-overhead native Rust evaluation.
+impl fmt::Display for IpParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "invalid IP/CIDR {:?}: {}", self.input, self.reason)
+    }
+}
+
+impl std::error::Error for IpParseError {}
+
+/// Normalize IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) into their IPv4 equivalent.
+#[inline]
+pub fn normalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => ip,
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(v6),
+        },
+    }
+}
+
+/// Parse an IP address from a raw socket address, `X-Forwarded-For` token, or RFC 7239 `for=` value.
+///
+/// Accepts:
+/// - Plain IPv4 (`192.0.2.1`) and IPv4 with port (`192.0.2.1:8080`)
+/// - Plain IPv6 (`2001:db8::1`), bracketed IPv6 (`[2001:db8::1]`), and bracketed IPv6 with port (`[2001:db8::1]:4711`)
+/// - IPv6 with zone ID (`fe80::1%eth0` -> `fe80::1`)
+/// - IPv4-mapped IPv6 (`::ffff:127.0.0.1` -> `127.0.0.1`)
+///
+/// Rejects obfuscated identifiers (`_hidden`), `unknown`, empty strings, and malformed addresses.
+#[inline]
+pub fn parse_ip(raw: &str) -> Option<IpAddr> {
+    let mut s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+
+    // Strip surrounding quotes if present (e.g. raw RFC 7239 quoted token).
+    if s.len() >= 2 && s.as_bytes()[0] == b'"' && s.as_bytes()[s.len() - 1] == b'"' {
+        s = s[1..s.len() - 1].trim();
+        if s.is_empty() {
+            return None;
+        }
+    }
+
+    // Bracketed IPv6: `[addr]` or `[addr]:port`
+    if s.as_bytes()[0] == b'[' {
+        let close = s.find(']')?;
+        let inner = &s[1..close];
+        let rest = &s[close + 1..];
+        if !rest.is_empty() {
+            let port_str = rest.strip_prefix(':')?;
+            if !is_valid_port(port_str) {
+                return None;
+            }
+        }
+        let inner = strip_ipv6_zone(inner);
+        let v6 = Ipv6Addr::from_str(inner).ok()?;
+        return Some(normalize_ip(IpAddr::V6(v6)));
+    }
+
+    // Fast path: try direct IPv4 / IPv6 parse.
+    if let Ok(ip) = IpAddr::from_str(s) {
+        return Some(normalize_ip(ip));
+    }
+
+    // Check for IPv6 with zone ID (e.g. `fe80::1%eth0`).
+    if let Some(pct) = s.find('%') {
+        let addr_part = &s[..pct];
+        let zone = &s[pct + 1..];
+        if !zone.is_empty() && zone.bytes().all(|b| b.is_ascii_graphic() && b != b']') {
+            if let Ok(v6) = Ipv6Addr::from_str(addr_part) {
+                return Some(normalize_ip(IpAddr::V6(v6)));
+            }
+        }
+        return None;
+    }
+
+    // Check for IPv4 with `:port` (single colon, valid decimal port).
+    if let Some(colon) = s.rfind(':') {
+        let host_part = &s[..colon];
+        let port_part = &s[colon + 1..];
+        if !host_part.contains(':') && is_valid_port(port_part) {
+            if let Ok(v4) = Ipv4Addr::from_str(host_part) {
+                return Some(IpAddr::V4(v4));
+            }
+        }
+    }
+
+    None
+}
+
+#[inline]
+fn strip_ipv6_zone(s: &str) -> &str {
+    match s.find('%') {
+        Some(idx) => &s[..idx],
+        None => s,
+    }
+}
+
+#[inline]
+fn is_valid_port(s: &str) -> bool {
+    if s.is_empty() || s.len() > 5 || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    s.parse::<u16>().is_ok()
+}
+
+/// Compiled CIDR range supporting O(1) bitwise membership checks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cidr {
+    V4 { network: u32, mask: u32 },
+    V6 { network: u128, mask: u128 },
+}
+
+impl Cidr {
+    /// Construct an IPv4 CIDR block.
+    #[inline]
+    pub const fn v4(addr: Ipv4Addr, prefix: u8) -> Self {
+        let mask = if prefix == 0 {
+            0
+        } else {
+            !0u32 << (32 - prefix)
+        };
+        let network = u32::from_be_bytes(addr.octets()) & mask;
+        Self::V4 { network, mask }
+    }
+
+    /// Construct an IPv6 CIDR block.
+    #[inline]
+    pub const fn v6(addr: Ipv6Addr, prefix: u8) -> Self {
+        let mask = if prefix == 0 {
+            0
+        } else {
+            !0u128 << (128 - prefix)
+        };
+        let network = u128::from_be_bytes(addr.octets()) & mask;
+        Self::V6 { network, mask }
+    }
+
+    /// Parse a single IP address or CIDR notation (`10.0.0.0/8`, `::1`, `fc00::/7`).
+    pub fn parse(input: &str) -> Result<Self, IpParseError> {
+        let trimmed = input.trim();
+        if trimmed.is_empty() {
+            return Err(IpParseError {
+                input: input.to_string(),
+                reason: "empty address",
+            });
+        }
+
+        if let Some(slash) = trimmed.find('/') {
+            let addr_str = trimmed[..slash].trim();
+            let prefix_str = trimmed[slash + 1..].trim();
+            if prefix_str.is_empty() || !prefix_str.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(IpParseError {
+                    input: input.to_string(),
+                    reason: "invalid CIDR prefix length",
+                });
+            }
+            let prefix = prefix_str.parse::<u8>().map_err(|_| IpParseError {
+                input: input.to_string(),
+                reason: "CIDR prefix length out of range",
+            })?;
+
+            // Parse raw IP without normalizing first so we can map `::ffff:a.b.c.d/104` accurately.
+            let raw_ip = IpAddr::from_str(addr_str).map_err(|_| IpParseError {
+                input: input.to_string(),
+                reason: "invalid IP address",
+            })?;
+
+            match raw_ip {
+                IpAddr::V4(v4) => {
+                    if prefix > 32 {
+                        return Err(IpParseError {
+                            input: input.to_string(),
+                            reason: "IPv4 CIDR prefix must be <= 32",
+                        });
+                    }
+                    Ok(Self::v4(v4, prefix))
+                }
+                IpAddr::V6(v6) => {
+                    if prefix > 128 {
+                        return Err(IpParseError {
+                            input: input.to_string(),
+                            reason: "IPv6 CIDR prefix must be <= 128",
+                        });
+                    }
+                    if let Some(v4) = v6.to_ipv4_mapped() {
+                        if prefix >= 96 {
+                            return Ok(Self::v4(v4, prefix - 96));
+                        }
+                    }
+                    Ok(Self::v6(v6, prefix))
+                }
+            }
+        } else {
+            let ip = parse_ip(trimmed).ok_or_else(|| IpParseError {
+                input: input.to_string(),
+                reason: "invalid IP address",
+            })?;
+            Ok(match ip {
+                IpAddr::V4(v4) => Self::v4(v4, 32),
+                IpAddr::V6(v6) => Self::v6(v6, 128),
+            })
+        }
+    }
+
+    /// Check whether a normalized IP address is contained within this CIDR range.
+    #[inline]
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        let ip = normalize_ip(ip);
+        match (self, ip) {
+            (Self::V4 { network, mask }, IpAddr::V4(v4)) => (u32::from(v4) & *mask) == *network,
+            (Self::V6 { network, mask }, IpAddr::V6(v6)) => (u128::from(v6) & *mask) == *network,
+            _ => false,
+        }
+    }
+}
+
+/// Expand a named subnet preset (`loopback`, `linklocal`, `uniquelocal`) into compiled CIDRs.
+pub fn expand_named_subnet(name: &str) -> Option<&'static [Cidr]> {
+    const LOOPBACK: &[Cidr] = &[
+        Cidr::v4(Ipv4Addr::new(127, 0, 0, 1), 8),
+        Cidr::v6(Ipv6Addr::LOCALHOST, 128),
+    ];
+    const LINKLOCAL: &[Cidr] = &[
+        Cidr::v4(Ipv4Addr::new(169, 254, 0, 0), 16),
+        Cidr::v6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0), 10),
+    ];
+    const UNIQUELOCAL: &[Cidr] = &[
+        Cidr::v4(Ipv4Addr::new(10, 0, 0, 0), 8),
+        Cidr::v4(Ipv4Addr::new(172, 16, 0, 0), 12),
+        Cidr::v4(Ipv4Addr::new(192, 168, 0, 0), 16),
+        Cidr::v6(Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0), 7),
+    ];
+
+    if name.eq_ignore_ascii_case("loopback") {
+        Some(LOOPBACK)
+    } else if name.eq_ignore_ascii_case("linklocal") {
+        Some(LINKLOCAL)
+    } else if name.eq_ignore_ascii_case("uniquelocal") {
+        Some(UNIQUELOCAL)
+    } else {
+        None
+    }
+}
+
+/// Serializable trust-proxy policy configuration (`serde` + `postcard`).
+///
+/// Defaults to [`TrustProxy::None`] (equivalent to `trustProxy: false`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TrustProxy {
+    /// Ignore all forwarded headers (secure default).
+    #[default]
+    None,
+    /// Trust all reverse proxy hops.
+    All,
+    /// Trust up to `n` rightmost reverse proxy hops (`0` is equivalent to `None`).
+    Hops(usize),
+    /// Trust hops matching any IP, CIDR range, or named subnet (`loopback`, `linklocal`, `uniquelocal`).
+    /// Entries may also contain comma-separated lists.
+    Ranges(Vec<String>),
+}
+
+impl TrustProxy {
+    /// Constructs a [`TrustProxy::Ranges`] policy from an iterator of IP/CIDR/preset strings.
+    pub fn ranges<I, S>(entries: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self::Ranges(entries.into_iter().map(Into::into).collect())
+    }
+
+    /// Compiles this policy into a fast-matching [`CompiledTrustProxy`].
+    pub fn compile(&self) -> Result<CompiledTrustProxy, IpParseError> {
+        CompiledTrustProxy::compile(self)
+    }
+
+    /// Serializes this policy to binary `postcard` format.
+    pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
+        postcard::to_allocvec(self)
+    }
+
+    /// Deserializes a [`TrustProxy`] policy from binary `postcard` bytes.
+    pub fn from_postcard(bytes: &[u8]) -> Result<Self, postcard::Error> {
+        postcard::from_bytes(bytes)
+    }
+}
+
+impl From<bool> for TrustProxy {
+    fn from(value: bool) -> Self {
+        if value {
+            Self::All
+        } else {
+            Self::None
+        }
+    }
+}
+
+impl From<usize> for TrustProxy {
+    fn from(hops: usize) -> Self {
+        if hops == 0 {
+            Self::None
+        } else {
+            Self::Hops(hops)
+        }
+    }
+}
+
+/// Pre-compiled trust-proxy policy for fast per-request evaluation without re-parsing CIDRs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum CompiledTrustProxy {
+    #[default]
+    None,
+    All,
+    Hops(usize),
+    Cidrs(Vec<Cidr>),
+}
+
+impl CompiledTrustProxy {
+    /// Compile a [`TrustProxy`] configuration into an immutable, fast-matching policy.
+    pub fn compile(config: &TrustProxy) -> Result<Self, IpParseError> {
+        match config {
+            TrustProxy::None => Ok(Self::None),
+            TrustProxy::All => Ok(Self::All),
+            TrustProxy::Hops(0) => Ok(Self::None),
+            TrustProxy::Hops(n) => Ok(Self::Hops(*n)),
+            TrustProxy::Ranges(entries) => {
+                let mut cidrs = Vec::with_capacity(entries.len());
+                for entry in entries {
+                    for token in entry.split(',') {
+                        let token = token.trim();
+                        if token.is_empty() {
+                            continue;
+                        }
+                        if let Some(preset) = expand_named_subnet(token) {
+                            cidrs.extend_from_slice(preset);
+                        } else {
+                            cidrs.push(Cidr::parse(token)?);
+                        }
+                    }
+                }
+                if cidrs.is_empty() {
+                    Ok(Self::None)
+                } else {
+                    Ok(Self::Cidrs(cidrs))
+                }
+            }
+        }
+    }
+
+    /// Returns `true` if this policy disables forwarded-header trust completely.
+    #[inline]
+    pub fn is_none(&self) -> bool {
+        matches!(self, Self::None)
+    }
+
+    /// Returns `true` if the hop at `hop_index` (0 = direct peer) with normalized `ip` is trusted.
+    #[inline]
+    pub fn is_trusted(&self, ip: IpAddr, hop_index: usize) -> bool {
+        match self {
+            Self::None => false,
+            Self::All => true,
+            Self::Hops(n) => hop_index < *n,
+            Self::Cidrs(cidrs) => cidrs.iter().any(|cidr| cidr.contains(ip)),
+        }
+    }
+}
+
+/// Borrowed input for zero-overhead native Rust forwarded-header evaluation.
 #[derive(Clone, Debug, Default)]
 pub struct ForwardedInput<'a> {
     pub remote_addr: Option<&'a str>,
@@ -19,26 +395,13 @@ pub struct ForwardedInput<'a> {
     pub x_forwarded_proto: Vec<&'a str>,
 }
 
-/// Serializable evaluation request sent over binary `postcard` across the WASM boundary.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ForwardedEvalRequest {
-    pub policy_handle: u32,
-    pub remote_addr: Option<String>,
-    pub encrypted: bool,
-    pub host: Option<String>,
-    pub forwarded: Vec<String>,
-    pub x_forwarded_for: Vec<String>,
-    pub x_forwarded_host: Vec<String>,
-    pub x_forwarded_proto: Vec<String>,
-}
-
 /// Resolved request client metadata and sanitized outbound proxy headers.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ForwardedEvalResult {
     /// Resolved client IP address (normalized, or empty if no valid peer address was supplied).
     pub ip: String,
     /// Evaluated IP chain ordered from closest-to-server (`remote_addr`) to furthest trusted boundary (`ip`).
-    /// Empty when `trustProxy` is disabled (`CompiledTrustProxy::None`).
+    /// Empty when `trust_proxy` is disabled (`CompiledTrustProxy::None`).
     pub ips: Vec<String>,
     /// Safe protocol string: strictly `"http"` or `"https"`.
     pub protocol: String,
@@ -122,7 +485,6 @@ fn parse_rfc7239_forwarded(headers: &[&str]) -> Vec<ParsedForwardedElement> {
                             closed = true;
                             break;
                         } else {
-                            // Preserve valid UTF-8 characters.
                             let ch = header[i..].chars().next().unwrap();
                             out.push(ch);
                             i += ch.len_utf8();
@@ -232,7 +594,7 @@ pub fn sanitize_host(raw: &str) -> Option<(String, String)> {
     if s.as_bytes()[0] == b'[' {
         let close = s.find(']')?;
         let inner = &s[1..close];
-        if inner.is_empty() || inner.parse::<std::net::Ipv6Addr>().is_err() {
+        if inner.is_empty() || inner.parse::<Ipv6Addr>().is_err() {
             return None;
         }
         let rest = &s[close + 1..];
@@ -282,9 +644,6 @@ pub fn sanitize_host(raw: &str) -> Option<(String, String)> {
 
 /// Select the trusted value from a left-to-right list of forwarded header values
 /// given `trusted_hops` (number of trusted hops including the direct peer).
-///
-/// Walking right-to-left prevents a client from spoofing leftmost entries when fewer
-/// hops are trusted than values present.
 #[inline]
 fn select_hop_value<'a>(values: &'a [&'a str], trusted_hops: usize) -> Option<&'a str> {
     if values.is_empty() || trusted_hops == 0 {
@@ -294,8 +653,8 @@ fn select_hop_value<'a>(values: &'a [&'a str], trusted_hops: usize) -> Option<&'
     Some(values[idx])
 }
 
-/// Evaluate forwarded headers against a compiled trust-proxy policy.
-pub fn evaluate_raw(
+/// Evaluate forwarded headers against a compiled trust-proxy policy from pre-split [`ForwardedInput`].
+pub fn evaluate_forwarded_raw(
     policy: &CompiledTrustProxy,
     input: &ForwardedInput<'_>,
 ) -> ForwardedEvalResult {
@@ -305,7 +664,7 @@ pub fn evaluate_raw(
     let peer_ip: Option<IpAddr> = input.remote_addr.and_then(parse_ip);
     let peer_str = peer_ip.map(|ip| ip.to_string());
 
-    // Fast path: trustProxy is disabled (`CompiledTrustProxy::None`).
+    // Fast path: trust_proxy is disabled (`CompiledTrustProxy::None`).
     if policy.is_none() {
         let (hostname, outbound_host) = match base_host {
             Some((h, full)) => (h, Some(full)),
@@ -467,4 +826,54 @@ pub fn evaluate_raw(
         outbound_x_forwarded_host: outbound_host,
         outbound_x_forwarded_proto: protocol.to_string(),
     }
+}
+
+/// Evaluate forwarded headers directly from any `(header_name, header_value)` iterator.
+pub fn evaluate_forwarded<'a, I>(
+    policy: &CompiledTrustProxy,
+    remote_addr: Option<&'a str>,
+    encrypted: bool,
+    headers: I,
+) -> ForwardedEvalResult
+where
+    I: IntoIterator<Item = (&'a str, &'a str)>,
+{
+    let mut input = ForwardedInput {
+        remote_addr,
+        encrypted,
+        ..ForwardedInput::default()
+    };
+
+    for (name, value) in headers {
+        if name.eq_ignore_ascii_case("host") {
+            if input.host.is_none() {
+                input.host = Some(value);
+            }
+        } else if name.eq_ignore_ascii_case("forwarded") {
+            input.forwarded.push(value);
+        } else if name.eq_ignore_ascii_case("x-forwarded-for") {
+            input.x_forwarded_for.push(value);
+        } else if name.eq_ignore_ascii_case("x-forwarded-host") {
+            input.x_forwarded_host.push(value);
+        } else if name.eq_ignore_ascii_case("x-forwarded-proto") {
+            input.x_forwarded_proto.push(value);
+        }
+    }
+
+    evaluate_forwarded_raw(policy, &input)
+}
+
+/// Evaluate forwarded headers directly on an `ntex::web::HttpRequest` without intermediate copies.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn evaluate_ntex(
+    policy: &CompiledTrustProxy,
+    req: &ntex::web::HttpRequest,
+    encrypted: bool,
+) -> ForwardedEvalResult {
+    let remote_addr = req.peer_addr().map(|addr| addr.ip().to_string());
+    let headers = req
+        .headers()
+        .iter()
+        .filter_map(|(name, value)| value.to_str().ok().map(|val| (name.as_str(), val)));
+    evaluate_forwarded(policy, remote_addr.as_deref(), encrypted, headers)
 }

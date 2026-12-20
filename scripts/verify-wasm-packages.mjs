@@ -23,7 +23,6 @@ const PACK_PACKAGES = [
   'packages/spec',
   'packages/include',
   'packages/package-manager',
-  'packages/server/core',
 ]
 
 const EXPECTED_WASM_ENTRIES = {
@@ -42,22 +41,9 @@ const EXPECTED_WASM_ENTRIES = {
     'package/wasm/cordis_package_manager/cordis_package_manager.js',
     'package/wasm/cordis_package_manager/cordis_package_manager_bg.wasm',
   ],
-  '@cordisjs/server': [
-    'package/wasm/package.json',
-    'package/wasm/cordis_forwarded/cordis_forwarded.js',
-    'package/wasm/cordis_forwarded/cordis_forwarded_bg.wasm',
-  ],
 }
 
-const RUNTIME_DEPS = [
-  '@standard-schema',
-  'cosmokit',
-  'path-to-regexp',
-  'picomatch',
-  'schemastery',
-  'ws',
-  'yaml',
-]
+const RUNTIME_DEPS = ['@standard-schema', 'cosmokit', 'picomatch', 'schemastery', 'yaml']
 
 function run(command, args, options = {}) {
   const result = spawnSync(command, args, {
@@ -145,7 +131,6 @@ import { diffGroupViaWasm, getConfigCoreWasm, isConfigCoreWasmLoaded } from '@co
 import { isEnvWasmLoaded, requireEnvWasm } from '@cordisjs/env'
 import Include from '@cordisjs/include'
 import { isPackageManagerWasmLoaded, requirePackageManagerWasm } from '@cordisjs/package-manager'
-import { isForwardedWasmLoaded, requireForwardedWasm } from '@cordisjs/server'
 
 assert.equal(typeof Include, 'function', '@cordisjs/include default export should be a function')
 assert.equal(isConfigCoreWasmLoaded(), true, 'isConfigCoreWasmLoaded() must be true outside monorepo')
@@ -179,24 +164,11 @@ assert.ok(
   'env_version() must return a non-empty version string',
 )
 
-assert.equal(
-  isForwardedWasmLoaded(),
-  true,
-  'isForwardedWasmLoaded() must be true outside monorepo',
-)
-const forwardedWasm = requireForwardedWasm()
-assert.ok(
-  typeof forwardedWasm.forwarded_version() === 'string' &&
-    forwardedWasm.forwarded_version().length > 0,
-  'forwarded_version() must return a non-empty version string',
-)
-
 console.log(
   'Packed WASM smoke test passed:',
   JSON.stringify({
     configCore: configWasm.config_core_version(),
     env: envWasm.env_version(),
-    forwarded: forwardedWasm.forwarded_version(),
     packageManager: pmWasm.package_manager_version(),
   }),
 )

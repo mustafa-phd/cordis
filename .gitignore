@@ -3,7 +3,6 @@ dist
 /target/
 /wasm/
 packages/*/wasm/
-packages/*/*/wasm/
 crates/*/pkg/
 examples/*/pkg/
 examples/*/target/

@@ -14,6 +14,7 @@ use cordis_core::ValidationError;
 
 use crate::accept::{negotiate_accept, negotiate_accept_all};
 use crate::error::{HttpError, ServerError};
+use crate::forwarded::{evaluate_forwarded, CompiledTrustProxy, ForwardedEvalResult};
 use crate::protocol::BodyLimit;
 use crate::route::RouteParams;
 
@@ -371,6 +372,10 @@ struct RequestInner {
     headers: Mutex<Headers>,
     body: futures_util::lock::Mutex<RequestBodyState>,
     body_limit: Mutex<BodyLimit>,
+    remote_addr: Mutex<Option<String>>,
+    encrypted: Mutex<bool>,
+    trust_proxy: Mutex<Arc<CompiledTrustProxy>>,
+    forwarded_cache: Mutex<Option<ForwardedEvalResult>>,
 }
 
 /// Incoming HTTP request wrapper exposing URL metadata, headers, content negotiation,
@@ -437,6 +442,10 @@ impl Request {
                 headers: Mutex::new(headers),
                 body: futures_util::lock::Mutex::new(body_state),
                 body_limit: Mutex::new(body_limit),
+                remote_addr: Mutex::new(None),
+                encrypted: Mutex::new(false),
+                trust_proxy: Mutex::new(Arc::new(CompiledTrustProxy::None)),
+                forwarded_cache: Mutex::new(None),
             }),
             params: RouteParams::default(),
             override_body_limit: None,
@@ -502,13 +511,80 @@ impl Request {
         self.inner.headers.lock().unwrap().get(name)
     }
 
+    /// Attaches peer socket address, TLS state, and compiled trust-proxy policy to this request.
+    pub fn with_connection_info(
+        self,
+        remote_addr: Option<String>,
+        encrypted: bool,
+        trust_proxy: Arc<CompiledTrustProxy>,
+    ) -> Self {
+        *self.inner.remote_addr.lock().unwrap() = remote_addr;
+        *self.inner.encrypted.lock().unwrap() = encrypted;
+        *self.inner.trust_proxy.lock().unwrap() = trust_proxy;
+        *self.inner.forwarded_cache.lock().unwrap() = None;
+        self
+    }
+
+    /// Returns the raw peer socket address captured from the transport, if available.
+    pub fn remote_addr(&self) -> Option<String> {
+        self.inner.remote_addr.lock().unwrap().clone()
+    }
+
+    /// Returns whether the underlying transport connection is encrypted (TLS).
+    pub fn encrypted(&self) -> bool {
+        *self.inner.encrypted.lock().unwrap()
+    }
+
+    /// Lazily evaluates and caches forwarded-header metadata (`ip`, `ips`, `protocol`, `hostname`,
+    /// and sanitized outbound `X-Forwarded-*` headers) using the server's compiled trust-proxy policy.
+    pub fn forwarded_info(&self) -> ForwardedEvalResult {
+        {
+            let cache = self.inner.forwarded_cache.lock().unwrap();
+            if let Some(ref cached) = *cache {
+                return cached.clone();
+            }
+        }
+        let remote_addr = self.inner.remote_addr.lock().unwrap().clone();
+        let encrypted = *self.inner.encrypted.lock().unwrap();
+        let policy = Arc::clone(&self.inner.trust_proxy.lock().unwrap());
+        let headers = self.inner.headers.lock().unwrap().clone();
+        let result = evaluate_forwarded(&policy, remote_addr.as_deref(), encrypted, headers.iter());
+        *self.inner.forwarded_cache.lock().unwrap() = Some(result.clone());
+        result
+    }
+
+    /// Resolved client IP address respecting the server's `trust_proxy` policy.
+    pub fn ip(&self) -> String {
+        self.forwarded_info().ip
+    }
+
+    /// Evaluated IP chain ordered from closest-to-server (`remote_addr`) to furthest trusted boundary.
+    /// Empty when `trust_proxy` is disabled (`TrustProxy::None`).
+    pub fn ips(&self) -> Vec<String> {
+        self.forwarded_info().ips
+    }
+
+    /// Resolved request protocol (`"http"` or `"https"`), respecting `trust_proxy`.
+    pub fn protocol(&self) -> String {
+        self.forwarded_info().protocol
+    }
+
+    /// Resolved lowercase hostname without port (IPv6 brackets preserved), respecting `trust_proxy`.
+    pub fn hostname(&self) -> String {
+        self.forwarded_info().hostname
+    }
+
     /// Mutates the request headers (for example removing `Accept` in middleware/handlers).
     pub fn with_headers_mut<F, R>(&self, f: F) -> R
     where
         F: FnOnce(&mut Headers) -> R,
     {
-        let mut guard = self.inner.headers.lock().unwrap();
-        f(&mut guard)
+        let out = {
+            let mut guard = self.inner.headers.lock().unwrap();
+            f(&mut guard)
+        };
+        *self.inner.forwarded_cache.lock().unwrap() = None;
+        out
     }
 
     /// Matched route parameters for this request.
