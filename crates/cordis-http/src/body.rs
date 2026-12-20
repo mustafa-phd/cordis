@@ -109,7 +109,7 @@ impl RequestBody {
     }
 
     /// Encodes a non-streaming body into `(default_content_type, bytes)`.
-    /// Returns `None` for streaming bodies (caller should take the stream).
+    /// Returns an error for [`RequestBody::Stream`] (caller must consume via [`Self::take_stream`]).
     pub fn encode_buffered(&self) -> Result<(Option<&'static str>, Bytes), HttpError> {
         match self {
             Self::Empty => Ok((None, Bytes::new())),
@@ -120,7 +120,9 @@ impl RequestBody {
                     .map_err(|e| HttpError::invalid_url(format!("JSON encode failed: {e}")))?;
                 Ok((Some("application/json"), Bytes::from(bytes)))
             }
-            Self::Stream(_) => Ok((None, Bytes::new())),
+            Self::Stream(_) => Err(HttpError::invalid_url(
+                "cannot buffer a streaming RequestBody; consume via take_stream()",
+            )),
         }
     }
 
