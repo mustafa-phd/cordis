@@ -816,4 +816,28 @@ describe('@cordisjs/server-proxy', () => {
       })
     })
   })
+
+  describe('WebSocket subprotocol forwarding', () => {
+    it('forwards the negotiated upstream Sec-WebSocket-Protocol to the downstream client', async () => {
+      upstream.std.server.ws('/proto', async (_req, accept) => {
+        const socket = await accept({ protocol: 'graphql-ws' })
+        socket.addEventListener('message', ({ data }) => socket.send(data))
+      })
+      await sleep()
+
+      const socket = new WebSocket(proxyUrl.replace(/^http/, 'ws') + '/proto', [
+        'chat',
+        'graphql-ws',
+      ])
+      await once(socket, 'open')
+      try {
+        expect(socket.protocol).to.equal('graphql-ws')
+        const reply = once(socket, 'message')
+        socket.send('hello')
+        expect((await reply)[0].data).to.equal('hello')
+      } finally {
+        socket.close()
+      }
+    })
+  })
 })
