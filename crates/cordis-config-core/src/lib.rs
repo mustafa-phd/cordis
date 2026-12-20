@@ -10,7 +10,10 @@ pub mod yaml;
 pub mod wasm;
 
 pub use group::{diff_group, GroupAction};
-pub use host::{ApplySnapshotResult, ConfigEngine, HostError, ModuleHandle, SpecHostBoundary};
+pub use host::{
+    ApplySnapshotResult, ConfigEngine, HostError, LoadReconcileError, ModuleHandle,
+    SpecHostBoundary,
+};
 pub use isolate::{
     plan_isolate, IsolateNotification, IsolatePlan, IsolateSnapshot, IsolateTarget, NewGlobalRealm,
     NewLocalRealm, ProviderSnapshot, RealmId, RealmTransfer,

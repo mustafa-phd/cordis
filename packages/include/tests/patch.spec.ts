@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { Logger } from '@cordisjs/logger'
 import { applyJournal, Journal } from '../src/journal.ts'
 import { PatchOptions, routeJournal } from '../src/patch.ts'
 import { component, group, harness } from './utils.ts'
@@ -47,7 +48,10 @@ describe('Include patches', () => {
     const app = await setup('base.yml', base, {
       patches: [{ id: 'inner', name: 'wrong-name', disabled: true }],
     })
-    expect(app.logs('warn').some((line) => line.includes('name mismatch'))).toBe(true)
+    const warns = app.messages.filter((m) => m.type === 'warn')
+    expect(warns.map((m) => Logger.format({ export() {} }, m))).toEqual([
+      'patch: name mismatch for inner (expected wrong-name, got ./test-component), skipping',
+    ])
     // Component should still be active (patch was skipped due to name mismatch)
     expect(app.ctx.bail('test/get-value')).to.equal('default')
   }, 10000)
@@ -56,7 +60,10 @@ describe('Include patches', () => {
     const app = await setup('base.yml', base, {
       patches: [{ id: 'inner', name: '', disabled: true }],
     })
-    expect(app.logs('warn').some((line) => line.includes('name mismatch'))).toBe(true)
+    const warns = app.messages.filter((m) => m.type === 'warn')
+    expect(warns.map((m) => Logger.format({ export() {} }, m))).toEqual([
+      'patch: name mismatch for inner (expected , got ./test-component), skipping',
+    ])
     expect(app.ctx.bail('test/get-value')).to.equal('default')
   }, 10000)
 

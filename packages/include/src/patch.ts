@@ -157,8 +157,8 @@ export function applyPatches(
       return warn(
         'patch: name mismatch for %C (expected %C, got %C), skipping',
         id,
-        target.name,
         name,
+        target.name,
       )
     }
 

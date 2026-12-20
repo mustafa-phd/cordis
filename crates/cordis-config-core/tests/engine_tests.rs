@@ -4,9 +4,9 @@ use cordis_config_core::{
     apply_journal, apply_patches, decode_wire, diff_group, diff_options, dump_yaml, encode_wire,
     flatten, merge_journal, parse_yaml, plan_isolate, reconcile, route_journal, seek, seek_expr,
     ChangeValue, ConfigEngine, ConfigValue, Conflict, DiagnosticWarning, EntryOwner, GroupAction,
-    HostError, IsolatePlan, IsolateSnapshot, IsolateTarget, Journal, JournalRecord, ModuleHandle,
-    ParentTarget, PatchOptions, PathSegment, ProviderSnapshot, SourceLocation, SpecHostBoundary,
-    GROUP_NAME,
+    HostError, IsolatePlan, IsolateSnapshot, IsolateTarget, Journal, JournalRecord,
+    LoadReconcileError, ModuleHandle, ParentTarget, PatchOptions, PathSegment, ProviderSnapshot,
+    SourceLocation, SpecHostBoundary, Utf16Range, YamlError, GROUP_NAME,
 };
 
 fn raw(val: ConfigValue) -> ConfigValue {
@@ -562,6 +562,7 @@ struct MockNativeHost {
     applied_isolates: Vec<IsolatePlan>,
     warnings: Vec<DiagnosticWarning>,
     evaluated_locations: Vec<Option<SourceLocation>>,
+    fail_group_actions: Option<HostError>,
 }
 
 impl MockNativeHost {
@@ -577,6 +578,7 @@ impl MockNativeHost {
             applied_isolates: Vec::new(),
             warnings: Vec::new(),
             evaluated_locations: Vec::new(),
+            fail_group_actions: None,
         }
     }
 }
@@ -615,6 +617,9 @@ impl SpecHostBoundary for MockNativeHost {
     }
 
     fn apply_group_actions(&mut self, actions: &[GroupAction]) -> Result<(), HostError> {
+        if let Some(ref err) = self.fail_group_actions {
+            return Err(err.clone());
+        }
         self.applied_actions.extend(actions.iter().cloned());
         Ok(())
     }
@@ -689,4 +694,161 @@ fn mock_non_js_host_runs_end_to_end_without_nodejs() {
     let diffs = diff_options(&component("srv", 1), &component("srv", 2));
     assert_eq!(diffs.len(), 1);
     assert_eq!(diffs[0].0, "config");
+}
+
+#[test]
+fn load_and_reconcile_propagates_host_error_without_committing_state_and_allows_retry() {
+    let mut host = MockNativeHost::new();
+    let mut engine = ConfigEngine::new("cordis.yml");
+    engine.set_patches(vec![PatchOptions {
+        id: Some("srv".into()),
+        insert: None,
+        name: Some("./http".into()),
+        overrides: vec![("disabled".into(), ConfigValue::Bool(false))],
+    }]);
+
+    let initial_yaml = [
+        "- id: srv",
+        "  name: ./http",
+        "  config:",
+        "    port: 8080",
+        "",
+    ]
+    .join("\n");
+
+    let initial_res = engine
+        .load_and_reconcile(&initial_yaml, &mut host)
+        .expect("initial load should succeed");
+    assert_eq!(initial_res.group_actions.len(), 1);
+    assert_eq!(host.applied_actions.len(), 1);
+
+    // Add a pending journal entry on `srv` that will conflict with a reload updating `config`.
+    merge_journal(
+        engine.journal_mut(),
+        "srv",
+        JournalRecord::Upsert {
+            created: false,
+            parent: ParentTarget::Unchanged,
+            position: None,
+            changes: vec![(
+                "config".into(),
+                ChangeValue::Set(ConfigValue::Object(vec![(
+                    "port".into(),
+                    ConfigValue::Int(9000),
+                )])),
+            )],
+        },
+    );
+
+    // Snapshot baseline engine state before failing reload.
+    let prev_effective_tree = engine.effective_tree().to_vec();
+    let prev_base_data = engine.base_data().to_vec();
+    let prev_patch_index = engine.patch_index().clone();
+    let prev_journal = engine.journal().clone();
+
+    // Update YAML: modifies `srv.config` (reconciles/removes pending journal entry) and adds `worker`.
+    let updated_yaml = [
+        "- id: srv",
+        "  name: ./http",
+        "  config:",
+        "    port: 9090",
+        "- id: worker",
+        "  name: ./worker",
+        "",
+    ]
+    .join("\n");
+
+    // Simulate host failure during apply_group_actions.
+    let expected_err = HostError::new("GROUP_APPLY_FAILED", "failed to start worker");
+    host.fail_group_actions = Some(expected_err.clone());
+
+    let err = engine
+        .load_and_reconcile(&updated_yaml, &mut host)
+        .expect_err("reload should propagate HostError");
+    assert_eq!(err, LoadReconcileError::Host(expected_err));
+
+    // Engine baseline state must remain completely unchanged after host failure.
+    assert_eq!(engine.effective_tree(), prev_effective_tree.as_slice());
+    assert_eq!(engine.base_data(), prev_base_data.as_slice());
+    assert_eq!(engine.patch_index(), &prev_patch_index);
+    assert_eq!(engine.journal(), &prev_journal);
+    assert_eq!(host.applied_actions.len(), 1);
+
+    // Host recovers; retrying the same reload must recompute the full diff and commit state.
+    host.fail_group_actions = None;
+    let retry_res = engine
+        .load_and_reconcile(&updated_yaml, &mut host)
+        .expect("retry reload should succeed after host recovery");
+
+    assert_eq!(retry_res.conflicts.len(), 1);
+    assert_eq!(retry_res.conflicts[0].id, "srv");
+    assert_eq!(retry_res.group_actions.len(), 2);
+    assert!(matches!(
+        retry_res.group_actions[0],
+        GroupAction::Update { ref id, .. } if id == "srv"
+    ));
+    assert!(matches!(
+        retry_res.group_actions[1],
+        GroupAction::Create { ref id, .. } if id == "worker"
+    ));
+    assert_eq!(host.applied_actions.len(), 3);
+
+    // State is now committed: journal conflict was cleared, base_data & effective_tree updated.
+    assert!(engine.journal().is_empty());
+    assert_eq!(engine.base_data().len(), 2);
+    assert_eq!(engine.effective_tree().len(), 2);
+    assert_eq!(
+        engine.effective_tree()[0]
+            .get("config")
+            .and_then(|c| c.get("port")),
+        Some(&ConfigValue::Int(9090))
+    );
+    assert_eq!(
+        engine.patch_index().key("srv", "disabled"),
+        EntryOwner::Patch { index: 0 }
+    );
+}
+
+#[test]
+fn apply_patches_name_mismatch_reports_expected_before_actual() {
+    let res = apply_patches(
+        &[component("a", 1)],
+        &[PatchOptions {
+            id: Some("a".into()),
+            insert: None,
+            name: Some("wrong-name".into()),
+            overrides: vec![("disabled".into(), ConfigValue::Bool(true))],
+        }],
+    );
+    assert_eq!(res.warnings.len(), 1);
+    assert_eq!(
+        res.warnings[0],
+        DiagnosticWarning::new(
+            "patch: name mismatch for %C (expected %C, got %C), skipping",
+            vec!["a".into(), "wrong-name".into(), "./config-component".into(),],
+        )
+    );
+    assert_eq!(res.data[0].get("disabled"), None);
+}
+
+#[test]
+fn load_reconcile_error_postcard_roundtrip() {
+    let host_err = LoadReconcileError::Host(HostError::new("APPLY_ERR", "boom").with_location(
+        SourceLocation {
+            filename: "cordis.yml".into(),
+            line: 3,
+            column: 5,
+        },
+    ));
+    let host_bytes = encode_wire(&host_err).expect("encode host error");
+    let decoded_host: LoadReconcileError = decode_wire(&host_bytes).expect("decode host error");
+    assert_eq!(decoded_host, host_err);
+
+    let yaml_err = LoadReconcileError::Yaml(vec![YamlError {
+        message: "bad yaml".into(),
+        range: Utf16Range { start: 0, end: 4 },
+    }]);
+    let yaml_bytes = encode_wire(&yaml_err).expect("encode yaml error");
+    let decoded_yaml: LoadReconcileError = decode_wire(&yaml_bytes).expect("decode yaml error");
+    assert_eq!(decoded_yaml, yaml_err);
 }
