@@ -14,6 +14,7 @@ import { dirname, join, resolve } from 'node:path'
 const rootDir = resolve(import.meta.dirname, '..')
 
 const PACK_PACKAGES = [
+  'packages/postcard',
   'packages/wasm-loader',
   'packages/core',
   'packages/env',

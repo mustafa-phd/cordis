@@ -1,4 +1,5 @@
 import { Context, Fiber, Service, symbols } from 'cordis'
+import { PostcardWriter } from '@cordisjs/postcard'
 import { hyphenate } from 'cosmokit'
 
 declare module 'cordis' {
@@ -475,71 +476,14 @@ export function sanitizeForJson(value: any, options: SanitizeOptions = {}): any 
   return sanitizeNode(redacted, 0, maxDepth, [])
 }
 
-const textEncoder = new TextEncoder()
-
-class PostcardWriter {
-  private chunks: number[] = []
-
-  writeByte(b: number) {
-    this.chunks.push(b & 0xff)
-  }
-
-  writeBytes(bytes: Uint8Array) {
-    for (let i = 0; i < bytes.length; i++) {
-      this.chunks.push(bytes[i])
-    }
-  }
-
-  writeVarintU64(value: bigint) {
-    let v = value < 0n ? 0n : value
-    while (v >= 0x80n) {
-      this.chunks.push(Number((v & 0x7fn) | 0x80n))
-      v >>= 7n
-    }
-    this.chunks.push(Number(v))
-  }
-
-  writeVarintUsize(value: number) {
-    this.writeVarintU64(BigInt(Math.max(0, Math.trunc(value))))
-  }
-
-  writeVarintI64(value: bigint) {
-    const zigzag = (value << 1n) ^ (value >> 63n)
-    this.writeVarintU64(BigInt.asUintN(64, zigzag))
-  }
-
-  writeF64(value: number) {
-    const buf = new ArrayBuffer(8)
-    new DataView(buf).setFloat64(0, value, true)
-    this.writeBytes(new Uint8Array(buf))
-  }
-
-  writeString(value: string) {
-    const bytes = textEncoder.encode(value)
-    this.writeVarintUsize(bytes.length)
-    this.writeBytes(bytes)
-  }
-
-  writeOptionString(value: string | undefined) {
-    if (value === undefined) {
-      this.writeByte(0)
-    } else {
-      this.writeByte(1)
-      this.writeString(value)
-    }
-  }
-
-  finish(): Uint8Array {
-    return new Uint8Array(this.chunks)
-  }
-}
-
 function writePostcardLogError(writer: PostcardWriter, err: Error, ancestors: any[]) {
   // LogError { id: Option<u64>, name: String, message: String, stack: Option<String>, cause: Option<Box<LogError>>, errors: Option<Vec<LogError>>, suppressed: Option<(Box<LogError>, Box<LogError>)> }
   writer.writeByte(0) // id: None
   writer.writeString(err.name || 'Error')
   writer.writeString(err.message || '')
-  writer.writeOptionString(typeof err.stack === 'string' ? err.stack : undefined)
+  writer.writeOption(typeof err.stack === 'string' ? err.stack : undefined, (s) =>
+    writer.writeString(s),
+  )
 
   const cause = (err as any).cause
   if (cause instanceof Error && !ancestors.includes(cause)) {
@@ -555,7 +499,7 @@ function writePostcardLogError(writer: PostcardWriter, err: Error, ancestors: an
   if (Array.isArray(errors)) {
     writer.writeByte(1)
     const valid = errors.filter((e) => e instanceof Error && !ancestors.includes(e))
-    writer.writeVarintUsize(valid.length)
+    writer.writeU32(valid.length)
     for (const member of valid) {
       ancestors.push(member)
       writePostcardLogError(writer, member, ancestors)
@@ -593,67 +537,67 @@ function writePostcardLogValue(
   ancestors: any[],
 ) {
   if (value === null || value === undefined) {
-    writer.writeVarintUsize(0) // Null
+    writer.writeU32(0) // Null
     return
   }
   const type = typeof value
   if (type === 'boolean') {
-    writer.writeVarintUsize(1) // Bool
-    writer.writeByte(value ? 1 : 0)
+    writer.writeU32(1) // Bool
+    writer.writeBool(value)
     return
   }
   if (type === 'number') {
     if (Number.isSafeInteger(value)) {
-      writer.writeVarintUsize(2) // Int
-      writer.writeVarintI64(BigInt(value))
+      writer.writeU32(2) // Int
+      writer.writeI64(value)
     } else {
-      writer.writeVarintUsize(3) // Float
+      writer.writeU32(3) // Float
       writer.writeF64(value)
     }
     return
   }
   if (type === 'bigint') {
-    writer.writeVarintUsize(4) // BigInt
+    writer.writeU32(4) // BigInt
     writer.writeString(value.toString())
     return
   }
   if (type === 'string') {
-    writer.writeVarintUsize(5) // String
+    writer.writeU32(5) // String
     writer.writeString(value)
     return
   }
   if (type === 'symbol' || type === 'function') {
-    writer.writeVarintUsize(5) // String
+    writer.writeU32(5) // String
     writer.writeString(String(value))
     return
   }
   if (ancestors.includes(value)) {
-    writer.writeVarintUsize(9) // Circular
+    writer.writeU32(9) // Circular
     return
   }
   if (depth >= maxDepth) {
-    writer.writeVarintUsize(5) // String
+    writer.writeU32(5) // String
     writer.writeString(Array.isArray(value) ? '[Array]' : '[Object]')
     return
   }
   ancestors.push(value)
   try {
     if (value instanceof Error) {
-      writer.writeVarintUsize(6) // Error
+      writer.writeU32(6) // Error
       writePostcardLogError(writer, value, ancestors)
       return
     }
     if (Array.isArray(value)) {
-      writer.writeVarintUsize(7) // Array
-      writer.writeVarintUsize(value.length)
+      writer.writeU32(7) // Array
+      writer.writeU32(value.length)
       for (const item of value) {
         writePostcardLogValue(writer, item, depth + 1, maxDepth, ancestors)
       }
       return
     }
-    writer.writeVarintUsize(8) // Object
+    writer.writeU32(8) // Object
     const keys = Object.keys(value).sort()
-    writer.writeVarintUsize(keys.length)
+    writer.writeU32(keys.length)
     for (const key of keys) {
       writer.writeString(key)
       writePostcardLogValue(writer, value[key], depth + 1, maxDepth, ancestors)
@@ -674,22 +618,22 @@ export function encodeMessagePostcard(
   const prepared = options.redact ? redactMessage(message, options.redact) : message
   const maxDepth = options.maxDepth ?? DEFAULT_INSPECT_DEPTH
   const writer = new PostcardWriter()
-  writer.writeVarintU64(BigInt(Math.max(0, Math.trunc(prepared.sn))))
-  writer.writeVarintU64(BigInt(Math.max(0, Math.trunc(prepared.ts))))
+  writer.writeU64(Math.max(0, Math.trunc(prepared.sn)))
+  writer.writeU64(Math.max(0, Math.trunc(prepared.ts)))
   writer.writeString(prepared.name)
   const kindIdx =
     prepared.type === 'error' ? 0 : prepared.type === 'warn' ? 1 : prepared.type === 'info' ? 2 : 3
-  writer.writeVarintUsize(kindIdx)
+  writer.writeU32(kindIdx)
   writer.writeByte(prepared.level)
-  writer.writeVarintUsize(prepared.args.length)
+  writer.writeU32(prepared.args.length)
   for (const arg of prepared.args) {
     writePostcardLogValue(writer, arg, 0, maxDepth, [])
   }
   const fiberName = prepared.fiber?.deref()?.name
-  writer.writeOptionString(fiberName)
+  writer.writeOption(fiberName, (s) => writer.writeString(s))
   const bindings = prepared.bindings ?? {}
   const bindingKeys = Object.keys(bindings).sort()
-  writer.writeVarintUsize(bindingKeys.length)
+  writer.writeU32(bindingKeys.length)
   for (const key of bindingKeys) {
     writer.writeString(key)
     writePostcardLogValue(writer, bindings[key], 0, maxDepth, [])
