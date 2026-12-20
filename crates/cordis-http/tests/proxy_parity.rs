@@ -1,14 +1,15 @@
 #![forbid(unsafe_code)]
 #![cfg(not(target_arch = "wasm32"))]
 
+use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use cordis_core::Context;
 use cordis_http::{
-    bypass_proxy, negotiate_http_connect, open_http_connect_stream, proxy_cache_key, Http,
-    HttpConfig, HttpProxyScope, LruProxyPool, ProxyDescriptor, RequestConfig,
+    bypass_proxy, negotiate_http_connect, open_http_connect_stream, proxy_cache_key, HeaderPatch,
+    Http, HttpConfig, HttpProxyScope, LruProxyPool, ProxyDescriptor, RequestConfig,
     PROXY_DISPATCHER_CACHE_LIMIT,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -437,6 +438,295 @@ async fn custom_proxy_registration_override_and_disposal() {
     guard.dispose().await.unwrap();
     let err_after = http.get("http://example.invalid/3", cfg).await.unwrap_err();
     assert!(err_after.to_string().to_ascii_lowercase().contains("proxy"));
+
+    proxy_task.abort();
+}
+
+#[tokio::test]
+async fn http_forward_proxy_rejects_crlf_nul_in_headers_and_method_without_tainting_pool() {
+    let seen_wire = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen_srv = Arc::clone(&seen_wire);
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_port = proxy_listener.local_addr().unwrap().port();
+    let proxy_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = proxy_listener.accept().await else {
+                break;
+            };
+            let seen_srv = Arc::clone(&seen_srv);
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                loop {
+                    let header_end = loop {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos;
+                        }
+                        match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    buf.drain(..header_end + 4);
+                    seen_srv.lock().unwrap().push(head);
+
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok";
+                    if sock.write_all(resp.as_bytes()).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+
+    let ctx = Context::new();
+    let http = Http::register(
+        &ctx,
+        HttpConfig {
+            proxy_agent: Some(format!("http://127.0.0.1:{proxy_port}")),
+            ..HttpConfig::default()
+        },
+    )
+    .unwrap();
+
+    // Prime the pooled keep-alive forward-proxy connection with a valid request.
+    let first = http
+        .get("http://example.invalid/first", RequestConfig::default())
+        .await
+        .unwrap()
+        .into_text()
+        .unwrap();
+    assert_eq!(first, "ok");
+
+    // 1. CRLF request-smuggling payload in header value must be rejected before writing.
+    let mut smuggle_cfg = RequestConfig::default();
+    smuggle_cfg.config.headers = HeaderPatch::new().set(
+        "x-test",
+        "ok\r\nX-Injected: marker\r\n\r\nGET http://example.invalid/smuggled HTTP/1.1\r\nHost: example.invalid",
+    );
+    assert!(http
+        .request("http://example.invalid/ping", smuggle_cfg)
+        .await
+        .is_err());
+
+    // 2. NUL and control bytes in header value must be rejected.
+    let nul_val_cfg = RequestConfig::default().header("x-nul", "bad\0value");
+    assert!(http
+        .request("http://example.invalid/ping", nul_val_cfg)
+        .await
+        .is_err());
+
+    // 3. CRLF, NUL, and invalid token characters in header name must be rejected.
+    for bad_name in ["X-Bad\r\nInjected", "X-Bad\0Name", "X-Bad Name", ""] {
+        let bad_name_cfg = RequestConfig::default().header(bad_name, "value");
+        assert!(
+            http.request("http://example.invalid/ping", bad_name_cfg)
+                .await
+                .is_err(),
+            "expected invalid header name {bad_name:?} to fail"
+        );
+    }
+
+    // 4. CRLF, NUL, and whitespace in HTTP method must be rejected.
+    for bad_method in [
+        "GET http://example.invalid/smuggled HTTP/1.1\r\nX-Injected: 1",
+        "GET\r\nX-Injected: 1",
+        "GET\0",
+        "BAD METHOD",
+        "",
+    ] {
+        let bad_method_cfg = RequestConfig::default().method(bad_method);
+        assert!(
+            http.request("http://example.invalid/ping", bad_method_cfg)
+                .await
+                .is_err(),
+            "expected invalid method {bad_method:?} to fail"
+        );
+    }
+
+    // 5. Invalid custom Host header value must be rejected.
+    let bad_host_cfg = RequestConfig::default().header("Host", "example.invalid/path");
+    assert!(http
+        .request("http://example.invalid/ping", bad_host_cfg)
+        .await
+        .is_err());
+
+    // Subsequent valid request still succeeds cleanly over the untainted pool.
+    let second = http
+        .get("http://example.invalid/second", RequestConfig::default())
+        .await
+        .unwrap()
+        .into_text()
+        .unwrap();
+    assert_eq!(second, "ok");
+
+    let wire = seen_wire.lock().unwrap();
+    assert_eq!(
+        wire.len(),
+        2,
+        "only the two valid requests should reach proxy"
+    );
+    for req in wire.iter() {
+        assert!(!req.contains("X-Injected"));
+        assert!(!req.contains("/smuggled"));
+    }
+
+    proxy_task.abort();
+}
+
+#[tokio::test]
+async fn http_forward_proxy_strips_url_userinfo_from_request_line() {
+    let seen_wire = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen_srv = Arc::clone(&seen_wire);
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_port = proxy_listener.local_addr().unwrap().port();
+    let proxy_task = tokio::spawn(async move {
+        let (mut sock, _) = proxy_listener.accept().await.unwrap();
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let header_end = loop {
+            let n = sock.read(&mut tmp).await.unwrap();
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+        seen_srv.lock().unwrap().push(head);
+        let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+        let _ = sock.write_all(resp.as_bytes()).await;
+    });
+
+    let ctx = Context::new();
+    let http = Http::register(
+        &ctx,
+        HttpConfig {
+            proxy_agent: Some(format!("http://127.0.0.1:{proxy_port}")),
+            ..HttpConfig::default()
+        },
+    )
+    .unwrap();
+
+    let text = http
+        .get(
+            "http://secret_user:secret_pass@example.invalid/private?k=v",
+            RequestConfig::default(),
+        )
+        .await
+        .unwrap()
+        .into_text()
+        .unwrap();
+    assert_eq!(text, "ok");
+
+    let wire = seen_wire.lock().unwrap();
+    assert_eq!(wire.len(), 1);
+    let req_line = wire[0].split("\r\n").next().unwrap_or("");
+    assert_eq!(req_line, "GET http://example.invalid/private?k=v HTTP/1.1");
+    assert!(!wire[0].contains("secret_user"));
+    assert!(!wire[0].contains("secret_pass"));
+
+    proxy_task.abort();
+}
+
+#[tokio::test]
+async fn http_connect_rejects_invalid_dest_host_and_proxy_auth_before_writing() {
+    let bytes_received = Arc::new(AtomicUsize::new(0));
+    let bytes_srv = Arc::clone(&bytes_received);
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_port = proxy_listener.local_addr().unwrap().port();
+    let proxy_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = proxy_listener.accept().await else {
+                break;
+            };
+            let bytes_srv = Arc::clone(&bytes_srv);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                if let Ok(n) = sock.read(&mut buf).await {
+                    bytes_srv.fetch_add(n, Ordering::SeqCst);
+                }
+            });
+        }
+    });
+
+    // Reject CRLF/NUL/control bytes in proxy_auth via negotiate_http_connect.
+    for bad_auth in [
+        "Basic dGVzdA==\r\nX-Connect-Injected: marker",
+        "Basic dGVzdA==\nX-Connect-Injected: marker",
+        "Basic dGVzdA==\0nul",
+        "Basic dGVzdA==\x7f",
+    ] {
+        let stream = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+        let err = negotiate_http_connect(stream, Some(bad_auth), "example.invalid", 443)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.kind(),
+            io::ErrorKind::InvalidInput,
+            "expected InvalidInput for proxy_auth {bad_auth:?}"
+        );
+    }
+
+    // Reject CRLF/NUL/whitespace/delimiters/empty in dest_host via negotiate_http_connect.
+    for bad_host in [
+        "",
+        "[]",
+        "example.invalid\r\nX-Injected: marker",
+        "example.invalid\nX-Injected: marker",
+        "example.invalid\0",
+        "example.invalid extra",
+        "example.invalid/path",
+        "example.invalid?q=1",
+        "example.invalid#frag",
+        "user@example.invalid",
+    ] {
+        let stream = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+        let err = negotiate_http_connect(stream, None, bad_host, 443)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.kind(),
+            io::ErrorKind::InvalidInput,
+            "expected InvalidInput for dest_host {bad_host:?}"
+        );
+    }
+
+    // Also verify open_http_connect_stream fails fast with InvalidInput before connecting.
+    let err = open_http_connect_stream(
+        "127.0.0.1",
+        proxy_port,
+        Some("Basic dGVzdA==\r\nX-Connect-Injected: marker"),
+        "example.invalid",
+        443,
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+    let err = open_http_connect_stream(
+        "127.0.0.1",
+        proxy_port,
+        None,
+        "example.invalid\r\nX-Injected: 1",
+        443,
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+    // Yield briefly so mock proxy read tasks observe EOF on all closed sockets.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        bytes_received.load(Ordering::SeqCst),
+        0,
+        "mock CONNECT proxy must receive zero bytes for invalid inputs"
+    );
 
     proxy_task.abort();
 }

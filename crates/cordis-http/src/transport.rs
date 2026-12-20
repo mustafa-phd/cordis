@@ -91,11 +91,14 @@ mod native {
     use url::Url;
 
     use crate::body::HttpResponse;
-    use crate::config::{HttpHeaders, HttpProxyScope, ProxyDescriptor};
+    use crate::config::{sanitize_parsed_url, HttpHeaders, HttpProxyScope, ProxyDescriptor};
     use crate::error::HttpError;
     use crate::events::{ClientWebSocket, FetchInit, WebSocketInit, WsHandleBackend, WsMessage};
     use crate::proxy_pool::{LruProxyPool, PROXY_DISPATCHER_CACHE_LIMIT};
     use crate::socks::ProxyConnector;
+    use crate::wire::{
+        is_valid_http_field_value, is_valid_http_host, is_valid_http_token, is_valid_request_target,
+    };
 
     use super::HttpTransport;
 
@@ -653,15 +656,48 @@ mod native {
         url: &Url,
         init: &FetchInit,
     ) -> Result<HttpResponse, HttpError> {
-        let (_, body_bytes) = init.body.encode_buffered()?;
+        if !is_valid_http_token(&init.method) {
+            return Err(HttpError::invalid_url("invalid HTTP method"));
+        }
+
         let host_header = match (url.host_str(), url.port()) {
             (Some(h), Some(p)) => format!("{h}:{p}"),
             (Some(h), None) => h.to_owned(),
             (None, _) => String::new(),
         };
+        if !is_valid_http_host(&host_header) {
+            return Err(HttpError::invalid_url("invalid HTTP Host header"));
+        }
 
-        let mut raw_req = format!("{} {} HTTP/1.1\r\n", init.method, url.as_str());
-        if !init.headers.contains("host") && !host_header.is_empty() {
+        let request_target = sanitize_parsed_url(url);
+        if !is_valid_request_target(&request_target) {
+            return Err(HttpError::invalid_url("invalid HTTP request-target"));
+        }
+
+        if let Some(ref auth) = fwd.proxy_auth {
+            if !is_valid_http_field_value(auth) {
+                return Err(HttpError::invalid_url(
+                    "invalid Proxy-Authorization header value",
+                ));
+            }
+        }
+
+        for (k, v) in init.headers.iter() {
+            if !is_valid_http_token(k) {
+                return Err(HttpError::invalid_url("invalid HTTP header name"));
+            }
+            if !is_valid_http_field_value(v) {
+                return Err(HttpError::invalid_url("invalid HTTP header value"));
+            }
+            if k.eq_ignore_ascii_case("host") && !is_valid_http_host(v) {
+                return Err(HttpError::invalid_url("invalid HTTP Host header"));
+            }
+        }
+
+        let (_, body_bytes) = init.body.encode_buffered()?;
+
+        let mut raw_req = format!("{} {} HTTP/1.1\r\n", init.method, request_target);
+        if !init.headers.contains("host") {
             raw_req.push_str(&format!("Host: {host_header}\r\n"));
         }
         if let Some(ref auth) = fwd.proxy_auth {

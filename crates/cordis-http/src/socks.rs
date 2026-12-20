@@ -18,6 +18,7 @@ use tokio::net::TcpStream;
 use url::Url;
 
 use crate::config::{SocksDnsMode, SocksProxyDescriptor, SocksVersion};
+use crate::wire::{is_valid_http_field_value, is_valid_http_host};
 
 const DEFAULT_PROXY_HANDSHAKE_TIMEOUT_MS: u64 = 10_000;
 
@@ -154,6 +155,7 @@ pub async fn open_http_connect_stream(
     dest_port: u16,
     timeout: Duration,
 ) -> Result<TcpStream, io::Error> {
+    validate_connect_inputs(dest_host, proxy_auth)?;
     let fut = async {
         let addr = format_host_port(proxy_host, proxy_port);
         let stream = TcpStream::connect(&addr).await?;
@@ -164,6 +166,24 @@ pub async fn open_http_connect_stream(
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "HTTP CONNECT proxy timeout"))?
 }
 
+fn validate_connect_inputs(dest_host: &str, proxy_auth: Option<&str>) -> Result<(), io::Error> {
+    if !is_valid_http_host(dest_host) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid HTTP CONNECT destination host",
+        ));
+    }
+    if let Some(auth) = proxy_auth {
+        if !is_valid_http_field_value(auth) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid HTTP CONNECT Proxy-Authorization value",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Negotiates an HTTP `CONNECT` tunnel on an already-connected proxy TCP stream.
 pub async fn negotiate_http_connect(
     mut stream: TcpStream,
@@ -171,6 +191,7 @@ pub async fn negotiate_http_connect(
     dest_host: &str,
     dest_port: u16,
 ) -> Result<TcpStream, io::Error> {
+    validate_connect_inputs(dest_host, proxy_auth)?;
     let authority = format_host_port(dest_host, dest_port);
     let mut req = format!(
         "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Connection: keep-alive\r\n"
