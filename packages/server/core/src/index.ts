@@ -447,6 +447,7 @@ class Server extends Service<Server.Intercept> {
           if (route.options.bodyLimit !== undefined) {
             matched._setBodyLimit(route.options.bodyLimit)
           }
+          await matched._checkContentLength()
           return this.ctx.cascade(this, 'server/route-request', matched, res, route, () => {
             return route['callback'](matched, res, () => runRoute(i + 1))
           })

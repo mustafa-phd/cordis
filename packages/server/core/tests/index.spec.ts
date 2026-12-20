@@ -1569,6 +1569,195 @@ describe('@cordisjs/server', () => {
       expect(resServerInf.status).to.equal(200)
       expect(await resServerInf.text()).to.equal('2048')
     })
+
+    it('should cache wrapped Request.body stream and preserve bodyUsed and null body semantics', async () => {
+      const bodiless = new Request({
+        url: '/empty',
+        method: 'GET',
+        bodyLimit: 64,
+      })
+      expect(bodiless.body).to.equal(null)
+      expect(bodiless.bodyUsed).to.equal(false)
+
+      const req = new Request({
+        url: '/stream',
+        method: 'POST',
+        body: 'hello world',
+        bodyLimit: 64,
+      })
+      const first = req.body
+      const second = req.body
+      expect(first).to.equal(second)
+      expect(first).to.be.instanceOf(ReadableStream)
+      expect(req.bodyUsed).to.equal(false)
+
+      const reader = first!.getReader()
+      const chunks: Uint8Array[] = []
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+        chunks.push(value)
+      }
+      expect(req.bodyUsed).to.equal(true)
+      expect(Buffer.concat(chunks).toString()).to.equal('hello world')
+    })
+
+    it('should error Request.body with 413 and cancel underlying reader on oversized Content-Length or stream', async () => {
+      let clCancelled = false
+      const clStream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          controller.enqueue(new Uint8Array(4))
+        },
+        cancel() {
+          clCancelled = true
+        },
+      })
+      const clReq = new Request({
+        url: '/cl-stream',
+        method: 'POST',
+        headers: { 'content-length': '1024' },
+        body: clStream,
+        bodyLimit: 64,
+      })
+
+      let clCaught: unknown
+      try {
+        await clReq.body!.getReader().read()
+      } catch (err) {
+        clCaught = err
+      }
+      expect(HttpError.is(clCaught)).to.equal(true)
+      expect((clCaught as HttpError).status).to.equal(413)
+      expect((clCaught as HttpError).code).to.equal('PAYLOAD_TOO_LARGE')
+      expect(clCancelled).to.equal(true)
+
+      let pulls = 0
+      let cancelled = false
+      const chunkedStream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          pulls += 1
+          controller.enqueue(new Uint8Array(20))
+        },
+        cancel() {
+          cancelled = true
+        },
+      })
+      const chunkedReq = new Request({
+        url: '/chunked-stream',
+        method: 'POST',
+        body: chunkedStream,
+        bodyLimit: 64,
+      })
+
+      const reader = chunkedReq.body!.getReader()
+      let chunkedCaught: unknown
+      let received = 0
+      try {
+        while (true) {
+          const { done, value } = await reader.read()
+          if (done) break
+          received += value.byteLength
+        }
+      } catch (err) {
+        chunkedCaught = err
+      }
+      expect(HttpError.is(chunkedCaught)).to.equal(true)
+      expect((chunkedCaught as HttpError).status).to.equal(413)
+      expect((chunkedCaught as HttpError).code).to.equal('PAYLOAD_TOO_LARGE')
+      expect(cancelled).to.equal(true)
+      expect(received).to.equal(60)
+      expect(pulls).to.be.lessThan(10)
+    })
+
+    it('should enforce bodyLimit on streaming req.body routes with route-level overrides', async () => {
+      ;({ ctx, url } = await setup({ bodyLimit: 64 }))
+      let defaultHandlerCalled = false
+      ctx.std.server.post('/stream-default', async (req, res) => {
+        defaultHandlerCalled = true
+        const reader = req.body!.getReader()
+        let total = 0
+        while (true) {
+          const { done, value } = await reader.read()
+          if (done) break
+          total += value.byteLength
+        }
+        res.text(String(total))
+      })
+      ctx.std.server.post(
+        '/stream-2048',
+        async (req, res) => {
+          const reader = req.body!.getReader()
+          let total = 0
+          while (true) {
+            const { done, value } = await reader.read()
+            if (done) break
+            total += value.byteLength
+          }
+          res.text(String(total))
+        },
+        { bodyLimit: 2048 },
+      )
+      ctx.std.server.post(
+        '/stream-zero',
+        async (req, res) => {
+          const reader = req.body!.getReader()
+          let total = 0
+          while (true) {
+            const { done, value } = await reader.read()
+            if (done) break
+            total += value.byteLength
+          }
+          res.text(String(total))
+        },
+        { bodyLimit: 0 },
+      )
+      ctx.std.server.post(
+        '/stream-inf',
+        async (req, res) => {
+          const reader = req.body!.getReader()
+          let total = 0
+          while (true) {
+            const { done, value } = await reader.read()
+            if (done) break
+            total += value.byteLength
+          }
+          res.text(String(total))
+        },
+        { bodyLimit: Infinity },
+      )
+      await sleep()
+
+      const payload = 'a'.repeat(1024)
+
+      // Fixed-length exceeding limit is rejected before invoking route callback
+      const fixedRes = await fetch(`${url}/stream-default`, { method: 'POST', body: payload })
+      expect(fixedRes.status).to.equal(413)
+      expect(await fixedRes.json()).to.deep.equal({
+        status: 413,
+        message: 'Payload Too Large',
+        code: 'PAYLOAD_TOO_LARGE',
+      })
+      expect(defaultHandlerCalled).to.equal(false)
+
+      // Chunked stream without Content-Length aborts with 413 once cumulative bytes exceed 64
+      const chunkedRes = await sendChunked(
+        `${url}/stream-default`,
+        Array.from({ length: 16 }, () => 'a'.repeat(64)),
+      )
+      expect(chunkedRes.statusCode).to.equal(413)
+      expect(JSON.parse(chunkedRes.body)).to.deep.equal({
+        status: 413,
+        message: 'Payload Too Large',
+        code: 'PAYLOAD_TOO_LARGE',
+      })
+
+      // Per-route overrides allow 1024-byte body even when server bodyLimit is 64
+      for (const path of ['/stream-2048', '/stream-zero', '/stream-inf']) {
+        const res = await fetch(`${url}${path}`, { method: 'POST', body: payload })
+        expect(res.status).to.equal(200)
+        expect(await res.text()).to.equal('1024')
+      }
+    })
   })
 
   describe('HttpError, JSON parse errors, and server/error cascade', () => {
