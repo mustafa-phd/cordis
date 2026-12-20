@@ -29,13 +29,17 @@ import {
   merge,
 } from './journal.ts'
 import { applyPatches, embeddedList, PatchIndex, PatchOptions, routeJournal } from './patch.ts'
-import { createParsedYamlHandle, disposeParsedYamlHandle, reconcileViaWasm } from './wasm-bridge.ts'
+import {
+  createParsedYamlHandle,
+  disposeParsedYamlHandle,
+  reconcileViaWasm,
+  seekExprWithHandle,
+  seekWithHandle,
+} from './wasm-bridge.ts'
 import {
   dumpYaml,
   LineCounter,
   parseSyntax,
-  seek,
-  seekExpr,
   Syntax,
   unresolvedAliases,
   YamlDiagnostic,
@@ -1056,15 +1060,15 @@ export class Include implements SpecHost {
       return outer?.host.locate?.(outer, ['config', 'patches', ...route.path], offset)
     }
     if (!snapshot) return
-    const { document, lines } = (snapshot.syntax ??= parseSyntax(snapshot.content))
+    const { lines } = (snapshot.syntax ??= parseSyntax(snapshot.content))
     const handle = this._yamlHandle(snapshot)
     if (offset === undefined) {
-      const range = seek(document, route.path, handle)
+      const range = seekWithHandle(handle, route.path)
       return range ? this._locate(lines, range[0]) : undefined
     }
     const expr = valueAt(snapshot.data, route.path)
     if (!isJsExpr(expr)) return
-    const position = seekExpr(snapshot.content, document, route.path, expr.__jsExpr, offset, handle)
+    const position = seekExprWithHandle(handle, route.path, expr.__jsExpr, offset)
     if (position !== undefined) return this._locate(lines, position)
   }
 
