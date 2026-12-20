@@ -21,7 +21,6 @@ export type { JsExpr, RawValue, SourceLocation } from './expression.ts'
 export { getImporter, importModule, setImporter, unwrapExports } from './import.ts'
 export type { Importer } from './import.ts'
 export {
-  ConfigValueCodec,
   diffGroupViaWasm,
   getConfigCoreWasm,
   isConfigCoreWasmLoaded,

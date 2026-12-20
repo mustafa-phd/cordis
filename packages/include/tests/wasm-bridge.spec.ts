@@ -16,7 +16,7 @@ import {
   seekViaWasm,
   seekWithHandle,
 } from '../src/wasm-bridge.ts'
-import { parseSyntax, seek } from '../src/yaml.ts'
+import { parseSyntax } from '../src/yaml.ts'
 import { harness } from './utils.ts'
 
 describe('include binary postcard WASM bridge', () => {
@@ -182,14 +182,13 @@ describe('include binary postcard WASM bridge', () => {
         disposeParsedYamlHandle(undefined, handle)
       }
 
-      // 8. parseSyntax & seek via WASM (parse_yaml_bytes / seek_bytes)
+      // 8. parseSyntax via WASM (parse_yaml_bytes)
       const syntax = parseSyntax(sample)
       expect(syntax.document.errors).toEqual([])
       expect(syntax.document.toJS()).toEqual([
         { id: 'a', name: './a', disabled: { __jsExpr: '1 + foo' } },
         { id: 'b', name: './b', disabled: { __jsExpr: '2 + bar' } },
       ])
-      expect(seek(syntax.document, [0, 'disabled'])).toEqual([range![0], range![1], range![1]])
 
       // Verify zero legacy serde-wasm-bindgen calls occurred
       for (const spy of legacySpies) {

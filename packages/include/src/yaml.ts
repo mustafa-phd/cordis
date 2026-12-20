@@ -1,11 +1,6 @@
-import { ParsedYamlHandle } from '@cordisjs/spec'
 import {
   dumpYamlViaWasm,
   parseYamlViaWasm,
-  seekExprViaWasm,
-  seekExprWithHandle,
-  seekViaWasm,
-  seekWithHandle,
   WasmParsedDocument,
   WasmYamlNode,
 } from './wasm-bridge.ts'
@@ -163,28 +158,4 @@ export function parseSyntax(content: string): Syntax {
  */
 export function unresolvedAliases(_document: SyntaxDocument): YamlDiagnostic[] {
   return []
-}
-
-export function seek(
-  document: SyntaxDocument,
-  path: PropertyKey[],
-  handle?: ParsedYamlHandle,
-): Range | null | undefined {
-  const range = handle ? seekWithHandle(handle, path) : seekViaWasm(document.content, path)
-  return range ? [range[0], range[1], range[1]] : undefined
-}
-
-/** The position of the `offset`-th character of the expression `expr` written at `path`. */
-export function seekExpr(
-  content: string,
-  _document: SyntaxDocument,
-  path: PropertyKey[],
-  expr: string,
-  offset: number,
-  handle?: ParsedYamlHandle,
-) {
-  if (handle) {
-    return seekExprWithHandle(handle, path, expr, offset)
-  }
-  return seekExprViaWasm(content, path, expr, offset)
 }

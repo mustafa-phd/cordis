@@ -387,10 +387,6 @@ export function routeJournalViaWasm(
   return patched
 }
 
-export function encodePathSegments(path: PropertyKey[]) {
-  return path.map((seg) => (typeof seg === 'number' ? { Index: seg } : { Key: String(seg) }))
-}
-
 export function seekViaWasm(
   content: string,
   path: readonly PropertyKey[],

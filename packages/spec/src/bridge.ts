@@ -310,7 +310,7 @@ export class PostcardReader {
  * Direct binary `postcard` codec for Rust `ConfigValue` values.
  * Serializes plain JS values, `{ __jsExpr }`, `{ __rawValue }`, and opaque
  * non-JSON JS values directly to/from `PostcardWriter`/`PostcardReader`
- * without allocating intermediate `ConfigValueCodec` wrapper objects.
+ * without allocating intermediate wrapper objects.
  */
 export class PostcardConfigCodec {
   private opaqueToId = new Map<unknown, number>()
@@ -432,74 +432,6 @@ export class PostcardConfigCodec {
     }
   }
 }
-
-/**
- * Legacy per-call bidirectional marshaler between JS values and Rust's `ConfigValue`
- * `serde-wasm-bindgen` representation. Retained for compatibility; hot paths use
- * `PostcardConfigCodec` over binary `Uint8Array` payloads.
- */
-export class ConfigValueCodec {
-  private opaqueToId = new Map<unknown, number>()
-  private idToOpaque = new Map<number, unknown>()
-  private nextOpaqueId = 1
-
-  encode(value: unknown): unknown {
-    if (value === null || value === undefined) return 'Null'
-    if (typeof value === 'boolean') return { Bool: value }
-    if (typeof value === 'number') {
-      if (Number.isInteger(value) && Number.isSafeInteger(value)) {
-        return { Int: value }
-      }
-      return { Float: value }
-    }
-    if (typeof value === 'string') return { String: value }
-    if (isJsExpr(value)) return { JsExpr: value.__jsExpr }
-    if (isRawValue(value)) return { RawValue: this.encode(value.__rawValue) }
-    if (Array.isArray(value)) {
-      return { Array: value.map((item) => this.encode(item)) }
-    }
-    if (isPlainObject(value)) {
-      const entries: [string, unknown][] = []
-      for (const [k, v] of Object.entries(value)) {
-        if (v !== undefined) entries.push([k, this.encode(v)])
-      }
-      return { Object: entries }
-    }
-    let id = this.opaqueToId.get(value)
-    if (id === undefined) {
-      id = this.nextOpaqueId++
-      this.opaqueToId.set(value, id)
-      this.idToOpaque.set(id, value)
-    }
-    return { Opaque: id }
-  }
-
-  decode(wire: any): any {
-    if (wire === 'Null' || wire === null || wire === undefined) return null
-    if (typeof wire !== 'object') return wire
-    if ('Bool' in wire) return wire.Bool
-    if ('Int' in wire) return Number(wire.Int)
-    if ('Float' in wire) return wire.Float
-    if ('String' in wire) return wire.String
-    if ('JsExpr' in wire) return { __jsExpr: wire.JsExpr }
-    if ('RawValue' in wire) return { __rawValue: this.decode(wire.RawValue) }
-    if ('Opaque' in wire) return this.idToOpaque.get(Number(wire.Opaque))
-    if ('Array' in wire) return (wire.Array as any[]).map((item) => this.decode(item))
-    if ('Object' in wire) {
-      const obj: Record<string, any> = {}
-      for (const [k, v] of wire.Object as [string, any][]) {
-        obj[k] = this.decode(v)
-      }
-      return obj
-    }
-    return wire
-  }
-}
-
-export type WasmGroupAction =
-  | { Create: { id: string; config: unknown } }
-  | { Update: { id: string; config: unknown } }
-  | { Remove: { id: string } }
 
 export interface GroupDiffAction {
   type: 'create' | 'update' | 'remove'
