@@ -21,6 +21,7 @@ harness = false
 
 [dependencies]
 cordis-cli = { path = "../cordis-cli" }
+cordis-config-core = { path = "../cordis-config-core" }
 cordis-logger = { path = "../cordis-logger" }
 futures-util = { workspace = true }
 postcard = { workspace = true }

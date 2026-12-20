@@ -13,6 +13,7 @@
 
 pub mod cli;
 pub mod config;
+pub mod diagnostics;
 pub mod ipc;
 pub mod policy;
 
@@ -23,11 +24,21 @@ pub mod supervisor;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod worker;
 
-pub use cli::{build_cli, parse_args, parse_input, CliAction, RunOptions, CORDIS_VERSION};
+pub use cli::{
+    build_cli, parse_args, parse_input, render_completions, CheckOptions, CliAction, DoctorOptions,
+    InfoOptions, RunOptions, CORDIS_VERSION,
+};
 pub use config::{
     validate_wasm_plugin_path, DaemonConfig, PluginPolicyError, SignalKind, WorkerConfig,
     DEFAULT_CONFIG_PATH, EXIT_CODE_FATAL, EXIT_CODE_RELOAD,
 };
+pub use diagnostics::{
+    check_yaml_content, collect_info, format_check_report, format_doctor_report, format_info,
+    format_log_level, run_check, run_doctor, CheckDiagnostic, CheckDiagnosticKind, CheckReport,
+    CheckStatus, DoctorCheck, DoctorReport, InfoReport, WASM_MAGIC_HEADER, WASM_POLICY_STATUS,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use diagnostics::{run_check_file, run_doctor_with_env};
 pub use ipc::{
     decode_frame, encode_frame, ConfigBootstrap, ExitPayload, HeartbeatPayload, IpcError,
     IpcMessage, SharedState, StartPayload, DEFAULT_MAX_FRAME_SIZE, FRAME_HEADER_LEN,
