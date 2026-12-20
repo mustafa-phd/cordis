@@ -1,0 +1,385 @@
+use std::collections::BTreeMap;
+
+use cordis_cli::CliError;
+use cordis_cli_cordis::{
+    decode_frame, encode_frame, parse_args, validate_wasm_plugin_path, CliAction, ConfigBootstrap,
+    DaemonConfig, ExitDecision, ExitPayload, HeartbeatPayload, IpcError, IpcMessage, SharedState,
+    SignalKind, StartPayload, SupervisorPolicy, WorkerConfig, WorkerExitStatus, CORDIS_VERSION,
+    DEFAULT_MAX_FRAME_SIZE, EXIT_CODE_FATAL, EXIT_CODE_RELOAD, FRAME_HEADER_LEN,
+};
+use cordis_logger::LoggerLevel;
+
+fn args(slice: &[&str]) -> Vec<String> {
+    slice.iter().map(|s| (*s).to_string()).collect()
+}
+
+#[test]
+fn cli_parses_version_and_help() {
+    let v_long = parse_args(&args(&["--version"]), WorkerConfig::default(), false).unwrap();
+    assert_eq!(
+        v_long,
+        CliAction::Output(format!("cordis {CORDIS_VERSION}"))
+    );
+
+    let v_short = parse_args(&args(&["-v"]), WorkerConfig::default(), false).unwrap();
+    assert_eq!(
+        v_short,
+        CliAction::Output(format!("cordis {CORDIS_VERSION}"))
+    );
+
+    let help = parse_args(&args(&["help"]), WorkerConfig::default(), false).unwrap();
+    match help {
+        CliAction::Output(text) => {
+            assert!(text.contains("run"));
+            assert!(text.contains("help"));
+        }
+        other => panic!("expected help output, got {other:?}"),
+    }
+
+    let root_help = parse_args(&args(&["--help"]), WorkerConfig::default(), false).unwrap();
+    match root_help {
+        CliAction::Output(text) => {
+            assert!(text.contains("--version"));
+            assert!(text.contains("run"));
+        }
+        other => panic!("expected --help output, got {other:?}"),
+    }
+}
+
+#[test]
+fn cli_parses_run_flags_and_rejects_node_specific_flags() {
+    // Default `run`
+    let default_run = parse_args(&args(&["run"]), WorkerConfig::default(), false).unwrap();
+    match default_run {
+        CliAction::Run(run) => {
+            assert_eq!(run.config.path, "./cordis.yml");
+            assert!(!run.config.daemon.enabled);
+            assert!(!run.config.watch);
+            assert!(!run.in_process);
+        }
+        other => panic!("expected Run, got {other:?}"),
+    }
+
+    // `run app.yml -d -w --log-level debug`
+    let full_run = parse_args(
+        &args(&["run", "app.yml", "-d", "-w", "--log-level", "debug"]),
+        WorkerConfig::default(),
+        false,
+    )
+    .unwrap();
+    match full_run {
+        CliAction::Run(run) => {
+            assert_eq!(run.config.path, "app.yml");
+            assert!(run.config.daemon.enabled);
+            assert!(run.config.watch);
+            assert!(!run.in_process);
+            assert_eq!(run.config.log_level, Some(LoggerLevel::Debug.as_u8()));
+        }
+        other => panic!("expected Run, got {other:?}"),
+    }
+
+    // `--in-process` disables daemon supervision even when `-d` is passed
+    let in_proc = parse_args(
+        &args(&["run", "--daemon", "--in-process", "--log-level", "warn"]),
+        WorkerConfig::default(),
+        false,
+    )
+    .unwrap();
+    match in_proc {
+        CliAction::Run(run) => {
+            assert!(run.in_process);
+            assert!(!run.config.daemon.enabled);
+            assert_eq!(run.config.log_level, Some(LoggerLevel::Warn.as_u8()));
+        }
+        other => panic!("expected Run, got {other:?}"),
+    }
+
+    // Invalid log level is rejected
+    let invalid_level = parse_args(
+        &args(&["run", "--log-level", "verbose"]),
+        WorkerConfig::default(),
+        false,
+    );
+    assert!(matches!(invalid_level, Err(CliError::Syntax(_))));
+
+    // Node.js flags `--inspect` and `--expose-internals` must NOT be accepted
+    assert!(matches!(
+        parse_args(&args(&["run", "--inspect"]), WorkerConfig::default(), false),
+        Err(CliError::Syntax(_))
+    ));
+    assert!(matches!(
+        parse_args(
+            &args(&["run", "--expose-internals"]),
+            WorkerConfig::default(),
+            false
+        ),
+        Err(CliError::Syntax(_))
+    ));
+}
+
+#[test]
+fn wasm_only_plugin_policy_rejects_native_addons() {
+    assert!(validate_wasm_plugin_path("./plugins/echo.wasm").is_ok());
+    assert!(validate_wasm_plugin_path("/opt/cordis/mod.WASM").is_ok());
+
+    for forbidden in [
+        "addon.node",
+        "libplugin.so",
+        "libplugin.dylib",
+        "plugin.dll",
+        "script.js",
+        "",
+    ] {
+        assert!(
+            validate_wasm_plugin_path(forbidden).is_err(),
+            "expected {forbidden:?} to be rejected"
+        );
+    }
+
+    let mut cfg = WorkerConfig::default();
+    cfg.wasm_plugins.push("native.so".to_string());
+    let res = parse_args(&args(&["run"]), cfg, false);
+    assert!(matches!(res, Err(CliError::Runtime(_))));
+}
+
+#[test]
+fn postcard_ipc_roundtrips_all_message_types_and_enforces_frame_limits() {
+    let mut entries = BTreeMap::new();
+    entries.insert("counter".to_string(), vec![1, 2, 3, 4]);
+    let shared = SharedState {
+        start_time_ms: 1_700_000_000_000,
+        entries,
+    };
+
+    let messages = vec![
+        IpcMessage::ConfigBootstrap(ConfigBootstrap {
+            config: WorkerConfig {
+                base_url: Some("file:///srv/cordis/".to_string()),
+                path: "./custom.yml".to_string(),
+                daemon: DaemonConfig {
+                    enabled: true,
+                    heartbeat_interval_ms: Some(250),
+                    heartbeat_timeout_ms: Some(1_000),
+                    ..DaemonConfig::default()
+                },
+                watch: true,
+                log_level: Some(LoggerLevel::Debug.as_u8()),
+                wasm_plugins: vec!["plugin.wasm".to_string()],
+            },
+            shared: shared.clone(),
+        }),
+        IpcMessage::Start(StartPayload {
+            daemon: DaemonConfig {
+                enabled: true,
+                ..DaemonConfig::default()
+            },
+        }),
+        IpcMessage::Shared(shared),
+        IpcMessage::Heartbeat(HeartbeatPayload {
+            timestamp_ms: 1_700_000_000_500,
+        }),
+        IpcMessage::Exit(ExitPayload {
+            signal: Some(SignalKind::SigTerm),
+            reason: Some("graceful shutdown".to_string()),
+        }),
+    ];
+
+    for msg in &messages {
+        let frame = encode_frame(msg, DEFAULT_MAX_FRAME_SIZE).unwrap();
+        let (decoded, consumed) = decode_frame(&frame, DEFAULT_MAX_FRAME_SIZE).unwrap();
+        assert_eq!(consumed, frame.len());
+        assert_eq!(&decoded, msg);
+    }
+
+    // Zero-length frame is rejected.
+    let zero_header = 0u32.to_be_bytes();
+    assert!(matches!(
+        decode_frame(&zero_header, DEFAULT_MAX_FRAME_SIZE),
+        Err(IpcError::EmptyFrame)
+    ));
+
+    // Malformed giant length prefix is rejected BEFORE any payload allocation.
+    let huge_header = u32::MAX.to_be_bytes();
+    assert!(matches!(
+        decode_frame(&huge_header, 1024),
+        Err(IpcError::FrameTooLarge { max: 1024, .. })
+    ));
+
+    // Encode rejects payload exceeding max_frame_size.
+    let big_msg = IpcMessage::Exit(ExitPayload {
+        signal: None,
+        reason: Some("x".repeat(512)),
+    });
+    assert!(matches!(
+        encode_frame(&big_msg, 64),
+        Err(IpcError::FrameTooLarge { max: 64, .. })
+    ));
+
+    // Truncated header & truncated payload.
+    assert!(matches!(
+        decode_frame(&[0, 1], DEFAULT_MAX_FRAME_SIZE),
+        Err(IpcError::TruncatedFrame {
+            expected: FRAME_HEADER_LEN,
+            actual: 2
+        })
+    ));
+    let mut partial = encode_frame(&messages[3], DEFAULT_MAX_FRAME_SIZE).unwrap();
+    partial.pop();
+    assert!(matches!(
+        decode_frame(&partial, DEFAULT_MAX_FRAME_SIZE),
+        Err(IpcError::TruncatedFrame { .. })
+    ));
+}
+
+#[test]
+fn supervisor_policy_enforces_exit_codes_stability_and_exponential_backoff() {
+    let daemon = DaemonConfig {
+        enabled: true,
+        auto_restart: true,
+        restart_delay_ms: 100,
+        max_restart_delay_ms: 350,
+        backoff_multiplier: 2.0,
+        max_restarts: 3,
+        crash_window_ms: 10_000,
+        stability_threshold_ms: 5_000,
+        ..DaemonConfig::default()
+    };
+    let mut policy = SupervisorPolicy::new(daemon);
+
+    // Worker exiting before Start never restarts.
+    let pre_start = policy.evaluate_exit(
+        WorkerExitStatus {
+            code: Some(1),
+            signal: None,
+            started: false,
+            uptime_ms: None,
+            exiting: false,
+            heartbeat_timed_out: false,
+        },
+        1_000,
+    );
+    assert!(matches!(pre_start, ExitDecision::Stop { exit_code: 1, .. }));
+
+    // Exit code 51 reloads immediately without incrementing crash count.
+    let reload = policy.evaluate_exit(
+        WorkerExitStatus {
+            code: Some(EXIT_CODE_RELOAD),
+            signal: None,
+            started: true,
+            uptime_ms: Some(200),
+            exiting: false,
+            heartbeat_timed_out: false,
+        },
+        2_000,
+    );
+    assert_eq!(reload, ExitDecision::RestartImmediate);
+    assert_eq!(policy.crash_count(), 0);
+
+    // Exit code 52 stops cleanly with exit code 52.
+    let fatal = policy.evaluate_exit(
+        WorkerExitStatus {
+            code: Some(EXIT_CODE_FATAL),
+            signal: None,
+            started: true,
+            uptime_ms: Some(200),
+            exiting: false,
+            heartbeat_timed_out: false,
+        },
+        3_000,
+    );
+    assert!(matches!(
+        fatal,
+        ExitDecision::Stop {
+            exit_code: EXIT_CODE_FATAL,
+            ..
+        }
+    ));
+
+    // Exponential backoff: 100ms -> 200ms -> 350ms (capped) -> Stop on 4th crash (> max_restarts=3).
+    let crash = WorkerExitStatus {
+        code: Some(1),
+        signal: None,
+        started: true,
+        uptime_ms: Some(100),
+        exiting: false,
+        heartbeat_timed_out: false,
+    };
+    assert_eq!(
+        policy.evaluate_exit(crash, 4_000),
+        ExitDecision::RestartAfter { delay_ms: 100 }
+    );
+    assert_eq!(
+        policy.evaluate_exit(crash, 4_500),
+        ExitDecision::RestartAfter { delay_ms: 200 }
+    );
+    assert_eq!(
+        policy.evaluate_exit(crash, 5_000),
+        ExitDecision::RestartAfter { delay_ms: 350 }
+    );
+    assert!(matches!(
+        policy.evaluate_exit(crash, 5_500),
+        ExitDecision::Stop { exit_code: 1, .. }
+    ));
+
+    // Stability threshold resets crash count when uptime >= stability_threshold_ms.
+    let stable_crash = WorkerExitStatus {
+        code: Some(1),
+        signal: None,
+        started: true,
+        uptime_ms: Some(5_000),
+        exiting: false,
+        heartbeat_timed_out: false,
+    };
+    assert_eq!(
+        policy.evaluate_exit(stable_crash, 12_000),
+        ExitDecision::RestartAfter { delay_ms: 100 }
+    );
+    assert_eq!(policy.crash_count(), 1);
+
+    // Heartbeat timeout SIGKILL restarts when auto_restart is enabled.
+    let hb_kill = WorkerExitStatus {
+        code: None,
+        signal: Some(SignalKind::SigKill),
+        started: true,
+        uptime_ms: Some(5_000),
+        exiting: false,
+        heartbeat_timed_out: true,
+    };
+    assert_eq!(
+        policy.evaluate_exit(hb_kill, 18_000),
+        ExitDecision::RestartAfter { delay_ms: 100 }
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn async_ipc_stream_reads_and_rejects_oversized_frames() {
+    use cordis_cli_cordis::ipc::async_io::{into_message_stream, write_frame};
+    use futures_util::StreamExt;
+    use tokio::io::AsyncWriteExt;
+
+    let (mut client, server) = tokio::io::duplex(4096);
+    let m1 = IpcMessage::Heartbeat(HeartbeatPayload { timestamp_ms: 111 });
+    let m2 = IpcMessage::Exit(ExitPayload {
+        signal: Some(SignalKind::SigInt),
+        reason: None,
+    });
+
+    write_frame(&mut client, &m1, 1024).await.unwrap();
+    write_frame(&mut client, &m2, 1024).await.unwrap();
+    // Write an oversized 2048-byte length prefix without payload.
+    client.write_all(&2048u32.to_be_bytes()).await.unwrap();
+    drop(client);
+
+    let mut stream = Box::pin(into_message_stream(server, 1024));
+    assert_eq!(stream.next().await.unwrap().unwrap(), m1);
+    assert_eq!(stream.next().await.unwrap().unwrap(), m2);
+    let err = stream.next().await.unwrap().unwrap_err();
+    assert!(matches!(
+        err,
+        IpcError::FrameTooLarge {
+            len: 2048,
+            max: 1024
+        }
+    ));
+}
