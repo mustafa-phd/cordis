@@ -10,7 +10,10 @@ use crate::patch::{
     apply_patches, route_journal, PatchIndex, PatchOptions, PatchResult, RouteResult,
 };
 use crate::value::{ConfigValue, DiagnosticWarning, PathSegment};
-use crate::yaml::{dump_yaml, parse_yaml, seek, seek_expr, ParsedDocument, Utf16Range};
+use crate::yaml::{
+    dump_yaml, parse_yaml, parse_yaml_with_offsets, seek, seek_expr_indexed,
+    seek_expr_with_offsets, seek_indexed, AnchorIndex, OffsetIndex, ParsedDocument, Utf16Range,
+};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DiffGroupRequest {
@@ -167,8 +170,15 @@ pub fn seek_bytes(bytes: &[u8]) -> Result<Vec<u8>, postcard::Error> {
 
 pub fn seek_expr_bytes(bytes: &[u8]) -> Result<Vec<u8>, postcard::Error> {
     let req: SeekExprRequest = postcard::from_bytes(bytes)?;
-    let doc = parse_yaml(&req.content);
-    let pos: Option<usize> = seek_expr(&req.content, &doc, &req.path, &req.expr, req.offset);
+    let (doc, offsets) = parse_yaml_with_offsets(&req.content);
+    let pos: Option<usize> = seek_expr_with_offsets(
+        &req.content,
+        &doc,
+        &req.path,
+        &req.expr,
+        req.offset,
+        &offsets,
+    );
     postcard::to_allocvec(&pos)
 }
 
@@ -184,24 +194,39 @@ pub fn interpolate_env_bytes(bytes: &[u8]) -> Result<Vec<u8>, postcard::Error> {
 pub struct ParsedYamlDocument {
     content: String,
     doc: ParsedDocument,
+    offsets: OffsetIndex,
+    anchors: AnchorIndex,
 }
 
 impl ParsedYamlDocument {
     pub fn new(content: String) -> Self {
-        let doc = parse_yaml(&content);
-        Self { content, doc }
+        let (doc, offsets) = parse_yaml_with_offsets(&content);
+        let anchors = AnchorIndex::from_doc(&doc);
+        Self {
+            content,
+            doc,
+            offsets,
+            anchors,
+        }
     }
 
     pub fn seek_bytes(&self, bytes: &[u8]) -> Result<Vec<u8>, postcard::Error> {
         let path: Vec<PathSegment> = postcard::from_bytes(bytes)?;
-        let range: Option<Utf16Range> = seek(&self.doc, &path);
+        let range: Option<Utf16Range> = seek_indexed(&self.doc, &path, &self.anchors);
         postcard::to_allocvec(&range)
     }
 
     pub fn seek_expr_bytes(&self, bytes: &[u8]) -> Result<Vec<u8>, postcard::Error> {
         let req: HandleSeekExprRequest = postcard::from_bytes(bytes)?;
-        let pos: Option<usize> =
-            seek_expr(&self.content, &self.doc, &req.path, &req.expr, req.offset);
+        let pos: Option<usize> = seek_expr_indexed(
+            &self.content,
+            &self.doc,
+            &req.path,
+            &req.expr,
+            req.offset,
+            &self.anchors,
+            &self.offsets,
+        );
         postcard::to_allocvec(&pos)
     }
 
@@ -209,7 +234,17 @@ impl ParsedYamlDocument {
         let requests: Vec<HandleSeekExprRequest> = postcard::from_bytes(bytes)?;
         let results: Vec<Option<usize>> = requests
             .iter()
-            .map(|req| seek_expr(&self.content, &self.doc, &req.path, &req.expr, req.offset))
+            .map(|req| {
+                seek_expr_indexed(
+                    &self.content,
+                    &self.doc,
+                    &req.path,
+                    &req.expr,
+                    req.offset,
+                    &self.anchors,
+                    &self.offsets,
+                )
+            })
             .collect();
         postcard::to_allocvec(&results)
     }
