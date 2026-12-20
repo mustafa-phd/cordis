@@ -1,12 +1,14 @@
 //! Typed `serde` models and binary `postcard` wire endpoints for `cordis-package-manager`.
 
+use std::cmp::Ordering;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Number, Value};
 
 use crate::manifest::{apply_changes, normalize_changes, stringify_manifest, ManifestError};
 use crate::pnpm_path::{parse_dep_path, ParsedDepPath};
-use crate::state::{diff_state, split_name, PackageState, RawPackageChange, RawStateDiff};
-use crate::yarn_classic::parse_lock_versions;
+use crate::state::{name_of_str, split_name, PackageState, RawPackageChange, RawStateDiff};
+use crate::yarn_classic::parse_lock_versions_pairs;
 
 /// Positional wire representation of [`ParsedDepPath`] compatible with binary `postcard`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -194,11 +196,26 @@ pub struct StringifyManifestRequest {
     pub original: String,
 }
 
-/// Request payload for deterministic install-state diffing.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct DiffStateRequest {
-    pub before: Vec<(String, PackageState)>,
-    pub after: Vec<(String, PackageState)>,
+/// Wire-level error distinguishing binary `postcard` codec errors from domain validation errors.
+#[derive(Debug)]
+pub enum WireError {
+    Postcard(postcard::Error),
+    Domain(String),
+}
+
+impl From<postcard::Error> for WireError {
+    fn from(err: postcard::Error) -> Self {
+        Self::Postcard(err)
+    }
+}
+
+impl std::fmt::Display for WireError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Postcard(err) => err.fmt(f),
+            Self::Domain(msg) => f.write_str(msg),
+        }
+    }
 }
 
 /// Apply dependency changes on a typed [`ManifestValue`].
@@ -221,65 +238,187 @@ pub fn stringify_manifest_typed(
 }
 
 /// Binary `postcard` endpoint for `normalize_changes`.
-pub fn normalize_changes_bytes(bytes: &[u8]) -> Result<Vec<u8>, String> {
-    let entries: Vec<(String, Option<String>)> =
-        postcard::from_bytes(bytes).map_err(|err| err.to_string())?;
-    let normalized = normalize_changes(entries)?;
-    postcard::to_allocvec(&normalized).map_err(|err| err.to_string())
+pub fn normalize_changes_bytes(bytes: &[u8]) -> Result<Vec<u8>, WireError> {
+    let entries: Vec<(String, Option<String>)> = postcard::from_bytes(bytes)?;
+    let normalized = normalize_changes(entries).map_err(WireError::Domain)?;
+    Ok(postcard::to_allocvec(&normalized)?)
 }
 
 /// Binary `postcard` endpoint for `apply_changes`.
-pub fn apply_changes_bytes(bytes: &[u8]) -> Result<Vec<u8>, String> {
-    let req: ApplyChangesRequest = postcard::from_bytes(bytes).map_err(|err| err.to_string())?;
+pub fn apply_changes_bytes(bytes: &[u8]) -> Result<Vec<u8>, postcard::Error> {
+    let req: ApplyChangesRequest = postcard::from_bytes(bytes)?;
     let updated = apply_changes_typed(req.manifest, &req.changes);
-    postcard::to_allocvec(&updated).map_err(|err| err.to_string())
+    postcard::to_allocvec(&updated)
 }
 
 /// Binary `postcard` endpoint for `stringify_manifest`.
-pub fn stringify_manifest_bytes(bytes: &[u8]) -> Result<Vec<u8>, String> {
-    let req: StringifyManifestRequest =
-        postcard::from_bytes(bytes).map_err(|err| err.to_string())?;
-    let text =
-        stringify_manifest_typed(req.manifest, &req.original).map_err(|err| err.to_string())?;
-    postcard::to_allocvec(&text).map_err(|err| err.to_string())
+pub fn stringify_manifest_bytes(bytes: &[u8]) -> Result<Vec<u8>, WireError> {
+    let req: StringifyManifestRequest = postcard::from_bytes(bytes)?;
+    let text = stringify_manifest_typed(req.manifest, &req.original)
+        .map_err(|err| WireError::Domain(err.to_string()))?;
+    Ok(postcard::to_allocvec(&text)?)
 }
 
 /// Binary `postcard` endpoint for `parse_dep_path`.
-pub fn parse_dep_path_bytes(bytes: &[u8]) -> Result<Vec<u8>, String> {
-    let dep_path: String = postcard::from_bytes(bytes).map_err(|err| err.to_string())?;
-    let parsed: Option<WireParsedDepPath> = parse_dep_path(&dep_path).map(Into::into);
-    postcard::to_allocvec(&parsed).map_err(|err| err.to_string())
+pub fn parse_dep_path_bytes(bytes: &[u8]) -> Result<Vec<u8>, postcard::Error> {
+    let dep_path: &str = postcard::from_bytes(bytes)?;
+    let parsed: Option<WireParsedDepPath> = parse_dep_path(dep_path).map(Into::into);
+    postcard::to_allocvec(&parsed)
+}
+
+/// Binary `postcard` endpoint for batch `parse_dep_path`.
+pub fn parse_dep_path_batch_bytes(bytes: &[u8]) -> Result<Vec<u8>, postcard::Error> {
+    let dep_paths: Vec<&str> = postcard::from_bytes(bytes)?;
+    let parsed: Vec<Option<WireParsedDepPath>> = dep_paths
+        .into_iter()
+        .map(|dep_path| parse_dep_path(dep_path).map(Into::into))
+        .collect();
+    postcard::to_allocvec(&parsed)
 }
 
 /// Binary `postcard` endpoint for `split_name`.
-pub fn split_name_bytes(bytes: &[u8]) -> Result<Vec<u8>, String> {
-    let spec: String = postcard::from_bytes(bytes).map_err(|err| err.to_string())?;
-    let pair = split_name(&spec);
-    postcard::to_allocvec(&pair).map_err(|err| err.to_string())
+pub fn split_name_bytes(bytes: &[u8]) -> Result<Vec<u8>, postcard::Error> {
+    let spec: &str = postcard::from_bytes(bytes)?;
+    let pair = split_name(spec);
+    postcard::to_allocvec(&pair)
 }
 
-/// Binary `postcard` endpoint for `diff_state`.
-pub fn diff_state_bytes(bytes: &[u8]) -> Result<Vec<u8>, String> {
-    let req: WireDiffStateRequest = postcard::from_bytes(bytes).map_err(|err| err.to_string())?;
-    let before = req
-        .before
-        .into_iter()
-        .map(|(k, v)| (k, PackageState::from(v)))
-        .collect();
-    let after = req
-        .after
-        .into_iter()
-        .map(|(k, v)| (k, PackageState::from(v)))
-        .collect();
-    let diff: WireStateDiff = diff_state(before, after).into();
-    postcard::to_allocvec(&diff).map_err(|err| err.to_string())
+#[derive(Serialize, Deserialize)]
+struct WirePackageStateRef<'a> {
+    name: &'a str,
+    version: Option<&'a str>,
+    resolution: &'a str,
+    local: bool,
+    realpath: &'a str,
+}
+
+#[derive(Serialize)]
+struct WirePackageChangeRef<'a> {
+    location: &'a str,
+    name: &'a str,
+    before: Option<WirePackageStateRef<'a>>,
+    after: Option<WirePackageStateRef<'a>>,
+}
+
+#[derive(Serialize)]
+struct WireStateDiffRef<'a> {
+    added: Vec<WirePackageChangeRef<'a>>,
+    removed: Vec<WirePackageChangeRef<'a>>,
+    updated: Vec<WirePackageChangeRef<'a>>,
+}
+
+#[derive(Deserialize)]
+struct WireDiffStateRequestRef<'a> {
+    #[serde(borrow)]
+    before: Vec<(&'a str, WirePackageStateRef<'a>)>,
+    #[serde(borrow)]
+    after: Vec<(&'a str, WirePackageStateRef<'a>)>,
+}
+
+fn sort_borrowed_entries<'a>(
+    mut entries: Vec<(&'a str, WirePackageStateRef<'a>)>,
+) -> Vec<(&'a str, WirePackageStateRef<'a>)> {
+    entries.sort_by(|a, b| a.0.cmp(b.0));
+    if entries.len() > 1 {
+        let mut write = 0;
+        for read in 1..entries.len() {
+            if entries[read].0 == entries[write].0 {
+                entries.swap(write, read);
+            } else {
+                write += 1;
+                if write != read {
+                    entries.swap(write, read);
+                }
+            }
+        }
+        entries.truncate(write + 1);
+    }
+    entries
+}
+
+/// Binary `postcard` endpoint for `diff_state` using zero-copy borrowed strings.
+pub fn diff_state_bytes(bytes: &[u8]) -> Result<Vec<u8>, postcard::Error> {
+    let req: WireDiffStateRequestRef<'_> = postcard::from_bytes(bytes)?;
+    let mut before_iter = sort_borrowed_entries(req.before).into_iter().peekable();
+    let mut after_iter = sort_borrowed_entries(req.after).into_iter().peekable();
+
+    let mut diff = WireStateDiffRef {
+        added: Vec::new(),
+        removed: Vec::new(),
+        updated: Vec::new(),
+    };
+
+    loop {
+        match (before_iter.peek(), after_iter.peek()) {
+            (Some(&(bk, _)), Some(&(ak, _))) => match bk.cmp(ak) {
+                Ordering::Less => {
+                    let (location, before_pkg) = before_iter.next().unwrap();
+                    diff.removed.push(WirePackageChangeRef {
+                        location,
+                        name: name_of_str(location),
+                        before: Some(before_pkg),
+                        after: None,
+                    });
+                }
+                Ordering::Greater => {
+                    let (location, after_pkg) = after_iter.next().unwrap();
+                    diff.added.push(WirePackageChangeRef {
+                        location,
+                        name: name_of_str(location),
+                        before: None,
+                        after: Some(after_pkg),
+                    });
+                }
+                Ordering::Equal => {
+                    let (location, before_pkg) = before_iter.next().unwrap();
+                    let (_, after_pkg) = after_iter.next().unwrap();
+                    if after_pkg.local
+                        || before_pkg.resolution != after_pkg.resolution
+                        || before_pkg.realpath != after_pkg.realpath
+                    {
+                        diff.updated.push(WirePackageChangeRef {
+                            location,
+                            name: name_of_str(location),
+                            before: Some(before_pkg),
+                            after: Some(after_pkg),
+                        });
+                    }
+                }
+            },
+            (Some(_), None) => {
+                for (location, before_pkg) in before_iter {
+                    diff.removed.push(WirePackageChangeRef {
+                        location,
+                        name: name_of_str(location),
+                        before: Some(before_pkg),
+                        after: None,
+                    });
+                }
+                break;
+            }
+            (None, Some(_)) => {
+                for (location, after_pkg) in after_iter {
+                    diff.added.push(WirePackageChangeRef {
+                        location,
+                        name: name_of_str(location),
+                        before: None,
+                        after: Some(after_pkg),
+                    });
+                }
+                break;
+            }
+            (None, None) => break,
+        }
+    }
+
+    postcard::to_allocvec(&diff)
 }
 
 /// Binary `postcard` endpoint for `parse_lock_versions`.
-pub fn parse_lock_versions_bytes(bytes: &[u8]) -> Result<Vec<u8>, String> {
-    let text: String = postcard::from_bytes(bytes).map_err(|err| err.to_string())?;
-    let versions: Vec<(String, String)> = parse_lock_versions(&text).into_iter().collect();
-    postcard::to_allocvec(&versions).map_err(|err| err.to_string())
+pub fn parse_lock_versions_bytes(bytes: &[u8]) -> Result<Vec<u8>, postcard::Error> {
+    let text: &str = postcard::from_bytes(bytes)?;
+    let versions = parse_lock_versions_pairs(text);
+    postcard::to_allocvec(&versions)
 }
 
 #[cfg(test)]
@@ -353,6 +492,40 @@ mod tests {
                 local: false,
             })
         );
+
+        // parse_dep_path_batch_bytes
+        let batch_input = vec![
+            "/@scope/pkg@1.2.3(peer@2.0.0)",
+            "local@file:../local",
+            "invalid",
+        ];
+        let batch_bytes =
+            parse_dep_path_batch_bytes(&postcard::to_allocvec(&batch_input).unwrap()).unwrap();
+        let batch_out: Vec<Option<WireParsedDepPath>> = postcard::from_bytes(&batch_bytes).unwrap();
+        assert_eq!(
+            batch_out,
+            vec![
+                Some(WireParsedDepPath {
+                    name: "@scope/pkg".to_owned(),
+                    version: Some("1.2.3".to_owned()),
+                    local: false,
+                }),
+                Some(WireParsedDepPath {
+                    name: "local".to_owned(),
+                    version: None,
+                    local: true,
+                }),
+                None,
+            ]
+        );
+
+        let empty_batch_input: Vec<&str> = Vec::new();
+        let empty_batch_bytes =
+            parse_dep_path_batch_bytes(&postcard::to_allocvec(&empty_batch_input).unwrap())
+                .unwrap();
+        let empty_batch_out: Vec<Option<WireParsedDepPath>> =
+            postcard::from_bytes(&empty_batch_bytes).unwrap();
+        assert!(empty_batch_out.is_empty());
 
         // split_name_bytes
         let split_bytes =
