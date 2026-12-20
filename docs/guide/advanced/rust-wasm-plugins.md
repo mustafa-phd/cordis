@@ -6,7 +6,12 @@ description: Author WASM-only Rust plugins for Cordis targeting wasm32-unknown-u
 
 Cordis enforces a **WASM-only plugin policy** for native-speed extensions. Native `.node` addons (N-API / `napi-rs`) are disallowed so plugins remain portable, sandboxable, and compatible with both the Node.js host (`wasm-bindgen`) and the native Rust host (`cordis-wasm-host` on Wasmtime).
 
-For a complete runnable starter project, see [`examples/wasm-plugin`](https://github.com/cordiverse/cordis/tree/main/examples/wasm-plugin).
+For complete runnable starter projects, see:
+
+- [`examples/wasm-plugin`](https://github.com/cordiverse/cordis/tree/main/examples/wasm-plugin) — Node.js `wasm-bindgen` + `serde-wasm-bindgen` / binary `postcard` plugin targeting `wasm32-unknown-unknown`.
+- [`examples/wasmtime-plugin`](https://github.com/cordiverse/cordis/tree/main/examples/wasmtime-plugin) — Native Rust Wasmtime Component Model host (`cordis-wasm-host`) implementing `cordis:plugin@0.1.0` over binary `postcard`.
+
+See also the [Rust Quickstart](../rust-quickstart.md) and [Migrating from TypeScript to Rust](../migration/typescript-to-rust.md).
 
 ## Toolchain Prerequisites
 
