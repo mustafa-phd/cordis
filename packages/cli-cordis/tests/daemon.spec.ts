@@ -909,5 +909,37 @@ describe('cli-cordis daemon supervision', () => {
 
       await cli.dispose()
     })
+
+    it('resolves CORDIS_LOG_LEVEL and LOG_LEVEL when --log-level is omitted, while explicit --log-level wins', async () => {
+      const prevCordis = process.env.CORDIS_LOG_LEVEL
+      const prevLog = process.env.LOG_LEVEL
+      try {
+        const config: Config = {
+          baseUrl: 'file:///tmp/test/',
+          path: './cordis.yml',
+        }
+        const cli = await setupCli(config)
+
+        process.env.LOG_LEVEL = 'warn'
+        delete process.env.CORDIS_LOG_LEVEL
+        mockStart.mockResolvedValue(undefined)
+        await cli.execute('run --in-process')
+        expect((mockStart.mock.calls.at(-1)![0] as Config).logLevel).toBe('warn')
+
+        process.env.CORDIS_LOG_LEVEL = 'debug'
+        await cli.execute('run --in-process')
+        expect((mockStart.mock.calls.at(-1)![0] as Config).logLevel).toBe('debug')
+
+        await cli.execute('run --in-process --log-level error')
+        expect((mockStart.mock.calls.at(-1)![0] as Config).logLevel).toBe('error')
+
+        await cli.dispose()
+      } finally {
+        if (prevCordis === undefined) delete process.env.CORDIS_LOG_LEVEL
+        else process.env.CORDIS_LOG_LEVEL = prevCordis
+        if (prevLog === undefined) delete process.env.LOG_LEVEL
+        else process.env.LOG_LEVEL = prevLog
+      }
+    })
   })
 })

@@ -187,3 +187,118 @@ describe('logger-console browser exporter', () => {
     expect(logSpy).toHaveBeenCalledWith(`${expectedTime}   srv  [I]  [ok] 12345... +15ms`)
   })
 })
+
+describe('logger-console structured logging, redaction, string levels, and bounded depth', () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+    vi.useRealTimers()
+  })
+
+  it('validates string and numeric levels, format, and redact options in ConsoleExporter.Config', () => {
+    const parsed = ConsoleExporter.Config({
+      format: 'json',
+      levels: { default: 'debug', http: 'warn', db: 0 },
+      redact: { paths: ['req.headers.authorization', '*.password'], remove: false },
+      inspectDepth: 3,
+    })
+    expect(parsed.format).toBe('json')
+    expect(parsed.levels).toEqual({ default: 'debug', http: 'warn', db: 0 })
+    expect(parsed.redact).toEqual({
+      paths: ['req.headers.authorization', '*.password'],
+      censor: '[Redacted]',
+      remove: false,
+    })
+    expect(parsed.inspectDepth).toBe(3)
+    expect(() => ConsoleExporter.Config({ levels: { default: 'trace' as any } })).toThrow()
+  })
+
+  it('emits valid single-line NDJSON with merged bindings and redacted fields in json mode', async () => {
+    const now = 1700000000000
+    vi.useFakeTimers({ now })
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {})
+
+    const ctx = new Context()
+    await ctx.use(LoggerService)
+    new ConsoleExporter(ctx, {
+      format: 'json',
+      colors: 2,
+      levels: { default: 'debug' },
+      redact: { paths: ['req.headers.authorization', '*.password'] },
+    })
+
+    const logger = ctx['std:logger']('api')
+      .child({ reqId: '1', auth: { password: 'secret' } })
+      .child({ user: 'a' })
+    logger.info('received %o', {
+      req: { headers: { authorization: 'Bearer xyz', host: 'cordis.dev' } },
+    })
+
+    expect(logSpy).toHaveBeenCalledTimes(1)
+    const line = logSpy.mock.calls[0][0] as string
+    expect(line).not.toContain('\n')
+    expect(line).not.toContain('Bearer xyz')
+    expect(line).not.toContain('secret')
+
+    const record = JSON.parse(line)
+    expect(record).toEqual({
+      ts: now,
+      level: 2,
+      type: 'info',
+      name: 'api',
+      msg: expect.stringContaining('[Redacted]'),
+      bindings: {
+        reqId: '1',
+        user: 'a',
+        auth: { password: '[Redacted]' },
+      },
+    })
+  })
+
+  it('redacts %o arguments and bounds inspection depth in pretty mode', async () => {
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {})
+
+    const ctx = new Context()
+    await ctx.use(LoggerService)
+    new ConsoleExporter(ctx, {
+      colors: 0,
+      showTime: '',
+      inspectDepth: 2,
+      redact: { paths: ['req.headers.authorization'], remove: true },
+    })
+
+    const deep = {
+      req: { headers: { authorization: 'Bearer hidden', accept: 'text/plain' } },
+      nested: { a: { b: { c: { d: 'too-deep' } } } },
+    }
+    ctx['std:logger']('http').info('%o', deep)
+
+    expect(logSpy).toHaveBeenCalledTimes(1)
+    const output = logSpy.mock.calls[0][0] as string
+    expect(output).not.toContain('Bearer hidden')
+    expect(output).not.toContain('authorization')
+    expect(output).not.toContain('too-deep')
+    expect(output).toContain('[Object]')
+  })
+
+  it('encodes redacted binary postcard records in postcard mode', async () => {
+    const ctx = new Context()
+    await ctx.use(LoggerService)
+    const exporter = new ConsoleExporter(ctx, {
+      format: 'postcard',
+      redact: { paths: ['secret'] },
+    })
+    const bytes = exporter.encode({
+      sn: 1,
+      ts: 1700000000000,
+      name: 'ipc',
+      type: 'info',
+      level: 2,
+      args: ['payload', { secret: 'shh' }],
+      bindings: { reqId: '9' },
+    })
+    expect(bytes).toBeInstanceOf(Uint8Array)
+    const decodedText = new TextDecoder().decode(bytes as Uint8Array)
+    expect(decodedText).not.toContain('shh')
+    expect(decodedText).toContain('[Redacted]')
+  })
+})

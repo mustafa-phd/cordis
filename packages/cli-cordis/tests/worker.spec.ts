@@ -1034,6 +1034,37 @@ export function apply(ctx) {
         if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
       }
     }
+
+    // Verify CORDIS_LOG_LEVEL and LOG_LEVEL apply in worker when config.logLevel is omitted
+    for (const [env, expected] of [
+      [{ LOG_LEVEL: 'debug' }, ['error', 'warn', 'info', 'debug']],
+      [{ LOG_LEVEL: 'error', CORDIS_LOG_LEVEL: 'warn' }, ['error', 'warn']],
+    ] as const) {
+      const options: Config = {
+        baseUrl: pathToFileURL(dir + '/').href,
+        path: './cordis.yml',
+        prelude: [{ name: './log-level-plugin.mjs' }],
+      }
+      const childEnv: Record<string, string | undefined> = {
+        ...process.env,
+        CORDIS_LOADER_OPTIONS: JSON.stringify(options),
+      }
+      delete childEnv.CORDIS_LOG_LEVEL
+      delete childEnv.LOG_LEVEL
+      Object.assign(childEnv, env)
+      const child = fork(main, [], {
+        execArgv: ['--import', 'tsx'],
+        env: childEnv,
+        stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+      })
+      try {
+        const code = await new Promise((resolve) => child.on('exit', resolve))
+        expect(code).toBe(0)
+        expect(JSON.parse(readFileSync(outputFile, 'utf8'))).toEqual([...expected])
+      } finally {
+        if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
+      }
+    }
   }, 15000)
 
   it('activates HMR watch mode when config.watch is enabled with --expose-internals', async () => {

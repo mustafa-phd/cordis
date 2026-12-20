@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url'
 import { Component } from 'cordis'
 import type {} from '@cordisjs/cli'
 import type {} from '@cordisjs/fs'
+import { resolveEnvLogLevelName } from '@cordisjs/logger'
 import type { Config, LogLevelName } from './worker/index.ts'
 import kleur from 'kleur'
 
@@ -62,9 +63,8 @@ const CliCordis = Component.define({
       .option('-d, --daemon', 'Run as daemon', { default: config.daemon?.enabled })
       .option('-w, --watch', 'Watch files and enable hot reloading', { default: config.watch })
       .option('--inspect [address]', 'Enable Node.js inspector in the worker')
-      .option('--log-level <level>', 'Set log verbosity level', {
+      .option('--log-level [level]', 'Set log verbosity level', {
         type: LOG_LEVEL_CHOICES,
-        default: config.logLevel ?? 'info',
       })
       .option('--in-process', 'Run directly in the current process without spawning a worker')
       .action(async ({ args, options }) => {
@@ -92,7 +92,10 @@ const CliCordis = Component.define({
           ...config,
           execArgv: execArgv.length ? execArgv : config.execArgv,
           watch: watchEnabled || undefined,
-          logLevel: (options.logLevel as LogLevelName | undefined) ?? config.logLevel,
+          logLevel:
+            (options.logLevel as LogLevelName | undefined) ??
+            config.logLevel ??
+            resolveEnvLogLevelName(),
           daemon: {
             ...config.daemon,
             enabled: daemonEnabled,
