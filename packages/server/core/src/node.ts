@@ -3,24 +3,13 @@ import * as http from 'node:http'
 import { type Duplex, Readable } from 'node:stream'
 import { WebSocketServer, WebSocket as WsWebSocket } from 'ws'
 import { Request, Response } from './body.ts'
+import { getBlockedHeaders, HOP_BY_HOP_HEADERS } from './headers.ts'
 import { listen, ListenOptions } from './listen.ts'
 import type {
   ServerWebSocket,
   ServerWebSocketEventMap,
   WebSocketAcceptOptions,
 } from './websocket.ts'
-
-const upgradeHopByHopHeaders = new Set([
-  'connection',
-  'keep-alive',
-  'proxy-authenticate',
-  'proxy-authorization',
-  'proxy-connection',
-  'te',
-  'trailer',
-  'transfer-encoding',
-  'upgrade',
-])
 
 /**
  * Runtime-neutral WebSocket upgrade boundary.
@@ -249,15 +238,7 @@ async function writeUpgradeResponse(socket: Duplex, response: globalThis.Respons
   )
   const lines = [`HTTP/1.1 ${status}${statusText ? ` ${statusText}` : ''}`]
 
-  const blocked = new Set(upgradeHopByHopHeaders)
-  blocked.add('content-length')
-  for (const field of response.headers.get('connection')?.split(',') ?? []) {
-    const normalized = field
-      .replace(/[\r\n]+/g, '')
-      .trim()
-      .toLowerCase()
-    if (normalized) blocked.add(normalized)
-  }
+  const blocked = getBlockedHeaders(response.headers, ['content-length'])
 
   for (const [rawName, rawValue] of response.headers) {
     const name = rawName.replace(/[\r\n]+/g, '').trim()
@@ -308,7 +289,7 @@ export function createNodeServerTransport(
       const lower = name.toLowerCase()
       if (
         !name ||
-        upgradeHopByHopHeaders.has(lower) ||
+        HOP_BY_HOP_HEADERS.has(lower) ||
         lower === 'sec-websocket-accept' ||
         lower === 'sec-websocket-protocol' ||
         lower === 'sec-websocket-extensions'
