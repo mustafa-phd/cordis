@@ -1080,3 +1080,280 @@ fn console_exporter_swallows_broken_pipe_epipe_gracefully() {
     );
     assert_eq!(bin_exporter.export(&msg), ExportOutcome::Delivered);
 }
+
+#[test]
+fn cached_env_log_level_and_refresh_update_atomic_fast_path() {
+    assert_eq!(LoggerLevel::parse("  ERROR "), Some(LoggerLevel::Error));
+    assert_eq!(LoggerLevel::parse("WaRn"), Some(LoggerLevel::Warn));
+    assert_eq!(LoggerLevel::parse("InFo"), Some(LoggerLevel::Info));
+    assert_eq!(LoggerLevel::parse("debug"), Some(LoggerLevel::Debug));
+    assert_eq!(LoggerLevel::parse("trace"), None);
+
+    let clock_calls = Arc::new(AtomicUsize::new(0));
+    let clock_clone = Arc::clone(&clock_calls);
+    let service = LoggerService::with_clock(Arc::new(move || {
+        clock_clone.fetch_add(1, Ordering::SeqCst);
+        1_700_000_000_000
+    }));
+    let console_id = service.console_exporter_id().unwrap();
+    assert!(service.remove_exporter(console_id));
+
+    let writer = SharedWriter::default();
+    service.register_exporter(Arc::new(ConsoleExporter::with_writer(
+        ExporterConfig::new(),
+        writer.clone(),
+    )));
+
+    // Start from deterministic unset env level (default Info = 2).
+    assert_eq!(service.refresh_env_log_level_from(|_| None), None);
+    let logger = service.logger("env");
+    logger.debug(vec!["filtered-1".into()]);
+    assert_eq!(service.sequence_number(), 0);
+    assert_eq!(clock_calls.load(Ordering::SeqCst), 0);
+    assert!(writer.take_string().is_empty());
+
+    // Refresh to debug via CORDIS_LOG_LEVEL.
+    assert_eq!(
+        service.refresh_env_log_level_from(|k| (k == "CORDIS_LOG_LEVEL").then(|| "DEBUG".into())),
+        Some(LoggerLevel::Debug.as_u8())
+    );
+    logger.debug(vec!["accepted-debug".into()]);
+    assert_eq!(service.sequence_number(), 1);
+    assert_eq!(clock_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(writer.take_string(), "[D] env accepted-debug\n");
+
+    // Refresh to error via LOG_LEVEL fallback.
+    assert_eq!(
+        service.refresh_env_log_level_from(|k| (k == "LOG_LEVEL").then(|| "Error".into())),
+        Some(LoggerLevel::Error.as_u8())
+    );
+    logger.info(vec!["filtered-info".into()]);
+    logger.warn(vec!["filtered-warn".into()]);
+    assert_eq!(service.sequence_number(), 1);
+    assert_eq!(clock_calls.load(Ordering::SeqCst), 1);
+    assert!(writer.take_string().is_empty());
+
+    logger.error(vec!["accepted-error".into()]);
+    assert_eq!(service.sequence_number(), 2);
+    assert_eq!(clock_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(writer.take_string(), "[E] env accepted-error\n");
+
+    // Refresh back to unset (Info default) and verify live refresh_env_log_level compiles/runs.
+    assert_eq!(service.refresh_env_log_level_from(|_| None), None);
+    logger.info(vec!["accepted-info".into()]);
+    assert_eq!(service.sequence_number(), 3);
+    assert_eq!(writer.take_string(), "[I] env accepted-info\n");
+
+    let _ = service.refresh_env_log_level();
+}
+
+#[test]
+fn atomic_fast_path_preserves_broken_config_exporter_and_logger_level_override() {
+    let clock_calls = Arc::new(AtomicUsize::new(0));
+    let clock_clone = Arc::clone(&clock_calls);
+    let service = LoggerService::with_clock(Arc::new(move || {
+        clock_clone.fetch_add(1, Ordering::SeqCst);
+        1_700_000_000_100
+    }));
+    let console_id = service.console_exporter_id().unwrap();
+    assert!(service.remove_exporter(console_id));
+    service.refresh_env_log_level_from(|_| None);
+
+    let writer = SharedWriter::default();
+    service.register_exporter(Arc::new(ConsoleExporter::with_writer(
+        ExporterConfig::new(),
+        writer.clone(),
+    )));
+
+    // Per-logger debug override must bypass the default Info fast path.
+    let verbose = service.logger_with_options("verbose", Some(LoggerLevel::Debug.as_u8()), None);
+    verbose.debug(vec!["override-debug".into()]);
+    assert_eq!(service.sequence_number(), 1);
+    assert_eq!(clock_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(writer.take_string(), "[D] verbose override-debug\n");
+
+    // Default logger debug is skipped on the atomic fast path.
+    let root = service.logger("root");
+    root.debug(vec!["skipped-debug".into()]);
+    assert_eq!(service.sequence_number(), 1);
+    assert_eq!(clock_calls.load(Ordering::SeqCst), 1);
+
+    // Registering a custom BrokenConfigExporter (no shared_config override) marks service dynamic.
+    struct BrokenConfigExporter;
+    impl Exporter for BrokenConfigExporter {
+        fn config(&self) -> Result<ExporterConfig, LogError> {
+            Err(LogError::new("broken dynamic config"))
+        }
+        fn export(&self, _message: &Message) -> ExportOutcome {
+            ExportOutcome::Delivered
+        }
+    }
+    let broken_id = service.register_exporter(Arc::new(BrokenConfigExporter));
+    root.debug(vec!["triggers-broken-config".into()]);
+    root.debug(vec!["deduped-broken-config".into()]);
+    assert_eq!(
+        writer.take_string(),
+        "[E] logger Error: broken dynamic config\n"
+    );
+
+    // Removing BrokenConfigExporter restores the atomic fast path.
+    assert!(service.remove_exporter(broken_id));
+    let sn_before = service.sequence_number();
+    let clock_before = clock_calls.load(Ordering::SeqCst);
+    root.debug(vec!["fast-path-restored".into()]);
+    assert_eq!(service.sequence_number(), sn_before);
+    assert_eq!(clock_calls.load(Ordering::SeqCst), clock_before);
+    assert!(writer.take_string().is_empty());
+}
+
+#[test]
+fn console_exporter_single_pass_redaction_and_pre_redacted_dispatch() {
+    let mut secret_obj = BTreeMap::new();
+    secret_obj.insert("token".to_string(), LogValue::from("super-secret"));
+    secret_obj.insert("public".to_string(), LogValue::from("ok"));
+    let raw_msg = Message {
+        sn: 1,
+        ts: 1_700_000_000_200,
+        name: "auth".to_string(),
+        kind: LoggerType::Info,
+        level: LoggerLevel::Info.as_u8(),
+        args: vec!["payload %o".into(), LogValue::Object(secret_obj.clone())],
+        fiber: None,
+        bindings: BTreeMap::from([("token".to_string(), LogValue::from("binding-secret"))]),
+    };
+
+    // Direct render() and export() apply pre-compiled redaction once.
+    let writer = SharedWriter::default();
+    let mut cfg = ExporterConfig::new().with_format(OutputFormat::Json);
+    cfg.meta.redact = Some(RedactConfig::new(["token"]));
+    let exporter = ConsoleExporter::with_writer(cfg, writer.clone());
+
+    let rendered = exporter.render(&raw_msg);
+    assert!(!rendered.contains("super-secret"));
+    assert!(!rendered.contains("binding-secret"));
+    assert!(rendered.contains("[Redacted]"));
+
+    assert_eq!(exporter.export(&raw_msg), ExportOutcome::Delivered);
+    let exported = writer.take_string();
+    assert!(!exported.contains("super-secret"));
+    assert!(!exported.contains("binding-secret"));
+    assert!(exported.contains("[Redacted]"));
+
+    // export_pre_redacted() skips duplicate redaction when called directly.
+    assert_eq!(
+        exporter.export_pre_redacted(&raw_msg),
+        ExportOutcome::Delivered
+    );
+    let pre_redacted_out = writer.take_string();
+    assert!(pre_redacted_out.contains("super-secret"));
+    assert!(pre_redacted_out.contains("binding-secret"));
+
+    // Dispatch through LoggerService calls export_pre_redacted() after redacting once.
+    struct TrackPreRedactedExporter {
+        export_calls: Arc<AtomicUsize>,
+        pre_redacted_calls: Arc<AtomicUsize>,
+    }
+    impl Exporter for TrackPreRedactedExporter {
+        fn config(&self) -> Result<ExporterConfig, LogError> {
+            Ok(ExporterConfig::new().with_redact(RedactConfig::new(["token"])))
+        }
+        fn export(&self, _message: &Message) -> ExportOutcome {
+            self.export_calls.fetch_add(1, Ordering::SeqCst);
+            ExportOutcome::Delivered
+        }
+        fn export_pre_redacted(&self, message: &Message) -> ExportOutcome {
+            self.pre_redacted_calls.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(
+                message.bindings.get("token"),
+                Some(&LogValue::from("[Redacted]"))
+            );
+            ExportOutcome::Delivered
+        }
+    }
+
+    let service = LoggerService::with_clock(Arc::new(|| 1_700_000_000_200));
+    let console_id = service.console_exporter_id().unwrap();
+    assert!(service.remove_exporter(console_id));
+
+    let dispatch_writer = SharedWriter::default();
+    service.register_exporter(Arc::new(ConsoleExporter::with_writer(
+        ExporterConfig::new().with_redact(RedactConfig::new(["token"])),
+        dispatch_writer.clone(),
+    )));
+    let export_calls = Arc::new(AtomicUsize::new(0));
+    let pre_redacted_calls = Arc::new(AtomicUsize::new(0));
+    service.register_exporter(Arc::new(TrackPreRedactedExporter {
+        export_calls: Arc::clone(&export_calls),
+        pre_redacted_calls: Arc::clone(&pre_redacted_calls),
+    }));
+
+    service
+        .logger("auth")
+        .child([("token", LogValue::from("binding-secret"))])
+        .info(vec!["payload %o".into(), LogValue::Object(secret_obj)]);
+
+    assert_eq!(export_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(pre_redacted_calls.load(Ordering::SeqCst), 1);
+    let dispatched = dispatch_writer.take_string();
+    assert!(!dispatched.contains("super-secret"));
+    assert!(!dispatched.contains("binding-secret"));
+    assert!(dispatched.contains("[Redacted]"));
+}
+
+#[test]
+fn concurrent_multithreaded_dispatch_preserves_sequence_buffer_and_redaction() {
+    let service = LoggerService::with_clock(Arc::new(|| 1_700_000_000_300));
+    let console_id = service.console_exporter_id().unwrap();
+    assert!(service.remove_exporter(console_id));
+    service.refresh_env_log_level_from(|_| None);
+    service.set_buffer_size(2_000);
+    service.set_redact(Some(RedactConfig::new(["secret"])));
+
+    let writer = SharedWriter::default();
+    service.register_exporter(Arc::new(ConsoleExporter::with_writer(
+        ExporterConfig::new().with_redact(RedactConfig::new(["api_key"])),
+        writer.clone(),
+    )));
+
+    let threads = 4;
+    let per_thread = 250;
+    let mut handles = Vec::with_capacity(threads);
+    for t in 0..threads {
+        let svc = service.clone();
+        handles.push(std::thread::spawn(move || {
+            let logger = svc.logger(format!("worker-{t}")).child([
+                ("secret", LogValue::from("s3cr3t")),
+                ("api_key", LogValue::from("k3y")),
+            ]);
+            for i in 0..per_thread {
+                logger.debug(vec!["filtered".into()]);
+                logger.info(vec!["msg %d".into(), (i as i64).into()]);
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().unwrap();
+    }
+
+    let expected_total = (threads * per_thread) as u64;
+    assert_eq!(service.sequence_number(), expected_total);
+
+    let snap = service.buffer_snapshot();
+    assert_eq!(snap.len(), expected_total as usize);
+    let mut sns: Vec<u64> = snap.iter().map(|m| m.sn).collect();
+    sns.sort_unstable();
+    let expected_sns: Vec<u64> = (1..=expected_total).collect();
+    assert_eq!(sns, expected_sns);
+    for msg in &snap {
+        assert_eq!(
+            msg.bindings.get("secret"),
+            Some(&LogValue::from("[Redacted]"))
+        );
+    }
+
+    let out = writer.take_string();
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), expected_total as usize);
+    assert!(!out.contains("s3cr3t"));
+    assert!(!out.contains("k3y"));
+}
