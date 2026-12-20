@@ -56,27 +56,43 @@ impl MemoryTree {
     }
 }
 
-#[derive(Clone)]
 struct FileNode {
     content: Arc<Vec<u8>>,
     mtime_ms: i64,
     version: String,
 }
 
-#[derive(Clone)]
 struct DirNode {
     children: BTreeMap<String, Entry>,
     mtime_ms: i64,
 }
 
-#[derive(Clone)]
 enum Entry {
     File(FileNode),
     Directory(DirNode),
 }
 
+#[derive(Clone, Copy)]
+enum EntryRef<'a> {
+    File(&'a FileNode),
+    Directory(&'a DirNode),
+}
+
 impl Entry {
+    fn as_ref(&self) -> EntryRef<'_> {
+        match self {
+            Self::File(file) => EntryRef::File(file),
+            Self::Directory(dir) => EntryRef::Directory(dir),
+        }
+    }
+
     fn entry_type(&self) -> EntryType {
+        self.as_ref().entry_type()
+    }
+}
+
+impl EntryRef<'_> {
+    fn entry_type(self) -> EntryType {
         match self {
             Self::File(_) => EntryType::File,
             Self::Directory(_) => EntryType::Directory,
@@ -153,14 +169,14 @@ fn slice_bytes(content: &[u8], start: Option<i64>, end: Option<i64>) -> Vec<u8> 
     }
 }
 
-fn match_entry(location: &Location, entry: Option<&Entry>, if_match: &str) -> FsResult<()> {
+fn match_entry(location: &Location, entry: Option<EntryRef<'_>>, if_match: &str) -> FsResult<()> {
     match entry {
-        Some(Entry::File(f)) if f.version == if_match => Ok(()),
+        Some(EntryRef::File(f)) if f.version == if_match => Ok(()),
         other => {
             let found = match other {
                 None => "no entry".to_owned(),
-                Some(Entry::File(f)) => format!("version {:?}", f.version),
-                Some(Entry::Directory(_)) => "a directory".to_owned(),
+                Some(EntryRef::File(f)) => format!("version {:?}", f.version),
+                Some(EntryRef::Directory(_)) => "a directory".to_owned(),
             };
             Err(FsError::new(
                 FsErrorCode::VersionMismatch,
@@ -317,10 +333,10 @@ impl MemoryState {
         &'a mut self,
         location: &Location,
         now: i64,
-    ) -> FsResult<Option<&'a Entry>> {
+    ) -> FsResult<Option<EntryRef<'a>>> {
         let root = self.ensure_root(&location.root, now);
         if location.names.is_empty() {
-            return Ok(None); // caller handles root specially
+            return Ok(Some(EntryRef::Directory(&*root)));
         }
         let mut dir = &*root;
         for name in &location.names[..location.names.len() - 1] {
@@ -343,15 +359,11 @@ impl MemoryState {
             }
         }
         let leaf = &location.names[location.names.len() - 1];
-        Ok(dir.children.get(leaf))
+        Ok(dir.children.get(leaf).map(Entry::as_ref))
     }
 
-    fn find_entry(&mut self, location: &Location, now: i64) -> FsResult<Entry> {
-        if location.names.is_empty() {
-            let root = self.ensure_root(&location.root, now);
-            return Ok(Entry::Directory(root.clone()));
-        }
-        let entry = self.lookup_entry(location, now)?.cloned().ok_or_else(|| {
+    fn find_entry(&mut self, location: &Location, now: i64) -> FsResult<EntryRef<'_>> {
+        let entry = self.lookup_entry(location, now)?.ok_or_else(|| {
             FsError::new(
                 FsErrorCode::NotFound,
                 Some(location.url.clone()),
@@ -376,17 +388,12 @@ impl MemoryState {
         now: i64,
     ) -> FsResult<()> {
         if let Some(expected) = if_match {
-            let entry = if location.names.is_empty() {
-                let root = self.ensure_root(&location.root, now);
-                Some(Entry::Directory(root.clone()))
-            } else {
-                match self.lookup_entry(location, now) {
-                    Ok(opt) => opt.cloned(),
-                    Err(err) if err.code == FsErrorCode::NotFound => None,
-                    Err(err) => return Err(err),
-                }
+            let entry = match self.lookup_entry(location, now) {
+                Ok(opt) => opt,
+                Err(err) if err.code == FsErrorCode::NotFound => None,
+                Err(err) => return Err(err),
             };
-            match_entry(location, entry.as_ref(), expected)?;
+            match_entry(location, entry, expected)?;
         }
         if location.names.is_empty() {
             return Err(FsError::new(
@@ -396,7 +403,7 @@ impl MemoryState {
             ));
         }
         let entry = self.lookup_entry(location, now)?;
-        if matches!(entry, Some(Entry::Directory(_))) {
+        if matches!(entry, Some(EntryRef::Directory(_))) {
             return Err(FsError::new(
                 FsErrorCode::IsADirectory,
                 Some(location.url.clone()),
@@ -456,6 +463,9 @@ impl MemoryState {
         entry: &Entry,
         out: &mut Vec<(Arc<Watcher>, Url)>,
     ) {
+        if self.subscriptions.is_empty() {
+            return;
+        }
         match entry {
             Entry::File(_) => {
                 out.extend(self.collect_notifications(root, names, false));
@@ -646,26 +656,27 @@ impl FsProvider for MemoryFs {
                 ));
             }
             let now = (self.clock)();
-            let entry = {
+            let (content, version) = {
                 let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                state.find_entry(&location, now)?
+                let entry = state.find_entry(&location, now)?;
+                if let Some(ref if_match) = options.if_match {
+                    match_entry(&location, Some(entry), if_match)?;
+                }
+                let EntryRef::File(file) = entry else {
+                    return Err(FsError::new(
+                        FsErrorCode::IsADirectory,
+                        Some(url.clone()),
+                        format!("is a directory: {url}"),
+                    ));
+                };
+                let version = if self.capabilities.conditional.read {
+                    Some(file.version.clone())
+                } else {
+                    None
+                };
+                (Arc::clone(&file.content), version)
             };
-            if let Some(ref if_match) = options.if_match {
-                match_entry(&location, Some(&entry), if_match)?;
-            }
-            let Entry::File(file) = entry else {
-                return Err(FsError::new(
-                    FsErrorCode::IsADirectory,
-                    Some(url.clone()),
-                    format!("is a directory: {url}"),
-                ));
-            };
-            let bytes = slice_bytes(&file.content, options.start, options.end);
-            let version = if self.capabilities.conditional.read {
-                Some(file.version)
-            } else {
-                None
-            };
+            let bytes = slice_bytes(&content, options.start, options.end);
             Ok(ReadResult {
                 stream: bytes_stream(bytes),
                 version,
@@ -753,7 +764,7 @@ impl FsProvider for MemoryFs {
             let notifications = {
                 let now = (self.clock)();
                 let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                let source_entry = state.find_entry(&from, now)?;
+                let source_type = state.find_entry(&from, now)?.entry_type();
                 if from.names.is_empty() {
                     return Err(FsError::new(
                         FsErrorCode::PermissionDenied,
@@ -768,8 +779,12 @@ impl FsProvider for MemoryFs {
                         format!("cannot replace the root {dest}"),
                     ));
                 }
-                let target_existing = state.lookup_entry(&to, now)?.cloned();
-                if to.directory && source_entry.entry_type() != EntryType::Directory {
+                let target_info = state.lookup_entry(&to, now)?.map(|entry| {
+                    let non_empty_dir =
+                        matches!(entry, EntryRef::Directory(d) if !d.children.is_empty());
+                    (entry.entry_type(), non_empty_dir)
+                });
+                if to.directory && source_type != EntryType::Directory {
                     return Err(FsError::new(
                         FsErrorCode::NotADirectory,
                         Some(dest.clone()),
@@ -786,23 +801,23 @@ impl FsProvider for MemoryFs {
                         format!("cannot move {src} into itself"),
                     ));
                 }
-                if let Some(ref target) = target_existing {
-                    match (&source_entry, target) {
-                        (Entry::File(_), Entry::Directory(_)) => {
+                if let Some((target_type, non_empty_dir)) = target_info {
+                    match (source_type, target_type) {
+                        (EntryType::File, EntryType::Directory) => {
                             return Err(FsError::new(
                                 FsErrorCode::IsADirectory,
                                 Some(dest.clone()),
                                 format!("is a directory: {dest}"),
                             ));
                         }
-                        (Entry::Directory(_), Entry::File(_)) => {
+                        (EntryType::Directory, EntryType::File) => {
                             return Err(FsError::new(
                                 FsErrorCode::NotADirectory,
                                 Some(dest.clone()),
                                 format!("not a directory: {dest}"),
                             ));
                         }
-                        (_, Entry::Directory(d)) if !d.children.is_empty() => {
+                        (_, EntryType::Directory) if non_empty_dir => {
                             return Err(FsError::new(
                                 FsErrorCode::DirectoryNotEmpty,
                                 Some(dest.clone()),
@@ -823,15 +838,15 @@ impl FsProvider for MemoryFs {
                     src_parent.mtime_ms = now;
                     entry
                 };
+                let mut notes = Vec::new();
+                state.collect_tree_notifications(&to.root, &to.names, &moved, &mut notes);
                 {
                     let (dst_parent, dst_name) = state
                         .lookup_parent_mut(&to, false, now)?
                         .expect("non-root target");
-                    dst_parent.children.insert(dst_name, moved.clone());
+                    dst_parent.children.insert(dst_name, moved);
                     dst_parent.mtime_ms = now;
                 }
-                let mut notes = Vec::new();
-                state.collect_tree_notifications(&to.root, &to.names, &moved, &mut notes);
                 notes
             };
             for (watcher, changed_url) in notifications {
@@ -854,7 +869,7 @@ impl FsProvider for MemoryFs {
                     format!("cannot remove the root {url}"),
                 ));
             }
-            if let Entry::Directory(ref d) = entry {
+            if let EntryRef::Directory(d) = entry {
                 if !d.children.is_empty() && !recursive {
                     return Err(FsError::new(
                         FsErrorCode::DirectoryNotEmpty,
@@ -875,12 +890,9 @@ impl FsProvider for MemoryFs {
         Box::pin(async move {
             let location = locate(&url)?;
             let now = (self.clock)();
-            let entry = {
-                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                state.find_entry(&location, now)?
-            };
-            match entry {
-                Entry::File(f) => Ok(Stats {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            match state.find_entry(&location, now)? {
+                EntryRef::File(f) => Ok(Stats {
                     entry_type: EntryType::File,
                     size: f.content.len() as u64,
                     mtime_ms: f.mtime_ms,
@@ -888,12 +900,12 @@ impl FsProvider for MemoryFs {
                     ino: None,
                     dev: None,
                     version: if self.capabilities.conditional.stat {
-                        Some(f.version)
+                        Some(f.version.clone())
                     } else {
                         None
                     },
                 }),
-                Entry::Directory(d) => Ok(Stats {
+                EntryRef::Directory(d) => Ok(Stats {
                     entry_type: EntryType::Directory,
                     size: 0,
                     mtime_ms: d.mtime_ms,
@@ -910,27 +922,25 @@ impl FsProvider for MemoryFs {
         Box::pin(async move {
             let location = locate(&url)?;
             let now = (self.clock)();
-            let entry = {
+            let items: Vec<FsResult<DirEntry>> = {
                 let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                state.find_entry(&location, now)?
-            };
-            let Entry::Directory(dir) = entry else {
-                return Err(FsError::new(
-                    FsErrorCode::NotADirectory,
-                    Some(url.clone()),
-                    format!("not a directory: {url}"),
-                ));
-            };
-            let items: Vec<FsResult<DirEntry>> = dir
-                .children
-                .into_iter()
-                .map(|(name, child)| {
-                    Ok(DirEntry {
-                        name,
-                        entry_type: child.entry_type(),
+                let EntryRef::Directory(dir) = state.find_entry(&location, now)? else {
+                    return Err(FsError::new(
+                        FsErrorCode::NotADirectory,
+                        Some(url.clone()),
+                        format!("not a directory: {url}"),
+                    ));
+                };
+                dir.children
+                    .iter()
+                    .map(|(name, child)| {
+                        Ok(DirEntry {
+                            name: name.clone(),
+                            entry_type: child.entry_type(),
+                        })
                     })
-                })
-                .collect();
+                    .collect()
+            };
             Ok(Box::pin(stream::iter(items)) as DirEntryStream)
         })
     }
@@ -1019,16 +1029,18 @@ impl FsProvider for MemoryFs {
             let notifications = {
                 let now = (self.clock)();
                 let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                let entry = state.find_entry(&from, now)?;
-                let Entry::File(src_file) = entry else {
-                    return Err(FsError::new(
-                        FsErrorCode::IsADirectory,
-                        Some(src.clone()),
-                        format!("is a directory: {src}"),
-                    ));
+                let src_content = match state.find_entry(&from, now)? {
+                    EntryRef::File(src_file) => Arc::clone(&src_file.content),
+                    EntryRef::Directory(_) => {
+                        return Err(FsError::new(
+                            FsErrorCode::IsADirectory,
+                            Some(src.clone()),
+                            format!("is a directory: {src}"),
+                        ));
+                    }
                 };
                 state.check_write_target(&to, exclusive, None, now)?;
-                let new_file = state.create_file(Arc::clone(&src_file.content), now);
+                let new_file = state.create_file(src_content, now);
                 let (parent, name) = state
                     .lookup_parent_mut(&to, false, now)?
                     .expect("verified non-root target");
