@@ -34,6 +34,5 @@ cargo clippy --manifest-path examples/wasmtime-plugin/Cargo.toml --all-targets -
 ## Related Guides
 
 - [Rust Quickstart](../../docs/guide/rust-quickstart.md)
-- [Migrating from TypeScript to Rust](../../docs/guide/migration/typescript-to-rust.md)
 - [Rust & WebAssembly Plugins](../../docs/guide/advanced/rust-wasm-plugins.md)
 - WIT contract: [`crates/cordis-wasm-host/wit/cordis-plugin.wit`](../../crates/cordis-wasm-host/wit/cordis-plugin.wit)
