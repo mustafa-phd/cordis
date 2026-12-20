@@ -28,6 +28,11 @@ postcard = { workspace = true }
 serde = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+cordis-core = { path = "../cordis-core" }
+cordis-fs = { path = "../cordis-fs" }
+cordis-fs-local = { path = "../cordis-fs-local" }
+cordis-include = { path = "../cordis-include" }
+cordis-wasm-host = { path = "../cordis-wasm-host", default-features = false }
 tokio = { workspace = true, features = [
   "io-util",
   "macros",
@@ -39,3 +44,7 @@ tokio = { workspace = true, features = [
   "sync",
   "time",
 ] }
+url = "2.5"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+wat = "1"

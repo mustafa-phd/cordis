@@ -140,6 +140,62 @@ fn wasm_only_plugin_policy_rejects_native_addons() {
     cfg.wasm_plugins.push("native.so".to_string());
     let res = parse_args(&args(&["run"]), cfg, false);
     assert!(matches!(res, Err(CliError::Runtime(_))));
+
+    // Repeatable `--wasm <path>` populates `WorkerConfig.wasm_plugins`.
+    let with_wasm = parse_args(
+        &args(&[
+            "run",
+            "./app.yml",
+            "--wasm",
+            "./plugins/a.wasm",
+            "--wasm",
+            "./plugins/b.wasm",
+        ]),
+        WorkerConfig::default(),
+        false,
+    )
+    .unwrap();
+    match with_wasm {
+        CliAction::Run(run) => {
+            assert_eq!(run.config.path, "./app.yml");
+            assert_eq!(
+                run.config.wasm_plugins,
+                vec![
+                    "./plugins/a.wasm".to_string(),
+                    "./plugins/b.wasm".to_string()
+                ]
+            );
+        }
+        other => panic!("expected Run, got {other:?}"),
+    }
+
+    // `--wasm` rejects forbidden native addons immediately at CLI parse time.
+    for forbidden in [
+        "addon.node",
+        "lib.so",
+        "lib.dylib",
+        "mod.dll",
+        "ext.pyd",
+        "mod.sl",
+    ] {
+        let res = parse_args(
+            &args(&["run", "--wasm", forbidden]),
+            WorkerConfig::default(),
+            false,
+        );
+        assert!(
+            matches!(res, Err(CliError::Runtime(_))),
+            "expected --wasm {forbidden} to fail validation"
+        );
+    }
+
+    // Bare `--wasm` without a path value is rejected.
+    let missing_wasm = parse_args(
+        &args(&["run", "--wasm", "--watch"]),
+        WorkerConfig::default(),
+        false,
+    );
+    assert!(matches!(missing_wasm, Err(CliError::Runtime(_))));
 }
 
 #[test]

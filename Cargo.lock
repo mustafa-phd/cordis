@@ -362,11 +362,18 @@ version = "0.1.0"
 dependencies = [
  "cordis-cli",
  "cordis-config-core",
+ "cordis-core",
+ "cordis-fs",
+ "cordis-fs-local",
+ "cordis-include",
  "cordis-logger",
+ "cordis-wasm-host",
  "futures-util",
  "postcard",
  "serde",
  "tokio",
+ "url",
+ "wat",
 ]
 
 [[package]]

@@ -256,6 +256,13 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
             OptionConfig::default(),
         )
         .expect("--in-process option should register");
+    run_cmd
+        .option(
+            "--wasm [...path:string]",
+            "Preload a WebAssembly (.wasm) plugin module (repeatable)",
+            OptionConfig::default(),
+        )
+        .expect("--wasm option should register");
 
     let run_slot = Arc::clone(&pending_action);
     run_cmd.action(move |argv| {
@@ -288,6 +295,25 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
         worker_config.log_level = cli_log_level
             .or(base_config.log_level)
             .or_else(resolve_env_log_level);
+
+        if let Some(wasm_opt) = argv.options.get("wasm") {
+            match wasm_opt {
+                Value::List(items) => {
+                    for item in items {
+                        let Some(path) = item.as_str() else {
+                            return Err("--wasm requires a .wasm plugin path".to_string());
+                        };
+                        worker_config.wasm_plugins.push(path.to_string());
+                    }
+                }
+                Value::String(path) => {
+                    worker_config.wasm_plugins.push(path.clone());
+                }
+                _ => {
+                    return Err("--wasm requires a .wasm plugin path".to_string());
+                }
+            }
+        }
 
         if let Some(url) = argv.args.first().and_then(Value::as_str) {
             if !url.is_empty() {
