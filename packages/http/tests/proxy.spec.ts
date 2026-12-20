@@ -97,6 +97,67 @@ describe('noProxy', () => {
     expect(captured?.proxy).to.deep.equal({ type: 'http', url: 'http://127.0.0.1:7890/' })
     expect('dispatcher' in (captured ?? {})).toBe(false)
   })
+
+  it('reuses compiled noProxy rules safely when the array is mutated in place or frozen', async () => {
+    const rules = ['a.example.com']
+    expect(await isProxied('http://a.example.com/', rules)).toBe(false)
+    expect(await isProxied('http://b.example.com/', rules)).toBe(true)
+
+    // In-place push invalidates the compiled snapshot
+    rules.push('b.example.com')
+    expect(await isProxied('http://b.example.com/', rules)).toBe(false)
+
+    // In-place element replacement invalidates the compiled snapshot
+    rules[0] = 'c.example.com'
+    expect(await isProxied('http://a.example.com/', rules)).toBe(true)
+    expect(await isProxied('http://c.example.com/', rules)).toBe(false)
+
+    // Frozen array hits the fast path accurately
+    const frozen = Object.freeze(['frozen.example.com', 'port.test:8080']) as string[]
+    expect(await isProxied('http://sub.frozen.example.com/', frozen)).toBe(false)
+    expect(await isProxied('http://port.test:8080/', frozen)).toBe(false)
+    expect(await isProxied('http://port.test:9090/', frozen)).toBe(true)
+  })
+
+  it('caches resolved proxy descriptors and invalidates on scheme replacement or disposal', async () => {
+    let callsA = 0
+    let callsB = 0
+    const proxyA: Http.CustomProxyDescriptor = { type: 'cached', tag: 'A' }
+    const proxyB: Http.CustomProxyDescriptor = { type: 'cached', tag: 'B' }
+
+    const disposeA = ctx.std.http.proxy(['cached'], () => {
+      callsA++
+      return proxyA
+    })
+
+    const seen: unknown[] = []
+    ctx.on('http/fetch', async (_url, init) => {
+      seen.push(init.proxy)
+      return new Response()
+    })
+
+    await ctx.std.http('http://example.com/1', { proxyAgent: 'cached://proxy.local:8080' })
+    await ctx.std.http('http://example.com/2', { proxyAgent: 'cached://proxy.local:8080' })
+    expect(callsA).toBe(1)
+    expect(seen).to.deep.equal([proxyA, proxyA])
+
+    // Replacing the scheme handler invalidates the cached descriptor
+    const disposeB = ctx.std.http.proxy(['cached'], () => {
+      callsB++
+      return proxyB
+    })
+    await ctx.std.http('http://example.com/3', { proxyAgent: 'cached://proxy.local:8080' })
+    await ctx.std.http('http://example.com/4', { proxyAgent: 'cached://proxy.local:8080' })
+    expect(callsB).toBe(1)
+    expect(seen.slice(2)).to.deep.equal([proxyB, proxyB])
+
+    // Disposing the active registration clears the cache and rejects subsequent requests
+    disposeB()
+    disposeA()
+    await expect(
+      ctx.std.http('http://example.com/5', { proxyAgent: 'cached://proxy.local:8080' }),
+    ).rejects.toThrow('Cannot resolve proxy agent')
+  })
 })
 
 describe('proxy dispatcher cache', () => {
@@ -214,6 +275,114 @@ describe('proxy dispatcher cache', () => {
 
     transport.close?.()
     expect(mock.createdSocks[0].closeCalls).to.equal(1)
+  })
+
+  it('produces collision-free SOCKS proxy cache keys for delimiter-bearing fields and optional values', async () => {
+    const mock = createMockUndici()
+    const transport = createNodeHttpTransport({ undici: mock.undici })
+
+    const variants: Http.SocksProxyDescriptor[] = [
+      { type: 'socks', version: 5, host: 'proxy.local', port: 1080, dns: 'remote' },
+      { type: 'socks', version: 5, host: 'proxy.local', port: 1080, dns: 'remote', username: '' },
+      {
+        type: 'socks',
+        version: 5,
+        host: 'proxy.local',
+        port: 1080,
+        dns: 'remote',
+        username: 'a|b',
+        password: 'c',
+      },
+      {
+        type: 'socks',
+        version: 5,
+        host: 'proxy.local',
+        port: 1080,
+        dns: 'remote',
+        username: 'a',
+        password: 'b|c',
+      },
+      {
+        type: 'socks',
+        version: 5,
+        host: 'proxy.local',
+        port: 1080,
+        dns: 'remote',
+        username: 'a:b',
+        password: 'c',
+      },
+      {
+        type: 'socks',
+        version: 5,
+        host: 'proxy.local',
+        port: 1080,
+        dns: 'remote',
+        username: 'a',
+        password: 'b:c',
+      },
+      {
+        type: 'socks',
+        version: 5,
+        host: 'proxy.local',
+        port: 1080,
+        dns: 'remote',
+        username: 'a\nb',
+        password: 'c',
+      },
+      { type: 'socks', version: 5, host: 'proxy.local', port: 1080, dns: 'remote', timeout: 0 },
+      { type: 'socks', version: 5, host: 'proxy.local', port: 1080, dns: 'remote', username: '-' },
+    ]
+
+    for (const proxy of variants) {
+      await transport.fetch(new URL('http://example.com/'), { proxy })
+    }
+    expect(mock.createdSocks).to.have.length(variants.length)
+
+    // Re-fetching an identical descriptor hits the cache
+    await transport.fetch(new URL('http://example.com/'), {
+      proxy: {
+        type: 'socks',
+        version: 5,
+        host: 'PROXY.LOCAL',
+        port: 1080,
+        dns: 'remote',
+        username: 'a|b',
+        password: 'c',
+      },
+    })
+    expect(mock.createdSocks).to.have.length(variants.length)
+    transport.close?.()
+  })
+
+  it('handles WebSocket header presence checks across Headers, arrays, and plain objects without cloning', () => {
+    const receivedHeaders: unknown[] = []
+    const mock = createMockUndici()
+    mock.undici.WebSocket = function WebSocket(_url: URL, init: any) {
+      receivedHeaders.push(init.headers)
+      return Object.assign(new EventTarget(), { close() {} })
+    }
+    const transport = createNodeHttpTransport({ undici: mock.undici })
+    const wsUrl = new URL('ws://example.com/ws')
+
+    const emptyHeaders = new Headers()
+    const nonEmptyHeaders = new Headers({ 'x-token': 'abc' })
+    const plainObj = { 'x-plain': '1' }
+    const tupleArr: [string, string][] = [['x-tuple', '2']]
+
+    transport.websocket(wsUrl, {})
+    transport.websocket(wsUrl, { headers: {} })
+    transport.websocket(wsUrl, { headers: [] })
+    transport.websocket(wsUrl, { headers: emptyHeaders })
+    transport.websocket(wsUrl, { headers: nonEmptyHeaders })
+    transport.websocket(wsUrl, { headers: plainObj })
+    transport.websocket(wsUrl, { headers: tupleArr })
+
+    expect(receivedHeaders[0]).toBe(undefined)
+    expect(receivedHeaders[3]).toBe(emptyHeaders)
+    expect(receivedHeaders[4]).toBe(nonEmptyHeaders)
+    expect(receivedHeaders[5]).toBe(plainObj)
+    expect(receivedHeaders[6]).toBe(tupleArr)
+    transport.close?.()
   })
 
   it('evicts the least recently used entry beyond the cache limit and calls close() once', async () => {
