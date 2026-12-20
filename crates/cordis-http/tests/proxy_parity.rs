@@ -8,9 +8,9 @@ use std::time::Duration;
 
 use cordis_core::Context;
 use cordis_http::{
-    bypass_proxy, negotiate_http_connect, open_http_connect_stream, proxy_cache_key, HeaderPatch,
-    Http, HttpConfig, HttpProxyScope, LruProxyPool, ProxyDescriptor, RequestConfig,
-    PROXY_DISPATCHER_CACHE_LIMIT,
+    bypass_proxy, negotiate_http_connect, open_http_connect_stream, proxy_cache_key,
+    AbortController, HeaderPatch, Http, HttpConfig, HttpProxyScope, LruProxyPool, ProxyDescriptor,
+    RequestConfig, PROXY_DISPATCHER_CACHE_LIMIT,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -729,4 +729,362 @@ async fn http_connect_rejects_invalid_dest_host_and_proxy_auth_before_writing() 
     );
 
     proxy_task.abort();
+}
+
+async fn spawn_raw_response_proxy(raw_response: Vec<u8>) -> (u16, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let payload = raw_response.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                loop {
+                    match sock.read(&mut tmp).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => {
+                            buf.extend_from_slice(&tmp[..n]);
+                            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let _ = sock.write_all(&payload).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+    (port, task)
+}
+
+#[tokio::test]
+async fn http_forward_proxy_rejects_oversized_content_length_and_chunked_sizes_without_aborting() {
+    let cases: &[(&str, Vec<u8>)] = &[
+        (
+            "oversized Content-Length (1 TiB)",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 1099511627776\r\n\r\n".to_vec(),
+        ),
+        (
+            "oversized chunked size (0x10000000000)",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10000000000\r\n".to_vec(),
+        ),
+        (
+            "cumulative chunked body exceeding 16 MiB",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10\r\n0123456789abcdef\r\n1000000\r\n"
+                .to_vec(),
+        ),
+    ];
+
+    for (label, raw) in cases {
+        let (port, task) = spawn_raw_response_proxy(raw.clone()).await;
+        let ctx = Context::new();
+        let http = Http::register(
+            &ctx,
+            HttpConfig {
+                proxy_agent: Some(format!("http://127.0.0.1:{port}")),
+                ..HttpConfig::default()
+            },
+        )
+        .unwrap();
+
+        let res = http
+            .request("http://example.invalid/test", RequestConfig::default())
+            .await;
+        assert!(res.is_err(), "expected {label} to return Err(HttpError)");
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn http_forward_proxy_rejects_oversized_close_delimited_body() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let task = tokio::spawn(async move {
+        let Ok((mut sock, _)) = listener.accept().await else {
+            return;
+        };
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        loop {
+            match sock.read(&mut tmp).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => {
+                    buf.extend_from_slice(&tmp[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+            }
+        }
+        if sock
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\r\n")
+            .await
+            .is_err()
+        {
+            return;
+        }
+        let chunk = vec![b'a'; 64 * 1024];
+        // Write 16 MiB + 64 KiB without Content-Length or Transfer-Encoding.
+        for _ in 0..257 {
+            if sock.write_all(&chunk).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let ctx = Context::new();
+    let http = Http::register(
+        &ctx,
+        HttpConfig {
+            proxy_agent: Some(format!("http://127.0.0.1:{port}")),
+            ..HttpConfig::default()
+        },
+    )
+    .unwrap();
+
+    let res = http
+        .request("http://example.invalid/stream", RequestConfig::default())
+        .await;
+    assert!(
+        res.is_err(),
+        "expected oversized close-delimited body to fail"
+    );
+    task.abort();
+}
+
+#[tokio::test]
+async fn http_forward_proxy_rejects_conflicting_content_length_oversized_headers_and_truncation() {
+    let oversized_header_line = format!(
+        "HTTP/1.1 200 OK\r\nX-Big: {}\r\nContent-Length: 2\r\n\r\nok",
+        "x".repeat(9 * 1024)
+    )
+    .into_bytes();
+
+    let oversized_status_line = format!(
+        "HTTP/1.1 200 {}\r\nContent-Length: 2\r\n\r\nok",
+        "O".repeat(9 * 1024)
+    )
+    .into_bytes();
+
+    let mut too_many_headers = String::from("HTTP/1.1 200 OK\r\n");
+    for i in 0..129 {
+        too_many_headers.push_str(&format!("X-H-{i}: v\r\n"));
+    }
+    too_many_headers.push_str("\r\n");
+
+    let mut oversized_header_block = String::from("HTTP/1.1 200 OK\r\n");
+    let val_5k = "v".repeat(5 * 1024);
+    for i in 0..16 {
+        oversized_header_block.push_str(&format!("X-Block-{i}: {val_5k}\r\n"));
+    }
+    oversized_header_block.push_str("\r\n");
+
+    let cases: &[(&str, Vec<u8>)] = &[
+        (
+            "conflicting duplicate Content-Length headers",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 5\r\n\r\nhello".to_vec(),
+        ),
+        (
+            "conflicting comma-separated Content-Length header",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2, 5\r\n\r\nhello".to_vec(),
+        ),
+        ("oversized header line", oversized_header_line),
+        ("oversized status line", oversized_status_line),
+        (
+            "oversized header count (>128)",
+            too_many_headers.into_bytes(),
+        ),
+        (
+            "oversized total header block (>64 KiB)",
+            oversized_header_block.into_bytes(),
+        ),
+        (
+            "truncated Content-Length body",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nshort".to_vec(),
+        ),
+        (
+            "truncated chunked body",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10\r\nshort".to_vec(),
+        ),
+    ];
+
+    for (label, raw) in cases {
+        let (port, task) = spawn_raw_response_proxy(raw.clone()).await;
+        let ctx = Context::new();
+        let http = Http::register(
+            &ctx,
+            HttpConfig {
+                proxy_agent: Some(format!("http://127.0.0.1:{port}")),
+                ..HttpConfig::default()
+            },
+        )
+        .unwrap();
+
+        let res = http
+            .request("http://example.invalid/check", RequestConfig::default())
+            .await;
+        assert!(res.is_err(), "expected {label} to return Err(HttpError)");
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn http_forward_proxy_valid_chunked_and_pool_recovery_after_rejected_response() {
+    let conn_count = Arc::new(AtomicUsize::new(0));
+    let conn_srv = Arc::clone(&conn_count);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let idx = conn_srv.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut req_on_conn = 0usize;
+                loop {
+                    let header_end = loop {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos;
+                        }
+                        match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                        }
+                    };
+                    buf.drain(..header_end + 4);
+                    req_on_conn += 1;
+
+                    let resp: &[u8] = if idx == 0 && req_on_conn == 1 {
+                        // First request: valid keep-alive chunked response with extension & trailer.
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\nX-Trailer: done\r\n\r\n"
+                    } else if idx == 0 && req_on_conn == 2 {
+                        // Second request reuses connection 0 and receives a malicious oversized response.
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 1099511627776\r\nConnection: keep-alive\r\n\r\ngarbage"
+                    } else {
+                        // Third request must arrive on a fresh connection (idx >= 1).
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 9\r\nConnection: close\r\n\r\nrecovered"
+                    };
+                    if sock.write_all(resp).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+
+    let ctx = Context::new();
+    let http = Http::register(
+        &ctx,
+        HttpConfig {
+            proxy_agent: Some(format!("http://127.0.0.1:{port}")),
+            ..HttpConfig::default()
+        },
+    )
+    .unwrap();
+
+    let first = http
+        .get("http://example.invalid/chunked", RequestConfig::default())
+        .await
+        .unwrap()
+        .into_text()
+        .unwrap();
+    assert_eq!(first, "hello world");
+
+    let second = http
+        .get("http://example.invalid/bad", RequestConfig::default())
+        .await;
+    assert!(second.is_err());
+
+    let third = http
+        .get("http://example.invalid/good", RequestConfig::default())
+        .await
+        .unwrap()
+        .into_text()
+        .unwrap();
+    assert_eq!(third, "recovered");
+    assert_eq!(
+        conn_count.load(Ordering::SeqCst),
+        2,
+        "rejected response must not return the desynchronized socket to fwd.idle"
+    );
+
+    task.abort();
+}
+
+#[tokio::test]
+async fn http_forward_proxy_honors_abort_signal_without_pooling_aborted_stream() {
+    let conn_count = Arc::new(AtomicUsize::new(0));
+    let conn_srv = Arc::clone(&conn_count);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let idx = conn_srv.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                if idx == 0 {
+                    // Hang first connection until client aborts.
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                } else {
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
+                        .await;
+                }
+            });
+        }
+    });
+
+    let ctx = Context::new();
+    let http = Http::register(
+        &ctx,
+        HttpConfig {
+            proxy_agent: Some(format!("http://127.0.0.1:{port}")),
+            ..HttpConfig::default()
+        },
+    )
+    .unwrap();
+
+    let controller = AbortController::new();
+    let controller_clone = controller.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        controller_clone.abort("user cancelled");
+    });
+
+    let err = http
+        .get(
+            "http://example.invalid/slow",
+            RequestConfig::default().signal(controller.signal()),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("user cancelled"),
+        "expected abort reason in error, got: {err}"
+    );
+
+    let ok = http
+        .get("http://example.invalid/fast", RequestConfig::default())
+        .await
+        .unwrap()
+        .into_text()
+        .unwrap();
+    assert_eq!(ok, "ok");
+    assert_eq!(conn_count.load(Ordering::SeqCst), 2);
+
+    task.abort();
 }
