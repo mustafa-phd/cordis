@@ -6,11 +6,29 @@ use wasmtime::{StoreLimits, StoreLimitsBuilder};
 /// Default bounded capacity for per-plugin asynchronous event delivery queues.
 pub(crate) const DEFAULT_EVENT_QUEUE_CAPACITY: usize = 256;
 
+/// Default maximum WASM execution stack size in bytes (512 KiB).
+pub const DEFAULT_MAX_WASM_STACK_BYTES: usize = 512 * 1024;
+/// Default maximum hostcall payload size in bytes (1 MiB).
+pub const DEFAULT_MAX_PAYLOAD_BYTES: usize = 1024 * 1024;
+/// Default maximum active event subscriptions per plugin store.
+pub const DEFAULT_MAX_SUBSCRIPTIONS: usize = 256;
+/// Default maximum event propagation hop depth before rejecting re-emits.
+pub const DEFAULT_MAX_EVENT_HOPS: u8 = 8;
+
 /// Per-store resource budget enforced on every sandboxed WASM plugin instance.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WasmResourceLimits {
     /// Maximum linear memory bytes per store (default: 16 MiB).
     pub max_memory_bytes: usize,
+    /// Maximum WASM execution stack bytes configured on the Wasmtime `Engine` (default: 512 KiB).
+    pub max_wasm_stack_bytes: usize,
+    /// Maximum byte length accepted by hostcall payloads (`service::call`, `events::emit`,
+    /// `fs::write_file`) (default: 1 MiB).
+    pub max_payload_bytes: usize,
+    /// Maximum concurrent event subscriptions per plugin store (default: 256).
+    pub max_subscriptions: usize,
+    /// Maximum event hop depth before `events::emit` rejects re-entrant/bouncing emits (default: 8).
+    pub max_event_hops: u8,
     /// Maximum table elements per store (default: 10,000).
     pub max_table_elements: u32,
     /// Maximum concurrent instances per store (default: 10).
@@ -34,6 +52,10 @@ impl Default for WasmResourceLimits {
     fn default() -> Self {
         Self {
             max_memory_bytes: 16 * 1024 * 1024,
+            max_wasm_stack_bytes: DEFAULT_MAX_WASM_STACK_BYTES,
+            max_payload_bytes: DEFAULT_MAX_PAYLOAD_BYTES,
+            max_subscriptions: DEFAULT_MAX_SUBSCRIPTIONS,
+            max_event_hops: DEFAULT_MAX_EVENT_HOPS,
             max_table_elements: 10_000,
             max_instances: 10,
             max_tables: 10,

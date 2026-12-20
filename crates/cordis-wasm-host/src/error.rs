@@ -25,6 +25,8 @@ pub enum WasmHostError {
     /// Capability check failed (e.g., calling a service not declared in `Inject`
     /// or escaping the virtual filesystem root).
     CapabilityDenied(String),
+    /// A background host task (such as blocking WASM compilation) failed to join.
+    TaskJoin(String),
     /// A `cordis-core` runtime error occurred.
     Core(CoreError),
 }
@@ -50,6 +52,7 @@ impl fmt::Display for WasmHostError {
             Self::Wasmtime(err) => write!(f, "wasmtime runtime error: {err}"),
             Self::GuestError(msg) => write!(f, "wasm guest error: {msg}"),
             Self::CapabilityDenied(msg) => write!(f, "capability denied: {msg}"),
+            Self::TaskJoin(msg) => write!(f, "wasm host task join error: {msg}"),
             Self::Core(err) => write!(f, "cordis core error: {err}"),
         }
     }
@@ -76,6 +79,13 @@ impl From<postcard::Error> for WasmHostError {
 impl From<wasmtime::Error> for WasmHostError {
     fn from(err: wasmtime::Error) -> Self {
         Self::Wasmtime(err)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl From<tokio::task::JoinError> for WasmHostError {
+    fn from(err: tokio::task::JoinError) -> Self {
+        Self::TaskJoin(err.to_string())
     }
 }
 

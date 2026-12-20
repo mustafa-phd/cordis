@@ -949,6 +949,467 @@ pub fn build_gated_loop_plugin_wasm(
     wat::parse_str(&wat).expect("valid gated-loop component WAT")
 }
 
+/// Builds a Component Model `.wasm` binary that infinitely recurses inside `lifecycle.init`
+/// to trigger Wasmtime's `max_wasm_stack` overflow trap.
+pub fn build_stack_overflow_plugin_wasm() -> Vec<u8> {
+    let wat = r#"
+(component
+  (core module $impl_mod
+    (memory (export "memory") 1)
+    (global $bump (mut i32) (i32.const 4096))
+    (func (export "realloc") (param i32 i32 i32 i32) (result i32)
+      (local $ptr i32)
+      (local.set $ptr (global.get $bump))
+      (global.set $bump (i32.add (local.get $ptr) (local.get 3)))
+      (local.get $ptr)
+    )
+    (func $recurse (param $n i32) (result i32)
+      (i32.add (local.get $n) (call $recurse (i32.add (local.get $n) (i32.const 1))))
+    )
+    (func (export "init") (param i32 i32) (result i32)
+      (drop (call $recurse (i32.const 1)))
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.const 256)
+    )
+    (func (export "on-event") (param i32 i32 i32 i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.const 256)
+    )
+    (func (export "dispose") (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.const 256)
+    )
+  )
+  (core instance $impl_inst (instantiate $impl_mod))
+  (alias core export $impl_inst "memory" (core memory $memory))
+  (alias core export $impl_inst "realloc" (core func $realloc))
+  (func $lifted_init (param "config" (list u8)) (result (result (list u8) (error string)))
+    (canon lift (core func $impl_inst "init") (memory $memory) (realloc $realloc))
+  )
+  (func $lifted_on_event (param "event-name" string) (param "payload" (list u8)) (result (result (list u8) (error string)))
+    (canon lift (core func $impl_inst "on-event") (memory $memory) (realloc $realloc))
+  )
+  (func $lifted_dispose (result (result (error string)))
+    (canon lift (core func $impl_inst "dispose") (memory $memory) (realloc $realloc))
+  )
+  (instance $lifecycle_inst
+    (export "init" (func $lifted_init))
+    (export "on-event" (func $lifted_on_event))
+    (export "dispose" (func $lifted_dispose))
+  )
+  (export "cordis:plugin/lifecycle@0.1.0" (instance $lifecycle_inst))
+)
+"#;
+    wat::parse_str(wat).expect("valid stack-overflow component WAT")
+}
+
+/// Builds a Component Model `.wasm` binary that emits `topic` with the `config` bytes
+/// inside `lifecycle.init` and propagates any host error string directly as `Err(string)`.
+pub fn build_event_emit_plugin_wasm(topic: &str) -> Vec<u8> {
+    let topic_hex = escape_wat_bytes(topic.as_bytes());
+    let topic_len = topic.len();
+
+    let wat = format!(
+        r#"
+(component
+  (import "cordis:plugin/events@0.1.0" (instance $events
+    (export "emit" (func (param "event-name" string) (param "payload" (list u8)) (result (result (error string)))))
+  ))
+
+  (core module $mem_mod
+    (memory (export "memory") 4)
+    (global $bump (mut i32) (i32.const 4096))
+    (func (export "realloc") (param $old_ptr i32) (param $old_size i32) (param $align i32) (param $new_size i32) (result i32)
+      (local $ptr i32)
+      (local $mask i32)
+      (local.set $mask (i32.sub (local.get $align) (i32.const 1)))
+      (local.set $ptr (i32.and (i32.add (global.get $bump) (local.get $mask)) (i32.xor (local.get $mask) (i32.const -1))))
+      (global.set $bump (i32.add (local.get $ptr) (local.get $new_size)))
+      (local.get $ptr)
+    )
+  )
+  (core instance $mem_inst (instantiate $mem_mod))
+  (alias core export $mem_inst "memory" (core memory $memory))
+  (alias core export $mem_inst "realloc" (core func $realloc))
+
+  (alias export $events "emit" (func $ev_emit))
+  (core func $core_ev_emit (canon lower (func $ev_emit) (memory $memory) (realloc $realloc)))
+
+  (core module $impl_mod
+    (import "env" "memory" (memory 4))
+    (import "env" "ev_emit" (func $ev_emit (param i32 i32 i32 i32 i32)))
+
+    (data (i32.const 64) "{topic_hex}")
+
+    (func (export "init") (param $cfg_ptr i32) (param $cfg_len i32) (result i32)
+      (i32.store (i32.const 260) (i32.const 0))
+      (i32.store (i32.const 264) (i32.const 0))
+      (call $ev_emit
+        (i32.const 64) (i32.const {topic_len})
+        (local.get $cfg_ptr) (local.get $cfg_len)
+        (i32.const 256)
+      )
+      (i32.const 256)
+    )
+
+    (func (export "on-event") (param i32 i32 i32 i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.store (i32.const 260) (i32.const 0))
+      (i32.store (i32.const 264) (i32.const 0))
+      (i32.const 256)
+    )
+
+    (func (export "dispose") (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.const 256)
+    )
+  )
+
+  (core instance $impl_inst (instantiate $impl_mod
+    (with "env" (instance
+      (export "memory" (memory $memory))
+      (export "ev_emit" (func $core_ev_emit))
+    ))
+  ))
+
+  (func $lifted_init (param "config" (list u8)) (result (result (list u8) (error string)))
+    (canon lift (core func $impl_inst "init") (memory $memory) (realloc $realloc))
+  )
+  (func $lifted_on_event (param "event-name" string) (param "payload" (list u8)) (result (result (list u8) (error string)))
+    (canon lift (core func $impl_inst "on-event") (memory $memory) (realloc $realloc))
+  )
+  (func $lifted_dispose (result (result (error string)))
+    (canon lift (core func $impl_inst "dispose") (memory $memory) (realloc $realloc))
+  )
+
+  (instance $lifecycle_inst
+    (export "init" (func $lifted_init))
+    (export "on-event" (func $lifted_on_event))
+    (export "dispose" (func $lifted_dispose))
+  )
+  (export "cordis:plugin/lifecycle@0.1.0" (instance $lifecycle_inst))
+)
+"#
+    );
+
+    wat::parse_str(&wat).expect("valid event-emit component WAT")
+}
+
+/// Builds a Component Model `.wasm` binary that subscribes to `topic` `count` times
+/// during `lifecycle.init`, returning the host error string immediately if any call fails.
+pub fn build_event_multi_subscribe_plugin_wasm(topic: &str, count: u32) -> Vec<u8> {
+    let topic_hex = escape_wat_bytes(topic.as_bytes());
+    let topic_len = topic.len();
+
+    let wat = format!(
+        r#"
+(component
+  (import "cordis:plugin/events@0.1.0" (instance $events
+    (export "subscribe" (func (param "event-name" string) (result (result u64 (error string)))))
+  ))
+
+  (core module $mem_mod
+    (memory (export "memory") 2)
+    (global $bump (mut i32) (i32.const 4096))
+    (func (export "realloc") (param $old_ptr i32) (param $old_size i32) (param $align i32) (param $new_size i32) (result i32)
+      (local $ptr i32)
+      (local $mask i32)
+      (local.set $mask (i32.sub (local.get $align) (i32.const 1)))
+      (local.set $ptr (i32.and (i32.add (global.get $bump) (local.get $mask)) (i32.xor (local.get $mask) (i32.const -1))))
+      (global.set $bump (i32.add (local.get $ptr) (local.get $new_size)))
+      (local.get $ptr)
+    )
+  )
+  (core instance $mem_inst (instantiate $mem_mod))
+  (alias core export $mem_inst "memory" (core memory $memory))
+  (alias core export $mem_inst "realloc" (core func $realloc))
+
+  (alias export $events "subscribe" (func $ev_sub))
+  (core func $core_ev_sub (canon lower (func $ev_sub) (memory $memory) (realloc $realloc)))
+
+  (core module $impl_mod
+    (import "env" "memory" (memory 2))
+    (import "env" "ev_sub" (func $ev_sub (param i32 i32 i32)))
+
+    (data (i32.const 64) "{topic_hex}")
+
+    (func (export "init") (param $cfg_ptr i32) (param $cfg_len i32) (result i32)
+      (local $i i32)
+      (local.set $i (i32.const 0))
+      (loop $sub_loop
+        (if (i32.lt_u (local.get $i) (i32.const {count}))
+          (then
+            ;; result<u64, string> layout at 320:
+            ;;   offset 320: discriminant (u8: 0 = ok, 1 = err)
+            ;;   offset 328: ok u64 OR err (ptr: i32 at 328, len: i32 at 332)
+            (call $ev_sub (i32.const 64) (i32.const {topic_len}) (i32.const 320))
+            (if (i32.ne (i32.load8_u (i32.const 320)) (i32.const 0))
+              (then
+                (i32.store (i32.const 256) (i32.const 1))
+                (i32.store (i32.const 260) (i32.load (i32.const 328)))
+                (i32.store (i32.const 264) (i32.load (i32.const 332)))
+                (return (i32.const 256))
+              )
+            )
+            (local.set $i (i32.add (local.get $i) (i32.const 1)))
+            (br $sub_loop)
+          )
+        )
+      )
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.store (i32.const 260) (i32.const 0))
+      (i32.store (i32.const 264) (i32.const 0))
+      (i32.const 256)
+    )
+
+    (func (export "on-event") (param i32 i32 i32 i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.store (i32.const 260) (i32.const 0))
+      (i32.store (i32.const 264) (i32.const 0))
+      (i32.const 256)
+    )
+
+    (func (export "dispose") (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.const 256)
+    )
+  )
+
+  (core instance $impl_inst (instantiate $impl_mod
+    (with "env" (instance
+      (export "memory" (memory $memory))
+      (export "ev_sub" (func $core_ev_sub))
+    ))
+  ))
+
+  (func $lifted_init (param "config" (list u8)) (result (result (list u8) (error string)))
+    (canon lift (core func $impl_inst "init") (memory $memory) (realloc $realloc))
+  )
+  (func $lifted_on_event (param "event-name" string) (param "payload" (list u8)) (result (result (list u8) (error string)))
+    (canon lift (core func $impl_inst "on-event") (memory $memory) (realloc $realloc))
+  )
+  (func $lifted_dispose (result (result (error string)))
+    (canon lift (core func $impl_inst "dispose") (memory $memory) (realloc $realloc))
+  )
+
+  (instance $lifecycle_inst
+    (export "init" (func $lifted_init))
+    (export "on-event" (func $lifted_on_event))
+    (export "dispose" (func $lifted_dispose))
+  )
+  (export "cordis:plugin/lifecycle@0.1.0" (instance $lifecycle_inst))
+)
+"#
+    );
+
+    wat::parse_str(&wat).expect("valid event-multi-subscribe component WAT")
+}
+
+/// Builds a Component Model `.wasm` binary that subscribes to `topic` in `init`
+/// and on every `on-event` records the delivery via `recorder_service#bounce`
+/// and immediately re-emits `topic`, propagating any hop-limit error.
+pub fn build_event_bounce_plugin_wasm(topic: &str, recorder_service: &str) -> Vec<u8> {
+    let topic_hex = escape_wat_bytes(topic.as_bytes());
+    let topic_len = topic.len();
+    let svc_hex = escape_wat_bytes(recorder_service.as_bytes());
+    let svc_len = recorder_service.len();
+
+    let wat = format!(
+        r#"
+(component
+  (import "cordis:plugin/service@0.1.0" (instance $svc
+    (export "call" (func (param "service-name" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string)))))
+  ))
+  (import "cordis:plugin/events@0.1.0" (instance $events
+    (export "emit" (func (param "event-name" string) (param "payload" (list u8)) (result (result (error string)))))
+    (export "subscribe" (func (param "event-name" string) (result (result u64 (error string)))))
+  ))
+
+  (core module $mem_mod
+    (memory (export "memory") 2)
+    (global $bump (mut i32) (i32.const 4096))
+    (func (export "realloc") (param $old_ptr i32) (param $old_size i32) (param $align i32) (param $new_size i32) (result i32)
+      (local $ptr i32)
+      (local $mask i32)
+      (local.set $mask (i32.sub (local.get $align) (i32.const 1)))
+      (local.set $ptr (i32.and (i32.add (global.get $bump) (local.get $mask)) (i32.xor (local.get $mask) (i32.const -1))))
+      (global.set $bump (i32.add (local.get $ptr) (local.get $new_size)))
+      (local.get $ptr)
+    )
+  )
+  (core instance $mem_inst (instantiate $mem_mod))
+  (alias core export $mem_inst "memory" (core memory $memory))
+  (alias core export $mem_inst "realloc" (core func $realloc))
+
+  (alias export $svc "call" (func $svc_call))
+  (alias export $events "emit" (func $ev_emit))
+  (alias export $events "subscribe" (func $ev_sub))
+
+  (core func $core_svc_call (canon lower (func $svc_call) (memory $memory) (realloc $realloc)))
+  (core func $core_ev_emit (canon lower (func $ev_emit) (memory $memory) (realloc $realloc)))
+  (core func $core_ev_sub (canon lower (func $ev_sub) (memory $memory) (realloc $realloc)))
+
+  (core module $impl_mod
+    (import "env" "memory" (memory 2))
+    (import "env" "svc_call" (func $svc_call (param i32 i32 i32 i32 i32 i32 i32)))
+    (import "env" "ev_emit" (func $ev_emit (param i32 i32 i32 i32 i32)))
+    (import "env" "ev_sub" (func $ev_sub (param i32 i32 i32)))
+
+    (data (i32.const 64) "{topic_hex}")
+    (data (i32.const 128) "{svc_hex}")
+    (data (i32.const 192) "bounce")
+
+    (func (export "init") (param $cfg_ptr i32) (param $cfg_len i32) (result i32)
+      (call $ev_sub (i32.const 64) (i32.const {topic_len}) (i32.const 320))
+      (if (i32.ne (i32.load8_u (i32.const 320)) (i32.const 0))
+        (then
+          (i32.store (i32.const 256) (i32.const 1))
+          (i32.store (i32.const 260) (i32.load (i32.const 328)))
+          (i32.store (i32.const 264) (i32.load (i32.const 332)))
+          (return (i32.const 256))
+        )
+      )
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.store (i32.const 260) (i32.const 0))
+      (i32.store (i32.const 264) (i32.const 0))
+      (i32.const 256)
+    )
+
+    (func (export "on-event") (param $ev_ptr i32) (param $ev_len i32) (param $payload_ptr i32) (param $payload_len i32) (result i32)
+      (call $svc_call
+        (i32.const 128) (i32.const {svc_len})
+        (i32.const 192) (i32.const 6)
+        (local.get $payload_ptr) (local.get $payload_len)
+        (i32.const 384)
+      )
+      (i32.store (i32.const 260) (i32.const 0))
+      (i32.store (i32.const 264) (i32.const 0))
+      (call $ev_emit
+        (i32.const 64) (i32.const {topic_len})
+        (local.get $payload_ptr) (local.get $payload_len)
+        (i32.const 256)
+      )
+      (i32.const 256)
+    )
+
+    (func (export "dispose") (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.const 256)
+    )
+  )
+
+  (core instance $impl_inst (instantiate $impl_mod
+    (with "env" (instance
+      (export "memory" (memory $memory))
+      (export "svc_call" (func $core_svc_call))
+      (export "ev_emit" (func $core_ev_emit))
+      (export "ev_sub" (func $core_ev_sub))
+    ))
+  ))
+
+  (func $lifted_init (param "config" (list u8)) (result (result (list u8) (error string)))
+    (canon lift (core func $impl_inst "init") (memory $memory) (realloc $realloc))
+  )
+  (func $lifted_on_event (param "event-name" string) (param "payload" (list u8)) (result (result (list u8) (error string)))
+    (canon lift (core func $impl_inst "on-event") (memory $memory) (realloc $realloc))
+  )
+  (func $lifted_dispose (result (result (error string)))
+    (canon lift (core func $impl_inst "dispose") (memory $memory) (realloc $realloc))
+  )
+
+  (instance $lifecycle_inst
+    (export "init" (func $lifted_init))
+    (export "on-event" (func $lifted_on_event))
+    (export "dispose" (func $lifted_dispose))
+  )
+  (export "cordis:plugin/lifecycle@0.1.0" (instance $lifecycle_inst))
+)
+"#
+    );
+
+    wat::parse_str(&wat).expect("valid event-bounce component WAT")
+}
+
+/// Builds a multi-function Component Model `.wasm` binary with `fn_count` arithmetic
+/// functions so Cranelift JIT compilation performs measurable CPU work during async
+/// offload / timer-jitter regression tests.
+pub fn build_heavy_compile_plugin_wasm(fn_count: usize) -> Vec<u8> {
+    let mut funcs = String::with_capacity(fn_count * 180);
+    for i in 0..fn_count {
+        let next = (i + 1) % fn_count;
+        funcs.push_str(&format!(
+            r#"
+    (func $f_{i} (param $x i32) (result i32)
+      (local $acc i32)
+      (local.set $acc (i32.xor (i32.mul (local.get $x) (i32.const {mul})) (i32.const {add})))
+      (local.set $acc (i32.add (i32.rotl (local.get $acc) (i32.const 5)) (i32.const {next})))
+      (local.set $acc (i32.xor (local.get $acc) (i32.shr_u (local.get $acc) (i32.const 3))))
+      (local.get $acc)
+    )
+"#,
+            mul = (i as u32).wrapping_mul(31).wrapping_add(7),
+            add = (i as u32).wrapping_mul(17).wrapping_add(13),
+        ));
+    }
+
+    let wat = format!(
+        r#"
+(component
+  (core module $impl_mod
+    (memory (export "memory") 1)
+    (global $bump (mut i32) (i32.const 4096))
+    (func (export "realloc") (param $old_ptr i32) (param $old_size i32) (param $align i32) (param $new_size i32) (result i32)
+      (local $ptr i32)
+      (local $mask i32)
+      (local.set $mask (i32.sub (local.get $align) (i32.const 1)))
+      (local.set $ptr (i32.and (i32.add (global.get $bump) (local.get $mask)) (i32.xor (local.get $mask) (i32.const -1))))
+      (global.set $bump (i32.add (local.get $ptr) (local.get $new_size)))
+      (local.get $ptr)
+    )
+    {funcs}
+    (func (export "init") (param $cfg_ptr i32) (param $cfg_len i32) (result i32)
+      (drop (call $f_0 (local.get $cfg_len)))
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.store (i32.const 260) (i32.const 0))
+      (i32.store (i32.const 264) (i32.const 0))
+      (i32.const 256)
+    )
+    (func (export "on-event") (param i32 i32 i32 i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.store (i32.const 260) (i32.const 0))
+      (i32.store (i32.const 264) (i32.const 0))
+      (i32.const 256)
+    )
+    (func (export "dispose") (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.const 256)
+    )
+  )
+  (core instance $impl_inst (instantiate $impl_mod))
+  (alias core export $impl_inst "memory" (core memory $memory))
+  (alias core export $impl_inst "realloc" (core func $realloc))
+  (func $lifted_init (param "config" (list u8)) (result (result (list u8) (error string)))
+    (canon lift (core func $impl_inst "init") (memory $memory) (realloc $realloc))
+  )
+  (func $lifted_on_event (param "event-name" string) (param "payload" (list u8)) (result (result (list u8) (error string)))
+    (canon lift (core func $impl_inst "on-event") (memory $memory) (realloc $realloc))
+  )
+  (func $lifted_dispose (result (result (error string)))
+    (canon lift (core func $impl_inst "dispose") (memory $memory) (realloc $realloc))
+  )
+  (instance $lifecycle_inst
+    (export "init" (func $lifted_init))
+    (export "on-event" (func $lifted_on_event))
+    (export "dispose" (func $lifted_dispose))
+  )
+  (export "cordis:plugin/lifecycle@0.1.0" (instance $lifecycle_inst))
+)
+"#
+    );
+
+    wat::parse_str(&wat).expect("valid heavy-compile component WAT")
+}
+
 fn escape_wat_bytes(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 3);
     for &b in bytes {
