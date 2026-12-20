@@ -388,6 +388,15 @@ fn incompatible_listener_message(
     )
 }
 
+#[cold]
+#[inline(never)]
+fn event_type_mismatch<T>(event_name: &'static str, role: &'static str) -> CoreError {
+    CoreError::custom(format!(
+        "event \"{event_name}\" {role} does not match expected type `{}`",
+        std::any::type_name::<T>()
+    ))
+}
+
 struct HookEntry {
     id: u64,
     ctx: Context,
@@ -636,7 +645,7 @@ impl EventEmitter {
         let cb: SyncCallback = Arc::new(move |payload: &dyn Any| {
             let typed = payload
                 .downcast_ref::<E::Payload>()
-                .ok_or_else(|| CoreError::custom("event payload type mismatch"))?;
+                .ok_or_else(|| event_type_mismatch::<E::Payload>(E::NAME, "payload"))?;
             let out = listener(typed)?;
             Ok(Box::new(out))
         });
@@ -662,7 +671,7 @@ impl EventEmitter {
                 Ok(v) => v,
                 Err(_) => {
                     return Box::pin(async {
-                        Err(CoreError::custom("event payload type mismatch"))
+                        Err(event_type_mismatch::<E::Payload>(E::NAME, "payload"))
                     });
                 }
             };
@@ -771,13 +780,13 @@ impl EventEmitter {
         let cb: CascadeCallback = Arc::new(move |payload, next| {
             let typed = payload
                 .downcast_ref::<E::Payload>()
-                .ok_or_else(|| CoreError::custom("event payload type mismatch"))?;
+                .ok_or_else(|| event_type_mismatch::<E::Payload>(E::NAME, "payload"))?;
             let mut typed_next = || -> Result<E::Output, CoreError> {
                 let boxed = next()?;
                 boxed
                     .downcast::<E::Output>()
                     .map(|b| *b)
-                    .map_err(|_| CoreError::custom("cascade output type mismatch"))
+                    .map_err(|_| event_type_mismatch::<E::Output>(E::NAME, "cascade output"))
             };
             let out = listener(typed, &mut typed_next)?;
             Ok(Box::new(out))
@@ -807,7 +816,7 @@ impl EventEmitter {
                 Ok(v) => v,
                 Err(_) => {
                     return Box::pin(async {
-                        Err(CoreError::custom("event payload type mismatch"))
+                        Err(event_type_mismatch::<E::Payload>(E::NAME, "payload"))
                     });
                 }
             };
@@ -820,7 +829,7 @@ impl EventEmitter {
                     boxed
                         .downcast::<E::Output>()
                         .map(|b| *b)
-                        .map_err(|_| CoreError::custom("cascade output type mismatch"))
+                        .map_err(|_| event_type_mismatch::<E::Output>(E::NAME, "cascade output"))
                 })
             });
             let fut = listener(typed, typed_next);
@@ -1021,10 +1030,9 @@ impl EventEmitter {
             match &hook.callback {
                 HookCallback::Sync(cb) => match cb(payload) {
                     Ok(boxed) => {
-                        let out = boxed
-                            .downcast::<Option<R>>()
-                            .map(|b| *b)
-                            .map_err(|_| CoreError::custom("bail output type mismatch"))?;
+                        let out = boxed.downcast::<Option<R>>().map(|b| *b).map_err(|_| {
+                            event_type_mismatch::<Option<R>>(E::NAME, "bail output")
+                        })?;
                         if out.is_some() {
                             return Ok(out);
                         }
@@ -1092,7 +1100,7 @@ impl EventEmitter {
                     let out = boxed
                         .downcast::<Option<R>>()
                         .map(|b| *b)
-                        .map_err(|_| CoreError::custom("bail_async output type mismatch"))?;
+                        .map_err(|_| event_type_mismatch::<Option<R>>(E::NAME, "bail output"))?;
                     if out.is_some() {
                         return Ok(out);
                     }
@@ -1153,7 +1161,7 @@ impl EventEmitter {
         boxed
             .downcast::<E::Output>()
             .map(|b| *b)
-            .map_err(|_| CoreError::custom("cascade output type mismatch"))
+            .map_err(|_| event_type_mismatch::<E::Output>(E::NAME, "cascade output"))
     }
 
     /// Dispatches an [`AsyncCascadeMode`] asynchronous cascade middleware chain.
@@ -1216,7 +1224,7 @@ impl EventEmitter {
         boxed
             .downcast::<E::Output>()
             .map(|b| *b)
-            .map_err(|_| CoreError::custom("cascade_async output type mismatch"))
+            .map_err(|_| event_type_mismatch::<E::Output>(E::NAME, "cascade output"))
     }
 }
 

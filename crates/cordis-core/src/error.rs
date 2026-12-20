@@ -351,7 +351,14 @@ impl AggregateError {
 
 impl fmt::Display for AggregateError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.message)
+        f.write_str(&self.message)?;
+        if !self.errors.is_empty() {
+            f.write_str(":")?;
+            for err in &self.errors {
+                write!(f, "\n  - {err}")?;
+            }
+        }
+        Ok(())
     }
 }
 

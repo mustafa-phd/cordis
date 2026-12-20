@@ -189,7 +189,7 @@ impl Component {
             Box::pin(async move {
                 let typed = cfg
                     .downcast::<C>()
-                    .map_err(|_| CoreError::custom("component config type mismatch"))?;
+                    .map_err(|_| config_type_mismatch::<C>(&ctx.fiber().name()))?;
                 f(ctx, typed)
             })
         }))
@@ -210,7 +210,7 @@ impl Component {
             Box::pin(async move {
                 let typed = cfg
                     .downcast::<C>()
-                    .map_err(|_| CoreError::custom("component config type mismatch"))?;
+                    .map_err(|_| config_type_mismatch::<C>(&ctx.fiber().name()))?;
                 f(ctx, typed).await
             })
         }))
@@ -672,6 +672,15 @@ impl ComponentRegistry {
         }
         fibers
     }
+}
+
+#[cold]
+#[inline(never)]
+fn config_type_mismatch<C>(component_name: &str) -> CoreError {
+    CoreError::custom(format!(
+        "component \"{component_name}\" config does not match expected type `{}`",
+        std::any::type_name::<C>()
+    ))
 }
 
 fn format_unhandled_error(fiber: &Fiber, error: &CoreError) -> String {
