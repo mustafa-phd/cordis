@@ -2165,4 +2165,20 @@ describe('Spec', () => {
       expect(await spec.then((value) => ({ value }))).toEqual({ value: undefined })
     })
   })
+
+  describe('without std:fs', () => {
+    it('constructs cleanly with undefined _baseUrl and imports using the default fallback', async () => {
+      const bare = new Context()
+      try {
+        modules.worker = () => {}
+        const { spec } = await mount(bare, { name: 'worker' })
+        await spec
+        expect(spec['_baseUrl']).toBeUndefined()
+        expect(spec.state).toBe(FiberState.ACTIVE)
+        expect(imported).toEqual([{ specifier: 'worker', parentURL: undefined }])
+      } finally {
+        await bare.fiber.dispose()
+      }
+    })
+  })
 })

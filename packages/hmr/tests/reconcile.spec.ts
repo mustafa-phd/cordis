@@ -1554,5 +1554,35 @@ export function apply(ctx) {
         expect(ctx.bail('reconcile/locate-ambig-healthy' as any)).to.equal('v2')
       },
     )
+
+    it('warns via console.warn on component replacement failure when std:logger is absent', async () => {
+      // oxlint-disable-next-line no-console
+      const consoleWarn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+      try {
+        await setup()
+        const path = await load('replace-fail.ts', component('replace-fail', 'v1'))
+        writeFileSync(path, component('replace-fail', 'v2'))
+        const replaceError = new Error('replace boom')
+        const replaceSpy = vi
+          .spyOn(ctx[Context.components], 'replace')
+          .mockImplementationOnce(() => {
+            throw replaceError
+          })
+        try {
+          await ctx.std.hmr.reconcile(() => [path])
+        } finally {
+          replaceSpy.mockRestore()
+        }
+
+        expect(consoleWarn).toHaveBeenCalledTimes(2)
+        expect(consoleWarn.mock.calls[0][0]).toBe('[cordis:hmr]')
+        expect(String(consoleWarn.mock.calls[0][1])).toContain('failed to reload component at ')
+        expect(String(consoleWarn.mock.calls[0][1])).toContain('replace-fail.ts')
+        expect(String(consoleWarn.mock.calls[0][1])).not.toContain('%C')
+        expect(consoleWarn).toHaveBeenNthCalledWith(2, '[cordis:hmr]', replaceError)
+      } finally {
+        consoleWarn.mockRestore()
+      }
+    })
   })
 })
