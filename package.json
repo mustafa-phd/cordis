@@ -23,11 +23,12 @@
     "test:json": "shx rm -rf coverage && yarn test --coverage --coverage.reporter json",
     "test:html": "shx rm -rf coverage && yarn test --coverage --coverage.reporter html",
     "rust:fmt": "cargo fmt --all -- --check",
-    "rust:clippy": "cargo clippy --workspace --all-targets -- -D warnings",
-    "rust:clippy:wasm": "cargo clippy --workspace --target wasm32-unknown-unknown -- -D warnings",
-    "rust:test": "cargo test --workspace --all-targets && cargo test --workspace --doc",
-    "rust:test:doc": "cargo test --workspace --doc",
-    "wasm:build": "node scripts/build-wasm.mjs"
+    "rust:clippy": "cargo clippy --locked --workspace --all-targets -- -D warnings",
+    "rust:clippy:wasm": "cargo clippy --locked --workspace --target wasm32-unknown-unknown -- -D warnings",
+    "rust:test": "cargo test --locked --workspace --all-targets && cargo test --locked --workspace --doc",
+    "rust:test:doc": "cargo test --locked --workspace --doc",
+    "wasm:build": "node scripts/build-wasm.mjs",
+    "wasm:verify": "node scripts/verify-wasm-packages.mjs"
   },
   "devDependencies": {
     "@cordisjs/unyaml": "^3.0.0",

@@ -37,6 +37,38 @@ afterEach(() => {
 })
 
 describe('@cordisjs/wasm-loader', () => {
+  it('loads from 1 level up from callerUrl for co-located package wasm/ artifacts', () => {
+    const pkgRoot = createTempDir()
+    const srcDir = join(pkgRoot, 'src')
+    const libDir = join(pkgRoot, 'lib')
+    mkdirSync(srcDir, { recursive: true })
+    mkdirSync(libDir, { recursive: true })
+    const artifactPath = writeWasmArtifact(
+      pkgRoot,
+      'test_crate_local',
+      `module.exports = { source: 'package-local', version: () => '0.9.0' }\n`,
+    )
+
+    const srcLoader = createWasmLoader<MockWasmModule>(
+      'test_crate_local',
+      pathToFileURL(join(srcDir, 'bridge.ts')).href,
+    )
+    expect(srcLoader.get()?.source).toBe('package-local')
+    expect(srcLoader.isLoaded()).toBe(true)
+    expect(srcLoader.require().version()).toBe('0.9.0')
+
+    const libLoader = createWasmLoader<MockWasmModule>(
+      'test_crate_local',
+      pathToFileURL(join(libDir, 'index.js')).href,
+    )
+    const loaded = libLoader.get()
+    expect(loaded?.source).toBe('package-local')
+    expect(libLoader.isLoaded()).toBe(true)
+
+    rmSync(artifactPath)
+    expect(libLoader.get()).toBe(loaded)
+  })
+
   it('loads from 3 levels up from callerUrl and caches the singleton', () => {
     const root = createTempDir()
     const callerDir = join(root, 'packages', 'demo', 'src')
@@ -97,11 +129,12 @@ describe('@cordisjs/wasm-loader', () => {
     expect(loader.isLoaded()).toBe(true)
   })
 
-  it('probes candidate paths in order: 3 levels up, 4 levels up, then process.cwd()', () => {
+  it('probes candidate paths in order: 1 level up, 3 levels up, 4 levels up, then process.cwd()', () => {
     const outerRoot = createTempDir()
     const innerRoot = join(outerRoot, 'nested')
     const cwdRoot = createTempDir()
-    const callerDir = join(innerRoot, 'packages', 'demo', 'src')
+    const pkgRoot = join(innerRoot, 'packages', 'demo')
+    const callerDir = join(pkgRoot, 'src')
     mkdirSync(callerDir, { recursive: true })
     const callerUrl = pathToFileURL(join(callerDir, 'bridge.ts')).href
 
@@ -120,8 +153,18 @@ describe('@cordisjs/wasm-loader', () => {
       'test_crate_order',
       `module.exports = { source: 'three-up', version: () => '0.0.3' }\n`,
     )
+    writeWasmArtifact(
+      pkgRoot,
+      'test_crate_order',
+      `module.exports = { source: 'one-up', version: () => '0.0.4' }\n`,
+    )
 
     process.chdir(cwdRoot)
+    expect(createWasmLoader<MockWasmModule>('test_crate_order', callerUrl).get()?.source).toBe(
+      'one-up',
+    )
+
+    rmSync(join(pkgRoot, 'wasm'), { recursive: true, force: true })
     expect(createWasmLoader<MockWasmModule>('test_crate_order', callerUrl).get()?.source).toBe(
       'three-up',
     )

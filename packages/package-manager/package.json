@@ -24,7 +24,8 @@
     "directory": "packages/package-manager"
   },
   "files": [
-    "lib"
+    "lib",
+    "wasm"
   ],
   "type": "module",
   "sideEffects": false,
