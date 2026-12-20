@@ -6,7 +6,14 @@ use crate::loader::{
     load_env_with_config, resolve_env_files, validate_env, EnvCoercedValue, EnvConfig, EnvError,
     EnvSchema, EnvValidationIssue, LoadedEnv, MemoryFileReader,
 };
-use crate::parser::{expand_env, parse_dotenv};
+use crate::parser::{expand_env, parse_dotenv, parse_dotenv_with_diagnostics};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParseDotenvRequest {
+    pub source: String,
+    #[serde(default)]
+    pub file: Option<String>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolveEnvFilesRequest {
@@ -44,6 +51,12 @@ pub fn parse_dotenv_bytes(bytes: &[u8]) -> Result<Vec<u8>, postcard::Error> {
     let source: String = postcard::from_bytes(bytes)?;
     let entries = parse_dotenv(&source);
     postcard::to_allocvec(&entries)
+}
+
+pub fn parse_dotenv_with_diagnostics_bytes(bytes: &[u8]) -> Result<Vec<u8>, postcard::Error> {
+    let req: ParseDotenvRequest = postcard::from_bytes(bytes)?;
+    let parsed = parse_dotenv_with_diagnostics(&req.source, req.file.as_deref());
+    postcard::to_allocvec(&parsed)
 }
 
 pub fn resolve_env_files_bytes(bytes: &[u8]) -> Result<Vec<u8>, postcard::Error> {
