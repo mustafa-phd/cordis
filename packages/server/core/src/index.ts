@@ -11,6 +11,7 @@ import {
   DEFAULT_HEARTBEAT_INTERVAL,
   DEFAULT_HEARTBEAT_TIMEOUT,
   DEFAULT_MAX_PAYLOAD,
+  DEFAULT_REQUEST_ID_HEADER,
   ForceCloseConnections,
   ServerTransport,
 } from './node.ts'
@@ -25,6 +26,7 @@ export {
   DEFAULT_HEARTBEAT_INTERVAL,
   DEFAULT_HEARTBEAT_TIMEOUT,
   DEFAULT_MAX_PAYLOAD,
+  DEFAULT_REQUEST_ID_HEADER,
   type ForceCloseConnections,
 } from './node.ts'
 export type { RegExpRoutePattern, RoutePattern, StringRoutePattern } from './route.ts'
@@ -321,32 +323,51 @@ class Server extends Service<Server.Intercept> {
     this._transport = createNodeServerTransport(
       {
         onRequest: async (req, res, onFinish) => {
+          const startTime = performance.now()
           req._setBodyLimit(this.config.bodyLimit ?? DEFAULT_BODY_LIMIT)
-          this.ctx.get('std:logger')?.('server:request').debug('%C %s', req.method, req.url)
+          this.ctx
+            .get('std:logger')?.('server:request')
+            .debug('[%s] %C %s', req.id, req.method, req.url)
           onFinish((status, statusText) => {
+            const responseTimeMs =
+              Math.round(Math.max(0, performance.now() - startTime) * 100) / 100
             this.ctx
               .get('std:logger')?.('server:response')
-              .debug('%C %s %s %s', req.method, req.url, status, statusText)
+              .debug(
+                '[%s] %C %s %s %s %fms',
+                req.id,
+                req.method,
+                req.url,
+                status,
+                statusText,
+                responseTimeMs,
+              )
           })
-          if (this._closing && (this.config.return503OnClosing ?? true)) {
-            res.status = 503
-            res.statusText = 'Service Unavailable'
-            res.headers.set('connection', 'close')
-            return
-          }
           try {
-            if (isEncoded(req.path)) {
-              await this.ctx.cascade(this, 'server/request', req, res, async () => {})
-            } else {
-              res.status = 400
+            if (this._closing && (this.config.return503OnClosing ?? true)) {
+              res.status = 503
+              res.statusText = 'Service Unavailable'
+              res.headers.set('connection', 'close')
+              return
             }
-          } catch (error) {
             try {
-              await this.ctx.cascade(this, 'server/error', error, req, res, async () => {
-                this._handleError(error, res)
-              })
-            } catch (handlerError) {
-              this._handleError(handlerError, res)
+              if (isEncoded(req.path)) {
+                await this.ctx.cascade(this, 'server/request', req, res, async () => {})
+              } else {
+                res.status = 400
+              }
+            } catch (error) {
+              try {
+                await this.ctx.cascade(this, 'server/error', error, req, res, async () => {
+                  this._handleError(error, res, req)
+                })
+              } catch (handlerError) {
+                this._handleError(handlerError, res, req)
+              }
+            }
+          } finally {
+            if (!res.headers.has('x-request-id')) {
+              res.headers.set('x-request-id', req.id)
             }
           }
         },
@@ -433,7 +454,11 @@ class Server extends Service<Server.Intercept> {
           }
         },
       },
-      { maxPayload: this.config.maxPayload },
+      {
+        maxPayload: this.config.maxPayload,
+        requestIdHeader: this.config.requestIdHeader,
+        genReqId: this.config.genReqId,
+      },
     )
 
     this.ctx.on('server/request', async (req, res, next) => {
@@ -494,7 +519,7 @@ class Server extends Service<Server.Intercept> {
     }
   }
 
-  private _handleError(error: unknown, res: Response) {
+  private _handleError(error: unknown, res: Response, req: Request) {
     if (ValidationError.is(error)) {
       if (!res.claimed) {
         res.status = 422
@@ -504,7 +529,11 @@ class Server extends Service<Server.Intercept> {
     }
     if (HttpError.is(error)) {
       if (error.status >= 500) {
-        this.ctx.get('std:logger')?.error(error)
+        this.ctx.get('std:logger')?.error(error, {
+          reqId: req.id,
+          method: req.method,
+          path: req.path,
+        })
       }
       if (!res.claimed) {
         res.status = error.status
@@ -517,7 +546,11 @@ class Server extends Service<Server.Intercept> {
       }
       return
     }
-    this.ctx.get('std:logger')?.error(error)
+    this.ctx.get('std:logger')?.error(error, {
+      reqId: req.id,
+      method: req.method,
+      path: req.path,
+    })
     if (!res.claimed) {
       res.status = 500
       res.json({ status: 500, message: 'Internal Server Error' })
@@ -692,6 +725,10 @@ namespace Server {
     heartbeatInterval?: number
     /** Maximum time in milliseconds to wait for a WebSocket pong response before terminating the connection. Set to `0` or `Infinity` to wait until the next heartbeat interval. Defaults to `10000`. */
     heartbeatTimeout?: number
+    /** Incoming request header name to read the request ID from, or `false` to disable reading incoming headers. Defaults to `'x-request-id'`. */
+    requestIdHeader?: string | false
+    /** Custom function to generate a request ID when no valid incoming header is present. Defaults to `crypto.randomUUID()`. */
+    genReqId?: (req: Request) => string
   }
 
   /** Configuration schema for the `Server` service. */
@@ -762,6 +799,13 @@ namespace Server {
       .description(
         'Maximum time in milliseconds to wait for a WebSocket pong response before terminating the connection. Set to `0` or `Infinity` to wait until the next heartbeat interval.',
       ),
+    requestIdHeader: z
+      .union([z.string(), z.const(false)])
+      .default(DEFAULT_REQUEST_ID_HEADER)
+      .description(
+        'Incoming request header name to read the request ID from, or `false` to disable reading incoming headers.',
+      ),
+    genReqId: z.function().hidden(),
   })
 }
 
