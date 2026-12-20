@@ -2,7 +2,7 @@ import { defineProperty, Dict, isNullable } from 'cosmokit'
 import { Context } from './context.ts'
 import { EventEmitter } from './events.ts'
 import { getTraceable, isObject, symbols, withProps } from './utils.ts'
-import type { Disposable, Fiber } from './fiber.ts'
+import { type Disposable, type Fiber, formatFiberState } from './fiber.ts'
 
 declare module './context.ts' {
   interface Context extends Pick<ServiceRegistry, 'get' | 'set' | 'provide'> {}
@@ -24,6 +24,23 @@ function createAccessError(message: string): Error {
   const error = Object.create(Error.prototype)
   error.message = message
   return error
+}
+
+function formatMissingInjectError(prop: string, defSite: Context) {
+  return `cannot get property "${prop}" without inject in <${defSite.fiber.name}> (declare "${prop}" in inject or use ctx.get("${prop}"))`
+}
+
+function formatInactiveContextError(prop: string, defSite: Context, fiber?: Fiber) {
+  const targetFiber = fiber ?? defSite.fiber
+  return `cannot get required service "${prop}" in inactive context <${targetFiber.name}> (state: ${formatFiberState(targetFiber.state)}; access it only while the fiber is active or use ctx.get("${prop}"))`
+}
+
+function formatMissingProvideError(prop: string, ctx: Context) {
+  return `cannot set property "${prop}" without provide in <${ctx.fiber.name}> (call ctx.provide("${prop}") before assigning)`
+}
+
+function formatMultiFiberSetError(name: string, caller: Fiber, owner: Fiber) {
+  return `cannot set property "${name}" in multiple fibers: <${caller.name}> cannot overwrite service owned by <${owner.name}> (update it from the providing fiber or isolate "${name}")`
 }
 
 // - is a symbol
@@ -206,8 +223,9 @@ export class ServiceRegistry {
 
       const services = target[symbols.services]
       const def = services.props[prop]
+      const defSite = (ctx[symbols.shadow] as Context | undefined) ?? ctx
       if (def?.type === 'accessor') {
-        const error = createAccessError(`cannot get property "${prop}" without inject`)
+        const error = createAccessError(formatMissingInjectError(prop, defSite))
         try {
           return def.get.call(ctx, ctx[symbols.receiver], error)
         } catch (e: any) {
@@ -216,7 +234,6 @@ export class ServiceRegistry {
       }
 
       // a fiber-less def site cannot declare `inject` at all, so it keeps the unchecked root access.
-      const defSite = (ctx[symbols.shadow] as Context | undefined) ?? ctx
       if (!defSite.fiber.runtime) {
         return getTraceable(ctx, services._getImpl(prop, false, ctx)?.value)
       }
@@ -224,23 +241,21 @@ export class ServiceRegistry {
       if (!services['_events']._hasHooks('get')) {
         const result = locate(defSite, prop)
         if (!result) {
-          throw enhanceAccessError(
-            createAccessError(`cannot get property "${prop}" without inject`),
-          )
+          throw enhanceAccessError(createAccessError(formatMissingInjectError(prop, defSite)))
         }
         if (result.impl) return getTraceable(ctx, result.impl.value)
         throw enhanceAccessError(
-          createAccessError(`cannot get required service "${prop}" in inactive context`),
+          createAccessError(formatInactiveContextError(prop, defSite, result.fiber)),
         )
       }
 
-      const error = createAccessError(`cannot get property "${prop}" without inject`)
+      const error = createAccessError(formatMissingInjectError(prop, defSite))
       try {
         return services['_events'].cascade('get', ctx, prop, error, () => {
           const result = locate(defSite, prop)
           if (!result) throw error
           if (result.impl) return getTraceable(ctx, result.impl.value)
-          error.message = `cannot get required service "${prop}" in inactive context`
+          error.message = formatInactiveContextError(prop, defSite, result.fiber)
           throw error
         })
       } catch (e: any) {
@@ -253,7 +268,7 @@ export class ServiceRegistry {
         return Reflect.set(target, prop, value, ctx)
       }
 
-      const error = createAccessError(`cannot set property "${prop}" without provide`)
+      const error = createAccessError(formatMissingProvideError(prop, ctx))
       const def = target[symbols.services].props[prop]
       if (!def) {
         if (!ctx.fiber.runtime) return Reflect.set(target, prop, value, ctx)
@@ -359,10 +374,10 @@ export class ServiceRegistry {
     const key = this.ctx[symbols.isolate][name]
     const impl = this.store[key]
     if (!impl) {
-      throw new Error(`cannot set property "${name}" without provide`)
+      throw new Error(formatMissingProvideError(name, this.ctx))
     }
     if (impl.ctx.fiber !== this.ctx.fiber) {
-      throw new Error(`cannot set property "${name}" in multiple fibers`)
+      throw new Error(formatMultiFiberSetError(name, this.ctx.fiber, impl.ctx.fiber))
     }
     impl.value = value
     return true
@@ -536,19 +551,27 @@ export class ServiceRegistry {
         const entries = Array.isArray(mixins)
           ? mixins.map((key) => [key, key])
           : Object.entries(mixins)
-        const getTarget = (ctx: Context) => {
-          // TODO enhance error message
-          return ctx[source]
+        const sourceLabel = typeof source === 'symbol' ? source.toString() : JSON.stringify(source)
+        const getTarget = (ctx: Context, prop: string, error: Error) => {
+          try {
+            return ctx[source]
+          } catch (cause) {
+            if (cause instanceof Error) {
+              error.message = `cannot access mixin property "${prop}" from ${sourceLabel}: ${cause.message}`
+              throw error
+            }
+            throw cause
+          }
         }
-        for (const [key, value] of entries) {
+        for (const [key, alias] of entries) {
           const boundCache = new WeakMap<object, { fn: Function; bound: Function }>()
           const receiverCache = new WeakMap<
             object,
             WeakMap<object, { mixin: object; fn: Function; bound: Function }>
           >()
-          yield this.accessor(value, {
-            get(receiver) {
-              const service = getTarget(this)
+          yield this.accessor(alias, {
+            get(receiver, error) {
+              const service = getTarget(this, alias, error)
               if (isNullable(service)) return service
               if (!receiver) {
                 const value = Reflect.get(service, key, service)
@@ -582,8 +605,8 @@ export class ServiceRegistry {
               }
               return cached.bound
             },
-            set(value, receiver) {
-              const service = getTarget(this)
+            set(value, receiver, error) {
+              const service = getTarget(this, alias, error)
               const mixin = receiver ? withProps(receiver, service) : service
               return Reflect.set(service, key, value, mixin)
             },

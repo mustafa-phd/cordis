@@ -44,11 +44,9 @@ describe('Isolation', () => {
         results.push(access(ctx))
       })
     })
-    expect(results).to.deep.equal([
-      'outer',
-      'cannot get property "foo" without inject',
-      'cannot get property "foo" without inject',
-    ])
+    expect(results[0]).to.equal('outer')
+    expect(results[1]).to.contain('cannot get property "foo" without inject')
+    expect(results[2]).to.contain('cannot get property "foo" without inject')
     await root.fiber.dispose()
   })
 

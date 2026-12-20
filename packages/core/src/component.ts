@@ -52,16 +52,20 @@ export function Inject<K extends InjectKey>(
       }
       value.inject[name] = config
     } else if (decorator.kind === 'method') {
-      const inject = ((value[symbols.decorator] ??= {}).inject ??= Object.create(null))
+      const meta = (value[symbols.decorator] ??= {})
+      const inject = (meta.inject ??= Object.create(null))
       inject[name] = config
-      decorator.addInitializer(function () {
-        const property = this[symbols.tracker]?.property
-        ;(this[symbols.initHooks] ??= []).push(() => {
-          ;(this.ctx as Context).inject(inject, (ctx) => {
-            return value.call(property ? withProps(this, { [property]: ctx }) : this)
+      if (!meta.initialized) {
+        meta.initialized = true
+        decorator.addInitializer(function () {
+          const property = this[symbols.tracker]?.property
+          ;(this[symbols.initHooks] ??= []).push(() => {
+            ;(this.ctx as Context).inject(inject, (ctx) => {
+              return value.call(property ? withProps(this, { [property]: ctx }) : this)
+            })
           })
         })
-      })
+      }
     } else {
       throw new Error('@Inject() can only be used on class or class methods')
     }
