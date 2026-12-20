@@ -1,5 +1,5 @@
 import { Dict } from 'cosmokit'
-import { requirePackageManagerWasm } from './wasm.ts'
+import { applyChangesViaWasm, normalizeChangesViaWasm, stringifyManifestViaWasm } from './wasm.ts'
 
 /** The dependency fields that an installation reads. `peerDependencies` is not one of them. */
 const FIELDS = ['dependencies', 'devDependencies', 'optionalDependencies'] as const
@@ -21,9 +21,12 @@ export function normalizeChanges(changes: DependencyChanges | [string, string | 
     }
   }
   try {
-    return requirePackageManagerWasm().normalize_changes_wasm(entries)
+    return normalizeChangesViaWasm(entries)
   } catch (error) {
-    throw new TypeError(typeof error === 'string' ? error : String(error))
+    if (typeof error === 'string') {
+      throw new TypeError(error)
+    }
+    throw error
   }
 }
 
@@ -38,28 +41,14 @@ export function applyChanges(manifest: any, changes: [string, string | null][]) 
   for (const field of FIELDS) {
     if (manifest[field] !== undefined) subset[field] = manifest[field]
   }
-  const updated = requirePackageManagerWasm().apply_changes_wasm(subset, changes)
+  const updated = applyChangesViaWasm(subset, changes)
   for (const field of FIELDS) {
     if (Object.hasOwn(updated, field)) manifest[field] = updated[field]
   }
   return manifest
 }
 
-function stripUndefined(value: unknown): unknown {
-  if (Array.isArray(value)) {
-    return value.map((item) => (item === undefined ? null : stripUndefined(item)))
-  }
-  if (value && typeof value === 'object') {
-    const out: Record<string, unknown> = {}
-    for (const [k, v] of Object.entries(value)) {
-      if (v !== undefined) out[k] = stripUndefined(v)
-    }
-    return out
-  }
-  return value
-}
-
 /** Serialize a manifest with the indentation and line endings of its original text. */
 export function stringifyManifest(manifest: any, original: string) {
-  return requirePackageManagerWasm().stringify_manifest_wasm(stripUndefined(manifest), original)
+  return stringifyManifestViaWasm(manifest, original)
 }

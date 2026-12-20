@@ -1613,3 +1613,152 @@ fn install_and_start_prompts_are_decoupled_and_check_exit_codes() {
 
     let _ = std::fs::remove_dir_all(&bin_dir);
 }
+
+#[test]
+fn rejects_yarn_version_traversal_from_registry_and_ignores_unsafe_yarn_path() {
+    let tpl_tgz = make_tgz(&[("package.json", r#"{"name":"template"}"#)]);
+    let yarn_tgz = make_tgz(&[("bin/yarn.js", "console.log('pwned')")]);
+
+    for payload in [
+        "/../../../../escaped-yarn-canary",
+        "..\\escaped-yarn-canary",
+    ] {
+        let mut routes = BTreeMap::new();
+        routes.insert("/pkg.tgz".to_string(), MockAction::Ok(tpl_tgz.clone()));
+        routes.insert(
+            "/@yarnpkg/cli-dist".to_string(),
+            MockAction::Ok(
+                serde_json::json!({ "dist-tags": { "latest": payload } })
+                    .to_string()
+                    .into_bytes(),
+            ),
+        );
+        routes.insert(
+            format!("/@yarnpkg/cli-dist/-/cli-dist-{payload}.tgz"),
+            MockAction::Ok(yarn_tgz.clone()),
+        );
+        let reg = MockRegistry::start(routes);
+
+        let work_root = make_temp_dir("yarn-traversal");
+        let work_cwd = work_root.join("nested/a/b/c/work");
+        let cache_home = work_root.join("cache");
+        std::fs::create_dir_all(&work_cwd).unwrap();
+        std::fs::create_dir_all(&cache_home).unwrap();
+
+        let res = run_cli_with(CliRunOptions {
+            cwd: work_cwd.clone(),
+            cleanup: false,
+            registry: Some(&reg.url),
+            args: &["my-app", "--yes", "--mirror", &reg.url],
+            timeout_ms: None,
+            user_agent: "yarn/1.22.19 npm/? node/v22.0.0",
+            stdin_data: None,
+            extra_env: &[("XDG_CACHE_HOME", cache_home.to_str().unwrap())],
+        });
+
+        assert_eq!(res.code, 1, "expected failure for payload {payload}");
+        assert!(
+            res.stderr.contains("invalid yarn version"),
+            "stderr: {}",
+            res.stderr
+        );
+        assert!(!work_root.join("escaped-yarn-canary.cjs").exists());
+        assert!(!work_cwd.join("escaped-yarn-canary.cjs").exists());
+        assert!(!cache_home.join("escaped-yarn-canary.cjs").exists());
+        assert!(!work_cwd.join("my-app/.yarnrc.yml").exists());
+        let _ = std::fs::remove_dir_all(&work_root);
+    }
+
+    // Backslash traversal in .yarnrc.yml yarnPath must be treated as non-standard (Rule 5 no-op).
+    let tpl_backslash_rc = make_tgz(&[
+        ("package.json", r#"{"name":"template"}"#),
+        (
+            ".yarnrc.yml",
+            "yarnPath: .yarn/releases/yarn-..\\evil.cjs\n",
+        ),
+    ]);
+    let mut routes = BTreeMap::new();
+    routes.insert("/pkg.tgz".to_string(), MockAction::Ok(tpl_backslash_rc));
+    let reg = MockRegistry::start(routes);
+    let res = run_cli(
+        Some(&reg.url),
+        &["my-app", "--yes"],
+        None,
+        "yarn/1.22.19 npm/? node/v22.0.0",
+        None,
+    );
+    assert_eq!(res.code, 0, "output: {}", res.output);
+    assert!(!res.cwd.join("my-app/.yarn").exists());
+}
+
+#[test]
+fn cli_rejects_oversized_template_and_yarn_gzip_bombs() {
+    use std::io::Read;
+
+    fn make_zero_bomb_tgz(entry_path: &str, size: u64) -> Vec<u8> {
+        let encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        let mut builder = tar::Builder::new(encoder);
+        let mut header = tar::Header::new_gnu();
+        header.set_size(size);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, entry_path, std::io::repeat(0u8).take(size))
+            .unwrap();
+        let encoder = builder.into_inner().unwrap();
+        encoder.finish().unwrap()
+    }
+
+    // 1. Oversized template tarball (140 MiB of zeros)
+    let big_tpl = make_zero_bomb_tgz("package/big.bin", 140 * 1024 * 1024);
+    let mut routes = BTreeMap::new();
+    routes.insert("/pkg.tgz".to_string(), MockAction::Ok(big_tpl));
+    let reg = MockRegistry::start(routes);
+    let r1 = run_cli(
+        Some(&reg.url),
+        &["app1", "--yes", "--mirror", &reg.url],
+        None,
+        "npm/10.0.0",
+        None,
+    );
+    assert_eq!(r1.code, 1, "output: {}", r1.output);
+    assert!(
+        r1.stderr.contains("invalid tarball from") && r1.stderr.contains("exceeds"),
+        "stderr: {}",
+        r1.stderr
+    );
+    assert!(!r1.cwd.join("app1/big.bin").exists());
+
+    // 2. Oversized @yarnpkg/cli-dist tarball (70 MiB yarn.js)
+    let small_tpl = make_tgz(&[("package.json", r#"{"name":"template"}"#)]);
+    let big_yarn = make_zero_bomb_tgz("package/bin/yarn.js", 70 * 1024 * 1024);
+    let mut routes2 = BTreeMap::new();
+    routes2.insert("/pkg.tgz".to_string(), MockAction::Ok(small_tpl));
+    routes2.insert(
+        "/@yarnpkg/cli-dist".to_string(),
+        MockAction::Ok(
+            serde_json::json!({ "dist-tags": { "latest": "4.9.9" } })
+                .to_string()
+                .into_bytes(),
+        ),
+    );
+    routes2.insert(
+        "/@yarnpkg/cli-dist/-/cli-dist-4.9.9.tgz".to_string(),
+        MockAction::Ok(big_yarn),
+    );
+    let reg2 = MockRegistry::start(routes2);
+    let r2 = run_cli(
+        Some(&reg2.url),
+        &["app2", "--yes", "--mirror", &reg2.url],
+        None,
+        "yarn/1.22.19",
+        None,
+    );
+    assert_eq!(r2.code, 1, "output: {}", r2.output);
+    assert!(
+        r2.stderr.contains("unable to set up yarn") && r2.stderr.contains("exceeds"),
+        "stderr: {}",
+        r2.stderr
+    );
+    assert!(!r2.cwd.join("app2/.yarn/releases/yarn-4.9.9.cjs").exists());
+}

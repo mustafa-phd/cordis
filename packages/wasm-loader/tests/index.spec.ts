@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
-import { createWasmLoader } from '../src/index.ts'
+import { createWasmLoader, WasmLoadError, WasmNotFoundError } from '../src/index.ts'
 
 interface MockWasmModule {
   source: string
@@ -54,6 +54,7 @@ describe('@cordisjs/wasm-loader', () => {
       pathToFileURL(join(srcDir, 'bridge.ts')).href,
     )
     expect(srcLoader.get()?.source).toBe('package-local')
+    expect(srcLoader.getLastError()).toBeUndefined()
     expect(srcLoader.isLoaded()).toBe(true)
     expect(srcLoader.require().version()).toBe('0.9.0')
 
@@ -180,7 +181,7 @@ describe('@cordisjs/wasm-loader', () => {
     )
   })
 
-  it('caches misses as null and throws an actionable error from require()', () => {
+  it('caches misses as null and throws WasmNotFoundError with searched paths from require()', () => {
     const root = createTempDir()
     const callerDir = join(root, 'packages', 'demo', 'src')
     mkdirSync(callerDir, { recursive: true })
@@ -188,11 +189,27 @@ describe('@cordisjs/wasm-loader', () => {
 
     process.chdir(root)
     const loader = createWasmLoader<MockWasmModule>('missing_crate', callerUrl)
+    expect(loader.getLastError()).toBeUndefined()
     expect(loader.get()).toBeUndefined()
     expect(loader.isLoaded()).toBe(false)
-    expect(() => loader.require()).toThrow(/missing-crate/)
-    expect(() => loader.require()).toThrow(/yarn wasm:build/)
-    expect(() => loader.require()).toThrow(/wasm\/missing_crate/)
+
+    const recorded = loader.getLastError()
+    expect(recorded).toBeInstanceOf(WasmNotFoundError)
+    expect(recorded).not.toBeInstanceOf(WasmLoadError)
+    expect(recorded!.crateName).toBe('missing_crate')
+    expect(recorded!.searchedPaths.length).toBeGreaterThan(0)
+    expect(recorded!.message).toContain('missing-crate')
+    expect(recorded!.message).toContain('yarn wasm:build')
+    expect(recorded!.message).toContain('wasm/missing_crate')
+
+    let thrown: unknown
+    try {
+      loader.require()
+    } catch (error) {
+      thrown = error
+    }
+    expect(thrown).toBe(recorded)
+    expect(thrown).toBeInstanceOf(WasmNotFoundError)
 
     // Creating the artifact after a cached miss does not re-probe the filesystem.
     writeWasmArtifact(
@@ -204,16 +221,42 @@ describe('@cordisjs/wasm-loader', () => {
     expect(loader.isLoaded()).toBe(false)
   })
 
-  it('returns undefined when loading a candidate module throws', () => {
+  it('records WasmLoadError with cause when loading a candidate module throws', () => {
     const root = createTempDir()
     const callerDir = join(root, 'packages', 'demo', 'src')
     mkdirSync(callerDir, { recursive: true })
     const callerUrl = pathToFileURL(join(callerDir, 'bridge.ts')).href
-    writeWasmArtifact(root, 'broken_crate', `throw new Error('corrupt artifact')\n`)
+    const artifactPath = writeWasmArtifact(
+      root,
+      'broken_crate',
+      `throw new Error('corrupt artifact')\n`,
+    )
 
     const loader = createWasmLoader<MockWasmModule>('broken_crate', callerUrl)
     expect(loader.get()).toBeUndefined()
     expect(loader.isLoaded()).toBe(false)
-    expect(() => loader.require()).toThrow(/yarn wasm:build/)
+
+    const recorded = loader.getLastError()
+    expect(recorded).toBeInstanceOf(WasmLoadError)
+    expect(recorded).not.toBeInstanceOf(WasmNotFoundError)
+    expect((recorded as WasmLoadError).crateName).toBe('broken_crate')
+    expect((recorded as WasmLoadError).artifactPath).toBe(artifactPath)
+    expect((recorded as WasmLoadError).searchedPaths).toContain(artifactPath)
+    expect(recorded!.cause).toBeInstanceOf(Error)
+    expect((recorded!.cause as Error).message).toBe('corrupt artifact')
+    expect(recorded!.message).toContain('broken-crate')
+    expect(recorded!.message).toContain('corrupt artifact')
+    expect(recorded!.message).not.toContain('is not built')
+
+    let thrown: unknown
+    try {
+      loader.require()
+    } catch (error) {
+      thrown = error
+    }
+    expect(thrown).toBe(recorded)
+    expect(thrown).toBeInstanceOf(WasmLoadError)
+    expect((thrown as WasmLoadError).cause).toBeInstanceOf(Error)
+    expect(((thrown as WasmLoadError).cause as Error).message).toBe('corrupt artifact')
   })
 })

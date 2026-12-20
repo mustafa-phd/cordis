@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { applyChanges, normalizeChanges, stringifyManifest } from '../src/manifest.ts'
 import {
   createDepPathToFilename,
@@ -8,7 +8,11 @@ import {
 } from '../src/readers/pnpm-path.ts'
 import { diffState, nameOf, PackageState, splitName } from '../src/state.ts'
 import { compareVersions, isInRange } from '../src/version.ts'
-import { getPackageManagerWasm, isPackageManagerWasmLoaded } from '../src/wasm.ts'
+import {
+  getPackageManagerWasm,
+  isPackageManagerWasmLoaded,
+  parseLockVersionsViaWasm,
+} from '../src/wasm.ts'
 
 describe('cordis-package-manager WASM bridge', () => {
   it('loads and caches the compiled cordis-package-manager WASM module', () => {
@@ -74,14 +78,96 @@ describe('cordis-package-manager WASM bridge', () => {
     expect(diff.added[0].name).toBe('alpha')
   })
 
-  it('delegates yarn classic lockfile parsing to WASM', () => {
-    const wasm = getPackageManagerWasm()!
-    const versions = wasm.parse_lock_versions_wasm(
+  it('delegates yarn classic lockfile parsing to WASM over binary postcard', () => {
+    const versions = parseLockVersionsViaWasm(
       '# yarn lockfile v1\n\n"alpha@https://example.com/a,b.tgz", alpha@^1.0.0:\n  version "1.2.3"\n',
     )
-    expect(versions).toEqual({
+    expect(Object.fromEntries(versions)).toEqual({
       'alpha@https://example.com/a,b.tgz': '1.2.3',
       'alpha@^1.0.0': '1.2.3',
     })
+  })
+
+  it('routes complex package-manager calls through *_bytes without calling legacy *_wasm', () => {
+    const wasm = getPackageManagerWasm()!
+    const legacySpies = [
+      vi.spyOn(wasm, 'normalize_changes_wasm'),
+      vi.spyOn(wasm, 'apply_changes_wasm'),
+      vi.spyOn(wasm, 'stringify_manifest_wasm'),
+      vi.spyOn(wasm, 'parse_dep_path_wasm'),
+      vi.spyOn(wasm, 'split_name_wasm'),
+      vi.spyOn(wasm, 'diff_state_wasm'),
+      vi.spyOn(wasm, 'parse_lock_versions_wasm'),
+    ]
+
+    try {
+      expect(normalizeChanges({ alpha: '^1.0.0' })).toEqual([['alpha', '^1.0.0']])
+      const manifest = { name: 'demo', dependencies: { b: '1.0.0' } }
+      applyChanges(manifest, [['a', '2.0.0']])
+      expect(stringifyManifest(manifest, '{\n  "name": "demo"\n}\n')).toContain('"a": "2.0.0"')
+      expect(parseDepPath('/alpha@1.0.0')).toEqual({
+        name: 'alpha',
+        version: '1.0.0',
+        local: false,
+      })
+      expect(splitName('@scope/a@1.0.0')).toEqual(['@scope/a', '1.0.0'])
+      expect(diffState('/proj', new Map(), new Map()).added).toEqual([])
+      expect(
+        parseLockVersionsViaWasm('alpha@^1.0.0:\n  version "1.0.0"\n').get('alpha@^1.0.0'),
+      ).toBe('1.0.0')
+
+      for (const spy of legacySpies) {
+        expect(spy).not.toHaveBeenCalled()
+      }
+    } finally {
+      for (const spy of legacySpies) spy.mockRestore()
+    }
+  })
+
+  it('throws JS Error/TypeError instances with stack traces on invalid WASM inputs', () => {
+    const wasm = getPackageManagerWasm()!
+    const cases: { op: string; invoke: () => unknown }[] = [
+      {
+        op: 'normalize_changes_wasm',
+        invoke: () => wasm.normalize_changes_wasm([['../bad', '1.0.0']]),
+      },
+      {
+        op: 'normalize_changes_wasm',
+        invoke: () => wasm.normalize_changes_wasm('not-an-array' as any),
+      },
+      {
+        op: 'apply_changes_wasm',
+        invoke: () => wasm.apply_changes_wasm({}, 'not-an-array' as any),
+      },
+      {
+        op: 'stringify_manifest_wasm',
+        invoke: () => wasm.stringify_manifest_wasm(Symbol('unserializable') as any, '{}'),
+      },
+      {
+        op: 'diff_state_wasm',
+        invoke: () => wasm.diff_state_wasm('invalid-request' as any),
+      },
+    ]
+
+    for (const { op, invoke } of cases) {
+      let thrown: unknown
+      try {
+        invoke()
+      } catch (error) {
+        thrown = error
+      }
+      expect(thrown).toBeInstanceOf(Error)
+      expect(thrown).toBeInstanceOf(TypeError)
+      const err = thrown as Error
+      expect(err.message).toContain(op)
+      expect(typeof err.stack).toBe('string')
+      expect(err.stack!.length).toBeGreaterThan(0)
+    }
+
+    // Verify WASM instance remains healthy after errors.
+    expect(wasm.package_manager_version()).toBe('0.1.0')
+    expect(wasm.stringify_manifest_wasm({ name: 'ok' }, '{"name":"ok"}')).toBe(
+      '{\n  "name": "ok"\n}',
+    )
   })
 })

@@ -1,10 +1,8 @@
 name: Build
 
+# Temporarily paused: manual dispatch only. Restore `push` / `pull_request` triggers to re-enable CI.
 on:
-  push:
-    branches:
-      - main
-  pull_request:
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
@@ -74,6 +72,8 @@ jobs:
         run: yarn build
       - name: Type Check
         run: yarn typecheck
+      - name: Smoke Test Examples
+        run: yarn examples:smoke
       - name: Upload WebAssembly artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

@@ -1,6 +1,6 @@
 use cordis_core::{
-    Component, Context, CoreError, Disposable, EffectOutput, EventKey, EventOptions, Inject,
-    Service,
+    CascadeMode, Component, Context, CoreError, Disposable, EffectOutput, EventKey, EventOptions,
+    Inject, Service, SyncMode,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
@@ -9,6 +9,7 @@ use std::thread;
 struct OrderEvent;
 impl EventKey for OrderEvent {
     const NAME: &'static str = "regression/order";
+    type Mode = SyncMode;
     type Payload = usize;
     type Output = ();
 }
@@ -16,6 +17,7 @@ impl EventKey for OrderEvent {
 struct BailOrderEvent;
 impl EventKey for BailOrderEvent {
     const NAME: &'static str = "regression/bail_order";
+    type Mode = SyncMode;
     type Payload = usize;
     type Output = Option<usize>;
 }
@@ -23,6 +25,7 @@ impl EventKey for BailOrderEvent {
 struct CascadeOrderEvent;
 impl EventKey for CascadeOrderEvent {
     const NAME: &'static str = "regression/cascade_order";
+    type Mode = CascadeMode;
     type Payload = ();
     type Output = Vec<String>;
 }

@@ -26,4 +26,6 @@ pub use package_json::{is_valid_package_name, to_valid_package_name, update_pack
 pub use scaffold::{extract_tarball_strip1, run_scaffold};
 #[cfg(not(target_arch = "wasm32"))]
 pub use yarn::native::{default_yarn_dirs, stage_yarn_bin, StageYarnError, StageYarnOptions};
-pub use yarn::{parse_pinned_yarn_version, parse_user_agent, StageYarnAgent};
+pub use yarn::{
+    is_valid_yarn_version, parse_pinned_yarn_version, parse_user_agent, StageYarnAgent,
+};

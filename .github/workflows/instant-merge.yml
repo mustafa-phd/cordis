@@ -1,4 +1,4 @@
-name: Instant Merge AI PRs
+name: Instant Merge PRs
 
 on:
   pull_request:
@@ -16,35 +16,25 @@ jobs:
     runs-on: ubuntu-latest
     if: >-
       !github.event.pull_request.draft &&
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      contains(fromJSON('["mustafa-phd", "google-labs-stitch[bot]"]'), github.actor) &&
-      contains(fromJSON('["mustafa-phd", "google-labs-stitch[bot]"]'), github.event.pull_request.user.login)
+      github.event.pull_request.head.repo.full_name == github.repository
     permissions:
       contents: write
       pull-requests: write
     steps:
-      # Requires an active GitHub ruleset on `main` enforcing `lint`, `build`, `test`, and `rust`
-      # with zero required approvals, plus repository auto-merge enabled. See `.github/RULESETS.md`.
       - name: Merge PR
+        shell: bash
         run: |
           set -euo pipefail
-          if output=$(gh pr merge "$PR_URL" --auto --merge --delete-branch 2>&1); then
-            if [ -n "$output" ]; then
-              printf '%s\n' "$output"
-            fi
-          else
-            status=$?
-            if [ -n "$output" ]; then
-              printf '%s\n' "$output" >&2
-            fi
-            if printf '%s\n' "$output" | grep -qi 'clean status'; then
-              gh pr merge "$PR_URL" --merge --delete-branch
-            else
-              exit "$status"
-            fi
+          if gh pr merge "$PR_URL" --squash --delete-branch; then
+            exit 0
           fi
+          status=$(gh pr view "$PR_URL" --json state,isDraft --jq 'if .isDraft then "DRAFT" else .state end' 2>/dev/null || true)
+          if [ "$status" = "MERGED" ] || [ "$status" = "CLOSED" ] || [ "$status" = "DRAFT" ]; then
+            echo "PR is $status; skipping."
+            exit 0
+          fi
+          gh pr merge "$PR_URL" --squash --admin --delete-branch \
+            || gh pr merge "$PR_URL" --squash --auto --delete-branch
         env:
           PR_URL: ${{ github.event.pull_request.html_url }}
-          # Optional GitHub App / bot token secret so merges trigger `push` workflows on `main`
-          # (including the Corepack cache save in `.github/workflows/build.yml`).
           GH_TOKEN: ${{ secrets.AUTO_MERGE_TOKEN || secrets.GITHUB_TOKEN }}

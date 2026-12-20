@@ -1,6 +1,8 @@
 use crate::component::{Component, ComponentRegistry, ComponentRegistryInner, Inject};
 use crate::error::{AccessError, CoreError};
-use crate::events::{EventEmitter, EventEmitterInner, EventKey, EventOptions};
+use crate::events::{
+    EventEmitter, EventEmitterInner, EventKey, EventOptions, SupportsSyncListener, SyncMode,
+};
 use crate::fiber::{Disposable, EffectOutput, Fiber, FiberOptions};
 use crate::reflect::{ServiceRegistry, ServiceRegistryInner};
 use crate::scheduler::{FlushFuture, Scheduler, Spawner, TickFuture};
@@ -544,40 +546,40 @@ impl Context {
         self.use_site().fiber().effect(setup, label)
     }
 
-    /// Subscribes a typed event listener automatically cleaned up when this context's fiber unloads.
-    pub fn on<E: EventKey, F>(
-        &self,
-        listener: F,
-        options: EventOptions,
-    ) -> Result<Disposable, CoreError>
+    /// Subscribes a synchronous typed event listener automatically cleaned up when this context's fiber unloads.
+    ///
+    /// Accepted for both [`SyncMode`] and [`AsyncMode`](crate::AsyncMode) events.
+    pub fn on<E, F>(&self, listener: F, options: EventOptions) -> Result<Disposable, CoreError>
     where
+        E: EventKey,
+        E::Mode: SupportsSyncListener,
         F: Fn(&E::Payload) -> Result<E::Output, CoreError> + Send + Sync + 'static,
     {
         self.events().on::<E, F>(listener, options)
     }
 
-    /// Subscribes a one-shot typed event listener.
-    pub fn once<E: EventKey, F>(
-        &self,
-        listener: F,
-        options: EventOptions,
-    ) -> Result<Disposable, CoreError>
+    /// Subscribes a one-shot synchronous typed event listener.
+    ///
+    /// Accepted for both [`SyncMode`] and [`AsyncMode`](crate::AsyncMode) events.
+    pub fn once<E, F>(&self, listener: F, options: EventOptions) -> Result<Disposable, CoreError>
     where
+        E: EventKey,
+        E::Mode: SupportsSyncListener,
         F: Fn(&E::Payload) -> Result<E::Output, CoreError> + Send + Sync + 'static,
     {
         self.events().once::<E, F>(listener, options)
     }
 
-    /// Dispatches a typed event synchronously to all matching listeners.
-    pub fn emit<E: EventKey>(
+    /// Dispatches a [`SyncMode`] typed event synchronously to all matching listeners.
+    pub fn emit<E: EventKey<Mode = SyncMode>>(
         &self,
         payload: &E::Payload,
     ) -> Result<(), crate::error::AggregateError> {
         self.events().emit::<E>(payload)
     }
 
-    /// Dispatches a typed event synchronously with a filtering context.
-    pub fn emit_with<E: EventKey>(
+    /// Dispatches a [`SyncMode`] typed event synchronously with a filtering context.
+    pub fn emit_with<E: EventKey<Mode = SyncMode>>(
         &self,
         source: &Context,
         payload: &E::Payload,

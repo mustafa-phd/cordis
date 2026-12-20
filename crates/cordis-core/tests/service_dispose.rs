@@ -1,4 +1,6 @@
-use cordis_core::{Component, Context, CoreError, EffectOutput, EventKey, EventOptions, Service};
+use cordis_core::{
+    Component, Context, CoreError, EffectOutput, EventKey, EventOptions, Service, SyncMode,
+};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
@@ -176,6 +178,7 @@ async fn releases_dependencies_after_cleanup_error_and_keeps_provider_listeners_
     struct CustomEvent;
     impl EventKey for CustomEvent {
         const NAME: &'static str = "custom-event";
+        type Mode = SyncMode;
         type Payload = ();
         type Output = ();
     }

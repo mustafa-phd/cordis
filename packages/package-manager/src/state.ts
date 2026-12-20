@@ -1,5 +1,10 @@
 import { relative, resolve, sep } from 'node:path'
-import { RawPackageChange, requirePackageManagerWasm } from './wasm.ts'
+import {
+  diffStateViaWasm,
+  RawPackageChange,
+  requirePackageManagerWasm,
+  splitNameViaWasm,
+} from './wasm.ts'
 
 /** A package installed at a location. */
 export interface PackageState {
@@ -36,7 +41,7 @@ export type InstallState = Map<string, PackageState>
 
 /** Split a specifier `<name>@<rest>`, whose name may be scoped. */
 export function splitName(spec: string): [string, string] {
-  return requirePackageManagerWasm().split_name_wasm(spec)
+  return splitNameViaWasm(spec)
 }
 
 /** the dependency name of a location, i.e. the path below its last `node_modules` folder */
@@ -93,10 +98,7 @@ export interface StateDiff {
 }
 
 export function diffState(root: string, before: InstallState, after: InstallState): StateDiff {
-  const raw = requirePackageManagerWasm().diff_state_wasm({
-    before: [...before.entries()],
-    after: [...after.entries()],
-  })
+  const raw = diffStateViaWasm([...before.entries()], [...after.entries()])
   const toChange = (entry: RawPackageChange): PackageChange => ({
     name: entry.name,
     path: resolve(root, entry.location),

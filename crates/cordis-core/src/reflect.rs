@@ -1,6 +1,6 @@
 use crate::context::{Context, IsolateNode, RealmId};
 use crate::error::{AccessError, CoreError};
-use crate::events::{EventEmitter, EventEmitterInner, EventKey, EventOptions};
+use crate::events::{EventEmitter, EventEmitterInner, EventKey, EventOptions, SyncMode};
 use crate::fiber::{Disposable, EffectOutput, Fiber};
 use crate::scoped::Scoped;
 use crate::service::Service;
@@ -21,6 +21,7 @@ pub type CheckFn = Arc<dyn Fn(&Context) -> bool + Send + Sync>;
 pub struct ServiceEvent;
 impl EventKey for ServiceEvent {
     const NAME: &'static str = "service";
+    type Mode = SyncMode;
     type Payload = ServiceChangePayload;
     type Output = ();
 }

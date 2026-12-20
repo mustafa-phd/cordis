@@ -10,10 +10,294 @@ use std::sync::{Arc, Mutex, RwLock};
 
 static NEXT_HOOK_ID: AtomicU64 = AtomicU64::new(1);
 
+mod sealed {
+    pub trait Sealed {}
+}
+
+/// Sealed trait implemented by the four event dispatch mode markers:
+/// [`SyncMode`], [`AsyncMode`], [`CascadeMode`], and [`AsyncCascadeMode`].
+///
+/// Every [`EventKey`] declares exactly one `Mode`, allowing the compiler to
+/// reject mismatched listener registrations and dispatches at compile time.
+pub trait EventMode: sealed::Sealed + 'static {}
+
+/// Sealed trait for event dispatch modes that accept synchronous listeners via
+/// [`EventEmitter::on`] and [`EventEmitter::once`] (and [`Context::on`] / [`Context::once`]).
+///
+/// Implemented for [`SyncMode`] and [`AsyncMode`].
+pub trait SupportsSyncListener: EventMode {}
+
+/// Dispatch mode marker for synchronous events.
+///
+/// - **Registration**: [`EventEmitter::on`], [`EventEmitter::once`], [`Context::on`], [`Context::once`]
+/// - **Dispatch**: [`EventEmitter::emit`], [`EventEmitter::emit_with`], [`EventEmitter::emit_filtered`],
+///   [`EventEmitter::bail`], [`EventEmitter::bail_filtered`], [`Context::emit`], [`Context::emit_with`]
+///
+/// Asynchronous and cascade registration or dispatch methods are rejected at compile time:
+///
+/// ```compile_fail,E0271
+/// use cordis_core::{Context, EventKey, EventOptions, SyncMode};
+///
+/// struct SyncOnly;
+/// impl EventKey for SyncOnly {
+///     const NAME: &'static str = "example/sync";
+///     type Mode = SyncMode;
+///     type Payload = ();
+///     type Output = ();
+/// }
+///
+/// let ctx = Context::new();
+/// let _ = ctx.events().on_async::<SyncOnly, _>(|_| Box::pin(async { Ok(()) }), EventOptions::default());
+/// ```
+///
+/// ```compile_fail,E0271
+/// use cordis_core::{Context, EventKey, EventOptions, SyncMode};
+///
+/// struct SyncOnly;
+/// impl EventKey for SyncOnly {
+///     const NAME: &'static str = "example/sync";
+///     type Mode = SyncMode;
+///     type Payload = ();
+///     type Output = ();
+/// }
+///
+/// let ctx = Context::new();
+/// let _ = ctx.events().on_cascade::<SyncOnly, _>(|_, next| next(), EventOptions::default());
+/// ```
+///
+/// ```compile_fail,E0271
+/// use std::sync::Arc;
+/// use cordis_core::{Context, EventKey, SyncMode};
+///
+/// struct SyncOnly;
+/// impl EventKey for SyncOnly {
+///     const NAME: &'static str = "example/sync";
+///     type Mode = SyncMode;
+///     type Payload = ();
+///     type Output = ();
+/// }
+///
+/// async fn bad() {
+///     let ctx = Context::new();
+///     let _ = ctx.events().emit_async::<SyncOnly>(Arc::new(())).await;
+/// }
+/// ```
+pub struct SyncMode;
+
+impl sealed::Sealed for SyncMode {}
+impl EventMode for SyncMode {}
+impl SupportsSyncListener for SyncMode {}
+
+/// Dispatch mode marker for asynchronous events.
+///
+/// - **Registration**: [`EventEmitter::on`], [`EventEmitter::once`], [`Context::on`], [`Context::once`],
+///   [`EventEmitter::on_async`], [`EventEmitter::once_async`]
+/// - **Dispatch**: [`EventEmitter::emit_async`], [`EventEmitter::emit_async_with`],
+///   [`EventEmitter::emit_async_filtered`], [`EventEmitter::bail_async`], [`EventEmitter::bail_async_filtered`]
+///
+/// Both synchronous (`on`/`once`) and asynchronous (`on_async`/`once_async`) listeners
+/// may be registered on an [`AsyncMode`] event; `emit_async` and `bail_async` invoke both.
+/// Synchronous dispatch (`emit`, `bail`) and cascade methods are rejected at compile time
+/// so async listeners cannot be silently dropped:
+///
+/// ```compile_fail,E0271
+/// use cordis_core::{AsyncMode, Context, EventKey};
+///
+/// struct AsyncOnly;
+/// impl EventKey for AsyncOnly {
+///     const NAME: &'static str = "example/async";
+///     type Mode = AsyncMode;
+///     type Payload = ();
+///     type Output = ();
+/// }
+///
+/// let ctx = Context::new();
+/// let _ = ctx.emit::<AsyncOnly>(&());
+/// ```
+///
+/// ```compile_fail,E0271
+/// use cordis_core::{AsyncMode, Context, EventKey};
+///
+/// struct AsyncBail;
+/// impl EventKey for AsyncBail {
+///     const NAME: &'static str = "example/async-bail";
+///     type Mode = AsyncMode;
+///     type Payload = ();
+///     type Output = Option<i32>;
+/// }
+///
+/// let ctx = Context::new();
+/// let _ = ctx.events().bail::<AsyncBail, _>(&());
+/// ```
+///
+/// ```compile_fail,E0271
+/// use cordis_core::{AsyncMode, Context, EventKey, EventOptions};
+///
+/// struct AsyncOnly;
+/// impl EventKey for AsyncOnly {
+///     const NAME: &'static str = "example/async";
+///     type Mode = AsyncMode;
+///     type Payload = ();
+///     type Output = ();
+/// }
+///
+/// let ctx = Context::new();
+/// let _ = ctx.events().on_cascade_async::<AsyncOnly, _>(|_, next| next(), EventOptions::default());
+/// ```
+pub struct AsyncMode;
+
+impl sealed::Sealed for AsyncMode {}
+impl EventMode for AsyncMode {}
+impl SupportsSyncListener for AsyncMode {}
+
+/// Dispatch mode marker for synchronous cascade middleware events.
+///
+/// - **Registration**: [`EventEmitter::on_cascade`]
+/// - **Dispatch**: [`EventEmitter::cascade`], [`EventEmitter::cascade_filtered`]
+///
+/// Non-cascade and async cascade methods are rejected at compile time:
+///
+/// ```compile_fail,E0277
+/// use cordis_core::{CascadeMode, Context, EventKey, EventOptions};
+///
+/// struct SyncCascade;
+/// impl EventKey for SyncCascade {
+///     const NAME: &'static str = "example/cascade";
+///     type Mode = CascadeMode;
+///     type Payload = ();
+///     type Output = ();
+/// }
+///
+/// let ctx = Context::new();
+/// let _ = ctx.on::<SyncCascade, _>(|_| Ok(()), EventOptions::default());
+/// ```
+///
+/// ```compile_fail,E0271
+/// use cordis_core::{CascadeMode, Context, EventKey};
+///
+/// struct SyncCascade;
+/// impl EventKey for SyncCascade {
+///     const NAME: &'static str = "example/cascade";
+///     type Mode = CascadeMode;
+///     type Payload = ();
+///     type Output = ();
+/// }
+///
+/// let ctx = Context::new();
+/// let _ = ctx.emit::<SyncCascade>(&());
+/// ```
+///
+/// ```compile_fail,E0271
+/// use std::sync::Arc;
+/// use cordis_core::{CascadeMode, Context, EventKey};
+///
+/// struct SyncCascade;
+/// impl EventKey for SyncCascade {
+///     const NAME: &'static str = "example/cascade";
+///     type Mode = CascadeMode;
+///     type Payload = ();
+///     type Output = ();
+/// }
+///
+/// async fn bad() {
+///     let ctx = Context::new();
+///     let _ = ctx.events().cascade_async::<SyncCascade, _>(Arc::new(()), || Box::pin(async { Ok(()) })).await;
+/// }
+/// ```
+pub struct CascadeMode;
+
+impl sealed::Sealed for CascadeMode {}
+impl EventMode for CascadeMode {}
+
+/// Dispatch mode marker for asynchronous cascade middleware events.
+///
+/// - **Registration**: [`EventEmitter::on_cascade_async`]
+/// - **Dispatch**: [`EventEmitter::cascade_async`], [`EventEmitter::cascade_async_filtered`]
+///
+/// Non-cascade and synchronous cascade methods are rejected at compile time:
+///
+/// ```compile_fail,E0271
+/// use cordis_core::{AsyncCascadeMode, Context, EventKey, EventOptions};
+///
+/// struct AsyncCascade;
+/// impl EventKey for AsyncCascade {
+///     const NAME: &'static str = "example/cascade-async";
+///     type Mode = AsyncCascadeMode;
+///     type Payload = ();
+///     type Output = ();
+/// }
+///
+/// let ctx = Context::new();
+/// let _ = ctx.events().on_cascade::<AsyncCascade, _>(|_, next| next(), EventOptions::default());
+/// ```
+///
+/// ```compile_fail,E0271
+/// use cordis_core::{AsyncCascadeMode, Context, EventKey, EventOptions};
+///
+/// struct AsyncCascade;
+/// impl EventKey for AsyncCascade {
+///     const NAME: &'static str = "example/cascade-async";
+///     type Mode = AsyncCascadeMode;
+///     type Payload = ();
+///     type Output = ();
+/// }
+///
+/// let ctx = Context::new();
+/// let _ = ctx.events().on_async::<AsyncCascade, _>(|_| Box::pin(async { Ok(()) }), EventOptions::default());
+/// ```
+///
+/// ```compile_fail,E0271
+/// use cordis_core::{AsyncCascadeMode, Context, EventKey};
+///
+/// struct AsyncCascade;
+/// impl EventKey for AsyncCascade {
+///     const NAME: &'static str = "example/cascade-async";
+///     type Mode = AsyncCascadeMode;
+///     type Payload = ();
+///     type Output = ();
+/// }
+///
+/// let ctx = Context::new();
+/// let _ = ctx.events().cascade::<AsyncCascade, _>(&(), || Ok(()));
+/// ```
+pub struct AsyncCascadeMode;
+
+impl sealed::Sealed for AsyncCascadeMode {}
+impl EventMode for AsyncCascadeMode {}
+
 /// Trait defining a strongly-typed event key for [`EventEmitter`].
+///
+/// Each event key specifies its dispatch [`Mode`](Self::Mode) using one of the four
+/// sealed mode markers:
+///
+/// - [`SyncMode`]: synchronous `on`/`once` with `emit*` and `bail*`.
+/// - [`AsyncMode`]: synchronous `on`/`once` and asynchronous `on_async`/`once_async`
+///   with `emit_async*` and `bail_async*`.
+/// - [`CascadeMode`]: synchronous middleware `on_cascade` with `cascade*`.
+/// - [`AsyncCascadeMode`]: asynchronous middleware `on_cascade_async` with `cascade_async*`.
+///
+/// # Example
+///
+/// ```
+/// use cordis_core::{Context, EventKey, EventOptions, SyncMode};
+///
+/// struct PingEvent;
+/// impl EventKey for PingEvent {
+///     const NAME: &'static str = "example/ping";
+///     type Mode = SyncMode;
+///     type Payload = u32;
+///     type Output = ();
+/// }
+///
+/// let ctx = Context::new();
+/// let _disp = ctx.on::<PingEvent, _>(|_| Ok(()), EventOptions::default()).unwrap();
+/// ctx.emit::<PingEvent>(&42).unwrap();
+/// ```
 pub trait EventKey: 'static {
     /// Event name used for routing and diagnostics.
     const NAME: &'static str;
+    /// Dispatch mode restricting which registration and dispatch methods accept this event.
+    type Mode: EventMode;
     /// Event payload passed to listeners.
     type Payload: Send + Sync + 'static;
     /// Return type produced by listeners (e.g. `()` for `emit`, `Option<T>` for `bail`).
@@ -80,6 +364,37 @@ enum HookCallback {
     Async(AsyncCallback),
     Cascade(CascadeCallback),
     CascadeAsync(AsyncCascadeCallback),
+}
+
+impl HookCallback {
+    const fn kind_name(&self) -> &'static str {
+        match self {
+            Self::Sync(_) => "sync",
+            Self::Async(_) => "async",
+            Self::Cascade(_) => "cascade",
+            Self::CascadeAsync(_) => "cascade_async",
+        }
+    }
+}
+
+fn incompatible_listener_message(
+    event_name: &str,
+    dispatch_mode: &str,
+    callback: &HookCallback,
+) -> String {
+    format!(
+        "event {event_name:?} dispatched in {dispatch_mode} mode encountered incompatible {} listener",
+        callback.kind_name()
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn event_type_mismatch<T>(event_name: &'static str, role: &'static str) -> CoreError {
+    CoreError::custom(format!(
+        "event \"{event_name}\" {role} does not match expected type `{}`",
+        std::any::type_name::<T>()
+    ))
 }
 
 struct HookEntry {
@@ -319,18 +634,18 @@ impl EventEmitter {
 
     /// Registers a synchronous typed event listener, removed automatically when
     /// the owner context's fiber unloads.
-    pub fn on<E: EventKey, F>(
-        &self,
-        listener: F,
-        options: EventOptions,
-    ) -> Result<Disposable, CoreError>
+    ///
+    /// Accepted for both [`SyncMode`] and [`AsyncMode`] events.
+    pub fn on<E, F>(&self, listener: F, options: EventOptions) -> Result<Disposable, CoreError>
     where
+        E: EventKey,
+        E::Mode: SupportsSyncListener,
         F: Fn(&E::Payload) -> Result<E::Output, CoreError> + Send + Sync + 'static,
     {
         let cb: SyncCallback = Arc::new(move |payload: &dyn Any| {
             let typed = payload
                 .downcast_ref::<E::Payload>()
-                .ok_or_else(|| CoreError::custom("event payload type mismatch"))?;
+                .ok_or_else(|| event_type_mismatch::<E::Payload>(E::NAME, "payload"))?;
             let out = listener(typed)?;
             Ok(Box::new(out))
         });
@@ -338,13 +653,14 @@ impl EventEmitter {
             .register_entry(&self.ctx, E::NAME, options, HookCallback::Sync(cb))
     }
 
-    /// Registers an asynchronous typed event listener.
-    pub fn on_async<E: EventKey, F>(
+    /// Registers an asynchronous typed event listener for an [`AsyncMode`] event.
+    pub fn on_async<E, F>(
         &self,
         listener: F,
         options: EventOptions,
     ) -> Result<Disposable, CoreError>
     where
+        E: EventKey<Mode = AsyncMode>,
         F: Fn(Arc<E::Payload>) -> BoxFuture<'static, Result<E::Output, CoreError>>
             + Send
             + Sync
@@ -355,7 +671,7 @@ impl EventEmitter {
                 Ok(v) => v,
                 Err(_) => {
                     return Box::pin(async {
-                        Err(CoreError::custom("event payload type mismatch"))
+                        Err(event_type_mismatch::<E::Payload>(E::NAME, "payload"))
                     });
                 }
             };
@@ -371,12 +687,12 @@ impl EventEmitter {
 
     /// Registers a one-shot synchronous typed event listener that unregisters
     /// itself upon its first invocation (safe under recursion and concurrent dispatches).
-    pub fn once<E: EventKey, F>(
-        &self,
-        listener: F,
-        options: EventOptions,
-    ) -> Result<Disposable, CoreError>
+    ///
+    /// Accepted for both [`SyncMode`] and [`AsyncMode`] events.
+    pub fn once<E, F>(&self, listener: F, options: EventOptions) -> Result<Disposable, CoreError>
     where
+        E: EventKey,
+        E::Mode: SupportsSyncListener,
         F: Fn(&E::Payload) -> Result<E::Output, CoreError> + Send + Sync + 'static,
     {
         let called = Arc::new(AtomicBool::new(false));
@@ -405,13 +721,14 @@ impl EventEmitter {
         Ok(dispose)
     }
 
-    /// Registers a one-shot asynchronous typed event listener.
-    pub fn once_async<E: EventKey, F>(
+    /// Registers a one-shot asynchronous typed event listener for an [`AsyncMode`] event.
+    pub fn once_async<E, F>(
         &self,
         listener: F,
         options: EventOptions,
     ) -> Result<Disposable, CoreError>
     where
+        E: EventKey<Mode = AsyncMode>,
         F: Fn(Arc<E::Payload>) -> BoxFuture<'static, Result<E::Output, CoreError>>
             + Send
             + Sync
@@ -444,13 +761,14 @@ impl EventEmitter {
         Ok(dispose)
     }
 
-    /// Registers a synchronous cascade middleware listener for typed event `E`.
-    pub fn on_cascade<E: EventKey, F>(
+    /// Registers a synchronous cascade middleware listener for a [`CascadeMode`] event `E`.
+    pub fn on_cascade<E, F>(
         &self,
         listener: F,
         options: EventOptions,
     ) -> Result<Disposable, CoreError>
     where
+        E: EventKey<Mode = CascadeMode>,
         F: Fn(
                 &E::Payload,
                 &mut dyn FnMut() -> Result<E::Output, CoreError>,
@@ -462,13 +780,13 @@ impl EventEmitter {
         let cb: CascadeCallback = Arc::new(move |payload, next| {
             let typed = payload
                 .downcast_ref::<E::Payload>()
-                .ok_or_else(|| CoreError::custom("event payload type mismatch"))?;
+                .ok_or_else(|| event_type_mismatch::<E::Payload>(E::NAME, "payload"))?;
             let mut typed_next = || -> Result<E::Output, CoreError> {
                 let boxed = next()?;
                 boxed
                     .downcast::<E::Output>()
                     .map(|b| *b)
-                    .map_err(|_| CoreError::custom("cascade output type mismatch"))
+                    .map_err(|_| event_type_mismatch::<E::Output>(E::NAME, "cascade output"))
             };
             let out = listener(typed, &mut typed_next)?;
             Ok(Box::new(out))
@@ -477,13 +795,14 @@ impl EventEmitter {
             .register_entry(&self.ctx, E::NAME, options, HookCallback::Cascade(cb))
     }
 
-    /// Registers an asynchronous cascade middleware listener for typed event `E`.
-    pub fn on_cascade_async<E: EventKey, F>(
+    /// Registers an asynchronous cascade middleware listener for an [`AsyncCascadeMode`] event `E`.
+    pub fn on_cascade_async<E, F>(
         &self,
         listener: F,
         options: EventOptions,
     ) -> Result<Disposable, CoreError>
     where
+        E: EventKey<Mode = AsyncCascadeMode>,
         F: Fn(
                 Arc<E::Payload>,
                 Arc<dyn Fn() -> BoxFuture<'static, Result<E::Output, CoreError>> + Send + Sync>,
@@ -497,7 +816,7 @@ impl EventEmitter {
                 Ok(v) => v,
                 Err(_) => {
                     return Box::pin(async {
-                        Err(CoreError::custom("event payload type mismatch"))
+                        Err(event_type_mismatch::<E::Payload>(E::NAME, "payload"))
                     });
                 }
             };
@@ -510,7 +829,7 @@ impl EventEmitter {
                     boxed
                         .downcast::<E::Output>()
                         .map(|b| *b)
-                        .map_err(|_| CoreError::custom("cascade output type mismatch"))
+                        .map_err(|_| event_type_mismatch::<E::Output>(E::NAME, "cascade output"))
                 })
             });
             let fut = listener(typed, typed_next);
@@ -523,15 +842,18 @@ impl EventEmitter {
             .register_entry(&self.ctx, E::NAME, options, HookCallback::CascadeAsync(cb))
     }
 
-    /// Dispatches a typed event synchronously to all matching listeners.
+    /// Dispatches a [`SyncMode`] event synchronously to all matching listeners.
     /// Every matching listener runs even if an earlier listener errors; errors are
     /// collected into an [`AggregateError`].
-    pub fn emit<E: EventKey>(&self, payload: &E::Payload) -> Result<(), AggregateError> {
+    pub fn emit<E: EventKey<Mode = SyncMode>>(
+        &self,
+        payload: &E::Payload,
+    ) -> Result<(), AggregateError> {
         self.emit_filtered::<E>(None, None, payload)
     }
 
-    /// Dispatches a typed event synchronously using `source`'s context filter.
-    pub fn emit_with<E: EventKey>(
+    /// Dispatches a [`SyncMode`] event synchronously using `source`'s context filter.
+    pub fn emit_with<E: EventKey<Mode = SyncMode>>(
         &self,
         source: &Context,
         payload: &E::Payload,
@@ -539,8 +861,8 @@ impl EventEmitter {
         self.emit_filtered::<E>(Some(source), None, payload)
     }
 
-    /// Dispatches a typed event synchronously with an optional source context and custom filter.
-    pub fn emit_filtered<E: EventKey>(
+    /// Dispatches a [`SyncMode`] event synchronously with an optional source context and custom filter.
+    pub fn emit_filtered<E: EventKey<Mode = SyncMode>>(
         &self,
         source: Option<&Context>,
         filter: Option<&dyn Fn(&Context) -> bool>,
@@ -550,18 +872,18 @@ impl EventEmitter {
         result
     }
 
-    /// Dispatches a typed event synchronously and returns the number of active
+    /// Dispatches a [`SyncMode`] event synchronously and returns the number of active
     /// listeners that handled the event alongside any [`AggregateError`].
-    pub(crate) fn emit_with_count<E: EventKey>(
+    pub(crate) fn emit_with_count<E: EventKey<Mode = SyncMode>>(
         &self,
         payload: &E::Payload,
     ) -> (usize, Result<(), AggregateError>) {
         self.emit_filtered_with_count::<E>(None, None, payload)
     }
 
-    /// Dispatches a typed event synchronously with optional filtering, returning
+    /// Dispatches a [`SyncMode`] event synchronously with optional filtering, returning
     /// the number of active listeners that handled the event alongside any [`AggregateError`].
-    pub(crate) fn emit_filtered_with_count<E: EventKey>(
+    pub(crate) fn emit_filtered_with_count<E: EventKey<Mode = SyncMode>>(
         &self,
         source: Option<&Context>,
         filter: Option<&dyn Fn(&Context) -> bool>,
@@ -577,8 +899,8 @@ impl EventEmitter {
             if !hook_matches(hook, source_filter, filter) {
                 continue;
             }
-            if let HookCallback::Sync(cb) = &hook.callback {
-                match cb(payload) {
+            match &hook.callback {
+                HookCallback::Sync(cb) => match cb(payload) {
                     Ok(_) => {
                         matched += 1;
                     }
@@ -588,6 +910,9 @@ impl EventEmitter {
                             errors.push(err.to_string());
                         }
                     }
+                },
+                other => {
+                    errors.push(incompatible_listener_message(E::NAME, "sync", other));
                 }
             }
         }
@@ -599,16 +924,16 @@ impl EventEmitter {
         (matched, result)
     }
 
-    /// Dispatches a typed event asynchronously to all matching listeners concurrently.
-    pub async fn emit_async<E: EventKey>(
+    /// Dispatches an [`AsyncMode`] event asynchronously to all matching listeners concurrently.
+    pub async fn emit_async<E: EventKey<Mode = AsyncMode>>(
         &self,
         payload: Arc<E::Payload>,
     ) -> Result<(), AggregateError> {
         self.emit_async_filtered::<E>(None, None, payload).await
     }
 
-    /// Dispatches a typed event asynchronously using `source`'s context filter.
-    pub async fn emit_async_with<E: EventKey>(
+    /// Dispatches an [`AsyncMode`] event asynchronously using `source`'s context filter.
+    pub async fn emit_async_with<E: EventKey<Mode = AsyncMode>>(
         &self,
         source: &Context,
         payload: Arc<E::Payload>,
@@ -617,8 +942,8 @@ impl EventEmitter {
             .await
     }
 
-    /// Dispatches a typed event asynchronously with an optional source context and custom filter.
-    pub async fn emit_async_filtered<E: EventKey>(
+    /// Dispatches an [`AsyncMode`] event asynchronously with an optional source context and custom filter.
+    pub async fn emit_async_filtered<E: EventKey<Mode = AsyncMode>>(
         &self,
         source: Option<&Context>,
         filter: Option<&(dyn Fn(&Context) -> bool + Sync)>,
@@ -629,6 +954,7 @@ impl EventEmitter {
         };
         let source_filter = source.and_then(|ctx| ctx.filter_predicate());
         let mut futs: Vec<BoxFuture<'static, Result<(), CoreError>>> = Vec::new();
+        let mut errors: Vec<String> = Vec::new();
         for hook in hooks.iter() {
             if !hook_matches(hook, source_filter, filter) {
                 continue;
@@ -656,17 +982,16 @@ impl EventEmitter {
                         cb(payload).await.map(|_| ())
                     }));
                 }
-                _ => {}
+                other => {
+                    errors.push(incompatible_listener_message(E::NAME, "async", other));
+                }
             }
         }
         let results = join_all(futs).await;
-        let errors: Vec<String> = results
-            .into_iter()
-            .filter_map(|r| match r {
-                Err(err) if !is_once_skip(&err) => Some(err.to_string()),
-                _ => None,
-            })
-            .collect();
+        errors.extend(results.into_iter().filter_map(|r| match r {
+            Err(err) if !is_once_skip(&err) => Some(err.to_string()),
+            _ => None,
+        }));
         if errors.is_empty() {
             Ok(())
         } else {
@@ -674,16 +999,16 @@ impl EventEmitter {
         }
     }
 
-    /// Dispatches a typed event synchronously in order until a listener returns `Ok(Some(value))`.
+    /// Dispatches a [`SyncMode`] event synchronously in order until a listener returns `Ok(Some(value))`.
     pub fn bail<E, R>(&self, payload: &E::Payload) -> Result<Option<R>, CoreError>
     where
-        E: EventKey<Output = Option<R>>,
+        E: EventKey<Mode = SyncMode, Output = Option<R>>,
         R: Send + Sync + 'static,
     {
         self.bail_filtered::<E, R>(None, None, payload)
     }
 
-    /// Dispatches a typed event synchronously with filtering until a listener returns `Ok(Some(value))`.
+    /// Dispatches a [`SyncMode`] event synchronously with filtering until a listener returns `Ok(Some(value))`.
     pub fn bail_filtered<E, R>(
         &self,
         source: Option<&Context>,
@@ -691,7 +1016,7 @@ impl EventEmitter {
         payload: &E::Payload,
     ) -> Result<Option<R>, CoreError>
     where
-        E: EventKey<Output = Option<R>>,
+        E: EventKey<Mode = SyncMode, Output = Option<R>>,
         R: Send + Sync + 'static,
     {
         let Some(hooks) = self.inner.snapshot_hooks(E::NAME) else {
@@ -702,36 +1027,42 @@ impl EventEmitter {
             if !hook_matches(hook, source_filter, filter) {
                 continue;
             }
-            if let HookCallback::Sync(cb) = &hook.callback {
-                match cb(payload) {
+            match &hook.callback {
+                HookCallback::Sync(cb) => match cb(payload) {
                     Ok(boxed) => {
-                        let out = boxed
-                            .downcast::<Option<R>>()
-                            .map(|b| *b)
-                            .map_err(|_| CoreError::custom("bail output type mismatch"))?;
+                        let out = boxed.downcast::<Option<R>>().map(|b| *b).map_err(|_| {
+                            event_type_mismatch::<Option<R>>(E::NAME, "bail output")
+                        })?;
                         if out.is_some() {
                             return Ok(out);
                         }
                     }
                     Err(err) if is_once_skip(&err) => continue,
                     Err(err) => return Err(err),
+                },
+                other => {
+                    return Err(CoreError::custom(incompatible_listener_message(
+                        E::NAME,
+                        "sync",
+                        other,
+                    )));
                 }
             }
         }
         Ok(None)
     }
 
-    /// Dispatches a typed event asynchronously in order, awaiting each matching
+    /// Dispatches an [`AsyncMode`] event asynchronously in order, awaiting each matching
     /// listener until one returns `Ok(Some(value))`.
     pub async fn bail_async<E, R>(&self, payload: Arc<E::Payload>) -> Result<Option<R>, CoreError>
     where
-        E: EventKey<Output = Option<R>>,
+        E: EventKey<Mode = AsyncMode, Output = Option<R>>,
         R: Send + Sync + 'static,
     {
         self.bail_async_filtered::<E, R>(None, None, payload).await
     }
 
-    /// Dispatches a typed event asynchronously in order with filtering.
+    /// Dispatches an [`AsyncMode`] event asynchronously in order with filtering.
     pub async fn bail_async_filtered<E, R>(
         &self,
         source: Option<&Context>,
@@ -739,7 +1070,7 @@ impl EventEmitter {
         payload: Arc<E::Payload>,
     ) -> Result<Option<R>, CoreError>
     where
-        E: EventKey<Output = Option<R>>,
+        E: EventKey<Mode = AsyncMode, Output = Option<R>>,
         R: Send + Sync + 'static,
     {
         let Some(hooks) = self.inner.snapshot_hooks(E::NAME) else {
@@ -756,14 +1087,20 @@ impl EventEmitter {
                     let any_payload: Arc<dyn Any + Send + Sync> = payload.clone();
                     cb(any_payload).await
                 }
-                _ => continue,
+                other => {
+                    return Err(CoreError::custom(incompatible_listener_message(
+                        E::NAME,
+                        "async",
+                        other,
+                    )));
+                }
             };
             match res {
                 Ok(boxed) => {
                     let out = boxed
                         .downcast::<Option<R>>()
                         .map(|b| *b)
-                        .map_err(|_| CoreError::custom("bail_async output type mismatch"))?;
+                        .map_err(|_| event_type_mismatch::<Option<R>>(E::NAME, "bail output"))?;
                     if out.is_some() {
                         return Ok(out);
                     }
@@ -775,18 +1112,18 @@ impl EventEmitter {
         Ok(None)
     }
 
-    /// Dispatches a synchronous cascade middleware chain.
+    /// Dispatches a [`CascadeMode`] synchronous cascade middleware chain.
     /// Listeners wrap the remaining chain outermost-first; calling `next()` more
     /// than once in the same listener returns an error.
     pub fn cascade<E, F>(&self, payload: &E::Payload, inner: F) -> Result<E::Output, CoreError>
     where
-        E: EventKey,
+        E: EventKey<Mode = CascadeMode>,
         F: FnOnce() -> Result<E::Output, CoreError>,
     {
         self.cascade_filtered::<E, F>(None, None, payload, inner)
     }
 
-    /// Dispatches a synchronous cascade middleware chain with optional filtering.
+    /// Dispatches a [`CascadeMode`] synchronous cascade middleware chain with optional filtering.
     pub fn cascade_filtered<E, F>(
         &self,
         source: Option<&Context>,
@@ -795,7 +1132,7 @@ impl EventEmitter {
         inner: F,
     ) -> Result<E::Output, CoreError>
     where
-        E: EventKey,
+        E: EventKey<Mode = CascadeMode>,
         F: FnOnce() -> Result<E::Output, CoreError>,
     {
         let Some(hooks) = self.inner.snapshot_hooks(E::NAME) else {
@@ -806,34 +1143,42 @@ impl EventEmitter {
         }
         let source_filter = source.and_then(|ctx| ctx.filter_predicate());
         let mut inner_opt = Some(inner);
-        let boxed = dispatch_cascade_sync(&hooks, 0, source_filter, filter, payload, &mut || {
-            let f = inner_opt
-                .take()
-                .ok_or_else(|| CoreError::custom("next() called multiple times"))?;
-            let out = f()?;
-            Ok(Box::new(out) as Box<dyn Any + Send + Sync>)
-        })?;
+        let boxed = dispatch_cascade_sync(
+            E::NAME,
+            &hooks,
+            0,
+            source_filter,
+            filter,
+            payload,
+            &mut || {
+                let f = inner_opt
+                    .take()
+                    .ok_or_else(|| CoreError::custom("next() called multiple times"))?;
+                let out = f()?;
+                Ok(Box::new(out) as Box<dyn Any + Send + Sync>)
+            },
+        )?;
         boxed
             .downcast::<E::Output>()
             .map(|b| *b)
-            .map_err(|_| CoreError::custom("cascade output type mismatch"))
+            .map_err(|_| event_type_mismatch::<E::Output>(E::NAME, "cascade output"))
     }
 
-    /// Dispatches an asynchronous cascade middleware chain.
+    /// Dispatches an [`AsyncCascadeMode`] asynchronous cascade middleware chain.
     pub async fn cascade_async<E, F>(
         &self,
         payload: Arc<E::Payload>,
         inner: F,
     ) -> Result<E::Output, CoreError>
     where
-        E: EventKey,
+        E: EventKey<Mode = AsyncCascadeMode>,
         F: FnOnce() -> BoxFuture<'static, Result<E::Output, CoreError>> + Send + 'static,
     {
         self.cascade_async_filtered::<E, F>(None, None, payload, inner)
             .await
     }
 
-    /// Dispatches an asynchronous cascade middleware chain with optional filtering.
+    /// Dispatches an [`AsyncCascadeMode`] asynchronous cascade middleware chain with optional filtering.
     pub async fn cascade_async_filtered<E, F>(
         &self,
         source: Option<&Context>,
@@ -842,7 +1187,7 @@ impl EventEmitter {
         inner: F,
     ) -> Result<E::Output, CoreError>
     where
-        E: EventKey,
+        E: EventKey<Mode = AsyncCascadeMode>,
         F: FnOnce() -> BoxFuture<'static, Result<E::Output, CoreError>> + Send + 'static,
     {
         let Some(hooks) = self.inner.snapshot_hooks(E::NAME) else {
@@ -874,15 +1219,17 @@ impl EventEmitter {
         }))));
         let any_payload: Arc<dyn Any + Send + Sync> = payload;
         let boxed =
-            dispatch_cascade_async(hooks, 0, source_filter, any_payload, inner_cell).await?;
+            dispatch_cascade_async(E::NAME, hooks, 0, source_filter, any_payload, inner_cell)
+                .await?;
         boxed
             .downcast::<E::Output>()
             .map(|b| *b)
-            .map_err(|_| CoreError::custom("cascade_async output type mismatch"))
+            .map_err(|_| event_type_mismatch::<E::Output>(E::NAME, "cascade output"))
     }
 }
 
 fn dispatch_cascade_sync(
+    event_name: &'static str,
     hooks: &[Arc<HookEntry>],
     mut index: usize,
     source_filter: Option<&ContextFilter>,
@@ -906,6 +1253,7 @@ fn dispatch_cascade_sync(
                 }
                 called = true;
                 dispatch_cascade_sync(
+                    event_name,
                     hooks,
                     index + 1,
                     source_filter,
@@ -916,14 +1264,9 @@ fn dispatch_cascade_sync(
             };
             cb(payload, &mut next)
         }
-        _ => dispatch_cascade_sync(
-            hooks,
-            index + 1,
-            source_filter,
-            custom_filter,
-            payload,
-            inner,
-        ),
+        other => Err(CoreError::custom(incompatible_listener_message(
+            event_name, "cascade", other,
+        ))),
     }
 }
 
@@ -939,6 +1282,7 @@ type AsyncInnerCell = Arc<
 >;
 
 fn dispatch_cascade_async(
+    event_name: &'static str,
     hooks: Arc<[Arc<HookEntry>]>,
     mut index: usize,
     source_filter: Option<ContextFilter>,
@@ -974,6 +1318,7 @@ fn dispatch_cascade_async(
                         });
                     }
                     dispatch_cascade_async(
+                        event_name,
                         Arc::clone(&hooks_next),
                         index + 1,
                         source_filter_next.clone(),
@@ -983,7 +1328,11 @@ fn dispatch_cascade_async(
                 });
                 cb(payload, next).await
             }
-            _ => dispatch_cascade_async(hooks, index + 1, source_filter, payload, inner).await,
+            other => Err(CoreError::custom(incompatible_listener_message(
+                event_name,
+                "cascade_async",
+                other,
+            ))),
         }
     })
 }

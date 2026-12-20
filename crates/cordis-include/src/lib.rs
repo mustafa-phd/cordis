@@ -1,0 +1,1289 @@
+#![forbid(unsafe_code)]
+
+//! Native Rust `Include` component for Cordis.
+//!
+//! Coordinates file reading, watching via [`cordis_fs::Watcher`], YAML/JSON parsing,
+//! patch overlays, three-way journal reconciliation, atomic temp-file writes with
+//! stale-write detection and retry, `settle()` convergence, and pending-spec
+//! dependency injection diagnostics on top of [`cordis_config_core::ConfigEngine`],
+//! [`cordis_group::Group`], [`cordis_core::Context`], and [`cordis_fs::Fs`].
+
+pub mod host;
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use cordis_config_core::{
+    apply_journal, apply_patches, deep_equal, dump_yaml, merge_journal, ChangeValue, ConfigEngine,
+    ConfigValue, Conflict, DiagnosticWarning, HostError, Journal, JournalRecord,
+    LoadReconcileError, ParentTarget, PatchOptions, SpecHostBoundary as _, GROUP_NAME,
+};
+use cordis_core::{format_pending_details, AggregateError, Context, CoreError, FiberState};
+use cordis_fs::{
+    AccessMode, Fs, FsError, FsErrorCode, PathInput, RemoveOptions, WatchOptions, Watcher,
+    WriteOptions,
+};
+use serde::{Deserialize, Serialize};
+use url::Url;
+
+pub use host::{
+    build_spec_spawner, is_native_dynamic_library, is_wasm_specifier, ComponentMap, NativeSpecHost,
+    WasmExprEvaluator,
+};
+
+const RENAME_RETRIES: usize = 10;
+const RENAME_BACKOFF_MS: u64 = 20;
+
+/// Supported on-disk configuration file formats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigFormat {
+    Yaml,
+    Json,
+}
+
+impl ConfigFormat {
+    fn from_url(url: &Url) -> Result<Self, IncludeError> {
+        let path = url.path();
+        if path.ends_with(".yml") || path.ends_with(".yaml") {
+            Ok(Self::Yaml)
+        } else if path.ends_with(".json") {
+            Ok(Self::Json)
+        } else {
+            Err(IncludeError::UnsupportedExtension(path.to_owned()))
+        }
+    }
+}
+
+/// Configuration options for [`Include`].
+#[derive(Debug, Clone, Default)]
+pub struct IncludeConfig {
+    /// Path or URL of the configuration file, resolved against `Fs`.
+    pub path: String,
+    /// Optional initial declarations written to disk if the file does not yet exist.
+    pub initial: Option<Vec<ConfigValue>>,
+    /// Overlay patches applied on top of file declarations without modifying disk.
+    pub patches: Vec<PatchOptions>,
+    /// Whether to watch the file for external changes via [`cordis_fs::Watcher`].
+    pub watch: bool,
+}
+
+/// Structured diagnostic record for a declarative spec currently in [`FiberState::Pending`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingSpecDiagnostic {
+    /// Declaration id from the config entry.
+    pub id: String,
+    /// Declared component/module name from the config entry.
+    pub name: String,
+    /// Component display name from the pending fiber.
+    pub component: String,
+    /// Required service tokens currently unavailable.
+    pub missing: Vec<String>,
+    /// Closest registered service names for missing tokens (Levenshtein <= 2).
+    pub suggestions: BTreeMap<String, Vec<String>>,
+    /// Detected circular dependency chain, if any.
+    pub cycle: Option<Vec<String>>,
+    /// Human-readable formatted details (`missing ...; dependency cycle: ...`).
+    pub details: String,
+}
+
+/// Errors produced by [`Include`] operations.
+#[derive(Debug)]
+pub enum IncludeError {
+    UnsupportedExtension(String),
+    Fs(FsError),
+    LoadReconcile(LoadReconcileError),
+    Host(HostError),
+    Core(CoreError),
+    Aggregate(AggregateError),
+    NotFound(String),
+    StaleWrite,
+    InvalidConfig(String),
+}
+
+impl fmt::Display for IncludeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnsupportedExtension(p) => write!(f, "unsupported config file extension: {p}"),
+            Self::Fs(err) => write!(f, "fs error: {err}"),
+            Self::LoadReconcile(err) => write!(f, "config load/reconcile error: {err}"),
+            Self::Host(err) => write!(f, "host error: {err}"),
+            Self::Core(err) => write!(f, "core error: {err}"),
+            Self::Aggregate(err) => write!(f, "{err}"),
+            Self::NotFound(p) => write!(f, "config file not found: {p}"),
+            Self::StaleWrite => write!(f, "config file changed before atomic rename"),
+            Self::InvalidConfig(msg) => write!(f, "invalid config: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for IncludeError {}
+
+impl From<FsError> for IncludeError {
+    fn from(err: FsError) -> Self {
+        Self::Fs(err)
+    }
+}
+
+impl From<LoadReconcileError> for IncludeError {
+    fn from(err: LoadReconcileError) -> Self {
+        Self::LoadReconcile(err)
+    }
+}
+
+impl From<HostError> for IncludeError {
+    fn from(err: HostError) -> Self {
+        Self::Host(err)
+    }
+}
+
+impl From<CoreError> for IncludeError {
+    fn from(err: CoreError) -> Self {
+        Self::Core(err)
+    }
+}
+
+impl From<AggregateError> for IncludeError {
+    fn from(err: AggregateError) -> Self {
+        Self::Aggregate(err)
+    }
+}
+
+async fn sleep_ms(ms: u64) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = ms;
+    }
+}
+
+struct IncludeInner {
+    engine: ConfigEngine,
+    host: NativeSpecHost,
+    cached_content: Option<String>,
+    patches: Vec<PatchOptions>,
+    conflicts: Vec<Conflict>,
+    warnings: Vec<DiagnosticWarning>,
+    watcher: Option<Arc<Watcher>>,
+    watch_unsub: Option<Box<dyn FnOnce() + Send>>,
+    disposed: bool,
+}
+
+/// Native Rust `Include` orchestrator backed by `cordis-config-core::ConfigEngine`,
+/// `cordis-fs::Fs`, `cordis-group::Group`, and `cordis-core::Context`.
+#[derive(Clone)]
+pub struct Include {
+    ctx: Context,
+    fs: Fs,
+    url: Url,
+    format: ConfigFormat,
+    dirty_read: Arc<AtomicBool>,
+    dirty_write: Arc<AtomicBool>,
+    write_seq: Arc<AtomicU64>,
+    stale_retries: Arc<AtomicU64>,
+    inner: Arc<Mutex<IncludeInner>>,
+}
+
+impl Include {
+    /// Start a new [`Include`] instance, performing initial load (or writing `config.initial`
+    /// if the file does not exist) and attaching a [`Watcher`] when `config.watch` is true.
+    pub async fn start(
+        ctx: Context,
+        fs: Fs,
+        config: IncludeConfig,
+        components: ComponentMap,
+    ) -> Result<Self, IncludeError> {
+        Self::start_with_evaluator(ctx, fs, config, components, None).await
+    }
+
+    /// Start a new [`Include`] instance with an optional WASM `!!js` expression evaluator.
+    pub async fn start_with_evaluator(
+        ctx: Context,
+        fs: Fs,
+        config: IncludeConfig,
+        components: ComponentMap,
+        expr_evaluator: Option<WasmExprEvaluator>,
+    ) -> Result<Self, IncludeError> {
+        let url = fs.resolve(PathInput::from(config.path.as_str()))?;
+        let format = ConfigFormat::from_url(&url)?;
+        let spawner = build_spec_spawner(components.clone());
+        let group = cordis_group::Group::new(ctx.clone(), spawner);
+        let mut host = NativeSpecHost::new(group, components);
+        if let Some(eval) = expr_evaluator {
+            host = host.with_expr_evaluator(eval);
+        }
+
+        let mut engine = ConfigEngine::new(url.as_str());
+        engine.set_patches(config.patches.clone());
+
+        let dirty_read = Arc::new(AtomicBool::new(false));
+        let dirty_write = Arc::new(AtomicBool::new(false));
+
+        let (watcher, watch_unsub) = if config.watch {
+            let watcher = fs.watch(PathInput::from(url.clone()), WatchOptions::default())?;
+            let dr = Arc::clone(&dirty_read);
+            let unsub = watcher.on_change(move |_changed_url| {
+                dr.store(true, Ordering::SeqCst);
+            });
+            (Some(watcher), Some(unsub))
+        } else {
+            (None, None)
+        };
+
+        let instance = Self {
+            ctx,
+            fs,
+            url,
+            format,
+            dirty_read,
+            dirty_write,
+            write_seq: Arc::new(AtomicU64::new(1)),
+            stale_retries: Arc::new(AtomicU64::new(0)),
+            inner: Arc::new(Mutex::new(IncludeInner {
+                engine,
+                host,
+                cached_content: None,
+                patches: config.patches,
+                conflicts: Vec::new(),
+                warnings: Vec::new(),
+                watcher,
+                watch_unsub,
+                disposed: false,
+            })),
+        };
+
+        instance.read_initial(config.initial).await?;
+        Ok(instance)
+    }
+
+    /// Resolved URL of the included configuration file.
+    pub fn url(&self) -> &Url {
+        &self.url
+    }
+
+    /// Context owning this include's root group.
+    pub fn ctx(&self) -> &Context {
+        &self.ctx
+    }
+
+    /// Returns the number of stale-write retries that have occurred.
+    pub fn stale_write_retries(&self) -> u64 {
+        self.stale_retries.load(Ordering::SeqCst)
+    }
+
+    /// Returns the effective declaration tree currently applied.
+    pub fn effective_tree(&self) -> Vec<ConfigValue> {
+        self.inner.lock().unwrap().engine.effective_tree().to_vec()
+    }
+
+    /// Returns the accumulated reconciliation conflicts (file wins).
+    pub fn conflicts(&self) -> Vec<Conflict> {
+        self.inner.lock().unwrap().conflicts.clone()
+    }
+
+    /// Drain and return accumulated conflicts.
+    pub fn take_conflicts(&self) -> Vec<Conflict> {
+        std::mem::take(&mut self.inner.lock().unwrap().conflicts)
+    }
+
+    /// Returns accumulated diagnostic warnings.
+    pub fn warnings(&self) -> Vec<DiagnosticWarning> {
+        self.inner.lock().unwrap().warnings.clone()
+    }
+
+    /// Returns whether a watcher event has marked the file dirty for reload.
+    pub fn has_pending_read(&self) -> bool {
+        self.dirty_read.load(Ordering::SeqCst)
+    }
+
+    /// Returns whether pending journal mutations await persistence.
+    pub fn has_pending_write(&self) -> bool {
+        self.dirty_write.load(Ordering::SeqCst)
+    }
+
+    /// Update the overlay patches and re-reconcile against the current cached file content.
+    pub fn set_patches(&self, patches: Vec<PatchOptions>) -> Result<(), IncludeError> {
+        let mut inner = self.inner.lock().unwrap();
+        inner.patches = patches.clone();
+        inner.engine.set_patches(patches);
+        if let Some(content) = inner.cached_content.clone() {
+            let IncludeInner {
+                engine,
+                host,
+                conflicts,
+                warnings,
+                ..
+            } = &mut *inner;
+            let res = engine.load_and_reconcile(&content, host)?;
+            conflicts.extend(res.conflicts);
+            warnings.extend(res.warnings);
+        }
+        Ok(())
+    }
+
+    /// Add a new declaration to the journal, apply it to the runtime group, and schedule persistence.
+    pub fn create(
+        &self,
+        id: impl Into<String>,
+        changes: Vec<(String, ChangeValue)>,
+        parent: ParentTarget,
+        position: Option<usize>,
+    ) -> Result<String, IncludeError> {
+        let id = id.into();
+        if id.is_empty() {
+            return Err(IncludeError::InvalidConfig("id is required".to_owned()));
+        }
+        {
+            let mut inner = self.inner.lock().unwrap();
+            merge_journal(
+                inner.engine.journal_mut(),
+                &id,
+                JournalRecord::Upsert {
+                    created: true,
+                    parent,
+                    position,
+                    changes,
+                },
+            );
+            Self::apply_in_memory_locked(&mut inner)?;
+        }
+        self.dirty_write.store(true, Ordering::SeqCst);
+        Ok(id)
+    }
+
+    /// Update an existing declaration by `id` in the journal, apply it to the runtime group,
+    /// and schedule persistence.
+    pub fn update(
+        &self,
+        id: impl Into<String>,
+        changes: Vec<(String, ChangeValue)>,
+        parent: ParentTarget,
+        position: Option<usize>,
+    ) -> Result<(), IncludeError> {
+        let id = id.into();
+        {
+            let mut inner = self.inner.lock().unwrap();
+            merge_journal(
+                inner.engine.journal_mut(),
+                &id,
+                JournalRecord::Upsert {
+                    created: false,
+                    parent,
+                    position,
+                    changes,
+                },
+            );
+            Self::apply_in_memory_locked(&mut inner)?;
+        }
+        self.dirty_write.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Remove a declaration by `id` in the journal, apply it to the runtime group,
+    /// and schedule persistence.
+    pub fn remove(&self, id: impl Into<String>) -> Result<(), IncludeError> {
+        let id = id.into();
+        {
+            let mut inner = self.inner.lock().unwrap();
+            merge_journal(inner.engine.journal_mut(), &id, JournalRecord::Remove);
+            Self::apply_in_memory_locked(&mut inner)?;
+        }
+        self.dirty_write.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Re-read the configuration file, reconcile pending journal edits, and flush any pending writes.
+    pub async fn refresh(&self) -> Result<(), IncludeError> {
+        self.dirty_read.store(true, Ordering::SeqCst);
+        self.flush().await
+    }
+
+    /// Drain all pending reads and writes until the file and runtime state are synchronized.
+    pub async fn flush(&self) -> Result<(), IncludeError> {
+        loop {
+            let need_read = self.dirty_read.swap(false, Ordering::SeqCst);
+            if need_read {
+                self.read_and_reconcile().await?;
+                continue;
+            }
+            let need_write = self.dirty_write.swap(false, Ordering::SeqCst);
+            if need_write {
+                self.write_pending_journal().await?;
+                continue;
+            }
+            break;
+        }
+        Ok(())
+    }
+
+    /// Wait until all pending reads, writes, and child spec fibers have converged.
+    pub async fn settle(&self) -> Result<(), IncludeError> {
+        loop {
+            self.flush().await?;
+            let group = self.inner.lock().unwrap().host.group().clone();
+            group.settle().await?;
+            if !self.dirty_read.load(Ordering::SeqCst) && !self.dirty_write.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Return structured dependency-injection diagnostics for all managed specs currently
+    /// in [`FiberState::Pending`].
+    pub fn pending_specs(&self) -> Vec<PendingSpecDiagnostic> {
+        let (effective_tree, children) = {
+            let inner = self.inner.lock().unwrap();
+            (
+                inner.engine.effective_tree().to_vec(),
+                inner.host.group().children(),
+            )
+        };
+
+        let mut results = Vec::new();
+        for (id, fiber) in children {
+            if fiber.state() != FiberState::Pending {
+                continue;
+            }
+            let decl_name = effective_tree
+                .iter()
+                .find(|entry| entry.get("id").and_then(ConfigValue::as_str) == Some(id.as_str()))
+                .and_then(|entry| entry.get("name").and_then(ConfigValue::as_str))
+                .unwrap_or_default()
+                .to_owned();
+            if decl_name == GROUP_NAME {
+                continue;
+            }
+            if let Some(diag) = self.ctx.components().get_pending_diagnostic(&fiber) {
+                let details = format_pending_details(
+                    &diag.missing,
+                    Some(&diag.suggestions),
+                    diag.cycle.as_deref(),
+                );
+                results.push(PendingSpecDiagnostic {
+                    id,
+                    name: decl_name,
+                    component: diag.name,
+                    missing: diag.missing,
+                    suggestions: diag.suggestions,
+                    cycle: diag.cycle,
+                    details,
+                });
+            }
+        }
+        results.sort_by(|a, b| a.id.cmp(&b.id));
+        results
+    }
+
+    /// Evaluate a `ConfigValue` tree through `ConfigEngine::interpolate_value` using
+    /// this include's [`NativeSpecHost`].
+    pub fn interpolate_value(&self, value: &ConfigValue) -> Result<ConfigValue, IncludeError> {
+        let mut inner = self.inner.lock().unwrap();
+        let IncludeInner { engine, host, .. } = &mut *inner;
+        Ok(engine.interpolate_value(value, &[], host)?)
+    }
+
+    /// Verify a module specifier through [`SpecHostBoundary::import_module`].
+    pub fn import_module(
+        &self,
+        specifier: &str,
+        base_url: Option<&str>,
+    ) -> Result<cordis_config_core::ModuleHandle, IncludeError> {
+        let mut inner = self.inner.lock().unwrap();
+        Ok(inner.host.import_module(specifier, base_url)?)
+    }
+
+    /// Flush any pending changes, close the file watcher, and dispose the managed group.
+    pub async fn dispose(&self) -> Result<(), IncludeError> {
+        let has_journal = !self.inner.lock().unwrap().engine.journal().is_empty();
+        if has_journal {
+            self.dirty_write.store(true, Ordering::SeqCst);
+            let _ = self.flush().await;
+        }
+        let (watcher, unsub, group) = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.disposed = true;
+            (
+                inner.watcher.take(),
+                inner.watch_unsub.take(),
+                inner.host.group().clone(),
+            )
+        };
+        if let Some(unsub) = unsub {
+            unsub();
+        }
+        if let Some(watcher) = watcher {
+            watcher.dispose();
+        }
+        group.dispose().await;
+        Ok(())
+    }
+
+    async fn read_initial(&self, initial: Option<Vec<ConfigValue>>) -> Result<(), IncludeError> {
+        match self.read_and_reconcile().await {
+            Ok(()) => Ok(()),
+            Err(IncludeError::Fs(err)) if err.code == FsErrorCode::NotFound => {
+                let Some(initial_decls) = initial else {
+                    return Err(IncludeError::NotFound(self.url.as_str().to_owned()));
+                };
+                let text = self.dump_declarations(&initial_decls)?;
+                self.write_atomic(&text, None).await?;
+                self.read_and_reconcile().await
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn read_and_reconcile(&self) -> Result<(), IncludeError> {
+        let content = self
+            .fs
+            .file(PathInput::from(self.url.clone()))?
+            .text(None)
+            .await?;
+
+        let should_write_after = {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.cached_content.as_deref() == Some(content.as_str()) {
+                return Ok(());
+            }
+            let IncludeInner {
+                engine,
+                host,
+                cached_content,
+                conflicts,
+                warnings,
+                ..
+            } = &mut *inner;
+            let res = engine.load_and_reconcile(&content, host)?;
+            *cached_content = Some(content);
+            conflicts.extend(res.conflicts);
+            warnings.extend(res.warnings);
+            warnings.extend(host.take_warnings());
+            !engine.journal().is_empty()
+        };
+
+        if should_write_after {
+            self.dirty_write.store(true, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+
+    fn apply_in_memory_locked(inner: &mut IncludeInner) -> Result<(), IncludeError> {
+        let base = inner.engine.base_data().to_vec();
+        let patch_res = apply_patches(&base, &inner.patches);
+        inner.warnings.extend(patch_res.warnings);
+        let mut next_tree = patch_res.data;
+        let journal = inner.engine.journal().clone();
+        let journal_warnings = apply_journal(&mut next_tree, &journal, |_, _| true);
+        inner.warnings.extend(journal_warnings);
+        let prev_tree = inner.host.group().config();
+        let actions = cordis_config_core::diff_group(&prev_tree, &next_tree);
+        if !actions.is_empty() {
+            inner.host.apply_group_actions(&actions)?;
+        }
+        Ok(())
+    }
+
+    async fn write_pending_journal(&self) -> Result<(), IncludeError> {
+        let expected = {
+            let inner = self.inner.lock().unwrap();
+            if inner.engine.journal().is_empty() {
+                return Ok(());
+            }
+            inner.cached_content.clone()
+        };
+        let Some(expected) = expected else {
+            return Ok(());
+        };
+
+        // Pre-check whether disk changed before routing the journal.
+        let current = match self
+            .fs
+            .file(PathInput::from(self.url.clone()))?
+            .text(None)
+            .await
+        {
+            Ok(text) => text,
+            Err(err) if err.code == FsErrorCode::NotFound => return Ok(()),
+            Err(err) => return Err(IncludeError::Fs(err)),
+        };
+
+        if current != expected {
+            // External edit occurred: reconcile first, then retry write.
+            self.stale_retries.fetch_add(1, Ordering::SeqCst);
+            self.dirty_read.store(true, Ordering::SeqCst);
+            self.dirty_write.store(true, Ordering::SeqCst);
+            return Ok(());
+        }
+
+        // Snapshot and drain the current journal batch.
+        let (batch, routed_data, routed_patches, patched, unchanged) = {
+            let mut inner = self.inner.lock().unwrap();
+            let route = inner.engine.route_pending_journal();
+            let unchanged = deep_equal(
+                &ConfigValue::Array(route.data.clone()),
+                &ConfigValue::Array(inner.engine.base_data().to_vec()),
+            );
+            inner.warnings.extend(route.warnings);
+            let batch: Journal = std::mem::take(inner.engine.journal_mut());
+            (batch, route.data, route.patches, route.patched, unchanged)
+        };
+
+        if unchanged {
+            if patched {
+                self.set_patches(routed_patches)?;
+            }
+            return Ok(());
+        }
+
+        let text = self.dump_declarations(&routed_data)?;
+
+        // Check write permission before atomic rename (POSIX rename can overwrite read-only files).
+        if let Err(err) = self
+            .fs
+            .access(PathInput::from(self.url.clone()), AccessMode::Write)
+            .await
+        {
+            self.restore_journal(batch);
+            return Err(IncludeError::Fs(err));
+        }
+
+        match self.write_atomic(&text, Some(&expected)).await {
+            Ok(()) => {
+                let mut inner = self.inner.lock().unwrap();
+                if patched {
+                    inner.patches = routed_patches.clone();
+                    inner.engine.set_patches(routed_patches);
+                }
+                let IncludeInner {
+                    engine,
+                    host,
+                    cached_content,
+                    conflicts,
+                    warnings,
+                    ..
+                } = &mut *inner;
+                let res = engine.load_and_reconcile(&text, host)?;
+                *cached_content = Some(text);
+                conflicts.extend(res.conflicts);
+                warnings.extend(res.warnings);
+                Ok(())
+            }
+            Err(IncludeError::StaleWrite) => {
+                self.restore_journal(batch);
+                self.stale_retries.fetch_add(1, Ordering::SeqCst);
+                self.dirty_read.store(true, Ordering::SeqCst);
+                self.dirty_write.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+            Err(err) => {
+                self.restore_journal(batch);
+                Err(err)
+            }
+        }
+    }
+
+    fn restore_journal(&self, mut batch: Journal) {
+        let mut inner = self.inner.lock().unwrap();
+        let later = std::mem::take(inner.engine.journal_mut());
+        for (id, record) in later.entries {
+            merge_journal(&mut batch, &id, record);
+        }
+        *inner.engine.journal_mut() = batch;
+    }
+
+    async fn write_atomic(&self, text: &str, expected: Option<&str>) -> Result<(), IncludeError> {
+        let seq = self.write_seq.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!(".cordis-{seq:012x}.tmp");
+        let tmp_url = self
+            .url
+            .join(&tmp_name)
+            .map_err(|err| IncludeError::InvalidConfig(err.to_string()))?;
+
+        let write_res = self
+            .fs
+            .file(PathInput::from(tmp_url.clone()))?
+            .write(text, WriteOptions::default())
+            .await;
+
+        if let Err(err) = write_res {
+            let _ = self
+                .fs
+                .remove(
+                    PathInput::from(tmp_url),
+                    RemoveOptions {
+                        force: true,
+                        recursive: false,
+                    },
+                )
+                .await;
+            return Err(IncludeError::Fs(err));
+        }
+
+        for attempt in 0..=RENAME_RETRIES {
+            if let Some(expected_content) = expected {
+                let current = self
+                    .fs
+                    .file(PathInput::from(self.url.clone()))?
+                    .text(None)
+                    .await
+                    .ok();
+                if current.as_deref() != Some(expected_content) {
+                    let _ = self
+                        .fs
+                        .remove(
+                            PathInput::from(tmp_url),
+                            RemoveOptions {
+                                force: true,
+                                recursive: false,
+                            },
+                        )
+                        .await;
+                    return Err(IncludeError::StaleWrite);
+                }
+            }
+
+            match self
+                .fs
+                .rename(
+                    PathInput::from(tmp_url.clone()),
+                    PathInput::from(self.url.clone()),
+                )
+                .await
+            {
+                Ok(()) => return Ok(()),
+                Err(err) if err.code == FsErrorCode::Busy && attempt < RENAME_RETRIES => {
+                    sleep_ms(RENAME_BACKOFF_MS * (attempt as u64 + 1)).await;
+                }
+                Err(err) => {
+                    let _ = self
+                        .fs
+                        .remove(
+                            PathInput::from(tmp_url),
+                            RemoveOptions {
+                                force: true,
+                                recursive: false,
+                            },
+                        )
+                        .await;
+                    return Err(IncludeError::Fs(err));
+                }
+            }
+        }
+
+        unreachable!("rename loop always returns")
+    }
+
+    fn dump_declarations(&self, data: &[ConfigValue]) -> Result<String, IncludeError> {
+        let root = ConfigValue::Array(data.to_vec());
+        match self.format {
+            ConfigFormat::Yaml => Ok(dump_yaml(&root)),
+            ConfigFormat::Json => {
+                let json_val = config_value_to_json(&root);
+                serde_json::to_string_pretty(&json_val)
+                    .map(|mut s| {
+                        s.push('\n');
+                        s
+                    })
+                    .map_err(|err| IncludeError::InvalidConfig(err.to_string()))
+            }
+        }
+    }
+}
+
+fn config_value_to_json(val: &ConfigValue) -> serde_json::Value {
+    match val {
+        ConfigValue::Null => serde_json::Value::Null,
+        ConfigValue::Bool(b) => serde_json::Value::Bool(*b),
+        ConfigValue::Int(i) => serde_json::Value::Number((*i).into()),
+        ConfigValue::Float(f) => serde_json::Number::from_f64(*f)
+            .map(serde_json::Value::Number)
+            .unwrap_or(serde_json::Value::Null),
+        ConfigValue::String(s) => serde_json::Value::String(s.clone()),
+        ConfigValue::Array(items) => {
+            serde_json::Value::Array(items.iter().map(config_value_to_json).collect())
+        }
+        ConfigValue::Object(entries) => {
+            let mut map = serde_json::Map::with_capacity(entries.len());
+            for (k, v) in entries {
+                map.insert(k.clone(), config_value_to_json(v));
+            }
+            serde_json::Value::Object(map)
+        }
+        ConfigValue::JsExpr(expr) => {
+            let mut map = serde_json::Map::new();
+            map.insert(
+                "__jsExpr".to_owned(),
+                serde_json::Value::String(expr.clone()),
+            );
+            serde_json::Value::Object(map)
+        }
+        ConfigValue::RawValue(inner) => {
+            let mut map = serde_json::Map::new();
+            map.insert("__rawValue".to_owned(), config_value_to_json(inner));
+            serde_json::Value::Object(map)
+        }
+        ConfigValue::Opaque(id) => serde_json::Value::Number((*id).into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cordis_core::{Component, EffectOutput, Inject};
+    use cordis_fs::{BoxFuture, FsProvider, FsResult};
+    use cordis_fs_memory::{MemoryFs, MemoryTree};
+    use std::sync::atomic::AtomicUsize;
+
+    fn setup_memory_fs(initial_files: Vec<(&str, &str)>) -> (Fs, Arc<MemoryFs>) {
+        let tree: BTreeMap<String, MemoryTree> = initial_files
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), MemoryTree::text(v)))
+            .collect();
+        let mem = Arc::new(MemoryFs::new());
+        mem.populate("memory:///", &tree).unwrap();
+        let fs = Fs::new();
+        let _guard = fs.mount("memory:", Arc::clone(&mem) as Arc<dyn FsProvider>);
+        std::mem::forget(_guard);
+        (fs, mem)
+    }
+
+    fn recorder_component(name: &str, values: Arc<Mutex<Vec<i64>>>) -> Component {
+        let values_create = Arc::clone(&values);
+        Component::with_config::<ConfigValue, _>(move |ctx, cfg| {
+            if let Some(ConfigValue::Int(v)) = cfg.get("config").and_then(|c| c.get("value")) {
+                values_create.lock().unwrap().push(*v);
+            }
+            let values_update = Arc::clone(&values_create);
+            ctx.fiber().on_update(move |next_cfg, _restart| {
+                let values_update = Arc::clone(&values_update);
+                Box::pin(async move {
+                    if let Ok(decl) = next_cfg.downcast::<ConfigValue>() {
+                        if let Some(ConfigValue::Int(v)) =
+                            decl.get("config").and_then(|c| c.get("value"))
+                        {
+                            values_update.lock().unwrap().push(*v);
+                        }
+                    }
+                    Ok(())
+                })
+            })?;
+            Ok(EffectOutput::None)
+        })
+        .with_name(name)
+    }
+
+    #[tokio::test]
+    async fn initial_load_and_hot_reload_via_watcher() {
+        let yaml_v1 = "- id: a\n  name: demo\n  config:\n    value: 1\n";
+        let yaml_v2 = "- id: a\n  name: demo\n  config:\n    value: 2\n";
+        let (fs, _mem) = setup_memory_fs(vec![("cordis.yml", yaml_v1)]);
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let components = ComponentMap::new();
+        components.register("demo", recorder_component("demo", Arc::clone(&seen)));
+
+        let ctx = Context::new();
+        let include = Include::start(
+            ctx,
+            fs.clone(),
+            IncludeConfig {
+                path: "memory:///cordis.yml".to_owned(),
+                watch: true,
+                ..IncludeConfig::default()
+            },
+            components,
+        )
+        .await
+        .unwrap();
+
+        include.settle().await.unwrap();
+        assert_eq!(*seen.lock().unwrap(), vec![1]);
+
+        // External write triggers the MemoryFs watcher -> dirty_read -> settle() hot-reloads.
+        fs.file(PathInput::from("memory:///cordis.yml"))
+            .unwrap()
+            .write(yaml_v2, WriteOptions::default())
+            .await
+            .unwrap();
+        assert!(include.has_pending_read());
+
+        include.settle().await.unwrap();
+        assert_eq!(*seen.lock().unwrap(), vec![1, 2]);
+        include.dispose().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn patch_overlay_and_conflict_resolution_file_wins() {
+        let yaml_v1 = "- id: a\n  name: demo\n  config:\n    value: 1\n";
+        let yaml_v2 = "- id: a\n  name: demo\n  config:\n    value: 99\n";
+        let (fs, _mem) = setup_memory_fs(vec![("cordis.yml", yaml_v1)]);
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let components = ComponentMap::new();
+        components.register("demo", recorder_component("demo", Arc::clone(&seen)));
+
+        let patch = PatchOptions {
+            id: Some("a".to_owned()),
+            insert: None,
+            name: None,
+            overrides: vec![(
+                "config".to_owned(),
+                ConfigValue::Object(vec![("value".to_owned(), ConfigValue::Int(10))]),
+            )],
+        };
+
+        let ctx = Context::new();
+        let include = Include::start(
+            ctx,
+            fs.clone(),
+            IncludeConfig {
+                path: "memory:///cordis.yml".to_owned(),
+                patches: vec![patch],
+                watch: false,
+                ..IncludeConfig::default()
+            },
+            components,
+        )
+        .await
+        .unwrap();
+
+        include.settle().await.unwrap();
+        // Patch overlay replaced value 1 with 10.
+        assert_eq!(*seen.lock().unwrap(), vec![10]);
+
+        // Clear patch so `config` is file-owned, then create a runtime mutation and a conflicting external edit.
+        include.set_patches(Vec::new()).unwrap();
+        include.settle().await.unwrap();
+
+        include
+            .update(
+                "a",
+                vec![(
+                    "config".to_owned(),
+                    ChangeValue::Set(ConfigValue::Object(vec![(
+                        "value".to_owned(),
+                        ConfigValue::Int(50),
+                    )])),
+                )],
+                ParentTarget::Unchanged,
+                None,
+            )
+            .unwrap();
+
+        // External edit changes the same field on disk before flush().
+        fs.file(PathInput::from("memory:///cordis.yml"))
+            .unwrap()
+            .write(yaml_v2, WriteOptions::default())
+            .await
+            .unwrap();
+
+        include.settle().await.unwrap();
+
+        // Stale-write detection triggered a reconcile, conflict was recorded, and file won (99).
+        assert!(include.stale_write_retries() >= 1);
+        let conflicts = include.conflicts();
+        assert!(!conflicts.is_empty());
+        assert_eq!(conflicts[0].id, "a");
+        let text = fs
+            .file(PathInput::from("memory:///cordis.yml"))
+            .unwrap()
+            .text(None)
+            .await
+            .unwrap();
+        assert!(text.contains("99"));
+        include.dispose().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stale_write_retry_preserves_non_conflicting_pending_edit() {
+        let yaml_v1 = "- id: a\n  name: demo\n  config:\n    value: 1\n- id: b\n  name: demo\n  config:\n    value: 2\n";
+        let yaml_v2 = "- id: a\n  name: demo\n  config:\n    value: 100\n- id: b\n  name: demo\n  config:\n    value: 2\n";
+        let (fs, _mem) = setup_memory_fs(vec![("cordis.yml", yaml_v1)]);
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let components = ComponentMap::new();
+        components.register("demo", recorder_component("demo", Arc::clone(&seen)));
+
+        let ctx = Context::new();
+        let include = Include::start(
+            ctx,
+            fs.clone(),
+            IncludeConfig {
+                path: "memory:///cordis.yml".to_owned(),
+                watch: false,
+                ..IncludeConfig::default()
+            },
+            components,
+        )
+        .await
+        .unwrap();
+        include.settle().await.unwrap();
+
+        // Runtime mutates `b`, while external writer mutates `a`.
+        include
+            .update(
+                "b",
+                vec![(
+                    "config".to_owned(),
+                    ChangeValue::Set(ConfigValue::Object(vec![(
+                        "value".to_owned(),
+                        ConfigValue::Int(200),
+                    )])),
+                )],
+                ParentTarget::Unchanged,
+                None,
+            )
+            .unwrap();
+
+        fs.file(PathInput::from("memory:///cordis.yml"))
+            .unwrap()
+            .write(yaml_v2, WriteOptions::default())
+            .await
+            .unwrap();
+
+        include.settle().await.unwrap();
+
+        assert!(include.stale_write_retries() >= 1);
+        assert!(include.conflicts().is_empty());
+        let text = fs
+            .file(PathInput::from("memory:///cordis.yml"))
+            .unwrap()
+            .text(None)
+            .await
+            .unwrap();
+        assert!(
+            text.contains("100"),
+            "external edit to `a` preserved: {text}"
+        );
+        assert!(
+            text.contains("200"),
+            "pending edit to `b` preserved: {text}"
+        );
+        include.dispose().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pending_spec_diagnostics_reports_missing_and_suggestions() {
+        let yaml = "- id: consumer\n  name: needs-db\n";
+        let (fs, _mem) = setup_memory_fs(vec![("cordis.yml", yaml)]);
+
+        let ctx = Context::new();
+        ctx.provide_named("database", Arc::new(42u32)).unwrap();
+
+        let components = ComponentMap::new();
+        let consumer =
+            Component::with_config::<ConfigValue, _>(|_ctx, _cfg| Ok(EffectOutput::None))
+                .with_name("needs-db")
+                .with_inject(Inject::from_names(["databse"]));
+        components.register("needs-db", consumer);
+
+        let include = Include::start(
+            ctx,
+            fs,
+            IncludeConfig {
+                path: "memory:///cordis.yml".to_owned(),
+                ..IncludeConfig::default()
+            },
+            components,
+        )
+        .await
+        .unwrap();
+
+        include.settle().await.unwrap();
+        let pending = include.pending_specs();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, "consumer");
+        assert_eq!(pending[0].name, "needs-db");
+        assert_eq!(pending[0].missing, vec!["databse".to_owned()]);
+        assert_eq!(
+            pending[0].suggestions.get("databse"),
+            Some(&vec!["database".to_owned()])
+        );
+        assert!(pending[0].details.contains("did you mean \"database\""));
+        include.dispose().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn enforces_wasm_only_plugins_and_structured_js_expr_error() {
+        let yaml = "- id: a\n  name: demo\n  config:\n    expr: !!js \"1 + 2\"\n";
+        let (fs, _mem) = setup_memory_fs(vec![("cordis.yml", yaml)]);
+
+        let components = ComponentMap::new();
+        let comp = Component::with_config::<ConfigValue, _>(|_ctx, _cfg| Ok(EffectOutput::None))
+            .with_name("demo");
+        components.register("demo", comp);
+
+        let ctx = Context::new();
+        let include = Include::start(
+            ctx,
+            fs,
+            IncludeConfig {
+                path: "memory:///cordis.yml".to_owned(),
+                ..IncludeConfig::default()
+            },
+            components,
+        )
+        .await
+        .unwrap();
+
+        // Native dynamic libraries must be rejected.
+        for bad in ["addon.node", "libplugin.so", "plugin.dylib", "plugin.dll"] {
+            let err = include.import_module(bad, None).unwrap_err();
+            match err {
+                IncludeError::Host(host_err) => assert_eq!(host_err.code, "NATIVE_MODULE_REJECTED"),
+                other => panic!("expected HostError, got {other:?}"),
+            }
+        }
+
+        // WASM modules and registered components are allowed.
+        let wasm_handle = include
+            .import_module("./plugin.wasm", Some("memory:///"))
+            .unwrap();
+        assert_eq!(wasm_handle.id, "./plugin.wasm");
+        assert!(include.import_module("demo", None).is_ok());
+
+        // !!js without a WASM evaluator returns structured HostError.
+        let tree = include.effective_tree();
+        let err = include.interpolate_value(&tree[0]).unwrap_err();
+        match err {
+            IncludeError::Host(host_err) => {
+                assert_eq!(host_err.code, "UNSUPPORTED_JS_EXPR");
+                assert!(host_err.message.contains("1 + 2"));
+            }
+            other => panic!("expected HostError, got {other:?}"),
+        }
+
+        include.dispose().await.unwrap();
+    }
+
+    /// Wrapper provider that injects a concurrent modification right before the first `rename`
+    /// to test the pre-rename stale-write detection inside `write_atomic`.
+    struct InjectingFs {
+        inner: Arc<MemoryFs>,
+        injected: AtomicUsize,
+        target: Url,
+        concurrent_content: String,
+    }
+
+    impl FsProvider for InjectingFs {
+        fn capabilities(&self) -> cordis_fs::Capabilities {
+            self.inner.capabilities()
+        }
+        fn supported_ops(&self) -> cordis_fs::SupportedOps {
+            self.inner.supported_ops()
+        }
+        fn read(
+            &self,
+            url: Url,
+            options: cordis_fs::ReadOptions,
+        ) -> BoxFuture<'_, FsResult<cordis_fs::ReadResult>> {
+            self.inner.read(url, options)
+        }
+        fn write(
+            &self,
+            url: Url,
+            data: cordis_fs::ByteStream,
+            options: cordis_fs::TransferOptions,
+        ) -> BoxFuture<'_, FsResult<cordis_fs::WriteResult>> {
+            self.inner.write(url, data, options)
+        }
+        fn remove(&self, url: Url, recursive: bool) -> BoxFuture<'_, FsResult<()>> {
+            self.inner.remove(url, recursive)
+        }
+        fn rename(&self, src: Url, dest: Url) -> BoxFuture<'_, FsResult<()>> {
+            self.inner.rename(src, dest)
+        }
+        fn access(&self, url: Url, mode: AccessMode) -> BoxFuture<'_, FsResult<()>> {
+            let should_inject = mode == AccessMode::Write
+                && url == self.target
+                && self.injected.fetch_add(1, Ordering::SeqCst) == 0;
+            Box::pin(async move {
+                self.inner.access(url, mode).await?;
+                if should_inject {
+                    self.inner
+                        .write(
+                            self.target.clone(),
+                            cordis_fs::bytes_stream(self.concurrent_content.as_bytes().to_vec()),
+                            cordis_fs::TransferOptions::default(),
+                        )
+                        .await?;
+                }
+                Ok(())
+            })
+        }
+        fn stat(&self, url: Url, follow: bool) -> BoxFuture<'_, FsResult<cordis_fs::Stats>> {
+            self.inner.stat(url, follow)
+        }
+    }
+
+    #[tokio::test]
+    async fn atomic_write_detects_mid_flight_stale_write_and_retries() {
+        let yaml_v1 = "- id: a\n  name: demo\n  config:\n    value: 1\n- id: b\n  name: demo\n  config:\n    value: 2\n";
+        let yaml_concurrent = "- id: a\n  name: demo\n  config:\n    value: 77\n- id: b\n  name: demo\n  config:\n    value: 2\n";
+        let tree: BTreeMap<String, MemoryTree> =
+            [("cordis.yml".to_owned(), MemoryTree::text(yaml_v1))]
+                .into_iter()
+                .collect();
+        let mem = Arc::new(MemoryFs::new());
+        mem.populate("memory:///", &tree).unwrap();
+        let target = Url::parse("memory:///cordis.yml").unwrap();
+        let injecting = Arc::new(InjectingFs {
+            inner: Arc::clone(&mem),
+            injected: AtomicUsize::new(0),
+            target: target.clone(),
+            concurrent_content: yaml_concurrent.to_owned(),
+        });
+        let fs = Fs::new();
+        let _guard = fs.mount("memory:", injecting as Arc<dyn FsProvider>);
+        std::mem::forget(_guard);
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let components = ComponentMap::new();
+        components.register("demo", recorder_component("demo", Arc::clone(&seen)));
+
+        let ctx = Context::new();
+        let include = Include::start(
+            ctx,
+            fs.clone(),
+            IncludeConfig {
+                path: "memory:///cordis.yml".to_owned(),
+                ..IncludeConfig::default()
+            },
+            components,
+        )
+        .await
+        .unwrap();
+        include.settle().await.unwrap();
+
+        include
+            .update(
+                "b",
+                vec![(
+                    "config".to_owned(),
+                    ChangeValue::Set(ConfigValue::Object(vec![(
+                        "value".to_owned(),
+                        ConfigValue::Int(88),
+                    )])),
+                )],
+                ParentTarget::Unchanged,
+                None,
+            )
+            .unwrap();
+
+        include.settle().await.unwrap();
+        assert_eq!(include.stale_write_retries(), 1);
+        let text = fs
+            .file(PathInput::from("memory:///cordis.yml"))
+            .unwrap()
+            .text(None)
+            .await
+            .unwrap();
+        assert!(text.contains("77"), "concurrent edit preserved: {text}");
+        assert!(text.contains("88"), "retried edit preserved: {text}");
+        include.dispose().await.unwrap();
+    }
+}

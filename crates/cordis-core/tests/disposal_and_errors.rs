@@ -1,6 +1,6 @@
 use cordis_core::{
     Component, Context, CoreError, EffectOutput, EventKey, EventOptions, FiberErrorCode,
-    FiberState, Service,
+    FiberOptions, FiberState, Service, SyncMode,
 };
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -15,6 +15,7 @@ impl Service for DummyService {
 struct PingEvent;
 impl EventKey for PingEvent {
     const NAME: &'static str = "test/ping";
+    type Mode = SyncMode;
     type Payload = ();
     type Output = ();
 }
@@ -385,4 +386,61 @@ async fn report_error_writes_original_and_listener_failure_to_stderr_when_listen
         .unwrap();
     root.flush().await;
     assert_eq!(fiber.state(), FiberState::Failed);
+}
+
+#[tokio::test]
+async fn component_config_downcast_errors_include_component_name_and_expected_type() {
+    struct ExpectedConfig;
+
+    let root = Context::new();
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let captured_cb = Arc::clone(&captured);
+    let _disp = root
+        .components()
+        .on_error(move |report| {
+            captured_cb.lock().unwrap().push(report.error.to_string());
+            Ok(())
+        })
+        .unwrap();
+
+    let sync_fiber = root
+        .components()
+        .use_component_with(
+            Component::with_config::<ExpectedConfig, _>(|_ctx, _cfg| Ok(EffectOutput::None))
+                .with_name("sync-cfg-plugin"),
+            Arc::new(42u32),
+            FiberOptions::default(),
+        )
+        .unwrap();
+
+    let async_fiber = root
+        .components()
+        .use_component_with(
+            Component::with_config_async::<ExpectedConfig, _>(|_ctx, _cfg| {
+                Box::pin(async { Ok(EffectOutput::None) })
+            })
+            .with_name("async-cfg-plugin"),
+            Arc::new("wrong-config".to_owned()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+
+    root.flush().await;
+    assert_eq!(sync_fiber.state(), FiberState::Failed);
+    assert_eq!(async_fiber.state(), FiberState::Failed);
+
+    let errors = captured.lock().unwrap();
+    assert_eq!(errors.len(), 2, "expected 2 errors, got: {errors:?}");
+    let expected_type = std::any::type_name::<ExpectedConfig>();
+
+    assert!(
+        errors[0].contains("sync-cfg-plugin") && errors[0].contains(expected_type),
+        "expected sync component name and type in: {}",
+        errors[0]
+    );
+    assert!(
+        errors[1].contains("async-cfg-plugin") && errors[1].contains(expected_type),
+        "expected async component name and type in: {}",
+        errors[1]
+    );
 }

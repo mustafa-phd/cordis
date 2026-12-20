@@ -16,6 +16,7 @@ import {
   seekViaWasm,
   seekWithHandle,
 } from '../src/wasm-bridge.ts'
+import { parseSyntax, seek } from '../src/yaml.ts'
 import { harness } from './utils.ts'
 
 describe('include binary postcard WASM bridge', () => {
@@ -26,6 +27,7 @@ describe('include binary postcard WASM bridge', () => {
       vi.spyOn(wasm, 'reconcile_journal_wasm'),
       vi.spyOn(wasm, 'apply_patches_wasm'),
       vi.spyOn(wasm, 'route_journal_wasm'),
+      vi.spyOn(wasm, 'parse_yaml_wasm'),
       vi.spyOn(wasm, 'dump_yaml_wasm'),
       vi.spyOn(wasm, 'seek_wasm'),
       vi.spyOn(wasm, 'seek_expr_wasm'),
@@ -179,6 +181,15 @@ describe('include binary postcard WASM bridge', () => {
       } finally {
         disposeParsedYamlHandle(undefined, handle)
       }
+
+      // 8. parseSyntax & seek via WASM (parse_yaml_bytes / seek_bytes)
+      const syntax = parseSyntax(sample)
+      expect(syntax.document.errors).toEqual([])
+      expect(syntax.document.toJS()).toEqual([
+        { id: 'a', name: './a', disabled: { __jsExpr: '1 + foo' } },
+        { id: 'b', name: './b', disabled: { __jsExpr: '2 + bar' } },
+      ])
+      expect(seek(syntax.document, [0, 'disabled'])).toEqual([range![0], range![1], range![1]])
 
       // Verify zero legacy serde-wasm-bindgen calls occurred
       for (const spy of legacySpies) {

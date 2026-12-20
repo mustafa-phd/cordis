@@ -3,7 +3,7 @@ use crate::diagnostics::{
     collect_pending_diagnostic, collect_pending_diagnostics, PendingDiagnostic,
 };
 use crate::error::{AggregateError, CoreError};
-use crate::events::{EventEmitter, EventEmitterInner, EventKey, EventOptions};
+use crate::events::{EventEmitter, EventEmitterInner, EventKey, EventOptions, SyncMode};
 use crate::fiber::{Disposable, EffectOutput, Fiber, FiberOptions, FiberState};
 use crate::service::Service;
 use futures_util::future::BoxFuture;
@@ -189,7 +189,7 @@ impl Component {
             Box::pin(async move {
                 let typed = cfg
                     .downcast::<C>()
-                    .map_err(|_| CoreError::custom("component config type mismatch"))?;
+                    .map_err(|_| config_type_mismatch::<C>(&ctx.fiber().name()))?;
                 f(ctx, typed)
             })
         }))
@@ -210,7 +210,7 @@ impl Component {
             Box::pin(async move {
                 let typed = cfg
                     .downcast::<C>()
-                    .map_err(|_| CoreError::custom("component config type mismatch"))?;
+                    .map_err(|_| config_type_mismatch::<C>(&ctx.fiber().name()))?;
                 f(ctx, typed).await
             })
         }))
@@ -370,6 +370,7 @@ impl ComponentRuntime {
 pub struct FiberLifecycleEvent;
 impl EventKey for FiberLifecycleEvent {
     const NAME: &'static str = "fiber";
+    type Mode = SyncMode;
     type Payload = Fiber;
     type Output = ();
 }
@@ -378,6 +379,7 @@ impl EventKey for FiberLifecycleEvent {
 pub struct ReplaceEvent;
 impl EventKey for ReplaceEvent {
     const NAME: &'static str = "replace";
+    type Mode = SyncMode;
     type Payload = Fiber;
     type Output = ();
 }
@@ -393,6 +395,7 @@ pub struct StatusChange {
 pub struct StatusEvent;
 impl EventKey for StatusEvent {
     const NAME: &'static str = "status";
+    type Mode = SyncMode;
     type Payload = StatusChange;
     type Output = ();
 }
@@ -408,6 +411,7 @@ pub struct FiberErrorReport {
 pub struct ErrorEvent;
 impl EventKey for ErrorEvent {
     const NAME: &'static str = "error";
+    type Mode = SyncMode;
     type Payload = FiberErrorReport;
     type Output = ();
 }
@@ -668,6 +672,15 @@ impl ComponentRegistry {
         }
         fibers
     }
+}
+
+#[cold]
+#[inline(never)]
+fn config_type_mismatch<C>(component_name: &str) -> CoreError {
+    CoreError::custom(format!(
+        "component \"{component_name}\" config does not match expected type `{}`",
+        std::any::type_name::<C>()
+    ))
 }
 
 fn format_unhandled_error(fiber: &Fiber, error: &CoreError) -> String {

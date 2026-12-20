@@ -10,10 +10,11 @@ repository.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+postcard = { workspace = true }
 serde = { workspace = true }
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
 sha2 = "0.10"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-serde-wasm-bindgen = { workspace = true }
+cordis-wasm-bridge = { workspace = true }
 wasm-bindgen = { workspace = true }

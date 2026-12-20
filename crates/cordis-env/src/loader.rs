@@ -102,10 +102,10 @@ impl FileReader for FsFileReader {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 Err(EnvError::NotFound(full.display().to_string()))
             }
-            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
-                Err(EnvError::PermissionDenied(err.to_string()))
-            }
-            Err(err) => Err(EnvError::Io(err.to_string())),
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => Err(
+                EnvError::PermissionDenied(format!("{}: {err}", full.display())),
+            ),
+            Err(err) => Err(EnvError::Io(format!("{}: {err}", full.display()))),
         }
     }
 }
