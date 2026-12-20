@@ -12,6 +12,7 @@
     "coverage",
     "target",
     "wasm",
+    "rusts",
     "crates/*/pkg",
     "crates/**/*.toml",
     "examples/*/pkg",
