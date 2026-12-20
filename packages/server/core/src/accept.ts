@@ -246,3 +246,202 @@ export function negotiateAccept(
   const matched = preferredMediaTypes(accept, validMimes)[0]
   return matched ? types[mimes.indexOf(matched)] : false
 }
+
+interface EncodingSpec {
+  encoding: string
+  q: number
+  i: number
+}
+
+function isOws(code: number): boolean {
+  return code === 32 || code === 9
+}
+
+function trimSlice(str: string, start: number, end: number): string {
+  while (start < end && isOws(str.charCodeAt(start))) start++
+  while (end > start && isOws(str.charCodeAt(end - 1))) end--
+  return str.slice(start, end)
+}
+
+/** Parse an RFC 9110 qvalue (`0` to `1`) without RegExp; returns `-1` if invalid. */
+function parseQValue(str: string, start: number, end: number): number {
+  while (start < end && isOws(str.charCodeAt(start))) start++
+  while (end > start && isOws(str.charCodeAt(end - 1))) end--
+  if (start >= end) return -1
+
+  const first = str.charCodeAt(start)
+  if (first !== 48 && first !== 49) return -1
+
+  let pos = start + 1
+  if (pos === end) return first - 48
+
+  if (str.charCodeAt(pos) !== 46) return -1
+  pos++
+
+  let value = first - 48
+  let factor = 0.1
+  let digits = 0
+  while (pos < end) {
+    const code = str.charCodeAt(pos)
+    if (code < 48 || code > 57) return -1
+    const digit = code - 48
+    if (first === 49 && digit !== 0) return -1
+    value += digit * factor
+    factor *= 0.1
+    digits++
+    if (digits > 3) return -1
+    pos++
+  }
+  return value
+}
+
+function parseAcceptEncoding(header: string): EncodingSpec[] {
+  const specs: EncodingSpec[] = []
+  const len = header.length
+  let start = 0
+  let order = 0
+
+  while (start < len) {
+    let comma = header.indexOf(',', start)
+    if (comma === -1) comma = len
+
+    let semi = header.indexOf(';', start)
+    if (semi === -1 || semi > comma) semi = comma
+
+    const rawCoding = trimSlice(header, start, semi).toLowerCase()
+    if (rawCoding.length > 0) {
+      let q = 1
+      let valid = true
+      let paramStart = semi + 1
+
+      while (paramStart < comma) {
+        let nextSemi = header.indexOf(';', paramStart)
+        if (nextSemi === -1 || nextSemi > comma) nextSemi = comma
+
+        const eq = header.indexOf('=', paramStart)
+        if (eq !== -1 && eq < nextSemi) {
+          let keyStart = paramStart
+          let keyEnd = eq
+          while (keyStart < keyEnd && isOws(header.charCodeAt(keyStart))) keyStart++
+          while (keyEnd > keyStart && isOws(header.charCodeAt(keyEnd - 1))) keyEnd--
+          if (
+            keyEnd - keyStart === 1 &&
+            (header.charCodeAt(keyStart) === 113 || header.charCodeAt(keyStart) === 81)
+          ) {
+            q = parseQValue(header, eq + 1, nextSemi)
+            if (q < 0) valid = false
+            break
+          }
+        }
+        paramStart = nextSemi + 1
+      }
+
+      if (valid) {
+        specs.push({ encoding: rawCoding, q, i: order++ })
+      }
+    }
+
+    start = comma + 1
+  }
+
+  return specs
+}
+
+function encodingMatches(specEncoding: string, candidate: string): boolean {
+  if (specEncoding === candidate) return true
+  if (candidate === 'gzip' && specEncoding === 'x-gzip') return true
+  if (candidate === 'x-gzip' && specEncoding === 'gzip') return true
+  return false
+}
+
+export function negotiateAcceptEncoding(headers: Headers): string[]
+export function negotiateAcceptEncoding(
+  headers: Headers,
+  encodings: readonly string[],
+): string | false
+export function negotiateAcceptEncoding(
+  headers: Headers,
+  encodings?: readonly string[],
+): string[] | string | false {
+  const acceptEncoding = headers.get('accept-encoding')
+
+  if (!acceptEncoding || acceptEncoding.trim().length === 0) {
+    if (!encodings || encodings.length === 0) {
+      return ['identity']
+    }
+    for (let i = 0; i < encodings.length; i++) {
+      if (encodings[i].toLowerCase() === 'identity') {
+        return encodings[i]
+      }
+    }
+    return false
+  }
+
+  const specs = parseAcceptEncoding(acceptEncoding)
+  let wildcardQ = -1
+  let identityExplicit = false
+  for (let i = 0; i < specs.length; i++) {
+    const enc = specs[i].encoding
+    if (enc === '*') {
+      if (specs[i].q > wildcardQ) wildcardQ = specs[i].q
+    } else if (enc === 'identity') {
+      identityExplicit = true
+    }
+  }
+
+  if (!encodings || encodings.length === 0) {
+    const accepted = specs
+      .filter((spec) => spec.q > 0)
+      .sort((a, b) => b.q - a.q || a.i - b.i)
+      .map((spec) => spec.encoding)
+    if (!identityExplicit && wildcardQ !== 0) {
+      accepted.push('identity')
+    }
+    return accepted
+  }
+
+  let bestIndex = -1
+  let bestQ = 0
+  let bestSpecificity = -2
+
+  for (let i = 0; i < encodings.length; i++) {
+    const candidate = encodings[i].toLowerCase()
+    let matchedQ = -1
+    let specificity = -1
+
+    for (let j = 0; j < specs.length; j++) {
+      if (encodingMatches(specs[j].encoding, candidate)) {
+        if (specs[j].q > matchedQ) {
+          matchedQ = specs[j].q
+        }
+        specificity = 1
+      }
+    }
+
+    if (specificity === -1) {
+      if (wildcardQ >= 0) {
+        matchedQ = wildcardQ
+        specificity = 0
+      } else if (candidate === 'identity') {
+        matchedQ = 0.0001
+        specificity = -1
+      } else {
+        matchedQ = 0
+      }
+    }
+
+    if (matchedQ <= 0) continue
+
+    if (
+      bestIndex === -1 ||
+      matchedQ > bestQ ||
+      (matchedQ === bestQ && specificity > bestSpecificity)
+    ) {
+      bestIndex = i
+      bestQ = matchedQ
+      bestSpecificity = specificity
+    }
+  }
+
+  return bestIndex === -1 ? false : encodings[bestIndex]
+}

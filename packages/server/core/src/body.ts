@@ -2,7 +2,8 @@ import { Service, ValidationError } from 'cordis'
 import { defineProperty } from 'cosmokit'
 import { Readable } from 'node:stream'
 import type { StandardSchemaV1 } from '@standard-schema/spec'
-import { negotiateAccept } from './accept.ts'
+import { negotiateAccept, negotiateAcceptEncoding } from './accept.ts'
+import type { CompressionConfig } from './compression.ts'
 import { HttpError } from './error.ts'
 
 const EMPTY_UINT8ARRAY = new Uint8Array(0)
@@ -400,6 +401,23 @@ export class Request {
     return negotiateAccept(this.headers, types)
   }
 
+  /** Return the content encodings accepted by the request `Accept-Encoding` header, ordered by preference. */
+  acceptsEncodings(): string[]
+  /** Return the best matching content encoding from `encodings` against the request `Accept-Encoding` header, or `false` if none match. */
+  acceptsEncodings(encodings: readonly string[]): string | false
+  /** Return the best matching content encoding from `encodings` against the request `Accept-Encoding` header, or `false` if none match. */
+  acceptsEncodings(...encodings: string[]): string | false
+  acceptsEncodings(...args: any[]): string[] | string | false {
+    if (args.length === 0) {
+      return negotiateAcceptEncoding(this.headers)
+    }
+    const encodings: readonly string[] = Array.isArray(args[0]) ? args[0] : args
+    if (encodings.length === 0) {
+      return negotiateAcceptEncoding(this.headers)
+    }
+    return negotiateAcceptEncoding(this.headers, encodings)
+  }
+
   private _getRawStream(): ReadableStream<Uint8Array> | null {
     const self = this._self
     if (self._webStream) {
@@ -629,6 +647,7 @@ export class Response {
   private _claimed = false
   /** The content type generated for the last form data body. */
   private _formType?: string
+  private _compression?: CompressionConfig
 
   constructor() {
     defineProperty(this, Service.tracker, { associate: 'std:server:response' })
@@ -730,12 +749,23 @@ export class Response {
   }
 
   /** @internal */
+  _setCompression(config: CompressionConfig | undefined) {
+    this._compression = config
+  }
+
+  /** @internal */
+  _getCompression(): CompressionConfig | undefined {
+    return this._compression
+  }
+
+  /** @internal */
   _readPayload() {
     return {
       status: this._status,
       statusText: this._statusText,
       headers: this.headers,
       bodyInit: this._bodyInit,
+      compression: this._compression,
     }
   }
 }
