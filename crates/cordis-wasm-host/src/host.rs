@@ -117,11 +117,45 @@ impl WasmFsScope {
             .map_err(|err| format!("invalid virtual location {virtual_path:?}: {err}"))?;
         if !resolved.as_str().starts_with(self.root_url.as_str()) {
             return Err(format!(
-                "access denied: virtual path {virtual_path:?} escapes sandbox root {}",
-                self.root_url
+                "access denied: virtual path {virtual_path:?} escapes sandbox root"
             ));
         }
         Ok(resolved)
+    }
+
+    /// Resolves a guest-supplied virtual path lexically and then canonicalizes both
+    /// `root_url` and the target via [`Fs::realpath`], rejecting any symlink escape
+    /// outside the canonical sandbox root.
+    pub async fn resolve_canonical(&self, virtual_path: &str) -> Result<Url, String> {
+        let lexical_target = self.resolve_sandboxed(virtual_path)?;
+        let canonical_root = self.fs.realpath(self.root_url.clone()).await.map_err(|_| {
+            format!("access denied: virtual path {virtual_path:?} escapes sandbox root")
+        })?;
+        let canonical_target = self.fs.realpath(lexical_target).await.map_err(|err| {
+            format!(
+                "access denied: failed to resolve virtual path {virtual_path:?}: {}",
+                err.code
+            )
+        })?;
+
+        let root_str = canonical_root.as_str();
+        let target_str = canonical_target.as_str();
+        let is_contained = if root_str.ends_with('/') {
+            let root_without_slash = root_str.trim_end_matches('/');
+            target_str == root_without_slash || target_str.starts_with(root_str)
+        } else {
+            target_str == root_str
+                || (target_str.starts_with(root_str)
+                    && target_str.as_bytes().get(root_str.len()) == Some(&b'/'))
+        };
+
+        if !is_contained {
+            return Err(format!(
+                "access denied: virtual path {virtual_path:?} escapes sandbox root"
+            ));
+        }
+
+        Ok(canonical_target)
     }
 
     /// Returns the underlying [`Fs`] instance.
@@ -264,7 +298,7 @@ impl cordis::plugin::fs::Host for WasmStoreState {
             .fs_scope
             .as_ref()
             .ok_or_else(|| "capability denied: virtual filesystem not granted".to_owned())?;
-        let url = scope.resolve_sandboxed(&virtual_path)?;
+        let url = scope.resolve_canonical(&virtual_path).await?;
         let file = scope.fs().file(url).map_err(|err| err.to_string())?;
         file.bytes(None).await.map_err(|err| err.to_string())
     }
@@ -274,7 +308,7 @@ impl cordis::plugin::fs::Host for WasmStoreState {
             .fs_scope
             .as_ref()
             .ok_or_else(|| "capability denied: virtual filesystem not granted".to_owned())?;
-        let url = scope.resolve_sandboxed(&virtual_path)?;
+        let url = scope.resolve_canonical(&virtual_path).await?;
         let file = scope.fs().file(url).map_err(|err| err.to_string())?;
         file.write(WriteSource::Bytes(data), WriteOptions::default())
             .await
@@ -287,7 +321,7 @@ impl cordis::plugin::fs::Host for WasmStoreState {
             .fs_scope
             .as_ref()
             .ok_or_else(|| "capability denied: virtual filesystem not granted".to_owned())?;
-        let url = scope.resolve_sandboxed(&virtual_path)?;
+        let url = scope.resolve_canonical(&virtual_path).await?;
         let stats = scope
             .fs()
             .stat(url, StatOptions::default())
@@ -301,7 +335,7 @@ impl cordis::plugin::fs::Host for WasmStoreState {
             .fs_scope
             .as_ref()
             .ok_or_else(|| "capability denied: virtual filesystem not granted".to_owned())?;
-        let url = scope.resolve_sandboxed(&virtual_path)?;
+        let url = scope.resolve_canonical(&virtual_path).await?;
         let entries = scope
             .fs()
             .readdir(url)

@@ -66,6 +66,10 @@ const CliCordis = Component.define({
       .option('--log-level [level]', 'Set log verbosity level', {
         type: LOG_LEVEL_CHOICES,
       })
+      .option('--mode [mode]', 'Set environment mode for .env cascade loading')
+      .option('--env-dir [dir]', 'Directory to load .env files from')
+      .option('--env-file [path]', 'Explicit .env file path to load')
+      .option('--no-env', 'Disable automatic .env file loading')
       .option('--in-process', 'Run directly in the current process without spawning a worker')
       .action(async ({ args, options }) => {
         const inProcess = Boolean(options.inProcess)
@@ -88,6 +92,24 @@ const CliCordis = Component.define({
           }
         }
 
+        let envConfig: Config['env'] = config.env
+        if (options.noEnv) {
+          envConfig = false
+        } else {
+          const mode = typeof options.mode === 'string' ? options.mode : undefined
+          const envDir = typeof options.envDir === 'string' ? options.envDir : undefined
+          const envFilePath = typeof options.envFile === 'string' ? options.envFile : undefined
+          if (mode !== undefined || envDir !== undefined || envFilePath !== undefined) {
+            const baseEnv = envConfig && typeof envConfig === 'object' ? envConfig : {}
+            envConfig = {
+              ...baseEnv,
+              ...(mode !== undefined ? { mode } : {}),
+              ...(envDir !== undefined ? { envDir } : {}),
+              ...(envFilePath !== undefined ? { envFilePath } : {}),
+            }
+          }
+        }
+
         const workerConfig: Config = {
           ...config,
           execArgv: execArgv.length ? execArgv : config.execArgv,
@@ -96,6 +118,7 @@ const CliCordis = Component.define({
             (options.logLevel as LogLevelName | undefined) ??
             config.logLevel ??
             resolveEnvLogLevelName(),
+          env: envConfig,
           daemon: {
             ...config.daemon,
             enabled: daemonEnabled,

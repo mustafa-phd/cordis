@@ -1,10 +1,14 @@
 //! Environment file loader for Cordis.
 //!
-//! Port of `@cordisjs/env`:
-//! - Four-file `.env` priority cascade (`.env`, `.env.local`, `.env.{mode}`, `.env.{mode}.local`)
+//! Unified Rust/WASM engine for `@cordisjs/env`:
+//! - Configurable `.env` priority cascade (`.env`, `.env.local`, `.env.{mode}`, `.env.{mode}.local`)
+//!   with `mode`, `env_dir`, and explicit `env_file_path` overrides
 //! - `dotenv` parsing and `dotenv-expand` variable expansion
 //! - Process environment precedence (including empty-string values)
+//! - Serializable [`EnvSchema`] startup validation, defaults, allowed enums, type coercion,
+//!   secret redaction, and aggregated errors
 //! - Minimal [`FileReader`] trait for pure/WASM-compatible loading
+//! - Binary `postcard` wire and `wasm-bindgen` entrypoints
 //! - Opt-in [`PopulateGuard`] on native targets to mirror variables into `std::env`
 //!   and restore unchanged values on drop.
 
@@ -12,12 +16,22 @@ pub mod loader;
 pub mod parser;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod populate;
+#[cfg(target_arch = "wasm32")]
+pub mod wasm;
+pub mod wire;
 
+pub use loader::{
+    is_sensitive_key, load_env_with_config, load_env_with_reader, resolve_env_files, validate_env,
+    EnvCoercedValue, EnvConfig, EnvError, EnvFieldSchema, EnvMap, EnvSchema, EnvValidationIssue,
+    EnvValueType, FileReader, LoadedEnv, MemoryFileReader,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use loader::{load_env, FsFileReader};
-pub use loader::{
-    load_env_with_reader, EnvConfig, EnvError, EnvMap, FileReader, LoadedEnv, MemoryFileReader,
-};
 pub use parser::{expand_env, parse_dotenv};
 #[cfg(not(target_arch = "wasm32"))]
 pub use populate::PopulateGuard;
+pub use wire::{
+    expand_env_bytes, load_env_bytes, parse_dotenv_bytes, resolve_env_files_bytes,
+    validate_env_bytes, ExpandEnvRequest, LoadEnvRequest, ResolveEnvFilesRequest,
+    ValidateEnvRequest, ValidateEnvResponse,
+};

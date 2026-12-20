@@ -4,7 +4,7 @@
 //!
 //! Port of `@cordisjs/server`:
 //! - Single catch-all `ntex` service dispatching into dynamic `Arc<RwLock<...>>` HTTP and WebSocket route tables scoped to `cordis-core` fibers
-//! - `StringRoutePattern` (`path-to-regexp` semantics, prefix stripping, `decodeURIComponent`) and regex route matching
+//! - Portable `StringRoutePattern` matching (`path-to-regexp` v8 token semantics, prefix stripping, `decodeURIComponent`)
 //! - `405 Method Not Allowed` with `Allow` header, `OPTIONS 204`, and `publicUrl` resolution
 //! - `server/route-check` bail and `server/request`, `server/route-request`, `server/error`, and `server/upgrade` cascades on `cordis-core::EventEmitter`
 //! - Streaming `bodyLimit` enforcement (`DEFAULT_BODY_LIMIT = 1_048_576`) and header-only `negotiate_accept`

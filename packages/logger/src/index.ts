@@ -268,6 +268,17 @@ function matchNextPatterns(
   return { matched, next }
 }
 
+const ERROR_CHAIN_KEYS = new Set(['cause', 'errors', 'suppressed', 'error'])
+
+function hasErrorChainKey(value: Error): boolean {
+  return (
+    Object.hasOwn(value, 'cause') ||
+    Object.hasOwn(value, 'errors') ||
+    Object.hasOwn(value, 'suppressed') ||
+    Object.hasOwn(value, 'error')
+  )
+}
+
 function redactNode(
   value: any,
   patterns: string[][],
@@ -296,29 +307,47 @@ function redactNode(
   }
 
   if (value instanceof Error) {
-    const keys = Object.keys(value)
-    if (keys.length === 0) return value
+    if (Object.keys(value).length === 0 && !hasErrorChainKey(value)) return value
     ancestors.push(value)
     let changed = false
     const cloned = Object.create(Object.getPrototypeOf(value))
     for (const prop of Object.getOwnPropertyNames(value)) {
       const desc = Object.getOwnPropertyDescriptor(value, prop)
       if (!desc) continue
-      if (desc.enumerable) {
+      if (desc.enumerable || ERROR_CHAIN_KEYS.has(prop)) {
         const { matched, next } = matchNextPatterns(patterns, prop)
         if (matched) {
           changed = true
           if (!remove) {
-            Object.defineProperty(cloned, prop, { ...desc, value: censor })
+            Object.defineProperty(cloned, prop, {
+              enumerable: desc.enumerable,
+              writable: 'writable' in desc ? desc.writable : true,
+              configurable: desc.configurable,
+              value: censor,
+            })
           }
           continue
         }
         if (next.length > 0 && 'value' in desc) {
           const redactedChild = redactNode(desc.value, next, censor, remove, ancestors)
           if (redactedChild !== desc.value) changed = true
-          Object.defineProperty(cloned, prop, { ...desc, value: redactedChild })
+          Object.defineProperty(cloned, prop, {
+            enumerable: desc.enumerable,
+            writable: desc.writable,
+            configurable: desc.configurable,
+            value: redactedChild,
+          })
           continue
         }
+      }
+      if (prop === 'stack' && typeof desc.get === 'function') {
+        Object.defineProperty(cloned, prop, {
+          enumerable: desc.enumerable,
+          writable: true,
+          configurable: desc.configurable,
+          value: value.stack,
+        })
+        continue
       }
       Object.defineProperty(cloned, prop, desc)
     }

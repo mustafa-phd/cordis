@@ -85,6 +85,7 @@ afterEach(() => {
 describe('scripts/wasm-artifacts.mjs', () => {
   it('lists co-located WASM artifact paths and reports missing entries', () => {
     expect(REQUIRED_ARTIFACTS).toEqual([
+      'packages/env/wasm/cordis_env/cordis_env.js',
       'packages/package-manager/wasm/cordis_package_manager/cordis_package_manager.js',
       'packages/spec/wasm/cordis_config_core/cordis_config_core.js',
     ])
@@ -93,9 +94,9 @@ describe('scripts/wasm-artifacts.mjs', () => {
     expect(getMissingWasmArtifacts(rootDir)).toEqual(REQUIRED_ARTIFACTS)
 
     writeRequiredArtifacts(rootDir, [REQUIRED_ARTIFACTS[0]])
-    expect(getMissingWasmArtifacts(rootDir)).toEqual([REQUIRED_ARTIFACTS[1]])
+    expect(getMissingWasmArtifacts(rootDir)).toEqual(REQUIRED_ARTIFACTS.slice(1))
 
-    writeRequiredArtifacts(rootDir, [REQUIRED_ARTIFACTS[1]])
+    writeRequiredArtifacts(rootDir, REQUIRED_ARTIFACTS.slice(1))
     expect(getMissingWasmArtifacts(rootDir)).toEqual([])
   })
 })
@@ -111,8 +112,9 @@ describe('scripts/check-wasm.mjs', () => {
     })
     expect(missingResult.ok).toBe(false)
     expect(missingResult.missing).toEqual(REQUIRED_ARTIFACTS)
-    expect(errors.join('\n')).toContain(REQUIRED_ARTIFACTS[0])
-    expect(errors.join('\n')).toContain(REQUIRED_ARTIFACTS[1])
+    for (const artifact of REQUIRED_ARTIFACTS) {
+      expect(errors.join('\n')).toContain(artifact)
+    }
     expect(errors.join('\n')).toContain('yarn wasm:build')
 
     writeRequiredArtifacts(rootDir)
@@ -135,8 +137,9 @@ describe('scripts/check-wasm.mjs', () => {
       encoding: 'utf8',
     })
     expect(missingRun.status).toBe(1)
-    expect(missingRun.stderr).toContain(REQUIRED_ARTIFACTS[0])
-    expect(missingRun.stderr).toContain(REQUIRED_ARTIFACTS[1])
+    for (const artifact of REQUIRED_ARTIFACTS) {
+      expect(missingRun.stderr).toContain(artifact)
+    }
 
     writeRequiredArtifacts(rootDir)
     const presentRun = spawnSync(process.execPath, [checkWasmPath], {
@@ -210,7 +213,7 @@ describe('scripts/postinstall.mjs', () => {
 
   it('skips yarn yakumo postinstall gracefully when any co-located WASM artifact is missing', () => {
     const rootDir = createTempDir()
-    // Only one of the two required artifacts exists.
+    // Only one of the required artifacts exists.
     writeRequiredArtifacts(rootDir, [REQUIRED_ARTIFACTS[0]])
 
     const calls: SpawnCall[] = []
@@ -231,7 +234,7 @@ describe('scripts/postinstall.mjs', () => {
       ok: true,
       ranYakumo: false,
       ranLefthook: true,
-      missing: [REQUIRED_ARTIFACTS[1]],
+      missing: REQUIRED_ARTIFACTS.slice(1),
     })
     expect(calls.map((c) => [c.cmd, c.args, c.options.shell])).toEqual([
       ['lefthook', ['install'], true],

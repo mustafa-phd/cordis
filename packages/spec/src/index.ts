@@ -21,9 +21,9 @@ export type { JsExpr, RawValue, SourceLocation } from './expression.ts'
 export { getImporter, importModule, setImporter, unwrapExports } from './import.ts'
 export type { Importer } from './import.ts'
 export {
-  ConfigValueCodec,
   diffGroupViaWasm,
   getConfigCoreWasm,
+  interpolateEnvViaWasm,
   isConfigCoreWasmLoaded,
   planIsolateViaWasm,
   PostcardConfigCodec,
@@ -34,6 +34,8 @@ export {
 export type {
   ConfigCoreWasm,
   GroupDiffAction,
+  InterpolateEnvResult,
+  InterpolationIssue,
   ParsedYamlHandle,
   WasmIsolatePlan,
 } from './bridge.ts'

@@ -1,5 +1,6 @@
 pub mod group;
 pub mod host;
+pub mod interpolate;
 pub mod isolate;
 pub mod journal;
 pub mod patch;
@@ -15,6 +16,7 @@ pub use host::{
     ApplySnapshotResult, ConfigEngine, HostError, LoadReconcileError, ModuleHandle,
     SpecHostBoundary,
 };
+pub use interpolate::{interpolate_env, InterpolateEnvResponse, InterpolationIssue};
 pub use isolate::{
     plan_isolate, IsolateNotification, IsolatePlan, IsolateSnapshot, IsolateTarget, NewGlobalRealm,
     NewLocalRealm, ProviderSnapshot, RealmId, RealmTransfer,

@@ -1,8 +1,6 @@
 use std::path::Path;
-use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
-use cordis_logger::{ConsoleExporter, ExporterConfig, LoggerLevel, LoggerService};
 use futures_util::StreamExt;
 use tokio::net::UnixStream;
 
@@ -11,23 +9,7 @@ use crate::ipc::async_io::{into_message_stream, read_frame, write_frame};
 use crate::ipc::{
     ExitPayload, HeartbeatPayload, IpcError, IpcMessage, StartPayload, DEFAULT_MAX_FRAME_SIZE,
 };
-
-fn now_epoch_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
-fn configure_worker_logger(level: Option<u8>) -> LoggerService {
-    let service = LoggerService::new();
-    if let Some(console_id) = service.console_exporter_id() {
-        service.remove_exporter(console_id);
-    }
-    let cfg = ExporterConfig::new().with_default_level(level.unwrap_or(LoggerLevel::Info.as_u8()));
-    service.register_exporter(Arc::new(ConsoleExporter::with_config(cfg)));
-    service
-}
+use crate::runtime::{build_logger, now_epoch_ms};
 
 /// Runs a Cordis application directly in the current process (`cordis run --in-process`),
 /// waiting until `SIGINT` or `SIGTERM`.
@@ -36,7 +18,7 @@ pub async fn run_in_process(config: WorkerConfig) -> Result<i32, IpcError> {
         .validate_plugins()
         .map_err(|err| IpcError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, err)))?;
 
-    let logger_service = configure_worker_logger(config.log_level);
+    let logger_service = build_logger(config.log_level);
     let logger = logger_service.logger("app");
     logger.info(vec![format!(
         "starting cordis in-process (path: {})",
@@ -85,7 +67,7 @@ pub async fn run_supervised_worker(
         .validate_plugins()
         .map_err(|err| IpcError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, err)))?;
 
-    let logger_service = configure_worker_logger(bootstrap.config.log_level);
+    let logger_service = build_logger(bootstrap.config.log_level);
     let logger = logger_service.logger("worker");
     logger.info(vec![format!(
         "worker booted (path: {})",
