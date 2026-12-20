@@ -78,7 +78,8 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: wasm-artifacts
-          path: wasm
+          path: |
+            packages/*/wasm
           retention-days: 1
       - name: Upload workspace lib artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -101,7 +102,7 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: wasm-artifacts
-          path: wasm
+          path: packages
       - name: Download workspace lib artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -112,6 +113,8 @@ jobs:
         uses: ./.github/actions/setup-yarn
         with:
           restore-corepack: 'true'
+      - name: Verify Packed WASM Packages
+        run: yarn wasm:verify
       - name: Unit Test
         run: yarn test
       # the cache of a pull request is visible to that pull request alone

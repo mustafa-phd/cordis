@@ -364,16 +364,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cordis-health"
-version = "0.1.0"
-dependencies = [
- "postcard",
- "serde",
- "serde-wasm-bindgen",
- "wasm-bindgen",
-]
-
-[[package]]
 name = "cordis-logger"
 version = "0.1.0"
 dependencies = [

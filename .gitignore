@@ -2,6 +2,7 @@ lib
 dist
 /target/
 /wasm/
+packages/*/wasm/
 crates/*/pkg/
 
 /external

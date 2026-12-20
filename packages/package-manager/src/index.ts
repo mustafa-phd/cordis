@@ -17,6 +17,12 @@ export type { AgentInfo, AgentKind, AgentLayout, AgentName } from './agent.ts'
 export type { DependencyChanges } from './manifest.ts'
 export { RunError } from './process.ts'
 export type { InstallState, PackageChange, PackageState, StateDiff } from './state.ts'
+export {
+  getPackageManagerWasm,
+  isPackageManagerWasmLoaded,
+  requirePackageManagerWasm,
+} from './wasm.ts'
+export type { PackageManagerWasm } from './wasm.ts'
 
 declare module 'cordis' {
   interface Context {
