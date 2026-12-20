@@ -1,0 +1,185 @@
+---
+description: Build and run a native Rust Cordis HTTP server on ntex + tokio, invoke cordis-cli-cordis, and load a Wasmtime Component Model plugin using binary postcard payloads.
+---
+
+# Rust Quickstart
+
+Cordis provides a native Rust runtime built around `cordis-core`, `cordis-server` (`ntex` + `tokio`), `cordis-fs`, `cordis-cli-cordis`, and `cordis-wasm-host` (Wasmtime Component Model with binary `postcard` framing). You can run native Rust servers and sandboxed WebAssembly plugins without installing Node.js.
+
+## Prerequisites
+
+- **Rust `1.99.1`** (pinned in the repository root `rust-toolchain.toml`) with `rustfmt`, `clippy`, and the **`wasm32-unknown-unknown`** target:
+
+```bash
+rustc --version
+# rustc 1.99.1 (...)
+```
+
+If you are working inside a clone of the Cordis repository, `rustup` automatically selects `1.99.1` from `rust-toolchain.toml`.
+
+## 1. Run the Native HTTP Server (`cordis-server`)
+
+The standalone starter in [`examples/rust-server`](https://github.com/cordiverse/cordis/tree/main/examples/rust-server) boots `cordis_server::Server` on **`ntex`** and **`tokio`**, registers fiber-scoped HTTP routes (including a binary `postcard` RPC endpoint), and drains connections cleanly on `Ctrl+C`.
+
+Start the server from the repository root:
+
+```bash
+cargo run --manifest-path examples/rust-server/Cargo.toml
+```
+
+In another terminal, query the live endpoints:
+
+```bash
+curl http://127.0.0.1:3000/health
+# {"ok":true,"service":"cordis-rust-server"}
+
+curl http://127.0.0.1:3000/hello/cordis
+# Hello, cordis!
+```
+
+Run the included integration test (ephemeral port binding, route responses, `postcard` round-trip, and fiber-scoped route disposal) and Clippy check:
+
+```bash
+cargo test --manifest-path examples/rust-server/Cargo.toml --all-targets
+cargo clippy --manifest-path examples/rust-server/Cargo.toml --all-targets -- -D warnings
+```
+
+### How Fiber-Scoped Routes Work
+
+Every route registered on `cordis_server::Server` is backed by `ctx.effect()`. Mounting routes inside a child `Component` fiber ensures that disposing the fiber automatically removes all of its routes while keeping the server running:
+
+```rust
+use std::sync::Arc;
+use cordis_core::{Component, Context, EffectOutput, FiberSnapshot};
+use cordis_server::{RouteOptions, Server, ServerConfig};
+
+let ctx = Context::new();
+let server = Arc::new(Server::start(&ctx, ServerConfig::new(3000)).await?);
+
+let route_server = Arc::clone(&server);
+let routes = Component::new(move |route_ctx| {
+    route_server
+        .get(
+            &route_ctx,
+            "/hello/:name",
+            Arc::new(|req, res, _next| {
+                Box::pin(async move {
+                    let name = req.params().get("name").unwrap_or("world");
+                    res.text(format!("Hello, {name}!"));
+                    Ok(None)
+                })
+            }),
+            RouteOptions::default(),
+        )
+        .map_err(|err| cordis_core::CoreError::custom(err.to_string()))?;
+    Ok(EffectOutput::None)
+});
+
+let route_fiber = ctx.components().use_component(routes)?;
+assert_eq!(route_fiber.settle().await, FiberSnapshot::Active);
+
+// Disposing the route fiber unregisters `/hello/:name` immediately.
+route_fiber.dispose().await?;
+
+// Disposing the root fiber gracefully drains and stops `cordis-server`.
+ctx.fiber().dispose().await?;
+```
+
+## 2. Run the Native CLI (`cordis-cli-cordis`)
+
+The native Rust CLI in [`crates/cordis-cli-cordis`](https://github.com/cordiverse/cordis/tree/main/crates/cordis-cli-cordis) implements the `cordis` binary and daemon supervisor with length-prefixed binary `postcard` IPC.
+
+Inspect available commands and flags:
+
+```bash
+cargo run --locked -p cordis-cli-cordis -- --help
+cargo run --locked -p cordis-cli-cordis -- run --help
+```
+
+Common invocations matching `@cordisjs/cli-cordis`:
+
+```bash
+# Run with file watching and debug logging
+cargo run --locked -p cordis-cli-cordis -- run ./cordis.yml --watch --log-level debug
+
+# Run under daemon supervision with heartbeat monitoring
+cargo run --locked -p cordis-cli-cordis -- run ./cordis.yml --daemon
+
+# Run directly in the current process without spawning a worker
+cargo run --locked -p cordis-cli-cordis -- run ./cordis.yml --in-process
+```
+
+## 3. Load a Wasmtime Component Plugin (`cordis-wasm-host`)
+
+Cordis enforces a **WASM-only plugin policy**: native dynamic libraries (`.node`, `.so`, `.dylib`, `.dll`) are rejected by `WasmPluginLoader`, and all cross-boundary payloads use compact binary **`postcard`** serialization over the versioned `cordis:plugin@0.1.0` WIT world (`crates/cordis-wasm-host/wit/cordis-plugin.wit`).
+
+Run the standalone Wasmtime host + guest example in [`examples/wasmtime-plugin`](https://github.com/cordiverse/cordis/tree/main/examples/wasmtime-plugin):
+
+```bash
+cargo run --manifest-path examples/wasmtime-plugin/Cargo.toml
+```
+
+Expected output:
+
+```text
+Plugin init reply: GreetingReply { message: "Hello from Wasmtime host, Cordis!", count: 42 }
+Plugin event echo: PingEvent { sequence: 1, note: "postcard-round-trip" }
+Plugin fiber disposed and Wasmtime store dropped cleanly.
+```
+
+Run its tests (covering both the `postcard` RPC round-trip and `Inject` capability-scoping denial) and Clippy check:
+
+```bash
+cargo test --manifest-path examples/wasmtime-plugin/Cargo.toml --all-targets
+cargo clippy --manifest-path examples/wasmtime-plugin/Cargo.toml --all-targets -- -D warnings
+```
+
+### Host Wiring Overview
+
+```rust
+use std::sync::Arc;
+use cordis_core::{Context, FiberOptions, Inject};
+use cordis_wasm_host::{
+    decode_postcard, encode_postcard, WasmPluginConfig, WasmPluginLoader, WasmPluginObserver,
+    WasmRpcService,
+};
+
+let ctx = Context::new();
+let greeter = Arc::new(WasmRpcService::new_sync("greeter", |_method, payload| {
+    let req: GreetingRequest = decode_postcard(&payload).map_err(|e| e.to_string())?;
+    encode_postcard(&GreetingReply {
+        message: format!("Hello, {}!", req.name),
+        count: req.count + 1,
+    })
+    .map_err(|e| e.to_string())
+}));
+ctx.provide_named("greeter", greeter)?;
+
+let loader = WasmPluginLoader::with_defaults()?;
+let compiled = loader.compile_file("./my_plugin.wasm")?;
+let observer = WasmPluginObserver::new();
+let component = loader.into_component_with_observer(
+    compiled,
+    Inject::from(["greeter"]),
+    Some(observer.clone()),
+);
+
+let config = WasmPluginConfig::from_value(&GreetingRequest {
+    name: "Cordis".to_owned(),
+    count: 41,
+})?;
+let fiber = ctx
+    .components()
+    .use_component_with(component, Arc::new(config), FiberOptions::default())?;
+fiber.settle().await;
+
+// Cleanly disposes the guest and drops the Wasmtime store.
+fiber.dispose().await?;
+```
+
+## Next Steps
+
+- [Migrating from TypeScript to Rust](./migration/typescript-to-rust.md): side-by-side mapping of `@cordisjs/*` APIs to native Rust crates.
+- [HTTP Server](./essentials/http-server.md): HTTP and WebSocket routing concepts for `@cordisjs/server` and `cordis-server`.
+- [CLI Reference](./essentials/cli.md): full option tables for `cordis`, `@cordisjs/cli-cordis`, and `cordis-cli-cordis`.
+- [Rust & WebAssembly Plugins](./advanced/rust-wasm-plugins.md): authoring `wasm32-unknown-unknown` plugins and Wasmtime components with `postcard`.
