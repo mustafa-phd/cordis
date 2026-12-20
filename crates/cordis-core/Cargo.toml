@@ -8,8 +8,10 @@ repository.workspace = true
 
 [dependencies]
 futures-util = { workspace = true }
-postcard = { workspace = true }
 serde = { workspace = true }
+
+[dev-dependencies]
+postcard = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }

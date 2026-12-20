@@ -293,7 +293,6 @@ dependencies = [
  "futures-util",
  "libc",
  "notify",
- "serde",
  "tokio",
  "url",
 ]
@@ -305,7 +304,6 @@ dependencies = [
  "cordis-fs",
  "cordis-fs-conformance",
  "futures-util",
- "postcard",
  "serde",
  "tokio",
  "url",
@@ -345,7 +343,6 @@ dependencies = [
 name = "cordis-timer"
 version = "0.1.0"
 dependencies = [
- "futures-util",
  "postcard",
  "serde",
  "tokio",
@@ -380,7 +377,6 @@ name = "create-cordis"
 version = "0.4.0"
 dependencies = [
  "flate2",
- "futures-util",
  "ntex",
  "postcard",
  "serde",
