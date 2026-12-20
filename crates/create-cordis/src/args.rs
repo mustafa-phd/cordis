@@ -20,6 +20,7 @@ impl std::error::Error for ArgParseError {}
 /// Parsed CLI flags and positional project name for `create-cordis`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateArgs {
+    pub dry_run: bool,
     pub forced: bool,
     pub git: bool,
     pub help: bool,
@@ -120,7 +121,8 @@ where
                 None => (rest, None),
             };
             match flag {
-                "forced" => parsed.forced = true,
+                "dry-run" => parsed.dry_run = true,
+                "forced" | "force" | "overwrite" => parsed.forced = true,
                 "git" => parsed.git = true,
                 "help" => parsed.help = true,
                 "prod" => parsed.prod = true,
@@ -164,6 +166,7 @@ where
             for (idx, &ch) in chars.iter().enumerate() {
                 let is_last = idx + 1 == chars.len();
                 match ch {
+                    'd' => parsed.dry_run = true,
                     'f' => parsed.forced = true,
                     'g' => parsed.git = true,
                     'h' => parsed.help = true,
@@ -245,7 +248,10 @@ pub fn format_help(name: Option<&str>) -> String {
         format!("Usage: {cmd} [options] [project-name]"),
         String::new(),
         "Options:".to_string(),
-        "  -f, --forced                      Overwrite target directory if it exists".to_string(),
+        "  -d, --dry-run                     Preview planned actions and files without writing"
+            .to_string(),
+        "  -f, --forced, --force, --overwrite".to_string(),
+        "                                    Overwrite target directory if it exists".to_string(),
         "  -g, --git                         Initialize a git repository".to_string(),
         "  -h, --help                        Display this help message".to_string(),
         "  -m, --mirror <url>                Specify a custom npm registry mirror".to_string(),
@@ -256,7 +262,8 @@ pub fn format_help(name: Option<&str>) -> String {
         "  -r, --ref <tag>                   Specify a template dist-tag (default: latest)"
             .to_string(),
         "      --skip-install                Skip dependency installation".to_string(),
-        "  -t, --template <pkg>              Specify a template package name".to_string(),
+        "  -t, --template <name|pkg>         Built-in template (rust-server, wasm-plugin, ts-app) or npm package"
+            .to_string(),
         "  -v, --version                     Display version number".to_string(),
         "  -y, --yes                         Skip interactive prompts and skip installation"
             .to_string(),
@@ -285,9 +292,26 @@ mod tests {
     }
 
     #[test]
+    fn parses_overwrite_aliases_and_dry_run_flags() {
+        assert!(try_parse_args(["--force"]).unwrap().forced);
+        assert!(try_parse_args(["--overwrite"]).unwrap().forced);
+        assert!(try_parse_args(["--forced"]).unwrap().forced);
+        assert!(try_parse_args(["-f"]).unwrap().forced);
+
+        assert!(try_parse_args(["-d"]).unwrap().dry_run);
+        assert!(try_parse_args(["--dry-run"]).unwrap().dry_run);
+
+        let combined = try_parse_args(["-dfy", "demo"]).unwrap();
+        assert!(combined.dry_run);
+        assert!(combined.forced);
+        assert!(combined.yes);
+        assert_eq!(combined.project.as_deref(), Some("demo"));
+    }
+
+    #[test]
     fn rejects_unknown_flags_and_invalid_package_managers() {
-        let err = try_parse_args(["--force"]).unwrap_err();
-        assert_eq!(err.to_string(), "unknown option --force");
+        let err = try_parse_args(["--unknown-flag"]).unwrap_err();
+        assert_eq!(err.to_string(), "unknown option --unknown-flag");
 
         let err = try_parse_args(["-z"]).unwrap_err();
         assert_eq!(err.to_string(), "unknown option -z");
@@ -307,7 +331,16 @@ mod tests {
 
     #[test]
     fn create_args_postcard_round_trip() {
-        let args = try_parse_args(["demo", "--yes", "--pm", "pnpm", "--skip-install"]).unwrap();
+        let args = try_parse_args([
+            "demo",
+            "--yes",
+            "--dry-run",
+            "--overwrite",
+            "--pm",
+            "pnpm",
+            "--skip-install",
+        ])
+        .unwrap();
         let bytes = postcard::to_allocvec(&args).unwrap();
         let decoded: CreateArgs = postcard::from_bytes(&bytes).unwrap();
         assert_eq!(decoded, args);

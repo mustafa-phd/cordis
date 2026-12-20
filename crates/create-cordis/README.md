@@ -5,8 +5,9 @@ Standalone Rust CLI scaffolder for Cordis applications (Rust port of [`packages/
 ## Highlights
 
 - `#![forbid(unsafe_code)]`.
-- Full CLI flag parity (`--forced`, `--git`, `--help`, `--mirror`, `--pm`/`--package-manager`, `--prod`, `--ref`, `--skip-install`, `--template`, `--version`, `--yes`).
-- Registry resolution and template tarball downloads powered by `ntex::client::Client`, gzip/tar extraction, Yarn binary staging with shared caching, and `package.json` sanitization.
+- Built-in compile-time offline starter templates (`rust-server`, `wasm-plugin`, `ts-app`) with an interactive stdin picker when `--template` and `--yes` are omitted.
+- CLI flags including `-d`/`--dry-run` preview mode, `-f`/`--forced`/`--force`/`--overwrite`, `--git`, `--help`, `--mirror`, `--pm`/`--package-manager`, `--prod`, `--ref`, `--skip-install`, `--template`, `--version`, and `--yes`.
+- Remote npm registry resolution and template tarball downloads powered by `ntex::client::Client`, gzip/tar extraction, Yarn binary staging with shared caching, and `package.json` sanitization.
 
 ## Verification
 
