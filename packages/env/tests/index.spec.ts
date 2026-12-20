@@ -1,8 +1,8 @@
 import { Context, Fiber, FiberState } from 'cordis'
 import Fs, { FsError } from '@cordisjs/fs'
 import MemoryFs from '@cordisjs/fs-memory'
-import { afterEach, describe, expect, it } from 'vitest'
-import Env from '../src/index.ts'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import Env, { EnvValidationError, isEnvWasmLoaded, requireEnvWasm } from '../src/index.ts'
 
 const mode = process.env.NODE_ENV ?? 'development'
 
@@ -187,5 +187,97 @@ describe('env', () => {
     await fiber.then(undefined, () => {})
     expect(fiber.state).to.equal(FiberState.FAILED)
     expect(ctx.get('std:env')).toBeUndefined()
+  })
+
+  it('delegates parsing, cascade loading, and validation to cordis-env WASM over postcard', async () => {
+    expect(isEnvWasmLoaded()).toBe(true)
+    const wasm = requireEnvWasm()
+    expect(wasm.env_version()).toBe('0.1.0')
+    const spy = vi.spyOn(wasm, 'load_env_bytes')
+    try {
+      const ctx = await setup({
+        '.env': 'CORDIS_ENV_WASM=ok\n',
+      })
+      await settle(ctx.use(Env))
+      expect(ctx.get('std:env')?.CORDIS_ENV_WASM).toBe('ok')
+      expect(spy).toHaveBeenCalledTimes(1)
+    } finally {
+      spy.mockRestore()
+    }
+  })
+
+  it('supports mode, envDir, and explicit envFilePath overrides', async () => {
+    const ctx = await setup({
+      'deploy/.env': 'CORDIS_A=base\nCORDIS_B=base\n',
+      'deploy/.env.staging': 'CORDIS_B=staging\n',
+      'custom.env': 'CORDIS_CUSTOM=yes\n',
+    })
+    await settle(ctx.use(Env, { mode: 'staging', envDir: './deploy' }))
+    expect(ctx.get('std:env')).to.include({
+      CORDIS_A: 'base',
+      CORDIS_B: 'staging',
+    })
+
+    const ctx2 = await setup({
+      '.env': 'CORDIS_IGNORED=1\n',
+      'custom.env': 'CORDIS_CUSTOM=yes\n',
+    })
+    await settle(ctx2.use(Env, { envFilePath: './custom.env' }))
+    expect(ctx2.get('std:env')?.CORDIS_CUSTOM).toBe('yes')
+    expect(ctx2.get('std:env')).not.to.have.property('CORDIS_IGNORED')
+  })
+
+  it('validates schema, applies defaults, and exposes frozen typed values on ctx.std.env', async () => {
+    const ctx = await setup({
+      '.env': 'PORT=8080\nRATIO=0.5\nDEBUG=true\nLOG_LEVEL=warn\n',
+    })
+    await settle(
+      ctx.use(Env, {
+        schema: {
+          PORT: { type: 'int', required: true },
+          RATIO: { type: 'float', required: true },
+          DEBUG: { type: 'bool' },
+          LOG_LEVEL: { type: 'string', required: true, enum: ['error', 'warn', 'info'] },
+          HOST: { type: 'string', required: true, default: '127.0.0.1' },
+        },
+      }),
+    )
+    const env = ctx.get('std:env')!
+    expect(Object.isFrozen(env)).toBe(true)
+    expect(env.PORT).toBe(8080)
+    expect(env.RATIO).toBe(0.5)
+    expect(env.DEBUG).toBe(true)
+    expect(env.LOG_LEVEL).toBe('warn')
+    expect(env.HOST).toBe('127.0.0.1')
+  })
+
+  it('aborts with a single aggregated error and redacts secret values', async () => {
+    const ctx = await setup({
+      '.env': 'PORT=not-int\nAPI_SECRET=top-secret-123\nCUSTOM_KEY=hidden-val\n',
+    })
+    const fiber = ctx.use(Env, {
+      schema: {
+        DATABASE_URL: { type: 'string', required: true },
+        PORT: { type: 'int', required: true },
+        API_SECRET: { type: 'int', required: true },
+        CUSTOM_KEY: { type: 'bool', required: true, secret: true },
+      },
+    })
+    fibers.push(fiber)
+    let caught: unknown
+    await fiber.then(undefined, (err) => {
+      caught = err
+    })
+    expect(fiber.state).toBe(FiberState.FAILED)
+    expect(caught).toBeInstanceOf(EnvValidationError)
+    const err = caught as EnvValidationError
+    expect(err.issues).toHaveLength(4)
+    expect(err.message).toContain('DATABASE_URL (env.DATABASE_URL)')
+    expect(err.message).toContain('PORT (env.PORT)')
+    expect(err.message).toContain('API_SECRET (env.API_SECRET)')
+    expect(err.message).toContain('CUSTOM_KEY (env.CUSTOM_KEY)')
+    expect(err.message).not.toContain('top-secret-123')
+    expect(err.message).not.toContain('hidden-val')
+    expect(err.message).toContain('[REDACTED]')
   })
 })

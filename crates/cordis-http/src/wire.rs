@@ -1,0 +1,168 @@
+//! Byte-level RFC 9110 HTTP/1.1 wire-format validators.
+//!
+//! All validators perform pure `O(n)` byte-slice scans with zero allocations,
+//! zero `regex` dependencies, `#![forbid(unsafe_code)]`, and full `wasm32`
+//! compatibility.
+
+/// Returns `true` if `b` is an RFC 9110 `tchar` byte:
+/// `!#$%&'*+-.^_`|~` or ASCII alphanumeric.
+#[inline]
+const fn is_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+/// Returns `true` if `b` is an allowed RFC 9110 HTTP field-value byte:
+/// HTAB (`0x09`), SP/VCHAR (`0x20..=0x7E`), or obs-text (`0x80..=0xFF`).
+/// Rejects `\r`, `\n`, `\0`, `0x00..=0x08`, `0x0A..=0x1F`, and `0x7F`.
+#[inline]
+const fn is_field_value_byte(b: u8) -> bool {
+    b == b'\t' || (b >= 0x20 && b != 0x7f)
+}
+
+/// Returns `true` if `b` is allowed in an HTTP `Host` header or `CONNECT`
+/// destination host: ASCII graphic (`0x21..=0x7E`) excluding `/`, `?`, `#`,
+/// `@`, and `\`.
+#[inline]
+const fn is_host_byte(b: u8) -> bool {
+    b.is_ascii_graphic() && !matches!(b, b'/' | b'?' | b'#' | b'@' | b'\\')
+}
+
+/// Validates an RFC 9110 HTTP token (such as an HTTP method or header name).
+///
+/// Must be non-empty and contain only `tchar` bytes.
+#[inline]
+pub fn is_valid_http_token(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(is_tchar)
+}
+
+/// Validates an RFC 9110 HTTP header field value (such as header values or
+/// `Proxy-Authorization`).
+///
+/// Rejects `\r`, `\n`, `\0`, and all disallowed control bytes
+/// (`0x00..=0x08`, `0x0A..=0x1F`, `0x7F`).
+#[inline]
+pub fn is_valid_http_field_value(value: &str) -> bool {
+    value.bytes().all(is_field_value_byte)
+}
+
+/// Validates a `CONNECT` destination host or forward-proxy `Host` header value.
+///
+/// Must be non-empty and must not contain whitespace, `\r`, `\n`, `\0`, `/`,
+/// `?`, `#`, `@`, `\`, or control/non-ASCII characters.
+#[inline]
+pub fn is_valid_http_host(value: &str) -> bool {
+    if value.is_empty() || value == "[]" {
+        return false;
+    }
+    value.bytes().all(is_host_byte)
+}
+
+/// Validates a serialized HTTP/1.1 request-target (e.g. absolute-form URL).
+///
+/// Must be non-empty and contain only ASCII graphic bytes (`0x21..=0x7E`),
+/// rejecting whitespace, `\r`, `\n`, `\0`, and control characters.
+#[inline]
+pub fn is_valid_request_target(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|b| b.is_ascii_graphic())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn http_token_accepts_valid_rfc9110_tchars() {
+        assert!(is_valid_http_token("GET"));
+        assert!(is_valid_http_token("POST"));
+        assert!(is_valid_http_token("X-Custom-Header"));
+        assert!(is_valid_http_token("aZ09!#$%&'*+-.^_`|~"));
+    }
+
+    #[test]
+    fn http_token_rejects_empty_whitespace_separators_and_controls() {
+        assert!(!is_valid_http_token(""));
+        assert!(!is_valid_http_token("GET "));
+        assert!(!is_valid_http_token("X-Bad:Name"));
+        assert!(!is_valid_http_token("X-Bad\r\nName"));
+        assert!(!is_valid_http_token("X-Bad\nName"));
+        assert!(!is_valid_http_token("X-Bad\0Name"));
+        assert!(!is_valid_http_token("X-Bad\tName"));
+        assert!(!is_valid_http_token("X-Bad\x7fName"));
+        assert!(!is_valid_http_token("X-Bad/Name"));
+        assert!(!is_valid_http_token("X-Ütf8"));
+    }
+
+    #[test]
+    fn http_field_value_accepts_valid_bytes_and_rejects_controls() {
+        assert!(is_valid_http_field_value(""));
+        assert!(is_valid_http_field_value("application/json; charset=utf-8"));
+        assert!(is_valid_http_field_value("Basic dGVzdA=="));
+        assert!(is_valid_http_field_value("a\tb"));
+        assert!(is_valid_http_field_value("obs-text-\u{00e9}"));
+
+        assert!(!is_valid_http_field_value("ok\r\nX-Injected: 1"));
+        assert!(!is_valid_http_field_value("ok\rX-Injected: 1"));
+        assert!(!is_valid_http_field_value("ok\nX-Injected: 1"));
+        assert!(!is_valid_http_field_value("ok\0nul"));
+        assert!(!is_valid_http_field_value("ctrl\x01byte"));
+        assert!(!is_valid_http_field_value("ctrl\x08byte"));
+        assert!(!is_valid_http_field_value("ctrl\x0bbyte"));
+        assert!(!is_valid_http_field_value("ctrl\x1fbyte"));
+        assert!(!is_valid_http_field_value("del\x7fbyte"));
+    }
+
+    #[test]
+    fn http_host_accepts_hosts_ipv4_ipv6_and_ports() {
+        assert!(is_valid_http_host("example.com"));
+        assert!(is_valid_http_host("example.com:8080"));
+        assert!(is_valid_http_host("127.0.0.1"));
+        assert!(is_valid_http_host("127.0.0.1:3128"));
+        assert!(is_valid_http_host("::1"));
+        assert!(is_valid_http_host("[::1]"));
+        assert!(is_valid_http_host("[2001:db8::1]:9443"));
+    }
+
+    #[test]
+    fn http_host_rejects_injection_and_delimiters() {
+        assert!(!is_valid_http_host(""));
+        assert!(!is_valid_http_host("[]"));
+        assert!(!is_valid_http_host("example.com\r\nX-Injected: 1"));
+        assert!(!is_valid_http_host("example.com\nX-Injected: 1"));
+        assert!(!is_valid_http_host("example.com\0"));
+        assert!(!is_valid_http_host("example.com extra"));
+        assert!(!is_valid_http_host("example.com\textra"));
+        assert!(!is_valid_http_host("example.com/path"));
+        assert!(!is_valid_http_host("example.com?query=1"));
+        assert!(!is_valid_http_host("example.com#frag"));
+        assert!(!is_valid_http_host("user@example.com"));
+        assert!(!is_valid_http_host("example.com\\path"));
+        assert!(!is_valid_http_host("example.com\x7f"));
+        assert!(!is_valid_http_host("exämple.com"));
+    }
+
+    #[test]
+    fn request_target_rejects_empty_whitespace_and_controls() {
+        assert!(is_valid_request_target("http://example.invalid/hello?x=1"));
+        assert!(!is_valid_request_target(""));
+        assert!(!is_valid_request_target("http://example.invalid/a b"));
+        assert!(!is_valid_request_target("http://example.invalid/\r\n"));
+        assert!(!is_valid_request_target("http://example.invalid/\0"));
+    }
+}

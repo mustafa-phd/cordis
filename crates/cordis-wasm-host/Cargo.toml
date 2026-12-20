@@ -24,6 +24,7 @@ url = { version = "2", features = ["serde"] }
 wasmtime = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+cordis-fs-local = { path = "../cordis-fs-local" }
 cordis-fs-memory = { path = "../cordis-fs-memory" }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
 wat = "1"

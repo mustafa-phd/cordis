@@ -458,7 +458,7 @@ async fn lifecycle_eacces_permission_error_range() {
 // ============================================================================
 
 #[tokio::test]
-async fn routing_get_post_response_params_decoding_wildcard_query_regex_all() {
+async fn routing_get_post_response_params_decoding_wildcard_query_optional_all() {
     let (ctx, server) = setup_default().await;
 
     // GET
@@ -567,14 +567,16 @@ async fn routing_get_post_response_params_decoding_wildcard_query_regex_all() {
         )
         .unwrap();
 
-    // Regex route
+    // Optional group + quoted parameter route
     server
         .get(
             &ctx,
-            RoutePath::regex(r"^/re/(\d+)$"),
+            "/items{/:category}/:\"item-id\"",
             Arc::new(|req, res, _next| {
                 Box::pin(async move {
-                    res.text(req.params().positional(1).unwrap_or("").to_owned());
+                    let cat = req.params().get("category").unwrap_or("none");
+                    let id = req.params().get("item-id").unwrap_or("");
+                    res.text(format!("{cat}:{id}"));
                     Ok(None)
                 })
             }),
@@ -647,9 +649,13 @@ async fn routing_get_post_response_params_decoding_wildcard_query_regex_all() {
     assert_eq!(r.status, 200);
     assert_eq!(r.text(), "/a?b=1");
 
-    let r = http_request(p, "GET", "/re/123", &[], None).await;
+    let r = http_request(p, "GET", "/items/books/123", &[], None).await;
     assert_eq!(r.status, 200);
-    assert_eq!(r.text(), "123");
+    assert_eq!(r.text(), "books:123");
+
+    let r = http_request(p, "GET", "/items/123", &[], None).await;
+    assert_eq!(r.status, 200);
+    assert_eq!(r.text(), "none:123");
 
     let r = http_request(p, "GET", "/any", &[], None).await;
     assert_eq!(r.text(), "GET");
@@ -1956,13 +1962,13 @@ async fn intercept_prefix_route_options_route_request_check_and_pattern_separati
             RouteOptions::default(),
         )
         .unwrap();
-    let re_route = server
+    let opt_route = server
         .get(
             &api_ctx,
-            RoutePath::regex(r"^/raw/(\d+)$"),
-            Arc::new(|_req, res, _next| {
+            RoutePath::from("/items{/:id}"),
+            Arc::new(|req, res, _next| {
                 Box::pin(async move {
-                    res.text("raw");
+                    res.text(req.params().get("id").unwrap_or("all").to_owned());
                     Ok(None)
                 })
             }),
@@ -1978,8 +1984,20 @@ async fn intercept_prefix_route_options_route_request_check_and_pattern_separati
             full_pattern: "/api/data/:id".to_owned(),
         }
     );
-    assert_eq!(re_route.pattern().kind(), "regexp");
-    assert_eq!(re_route.pattern().prefix(), "/api");
+    assert_eq!(opt_route.pattern().kind(), "pattern");
+    assert_eq!(opt_route.pattern().prefix(), "/api");
+    let encoded_pattern = opt_route.pattern().to_postcard().unwrap();
+    assert_eq!(
+        &RoutePatternDescriptor::from_postcard(&encoded_pattern).unwrap(),
+        opt_route.pattern()
+    );
+
+    let r_opt_all = http_request(p, "GET", "/api/items", &[], None).await;
+    assert_eq!(r_opt_all.status, 200);
+    assert_eq!(r_opt_all.text(), "all");
+    let r_opt_one = http_request(p, "GET", "/api/items/7", &[], None).await;
+    assert_eq!(r_opt_one.status, 200);
+    assert_eq!(r_opt_one.text(), "7");
 
     let r1 = http_request(p, "GET", "/api/data/1", &[], None).await;
     assert_eq!(r1.status, 200);

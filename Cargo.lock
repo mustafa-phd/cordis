@@ -324,9 +324,11 @@ dependencies = [
 name = "cordis-env"
 version = "0.1.0"
 dependencies = [
+ "cordis-wasm-bridge",
  "postcard",
  "serde",
  "serde_json",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -465,7 +467,6 @@ dependencies = [
  "futures-util",
  "ntex",
  "postcard",
- "regex",
  "serde",
  "serde_json",
  "tokio",
@@ -559,6 +560,7 @@ version = "0.1.0"
 dependencies = [
  "cordis-core",
  "cordis-fs",
+ "cordis-fs-local",
  "cordis-fs-memory",
  "futures-util",
  "ntex",

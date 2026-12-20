@@ -1,4 +1,5 @@
 import { valueMap } from 'cosmokit'
+import { interpolateEnvViaWasm } from './bridge.ts'
 
 // frames above the wrapper belong to the expression
 const WRAPPER = '<cordis:evaluate>'
@@ -71,8 +72,22 @@ export function evaluate(ctx: object, expr: string, trace?: ExprTrace) {
   }
 }
 
-/** Evaluate the expressions in a value, skipping `RawValue` nodes. With `getLocation`, see `evaluate()`. */
-export function interpolate(
+function resolveEnvMap(ctx: object): Readonly<Record<string, unknown>> {
+  if (typeof (ctx as { get?: unknown }).get === 'function') {
+    const stdEnv = (ctx as { get: (name: string) => unknown }).get('std:env')
+    if (stdEnv && typeof stdEnv === 'object') {
+      return stdEnv as Readonly<Record<string, unknown>>
+    }
+    return process.env
+  }
+  const maybeEnv = (ctx as { env?: unknown }).env
+  if (maybeEnv && typeof maybeEnv === 'object' && !Array.isArray(maybeEnv)) {
+    return maybeEnv as Readonly<Record<string, unknown>>
+  }
+  return process.env
+}
+
+function interpolateExpr(
   ctx: object,
   value: any,
   path: PropertyKey[],
@@ -94,13 +109,46 @@ export function interpolate(
     return value
   } else if (Array.isArray(value)) {
     return value.map((item, index) =>
-      interpolate(ctx, item, [...path, index], getLocation, getStack),
+      interpolateExpr(ctx, item, [...path, index], getLocation, getStack),
     )
   } else {
     return valueMap(value, (item, key) =>
-      interpolate(ctx, item, [...path, key], getLocation, getStack),
+      interpolateExpr(ctx, item, [...path, key], getLocation, getStack),
     )
   }
+}
+
+/**
+ * Interpolate a config value:
+ * 1. Runs declarative `${VAR}`, `${VAR:-default}`, `${VAR:?message}`, and `$${LITERAL}`
+ *    interpolation through `cordis-config-core` WASM (`interpolate_env_bytes`), skipping `RawValue` nodes.
+ * 2. Evaluates any remaining legacy `!!js` `JsExpr` nodes and unwraps `RawValue` nodes.
+ */
+export function interpolate(
+  ctx: object,
+  value: any,
+  path: PropertyKey[],
+  getLocation?: (path: PropertyKey[], offset?: number) => SourceLocation | undefined,
+  getStack?: () => string[],
+): any {
+  const env = resolveEnvMap(ctx)
+  const { value: envResolved, issues } = interpolateEnvViaWasm(value, env, path)
+  if (issues.length > 0) {
+    const message = formatIssues(
+      'failed to interpolate environment variables',
+      issues,
+      getLocation ? (issuePath) => getLocation(issuePath) : undefined,
+    )
+    const error = new Error(message)
+    if (getStack) {
+      const frames = getStack()
+      if (frames.length > 0) {
+        relocate(error, message, frames)
+      }
+    }
+    throw error
+  }
+  return interpolateExpr(ctx, envResolved, path, getLocation, getStack)
 }
 
 const framePattern = /^(\s+at )(?:(.+) \((.+):(\d+):(\d+)\)|(.+):(\d+):(\d+))$/

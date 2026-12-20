@@ -16,6 +16,7 @@ const rootDir = resolve(import.meta.dirname, '..')
 const PACK_PACKAGES = [
   'packages/wasm-loader',
   'packages/core',
+  'packages/env',
   'packages/fs/core',
   'packages/group',
   'packages/spec',
@@ -24,6 +25,11 @@ const PACK_PACKAGES = [
 ]
 
 const EXPECTED_WASM_ENTRIES = {
+  '@cordisjs/env': [
+    'package/wasm/package.json',
+    'package/wasm/cordis_env/cordis_env.js',
+    'package/wasm/cordis_env/cordis_env_bg.wasm',
+  ],
   '@cordisjs/spec': [
     'package/wasm/package.json',
     'package/wasm/cordis_config_core/cordis_config_core.js',
@@ -121,6 +127,7 @@ try {
   const smokeScript = `
 import assert from 'node:assert/strict'
 import { diffGroupViaWasm, getConfigCoreWasm, isConfigCoreWasmLoaded } from '@cordisjs/spec'
+import { isEnvWasmLoaded, requireEnvWasm } from '@cordisjs/env'
 import Include from '@cordisjs/include'
 import { isPackageManagerWasmLoaded, requirePackageManagerWasm } from '@cordisjs/package-manager'
 
@@ -149,10 +156,18 @@ assert.ok(
 )
 assert.ok(pmWasm.compare_versions_wasm('1.0.0', '2.0.0') < 0)
 
+assert.equal(isEnvWasmLoaded(), true, 'isEnvWasmLoaded() must be true outside monorepo')
+const envWasm = requireEnvWasm()
+assert.ok(
+  typeof envWasm.env_version() === 'string' && envWasm.env_version().length > 0,
+  'env_version() must return a non-empty version string',
+)
+
 console.log(
   'Packed WASM smoke test passed:',
   JSON.stringify({
     configCore: configWasm.config_core_version(),
+    env: envWasm.env_version(),
     packageManager: pmWasm.package_manager_version(),
   }),
 )

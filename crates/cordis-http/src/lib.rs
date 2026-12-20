@@ -27,6 +27,7 @@ pub mod service;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod socks;
 pub mod transport;
+pub mod wire;
 
 pub use body::{
     BoxByteStream, DecodedValue, HttpRequestMeta, HttpResponse, RequestBody, ResponseBody,
@@ -64,3 +65,6 @@ pub use transport::HttpTransport;
 pub use transport::NtexHttpTransport;
 #[cfg(target_arch = "wasm32")]
 pub use transport::WasmStubTransport;
+pub use wire::{
+    is_valid_http_field_value, is_valid_http_host, is_valid_http_token, is_valid_request_target,
+};
