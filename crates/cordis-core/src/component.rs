@@ -10,7 +10,7 @@ use futures_util::future::BoxFuture;
 use std::any::Any;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 static NEXT_COMPONENT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -319,7 +319,7 @@ pub struct ComponentRuntime {
     pub(crate) id: u64,
     pub(crate) name: Option<String>,
     pub(crate) spec: Arc<ComponentSpec>,
-    pub(crate) fibers: Mutex<Vec<Fiber>>,
+    pub(crate) fibers: Mutex<HashMap<u64, Fiber>>,
 }
 
 impl ComponentRuntime {
@@ -328,7 +328,7 @@ impl ComponentRuntime {
             id: spec.id,
             name: spec.name.clone(),
             spec,
-            fibers: Mutex::new(Vec::new()),
+            fibers: Mutex::new(HashMap::new()),
         }
     }
 
@@ -349,19 +349,17 @@ impl ComponentRuntime {
 
     /// Returns a snapshot of live fibers associated with this runtime.
     pub fn fibers(&self) -> Vec<Fiber> {
-        self.fibers.lock().unwrap().clone()
+        self.fibers.lock().unwrap().values().cloned().collect()
     }
 
     pub(crate) fn add_fiber(&self, fiber: Fiber) {
         let mut fibers = self.fibers.lock().unwrap();
-        if !fibers.iter().any(|f| f.id() == fiber.id()) {
-            fibers.push(fiber);
-        }
+        fibers.entry(fiber.id()).or_insert(fiber);
     }
 
     pub(crate) fn remove_fiber(&self, fiber_id: u64) -> bool {
         let mut fibers = self.fibers.lock().unwrap();
-        fibers.retain(|f| f.id() != fiber_id);
+        fibers.remove(&fiber_id);
         fibers.is_empty()
     }
 }
@@ -416,8 +414,8 @@ impl EventKey for ErrorEvent {
 
 pub(crate) struct ComponentRegistryInner {
     counter: AtomicU64,
-    runtimes: Mutex<HashMap<u64, Arc<ComponentRuntime>>>,
-    aliases: Mutex<HashMap<u64, Component>>,
+    runtimes: RwLock<HashMap<u64, Arc<ComponentRuntime>>>,
+    aliases: RwLock<HashMap<u64, Component>>,
     pub(crate) events: Arc<EventEmitterInner>,
 }
 
@@ -425,8 +423,8 @@ impl ComponentRegistryInner {
     pub(crate) fn new() -> Self {
         Self {
             counter: AtomicU64::new(0),
-            runtimes: Mutex::new(HashMap::new()),
-            aliases: Mutex::new(HashMap::new()),
+            runtimes: RwLock::new(HashMap::new()),
+            aliases: RwLock::new(HashMap::new()),
             events: Arc::new(EventEmitterInner::new("ctx[Context.components]")),
         }
     }
@@ -436,7 +434,7 @@ impl ComponentRegistryInner {
     }
 
     fn forward(&self, mut component: Component) -> Component {
-        let aliases = self.aliases.lock().unwrap();
+        let aliases = self.aliases.read().unwrap();
         let mut hops = 0;
         while let Some(next) = aliases.get(&component.id()) {
             component = next.clone();
@@ -449,11 +447,11 @@ impl ComponentRegistryInner {
     }
 
     pub(crate) fn unregister(&self, runtime_id: u64) {
-        self.runtimes.lock().unwrap().remove(&runtime_id);
+        self.runtimes.write().unwrap().remove(&runtime_id);
     }
 
     pub(crate) fn runtimes_snapshot(&self) -> Vec<Arc<ComponentRuntime>> {
-        self.runtimes.lock().unwrap().values().cloned().collect()
+        self.runtimes.read().unwrap().values().cloned().collect()
     }
 }
 
@@ -536,7 +534,7 @@ impl ComponentRegistry {
         let forwarded = self.inner.forward(component.clone());
         self.inner
             .runtimes
-            .lock()
+            .read()
             .unwrap()
             .get(&forwarded.id())
             .cloned()
@@ -549,7 +547,7 @@ impl ComponentRegistry {
 
     /// Returns the number of currently registered component runtimes.
     pub fn len(&self) -> usize {
-        self.inner.runtimes.lock().unwrap().len()
+        self.inner.runtimes.read().unwrap().len()
     }
 
     /// Returns whether there are no registered component runtimes.
@@ -586,12 +584,19 @@ impl ComponentRegistry {
         parent_ctx.fiber().assert_running()?;
 
         let target = self.inner.forward(component);
-        let runtime = {
-            let mut runtimes = self.inner.runtimes.lock().unwrap();
-            runtimes
-                .entry(target.id())
-                .or_insert_with(|| Arc::new(ComponentRuntime::new(Arc::clone(&target.spec))))
-                .clone()
+        let existing = {
+            let runtimes = self.inner.runtimes.read().unwrap();
+            runtimes.get(&target.id()).cloned()
+        };
+        let runtime = match existing {
+            Some(rt) => rt,
+            None => {
+                let mut runtimes = self.inner.runtimes.write().unwrap();
+                runtimes
+                    .entry(target.id())
+                    .or_insert_with(|| Arc::new(ComponentRuntime::new(Arc::clone(&target.spec))))
+                    .clone()
+            }
         };
 
         Fiber::new_child(
@@ -631,7 +636,7 @@ impl ComponentRegistry {
         let new_id = new_component.id();
 
         {
-            let mut aliases = self.inner.aliases.lock().unwrap();
+            let mut aliases = self.inner.aliases.write().unwrap();
             // `new_component` is an implementation of its own again.
             aliases.remove(&new_id);
             if old_id != new_id {
@@ -640,7 +645,7 @@ impl ComponentRegistry {
         }
 
         let (fibers, target_runtime) = {
-            let mut runtimes = self.inner.runtimes.lock().unwrap();
+            let mut runtimes = self.inner.runtimes.write().unwrap();
             let old_runtime = if old_id != new_id {
                 runtimes.remove(&old_id)
             } else {

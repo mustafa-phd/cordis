@@ -1227,7 +1227,7 @@ impl Fiber {
     /// Returns all registered service names visible in this fiber's isolation realm.
     pub(crate) fn registered_services_in_realm(&self) -> Vec<String> {
         let entries: Vec<(String, RealmId)> = {
-            let store = self.inner.root.services.store.lock().unwrap();
+            let store = self.inner.root.services.store.read().unwrap();
             store
                 .values()
                 .map(|impl_| (impl_.name.clone(), impl_.isolate))
@@ -1536,7 +1536,7 @@ impl Fiber {
 
         for impl_ in provisions {
             let still_active = {
-                let store = self.inner.root.services.store.lock().unwrap();
+                let store = self.inner.root.services.store.read().unwrap();
                 store
                     .get(&impl_.isolate)
                     .is_some_and(|cur| cur.id == impl_.id)

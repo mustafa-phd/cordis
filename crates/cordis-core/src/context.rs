@@ -12,7 +12,7 @@ use std::any::Any;
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, RwLock};
 
 static NEXT_REALM_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -66,7 +66,7 @@ pub(crate) struct MetaNode {
 /// Shared state owned by the root [`Context`] and referenced by all derived contexts.
 pub(crate) struct RootState {
     pub(crate) scheduler: Scheduler,
-    pub(crate) root_realms: Mutex<HashMap<String, RealmId>>,
+    pub(crate) root_realms: RwLock<HashMap<String, RealmId>>,
     pub(crate) services: Arc<ServiceRegistryInner>,
     pub(crate) components: Arc<ComponentRegistryInner>,
     pub(crate) events: Arc<EventEmitterInner>,
@@ -74,12 +74,18 @@ pub(crate) struct RootState {
 
 impl RootState {
     pub(crate) fn get_or_create_root_realm(&self, name: &str) -> RealmId {
-        let mut realms = self.root_realms.lock().unwrap();
+        {
+            let realms = self.root_realms.read().unwrap();
+            if let Some(&realm) = realms.get(name) {
+                return realm;
+            }
+        }
+        let mut realms = self.root_realms.write().unwrap();
         *realms.entry(name.to_owned()).or_default()
     }
 
     pub(crate) fn get_root_realm(&self, name: &str) -> Option<RealmId> {
-        let realms = self.root_realms.lock().unwrap();
+        let realms = self.root_realms.read().unwrap();
         realms.get(name).copied()
     }
 }
@@ -119,7 +125,7 @@ impl Context {
     fn create(spawner: Option<Arc<dyn Spawner>>) -> Self {
         let root = Arc::new(RootState {
             scheduler: Scheduler::new(spawner),
-            root_realms: Mutex::new(HashMap::new()),
+            root_realms: RwLock::new(HashMap::new()),
             services: Arc::new(ServiceRegistryInner::new()),
             components: Arc::new(ComponentRegistryInner::new()),
             events: Arc::new(EventEmitterInner::new("ctx")),
