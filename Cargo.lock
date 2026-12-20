@@ -324,9 +324,11 @@ dependencies = [
 name = "cordis-env"
 version = "0.1.0"
 dependencies = [
+ "cordis-wasm-bridge",
  "postcard",
  "serde",
  "serde_json",
+ "wasm-bindgen",
 ]
 
 [[package]]

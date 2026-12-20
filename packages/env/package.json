@@ -20,15 +20,15 @@
     "directory": "packages/env"
   },
   "files": [
-    "lib"
+    "lib",
+    "wasm"
   ],
   "type": "module",
   "sideEffects": false,
   "main": "lib/index.js",
   "types": "lib/index.d.ts",
   "dependencies": {
-    "dotenv": "^17.4.2",
-    "dotenv-expand": "^13.0.0",
+    "@cordisjs/wasm-loader": "^1.0.0-rc.0",
     "schemastery": "^3.18.0"
   },
   "devDependencies": {

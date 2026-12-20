@@ -5,14 +5,86 @@ use serde::{Deserialize, Serialize};
 
 use crate::parser::{expand_env, parse_dotenv};
 
+/// Supported value types for schema-validated environment variables.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EnvValueType {
+    #[default]
+    String,
+    Int,
+    Float,
+    Bool,
+}
+
+impl fmt::Display for EnvValueType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::String => f.write_str("string"),
+            Self::Int => f.write_str("int"),
+            Self::Float => f.write_str("float"),
+            Self::Bool => f.write_str("bool"),
+        }
+    }
+}
+
+/// Coerced typed value produced by validating an environment variable against [`EnvSchema`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum EnvCoercedValue {
+    String(String),
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+}
+
+/// Validation and coercion rules for a single environment variable.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvFieldSchema {
+    #[serde(default)]
+    pub value_type: EnvValueType,
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default)]
+    pub default: Option<String>,
+    #[serde(default)]
+    pub allowed_values: Vec<String>,
+    #[serde(default)]
+    pub secret: bool,
+}
+
+/// Serializable schema describing expected environment variables, types, defaults, and enum constraints.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvSchema {
+    pub fields: BTreeMap<String, EnvFieldSchema>,
+}
+
+/// Single validation error for a specific environment key and config path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvValidationIssue {
+    pub key: String,
+    pub path: String,
+    pub message: String,
+}
+
 /// Configuration for the Cordis environment loader.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnvConfig {
     /// Also assign variables loaded from `.env` files to the process environment while active.
+    #[serde(default)]
     pub populate: bool,
+    /// Active environment mode (defaults to `process_env["NODE_ENV"]` or `"development"`).
+    #[serde(default)]
+    pub mode: Option<String>,
+    /// Directory from which to load `.env` cascade files.
+    #[serde(default)]
+    pub env_dir: Option<String>,
+    /// Explicit `.env` file path(s) to load instead of the default 4-file cascade.
+    #[serde(default)]
+    pub env_file_path: Vec<String>,
+    /// Optional schema for startup validation, defaults, allowed enum values, and type coercion.
+    #[serde(default)]
+    pub schema: Option<EnvSchema>,
 }
 
-/// Error returned while reading `.env` files.
+/// Error returned while reading or validating `.env` files.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EnvError {
     /// File does not exist; skipped during `.env` cascade loading.
@@ -21,6 +93,8 @@ pub enum EnvError {
     PermissionDenied(String),
     /// Any other I/O error.
     Io(String),
+    /// Aggregated startup schema validation errors.
+    Validation(Vec<EnvValidationIssue>),
 }
 
 impl fmt::Display for EnvError {
@@ -29,6 +103,13 @@ impl fmt::Display for EnvError {
             Self::NotFound(path) => write!(f, "file not found: {path}"),
             Self::PermissionDenied(msg) => write!(f, "permission denied: {msg}"),
             Self::Io(msg) => write!(f, "io error: {msg}"),
+            Self::Validation(issues) => {
+                write!(f, "environment validation failed:")?;
+                for issue in issues {
+                    write!(f, "\n  - {} ({}): {}", issue.key, issue.path, issue.message)?;
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -157,39 +238,248 @@ impl EnvMap {
 }
 
 /// Result of loading `.env` files, separating the final merged map from the keys
-/// that originated from `.env` files (used by `populate`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// that originated from `.env` files (used by `populate`) and any schema-coerced values.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LoadedEnv {
-    /// Final read-only environment map (process env + expanded `.env` files).
+    /// Final read-only environment map (process env + expanded `.env` files + schema defaults).
     pub env: EnvMap,
     /// Keys that were defined in one or more loaded `.env` files.
     pub file_keys: Vec<String>,
+    /// Schema-validated and coerced values keyed by variable name.
+    #[serde(default)]
+    pub typed: BTreeMap<String, EnvCoercedValue>,
 }
 
-/// Loads `.env` files in priority order using `reader` and merges them with `process_env`.
-///
-/// Priority order (low to high):
-/// 1. `./.env`
-/// 2. `./.env.local`
-/// 3. `./.env.{mode}`
-/// 4. `./.env.{mode}.local`
-///
-/// Missing files (`EnvError::NotFound`) are skipped. Any other error aborts loading.
-pub fn load_env_with_reader(
-    reader: &dyn FileReader,
+/// Returns true if an environment variable key looks sensitive and should have its value redacted.
+pub fn is_sensitive_key(key: &str) -> bool {
+    const MARKERS: &[&str] = &[
+        "SECRET",
+        "TOKEN",
+        "PASSWORD",
+        "PASSWD",
+        "PRIVATE",
+        "CREDENTIAL",
+        "AUTH",
+        "API_KEY",
+        "ACCESS_KEY",
+        "SIGNING_KEY",
+        "ENCRYPTION_KEY",
+    ];
+    let upper = key.to_ascii_uppercase();
+    MARKERS.iter().any(|marker| upper.contains(marker))
+}
+
+fn format_dir_prefix(env_dir: Option<&str>) -> String {
+    let Some(raw) = env_dir else {
+        return "./".to_string();
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == "./" {
+        return "./".to_string();
+    }
+    let without_trailing = trimmed.trim_end_matches(['/', '\\']);
+    if without_trailing.is_empty() {
+        return "/".to_string();
+    }
+    format!("{without_trailing}/")
+}
+
+fn join_env_path(prefix: &str, file_path: &str) -> String {
+    if file_path.starts_with('/')
+        || file_path.starts_with("./")
+        || file_path.starts_with("../")
+        || prefix == "./"
+    {
+        file_path.to_string()
+    } else {
+        format!("{prefix}{file_path}")
+    }
+}
+
+/// Resolves the ordered list of candidate `.env` file paths (low to high priority)
+/// according to `config` (`mode`, `env_dir`, `env_file_path`) and `process_env`.
+pub fn resolve_env_files(
+    config: &EnvConfig,
     process_env: &BTreeMap<String, String>,
-) -> Result<LoadedEnv, EnvError> {
-    let mode = process_env
-        .get("NODE_ENV")
-        .map(String::as_str)
+) -> Vec<String> {
+    let prefix = format_dir_prefix(config.env_dir.as_deref());
+
+    if !config.env_file_path.is_empty() {
+        return config
+            .env_file_path
+            .iter()
+            .filter(|p| !p.trim().is_empty())
+            .map(|p| join_env_path(&prefix, p.trim()))
+            .collect();
+    }
+
+    let mode = config
+        .mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .or_else(|| process_env.get("NODE_ENV").map(String::as_str))
         .unwrap_or("development");
 
-    let files = [
-        "./.env".to_string(),
-        "./.env.local".to_string(),
-        format!("./.env.{mode}"),
-        format!("./.env.{mode}.local"),
-    ];
+    vec![
+        format!("{prefix}.env"),
+        format!("{prefix}.env.local"),
+        format!("{prefix}.env.{mode}"),
+        format!("{prefix}.env.{mode}.local"),
+    ]
+}
+
+fn parse_bool(raw: &str) -> Option<bool> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("true")
+        || trimmed == "1"
+        || trimmed.eq_ignore_ascii_case("yes")
+        || trimmed.eq_ignore_ascii_case("on")
+    {
+        Some(true)
+    } else if trimmed.eq_ignore_ascii_case("false")
+        || trimmed == "0"
+        || trimmed.eq_ignore_ascii_case("no")
+        || trimmed.eq_ignore_ascii_case("off")
+    {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn format_display_value(raw: &str, redact: bool) -> String {
+    if redact {
+        "[REDACTED]".to_string()
+    } else {
+        format!("{raw:?}")
+    }
+}
+
+/// Validates and coerces environment variables against `schema`, applying defaults for missing keys.
+///
+/// Aggregates all validation errors into a single `Err(Vec<EnvValidationIssue>)` and redacts
+/// secret/sensitive values in all error messages.
+pub fn validate_env(
+    env: &mut BTreeMap<String, String>,
+    schema: &EnvSchema,
+) -> Result<BTreeMap<String, EnvCoercedValue>, Vec<EnvValidationIssue>> {
+    let mut coerced = BTreeMap::new();
+    let mut issues = Vec::new();
+
+    for (key, field) in &schema.fields {
+        let path = format!("env.{key}");
+        let redact = field.secret || is_sensitive_key(key);
+
+        let raw_opt = match env.get(key) {
+            Some(v) => Some(v.clone()),
+            None => {
+                if let Some(default_val) = &field.default {
+                    env.insert(key.clone(), default_val.clone());
+                    Some(default_val.clone())
+                } else {
+                    None
+                }
+            }
+        };
+
+        let raw = match raw_opt {
+            Some(v)
+                if v.is_empty()
+                    && field.required
+                    && !field
+                        .allowed_values
+                        .iter()
+                        .any(|allowed| allowed.is_empty()) =>
+            {
+                issues.push(EnvValidationIssue {
+                    key: key.clone(),
+                    path,
+                    message: "missing required environment variable".to_string(),
+                });
+                continue;
+            }
+            Some(v) => v,
+            None => {
+                if field.required {
+                    issues.push(EnvValidationIssue {
+                        key: key.clone(),
+                        path,
+                        message: "missing required environment variable".to_string(),
+                    });
+                }
+                continue;
+            }
+        };
+
+        if !field.allowed_values.is_empty() && !field.allowed_values.iter().any(|v| v == &raw) {
+            let message = if redact {
+                "invalid value [REDACTED]: must match one of the allowed values".to_string()
+            } else {
+                format!(
+                    "invalid value {}: expected one of [{}]",
+                    format_display_value(&raw, false),
+                    field.allowed_values.join(", ")
+                )
+            };
+            issues.push(EnvValidationIssue {
+                key: key.clone(),
+                path,
+                message,
+            });
+            continue;
+        }
+
+        let value = match field.value_type {
+            EnvValueType::String => Ok(EnvCoercedValue::String(raw)),
+            EnvValueType::Int => raw
+                .trim()
+                .parse::<i64>()
+                .map(EnvCoercedValue::Int)
+                .map_err(|_| format!("invalid int value {}", format_display_value(&raw, redact))),
+            EnvValueType::Float => match raw.trim().parse::<f64>() {
+                Ok(n) if n.is_finite() => Ok(EnvCoercedValue::Float(n)),
+                _ => Err(format!(
+                    "invalid float value {}",
+                    format_display_value(&raw, redact)
+                )),
+            },
+            EnvValueType::Bool => parse_bool(&raw).map(EnvCoercedValue::Bool).ok_or_else(|| {
+                format!("invalid bool value {}", format_display_value(&raw, redact))
+            }),
+        };
+
+        match value {
+            Ok(v) => {
+                coerced.insert(key.clone(), v);
+            }
+            Err(message) => {
+                issues.push(EnvValidationIssue {
+                    key: key.clone(),
+                    path,
+                    message,
+                });
+            }
+        }
+    }
+
+    if issues.is_empty() {
+        Ok(coerced)
+    } else {
+        Err(issues)
+    }
+}
+
+/// Loads `.env` files in priority order using `reader`, merges them with `process_env`,
+/// and applies optional schema validation and type coercion from `config`.
+///
+/// Missing files (`EnvError::NotFound`) are skipped. Any other error aborts loading.
+pub fn load_env_with_config(
+    reader: &dyn FileReader,
+    process_env: &BTreeMap<String, String>,
+    config: &EnvConfig,
+) -> Result<LoadedEnv, EnvError> {
+    let files = resolve_env_files(config, process_env);
 
     let mut merged_entries: Vec<(String, String)> = Vec::new();
     for file in &files {
@@ -209,12 +499,28 @@ pub fn load_env_with_reader(
     }
 
     let file_keys: Vec<String> = merged_entries.iter().map(|(k, _)| k.clone()).collect();
-    let expanded = expand_env(&merged_entries, process_env);
+    let mut expanded = expand_env(&merged_entries, process_env);
+
+    let typed = if let Some(schema) = &config.schema {
+        validate_env(&mut expanded, schema).map_err(EnvError::Validation)?
+    } else {
+        BTreeMap::new()
+    };
 
     Ok(LoadedEnv {
         env: EnvMap::new(expanded),
         file_keys,
+        typed,
     })
+}
+
+/// Loads `.env` files in priority order using `reader` and merges them with `process_env`
+/// using default [`EnvConfig`] settings.
+pub fn load_env_with_reader(
+    reader: &dyn FileReader,
+    process_env: &BTreeMap<String, String>,
+) -> Result<LoadedEnv, EnvError> {
+    load_env_with_config(reader, process_env, &EnvConfig::default())
 }
 
 /// Convenience wrapper that loads `.env` files from a base directory on native targets

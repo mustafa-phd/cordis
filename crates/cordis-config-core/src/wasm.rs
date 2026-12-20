@@ -215,6 +215,12 @@ impl ParsedYamlHandle {
     }
 }
 
+/// Declarative `${VAR}` interpolation over binary `postcard`.
+#[wasm_bindgen]
+pub fn interpolate_env_bytes(bytes: &[u8]) -> Result<Vec<u8>, JsValue> {
+    wire::interpolate_env_bytes(bytes).map_err(|err| postcard_error("interpolate_env_bytes", err))
+}
+
 /// Returns the crate version string for bridge diagnostics.
 #[wasm_bindgen]
 pub fn config_core_version() -> String {

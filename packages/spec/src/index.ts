@@ -23,6 +23,7 @@ export type { Importer } from './import.ts'
 export {
   diffGroupViaWasm,
   getConfigCoreWasm,
+  interpolateEnvViaWasm,
   isConfigCoreWasmLoaded,
   planIsolateViaWasm,
   PostcardConfigCodec,
@@ -33,6 +34,8 @@ export {
 export type {
   ConfigCoreWasm,
   GroupDiffAction,
+  InterpolateEnvResult,
+  InterpolationIssue,
   ParsedYamlHandle,
   WasmIsolatePlan,
 } from './bridge.ts'
