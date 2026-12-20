@@ -6,10 +6,8 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::ExitStatus;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use cordis_logger::{ConsoleExporter, ExporterConfig, LoggerLevel, LoggerService};
 use futures_util::StreamExt;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::process::Command;
@@ -22,6 +20,7 @@ use crate::ipc::{
     ConfigBootstrap, ExitPayload, IpcError, IpcMessage, SharedState, DEFAULT_MAX_FRAME_SIZE,
 };
 use crate::policy::{ExitDecision, SupervisorPolicy, WorkerExitStatus};
+use crate::runtime::{build_logger, now_epoch_ms};
 
 /// Internal CLI flag used by the supervisor to pass the Unix domain socket path to the worker.
 /// Using a plain CLI argument avoids any JSON or IPC environment variables.
@@ -193,13 +192,6 @@ fn verify_peer_cred(
     }
 }
 
-fn now_epoch_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
 fn extract_signal(status: &ExitStatus) -> Option<SignalKind> {
     #[cfg(unix)]
     {
@@ -217,16 +209,6 @@ fn extract_signal(status: &ExitStatus) -> Option<SignalKind> {
         let _ = status;
         None
     }
-}
-
-fn build_logger(level: Option<u8>) -> LoggerService {
-    let service = LoggerService::new();
-    if let Some(console_id) = service.console_exporter_id() {
-        service.remove_exporter(console_id);
-    }
-    let cfg = ExporterConfig::new().with_default_level(level.unwrap_or(LoggerLevel::Info.as_u8()));
-    service.register_exporter(Arc::new(ConsoleExporter::with_config(cfg)));
-    service
 }
 
 /// Async daemon process supervisor communicating with workers via length-prefixed `postcard`
