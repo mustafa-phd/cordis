@@ -38,5 +38,4 @@ cargo clippy --manifest-path examples/rust-server/Cargo.toml --all-targets -- -D
 ## Related Guides
 
 - [Rust Quickstart](../../docs/guide/rust-quickstart.md)
-- [Migrating from TypeScript to Rust](../../docs/guide/migration/typescript-to-rust.md)
 - [HTTP Server Guide](../../docs/guide/essentials/http-server.md)
