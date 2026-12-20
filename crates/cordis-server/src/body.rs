@@ -5,6 +5,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use futures_util::stream::{Stream, StreamExt};
 use serde::de::DeserializeOwned;
@@ -14,7 +15,7 @@ use cordis_core::ValidationError;
 
 use crate::accept::{negotiate_accept, negotiate_accept_all};
 use crate::error::{HttpError, ServerError};
-use crate::protocol::BodyLimit;
+use crate::protocol::{BodyLimit, CompressionOptions};
 use crate::route::RouteParams;
 
 static NEXT_BOUNDARY_ID: AtomicU64 = AtomicU64::new(1);
@@ -354,12 +355,13 @@ fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 /// Boxed async byte stream used for streaming request and response bodies.
-pub type BoxByteStream = Pin<Box<dyn Stream<Item = Result<Vec<u8>, ServerError>> + Send>>;
+pub type BoxByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, ServerError>> + Send>>;
 
 enum RequestBodyState {
     Empty,
     Buffered(Vec<u8>),
     Stream(BoxByteStream),
+    Lazy(Box<dyn FnOnce() -> BoxByteStream + Send>),
     Consumed,
 }
 
@@ -411,6 +413,29 @@ impl Request {
             url,
             headers,
             RequestBodyState::Stream(stream),
+            body_limit,
+        )
+    }
+
+    /// Creates a new [`Request`] backed by a lazily initialized [`BoxByteStream`].
+    ///
+    /// The `init` closure is only invoked if a handler actually reads the request body
+    /// (and after `Content-Length` `BodyLimit` pre-checks pass).
+    pub fn from_lazy_stream<F>(
+        method: impl Into<String>,
+        url: impl Into<String>,
+        headers: Headers,
+        init: F,
+        body_limit: BodyLimit,
+    ) -> Self
+    where
+        F: FnOnce() -> BoxByteStream + Send + 'static,
+    {
+        Self::from_body_state(
+            method,
+            url,
+            headers,
+            RequestBodyState::Lazy(Box::new(init)),
             body_limit,
         )
     }
@@ -561,22 +586,31 @@ impl Request {
                 }
                 Ok(bytes)
             }
-            RequestBodyState::Stream(mut stream) => {
-                let mut out = Vec::new();
-                while let Some(chunk_res) = stream.next().await {
-                    let chunk = chunk_res?;
-                    if let Some(max_bytes) = limit {
-                        if out.len().saturating_add(chunk.len()) > max_bytes {
-                            // Dropping `stream` cancels remaining pulls on the underlying source.
-                            drop(stream);
-                            return Err(HttpError::payload_too_large().into());
-                        }
-                    }
-                    out.extend_from_slice(&chunk);
-                }
-                Ok(out)
+            RequestBodyState::Stream(stream) => Self::read_stream_limited(stream, limit).await,
+            RequestBodyState::Lazy(init) => {
+                let stream = init();
+                Self::read_stream_limited(stream, limit).await
             }
         }
+    }
+
+    async fn read_stream_limited(
+        mut stream: BoxByteStream,
+        limit: Option<usize>,
+    ) -> Result<Vec<u8>, ServerError> {
+        let mut out = Vec::new();
+        while let Some(chunk_res) = stream.next().await {
+            let chunk = chunk_res?;
+            if let Some(max_bytes) = limit {
+                if out.len().saturating_add(chunk.len()) > max_bytes {
+                    // Dropping `stream` cancels remaining pulls on the underlying source.
+                    drop(stream);
+                    return Err(HttpError::payload_too_large().into());
+                }
+            }
+            out.extend_from_slice(&chunk);
+        }
+        Ok(out)
     }
 
     /// Reads the request body as UTF-8 text, enforcing [`BodyLimit`].
@@ -701,9 +735,37 @@ impl TeeBodyStream {
         }
         Ok(guard.buffer.clone())
     }
+
+    /// Consumes this [`TeeBodyStream`] into a [`FinalizedBody`] without buffering an
+    /// uninspected stream and without cloning an already-buffered payload.
+    pub async fn into_body(self) -> FinalizedBody {
+        let mut guard = self.state.lock().await;
+        if !guard.done && guard.buffer.is_empty() {
+            if let Some(stream) = guard.source.take() {
+                guard.done = true;
+                return FinalizedBody::Stream(stream);
+            }
+        }
+        let buf = std::mem::take(&mut guard.buffer);
+        if buf.is_empty() {
+            FinalizedBody::Empty
+        } else {
+            FinalizedBody::Bytes(buf)
+        }
+    }
 }
 
-enum ResponseBody {
+/// Ownership-transferred response body ready for HTTP transmission.
+pub enum FinalizedBody {
+    /// Empty response body.
+    Empty,
+    /// Complete in-memory response bytes (transferred without cloning).
+    Bytes(Vec<u8>),
+    /// Live uninspected response byte stream (transferred without buffering).
+    Stream(BoxByteStream),
+}
+
+pub(crate) enum ResponseBody {
     Empty,
     Bytes(Vec<u8>),
     Stream(TeeBodyStream),
@@ -716,6 +778,7 @@ struct ResponseInner {
     body: ResponseBody,
     claimed: bool,
     form_type: Option<String>,
+    compression: Option<CompressionOptions>,
 }
 
 /// Standalone HTTP response value that can be returned from route handlers,
@@ -806,7 +869,17 @@ impl Response {
                 body: ResponseBody::Empty,
                 claimed: false,
                 form_type: None,
+                compression: None,
             })),
+        }
+    }
+
+    /// Merges a per-route [`CompressionOptions`] override onto this response.
+    pub fn apply_compression_override(&self, overrides: &CompressionOptions) {
+        let mut guard = self.inner.lock().unwrap();
+        match &mut guard.compression {
+            Some(existing) => existing.merge_overrides(overrides),
+            None => guard.compression = Some(overrides.clone()),
         }
     }
 
@@ -984,5 +1057,46 @@ impl Response {
             guard.headers.clone(),
             body,
         ))
+    }
+
+    /// Transfers ownership of the response metadata and body without buffering uninspected streams
+    /// and without cloning in-memory byte buffers.
+    pub async fn into_finalized_parts(
+        &self,
+    ) -> (
+        u16,
+        String,
+        Headers,
+        FinalizedBody,
+        Option<CompressionOptions>,
+    ) {
+        let (status, status_text, headers, raw_body, compression) = self.take_raw_parts();
+        let body = match raw_body {
+            ResponseBody::Empty => FinalizedBody::Empty,
+            ResponseBody::Bytes(b) if b.is_empty() => FinalizedBody::Empty,
+            ResponseBody::Bytes(b) => FinalizedBody::Bytes(b),
+            ResponseBody::Stream(tee) => tee.into_body().await,
+        };
+        (status, status_text, headers, body, compression)
+    }
+
+    /// Atomically extracts the raw response parts (status, status_text, headers, raw body,
+    /// and compression override) without awaiting or polling any underlying stream.
+    pub(crate) fn take_raw_parts(
+        &self,
+    ) -> (
+        u16,
+        String,
+        Headers,
+        ResponseBody,
+        Option<CompressionOptions>,
+    ) {
+        let mut guard = self.inner.lock().unwrap();
+        let status = guard.status;
+        let status_text = std::mem::take(&mut guard.status_text);
+        let headers = std::mem::take(&mut guard.headers);
+        let body = std::mem::replace(&mut guard.body, ResponseBody::Empty);
+        let compression = guard.compression.take();
+        (status, status_text, headers, body, compression)
     }
 }

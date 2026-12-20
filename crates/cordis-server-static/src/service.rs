@@ -466,9 +466,10 @@ impl StaticState {
             let fs_stream = file_ref
                 .stream(None)
                 .map_err(|err| self.handle_fs_error(err, None))?;
-            let box_stream: BoxByteStream = Box::pin(
-                fs_stream.map(|item| item.map_err(|e| ServerError::internal(e.to_string()))),
-            );
+            let box_stream: BoxByteStream = Box::pin(fs_stream.map(|item| {
+                item.map(cordis_server::Bytes::from)
+                    .map_err(|e| ServerError::internal(e.to_string()))
+            }));
             res.set_body_stream(box_stream);
             return Ok(());
         }
@@ -491,10 +492,17 @@ impl StaticState {
             None => None,
         };
 
-        let probe = match first_chunk {
+        let mut probe = match first_chunk {
             Some(chunk) => Some(probe_stream_mime(&mut fs_stream, chunk, MAX_PROBE_BYTES).await),
             None => None,
         };
+
+        if !options.head {
+            if let Some(err) = probe.as_mut().and_then(|p| p.error.take()) {
+                drop(fs_stream);
+                return Err(self.handle_fs_error(err, None));
+            }
+        }
 
         let mime = probe
             .as_ref()

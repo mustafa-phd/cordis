@@ -313,7 +313,7 @@ pub fn create_replay_stream(
 
     Box::pin(stream::unfold(state, |mut state| async move {
         if let Some(chunk) = state.buffered.pop_front() {
-            return Some((Ok(chunk), state));
+            return Some((Ok(cordis_server::Bytes::from(chunk)), state));
         }
         if let Some(err) = state.error.take() {
             state.eof = true;
@@ -328,7 +328,7 @@ pub fn create_replay_stream(
         }
         let s = state.stream.as_mut()?;
         match s.next().await {
-            Some(Ok(chunk)) => Some((Ok(chunk), state)),
+            Some(Ok(chunk)) => Some((Ok(cordis_server::Bytes::from(chunk)), state)),
             Some(Err(err)) => {
                 state.eof = true;
                 state.stream = None;

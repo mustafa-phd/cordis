@@ -2258,3 +2258,105 @@ async fn static_64_log_500_fs_errors_and_invalidate_cached_root() {
 
     let _ = ctx.fiber().dispose().await;
 }
+
+#[tokio::test]
+async fn static_65_streams_chunks_incrementally_before_eof() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    struct GatedFs {
+        inner: MemoryFs,
+        release_second: Arc<tokio::sync::Notify>,
+    }
+
+    impl FsProvider for GatedFs {
+        fn capabilities(&self) -> Capabilities {
+            self.inner.capabilities()
+        }
+        fn supported_ops(&self) -> SupportedOps {
+            self.inner.supported_ops()
+        }
+        fn stat(&self, url: Url, follow: bool) -> BoxFuture<'_, FsResult<Stats>> {
+            self.inner.stat(url, follow)
+        }
+        fn realpath(&self, url: Url) -> BoxFuture<'_, FsResult<cordis_fs::RealpathResult>> {
+            self.inner.realpath(url)
+        }
+        fn read(&self, url: Url, options: ReadOptions) -> BoxFuture<'_, FsResult<ReadResult>> {
+            let release = Arc::clone(&self.release_second);
+            Box::pin(async move {
+                let res = self.inner.read(url, options).await?;
+                let data = cordis_fs::collect_stream(res.stream).await?;
+                let mid = data.len() / 2;
+                let first = data[..mid].to_vec();
+                let second = data[mid..].to_vec();
+                let s: ByteStream = Box::pin(stream::unfold(
+                    (0u8, first, second, release),
+                    |(step, first, second, release)| async move {
+                        match step {
+                            0 => Some((Ok(first), (1, Vec::new(), second, release))),
+                            1 => {
+                                release.notified().await;
+                                Some((Ok(second), (2, Vec::new(), Vec::new(), release)))
+                            }
+                            _ => None,
+                        }
+                    },
+                ));
+                Ok(ReadResult {
+                    stream: s,
+                    version: res.version,
+                })
+            })
+        }
+    }
+
+    let mut files = BTreeMap::new();
+    files.insert(
+        "stream.txt".to_owned(),
+        MemoryTree::text("FIRST-PARTSECOND-PART"),
+    );
+    let release = Arc::new(tokio::sync::Notify::new());
+    let provider = Arc::new(GatedFs {
+        inner: build_memory_fs(files),
+        release_second: Arc::clone(&release),
+    });
+    let env = TestEnv::with_provider(StaticConfig::new("memory:///site/"), provider, None).await;
+
+    let mut sock = TcpStream::connect(("127.0.0.1", env.server.port()))
+        .await
+        .unwrap();
+    let req = format!(
+        "GET /stream.txt HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+        env.server.port()
+    );
+    sock.write_all(req.as_bytes()).await.unwrap();
+
+    let mut received = Vec::new();
+    let mut buf = [0u8; 512];
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let n = sock.read(&mut buf).await.unwrap();
+            assert!(n > 0, "socket closed before first static chunk");
+            received.extend_from_slice(&buf[..n]);
+            if String::from_utf8_lossy(&received).contains("FIRST-PART") {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("first static chunk did not arrive before EOF");
+    assert!(!String::from_utf8_lossy(&received).contains("SECOND-PART"));
+
+    release.notify_one();
+    let mut rest = Vec::new();
+    tokio::time::timeout(Duration::from_secs(3), sock.read_to_end(&mut rest))
+        .await
+        .expect("static stream did not complete")
+        .unwrap();
+    received.extend_from_slice(&rest);
+    let full = String::from_utf8_lossy(&received);
+    assert!(full.contains("FIRST-PARTSECOND-PART"));
+
+    env.dispose().await;
+}

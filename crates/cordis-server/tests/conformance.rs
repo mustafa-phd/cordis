@@ -1429,9 +1429,9 @@ async fn stream_body_concurrent_reads_and_flush() {
                 let insp = Arc::clone(&insp);
                 Box::pin(async move {
                     let s = stream::iter(vec![
-                        Ok(b"hello".to_vec()),
-                        Ok(b" ".to_vec()),
-                        Ok(b"world".to_vec()),
+                        Ok(cordis_server::Bytes::from_static(b"hello")),
+                        Ok(cordis_server::Bytes::from_static(b" ")),
+                        Ok(cordis_server::Bytes::from_static(b"world")),
                     ]);
                     res.set_body_stream(Box::pin(s));
                     *insp.lock().unwrap() = res.read_text().await?;
@@ -1450,7 +1450,10 @@ async fn stream_body_concurrent_reads_and_flush() {
             Arc::new(move |_req, res, _next| {
                 let pair = Arc::clone(&pair);
                 Box::pin(async move {
-                    let s = stream::iter(vec![Ok(b"foo".to_vec()), Ok(b"bar".to_vec())]);
+                    let s = stream::iter(vec![
+                        Ok(cordis_server::Bytes::from_static(b"foo")),
+                        Ok(cordis_server::Bytes::from_static(b"bar")),
+                    ]);
                     res.set_body_stream(Box::pin(s));
                     let (a, b) = tokio::join!(res.read_text(), res.read_text());
                     *pair.lock().unwrap() = (a?, b?);
@@ -2508,7 +2511,7 @@ async fn body_limit_enforcement_all_cases() {
                 return None;
             }
             pulls.fetch_add(1, Ordering::SeqCst);
-            Some((Ok(vec![0u8; 8]), n + 1))
+            Some((Ok(cordis_server::Bytes::from(vec![0u8; 8])), n + 1))
         }
     });
     let req = Request::from_stream(
@@ -3191,6 +3194,8 @@ async fn postcard_round_trips_and_wasm_plugin_route() {
         force_close_connections: ForceCloseConnections::Idle,
         return_503_on_closing: true,
         close_timeout_ms: Some(5000),
+        workers: Some(4),
+        compression: cordis_server::CompressionConfig::default(),
     };
     let encoded_cfg = cfg.to_postcard().expect("encode config");
     assert_eq!(ServerConfig::from_postcard(&encoded_cfg).unwrap(), cfg);
@@ -3535,6 +3540,650 @@ async fn route_index_500_routes_registration_order_allow_and_snapshot_swap() {
         RouteOptions::default(),
     );
     assert!(reg_err.is_err());
+
+    ctx.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn streaming_ttfb_first_chunk_arrives_before_producer_closes() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    let (ctx, server) = setup(ServerConfig::default()).await;
+    let release_second = Arc::new(tokio::sync::Notify::new());
+    let release_for_route = Arc::clone(&release_second);
+
+    server
+        .get(
+            &ctx,
+            "/live-stream",
+            Arc::new(move |_req, res, _next| {
+                let release = Arc::clone(&release_for_route);
+                Box::pin(async move {
+                    res.set_header("content-type", "text/plain");
+                    let s = stream::unfold(0u8, move |step| {
+                        let release = Arc::clone(&release);
+                        async move {
+                            match step {
+                                0 => {
+                                    Some((Ok(cordis_server::Bytes::from_static(b"chunk-one-")), 1))
+                                }
+                                1 => {
+                                    release.notified().await;
+                                    Some((Ok(cordis_server::Bytes::from_static(b"chunk-two")), 2))
+                                }
+                                _ => None,
+                            }
+                        }
+                    });
+                    res.set_body_stream(Box::pin(s));
+                    Ok(None)
+                })
+            }),
+            RouteOptions::default(),
+        )
+        .unwrap();
+
+    let mut sock = TcpStream::connect(("127.0.0.1", server.port()))
+        .await
+        .unwrap();
+    let req = format!(
+        "GET /live-stream HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+        server.port()
+    );
+    sock.write_all(req.as_bytes()).await.unwrap();
+
+    // Wait until the first chunk arrives BEFORE notifying the producer to emit chunk 2.
+    let mut received = Vec::new();
+    let mut buf = [0u8; 1024];
+    let first_chunk_arrived = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let n = sock.read(&mut buf).await.unwrap();
+            assert!(n > 0, "socket closed before first chunk arrived");
+            received.extend_from_slice(&buf[..n]);
+            if String::from_utf8_lossy(&received).contains("chunk-one-") {
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(
+        first_chunk_arrived.is_ok(),
+        "first chunk did not arrive before producer closed"
+    );
+    assert!(
+        !String::from_utf8_lossy(&received).contains("chunk-two"),
+        "second chunk should not have been emitted yet"
+    );
+
+    // Release the second chunk and verify the complete response finishes.
+    release_second.notify_one();
+    let mut rest = Vec::new();
+    tokio::time::timeout(Duration::from_secs(3), sock.read_to_end(&mut rest))
+        .await
+        .expect("stream did not finish")
+        .unwrap();
+    received.extend_from_slice(&rest);
+    let full = String::from_utf8_lossy(&received);
+    assert!(full.contains("chunk-one-"));
+    assert!(full.contains("chunk-two"));
+
+    ctx.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn head_unconditionally_strips_body_and_preserves_content_length() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    let (ctx, server) = setup(ServerConfig::default()).await;
+    let stream_polls = Arc::new(AtomicUsize::new(0));
+    let polls_for_route = Arc::clone(&stream_polls);
+
+    server
+        .all(
+            &ctx,
+            "/head-text",
+            Arc::new(|_req, res, _next| {
+                Box::pin(async move {
+                    res.text("hello head text");
+                    Ok(None)
+                })
+            }),
+            RouteOptions::default(),
+        )
+        .unwrap();
+
+    server
+        .all(
+            &ctx,
+            "/head-bytes",
+            Arc::new(|_req, res, _next| {
+                Box::pin(async move {
+                    res.set_header("content-type", "application/octet-stream");
+                    res.bytes(vec![0xAB; 42]);
+                    Ok(None)
+                })
+            }),
+            RouteOptions::default(),
+        )
+        .unwrap();
+
+    server
+        .all(
+            &ctx,
+            "/head-stream",
+            Arc::new(move |_req, res, _next| {
+                let polls = Arc::clone(&polls_for_route);
+                Box::pin(async move {
+                    res.set_header("content-type", "application/octet-stream");
+                    res.set_header("content-length", "128");
+                    let s = stream::unfold(0u8, move |step| {
+                        let polls = Arc::clone(&polls);
+                        async move {
+                            polls.fetch_add(1, Ordering::SeqCst);
+                            if step == 0 {
+                                Some((Ok(cordis_server::Bytes::from(vec![1u8; 128])), 1))
+                            } else {
+                                None
+                            }
+                        }
+                    });
+                    res.set_body_stream(Box::pin(s));
+                    Ok(None)
+                })
+            }),
+            RouteOptions::default(),
+        )
+        .unwrap();
+
+    async fn raw_head(port: u16, path: &str) -> (u16, String, Vec<u8>) {
+        let mut sock = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let req = format!(
+            "HEAD {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept-Encoding: br, gzip\r\nConnection: close\r\n\r\n"
+        );
+        sock.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        sock.read_to_end(&mut buf).await.unwrap();
+        let pos = buf
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("missing CRLFCRLF");
+        let head = String::from_utf8_lossy(&buf[..pos]).into_owned();
+        let status = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse::<u16>().ok())
+            .unwrap_or(0);
+        let body = buf[pos + 4..].to_vec();
+        (status, head, body)
+    }
+
+    let (s1, h1, b1) = raw_head(server.port(), "/head-text").await;
+    assert_eq!(s1, 200);
+    assert!(b1.is_empty(), "HEAD /head-text must transmit 0 body bytes");
+    assert!(h1.to_ascii_lowercase().contains("content-length: 15"));
+    assert!(!h1.to_ascii_lowercase().contains("content-encoding:"));
+
+    let (s2, h2, b2) = raw_head(server.port(), "/head-bytes").await;
+    assert_eq!(s2, 200);
+    assert!(b2.is_empty(), "HEAD /head-bytes must transmit 0 body bytes");
+    assert!(h2.to_ascii_lowercase().contains("content-length: 42"));
+
+    let (s3, h3, b3) = raw_head(server.port(), "/head-stream").await;
+    assert_eq!(s3, 200);
+    assert!(
+        b3.is_empty(),
+        "HEAD /head-stream must transmit 0 body bytes"
+    );
+    assert!(h3.to_ascii_lowercase().contains("content-length: 128"));
+    assert_eq!(
+        stream_polls.load(Ordering::SeqCst),
+        0,
+        "unread stream must be dropped without polling on HEAD"
+    );
+
+    ctx.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn dynamic_http_compression_parity_and_guards() {
+    use std::io::Read;
+
+    let (ctx, server) = setup(ServerConfig::default()).await;
+    let payload = "cordis dynamic compression payload line\n".repeat(64); // > 1024 bytes
+
+    let p_large = payload.clone();
+    server
+        .get(
+            &ctx,
+            "/large",
+            Arc::new(move |_req, res, _next| {
+                let body = p_large.clone();
+                Box::pin(async move {
+                    res.set_header("etag", "\"strong-123\"");
+                    res.text(body);
+                    Ok(None)
+                })
+            }),
+            RouteOptions::default(),
+        )
+        .unwrap();
+
+    server
+        .get(
+            &ctx,
+            "/small",
+            Arc::new(|_req, res, _next| {
+                Box::pin(async move {
+                    res.set_header("etag", "\"small-1\"");
+                    res.text("too small to compress");
+                    Ok(None)
+                })
+            }),
+            RouteOptions::default(),
+        )
+        .unwrap();
+
+    let p_vary = payload.clone();
+    server
+        .get(
+            &ctx,
+            "/vary-origin",
+            Arc::new(move |_req, res, _next| {
+                let body = p_vary.clone();
+                Box::pin(async move {
+                    res.set_header("vary", "Origin");
+                    res.text(body);
+                    Ok(None)
+                })
+            }),
+            RouteOptions::default(),
+        )
+        .unwrap();
+
+    let p_vary_dup = payload.clone();
+    server
+        .get(
+            &ctx,
+            "/vary-dup",
+            Arc::new(move |_req, res, _next| {
+                let body = p_vary_dup.clone();
+                Box::pin(async move {
+                    res.set_header("vary", "Origin, Accept-Encoding");
+                    res.text(body);
+                    Ok(None)
+                })
+            }),
+            RouteOptions::default(),
+        )
+        .unwrap();
+
+    let p_vary_star = payload.clone();
+    server
+        .get(
+            &ctx,
+            "/vary-star",
+            Arc::new(move |_req, res, _next| {
+                let body = p_vary_star.clone();
+                Box::pin(async move {
+                    res.set_header("vary", "*");
+                    res.text(body);
+                    Ok(None)
+                })
+            }),
+            RouteOptions::default(),
+        )
+        .unwrap();
+
+    let p_notrans = payload.clone();
+    server
+        .get(
+            &ctx,
+            "/no-transform",
+            Arc::new(move |_req, res, _next| {
+                let body = p_notrans.clone();
+                Box::pin(async move {
+                    res.set_header("cache-control", "public, no-transform, max-age=60");
+                    res.text(body);
+                    Ok(None)
+                })
+            }),
+            RouteOptions::default(),
+        )
+        .unwrap();
+
+    let p_sse = payload.clone();
+    server
+        .get(
+            &ctx,
+            "/events",
+            Arc::new(move |_req, res, _next| {
+                let body = p_sse.clone();
+                Box::pin(async move {
+                    res.set_header("content-type", "text/event-stream");
+                    res.bytes(body.into_bytes());
+                    Ok(None)
+                })
+            }),
+            RouteOptions::default(),
+        )
+        .unwrap();
+
+    let p_pre = payload.clone();
+    server
+        .get(
+            &ctx,
+            "/preencoded",
+            Arc::new(move |_req, res, _next| {
+                let body = p_pre.clone();
+                Box::pin(async move {
+                    res.set_header("content-encoding", "gzip");
+                    res.text(body);
+                    Ok(None)
+                })
+            }),
+            RouteOptions::default(),
+        )
+        .unwrap();
+
+    let p_206 = payload.clone();
+    server
+        .get(
+            &ctx,
+            "/partial",
+            Arc::new(move |_req, res, _next| {
+                let body = p_206.clone();
+                Box::pin(async move {
+                    res.set_status(206);
+                    res.text(body);
+                    Ok(None)
+                })
+            }),
+            RouteOptions::default(),
+        )
+        .unwrap();
+
+    let p_disabled = payload.clone();
+    server
+        .get(
+            &ctx,
+            "/no-comp-route",
+            Arc::new(move |_req, res, _next| {
+                let body = p_disabled.clone();
+                Box::pin(async move {
+                    res.text(body);
+                    Ok(None)
+                })
+            }),
+            RouteOptions::new().with_compression(cordis_server::CompressionOptions::disabled()),
+        )
+        .unwrap();
+
+    let port = server.port();
+
+    // 1. Default preference order: br > gzip > deflate
+    let r_br = http_request(
+        port,
+        "GET",
+        "/large",
+        &[("Accept-Encoding", "gzip, deflate, br")],
+        None,
+    )
+    .await;
+    assert_eq!(r_br.status, 200);
+    assert_eq!(r_br.header("content-encoding").as_deref(), Some("br"));
+    assert_eq!(r_br.header("etag").as_deref(), Some("W/\"strong-123\""));
+    assert_eq!(r_br.header("vary").as_deref(), Some("Accept-Encoding"));
+    let mut decompressed_br = String::new();
+    brotli::Decompressor::new(r_br.body.as_slice(), 4096)
+        .read_to_string(&mut decompressed_br)
+        .unwrap();
+    assert_eq!(decompressed_br, payload);
+
+    // 2. Gzip negotiation
+    let r_gz = http_request(
+        port,
+        "GET",
+        "/large",
+        &[("Accept-Encoding", "gzip, deflate")],
+        None,
+    )
+    .await;
+    assert_eq!(r_gz.status, 200);
+    assert_eq!(r_gz.header("content-encoding").as_deref(), Some("gzip"));
+    let mut decompressed_gz = String::new();
+    flate2::read::GzDecoder::new(r_gz.body.as_slice())
+        .read_to_string(&mut decompressed_gz)
+        .unwrap();
+    assert_eq!(decompressed_gz, payload);
+
+    // 3. Deflate negotiation
+    let r_df = http_request(
+        port,
+        "GET",
+        "/large",
+        &[("Accept-Encoding", "deflate")],
+        None,
+    )
+    .await;
+    assert_eq!(r_df.status, 200);
+    assert_eq!(r_df.header("content-encoding").as_deref(), Some("deflate"));
+    let mut decompressed_df = String::new();
+    flate2::read::ZlibDecoder::new(r_df.body.as_slice())
+        .read_to_string(&mut decompressed_df)
+        .unwrap();
+    assert_eq!(decompressed_df, payload);
+
+    // 4. Below 1024B threshold bypasses compression and keeps strong ETag
+    let r_small = http_request(
+        port,
+        "GET",
+        "/small",
+        &[("Accept-Encoding", "br, gzip, deflate")],
+        None,
+    )
+    .await;
+    assert_eq!(r_small.header("content-encoding"), None);
+    assert_eq!(r_small.header("etag").as_deref(), Some("\"small-1\""));
+    assert_eq!(r_small.text(), "too small to compress");
+
+    // 5. Vary handling: append, no duplicate, preserve Vary: *
+    let r_v1 = http_request(
+        port,
+        "GET",
+        "/vary-origin",
+        &[("Accept-Encoding", "gzip")],
+        None,
+    )
+    .await;
+    assert_eq!(
+        r_v1.header("vary").as_deref(),
+        Some("Origin, Accept-Encoding")
+    );
+
+    let r_v2 = http_request(
+        port,
+        "GET",
+        "/vary-dup",
+        &[("Accept-Encoding", "gzip")],
+        None,
+    )
+    .await;
+    assert_eq!(
+        r_v2.header("vary").as_deref(),
+        Some("Origin, Accept-Encoding")
+    );
+
+    let r_v3 = http_request(
+        port,
+        "GET",
+        "/vary-star",
+        &[("Accept-Encoding", "gzip")],
+        None,
+    )
+    .await;
+    assert_eq!(r_v3.header("vary").as_deref(), Some("*"));
+
+    // 6. Bypasses: Cache-Control: no-transform, text/event-stream, existing Content-Encoding, 206, per-route disable
+    let r_nt = http_request(
+        port,
+        "GET",
+        "/no-transform",
+        &[("Accept-Encoding", "br, gzip")],
+        None,
+    )
+    .await;
+    assert_eq!(r_nt.header("content-encoding"), None);
+    assert_eq!(r_nt.text(), payload);
+
+    let r_sse = http_request(
+        port,
+        "GET",
+        "/events",
+        &[("Accept-Encoding", "br, gzip")],
+        None,
+    )
+    .await;
+    assert_eq!(r_sse.header("content-encoding"), None);
+    assert_eq!(r_sse.text(), payload);
+
+    let r_pre = http_request(
+        port,
+        "GET",
+        "/preencoded",
+        &[("Accept-Encoding", "br")],
+        None,
+    )
+    .await;
+    assert_eq!(r_pre.header("content-encoding").as_deref(), Some("gzip"));
+    assert_eq!(r_pre.text(), payload);
+
+    let r_206 = http_request(
+        port,
+        "GET",
+        "/partial",
+        &[("Accept-Encoding", "br, gzip")],
+        None,
+    )
+    .await;
+    assert_eq!(r_206.status, 206);
+    assert_eq!(r_206.header("content-encoding"), None);
+
+    let r_off = http_request(
+        port,
+        "GET",
+        "/no-comp-route",
+        &[("Accept-Encoding", "br, gzip")],
+        None,
+    )
+    .await;
+    assert_eq!(r_off.header("content-encoding"), None);
+    assert_eq!(r_off.text(), payload);
+
+    ctx.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn workers_config_multi_worker_concurrency_disposal_and_override() {
+    // 1. Default & resolution semantics
+    assert_eq!(ServerConfig::default().workers, None);
+    assert!(cordis_server::resolve_worker_count(None) >= 1);
+    assert_eq!(cordis_server::resolve_worker_count(Some(0)), 1);
+    assert_eq!(cordis_server::resolve_worker_count(Some(3)), 3);
+
+    // 2. Postcard round-trip for workers & compression
+    let cfg = ServerConfig {
+        workers: Some(2),
+        compression: cordis_server::CompressionConfig {
+            enabled: true,
+            threshold: 2048,
+            encodings: vec![
+                cordis_server::CompressionEncoding::Gzip,
+                cordis_server::CompressionEncoding::Br,
+            ],
+            mime_types: Some(vec!["text/*".to_owned(), "+json".to_owned()]),
+        },
+        ..ServerConfig::default()
+    };
+    let bytes = cfg.to_postcard().unwrap();
+    assert_eq!(ServerConfig::from_postcard(&bytes).unwrap(), cfg);
+
+    // 3. Explicit workers: Some(1) override
+    let (ctx1, srv1) = setup(ServerConfig {
+        workers: Some(1),
+        ..ServerConfig::default()
+    })
+    .await;
+    assert_eq!(srv1.workers(), 1);
+    srv1.get(
+        &ctx1,
+        "/one",
+        Arc::new(|_req, res, _next| {
+            Box::pin(async move {
+                res.text("single-worker");
+                Ok(None)
+            })
+        }),
+        RouteOptions::default(),
+    )
+    .unwrap();
+    let r1 = http_request(srv1.port(), "GET", "/one", &[], None).await;
+    assert_eq!(r1.status, 200);
+    assert_eq!(r1.text(), "single-worker");
+    ctx1.fiber().dispose().await.unwrap();
+
+    // 4. Default multi-worker concurrent handling + dynamic route disposal across workers
+    let (ctx, server) = setup(ServerConfig::default()).await;
+    assert_eq!(server.workers(), cordis_server::resolve_worker_count(None));
+
+    let route = server
+        .get(
+            &ctx,
+            "/concurrent/:id",
+            Arc::new(|req, res, _next| {
+                Box::pin(async move {
+                    let id = req.params().get("id").unwrap_or("").to_owned();
+                    res.text(format!("ok:{id}"));
+                    Ok(None)
+                })
+            }),
+            RouteOptions::default(),
+        )
+        .unwrap();
+
+    let port = server.port();
+    let mut handles = Vec::new();
+    for i in 0..24usize {
+        handles.push(tokio::spawn(async move {
+            let r = http_request(port, "GET", &format!("/concurrent/{i}"), &[], None).await;
+            (i, r.status, r.text())
+        }));
+    }
+    for h in handles {
+        let (i, status, body) = h.await.unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(body, format!("ok:{i}"));
+    }
+
+    // Dispose route and verify every worker immediately observes 404.
+    route.dispose();
+    for i in 0..12usize {
+        let r = http_request(port, "GET", &format!("/concurrent/{i}"), &[], None).await;
+        assert_eq!(r.status, 404);
+    }
+
+    // Unread POST body to unmatched route (lazy payload must cleanly return 404 without errors).
+    let r_unread = http_request(
+        port,
+        "POST",
+        "/does-not-exist",
+        &[("Content-Type", "text/plain")],
+        Some(b"unread payload body"),
+    )
+    .await;
+    assert_eq!(r_unread.status, 404);
 
     ctx.fiber().dispose().await.unwrap();
 }

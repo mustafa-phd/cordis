@@ -1762,3 +1762,85 @@ async fn proxy_31_body_limit_enforcement_413_fixed_chunked_and_per_route_overrid
     limited_ctx.fiber().dispose().await.unwrap();
     env.dispose().await;
 }
+
+#[tokio::test]
+async fn proxy_32_streams_upstream_chunks_before_upstream_eof() {
+    use futures_util::stream;
+
+    let env = TestEnv::new().await;
+    let release_second = Arc::new(tokio::sync::Notify::new());
+    let release_for_upstream = Arc::clone(&release_second);
+
+    env.upstream
+        .get(
+            &env.upstream_ctx,
+            "/live-proxy-stream",
+            Arc::new(move |_req, res, _next| {
+                let release = Arc::clone(&release_for_upstream);
+                Box::pin(async move {
+                    res.set_header("content-type", "text/plain");
+                    let s = stream::unfold(0u8, move |step| {
+                        let release = Arc::clone(&release);
+                        async move {
+                            match step {
+                                0 => Some((
+                                    Ok(cordis_server::Bytes::from_static(b"UPSTREAM-ONE-")),
+                                    1,
+                                )),
+                                1 => {
+                                    release.notified().await;
+                                    Some((
+                                        Ok(cordis_server::Bytes::from_static(b"UPSTREAM-TWO")),
+                                        2,
+                                    ))
+                                }
+                                _ => None,
+                            }
+                        }
+                    });
+                    res.set_body_stream(Box::pin(s));
+                    Ok(None)
+                })
+            }),
+            RouteOptions::new(),
+        )
+        .unwrap();
+
+    let mut sock = TcpStream::connect(("127.0.0.1", env.proxy.port()))
+        .await
+        .unwrap();
+    let req = format!(
+        "GET /live-proxy-stream HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+        env.proxy.port()
+    );
+    sock.write_all(req.as_bytes()).await.unwrap();
+
+    let mut received = Vec::new();
+    let mut buf = [0u8; 512];
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let n = sock.read(&mut buf).await.unwrap();
+            assert!(n > 0, "proxy closed before first upstream chunk arrived");
+            received.extend_from_slice(&buf[..n]);
+            if String::from_utf8_lossy(&received).contains("UPSTREAM-ONE-") {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("first proxied chunk did not arrive before upstream EOF");
+    assert!(!String::from_utf8_lossy(&received).contains("UPSTREAM-TWO"));
+
+    release_second.notify_one();
+    let mut rest = Vec::new();
+    tokio::time::timeout(Duration::from_secs(3), sock.read_to_end(&mut rest))
+        .await
+        .expect("proxied stream did not complete")
+        .unwrap();
+    received.extend_from_slice(&rest);
+    let full = String::from_utf8_lossy(&received);
+    assert!(full.contains("UPSTREAM-ONE-"));
+    assert!(full.contains("UPSTREAM-TWO"));
+
+    env.dispose().await;
+}
