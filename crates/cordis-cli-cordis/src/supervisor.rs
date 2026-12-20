@@ -1,3 +1,7 @@
+use std::collections::hash_map::RandomState;
+use std::fs::DirBuilder;
+use std::hash::{BuildHasher, Hash, Hasher};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::ExitStatus;
@@ -7,7 +11,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cordis_logger::{ConsoleExporter, ExporterConfig, LoggerLevel, LoggerService};
 use futures_util::StreamExt;
-use tokio::net::UnixListener;
+use tokio::net::{UnixListener, UnixStream};
 use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, Sleep};
@@ -78,19 +82,115 @@ pub struct SupervisorOutcome {
     pub stop_reason: String,
 }
 
-/// RAII guard that removes the temporary Unix domain socket file on drop.
-struct SocketGuard(PathBuf);
+const SOCKET_FILENAME: &str = "ipc.sock";
+const MAX_SOCKET_DIR_ATTEMPTS: usize = 32;
 
-impl Drop for SocketGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+/// RAII guard that removes the temporary Unix domain socket file and its private directory on drop.
+struct SocketGuard {
+    dir: PathBuf,
+    socket_path: PathBuf,
+}
+
+impl SocketGuard {
+    fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    fn socket_path(&self) -> &Path {
+        &self.socket_path
     }
 }
 
-fn next_socket_path() -> PathBuf {
-    let pid = std::process::id();
-    let seq = SOCKET_SEQ.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!("cordis-ipc-{pid}-{seq}.sock"))
+impl Drop for SocketGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.socket_path);
+        let _ = std::fs::remove_dir(&self.dir);
+    }
+}
+
+fn random_dir_suffix() -> u64 {
+    let mut bytes = [0u8; 8];
+    if std::fs::File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut bytes))
+        .is_ok()
+    {
+        return u64::from_ne_bytes(bytes);
+    }
+
+    let mut hasher = RandomState::new().build_hasher();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    nanos.hash(&mut hasher);
+    std::process::id().hash(&mut hasher);
+    SOCKET_SEQ.fetch_add(1, Ordering::Relaxed).hash(&mut hasher);
+    hasher.finish()
+}
+
+fn create_private_socket_dir() -> std::io::Result<SocketGuard> {
+    let base = std::env::temp_dir();
+    let mut builder = DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+
+    for _ in 0..MAX_SOCKET_DIR_ATTEMPTS {
+        let dir = base.join(format!("cordis-{:016x}", random_dir_suffix()));
+        match builder.create(&dir) {
+            Ok(()) => {
+                let socket_path = dir.join(SOCKET_FILENAME);
+                return Ok(SocketGuard { dir, socket_path });
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "failed to create unique private IPC socket directory",
+    ))
+}
+
+fn current_effective_uid(owned_dir: &Path) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(owned_dir).ok().map(|meta| meta.uid())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = owned_dir;
+        None
+    }
+}
+
+fn verify_peer_cred(
+    stream: &UnixStream,
+    expected_pid: u32,
+    expected_uid: Option<u32>,
+) -> Result<(), String> {
+    let cred = stream
+        .peer_cred()
+        .map_err(|err| format!("failed to read peer credentials: {err}"))?;
+    if let Some(uid) = expected_uid {
+        if cred.uid() != uid {
+            return Err(format!(
+                "peer UID {} does not match expected UID {uid}",
+                cred.uid()
+            ));
+        }
+    }
+    match cred.pid() {
+        Some(pid) if pid >= 0 && u32::try_from(pid).ok() == Some(expected_pid) => Ok(()),
+        Some(pid) => Err(format!(
+            "peer PID {pid} does not match expected worker PID {expected_pid}"
+        )),
+        None => Err("peer PID unavailable from peer_cred()".to_string()),
+    }
 }
 
 fn now_epoch_ms() -> u64 {
@@ -253,12 +353,12 @@ impl Supervisor {
         signal_rx: &mut mpsc::UnboundedReceiver<SignalKind>,
         logger: &cordis_logger::Logger,
     ) -> Result<WorkerExitStatus, IpcError> {
-        let socket_path = next_socket_path();
-        let _guard = SocketGuard(socket_path.clone());
-        let listener = bind_unix_listener(&socket_path)?;
+        let guard = create_private_socket_dir()?;
+        let listener = bind_unix_listener(guard.socket_path())?;
+        let expected_uid = current_effective_uid(guard.dir());
 
         let mut cmd = Command::new(&self.launch_spec.program);
-        cmd.arg(WORKER_IPC_FLAG).arg(&socket_path);
+        cmd.arg(WORKER_IPC_FLAG).arg(guard.socket_path());
         for arg in &self.launch_spec.extra_args {
             cmd.arg(arg);
         }
@@ -270,39 +370,54 @@ impl Supervisor {
         }
 
         let mut child = cmd.spawn()?;
+        let expected_pid = child
+            .id()
+            .ok_or_else(|| std::io::Error::other("spawned worker process has no PID"))?;
 
-        // Wait for the worker to connect to the Unix domain socket OR exit early.
-        let stream = tokio::select! {
-            accept_res = listener.accept() => {
-                let (stream, _) = accept_res?;
-                Some(stream)
-            }
-            status_res = child.wait() => {
-                let status = status_res?;
-                return Ok(WorkerExitStatus {
-                    code: status.code(),
-                    signal: extract_signal(&status),
-                    started: false,
-                    uptime_ms: None,
-                    exiting: false,
-                    heartbeat_timed_out: false,
-                });
-            }
-            maybe_sig = signal_rx.recv() => {
-                let _ = child.start_kill();
-                let status = child.wait().await?;
-                return Ok(WorkerExitStatus {
-                    code: status.code(),
-                    signal: extract_signal(&status).or(maybe_sig),
-                    started: false,
-                    uptime_ms: None,
-                    exiting: true,
-                    heartbeat_timed_out: false,
-                });
+        // Wait for the authenticated worker to connect to the Unix domain socket OR exit early.
+        let stream = loop {
+            tokio::select! {
+                accept_res = listener.accept() => {
+                    let (stream, _) = accept_res?;
+                    match verify_peer_cred(&stream, expected_pid, expected_uid) {
+                        Ok(()) => break stream,
+                        Err(reason) => {
+                            logger.warn(vec![format!(
+                                "daemon: rejected unauthorized IPC peer: {reason}"
+                            )
+                            .into()]);
+                            drop(stream);
+                        }
+                    }
+                }
+                status_res = child.wait() => {
+                    let status = status_res?;
+                    return Ok(WorkerExitStatus {
+                        code: status.code(),
+                        signal: extract_signal(&status),
+                        started: false,
+                        uptime_ms: None,
+                        exiting: false,
+                        heartbeat_timed_out: false,
+                    });
+                }
+                maybe_sig = signal_rx.recv() => {
+                    let _ = child.start_kill();
+                    let status = child.wait().await?;
+                    return Ok(WorkerExitStatus {
+                        code: status.code(),
+                        signal: extract_signal(&status).or(maybe_sig),
+                        started: false,
+                        uptime_ms: None,
+                        exiting: true,
+                        heartbeat_timed_out: false,
+                    });
+                }
             }
         };
 
-        let stream = stream.expect("stream accepted");
+        // Stop accepting further connections once the authenticated worker is connected.
+        drop(listener);
         let (reader, mut writer) = stream.into_split();
 
         // Send ConfigBootstrap frame immediately over the binary postcard channel.
@@ -418,10 +533,13 @@ impl Supervisor {
 }
 
 fn bind_unix_listener(path: &Path) -> std::io::Result<UnixListener> {
-    if path.exists() {
-        let _ = std::fs::remove_file(path);
+    let listener = UnixListener::bind(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     }
-    UnixListener::bind(path)
+    Ok(listener)
 }
 
 fn spawn_os_signal_forwarder() -> mpsc::UnboundedReceiver<SignalKind> {
@@ -460,4 +578,31 @@ fn spawn_os_signal_forwarder() -> mpsc::UnboundedReceiver<SignalKind> {
         });
     }
     rx
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn private_socket_dir_and_listener_modes_and_cleanup() {
+        let guard = create_private_socket_dir().expect("private socket dir");
+        let dir = guard.dir().to_path_buf();
+        let sock = guard.socket_path().to_path_buf();
+
+        assert!(sock.to_string_lossy().len() < 104);
+        let dir_mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+
+        let listener = bind_unix_listener(&sock).expect("bind unix listener");
+        let sock_mode = std::fs::metadata(&sock).unwrap().permissions().mode() & 0o777;
+        assert_eq!(sock_mode, 0o600);
+
+        drop(listener);
+        drop(guard);
+        assert!(!sock.exists());
+        assert!(!dir.exists());
+    }
 }
