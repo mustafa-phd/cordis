@@ -375,7 +375,8 @@ async fn run_all_integration_tests() {
     test_worker_initiated_exit_timeout_force_kills_stalled_worker().await;
     test_oversized_bootstrap_fails_fast_without_orphan().await;
     test_dropping_supervisor_future_kills_worker().await;
-    println!("all 12 supervisor_lifecycle integration tests passed");
+    test_fast_reload_exit_51_preserves_started_and_shared_under_stress().await;
+    println!("all 13 supervisor_lifecycle integration tests passed");
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -800,4 +801,63 @@ async fn test_dropping_supervisor_future_kills_worker() {
         wait_for_process_exit(worker_pid, Duration::from_secs(2)).await,
         "worker process {worker_pid} should be killed when supervisor future is dropped"
     );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn test_fast_reload_exit_51_preserves_started_and_shared_under_stress() {
+    use cordis_cli_cordis::{DaemonConfig, Supervisor, WorkerConfig};
+
+    const BATCHES: usize = 5;
+    const CONCURRENCY: usize = 4;
+
+    for batch in 0..BATCHES {
+        let mut handles = Vec::with_capacity(CONCURRENCY);
+        for slot in 0..CONCURRENCY {
+            let config = WorkerConfig {
+                daemon: DaemonConfig {
+                    enabled: true,
+                    auto_restart: true,
+                    restart_delay_ms: 5_000,
+                    ..DaemonConfig::default()
+                },
+                ..WorkerConfig::default()
+            };
+            handles.push(tokio::spawn(async move {
+                let outcome = Supervisor::new(config, self_spec("reload_51_then_clean"))
+                    .run()
+                    .await
+                    .expect("supervisor run");
+                (batch * CONCURRENCY + slot, outcome)
+            }));
+        }
+
+        for handle in handles {
+            let (iteration, outcome) = handle.await.expect("stress task should not panic");
+            assert_eq!(
+                outcome.exit_code, 0,
+                "iteration {iteration}: expected clean exit after reload, got {outcome:?}"
+            );
+            assert_eq!(
+                outcome.spawns, 2,
+                "iteration {iteration}: expected 2 spawns (initial + reload)"
+            );
+            assert_eq!(
+                outcome.restarts, 1,
+                "iteration {iteration}: expected 1 immediate reload restart"
+            );
+            assert!(
+                outcome.backoff_delays_ms.is_empty(),
+                "iteration {iteration}: exit code 51 must skip backoff"
+            );
+            assert_eq!(
+                outcome.shared.entries.get("reload_count"),
+                Some(&vec![2u8]),
+                "iteration {iteration}: shared state must survive fast reload exit"
+            );
+            assert_eq!(
+                outcome.stop_reason, "worker exited cleanly (0)",
+                "iteration {iteration}: final worker exit must preserve started == true"
+            );
+        }
+    }
 }
