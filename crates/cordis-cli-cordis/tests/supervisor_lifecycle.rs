@@ -11,6 +11,13 @@ fn main() {
         .build()
         .expect("tokio runtime should initialize");
 
+    // Rogue client helper spawned with a distinct PID to verify peer_cred() rejection.
+    if args.len() == 2 && args[0] == "--rogue-client" {
+        let socket_path = std::path::PathBuf::from(&args[1]);
+        let exit_code = rt.block_on(run_rogue_client(socket_path));
+        std::process::exit(exit_code);
+    }
+
     // When spawned by `Supervisor`, the first two arguments are `--worker-ipc <socket_path>`
     // followed by the test scenario name.
     if args.len() >= 3 && args[0] == cordis_cli_cordis::WORKER_IPC_FLAG {
@@ -21,6 +28,33 @@ fn main() {
     }
 
     rt.block_on(run_all_integration_tests());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn run_rogue_client(socket_path: std::path::PathBuf) -> i32 {
+    use tokio::io::AsyncReadExt;
+    use tokio::net::UnixStream;
+
+    let mut stream = match UnixStream::connect(&socket_path).await {
+        Ok(stream) => stream,
+        Err(_) => return 10,
+    };
+
+    let mut buf = [0u8; 64];
+    match stream.read(&mut buf).await {
+        // Supervisor closed the connection immediately without sending ConfigBootstrap.
+        Ok(0) => 0,
+        // Connection reset by peer before any payload is also a clean rejection.
+        Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset => 0,
+        Ok(n) => {
+            eprintln!("rogue client unexpectedly received {n} bytes from supervisor");
+            11
+        }
+        Err(err) => {
+            eprintln!("rogue client unexpected read error: {err}");
+            12
+        }
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -43,6 +77,58 @@ async fn run_scripted_worker(socket_path: std::path::PathBuf, scenario: String) 
         std::env::var_os("CORDIS_SHARED").is_none(),
         "CORDIS_SHARED must not be set"
     );
+
+    if scenario == "verify_socket_isolation_and_peer_cred" {
+        assert!(
+            socket_path.to_string_lossy().len() < 104,
+            "socket path must fit within SUN_LEN (< 104 bytes)"
+        );
+        assert_eq!(
+            socket_path.file_name().and_then(|n| n.to_str()),
+            Some("ipc.sock"),
+            "socket filename should be ipc.sock inside private dir"
+        );
+        let socket_dir = socket_path
+            .parent()
+            .expect("socket path should have a private parent directory");
+        assert_ne!(
+            socket_dir,
+            std::env::temp_dir().as_path(),
+            "socket must be isolated in a per-run subdirectory, not directly in temp_dir"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = std::fs::metadata(socket_dir)
+                .expect("socket dir metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dir_mode, 0o700, "private socket dir must have mode 0o700");
+
+            let sock_mode = std::fs::metadata(&socket_path)
+                .expect("socket file metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(sock_mode, 0o600, "IPC socket file must have mode 0o600");
+        }
+
+        // Spawn a separate process (different PID) to attempt to hijack ConfigBootstrap
+        // before the real worker connects.
+        let rogue_status =
+            tokio::process::Command::new(std::env::current_exe().expect("current_exe"))
+                .arg("--rogue-client")
+                .arg(&socket_path)
+                .status()
+                .await
+                .expect("spawn rogue client");
+        assert!(
+            rogue_status.success(),
+            "rogue client must be rejected without receiving ConfigBootstrap (status: {rogue_status:?})"
+        );
+    }
 
     let stream = UnixStream::connect(&socket_path)
         .await
@@ -156,6 +242,26 @@ async fn run_scripted_worker(socket_path: std::path::PathBuf, scenario: String) 
             }
             _ => 2,
         },
+        "verify_socket_isolation_and_peer_cred" => {
+            let mut shared = bootstrap.shared.clone();
+            shared
+                .entries
+                .insert("verified_isolation".to_string(), vec![1]);
+            if let Some(dir) = socket_path.parent() {
+                shared.entries.insert(
+                    "socket_dir".to_string(),
+                    dir.to_string_lossy().as_bytes().to_vec(),
+                );
+            }
+            write_frame(
+                &mut writer,
+                &IpcMessage::Shared(shared),
+                DEFAULT_MAX_FRAME_SIZE,
+            )
+            .await
+            .unwrap();
+            0
+        }
         other => panic!("unknown test scenario: {other}"),
     }
 }
@@ -168,8 +274,9 @@ async fn run_all_integration_tests() {
     test_exponential_crash_backoff_up_to_max_restarts().await;
     test_stability_threshold_resets_crash_window().await;
     test_signal_forwarding_sends_exit_ipc_frame().await;
+    test_socket_isolation_and_rogue_peer_rejection().await;
     test_cordis_binary_version_and_supervised_worker().await;
-    println!("all 7 supervisor_lifecycle integration tests passed");
+    println!("all 8 supervisor_lifecycle integration tests passed");
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -342,6 +449,47 @@ async fn test_signal_forwarding_sends_exit_ipc_frame() {
     assert_eq!(
         outcome.shared.entries.get("received_signal"),
         Some(&b"SIGTERM".to_vec())
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn test_socket_isolation_and_rogue_peer_rejection() {
+    use std::path::PathBuf;
+
+    use cordis_cli_cordis::{DaemonConfig, Supervisor, WorkerConfig};
+
+    let config = WorkerConfig {
+        daemon: DaemonConfig {
+            enabled: true,
+            auto_restart: false,
+            ..DaemonConfig::default()
+        },
+        ..WorkerConfig::default()
+    };
+
+    let outcome = Supervisor::new(config, self_spec("verify_socket_isolation_and_peer_cred"))
+        .run()
+        .await
+        .expect("supervisor run");
+    assert_eq!(outcome.exit_code, 0);
+    assert_eq!(outcome.spawns, 1);
+    assert_eq!(
+        outcome.shared.entries.get("verified_isolation"),
+        Some(&vec![1u8])
+    );
+
+    let socket_dir = String::from_utf8(
+        outcome
+            .shared
+            .entries
+            .get("socket_dir")
+            .expect("worker should report socket_dir")
+            .clone(),
+    )
+    .expect("valid utf-8 socket_dir");
+    assert!(
+        !PathBuf::from(&socket_dir).exists(),
+        "private socket directory should be cleaned up on SocketGuard drop: {socket_dir}"
     );
 }
 
