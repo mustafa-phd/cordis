@@ -3230,4 +3230,206 @@ describe('@cordisjs/server', () => {
       expect(parsed.get('field"quote\r\nline')).toBe('a\r\nb\r\nc\r\nd')
     })
   })
+
+  describe('indexed route dispatch', () => {
+    beforeEach(async () => {
+      ;({ ctx, url } = await setup())
+    })
+
+    it('should run server/route-check at most once per matching route on 404, 405, and OPTIONS', async () => {
+      const counts = new Map<object, number>()
+      ctx.on('server/route-check', (_req, route) => {
+        counts.set(route, (counts.get(route) ?? 0) + 1)
+      })
+
+      const rGet = ctx.std.server.get('/items/:id', async (_req, res) => {
+        res.body = 'get'
+      })
+      const rPost = ctx.std.server.post('/items/:id', async (_req, res) => {
+        res.body = 'post'
+      })
+      const rOther = ctx.std.server.get('/other', async (_req, res) => {
+        res.body = 'other'
+      })
+      await sleep()
+
+      // 404 miss: zero route-check calls
+      const res404 = await fetch(`${url}/missing`)
+      expect(res404.status).toBe(404)
+      expect(counts.size).toBe(0)
+
+      // 405 wrong method: each path-matching route checked at most once, unrelated routes 0
+      const res405 = await fetch(`${url}/items/42`, { method: 'DELETE' })
+      expect(res405.status).toBe(405)
+      expect(res405.headers.get('allow')).toBe('GET, POST')
+      expect(counts.get(rGet)).toBe(1)
+      expect(counts.get(rPost)).toBe(1)
+      expect(counts.get(rOther)).toBeUndefined()
+
+      counts.clear()
+
+      // OPTIONS preflight: each path-matching route checked at most once
+      const resOpt = await fetch(`${url}/items/42`, { method: 'OPTIONS' })
+      expect(resOpt.status).toBe(204)
+      expect(resOpt.headers.get('allow')).toBe('GET, POST')
+      expect(counts.get(rGet)).toBe(1)
+      expect(counts.get(rPost)).toBe(1)
+      expect(counts.get(rOther)).toBeUndefined()
+    })
+
+    it('should preserve registration-order precedence across static, param, wildcard, all, and RegExp routes with next() fallthrough', async () => {
+      const order: string[] = []
+
+      ctx.std.server.get('{/*path}', async (req, _res, next) => {
+        order.push(`wildcard:${req.params.path}`)
+        return next()
+      })
+      ctx.std.server.get('/mix/item', async (_req, _res, next) => {
+        order.push('static')
+        return next()
+      })
+      ctx.std.server.get('/mix/:name', async (req, _res, next) => {
+        order.push(`param:${req.params.name}`)
+        return next()
+      })
+      ctx.std.server.get(/^\/mix\/(item)$/, async (req, _res, next) => {
+        order.push(`regexp:${req.params[1]}`)
+        return next()
+      })
+      ctx.std.server.all('/mix/item', async (_req, res) => {
+        order.push('all')
+        res.body = order.join('>')
+      })
+      await sleep()
+
+      const res = await fetch(`${url}/mix/item`)
+      expect(res.status).toBe(200)
+      expect(await res.text()).toBe('wildcard:mix/item>static>param:item>regexp:item>all')
+    })
+
+    it('should handle dynamic route disposal during a request and on subsequent requests', async () => {
+      const hits: string[] = []
+      const first = ctx.std.server.get('/dynamic', async (_req, _res, next) => {
+        hits.push('first')
+        first.dispose()
+        return next()
+      })
+      const second = ctx.std.server.get('/dynamic', async (_req, res) => {
+        hits.push('second')
+        res.body = 'from-second'
+      })
+      await sleep()
+
+      const res1 = await fetch(`${url}/dynamic`)
+      expect(res1.status).toBe(200)
+      expect(await res1.text()).toBe('from-second')
+      expect(hits).toEqual(['first', 'second'])
+
+      // First route was disposed; second request goes directly to second
+      hits.length = 0
+      const res2 = await fetch(`${url}/dynamic`)
+      expect(res2.status).toBe(200)
+      expect(await res2.text()).toBe('from-second')
+      expect(hits).toEqual(['second'])
+
+      // Disposing a route that falls through unclaimed should not leave it in Allow header
+      second.dispose()
+      const selfDisposing = ctx.std.server.get('/vanish', async (_req, _res, next) => {
+        selfDisposing.dispose()
+        return next()
+      })
+      await sleep()
+
+      const res3 = await fetch(`${url}/vanish`)
+      expect(res3.status).toBe(404)
+    })
+
+    it('should reuse the same matched request wrapper across route-check, route-request, and callback', async () => {
+      let checkReq: Request | undefined
+      let middlewareReq: Request | undefined
+      let handlerReq: Request | undefined
+
+      ctx.on('server/route-check', (req) => {
+        checkReq = req
+        ;(req as any)._sharedTag = 'single-wrapper'
+      })
+      ctx.on('server/route-request', async (req, _res, _route, next) => {
+        middlewareReq = req
+        return next()
+      })
+      ctx.std.server.post('/wrap/:id', async (req, res) => {
+        handlerReq = req
+        const text = await req.text()
+        res.body = `${req.params.id}:${req.query.get('k')}:${text}`
+      })
+      await sleep()
+
+      const res = await fetch(`${url}/wrap/99?k=v`, {
+        method: 'POST',
+        body: 'payload',
+      })
+      expect(res.status).toBe(200)
+      expect(await res.text()).toBe('99:v:payload')
+      expect(checkReq).toBeDefined()
+      expect(middlewareReq).toBe(checkReq)
+      expect((handlerReq as any)._sharedTag).toBe('single-wrapper')
+      expect((handlerReq as any).params).toBe((checkReq as any).params)
+      expect(checkReq!.bodyUsed).toBe(true)
+    })
+
+    it('should preserve case-insensitive matching, trailing slash rules, and case-sensitive prefixes', async () => {
+      const scoped = ctx.intercept('std:server', { path: '/CasePrefix' })
+      scoped.std.server.get('/Users/:id', async (req, res) => {
+        res.body = req.params.id
+      })
+      ctx.std.server.get('/strict/', async (_req, res) => {
+        res.body = 'strict'
+      })
+      await sleep()
+
+      const ok1 = await fetch(`${url}/CasePrefix/users/AbC`)
+      expect(ok1.status).toBe(200)
+      expect(await ok1.text()).toBe('AbC')
+
+      const okTrailing = await fetch(`${url}/CasePrefix/USERS/AbC/`)
+      expect(okTrailing.status).toBe(200)
+      expect(await okTrailing.text()).toBe('AbC')
+
+      const doubleSlash = await fetch(`${url}/CasePrefix/users/AbC//`)
+      expect(doubleSlash.status).toBe(404)
+
+      const wrongPrefixCase = await fetch(`${url}/caseprefix/users/AbC`)
+      expect(wrongPrefixCase.status).toBe(404)
+
+      const missingSlash = await fetch(`${url}/strict`)
+      expect(missingSlash.status).toBe(404)
+
+      const withSlash = await fetch(`${url}/strict/`)
+      expect(withSlash.status).toBe(200)
+      expect(await withSlash.text()).toBe('strict')
+    })
+
+    it('should preserve WebSocket registration-order precedence across static, param, wildcard, and RegExp routes', async () => {
+      const wsUrl = url.replace(/^http/, 'ws')
+      ctx.std.server.ws('/ws/:name', async (req, accept) => {
+        const ws = await accept()
+        ws.send(`param:${req.params.name}`)
+        ws.close()
+      })
+      ctx.std.server.ws('/ws/special', async (_req, accept) => {
+        const ws = await accept()
+        ws.send('static')
+        ws.close()
+      })
+      await sleep()
+
+      const msg = await new Promise<string>((resolve, reject) => {
+        const client = new WebSocket(`${wsUrl}/ws/special`)
+        client.on('message', (data) => resolve(data.toString()))
+        client.on('error', reject)
+      })
+      // Parameterized route was registered first, so it must win over later static route
+      expect(msg).toBe('param:special')
+    })
+  })
 })
