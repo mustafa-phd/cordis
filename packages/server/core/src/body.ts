@@ -1,12 +1,54 @@
 import { Service, ValidationError } from 'cordis'
 import { defineProperty } from 'cosmokit'
+import { Readable } from 'node:stream'
 import type { StandardSchemaV1 } from '@standard-schema/spec'
 import { negotiateAccept } from './accept.ts'
 import { HttpError } from './error.ts'
 
-const escapeFormData = (value: string) =>
-  value.replace(/\n/g, '%0A').replace(/\r/g, '%0D').replace(/"/g, '%22')
-const normalizeLinefeeds = (value: string) => value.replace(/\r?\n|\r/g, '\r\n')
+const EMPTY_UINT8ARRAY = new Uint8Array(0)
+const utf8Decoder = new TextDecoder()
+const utf8Encoder = new TextEncoder()
+
+function escapeFormData(value: string): string {
+  let out = ''
+  let start = 0
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i)
+    if (code === 10) {
+      out += value.slice(start, i) + '%0A'
+      start = i + 1
+    } else if (code === 13) {
+      out += value.slice(start, i) + '%0D'
+      start = i + 1
+    } else if (code === 34) {
+      out += value.slice(start, i) + '%22'
+      start = i + 1
+    }
+  }
+  if (start === 0) return value
+  return out + value.slice(start)
+}
+
+function normalizeLinefeeds(value: string): string {
+  let out = ''
+  let start = 0
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i)
+    if (code === 13) {
+      if (i + 1 < value.length && value.charCodeAt(i + 1) === 10) {
+        i++
+        continue
+      }
+      out += value.slice(start, i) + '\r\n'
+      start = i + 1
+    } else if (code === 10) {
+      out += value.slice(start, i) + '\r\n'
+      start = i + 1
+    }
+  }
+  if (start === 0) return value
+  return out + value.slice(start)
+}
 
 function isBodyLimitEnabled(limit: number | undefined): limit is number {
   return typeof limit === 'number' && limit > 0 && Number.isFinite(limit)
@@ -23,16 +65,141 @@ function exceedsContentLength(headers: Headers, limit: number): boolean {
   return Number.isFinite(contentLength) && contentLength > limit
 }
 
+function toArrayBufferUint8Array(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
+  if (bytes.buffer instanceof ArrayBuffer) {
+    return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  }
+  const copy = new Uint8Array(bytes.byteLength)
+  copy.set(bytes)
+  return copy
+}
+
+function readNodeReadable(readable: Readable, limit: number): Promise<Uint8Array> {
+  if (readable.readableEnded) {
+    return Promise.resolve(EMPTY_UINT8ARRAY)
+  }
+  return new Promise<Uint8Array>((resolve, reject) => {
+    const chunks: Uint8Array[] = []
+    let total = 0
+    let settled = false
+
+    const cleanup = () => {
+      readable.removeListener('data', onData)
+      readable.removeListener('end', onEnd)
+      readable.removeListener('error', onError)
+      readable.removeListener('close', onClose)
+    }
+
+    const finish = () => {
+      if (chunks.length === 0) {
+        resolve(EMPTY_UINT8ARRAY)
+      } else if (chunks.length === 1) {
+        resolve(chunks[0])
+      } else {
+        resolve(Buffer.concat(chunks, total))
+      }
+    }
+
+    const onData = (chunk: Buffer | Uint8Array | string) => {
+      const buf =
+        typeof chunk === 'string'
+          ? Buffer.from(chunk)
+          : chunk instanceof Uint8Array
+            ? chunk
+            : Buffer.from(chunk)
+      total += buf.byteLength
+      if (limit > 0 && total > limit) {
+        settled = true
+        cleanup()
+        readable.pause()
+        reject(createPayloadTooLargeError())
+        return
+      }
+      chunks.push(buf)
+    }
+
+    const onEnd = () => {
+      if (settled) return
+      settled = true
+      cleanup()
+      finish()
+    }
+
+    const onError = (err: Error) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      reject(err)
+    }
+
+    const onClose = () => {
+      if (settled) return
+      settled = true
+      cleanup()
+      if (readable.readableEnded) {
+        finish()
+      } else {
+        reject(new Error('Request stream closed prematurely'))
+      }
+    }
+
+    readable.on('data', onData)
+    readable.on('end', onEnd)
+    readable.on('error', onError)
+    readable.on('close', onClose)
+  })
+}
+
+async function readWebStream(
+  stream: ReadableStream<Uint8Array>,
+  limit: number,
+): Promise<Uint8Array> {
+  const reader = stream.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      total += value.byteLength
+      if (limit > 0 && total > limit) {
+        const err = createPayloadTooLargeError()
+        await reader.cancel(err).catch(() => {})
+        throw err
+      }
+      chunks.push(value)
+    }
+  } finally {
+    reader.releaseLock()
+  }
+  if (chunks.length === 0) return EMPTY_UINT8ARRAY
+  if (chunks.length === 1) return chunks[0]
+  const out = new Uint8Array(total)
+  let offset = 0
+  for (let i = 0; i < chunks.length; i++) {
+    out.set(chunks[i], offset)
+    offset += chunks[i].byteLength
+  }
+  return out
+}
+
 function createLimitedBodyStream(
   stream: ReadableStream<Uint8Array>,
   headers: Headers,
   limit: number,
+  onDisturbed: () => void,
 ): ReadableStream<Uint8Array> {
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined
   let checkedContentLength = false
   let total = 0
 
-  const getReader = () => (reader ??= stream.getReader())
+  const getReader = () => {
+    if (!reader) {
+      onDisturbed()
+      reader = stream.getReader()
+    }
+    return reader
+  }
 
   return new ReadableStream<Uint8Array>({
     async pull(controller) {
@@ -137,28 +304,42 @@ export class Request {
   readonly method: string
   /** Request pathname without the query string. */
   readonly path: string
-  /** Parsed query parameters from the request URL. */
-  readonly query: URLSearchParams
   /** Request headers normalized into a Fetch `Headers` instance. */
   readonly headers: Headers
 
-  private _bodyImpl: globalThis.Response
+  private _self: Request
+  private _query?: URLSearchParams
+  private _bodyInit: BodyInit | null
+  private _rawBody?: Readable
+  private _webStream?: ReadableStream<Uint8Array>
+  private _bodyImpl?: globalThis.Response
+  private _bodyUsed = false
   private _bodyLimit?: number
   private _limitedBody?: ReadableStream<Uint8Array>
   private _limitedBodyLimit?: number
 
   constructor(init: ServerRequestInit) {
     defineProperty(this, Service.tracker, { associate: 'std:server:request' })
+    this._self = this
     this.id = init.id || crypto.randomUUID()
     this.url = init.url
     this.method = init.method
-    this.path = this.url.split('?')[0]
-    this.query = new URLSearchParams(this.url.slice(this.path.length))
+    const qIndex = this.url.indexOf('?')
+    this.path = qIndex === -1 ? this.url : this.url.slice(0, qIndex)
     this.headers = init.headers instanceof Headers ? init.headers : new Headers(init.headers)
     this._bodyLimit = init.bodyLimit
-    this._bodyImpl = new globalThis.Response(init.body ?? null, {
-      headers: this.headers,
-    })
+    this._bodyInit = init.body ?? null
+  }
+
+  /** Parsed query parameters from the request URL. */
+  get query(): URLSearchParams {
+    const self = this._self
+    if (self._query === undefined) {
+      const qIndex = self.url.indexOf('?')
+      self._query =
+        qIndex === -1 ? new URLSearchParams() : new URLSearchParams(self.url.slice(qIndex))
+    }
+    return self._query
   }
 
   /** @internal */
@@ -172,16 +353,32 @@ export class Request {
   }
 
   /** @internal */
+  _setRawBody(stream: Readable) {
+    this._self._rawBody = stream
+  }
+
+  private async _cancelBody(err: unknown) {
+    const self = this._self
+    if (this._limitedBody) {
+      await this._limitedBody.cancel(err).catch(() => {})
+    } else if (self._webStream) {
+      await self._webStream.cancel(err).catch(() => {})
+    } else if (self._rawBody) {
+      self._rawBody.pause()
+    } else if (self._bodyInit instanceof ReadableStream) {
+      await self._bodyInit.cancel(err).catch(() => {})
+    } else if (self._bodyImpl) {
+      await self._bodyImpl.body?.cancel(err).catch(() => {})
+    }
+  }
+
+  /** @internal */
   async _checkContentLength() {
     const limit = this._bodyLimit
     if (!isBodyLimitEnabled(limit)) return
     if (exceedsContentLength(this.headers, limit)) {
       const err = createPayloadTooLargeError()
-      if (this._limitedBody) {
-        await this._limitedBody.cancel(err).catch(() => {})
-      } else {
-        await this._bodyImpl.body?.cancel(err).catch(() => {})
-      }
+      await this._cancelBody(err)
       throw err
     }
   }
@@ -203,9 +400,29 @@ export class Request {
     return negotiateAccept(this.headers, types)
   }
 
+  private _getRawStream(): ReadableStream<Uint8Array> | null {
+    const self = this._self
+    if (self._webStream) {
+      return self._webStream
+    }
+    if (self._rawBody) {
+      self._webStream = Readable.toWeb(self._rawBody) as ReadableStream<Uint8Array>
+      return self._webStream
+    }
+    const init = self._bodyInit
+    if (init === null) {
+      return null
+    }
+    if (init instanceof ReadableStream) {
+      return init as ReadableStream<Uint8Array>
+    }
+    self._bodyImpl ??= new globalThis.Response(init, { headers: this.headers })
+    return self._bodyImpl.body
+  }
+
   /** Readable byte stream of the request body. */
   get body() {
-    const stream = this._bodyImpl.body
+    const stream = this._getRawStream()
     if (!stream) return null
     const limit = this._bodyLimit
     if (!isBodyLimitEnabled(limit)) {
@@ -214,7 +431,10 @@ export class Request {
     if (this._limitedBody && this._limitedBodyLimit === limit) {
       return this._limitedBody
     }
-    const limited = createLimitedBodyStream(stream, this.headers, limit)
+    const self = this._self
+    const limited = createLimitedBodyStream(stream, this.headers, limit, () => {
+      self._bodyUsed = true
+    })
     this._limitedBody = limited
     this._limitedBodyLimit = limit
     return limited
@@ -222,27 +442,137 @@ export class Request {
 
   /** Whether the request body stream has already been consumed. */
   get bodyUsed() {
-    return this._bodyImpl.bodyUsed
+    const self = this._self
+    if (self._bodyUsed) return true
+    if (self._bodyImpl?.bodyUsed) return true
+    if (self._webStream?.locked) return true
+    if (self._rawBody && (self._rawBody.readableEnded || self._rawBody.destroyed)) return true
+    if (self._bodyInit instanceof ReadableStream && self._bodyInit.locked) return true
+    return false
   }
 
-  private async _resolveBodyImpl(): Promise<globalThis.Response> {
-    const limit = this._bodyLimit
-    if (!isBodyLimitEnabled(limit)) {
-      return this._bodyImpl
+  private async _readBytes(): Promise<Uint8Array> {
+    const self = this._self
+    if (self._bodyUsed || self._bodyImpl?.bodyUsed) {
+      throw new TypeError('Body has already been read')
     }
-    await this._checkContentLength()
-    const limited = this.body
-    if (!limited) return this._bodyImpl
-    return new globalThis.Response(limited, { headers: this.headers })
+    const limit = isBodyLimitEnabled(this._bodyLimit) ? this._bodyLimit : 0
+    if (limit > 0 && exceedsContentLength(this.headers, limit)) {
+      const err = createPayloadTooLargeError()
+      await this._cancelBody(err)
+      throw err
+    }
+    self._bodyUsed = true
+    if (self._webStream) {
+      return readWebStream(self._webStream, limit)
+    }
+    if (self._rawBody) {
+      return readNodeReadable(self._rawBody, limit)
+    }
+    const init = self._bodyInit
+    if (init === null) {
+      return EMPTY_UINT8ARRAY
+    }
+    if (init instanceof ReadableStream) {
+      return readWebStream(init as ReadableStream<Uint8Array>, limit)
+    }
+    if (typeof init === 'string') {
+      const bytes = utf8Encoder.encode(init)
+      if (limit > 0 && bytes.byteLength > limit) {
+        throw createPayloadTooLargeError()
+      }
+      return bytes
+    }
+    if (init instanceof Uint8Array) {
+      if (limit > 0 && init.byteLength > limit) {
+        throw createPayloadTooLargeError()
+      }
+      return init
+    }
+    if (init instanceof ArrayBuffer) {
+      if (limit > 0 && init.byteLength > limit) {
+        throw createPayloadTooLargeError()
+      }
+      return new Uint8Array(init)
+    }
+    if (ArrayBuffer.isView(init)) {
+      if (limit > 0 && init.byteLength > limit) {
+        throw createPayloadTooLargeError()
+      }
+      return new Uint8Array(init.buffer, init.byteOffset, init.byteLength)
+    }
+    if (init instanceof URLSearchParams) {
+      const bytes = utf8Encoder.encode(init.toString())
+      if (limit > 0 && bytes.byteLength > limit) {
+        throw createPayloadTooLargeError()
+      }
+      return bytes
+    }
+    if (init instanceof Blob) {
+      if (limit > 0 && init.size > limit) {
+        throw createPayloadTooLargeError()
+      }
+      return new Uint8Array(await init.arrayBuffer())
+    }
+    const impl = (self._bodyImpl ??= new globalThis.Response(init, { headers: this.headers }))
+    if (!impl.body) return EMPTY_UINT8ARRAY
+    return readWebStream(impl.body, limit)
   }
 
-  static {
-    for (const method of ['arrayBuffer', 'blob', 'bytes', 'formData', 'text'] as const) {
-      this.prototype[method] = async function (this: Request) {
-        const impl = await this._resolveBodyImpl()
-        return impl[method]()
-      } as any
+  async bytes(): Promise<Uint8Array> {
+    const raw = await this._readBytes()
+    return Buffer.isBuffer(raw) ? new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength) : raw
+  }
+
+  async arrayBuffer(): Promise<ArrayBuffer> {
+    const raw = await this._readBytes()
+    if (
+      raw.byteOffset === 0 &&
+      raw.byteLength === raw.buffer.byteLength &&
+      raw.buffer instanceof ArrayBuffer
+    ) {
+      return raw.buffer
     }
+    return raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength) as ArrayBuffer
+  }
+
+  async text(): Promise<string> {
+    const self = this._self
+    if (
+      !self._webStream &&
+      !self._rawBody &&
+      typeof self._bodyInit === 'string' &&
+      !self._bodyUsed &&
+      !self._bodyImpl?.bodyUsed
+    ) {
+      const limit = isBodyLimitEnabled(this._bodyLimit) ? this._bodyLimit : 0
+      if (limit > 0) {
+        if (
+          exceedsContentLength(this.headers, limit) ||
+          Buffer.byteLength(self._bodyInit, 'utf8') > limit
+        ) {
+          throw createPayloadTooLargeError()
+        }
+      }
+      self._bodyUsed = true
+      return self._bodyInit.charCodeAt(0) === 0xfeff ? self._bodyInit.slice(1) : self._bodyInit
+    }
+    const raw = await this._readBytes()
+    return utf8Decoder.decode(raw)
+  }
+
+  async blob(): Promise<Blob> {
+    const raw = await this._readBytes()
+    return new Blob([toArrayBufferUint8Array(raw)], {
+      type: this.headers.get('content-type') || '',
+    })
+  }
+
+  async formData(): Promise<FormData> {
+    const raw = await this._readBytes()
+    return new globalThis.Response(toArrayBufferUint8Array(raw), {
+      headers: this.headers,
+    }).formData()
   }
 
   async json(schema?: StandardSchemaV1): Promise<any> {
@@ -354,9 +684,14 @@ export class Response {
   }
 
   private _write(input: BodyInit | null) {
-    const tmp = new globalThis.Response(input)
-    for (const [k, v] of tmp.headers) {
-      if (!this.headers.has(k)) this.headers.set(k, v)
+    if (!this.headers.has('content-type')) {
+      if (typeof input === 'string') {
+        this.headers.set('content-type', 'text/plain;charset=UTF-8')
+      } else if (input instanceof Blob) {
+        if (input.type) this.headers.set('content-type', input.type)
+      } else if (input instanceof URLSearchParams) {
+        this.headers.set('content-type', 'application/x-www-form-urlencoded;charset=UTF-8')
+      }
     }
     this._bodyInit = input
     this._claimed = true
