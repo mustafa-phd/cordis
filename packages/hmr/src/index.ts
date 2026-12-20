@@ -2,20 +2,11 @@ import { Component, Context, Fiber, Service } from 'cordis'
 import type {} from '@cordisjs/logger'
 import type {} from '@cordisjs/fs'
 import { AsyncLocalStorage } from 'node:async_hooks'
+import { realpathSync } from 'node:fs'
 import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path'
-import { handleError, reportWarn } from './error.ts'
+import { handleError } from './error.ts'
 import {
-  activate,
-  canonical,
-  invalidateResolution,
-  isBuiltin,
-  locatePackage,
-  ModuleCaches,
-  ModuleLoader,
-  Resolution,
-  resolveRequest,
-  restoreResolutions,
-  toPath,
+  activate, invalidateResolution, locatePackage, ModuleCaches, ModuleLoader, Resolution, resolveRequest, restoreResolutions,
 } from './runtime/index.ts'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import z from 'schemastery'
@@ -28,42 +19,20 @@ declare module 'cordis' {
      */
     'std:hmr': Hmr
   }
-
-  interface Events {
-    /**
-     * Dispatched when HMR encounters skipped changes that require a process restart.
-     * Returning `true` indicates that a host or daemon supervisor accepted the restart request.
-     * @experimental
-     * @dispatch bail
-     */
-    'hmr/restart'(skipped: Hmr.Skip[]): boolean | void
-    /**
-     * Dispatched when compiled `.wasm` plugin artifacts change so the Rust WASM host
-     * (`cordis-wasm-host`) can hot-reload them in place via `ComponentRegistry::replace`
-     * without restarting the process.
-     * Returning `true` indicates that the WASM host accepted the reload request.
-     * @experimental
-     * @dispatch bail
-     */
-    'hmr/wasm-reload'(urls: string[]): boolean | void
-  }
 }
 
 // A specifier that is a URL, e.g. `file:` or `data:`.
 const scheme = /^[a-z][a-z\d+.-]*:/i
 
-// Maximum number of stale components imported concurrently in stage 1.
-const importConcurrency = 8
-
-// Native addons (.node, .so, .dylib, .dll) are forbidden; plugins must run inside WASM sandboxes.
-const nativeAddonExt = /\.(?:node|so|dylib|dll)$/i
-function isNativeAddon(url: string) {
-  return url.startsWith('file:') && nativeAddonExt.test(url)
+// a builtin has no file and no dependencies to follow
+function isBuiltin(url: string) {
+  return url.startsWith('node:')
 }
 
-// A WebAssembly component/plugin artifact reloaded in place by the Rust WASM host.
-function isWasmModule(url: string) {
-  return url.startsWith('file:') && url.endsWith('.wasm')
+// A native addon cannot be loaded again in the same process: requiring its
+// file once more returns the library that is already loaded.
+function isNativeAddon(url: string) {
+  return url.startsWith('file:') && url.endsWith('.node')
 }
 
 /**
@@ -80,7 +49,7 @@ async function closure(
   const traverse = async (url: string) => {
     if (result.has(url) || isBuiltin(url) || stop(url)) return
     result.add(url)
-    await Promise.all([...(await edges(url))].map(traverse))
+    await Promise.all([...await edges(url)].map(traverse))
   }
   await Promise.all([...roots].map(traverse))
   return result
@@ -150,6 +119,8 @@ interface ImportAttempt {
   error?: unknown
   /** why the component cannot be replaced in place, if it cannot */
   skip?: Hmr.SkipReason
+  /** the modules that were not cached before this import, other than evicted modules */
+  loaded: string[]
 }
 
 /** A set of stale components that commit, abort or are skipped together. */
@@ -167,6 +138,18 @@ function unwrapExports(exports: any) {
   // https://esbuild.github.io/content-types/#default-interop
   if (!exports.__esModule) return exports
   return exports.default ?? exports
+}
+
+function toPath(url: string) {
+  if (url.startsWith('file:')) return fileURLToPath(url)
+}
+
+function canonical(path: string) {
+  try {
+    return realpathSync(path)
+  } catch {
+    return path
+  }
 }
 
 /** Service that watches module files and reconciles changed Cordis components in place through transactional module-cache updates. */
@@ -203,54 +186,31 @@ class Hmr extends Service {
     super(ctx, 'std:hmr')
     const loader = ModuleLoader.fromInternal()
     if (!loader) {
-      throw new Error(
-        'loader internals are unavailable; run under `cordis run` (default supervised mode) or pass `--expose-internals` to Node.js',
-      )
+      throw new Error('loader internals are unavailable, pass --expose-internals or install node-addon-require-builtin')
     }
-    const baseUrl = ctx.std.fs.baseUrl
-    if (!baseUrl || baseUrl.protocol !== 'file:') {
-      throw new TypeError(
-        `HMR requires a local file: filesystem baseUrl${baseUrl ? `, received ${baseUrl.href}` : ''}`,
-      )
-    }
-
     this._loader = loader
     this._modules = new ModuleCaches(loader)
     ctx.effect(() => activate())
 
-    this.baseDir = fileURLToPath(baseUrl)
+    // Node.js has a working directory, so `baseUrl` is set
+    this.baseDir = fileURLToPath(ctx.std.fs.baseUrl!)
 
     this._watch(ctx)
   }
 
-  private _restartReasons(): Set<Hmr.SkipReason> {
-    const policy = this.config.restartOnSkip ?? this.config.watch?.restartOnSkip ?? true
-    if (!policy) return new Set()
-    if (policy === true) {
-      return new Set([
-        Hmr.SkipReason.HostModule,
-        Hmr.SkipReason.AmbiguousImport,
-        Hmr.SkipReason.AmbiguousExport,
-      ])
-    }
-    return new Set(policy)
-  }
-
   /**
    * Reconcile the changes collected over each debounce window. Skipped
-   * changes are reported, and when `restartOnSkip` matches, a restart is
-   * requested via the `hmr/restart` event. The files that concern an aborted
-   * unit are retried with the next batch.
+   * changes are reported, since restarting is up to the host. The files that
+   * concern an aborted unit are retried with the next batch.
    */
   private _watch(ctx: Context) {
-    const { enabled, files, debounce, wasmFiles = [] } = this.config.watch
-    if (!enabled || (!files.length && !wasmFiles.length)) return
+    const { enabled, files, debounce } = this.config.watch
+    if (!enabled || !files.length) return
+    this.ctx.get('std:logger')?.info('watching %o in %s', files, this.baseDir)
 
     const stashed = new Set<string>()
-    const wasmStashed = new Set<string>()
     const retained = new Set<string>()
     let timer: NodeJS.Timeout | undefined
-    let restarting = false
     ctx.effect(() => () => clearTimeout(timer))
 
     // Batches are flushed one after another, including the handling of their
@@ -258,124 +218,53 @@ class Hmr extends Service {
     let flushing = Promise.resolve()
 
     const flush = async () => {
-      if (restarting || !stashed.size) return
-      const batch = new Set([...retained, ...stashed])
-      const wasmPaths = new Set(wasmStashed)
+      if (!stashed.size) return
+      const files = new Set([...retained, ...stashed])
       retained.clear()
       stashed.clear()
-      wasmStashed.clear()
       try {
-        const result = await this.reconcile(() => batch)
-        const skipped = [...result.skipped]
-        if (wasmPaths.size) {
-          const wasmUrls = [...wasmPaths].map((path) => pathToFileURL(path).href)
-          const handled = this.ctx.bail('hmr/wasm-reload', wasmUrls)
-          if (handled) {
-            this.ctx
-              .get('std:logger')
-              ?.info(
-                'delegated .wasm hot reload to Rust host:\n%s',
-                wasmUrls.map((url) => `- ${this._relative(url)}`).join('\n'),
-              )
-          } else {
-            this.ctx
-              .get('std:logger')
-              ?.warn(
-                'detected .wasm changes with no Rust WASM host listener attached to `hmr/wasm-reload`:\n%s',
-                wasmUrls.map((url) => `- ${this._relative(url)}`).join('\n'),
-              )
-          }
-        }
-        if (skipped.length) {
-          const restartReasons = this._restartReasons()
-          const restartable = skipped.filter(({ reason }) => restartReasons.has(reason))
-          const formatSkipped = (items: Hmr.Skip[]) =>
-            items.flatMap(({ urls, reason }) => {
-              return urls.map((url) => `- ${this._relative(url)} (${reason})`)
-            })
-          if (restartable.length) {
-            const handled = this.ctx.bail('hmr/restart', restartable)
-            if (handled) {
-              restarting = true
-              clearTimeout(timer)
-              this.ctx
-                .get('std:logger')
-                ?.info(
-                  [
-                    'restarting process due to skipped changes:',
-                    ...formatSkipped(restartable),
-                  ].join('\n'),
-                )
-              return
-            }
-            reportWarn(
-              this.ctx,
-              [
-                'skipped changes require a manual restart because no supervisor is active (run with `cordis run` without `--in-process` or enable daemon mode for automatic restarts):',
-                ...formatSkipped(skipped),
-              ].join('\n'),
-            )
-          } else {
-            reportWarn(
-              this.ctx,
-              [
-                'skipped changes require a manual restart (set `watch.restartOnSkip: true` under a supervisor to restart automatically):',
-                ...formatSkipped(skipped),
-              ].join('\n'),
-            )
-          }
+        const result = await this.reconcile(() => files)
+        if (result.skipped.length) {
+          this.ctx.get('std:logger')?.warn([
+            'skipped changes, which apply after a restart:',
+            ...result.skipped.flatMap(({ urls, reason }) => urls.map(url => `- ${this._relative(url)} (${reason})`)),
+          ].join('\n'))
         }
         // An aborted unit has been logged by the transaction itself. The next
         // batch may only repair a module that the unit newly imports, so the
         // files that changed the unit are retained.
-        const paths = result.aborted.flatMap(({ urls }) => urls.flatMap((url) => toPath(url) ?? []))
-        for (const file of batch) {
-          if (paths.some((path) => covers(file, path))) retained.add(file)
+        const paths = result.aborted.flatMap(({ urls }) => urls.flatMap(url => toPath(url) ?? []))
+        for (const file of files) {
+          if (paths.some(path => covers(file, path))) retained.add(file)
         }
       } catch (error) {
-        reportWarn(this.ctx, error)
-        for (const path of batch) retained.add(path)
+        this.ctx.get('std:logger')?.warn(error)
+        for (const path of files) retained.add(path)
       }
     }
 
-    const enqueue = (url: URL, isWasmWatch = false) => {
-      if (restarting) return
+    ctx.std.fs.watch(pathToFileURL(this.baseDir), { filter: files }).on('change', (url) => {
       const filename = fileURLToPath(url)
       this.ctx.get('std:logger')?.debug('change detected at %C', relative(this.baseDir, filename))
       // module URLs are real paths, while the watcher reports the spelling it was given
-      const path = canonical(filename)
-      stashed.add(path)
-      if (isWasmWatch && path.endsWith('.wasm')) {
-        wasmStashed.add(path)
-      }
+      stashed.add(canonical(filename))
       clearTimeout(timer)
-      timer = setTimeout(() => (flushing = flushing.then(flush)), debounce)
-    }
-
-    if (files.length) {
-      this.ctx.get('std:logger')?.info('watching %o in %s', files, this.baseDir)
-      ctx.std.fs
-        .watch(pathToFileURL(this.baseDir), { filter: files })
-        .on('change', (url) => enqueue(url))
-    }
-
-    if (wasmFiles.length) {
-      this.ctx.get('std:logger')?.info('watching wasm outputs %o in %s', wasmFiles, this.baseDir)
-      ctx.std.fs
-        .watch(pathToFileURL(this.baseDir), { filter: wasmFiles })
-        .on('change', (url) => enqueue(url, true))
-    }
+      timer = setTimeout(() => flushing = flushing.then(flush), debounce)
+    })
   }
 
-  async [Service.init]() {
+  async* [Service.init]() {
     // Collect host modules: framework modules reachable from the main entry.
     // process.argv[1] is undefined in REPL, node -e, and some packed binaries.
     // It may be a link, such as a bin shim, while module URLs are real paths.
     if (process.argv[1]) {
-      const main = canonical(resolve(process.argv[1]))
+      let main = resolve(process.argv[1])
+      try {
+        main = realpathSync(main)
+      } catch {}
       const mainUrl = pathToFileURL(main).href
       if (this._modules.has(mainUrl)) {
-        this.hostModules = await closure([mainUrl], (url) => this._modules.edges(url))
+        this.hostModules = await closure([mainUrl], url => this._modules.edges(url))
       }
     }
   }
@@ -410,21 +299,15 @@ class Hmr extends Service {
     if (current && current === this._current) {
       return Promise.reject(new Error('cannot start a transaction inside another transaction'))
     }
-    const task = (async () => {
-      await this._queue
+    const task = this._queue.then(() => {
       const id = Symbol('transaction')
       this._current = id
-      try {
-        return await this._storage.run(id, () => this._reconcile(callback))
-      } finally {
+      return this._storage.run(id, () => this._reconcile(callback)).finally(() => {
         this._current = undefined
-      }
-    })()
+      })
+    })
     // only the order matters, so the result is not kept alive
-    this._queue = task.then(
-      () => {},
-      () => {},
-    )
+    this._queue = task.then(() => {}, () => {})
     return task
   }
 
@@ -446,16 +329,16 @@ class Hmr extends Service {
    */
   private async _analyze(changed: Set<string>) {
     const caches = this._modules
-    const urls = [...caches.urls()].filter((url) => !isBuiltin(url))
+    const urls = [...caches.urls()].filter(url => !isBuiltin(url))
     const edges = new Map<string, Set<string>>()
-    await Promise.all(urls.map(async (url) => edges.set(url, await caches.edges(url))))
+    await Promise.all(urls.map(async url => edges.set(url, await caches.edges(url))))
 
     const importers = new Map<string, string[]>()
     for (const [url, children] of edges) {
       if (this.hostModules.has(url)) continue
       for (const child of children) {
         let list = importers.get(child)
-        if (!list) importers.set(child, (list = []))
+        if (!list) importers.set(child, list = [])
         list.push(url)
       }
     }
@@ -466,7 +349,7 @@ class Hmr extends Service {
       const url = queue.pop()!
       if (accepted.has(url)) continue
       accepted.add(url)
-      queue.push(...(importers.get(url) ?? []))
+      queue.push(...importers.get(url) ?? [])
     }
 
     const declined = new Set(this.hostModules)
@@ -491,13 +374,9 @@ class Hmr extends Service {
     edges: (url: string) => Promise<Iterable<string>>,
     retained: Set<string>,
   ) {
-    const reaches = await Promise.all(
-      attempts.map((attempt) => {
-        return closure([...attempt.stale.urls, ...attempt.imported], edges, (url) =>
-          retained.has(url),
-        )
-      }),
-    )
+    const reaches = await Promise.all(attempts.map(attempt => {
+      return closure([...attempt.stale.urls, ...attempt.imported], edges, url => retained.has(url))
+    }))
     const parents = attempts.map((_, index) => index)
     const find = (index: number) => {
       while (parents[index] !== index) index = parents[index] = parents[parents[index]]
@@ -519,7 +398,7 @@ class Hmr extends Service {
     attempts.forEach((attempt, index) => {
       const root = find(index)
       let unit = units.get(root)
-      if (!unit) units.set(root, (unit = { attempts: [], modules: new Set() }))
+      if (!unit) units.set(root, unit = { attempts: [], modules: new Set() })
       unit.attempts.push(attempt)
       for (const url of [...attempt.stale.modules, ...reaches[index]]) {
         if (evicted.has(url)) unit.modules.add(url)
@@ -537,10 +416,7 @@ class Hmr extends Service {
     const candidates = new Map<string, Component>()
     for (const url of this._modules.urls()) {
       if (declined.has(url) || isBuiltin(url)) continue
-      for (const exports of [
-        () => this._modules.namespace(url),
-        () => this._modules.exports(url),
-      ]) {
+      for (const exports of [() => this._modules.namespace(url), () => this._modules.exports(url)]) {
         let component: Component | undefined
         try {
           // reading a binding that has not been initialized throws
@@ -567,17 +443,16 @@ class Hmr extends Service {
    *   request;
    * - otherwise, the component is skipped as `AmbiguousImport`.
    */
-  private _locate(url: string, removedByUrl: Map<string, Resolution[]>) {
-    const sources = removedByUrl.get(url)
-    if (!sources?.length) return { url }
-    const targets = new Set<string>()
-    for (const source of sources) {
-      targets.add(resolveRequest(this._loader, source))
-    }
+  private _locate(url: string, removed: Resolution[], evicted: Set<string>) {
+    const sources = removed.filter((resolution) => {
+      return resolution.url === url && !evicted.has(resolution.parentURL) && isRequest(resolution)
+    })
+    if (!sources.length) return { url }
+    const targets = new Set(sources.map(source => resolveRequest(this._loader, source)))
     if (targets.size > 1) {
       throw new SkipError(Hmr.SkipReason.AmbiguousImport)
     }
-    return { url: targets.values().next().value!, source: sources[0] }
+    return { url: [...targets][0], source: sources[0] }
   }
 
   /**
@@ -609,7 +484,7 @@ class Hmr extends Service {
       if (target !== url) moved.add(links ? parentURL : url)
     }
 
-    const locations = [...roots].flatMap((root) => locatePackage(root) ?? [])
+    const locations = [...roots].flatMap(root => locatePackage(root) ?? [])
     if (!locations.length) return moved
     for (const url of this._modules.urls()) {
       const path = toPath(url)
@@ -653,18 +528,12 @@ class Hmr extends Service {
       }
     }
     for (const root of roots) {
-      if (!used.has(root)) {
-        this.ctx
-          .get('std:logger')
-          ?.debug('skip %C (no loaded module)', relative(this.baseDir, root))
-      }
+      if (!used.has(root)) this.ctx.get('std:logger')?.debug('skip %C (no loaded module)', relative(this.baseDir, root))
     }
     return matched
   }
 
-  private async _reconcile(
-    callback: () => Iterable<string> | Promise<Iterable<string>>,
-  ): Promise<Hmr.Result> {
+  private async _reconcile(callback: () => Iterable<string> | Promise<Iterable<string>>): Promise<Hmr.Result> {
     const result: Hmr.Result = { settled: [], aborted: [], skipped: [] }
     const roots = new Set<string>()
     for (const root of await callback()) {
@@ -684,25 +553,14 @@ class Hmr extends Service {
 
     const matched = this._match(roots)
     const changed = new Set<string>()
-    const wasmUrls: string[] = []
-    for (const url of new Set([...matched, ...(await this._moved(roots, matched, removed))])) {
+    for (const url of new Set([...matched, ...await this._moved(roots, matched, removed)])) {
       if (this.hostModules.has(url)) {
         result.skipped.push({ urls: [url], reason: Hmr.SkipReason.HostModule })
       } else if (isNativeAddon(url)) {
-        result.aborted.push({
-          urls: [url],
-          error: new Error(
-            `native addon plugin loading is forbidden (use sandboxed .wasm plugins): ${url}`,
-          ),
-        })
-      } else if (isWasmModule(url)) {
-        wasmUrls.push(url)
+        result.skipped.push({ urls: [url], reason: Hmr.SkipReason.NativeAddon })
       } else {
         changed.add(url)
       }
-    }
-    if (wasmUrls.length) {
-      this.ctx.bail('hmr/wasm-reload', wasmUrls)
     }
     if (!changed.size) return result
 
@@ -715,7 +573,7 @@ class Hmr extends Service {
     for (const [url, component] of this._discover(declined)) {
       const runtime = this.ctx[Context.components].get(component)!
       let exported = exporters.get(runtime)
-      if (!exported) exporters.set(runtime, (exported = new Map()))
+      if (!exported) exporters.set(runtime, exported = new Map())
       exported.set(url, component)
     }
 
@@ -733,8 +591,8 @@ class Hmr extends Service {
       for (const url of urls) {
         closures.set(url, await closure([url], oldEdges, stop))
       }
-      const modules = new Set([...closures.values()].flatMap((closure) => [...closure]))
-      if (![...modules].some((url) => accepted.has(url))) continue
+      const modules = new Set([...closures.values()].flatMap(closure => [...closure]))
+      if (![...modules].some(url => accepted.has(url))) continue
       for (const url of modules) {
         evicted.add(url)
         owned.add(url)
@@ -743,9 +601,7 @@ class Hmr extends Service {
       // The replacement is taken from a module that no other module of the
       // component imports. Stage 1 imports the other such modules too and checks
       // that they export the same component.
-      const outermost = urls.filter(
-        (url) => !urls.some((other) => other !== url && closures.get(other)!.has(url)),
-      )
+      const outermost = urls.filter(url => !urls.some(other => other !== url && closures.get(other)!.has(url)))
       const url = outermost[0] ?? urls[0]
       staleComponents.push({
         url,
@@ -757,9 +613,7 @@ class Hmr extends Service {
     }
 
     for (const url of changed) {
-      if (!owned.has(url)) {
-        this.ctx.get('std:logger')?.debug('evict %C (no dependent component)', this._relative(url))
-      }
+      if (!owned.has(url)) this.ctx.get('std:logger')?.debug('evict %C (no dependent component)', this._relative(url))
     }
 
     const backup = caches.evict(evicted)
@@ -771,76 +625,57 @@ class Hmr extends Service {
     // - no cache entry is restored before every component has been imported, so
     //   that no new module links against an evicted one.
     const retained = caches.urls()
-    const removedByUrl = new Map<string, Resolution[]>()
-    for (const resolution of removed) {
-      if (evicted.has(resolution.parentURL) || !isRequest(resolution)) continue
-      let list = removedByUrl.get(resolution.url)
-      if (!list) removedByUrl.set(resolution.url, (list = []))
-      list.push(resolution)
-    }
-    const attempts = new Array<ImportAttempt>(staleComponents.length)
-    let nextIndex = 0
-    const workerCount = Math.min(importConcurrency, staleComponents.length)
-    await Promise.all(
-      Array.from({ length: workerCount }, async () => {
-        while (nextIndex < staleComponents.length) {
-          const index = nextIndex++
-          const stale = staleComponents[index]
-          const attempt: ImportAttempt = { stale, imported: [], failed: false }
-          // The new module is recorded before it is imported, so that the new
-          // module graph is taken from it also when the import fails.
-          const load = async (url: string) => {
-            const { url: target, source } = this._locate(url, removedByUrl)
-            attempt.imported.push(target)
-            // through the request, which records it in the resolve cache again
-            return unwrapExports(
-              await (source
-                ? this._loader.import(source.specifier, source.parentURL, source.attributes)
-                : this._loader.import(url, import.meta.url, {})),
-            )
-          }
-          try {
-            // Import the other entries of the component too, so that their failures
-            // abort its unit as well. A module that another entry imports is
-            // imported through it, also when it has moved.
-            const others: unknown[] = []
-            for (const url of stale.entries) {
-              if (url !== stale.url) others.push(await load(url))
-            }
-            const exports = await load(stale.url)
-            if (!this.ctx[Context.components].resolve(exports)) {
-              throw new Error(
-                `invalid component at ${this._relative(stale.url)}, ` +
-                  `expect function or object with an "apply" method, received ${typeof exports}`,
-              )
-            }
-            if (others.some((other) => other !== exports)) {
-              throw new SkipError(Hmr.SkipReason.AmbiguousExport)
-            }
-            attempt.replacement = exports
-          } catch (error) {
-            if (error instanceof SkipError) {
-              attempt.skip = error.reason
-            } else {
-              handleError(this.ctx, error)
-              attempt.failed = true
-              attempt.error = error
-            }
-          }
-          attempts[index] = attempt
+    const attempts: ImportAttempt[] = []
+    for (const stale of staleComponents) {
+      const before = caches.urls()
+      const attempt: ImportAttempt = { stale, imported: [], loaded: [], failed: false }
+      // The new module is recorded before it is imported, so that the new
+      // module graph is taken from it also when the import fails.
+      const load = async (url: string) => {
+        const { url: target, source } = this._locate(url, removed, evicted)
+        attempt.imported.push(target)
+        // through the request, which records it in the resolve cache again
+        return unwrapExports(await (source
+          ? this._loader.import(source.specifier, source.parentURL, source.attributes)
+          : this._loader.import(url, import.meta.url, {})))
+      }
+      try {
+        // Import the other entries of the component too, so that their failures
+        // abort its unit as well. A module that another entry imports is
+        // imported through it, also when it has moved.
+        const others: unknown[] = []
+        for (const url of stale.entries) {
+          if (url !== stale.url) others.push(await load(url))
         }
-      }),
-    )
-    const loaded: string[] = []
-    for (const url of caches.urls()) {
-      if (!retained.has(url) && !evicted.has(url)) loaded.push(url)
+        const exports = await load(stale.url)
+        if (!this.ctx[Context.components].resolve(exports)) {
+          throw new Error(`invalid component at ${this._relative(stale.url)}, `
+            + `expect function or object with an "apply" method, received ${typeof exports}`)
+        }
+        if (others.some(other => other !== exports)) {
+          throw new SkipError(Hmr.SkipReason.AmbiguousExport)
+        }
+        attempt.replacement = exports
+      } catch (error) {
+        if (error instanceof SkipError) {
+          attempt.skip = error.reason
+        } else {
+          handleError(this.ctx, error)
+          attempt.failed = true
+          attempt.error = error
+        }
+      }
+      for (const url of caches.urls()) {
+        if (!before.has(url) && !evicted.has(url)) attempt.loaded.push(url)
+      }
+      attempts.push(attempt)
     }
 
     // The new module graph is read once, before any cache entry is restored.
     const newGraph = new Map<string, Promise<Set<string>>>()
     const newEdges = (url: string) => {
       let edges = newGraph.get(url)
-      if (!edges) newGraph.set(url, (edges = caches.edges(url)))
+      if (!edges) newGraph.set(url, edges = caches.edges(url))
       return edges
     }
 
@@ -848,11 +683,9 @@ class Hmr extends Service {
     // attempt cannot be applied in place. Both are kept: their modules are
     // restored alike.
     const units = await this._partition(attempts, evicted, newEdges, retained)
-    const aborted = units.filter((unit) => unit.attempts.some((attempt) => attempt.failed))
-    const skipped = units.filter(
-      (unit) => !aborted.includes(unit) && unit.attempts.some((attempt) => attempt.skip),
-    )
-    const committed = units.filter((unit) => !aborted.includes(unit) && !skipped.includes(unit))
+    const aborted = units.filter(unit => unit.attempts.some(attempt => attempt.failed))
+    const skipped = units.filter(unit => !aborted.includes(unit) && unit.attempts.some(attempt => attempt.skip))
+    const committed = units.filter(unit => !aborted.includes(unit) && !skipped.includes(unit))
     const kept = [...aborted, ...skipped]
 
     // An evicted module outside every unit is restored with the kept units it
@@ -860,10 +693,10 @@ class Hmr extends Service {
     // they restore. If it also reaches a committed unit, neither version is
     // consistent with the caches, and it is left evicted.
     const unowned = new Set(evicted)
-    for (const unit of units) unit.modules.forEach((url) => unowned.delete(url))
+    for (const unit of units) unit.modules.forEach(url => unowned.delete(url))
     for (const url of unowned) {
-      const reached = await closure([url], oldEdges, (url) => !evicted.has(url))
-      const overlaps = (unit: ReconcileUnit) => [...unit.modules].some((url) => reached.has(url))
+      const reached = await closure([url], oldEdges, url => !evicted.has(url))
+      const overlaps = (unit: ReconcileUnit) => [...unit.modules].some(url => reached.has(url))
       if (committed.some(overlaps)) continue
       for (const unit of kept.filter(overlaps)) unit.modules.add(url)
     }
@@ -874,33 +707,27 @@ class Hmr extends Service {
     // - is kept otherwise, also if a kept unit loaded it, so that a committed
     //   unit that imported it shares its instance with later imports.
     // A job of it that failed is removed by the sweep of the next transaction.
-    const restored = new Set(kept.flatMap((unit) => [...unit.modules]))
-    for (const url of loaded) {
-      const reached = await closure([url], newEdges, (url) => retained.has(url))
-      if ([...reached].some((url) => restored.has(url))) caches.evict([url])
+    const restored = new Set(kept.flatMap(unit => [...unit.modules]))
+    for (const url of attempts.flatMap(attempt => attempt.loaded)) {
+      const reached = await closure([url], newEdges, url => retained.has(url))
+      if ([...reached].some(url => restored.has(url))) caches.evict([url])
     }
     backup.restore(restored)
     // The resolutions to and from the restored modules are restored too, so
     // that the resolve cache records the requests that loaded them, e.g. the
     // import of a component entry. A replaced parent resolves its imports again
     // by itself.
-    const replaced = new Set([...evicted].filter((url) => !restored.has(url)))
-    restoreResolutions(
-      removed.filter(({ parentURL, url }) => {
-        return (
-          (restored.has(url) || restored.has(parentURL)) &&
-          !replaced.has(url) &&
-          !replaced.has(parentURL)
-        )
-      }),
-    )
+    const replaced = new Set([...evicted].filter(url => !restored.has(url)))
+    restoreResolutions(removed.filter(({ parentURL, url }) => {
+      return (restored.has(url) || restored.has(parentURL)) && !replaced.has(url) && !replaced.has(parentURL)
+    }))
 
     for (const unit of aborted) {
-      const failure = unit.attempts.find((attempt) => attempt.failed)!
+      const failure = unit.attempts.find(attempt => attempt.failed)!
       result.aborted.push({ urls: [...unit.modules], error: failure.error })
     }
     for (const unit of skipped) {
-      const skip = unit.attempts.find((attempt) => attempt.skip)!
+      const skip = unit.attempts.find(attempt => attempt.skip)!
       result.skipped.push({ urls: [...unit.modules], reason: skip.skip! })
     }
 
@@ -909,7 +736,7 @@ class Hmr extends Service {
     // case the replacement only forwards a later registration of it.
     // Waiting is left to stage 3, so that no component is delayed behind another.
     const fibers: Fiber[] = []
-    const applied = new Set(committed.flatMap((unit) => unit.attempts))
+    const applied = new Set(committed.flatMap(unit => unit.attempts))
     for (const attempt of attempts) {
       if (!applied.has(attempt)) continue
       const { url, component } = attempt.stale
@@ -920,8 +747,8 @@ class Hmr extends Service {
         this.ctx.get('std:logger')?.info('reload component at %C', path)
         fibers.push(...replaced)
       } catch (error) {
-        reportWarn(this.ctx, 'failed to reload component at %C', path)
-        reportWarn(this.ctx, error)
+        this.ctx.get('std:logger')?.warn('failed to reload component at %C', path)
+        this.ctx.get('std:logger')?.warn(error)
       }
     }
 
@@ -929,9 +756,9 @@ class Hmr extends Service {
     // No rollback: a component that fails to apply is left FAILED, exactly as it
     // would be on a cold start, and has already been logged by its fiber. It
     // keeps its parent and config, so the next change to the file retries it.
-    await Promise.all(fibers.map((fiber) => fiber.settle()))
+    await Promise.all(fibers.map(fiber => fiber.settle()))
     // a fiber below another restarted fiber may have been disposed by it
-    result.settled = fibers.filter((fiber) => fiber.runtime!.fibers.has(fiber))
+    result.settled = fibers.filter(fiber => fiber.runtime!.fibers.has(fiber))
 
     return result
   }
@@ -945,73 +772,24 @@ namespace Hmr {
     files: string[]
     /** Debounce delay in milliseconds before reconciling detected file changes. */
     debounce: number
-    /** Additional glob patterns relative to `ctx.std.fs.baseUrl` for compiled `.wasm` plugin/crate artifacts (such as `.wasm` files or Cargo output directories). */
-    wasmFiles?: string[]
-    /**
-     * Request a process restart when watched changes are skipped.
-     * - `true` (default): request a restart for skipped reasons (`HostModule`, `AmbiguousImport`, `AmbiguousExport`).
-     *   Compiled `.wasm` artifacts are delegated to the Rust WASM host via `hmr/wasm-reload` instead of restarting.
-     * - `false`: only log a warning.
-     * - `SkipReason[]`: request a restart for the specified skip reasons.
-     */
-    restartOnSkip?: boolean | SkipReason[]
   }
 
   export interface Config {
     /** File-watching options. */
     watch: WatchConfig
-    /**
-     * Top-level alias for `watch.restartOnSkip`. When set, takes precedence over `watch.restartOnSkip`.
-     */
-    restartOnSkip?: boolean | SkipReason[]
   }
-
-  const skipReasonSchema = z.union([
-    z.const(SkipReason.HostModule),
-    z.const(SkipReason.WasmModule),
-    z.const(SkipReason.AmbiguousImport),
-    z.const(SkipReason.AmbiguousExport),
-  ])
-
-  const restartOnSkipSchema = z.union([z.boolean(), z.array(skipReasonSchema)])
 
   /** Configuration schema for `Hmr`. */
   export const Config: z<Config> = z.object({
-    watch: z
-      .object({
-        enabled: z
-          .boolean()
-          .default(false)
-          .description('Reload on file changes. Requires the `std:fs` service.'),
-        files: z
-          .array(String)
-          .role('table')
-          .default(['.', '!**/node_modules', '!**/.*'])
-          .description(
-            'Files to watch, in glob patterns relative to `ctx.std.fs.baseUrl`, as `filter` of `ctx.std.fs.watch()`.',
-          ),
-        debounce: z
-          .natural()
-          .role('ms')
-          .default(100)
-          .description('Debounce changes before reloading, in milliseconds.'),
-        wasmFiles: z
-          .array(String)
-          .role('table')
-          .default([])
-          .description(
-            'Additional glob patterns relative to `ctx.std.fs.baseUrl` for compiled `.wasm` plugin/crate artifacts (e.g. `.wasm` files or Cargo output directories).',
-          ),
-        restartOnSkip: restartOnSkipSchema
-          .default(true)
-          .description(
-            'Request a process restart when watched changes are skipped (`true` enables all skip reasons; `false` logs a warning only).',
-          ),
-      })
-      .description('Watch'),
-    restartOnSkip: restartOnSkipSchema.description(
-      'Optional top-level override for `watch.restartOnSkip`.',
-    ),
+    watch: z.object({
+      enabled: z.boolean().default(false).description('Reload on file changes. Requires the `std:fs` service.'),
+      files: z.array(String).role('table').default([
+        '.',
+        '!**/node_modules',
+        '!**/.*',
+      ]).description('Files to watch, in glob patterns relative to `ctx.std.fs.baseUrl`, as `filter` of `ctx.std.fs.watch()`.'),
+      debounce: z.natural().role('ms').default(100).description('Debounce changes before reloading, in milliseconds.'),
+    }).description('Watch'),
   })
 
   /**
@@ -1060,8 +838,8 @@ namespace Hmr {
   export const enum SkipReason {
     /** The module is reached statically from the main entry point, which runs once. */
     HostModule = 'host-module',
-    /** Legacy skip reason retained for schema compatibility; `.wasm` updates are delegated via `hmr/wasm-reload`. */
-    WasmModule = 'wasm-module',
+    /** The module is a native addon, which a process cannot load again. */
+    NativeAddon = 'native-addon',
     /**
      * The imports that resolved to a component module now resolve to different
      * modules, e.g. after only one of two links to a package is retargeted.

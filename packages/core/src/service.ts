@@ -59,17 +59,14 @@ export abstract class Service<out T = never> {
     protected ctx: Context,
     name: string,
   ) {
+    let self = this
     const tracker: Tracker = {
       associate: name,
       property: 'ctx',
     }
-    const self = this[symbols.invoke]
-      ? createCallable(
-          name,
-          joinPrototype(Object.getPrototypeOf(this), Function.prototype),
-          tracker,
-        )
-      : this
+    if (self[symbols.invoke]) {
+      self = createCallable(name, joinPrototype(Object.getPrototypeOf(this), Function.prototype), tracker)
+    }
     self.ctx = ctx
     self.name = name
     defineProperty(self, symbols.tracker, tracker)
@@ -125,9 +122,7 @@ export abstract class Service<out T = never> {
       }
       intercept = Object.getPrototypeOf(intercept)
     }
-    const value = locate((this as any)[symbols.caller] ?? this.ctx, this.name)?.fiber?.inject[
-      this.name
-    ]
+    const value = locate((this as any)[symbols.caller] ?? this.ctx, this.name)?.fiber?.inject[this.name]
     if (!isNullable(value)) values.unshift(value)
     const merge = this[symbols.mergeIntercept] ?? Service.prototype[symbols.mergeIntercept]
     return merge.apply(this, values)

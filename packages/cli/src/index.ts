@@ -2,8 +2,6 @@ import { Context, Service } from 'cordis'
 import { Dict, hyphenate, Time } from 'cosmokit'
 import { CliSyntaxError, Command, CommandConfig, ParseArgument } from './command.ts'
 import { Input } from './parser.ts'
-import { findClosestMatch } from './suggest.ts'
-import { getSubcommandNames } from './subcommands.ts'
 import help from './help.ts'
 import kleur from 'kleur'
 
@@ -39,7 +37,7 @@ declare module 'cordis' {
 // it never got fixed so we have to do this
 const isArray = Array.isArray as (arg: any) => arg is readonly any[]
 
-const BRACKET_REGEXP = /<([^<>]+)>|\[([^[\]]+)\]/g
+const BRACKET_REGEXP = /<([^<>]+)>|\[([^\[\]]+)\]/g
 
 export interface Type<T = any> {
   name?: string
@@ -65,26 +63,27 @@ export interface Types {
   datetime: Date
 }
 
-export type TypeInit = RegExp | keyof Types | readonly string[] | Type.Parse | Type | undefined
+export type TypeInit =
+  | RegExp
+  | keyof Types
+  | readonly string[]
+  | Type.Parse
+  | Type
+  | undefined
 
-export type ResolveTypeInit<T extends TypeInit> = T extends RegExp
-  ? string
-  : T extends readonly (infer T)[]
-    ? T
-    : T extends Type.Parse<infer T>
-      ? T
-      : T extends Type<infer T>
-        ? T
-        : T extends undefined
-          ? string // default type
-          : never
+export type ResolveTypeInit<T extends TypeInit> =
+  | T extends RegExp ? string
+  : T extends readonly (infer T)[] ? T
+  : T extends Type.Parse<infer T> ? T
+  : T extends Type<infer T> ? T
+  : T extends undefined ? string // default type
+  : never
 
 export type ParamKind = 'argument' | 'option'
 
 export interface Param extends Type {
   kind: ParamKind
   name: string
-  type?: string
   variadic: boolean
   required: boolean
 }
@@ -108,83 +107,56 @@ export class Cli extends Service {
   ) {
     super(ctx, 'std:cli')
 
-    this.define('string', (source) => source)
-    this.define('text', (source) => source, { greedy: true })
+    this.define('string', source => source)
+    this.define('text', source => source, { greedy: true })
     this.define('boolean', () => true)
 
-    this.define(
-      'number',
-      (source) => {
-        const value = +source
-        if (Number.isFinite(value)) return value
-        throw new CliSyntaxError(`invalid number: "${source}"`)
-      },
-      { numeric: true },
-    )
+    this.define('number', (source) => {
+      const value = +source
+      if (Number.isFinite(value)) return value
+      throw new Error('internal.invalid-number')
+    }, { numeric: true })
 
-    this.define(
-      'integer',
-      (source) => {
-        const value = +source
-        if (value * 0 === 0 && Math.floor(value) === value) return value
-        throw new CliSyntaxError(`invalid integer: "${source}"`)
-      },
-      { numeric: true },
-    )
+    this.define('integer', (source) => {
+      const value = +source
+      if (value * 0 === 0 && Math.floor(value) === value) return value
+      throw new Error('internal.invalid-integer')
+    }, { numeric: true })
 
-    this.define(
-      'posint',
-      (source) => {
-        const value = +source
-        if (value * 0 === 0 && Math.floor(value) === value && value > 0) return value
-        throw new CliSyntaxError(`invalid positive integer: "${source}"`)
-      },
-      { numeric: true },
-    )
+    this.define('posint', (source) => {
+      const value = +source
+      if (value * 0 === 0 && Math.floor(value) === value && value > 0) return value
+      throw new Error('internal.invalid-posint')
+    }, { numeric: true })
 
-    this.define(
-      'natural',
-      (source) => {
-        const value = +source
-        if (value * 0 === 0 && Math.floor(value) === value && value >= 0) return value
-        throw new CliSyntaxError(`invalid natural number: "${source}"`)
-      },
-      { numeric: true },
-    )
+    this.define('natural', (source) => {
+      const value = +source
+      if (value * 0 === 0 && Math.floor(value) === value && value >= 0) return value
+      throw new Error('internal.invalid-natural')
+    }, { numeric: true })
 
     this.define('date', (source) => {
       const timestamp = Time.parseDate(source)
       if (+timestamp) return timestamp
-      throw new CliSyntaxError(`invalid date: "${source}"`)
+      throw new Error('internal.invalid-date')
     })
 
     help.apply(ctx)
 
-    const host = (ctx as any)[Symbol.for('cordis.spec.host')] as
-      | { settle?: () => Promise<void> }
-      | undefined
+    const host = (ctx as any)[Symbol.for('cordis.spec.host')] as { settle?: () => Promise<void> } | undefined
     if (host?.settle) {
       ctx.effect(() => {
         let active = true
-        host.settle!().then(
-          () => {
-            if (active) return this.executeArgv()
-          },
-          () => {},
-        )
-        return () => {
-          active = false
-        }
+        host.settle!().then(() => {
+          if (active) return this.executeArgv()
+        }, () => {})
+        return () => { active = false }
       })
     }
   }
 
   /** Register a named parameter type for command arguments and options. */
-  define<K extends keyof Types>(
-    name: K,
-    parse: Type.Parse<Types[K]>,
-    options?: Omit<Type<Types[K]>, 'parse'>,
-  ) {
+  define<K extends keyof Types>(name: K, parse: Type.Parse<Types[K]>, options?: Omit<Type<Types[K]>, 'parse'>) {
     return this.ctx.effect(() => {
       this._builtin[name] = { name, ...options, parse }
       return () => delete this._builtin[name]
@@ -193,25 +165,25 @@ export class Cli extends Service {
 
   private parseType(type: any): Type {
     if (typeof type === 'string') {
-      const resolved = this._builtin[type]
-      if (!resolved) throw new Error(`unknown type "${type}"`)
-      return resolved
+      type = this._builtin[type]
+      if (!type) throw new Error(`unknown type "${type}"`)
+      return type
     } else if (typeof type === 'function') {
       return { parse: type }
     } else if (type instanceof RegExp) {
       const parse = (source: string) => {
         if (type.test(source)) return source
-        throw new CliSyntaxError(`invalid value: "${source}" (expected to match ${type})`)
+        throw new Error()
       }
-      return { name: String(type), parse }
+      return { parse }
     } else if (isArray(type)) {
       const parse = (source: string) => {
         if (type.includes(source)) return source
-        throw new CliSyntaxError(`invalid value: "${source}" (expected one of: ${type.join(', ')})`)
+        throw new Error()
       }
-      return { name: type.join('|'), parse }
+      return { parse }
     }
-    return type ?? { parse: (source) => source }
+    return type ?? { parse: source => source }
   }
 
   private parseParams(source: string, kind: ParamKind): Param[] {
@@ -225,10 +197,8 @@ export class Cli extends Service {
         variadic = true
       }
       const [name, rawType] = rawName.split(':')
-      const resolvedType = this.parseType(rawType)
       args.push({
-        ...resolvedType,
-        type: resolvedType.name,
+        ...this.parseType(rawType),
         name,
         kind,
         variadic,
@@ -243,15 +213,11 @@ export class Cli extends Service {
    * @param source - command path followed by `<required>` / `[optional]` argument definitions.
    */
   command<S extends string>(source: S, config?: CommandConfig): Command<ParseArgument<S>>
-  command<S extends string>(
-    source: S,
-    desc: string,
-    config?: CommandConfig,
-  ): Command<ParseArgument<S>>
+  command<S extends string>(source: S, desc: string, config?: CommandConfig): Command<ParseArgument<S>>
   command(source: string, ...args: [CommandConfig?] | [string, CommandConfig?]) {
-    const desc = typeof args[0] === 'string' ? (args.shift() as string) : ''
+    const desc = typeof args[0] === 'string' ? args.shift() as string : ''
     const config = (args[0] || {}) as CommandConfig
-    const [path] = source.split(/(?=[\s<[])/, 1)
+    const [path] = source.split(/(?=[\s<\[])/, 1)
     source = source.slice(path.length).trimStart()
     const command = new Command(this.ctx, hyphenate(path), source, desc, config)
     command['_arguments'] = this.parseParams(source, 'argument')
@@ -287,27 +253,24 @@ export class Cli extends Service {
 
     if (!resolved) {
       if (input.isEmpty()) throw new CliSyntaxError('no command provided')
-      const unknown = input.next().content
-      const candidates = getSubcommandNames(this, '')
-      const suggestion = findClosestMatch(unknown, candidates)
-      const hint = suggestion ? `. Did you mean "${suggestion}"?` : ''
-      throw new CliSyntaxError(`command "${unknown}" not found${hint}`)
+      throw new CliSyntaxError(`command "${input.next().content}" not found`)
     }
 
     try {
       const argv = resolved.parse(input, args, options)
-      return (await resolved.execute(argv)) as string | undefined
+      return await resolved.execute(argv) as string | undefined
     } catch (error: any) {
       if (error instanceof CliSyntaxError) {
         // If "too many arguments" and command has subcommands,
         // it's likely a typo'd subcommand name
         if (error.message === 'too many arguments') {
-          const candidates = getSubcommandNames(this, name)
-          if (candidates.length > 0) {
-            const token = error.token
-            const suggestion = token ? findClosestMatch(token, candidates) : undefined
-            const hint = suggestion ? `. Did you mean "${suggestion}"?` : ''
-            error.message = token ? `unknown command "${token}"${hint}` : `unknown command`
+          const prefix = name ? name + '.' : ''
+          for (const cmd of this._commands) {
+            const cmdName = Object.keys(cmd['_aliases'])[0]
+            if (cmdName !== undefined && cmdName.startsWith(prefix) && cmdName !== name) {
+              error.message = `unknown command`
+              break
+            }
           }
         }
         error.command ||= name

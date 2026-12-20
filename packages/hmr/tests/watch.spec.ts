@@ -7,17 +7,7 @@ import { mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { dirname, resolve, sep } from 'node:path'
 import { format } from 'node:util'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import {
-  afterAll,
-  afterEach,
-  beforeAll,
-  beforeEach,
-  describe,
-  expect,
-  it,
-  MockInstance,
-  vi,
-} from 'vitest'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, MockInstance, vi } from 'vitest'
 import Hmr from '../src/index.ts'
 
 const testDir = dirname(fileURLToPath(import.meta.url))
@@ -67,7 +57,7 @@ function change(filename: string) {
 describe('Hmr with fs', () => {
   let ctx: Context
   let fiber: Fiber | undefined
-  const specs: Fiber[] = []
+  let specs: Fiber[] = []
   // at most one HMR instance is active at a time
   let hmr: Fiber | undefined
   let reconcile: MockInstance<Hmr['reconcile']>
@@ -88,25 +78,18 @@ describe('Hmr with fs', () => {
   afterEach(async () => {
     await hmr?.dispose()
     hmr = undefined
-    await Promise.all(specs.splice(0).map((f) => f.dispose()))
+    await Promise.all(specs.splice(0).map(f => f.dispose()))
     await fiber?.dispose()
     fiber = undefined
     FakeFs.watches = []
     reconcile.mockRestore()
   })
 
-  async function setup(
-    config: Partial<Hmr.WatchConfig> = {},
-    baseUrl = new URL('.', import.meta.url).href,
-    extra: Partial<Omit<Hmr.Config, 'watch'>> = {},
-  ) {
+  async function setup(config: Partial<Hmr.WatchConfig> = {}, baseUrl = new URL('.', import.meta.url).href) {
     ctx = new Context()
     await ctx.use(Logger)
     await ctx.use(FakeFs, { baseUrl })
-    hmr = ctx.use(Hmr, {
-      watch: { enabled: true, debounce: 50, ...config },
-      ...extra,
-    } as Hmr.Config)
+    hmr = ctx.use(Hmr, { watch: { enabled: true, debounce: 50, ...config } } as Hmr.Config)
     await hmr
   }
 
@@ -156,31 +139,13 @@ describe('Hmr with fs', () => {
       const basePath = resolve(testDir, 'base with spaces # %')
       expect(await create(pathToFileURL(basePath).href)).to.equal(basePath)
     })
-
-    it('throws TypeError when std:fs baseUrl is missing', async () => {
-      ctx = new Context()
-      ctx.provide('std:fs', { baseUrl: undefined } as any)
-      fiber = ctx.use(Hmr, {} as Hmr.Config)
-      await expect(fiber).rejects.toThrow(TypeError)
-      await expect(fiber).rejects.toThrow(/file:/i)
-    })
-
-    it('throws TypeError when std:fs baseUrl uses a non-file: protocol', async () => {
-      ctx = new Context()
-      await ctx.use(Fs, { baseUrl: 'memory:///app/' })
-      fiber = ctx.use(Hmr, {} as Hmr.Config)
-      await expect(fiber).rejects.toThrow(TypeError)
-      await expect(fiber).rejects.toThrow(/file:/i)
-    })
   })
 
   it('watches `files` in the directory of `ctx.std.fs.baseUrl`', async () => {
     const files = ['src', '!**/.*']
     await setup({ files }, new URL('__watch__/', import.meta.url).href)
     // a trailing separator does not matter
-    expect(
-      FakeFs.watches.map(({ path, options }) => [resolve(path), options?.filter]),
-    ).to.deep.equal([[fixtureDir, files]])
+    expect(FakeFs.watches.map(({ path, options }) => [resolve(path), options?.filter])).to.deep.equal([[fixtureDir, files]])
   })
 
   it('does not watch with empty `files`', async () => {
@@ -203,7 +168,7 @@ describe('Hmr with fs', () => {
     expect(result.settled).to.have.length(2)
     expect(ctx.bail('hmr-watch/a' as any)).to.equal('v2')
     expect(ctx.bail('hmr-watch/b' as any)).to.equal('v2')
-    await new Promise((resolve) => setTimeout(resolve, 100))
+    await new Promise(r => setTimeout(r, 100))
     expect(reconcile).toHaveBeenCalledTimes(1)
   })
 
@@ -217,12 +182,9 @@ import { value } from './retry-dep.ts'
 
 ${body}
 `
-    const path = await load(
-      'retry.ts',
-      dependent(`export function apply(ctx: Context) {
+    const path = await load('retry.ts', dependent(`export function apply(ctx: Context) {
   ctx.on('hmr-watch/retry' as any, () => value)
-}`),
-    )
+}`))
 
     // one window: the dependency changes, but the component no longer exports one
     writeFileSync(dep, `export const value = 'v2'\n`)
@@ -234,12 +196,9 @@ ${body}
     expect(ctx.bail('hmr-watch/retry' as any)).to.equal('v1')
 
     // the next window only repairs the component
-    writeFileSync(
-      path,
-      dependent(`export function apply(ctx: Context) {
+    writeFileSync(path, dependent(`export function apply(ctx: Context) {
   ctx.on('hmr-watch/retry' as any, () => value)
-}`),
-    )
+}`))
     reloaded = nextReload()
     change(path)
     await reloaded
@@ -263,18 +222,12 @@ ${body}
 
     // the first batch holds while importing the component, and then fails
     let release!: () => void
-    const gate = ((globalThis as any).__hmrWatchGate = {
-      entered: false,
-      hold: new Promise<void>((resolve) => (release = resolve)),
-    })
+    const gate = (globalThis as any).__hmrWatchGate = { entered: false, hold: new Promise<void>(r => release = r) }
     writeFileSync(dep, `export const value = 'v2'\n`)
-    writeFileSync(
-      path,
-      dependent(`const gate = (globalThis as any).__hmrWatchGate
+    writeFileSync(path, dependent(`const gate = (globalThis as any).__hmrWatchGate
 gate.entered = true
 await gate.hold
-export const apply = 'not a function'`),
-    )
+export const apply = 'not a function'`))
     const first = nextReload()
     change(dep)
     change(path)
@@ -284,7 +237,7 @@ export const apply = 'not a function'`),
     writeFileSync(path, valid)
     const second = nextReload(1)
     change(path)
-    await new Promise((resolve) => setTimeout(resolve, 150))
+    await new Promise(r => setTimeout(r, 150))
     release()
 
     expect((await first).aborted).to.have.length(1)
@@ -298,10 +251,8 @@ export const apply = 'not a function'`),
     mkdirSync(dir, { recursive: true })
     const manifest = resolve(dir, 'package.json')
     const entry = resolve(dir, 'b.mjs')
-    const exports = (file: string) =>
-      JSON.stringify({ name: 'hmr-watch-entry', type: 'module', exports: `./${file}` })
-    const apply = (value: string) =>
-      `export const apply = ctx => ctx.on('hmr-watch/entry', () => '${value}')\n`
+    const exports = (file: string) => JSON.stringify({ name: 'hmr-watch-entry', type: 'module', exports: `./${file}` })
+    const apply = (value: string) => `export const apply = ctx => ctx.on('hmr-watch/entry', () => '${value}')\n`
     writeFileSync(manifest, exports('a.mjs'))
     writeFileSync(resolve(dir, 'a.mjs'), apply('a'))
     await mount('hmr-watch-entry')
@@ -328,22 +279,16 @@ export const apply = 'not a function'`),
     const install = (dir: string, source: string) => {
       const path = resolve(fixtureDir, dir, 'node_modules/hmr-watch-dep')
       mkdirSync(path, { recursive: true })
-      writeFileSync(
-        resolve(path, 'package.json'),
-        '{ "name": "hmr-watch-dep", "type": "module", "exports": "./index.mjs" }',
-      )
+      writeFileSync(resolve(path, 'package.json'), '{ "name": "hmr-watch-dep", "type": "module", "exports": "./index.mjs" }')
       writeFileSync(resolve(path, 'index.mjs'), source)
       return path
     }
     install('.', `export const value = 'hoisted'\n`)
     mkdirSync(resolve(fixtureDir, 'shadow'), { recursive: true })
-    writeFileSync(
-      resolve(fixtureDir, 'shadow/component.mjs'),
-      `
+    writeFileSync(resolve(fixtureDir, 'shadow/component.mjs'), `
 import { value } from 'hmr-watch-dep'
 export const apply = ctx => ctx.on('hmr-watch/shadow', () => value)
-`,
-    )
+`)
     await mount('./shadow/component.mjs')
     expect(ctx.bail('hmr-watch/shadow' as any)).to.equal('hoisted')
 
@@ -394,9 +339,7 @@ export const apply = ctx => ctx.on('hmr-watch/shadow', () => value)
     writeFileSync(path, component('host', 'v2'))
     change(path)
     await reloaded
-    await vi.waitFor(() =>
-      expect(warnings.some((warning) => warning.includes('host.ts'))).to.equal(true),
-    )
+    await vi.waitFor(() => expect(warnings.some(warning => warning.includes('host.ts'))).to.equal(true))
     expect(ctx.bail('hmr-watch/host' as any)).to.equal('v1')
   })
 
@@ -409,298 +352,9 @@ export const apply = ctx => ctx.on('hmr-watch/shadow', () => value)
     const path = await load('disk.ts', component('disk', 'v1'))
 
     // some platforms report changes late, so the file is rewritten until one is seen
-    await vi.waitFor(
-      () => {
-        writeFileSync(path, component('disk', 'v2'))
-        expect(ctx.bail('hmr-watch/disk' as any)).to.equal('v2')
-      },
-      { timeout: 5000, interval: 200 },
-    )
-  })
-
-  describe('restartOnSkip and wasm plugins', () => {
-    it('reloads JS/TS components in place without emitting hmr/restart when restartOnSkip is enabled', async () => {
-      await setup({}, undefined, { restartOnSkip: true })
-      const onRestart = vi.fn(() => true)
-      ctx.on('hmr/restart', onRestart)
-
-      const path = await load('js-no-restart.ts', component('js-no-restart', 'v1'))
-      const reloaded = nextReload()
-      writeFileSync(path, component('js-no-restart', 'v2'))
-      change(path)
-      await reloaded
-
-      expect(ctx.bail('hmr-watch/js-no-restart' as any)).to.equal('v2')
-      expect(onRestart).not.toHaveBeenCalled()
-    })
-
-    it('delegates watched .wasm plugin changes via hmr/wasm-reload without emitting hmr/restart', async () => {
-      const wasmDir = resolve(fixtureDir, 'plugins/wasm')
-      mkdirSync(wasmDir, { recursive: true })
-      await setup({ wasmFiles: ['__watch__/plugins/wasm'] }, undefined, {
-        restartOnSkip: true,
-      })
-      const onRestart = vi.fn(() => true)
-      const onWasmReload = vi.fn(() => true)
-      ctx.on('hmr/restart', onRestart)
-      ctx.on('hmr/wasm-reload', onWasmReload)
-
-      const wasmPlugin = resolve(wasmDir, 'plugin.wasm')
-      writeFileSync(wasmPlugin, new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]))
-
-      const reloaded = nextReload()
-      change(wasmPlugin)
-      await reloaded
-
-      await vi.waitFor(() => expect(onWasmReload).toHaveBeenCalledTimes(1))
-      expect(onWasmReload).toHaveBeenCalledWith([pathToFileURL(wasmPlugin).href])
-      expect(onRestart).not.toHaveBeenCalled()
-
-      // subsequent .wasm updates keep delegating in place without restarting the process
-      const second = nextReload()
-      change(wasmPlugin)
-      await second
-      await vi.waitFor(() => expect(onWasmReload).toHaveBeenCalledTimes(2))
-      expect(onRestart).not.toHaveBeenCalled()
-    })
-
-    it('logs a warning and keeps running when no Rust WASM host handles hmr/wasm-reload', async () => {
-      const wasmDir = resolve(fixtureDir, 'direct-wasm')
-      mkdirSync(wasmDir, { recursive: true })
-      await setup({ wasmFiles: ['__watch__/direct-wasm'] }, undefined, { restartOnSkip: true })
-      const onRestart = vi.fn(() => true)
-      ctx.on('hmr/restart', onRestart)
-      const warnings: string[] = []
-      ctx.get('std:logger')!.exporter({
-        export(message) {
-          if (message.type === 'warn') warnings.push(format(...message.args))
-        },
-      })
-
-      const wasmPlugin = resolve(wasmDir, 'direct-plugin.wasm')
-      writeFileSync(wasmPlugin, new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]))
-      const jsPath = await load('direct-js.ts', component('direct-js', 'v1'))
-
-      const first = nextReload()
-      change(wasmPlugin)
-      await first
-
-      await vi.waitFor(() => {
-        expect(
-          warnings.some((w) => w.includes('direct-plugin.wasm') && w.includes('hmr/wasm-reload')),
-        ).to.equal(true)
-      })
-      expect(onRestart).not.toHaveBeenCalled()
-
-      // process remains alive and subsequent JS edits still hot-reload
-      const second = nextReload()
-      writeFileSync(jsPath, component('direct-js', 'v2'))
-      change(jsPath)
-      await second
-      expect(ctx.bail('hmr-watch/direct-js' as any)).to.equal('v2')
-    })
-
-    it('respects restartOnSkip filtering for HostModule', async () => {
-      await setup({}, undefined, { restartOnSkip: [Hmr.SkipReason.AmbiguousImport] })
-      const onRestart = vi.fn(() => true)
-      ctx.on('hmr/restart', onRestart)
-
-      const hostPath = await load('host-filtered.ts', component('host-filtered', 'v1'))
-      ctx.std.hmr['hostModules'].add(pathToFileURL(hostPath).href)
-
-      const reloaded = nextReload()
-      writeFileSync(hostPath, component('host-filtered', 'v2'))
-      change(hostPath)
-      await reloaded
-      await new Promise((resolve) => setTimeout(resolve, 80))
-
-      expect(onRestart).not.toHaveBeenCalled()
-    })
-
-    it('emits hmr/restart for HostModule when restartOnSkip is true', async () => {
-      await setup({}, undefined, { restartOnSkip: true })
-      const onRestart = vi.fn(() => true)
-      ctx.on('hmr/restart', onRestart)
-
-      const hostPath = await load('host-restart.ts', component('host-restart', 'v1'))
-      ctx.std.hmr['hostModules'].add(pathToFileURL(hostPath).href)
-
-      const reloaded = nextReload()
-      writeFileSync(hostPath, component('host-restart', 'v2'))
-      change(hostPath)
-      await reloaded
-
-      await vi.waitFor(() => expect(onRestart).toHaveBeenCalledTimes(1))
-      expect(onRestart).toHaveBeenCalledWith([
-        { urls: [pathToFileURL(hostPath).href], reason: Hmr.SkipReason.HostModule },
-      ])
-    })
-
-    it('watches wasmFiles, ignores non-.wasm artifacts, and debounces partial .wasm writes', async () => {
-      const wasmDir = resolve(fixtureDir, 'target/wasm32-wasip2/release')
-      mkdirSync(wasmDir, { recursive: true })
-      await setup(
-        { files: [], wasmFiles: ['__watch__/target/wasm32-wasip2/release'], debounce: 60 },
-        undefined,
-        { restartOnSkip: true },
-      )
-
-      expect(FakeFs.watches.map(({ options }) => options?.filter)).to.deep.equal([
-        ['__watch__/target/wasm32-wasip2/release'],
-      ])
-
-      const onRestart = vi.fn(() => true)
-      const onWasmReload = vi.fn(() => true)
-      ctx.on('hmr/restart', onRestart)
-      ctx.on('hmr/wasm-reload', onWasmReload)
-
-      // Non-.wasm build artifacts (e.g. .d / .rlib / .node) must not trigger a reload or restart
-      const depInfo = resolve(wasmDir, 'my_plugin.d')
-      const nativeArtifact = resolve(wasmDir, 'ignored.node')
-      writeFileSync(depInfo, 'my_plugin.wasm: src/lib.rs\n')
-      writeFileSync(nativeArtifact, 'ignored')
-      const first = nextReload()
-      change(depInfo)
-      change(nativeArtifact)
-      await first
-      await new Promise((resolve) => setTimeout(resolve, 100))
-      expect(onRestart).not.toHaveBeenCalled()
-      expect(onWasmReload).not.toHaveBeenCalled()
-
-      // Multiple rapid partial writes to a .wasm artifact coalesce into one hmr/wasm-reload
-      const wasmOut = resolve(wasmDir, 'my_plugin.wasm')
-      writeFileSync(wasmOut, 'part1')
-      const second = nextReload()
-      change(wasmOut)
-      await new Promise((resolve) => setTimeout(resolve, 20))
-      writeFileSync(wasmOut, 'part1-part2')
-      change(wasmOut)
-      await new Promise((resolve) => setTimeout(resolve, 20))
-      writeFileSync(wasmOut, new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]))
-      change(wasmOut)
-      await second
-
-      await vi.waitFor(() => expect(onWasmReload).toHaveBeenCalledTimes(1))
-      expect(onWasmReload).toHaveBeenCalledWith([pathToFileURL(wasmOut).href])
-      expect(onRestart).not.toHaveBeenCalled()
-      await new Promise((resolve) => setTimeout(resolve, 120))
-      expect(onWasmReload).toHaveBeenCalledTimes(1)
-    })
-
-    it('defaults watch.restartOnSkip to true and emits hmr/restart on HostModule without explicit option', async () => {
-      await setup()
-      const onRestart = vi.fn(() => true)
-      ctx.on('hmr/restart', onRestart)
-
-      const hostPath = await load('host-default-restart.ts', component('host-default', 'v1'))
-      ctx.std.hmr['hostModules'].add(pathToFileURL(hostPath).href)
-
-      const reloaded = nextReload()
-      writeFileSync(hostPath, component('host-default', 'v2'))
-      change(hostPath)
-      await reloaded
-
-      await vi.waitFor(() => expect(onRestart).toHaveBeenCalledTimes(1))
-      expect(onRestart).toHaveBeenCalledWith([
-        { urls: [pathToFileURL(hostPath).href], reason: Hmr.SkipReason.HostModule },
-      ])
-    })
-
-    it('does not emit hmr/restart when watch.restartOnSkip is false and logs guidance', async () => {
-      await setup({ restartOnSkip: false })
-      const onRestart = vi.fn(() => true)
-      ctx.on('hmr/restart', onRestart)
-
-      const warnings: string[] = []
-      ctx.get('std:logger')!.exporter({
-        export(message) {
-          if (message.type === 'warn') warnings.push(format(...message.args))
-        },
-      })
-
-      const hostPath = await load('host-disabled-restart.ts', component('host-disabled', 'v1'))
-      ctx.std.hmr['hostModules'].add(pathToFileURL(hostPath).href)
-
-      const reloaded = nextReload()
-      writeFileSync(hostPath, component('host-disabled', 'v2'))
-      change(hostPath)
-      await reloaded
-
-      await vi.waitFor(() => {
-        expect(
-          warnings.some(
-            (w) => w.includes('host-disabled-restart.ts') && w.includes('watch.restartOnSkip'),
-          ),
-        ).to.equal(true)
-      })
-      expect(onRestart).not.toHaveBeenCalled()
-    })
-
-    it('includes AmbiguousImport and AmbiguousExport when watch.restartOnSkip is true', async () => {
-      await setup({ restartOnSkip: true })
-      const onRestart = vi.fn(() => true)
-      ctx.on('hmr/restart', onRestart)
-
-      const filePath = resolve(fixtureDir, 'ambiguous.ts')
-      writeFileSync(filePath, 'export const x = 1\n')
-      reconcile.mockResolvedValueOnce({
-        settled: [],
-        aborted: [],
-        skipped: [
-          { urls: [pathToFileURL(filePath).href], reason: Hmr.SkipReason.AmbiguousImport },
-          { urls: [pathToFileURL(filePath).href], reason: Hmr.SkipReason.AmbiguousExport },
-        ],
-      })
-
-      const reloaded = nextReload()
-      change(filePath)
-      await reloaded
-
-      await vi.waitFor(() => expect(onRestart).toHaveBeenCalledTimes(1))
-      expect(onRestart).toHaveBeenCalledWith([
-        { urls: [pathToFileURL(filePath).href], reason: Hmr.SkipReason.AmbiguousImport },
-        { urls: [pathToFileURL(filePath).href], reason: Hmr.SkipReason.AmbiguousExport },
-      ])
-    })
-
-    it('falls back to console.warn for manual-restart warnings and flush errors when std:logger is absent', async () => {
-      // oxlint-disable-next-line no-console
-      const consoleWarn = vi.spyOn(console, 'warn').mockImplementation(() => {})
-      try {
-        ctx = new Context()
-        await ctx.use(FakeFs, { baseUrl: new URL('.', import.meta.url).href })
-        hmr = ctx.use(Hmr, {
-          watch: { enabled: true, debounce: 50, files: ['__watch__/**'] },
-        } as Hmr.Config)
-        await hmr
-
-        const filePath = resolve(fixtureDir, 'no-logger-skip.ts')
-        writeFileSync(filePath, 'export const x = 1\n')
-        reconcile.mockResolvedValueOnce({
-          settled: [],
-          aborted: [],
-          skipped: [{ urls: [pathToFileURL(filePath).href], reason: Hmr.SkipReason.HostModule }],
-        })
-
-        const first = nextReload()
-        change(filePath)
-        await first
-
-        await vi.waitFor(() => expect(consoleWarn).toHaveBeenCalledTimes(1))
-        expect(consoleWarn.mock.calls[0][0]).toBe('[cordis:hmr]')
-        expect(String(consoleWarn.mock.calls[0][1])).toContain('no-logger-skip.ts')
-
-        const boom = new Error('flush failed')
-        reconcile.mockRejectedValueOnce(boom)
-        const second = nextReload()
-        change(filePath)
-        await second.catch(() => {})
-
-        await vi.waitFor(() => expect(consoleWarn).toHaveBeenCalledTimes(2))
-        expect(consoleWarn).toHaveBeenNthCalledWith(2, '[cordis:hmr]', boom)
-      } finally {
-        consoleWarn.mockRestore()
-      }
-    })
+    await vi.waitFor(() => {
+      writeFileSync(path, component('disk', 'v2'))
+      expect(ctx.bail('hmr-watch/disk' as any)).to.equal('v2')
+    }, { timeout: 5000, interval: 200 })
   })
 })

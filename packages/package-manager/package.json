@@ -1,56 +1,53 @@
 {
   "name": "@cordisjs/package-manager",
-  "version": "1.0.0-rc.1",
   "description": "Package manager service for Cordis",
-  "keywords": [
-    "component",
-    "cordis",
-    "install",
-    "manager",
-    "npm",
-    "package",
-    "pnpm",
-    "yarn"
+  "version": "1.0.0-rc.1",
+  "sideEffects": false,
+  "type": "module",
+  "main": "lib/index.js",
+  "types": "lib/index.d.ts",
+  "files": [
+    "lib"
   ],
-  "homepage": "https://cordis.io/",
-  "bugs": {
-    "url": "https://github.com/cordiverse/cordis/issues"
-  },
-  "license": "MIT",
   "author": "Shigma <shigma10826@gmail.com>",
+  "license": "MIT",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/cordiverse/cordis.git",
     "directory": "packages/package-manager"
   },
-  "files": [
-    "lib",
-    "wasm"
+  "bugs": {
+    "url": "https://github.com/cordiverse/cordis/issues"
+  },
+  "homepage": "https://cordis.io/",
+  "keywords": [
+    "cordis",
+    "component",
+    "package",
+    "manager",
+    "npm",
+    "pnpm",
+    "yarn",
+    "install"
   ],
-  "type": "module",
-  "sideEffects": false,
-  "main": "lib/index.js",
-  "types": "lib/index.d.ts",
-  "dependencies": {
-    "@cordisjs/postcard": "^1.0.0-rc.0",
-    "@cordisjs/wasm-loader": "^1.0.0-rc.0",
-    "cosmokit": "^1.8.1",
-    "schemastery": "^3.18.0",
-    "yaml": "^2.9.1"
+  "cordis": {
+    "description": {
+      "en": "Package Manager",
+      "zh": "包管理器"
+    }
+  },
+  "peerDependencies": {
+    "@cordisjs/fs": "^2.0.0-rc.2",
+    "cordis": "^4.0.0-rc.15"
   },
   "devDependencies": {
     "@cordisjs/fs": "^2.0.0-rc.2",
     "@cordisjs/logger": "^1.0.0-rc.0",
     "cordis": "^4.0.0-rc.15"
   },
-  "peerDependencies": {
-    "@cordisjs/fs": "^2.0.0-rc.2",
-    "cordis": "^4.0.0-rc.15"
-  },
-  "cordis": {
-    "description": {
-      "en": "Package Manager",
-      "zh": "包管理器"
-    }
+  "dependencies": {
+    "cosmokit": "^1.8.1",
+    "schemastery": "^3.18.0",
+    "yaml": "^2.9.1"
   }
 }

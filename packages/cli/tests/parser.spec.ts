@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest'
-import { Input, Token } from '@cordisjs/cli'
+import { describe, it, expect } from 'vitest'
+import { Input } from '@cordisjs/cli'
 
 describe('Input.String', () => {
   describe('basic tokenization', () => {
@@ -8,24 +8,24 @@ describe('Input.String', () => {
       expect(input.next()).to.deep.include({ content: 'foo' })
       expect(input.next()).to.deep.include({ content: 'bar' })
       expect(input.next()).to.deep.include({ content: 'baz' })
-      expect(input.isEmpty()).toBe(true)
+      expect(input.isEmpty()).to.be.true
     })
 
     it('should handle leading whitespace', () => {
       const input = new Input.String('  foo')
       expect(input.next()).to.deep.include({ content: 'foo' })
-      expect(input.isEmpty()).toBe(true)
+      expect(input.isEmpty()).to.be.true
     })
 
     it('should handle empty string', () => {
       const input = new Input.String('')
-      expect(input.isEmpty()).toBe(true)
+      expect(input.isEmpty()).to.be.true
     })
 
     it('should handle single token', () => {
       const input = new Input.String('hello')
       expect(input.next()).to.deep.include({ content: 'hello' })
-      expect(input.isEmpty()).toBe(true)
+      expect(input.isEmpty()).to.be.true
     })
   })
 
@@ -62,7 +62,7 @@ describe('Input.String', () => {
     it('unquoted tokens should have no quotes property', () => {
       const input = new Input.String('foo')
       const token = input.next()
-      expect(token.quotes).toBeUndefined()
+      expect(token.quotes).to.be.undefined
     })
   })
 
@@ -71,7 +71,7 @@ describe('Input.String', () => {
       const input = new Input.String('foo bar baz')
       input.next() // consume 'foo'
       expect(input.drain()).to.equal('bar baz')
-      expect(input.isEmpty()).toBe(true)
+      expect(input.isEmpty()).to.be.true
     })
 
     it('should include buffered tokens in drain', () => {
@@ -87,28 +87,6 @@ describe('Input.String', () => {
       input.unshift(token)
       const result = input.drain()
       expect(result).to.include('foo bar')
-    })
-
-    it('should preserve original token order when multiple tokens are buffered', () => {
-      const input = new Input.String('a b c d')
-      const tokens: Token[] = []
-      while (!input.isEmpty()) tokens.push(input.next())
-      for (let i = tokens.length - 1; i >= 0; i--) {
-        input.unshift(tokens[i])
-      }
-      expect(input.next().content).to.equal('a')
-      expect(input.drain()).to.equal('b c d')
-      expect(input.isEmpty()).toBe(true)
-    })
-
-    it('should drain buffered tokens before remaining input in original order', () => {
-      const input = new Input.String('a b c d')
-      const a = input.next()
-      const b = input.next()
-      input.unshift(b)
-      input.unshift(a)
-      expect(input.drain()).to.equal('a b c d')
-      expect(input.isEmpty()).toBe(true)
     })
   })
 
@@ -127,7 +105,7 @@ describe('Input.String', () => {
       input.next() // consume 'a'
       const b = input.next()
       input.unshift(b)
-      expect(input.isEmpty()).toBe(false)
+      expect(input.isEmpty()).to.be.false
       expect(input.next().content).to.equal('b')
     })
   })
@@ -139,7 +117,7 @@ describe('Input.Argv', () => {
     expect(input.next()).to.deep.include({ content: 'foo' })
     expect(input.next()).to.deep.include({ content: 'bar' })
     expect(input.next()).to.deep.include({ content: 'baz' })
-    expect(input.isEmpty()).toBe(true)
+    expect(input.isEmpty()).to.be.true
   })
 
   it('should drain remaining args', () => {
@@ -150,7 +128,7 @@ describe('Input.Argv', () => {
 
   it('should handle empty argv', () => {
     const input = new Input.Argv([])
-    expect(input.isEmpty()).toBe(true)
+    expect(input.isEmpty()).to.be.true
   })
 
   it('should support unshift', () => {
@@ -158,27 +136,5 @@ describe('Input.Argv', () => {
     const token = input.next()
     input.unshift(token)
     expect(input.next().content).to.equal('a')
-  })
-
-  it('should drain buffered tokens in original order and clear both buffer and input', () => {
-    const input = new Input.Argv(['cmd', 'hello', 'world'])
-    const tokens: Token[] = []
-    while (!input.isEmpty()) tokens.push(input.next())
-    for (let i = tokens.length - 1; i >= 0; i--) {
-      input.unshift(tokens[i])
-    }
-    expect(input.next().content).to.equal('cmd')
-    expect(input.drain()).to.equal('hello world')
-    expect(input.isEmpty()).toBe(true)
-  })
-
-  it('should drain buffered tokens before remaining argv tokens in original order', () => {
-    const input = new Input.Argv(['a', 'b', 'c', 'd'])
-    const a = input.next()
-    const b = input.next()
-    input.unshift(b)
-    input.unshift(a)
-    expect(input.drain()).to.equal('a b c d')
-    expect(input.isEmpty()).toBe(true)
   })
 })

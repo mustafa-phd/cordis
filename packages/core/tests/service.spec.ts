@@ -1,5 +1,5 @@
 import { Context, FiberState, Service } from '../src/index.ts'
-import { describe, expect, it } from 'vitest'
+import { expect, describe, it } from 'vitest'
 import { mock } from 'node:test'
 import { captureErrors, Counter, getHookSnapshot, sleep } from './utils.ts'
 
@@ -67,7 +67,7 @@ describe('Service', () => {
     }
 
     const root = new Context()
-    captureErrors(root)
+    const errors = captureErrors(root)
     root.provide('counter')
     root.set('counter', new Counter(root))
 
@@ -181,14 +181,11 @@ describe('Service', () => {
   class Foo extends Service {
     active = false
 
-    constructor(
-      ctx: Context,
-      public seq: string[],
-    ) {
+    constructor(ctx: Context, public seq: string[]) {
       super(ctx, 'foo')
     }
 
-    *[Service.init]() {
+    * [Service.init]() {
       this.active = true
       yield () => {
         this.active = false
@@ -285,7 +282,7 @@ describe('Service', () => {
     expect(seen).to.deep.equal([{ value: 1 }, { value: 1 }])
 
     // other fibers do not see the provider before it is ready
-    expect(root.get('foo')).toBeUndefined()
+    expect(root.get('foo')).to.be.undefined
     release.resolve()
     await root.fiber.dispose()
   })

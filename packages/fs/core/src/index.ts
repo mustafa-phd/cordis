@@ -3,17 +3,8 @@ import type {} from '@cordisjs/logger'
 import { Awaitable } from 'cosmokit'
 import { pathToFileURL } from 'node:url'
 import {
-  CopyOptions,
-  DirEntry,
-  EntryType,
-  MkdirOptions,
-  ReadlinkResult,
-  RealpathResult,
-  RemoveOptions,
-  StatOptions,
-  Stats,
-  WriteOptions,
-  WriteResult,
+  CopyOptions, DirEntry, EntryType, MkdirOptions, ReadlinkResult, RealpathResult,
+  RemoveOptions, StatOptions, Stats, WriteOptions, WriteResult,
 } from './entry.ts'
 import { FsError } from './error.ts'
 import { DirEntryRef, DirRef, EntryRef, FileRef, ReadOptions, ReadResult } from './ref.ts'
@@ -56,42 +47,6 @@ export type AccessMode = 'write'
 
 const accessModes: readonly string[] = ['write'] satisfies AccessMode[]
 
-const COPY_DIRECTORY_CONCURRENCY = 16
-
-class CopyLimiter {
-  private available: number
-  private waiters: (() => void)[] = []
-
-  constructor(limit: number) {
-    this.available = limit
-  }
-
-  async run<T>(task: () => Promise<T>): Promise<T> {
-    if (this.available > 0) {
-      this.available--
-    } else {
-      await new Promise<void>((resolve) => {
-        this.waiters.push(resolve)
-      })
-    }
-    try {
-      return await task()
-    } finally {
-      const next = this.waiters.shift()
-      if (next) {
-        next()
-      } else {
-        this.available++
-      }
-    }
-  }
-}
-
-interface CopyContext {
-  limiter: CopyLimiter
-  aborted: boolean
-}
-
 function normalizePrefix(prefix: string | URL) {
   if (prefix === '') return ''
   if (typeof prefix === 'string' && /^[a-zA-Z][a-zA-Z\d+.-]*:$/.test(prefix)) {
@@ -124,7 +79,7 @@ const RENAME_RETRIES = 10
 const RENAME_BACKOFF = 20
 
 function sleep(ms: number) {
-  return new Promise<void>((resolve) => setTimeout(resolve, ms))
+  return new Promise<void>(resolve => setTimeout(resolve, ms))
 }
 
 function isCode(error: unknown, code: FsError.Code) {
@@ -132,9 +87,7 @@ function isCode(error: unknown, code: FsError.Code) {
 }
 
 // whether `@cordisjs/fs` can check a version through the metadata of the provider
-function hasVersionedStat(
-  provider: FsProvider,
-): provider is FsProvider & Required<Pick<FsProvider, 'stat'>> {
+function hasVersionedStat(provider: FsProvider): provider is FsProvider & Required<Pick<FsProvider, 'stat'>> {
   return !!(provider.capabilities?.conditional?.stat && provider.stat)
 }
 
@@ -163,9 +116,7 @@ function toBaseUrl(input: string, base: URL | undefined) {
 
 // the URL without its query, its fragment and its trailing separators
 function toKey(url: URL) {
-  return url.href
-    .slice(0, url.href.length - url.hash.length - url.search.length)
-    .replace(/\/+$/, '')
+  return url.href.slice(0, url.href.length - url.hash.length - url.search.length).replace(/\/+$/, '')
 }
 
 // whether `url` is `base` or lies below it, compared by the URLs alone
@@ -179,9 +130,7 @@ function contains(base: URL, url: URL) {
 
 // the size of a file by its metadata, if it is one that resolves a range
 function fileSize(stats: Stats) {
-  if (stats.type === 'file' && Number.isSafeInteger(stats.size) && stats.size >= 0) {
-    return stats.size
-  }
+  if (stats.type === 'file' && Number.isSafeInteger(stats.size) && stats.size >= 0) return stats.size
 }
 
 // The state of a stream opened by `deferred()`.
@@ -224,61 +173,53 @@ function deferred(open: (state: Opening) => Promise<ReadableStream<Uint8Array> |
     controller.error(error)
   }
 
-  return new ReadableStream<Uint8Array>(
-    {
-      start(value) {
-        controller = value
-        opened = (async () => {
-          const source = await open(state)
-          if (!source) return
-          if (state.cancelled) {
-            cancelling = source.cancel(reason)
-            return
-          }
-          reader = source.getReader()
-          // The source may report its closing before the pending read that
-          // returns its last chunk, which then closes the stream after the chunk.
-          reader.closed.then(() => {
-            ended = true
-            if (!pulling) close()
-          }, fail)
-        })()
-        return opened
-      },
-      async pull() {
-        pulling = true
-        let result: ReadableStreamReadResult<Uint8Array>
-        try {
-          result = await reader!.read()
-        } catch (error) {
-          fail(error)
+  return new ReadableStream<Uint8Array>({
+    start(value) {
+      controller = value
+      opened = (async () => {
+        const source = await open(state)
+        if (!source) return
+        if (state.cancelled) {
+          cancelling = source.cancel(reason)
           return
-        } finally {
-          pulling = false
         }
-        const { done, value } = result
-        if (state.cancelled || closed) return
-        if (!done) controller.enqueue(value)
-        if (done || ended) close()
-      },
-      cancel(value) {
-        state.cancelled = true
-        reason = value
-        if (reader) {
-          const pending = reader.cancel(value)
-          reader.releaseLock()
-          return pending
-        }
-        if (state.requested) {
-          return opened!.then(
-            () => cancelling,
-            () => {},
-          )
-        }
-      },
+        reader = source.getReader()
+        // The source may report its closing before the pending read that
+        // returns its last chunk, which then closes the stream after the chunk.
+        reader.closed.then(() => {
+          ended = true
+          if (!pulling) close()
+        }, fail)
+      })()
+      return opened
     },
-    { highWaterMark: 0 },
-  )
+    async pull() {
+      pulling = true
+      let result: ReadableStreamReadResult<Uint8Array>
+      try {
+        result = await reader!.read()
+      } catch (error) {
+        fail(error)
+        return
+      } finally {
+        pulling = false
+      }
+      const { done, value } = result
+      if (state.cancelled || closed) return
+      if (!done) controller.enqueue(value)
+      if (done || ended) close()
+    },
+    cancel(value) {
+      state.cancelled = true
+      reason = value
+      if (reader) {
+        const pending = reader.cancel(value)
+        reader.releaseLock()
+        return pending
+      }
+      if (state.requested) return opened!.then(() => cancelling, () => {})
+    },
+  }, { highWaterMark: 0 })
 }
 
 // A stream of the same chunks as `stream`, whose first chunk has been read,
@@ -296,25 +237,22 @@ async function primed(stream: ReadableStream<Uint8Array>) {
     }
   }
   const first = await read()
-  return new ReadableStream<Uint8Array>(
-    {
-      start(controller) {
-        if (first.done) return controller.close()
-        controller.enqueue(first.value)
-      },
-      async pull(controller) {
-        const { done, value } = await read()
-        if (done) return controller.close()
-        controller.enqueue(value)
-      },
-      cancel(reason) {
-        const pending = reader.cancel(reason)
-        reader.releaseLock()
-        return pending
-      },
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      if (first.done) return controller.close()
+      controller.enqueue(first.value)
     },
-    { highWaterMark: 0 },
-  )
+    async pull(controller) {
+      const { done, value } = await read()
+      if (done) return controller.close()
+      controller.enqueue(value)
+    },
+    cancel(reason) {
+      const pending = reader.cancel(reason)
+      reader.releaseLock()
+      return pending
+    },
+  }, { highWaterMark: 0 })
 }
 
 /**
@@ -372,9 +310,7 @@ export class Fs extends Service<Fs.Intercept> {
     const key = normalizePrefix(prefix)
     return this.ctx.effect(() => {
       for (const other of this._mounts.keys()) {
-        if (overlaps(key, other)) {
-          throw new Error(`cannot mount at ${key}, which overlaps the mount at ${other}`)
-        }
+        if (overlaps(key, other)) throw new Error(`cannot mount at ${key}, which overlaps the mount at ${other}`)
       }
       this._mounts.set(key, { prefix: key, provider })
       this._reroute()
@@ -413,11 +349,7 @@ export class Fs extends Service<Fs.Intercept> {
 
   private _provider<K extends Operation>(url: URL, name: K, mount = this._route(url)) {
     if (!mount.provider[name]) {
-      throw new FsError(
-        'NotSupported',
-        url,
-        `the provider mounted at ${mount.prefix} does not support ${name}()`,
-      )
+      throw new FsError('NotSupported', url, `the provider mounted at ${mount.prefix} does not support ${name}()`)
     }
     return mount.provider as FsProvider & Required<Pick<FsProvider, K>>
   }
@@ -425,11 +357,7 @@ export class Fs extends Service<Fs.Intercept> {
   private _connect(watcher: Watcher, mount: Mount) {
     const { provider, prefix } = mount
     if (!provider.watch) {
-      throw new FsError(
-        'NotSupported',
-        watcher.url,
-        `the provider mounted at ${prefix} does not support watch()`,
-      )
+      throw new FsError('NotSupported', watcher.url, `the provider mounted at ${prefix} does not support watch()`)
     }
     const dispose = provider.watch(watcher)
     this._watchers.set(watcher, { mount, dispose })
@@ -448,11 +376,9 @@ export class Fs extends Service<Fs.Intercept> {
     for (const [watcher, connection] of this._watchers) {
       const mount = this._match(watcher.url)
       if (mount === connection?.mount) continue
-      stops.push(this._disconnect(watcher).catch((error) => watcher.emit('error', error)))
+      stops.push(this._disconnect(watcher).catch(error => watcher.emit('error', error)))
       if (!mount) {
-        this.ctx
-          .get('std:logger')
-          ?.debug('watch of %s is suspended without a provider', watcher.url.href)
+        this.ctx.get('std:logger')?.debug('watch of %s is suspended without a provider', watcher.url.href)
         continue
       }
       try {
@@ -497,11 +423,7 @@ export class Fs extends Service<Fs.Intercept> {
     const versioned = hasVersionedStat(provider)
     const native = ifMatch !== undefined && !!conditional?.read
     if (ifMatch !== undefined && !native && !versioned) {
-      throw new FsError(
-        'NotSupported',
-        url,
-        `the provider mounted at ${mount.prefix} cannot read ${url.href} conditionally`,
-      )
+      throw new FsError('NotSupported', url, `the provider mounted at ${mount.prefix} cannot read ${url.href} conditionally`)
     }
     const stat = async () => {
       const stats = await provider.stat!(url, { follow: true })
@@ -512,10 +434,7 @@ export class Fs extends Service<Fs.Intercept> {
     return deferred(async (state) => {
       const read = async (options: ReadOptions, rest: readonly ReadOptions[]) => {
         state.requested = true
-        const { stream } = await provider.read(
-          url,
-          native ? { ...options, ifMatch } : { ...options },
-        )
+        const { stream } = await provider.read(url, native ? { ...options, ifMatch } : { ...options })
         return rest.reduce(sliceStream, stream)
       }
 
@@ -527,7 +446,7 @@ export class Fs extends Service<Fs.Intercept> {
         return read({}, slices)
       }
       const [first, ...rest] = slices
-      const canReadFirst = range === 'signed' || ((first.start ?? 0) >= 0 && (first.end ?? 0) >= 0)
+      const canReadFirst = range === 'signed' || (first.start ?? 0) >= 0 && (first.end ?? 0) >= 0
       if (canReadFirst && !rest.length) {
         if (precheck) await stat()
         if (state.cancelled) return
@@ -553,11 +472,7 @@ export class Fs extends Service<Fs.Intercept> {
   // cancellation of one branch of a tee remains pending until the consumer
   // of the other branch finishes.
   /** @internal */
-  async _write(
-    url: URL,
-    data: Blob | ReadableStream<Uint8Array>,
-    options: WriteOptions,
-  ): Promise<WriteResult> {
+  async _write(url: URL, data: Blob | ReadableStream<Uint8Array>, options: WriteOptions): Promise<WriteResult> {
     try {
       checkVersion(options.ifMatch)
       if (options.exclusive && options.ifMatch !== undefined) {
@@ -565,20 +480,15 @@ export class Fs extends Service<Fs.Intercept> {
       }
       // checked before the destination is resolved
       this._provider(url, 'write')
-      return await this._writeFile(
-        url,
-        options,
-        data instanceof Blob,
-        async (mount, dest, options) => {
-          const body = data instanceof Blob ? data.stream() : data
-          try {
-            return await this._provider(dest, 'write', mount).write(dest, body, options)
-          } catch (error) {
-            if (body !== data) body.cancel(error).catch(() => {})
-            throw error
-          }
-        },
-      )
+      return await this._writeFile(url, options, data instanceof Blob, async (mount, dest, options) => {
+        const body = data instanceof Blob ? data.stream() : data
+        try {
+          return await this._provider(dest, 'write', mount).write(dest, body, options)
+        } catch (error) {
+          if (body !== data) body.cancel(error).catch(() => {})
+          throw error
+        }
+      })
     } catch (error) {
       if (!(data instanceof Blob)) data.cancel(error).catch(() => {})
       throw error
@@ -598,43 +508,22 @@ export class Fs extends Service<Fs.Intercept> {
   // destination is checked through a versioned `stat()` before a direct
   // write, and before each rename of a staged one.
   private async _writeFile(
-    url: URL,
-    options: WriteOptions,
-    retryable: boolean,
-    transfer: (
-      mount: Mount,
-      dest: URL,
-      options: TransferOptions & Pick<WriteOptions, 'mode' | 'ifMatch'>,
-    ) => Promise<WriteResult | void>,
+    url: URL, options: WriteOptions, retryable: boolean,
+    transfer: (mount: Mount, dest: URL, options: TransferOptions & Pick<WriteOptions, 'mode' | 'ifMatch'>) => Promise<WriteResult | void>,
   ): Promise<WriteResult> {
     const mount = this._route(url)
     const { provider } = mount
     const { atomic, exclusive, mode, ifMatch } = options
     if (exclusive && !provider.capabilities?.exclusive) {
-      throw new FsError(
-        'NotSupported',
-        url,
-        `the provider mounted at ${mount.prefix} does not create a file exclusively`,
-      )
+      throw new FsError('NotSupported', url, `the provider mounted at ${mount.prefix} does not create a file exclusively`)
     }
     const staged = !!atomic && !provider.capabilities?.atomic
-    if (
-      staged &&
-      (exclusive || !provider.capabilities?.exclusive || !provider.rename || !provider.remove)
-    ) {
-      throw new FsError(
-        'NotSupported',
-        url,
-        `cannot atomically ${exclusive ? 'create' : 'replace'} a file at ${url.href}`,
-      )
+    if (staged && (exclusive || !provider.capabilities?.exclusive || !provider.rename || !provider.remove)) {
+      throw new FsError('NotSupported', url, `cannot atomically ${exclusive ? 'create' : 'replace'} a file at ${url.href}`)
     }
     const native = ifMatch !== undefined && !staged && !!provider.capabilities?.conditional?.write
     if (ifMatch !== undefined && !native && !hasVersionedStat(provider)) {
-      throw new FsError(
-        'NotSupported',
-        url,
-        `the provider mounted at ${mount.prefix} cannot write ${url.href} conditionally`,
-      )
+      throw new FsError('NotSupported', url, `the provider mounted at ${mount.prefix} cannot write ${url.href} conditionally`)
     }
     // checks the version of the destination, which is missing on `NotFound`
     const check = async (dest: URL, follow: boolean) => {
@@ -646,10 +535,7 @@ export class Fs extends Service<Fs.Intercept> {
       }
       matchVersion(dest, stats, ifMatch!, mount.prefix)
     }
-    const forwarded: TransferOptions & Pick<WriteOptions, 'mode' | 'ifMatch'> = {
-      exclusive: !!exclusive,
-      atomic: !!atomic && !staged,
-    }
+    const forwarded: TransferOptions & Pick<WriteOptions, 'mode' | 'ifMatch'> = { exclusive: !!exclusive, atomic: !!atomic && !staged }
     if (mode !== undefined) forwarded.mode = mode
     if (native) forwarded.ifMatch = ifMatch
     if (!staged && !(exclusive && provider.realpath)) {
@@ -659,15 +545,13 @@ export class Fs extends Service<Fs.Intercept> {
         }
         await check(url, true)
       }
-      return (await transfer(mount, url, forwarded)) ?? {}
+      return await transfer(mount, url, forwarded) ?? {}
     }
 
     const owns = (location: URL) => this._match(location) === mount
     const { url: dest, stats } = await fileTarget(url, mount, owns, staged).catch((error) => {
       // a missing parent directory, by which the file is missing
-      if (ifMatch !== undefined && isCode(error, 'NotFound')) {
-        matchVersion(url, undefined, ifMatch, mount.prefix)
-      }
+      if (ifMatch !== undefined && isCode(error, 'NotFound')) matchVersion(url, undefined, ifMatch, mount.prefix)
       throw error
     })
     if (isHierarchical(dest) && dest.pathname.endsWith('/')) {
@@ -675,16 +559,10 @@ export class Fs extends Service<Fs.Intercept> {
     }
     // `stats` of the destination is missing only where `stat()` fails with `NotFound`
     if (ifMatch !== undefined) matchVersion(dest, stats, ifMatch, mount.prefix)
-    if (stats?.type === 'directory') {
-      throw new FsError('IsADirectory', url, `expected a file at ${dest.href}`)
-    }
-    if (exclusive && stats) {
-      throw new FsError('AlreadyExists', dest, `file already exists: ${dest.href}`)
-    }
-    if (!staged) return (await transfer(mount, dest, forwarded)) ?? {}
-    if (stats && stats.type !== 'file') {
-      throw new FsError('NotSupported', url, `cannot replace a ${stats.type} at ${dest.href}`)
-    }
+    if (stats?.type === 'directory') throw new FsError('IsADirectory', url, `expected a file at ${dest.href}`)
+    if (exclusive && stats) throw new FsError('AlreadyExists', dest, `file already exists: ${dest.href}`)
+    if (!staged) return await transfer(mount, dest, forwarded) ?? {}
+    if (stats && stats.type !== 'file') throw new FsError('NotSupported', url, `cannot replace a ${stats.type} at ${dest.href}`)
     if (stats && provider.access) await provider.access(dest, 'write')
     // `rename()` and `remove()` are checked above
     const staging = provider as FsProvider & Required<Pick<FsProvider, 'rename' | 'remove'>>
@@ -694,15 +572,10 @@ export class Fs extends Service<Fs.Intercept> {
       // the provider removes a file that it creates exclusively and then fails to write
       temporary = await createTemporary(dest, owns, (url) => {
         const options = { exclusive: true, atomic: false }
-        return transfer(
-          mount,
-          url,
-          finalMode === undefined ? options : { ...options, mode: finalMode },
-        )
+        return transfer(mount, url, finalMode === undefined ? options : { ...options, mode: finalMode })
       })
     } else {
-      const writer = this._provider(dest, 'write', mount) as typeof staging &
-        Required<Pick<FsProvider, 'write'>>
+      const writer = this._provider(dest, 'write', mount) as typeof staging & Required<Pick<FsProvider, 'write'>>
       const reservation = await reserveFile(dest, writer, owns, mode ?? stats?.mode)
       temporary = reservation.url
       if (reservation.mode !== undefined) forwarded.mode = reservation.mode
@@ -735,9 +608,7 @@ export class Fs extends Service<Fs.Intercept> {
   async access(path: Path, mode: AccessMode): Promise<void> {
     // checked here, so that a provider receives only the modes it is declared to receive
     if (!accessModes.includes(mode)) {
-      throw new TypeError(
-        `expected an access mode of ${accessModes.map((mode) => JSON.stringify(mode)).join(', ')}, got ${JSON.stringify(mode)}`,
-      )
+      throw new TypeError(`expected an access mode of ${accessModes.map(mode => JSON.stringify(mode)).join(', ')}, got ${JSON.stringify(mode)}`)
     }
     const url = this.resolve(path)
     return this._provider(url, 'access').access(url, mode)
@@ -753,11 +624,7 @@ export class Fs extends Service<Fs.Intercept> {
     const to = this.resolve(dest)
     const mount = this._route(from)
     if (this._route(to) !== mount) {
-      throw new FsError(
-        'CrossesDevices',
-        from,
-        `cannot rename ${from.href} to ${to.href} of another mount`,
-      )
+      throw new FsError('CrossesDevices', from, `cannot rename ${from.href} to ${to.href} of another mount`)
     }
     return this._provider(from, 'rename', mount).rename(from, to)
   }
@@ -799,12 +666,7 @@ export class Fs extends Service<Fs.Intercept> {
       await this.stat(path)
       return true
     } catch (error) {
-      if (
-        error instanceof FsError &&
-        (error.code === 'NotFound' || error.code === 'NotADirectory')
-      ) {
-        return false
-      }
+      if (error instanceof FsError && (error.code === 'NotFound' || error.code === 'NotADirectory')) return false
       throw error
     }
   }
@@ -813,21 +675,18 @@ export class Fs extends Service<Fs.Intercept> {
    * List the entries of a directory, as `ctx.std.fs.dir(path).list()` does. A
    * failure, including an invalid path, is thrown from the iteration.
    */
-  async *readdir(path: Path): AsyncIterable<DirEntryRef> {
+  async* readdir(path: Path): AsyncIterable<DirEntryRef> {
     yield* this.dir(path).list()
   }
 
-  private async *_list(url: URL): AsyncIterable<DirEntryRef> {
+  private async* _list(url: URL): AsyncIterable<DirEntryRef> {
     // a copy, so that a change of the reference does not affect the iteration
     url = new URL(url)
     for await (const { name, type } of this._provider(url, 'readdir').readdir(url)) {
       const location = resolvePath([name], url)
-      const entry =
-        type === 'file'
-          ? new FileRef(this, location)
-          : type === 'directory'
-            ? new DirRef(this, location)
-            : new EntryRef(this, location)
+      const entry = type === 'file' ? new FileRef(this, location)
+        : type === 'directory' ? new DirRef(this, location)
+          : new EntryRef(this, location)
       yield Object.defineProperty(entry, 'type', { value: type, enumerable: true }) as DirEntryRef
     }
   }
@@ -865,19 +724,6 @@ export class Fs extends Service<Fs.Intercept> {
   }
 
   /**
-   * Return the canonical location that `path` designates with every symbolic
-   * link resolved by the mounted provider, or the resolved URL as-is when the
-   * provider does not implement `realpath()`.
-   */
-  async realpath(path: Path): Promise<URL> {
-    const url = this.resolve(path)
-    const { provider } = this._route(url)
-    if (!provider.realpath) return url
-    const { url: resolved } = await provider.realpath(url)
-    return resolved
-  }
-
-  /**
    * Copy a file, or with `recursive` a directory with every entry below it,
    * also between two mounts. The parent of `dest` is not created. The
    * permission bits of a file are copied where both providers have them;
@@ -907,11 +753,7 @@ export class Fs extends Service<Fs.Intercept> {
     const from = this.resolve(src)
     const to = this.resolve(dest)
     if (contains(from, to)) {
-      throw new FsError(
-        'InvalidPath',
-        to,
-        `cannot copy ${from.href} to ${to.href} at or below itself`,
-      )
+      throw new FsError('InvalidPath', to, `cannot copy ${from.href} to ${to.href} at or below itself`)
     }
     const { recursive = false, exclusive = false, dereference = false, atomic = false } = options
     const stats = await this.stat(from, { follow: dereference })
@@ -919,32 +761,14 @@ export class Fs extends Service<Fs.Intercept> {
   }
 
   // `stats` of the source, if they have been obtained
-  private async _copy(
-    from: URL,
-    to: URL,
-    type: EntryType,
-    options: Required<CopyOptions>,
-    stats?: Stats,
-    context?: CopyContext,
-  ) {
+  private async _copy(from: URL, to: URL, type: EntryType, options: Required<CopyOptions>, stats?: Stats) {
     if (options.atomic && type !== 'file') {
       throw new FsError('NotSupported', from, `cannot atomically copy a ${type} at ${from.href}`)
     }
     if (type === 'symlink') return this._copyLink(from, to, options)
-    if (type === 'directory') {
-      return this._copyDirectory(
-        from,
-        to,
-        options,
-        context ?? { limiter: new CopyLimiter(COPY_DIRECTORY_CONCURRENCY), aborted: false },
-      )
-    }
+    if (type === 'directory') return this._copyDirectory(from, to, options)
     if (type !== 'file') {
-      throw new FsError(
-        'NotSupported',
-        from,
-        `cannot copy ${from.href}, which is neither a file, a directory nor a link`,
-      )
+      throw new FsError('NotSupported', from, `cannot copy ${from.href}, which is neither a file, a directory nor a link`)
     }
     const source = this._route(from)
     // a copy by the provider reads the source again for each attempt
@@ -954,94 +778,41 @@ export class Fs extends Service<Fs.Intercept> {
       this._provider(from, 'read', source)
       this._provider(to, 'write')
     }
-    await this._writeFile(
-      to,
-      { ...options, mode: stats?.mode },
-      retryable,
-      async (mount, dest, writeOptions) => {
-        const { mode: destinationMode, ...transfer } = writeOptions
-        if (mount === source && mount.provider.copy) {
-          return mount.provider.copy(from, dest, transfer)
-        }
-        const target = this._provider(dest, 'write', mount)
-        const mode = (stats ?? (await this.stat(from))).mode ?? destinationMode
-        const { stream } = await this._provider(from, 'read', source).read(from, {})
-        const body = await primed(stream)
-        try {
-          await target.write(dest, body, mode === undefined ? transfer : { ...transfer, mode })
-        } catch (error) {
-          body.cancel(error).catch(() => {})
-          throw error
-        }
-      },
-    )
+    await this._writeFile(to, { ...options, mode: stats?.mode }, retryable, async (mount, dest, writeOptions) => {
+      const { mode: destinationMode, ...transfer } = writeOptions
+      if (mount === source && mount.provider.copy) {
+        return mount.provider.copy(from, dest, transfer)
+      }
+      const target = this._provider(dest, 'write', mount)
+      const mode = (stats ?? await this.stat(from)).mode ?? destinationMode
+      const { stream } = await this._provider(from, 'read', source).read(from, {})
+      const body = await primed(stream)
+      try {
+        await target.write(dest, body, mode === undefined ? transfer : { ...transfer, mode })
+      } catch (error) {
+        body.cancel(error).catch(() => {})
+        throw error
+      }
+    })
   }
 
-  private async _copyDirectory(
-    from: URL,
-    to: URL,
-    options: Required<CopyOptions>,
-    context: CopyContext,
-  ) {
+  private async _copyDirectory(from: URL, to: URL, options: Required<CopyOptions>) {
     if (!options.recursive) {
-      throw new FsError(
-        'IsADirectory',
-        from,
-        `cannot copy the directory ${from.href} without \`recursive\``,
-      )
+      throw new FsError('IsADirectory', from, `cannot copy the directory ${from.href} without \`recursive\``)
     }
     // listed before the destination is created
-    const entries = await context.limiter.run(async () => {
-      const list: DirEntryRef[] = []
-      for await (const entry of this._list(from)) list.push(entry)
-      const existing = await this._statIfExists(to, true)
-      if (!existing) {
-        await this.mkdir(to)
-      } else if (existing.type !== 'directory') {
-        throw new FsError(
-          'NotADirectory',
-          to,
-          `cannot copy the directory ${from.href} onto the non-directory ${to.href}`,
-        )
-      }
-      return list
-    })
-
-    let index = 0
-    let hasError = false
-    let firstError: unknown
-    const workerCount = Math.min(COPY_DIRECTORY_CONCURRENCY, entries.length)
-    const workers = Array.from({ length: workerCount }, async () => {
-      while (!hasError && !context.aborted) {
-        const current = index++
-        if (current >= entries.length) return
-        const { name, url, type } = entries[current]
-        try {
-          const stats =
-            type === 'symlink' && options.dereference
-              ? await context.limiter.run(() => this.stat(url))
-              : undefined
-          const targetType = stats?.type ?? type
-          const destChild = resolvePath([name], to)
-          if (targetType === 'directory') {
-            await this._copy(url, destChild, targetType, options, stats, context)
-          } else {
-            await context.limiter.run(() =>
-              this._copy(url, destChild, targetType, options, stats, context),
-            )
-          }
-        } catch (error) {
-          if (!hasError) {
-            hasError = true
-            firstError = error
-          }
-          context.aborted = true
-          return
-        }
-      }
-    })
-    await Promise.all(workers)
-    if (hasError) throw firstError
+    const entries: DirEntryRef[] = []
+    for await (const entry of this._list(from)) entries.push(entry)
+    const existing = await this._statIfExists(to, true)
+    if (!existing) {
+      await this.mkdir(to)
+    } else if (existing.type !== 'directory') {
+      throw new FsError('NotADirectory', to, `cannot copy the directory ${from.href} onto the non-directory ${to.href}`)
+    }
+    for (const { name, url, type } of entries) {
+      const stats = type === 'symlink' && options.dereference ? await this.stat(url) : undefined
+      await this._copy(url, resolvePath([name], to), stats?.type ?? type, options, stats)
+    }
   }
 
   private async _copyLink(from: URL, to: URL, options: Required<CopyOptions>) {
@@ -1050,19 +821,11 @@ export class Fs extends Service<Fs.Intercept> {
     const target = await this.readlink(from)
     const existing = await this._statIfExists(to, false)
     if (existing?.type === 'directory') {
-      throw new FsError(
-        'IsADirectory',
-        to,
-        `cannot copy the link ${from.href} onto the directory ${to.href}`,
-      )
+      throw new FsError('IsADirectory', to, `cannot copy the link ${from.href} onto the directory ${to.href}`)
     }
     if (existing) {
       if (options.exclusive) {
-        throw new FsError(
-          'AlreadyExists',
-          to,
-          `cannot copy ${from.href} onto the existing ${to.href}`,
-        )
+        throw new FsError('AlreadyExists', to, `cannot copy ${from.href} onto the existing ${to.href}`)
       }
       await this.remove(to)
     }
@@ -1124,17 +887,8 @@ export namespace Fs {
 type TransferOptions = Required<Pick<WriteOptions, 'exclusive' | 'atomic'>>
 
 type Operation =
-  | 'read'
-  | 'write'
-  | 'access'
-  | 'rename'
-  | 'remove'
-  | 'stat'
-  | 'readdir'
-  | 'mkdir'
-  | 'copy'
-  | 'symlink'
-  | 'readlink'
+  | 'read' | 'write' | 'access' | 'rename' | 'remove'
+  | 'stat' | 'readdir' | 'mkdir' | 'copy' | 'symlink' | 'readlink'
 
 /**
  * A provider of the locations below its mount. An operation fails with an
@@ -1178,10 +932,8 @@ export interface FsProvider {
    *   by the same commit that replaces the file.
    */
   write?(
-    url: URL,
-    body: ReadableStream<Uint8Array>,
-    options: Required<Pick<WriteOptions, 'exclusive' | 'atomic'>> &
-      Pick<WriteOptions, 'mode' | 'ifMatch'>,
+    url: URL, body: ReadableStream<Uint8Array>,
+    options: Required<Pick<WriteOptions, 'exclusive' | 'atomic'>> & Pick<WriteOptions, 'mode' | 'ifMatch'>,
   ): Promise<WriteResult>
   /** Reject when the operation of `mode` is known to be denied. */
   access?(url: URL, mode: AccessMode): Promise<void>
@@ -1207,11 +959,7 @@ export interface FsProvider {
    * Copy a file to a location of the same mount, with the semantics of
    * `Fs.copy()` for a file. `exclusive` and `atomic` are those of `write()`.
    */
-  copy?(
-    src: URL,
-    dest: URL,
-    options: Required<Pick<WriteOptions, 'exclusive' | 'atomic'>>,
-  ): Promise<void>
+  copy?(src: URL, dest: URL, options: Required<Pick<WriteOptions, 'exclusive' | 'atomic'>>): Promise<void>
   /** Create a symbolic link at `url` that stores `target` as given. */
   symlink?(target: string, url: URL): Promise<void>
   /** Return the target of a symbolic link as stored, and fail with `NotALink` on another entry. */
@@ -1268,7 +1016,6 @@ export namespace FsProvider {
   }
 }
 
-// oxlint-disable-next-line typescript/no-unsafe-declaration-merging
 export interface BaseFs extends FsProvider {}
 
 /** A provider that mounts itself at `config.mount`. */

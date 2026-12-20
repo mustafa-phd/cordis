@@ -6,8 +6,9 @@ import Logger from '@cordisjs/logger'
 import LoggerConsole from '@cordisjs/logger-console'
 import { cpSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
+import { expect, describe, it, beforeAll, afterAll, afterEach, beforeEach } from 'vitest'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import Hmr from '../src/index.ts'
 import { ModuleLoader } from '../src/runtime/index.ts'
 
 const testDir = dirname(fileURLToPath(import.meta.url))
@@ -58,10 +59,7 @@ function waitFor(condFn: () => boolean | any, timeout = 8000, interval = 100): P
   })
 }
 
-async function createContext(
-  group: string,
-  configFile: string,
-): Promise<{ ctx: Context; fiber: Fiber; include: Include }> {
+async function createContext(group: string, configFile: string): Promise<{ ctx: Context; fiber: Fiber; include: Include }> {
   const dir = copyFixtures(group)
   const ctx = new Context()
   await ctx.use(Logger)
@@ -127,13 +125,13 @@ function liveNested(stats: any) {
 }
 
 function liveIds(gate: Gate) {
-  return gate.fibers.filter((fiber) => fiber.runtime!.fibers.has(fiber)).map((fiber) => fiber.id)
+  return gate.fibers.filter(fiber => fiber.runtime!.fibers.has(fiber)).map(fiber => fiber.id)
 }
 
 function dropCached(name: string) {
   const cache = ModuleLoader.fromInternal()?.loadCache
   if (!cache) return
-  for (const key of [...(Map.prototype.keys.call(cache) as Iterable<string>)]) {
+  for (const key of [...Map.prototype.keys.call(cache) as Iterable<string>]) {
     if (key.includes(name)) Map.prototype.delete.call(cache, key)
   }
 }
@@ -165,7 +163,7 @@ describe('HMR', () => {
 
     afterAll(async () => {
       fiber?.dispose()
-      await new Promise((resolve) => setTimeout(resolve, 200))
+      await new Promise(r => setTimeout(r, 200))
     })
 
     it('should keep a single nested entry when its host reloads too', async () => {
@@ -174,9 +172,9 @@ describe('HMR', () => {
 
       // one change, two entries in the batch: the tree host and the entry
       // nested two fiber levels below it
-      treeDep.modify((c) => c.replace("version = 'tree-v1'", "version = 'tree-v2'"))
+      treeDep.modify(c => c.replace("version = 'tree-v1'", "version = 'tree-v2'"))
       const result = await ctx.std.hmr.reconcile(() => [treeDep.path])
-      expect(result.settled.map((fiber) => fiber.state)).to.not.include(FiberState.FAILED)
+      expect(result.settled.map(fiber => fiber.state)).to.not.include(FiberState.FAILED)
 
       expect(ctx.bail('hmr-test/get-tree')).to.equal('tree-v2')
       expect(ctx.bail('hmr-test/get-nested')).to.equal('tree-v2')
@@ -192,7 +190,7 @@ describe('HMR', () => {
       // batch 1: the host registers its subtree and then stalls inside init,
       // which defers its own unload and keeps the intermediate fiber active
       stats.stallTreeInit = 3000
-      treeDep.modify((c) => c.replace("version = 'tree-v1'", "version = 'tree-v2'"))
+      treeDep.modify(c => c.replace("version = 'tree-v1'", "version = 'tree-v2'"))
       const first = ctx.std.hmr.reconcile(() => [treeDep.path])
       await waitFor(() => ctx.bail('hmr-test/get-nested') === 'tree-v2')
 
@@ -202,9 +200,7 @@ describe('HMR', () => {
       stats.stallTreeInit = 0
       treeDep.write(treeDep.original.replace("version = 'tree-v1'", "version = 'tree-v3'"))
       const results = await Promise.all([first, ctx.std.hmr.reconcile(() => [treeDep.path])])
-      expect(
-        results.flatMap((result) => result.settled).map((fiber) => fiber.state),
-      ).to.not.include(FiberState.FAILED)
+      expect(results.flatMap(result => result.settled).map(fiber => fiber.state)).to.not.include(FiberState.FAILED)
 
       expect(ctx.bail('hmr-test/get-tree')).to.equal('tree-v3')
 
@@ -231,7 +227,7 @@ describe('HMR', () => {
 
     afterAll(async () => {
       fiber?.dispose()
-      await new Promise((resolve) => setTimeout(resolve, 500))
+      await new Promise(r => setTimeout(r, 500))
     })
 
     it('should not start the new instance before the old one released', async () => {
@@ -239,7 +235,7 @@ describe('HMR', () => {
       await waitFor(() => ctx.bail('hmr-test/get-slow') === 'drain-v1')
       const overlaps = stats.slowOverlaps ?? 0
 
-      drainDep.modify((c) => c.replace("version = 'drain-v1'", "version = 'drain-v2'"))
+      drainDep.modify(c => c.replace("version = 'drain-v1'", "version = 'drain-v2'"))
       await ctx.std.hmr.reconcile(() => [drainDep.path])
       expect(ctx.bail('hmr-test/get-slow')).to.equal('drain-v2')
 
@@ -250,7 +246,7 @@ describe('HMR', () => {
       const stats = (globalThis as any).__hmrTest
       await waitFor(() => ctx.bail('hmr-test/get-fast') === 'drain-v1')
 
-      drainDep.modify((c) => c.replace("version = 'drain-v1'", "version = 'drain-v3'"))
+      drainDep.modify(c => c.replace("version = 'drain-v1'", "version = 'drain-v3'"))
       const reloaded = ctx.std.hmr.reconcile(() => [drainDep.path])
       await waitFor(() => ctx.bail('hmr-test/get-fast') === 'drain-v3')
       const fastAppliedAt = stats.fastAppliedAt
@@ -282,7 +278,7 @@ describe('HMR', () => {
 
     afterAll(async () => {
       fiber?.dispose()
-      await new Promise((resolve) => setTimeout(resolve, 200))
+      await new Promise(r => setTimeout(r, 200))
     })
 
     it('should rebuild every fiber, each keeping its own config', async () => {
@@ -292,7 +288,7 @@ describe('HMR', () => {
       expect(ctx.bail('hmr-test/get-multi', 'b')).to.equal('multi-v1')
 
       stats.multiApplies = []
-      componentMulti.modify((c) => c.replace("version = 'multi-v1'", "version = 'multi-v2'"))
+      componentMulti.modify(c => c.replace("version = 'multi-v1'", "version = 'multi-v2'"))
       const result = await ctx.std.hmr.reconcile(() => [componentMulti.path])
 
       expect(result.settled).to.have.length(2)
@@ -354,9 +350,7 @@ describe('HMR', () => {
       const spec = include.resolve('live')!
       const previous = spec['_innerFiber']!
       const inside = arm(gate)
-      component.modify((content) =>
-        content.replace("value = 'initial'", "value = 'should-not-live'"),
-      )
+      component.modify(content => content.replace("value = 'initial'", "value = 'should-not-live'"))
       const reloaded = ctx.std.hmr.reconcile(() => [component.path])
       await inside
 
@@ -376,7 +370,7 @@ describe('HMR', () => {
       const spec = include.resolve('live')!
       const previous = spec['_innerFiber']!
       const inside = arm(gate)
-      component.modify((content) => content.replace("value = 'initial'", "value = 'removed-value'"))
+      component.modify(content => content.replace("value = 'initial'", "value = 'removed-value'"))
       const reloaded = ctx.std.hmr.reconcile(() => [component.path])
       await inside
 
@@ -395,7 +389,7 @@ describe('HMR', () => {
       const spec = include.resolve('live')!
       const previous = spec['_innerFiber']!
       const inside = arm(gate)
-      component.modify((content) => content.replace("value = 'initial'", "value = 'second-init'"))
+      component.modify(content => content.replace("value = 'initial'", "value = 'second-init'"))
       const reloaded = ctx.std.hmr.reconcile(() => [component.path])
       await inside
 
@@ -424,7 +418,7 @@ describe('HMR', () => {
         const appliesBefore = gate.applies
 
         const inside = arm(gate)
-        component.modify((content) => content.replace("value = 'initial'", "value = 'from-host'"))
+        component.modify(content => content.replace("value = 'initial'", "value = 'from-host'"))
         const reloaded = ctx.std.hmr.reconcile(() => [component.path])
         await inside
         await waitFor(() => gate.acquired === 0)
@@ -464,9 +458,7 @@ describe('HMR', () => {
         await waitFor(() => liveIds(gate).length === 2)
 
         const inside = arm(gate)
-        component.modify((content) =>
-          content.replace("value = 'initial'", "value = 'host-replaced'"),
-        )
+        component.modify(content => content.replace("value = 'initial'", "value = 'host-replaced'"))
         const reloaded = ctx.std.hmr.reconcile(() => [component.path])
         await inside
         await waitFor(() => gate.acquired === 0)
@@ -480,7 +472,7 @@ describe('HMR', () => {
         await include.settle()
 
         // the stale child would be rebuilt under the disposed host and throw
-        expect(warnings.filter((w) => w.includes('failed to reload'))).to.deep.equal([])
+        expect(warnings.filter(w => w.includes('failed to reload'))).to.deep.equal([])
         // the spec root and the child mounted by the new host
         expect(liveIds(gate).length).to.equal(2)
       } finally {

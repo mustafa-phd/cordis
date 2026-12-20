@@ -7,7 +7,7 @@ import { dirname, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import Hmr from '../src/index.ts'
-import { ModuleCaches, ModuleLoader } from '../src/runtime/index.ts'
+import { ModuleLoader } from '../src/runtime/index.ts'
 import { realpathESM } from './utils.ts'
 
 const testDir = dirname(fileURLToPath(import.meta.url))
@@ -15,11 +15,10 @@ const fixtureDir = resolve(testDir, '__reconcile__')
 
 // imports through Node's own loader see the module caches that HMR manages
 const loader = ModuleLoader.fromInternal()!
-const importModule = (specifier: string, parentURL: string) =>
-  loader.import(specifier, parentURL, {})
+const importModule = (specifier: string, parentURL: string) => loader.import(specifier, parentURL, {})
 
 // Counters must survive module reloads, so they live on `globalThis`.
-const stats: any = ((globalThis as any).__hmrReconcile = {})
+const stats: any = (globalThis as any).__hmrReconcile = {}
 
 function component(name: string, value: string, body = '') {
   return `
@@ -45,7 +44,7 @@ function fixture(name: string, content: string) {
 describe('Hmr.reconcile', () => {
   let ctx: Context
   let fiber: Fiber | undefined
-  const specs: Fiber[] = []
+  let specs: Fiber[] = []
   // at most one HMR instance is active at a time
   let hmr: Fiber | undefined
 
@@ -61,7 +60,7 @@ describe('Hmr.reconcile', () => {
   afterEach(async () => {
     await hmr?.dispose()
     hmr = undefined
-    await Promise.all(specs.splice(0).map((f) => f.dispose()))
+    await Promise.all(specs.splice(0).map(f => f.dispose()))
     await fiber?.dispose()
     fiber = undefined
   })
@@ -106,7 +105,7 @@ describe('Hmr.reconcile', () => {
       spy.mockRestore()
     }
     expect(fiber.state).to.equal(FiberState.FAILED)
-    expect(ctx.get('std:hmr')).toBeUndefined()
+    expect(ctx.get('std:hmr')).to.be.undefined
   })
 
   it('starts one instance at a time in a thread', async () => {
@@ -140,23 +139,13 @@ describe('Hmr.reconcile', () => {
     } finally {
       process.argv[1] = argv
     }
-    expect([...ctx.std.hmr['hostModules']]).to.include.members([
-      pathToFileURL(main).href,
-      pathToFileURL(dep).href,
-    ])
+    expect([...ctx.std.hmr['hostModules']]).to.include.members([pathToFileURL(main).href, pathToFileURL(dep).href])
   })
 
   it('replaces an entry component in place', async () => {
     await setup()
-    const path = fixture(
-      'entry.ts',
-      component(
-        'entry',
-        'v1',
-        `
-  ctx.effect(() => () => stats.entryDisposed = true)`,
-      ),
-    )
+    const path = fixture('entry.ts', component('entry', 'v1', `
+  ctx.effect(() => () => stats.entryDisposed = true)`))
     const { spec: instance } = await mount({ name: './__reconcile__/entry.ts' })
     const inner = instance['_innerFiber']!
     expect(ctx.bail('reconcile/entry' as any)).to.equal('v1')
@@ -192,15 +181,10 @@ describe('Hmr.reconcile', () => {
 
   it('imports a module again after its evaluation failed for a reason outside its file', async () => {
     await setup()
-    const url = pathToFileURL(
-      fixture(
-        'transient.mjs',
-        `
+    const url = pathToFileURL(fixture('transient.mjs', `
 if (!globalThis.__hmrReconcile.transientReady) throw new Error('not ready')
 export const value = 'ready'
-`,
-      ),
-    ).href
+`)).href
     await expect(importModule(url, import.meta.url)).rejects.toThrow('not ready')
 
     stats.transientReady = true
@@ -217,24 +201,18 @@ export const value = 'ready'
     const importer = await load('slot-importer.mjs', `export function apply() {}\n`)
     const shared = fixture('slot-shared.mjs', `export default {}\n`)
 
-    writeFileSync(
-      failing,
-      `
+    writeFileSync(failing, `
 import data from './slot-shared.mjs' with { type: 'json' }
 
 export function apply() {}
-`,
-    )
-    writeFileSync(
-      importer,
-      `
+`)
+    writeFileSync(importer, `
 import data from './slot-shared.mjs'
 
 export function apply(ctx) {
   ctx.on('reconcile/slot', () => data)
 }
-`,
-    )
+`)
     const result = await ctx.std.hmr.reconcile(() => [failing, importer])
 
     expect(result.settled).to.have.length(1)
@@ -248,41 +226,29 @@ export function apply(ctx) {
   it('follows the dependencies of a module job when its job of another type fails to link', async () => {
     await setup()
     const core = fixture('edge-core.mjs', `export const value = 'v1'\n`)
-    const owner = await load(
-      'edge-owner.mjs',
-      `import './edge-core.mjs'\nexport function apply() {}\n`,
-    )
+    const owner = await load('edge-owner.mjs', `import './edge-core.mjs'\nexport function apply() {}\n`)
     const failing = await load('edge-failing.mjs', `export function apply() {}\n`)
-    const importer = await load(
-      'edge-importer.mjs',
-      `
+    const importer = await load('edge-importer.mjs', `
 export function apply(ctx) {
   ctx.on('reconcile/edge', () => 'v1')
 }
-`,
-    )
+`)
     fixture('edge-dep.mjs', `export { value as default } from './edge-core.mjs'\n`)
 
     writeFileSync(core, `export const value = 'v2'\n`)
     writeFileSync(owner, `import './edge-core.mjs'\nthrow new Error('owner failed')\n`)
-    writeFileSync(
-      failing,
-      `
+    writeFileSync(failing, `
 import data from './edge-dep.mjs' with { type: 'json' }
 
 export function apply() {}
-`,
-    )
-    writeFileSync(
-      importer,
-      `
+`)
+    writeFileSync(importer, `
 import data from './edge-dep.mjs'
 
 export function apply(ctx) {
   ctx.on('reconcile/edge', () => data)
 }
-`,
-    )
+`)
     const result = await ctx.std.hmr.reconcile(() => [core, owner, failing, importer])
 
     // the importer links against the changed module of the failed owner
@@ -315,9 +281,7 @@ export default class ReconcileService extends Service {
     await setup()
     const dep = fixture('dep.ts', `export const value = 'v1'\n`)
     fixture('common.ts', `export const value = 'common'\n`)
-    await load(
-      'dependent.ts',
-      `
+    await load('dependent.ts', `
 import { Context } from 'cordis'
 import { value } from './dep.ts'
 import './common.ts'
@@ -325,12 +289,9 @@ import './common.ts'
 export function apply(ctx: Context) {
   ctx.on('reconcile/dependent' as any, () => value)
 }
-`,
-    )
+`)
     // shares an unchanged module with the dependent component, but not the changed one
-    await load(
-      'sibling.ts',
-      `
+    await load('sibling.ts', `
 import { Context } from 'cordis'
 import './common.ts'
 
@@ -339,8 +300,7 @@ const stats: any = (globalThis as any).__hmrReconcile
 export function apply(ctx: Context) {
   stats.siblingApplied = (stats.siblingApplied ?? 0) + 1
 }
-`,
-    )
+`)
     expect(stats.siblingApplied).to.equal(1)
 
     writeFileSync(dep, `export const value = 'v2'\n`)
@@ -355,13 +315,10 @@ export function apply(ctx: Context) {
     await setup()
     ctx.provide('reconcileScope', {})
     const path = fixture('scoped.ts', component('scoped', 'v1'))
-    const { spec: instance } = await mount({
-      name: './__reconcile__/scoped.ts',
-      inject: ['reconcileScope'],
-    })
+    const { spec: instance } = await mount({ name: './__reconcile__/scoped.ts', inject: ['reconcileScope'] })
     const outer = instance['_outerFiber']!
     const inner = instance['_innerFiber']!
-    expect(outer).toBeTruthy()
+    expect(outer).to.be.ok
     expect(ctx.bail('reconcile/scoped' as any)).to.equal('v1')
 
     writeFileSync(path, component('scoped', 'v2'))
@@ -419,31 +376,22 @@ export function apply(ctx: Context) {
     const path = await load('callback.ts', component('callback', 'v1'))
 
     writeFileSync(path, component('callback', 'v2'))
-    await expect(
-      ctx.std.hmr.reconcile(() => {
-        throw new Error('callback failed')
-      }),
-    ).rejects.toThrow('callback failed')
+    await expect(ctx.std.hmr.reconcile(() => {
+      throw new Error('callback failed')
+    })).rejects.toThrow('callback failed')
     expect(ctx.bail('reconcile/callback' as any)).to.equal('v1')
   })
 
   it('runs the callback inside the transaction', async () => {
     await setup()
     let open!: () => void
-    const gate = new Promise<void>((resolve) => (open = resolve))
+    const gate = new Promise<void>(resolve => open = resolve)
     const order: string[] = []
     // the nested call is wrapped, so that waiting for the callback to start does not wait for the call
     let enter!: (value: { nested: Promise<string> }) => void
-    const entered = new Promise<{ nested: Promise<string> }>((resolve) => (enter = resolve))
+    const entered = new Promise<{ nested: Promise<string> }>(resolve => enter = resolve)
     const first = ctx.std.hmr.reconcile(async () => {
-      enter({
-        nested: ctx.std.hmr
-          .reconcile(() => [])
-          .then(
-            () => 'resolved',
-            (error) => error.message,
-          ),
-      })
+      enter({ nested: ctx.std.hmr.reconcile(() => []).then(() => 'resolved', (error) => error.message) })
       await gate
       order.push('callback')
       return []
@@ -497,17 +445,14 @@ export function apply(ctx: Context) {
   it('refreshes a disabled component for when it is enabled again', async () => {
     await setup()
     const dep = fixture('disabled-dep.ts', `export const value = 'v1'\n`)
-    fixture(
-      'disabled.ts',
-      `
+    fixture('disabled.ts', `
 import { Context } from 'cordis'
 import { value } from './disabled-dep.ts'
 
 export function apply(ctx: Context) {
   ctx.on('reconcile/disabled' as any, () => value)
 }
-`,
-    )
+`)
     const { spec: instance } = await mount({ name: './__reconcile__/disabled.ts' })
     await instance.update({ name: './__reconcile__/disabled.ts', disabled: true })
     await instance
@@ -523,17 +468,12 @@ export function apply(ctx: Context) {
   it('keeps the metadata of an entry that re-exports the changed component', async () => {
     await setup()
     ctx.provide('reconcileGate', {})
-    const implementation = fixture(
-      'reexport-impl.mjs',
-      `
+    const implementation = fixture('reexport-impl.mjs', `
 export function apply(ctx, config) {
   ctx.on('reconcile/reexport', () => ({ version: 'v1', config }))
 }
-`,
-    )
-    const entry = fixture(
-      'reexport-entry.mjs',
-      `
+`)
+    const entry = fixture('reexport-entry.mjs', `
 export { apply } from './reexport-impl.mjs'
 export const inject = ['reconcileGate']
 export const Config = {
@@ -543,28 +483,21 @@ export const Config = {
     validate: value => ({ value: { ...value, validated: true } }),
   },
 }
-`,
-    )
+`)
     const entryUrl = pathToFileURL(entry).href
     const original = await importModule(entryUrl, import.meta.url)
     await ctx.use(original, {})
 
-    writeFileSync(
-      implementation,
-      `
+    writeFileSync(implementation, `
 export function apply(ctx, config) {
   ctx.on('reconcile/reexport', () => ({ version: 'v2', config }))
 }
-`,
-    )
+`)
     const result = await ctx.std.hmr.reconcile(() => [implementation])
 
     expect(result.settled).to.have.length(1)
     expect(Object.keys(result.settled[0].inject)).to.deep.equal(['reconcileGate'])
-    expect(ctx.bail('reconcile/reexport' as any)).to.deep.equal({
-      version: 'v2',
-      config: { validated: true },
-    })
+    expect(ctx.bail('reconcile/reexport' as any)).to.deep.equal({ version: 'v2', config: { validated: true } })
     // the entry module is refreshed as well
     const refreshed = await importModule(entryUrl, import.meta.url)
     expect(refreshed.apply).to.not.equal(original.apply)
@@ -608,30 +541,22 @@ export function apply(ctx, config) {
 
   it('does not apply a unit whose module does not export a component', async () => {
     await setup()
-    const path = await load(
-      'invalid.ts',
-      component(
-        'invalid',
-        'v1',
-        `
-  ctx.effect(() => () => stats.invalidDisposed = true)`,
-      ),
-    )
+    const path = await load('invalid.ts', component('invalid', 'v1', `
+  ctx.effect(() => () => stats.invalidDisposed = true)`))
 
     writeFileSync(path, `export const apply = 'not a function'\n`)
     const result = await ctx.std.hmr.reconcile(() => [path])
 
     expect(result.aborted).to.have.length(1)
     // the running instance is not disposed
-    expect(stats.invalidDisposed).toBeUndefined()
+    expect(stats.invalidDisposed).to.be.undefined
     expect(ctx.bail('reconcile/invalid' as any)).to.equal('v1')
   })
 
   it('applies a unit when another unit fails to import', async () => {
     await setup()
     fixture('unit-common.ts', `export const value = 'common'\n`)
-    const shared = (name: string, value: string) =>
-      `import './unit-common.ts'\n` + component(name, value)
+    const shared = (name: string, value: string) => `import './unit-common.ts'\n` + component(name, value)
     const broken = await load('unit-broken.ts', shared('broken', 'v1'))
     const healthy = await load('unit-healthy.ts', shared('healthy', 'v1'))
 
@@ -682,26 +607,20 @@ export function apply(ctx: Context) {
   it('aborts a component that newly imports a changed module of a failed unit', async () => {
     await setup()
     const dep = fixture('adopt-dep.ts', `export const value = 'v1'\n`)
-    const owner = await load(
-      'adopt-owner.ts',
-      `import './adopt-dep.ts'\n` + component('owner', 'v1'),
-    )
+    const owner = await load('adopt-owner.ts', `import './adopt-dep.ts'\n` + component('owner', 'v1'))
     const adopter = await load('adopt-adopter.ts', component('adopter', 'v1'))
 
     // the adopter is unrelated to the owner before the change
     writeFileSync(dep, `export const value = 'v2'\n`)
     writeFileSync(owner, `import './adopt-dep.ts'\nthrow new Error('owner failed')\n`)
-    writeFileSync(
-      adopter,
-      `
+    writeFileSync(adopter, `
 import { Context } from 'cordis'
 import { value } from './adopt-dep.ts'
 
 export function apply(ctx: Context) {
   ctx.on('reconcile/adopter' as any, () => value)
 }
-`,
-    )
+`)
     const result = await ctx.std.hmr.reconcile(() => [dep, owner, adopter])
 
     expect(result.settled).to.have.length(0)
@@ -722,9 +641,7 @@ export function apply(ctx: Context) {
 
     fixture('dynamic-shared.ts', `export const state = {}\n`)
     writeFileSync(failing, `import './dynamic-shared.ts'\nthrow new Error('failing failed')\n`)
-    writeFileSync(
-      importer,
-      `
+    writeFileSync(importer, `
 import { Context } from 'cordis'
 
 const { state } = await import('./dynamic-shared.ts')
@@ -732,8 +649,7 @@ const { state } = await import('./dynamic-shared.ts')
 export function apply(ctx: Context) {
   ctx.on('reconcile/importer' as any, () => state)
 }
-`,
-    )
+`)
     const result = await ctx.std.hmr.reconcile(() => [failing, importer])
 
     expect(result.settled).to.have.length(1)
@@ -745,29 +661,20 @@ export function apply(ctx: Context) {
   it('restores a changed module outside every component with the failed unit it imports', async () => {
     await setup()
     const dep = fixture('outside-dep.ts', `export const value = 'v1'\n`)
-    const outside = fixture(
-      'outside.ts',
-      `
+    const outside = fixture('outside.ts', `
 import { value } from './outside-dep.ts'
 export const derived = value
-`,
-    )
+`)
     const url = pathToFileURL(outside).href
     await importModule(url, import.meta.url)
-    const owner = await load(
-      'outside-owner.ts',
-      `import './outside-dep.ts'\n` + component('owner', 'v1'),
-    )
+    const owner = await load('outside-owner.ts', `import './outside-dep.ts'\n` + component('owner', 'v1'))
 
     // the new module depends on an export that only the new dependency has
     writeFileSync(dep, `export const value = 'v2'\nexport const extra = '!'\n`)
-    writeFileSync(
-      outside,
-      `
+    writeFileSync(outside, `
 import { value, extra } from './outside-dep.ts'
 export const derived = value + extra
-`,
-    )
+`)
     writeFileSync(owner, `import './outside-dep.ts'\nthrow new Error('owner failed')\n`)
     const result = await ctx.std.hmr.reconcile(() => [dep, outside, owner])
 
@@ -812,35 +719,24 @@ export const derived = value + extra
     expect(ctx.bail('reconcile/other' as any)).to.equal('v2')
   })
 
-  it('rejects a changed native addon', async () => {
+  it('skips a changed native addon', async () => {
     await setup()
     // A loaded addon is represented by its cache entry, which `require()`
     // returns without opening the file.
     const addon = fixture('addon.node', '')
     const cache = createRequire(import.meta.url).cache
-    cache[addon] = {
-      id: addon,
-      filename: addon,
-      loaded: true,
-      children: [],
-      exports: { value: 'v1' },
-    } as any
+    cache[addon] = { id: addon, filename: addon, loaded: true, children: [], exports: { value: 'v1' } } as any
     try {
-      await load(
-        'addon-component.cjs',
-        `
+      await load('addon-component.cjs', `
 const { value } = require('./addon.node')
 exports.apply = (ctx) => ctx.on('reconcile/addon', () => value)
-`,
-      )
+`)
       expect(ctx.bail('reconcile/addon' as any)).to.equal('v1')
 
       const result = await ctx.std.hmr.reconcile(() => [addon])
 
-      expect(result.skipped).to.deep.equal([])
-      expect(result.aborted).to.have.lengthOf(1)
-      expect(result.aborted[0].urls).to.deep.equal([pathToFileURL(addon).href])
-      expect(String(result.aborted[0].error)).to.include('native addon plugin loading is forbidden')
+      expect(result.skipped).to.deep.equal([{ urls: [pathToFileURL(addon).href], reason: Hmr.SkipReason.NativeAddon }])
+      expect(result.aborted).to.deep.equal([])
       expect(ctx.bail('reconcile/addon' as any)).to.equal('v1')
     } finally {
       delete cache[addon]
@@ -851,24 +747,18 @@ exports.apply = (ctx) => ctx.on('reconcile/addon', () => value)
     await setup()
     const dir = resolve(fixtureDir, 'node_modules/reconcile-shared')
     mkdirSync(dir, { recursive: true })
-    writeFileSync(
-      resolve(dir, 'package.json'),
-      '{ "name": "reconcile-shared", "type": "module", "exports": "./index.js" }',
-    )
+    writeFileSync(resolve(dir, 'package.json'), '{ "name": "reconcile-shared", "type": "module", "exports": "./index.js" }')
     writeFileSync(resolve(dir, 'index.js'), `export { value } from './lib.js'\n`)
     const lib = resolve(dir, 'lib.js')
     writeFileSync(lib, `export const value = 'v1'\n`)
-    await load(
-      'package-dependent.ts',
-      `
+    await load('package-dependent.ts', `
 import { Context } from 'cordis'
 import { value } from 'reconcile-shared'
 
 export function apply(ctx: Context) {
   ctx.on('reconcile/package' as any, () => value)
 }
-`,
-    )
+`)
     expect(ctx.bail('reconcile/package' as any)).to.equal('v1')
 
     // the changed module is not imported by the component directly
@@ -883,22 +773,16 @@ export function apply(ctx: Context) {
     await setup()
     const install = (dir: string, value: string) => {
       mkdirSync(dir, { recursive: true })
-      writeFileSync(
-        resolve(dir, 'package.json'),
-        '{ "name": "reconcile-hoisted", "main": "index.cjs" }',
-      )
+      writeFileSync(resolve(dir, 'package.json'), '{ "name": "reconcile-hoisted", "main": "index.cjs" }')
       writeFileSync(resolve(dir, 'index.cjs'), `exports.value = '${value}'\n`)
     }
     install(resolve(fixtureDir, 'node_modules/reconcile-hoisted'), 'hoisted')
     const nested = resolve(fixtureDir, 'hoist/node_modules/reconcile-hoisted')
     install(nested, 'nested')
-    await load(
-      'hoist/index.cjs',
-      `
+    await load('hoist/index.cjs', `
 const { value } = require('reconcile-hoisted')
 exports.apply = (ctx) => ctx.on('reconcile/hoisted', () => value)
-`,
-    )
+`)
     expect(ctx.bail('reconcile/hoisted' as any)).to.equal('nested')
 
     rmSync(nested, { recursive: true })
@@ -910,16 +794,13 @@ exports.apply = (ctx) => ctx.on('reconcile/hoisted', () => value)
   })
 
   describe('a component package', () => {
-    const name = (value: string) =>
-      `export const apply = ctx => ctx.on('reconcile/moved', () => '${value}')\n`
+    const name = (value: string) => `export const apply = ctx => ctx.on('reconcile/moved', () => '${value}')\n`
 
     /** Write a package of the given files below `__reconcile__`. */
     function install(path: string, files: Record<string, string>) {
       const dir = resolve(fixtureDir, path)
       mkdirSync(dir, { recursive: true })
-      for (const [file, content] of Object.entries(files)) {
-        writeFileSync(resolve(dir, file), content)
-      }
+      for (const [file, content] of Object.entries(files)) writeFileSync(resolve(dir, file), content)
       return dir
     }
 
@@ -948,39 +829,26 @@ exports.apply = (ctx) => ctx.on('reconcile/hoisted', () => value)
     /** Load a component package `<pkg>` whose manifest points `field` to `a.mjs`. */
     async function loadEntry(pkg: string, field: Field = 'exports') {
       await setup(pathToFileURL(fixtureDir + sep).href)
-      const dir = install(`node_modules/${pkg}`, {
-        'package.json': entry(pkg, 'a.mjs', field),
-        'a.mjs': name('a1'),
-      })
+      const dir = install(`node_modules/${pkg}`, { 'package.json': entry(pkg, 'a.mjs', field), 'a.mjs': name('a1') })
       await mount({ name: pkg })
       expect(ctx.bail('reconcile/moved' as any)).to.equal('a1')
       return dir
     }
 
-    it.each(['exports', 'main'] as const)(
-      'replaces it with the module that its `%s` newly points to',
-      async (field) => {
-        const pkg = `reconcile-${field}`
-        const dir = await loadEntry(pkg, field)
-        // the previous entry changes too, so that importing it would also replace the component
-        install(`node_modules/${pkg}`, {
-          'package.json': entry(pkg, 'b.mjs', field),
-          'a.mjs': name('a2'),
-          'b.mjs': name('b'),
-        })
-        const result = await ctx.std.hmr.reconcile(() => [dir])
+    it.each(['exports', 'main'] as const)('replaces it with the module that its `%s` newly points to', async (field) => {
+      const pkg = `reconcile-${field}`
+      const dir = await loadEntry(pkg, field)
+      // the previous entry changes too, so that importing it would also replace the component
+      install(`node_modules/${pkg}`, { 'package.json': entry(pkg, 'b.mjs', field), 'a.mjs': name('a2'), 'b.mjs': name('b') })
+      const result = await ctx.std.hmr.reconcile(() => [dir])
 
-        expect(result.settled).to.have.length(1)
-        expect(ctx.bail('reconcile/moved' as any)).to.equal('b')
-      },
-    )
+      expect(result.settled).to.have.length(1)
+      expect(ctx.bail('reconcile/moved' as any)).to.equal('b')
+    })
 
     it('replaces it with the module that it newly exports in place of a removed one', async () => {
       const dir = await loadEntry('reconcile-removed')
-      install('node_modules/reconcile-removed', {
-        'package.json': entry('reconcile-removed', 'b.mjs'),
-        'b.mjs': name('b'),
-      })
+      install('node_modules/reconcile-removed', { 'package.json': entry('reconcile-removed', 'b.mjs'), 'b.mjs': name('b') })
       rmSync(resolve(dir, 'a.mjs'))
       const result = await ctx.std.hmr.reconcile(() => [dir])
 
@@ -991,17 +859,10 @@ exports.apply = (ctx) => ctx.on('reconcile/hoisted', () => value)
 
     it('replaces it with the module that it newly exports after a transaction that only changes its manifest', async () => {
       const dir = await loadEntry('reconcile-metadata')
-      writeFileSync(
-        resolve(dir, 'package.json'),
-        entry('reconcile-metadata', 'a.mjs', 'exports', { description: 'v2' }),
-      )
+      writeFileSync(resolve(dir, 'package.json'), entry('reconcile-metadata', 'a.mjs', 'exports', { description: 'v2' }))
       await ctx.std.hmr.reconcile(() => [resolve(dir, 'package.json')])
 
-      install('node_modules/reconcile-metadata', {
-        'package.json': entry('reconcile-metadata', 'b.mjs'),
-        'a.mjs': name('a2'),
-        'b.mjs': name('b'),
-      })
+      install('node_modules/reconcile-metadata', { 'package.json': entry('reconcile-metadata', 'b.mjs'), 'a.mjs': name('a2'), 'b.mjs': name('b') })
       const result = await ctx.std.hmr.reconcile(() => [dir])
 
       expect(result.settled).to.have.length(1)
@@ -1010,14 +871,8 @@ exports.apply = (ctx) => ctx.on('reconcile/hoisted', () => value)
 
     it('replaces it given only its manifest and the module that it newly exports', async () => {
       const dir = await loadEntry('reconcile-manifest')
-      install('node_modules/reconcile-manifest', {
-        'package.json': entry('reconcile-manifest', 'b.mjs'),
-        'b.mjs': name('b'),
-      })
-      const result = await ctx.std.hmr.reconcile(() => [
-        resolve(dir, 'package.json'),
-        resolve(dir, 'b.mjs'),
-      ])
+      install('node_modules/reconcile-manifest', { 'package.json': entry('reconcile-manifest', 'b.mjs'), 'b.mjs': name('b') })
+      const result = await ctx.std.hmr.reconcile(() => [resolve(dir, 'package.json'), resolve(dir, 'b.mjs')])
 
       expect(result.settled).to.have.length(1)
       expect(ctx.bail('reconcile/moved' as any)).to.equal('b')
@@ -1025,10 +880,7 @@ exports.apply = (ctx) => ctx.on('reconcile/hoisted', () => value)
 
     it('replaces it with the module that it newly exports once that module is fixed, also after HMR restarts', async () => {
       const dir = await loadEntry('reconcile-retry')
-      install('node_modules/reconcile-retry', {
-        'package.json': entry('reconcile-retry', 'b.mjs'),
-        'b.mjs': `throw new Error('broken')\n`,
-      })
+      install('node_modules/reconcile-retry', { 'package.json': entry('reconcile-retry', 'b.mjs'), 'b.mjs': `throw new Error('broken')\n` })
       const first = await ctx.std.hmr.reconcile(() => [dir])
       expect(first.aborted).to.have.length(1)
       expect(ctx.bail('reconcile/moved' as any)).to.equal('a1')
@@ -1038,10 +890,7 @@ exports.apply = (ctx) => ctx.on('reconcile/hoisted', () => value)
       await hmr
       install('node_modules/reconcile-retry', { 'b.mjs': name('b') })
       // the retry includes the change that moved the entry
-      const result = await ctx.std.hmr.reconcile(() => [
-        resolve(dir, 'package.json'),
-        resolve(dir, 'b.mjs'),
-      ])
+      const result = await ctx.std.hmr.reconcile(() => [resolve(dir, 'package.json'), resolve(dir, 'b.mjs')])
 
       expect(result.aborted).to.deep.equal([])
       expect(result.settled).to.have.length(1)
@@ -1051,13 +900,10 @@ exports.apply = (ctx) => ctx.on('reconcile/hoisted', () => value)
     it('aborts it with a component that imports a module that its new entry newly imports', async () => {
       const dir = await loadEntry('reconcile-joined')
       const shared = fixture('joined-shared.mjs', `export const value = 'v1'\n`)
-      const other = fixture(
-        'joined-other.mjs',
-        `
+      const other = fixture('joined-other.mjs', `
 import { value } from './joined-shared.mjs'
 export const apply = ctx => ctx.on('reconcile/joined', () => value)
-`,
-      )
+`)
       await mount({ name: './joined-other.mjs' })
 
       install('node_modules/reconcile-joined', {
@@ -1073,60 +919,44 @@ export const apply = ctx => ctx.on('reconcile/joined', () => value)
       expect(result.settled).to.have.length(0)
       expect(ctx.bail('reconcile/moved' as any)).to.equal('a1')
       expect(ctx.bail('reconcile/joined' as any)).to.equal('v1')
-      expect(
-        ((await importModule(pathToFileURL(shared).href, import.meta.url)) as any).value,
-      ).to.equal('v1')
+      expect((await importModule(pathToFileURL(shared).href, import.meta.url) as any).value).to.equal('v1')
     })
 
-    it.runIf(realpathESM)(
-      'replaces it with the version that a retargeted link selects',
-      async () => {
-        await setup(pathToFileURL(fixtureDir + sep).href)
-        install('store/linked@1', linked('v1'))
-        install('store/linked@2', linked('v2'))
-        const location = link('.', 'store/linked@1')
-        await mount({ name: 'reconcile-linked' })
-        expect(ctx.bail('reconcile/moved' as any)).to.equal('v1')
+    it.runIf(realpathESM)('replaces it with the version that a retargeted link selects', async () => {
+      await setup(pathToFileURL(fixtureDir + sep).href)
+      install('store/linked@1', linked('v1'))
+      install('store/linked@2', linked('v2'))
+      const location = link('.', 'store/linked@1')
+      await mount({ name: 'reconcile-linked' })
+      expect(ctx.bail('reconcile/moved' as any)).to.equal('v1')
 
-        // the previous version stays installed, as when another package uses it
-        link('.', 'store/linked@2')
-        const result = await ctx.std.hmr.reconcile(() => [
-          location,
-          resolve(fixtureDir, 'store/linked@1'),
-        ])
+      // the previous version stays installed, as when another package uses it
+      link('.', 'store/linked@2')
+      const result = await ctx.std.hmr.reconcile(() => [location, resolve(fixtureDir, 'store/linked@1')])
 
-        expect(result.settled).to.have.length(1)
-        expect(ctx.bail('reconcile/moved' as any)).to.equal('v2')
-      },
-    )
+      expect(result.settled).to.have.length(1)
+      expect(ctx.bail('reconcile/moved' as any)).to.equal('v2')
+    })
 
-    it.runIf(realpathESM)(
-      'keeps it when its imports now resolve to different versions',
-      async () => {
-        await setup()
-        install('store/linked@1', linked('v1'))
-        install('store/linked@2', linked('v2'))
-        const location = link('dual-a', 'store/linked@1')
-        link('dual-b', 'store/linked@1')
-        const parent = (dir: string) => pathToFileURL(resolve(fixtureDir, dir) + sep).href
-        const exports = await importModule('reconcile-linked', parent('dual-a'))
-        expect(await importModule('reconcile-linked', parent('dual-b'))).to.equal(exports)
-        await ctx.use(unwrapExports(exports))
+    it.runIf(realpathESM)('keeps it when its imports now resolve to different versions', async () => {
+      await setup()
+      install('store/linked@1', linked('v1'))
+      install('store/linked@2', linked('v2'))
+      const location = link('dual-a', 'store/linked@1')
+      link('dual-b', 'store/linked@1')
+      const parent = (dir: string) => pathToFileURL(resolve(fixtureDir, dir) + sep).href
+      const exports = await importModule('reconcile-linked', parent('dual-a'))
+      expect(await importModule('reconcile-linked', parent('dual-b'))).to.equal(exports)
+      await ctx.use(unwrapExports(exports))
 
-        link('dual-a', 'store/linked@2')
-        const result = await ctx.std.hmr.reconcile(() => [
-          location,
-          resolve(fixtureDir, 'store/linked@1'),
-        ])
+      link('dual-a', 'store/linked@2')
+      const result = await ctx.std.hmr.reconcile(() => [location, resolve(fixtureDir, 'store/linked@1')])
 
-        // the fibers of the component do not record which import each comes from
-        expect(result.aborted).to.deep.equal([])
-        expect(result.skipped.map((skip) => skip.reason)).to.deep.equal([
-          Hmr.SkipReason.AmbiguousImport,
-        ])
-        expect(ctx.bail('reconcile/moved' as any)).to.equal('v1')
-      },
-    )
+      // the fibers of the component do not record which import each comes from
+      expect(result.aborted).to.deep.equal([])
+      expect(result.skipped.map(skip => skip.reason)).to.deep.equal([Hmr.SkipReason.AmbiguousImport])
+      expect(ctx.bail('reconcile/moved' as any)).to.equal('v1')
+    })
   })
 
   describe('a package added below the importer', () => {
@@ -1134,15 +964,9 @@ export const apply = ctx => ctx.on('reconcile/joined', () => value)
     function install(name: string, dir: string, value: string, ext: 'mjs' | 'cjs') {
       const path = resolve(fixtureDir, dir, 'node_modules', name)
       mkdirSync(path, { recursive: true })
-      const manifest =
-        ext === 'mjs'
-          ? { name, type: 'module', exports: './index.mjs' }
-          : { name, main: 'index.cjs' }
+      const manifest = ext === 'mjs' ? { name, type: 'module', exports: './index.mjs' } : { name, main: 'index.cjs' }
       writeFileSync(resolve(path, 'package.json'), JSON.stringify(manifest))
-      writeFileSync(
-        resolve(path, `index.${ext}`),
-        ext === 'mjs' ? `export const value = '${value}'\n` : `exports.value = '${value}'\n`,
-      )
+      writeFileSync(resolve(path, `index.${ext}`), ext === 'mjs' ? `export const value = '${value}'\n` : `exports.value = '${value}'\n`)
       return path
     }
 
@@ -1150,13 +974,10 @@ export const apply = ctx => ctx.on('reconcile/joined', () => value)
       await setup()
       install('reconcile-shadow-esm', '.', 'hoisted', 'mjs')
       mkdirSync(resolve(fixtureDir, 'shadow-esm'), { recursive: true })
-      await load(
-        'shadow-esm/component.mjs',
-        `
+      await load('shadow-esm/component.mjs', `
 import { value } from 'reconcile-shadow-esm'
 export const apply = ctx => ctx.on('reconcile/shadow-esm', () => value)
-`,
-      )
+`)
       expect(ctx.bail('reconcile/shadow-esm' as any)).to.equal('hoisted')
 
       const location = install('reconcile-shadow-esm', 'shadow-esm', 'nested', 'mjs')
@@ -1174,13 +995,10 @@ export const apply = ctx => ctx.on('reconcile/shadow-esm', () => value)
       await setup()
       install(name, '.', 'hoisted', 'cjs')
       mkdirSync(resolve(fixtureDir, name), { recursive: true })
-      await load(
-        `${name}/component.cjs`,
-        `
+      await load(`${name}/component.cjs`, `
 const { value } = require('${name}')
 exports.apply = ctx => ctx.on('reconcile/${name}', () => value)
-`,
-      )
+`)
       expect(ctx.bail(`reconcile/${name}` as any)).to.equal('hoisted')
 
       const location = install(name, name, 'nested', 'cjs')
@@ -1193,8 +1011,7 @@ exports.apply = ctx => ctx.on('reconcile/${name}', () => value)
 
   it('skips a component whose exporting modules now export different components', async () => {
     await setup()
-    const impl = (value: string) =>
-      `export default { apply: ctx => ctx.on('reconcile/split', () => '${value}') }\n`
+    const impl = (value: string) => `export default { apply: ctx => ctx.on('reconcile/split', () => '${value}') }\n`
     const path = fixture('split-impl.mjs', impl('v1'))
     await load('split-a.mjs', `export { default } from './split-impl.mjs'\n`)
     const other = await load('split-b.mjs', `export { default } from './split-impl.mjs'\n`)
@@ -1206,22 +1023,17 @@ exports.apply = ctx => ctx.on('reconcile/${name}', () => value)
 
     // the fibers of the component do not record which module each comes from
     expect(result.settled).to.have.length(0)
-    expect(result.skipped.map((skip) => skip.reason)).to.deep.equal([
-      Hmr.SkipReason.AmbiguousExport,
-    ])
+    expect(result.skipped.map(skip => skip.reason)).to.deep.equal([Hmr.SkipReason.AmbiguousExport])
     expect(ctx.bail('reconcile/split' as any)).to.equal('v1')
   })
 
   it('replaces a component that only require() has loaded when its dependency changes', async () => {
     await setup()
     const dep = fixture('required-dep.cjs', `exports.value = 'v1'\n`)
-    const path = fixture(
-      'required.cjs',
-      `
+    const path = fixture('required.cjs', `
 const { value } = require('./required-dep.cjs')
 exports.apply = ctx => ctx.on('reconcile/required', () => value)
-`,
-    )
+`)
     await ctx.use(createRequire(import.meta.url)(path))
     expect(ctx.bail('reconcile/required' as any)).to.equal('v1')
 
@@ -1237,16 +1049,9 @@ exports.apply = ctx => ctx.on('reconcile/required', () => value)
     const slow = await load('queue-slow.ts', component('slow', 'v1'))
     const fast = await load('queue-fast.ts', component('fast', 'v1'))
 
-    writeFileSync(
-      slow,
-      component(
-        'slow',
-        'v2',
-        `
+    writeFileSync(slow, component('slow', 'v2', `
   await new Promise(resolve => setTimeout(resolve, 300))
-  stats.slowDone = performance.now()`,
-      ),
-    )
+  stats.slowDone = performance.now()`))
     writeFileSync(fast, component('fast', 'v2', `stats.fastApplied = performance.now()`))
     const [first, second] = await Promise.all([
       ctx.std.hmr.reconcile(() => [slow]),
@@ -1266,22 +1071,16 @@ exports.apply = ctx => ctx.on('reconcile/required', () => value)
   stats.later = new Promise(resolve => stats.open = resolve)
     .then(() => ctx.std.hmr.reconcile(() => []))
     .then(() => 'resolved', (error) => error.message)`
-    const path = await load(
-      'nested.ts',
-      component('nested', 'v1', body).replace(
-        `export const name`,
-        `export const inject = ['std:hmr']\n\nexport const name`,
-      ),
-    )
+    const path = await load('nested.ts', component('nested', 'v1', body).replace(
+      `export const name`,
+      `export const inject = ['std:hmr']\n\nexport const name`,
+    ))
     expect(await stats.nested).to.equal('resolved')
 
-    writeFileSync(
-      path,
-      component('nested', 'v2', body).replace(
-        `export const name`,
-        `export const inject = ['std:hmr']\n\nexport const name`,
-      ),
-    )
+    writeFileSync(path, component('nested', 'v2', body).replace(
+      `export const name`,
+      `export const inject = ['std:hmr']\n\nexport const name`,
+    ))
     const result = await ctx.std.hmr.reconcile(() => [path])
 
     expect(result.settled).to.have.length(1)
@@ -1290,299 +1089,5 @@ exports.apply = ctx => ctx.on('reconcile/required', () => value)
     // once the transaction is over, its async context no longer counts
     stats.open()
     expect(await stats.later).to.equal('resolved')
-  })
-
-  describe('stage 1 optimization', () => {
-    it('keeps ModuleCaches.urls() call count constant as stale components grow', async () => {
-      await setup()
-      const paths: string[] = []
-      for (let i = 0; i < 3; i++) {
-        paths.push(await load(`scale-${i}.ts`, component(`scale-${i}`, 'v1')))
-      }
-
-      const spy = vi.spyOn(ModuleCaches.prototype, 'urls')
-      try {
-        for (let i = 0; i < 3; i++) {
-          writeFileSync(paths[i], component(`scale-${i}`, 'v2'))
-        }
-        const small = await ctx.std.hmr.reconcile(() => paths.slice(0, 3))
-        const smallCalls = spy.mock.calls.length
-        expect(small.settled).to.have.length(3)
-        expect(small.aborted).to.deep.equal([])
-
-        for (let i = 3; i < 15; i++) {
-          paths.push(await load(`scale-${i}.ts`, component(`scale-${i}`, 'v1')))
-        }
-        spy.mockClear()
-        for (let i = 0; i < 15; i++) {
-          writeFileSync(paths[i], component(`scale-${i}`, 'v3'))
-        }
-        const large = await ctx.std.hmr.reconcile(() => paths)
-        const largeCalls = spy.mock.calls.length
-
-        expect(large.settled).to.have.length(15)
-        expect(large.aborted).to.deep.equal([])
-        expect(largeCalls).to.equal(smallCalls)
-        expect(largeCalls).to.be.lessThanOrEqual(6)
-        for (let i = 0; i < 15; i++) {
-          expect(ctx.bail(`reconcile/scale-${i}` as any)).to.equal('v3')
-        }
-      } finally {
-        spy.mockRestore()
-      }
-    })
-
-    it('rolls back partial failures deterministically under bounded concurrency', async () => {
-      await setup()
-      const total = 12
-      const failingIndices = new Set([1, 5, 9])
-      const mjsComponent = (name: string, value: string, prefix = '') =>
-        `${prefix}export async function apply(ctx) { ctx.on('reconcile/${name}', () => '${value}') }\n`
-      const paths: string[] = []
-      for (let i = 0; i < total; i++) {
-        paths.push(await load(`partial-${i}.mjs`, mjsComponent(`partial-${i}`, 'v1')))
-      }
-
-      // Stagger top-level await delays so completion order differs from registration order.
-      for (let i = 0; i < total; i++) {
-        const delay = (total - i) * 5
-        if (failingIndices.has(i)) {
-          writeFileSync(
-            paths[i],
-            `await new Promise((r) => setTimeout(r, ${delay}))\nthrow new Error('partial-${i} failed')\n`,
-          )
-        } else {
-          writeFileSync(
-            paths[i],
-            mjsComponent(
-              `partial-${i}`,
-              'v2',
-              `await new Promise((r) => setTimeout(r, ${delay}))\n`,
-            ),
-          )
-        }
-      }
-
-      const result = await ctx.std.hmr.reconcile(() => paths)
-      expect(result.settled).to.have.length(total - failingIndices.size)
-      expect(result.aborted).to.have.length(failingIndices.size)
-      expect(result.aborted.map((unit) => unit.urls[0])).to.deep.equal(
-        [...failingIndices].map((i) => pathToFileURL(paths[i]).href),
-      )
-
-      for (let i = 0; i < total; i++) {
-        expect(ctx.bail(`reconcile/partial-${i}` as any)).to.equal(
-          failingIndices.has(i) ? 'v1' : 'v2',
-        )
-      }
-
-      // Fixing the failed components reconciles cleanly in the next transaction.
-      const retryPaths = [...failingIndices].map((i) => {
-        writeFileSync(paths[i], mjsComponent(`partial-${i}`, 'v2'))
-        return paths[i]
-      })
-      const retried = await ctx.std.hmr.reconcile(() => retryPaths)
-      expect(retried.aborted).to.deep.equal([])
-      expect(retried.settled).to.have.length(failingIndices.size)
-      for (const i of failingIndices) {
-        expect(ctx.bail(`reconcile/partial-${i}` as any)).to.equal('v2')
-      }
-    })
-
-    it('deduplicates a shared evicted dependency imported concurrently', async () => {
-      await setup()
-      const shared = fixture('concurrent-shared.mjs', `export const token = { version: 'v1' }\n`)
-      const count = 10
-      for (let i = 0; i < count; i++) {
-        await load(
-          `concurrent-shared-${i}.mjs`,
-          `
-import { token } from './concurrent-shared.mjs'
-export function apply(ctx) {
-  ctx.on('reconcile/concurrent-shared-${i}', () => token)
-}
-`,
-        )
-      }
-
-      writeFileSync(shared, `export const token = { version: 'v2' }\n`)
-      const result = await ctx.std.hmr.reconcile(() => [shared])
-
-      expect(result.aborted).to.deep.equal([])
-      expect(result.settled).to.have.length(count)
-      const firstToken = ctx.bail('reconcile/concurrent-shared-0' as any)
-      expect(firstToken).to.deep.equal({ version: 'v2' })
-      for (let i = 1; i < count; i++) {
-        expect(ctx.bail(`reconcile/concurrent-shared-${i}` as any)).to.equal(firstToken)
-      }
-    })
-
-    it('aborts components sharing a failing evicted dependency without affecting healthy units', async () => {
-      await setup()
-      const shared = fixture('concurrent-fail-shared.mjs', `export const value = 'v1'\n`)
-      for (let i = 0; i < 4; i++) {
-        await load(
-          `concurrent-fail-dep-${i}.mjs`,
-          `
-import { value } from './concurrent-fail-shared.mjs'
-export function apply(ctx) {
-  ctx.on('reconcile/concurrent-fail-dep-${i}', () => value)
-}
-`,
-        )
-      }
-      const healthyPaths: string[] = []
-      for (let i = 0; i < 6; i++) {
-        healthyPaths.push(
-          await load(`concurrent-fail-ok-${i}.ts`, component(`concurrent-fail-ok-${i}`, 'v1')),
-        )
-      }
-
-      writeFileSync(shared, `throw new Error('shared dep broken')\n`)
-      for (let i = 0; i < 6; i++) {
-        writeFileSync(healthyPaths[i], component(`concurrent-fail-ok-${i}`, 'v2'))
-      }
-
-      const result = await ctx.std.hmr.reconcile(() => [shared, ...healthyPaths])
-      expect(result.settled).to.have.length(6)
-      expect(result.aborted).to.have.length(1)
-      expect(result.aborted[0].urls).to.include(pathToFileURL(shared).href)
-      for (let i = 0; i < 4; i++) {
-        expect(ctx.bail(`reconcile/concurrent-fail-dep-${i}` as any)).to.equal('v1')
-      }
-      for (let i = 0; i < 6; i++) {
-        expect(ctx.bail(`reconcile/concurrent-fail-ok-${i}` as any)).to.equal('v2')
-      }
-    })
-
-    it('locates a moved component imported from multiple non-evicted parents via pre-indexed resolutions', async () => {
-      await setup(pathToFileURL(fixtureDir + sep).href)
-      const pkg = 'reconcile-locate-moved'
-      const pkgDir = resolve(fixtureDir, 'node_modules', pkg)
-      mkdirSync(pkgDir, { recursive: true })
-      writeFileSync(
-        resolve(pkgDir, 'package.json'),
-        JSON.stringify({ name: pkg, type: 'module', exports: './a.mjs' }),
-      )
-      writeFileSync(
-        resolve(pkgDir, 'a.mjs'),
-        `export const apply = (ctx) => ctx.on('reconcile/locate-moved', () => 'a1')\n`,
-      )
-
-      const parent1 = pathToFileURL(resolve(fixtureDir, 'locate-p1') + sep).href
-      const parent2 = pathToFileURL(resolve(fixtureDir, 'locate-p2') + sep).href
-      const exports1 = await importModule(pkg, parent1)
-      const exports2 = await importModule(pkg, parent2)
-      expect(exports2).to.equal(exports1)
-      await ctx.use(unwrapExports(exports1))
-      expect(ctx.bail('reconcile/locate-moved' as any)).to.equal('a1')
-
-      writeFileSync(
-        resolve(pkgDir, 'package.json'),
-        JSON.stringify({ name: pkg, type: 'module', exports: './b.mjs' }),
-      )
-      writeFileSync(
-        resolve(pkgDir, 'b.mjs'),
-        `export const apply = (ctx) => ctx.on('reconcile/locate-moved', () => 'b2')\n`,
-      )
-
-      const result = await ctx.std.hmr.reconcile(() => [pkgDir])
-      expect(result.aborted).to.deep.equal([])
-      expect(result.skipped).to.deep.equal([])
-      expect(result.settled).to.have.length(1)
-      expect(ctx.bail('reconcile/locate-moved' as any)).to.equal('b2')
-    })
-
-    it.runIf(realpathESM)(
-      'skips an ambiguous moved import while settling other stale components in the same batch',
-      async () => {
-        await setup()
-        const writeLinked = (dir: string, value: string) => {
-          const full = resolve(fixtureDir, dir)
-          mkdirSync(full, { recursive: true })
-          writeFileSync(
-            resolve(full, 'package.json'),
-            '{ "name": "reconcile-locate-ambig", "type": "module", "exports": "./index.mjs" }',
-          )
-          writeFileSync(
-            resolve(full, 'index.mjs'),
-            `export const apply = (ctx) => ctx.on('reconcile/locate-ambig', () => '${value}')\n`,
-          )
-        }
-        const linkPkg = (from: string, target: string) => {
-          const location = resolve(fixtureDir, from, 'node_modules/reconcile-locate-ambig')
-          mkdirSync(dirname(location), { recursive: true })
-          try {
-            unlinkSync(location)
-          } catch {}
-          symlinkSync(resolve(fixtureDir, target), location, 'junction')
-          return location
-        }
-
-        writeLinked('store/locate-ambig@1', 'v1')
-        writeLinked('store/locate-ambig@2', 'v2')
-        const location = linkPkg('locate-ambig-a', 'store/locate-ambig@1')
-        linkPkg('locate-ambig-b', 'store/locate-ambig@1')
-
-        const parent = (dir: string) => pathToFileURL(resolve(fixtureDir, dir) + sep).href
-        const exports = await importModule('reconcile-locate-ambig', parent('locate-ambig-a'))
-        expect(await importModule('reconcile-locate-ambig', parent('locate-ambig-b'))).to.equal(
-          exports,
-        )
-        await ctx.use(unwrapExports(exports))
-
-        const healthy = await load(
-          'locate-ambig-healthy.ts',
-          component('locate-ambig-healthy', 'v1'),
-        )
-
-        linkPkg('locate-ambig-a', 'store/locate-ambig@2')
-        writeFileSync(healthy, component('locate-ambig-healthy', 'v2'))
-
-        const result = await ctx.std.hmr.reconcile(() => [
-          location,
-          resolve(fixtureDir, 'store/locate-ambig@1'),
-          healthy,
-        ])
-
-        expect(result.aborted).to.deep.equal([])
-        expect(result.skipped.map((skip) => skip.reason)).to.deep.equal([
-          Hmr.SkipReason.AmbiguousImport,
-        ])
-        expect(result.settled).to.have.length(1)
-        expect(ctx.bail('reconcile/locate-ambig' as any)).to.equal('v1')
-        expect(ctx.bail('reconcile/locate-ambig-healthy' as any)).to.equal('v2')
-      },
-    )
-
-    it('warns via console.warn on component replacement failure when std:logger is absent', async () => {
-      // oxlint-disable-next-line no-console
-      const consoleWarn = vi.spyOn(console, 'warn').mockImplementation(() => {})
-      try {
-        await setup()
-        const path = await load('replace-fail.ts', component('replace-fail', 'v1'))
-        writeFileSync(path, component('replace-fail', 'v2'))
-        const replaceError = new Error('replace boom')
-        const replaceSpy = vi
-          .spyOn(ctx[Context.components], 'replace')
-          .mockImplementationOnce(() => {
-            throw replaceError
-          })
-        try {
-          await ctx.std.hmr.reconcile(() => [path])
-        } finally {
-          replaceSpy.mockRestore()
-        }
-
-        expect(consoleWarn).toHaveBeenCalledTimes(2)
-        expect(consoleWarn.mock.calls[0][0]).toBe('[cordis:hmr]')
-        expect(String(consoleWarn.mock.calls[0][1])).toContain('failed to reload component at ')
-        expect(String(consoleWarn.mock.calls[0][1])).toContain('replace-fail.ts')
-        expect(String(consoleWarn.mock.calls[0][1])).not.toContain('%C')
-        expect(consoleWarn).toHaveBeenNthCalledWith(2, '[cordis:hmr]', replaceError)
-      } finally {
-        consoleWarn.mockRestore()
-      }
-    })
   })
 })

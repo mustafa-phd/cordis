@@ -46,10 +46,7 @@ export interface Capabilities {
 }
 
 async function rejects(promise: Promise<unknown>, ...codes: FsError.Code[]) {
-  const error = await promise.then(
-    () => undefined,
-    (error) => error,
-  )
+  const error = await promise.then(() => undefined, error => error)
   expect(error).to.be.instanceOf(FsError)
   expect(error.code).to.be.oneOf(codes)
   return error as FsError
@@ -113,7 +110,7 @@ export function conformance(name: string, options: ConformanceOptions) {
       const entries = await list(path)
       return entries
         .map(({ name, type }) => [name, type] as [string, EntryType])
-        .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+        .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
     }
 
     describe('file', () => {
@@ -140,7 +137,7 @@ export function conformance(name: string, options: ConformanceOptions) {
           dest.write('write', { exclusive: true }),
           ctx.std.fs.copy(url('src'), dest.url, { exclusive: true }),
         ])
-        const winner = results.findIndex((result) => result.status === 'fulfilled')
+        const winner = results.findIndex(result => result.status === 'fulfilled')
         expect(winner).to.be.oneOf([0, 1])
         expect(results[1 - winner]).to.have.nested.property('reason.code', 'AlreadyExists')
         expect(await dest.text()).to.equal(['write', 'copy'][winner])
@@ -159,12 +156,7 @@ export function conformance(name: string, options: ConformanceOptions) {
             controller.error(error)
           },
         })
-        expect(
-          await ctx.std.fs
-            .file(url('a.txt'))
-            .write(body)
-            .catch((error) => error),
-        ).to.equal(error)
+        expect(await ctx.std.fs.file(url('a.txt')).write(body).catch(error => error)).to.equal(error)
       })
 
       it('fails to read a missing file with the location', async () => {
@@ -203,10 +195,7 @@ export function conformance(name: string, options: ConformanceOptions) {
         await atomic('b.txt', 'baz')
         expect(await text('a.txt')).to.equal('bar')
         expect(await text('b.txt')).to.equal('baz')
-        expect(await names('')).to.deep.equal([
-          ['a.txt', 'file'],
-          ['b.txt', 'file'],
-        ])
+        expect(await names('')).to.deep.equal([['a.txt', 'file'], ['b.txt', 'file']])
       })
 
       it('keeps the previous content readable until the stream ends', async () => {
@@ -214,22 +203,19 @@ export function conformance(name: string, options: ConformanceOptions) {
         const consumed = Promise.withResolvers<void>()
         const finish = Promise.withResolvers<void>()
         let first = true
-        const body = new ReadableStream<Uint8Array>(
-          {
-            async pull(controller) {
-              if (first) {
-                first = false
-                controller.enqueue(new Uint8Array([65]))
-              } else {
-                consumed.resolve()
-                await finish.promise
-                controller.enqueue(new Uint8Array([66]))
-                controller.close()
-              }
-            },
+        const body = new ReadableStream<Uint8Array>({
+          async pull(controller) {
+            if (first) {
+              first = false
+              controller.enqueue(new Uint8Array([65]))
+            } else {
+              consumed.resolve()
+              await finish.promise
+              controller.enqueue(new Uint8Array([66]))
+              controller.close()
+            }
           },
-          { highWaterMark: 0 },
-        )
+        }, { highWaterMark: 0 })
         const pending = atomic('a', body)
         try {
           await consumed.promise
@@ -250,7 +236,7 @@ export function conformance(name: string, options: ConformanceOptions) {
             controller.error(error)
           },
         })
-        expect(await atomic('a.txt', body).catch((error) => error)).to.equal(error)
+        expect(await atomic('a.txt', body).catch(error => error)).to.equal(error)
         expect(await text('a.txt')).to.equal('foo')
         expect(await names('')).to.deep.equal([['a.txt', 'file']])
       })
@@ -258,26 +244,20 @@ export function conformance(name: string, options: ConformanceOptions) {
       it('atomically copies a file and rejects a directory before changing the destination', async () => {
         await write('src/a', 'new')
         await write('dest/a', 'old')
-        await rejects(
-          ctx.std.fs.copy(url('src'), url('dest'), { recursive: true, atomic: true }),
-          'NotSupported',
-        )
+        await rejects(ctx.std.fs.copy(url('src'), url('dest'), { recursive: true, atomic: true }), 'NotSupported')
         expect(await text('dest/a')).to.equal('old')
         await ctx.std.fs.copy(url('src/a'), url('dest/a'), { atomic: true })
         expect(await text('dest/a')).to.equal('new')
       })
 
-      it.runIf(symlinks && !windows)(
-        'atomically copies the file a link points to only when dereferencing',
-        async () => {
-          await write('a', 'data')
-          await ctx.std.fs.symlink('a', url('link'))
-          await rejects(ctx.std.fs.copy(url('link'), url('b'), { atomic: true }), 'NotSupported')
-          expect(await ctx.std.fs.exists(url('b'))).to.equal(false)
-          await ctx.std.fs.copy(url('link'), url('b'), { dereference: true, atomic: true })
-          expect(await ctx.std.fs.file(url('b')).text()).to.equal('data')
-        },
-      )
+      it.runIf(symlinks && !windows)('atomically copies the file a link points to only when dereferencing', async () => {
+        await write('a', 'data')
+        await ctx.std.fs.symlink('a', url('link'))
+        await rejects(ctx.std.fs.copy(url('link'), url('b'), { atomic: true }), 'NotSupported')
+        expect(await ctx.std.fs.exists(url('b'))).to.equal(false)
+        await ctx.std.fs.copy(url('link'), url('b'), { dereference: true, atomic: true })
+        expect(await ctx.std.fs.file(url('b')).text()).to.equal('data')
+      })
 
       it('does not create the parent directory', async () => {
         await rejects(atomic('missing/a.txt', 'foo'), 'NotFound')
@@ -291,26 +271,18 @@ export function conformance(name: string, options: ConformanceOptions) {
         expect(await names('')).to.deep.equal([['dir', 'directory']])
       })
 
-      it.runIf(symlinks)(
-        'writes through symbolic links in the last component, also a dangling one',
-        async () => {
-          await write('dir/a.txt', 'foo')
-          await ctx.std.fs.symlink('dir/a.txt', url('link.txt'))
-          await ctx.std.fs.symlink('link.txt', url('chain.txt'))
-          await ctx.std.fs.symlink('dir/new.txt', url('dangling.txt'))
-          await atomic('chain.txt', 'bar')
-          await atomic('dangling.txt', 'baz')
-          expect(await text('dir/a.txt')).to.equal('bar')
-          expect(await text('dir/new.txt')).to.equal('baz')
-          expect((await ctx.std.fs.stat(url('link.txt'), { follow: false })).type).to.equal(
-            'symlink',
-          )
-          expect(await names('dir')).to.deep.equal([
-            ['a.txt', 'file'],
-            ['new.txt', 'file'],
-          ])
-        },
-      )
+      it.runIf(symlinks)('writes through symbolic links in the last component, also a dangling one', async () => {
+        await write('dir/a.txt', 'foo')
+        await ctx.std.fs.symlink('dir/a.txt', url('link.txt'))
+        await ctx.std.fs.symlink('link.txt', url('chain.txt'))
+        await ctx.std.fs.symlink('dir/new.txt', url('dangling.txt'))
+        await atomic('chain.txt', 'bar')
+        await atomic('dangling.txt', 'baz')
+        expect(await text('dir/a.txt')).to.equal('bar')
+        expect(await text('dir/new.txt')).to.equal('baz')
+        expect((await ctx.std.fs.stat(url('link.txt'), { follow: false })).type).to.equal('symlink')
+        expect(await names('dir')).to.deep.equal([['a.txt', 'file'], ['new.txt', 'file']])
+      })
     })
 
     describe.runIf(Object.values(conditional).some(Boolean))('conditional', () => {
@@ -323,21 +295,18 @@ export function conformance(name: string, options: ConformanceOptions) {
 
       // the variants of a write that check a version
       const writes: WriteOptions[] = [
-        ...(conditional.write ? [{}] : []),
-        ...(conditional.atomicWrite ? [{ atomic: true }] : []),
+        ...conditional.write ? [{}] : [],
+        ...conditional.atomicWrite ? [{ atomic: true }] : [],
       ]
 
-      it.runIf(conditional.stat)(
-        'reports the version of a file, which changes with its content',
-        async () => {
-          await write('a.txt', 'foo')
-          const { version: before } = await ctx.std.fs.stat(url('a.txt'))
-          expect(before).to.be.a('string')
-          expect((await ctx.std.fs.stat(url('a.txt'))).version).to.equal(before)
-          await write('a.txt', 'foobar')
-          expect((await ctx.std.fs.stat(url('a.txt'))).version).not.to.equal(before)
-        },
-      )
+      it.runIf(conditional.stat)('reports the version of a file, which changes with its content', async () => {
+        await write('a.txt', 'foo')
+        const { version: before } = await ctx.std.fs.stat(url('a.txt'))
+        expect(before).to.be.a('string')
+        expect((await ctx.std.fs.stat(url('a.txt'))).version).to.equal(before)
+        await write('a.txt', 'foobar')
+        expect((await ctx.std.fs.stat(url('a.txt'))).version).not.to.equal(before)
+      })
 
       it.runIf(conditional.read)('reads a file, also a slice, of the version', async () => {
         await write('a.txt', '0123456789')
@@ -349,40 +318,28 @@ export function conformance(name: string, options: ConformanceOptions) {
         expect(await file.slice(2, 8).slice(-2).text({ ifMatch: current })).to.equal('67')
       })
 
-      it.runIf(conditional.read)(
-        'fails to read another version before any byte, also of a slice',
-        async () => {
-          await write('a.txt', 'foo')
-          const previous = await version('a.txt')
-          await write('a.txt', 'foobar')
-          const file = ctx.std.fs.file(url('a.txt'))
-          for (const ref of [file, file.slice(1, 2), file.slice(-2), file.slice(0, 0)]) {
-            await rejects(ref.stream({ ifMatch: previous }).getReader().read(), 'VersionMismatch')
-          }
-        },
-      )
+      it.runIf(conditional.read)('fails to read another version before any byte, also of a slice', async () => {
+        await write('a.txt', 'foo')
+        const previous = await version('a.txt')
+        await write('a.txt', 'foobar')
+        const file = ctx.std.fs.file(url('a.txt'))
+        for (const ref of [file, file.slice(1, 2), file.slice(-2), file.slice(0, 0)]) {
+          await rejects(ref.stream({ ifMatch: previous }).getReader().read(), 'VersionMismatch')
+        }
+      })
 
-      it.runIf(conditional.read)(
-        'fails to read a directory or a missing file with a version',
-        async () => {
-          await write('a.txt', 'foo')
-          const current = await version('a.txt')
-          await ctx.std.fs.mkdir(url('dir'))
-          await rejects(ctx.std.fs.file(url('dir')).text({ ifMatch: current }), 'VersionMismatch')
-          await rejects(
-            ctx.std.fs.file(url('missing.txt')).text({ ifMatch: current }),
-            'NotFound',
-            'VersionMismatch',
-          )
-        },
-      )
+      it.runIf(conditional.read)('fails to read a directory or a missing file with a version', async () => {
+        await write('a.txt', 'foo')
+        const current = await version('a.txt')
+        await ctx.std.fs.mkdir(url('dir'))
+        await rejects(ctx.std.fs.file(url('dir')).text({ ifMatch: current }), 'VersionMismatch')
+        await rejects(ctx.std.fs.file(url('missing.txt')).text({ ifMatch: current }), 'NotFound', 'VersionMismatch')
+      })
 
       it.runIf(writes.length > 0)('replaces a file of the version', async () => {
         for (const options of writes) {
           await write('a.txt', 'foo')
-          const result = await ctx.std.fs
-            .file(url('a.txt'))
-            .write('foobar', { ...options, ifMatch: await version('a.txt') })
+          const result = await ctx.std.fs.file(url('a.txt')).write('foobar', { ...options, ifMatch: await version('a.txt') })
           expect(await text('a.txt')).to.equal('foobar')
           // a version of the result identifies the same content as other versions
           if (result.version !== undefined) expect(await version('a.txt')).to.equal(result.version)
@@ -394,49 +351,31 @@ export function conformance(name: string, options: ConformanceOptions) {
           await write('a.txt', 'foo')
           const previous = await version('a.txt')
           await write('a.txt', 'foobar')
-          await rejects(
-            ctx.std.fs.file(url('a.txt')).write('baz', { ...options, ifMatch: previous }),
-            'VersionMismatch',
-          )
+          await rejects(ctx.std.fs.file(url('a.txt')).write('baz', { ...options, ifMatch: previous }), 'VersionMismatch')
           expect(await text('a.txt')).to.equal('foobar')
           expect(await names('')).to.deep.equal([['a.txt', 'file']])
         }
       })
 
-      it.runIf(writes.length > 0)(
-        'does not create a missing file, also one removed with its parent since the version',
-        async () => {
-          for (const options of writes) {
-            await write('dir/a.txt', 'foo')
-            const previous = await version('dir/a.txt')
-            await rejects(
-              ctx.std.fs.file(url('dir/b.txt')).write('bar', { ...options, ifMatch: previous }),
-              'VersionMismatch',
-            )
-            await ctx.std.fs.remove(url('dir/a.txt'))
-            await rejects(
-              ctx.std.fs.file(url('dir/a.txt')).write('bar', { ...options, ifMatch: previous }),
-              'VersionMismatch',
-            )
-            await ctx.std.fs.remove(url('dir'))
-            await rejects(
-              ctx.std.fs.file(url('dir/a.txt')).write('bar', { ...options, ifMatch: previous }),
-              'VersionMismatch',
-            )
-            expect(await names('')).to.deep.equal([])
-          }
-        },
-      )
+      it.runIf(writes.length > 0)('does not create a missing file, also one removed with its parent since the version', async () => {
+        for (const options of writes) {
+          await write('dir/a.txt', 'foo')
+          const previous = await version('dir/a.txt')
+          await rejects(ctx.std.fs.file(url('dir/b.txt')).write('bar', { ...options, ifMatch: previous }), 'VersionMismatch')
+          await ctx.std.fs.remove(url('dir/a.txt'))
+          await rejects(ctx.std.fs.file(url('dir/a.txt')).write('bar', { ...options, ifMatch: previous }), 'VersionMismatch')
+          await ctx.std.fs.remove(url('dir'))
+          await rejects(ctx.std.fs.file(url('dir/a.txt')).write('bar', { ...options, ifMatch: previous }), 'VersionMismatch')
+          expect(await names('')).to.deep.equal([])
+        }
+      })
 
       it.runIf(writes.length > 0)('does not replace a directory', async () => {
         await write('a.txt', 'foo')
         const current = await version('a.txt')
         await ctx.std.fs.mkdir(url('dir'))
         for (const options of writes) {
-          await rejects(
-            ctx.std.fs.file(url('dir')).write('bar', { ...options, ifMatch: current }),
-            'VersionMismatch',
-          )
+          await rejects(ctx.std.fs.file(url('dir')).write('bar', { ...options, ifMatch: current }), 'VersionMismatch')
           expect((await ctx.std.fs.stat(url('dir'))).type).to.equal('directory')
         }
       })
@@ -447,17 +386,9 @@ export function conformance(name: string, options: ConformanceOptions) {
         await write('b.txt', 'foobar')
         await ctx.std.fs.rename(url('b.txt'), url('a.txt'))
         expect(await version('a.txt')).not.to.equal(previous)
-        if (conditional.read) {
-          await rejects(
-            ctx.std.fs.file(url('a.txt')).text({ ifMatch: previous }),
-            'VersionMismatch',
-          )
-        }
+        if (conditional.read) await rejects(ctx.std.fs.file(url('a.txt')).text({ ifMatch: previous }), 'VersionMismatch')
         for (const options of writes) {
-          await rejects(
-            ctx.std.fs.file(url('a.txt')).write('baz', { ...options, ifMatch: previous }),
-            'VersionMismatch',
-          )
+          await rejects(ctx.std.fs.file(url('a.txt')).write('baz', { ...options, ifMatch: previous }), 'VersionMismatch')
         }
         expect(await text('a.txt')).to.equal('foobar')
       })
@@ -528,15 +459,9 @@ export function conformance(name: string, options: ConformanceOptions) {
       it('lists the names, the types and the locations of the entries', async () => {
         await write('dir/a.txt')
         await ctx.std.fs.mkdir(url('dir/sub'))
-        expect(await names('dir')).to.deep.equal([
-          ['a.txt', 'file'],
-          ['sub', 'directory'],
-        ])
+        expect(await names('dir')).to.deep.equal([['a.txt', 'file'], ['sub', 'directory']])
         const entries = await list('dir/')
-        expect(entries.map((entry) => entry.url.href).sort()).to.deep.equal([
-          url('dir/a.txt').href,
-          url('dir/sub/').href,
-        ])
+        expect(entries.map(entry => entry.url.href).sort()).to.deep.equal([url('dir/a.txt').href, url('dir/sub/').href])
       })
 
       it('lists the entries of a listed directory', async () => {
@@ -673,9 +598,7 @@ export function conformance(name: string, options: ConformanceOptions) {
 
       it('does not move a directory into itself', async () => {
         await write('dir/a.txt', 'foo')
-        expect(
-          await ctx.std.fs.rename(url('dir'), url('dir/sub')).catch((error) => error),
-        ).to.be.instanceOf(FsError)
+        expect(await ctx.std.fs.rename(url('dir'), url('dir/sub')).catch(error => error)).to.be.instanceOf(FsError)
         expect(await text('dir/a.txt')).to.equal('foo')
       })
 
@@ -747,10 +670,7 @@ export function conformance(name: string, options: ConformanceOptions) {
       it.runIf(exclusive)('keeps an existing file with `exclusive: true`', async () => {
         await write('a.txt', 'foo')
         await write('b.txt', 'bar')
-        await rejects(
-          ctx.std.fs.copy(url('a.txt'), url('b.txt'), { exclusive: true }),
-          'AlreadyExists',
-        )
+        await rejects(ctx.std.fs.copy(url('a.txt'), url('b.txt'), { exclusive: true }), 'AlreadyExists')
         expect(await text('b.txt')).to.equal('bar')
         await ctx.std.fs.copy(url('a.txt'), url('c.txt'), { exclusive: true })
         expect(await text('c.txt')).to.equal('foo')
@@ -764,11 +684,7 @@ export function conformance(name: string, options: ConformanceOptions) {
         expect(await ctx.std.fs.exists(url('dest'))).to.equal(false)
 
         await ctx.std.fs.copy(url('src'), url('dest'), { recursive: true })
-        expect(await names('dest')).to.deep.equal([
-          ['a.txt', 'file'],
-          ['empty', 'directory'],
-          ['sub', 'directory'],
-        ])
+        expect(await names('dest')).to.deep.equal([['a.txt', 'file'], ['empty', 'directory'], ['sub', 'directory']])
         expect(await text('dest/a.txt')).to.equal('foo')
         expect(await text('dest/sub/b.txt')).to.equal('bar')
         expect(await text('src/a.txt')).to.equal('foo')
@@ -785,37 +701,25 @@ export function conformance(name: string, options: ConformanceOptions) {
         expect(await text('dest/sub/c.txt')).to.equal('baz')
       })
 
-      it.runIf(exclusive)(
-        'keeps the existing files of a merge with `exclusive: true`',
-        async () => {
-          await write('src/a.txt', 'foo')
-          await write('dest/a.txt', 'old')
-          await rejects(
-            ctx.std.fs.copy(url('src'), url('dest'), { recursive: true, exclusive: true }),
-            'AlreadyExists',
-          )
-          expect(await text('dest/a.txt')).to.equal('old')
-        },
-      )
+      it.runIf(exclusive)('keeps the existing files of a merge with `exclusive: true`', async () => {
+        await write('src/a.txt', 'foo')
+        await write('dest/a.txt', 'old')
+        await rejects(ctx.std.fs.copy(url('src'), url('dest'), { recursive: true, exclusive: true }), 'AlreadyExists')
+        expect(await text('dest/a.txt')).to.equal('old')
+      })
 
       it('fails between a file and a directory', async () => {
         await write('a.txt', 'foo')
         await write('dir/b.txt', 'bar')
         await rejects(ctx.std.fs.copy(url('a.txt'), url('dir')), 'IsADirectory')
-        await rejects(
-          ctx.std.fs.copy(url('dir'), url('a.txt'), { recursive: true }),
-          'NotADirectory',
-        )
+        await rejects(ctx.std.fs.copy(url('dir'), url('a.txt'), { recursive: true }), 'NotADirectory')
         expect(await text('a.txt')).to.equal('foo')
         expect(await names('dir')).to.deep.equal([['b.txt', 'file']])
       })
 
       it('fails on a destination at or below the source without changes', async () => {
         await write('dir/a.txt', 'foo')
-        await rejects(
-          ctx.std.fs.copy(url('dir'), url('dir/sub'), { recursive: true }),
-          'InvalidPath',
-        )
+        await rejects(ctx.std.fs.copy(url('dir'), url('dir/sub'), { recursive: true }), 'InvalidPath')
         await rejects(ctx.std.fs.copy(url('dir/'), url('dir'), { recursive: true }), 'InvalidPath')
         await rejects(ctx.std.fs.copy(url('dir/a.txt'), url('dir/a.txt')), 'InvalidPath')
         expect(await names('dir')).to.deep.equal([['a.txt', 'file']])
@@ -826,10 +730,7 @@ export function conformance(name: string, options: ConformanceOptions) {
         await write('a.txt', 'foo')
         await write('dir/b.txt', 'bar')
         await rejects(ctx.std.fs.copy(url('a.txt'), url('missing/a.txt')), 'NotFound')
-        await rejects(
-          ctx.std.fs.copy(url('dir'), url('missing/dir'), { recursive: true }),
-          'NotFound',
-        )
+        await rejects(ctx.std.fs.copy(url('dir'), url('missing/dir'), { recursive: true }), 'NotFound')
         expect(await ctx.std.fs.exists(url('missing'))).to.equal(false)
       })
 
@@ -842,15 +743,12 @@ export function conformance(name: string, options: ConformanceOptions) {
     describe.runIf(symlinks)('symlink', () => {
       // A link to a file requires a privilege on Windows, while a link to a
       // directory may be created as a junction, which stores the absolute target.
-      it.skipIf(windows)(
-        'stores the target as given, relative to the directory of the link',
-        async () => {
-          await write('dir/a.txt', 'foo')
-          await ctx.std.fs.symlink('a.txt', url('dir/link'))
-          expect(await ctx.std.fs.readlink(url('dir/link'))).to.equal('a.txt')
-          expect(await text('dir/link')).to.equal('foo')
-        },
-      )
+      it.skipIf(windows)('stores the target as given, relative to the directory of the link', async () => {
+        await write('dir/a.txt', 'foo')
+        await ctx.std.fs.symlink('a.txt', url('dir/link'))
+        expect(await ctx.std.fs.readlink(url('dir/link'))).to.equal('a.txt')
+        expect(await text('dir/link')).to.equal('foo')
+      })
 
       it('creates a link to a directory', async () => {
         await write('dir/a.txt', 'foo')
@@ -894,10 +792,7 @@ export function conformance(name: string, options: ConformanceOptions) {
       it('lists a link with its own type', async () => {
         await ctx.std.fs.mkdir(url('dir/target'), { recursive: true })
         await ctx.std.fs.symlink('target', url('dir/link'))
-        expect(await names('dir')).to.deep.equal([
-          ['link', 'symlink'],
-          ['target', 'directory'],
-        ])
+        expect(await names('dir')).to.deep.equal([['link', 'symlink'], ['target', 'directory']])
       })
 
       it('accepts an existing directory through a link with `recursive`', async () => {
@@ -977,39 +872,27 @@ export function conformance(name: string, options: ConformanceOptions) {
         expect(await ctx.std.fs.readlink(url('copied/link'))).to.equal('a.txt')
         await ctx.std.fs.copy(url('dir/link'), url('link'))
         expect(await ctx.std.fs.readlink(url('link'))).to.equal('a.txt')
-        await rejects(
-          ctx.std.fs.copy(url('dir/link'), url('link'), { exclusive: true }),
-          'AlreadyExists',
-        )
+        await rejects(ctx.std.fs.copy(url('dir/link'), url('link'), { exclusive: true }), 'AlreadyExists')
       })
 
       // as above
-      it.runIf(exclusive && !windows)(
-        'exclusively creates the file named by a dangling destination link',
-        async () => {
-          await ctx.std.fs.symlink('missing', url('link'))
-          const entry = ctx.std.fs.file(url('link'))
-          await entry.write('first', { exclusive: true })
-          await rejects(entry.write('second', { exclusive: true }), 'AlreadyExists')
-          expect(await text('missing')).to.equal('first')
-          expect(await ctx.std.fs.readlink(url('link'))).to.equal('missing')
-        },
-      )
+      it.runIf(exclusive && !windows)('exclusively creates the file named by a dangling destination link', async () => {
+        await ctx.std.fs.symlink('missing', url('link'))
+        const entry = ctx.std.fs.file(url('link'))
+        await entry.write('first', { exclusive: true })
+        await rejects(entry.write('second', { exclusive: true }), 'AlreadyExists')
+        expect(await text('missing')).to.equal('first')
+        expect(await ctx.std.fs.readlink(url('link'))).to.equal('missing')
+      })
 
-      it.runIf(exclusive && !windows)(
-        'copies a file through a dangling link, also with `exclusive: true`',
-        async () => {
-          await write('a.txt', 'foo')
-          await ctx.std.fs.symlink('target.txt', url('link'))
-          await ctx.std.fs.copy(url('a.txt'), url('link'), { exclusive: true })
-          expect(await text('target.txt')).to.equal('foo')
-          expect((await ctx.std.fs.stat(url('link'), { follow: false })).type).to.equal('symlink')
-          await rejects(
-            ctx.std.fs.copy(url('a.txt'), url('link'), { exclusive: true }),
-            'AlreadyExists',
-          )
-        },
-      )
+      it.runIf(exclusive && !windows)('copies a file through a dangling link, also with `exclusive: true`', async () => {
+        await write('a.txt', 'foo')
+        await ctx.std.fs.symlink('target.txt', url('link'))
+        await ctx.std.fs.copy(url('a.txt'), url('link'), { exclusive: true })
+        expect(await text('target.txt')).to.equal('foo')
+        expect((await ctx.std.fs.stat(url('link'), { follow: false })).type).to.equal('symlink')
+        await rejects(ctx.std.fs.copy(url('a.txt'), url('link'), { exclusive: true }), 'AlreadyExists')
+      })
 
       it.skipIf(windows)('copies what a link points to with `dereference`', async () => {
         await write('dir/a.txt', 'foo')
@@ -1038,26 +921,11 @@ export function conformance(name: string, options: ConformanceOptions) {
         const file = ctx.std.fs.file(url('a.txt'))
         const blob = new Blob([content])
         const ranges: [number?, number?][] = [
-          [],
-          [2],
-          [2, 5],
-          [-3],
-          [-5, -2],
-          [3, -2],
-          [-20, 2],
-          [8, -5],
-          [5, 2],
-          [20],
-          [0, 20],
-          [10],
-          [2 ** 53],
-          [0, 2 ** 60],
-          [-(2 ** 60)],
+          [], [2], [2, 5], [-3], [-5, -2], [3, -2], [-20, 2], [8, -5], [5, 2], [20], [0, 20], [10],
+          [2 ** 53], [0, 2 ** 60], [-(2 ** 60)],
         ]
         for (const [start, end] of ranges) {
-          expect(await file.slice(start, end).text(), `slice(${start}, ${end})`).to.equal(
-            await blob.slice(start, end).text(),
-          )
+          expect(await file.slice(start, end).text(), `slice(${start}, ${end})`).to.equal(await blob.slice(start, end).text())
         }
       })
 
@@ -1066,30 +934,13 @@ export function conformance(name: string, options: ConformanceOptions) {
         const file = ctx.std.fs.file(url('a.txt'))
         const blob = new Blob([content])
         const ranges: [number?, number?][][] = [
-          [
-            [2, 8],
-            [1, 3],
-          ],
-          [[-6], [-3, -1]],
-          [[2], [-3]],
-          [
-            [1, -1],
-            [2, 100],
-          ],
-          [
-            [5, 2],
-            [0, 1],
-          ],
-          [[1], [1], [1, 3]],
+          [[2, 8], [1, 3]], [[-6], [-3, -1]], [[2], [-3]], [[1, -1], [2, 100]], [[5, 2], [0, 1]], [[1], [1], [1, 3]],
           [[Number.MAX_SAFE_INTEGER], [1]],
         ]
         for (const chain of ranges) {
-          const [slice, expected] = chain.reduce(
-            ([slice, expected], [start, end]) => {
-              return [slice.slice(start, end), expected.slice(start, end)] as const
-            },
-            [file, blob] as const,
-          )
+          const [slice, expected] = chain.reduce(([slice, expected], [start, end]) => {
+            return [slice.slice(start, end), expected.slice(start, end)] as const
+          }, [file, blob] as const)
           expect(await slice.text(), JSON.stringify(chain)).to.equal(await expected.text())
         }
       })
@@ -1112,11 +963,7 @@ export function conformance(name: string, options: ConformanceOptions) {
 
       it('rejects a write to a slice with a `TypeError`', async () => {
         await write('a.txt', content)
-        const error = await ctx.std.fs
-          .file(url('a.txt'))
-          .slice(1)
-          .write('foo')
-          .catch((error) => error)
+        const error = await ctx.std.fs.file(url('a.txt')).slice(1).write('foo').catch(error => error)
         expect(error).to.be.instanceOf(TypeError)
         expect(await text('a.txt')).to.equal(content)
       })

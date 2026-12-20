@@ -7,7 +7,6 @@ export interface ListenOptions {
 }
 
 export function listen(server: net.Server, { host, port, maxPort = port }: ListenOptions) {
-  const startPort = port
   return new Promise<number>((resolve, reject) => {
     function onListen() {
       server.off('error', onError)
@@ -22,8 +21,7 @@ export function listen(server: net.Server, { host, port, maxPort = port }: Liste
       }
       port++
       if (port > maxPort) {
-        const range = startPort === maxPort ? `${startPort}` : `${startPort}-${maxPort}`
-        return reject(new Error(`Failed to bind ${host}:${range} (${err.code})`, { cause: err }))
+        return reject(new Error('No open ports available'))
       }
       tryListen()
     }

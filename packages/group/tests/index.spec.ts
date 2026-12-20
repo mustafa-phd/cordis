@@ -20,19 +20,15 @@ describe('Group', () => {
   let events: [type: 'apply' | 'dispose', name: string, config?: any][]
 
   /** Wait for the microtasks of all pending loads. */
-  const tick = () => new Promise((resolve) => setTimeout(resolve, 0))
+  const tick = () => new Promise(resolve => setTimeout(resolve, 0))
 
   const record = (name: string) => (ctx: Context, config: any) => {
     events.push(['apply', name, config])
-    return () => {
-      events.push(['dispose', name])
-    }
+    return () => { events.push(['dispose', name]) }
   }
 
-  const applied = (name: string) =>
-    events.filter(([type, n]) => type === 'apply' && n === name).map(([, , config]) => config)
-  const disposed = (name: string) =>
-    events.filter(([type, n]) => type === 'dispose' && n === name).length
+  const applied = (name: string) => events.filter(([type, n]) => type === 'apply' && n === name).map(([, , config]) => config)
+  const disposed = (name: string) => events.filter(([type, n]) => type === 'dispose' && n === name).length
 
   beforeEach(async () => {
     root = new Context()
@@ -45,15 +41,13 @@ describe('Group', () => {
     await root.use(Logger)
     root.get('std:logger')!.exporter({
       levels: { default: LoggerLevel.DEBUG },
-      export: (message) => message.type === 'error' && errors.push(message),
+      export: message => message.type === 'error' && errors.push(message),
     })
     await root.use(Fs, { baseUrl: 'file:///app/' })
     setImporter(async (specifier) => {
       await blocked[specifier]
       if (specifier in modules) return { default: modules[specifier] }
-      throw Object.assign(new Error(`Cannot find module '${specifier}'`), {
-        code: 'ERR_MODULE_NOT_FOUND',
-      })
+      throw Object.assign(new Error(`Cannot find module '${specifier}'`), { code: 'ERR_MODULE_NOT_FOUND' })
     })
     modules.group = Group
     for (const name of ['a', 'b', 'c']) modules[name] = record(name)
@@ -86,12 +80,10 @@ describe('Group', () => {
       await expect(fiber.update({})).rejects.toBeInstanceOf(ValidationError)
       await expect(fiber.update([{ name: 'a' }])).rejects.toBeInstanceOf(ValidationError)
       await expect(fiber.update([{ id: '', name: 'a' }])).rejects.toBeInstanceOf(ValidationError)
-      await expect(
-        fiber.update([
-          { id: 'a', name: 'a', config: { v: 2 } },
-          { id: 'b', name: 123 },
-        ]),
-      ).rejects.toBeInstanceOf(ValidationError)
+      await expect(fiber.update([
+        { id: 'a', name: 'a', config: { v: 2 } },
+        { id: 'b', name: 123 },
+      ])).rejects.toBeInstanceOf(ValidationError)
       await tick()
       expect(applied('a')).toEqual([{ v: 1 }])
       expect(disposed('a')).toBe(0)
@@ -101,22 +93,15 @@ describe('Group', () => {
     it('reports every occurrence of a duplicate id', async () => {
       const fiber = hosted.use(Group, [])
       await fiber
-      const error = await fiber
-        .update([
-          { id: 'a', name: 'a' },
-          { id: 'b', name: 'b' },
-          { id: 'a', name: 'c' },
-        ])
-        .catch((error) => error)
+      const error = await fiber.update([
+        { id: 'a', name: 'a' },
+        { id: 'b', name: 'b' },
+        { id: 'a', name: 'c' },
+      ]).catch(error => error)
       expect(error).toBeInstanceOf(ValidationError)
       const paths = error.issues.map((issue: any) => issue.path)
       expect(paths).toHaveLength(2)
-      expect(paths).toEqual(
-        expect.arrayContaining([
-          [0, 'id'],
-          [2, 'id'],
-        ]),
-      )
+      expect(paths).toEqual(expect.arrayContaining([[0, 'id'], [2, 'id']]))
     })
   })
 
@@ -176,10 +161,7 @@ describe('Group', () => {
       blocked.c = release.promise
       const fiber = hosted.use(Group, [{ id: 'c', name: 'c' }])
       await fiber
-      await fiber.update([
-        { id: 'c', name: 'c' },
-        { id: 'b', name: 'b' },
-      ])
+      await fiber.update([{ id: 'c', name: 'c' }, { id: 'b', name: 'b' }])
       // the update is fulfilled before the `update` event, so the group fiber is awaited
       await fiber
       expect(applied('c')).toEqual([])
@@ -226,13 +208,7 @@ describe('Group', () => {
       root.provide('foo', { value: 1 })
       root.isolate('foo', Symbol.for('cordis.isolate.foo@x')).provide('foo', { value: 2 })
       // `foo` evaluates to 2 in the child, and to 1 in the context of the group
-      const b = {
-        id: 'b',
-        name: 'b',
-        inject: ['foo'],
-        isolate: { foo: 'x' },
-        config: { v: { __jsExpr: 'foo.value' } },
-      }
+      const b = { id: 'b', name: 'b', inject: ['foo'], isolate: { foo: 'x' }, config: { v: { __jsExpr: 'foo.value' } } }
       hosted.use(Spec, {
         id: 'g',
         name: 'group',
@@ -255,9 +231,7 @@ describe('Group', () => {
       const foo = { value: 1 }
       root.provide('foo', foo)
       hosted.use(Spec, {
-        id: 'g',
-        name: 'group',
-        config: [
+        id: 'g', name: 'group', config: [
           { id: 'a', name: 'a', config: { v: 1 } },
           { id: 'b', name: 'b', config: { v: { __jsExpr: 'foo.value' } } },
         ],
@@ -372,14 +346,7 @@ describe('Group', () => {
     /** Whether `promise` has settled; the promise itself is awaited to observe its result. */
     function track(promise: Promise<unknown>) {
       const state = { done: false, promise }
-      promise.then(
-        () => {
-          state.done = true
-        },
-        () => {
-          state.done = true
-        },
-      )
+      promise.then(() => { state.done = true }, () => { state.done = true })
       return state
     }
 
@@ -392,10 +359,7 @@ describe('Group', () => {
       const group = (await fiber)!
       const settled = track(group.settle())
 
-      await fiber.update([
-        { id: 'a', name: 'a' },
-        { id: 'c', name: 'c' },
-      ])
+      await fiber.update([{ id: 'a', name: 'a' }, { id: 'c', name: 'c' }])
       releaseA.resolve()
       await tick()
       expect(settled.done).toBe(false)
@@ -423,12 +387,8 @@ describe('Group', () => {
     })
 
     it('rejects with the failures of the present children', async () => {
-      modules.x = () => {
-        throw new Error('x')
-      }
-      modules.y = () => {
-        throw new Error('y')
-      }
+      modules.x = () => { throw new Error('x') }
+      modules.y = () => { throw new Error('y') }
       const release = Promise.withResolvers<void>()
       blocked.c = release.promise
       const fiber = hosted.use(Group, [
@@ -437,22 +397,15 @@ describe('Group', () => {
         { id: 'y', name: 'y' },
       ])
       const group = (await fiber)!
-      const error = await group.settle().catch((error) => error)
+      const error = await group.settle().catch(error => error)
       expect(error).toBeInstanceOf(AggregateError)
       expect(error.errors.map((error: Error) => error.message).sort()).toEqual(['x', 'y'])
 
       // `x` fails within the round, and is removed before it ends
-      await fiber.update([
-        { id: 'x', name: 'x' },
-        { id: 'y', name: 'y' },
-        { id: 'c', name: 'c' },
-      ])
-      const settled = group.settle().catch((error) => error)
+      await fiber.update([{ id: 'x', name: 'x' }, { id: 'y', name: 'y' }, { id: 'c', name: 'c' }])
+      const settled = group.settle().catch(error => error)
       await tick()
-      await fiber.update([
-        { id: 'y', name: 'y' },
-        { id: 'c', name: 'c' },
-      ])
+      await fiber.update([{ id: 'y', name: 'y' }, { id: 'c', name: 'c' }])
       release.resolve()
       const error2 = await settled
       expect(error2.errors.map((error: Error) => error.message)).toEqual(['y'])
@@ -462,24 +415,16 @@ describe('Group', () => {
     })
 
     it('reports the result of a child updated meanwhile', async () => {
-      modules.bad = () => {
-        throw new Error('bad')
-      }
+      modules.bad = () => { throw new Error('bad') }
       const release = Promise.withResolvers<void>()
       blocked.c = release.promise
-      const fiber = hosted.use(Group, [
-        { id: 'a', name: 'bad' },
-        { id: 'c', name: 'c' },
-      ])
+      const fiber = hosted.use(Group, [{ id: 'a', name: 'bad' }, { id: 'c', name: 'c' }])
       const group = (await fiber)!
       const settled = group.settle()
       await tick()
 
       // `a` recovers while `c` is loading
-      await fiber.update([
-        { id: 'a', name: 'a' },
-        { id: 'c', name: 'c' },
-      ])
+      await fiber.update([{ id: 'a', name: 'a' }, { id: 'c', name: 'c' }])
       await tick()
       release.resolve()
       await expect(settled).resolves.toBeUndefined()
@@ -491,13 +436,10 @@ describe('Group', () => {
       }
       const release = Promise.withResolvers<void>()
       blocked.c = release.promise
-      const fiber = hosted.use(Group, [
-        { id: 'a', name: 'a' },
-        { id: 'c', name: 'c' },
-      ])
+      const fiber = hosted.use(Group, [{ id: 'a', name: 'a' }, { id: 'c', name: 'c' }])
       const group = (await fiber)!
       await tick()
-      const settled = group.settle().catch((error) => error)
+      const settled = group.settle().catch(error => error)
       // the round has observed `a` and waits for `c`
       await tick()
 
@@ -515,10 +457,7 @@ describe('Group', () => {
       modules.a = component
       const release = Promise.withResolvers<void>()
       blocked.c = release.promise
-      const first = [
-        { id: 'a', name: 'a' },
-        { id: 'c', name: 'c' },
-      ]
+      const first = [{ id: 'a', name: 'a' }, { id: 'c', name: 'c' }]
       const fiber = hosted.use(Group, first)
       const group = (await fiber)!
       await tick()

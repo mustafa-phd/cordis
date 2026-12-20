@@ -1,5 +1,5 @@
 import { Context, Service } from '../src/index.ts'
-import { describe, expect, it } from 'vitest'
+import { expect, describe, it } from 'vitest'
 
 describe('Association', () => {
   it('service injection', async () => {
@@ -25,7 +25,7 @@ describe('Association', () => {
     expect(root.foo.bar).to.be.instanceof(FooBar)
     expect(root.foo.qux).to.equal(1)
     await fiber.dispose()
-    expect(root.foo.bar).toBeUndefined()
+    expect(root.foo.bar).to.be.undefined
   })
 
   it('property injection', async () => {
@@ -57,7 +57,6 @@ describe('Association', () => {
   })
 
   it('associated type - service injection', async () => {
-    // oxlint-disable-next-line typescript/no-unsafe-declaration-merging
     class Session {
       [Service.tracker] = {
         property: 'ctx',
@@ -102,7 +101,7 @@ describe('Association', () => {
     await root.inject(['foo'], async (ctx) => {
       const session = ctx.foo.createSession()
       expect(session).to.be.instanceof(Session)
-      expect(session.bar).toBeUndefined()
+      expect(session.bar).to.be.undefined
 
       await ctx.use(Bar)
       await ctx.inject(['bar'], (ctx) => {
@@ -114,7 +113,6 @@ describe('Association', () => {
   })
 
   it('associated type - accessor injection', async () => {
-    // oxlint-disable-next-line typescript/no-unsafe-declaration-merging
     class Session {
       [Service.tracker] = {
         property: 'ctx',
@@ -138,7 +136,6 @@ describe('Association', () => {
       bar: number
     }
 
-    // oxlint-disable-next-line typescript/no-unsafe-declaration-merging
     interface Bar extends Session {
       secret: number
     }
@@ -171,7 +168,7 @@ describe('Association', () => {
 
       await ctx.inject(['bar'], (ctx) => {
         const session = ctx.foo.session()
-        expect(session.bar).toBeUndefined()
+        expect(session.bar).to.be.undefined
         session.bar = 100
         expect(session.bar).to.equal(101)
       })

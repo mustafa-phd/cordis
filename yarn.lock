@@ -70,18 +70,17 @@ __metadata:
   resolution: "@cordisjs/cli-cordis@workspace:packages/cli-cordis"
   dependencies:
     "@cordisjs/cli": "npm:^5.0.0-rc.1"
-    "@cordisjs/env": "npm:^2.0.0-rc.1"
     "@cordisjs/fs": "npm:^2.0.0-rc.2"
     "@cordisjs/fs-node": "npm:^1.0.0-rc.0"
     "@cordisjs/include": "npm:^2.0.0-rc.2"
     "@cordisjs/logger": "npm:^1.0.0-rc.0"
+    "@cordisjs/logger-console": "npm:^2.0.0-rc.0"
     "@cordisjs/spec": "npm:^1.0.0-rc.0"
     cordis: "npm:^4.0.0-rc.15"
     cosmokit: "npm:^1.8.1"
     kleur: "npm:^4.1.5"
   peerDependencies:
     "@cordisjs/cli": ^5.0.0-rc.1
-    "@cordisjs/env": ^2.0.0-rc.1
     "@cordisjs/fs": ^2.0.0-rc.2
     "@cordisjs/fs-node": ^1.0.0-rc.0
     "@cordisjs/include": ^2.0.0-rc.2
@@ -103,14 +102,15 @@ __metadata:
   languageName: unknown
   linkType: soft
 
-"@cordisjs/env@npm:^2.0.0-rc.1, @cordisjs/env@workspace:packages/env":
+"@cordisjs/env@workspace:packages/env":
   version: 0.0.0-use.local
   resolution: "@cordisjs/env@workspace:packages/env"
   dependencies:
     "@cordisjs/fs": "npm:^2.0.0-rc.2"
     "@cordisjs/fs-memory": "npm:^1.0.0-rc.0"
-    "@cordisjs/wasm-loader": "npm:^1.0.0-rc.0"
     cordis: "npm:^4.0.0-rc.15"
+    dotenv: "npm:^17.4.2"
+    dotenv-expand: "npm:^13.0.0"
     schemastery: "npm:^3.18.0"
   peerDependencies:
     "@cordisjs/fs": ^2.0.0-rc.2
@@ -161,6 +161,7 @@ __metadata:
     "@cordisjs/logger": "npm:^1.0.0-rc.0"
     chokidar: "npm:^4.0.3"
     cordis: "npm:^4.0.0-rc.15"
+    cosmokit: "npm:^1.8.1"
   peerDependencies:
     "@cordisjs/fs": ^2.0.0-rc.2
     cordis: ^4.0.0-rc.15
@@ -190,6 +191,7 @@ __metadata:
     "@cordisjs/spec": "npm:^1.0.0-rc.0"
     "@standard-schema/spec": "npm:^1.1.0"
     cordis: "npm:^4.0.0-rc.15"
+    cosmokit: "npm:^1.8.1"
   peerDependencies:
     cordis: ^4.0.0-rc.15
   languageName: unknown
@@ -214,6 +216,10 @@ __metadata:
   peerDependencies:
     "@cordisjs/fs": ^2.0.0-rc.2
     cordis: ^4.0.0-rc.15
+    node-addon-require-builtin: ^0.1.0
+  peerDependenciesMeta:
+    node-addon-require-builtin:
+      optional: true
   languageName: unknown
   linkType: soft
 
@@ -223,6 +229,8 @@ __metadata:
   dependencies:
     "@cordisjs/http": "npm:^2.0.0-rc.1"
     cordis: "npm:^4.0.0-rc.15"
+    socks: "npm:^2.8.7"
+    undici: "npm:^8.1.0"
   peerDependencies:
     "@cordisjs/http": ^2.0.0-rc.1
     cordis: ^4.0.0-rc.15
@@ -235,6 +243,7 @@ __metadata:
   dependencies:
     "@cordisjs/fetch-file": "npm:^1.0.3"
     "@cordisjs/logger": "npm:^1.0.0-rc.0"
+    "@cordisjs/logger-console": "npm:^2.0.0-rc.0"
     cordis: "npm:^4.0.0-rc.15"
     cosmokit: "npm:^1.8.1"
     schemastery: "npm:^3.18.0"
@@ -285,7 +294,6 @@ __metadata:
   version: 0.0.0-use.local
   resolution: "@cordisjs/logger@workspace:packages/logger"
   dependencies:
-    "@cordisjs/postcard": "npm:^1.0.0-rc.0"
     cordis: "npm:^4.0.0-rc.15"
     cosmokit: "npm:^1.8.1"
   peerDependencies:
@@ -299,8 +307,6 @@ __metadata:
   dependencies:
     "@cordisjs/fs": "npm:^2.0.0-rc.2"
     "@cordisjs/logger": "npm:^1.0.0-rc.0"
-    "@cordisjs/postcard": "npm:^1.0.0-rc.0"
-    "@cordisjs/wasm-loader": "npm:^1.0.0-rc.0"
     cordis: "npm:^4.0.0-rc.15"
     cosmokit: "npm:^1.8.1"
     schemastery: "npm:^3.18.0"
@@ -311,36 +317,17 @@ __metadata:
   languageName: unknown
   linkType: soft
 
-"@cordisjs/postcard@npm:^1.0.0-rc.0, @cordisjs/postcard@workspace:packages/postcard":
-  version: 0.0.0-use.local
-  resolution: "@cordisjs/postcard@workspace:packages/postcard"
-  languageName: unknown
-  linkType: soft
-
 "@cordisjs/server-acl@workspace:packages/server/acl":
   version: 0.0.0-use.local
   resolution: "@cordisjs/server-acl@workspace:packages/server/acl"
   dependencies:
     "@cordisjs/logger": "npm:^1.0.0-rc.0"
+    "@cordisjs/logger-console": "npm:^2.0.0-rc.0"
     "@cordisjs/server": "npm:^2.0.0-rc.1"
     "@types/ws": "npm:^8.18.1"
     cordis: "npm:^4.0.0-rc.15"
     schemastery: "npm:^3.18.0"
     ws: "npm:^8.19.0"
-  peerDependencies:
-    "@cordisjs/server": ^2.0.0-rc.1
-    cordis: ^4.0.0-rc.15
-  languageName: unknown
-  linkType: soft
-
-"@cordisjs/server-cors@workspace:packages/server/cors":
-  version: 0.0.0-use.local
-  resolution: "@cordisjs/server-cors@workspace:packages/server/cors"
-  dependencies:
-    "@cordisjs/logger": "npm:^1.0.0-rc.0"
-    "@cordisjs/server": "npm:^2.0.0-rc.1"
-    cordis: "npm:^4.0.0-rc.15"
-    schemastery: "npm:^3.18.0"
   peerDependencies:
     "@cordisjs/server": ^2.0.0-rc.1
     cordis: ^4.0.0-rc.15
@@ -385,6 +372,7 @@ __metadata:
     "@cordisjs/fs": "npm:^2.0.0-rc.2"
     "@cordisjs/fs-memory": "npm:^1.0.0-rc.0"
     "@cordisjs/logger": "npm:^1.0.0-rc.0"
+    "@cordisjs/logger-console": "npm:^2.0.0-rc.0"
     "@cordisjs/server": "npm:^2.0.0-rc.1"
     "@types/mime-types": "npm:^2.1.4"
     cordis: "npm:^4.0.0-rc.15"
@@ -405,10 +393,11 @@ __metadata:
   resolution: "@cordisjs/server@workspace:packages/server/core"
   dependencies:
     "@cordisjs/logger": "npm:^1.0.0-rc.0"
-    "@cordisjs/postcard": "npm:^1.0.0-rc.0"
-    "@cordisjs/wasm-loader": "npm:^1.0.0-rc.0"
+    "@cordisjs/logger-console": "npm:^2.0.0-rc.0"
     "@standard-schema/spec": "npm:^1.1.0"
+    "@types/accepts": "npm:^1.3.7"
     "@types/ws": "npm:^8.18.1"
+    accepts: "npm:^1.3.8"
     cordis: "npm:^4.0.0-rc.15"
     cosmokit: "npm:^1.8.1"
     path-to-regexp: "npm:^8.3.0"
@@ -426,8 +415,6 @@ __metadata:
   dependencies:
     "@cordisjs/fs": "npm:^2.0.0-rc.2"
     "@cordisjs/logger": "npm:^1.0.0-rc.0"
-    "@cordisjs/postcard": "npm:^1.0.0-rc.0"
-    "@cordisjs/wasm-loader": "npm:^1.0.0-rc.0"
     "@standard-schema/spec": "npm:^1.1.0"
     cordis: "npm:^4.0.0-rc.15"
     cosmokit: "npm:^1.8.1"
@@ -446,6 +433,7 @@ __metadata:
   resolution: "@cordisjs/timer@workspace:packages/timer"
   dependencies:
     cordis: "npm:^4.0.0-rc.15"
+    cosmokit: "npm:^1.8.1"
   peerDependencies:
     cordis: ^4.0.0-rc.15
   languageName: unknown
@@ -460,12 +448,6 @@ __metadata:
   checksum: 10c0/a32f014372566a301993d5cd264e7876313f4500c275ff758c62a27b9db01864b53715fba5b871b9c940759bb302c5fa2836e66ac07bdcfd5882544a8a99fc6f
   languageName: node
   linkType: hard
-
-"@cordisjs/wasm-loader@npm:^1.0.0-rc.0, @cordisjs/wasm-loader@workspace:packages/wasm-loader":
-  version: 0.0.0-use.local
-  resolution: "@cordisjs/wasm-loader@workspace:packages/wasm-loader"
-  languageName: unknown
-  linkType: soft
 
 "@esbuild/aix-ppc64@npm:0.27.7":
   version: 0.27.7
@@ -1520,6 +1502,15 @@ __metadata:
   languageName: node
   linkType: hard
 
+"@types/accepts@npm:^1.3.7":
+  version: 1.3.7
+  resolution: "@types/accepts@npm:1.3.7"
+  dependencies:
+    "@types/node": "npm:*"
+  checksum: 10c0/7b21efc78b98ed57063ac31588f871f11501c080cd1201ca3743cf02ee0aee74bdb5a634183bc0987dc8dc582b26316789fd203650319ccc89a66cf88311d64f
+  languageName: node
+  linkType: hard
+
 "@types/babel__code-frame@npm:^7.27.0":
   version: 7.27.0
   resolution: "@types/babel__code-frame@npm:7.27.0"
@@ -1749,6 +1740,16 @@ __metadata:
   languageName: node
   linkType: hard
 
+"accepts@npm:^1.3.8":
+  version: 1.3.8
+  resolution: "accepts@npm:1.3.8"
+  dependencies:
+    mime-types: "npm:~2.1.34"
+    negotiator: "npm:0.6.3"
+  checksum: 10c0/3a35c5f5586cfb9a21163ca47a5f77ac34fa8ceb5d17d2fa2c0d81f41cbd7f8c6fa52c77e2c039acc0f4d09e71abdc51144246900f6bef5e3c4b333f77d89362
+  languageName: node
+  linkType: hard
+
 "ansi-regex@npm:^6.2.2":
   version: 6.3.0
   resolution: "ansi-regex@npm:6.3.0"
@@ -1970,6 +1971,22 @@ __metadata:
   dependencies:
     path-type: "npm:^4.0.0"
   checksum: 10c0/dcac00920a4d503e38bb64001acb19df4efc14536ada475725e12f52c16777afdee4db827f55f13a908ee7efc0cb282e2e3dbaeeb98c0993dd93d1802d3bf00c
+  languageName: node
+  linkType: hard
+
+"dotenv-expand@npm:^13.0.0":
+  version: 13.0.0
+  resolution: "dotenv-expand@npm:13.0.0"
+  dependencies:
+    dotenv: "npm:^17.4.2"
+  checksum: 10c0/debebb7807fedebb21078dc661d28d69d373f3a673165afea7f7a8c3b82f0da675e417b2d42c40b1f3d357741c8b24a77d6f4376886092a82456225b3d241b88
+  languageName: node
+  linkType: hard
+
+"dotenv@npm:^17.4.2":
+  version: 17.4.2
+  resolution: "dotenv@npm:17.4.2"
+  checksum: 10c0/164f8e77a646c8446867d5b588d26ea6005c8ea7c5eb41cf926f6113d23f2191355f6e0cfd95ea9bab98394a5b0a3f1e51a8399711b666fe55cc7b0bd745f942
   languageName: node
   linkType: hard
 
@@ -2479,6 +2496,13 @@ __metadata:
   languageName: node
   linkType: hard
 
+"ip-address@npm:^10.1.1":
+  version: 10.7.6
+  resolution: "ip-address@npm:10.7.6"
+  checksum: 10c0/b1877874793345a00ef46877e18b8ff38d91ce4d07195f8e26d1381a0248b296cfad73e2ec1ba7c5c39e347d365971e036fbb6ffbc672b7d3f0d9648ed2fafa5
+  languageName: node
+  linkType: hard
+
 "is-core-module@npm:^2.16.1":
   version: 2.16.2
   resolution: "is-core-module@npm:2.16.2"
@@ -2933,7 +2957,7 @@ __metadata:
   languageName: node
   linkType: hard
 
-"mime-types@npm:^2.1.35":
+"mime-types@npm:^2.1.35, mime-types@npm:~2.1.34":
   version: 2.1.35
   resolution: "mime-types@npm:2.1.35"
   dependencies:
@@ -2992,6 +3016,13 @@ __metadata:
   bin:
     nanoid: bin/nanoid.cjs
   checksum: 10c0/b994b4e396730f8be2520923284e2040d61eaee55cc6d4935ef6d38d34bafdc46133eda4d3faea5073bda545aa6079d82b886caeac5c731cf9ac18bcc1301425
+  languageName: node
+  linkType: hard
+
+"negotiator@npm:0.6.3":
+  version: 0.6.3
+  resolution: "negotiator@npm:0.6.3"
+  checksum: 10c0/3ec9fd413e7bf071c937ae60d572bc67155262068ed522cf4b3be5edbe6ddf67d095ec03a3a14ebf8fc8e95f8e1d61be4869db0dbb0de696f6b837358bd43fc2
   languageName: node
   linkType: hard
 
@@ -3710,6 +3741,23 @@ __metadata:
   version: 5.1.0
   resolution: "slash@npm:5.1.0"
   checksum: 10c0/eb48b815caf0bdc390d0519d41b9e0556a14380f6799c72ba35caf03544d501d18befdeeef074bc9c052acf69654bc9e0d79d7f1de0866284137a40805299eb3
+  languageName: node
+  linkType: hard
+
+"smart-buffer@npm:^4.2.0":
+  version: 4.2.0
+  resolution: "smart-buffer@npm:4.2.0"
+  checksum: 10c0/a16775323e1404dd43fabafe7460be13a471e021637bc7889468eb45ce6a6b207261f454e4e530a19500cc962c4cc5348583520843b363f4193cee5c00e1e539
+  languageName: node
+  linkType: hard
+
+"socks@npm:^2.8.7":
+  version: 2.8.10
+  resolution: "socks@npm:2.8.10"
+  dependencies:
+    ip-address: "npm:^10.1.1"
+    smart-buffer: "npm:^4.2.0"
+  checksum: 10c0/9ac7f4329ed064585975206d9582119a1f168b249dd6119a939f839e0ea7a590d4fdccff9a4112f13b478177207959096f70224f021eaeb3ce69bc8129f80ef4
   languageName: node
   linkType: hard
 

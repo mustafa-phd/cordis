@@ -1,27 +1,12 @@
-import { Awaitable, defineProperty, Dict } from 'cosmokit'
+import { defineProperty, Dict } from 'cosmokit'
 import { StandardSchemaV1 } from '@standard-schema/spec'
 import { Context } from './context.ts'
 import { EventEmitter } from './events.ts'
-import {
-  collectPendingDiagnostic,
-  collectPendingDiagnostics,
-  PendingDiagnostic,
-} from './diagnostics.ts'
 import { Fiber, FiberState } from './fiber.ts'
-import { buildStack, getTraceable, isObject, isTraceable, symbols, withProps } from './utils.ts'
-
-const emptyOptions: Fiber.Options = Object.freeze({})
+import { buildStack, isObject, symbols, withProps } from './utils.ts'
 
 function isApplicable(object: Component) {
   return object && typeof object === 'object' && typeof object.apply === 'function'
-}
-
-function reportToConsole(fiber: Fiber, error: unknown) {
-  try {
-    const label = fiber?.name ? `[cordis:${fiber.name}]` : '[cordis]'
-    // oxlint-disable-next-line no-console
-    globalThis.console?.error?.(label, error)
-  } catch {}
 }
 
 export type Inject<M = Dict> = readonly (keyof M)[] | { readonly [K in keyof M]?: M[K] }
@@ -37,14 +22,8 @@ export type InjectKey = keyof {
  * - On a method: defers execution through `ctx.inject()` during component initialization until the declared services are available.
  * @experimental
  */
-export function Inject<K extends InjectKey>(
-  name: K,
-  config?: Context[K] extends { [symbols.metadata]: infer T } ? T : never,
-) {
-  return function (
-    value: any,
-    decorator: ClassDecoratorContext<any> | ClassMethodDecoratorContext<any>,
-  ) {
+export function Inject<K extends InjectKey>(name: K, config?: Context[K] extends { [symbols.metadata]: infer T } ? T : never) {
+  return function (value: any, decorator: ClassDecoratorContext<any> | ClassMethodDecoratorContext<any>) {
     if (decorator.kind === 'class') {
       if (!Object.hasOwn(value, 'inject')) {
         defineProperty(value, 'inject', Object.create(Object.getPrototypeOf(value).inject ?? null))
@@ -52,20 +31,16 @@ export function Inject<K extends InjectKey>(
       }
       value.inject[name] = config
     } else if (decorator.kind === 'method') {
-      const meta = (value[symbols.decorator] ??= {})
-      const inject = (meta.inject ??= Object.create(null))
+      const inject = (value[symbols.decorator] ??= {}).inject ??= Object.create(null)
       inject[name] = config
-      if (!meta.initialized) {
-        meta.initialized = true
-        decorator.addInitializer(function () {
-          const property = this[symbols.tracker]?.property
-          ;(this[symbols.initHooks] ??= []).push(() => {
-            ;(this.ctx as Context).inject(inject, (ctx) => {
-              return value.call(property ? withProps(this, { [property]: ctx }) : this)
-            })
+      decorator.addInitializer(function () {
+        const property = this[symbols.tracker]?.property
+        ;(this[symbols.initHooks] ??= []).push(() => {
+          (this.ctx as Context).inject(inject, (ctx) => {
+            return value.call(property ? withProps(this, { [property]: ctx }) : this)
           })
         })
-      }
+      })
     } else {
       throw new Error('@Inject() can only be used on class or class methods')
     }
@@ -124,8 +99,6 @@ export namespace Component {
     Config?: StandardSchemaV1<any, T>
     /** Services required before the component activates, as an array of service names or a map from service name to interception metadata. */
     inject?: Inject
-    /** Optional service name(s) declared as provided by this component, used for pending dependency diagnostics. */
-    provide?: string | readonly string[]
   }
 
   export interface Transform<S, T> {
@@ -159,26 +132,29 @@ export namespace Component {
     callback: globalThis.Function
     /** Standard Schema validator applied to each fiber's configuration. */
     Config?: StandardSchemaV1
-    /** Optional declared service name(s) provided by this component, used for pending dependency diagnostics. */
-    provide?: readonly string[]
   }
 
-  export type Parameters<P> = P extends (ctx: Context, ...args: infer R) => any
+  export type Parameters<P> =
+    | P extends (ctx: Context, ...args: infer R) => any
     ? R
     : P extends new (ctx: Context, ...args: infer R) => any
-      ? R
-      : P extends { apply(ctx: Context, ...args: infer R): any }
-        ? R
-        : never
+    ? R
+    : P extends { apply(ctx: Context, ...args: infer R): any }
+    ? R
+    : never
 
-  export type Config<P> = P extends Transform<infer S, any> ? S : Parameters<P>[0]
+  export type Config<P> =
+    | P extends Transform<infer S, any>
+    ? S
+    : Parameters<P>[0]
 
   // the value that an awaited fiber of the component resolves to when it is active
-  export type Instance<P> = P extends new (...args: any) => infer I
+  export type Instance<P> =
+    | P extends new (...args: any) => infer I
     ? I
     : P extends { apply: new (...args: any) => infer I }
-      ? I
-      : void
+    ? I
+    : void
 
   export type Args<P> = undefined extends Config<P> ? [config?: Config<P>] : [config: Config<P>]
 
@@ -218,12 +194,11 @@ export namespace ComponentRegistry {
     status(fiber: Fiber, oldValue: FiberState): void
     /**
      * An error that cannot be thrown to a caller occurred in `fiber`, such as a failed disposal or a rejected asynchronous listener.
-     * Returning `false` indicates that the listener did not handle the error.
      * Errors thrown and promises rejected by the listeners of this event are dropped.
      * @experimental
      * @dispatch emit
      */
-    error(fiber: Fiber, error: unknown): Awaitable<boolean | void>
+    error(fiber: Fiber, error: unknown): void
   }
 }
 
@@ -234,11 +209,6 @@ export interface ComponentRegistry extends Pick<EventEmitter<ComponentRegistry.E
  * @instance components
  */
 export class ComponentRegistry {
-  /**
-   * Whether `use()` and `plugin()` capture caller stack traces when `options.getStack` is not provided.
-   * @experimental
-   */
-  captureStack = true
   private _counter = 0
   private _internal = new Map<Function, Component.Runtime>()
   private _aliases = new WeakMap<Function, Component>()
@@ -258,39 +228,17 @@ export class ComponentRegistry {
     this._events = new EventEmitter(ctx, { label: 'ctx[Context.components]' })
   }
 
-  /**
-   * Report an unobserved error associated with `fiber` (defaulting to the current context's fiber)
-   * through registered `error` listeners, falling back to `console.error` when no listener handles it.
-   * @experimental
-   */
-  reportError(error: unknown, fiber: Fiber = this.ctx.fiber): void {
-    this._reportError(fiber, error)
-  }
-
   // Dispatch the `error` event without the error handling of `emit()`,
   // which would report a failure of a listener as another `error` event.
   /** @internal */
   _reportError(fiber: Fiber, error: unknown) {
-    const hooks = this._events._getHooks('error')
-    let handled = false
-    if (hooks) {
-      const fiberTraceable = isTraceable(fiber)
-      const errorTraceable = isTraceable(error)
-      for (const hook of hooks) {
-        if (hook.removed) continue
-        try {
-          const tracedFiber = fiberTraceable ? getTraceable(hook.ctx, fiber) : fiber
-          const tracedError = errorTraceable ? getTraceable(hook.ctx, error) : error
-          const result: unknown = hook.callback(tracedFiber, tracedError)
-          if (result !== false) handled = true
-          if (isObject(result)) Promise.resolve(result).catch(() => {})
-        } catch {
-          handled = true
-        }
-      }
-    }
-    if (!handled) {
-      reportToConsole(fiber, error)
+    const [, hooks] = this._events['_resolve'](['error'])
+    for (const hook of hooks) {
+      if (hook.removed) continue
+      try {
+        const result: unknown = hook.callback(fiber, error)
+        if (isObject(result)) Promise.resolve(result).catch(() => {})
+      } catch {}
     }
   }
 
@@ -326,18 +274,7 @@ export class ComponentRegistry {
   private _create(callback: Function, component: Component) {
     let name = component.name
     if (name === 'apply') name = undefined
-    const provide = component.provide
-      ? Array.isArray(component.provide)
-        ? [...component.provide]
-        : [component.provide as string]
-      : undefined
-    const runtime: Component.Runtime = {
-      name,
-      callback,
-      fibers: new Set(),
-      Config: component.Config,
-      ...(provide ? { provide } : {}),
-    }
+    const runtime: Component.Runtime = { name, callback, fibers: new Set(), Config: component.Config }
     this._internal.set(callback, runtime)
     return runtime
   }
@@ -377,19 +314,9 @@ export class ComponentRegistry {
    */
   replace(oldComponent: Component, newComponent: Component): Fiber[] {
     const source = this._forward(oldComponent)
-    if (!source) {
-      throw new Error(
-        'invalid component, expect function or object with an "apply" method, received ' +
-          typeof oldComponent,
-      )
-    }
+    if (!source) throw new Error('invalid component, expect function or object with an "apply" method, received ' + typeof oldComponent)
     const key = this.resolve(newComponent)
-    if (!key) {
-      throw new Error(
-        'invalid component, expect function or object with an "apply" method, received ' +
-          typeof newComponent,
-      )
-    }
+    if (!key) throw new Error('invalid component, expect function or object with an "apply" method, received ' + typeof newComponent)
 
     // `next` is an implementation of its own again
     this._aliases.delete(key)
@@ -448,91 +375,27 @@ export class ComponentRegistry {
   }
 
   /**
-   * Return read-only diagnostic records for all live fibers currently in {@link FiberState.PENDING},
-   * including component names, missing services, typo suggestions, and realm-aware dependency cycles.
-   * @experimental
-   */
-  getPendingDiagnostics(): PendingDiagnostic[] {
-    return collectPendingDiagnostics(this)
-  }
-
-  /**
-   * Return a read-only diagnostic record for `fiber` if it is currently in {@link FiberState.PENDING}.
-   * @experimental
-   */
-  getPendingDiagnostic(fiber: Fiber): PendingDiagnostic | undefined {
-    return collectPendingDiagnostic(this, fiber)
-  }
-
-  /** @internal */
-  _inject(ctx: Context, deps: Inject, callback: Component.Function<void>): Fiber<void> {
-    return this._use(ctx, { inject: deps, apply: callback, name: callback.name })
-  }
-
-  /** @internal */
-  _plugin(ctx: Context, component: Component, config?: any, options: Fiber.Options = emptyOptions) {
-    const resolvedOptions =
-      options.getStack || !this.captureStack || Error.stackTraceLimit === 0
-        ? options
-        : { ...options, getStack: buildStack(1) }
-    return this._use(ctx, component, config, resolvedOptions, true)
-  }
-
-  /** @internal */
-  _use(
-    ctx: Context,
-    component: Component,
-    config?: any,
-    options: Fiber.Options = emptyOptions,
-    skipStack = false,
-  ): Fiber<any> {
-    // check if it's a valid component
-    const forwarded = this._forward(component)
-    if (!forwarded) {
-      throw new Error(
-        'invalid component, expect function or object with an "apply" method, received ' +
-          typeof component,
-      )
-    }
-    ctx.fiber.assertRunning()
-
-    const [callback, target] = forwarded
-    const runtime = this._internal.get(callback) ?? this._create(callback, target)
-    const resolvedOptions =
-      skipStack || options.getStack || !this.captureStack || Error.stackTraceLimit === 0
-        ? options
-        : { ...options, getStack: buildStack(1) }
-    return new Fiber(ctx, config, Inject.resolve(target.inject), runtime, resolvedOptions)
-  }
-
-  /**
    * Run `callback` as a child component whenever all services in `deps` are
    * available, unloading and re-running it when a dependency changes.
    * Shorthand for `ctx.use({ inject: deps, apply: callback })`.
    */
   inject(deps: Inject, callback: Component.Function<void>): Fiber<void> {
-    return this._inject(this.ctx, deps, callback)
+    return this.use({ inject: deps, apply: callback, name: callback.name })
   }
 
   /**
    * @deprecated Use {@linkcode Context.use} instead.
    * @hidden
    */
-  plugin<P extends Component>(
-    component: P,
-    ...args: Component.Args<P>
-  ): Fiber<Component.Instance<P>>
+  plugin<P extends Component>(component: P, ...args: Component.Args<P>): Fiber<Component.Instance<P>>
   /**
    * @deprecated Use {@linkcode Context.use} instead.
    * @hidden
    */
-  plugin<P extends Component>(
-    component: P,
-    config: any,
-    options: Fiber.Options | undefined,
-  ): Fiber<Component.Instance<P>>
-  plugin(component: Component, config?: any, options?: Fiber.Options) {
-    return this._plugin(this.ctx, component, config, options)
+  plugin<P extends Component>(component: P, config: any, options: Fiber.Options | undefined): Fiber<Component.Instance<P>>
+  plugin(component: Component, config?: any, options: Fiber.Options = {}) {
+    const getStack = options.getStack ?? buildStack()
+    return this.use(component, config, { ...options, getStack })
   }
 
   /**
@@ -551,7 +414,15 @@ export class ComponentRegistry {
      */
     options: Fiber.Options | undefined,
   ): Fiber<Component.Instance<P>>
-  use(component: Component, config?: any, options?: Fiber.Options) {
-    return this._use(this.ctx, component, config, options)
+  use(component: Component, config?: any, options: Fiber.Options = {}) {
+    const getStack = options.getStack ?? buildStack()
+    // check if it's a valid component
+    const forwarded = this._forward(component)
+    if (!forwarded) throw new Error('invalid component, expect function or object with an "apply" method, received ' + typeof component)
+    this.ctx.fiber.assertRunning()
+
+    const [callback, target] = forwarded
+    const runtime = this._internal.get(callback) ?? this._create(callback, target)
+    return new Fiber(this.ctx, config, Inject.resolve(target.inject), runtime, { ...options, getStack })
   }
 }

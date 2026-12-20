@@ -7,10 +7,7 @@ export function schema(validate: StandardSchemaV1['~standard']['validate']): Sta
   return { '~standard': { version: 1, vendor: 'test', validate } }
 }
 
-export function withTimers(
-  fn: (ctx: Context) => Awaitable<void>,
-  config?: { now?: number | Date },
-) {
+export function withTimers(fn: (ctx: Context) => Awaitable<void>, config?: { now?: number | Date }) {
   return async () => {
     const ctx = new Context()
     vi.useFakeTimers(config)

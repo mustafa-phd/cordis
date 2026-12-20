@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { expect, describe, it } from 'vitest'
 import { Context, Service } from '../src/index.ts'
 
 interface Config {
@@ -88,11 +88,7 @@ describe('Intercept', () => {
       const isolated = ctx.isolate('foo')
       new Foo(isolated)
       // the injected config belongs to the dependency, not to the service the fiber provides itself
-      configs = [
-        ctx.foo.config(),
-        isolated.foo.config(),
-        isolated.intercept('foo', { b: 2 }).foo.config(),
-      ]
+      configs = [ctx.foo.config(), isolated.foo.config(), isolated.intercept('foo', { b: 2 }).foo.config()]
     })
     expect(configs).to.deep.equal([{ a: 1 }, {}, { b: 2 }])
   })
@@ -107,18 +103,16 @@ describe('Intercept', () => {
   it('custom merge', async () => {
     class Tagged extends Foo {
       [Service.mergeIntercept](...configs: Config[]) {
-        return { tags: configs.flatMap((config) => config.tags ?? []) }
+        return { tags: configs.flatMap(config => config.tags ?? []) }
       }
     }
 
     const root = new Context()
     await root.use(Tagged)
     let config!: Config
-    await root
-      .intercept('foo', { tags: ['outer'] })
-      .inject({ foo: { tags: ['inject'] } }, (ctx) => {
-        config = ctx.intercept('foo', { tags: ['inner'] }).foo.config()
-      })
+    await root.intercept('foo', { tags: ['outer'] }).inject({ foo: { tags: ['inject'] } }, (ctx) => {
+      config = ctx.intercept('foo', { tags: ['inner'] }).foo.config()
+    })
     expect(config).to.deep.equal({ tags: ['inject', 'outer', 'inner'] })
   })
 })

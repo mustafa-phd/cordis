@@ -1,11 +1,4 @@
-import {
-  Component,
-  composeError,
-  Context,
-  Fiber,
-  UpdateSupersededError,
-  ValidationError,
-} from 'cordis'
+import { Component, composeError, Context, Fiber, UpdateSupersededError, ValidationError } from 'cordis'
 import { deepEqual, Dict, isNullable, noop } from 'cosmokit'
 import { formatIssues, formatLocation, interpolate, relocate, swap } from './expression.ts'
 import { importModule, ModuleNotFoundError, unwrapExports } from './import.ts'
@@ -23,50 +16,16 @@ function cloneConfig(value: unknown): object {
 }
 
 function isThenable(value: unknown): value is PromiseLike<unknown> {
-  return (
-    !!value &&
-    (typeof value === 'object' || typeof value === 'function') &&
-    typeof (value as PromiseLike<unknown>).then === 'function'
-  )
-}
-
-/** Report an error through `std:logger` when available, otherwise through the core error-reporting pipeline. */
-export function reportError(ctx: Context, error: unknown) {
-  const logger = ctx.get('std:logger')
-  if (logger) {
-    logger.error(error)
-  } else {
-    ctx[Context.components].reportError(error)
-  }
-}
-
-/** Report a non-fatal warning through `std:logger` when available, otherwise through `console.warn`. */
-export function reportWarn(ctx: Context, message: unknown) {
-  const logger = ctx.get('std:logger')
-  if (logger) {
-    logger.warn(message)
-  } else {
-    try {
-      const label = ctx.fiber?.name ? `[cordis:${ctx.fiber.name}]` : '[cordis]'
-      // oxlint-disable-next-line no-console
-      globalThis.console?.warn?.(label, message instanceof Error ? message.message : message)
-    } catch {}
-  }
+  return !!value && (typeof value === 'object' || typeof value === 'function') && typeof (value as PromiseLike<unknown>).then === 'function'
 }
 
 /** Call a method of `host`, logging a thrown error or a rejection without waiting for it. */
-export function callHost<A extends any[]>(
-  host: SpecHost,
-  method: ((this: SpecHost, ...args: A) => unknown) | undefined,
-  ...args: A
-) {
+export function callHost<A extends any[]>(host: SpecHost, method: ((this: SpecHost, ...args: A) => unknown) | undefined, ...args: A) {
   try {
     const result = method?.apply(host, args)
-    if (isThenable(result)) {
-      Promise.resolve(result).catch((error) => reportError(host.ctx, error))
-    }
+    if (isThenable(result)) Promise.resolve(result).catch(error => host.ctx.get('std:logger')?.error(error))
   } catch (error) {
-    reportError(host.ctx, error)
+    host.ctx.get('std:logger')?.error(error)
   }
 }
 
@@ -137,12 +96,12 @@ export class SpecRuntime {
     // step 3: update live inner fiber
     if (deepEqual(next.config, prev.config)) return
     this._report('reload', fiber!)
-    const config = (this._latestConfig = cloneConfig(next.config))
+    const config = this._latestConfig = cloneConfig(next.config)
     this._pendingConfigs.add(config)
     fiber!.update(config).catch((error) => {
       this._pendingConfigs.delete(config)
       if (!UpdateSupersededError.is(error)) {
-        reportError(this.spec.host.ctx, error)
+        this.spec.host.ctx.get('std:logger')?.error(error)
       }
     })
   }
@@ -167,26 +126,15 @@ export class SpecRuntime {
     const locate = this.spec['_locate']
     const frames = this.spec['_getStack']()
     if (!locate || !frames.length) return
-    const issues = error.issues.map(({ message, path }) => ({
-      message,
-      path: ValidationError.normalizePath(path),
-    }))
-    relocate(
-      error,
-      formatIssues('invalid config', issues, (path) => locate(['config', ...path])),
-      frames,
-    )
+    const issues = error.issues.map(({ message, path }) => ({ message, path: ValidationError.normalizePath(path) }))
+    relocate(error, formatIssues('invalid config', issues, path => locate(['config', ...path])), frames)
   }
 
   private _traceImport(error: ModuleNotFoundError) {
     const location = this.spec['_locate']?.(['name'])
     if (!location) return
     const [first, ...hints] = error.message.split('\n')
-    relocate(
-      error,
-      [`${first} (at name, ${formatLocation(location)})`, ...hints].join('\n'),
-      this.spec['_getStack'](),
-    )
+    relocate(error, [`${first} (at name, ${formatLocation(location)})`, ...hints].join('\n'), this.spec['_getStack']())
   }
 
   private _report(type: 'apply' | 'reload' | 'unload', fiber: Fiber) {
@@ -212,7 +160,7 @@ export class SpecRuntime {
   }
 
   private _fail(error: unknown) {
-    reportError(this.spec.host.ctx, error)
+    this.spec.host.ctx.get('std:logger')?.error(error)
     this._failure = { error }
   }
 
@@ -262,8 +210,7 @@ export class SpecRuntime {
     const spec = this.spec
     const task = Promise.withResolvers<void>()
     this._importTask = task
-    const cancelled = () =>
-      this._importTask !== task || !spec.ctx.fiber.isRunning || !this.ctx.fiber.isRunning
+    const cancelled = () => this._importTask !== task || !spec.ctx.fiber.isRunning || !this.ctx.fiber.isRunning
     ;(async () => {
       try {
         const [exports] = await Promise.all([
@@ -285,66 +232,50 @@ export class SpecRuntime {
   }
 
   private _start(component: Component) {
-    // oxlint-disable-next-line typescript/no-this-alias
     const self = this
     const spec = this.spec
     const evalCtx = this.ctx
     const innerCtx = evalCtx.extend({ [Context.intercept]: this._intercept })
     this._latestConfig = this.config.config
-    const fiber = (spec['_innerFiber'] = innerCtx[Context.components].use(
-      component,
-      this._latestConfig,
-      {
-        getStack: spec['_getStack'],
-        async config(config, validate) {
-          const isDeclared = Object.is(config, self._latestConfig)
-          const locate = isDeclared ? spec['_locate'] : undefined
-          try {
-            return await validate(
-              interpolate(evalCtx, config, ['config'], locate, spec['_getStack']),
-            )
-          } catch (error) {
-            if (isDeclared && Object.is(config, self._latestConfig) && ValidationError.is(error)) {
-              self._traceValidation(error)
-            }
-            throw error
-          }
-        },
-        commit(config) {
-          if (self._pendingConfigs.delete(config)) return
-          if (
-            spec['_innerFiber'] !== this ||
-            !this.runtime!.fibers.has(this) ||
-            !this.parent.fiber.isRunning
-          ) {
-            return
-          }
-          const schema = this.runtime?.Config
-          const simplified =
-            typeof schema?.['simplify'] === 'function' ? schema['simplify'](config) : config
-          return self._commit({ config: simplified })
-        },
-        dispose() {
-          self._report('unload', this)
-
-          // the fiber stays in `spec._innerFiber` until it settles
-          this.settle().then(() => {
-            if (spec['_innerFiber'] === this) spec['_innerFiber'] = undefined
-          })
-
-          // case 1: the fiber is detached by `_stop()`, e.g. when the declaration is disabled
-          if (this[kDetached]) return
-
-          // case 2: the parent fiber is no longer running (disposed, or unloading on a dependency loss)
-          if (!this.parent.fiber.isRunning) return
-
-          // otherwise, the component disposes itself: disable the declaration
-          self._disabled = true
-          self._intercept = undefined
-          return self._commit({ disabled: true })
-        },
+    const fiber = spec['_innerFiber'] = innerCtx[Context.components].use(component, this._latestConfig, {
+      getStack: spec['_getStack'],
+      async config(config, validate) {
+        const isDeclared = Object.is(config, self._latestConfig)
+        const locate = isDeclared ? spec['_locate'] : undefined
+        try {
+          return await validate(interpolate(evalCtx, config, ['config'], locate, spec['_getStack']))
+        } catch (error) {
+          if (isDeclared && Object.is(config, self._latestConfig) && ValidationError.is(error)) self._traceValidation(error)
+          throw error
+        }
       },
-    ))
+      commit(config) {
+        if (self._pendingConfigs.delete(config)) return
+        if (spec['_innerFiber'] !== this || !this.runtime!.fibers.has(this) || !this.parent.fiber.isRunning) return
+        const schema = this.runtime?.Config
+        const simplified = typeof schema?.['simplify'] === 'function' ? schema['simplify'](config) : config
+        return self._commit({ config: simplified })
+      },
+      dispose() {
+        self._report('unload', this)
+
+        // the fiber stays in `spec._innerFiber` until it settles
+        this.settle().then(() => {
+          if (spec['_innerFiber'] === this) spec['_innerFiber'] = undefined
+        })
+
+        // case 1: the fiber is detached by `_stop()`, e.g. when the declaration is disabled
+        if (this[kDetached]) return
+
+        // case 2: the parent fiber is no longer running (disposed, or unloading on a dependency loss)
+        if (!this.parent.fiber.isRunning) return
+
+        // otherwise, the component disposes itself: disable the declaration
+        self._disabled = true
+        self._intercept = undefined
+        return self._commit({ disabled: true })
+      },
+    })
     this._report('apply', fiber)
   }
 }

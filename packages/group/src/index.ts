@@ -1,6 +1,7 @@
 import { Context, Fiber } from 'cordis'
 import type { StandardSchemaV1 } from '@standard-schema/spec'
-import { diffGroupViaWasm, isRawValue, Spec, SpecConfig, validateSpecConfig } from '@cordisjs/spec'
+import { deepEqual } from 'cosmokit'
+import { isRawValue, Spec, SpecConfig, validateSpecConfig } from '@cordisjs/spec'
 
 const kGroup = Symbol.for('cordis.group')
 
@@ -20,7 +21,7 @@ function validateGroupConfig(value: unknown): StandardSchemaV1.Issue[] {
   for (let index = 0; index < value.length; index++) {
     const decl = value[index]
     for (const { message, path } of validateSpecConfig(decl)) {
-      issues.push({ message, path: [index, ...(path ?? [])] })
+      issues.push({ message, path: [index, ...path ?? []] })
     }
     if (!decl || typeof decl !== 'object') continue
     if (decl.id === undefined || decl.id === null) {
@@ -67,13 +68,10 @@ export class Group {
     // on the context of the group fiber, so that `fiber.ctx[kGroup]` reads it
     ctx[kGroup] = this
     // the fiber of a removed child no longer belongs to the group fiber, which waits for it here
-    ctx.effect(
-      () => async () => {
-        if (ctx[kGroup] === this) delete ctx[kGroup]
-        await Promise.allSettled(this._dying)
-      },
-      'group',
-    )
+    ctx.effect(() => async () => {
+      if (ctx[kGroup] === this) delete ctx[kGroup]
+      await Promise.allSettled(this._dying)
+    }, 'group')
     this.config = []
     ctx.fiber.on('update', (next: SpecConfig[]) => {
       this._update(next)
@@ -82,32 +80,32 @@ export class Group {
   }
 
   private _update(next: SpecConfig[]) {
-    const prevList = this.config
+    const prev = new Map(this.config.map(decl => [decl.id!, decl]))
     this.config = next
     this._revision++
-
-    const actions = diffGroupViaWasm(prevList, next)
-    for (const action of actions) {
-      if (action.type === 'create') {
-        this._children.set(action.id, this._create(action.config))
-      } else if (action.type === 'update') {
-        this._children.get(action.id)?.update(action.config)
-      } else {
-        const fiber = this._children.get(action.id)
-        if (!fiber) continue
-        this._children.delete(action.id)
-        fiber.dispose()
-        // a repeated `dispose()` returns nothing, while `settle()` waits for the unload in either case
-        const task = fiber.then(undefined)
-        const remove = () => this._dying.delete(task)
-        this._dying.add(task)
-        task.then(remove, remove)
+    const ids = new Set<string>()
+    for (const decl of next) {
+      ids.add(decl.id!)
+      const fiber = this._children.get(decl.id!)
+      if (!fiber) {
+        this._children.set(decl.id!, this._create(decl))
+      } else if (!deepEqual(prev.get(decl.id!), decl)) {
+        fiber.update(decl)
       }
+    }
+    for (const [id, fiber] of this._children) {
+      if (ids.has(id)) continue
+      this._children.delete(id)
+      fiber.dispose()
+      // a repeated `dispose()` returns nothing, while `settle()` waits for the unload in either case
+      const task = fiber.then()
+      const remove = () => this._dying.delete(task)
+      this._dying.add(task)
+      task.then(remove, remove)
     }
   }
 
   private _create(decl: SpecConfig) {
-    // oxlint-disable-next-line typescript/no-this-alias
     const group = this
     const id = decl.id!
     return this.ctx[Context.components].use(Spec, decl, {
@@ -116,7 +114,7 @@ export class Group {
         // a child that has been removed or replaced is not written back
         if (group._children.get(id) !== this) return
         // the declaration, applied by `_update()`
-        const index = group.config.findIndex((item) => item.id === id)
+        const index = group.config.findIndex(item => item.id === id)
         if (index < 0 || group.config[index] === next) return
         group.config[index] = next
         group._revision++
@@ -150,12 +148,8 @@ export class Group {
       const results = await Promise.allSettled(children)
       // the group changed while waiting
       if (fiber.inertia || this._revision !== revision) continue
-      const errors = results.flatMap((result) =>
-        result.status === 'rejected' ? [result.reason] : [],
-      )
-      if (errors.length) {
-        throw new AggregateError(errors, `${errors.length} of ${children.length} specs failed`)
-      }
+      const errors = results.flatMap(result => result.status === 'rejected' ? [result.reason] : [])
+      if (errors.length) throw new AggregateError(errors, `${errors.length} of ${children.length} specs failed`)
       return
     }
   }

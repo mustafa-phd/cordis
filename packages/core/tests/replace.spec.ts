@@ -1,5 +1,5 @@
-import { Context, Fiber, FiberState } from '../src/index.ts'
-import { describe, expect, it } from 'vitest'
+import { Context, Fiber, FiberState, Component } from '../src/index.ts'
+import { expect, describe, it } from 'vitest'
 import { mock } from 'node:test'
 import { captureErrors, schema, sleep } from './utils.ts'
 
@@ -44,10 +44,7 @@ describe('registry.replace()', () => {
     const replaced = root[Context.components].replace(old, next)
     expect(replaced).to.have.members([a, b])
     // listeners see the fiber with its new implementation
-    expect(runtimes).to.deep.equal([
-      root[Context.components].get(next),
-      root[Context.components].get(next),
-    ])
+    expect(runtimes).to.deep.equal([root[Context.components].get(next), root[Context.components].get(next)])
   })
 
   it('emits registry replace events with the new dependencies and the previous state', async () => {
@@ -83,9 +80,7 @@ describe('registry.replace()', () => {
 
     expect(fiber.state).to.equal(FiberState.ACTIVE)
     expect(next.mock.calls).to.have.length(1)
-    expect(
-      errors.flatMap((e) => e.error.errors.map((error: Error) => error.message)),
-    ).to.deep.equal(['replace boom'])
+    expect(errors.flatMap(e => e.error.errors.map((error: Error) => error.message))).to.deep.equal(['replace boom'])
   })
 
   it('validates the config with the new schema', async () => {
@@ -106,7 +101,7 @@ describe('registry.replace()', () => {
     const root = new Context()
     const gate = Promise.withResolvers<void>()
     const finished = Promise.withResolvers<void>()
-    const old = { Config: schema(async (value) => ({ value })), apply() {} }
+    const old = { Config: schema(async value => ({ value })), apply() {} }
     const calls: unknown[] = []
     const applied: number[] = []
     const fiber = root[Context.components].use(old, 0, {
@@ -121,13 +116,8 @@ describe('registry.replace()', () => {
     await fiber
     const pending = fiber.update(1)
     root[Context.components].replace(old, {
-      Config: schema(async (value) => {
-        calls.push(value)
-        return { value: Number(value) + 10 }
-      }),
-      apply(_ctx: Context, value: number) {
-        applied.push(value)
-      },
+      Config: schema(async value => { calls.push(value); return { value: Number(value) + 10 } }),
+      apply(_ctx: Context, value: number) { applied.push(value) },
     })
     await pending
     await fiber
@@ -189,7 +179,7 @@ describe('registry.replace()', () => {
 
   it('stops depending on a dependency that the new component drops', async () => {
     const root = new Context()
-    const provider = root.use((ctx) => ctx.provide('dep', {}))
+    const provider = root.use(ctx => ctx.provide('dep', {}))
     await provider
     const old = { inject: ['dep'], apply() {} }
     const next = mock.fn()
@@ -199,12 +189,7 @@ describe('registry.replace()', () => {
     root[Context.components].replace(old, next)
     await fiber
     // the provider does not wait for the fiber to unload, nor is the fiber reloaded
-    await Promise.race([
-      provider.restart(),
-      sleep(1000).then(() => {
-        throw new Error('not settled')
-      }),
-    ])
+    await Promise.race([provider.restart(), sleep(1000).then(() => { throw new Error('not settled') })])
     expect(fiber.state).to.equal(FiberState.ACTIVE)
     expect(next.mock.calls).to.have.length(1)
   })
@@ -248,16 +233,14 @@ describe('registry.replace()', () => {
 
     expect([...root[Context.components].keys()]).to.have.length(1)
     expect(a.runtime).to.equal(b.runtime)
-    expect([...a.runtime!.fibers].map((fiber) => fiber.config).sort()).to.deep.equal(['a', 'b'])
+    expect([...a.runtime!.fibers].map(fiber => fiber.config).sort()).to.deep.equal(['a', 'b'])
     // the fiber of `next` is not restarted
-    expect(next.mock.calls.map((call) => call.arguments[1])).to.deep.equal(['b', 'a'])
+    expect(next.mock.calls.map(call => call.arguments[1])).to.deep.equal(['b', 'a'])
   })
 
   it('restarts a failed fiber', async () => {
     const root = new Context()
-    const old = () => {
-      throw new Error('failed')
-    }
+    const old = () => { throw new Error('failed') }
     const next = mock.fn()
     const fiber = root.use(old)
     await fiber.settle()
@@ -271,9 +254,7 @@ describe('registry.replace()', () => {
 
   it('moves a failed fiber to PENDING when the replacement has missing dependencies', async () => {
     const root = new Context()
-    const old = () => {
-      throw new Error('failed')
-    }
+    const old = () => { throw new Error('failed') }
     const apply = mock.fn()
     const fiber = root.use(old)
     await fiber.settle()
@@ -295,9 +276,7 @@ describe('registry.replace()', () => {
     const fiber = root.use(old)
     await fiber
 
-    root[Context.components].replace(old, () => {
-      throw new Error('failed')
-    })
+    root[Context.components].replace(old, () => { throw new Error('failed') })
     await expect(fiber).rejects.toThrow('failed')
     expect(fiber.state).to.equal(FiberState.FAILED)
   })

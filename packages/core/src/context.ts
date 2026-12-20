@@ -1,8 +1,8 @@
-import { defineProperty, Dict } from 'cosmokit'
-import { EventEmitter, EventOptions, Events, forwardInternal } from './events.ts'
+import { Dict } from 'cosmokit'
+import { EventEmitter, Events, forwardInternal } from './events.ts'
 import { ServiceRegistry } from './reflect.ts'
 import { ComponentRegistry, InjectKey } from './component.ts'
-import { getTraceable, getUseSite, symbols } from './utils.ts'
+import { getTraceable, symbols } from './utils.ts'
 import { Fiber } from './fiber.ts'
 
 /**
@@ -10,16 +10,9 @@ import { Fiber } from './fiber.ts'
  * Properties whose remaining names contain a colon are excluded.
  */
 export type Namespace<C, N extends string> = {
-  [
-    K in keyof C as K extends `${N}:${infer R}`
-      ? R extends `${string}:${string}`
-        ? never
-        : R
-      : never
-  ]: C[K]
+  [K in keyof C as K extends `${N}:${infer R}` ? R extends `${string}:${string}` ? never : R : never]: C[K]
 }
 
-// oxlint-disable-next-line typescript/no-unsafe-declaration-merging
 export interface Context {
   /** The root context of the application, shared by all child contexts. */
   [symbols.root]: this
@@ -89,75 +82,6 @@ export class Context {
   static {
     Context.is[Symbol.toPrimitive] = () => Symbol.for('cordis.is')
     Context.prototype[Context.is as any] = true
-
-    const getEvents = (ctx: Context): EventEmitter<Events> => {
-      return ((ctx as any)[symbols.original] ?? ctx)[symbols.events]
-    }
-
-    const getComponents = (ctx: Context): ComponentRegistry => {
-      return ((ctx as any)[symbols.original] ?? ctx)[symbols.components]
-    }
-
-    defineProperty(
-      Context.prototype,
-      'use',
-      function use(this: Context, component: any, config?: any, options?: any) {
-        return getComponents(this)._use(getUseSite(this), component, config, options)
-      },
-    )
-    defineProperty(
-      Context.prototype,
-      'plugin',
-      function plugin(this: Context, component: any, config?: any, options?: any) {
-        return getComponents(this)._plugin(getUseSite(this), component, config, options)
-      },
-    )
-    defineProperty(
-      Context.prototype,
-      'inject',
-      function inject(this: Context, deps: any, callback: any) {
-        return getComponents(this)._inject(getUseSite(this), deps, callback)
-      },
-    )
-
-    defineProperty(
-      Context.prototype,
-      'on',
-      function on(this: Context, name: keyof any, listener: any, options?: EventOptions) {
-        return getEvents(this)._on(getUseSite(this), name, listener, options)
-      },
-    )
-    defineProperty(
-      Context.prototype,
-      'once',
-      function once(this: Context, name: keyof any, listener: any, options?: EventOptions) {
-        return getEvents(this)._once(getUseSite(this), name, listener, options)
-      },
-    )
-    defineProperty(Context.prototype, 'emit', function emit(this: Context) {
-      return getEvents(this)._emit(arguments)
-    })
-    defineProperty(Context.prototype, 'emitAsync', function emitAsync(this: Context) {
-      return getEvents(this)._emitAsync(arguments)
-    })
-    defineProperty(Context.prototype, 'bail', function bail(this: Context) {
-      return getEvents(this)._bail(arguments)
-    })
-    defineProperty(Context.prototype, 'bailAsync', function bailAsync(this: Context) {
-      return getEvents(this)._bailAsync(arguments)
-    })
-    defineProperty(Context.prototype, 'cascade', function cascade(this: Context) {
-      return getEvents(this)._cascade(arguments)
-    })
-    defineProperty(Context.prototype, 'parallel', function parallel(this: Context) {
-      return getEvents(this)._emitAsync(arguments)
-    })
-    defineProperty(Context.prototype, 'serial', function serial(this: Context) {
-      return getEvents(this)._bailAsync(arguments)
-    })
-    defineProperty(Context.prototype, 'waterfall', function waterfall(this: Context) {
-      return getEvents(this)._cascade(arguments)
-    })
   }
 
   /** Create a root context. */
@@ -210,10 +134,7 @@ export class Context {
    * Create a child context that adds interception metadata for service `name`
    * for components instantiated beneath it, without mutating the parent.
    */
-  intercept<K extends InjectKey>(
-    name: K,
-    config: Context[K] extends { [symbols.metadata]: infer T } ? T : never,
-  ): this
+  intercept<K extends InjectKey>(name: K, config: Context[K] extends { [symbols.metadata]: infer T } ? T : never): this
   /** @hidden */
   intercept(name: string, config: any): this
   intercept(name: string, config: any) {

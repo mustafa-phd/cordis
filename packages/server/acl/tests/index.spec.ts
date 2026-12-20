@@ -16,20 +16,17 @@ interface RequestResult {
 
 async function request(port: number, path: string, hostHeader: string): Promise<RequestResult> {
   return new Promise((resolve, reject) => {
-    const req = http.request(
-      {
-        hostname: '127.0.0.1',
-        port,
-        path,
-        method: 'GET',
-        headers: { host: hostHeader },
-      },
-      (res) => {
-        let body = ''
-        res.on('data', (c) => (body += c))
-        res.on('end', () => resolve({ status: res.statusCode!, body }))
-      },
-    )
+    const req = http.request({
+      hostname: '127.0.0.1',
+      port,
+      path,
+      method: 'GET',
+      headers: { host: hostHeader },
+    }, (res) => {
+      let body = ''
+      res.on('data', (c) => body += c)
+      res.on('end', () => resolve({ status: res.statusCode!, body }))
+    })
     req.on('error', reject)
     req.end()
   })
@@ -69,9 +66,7 @@ describe('@cordisjs/server-acl', () => {
   describe('component-level allowedHosts', () => {
     it('no component loaded: any host allowed', async () => {
       ctx = await setup()
-      ctx.std.server.get('/ping', async (req, res) => {
-        res.body = 'pong'
-      })
+      ctx.std.server.get('/ping', async (req, res) => { res.body = 'pong' })
       await sleep()
 
       const a = await request(ctx.std.server.port, '/ping', 'localhost')
@@ -82,9 +77,7 @@ describe('@cordisjs/server-acl', () => {
 
     it('undefined / true: any host allowed', async () => {
       ctx = await setup({})
-      ctx.std.server.get('/ping', async (req, res) => {
-        res.body = 'pong'
-      })
+      ctx.std.server.get('/ping', async (req, res) => { res.body = 'pong' })
       await sleep()
 
       const a = await request(ctx.std.server.port, '/ping', 'localhost')
@@ -95,9 +88,7 @@ describe('@cordisjs/server-acl', () => {
 
     it('false: loopback allowed, others denied', async () => {
       ctx = await setup({ allowedHosts: false })
-      ctx.std.server.get('/ping', async (req, res) => {
-        res.body = 'pong'
-      })
+      ctx.std.server.get('/ping', async (req, res) => { res.body = 'pong' })
       await sleep()
 
       const loopback = await request(ctx.std.server.port, '/ping', '127.0.0.1')
@@ -112,9 +103,7 @@ describe('@cordisjs/server-acl', () => {
 
     it('string[]: allow listed + loopback', async () => {
       ctx = await setup({ allowedHosts: ['public.example.com'] })
-      ctx.std.server.get('/ping', async (req, res) => {
-        res.body = 'pong'
-      })
+      ctx.std.server.get('/ping', async (req, res) => { res.body = 'pong' })
       await sleep()
 
       const listed = await request(ctx.std.server.port, '/ping', 'public.example.com')
@@ -127,9 +116,7 @@ describe('@cordisjs/server-acl', () => {
 
     it('subdomain wildcard .example.com', async () => {
       ctx = await setup({ allowedHosts: ['.example.com'] })
-      ctx.std.server.get('/ping', async (req, res) => {
-        res.body = 'pong'
-      })
+      ctx.std.server.get('/ping', async (req, res) => { res.body = 'pong' })
       await sleep()
 
       const root = await request(ctx.std.server.port, '/ping', 'example.com')
@@ -144,9 +131,7 @@ describe('@cordisjs/server-acl', () => {
 
     it('host header with port is stripped before matching', async () => {
       ctx = await setup({ allowedHosts: ['api.example.com'] })
-      ctx.std.server.get('/ping', async (req, res) => {
-        res.body = 'pong'
-      })
+      ctx.std.server.get('/ping', async (req, res) => { res.body = 'pong' })
       await sleep()
 
       const withPort = await request(ctx.std.server.port, '/ping', 'api.example.com:8443')
@@ -157,16 +142,8 @@ describe('@cordisjs/server-acl', () => {
   describe('route-level allowedHosts', () => {
     it('route true overrides component false', async () => {
       ctx = await setup({ allowedHosts: false })
-      ctx.std.server.get('/local', async (req, res) => {
-        res.body = 'local'
-      })
-      ctx.std.server.get(
-        '/public',
-        async (req, res) => {
-          res.body = 'public'
-        },
-        { allowedHosts: true },
-      )
+      ctx.std.server.get('/local', async (req, res) => { res.body = 'local' })
+      ctx.std.server.get('/public', async (req, res) => { res.body = 'public' }, { allowedHosts: true })
       await sleep()
 
       const localFromRemote = await request(ctx.std.server.port, '/local', 'foo.com')
@@ -177,16 +154,8 @@ describe('@cordisjs/server-acl', () => {
 
     it('route false overrides component true', async () => {
       ctx = await setup({})
-      ctx.std.server.get('/open', async (req, res) => {
-        res.body = 'open'
-      })
-      ctx.std.server.get(
-        '/admin',
-        async (req, res) => {
-          res.body = 'admin'
-        },
-        { allowedHosts: false },
-      )
+      ctx.std.server.get('/open', async (req, res) => { res.body = 'open' })
+      ctx.std.server.get('/admin', async (req, res) => { res.body = 'admin' }, { allowedHosts: false })
       await sleep()
 
       const openRemote = await request(ctx.std.server.port, '/open', 'foo.com')
@@ -199,15 +168,9 @@ describe('@cordisjs/server-acl', () => {
 
     it('route list adds to component behavior', async () => {
       ctx = await setup({ allowedHosts: false })
-      ctx.std.server.get(
-        '/partner',
-        async (req, res) => {
-          res.body = 'partner'
-        },
-        {
-          allowedHosts: ['partner.com'],
-        },
-      )
+      ctx.std.server.get('/partner', async (req, res) => { res.body = 'partner' }, {
+        allowedHosts: ['partner.com'],
+      })
       await sleep()
 
       const partner = await request(ctx.std.server.port, '/partner', 'partner.com')
@@ -227,9 +190,7 @@ describe('@cordisjs/server-acl', () => {
           'GET /scoped': { allowedHosts: true },
         },
       })
-      scoped.std.server.get('/scoped', async (req, res) => {
-        res.body = 'scoped'
-      })
+      scoped.std.server.get('/scoped', async (req, res) => { res.body = 'scoped' })
       await sleep()
 
       const remote = await request(ctx.std.server.port, '/scoped', 'foo.com')
@@ -253,13 +214,9 @@ describe('@cordisjs/server-acl', () => {
 
     it('route-level allowedHosts for WS', async () => {
       ctx = await setup({ allowedHosts: false })
-      ctx.std.server.ws(
-        '/public-ws',
-        async (req, accept) => {
-          await accept()
-        },
-        { allowedHosts: true },
-      )
+      ctx.std.server.ws('/public-ws', async (req, accept) => {
+        await accept()
+      }, { allowedHosts: true })
       await sleep()
 
       const remote = await tryWs(ctx.std.server.port, '/public-ws', 'foo.com')
@@ -270,16 +227,8 @@ describe('@cordisjs/server-acl', () => {
   describe('fallthrough', () => {
     it('vetoed route falls through to the next matching route', async () => {
       ctx = await setup({})
-      ctx.std.server.get(
-        '/both',
-        async (req, res) => {
-          res.body = 'local'
-        },
-        { allowedHosts: false },
-      )
-      ctx.std.server.get('/both', async (req, res) => {
-        res.body = 'public'
-      })
+      ctx.std.server.get('/both', async (req, res) => { res.body = 'local' }, { allowedHosts: false })
+      ctx.std.server.get('/both', async (req, res) => { res.body = 'public' })
       await sleep()
 
       const remote = await request(ctx.std.server.port, '/both', 'evil.com')
@@ -292,9 +241,7 @@ describe('@cordisjs/server-acl', () => {
 
     it('vetoed sole route yields 404, not 405 (no information leak)', async () => {
       ctx = await setup({ allowedHosts: false })
-      ctx.std.server.get('/api', async (req, res) => {
-        res.body = 'ok'
-      })
+      ctx.std.server.get('/api', async (req, res) => { res.body = 'ok' })
       await sleep()
 
       const remote = await request(ctx.std.server.port, '/api', 'evil.com')
@@ -303,14 +250,10 @@ describe('@cordisjs/server-acl', () => {
 
     it('vetoed WS route falls through to next matching WS route', async () => {
       ctx = await setup({})
-      ctx.std.server.ws(
-        '/both',
-        async (req, accept) => {
-          const ws = await accept()
-          ws.send('local')
-        },
-        { allowedHosts: false },
-      )
+      ctx.std.server.ws('/both', async (req, accept) => {
+        const ws = await accept()
+        ws.send('local')
+      }, { allowedHosts: false })
       ctx.std.server.ws('/both', async (req, accept) => {
         const ws = await accept()
         ws.send('public')

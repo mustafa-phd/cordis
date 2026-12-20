@@ -1,7 +1,7 @@
-import { afterEach, describe, expect, it } from 'vitest'
+import { expect, describe, it, afterEach } from 'vitest'
 import { FsError } from '@cordisjs/fs'
 import MemoryFs from '@cordisjs/fs-memory'
-import { component, dump, harness } from './utils.ts'
+import { harness, component, dump } from './utils.ts'
 
 /**
  * Failure injection for `rename`. Every scheduled failure rejects with the
@@ -79,7 +79,7 @@ describe('Include write', () => {
 
     expect(renames.calls).toBe(1)
     expect(await app.text()).toBe(text)
-    expect(app.logs('warn').some((line) => line.includes('failed to write'))).toBe(true)
+    expect(app.logs('warn').some(line => line.includes('failed to write'))).toBe(true)
     expect(app.config('a').value).toBe(2)
 
     await app.dispose()
@@ -97,7 +97,7 @@ describe('Include write', () => {
 
     expect(renames.calls).toBe(11)
     expect(await app.text()).toBe(text)
-    expect(app.logs('warn').some((line) => line.includes('failed to write'))).toBe(true)
+    expect(app.logs('warn').some(line => line.includes('failed to write'))).toBe(true)
     expect(app.config('a').value).toBe(2)
 
     // the lock clears; the journal goes out with the dispose flush

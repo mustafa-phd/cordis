@@ -52,9 +52,7 @@ export function createFilter(filter: WatchFilter): (path: string, isDirectory: b
     const negated = entry.startsWith('!')
     const pattern = normalize(negated ? entry.slice(1) : entry)
     if (pattern === undefined) {
-      throw new TypeError(
-        `filter entry ${JSON.stringify(entry)} leads outside the watched directory`,
-      )
+      throw new TypeError(`filter entry ${JSON.stringify(entry)} leads outside the watched directory`)
     }
     // compared with real paths, so the escapes are removed
     const { base } = picomatch.scan(pattern, { unescape: true })
@@ -81,11 +79,8 @@ export function createFilter(filter: WatchFilter): (path: string, isDirectory: b
     }
     if (index >= 0 && !rules[index].negated) return true
     // A directory is kept if a later including pattern may lead below it.
-    return (
-      isDirectory &&
-      rules.some(({ negated, base }, i) => {
-        return i > index && !negated && (contains(base, path) || contains(path, base))
-      })
-    )
+    return isDirectory && rules.some(({ negated, base }, i) => {
+      return i > index && !negated && (contains(base, path) || contains(path, base))
+    })
   }
 }

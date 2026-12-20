@@ -22,17 +22,11 @@ function merge(first: ReadOptions, start: number, end?: number) {
   if (from >= 0 && start >= 0) {
     if ((to ?? 0) >= 0 && (end ?? 0) >= 0) {
       const limit = to ?? Number.MAX_SAFE_INTEGER
-      return range(
-        Math.min(from + start, limit),
-        end === undefined ? to : Math.min(from + end, limit),
-      )
+      return range(Math.min(from + start, limit), end === undefined ? to : Math.min(from + end, limit))
     }
     if ((to ?? 0) <= 0 && (end ?? 0) <= 0) {
       const suffix = (to ?? 0) + (end ?? 0)
-      return range(
-        Math.min(from + start, Number.MAX_SAFE_INTEGER),
-        Math.max(suffix, -Number.MAX_SAFE_INTEGER),
-      )
+      return range(Math.min(from + start, Number.MAX_SAFE_INTEGER), Math.max(suffix, -Number.MAX_SAFE_INTEGER))
     }
   }
   if (from < 0 && start < 0 && to === undefined && end === undefined) {
@@ -41,11 +35,7 @@ function merge(first: ReadOptions, start: number, end?: number) {
 }
 
 /** Appends a slice relative to the last one, without reading the file. */
-export function appendSlice(
-  slices: readonly ReadOptions[],
-  start: number,
-  end?: number,
-): readonly ReadOptions[] {
+export function appendSlice(slices: readonly ReadOptions[], start: number, end?: number): readonly ReadOptions[] {
   if (!start && end === undefined) return slices
   const next = range(start, end)
   const last = slices.at(-1)
@@ -86,11 +76,7 @@ class ByteQueue {
   length = 0
 
   // Keeps the last capacity bytes and releases the older bytes in order.
-  retainLast(
-    bytes: Uint8Array,
-    capacity: number,
-    output?: ReadableStreamDefaultController<Uint8Array>,
-  ) {
+  retainLast(bytes: Uint8Array, capacity: number, output?: ReadableStreamDefaultController<Uint8Array>) {
     const excess = Math.max(0, this.length + bytes.length - capacity)
     const prefix = Math.max(0, excess - this.length)
     this.drain(excess, output)
@@ -126,10 +112,7 @@ class ByteQueue {
 }
 
 /** Applies one Blob-style slice to a sequential stream. */
-export function sliceStream(
-  source: ReadableStream<Uint8Array>,
-  { start = 0, end }: ReadOptions,
-): ReadableStream<Uint8Array> {
+export function sliceStream(source: ReadableStream<Uint8Array>, { start = 0, end }: ReadOptions): ReadableStream<Uint8Array> {
   const reader = source.getReader()
   const tail = new ByteQueue()
   const absoluteEnd = end !== undefined && end >= 0 ? end : Infinity
@@ -137,55 +120,51 @@ export function sliceStream(
   const limit = absoluteEnd - Math.min(start, 0)
   let size = 0
   let cancelled = false
-  return new ReadableStream<Uint8Array>(
-    {
-      async pull(controller) {
-        while (true) {
-          // Even an empty slice observes a failure to open or read the source.
-          let result: ReadableStreamReadResult<Uint8Array>
-          try {
-            result = await reader.read()
-          } catch (error) {
-            reader.releaseLock()
-            throw error
-          }
-          const { done, value } = result
-          if (cancelled) return
-          if (done) {
-            reader.releaseLock()
-            if (start < 0) {
-              tail.drain(offset(end ?? size, size) - offset(start, size), controller)
-            }
-            return controller.close()
-          }
-
-          const position = size
-          size += value.length
-          const from = Math.max(0, start - position)
-          const to = Math.min(size, absoluteEnd)
-          const bytes =
-            !from && to === size ? value : value.subarray(from, Math.max(0, to - position))
-          // With a negative start, only [offset(start, size), to) can still contribute.
-          // Bytes past a non-negative end count towards size and shorten that interval.
-          const keep = start < 0 ? Math.max(0, to - offset(start, size)) : Math.max(0, -(end ?? 0))
-          const output = start >= 0 ? controller : undefined
-          const released = tail.retainLast(bytes, keep, output)
-          if (size >= limit) {
-            controller.close()
-            reader.cancel().catch(() => {})
-            reader.releaseLock()
-            return
-          }
-          if (output && released) return
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      while (true) {
+        // Even an empty slice observes a failure to open or read the source.
+        let result: ReadableStreamReadResult<Uint8Array>
+        try {
+          result = await reader.read()
+        } catch (error) {
+          reader.releaseLock()
+          throw error
         }
-      },
-      cancel(reason) {
-        cancelled = true
-        const pending = reader.cancel(reason)
-        reader.releaseLock()
-        return pending
-      },
+        const { done, value } = result
+        if (cancelled) return
+        if (done) {
+          reader.releaseLock()
+          if (start < 0) {
+            tail.drain(offset(end ?? size, size) - offset(start, size), controller)
+          }
+          return controller.close()
+        }
+
+        const position = size
+        size += value.length
+        const from = Math.max(0, start - position)
+        const to = Math.min(size, absoluteEnd)
+        const bytes = !from && to === size ? value : value.subarray(from, Math.max(0, to - position))
+        // With a negative start, only [offset(start, size), to) can still contribute.
+        // Bytes past a non-negative end count towards size and shorten that interval.
+        const keep = start < 0 ? Math.max(0, to - offset(start, size)) : Math.max(0, -(end ?? 0))
+        const output = start >= 0 ? controller : undefined
+        const released = tail.retainLast(bytes, keep, output)
+        if (size >= limit) {
+          controller.close()
+          reader.cancel().catch(() => {})
+          reader.releaseLock()
+          return
+        }
+        if (output && released) return
+      }
     },
-    { highWaterMark: 0 },
-  )
+    cancel(reason) {
+      cancelled = true
+      const pending = reader.cancel(reason)
+      reader.releaseLock()
+      return pending
+    },
+  }, { highWaterMark: 0 })
 }

@@ -1,53 +1,24 @@
 import { ChildProcess, spawn } from 'node:child_process'
-import { constants } from 'node:fs'
-import { access, stat } from 'node:fs/promises'
+import { accessSync, constants, existsSync, statSync } from 'node:fs'
 import { basename, delimiter, join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 
 export type Env = Record<string, string | undefined>
 
-const berryBinCache = new Map<string, Promise<boolean>>()
-const whichCache = new Map<string, Promise<string | undefined>>()
-
-export function clearPathCache() {
-  berryBinCache.clear()
-  whichCache.clear()
-}
-
 function getPathKey(env: Env) {
   if (process.platform !== 'win32') return 'PATH'
-  return Object.keys(env).find((key) => key.toUpperCase() === 'PATH') ?? 'Path'
+  return Object.keys(env).find(key => key.toUpperCase() === 'PATH') ?? 'Path'
 }
 
-async function exists(file: string) {
-  try {
-    await access(file)
-    return true
-  } catch {
-    return false
-  }
+function isBerryBin(dir: string) {
+  if (!/^xfs-[0-9a-f]+$/.test(basename(dir))) return false
+  return ['yarn', 'node'].every(name => existsSync(join(dir, name)) || existsSync(join(dir, `${name}.cmd`)))
 }
 
-function isBerryBin(dir: string): Promise<boolean> {
-  if (!/^xfs-[0-9a-f]+$/.test(basename(dir))) return Promise.resolve(false)
-  let cached = berryBinCache.get(dir)
-  if (!cached) {
-    cached = Promise.all(
-      ['yarn', 'node'].map(
-        async (name) => (await exists(join(dir, name))) || (await exists(join(dir, `${name}.cmd`))),
-      ),
-    ).then((results) => results.every(Boolean))
-    berryBinCache.set(dir, cached)
-  }
-  return cached
-}
-
-export async function createEnv(base: Env = process.env): Promise<Env> {
+export function createEnv(base: Env = process.env): Env {
   const env: Env = { ...base }
   for (const key of Object.keys(env)) {
-    if (
-      /^npm_(package_|lifecycle_|config_user_agent$|execpath$|node_execpath$|command$)/.test(key)
-    ) {
+    if (/^npm_(package_|lifecycle_|config_user_agent$|execpath$|node_execpath$|command$)/.test(key)) {
       delete env[key]
     }
   }
@@ -56,50 +27,37 @@ export async function createEnv(base: Env = process.env): Promise<Env> {
     delete env[key]
   }
   const pathKey = getPathKey(env)
-  if (env[pathKey] !== undefined) {
-    const dirs = env[pathKey].split(delimiter)
-    const keep = await Promise.all(
-      dirs.map(async (dir) => dir !== berryBin && !(await isBerryBin(dir))),
-    )
-    env[pathKey] = dirs.filter((_, index) => keep[index]).join(delimiter)
-  }
+  env[pathKey] = env[pathKey]
+    ?.split(delimiter)
+    .filter(dir => dir !== berryBin && !isBerryBin(dir))
+    .join(delimiter)
   // Corepack would otherwise wait for a confirmation to download the declared version.
   env.COREPACK_ENABLE_DOWNLOAD_PROMPT = '0'
   return env
 }
 
-async function isExecutable(file: string) {
+function isExecutable(file: string) {
   try {
-    if (!(await stat(file)).isFile()) return false
-    if (process.platform !== 'win32') await access(file, constants.X_OK)
+    if (!statSync(file).isFile()) return false
+    if (process.platform !== 'win32') accessSync(file, constants.X_OK)
     return true
   } catch {
     return false
   }
 }
 
-export function which(command: string, env: Env): Promise<string | undefined> {
-  const pathValue = env[getPathKey(env)] ?? ''
-  const pathext =
-    process.platform === 'win32' ? (env.PATHEXT ?? '.COM;.EXE;.BAT;.CMD') : (env.PATHEXT ?? '')
-  const cacheKey = `${command}\0${pathValue}\0${pathext}`
-  let cached = whichCache.get(cacheKey)
-  if (!cached) {
-    cached = (async () => {
-      const dirs = pathValue ? pathValue.split(delimiter) : []
-      const exts = process.platform === 'win32' ? pathext.split(';').filter(Boolean) : ['']
-      for (const dir of dirs) {
-        if (!dir) continue
-        for (const ext of exts) {
-          const file = join(dir, command + ext)
-          if (await isExecutable(file)) return file
-        }
-      }
-      return undefined
-    })()
-    whichCache.set(cacheKey, cached)
+export function which(command: string, env: Env) {
+  const dirs = env[getPathKey(env)]?.split(delimiter) ?? []
+  const exts = process.platform === 'win32'
+    ? (env.PATHEXT ?? '.COM;.EXE;.BAT;.CMD').split(';').filter(Boolean)
+    : ['']
+  for (const dir of dirs) {
+    if (!dir) continue
+    for (const ext of exts) {
+      const file = join(dir, command + ext)
+      if (isExecutable(file)) return file
+    }
   }
-  return cached
 }
 
 export interface RunOptions {
@@ -119,11 +77,7 @@ export interface RunResult {
 }
 
 export class RunError extends Error {
-  constructor(
-    message: string,
-    public output: string,
-    public code?: number | null,
-  ) {
+  constructor(message: string, public output: string, public code?: number | null) {
     super(message)
   }
 }
@@ -244,9 +198,7 @@ export function run(file: string, args: string[], options: RunOptions): Promise<
       }
       if (code === 0) return resolve({ stdout, output })
       const status = code === null ? `signal ${signalName}` : `code ${code}`
-      reject(
-        new RunError(`${file} ${args.join(' ')} exited with ${status}\n${output}`, output, code),
-      )
+      reject(new RunError(`${file} ${args.join(' ')} exited with ${status}\n${output}`, output, code))
     })
   })
 }

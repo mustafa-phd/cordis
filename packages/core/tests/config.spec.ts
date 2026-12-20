@@ -9,22 +9,20 @@ describe('Fiber: config validation', () => {
     '~standard': {
       version: 1,
       vendor: 'test',
-      validate: (value: any) =>
-        value?.ok ? { value: { ...value, validated: true } } : { issues: [{ message: 'not ok' }] },
+      validate: (value: any) => value?.ok
+        ? { value: { ...value, validated: true } }
+        : { issues: [{ message: 'not ok' }] },
     },
   }
 
-  it.each([{}, { '~standard': {} }])(
-    'rejects an invalid component Config %j before apply',
-    async (config) => {
-      const root = new Context()
-      const apply = mock.fn(() => {})
-      const fiber = root.use({ apply, Config: config as any }, {})
-      await expect(fiber).rejects.toBeInstanceOf(TypeError)
-      await expect(fiber).rejects.toThrow('component Config must implement Standard Schema V1')
-      expect(apply.mock.calls).toHaveLength(0)
-    },
-  )
+  it.each([{}, { '~standard': {} }])('rejects an invalid component Config %j before apply', async (config) => {
+    const root = new Context()
+    const apply = mock.fn(() => {})
+    const fiber = root.use({ apply, Config: config as any }, {})
+    await expect(fiber).rejects.toBeInstanceOf(TypeError)
+    await expect(fiber).rejects.toThrow('component Config must implement Standard Schema V1')
+    expect(apply.mock.calls).toHaveLength(0)
+  })
 
   it('fails on first load', async () => {
     const root = new Context()
@@ -40,23 +38,15 @@ describe('Fiber: config validation', () => {
   it('awaits the custom validator and schema before executing a generator, retaining the raw input', async () => {
     const root = new Context()
     const events: number[] = []
-    const fiber = root[Context.components].use(
-      {
-        Config: schema(async (value) => ({ value: Number(value) * 2 })),
-        async *apply(_ctx: Context, value: number) {
-          events.push(value)
-          yield () => {
-            events.push(-value)
-          }
-        },
+    const fiber = root[Context.components].use({
+      Config: schema(async value => ({ value: Number(value) * 2 })),
+      async *apply(_ctx: Context, value: number) {
+        events.push(value)
+        yield () => { events.push(-value) }
       },
-      1,
-      {
-        async config(raw, validate) {
-          return (await validate(raw + 1)) + 1
-        },
-      },
-    )
+    }, 1, {
+      async config(raw, validate) { return (await validate(raw + 1)) + 1 },
+    })
     await fiber
     expect(fiber.config).toBe(1)
     await fiber.dispose()
@@ -86,8 +76,8 @@ describe('Fiber: config validation', () => {
     ]
     const error = new ValidationError(issues)
     expect(error.issues).to.equal(issues)
-    expect(ValidationError.is(error)).toBe(true)
-    expect(ValidationError.is(new TypeError())).toBe(false)
+    expect(ValidationError.is(error)).to.be.true
+    expect(ValidationError.is(new TypeError())).to.be.false
     expect(error.message).to.equal('invalid config:\n  - not a number (at items.0)\n  - required')
   })
 
@@ -118,18 +108,15 @@ describe('Fiber: config validation', () => {
     const root = new Context()
     const received: any[] = []
     const applied: any[] = []
-    const fiber = root.use(
-      {
-        Config,
-        apply(ctx: Context, config: any) {
-          applied.push(config)
-          ctx.fiber.on('update', (config) => {
-            received.push(config)
-          })
-        },
+    const fiber = root.use({
+      Config,
+      apply(ctx: Context, config: any) {
+        applied.push(config)
+        ctx.fiber.on('update', (config) => {
+          received.push(config)
+        })
       },
-      { ok: true },
-    )
+    }, { ok: true })
     await fiber
 
     const source = { ok: true, extra: 1 }
@@ -151,12 +138,9 @@ describe('fiber.update()', () => {
   it('reloads with each new configuration by default', async () => {
     const root = new Context()
     const applied: number[] = []
-    const fiber = root.use(
-      (_ctx, config: { value: number }) => {
-        applied.push(config.value)
-      },
-      { value: 0 },
-    )
+    const fiber = root.use((_ctx, config: { value: number }) => {
+      applied.push(config.value)
+    }, { value: 0 })
     await fiber
     for (const value of [1, 2]) {
       await fiber.update({ value })
@@ -169,15 +153,12 @@ describe('fiber.update()', () => {
   it('removes update listeners when the execution unloads', async () => {
     const root = new Context()
     const calls: number[] = []
-    const fiber = root.use(
-      (ctx: Context, _: { n: number }) => {
-        ctx.fiber.on('update', (config, next) => {
-          calls.push(config.n)
-          return next()
-        })
-      },
-      { n: 0 },
-    )
+    const fiber = root.use((ctx: Context, _: { n: number }) => {
+      ctx.fiber.on('update', (config, next) => {
+        calls.push(config.n)
+        return next()
+      })
+    }, { n: 0 })
 
     await fiber
     await fiber.update({ n: 1 })
@@ -189,72 +170,61 @@ describe('fiber.update()', () => {
 })
 
 describe('Fiber: concurrent updates', () => {
-  it.each([false, true])(
-    'applies the latest config on the running instance (inject: %s)',
-    async (inject) => {
-      const root = new Context()
-      root.provide('foo', 1)
-      const started = Promise.withResolvers<void>()
-      const release = Promise.withResolvers<void>()
-      const applied: number[] = []
-      const fiber = root.use(
-        {
-          inject: inject ? ['foo'] : [],
-          async apply(ctx: Context, config: { value: number }) {
-            applied.push(config.value)
-            if (inject) expect(ctx.foo).to.equal(1)
-            ctx.fiber.on('update', async (config) => {
-              if (config.value === 1) {
-                started.resolve()
-                await release.promise
-              }
-              applied.push(config.value)
-            })
-          },
-        },
-        { value: 0 },
-      )
-      await fiber
+  it.each([false, true])('applies the latest config on the running instance (inject: %s)', async (inject) => {
+    const root = new Context()
+    root.provide('foo', 1)
+    const started = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const applied: number[] = []
+    const fiber = root.use({
+      inject: inject ? ['foo'] : [],
+      async apply(ctx: Context, config: { value: number }) {
+        applied.push(config.value)
+        if (inject) expect(ctx.foo).to.equal(1)
+        ctx.fiber.on('update', async (config) => {
+          if (config.value === 1) {
+            started.resolve()
+            await release.promise
+          }
+          applied.push(config.value)
+        })
+      },
+    }, { value: 0 })
+    await fiber
 
-      const first = fiber.update({ value: 1 })
-      await started.promise
-      expect(fiber.state).to.equal(FiberState.UPDATING)
-      expect(fiber.config).to.deep.equal({ value: 1 })
+    const first = fiber.update({ value: 1 })
+    await started.promise
+    expect(fiber.state).to.equal(FiberState.UPDATING)
+    expect(fiber.config).to.deep.equal({ value: 1 })
 
-      const second = fiber.update({ value: 2 })
-      const third = fiber.update({ value: 3 })
-      // an update submitted during a phase is kept aside, not written to the config
-      expect(fiber.config).to.deep.equal({ value: 1 })
+    const second = fiber.update({ value: 2 })
+    const third = fiber.update({ value: 3 })
+    // an update submitted during a phase is kept aside, not written to the config
+    expect(fiber.config).to.deep.equal({ value: 1 })
 
-      release.resolve()
-      // the second update is superseded by the third, which resolves
-      await expect(second).rejects.toBeInstanceOf(UpdateSupersededError)
-      await Promise.all([first, third])
-      await fiber
+    release.resolve()
+    // the second update is superseded by the third, which resolves
+    await expect(second).rejects.toBeInstanceOf(UpdateSupersededError)
+    await Promise.all([first, third])
+    await fiber
 
-      expect(applied).to.deep.equal([0, 1, 3])
-      expect(fiber.config).to.deep.equal({ value: 3 })
-      expect(fiber.state).to.equal(FiberState.ACTIVE)
-      await root.fiber.dispose()
-    },
-  )
+    expect(applied).to.deep.equal([0, 1, 3])
+    expect(fiber.config).to.deep.equal({ value: 3 })
+    expect(fiber.state).to.equal(FiberState.ACTIVE)
+    await root.fiber.dispose()
+  })
 
   it('can load a newer input without waiting for the original validator', async () => {
     const root = new Context()
     const errors = captureErrors(root)
     const first = Promise.withResolvers<never>()
     const applied: number[] = []
-    const fiber = root.use(
-      {
-        Config: schema(async (value) => (value === 0 ? first.promise : { value })),
-        apply(_ctx: Context, value: number) {
-          applied.push(value)
-        },
-      },
-      0,
-    )
+    const fiber = root.use({
+      Config: schema(async value => value === 0 ? first.promise : { value }),
+      apply(_ctx: Context, value: number) { applied.push(value) },
+    }, 0)
     expect(fiber.state).toBe(FiberState.LOADING)
-    const loading = fiber.then(undefined)
+    const loading = fiber.then()
     await fiber.update(1)
     await loading
     first.reject(new Error('obsolete'))
@@ -268,14 +238,11 @@ describe('Fiber: concurrent updates', () => {
     const started = Promise.withResolvers<void>()
     const release = Promise.withResolvers<void>()
     const applied: number[] = []
-    const fiber = root.use(
-      async (_ctx, config: { value: number }) => {
-        applied.push(config.value)
-        started.resolve()
-        await release.promise
-      },
-      { value: 1 },
-    )
+    const fiber = root.use(async (_ctx, config: { value: number }) => {
+      applied.push(config.value)
+      started.resolve()
+      await release.promise
+    }, { value: 1 })
     await started.promise
     const first = fiber.update({ value: 2 })
     const second = fiber.update({ value: 3 })
@@ -301,25 +268,15 @@ describe('Fiber: concurrent updates', () => {
     const committed: number[] = []
     const applied: number[] = []
     const calls: unknown[] = []
-    const fiber = root[Context.components].use(
-      {
-        Config: schema(async (value) => {
-          calls.push(value)
-          if (value === 1) await first.promise
-          if (value === 3) await last.promise
-          return { value }
-        }),
-        apply(_ctx: Context, value: number) {
-          applied.push(value)
-        },
-      },
-      0,
-      {
-        commit(raw) {
-          committed.push(raw)
-        },
-      },
-    )
+    const fiber = root[Context.components].use({
+      Config: schema(async value => {
+        calls.push(value)
+        if (value === 1) await first.promise
+        if (value === 3) await last.promise
+        return { value }
+      }),
+      apply(_ctx: Context, value: number) { applied.push(value) },
+    }, 0, { commit(raw) { committed.push(raw) } })
     await fiber
     const a = fiber.update(1)
     const b = fiber.update(2)
@@ -345,19 +302,14 @@ describe('Fiber: concurrent updates', () => {
     const gate = Promise.withResolvers<void>()
     const calls: unknown[] = []
     const seen: unknown[] = []
-    const fiber = root.use(
-      {
-        Config: schema(async (value) => {
-          calls.push(value)
-          if (value === 2) await gate.promise
-          return { value: value === 1 ? undefined : value }
-        }),
-        apply(_ctx: Context, value: unknown) {
-          seen.push(value)
-        },
-      },
-      0,
-    )
+    const fiber = root.use({
+      Config: schema(async value => {
+        calls.push(value)
+        if (value === 2) await gate.promise
+        return { value: value === 1 ? undefined : value }
+      }),
+      apply(_ctx: Context, value: unknown) { seen.push(value) },
+    }, 0)
     await fiber
     const valid = fiber.update(1)
     const invalid = fiber.update(2)
@@ -377,17 +329,14 @@ describe('Fiber: concurrent updates', () => {
     const unloading = Promise.withResolvers<void>()
     const release = Promise.withResolvers<void>()
     const applied: number[] = []
-    const fiber = root.use(
-      (_ctx, config: { value: number }) => {
-        applied.push(config.value)
-        return async () => {
-          if (config.value !== 0) return
-          unloading.resolve()
-          await release.promise
-        }
-      },
-      { value: 0 },
-    )
+    const fiber = root.use((_ctx, config: { value: number }) => {
+      applied.push(config.value)
+      return async () => {
+        if (config.value !== 0) return
+        unloading.resolve()
+        await release.promise
+      }
+    }, { value: 0 })
     await fiber
 
     const first = fiber.update({ value: 1 })
@@ -410,20 +359,17 @@ describe('Fiber: concurrent updates', () => {
     const unloading = Promise.withResolvers<void>()
     const seen: number[] = []
     let validations = 0
-    const fiber = root.use(
-      {
-        Config: schema(async (value) => {
-          if (value === 2) return gate.promise
-          if (validations++) throw new Error('validated twice')
-          return { value: 10 }
-        }),
-        apply(_ctx: Context, value: number) {
-          seen.push(value)
-          return () => unloading.resolve()
-        },
+    const fiber = root.use({
+      Config: schema(async value => {
+        if (value === 2) return gate.promise
+        if (validations++) throw new Error('validated twice')
+        return { value: 10 }
+      }),
+      apply(_ctx: Context, value: number) {
+        seen.push(value)
+        return () => unloading.resolve()
       },
-      1,
-    )
+    }, 1)
     await fiber
     const update = fiber.update(2)
     fiber.restart()
@@ -435,40 +381,34 @@ describe('Fiber: concurrent updates', () => {
     expect(validations).toBe(1)
   })
 
-  it.each(['restart', 'config ABA'])(
-    'honors %s while loading even when config is unchanged',
-    async (mode) => {
-      const root = new Context()
-      const started = Promise.withResolvers<void>()
-      const release = Promise.withResolvers<void>()
-      const original = { value: 1 }
-      const applied: number[] = []
-      const fiber = root.use(async (_ctx, config: { value: number }) => {
-        applied.push(config.value)
-        started.resolve()
-        await release.promise
-      }, original)
+  it.each(['restart', 'config ABA'])('honors %s while loading even when config is unchanged', async (mode) => {
+    const root = new Context()
+    const started = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const original = { value: 1 }
+    const applied: number[] = []
+    const fiber = root.use(async (_ctx, config: { value: number }) => {
+      applied.push(config.value)
+      started.resolve()
+      await release.promise
+    }, original)
 
-      await started.promise
-      let queued: Promise<void>[] = []
-      if (mode === 'restart') {
-        fiber.restart()
-      } else {
-        queued = [
-          expect(fiber.update({ value: 2 })).rejects.toBeInstanceOf(UpdateSupersededError),
-          fiber.update(original),
-        ]
-      }
-      release.resolve()
-      await Promise.all(queued)
-      await fiber
+    await started.promise
+    let queued: Promise<void>[] = []
+    if (mode === 'restart') {
+      fiber.restart()
+    } else {
+      queued = [expect(fiber.update({ value: 2 })).rejects.toBeInstanceOf(UpdateSupersededError), fiber.update(original)]
+    }
+    release.resolve()
+    await Promise.all(queued)
+    await fiber
 
-      expect(applied).to.deep.equal([1, 1])
-      expect(fiber.config).to.equal(original)
-      expect(fiber.state).to.equal(FiberState.ACTIVE)
-      await root.fiber.dispose()
-    },
-  )
+    expect(applied).to.deep.equal([1, 1])
+    expect(fiber.config).to.equal(original)
+    expect(fiber.state).to.equal(FiberState.ACTIVE)
+    await root.fiber.dispose()
+  })
 
   it('cleans up a superseded failure without failing the latest execution', async () => {
     const root = new Context()
@@ -478,30 +418,25 @@ describe('Fiber: concurrent updates', () => {
     const applied: number[] = []
     const disposed: number[] = []
     let runs = 0
-    const fiber = root.use(
-      async (ctx, config: { value: number }) => {
-        applied.push(config.value)
-        ctx.effect(() => () => {
-          disposed.push(config.value)
-        })
-        if (runs++) return
-        started.resolve()
-        await release.promise
-        throw new Error('superseded load')
-      },
-      { value: 1 },
-    )
+    const fiber = root.use(async (ctx, config: { value: number }) => {
+      applied.push(config.value)
+      ctx.effect(() => () => { disposed.push(config.value) })
+      if (runs++) return
+      started.resolve()
+      await release.promise
+      throw new Error('superseded load')
+    }, { value: 1 })
 
     await started.promise
     // a restart supersedes the load that is about to fail
     fiber.restart()
-    const settled = fiber.then(undefined)
+    const settled = fiber.then()
     release.resolve()
     await settled
 
     expect(applied).to.deep.equal([1, 1])
     expect(disposed).to.deep.equal([1])
-    expect(errors.map((e) => e.error.message)).to.deep.equal(['superseded load'])
+    expect(errors.map(e => e.error.message)).to.deep.equal(['superseded load'])
     expect(fiber.state).to.equal(FiberState.ACTIVE)
     await root.fiber.dispose()
     expect(disposed).to.deep.equal([1, 1])
@@ -510,16 +445,13 @@ describe('Fiber: concurrent updates', () => {
   it('waits for dependencies and loads only the latest config', async () => {
     const root = new Context()
     const applied: number[] = []
-    const fiber = root.use(
-      {
-        inject: ['foo'],
-        apply(ctx: Context, config: { value: number }) {
-          expect(ctx.foo).to.equal('available')
-          applied.push(config.value)
-        },
+    const fiber = root.use({
+      inject: ['foo'],
+      apply(ctx: Context, config: { value: number }) {
+        expect(ctx.foo).to.equal('available')
+        applied.push(config.value)
       },
-      { value: 0 },
-    )
+    }, { value: 0 })
 
     const first = fiber.update({ value: 1 })
     await fiber.update({ value: 2 })
@@ -540,17 +472,12 @@ describe('Fiber: concurrent updates', () => {
     const release = Promise.withResolvers<void>()
     const applied: number[] = []
     const received: number[] = []
-    const fiber = root.use(
-      async (ctx, config: { value: number }) => {
-        applied.push(config.value)
-        ctx.fiber.on('update', (config) => {
-          received.push(config.value)
-        })
-        started.resolve()
-        await release.promise
-      },
-      { value: 1 },
-    )
+    const fiber = root.use(async (ctx, config: { value: number }) => {
+      applied.push(config.value)
+      ctx.fiber.on('update', (config) => { received.push(config.value) })
+      started.resolve()
+      await release.promise
+    }, { value: 1 })
 
     await started.promise
     const updating = fiber.update({ value: 2 })
@@ -571,27 +498,24 @@ describe('Fiber: concurrent updates', () => {
       '~standard': {
         version: 1,
         vendor: 'test',
-        validate: (value: any) => (value?.ok ? { value } : { issues: [{ message: 'not ok' }] }),
+        validate: (value: any) => value?.ok ? { value } : { issues: [{ message: 'not ok' }] },
       },
     }
     const started = Promise.withResolvers<void>()
     const release = Promise.withResolvers<void>()
     const received: boolean[] = []
-    const fiber = root.use(
-      {
-        Config,
-        apply(ctx: Context) {
-          ctx.fiber.on('update', async (config: { ok: boolean }) => {
-            received.push(config.ok)
-            if (received.length === 1) {
-              started.resolve()
-              await release.promise
-            }
-          })
-        },
+    const fiber = root.use({
+      Config,
+      apply(ctx: Context) {
+        ctx.fiber.on('update', async (config: { ok: boolean }) => {
+          received.push(config.ok)
+          if (received.length === 1) {
+            started.resolve()
+            await release.promise
+          }
+        })
       },
-      { ok: true },
-    )
+    }, { ok: true })
     await fiber
 
     const updating = fiber.update({ ok: true })
@@ -615,19 +539,16 @@ describe('Fiber: update failures and recovery', () => {
     const root = new Context()
     const failure = new Error('initial')
     const calls: unknown[] = []
-    const fiber = root.use(
-      {
-        inject: ['foo'],
-        Config: schema(async (value) => {
-          calls.push(value)
-          if (value === 0) throw failure
-          if (value === 1) return { issues: [{ message: 'bad update' }] }
-          return { value }
-        }),
-        apply(_ctx: Context, _value: number) {},
-      },
-      0,
-    )
+    const fiber = root.use({
+      inject: ['foo'],
+      Config: schema(async value => {
+        calls.push(value)
+        if (value === 0) throw failure
+        if (value === 1) return { issues: [{ message: 'bad update' }] }
+        return { value }
+      }),
+      apply(_ctx: Context, _value: number) {},
+    }, 0)
     await expect(fiber.update(1)).rejects.toBeInstanceOf(ValidationError)
     expect(fiber.state).toBe(FiberState.PENDING)
     root.provide('foo', 1)
@@ -643,13 +564,10 @@ describe('Fiber: update failures and recovery', () => {
   it('reports the failure of a load started by an update to an awaiting caller', async () => {
     const root = new Context()
     const applied: number[] = []
-    const fiber = root.use(
-      (_ctx, config: { value: number }) => {
-        applied.push(config.value)
-        if (config.value === 2) throw new Error('latest load failed')
-      },
-      { value: 0 },
-    )
+    const fiber = root.use((_ctx, config: { value: number }) => {
+      applied.push(config.value)
+      if (config.value === 2) throw new Error('latest load failed')
+    }, { value: 0 })
     await fiber
 
     // the update chain succeeds; the load it schedules reports its own failure
@@ -664,17 +582,14 @@ describe('Fiber: update failures and recovery', () => {
   it('reports a failed reload even when the caller awaits neither the update nor the fiber', async () => {
     const root = new Context()
     const errors = captureErrors(root)
-    const fiber = root.use(
-      (_ctx, config: { fail: boolean }) => {
-        if (config.fail) throw new Error('reload failed')
-      },
-      { fail: false },
-    )
+    const fiber = root.use((_ctx, config: { fail: boolean }) => {
+      if (config.fail) throw new Error('reload failed')
+    }, { fail: false })
     await fiber
     fiber.update({ fail: true })
     await setImmediate()
     expect(fiber.state).to.equal(FiberState.FAILED)
-    expect(errors.map((e) => e.error.message)).to.deep.equal(['reload failed'])
+    expect(errors.map(e => e.error.message)).to.deep.equal(['reload failed'])
     await root.fiber.dispose()
   })
 
@@ -701,7 +616,7 @@ describe('Fiber: update failures and recovery', () => {
     expect(settled.mock.calls).to.have.length(0)
     // the retry is a load, so the fiber is not available yet
     expect(fiber.state).to.equal(FiberState.LOADING)
-    expect(root.get('foo')).toBeUndefined()
+    expect(root.get('foo')).to.be.undefined
 
     release.resolve()
     await task
@@ -712,12 +627,9 @@ describe('Fiber: update failures and recovery', () => {
 
   it('reports the new failure when an update retries a failed fiber', async () => {
     const root = new Context()
-    const fiber = root.use(
-      (_ctx: Context, config: { message: string }) => {
-        throw new Error(config.message)
-      },
-      { message: 'initial failure' },
-    )
+    const fiber = root.use((_ctx: Context, config: { message: string }) => {
+      throw new Error(config.message)
+    }, { message: 'initial failure' })
     await expect(fiber).rejects.toThrow('initial failure')
 
     await fiber.update({ message: 'retry failure' })
@@ -728,50 +640,43 @@ describe('Fiber: update failures and recovery', () => {
 })
 
 describe('Fiber: update listener errors', () => {
-  it.each(['before next', 'after next', 'after an accepting downstream handler'])(
-    'keeps the update of a handler that fails %s',
-    async (mode) => {
-      const root = new Context()
-      const errors = captureErrors(root)
-      const applied: number[] = []
-      const commit = mock.fn()
-      const fiber = root[Context.components].use(
-        (ctx: Context, config: { value: number }) => {
-          applied.push(config.value)
-          ctx.fiber.on('update', async (config, next) => {
-            if (mode !== 'before next') await next()
-            throw new Error('handler failed')
-          })
-          if (mode === 'after an accepting downstream handler') {
-            ctx.fiber.on('update', () => {})
-          }
-        },
-        { value: 0 },
-        { commit },
-      )
-      await fiber
-
-      // the update is applied before the chain runs, so the chain cannot reject it
-      await fiber.update({ value: 1 })
-      expect(fiber.config).to.deep.equal({ value: 1 })
-      expect(commit.mock.calls.map((call) => call.arguments[0])).to.deep.equal([{ value: 1 }])
-
-      if (mode === 'after next') {
-        // the default tail restarts the execution before the failure, so the
-        // failure is only logged and the restarted load decides the result
-        await fiber
-        expect(applied).to.deep.equal([0, 1])
-        expect(fiber.state).to.equal(FiberState.ACTIVE)
-      } else {
-        // the execution is still the target when the chain fails
-        await expect(fiber).rejects.toThrow('handler failed')
-        expect(applied).to.deep.equal([0])
-        expect(fiber.state).to.equal(FiberState.FAILED)
+  it.each(['before next', 'after next', 'after an accepting downstream handler'])('keeps the update of a handler that fails %s', async (mode) => {
+    const root = new Context()
+    const errors = captureErrors(root)
+    const applied: number[] = []
+    const commit = mock.fn()
+    const fiber = root[Context.components].use((ctx: Context, config: { value: number }) => {
+      applied.push(config.value)
+      ctx.fiber.on('update', async (config, next) => {
+        if (mode !== 'before next') await next()
+        throw new Error('handler failed')
+      })
+      if (mode === 'after an accepting downstream handler') {
+        ctx.fiber.on('update', () => {})
       }
-      expect(errors.map((e) => e.error.message)).to.deep.equal(['handler failed'])
-      await root.fiber.dispose()
-    },
-  )
+    }, { value: 0 }, { commit })
+    await fiber
+
+    // the update is applied before the chain runs, so the chain cannot reject it
+    await fiber.update({ value: 1 })
+    expect(fiber.config).to.deep.equal({ value: 1 })
+    expect(commit.mock.calls.map(call => call.arguments[0])).to.deep.equal([{ value: 1 }])
+
+    if (mode === 'after next') {
+      // the default tail restarts the execution before the failure, so the
+      // failure is only logged and the restarted load decides the result
+      await fiber
+      expect(applied).to.deep.equal([0, 1])
+      expect(fiber.state).to.equal(FiberState.ACTIVE)
+    } else {
+      // the execution is still the target when the chain fails
+      await expect(fiber).rejects.toThrow('handler failed')
+      expect(applied).to.deep.equal([0])
+      expect(fiber.state).to.equal(FiberState.FAILED)
+    }
+    expect(errors.map(e => e.error.message)).to.deep.equal(['handler failed'])
+    await root.fiber.dispose()
+  })
 
   it('survives a service listener that throws when a load hands over to an update', async () => {
     const root = new Context()
@@ -782,13 +687,9 @@ describe('Fiber: update listener errors', () => {
       await release.promise
     })
     const updating = Promise.resolve(fiber.update({}))
-    root[Context.services].on(
-      'service',
-      (name: string) => {
-        if (name === 'foo') throw new Error('service listener boom')
-      },
-      { global: true },
-    )
+    root[Context.services].on('service', (name: string) => {
+      if (name === 'foo') throw new Error('service listener boom')
+    }, { global: true })
 
     release.resolve()
     await updating
@@ -796,9 +697,7 @@ describe('Fiber: update listener errors', () => {
 
     expect(fiber.state).to.equal(FiberState.ACTIVE)
     // the listener fails on every notification of the restart, and nothing else is reported
-    expect(
-      new Set(errors.flatMap((e) => e.error.errors.map((error: Error) => error.message))),
-    ).to.deep.equal(new Set(['service listener boom']))
+    expect(new Set(errors.flatMap(e => e.error.errors.map((error: Error) => error.message)))).to.deep.equal(new Set(['service listener boom']))
     await root.fiber.dispose()
   })
 
@@ -817,9 +716,7 @@ describe('Fiber: update listener errors', () => {
     await fiber
 
     expect(fiber.state).to.equal(FiberState.ACTIVE)
-    expect(
-      errors.flatMap((e) => e.error.errors.map((error: Error) => error.message)),
-    ).to.deep.equal(['listener boom'])
+    expect(errors.flatMap(e => e.error.errors.map((error: Error) => error.message))).to.deep.equal(['listener boom'])
     await root.fiber.dispose()
   })
 })
@@ -843,12 +740,10 @@ describe('Fiber: updates and disposal', () => {
     await started.promise
     const disposing = fiber.dispose()
     let done = false
-    disposing.then(() => {
-      done = true
-    })
-    await new Promise((resolve) => setTimeout(resolve, 10))
+    disposing.then(() => { done = true })
+    await new Promise(resolve => setTimeout(resolve, 10))
     // the update chain is part of inertia, so disposal waits for it
-    expect(done).toBe(false)
+    expect(done).to.be.false
 
     release.resolve()
     await Promise.all([updating, disposing])
@@ -864,15 +759,12 @@ describe('Fiber: updates and disposal', () => {
     const release = Promise.withResolvers<void>()
     const applied: number[] = []
     const disposed = mock.fn()
-    const fiber = root.use(
-      async (_ctx, config: { value: number }) => {
-        applied.push(config.value)
-        started.resolve()
-        await release.promise
-        return disposed
-      },
-      { value: 1 },
-    )
+    const fiber = root.use(async (_ctx, config: { value: number }) => {
+      applied.push(config.value)
+      started.resolve()
+      await release.promise
+      return disposed
+    }, { value: 1 })
 
     await started.promise
     const updating = fiber.update({ value: 2 })
@@ -887,36 +779,27 @@ describe('Fiber: updates and disposal', () => {
     await root.fiber.dispose()
   })
 
-  it.each([false, true])(
-    'disposes without waiting for stalled validations (loading: %s)',
-    async (loading) => {
-      const root = new Context()
-      const gate = Promise.withResolvers<never>()
-      const fiber = root.use(
-        {
-          Config: schema(async (value) => (loading || value === 1 ? gate.promise : { value })),
-          apply(_ctx: Context, _value: number) {},
-        },
-        0,
-      )
-      if (!loading) await fiber
-      const update = fiber.update(1)
-      await fiber.dispose()
-      await expect(update).rejects.toBeInstanceOf(UpdateSupersededError)
-      expect(fiber.state).toBe(FiberState.DISPOSED)
-      expect(fiber.config).toBe(0)
-    },
-  )
+  it.each([false, true])('disposes without waiting for stalled validations (loading: %s)', async (loading) => {
+    const root = new Context()
+    const gate = Promise.withResolvers<never>()
+    const fiber = root.use({
+      Config: schema(async value => loading || value === 1 ? gate.promise : { value }),
+      apply(_ctx: Context, _value: number) {},
+    }, 0)
+    if (!loading) await fiber
+    const update = fiber.update(1)
+    await fiber.dispose()
+    await expect(update).rejects.toBeInstanceOf(UpdateSupersededError)
+    expect(fiber.state).toBe(FiberState.DISPOSED)
+    expect(fiber.config).toBe(0)
+  })
 
   it('rejects an update on a disposed fiber', async () => {
     const root = new Context()
     const applied: number[] = []
-    const fiber = root.use(
-      (_ctx, config: { value: number }) => {
-        applied.push(config.value)
-      },
-      { value: 0 },
-    )
+    const fiber = root.use((_ctx, config: { value: number }) => {
+      applied.push(config.value)
+    }, { value: 0 })
     await fiber
     await fiber.dispose()
 
@@ -934,13 +817,11 @@ describe('Fiber: update validation and commit', () => {
     '~standard': {
       version: 1,
       vendor: 'test',
-      validate: (value: any) =>
-        value.value < 0 ? { issues: [{ message: 'negative value' }] } : { value },
+      validate: (value: any) => value.value < 0 ? { issues: [{ message: 'negative value' }] } : { value },
     },
   }
 
-  const committed = (commit: ReturnType<typeof mock.fn>) =>
-    commit.mock.calls.map((call) => call.arguments[0])
+  const committed = (commit: ReturnType<typeof mock.fn>) => commit.mock.calls.map(call => call.arguments[0])
 
   it('loads the applied config when an update pending during unloading fails validation', async () => {
     const root = new Context()
@@ -948,21 +829,17 @@ describe('Fiber: update validation and commit', () => {
     const release = Promise.withResolvers<void>()
     const applied: number[] = []
     const commit = mock.fn()
-    const fiber = root[Context.components].use(
-      {
-        Config,
-        apply(_ctx: Context, config: { value: number }) {
-          applied.push(config.value)
-          return async () => {
-            if (config.value !== 0) return
-            unloading.resolve()
-            await release.promise
-          }
-        },
+    const fiber = root[Context.components].use({
+      Config,
+      apply(_ctx: Context, config: { value: number }) {
+        applied.push(config.value)
+        return async () => {
+          if (config.value !== 0) return
+          unloading.resolve()
+          await release.promise
+        }
       },
-      { value: 0 },
-      { commit },
-    )
+    }, { value: 0 }, { commit })
     await fiber
 
     await fiber.update({ value: 1 })
@@ -983,17 +860,13 @@ describe('Fiber: update validation and commit', () => {
     const root = new Context()
     const applied: number[] = []
     const commit = mock.fn()
-    const fiber = root[Context.components].use(
-      {
-        Config,
-        apply(_ctx: Context, config: { value: number }) {
-          applied.push(config.value)
-          if (config.value === 0) throw new Error('initial failure')
-        },
+    const fiber = root[Context.components].use({
+      Config,
+      apply(_ctx: Context, config: { value: number }) {
+        applied.push(config.value)
+        if (config.value === 0) throw new Error('initial failure')
       },
-      { value: 0 },
-      { commit },
-    )
+    }, { value: 0 }, { commit })
     await expect(fiber).rejects.toThrow('initial failure')
 
     await expect(fiber.update({ value: -1 })).rejects.toThrow('negative value')
@@ -1013,18 +886,12 @@ describe('Fiber: update validation and commit', () => {
     const root = new Context()
     const received: number[] = []
     const commit = mock.fn()
-    const fiber = root[Context.components].use(
-      {
-        Config,
-        apply(ctx: Context) {
-          ctx.fiber.on('update', (config: { value: number }) => {
-            received.push(config.value)
-          })
-        },
+    const fiber = root[Context.components].use({
+      Config,
+      apply(ctx: Context) {
+        ctx.fiber.on('update', (config: { value: number }) => { received.push(config.value) })
       },
-      { value: 0 },
-      { commit },
-    )
+    }, { value: 0 }, { commit })
     await fiber
     const states: FiberState[] = []
     root[Context.components].on('status', (target: any) => {
@@ -1051,21 +918,17 @@ describe('Fiber: update validation and commit', () => {
     const release = Promise.withResolvers<void>()
     const received: number[] = []
     const commit = mock.fn()
-    const fiber = root[Context.components].use(
-      {
-        Config,
-        apply(ctx: Context) {
-          ctx.fiber.on('update', async (config: { value: number }) => {
-            received.push(config.value)
-            if (config.value !== 1) return
-            started.resolve()
-            await release.promise
-          })
-        },
+    const fiber = root[Context.components].use({
+      Config,
+      apply(ctx: Context) {
+        ctx.fiber.on('update', async (config: { value: number }) => {
+          received.push(config.value)
+          if (config.value !== 1) return
+          started.resolve()
+          await release.promise
+        })
       },
-      { value: 0 },
-      { commit },
-    )
+    }, { value: 0 }, { commit })
     await fiber
 
     const first = fiber.update({ value: 1 })
@@ -1098,17 +961,13 @@ describe('Fiber: update validation and commit', () => {
     const root = new Context()
     const applied: number[] = []
     const commit = mock.fn()
-    const fiber = root[Context.components].use(
-      {
-        inject: ['foo'],
-        Config,
-        apply(_ctx: Context, config: { value: number }) {
-          applied.push(config.value)
-        },
+    const fiber = root[Context.components].use({
+      inject: ['foo'],
+      Config,
+      apply(_ctx: Context, config: { value: number }) {
+        applied.push(config.value)
       },
-      { value: 0 },
-      { commit },
-    )
+    }, { value: 0 }, { commit })
 
     await fiber.update({ value: 1 })
     expect(committed(commit)).to.deep.equal([{ value: 1 }])
@@ -1124,28 +983,19 @@ describe('Fiber: update validation and commit', () => {
   it.each(['throws', 'rejects'])('keeps the update when the commit %s', async (mode) => {
     const root = new Context()
     const errors = captureErrors(root)
-    const commit =
-      mode === 'throws'
-        ? () => {
-            throw new Error('commit failed')
-          }
-        : async () => {
-            throw new Error('commit failed')
-          }
-    const fiber = root[Context.components].use(
-      (ctx: Context) => {
-        ctx.fiber.on('update', () => {})
-      },
-      { value: 0 },
-      { commit },
-    )
+    const commit = mode === 'throws'
+      ? () => { throw new Error('commit failed') }
+      : async () => { throw new Error('commit failed') }
+    const fiber = root[Context.components].use((ctx: Context) => {
+      ctx.fiber.on('update', () => {})
+    }, { value: 0 }, { commit })
     await fiber
 
     await fiber.update({ value: 1 })
     await fiber
     expect(fiber.config).to.deep.equal({ value: 1 })
     expect(fiber.state).to.equal(FiberState.ACTIVE)
-    expect(errors.map((e) => e.error.message)).to.deep.equal(['commit failed'])
+    expect(errors.map(e => e.error.message)).to.deep.equal(['commit failed'])
     await root.fiber.dispose()
   })
 })

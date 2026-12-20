@@ -35,13 +35,11 @@ describe('expression evaluation', () => {
   it('relocates the frames of the error to the expression', () => {
     const error = thrown({}, 'foo') as Error
     expect(error).toBeInstanceOf(ReferenceError)
-    expect(error.stack).toBe(
-      [
-        'ReferenceError: foo is not defined',
-        '    at disabled (/app/components.yml:1:1)',
-        '    at a (/app/components.yml:1:1)',
-      ].join('\n'),
-    )
+    expect(error.stack).toBe([
+      'ReferenceError: foo is not defined',
+      '    at disabled (/app/components.yml:1:1)',
+      '    at a (/app/components.yml:1:1)',
+    ].join('\n'))
   })
 
   it('relocates syntax errors to the expression', () => {
@@ -55,83 +53,15 @@ describe('expression evaluation', () => {
     expect(isRawValue({ __rawValue: rawList })).toBe(true)
     expect(isJsExpr({ __jsExpr: '1' })).toBe(true)
 
-    const result = interpolate(
-      { n: 2 },
-      {
-        computed: { __jsExpr: 'n + 1' },
-        items: [{ __jsExpr: 'n * 2' }, { __rawValue: rawList }],
-        raw: { __rawValue: rawList },
-      },
-      [],
-    )
+    const result = interpolate({ n: 2 }, {
+      computed: { __jsExpr: 'n + 1' },
+      items: [{ __jsExpr: 'n * 2' }, { __rawValue: rawList }],
+      raw: { __rawValue: rawList },
+    }, [])
 
     expect(result.computed).toBe(3)
     expect(result.items[0]).toBe(4)
     expect(result.items[1]).toBe(rawList)
     expect(result.raw).toBe(rawList)
-  })
-
-  /* oxlint-disable no-template-curly-in-string */
-  it('runs declarative ${VAR} interpolation via WASM before legacy JsExpr evaluation and skips RawValue', () => {
-    const result = interpolate(
-      {
-        n: 10,
-        env: {
-          HOST: 'db.local',
-          PORT: 5432,
-          EMPTY: '',
-        },
-      },
-      {
-        dsn: 'postgres://${HOST}:${PORT:-3306}/app',
-        fallback: '${MISSING:-default-val}',
-        fallbackEmpty: '${EMPTY:-from-empty}',
-        literal: '$${HOST}',
-        requiredOk: '${HOST:?host required}',
-        raw: { __rawValue: { template: '${UNTOUCHED} ${MISSING:?never}' } },
-        computed: { __jsExpr: 'n + 5' },
-      },
-      ['config'],
-    )
-
-    expect(result).toEqual({
-      dsn: 'postgres://db.local:5432/app',
-      fallback: 'default-val',
-      fallbackEmpty: 'from-empty',
-      literal: '${HOST}',
-      requiredOk: 'db.local',
-      raw: { template: '${UNTOUCHED} ${MISSING:?never}' },
-      computed: 15,
-    })
-  })
-  /* oxlint-enable no-template-curly-in-string */
-
-  it('aggregates missing and required interpolation errors with source locations', () => {
-    const locate = (path: PropertyKey[]) => ({
-      filename: '/app/cordis.yml',
-      line: path.includes('db') ? 4 : 7,
-      column: 3,
-    })
-
-    expect(() =>
-      interpolate(
-        { env: { EMPTY_TOKEN: '' } },
-        {
-          // oxlint-disable-next-line no-template-curly-in-string
-          db: { url: '${DATABASE_URL}' },
-          // oxlint-disable-next-line no-template-curly-in-string
-          auth: ['${EMPTY_TOKEN:?auth token required}'],
-        },
-        ['config'],
-        locate,
-        () => ['    at app (/app/cordis.yml:1:1)'],
-      ),
-    ).toThrow(
-      [
-        'failed to interpolate environment variables:',
-        '  - missing environment variable DATABASE_URL (at config.db.url, /app/cordis.yml:4:3)',
-        '  - missing required environment variable EMPTY_TOKEN: auth token required (at config.auth.0, /app/cordis.yml:7:3)',
-      ].join('\n'),
-    )
   })
 })
