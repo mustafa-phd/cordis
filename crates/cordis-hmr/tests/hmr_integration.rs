@@ -1,0 +1,556 @@
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use cordis_core::{Context, FiberOptions, FiberSnapshot, FiberState, Inject};
+use cordis_fs::{Fs, FsProvider, PathInput};
+use cordis_fs_local::LocalFs;
+use cordis_hmr::{
+    decode_postcard, encode_postcard, HmrConfig, HmrError, HmrReloadRequest, HmrReloadResponse,
+    HmrStatusResponse, ReloadEvent, WasmHmr, POSTCARD_CONTENT_TYPE,
+};
+use cordis_wasm_host::{WasmPluginConfig, WasmPluginLoader, WasmPluginObserver};
+use serde::{Deserialize, Serialize};
+use url::Url;
+
+static NEXT_DIR_ID: AtomicU64 = AtomicU64::new(1);
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        let id = NEXT_DIR_ID.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let path = std::env::temp_dir().join(format!("cordis-hmr-{prefix}-{pid}-{id}"));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("create temp dir");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn escape_wat_bytes(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 3);
+    for &b in bytes {
+        use std::fmt::Write;
+        let _ = write!(out, "\\{b:02x}");
+    }
+    out
+}
+
+/// Builds a minimal Component Model `.wasm` binary implementing `cordis:plugin/lifecycle@0.1.0`
+/// that returns `init_bytes` from `init` and `event_bytes` from `on-event`.
+fn build_static_plugin_wasm(init_bytes: &[u8], event_bytes: &[u8]) -> Vec<u8> {
+    let init_hex = escape_wat_bytes(init_bytes);
+    let init_len = init_bytes.len();
+    let event_hex = escape_wat_bytes(event_bytes);
+    let event_len = event_bytes.len();
+
+    let wat = format!(
+        r#"
+(component
+  (core module $impl_mod
+    (memory (export "memory") 1)
+    (global $bump (mut i32) (i32.const 4096))
+    (func (export "realloc") (param $old_ptr i32) (param $old_size i32) (param $align i32) (param $new_size i32) (result i32)
+      (local $ptr i32)
+      (local $mask i32)
+      (local.set $mask (i32.sub (local.get $align) (i32.const 1)))
+      (local.set $ptr (i32.and (i32.add (global.get $bump) (local.get $mask)) (i32.xor (local.get $mask) (i32.const -1))))
+      (global.set $bump (i32.add (local.get $ptr) (local.get $new_size)))
+      (local.get $ptr)
+    )
+
+    (data (i32.const 512) "{init_hex}")
+    (data (i32.const 1536) "{event_hex}")
+
+    (func (export "init") (param $cfg_ptr i32) (param $cfg_len i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.store (i32.const 260) (i32.const 512))
+      (i32.store (i32.const 264) (i32.const {init_len}))
+      (i32.const 256)
+    )
+
+    (func (export "on-event") (param $ev_ptr i32) (param $ev_len i32) (param $payload_ptr i32) (param $payload_len i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.store (i32.const 260) (i32.const 1536))
+      (i32.store (i32.const 264) (i32.const {event_len}))
+      (i32.const 256)
+    )
+
+    (func (export "dispose") (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.const 256)
+    )
+  )
+
+  (core instance $impl_inst (instantiate $impl_mod))
+  (alias core export $impl_inst "memory" (core memory $memory))
+  (alias core export $impl_inst "realloc" (core func $realloc))
+
+  (func $lifted_init (param "config" (list u8)) (result (result (list u8) (error string)))
+    (canon lift (core func $impl_inst "init") (memory $memory) (realloc $realloc))
+  )
+  (func $lifted_on_event (param "event-name" string) (param "payload" (list u8)) (result (result (list u8) (error string)))
+    (canon lift (core func $impl_inst "on-event") (memory $memory) (realloc $realloc))
+  )
+  (func $lifted_dispose (result (result (error string)))
+    (canon lift (core func $impl_inst "dispose") (memory $memory) (realloc $realloc))
+  )
+
+  (instance $lifecycle_inst
+    (export "init" (func $lifted_init))
+    (export "on-event" (func $lifted_on_event))
+    (export "dispose" (func $lifted_dispose))
+  )
+  (export "cordis:plugin/lifecycle@0.1.0" (instance $lifecycle_inst))
+)
+"#
+    );
+
+    wat::parse_str(&wat).expect("valid static component WAT")
+}
+
+fn setup_local_fs() -> Fs {
+    let fs = Fs::new();
+    let local = Arc::new(LocalFs::new());
+    let guard = fs.mount("file:", local as Arc<dyn FsProvider>);
+    std::mem::forget(guard);
+    fs
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct PluginVersion {
+    version: String,
+    build: u32,
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auto_hot_reloads_wasm_v1_to_v2_and_drops_v1_store() {
+    let temp = TempDir::new("auto-reload");
+    let plugin_path = temp.path().join("greeter.wasm");
+
+    let v1_payload = encode_postcard(&PluginVersion {
+        version: "v1".to_owned(),
+        build: 1,
+    })
+    .unwrap();
+    let v1_wasm = build_static_plugin_wasm(&v1_payload, &v1_payload);
+    std::fs::write(&plugin_path, &v1_wasm).unwrap();
+
+    let ctx = Context::new();
+    let loader = WasmPluginLoader::with_defaults().unwrap();
+
+    let v1_observer = WasmPluginObserver::new();
+    let v1_compiled = loader.compile_file(&plugin_path).unwrap();
+    let v1_comp = loader.into_component_with_observer(
+        v1_compiled,
+        Inject::empty(),
+        Some(v1_observer.clone()),
+    );
+    let fiber = ctx
+        .components()
+        .use_component_with(
+            v1_comp.clone(),
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+    assert_eq!(fiber.state(), FiberState::Active);
+    assert_eq!(
+        v1_observer
+            .latest_handle()
+            .unwrap()
+            .decode_init_output::<PluginVersion>()
+            .unwrap(),
+        PluginVersion {
+            version: "v1".to_owned(),
+            build: 1,
+        }
+    );
+
+    let hmr = WasmHmr::new(
+        ctx.clone(),
+        loader,
+        HmrConfig {
+            debounce: Duration::from_millis(60),
+            ..HmrConfig::default()
+        },
+    );
+    let mut events = hmr.subscribe();
+    let canonical_path = hmr
+        .register(
+            &plugin_path,
+            v1_comp,
+            Inject::empty(),
+            Some(v1_observer.clone()),
+        )
+        .unwrap();
+
+    let fs = setup_local_fs();
+    let dir_url = Url::from_directory_path(temp.path()).unwrap();
+    let _watcher = hmr.watch_dir(&fs, PathInput::from(dir_url)).unwrap();
+    // Allow notify watcher to initialize before writing v2.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let v2_payload = encode_postcard(&PluginVersion {
+        version: "v2".to_owned(),
+        build: 2,
+    })
+    .unwrap();
+    let v2_wasm = build_static_plugin_wasm(&v2_payload, &v2_payload);
+    std::fs::write(&plugin_path, &v2_wasm).unwrap();
+
+    let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
+        .await
+        .expect("timed out waiting for automatic ReloadEvent")
+        .expect("event channel closed");
+
+    match event {
+        ReloadEvent::Reloaded {
+            path,
+            plugin_name,
+            replaced_fibers,
+        } => {
+            assert_eq!(PathBuf::from(path), canonical_path);
+            assert_eq!(plugin_name, "greeter");
+            assert_eq!(replaced_fibers, 1);
+        }
+        other => panic!("expected ReloadEvent::Reloaded, got: {other:?}"),
+    }
+
+    // Confirm v1's Wasmtime store dropped completely.
+    assert!(
+        v1_observer.drop_tracker().all_dropped(),
+        "expected v1 store to be completely dropped after automatic swap"
+    );
+
+    // Confirm v2 is active and returns v2's postcard output.
+    let v2_observer = hmr.latest_observer(&plugin_path).expect("v2 observer");
+    let v2_handle = v2_observer.latest_handle().expect("v2 handle");
+    assert_eq!(
+        v2_handle.decode_init_output::<PluginVersion>().unwrap(),
+        PluginVersion {
+            version: "v2".to_owned(),
+            build: 2,
+        }
+    );
+
+    hmr.dispose();
+    fiber.dispose().await.unwrap();
+    assert!(v2_observer.drop_tracker().all_dropped());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn corrupted_wasm_keeps_v1_active_and_recovers_on_valid_v2() {
+    let temp = TempDir::new("fault-tolerance");
+    let plugin_path = temp.path().join("resilient.wasm");
+
+    let v1_payload = encode_postcard(&PluginVersion {
+        version: "v1-stable".to_owned(),
+        build: 10,
+    })
+    .unwrap();
+    let v1_wasm = build_static_plugin_wasm(&v1_payload, &v1_payload);
+    std::fs::write(&plugin_path, &v1_wasm).unwrap();
+
+    let ctx = Context::new();
+    let loader = WasmPluginLoader::with_defaults().unwrap();
+    let v1_observer = WasmPluginObserver::new();
+    let v1_comp = loader.into_component_with_observer(
+        loader.compile_file(&plugin_path).unwrap(),
+        Inject::empty(),
+        Some(v1_observer.clone()),
+    );
+    let fiber = ctx
+        .components()
+        .use_component_with(
+            v1_comp.clone(),
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+
+    let hmr = WasmHmr::new(
+        ctx.clone(),
+        loader,
+        HmrConfig {
+            debounce: Duration::from_millis(60),
+            ..HmrConfig::default()
+        },
+    );
+    let mut events = hmr.subscribe();
+    hmr.register(
+        &plugin_path,
+        v1_comp,
+        Inject::empty(),
+        Some(v1_observer.clone()),
+    )
+    .unwrap();
+
+    let fs = setup_local_fs();
+    let dir_url = Url::from_directory_path(temp.path()).unwrap();
+    let _watcher = hmr.watch_dir(&fs, PathInput::from(dir_url)).unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Write corrupted bytes (invalid \0asm magic header).
+    std::fs::write(&plugin_path, b"NOT_A_VALID_WASM_BINARY").unwrap();
+
+    let failed_event = tokio::time::timeout(Duration::from_secs(5), events.recv())
+        .await
+        .expect("timed out waiting for ReloadEvent::Failed")
+        .expect("event channel closed");
+    assert!(
+        matches!(failed_event, ReloadEvent::Failed { .. }),
+        "expected ReloadEvent::Failed on corrupted bytes, got: {failed_event:?}"
+    );
+
+    // v1 must still be alive and serving valid responses.
+    assert_eq!(fiber.state(), FiberState::Active);
+    assert_eq!(v1_observer.drop_tracker().active_count(), 1);
+    let v1_handle = v1_observer.latest_handle().unwrap();
+    let v1_resp: PluginVersion = v1_handle
+        .call_event_typed("ping", &())
+        .await
+        .expect("v1 must remain responsive after failed reload");
+    assert_eq!(v1_resp.version, "v1-stable");
+
+    // Now write a valid v2 and confirm automatic recovery.
+    let v2_payload = encode_postcard(&PluginVersion {
+        version: "v2-recovered".to_owned(),
+        build: 20,
+    })
+    .unwrap();
+    let v2_wasm = build_static_plugin_wasm(&v2_payload, &v2_payload);
+    std::fs::write(&plugin_path, &v2_wasm).unwrap();
+
+    let recovered_event = tokio::time::timeout(Duration::from_secs(5), events.recv())
+        .await
+        .expect("timed out waiting for recovery ReloadEvent::Reloaded")
+        .expect("event channel closed");
+    assert!(
+        matches!(
+            recovered_event,
+            ReloadEvent::Reloaded {
+                replaced_fibers: 1,
+                ..
+            }
+        ),
+        "expected ReloadEvent::Reloaded on valid v2, got: {recovered_event:?}"
+    );
+
+    assert!(v1_observer.drop_tracker().all_dropped());
+    let v2_observer = hmr.latest_observer(&plugin_path).unwrap();
+    let v2_resp: PluginVersion = v2_observer
+        .latest_handle()
+        .unwrap()
+        .call_event_typed("ping", &())
+        .await
+        .unwrap();
+    assert_eq!(v2_resp.version, "v2-recovered");
+
+    hmr.dispose();
+    fiber.dispose().await.unwrap();
+    assert!(v2_observer.drop_tracker().all_dropped());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rejects_forbidden_native_addon_extensions() {
+    let temp = TempDir::new("security");
+    let ctx = Context::new();
+    let loader = WasmPluginLoader::with_defaults().unwrap();
+    let hmr = WasmHmr::with_defaults(ctx, loader);
+
+    let dummy_comp = cordis_core::Component::with_config::<(), _>(|_ctx, _cfg| {
+        Ok(cordis_core::EffectOutput::None)
+    });
+
+    for ext in [".node", ".so", ".dylib", ".dll", ".pyd", ".sl"] {
+        let evil_path = temp.path().join(format!("addon{ext}"));
+        std::fs::write(&evil_path, b"native-binary-bytes").unwrap();
+
+        let reg_err = hmr.register(&evil_path, dummy_comp.clone(), Inject::empty(), None);
+        assert!(
+            matches!(reg_err, Err(HmrError::ForbiddenNativeExtension(_))),
+            "expected ForbiddenNativeExtension for {ext}, got: {reg_err:?}"
+        );
+
+        let reload_ev = hmr.reload_path(&evil_path).await;
+        assert!(
+            matches!(reload_ev, ReloadEvent::Skipped { .. }),
+            "expected ReloadEvent::Skipped for {ext}, got: {reload_ev:?}"
+        );
+    }
+
+    assert!(hmr.watched_paths().is_empty());
+    assert_eq!(hmr.status().reloaded_count, 0);
+    assert_eq!(hmr.status().skipped_count, 6);
+}
+
+#[cfg(feature = "ntex")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ntex_control_endpoint_uses_postcard_framing_with_zero_json() {
+    use cordis_hmr::{
+        loopback_bind_addr, HmrErrorEnvelope, HmrHttpControl, HMR_RELOAD_ROUTE, HMR_STATUS_ROUTE,
+    };
+    use ntex::util::Bytes;
+    use ntex::web::test::TestRequest;
+
+    // Loopback-only binding check.
+    let addr = loopback_bind_addr(9400);
+    assert!(addr.ip().is_loopback());
+    assert_eq!(addr.to_string(), "127.0.0.1:9400");
+
+    let temp = TempDir::new("ntex-control");
+    let plugin_path = temp.path().join("svc.wasm");
+
+    let v1_payload = encode_postcard(&PluginVersion {
+        version: "v1".to_owned(),
+        build: 1,
+    })
+    .unwrap();
+    std::fs::write(
+        &plugin_path,
+        build_static_plugin_wasm(&v1_payload, &v1_payload),
+    )
+    .unwrap();
+
+    let ctx = Context::new();
+    let loader = WasmPluginLoader::with_defaults().unwrap();
+    let v1_observer = WasmPluginObserver::new();
+    let v1_comp = loader.into_component_with_observer(
+        loader.compile_file(&plugin_path).unwrap(),
+        Inject::empty(),
+        Some(v1_observer.clone()),
+    );
+    let fiber = ctx
+        .components()
+        .use_component_with(
+            v1_comp.clone(),
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+
+    let hmr = WasmHmr::with_defaults(ctx, loader);
+    let canonical = hmr
+        .register(
+            &plugin_path,
+            v1_comp,
+            Inject::empty(),
+            Some(v1_observer.clone()),
+        )
+        .unwrap();
+    let control = HmrHttpControl::new(hmr.clone());
+
+    // Reject JSON content-type with 415 Unsupported Media Type (postcard error envelope).
+    let json_req = TestRequest::post()
+        .uri(HMR_RELOAD_ROUTE)
+        .header("content-type", "application/json")
+        .to_http_request();
+    let json_resp = control
+        .handle_ntex_request(&json_req, Bytes::from_static(b"{}"))
+        .await;
+    assert_eq!(
+        json_resp.status(),
+        ntex::http::StatusCode::UNSUPPORTED_MEDIA_TYPE
+    );
+    assert_eq!(
+        json_resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some(POSTCARD_CONTENT_TYPE)
+    );
+    let err_bytes = extract_body_bytes(json_resp);
+    let err_env: HmrErrorEnvelope = decode_postcard(&err_bytes).unwrap();
+    assert_eq!(err_env.code, "unsupported_media_type");
+
+    // Write v2 and trigger reload via POST /hmr/reload with application/x-postcard.
+    let v2_payload = encode_postcard(&PluginVersion {
+        version: "v2-http".to_owned(),
+        build: 2,
+    })
+    .unwrap();
+    std::fs::write(
+        &plugin_path,
+        build_static_plugin_wasm(&v2_payload, &v2_payload),
+    )
+    .unwrap();
+
+    let reload_req_bytes = encode_postcard(&HmrReloadRequest {
+        paths: vec![canonical.to_string_lossy().into_owned()],
+    })
+    .unwrap();
+    let reload_req = TestRequest::post()
+        .uri(HMR_RELOAD_ROUTE)
+        .header("content-type", POSTCARD_CONTENT_TYPE)
+        .to_http_request();
+    let reload_resp = control
+        .handle_ntex_request(&reload_req, Bytes::from(reload_req_bytes))
+        .await;
+    assert_eq!(reload_resp.status(), ntex::http::StatusCode::OK);
+    assert_eq!(
+        reload_resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some(POSTCARD_CONTENT_TYPE)
+    );
+    let reload_body = extract_body_bytes(reload_resp);
+    let reload_decoded: HmrReloadResponse = decode_postcard(&reload_body).unwrap();
+    assert_eq!(reload_decoded.results.len(), 1);
+    assert!(matches!(
+        reload_decoded.results[0],
+        ReloadEvent::Reloaded {
+            replaced_fibers: 1,
+            ..
+        }
+    ));
+    assert!(v1_observer.drop_tracker().all_dropped());
+
+    // Query GET /hmr/status and verify postcard-encoded HmrStatusResponse.
+    let status_req = TestRequest::get().uri(HMR_STATUS_ROUTE).to_http_request();
+    let status_resp = control.handle_ntex_request(&status_req, Bytes::new()).await;
+    assert_eq!(status_resp.status(), ntex::http::StatusCode::OK);
+    assert_eq!(
+        status_resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some(POSTCARD_CONTENT_TYPE)
+    );
+    let status_body = extract_body_bytes(status_resp);
+    let status_decoded: HmrStatusResponse = decode_postcard(&status_body).unwrap();
+    assert_eq!(status_decoded.reloaded_count, 1);
+    assert_eq!(status_decoded.failed_count, 0);
+    assert_eq!(
+        status_decoded.watched_plugins,
+        vec![canonical.to_string_lossy().into_owned()]
+    );
+
+    fiber.dispose().await.unwrap();
+}
+
+#[cfg(feature = "ntex")]
+fn extract_body_bytes(resp: ntex::web::HttpResponse) -> ntex::util::Bytes {
+    match resp.body() {
+        ntex::http::body::ResponseBody::Body(ntex::http::body::Body::Bytes(bytes)) => bytes.clone(),
+        other => panic!("expected in-memory Bytes body, got: {other:?}"),
+    }
+}

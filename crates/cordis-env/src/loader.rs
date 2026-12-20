@@ -1,9 +1,9 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::parser::{expand_env, parse_dotenv};
+use crate::parser::{expand_env, parse_dotenv_with_diagnostics, EnvParseDiagnostic};
 
 /// Supported value types for schema-validated environment variables.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,12 +56,35 @@ pub struct EnvSchema {
     pub fields: BTreeMap<String, EnvFieldSchema>,
 }
 
+/// Provenance describing where an environment variable's winning value originated.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EnvValueSource {
+    /// Loaded from a `.env` file at a 1-based line number.
+    File { file: String, line: usize },
+    /// Provided by the process environment (`process_env`).
+    ProcessEnv,
+    /// Filled from a schema field default value.
+    SchemaDefault,
+}
+
+impl fmt::Display for EnvValueSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::File { file, line } => write!(f, "{file}:{line}"),
+            Self::ProcessEnv => f.write_str("process_env"),
+            Self::SchemaDefault => f.write_str("schema default"),
+        }
+    }
+}
+
 /// Single validation error for a specific environment key and config path.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnvValidationIssue {
     pub key: String,
     pub path: String,
     pub message: String,
+    #[serde(default)]
+    pub source: Option<EnvValueSource>,
 }
 
 /// Configuration for the Cordis environment loader.
@@ -82,6 +105,10 @@ pub struct EnvConfig {
     /// Optional schema for startup validation, defaults, allowed enum values, and type coercion.
     #[serde(default)]
     pub schema: Option<EnvSchema>,
+    /// Optional list of allowed key prefixes (e.g. `["PUBLIC_", "VITE_"]`) to expose.
+    /// Empty prefix strings are ignored so `""` cannot bypass filtering.
+    #[serde(default)]
+    pub env_prefix: Vec<String>,
 }
 
 /// Error returned while reading or validating `.env` files.
@@ -108,7 +135,16 @@ impl fmt::Display for EnvError {
             Self::Validation(issues) => {
                 write!(f, "environment validation failed:")?;
                 for issue in issues {
-                    write!(f, "\n  - {} ({}): {}", issue.key, issue.path, issue.message)?;
+                    match &issue.source {
+                        Some(source) => write!(
+                            f,
+                            "\n  - {} ({}) [{}]: {}",
+                            issue.key, issue.path, source, issue.message
+                        )?,
+                        None => {
+                            write!(f, "\n  - {} ({}): {}", issue.key, issue.path, issue.message)?
+                        }
+                    }
                 }
                 Ok(())
             }
@@ -257,6 +293,9 @@ pub struct LoadedEnv {
     /// Schema-validated and coerced values keyed by variable name.
     #[serde(default)]
     pub typed: BTreeMap<String, EnvCoercedValue>,
+    /// Structured parse diagnostics collected while reading `.env` files.
+    #[serde(default)]
+    pub diagnostics: Vec<EnvParseDiagnostic>,
 }
 
 impl AsRef<EnvMap> for LoadedEnv {
@@ -371,13 +410,61 @@ fn format_display_value(raw: &str, redact: bool) -> String {
     }
 }
 
-/// Validates and coerces environment variables against `schema`, applying defaults for missing keys.
+/// Compact O(1) first-byte dispatch table for fast `env_prefix` filtering.
+struct PrefixMatcher<'a> {
+    prefixes: Vec<&'a [u8]>,
+    offsets: [(usize, usize); 256],
+}
+
+impl<'a> PrefixMatcher<'a> {
+    fn new(raw_prefixes: &'a [String]) -> Self {
+        let mut prefixes: Vec<&'a [u8]> = raw_prefixes
+            .iter()
+            .map(String::as_bytes)
+            .filter(|p| !p.is_empty())
+            .collect();
+        prefixes.sort_unstable();
+        prefixes.dedup();
+
+        let mut offsets = [(0usize, 0usize); 256];
+        let mut idx = 0;
+        while idx < prefixes.len() {
+            let first = prefixes[idx][0] as usize;
+            let start = idx;
+            while idx < prefixes.len() && prefixes[idx][0] as usize == first {
+                idx += 1;
+            }
+            offsets[first] = (start, idx);
+        }
+
+        Self { prefixes, offsets }
+    }
+
+    #[inline]
+    fn matches(&self, key: &str) -> bool {
+        let bytes = key.as_bytes();
+        let Some(&first) = bytes.first() else {
+            return false;
+        };
+        let (start, end) = self.offsets[first as usize];
+        if start == end {
+            return false;
+        }
+        self.prefixes[start..end]
+            .iter()
+            .any(|prefix| bytes.starts_with(prefix))
+    }
+}
+
+/// Validates and coerces environment variables against `schema`, applying defaults for missing keys
+/// and attaching [`EnvValueSource`] provenance to any validation issues.
 ///
 /// Aggregates all validation errors into a single `Err(Vec<EnvValidationIssue>)` and redacts
 /// secret/sensitive values in all error messages.
-pub fn validate_env(
+pub fn validate_env_with_sources(
     env: &mut BTreeMap<String, String>,
     schema: &EnvSchema,
+    sources: &HashMap<String, EnvValueSource>,
 ) -> Result<BTreeMap<String, EnvCoercedValue>, Vec<EnvValidationIssue>> {
     let mut coerced = BTreeMap::new();
     let mut issues = Vec::new();
@@ -386,14 +473,17 @@ pub fn validate_env(
         let path = format!("env.{key}");
         let redact = field.secret || is_sensitive_key(key);
 
-        let raw_opt = match env.get(key) {
-            Some(v) => Some(v.clone()),
+        let (raw_opt, source) = match env.get(key) {
+            Some(v) => (Some(v.clone()), sources.get(key).cloned()),
             None => {
                 if let Some(default_val) = &field.default {
                     env.insert(key.clone(), default_val.clone());
-                    Some(default_val.clone())
+                    (
+                        Some(default_val.clone()),
+                        Some(EnvValueSource::SchemaDefault),
+                    )
                 } else {
-                    None
+                    (None, None)
                 }
             }
         };
@@ -411,6 +501,7 @@ pub fn validate_env(
                     key: key.clone(),
                     path,
                     message: "missing required environment variable".to_string(),
+                    source,
                 });
                 continue;
             }
@@ -421,6 +512,7 @@ pub fn validate_env(
                         key: key.clone(),
                         path,
                         message: "missing required environment variable".to_string(),
+                        source: None,
                     });
                 }
                 continue;
@@ -441,6 +533,7 @@ pub fn validate_env(
                 key: key.clone(),
                 path,
                 message,
+                source,
             });
             continue;
         }
@@ -473,6 +566,7 @@ pub fn validate_env(
                     key: key.clone(),
                     path,
                     message,
+                    source,
                 });
             }
         }
@@ -485,8 +579,20 @@ pub fn validate_env(
     }
 }
 
+/// Validates and coerces environment variables against `schema`, applying defaults for missing keys.
+///
+/// Aggregates all validation errors into a single `Err(Vec<EnvValidationIssue>)` and redacts
+/// secret/sensitive values in all error messages.
+pub fn validate_env(
+    env: &mut BTreeMap<String, String>,
+    schema: &EnvSchema,
+) -> Result<BTreeMap<String, EnvCoercedValue>, Vec<EnvValidationIssue>> {
+    let empty = HashMap::new();
+    validate_env_with_sources(env, schema, &empty)
+}
+
 /// Loads `.env` files in priority order using `reader`, merges them with `process_env`,
-/// and applies optional schema validation and type coercion from `config`.
+/// and applies optional prefix filtering, schema validation, and type coercion from `config`.
 ///
 /// Missing files (`EnvError::NotFound`) are skipped. Any other error aborts loading.
 pub fn load_env_with_config(
@@ -497,14 +603,29 @@ pub fn load_env_with_config(
     let files = resolve_env_files(config, process_env);
 
     let mut merged_entries: Vec<(String, String)> = Vec::new();
+    let mut entry_indices: HashMap<String, usize> = HashMap::new();
+    let mut sources: HashMap<String, EnvValueSource> = HashMap::new();
+    let mut diagnostics: Vec<EnvParseDiagnostic> = Vec::new();
+
     for file in &files {
         match reader.read_to_string(file) {
             Ok(content) => {
-                for (key, value) in parse_dotenv(&content) {
-                    if let Some(existing) = merged_entries.iter_mut().find(|(k, _)| k == &key) {
-                        existing.1 = value;
+                let parsed = parse_dotenv_with_diagnostics(&content, Some(file));
+                diagnostics.extend(parsed.diagnostics);
+                for entry in parsed.entries {
+                    sources.insert(
+                        entry.key.clone(),
+                        EnvValueSource::File {
+                            file: file.clone(),
+                            line: entry.line,
+                        },
+                    );
+                    if let Some(&idx) = entry_indices.get(&entry.key) {
+                        merged_entries[idx].1 = entry.value;
                     } else {
-                        merged_entries.push((key, value));
+                        let idx = merged_entries.len();
+                        entry_indices.insert(entry.key.clone(), idx);
+                        merged_entries.push((entry.key, entry.value));
                     }
                 }
             }
@@ -513,11 +634,22 @@ pub fn load_env_with_config(
         }
     }
 
-    let file_keys: Vec<String> = merged_entries.iter().map(|(k, _)| k.clone()).collect();
+    for key in process_env.keys() {
+        sources.insert(key.clone(), EnvValueSource::ProcessEnv);
+    }
+
+    let mut file_keys: Vec<String> = merged_entries.iter().map(|(k, _)| k.clone()).collect();
     let mut expanded = expand_env(&merged_entries, process_env);
 
+    if !config.env_prefix.is_empty() {
+        let matcher = PrefixMatcher::new(&config.env_prefix);
+        expanded.retain(|k, _| matcher.matches(k));
+        file_keys.retain(|k| matcher.matches(k));
+        sources.retain(|k, _| matcher.matches(k));
+    }
+
     let typed = if let Some(schema) = &config.schema {
-        validate_env(&mut expanded, schema).map_err(EnvError::Validation)?
+        validate_env_with_sources(&mut expanded, schema, &sources).map_err(EnvError::Validation)?
     } else {
         BTreeMap::new()
     };
@@ -526,6 +658,7 @@ pub fn load_env_with_config(
         env: EnvMap::new(expanded),
         file_keys,
         typed,
+        diagnostics,
     })
 }
 

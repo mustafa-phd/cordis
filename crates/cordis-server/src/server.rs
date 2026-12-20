@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
@@ -22,7 +22,8 @@ use tokio::sync::{mpsc, oneshot, Notify};
 use cordis_core::{Context, CoreError, Disposable, EffectOutput, EventOptions, Service};
 
 use crate::body::{
-    BoxByteStream, FinalizedBody, Headers, HttpResponseData, Request, Response, ResponseBody,
+    generate_request_id, BoxByteStream, FinalizedBody, Headers, HttpResponseData, Request,
+    Response, ResponseBody,
 };
 use crate::compression::{
     apply_compression_headers, compress_bytes, compress_stream, select_compression,
@@ -36,18 +37,43 @@ use crate::events::{
 use crate::listen::{bind_port_range, BindError};
 use crate::protocol::{
     ForceCloseConnections, RouteDescriptor, RouteKind, RouteOptions, RoutePatternDescriptor,
-    ServerConfig, ServerIntercept,
+    ServerConfig, ServerIntercept, WsAcceptOptions,
 };
 use crate::route::{is_encoded, CompiledRoute, RouteIndex, RouteMatch, RouteParams, RoutePath};
 use crate::wasm::{decode_response_envelope, encode_request_envelope, WasmPluginHandler};
-use crate::websocket::{accept_ntex_websocket, write_upgrade_rejection, ServerWebSocket};
+use crate::websocket::{accept_ntex_websocket, write_upgrade_rejection, ServerWebSocket, WsConfig};
 
 static NEXT_ROUTE_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Optional logger service registered under `"std:logger"` for observing server errors.
+/// Structured metadata emitted upon HTTP request completion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestLogEntry {
+    pub req_id: String,
+    pub method: String,
+    pub path: String,
+    pub status: u16,
+    pub latency: Duration,
+}
+
+/// Structured metadata emitted on 5xx and unexpected server errors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ErrorLogEntry {
+    pub req_id: String,
+    pub method: String,
+    pub path: String,
+    pub status: u16,
+    pub message: String,
+}
+
+type RequestLogFn = Arc<dyn Fn(&RequestLogEntry) + Send + Sync + 'static>;
+type ErrorLogFn = Arc<dyn Fn(&ErrorLogEntry) + Send + Sync + 'static>;
+
+/// Optional logger service registered under `"std:logger"` for observing server requests and errors.
 #[derive(Clone)]
 pub struct ServerLogger {
     on_error: Arc<dyn Fn(&str) + Send + Sync + 'static>,
+    on_request: Option<RequestLogFn>,
+    on_structured_error: Option<ErrorLogFn>,
 }
 
 impl ServerLogger {
@@ -58,12 +84,53 @@ impl ServerLogger {
     {
         Self {
             on_error: Arc::new(on_error),
+            on_request: None,
+            on_structured_error: None,
         }
     }
 
-    /// Emits an error log entry.
+    /// Attaches a structured request completion callback receiving `req_id`, `method`, `path`,
+    /// `status`, and elapsed `latency`.
+    pub fn with_request_logger<F>(mut self, on_request: F) -> Self
+    where
+        F: Fn(&RequestLogEntry) + Send + Sync + 'static,
+    {
+        self.on_request = Some(Arc::new(on_request));
+        self
+    }
+
+    /// Attaches a structured error callback receiving `req_id`, `method`, `path`, `status`,
+    /// and `message` on 5xx and unexpected errors.
+    pub fn with_error_logger<F>(mut self, on_structured_error: F) -> Self
+    where
+        F: Fn(&ErrorLogEntry) + Send + Sync + 'static,
+    {
+        self.on_structured_error = Some(Arc::new(on_structured_error));
+        self
+    }
+
+    /// Emits a plain error log entry.
     pub fn error(&self, message: &str) {
         (self.on_error)(message);
+    }
+
+    /// Emits a structured request completion log entry with elapsed latency.
+    pub fn log_request(&self, entry: &RequestLogEntry) {
+        if let Some(ref cb) = self.on_request {
+            cb(entry);
+        }
+    }
+
+    /// Emits a structured error log entry and forwards a formatted summary to `on_error`.
+    pub fn log_structured_error(&self, entry: &ErrorLogEntry) {
+        if let Some(ref cb) = self.on_structured_error {
+            cb(entry);
+        }
+        let formatted = format!(
+            "[req_id={}] {} {} ({}): {}",
+            entry.req_id, entry.method, entry.path, entry.status, entry.message
+        );
+        (self.on_error)(&formatted);
     }
 }
 
@@ -100,9 +167,28 @@ pub type WsAcceptFn = Arc<
     dyn Fn() -> BoxFuture<'static, Result<ServerWebSocket, ServerError>> + Send + Sync + 'static,
 >;
 
+/// Callback invoked by a WebSocket route handler to accept the upgrade handshake with [`WsAcceptOptions`].
+pub type WsAcceptWithOptionsFn = Arc<
+    dyn Fn(WsAcceptOptions) -> BoxFuture<'static, Result<ServerWebSocket, ServerError>>
+        + Send
+        + Sync
+        + 'static,
+>;
+
 /// WebSocket route handler callback.
 pub type WsHandler = Arc<
     dyn Fn(Request, WsAcceptFn) -> BoxFuture<'static, Result<Option<HttpResponseData>, ServerError>>
+        + Send
+        + Sync
+        + 'static,
+>;
+
+/// WebSocket route handler callback accepting [`WsAcceptOptions`].
+pub type WsOptionsHandler = Arc<
+    dyn Fn(
+            Request,
+            WsAcceptWithOptionsFn,
+        ) -> BoxFuture<'static, Result<Option<HttpResponseData>, ServerError>>
         + Send
         + Sync
         + 'static,
@@ -148,11 +234,16 @@ impl HttpRoute {
     }
 }
 
+enum WsRouteHandler {
+    Simple(WsHandler),
+    WithOptions(WsOptionsHandler),
+}
+
 /// Registered WebSocket route tracking its active connected clients and fiber-scoped disposable.
 pub struct WsRoute {
     descriptor: Arc<RouteDescriptor>,
     compiled: CompiledRoute,
-    handler: Option<WsHandler>,
+    handler: Option<WsRouteHandler>,
     clients: Mutex<Vec<ServerWebSocket>>,
     disposable: Mutex<Option<Disposable>>,
 }
@@ -192,7 +283,7 @@ impl WsRoute {
             std::mem::take(&mut *guard)
         };
         for ws in clients {
-            ws.close(None, None);
+            ws.close(Some(1001), Some("Going Away".to_owned()));
         }
     }
 
@@ -239,10 +330,46 @@ pub fn resolve_worker_count(workers: Option<usize>) -> usize {
 }
 
 impl ServerState {
-    fn log_error(&self, message: &str) {
+    fn log_request(&self, entry: &RequestLogEntry) {
         if let Some(logger) = self.ctx.get_named::<ServerLogger>("std:logger") {
-            logger.error(message);
+            logger.log_request(entry);
         }
+    }
+
+    fn log_structured_error(&self, entry: &ErrorLogEntry) {
+        if let Some(logger) = self.ctx.get_named::<ServerLogger>("std:logger") {
+            logger.log_structured_error(entry);
+        }
+    }
+
+    fn ws_config(&self) -> WsConfig {
+        WsConfig {
+            max_payload: self.config.max_payload,
+            heartbeat_interval_ms: self.config.heartbeat_interval_ms,
+            heartbeat_timeout_ms: self.config.heartbeat_timeout_ms,
+        }
+    }
+
+    fn resolve_request_id(&self, headers: &Headers) -> (String, Option<String>) {
+        let header_name = self
+            .config
+            .request_id_header
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+        let id = header_name
+            .as_deref()
+            .and_then(|name| headers.get(name))
+            .map(|v| {
+                v.chars()
+                    .filter(|&c| c != '\r' && c != '\n')
+                    .collect::<String>()
+            })
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(generate_request_id);
+        (id, header_name)
     }
 
     fn http_snapshot(&self) -> Arc<RouteIndex<Arc<HttpRoute>>> {
@@ -294,7 +421,7 @@ impl ServerState {
         )
     }
 
-    fn handle_error(&self, error: &ServerError, res: &Response) {
+    fn handle_error(&self, req: &Request, error: &ServerError, res: &Response) {
         match error {
             ServerError::Validation(err) => {
                 if !res.claimed() {
@@ -304,7 +431,13 @@ impl ServerState {
             }
             ServerError::Http(err) => {
                 if err.status >= 500 {
-                    self.log_error(&err.to_string());
+                    self.log_structured_error(&ErrorLogEntry {
+                        req_id: req.id().to_owned(),
+                        method: req.method().to_owned(),
+                        path: req.path().to_owned(),
+                        status: err.status,
+                        message: err.to_string(),
+                    });
                 }
                 if !res.claimed() {
                     res.set_status(err.status);
@@ -315,7 +448,13 @@ impl ServerState {
                 }
             }
             other => {
-                self.log_error(&other.to_string());
+                self.log_structured_error(&ErrorLogEntry {
+                    req_id: req.id().to_owned(),
+                    method: req.method().to_owned(),
+                    path: req.path().to_owned(),
+                    status: 500,
+                    message: other.to_string(),
+                });
                 if !res.claimed() {
                     res.set_status(500);
                     let _ = res.json(&serde_json::json!({
@@ -854,6 +993,33 @@ impl Server {
         handler: Option<WsHandler>,
         options: RouteOptions,
     ) -> Result<Arc<WsRoute>, ServerError> {
+        self.register_ws_inner(ctx, path, handler.map(WsRouteHandler::Simple), options)
+    }
+
+    /// Registers a WebSocket route scoped to `ctx` whose handler can pass [`WsAcceptOptions`]
+    /// (`protocol` negotiation and sanitized custom response headers) when accepting upgrades.
+    pub fn ws_with_options(
+        &self,
+        ctx: &Context,
+        path: impl Into<RoutePath>,
+        handler: WsOptionsHandler,
+        options: RouteOptions,
+    ) -> Result<Arc<WsRoute>, ServerError> {
+        self.register_ws_inner(
+            ctx,
+            path,
+            Some(WsRouteHandler::WithOptions(handler)),
+            options,
+        )
+    }
+
+    fn register_ws_inner(
+        &self,
+        ctx: &Context,
+        path: impl Into<RoutePath>,
+        handler: Option<WsRouteHandler>,
+        options: RouteOptions,
+    ) -> Result<Arc<WsRoute>, ServerError> {
         let path = path.into();
         let intercept = self.resolve_intercept(ctx);
         let prefix = intercept.path.as_deref().unwrap_or("");
@@ -1187,6 +1353,7 @@ async fn dispatch_http_request(state: &Arc<ServerState>, req: &Request, res: &Re
     if let Err(err) = request_result {
         let err_state = Arc::clone(state);
         let err_clone = err.clone();
+        let req_clone = req.clone();
         let res_clone = res.clone();
         let err_payload = Arc::new(ServerErrorPayload {
             error: err,
@@ -1198,7 +1365,7 @@ async fn dispatch_http_request(state: &Arc<ServerState>, req: &Request, res: &Re
             .events()
             .cascade_async::<ServerErrorEvent, _>(err_payload, move || {
                 Box::pin(async move {
-                    err_state.handle_error(&err_clone, &res_clone);
+                    err_state.handle_error(&req_clone, &err_clone, &res_clone);
                     Ok(Ok(()))
                 })
             })
@@ -1206,8 +1373,8 @@ async fn dispatch_http_request(state: &Arc<ServerState>, req: &Request, res: &Re
 
         match cascade_res {
             Ok(Ok(())) => {}
-            Ok(Err(handler_err)) => state.handle_error(&handler_err, res),
-            Err(core_err) => state.handle_error(&ServerError::from(core_err), res),
+            Ok(Err(handler_err)) => state.handle_error(req, &handler_err, res),
+            Err(core_err) => state.handle_error(req, &ServerError::from(core_err), res),
         }
     }
 }
@@ -1218,6 +1385,7 @@ async fn handle_ntex_request(
     payload: Payload,
 ) -> HttpResponse {
     let _guard = ActiveRequestGuard::new(Arc::clone(&state));
+    let started = Instant::now();
 
     if ntex_req.head().upgrade() {
         handle_upgrade(state, ntex_req).await;
@@ -1225,10 +1393,15 @@ async fn handle_ntex_request(
     }
 
     let url = ntex_req.uri().path_and_query().as_str().to_owned();
+    let path = url
+        .split_once('?')
+        .map_or(url.as_str(), |(p, _)| p)
+        .to_owned();
     let method = ntex_req.method().as_str().to_owned();
     let is_head = method == "HEAD";
     let headers = ntex_headers_to_headers(&ntex_req);
     let accept_encoding = headers.get("accept-encoding");
+    let (req_id, req_id_header) = state.resolve_request_id(&headers);
     let body_limit = state.config.body_limit;
     let res = Response::new();
 
@@ -1236,16 +1409,33 @@ async fn handle_ntex_request(
         res.set_status(503);
         res.set_status_text("Service Unavailable");
         res.set_header("connection", "close");
-        return build_ntex_response(&state, &res, true, is_head, accept_encoding.as_deref()).await;
+        let resp = build_ntex_response(
+            &state,
+            &res,
+            true,
+            is_head,
+            accept_encoding.as_deref(),
+            req_id_header.as_deref().map(|h| (h, req_id.as_str())),
+        )
+        .await;
+        state.log_request(&RequestLogEntry {
+            req_id,
+            method,
+            path,
+            status: resp.status().as_u16(),
+            latency: started.elapsed(),
+        });
+        return resp;
     }
 
     if is_bodyless_request(&payload, &headers) {
-        let req = Request::new(method, url, headers, None, body_limit);
+        let req =
+            Request::new(method.clone(), url, headers, None, body_limit).with_id(req_id.clone());
         dispatch_http_request(&state, &req, &res).await;
     } else {
         let (demand_tx, demand_rx) = oneshot::channel::<mpsc::Sender<Result<Bytes, ServerError>>>();
         let req = Request::from_lazy_stream(
-            method,
+            method.clone(),
             url,
             headers,
             move || {
@@ -1254,7 +1444,8 @@ async fn handle_ntex_request(
                 Box::pin(futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx)))
             },
             body_limit,
-        );
+        )
+        .with_id(req_id.clone());
         drive_with_lazy_payload(
             payload,
             demand_rx,
@@ -1263,7 +1454,23 @@ async fn handle_ntex_request(
         .await;
     }
 
-    build_ntex_response(&state, &res, false, is_head, accept_encoding.as_deref()).await
+    let resp = build_ntex_response(
+        &state,
+        &res,
+        false,
+        is_head,
+        accept_encoding.as_deref(),
+        req_id_header.as_deref().map(|h| (h, req_id.as_str())),
+    )
+    .await;
+    state.log_request(&RequestLogEntry {
+        req_id,
+        method,
+        path,
+        status: resp.status().as_u16(),
+        latency: started.elapsed(),
+    });
+    resp
 }
 
 fn box_stream_to_ntex(
@@ -1281,8 +1488,14 @@ async fn build_ntex_response(
     force_close: bool,
     is_head: bool,
     accept_encoding: Option<&str>,
+    request_id_header: Option<(&str, &str)>,
 ) -> HttpResponse {
     let (status, _status_text, mut headers, raw_body, compression_override) = res.take_raw_parts();
+    if let Some((header_name, req_id)) = request_id_header {
+        if !headers.has(header_name) {
+            headers.set(header_name, req_id);
+        }
+    }
     let status_code = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
 
     // RFC-compliant HEAD handling: inspect before reading/draining any body stream.
@@ -1443,7 +1656,10 @@ fn apply_headers_to_builder(
 }
 
 enum UpgradeAction {
-    Accept(oneshot::Sender<Result<ServerWebSocket, ServerError>>),
+    Accept(
+        WsAcceptOptions,
+        oneshot::Sender<Result<ServerWebSocket, ServerError>>,
+    ),
     Respond(HttpResponseData, oneshot::Sender<()>),
 }
 
@@ -1451,8 +1667,10 @@ async fn handle_upgrade(state: Arc<ServerState>, ntex_req: HttpRequest) {
     let url = ntex_req.uri().path_and_query().as_str().to_owned();
     let method = ntex_req.method().as_str().to_owned();
     let headers = ntex_headers_to_headers(&ntex_req);
+    let (req_id, _) = state.resolve_request_id(&headers);
     let body_limit = state.config.body_limit;
-    let req = Request::new(method, url, headers, None, body_limit);
+    let req = Request::new(method, url, headers, None, body_limit).with_id(req_id);
+    let ws_config = state.ws_config();
 
     if state.closing.load(Ordering::SeqCst) && state.config.return_503_on_closing {
         if let Some((io, _codec)) = ntex_req.head().take_io() {
@@ -1477,10 +1695,11 @@ async fn handle_upgrade(state: Arc<ServerState>, ntex_req: HttpRequest) {
         let mut consumed = false;
         while let Some(action) = action_rx.recv().await {
             match action {
-                UpgradeAction::Accept(reply) => {
+                UpgradeAction::Accept(options, reply) => {
                     if !consumed {
                         consumed = true;
-                        let res = accept_ntex_websocket(ntex_req_clone.clone()).await;
+                        let res =
+                            accept_ntex_websocket(ntex_req_clone.clone(), options, ws_config).await;
                         let _ = reply.send(res);
                     } else {
                         let _ = reply.send(Err(ServerError::internal("upgrade already consumed")));
@@ -1529,13 +1748,13 @@ async fn handle_upgrade(state: Arc<ServerState>, ntex_req: HttpRequest) {
                     let route_for_accept = Arc::clone(&route);
                     let conn_for_accept = Arc::clone(&inner_conn);
                     let tx_for_accept = inner_action_tx.clone();
-                    let accept: WsAcceptFn = Arc::new(move || {
+                    let accept_with_options: WsAcceptWithOptionsFn = Arc::new(move |options| {
                         let route_ref = Arc::clone(&route_for_accept);
                         let conn_ref = Arc::clone(&conn_for_accept);
                         let tx = tx_for_accept.clone();
                         Box::pin(async move {
                             let (reply_tx, reply_rx) = oneshot::channel();
-                            tx.send(UpgradeAction::Accept(reply_tx))
+                            tx.send(UpgradeAction::Accept(options, reply_tx))
                                 .map_err(|_| ServerError::internal("upgrade channel closed"))?;
                             let ws = reply_rx
                                 .await
@@ -1552,13 +1771,23 @@ async fn handle_upgrade(state: Arc<ServerState>, ntex_req: HttpRequest) {
                     });
 
                     let Some(ref handler) = route.handler else {
-                        if let Err(err) = accept().await {
+                        if let Err(err) = accept_with_options(WsAcceptOptions::default()).await {
                             return Ok(Err(err));
                         }
                         return Ok(Ok(None));
                     };
 
-                    match handler(matched, accept).await {
+                    let handler_result = match handler {
+                        WsRouteHandler::Simple(h) => {
+                            let accept_simple = Arc::clone(&accept_with_options);
+                            let accept: WsAcceptFn =
+                                Arc::new(move || accept_simple(WsAcceptOptions::default()));
+                            h(matched, accept).await
+                        }
+                        WsRouteHandler::WithOptions(h) => h(matched, accept_with_options).await,
+                    };
+
+                    match handler_result {
                         Ok(Some(resp)) => {
                             *inner_fallback.lock().unwrap() = Some(resp.clone());
                             return Ok(Ok(Some(resp)));
@@ -1605,7 +1834,7 @@ async fn handle_upgrade(state: Arc<ServerState>, ntex_req: HttpRequest) {
         }
         Err(ServerError::Validation(err)) => {
             if let Some(ws) = accepted_ws {
-                ws.close(None, None);
+                ws.close(Some(1008), Some("Policy Violation".to_owned()));
             } else {
                 let resp =
                     HttpResponseData::json(422, &serde_json::json!({ "issues": err.issues }))
@@ -1620,9 +1849,15 @@ async fn handle_upgrade(state: Arc<ServerState>, ntex_req: HttpRequest) {
             }
         }
         Err(err) => {
-            state.log_error(&err.to_string());
+            state.log_structured_error(&ErrorLogEntry {
+                req_id: req.id().to_owned(),
+                method: req.method().to_owned(),
+                path: req.path().to_owned(),
+                status: 500,
+                message: err.to_string(),
+            });
             if let Some(ws) = accepted_ws {
-                ws.close(None, None);
+                ws.close(Some(1011), Some("Internal Error".to_owned()));
             } else {
                 let resp = HttpResponseData::empty(500);
                 let (done_tx, done_rx) = oneshot::channel();

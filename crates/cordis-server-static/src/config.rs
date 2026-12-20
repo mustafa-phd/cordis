@@ -73,6 +73,9 @@ pub struct StaticConfig {
     /// Fallback file relative to `root` served with status `200 OK` when a `GET` or `HEAD` request misses a file.
     #[serde(default)]
     pub spa_fallback: Option<String>,
+    /// Serve precompressed `.br` and `.gz` sibling files when accepted by the client.
+    #[serde(default = "default_true")]
+    pub pre_compressed: bool,
 }
 
 fn default_index() -> Vec<String> {
@@ -102,6 +105,7 @@ impl StaticConfig {
             immutable: false,
             accept_ranges: true,
             spa_fallback: None,
+            pre_compressed: true,
         }
     }
 

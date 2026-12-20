@@ -56,7 +56,7 @@ impl HttpTransport for WasmStubTransport {
         _init: WebSocketInit,
         _proxy_scope: Option<HttpProxyScope>,
     ) -> Result<ClientWebSocket, HttpError> {
-        Err(HttpError::invalid_url(
+        Err(HttpError::config_error(
             "native ntex WebSocket transport is unavailable on wasm32",
         ))
     }
@@ -83,13 +83,15 @@ mod native {
     use ntex::http::Method;
     use ntex::ws::{CloseCode, CloseReason, Frame, Message, WsClient, WsClientConfig, WsSink};
     use ntex::SharedCfg;
-    use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpStream;
     use tokio::sync::{mpsc, oneshot};
     use url::Url;
 
     use crate::body::HttpResponse;
-    use crate::config::{sanitize_parsed_url, HttpHeaders, HttpProxyScope, ProxyDescriptor};
+    use crate::config::{
+        sanitize_parsed_url, sanitize_url, HttpHeaders, HttpProxyScope, ProxyDescriptor,
+    };
     use crate::error::HttpError;
     use crate::events::{
         AbortSignal, ClientWebSocket, FetchInit, WebSocketInit, WsHandleBackend, WsMessage,
@@ -97,7 +99,9 @@ mod native {
     use crate::proxy_pool::{LruProxyPool, PROXY_DISPATCHER_CACHE_LIMIT};
     use crate::socks::ProxyConnector;
     use crate::wire::{
-        is_valid_http_field_value, is_valid_http_host, is_valid_http_token, is_valid_request_target,
+        is_valid_http_field_value, is_valid_http_host, is_valid_http_token,
+        is_valid_request_target, read_line_bounded, MAX_HTTP1_HEADERS, MAX_HTTP1_HEADER_BYTES,
+        MAX_HTTP1_LINE_BYTES,
     };
 
     use super::HttpTransport;
@@ -377,10 +381,12 @@ mod native {
         match proxy {
             ProxyDescriptor::Http { url } => {
                 let connector = ProxyConnector::http_connect(url).map_err(|e| {
-                    HttpError::invalid_url(format!("invalid HTTP proxy descriptor: {e}"))
+                    HttpError::config_error(format!("invalid HTTP proxy descriptor: {e}"))
+                        .with_cause(e)
                 })?;
-                let http_forward = HttpForwardProxyConn::new(url)
-                    .map_err(|e| HttpError::invalid_url(format!("invalid HTTP proxy URL: {e}")))?;
+                let http_forward = HttpForwardProxyConn::new(url).map_err(|e| {
+                    HttpError::config_error(format!("invalid HTTP proxy URL: {e}")).with_cause(e)
+                })?;
                 let cfg = SharedCfg::new("CORDIS-HTTP-PROXY")
                     .add(ClientConfig::new())
                     .build();
@@ -403,7 +409,7 @@ mod native {
                     http_forward: None,
                 })
             }
-            ProxyDescriptor::Custom { kind, .. } => Err(HttpError::invalid_url(format!(
+            ProxyDescriptor::Custom { kind, .. } => Err(HttpError::config_error(format!(
                 "Unsupported proxy type: {kind}"
             ))),
         }
@@ -444,31 +450,30 @@ mod native {
                 crate::config::RedirectMode::Manual => return Ok(response),
                 crate::config::RedirectMode::Error => {
                     response.cancel();
-                    return Err(HttpError::network(
+                    return Err(HttpError::redirect_error(
                         &init.method,
                         url.as_str(),
-                        Some(Arc::new(io::Error::other(format!(
-                            "unexpected redirect ({}) to {loc}",
-                            response.status
-                        )))),
+                        format!(
+                            "unexpected redirect ({}) to {}",
+                            response.status,
+                            sanitize_url(&loc)
+                        ),
                     ));
                 }
                 crate::config::RedirectMode::Follow => {
                     response.cancel();
                     if hops >= MAX_REDIRECTS {
-                        return Err(HttpError::network(
+                        return Err(HttpError::redirect_error(
                             &init.method,
                             url.as_str(),
-                            Some(Arc::new(io::Error::other("too many redirects"))),
+                            "too many redirects",
                         ));
                     }
                     let next_url = url.join(&loc).map_err(|e| {
-                        HttpError::network(
+                        HttpError::redirect_error(
                             &init.method,
                             url.as_str(),
-                            Some(Arc::new(io::Error::other(format!(
-                                "invalid redirect location {loc}: {e}"
-                            )))),
+                            format!("invalid redirect location {}: {e}", sanitize_url(&loc)),
                         )
                     })?;
                     let cross_origin = next_url.origin() != url.origin();
@@ -540,7 +545,7 @@ mod native {
         };
 
         let method = Method::from_str(&init.method).map_err(|e| {
-            HttpError::invalid_url(format!("invalid HTTP method {}: {e}", init.method))
+            HttpError::config_error(format!("invalid HTTP method {}: {e}", init.method))
         })?;
 
         let mut req = client.request(method, url.as_str());
@@ -551,7 +556,7 @@ mod native {
         }
 
         let method_for_body = init.method.clone();
-        let url_for_body = url.to_string();
+        let url_for_body = sanitize_parsed_url(&url);
         let signal_for_body = init.signal.clone();
         let send_fut = async move {
             if init.body.is_stream() {
@@ -668,12 +673,6 @@ mod native {
         )
     }
 
-    /// Maximum length in bytes of a single HTTP/1.1 status, header, chunk-size, or trailer line.
-    const MAX_HTTP1_LINE_BYTES: usize = 8 * 1024;
-    /// Maximum number of HTTP/1.1 response header (or trailer) lines accepted from a forward proxy.
-    const MAX_HTTP1_HEADERS: usize = 128;
-    /// Maximum total bytes across the HTTP/1.1 response header (or trailer) block.
-    const MAX_HTTP1_HEADER_BYTES: usize = 64 * 1024;
     /// Maximum number of hex digits allowed in an HTTP/1.1 chunk-size line.
     const MAX_HTTP1_CHUNK_HEX_DIGITS: usize = 16;
     /// Maximum HTTP/1.1 forward proxy response body size (16 MiB).
@@ -697,46 +696,6 @@ mod native {
         keep_alive: bool,
     }
 
-    async fn read_line_bounded<R: AsyncBufRead + Unpin>(
-        reader: &mut R,
-        max_bytes: usize,
-    ) -> io::Result<Option<String>> {
-        let mut bytes = Vec::new();
-        loop {
-            let available = reader.fill_buf().await?;
-            if available.is_empty() {
-                if bytes.is_empty() {
-                    return Ok(None);
-                }
-                break;
-            }
-            if let Some(pos) = available.iter().position(|&b| b == b'\n') {
-                let take_len = pos + 1;
-                if bytes.len().saturating_add(take_len) > max_bytes {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "HTTP/1.1 response line exceeds maximum length",
-                    ));
-                }
-                bytes.extend_from_slice(&available[..take_len]);
-                reader.consume(take_len);
-                break;
-            }
-            let avail_len = available.len();
-            if bytes.len().saturating_add(avail_len) > max_bytes {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "HTTP/1.1 response line exceeds maximum length",
-                ));
-            }
-            bytes.extend_from_slice(available);
-            reader.consume(avail_len);
-        }
-        String::from_utf8(bytes).map(Some).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-8 in HTTP/1.1 line")
-        })
-    }
-
     async fn race_abort<T, F>(signal: Option<&AbortSignal>, fut: F) -> Result<T, HttpError>
     where
         F: Future<Output = Result<T, HttpError>>,
@@ -757,7 +716,7 @@ mod native {
         init: &FetchInit,
     ) -> Result<HttpResponse, HttpError> {
         if !is_valid_http_token(&init.method) || Method::from_str(&init.method).is_err() {
-            return Err(HttpError::invalid_url("invalid HTTP method"));
+            return Err(HttpError::config_error("invalid HTTP method"));
         }
 
         let host_header = match (url.host_str(), url.port()) {
@@ -766,17 +725,17 @@ mod native {
             (None, _) => String::new(),
         };
         if !is_valid_http_host(&host_header) || HeaderValue::from_str(&host_header).is_err() {
-            return Err(HttpError::invalid_url("invalid HTTP Host header"));
+            return Err(HttpError::config_error("invalid HTTP Host header"));
         }
 
         let request_target = sanitize_parsed_url(url);
         if !is_valid_request_target(&request_target) {
-            return Err(HttpError::invalid_url("invalid HTTP request-target"));
+            return Err(HttpError::config_error("invalid HTTP request-target"));
         }
 
         if let Some(ref auth) = fwd.proxy_auth {
             if !is_valid_http_field_value(auth) || HeaderValue::from_str(auth).is_err() {
-                return Err(HttpError::invalid_url(
+                return Err(HttpError::config_error(
                     "invalid Proxy-Authorization header value",
                 ));
             }
@@ -784,13 +743,13 @@ mod native {
 
         for (k, v) in init.headers.iter() {
             if !is_valid_http_token(k) || HeaderName::from_str(k).is_err() {
-                return Err(HttpError::invalid_url("invalid HTTP header name"));
+                return Err(HttpError::config_error("invalid HTTP header name"));
             }
             if !is_valid_http_field_value(v) || HeaderValue::from_str(v).is_err() {
-                return Err(HttpError::invalid_url("invalid HTTP header value"));
+                return Err(HttpError::config_error("invalid HTTP header value"));
             }
             if k.eq_ignore_ascii_case("host") && !is_valid_http_host(v) {
-                return Err(HttpError::invalid_url("invalid HTTP Host header"));
+                return Err(HttpError::config_error("invalid HTTP Host header"));
             }
         }
 
@@ -953,7 +912,7 @@ mod native {
                 fwd.put_idle(head.reader.into_inner());
             }
             return Ok(HttpResponse::empty(head.status, head.status_text)
-                .with_url(url.as_str())
+                .with_url(request_target)
                 .with_headers(head.headers));
         }
 
@@ -961,7 +920,7 @@ mod native {
         let fwd_pool = Rc::clone(fwd);
         let signal_for_body = init.signal.clone();
         let method_for_body = init.method.clone();
-        let url_for_body = url.to_string();
+        let url_for_body = request_target;
         let response_url = url_for_body.clone();
 
         ntex::rt::spawn(async move {
@@ -1414,11 +1373,11 @@ mod native {
     impl WsHandleBackend for NtexWsBackend {
         fn send(&self, msg: WsMessage) -> Result<(), HttpError> {
             if self.closed.load(Ordering::SeqCst) {
-                return Err(HttpError::invalid_url("WebSocket is closed"));
+                return Err(HttpError::config_error("WebSocket is closed"));
             }
             self.cmd_tx
                 .send(WsOutCmd::Send(msg))
-                .map_err(|_| HttpError::invalid_url("WebSocket is closed"))
+                .map_err(|_| HttpError::config_error("WebSocket is closed"))
         }
 
         fn close(&self, code: u16, reason: &str) {
@@ -1512,7 +1471,7 @@ mod native {
                     backend,
                     cmd_rx,
                 })
-                .map_err(|_| HttpError::invalid_url("HTTP transport is closed"))?;
+                .map_err(|_| HttpError::config_error("HTTP transport is closed"))?;
             Ok(ClientWebSocket::from_backend(handle))
         }
     }
@@ -1534,7 +1493,7 @@ mod native {
                         backend.closed.store(true, Ordering::SeqCst);
                         let _ = backend
                             .in_tx
-                            .send(Err(HttpError::invalid_url(err.to_string())));
+                            .send(Err(HttpError::config_error(err.to_string())));
                         return;
                     }
                 }
@@ -1547,7 +1506,7 @@ mod native {
                     backend.closed.store(true, Ordering::SeqCst);
                     let _ = backend
                         .in_tx
-                        .send(Err(HttpError::invalid_url(err.to_string())));
+                        .send(Err(HttpError::config_error(err.to_string())));
                     return;
                 }
             }

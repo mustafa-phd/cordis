@@ -6,13 +6,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cordis_fs::{
-    AccessMode, BoxFuture, CopyOptions, Fs, FsErrorCode, StatOptions, WatchFilter, WatchOptions,
-    WriteOptions,
+    AccessMode, BoxFuture, CopyOptions, Fs, FsErrorCode, StatOptions, WatchEvent, WatchEventKind,
+    WatchFilter, WatchOptions, Watcher, WriteOptions,
 };
 use cordis_fs_conformance::{
     define_conformance_tests, ConformanceCapabilities, ConformanceConditional, ConformanceFixture,
     ConformanceHarness,
 };
+use cordis_fs_local::watcher::start_watch;
 use cordis_fs_local::LocalFs;
 use url::Url;
 
@@ -389,6 +390,7 @@ async fn local_watch_trailing_negated_rule_and_custom_predicate_exclusions() {
                     "**".to_owned(),
                     "!node_modules".to_owned(),
                 ])),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -415,6 +417,7 @@ async fn local_watch_trailing_negated_rule_and_custom_predicate_exclusions() {
                 filter: Some(WatchFilter::Predicate(Arc::new(|rel, is_dir| {
                     !(is_dir && rel == "ignored")
                 }))),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -483,4 +486,272 @@ async fn local_watch_trailing_negated_rule_and_custom_predicate_exclusions() {
 
     watcher_pat.dispose();
     watcher_pred.dispose();
+}
+
+#[tokio::test]
+async fn local_watch_debounce_coalesces_rapid_burst_writes() {
+    let dir = TempDir::new("watch-debounce");
+    let file_path = dir.path().join("burst.txt");
+    std::fs::write(&file_path, "v0").unwrap();
+
+    let fs = Fs::new();
+    fs.mount("file:", Arc::new(LocalFs::new()))
+        .unwrap()
+        .detach();
+
+    let events = Arc::new(Mutex::new(Vec::<WatchEvent>::new()));
+    let changes = Arc::new(Mutex::new(Vec::<Url>::new()));
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let tx_cell = Arc::new(Mutex::new(Some(tx)));
+
+    let watcher = fs
+        .watch(
+            dir.url("burst.txt"),
+            WatchOptions {
+                filter: None,
+                debounce_ms: Some(150),
+            },
+        )
+        .unwrap();
+
+    let ev_cb = Arc::clone(&events);
+    let _unsub_ev = watcher.on_event(move |ev| {
+        ev_cb.lock().unwrap().push(ev);
+        if let Some(tx) = tx_cell.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+    });
+    let ch_cb = Arc::clone(&changes);
+    let _unsub_ch = watcher.on_change(move |url| {
+        ch_cb.lock().unwrap().push(url);
+    });
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Perform 5 rapid burst writes well within the 150ms debounce window
+    for i in 1..=5 {
+        std::fs::write(&file_path, format!("v{i}")).unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    tokio::time::timeout(Duration::from_secs(3), rx)
+        .await
+        .expect("timed out waiting for coalesced debounce event")
+        .expect("debounce channel");
+
+    // Wait an additional window to confirm no duplicate trailing events arrive
+    tokio::time::sleep(Duration::from_millis(220)).await;
+
+    let captured_events = events.lock().unwrap().clone();
+    let captured_changes = changes.lock().unwrap().clone();
+    assert_eq!(
+        captured_events.len(),
+        1,
+        "expected 1 coalesced event, got {captured_events:?}"
+    );
+    assert!(captured_events[0].url.as_str().ends_with("/burst.txt"));
+    assert_eq!(
+        captured_changes.len(),
+        1,
+        "expected 1 coalesced change callback, got {captured_changes:?}"
+    );
+
+    watcher.dispose();
+}
+
+#[tokio::test]
+async fn local_watch_reports_file_removal_to_on_event_and_on_change() {
+    let dir = TempDir::new("watch-remove");
+    let file_path = dir.path().join("delete_me.txt");
+    std::fs::write(&file_path, "bye").unwrap();
+
+    let fs = Fs::new();
+    fs.mount("file:", Arc::new(LocalFs::new()))
+        .unwrap()
+        .detach();
+
+    let events = Arc::new(Mutex::new(Vec::<WatchEvent>::new()));
+    let changes = Arc::new(Mutex::new(Vec::<Url>::new()));
+    let (tx, rx) = tokio::sync::oneshot::channel::<WatchEvent>();
+    let tx_cell = Arc::new(Mutex::new(Some(tx)));
+
+    let watcher = fs.watch(dir.url(""), WatchOptions::default()).unwrap();
+
+    let ev_cb = Arc::clone(&events);
+    let _unsub_ev = watcher.on_event(move |ev| {
+        ev_cb.lock().unwrap().push(ev.clone());
+        if ev.kind == WatchEventKind::Remove && ev.url.as_str().ends_with("/delete_me.txt") {
+            if let Some(tx) = tx_cell.lock().unwrap().take() {
+                let _ = tx.send(ev);
+            }
+        }
+    });
+    let ch_cb = Arc::clone(&changes);
+    let _unsub_ch = watcher.on_change(move |url| {
+        ch_cb.lock().unwrap().push(url);
+    });
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    std::fs::remove_file(&file_path).unwrap();
+
+    let remove_ev = tokio::time::timeout(Duration::from_secs(3), rx)
+        .await
+        .expect("timed out waiting for Remove event")
+        .expect("remove event channel");
+    assert_eq!(remove_ev.kind, WatchEventKind::Remove);
+    assert!(remove_ev.url.as_str().ends_with("/delete_me.txt"));
+
+    let captured_changes = changes.lock().unwrap().clone();
+    assert!(
+        captured_changes
+            .iter()
+            .any(|u| u.as_str().ends_with("/delete_me.txt")),
+        "expected legacy on_change to receive removed file URL, got {captured_changes:?}"
+    );
+
+    watcher.dispose();
+}
+
+#[tokio::test]
+async fn local_watch_prunes_excluded_dirs_and_dynamically_watches_new_subdirs() {
+    let dir = TempDir::new("watch-prune");
+    std::fs::create_dir_all(dir.path().join("node_modules/pkg/deep")).unwrap();
+    std::fs::create_dir_all(dir.path().join(".git/objects")).unwrap();
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+
+    let canonical_root = std::fs::canonicalize(dir.path()).unwrap();
+    let root_url = Url::from_directory_path(&canonical_root).unwrap();
+    let watcher = Arc::new(Watcher::new(
+        root_url,
+        WatchOptions {
+            filter: Some(WatchFilter::Patterns(vec![
+                "**".to_owned(),
+                "!node_modules".to_owned(),
+                "!.git".to_owned(),
+            ])),
+            debounce_ms: None,
+        },
+    ));
+
+    let mut session = start_watch(Arc::clone(&watcher), canonical_root.clone()).unwrap();
+
+    // Verify excluded directories are NOT registered with notify
+    let initial_dirs = session.watched_dirs();
+    assert!(
+        initial_dirs.contains(&canonical_root),
+        "expected root dir to be watched: {initial_dirs:?}"
+    );
+    assert!(
+        initial_dirs.contains(&canonical_root.join("src")),
+        "expected src dir to be watched: {initial_dirs:?}"
+    );
+    assert!(
+        !initial_dirs
+            .iter()
+            .any(|p| p.components().any(|c| c.as_os_str() == "node_modules")),
+        "node_modules must not be registered with notify: {initial_dirs:?}"
+    );
+    assert!(
+        !initial_dirs
+            .iter()
+            .any(|p| p.components().any(|c| c.as_os_str() == ".git")),
+        ".git must not be registered with notify: {initial_dirs:?}"
+    );
+
+    // Dynamically create a new non-excluded subdirectory and write a file inside it
+    let (tx, rx) = tokio::sync::oneshot::channel::<WatchEvent>();
+    let tx_cell = Arc::new(Mutex::new(Some(tx)));
+    let _unsub = watcher.on_event(move |ev| {
+        if ev.url.as_str().ends_with("/src/dynamic/hello.ts") {
+            if let Some(tx) = tx_cell.lock().unwrap().take() {
+                let _ = tx.send(ev);
+            }
+        }
+    });
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let dynamic_dir = canonical_root.join("src/dynamic");
+    std::fs::create_dir_all(&dynamic_dir).unwrap();
+    // Allow dynamic subdirectory watch registration to settle before writing inside
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    std::fs::write(dynamic_dir.join("hello.ts"), "export const x = 1;").unwrap();
+
+    let ev = tokio::time::timeout(Duration::from_secs(3), rx)
+        .await
+        .expect("timed out waiting for event in newly created subdirectory")
+        .expect("dynamic subdir channel");
+    assert!(ev.url.as_str().ends_with("/src/dynamic/hello.ts"));
+
+    let updated_dirs = session.watched_dirs();
+    assert!(
+        updated_dirs.contains(&dynamic_dir),
+        "expected newly created subdir to be in watched_dirs: {updated_dirs:?}"
+    );
+
+    // Removing the dynamic directory unwatches it cleanly
+    std::fs::remove_dir_all(&dynamic_dir).unwrap();
+    let mut unwatched = false;
+    for _ in 0..30 {
+        if !session.watched_dirs().contains(&dynamic_dir) {
+            unwatched = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        unwatched,
+        "expected removed subdir to be unwatched from watched_dirs"
+    );
+
+    session.dispose();
+    watcher.dispose();
+}
+
+#[tokio::test]
+async fn local_watch_dispose_cancels_pending_debounce_and_releases_handles() {
+    let dir = TempDir::new("watch-dispose");
+    let file_path = dir.path().join("pending.txt");
+    std::fs::write(&file_path, "initial").unwrap();
+
+    let canonical_root = std::fs::canonicalize(dir.path()).unwrap();
+    let root_url = Url::from_directory_path(&canonical_root).unwrap();
+    let watcher = Arc::new(Watcher::new(
+        root_url,
+        WatchOptions {
+            filter: None,
+            debounce_ms: Some(250),
+        },
+    ));
+
+    let mut session = start_watch(Arc::clone(&watcher), canonical_root.clone()).unwrap();
+    assert!(!session.watched_dirs().is_empty());
+
+    let events = Arc::new(Mutex::new(Vec::<WatchEvent>::new()));
+    let ev_cb = Arc::clone(&events);
+    let _unsub = watcher.on_event(move |ev| {
+        ev_cb.lock().unwrap().push(ev);
+    });
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Trigger an event that enters the 250ms debounce buffer
+    std::fs::write(&file_path, "modified-before-dispose").unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    // Dispose before the debounce timer fires
+    watcher.dispose();
+    session.dispose();
+    assert!(
+        session.watched_dirs().is_empty(),
+        "expected all OS watch handles to be released after dispose"
+    );
+
+    // All OS watch handles must be released immediately
+    // (watched_dirs is drained synchronously during dispose)
+    tokio::time::sleep(Duration::from_millis(320)).await;
+
+    let captured = events.lock().unwrap().clone();
+    assert!(
+        captured.is_empty(),
+        "expected 0 events after disposing before debounce elapsed, got {captured:?}"
+    );
 }

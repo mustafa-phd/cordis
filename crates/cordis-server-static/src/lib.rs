@@ -25,8 +25,9 @@ pub use config::{Disposition, StaticConfig};
 pub use glob::GlobMatcher;
 pub use http::{
     build_cache_control, build_redirect_location, collapse_slashes, compute_etag,
-    decode_uri_component, encode_path, encode_uri_component, format_http_date, fs_error_status,
-    is_fresh, is_spa_route, normalize_route_prefix, parse_range, ParsedRange,
+    compute_etag_with_encoding, decode_uri_component, encode_path, encode_uri_component,
+    format_http_date, fs_error_status, is_fresh, is_spa_route, normalize_route_prefix, parse_range,
+    ParsedRange,
 };
 pub use mime::{
     content_type, create_replay_stream, probe_stream_mime, sniff_magic_bytes, SniffDecision,
@@ -70,6 +71,7 @@ mod tests {
             immutable: true,
             accept_ranges: true,
             spa_fallback: Some("index.html".to_owned()),
+            pre_compressed: true,
         };
 
         let encoded = cfg.to_postcard().unwrap();

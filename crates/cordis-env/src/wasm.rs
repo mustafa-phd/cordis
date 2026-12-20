@@ -9,6 +9,13 @@ pub fn parse_dotenv_bytes(bytes: &[u8]) -> Result<Vec<u8>, JsValue> {
     wire::parse_dotenv_bytes(bytes).map_err(|err| postcard_error("parse_dotenv_bytes", err))
 }
 
+/// Parse `.env` text into entries with line numbers and structured diagnostics over binary `postcard`.
+#[wasm_bindgen]
+pub fn parse_dotenv_with_diagnostics_bytes(bytes: &[u8]) -> Result<Vec<u8>, JsValue> {
+    wire::parse_dotenv_with_diagnostics_bytes(bytes)
+        .map_err(|err| postcard_error("parse_dotenv_with_diagnostics_bytes", err))
+}
+
 /// Resolve ordered candidate `.env` file paths over binary `postcard`.
 #[wasm_bindgen]
 pub fn resolve_env_files_bytes(bytes: &[u8]) -> Result<Vec<u8>, JsValue> {

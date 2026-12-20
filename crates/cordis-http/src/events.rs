@@ -307,7 +307,7 @@ struct MockWsBackend {
 impl WsHandleBackend for MockWsBackend {
     fn send(&self, _msg: WsMessage) -> Result<(), HttpError> {
         if self.closed.load(Ordering::SeqCst) {
-            return Err(HttpError::invalid_url("WebSocket is closed"));
+            return Err(HttpError::config_error("WebSocket is closed"));
         }
         Ok(())
     }

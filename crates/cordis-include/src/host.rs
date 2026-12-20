@@ -1,12 +1,20 @@
 use std::collections::HashMap;
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use cordis_config_core::{
     ConfigValue, DiagnosticWarning, GroupAction, HostError, IsolatePlan, ModuleHandle, PathSegment,
     SourceLocation, SpecHostBoundary, GROUP_NAME,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use cordis_core::Inject;
 use cordis_core::{Component, Context, CoreError, EffectOutput, Fiber, FiberOptions};
 use cordis_group::{CommitHook, Group, SpecSpawner};
+#[cfg(not(target_arch = "wasm32"))]
+use cordis_wasm_host::{WasmPluginConfig, WasmPluginLoader, WasmPluginObserver};
+#[cfg(not(target_arch = "wasm32"))]
+use url::Url;
 
 /// Native dynamic library extensions rejected by the WASM-only plugin policy.
 const DISALLOWED_NATIVE_EXTENSIONS: &[&str] = &[".node", ".so", ".dylib", ".dll", ".pyd", ".sl"];
@@ -17,6 +25,83 @@ pub type WasmExprEvaluator = Arc<
         + Send
         + Sync,
 >;
+
+/// Metadata for an active declarative `.wasm` plugin spawned by [`NativeSpecHost`].
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone)]
+pub struct ActiveWasmPlugin {
+    /// Canonical filesystem path of the compiled `.wasm` artifact.
+    pub path: PathBuf,
+    /// Original declarative module specifier from the config file.
+    pub specifier: String,
+    /// Live `cordis-core` [`Component`] backing the spawned fiber.
+    pub component: Component,
+    /// Observer exposing the live `WasmPluginHandle` and `StoreDropTracker`.
+    pub observer: WasmPluginObserver,
+}
+
+/// Thread-safe table mapping canonical `.wasm` file paths to active declarative plugins.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Default)]
+pub struct WasmPluginTable {
+    entries: Arc<Mutex<HashMap<PathBuf, ActiveWasmPlugin>>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl WasmPluginTable {
+    /// Creates an empty [`WasmPluginTable`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Records or updates an active `.wasm` plugin keyed by its canonical path.
+    pub fn record(&self, plugin: ActiveWasmPlugin) {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(plugin.path.clone(), plugin);
+    }
+
+    /// Looks up an active `.wasm` plugin by canonical or raw path.
+    pub fn get(&self, path: &Path) -> Option<ActiveWasmPlugin> {
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard.get(&canonical).or_else(|| guard.get(path)).cloned()
+    }
+
+    /// Returns all recorded canonical `.wasm` paths in sorted order.
+    pub fn paths(&self) -> Vec<PathBuf> {
+        let mut paths: Vec<PathBuf> = self
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .cloned()
+            .collect();
+        paths.sort();
+        paths
+    }
+
+    /// Returns a snapshot of all recorded [`ActiveWasmPlugin`] entries.
+    pub fn all(&self) -> Vec<ActiveWasmPlugin> {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    /// Returns the number of recorded active `.wasm` plugins.
+    pub fn len(&self) -> usize {
+        self.entries.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// Returns `true` if no `.wasm` plugins are currently recorded.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
 
 /// Registry mapping component specifiers (e.g. `"./my-component"` or `"plugin.wasm"`)
 /// to native Rust [`Component`] definitions.
@@ -78,6 +163,12 @@ pub struct NativeSpecHost {
     group: Group,
     components: ComponentMap,
     expr_evaluator: Option<WasmExprEvaluator>,
+    #[cfg(not(target_arch = "wasm32"))]
+    wasm_loader: Option<WasmPluginLoader>,
+    #[cfg(not(target_arch = "wasm32"))]
+    wasm_plugins: WasmPluginTable,
+    #[cfg(not(target_arch = "wasm32"))]
+    base_dir: Option<PathBuf>,
     warnings: Vec<DiagnosticWarning>,
     applied_isolates: Vec<IsolatePlan>,
 }
@@ -89,6 +180,12 @@ impl NativeSpecHost {
             group,
             components,
             expr_evaluator: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            wasm_loader: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            wasm_plugins: WasmPluginTable::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            base_dir: None,
             warnings: Vec::new(),
             applied_isolates: Vec::new(),
         }
@@ -100,6 +197,27 @@ impl NativeSpecHost {
         self
     }
 
+    /// Attach a [`WasmPluginLoader`] for compiling and running declarative `.wasm` plugins.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn with_wasm_loader(mut self, loader: WasmPluginLoader) -> Self {
+        self.wasm_loader = Some(loader);
+        self
+    }
+
+    /// Attach a shared [`WasmPluginTable`] recording canonical paths of active `.wasm` plugins.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn with_wasm_plugins(mut self, table: WasmPluginTable) -> Self {
+        self.wasm_plugins = table;
+        self
+    }
+
+    /// Attach a base directory for resolving relative `.wasm` specifiers.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn with_base_dir(mut self, base_dir: impl Into<PathBuf>) -> Self {
+        self.base_dir = Some(base_dir.into());
+        self
+    }
+
     /// Returns the managed [`Group`].
     pub fn group(&self) -> &Group {
         &self.group
@@ -108,6 +226,24 @@ impl NativeSpecHost {
     /// Returns the registered [`ComponentMap`].
     pub fn components(&self) -> &ComponentMap {
         &self.components
+    }
+
+    /// Returns the configured [`WasmPluginLoader`], if any.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn wasm_loader(&self) -> Option<&WasmPluginLoader> {
+        self.wasm_loader.as_ref()
+    }
+
+    /// Returns the active [`WasmPluginTable`] recording spawned `.wasm` plugins.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn wasm_plugins(&self) -> &WasmPluginTable {
+        &self.wasm_plugins
+    }
+
+    /// Returns the configured base directory for relative `.wasm` specifiers, if any.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn base_dir(&self) -> Option<&Path> {
+        self.base_dir.as_deref()
     }
 
     /// Returns all warnings reported through [`SpecHostBoundary::report_warning`].
@@ -209,13 +345,91 @@ impl SpecHostBoundary for NativeSpecHost {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone)]
+struct WasmSpawnerState {
+    loader: Arc<Mutex<Option<WasmPluginLoader>>>,
+    plugins: WasmPluginTable,
+    base_dir: Option<PathBuf>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl WasmSpawnerState {
+    fn get_or_init_loader(&self) -> Result<WasmPluginLoader, CoreError> {
+        let mut guard = self.loader.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(loader) = guard.as_ref() {
+            return Ok(loader.clone());
+        }
+        let loader = WasmPluginLoader::with_defaults()
+            .map_err(|err| CoreError::custom(format!("WASM_LOADER_INIT_FAILED: {err}")))?;
+        *guard = Some(loader.clone());
+        Ok(loader)
+    }
+
+    fn resolve_wasm_path(&self, specifier: &str) -> Result<PathBuf, CoreError> {
+        let without_frag = specifier.split('#').next().unwrap_or(specifier);
+        let clean = without_frag.split('?').next().unwrap_or(without_frag);
+        if clean.starts_with("file://") {
+            let parsed = Url::parse(clean).map_err(|err| {
+                CoreError::custom(format!("INVALID_WASM_URL: `{specifier}`: {err}"))
+            })?;
+            return parsed.to_file_path().map_err(|()| {
+                CoreError::custom(format!(
+                    "INVALID_WASM_URL: `{specifier}` is not a valid local file path"
+                ))
+            });
+        }
+        let path = Path::new(clean);
+        if path.is_absolute() {
+            Ok(path.to_path_buf())
+        } else if let Some(ref base) = self.base_dir {
+            Ok(base.join(path))
+        } else {
+            Ok(path.to_path_buf())
+        }
+    }
+}
+
 /// Build a [`SpecSpawner`] that resolves declarative entries against `components`,
 /// supports nested `@cordisjs/group` declarations, enforces WASM-only specifiers,
 /// and respects `disabled: true`.
 pub fn build_spec_spawner(components: ComponentMap) -> SpecSpawner {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        build_spec_spawner_with_wasm(components, None, WasmPluginTable::new(), None)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        Arc::new(
+            move |parent_ctx: &Context, decl: ConfigValue, _commit: CommitHook| {
+                spawn_decl_fiber(parent_ctx, decl, &components)
+            },
+        )
+    }
+}
+
+/// Build a [`SpecSpawner`] wired with an optional [`WasmPluginLoader`], active
+/// [`WasmPluginTable`], and optional `base_dir` for resolving declarative `.wasm` plugins.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn build_spec_spawner_with_wasm(
+    components: ComponentMap,
+    wasm_loader: Option<WasmPluginLoader>,
+    wasm_plugins: WasmPluginTable,
+    base_dir: Option<PathBuf>,
+) -> SpecSpawner {
+    let wasm = WasmSpawnerState {
+        loader: Arc::new(Mutex::new(wasm_loader)),
+        plugins: wasm_plugins,
+        base_dir,
+    };
+    build_spec_spawner_internal(components, wasm)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn build_spec_spawner_internal(components: ComponentMap, wasm: WasmSpawnerState) -> SpecSpawner {
     Arc::new(
         move |parent_ctx: &Context, decl: ConfigValue, _commit: CommitHook| {
-            spawn_decl_fiber(parent_ctx, decl, &components)
+            spawn_decl_fiber(parent_ctx, decl, &components, &wasm)
         },
     )
 }
@@ -224,6 +438,7 @@ fn spawn_decl_fiber(
     parent_ctx: &Context,
     decl: ConfigValue,
     components: &ComponentMap,
+    #[cfg(not(target_arch = "wasm32"))] wasm: &WasmSpawnerState,
 ) -> Result<Fiber, CoreError> {
     let name = decl
         .get("name")
@@ -254,6 +469,9 @@ fn spawn_decl_fiber(
             Some(ConfigValue::Array(items)) => items.clone(),
             _ => Vec::new(),
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        let spawner = build_spec_spawner_internal(components.clone(), wasm.clone());
+        #[cfg(target_arch = "wasm32")]
         let spawner = build_spec_spawner(components.clone());
         let group_comp = Group::component(spawner);
         return parent_ctx.use_component_with(
@@ -263,11 +481,49 @@ fn spawn_decl_fiber(
         );
     }
 
-    let component = components.get(&name).ok_or_else(|| {
-        CoreError::custom(format!(
-            "MODULE_NOT_FOUND: component `{name}` not registered"
-        ))
-    })?;
+    if let Some(component) = components.get(&name) {
+        return parent_ctx.use_component_with(component, Arc::new(decl), FiberOptions::default());
+    }
 
-    parent_ctx.use_component_with(component, Arc::new(decl), FiberOptions::default())
+    #[cfg(not(target_arch = "wasm32"))]
+    if is_wasm_specifier(&name) {
+        let resolved_path = wasm.resolve_wasm_path(&name)?;
+        let loader = wasm.get_or_init_loader()?;
+        let compiled = loader
+            .compile_file(&resolved_path)
+            .map_err(|err| CoreError::custom(format!("WASM_COMPILE_FAILED: {err}")))?;
+
+        let wasm_config = match decl.get("config") {
+            Some(cfg_val) => {
+                let bytes = postcard::to_allocvec(cfg_val).map_err(|err| {
+                    CoreError::custom(format!("WASM_CONFIG_ENCODE_FAILED: {err}"))
+                })?;
+                WasmPluginConfig::from_raw(bytes)
+            }
+            None => WasmPluginConfig::empty(),
+        };
+
+        let observer = WasmPluginObserver::new();
+        let component =
+            loader.into_component_with_observer(compiled, Inject::empty(), Some(observer.clone()));
+        let canonical_path =
+            std::fs::canonicalize(&resolved_path).unwrap_or_else(|_| resolved_path.clone());
+
+        wasm.plugins.record(ActiveWasmPlugin {
+            path: canonical_path,
+            specifier: name,
+            component: component.clone(),
+            observer,
+        });
+
+        return parent_ctx.use_component_with(
+            component,
+            Arc::new(wasm_config),
+            FiberOptions::default(),
+        );
+    }
+
+    Err(CoreError::custom(format!(
+        "MODULE_NOT_FOUND: component `{name}` not registered"
+    )))
 }

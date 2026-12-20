@@ -83,6 +83,66 @@ pub fn is_valid_request_target(value: &str) -> bool {
     !value.is_empty() && value.bytes().all(|b| b.is_ascii_graphic())
 }
 
+/// Maximum length in bytes of a single HTTP/1.1 status, header, chunk-size, or trailer line.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const MAX_HTTP1_LINE_BYTES: usize = 8 * 1024;
+/// Maximum number of HTTP/1.1 response header (or trailer) lines accepted from a proxy.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const MAX_HTTP1_HEADERS: usize = 128;
+/// Maximum total bytes across the HTTP/1.1 response header (or trailer) block.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const MAX_HTTP1_HEADER_BYTES: usize = 64 * 1024;
+
+/// Reads a single `\n`-terminated UTF-8 line from `reader` without exceeding `max_bytes`.
+///
+/// Returns `Ok(None)` on immediate EOF, `Err(InvalidData)` if the line exceeds `max_bytes`
+/// or contains invalid UTF-8.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) async fn read_line_bounded<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<Option<String>> {
+    use tokio::io::AsyncBufReadExt;
+
+    let mut bytes = Vec::new();
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if bytes.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take_len = pos + 1;
+            if bytes.len().saturating_add(take_len) > max_bytes {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "HTTP/1.1 response line exceeds maximum length",
+                ));
+            }
+            bytes.extend_from_slice(&available[..take_len]);
+            reader.consume(take_len);
+            break;
+        }
+        let avail_len = available.len();
+        if bytes.len().saturating_add(avail_len) > max_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "HTTP/1.1 response line exceeds maximum length",
+            ));
+        }
+        bytes.extend_from_slice(available);
+        reader.consume(avail_len);
+    }
+    String::from_utf8(bytes).map(Some).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid UTF-8 in HTTP/1.1 line",
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

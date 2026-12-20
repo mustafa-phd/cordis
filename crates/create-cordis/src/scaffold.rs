@@ -9,8 +9,18 @@ use tar::Archive;
 use crate::args::{format_help, try_parse_args, CreateArgs, ScaffoldOptions};
 use crate::http::{self, is_valid_http_url};
 use crate::package_json::{is_valid_package_name, to_valid_package_name, update_package_json_str};
+use crate::templates::{
+    render_template_contents, to_valid_cargo_name, validate_template_rel_path, BuiltinTemplate,
+    BUILTIN_TEMPLATES,
+};
 use crate::yarn::native::{default_yarn_dirs, stage_yarn_bin, StageYarnOptions};
 use crate::yarn::{parse_user_agent, StageYarnAgent};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ResolvedTemplate {
+    Builtin(BuiltinTemplate),
+    Remote(String),
+}
 
 enum StepError {
     Cancelled,
@@ -55,6 +65,26 @@ pub async fn run_scaffold(options: ScaffoldOptions, raw_args: &[String], cwd: &P
         .unwrap_or(&name)
         .to_string();
 
+    let resolved = match resolve_template(&args, &options) {
+        Ok(tpl) => tpl,
+        Err(StepError::Cancelled) => return 0,
+        Err(StepError::Failed(msg)) => {
+            eprintln!("error {msg}");
+            return 1;
+        }
+    };
+
+    if args.dry_run {
+        return match run_dry_run(&root_dir, &project, &name, &resolved, &args, cwd) {
+            Ok(()) => 0,
+            Err(StepError::Cancelled) => 0,
+            Err(StepError::Failed(msg)) => {
+                eprintln!("error {msg}");
+                1
+            }
+        };
+    }
+
     if let Err(err) = prepare_dir(&root_dir, &project, &args) {
         return match err {
             StepError::Cancelled => 0,
@@ -66,7 +96,11 @@ pub async fn run_scaffold(options: ScaffoldOptions, raw_args: &[String], cwd: &P
     }
 
     let timeout = options.timeout_ms.map(Duration::from_millis);
-    if let Err(err) = scaffold_project(&root_dir, &project, &args, &options, cwd, timeout).await {
+    if let Err(err) = scaffold_project(
+        &root_dir, &project, &resolved, &args, &options, cwd, timeout,
+    )
+    .await
+    {
         return match err {
             StepError::Cancelled => 0,
             StepError::Failed(msg) => {
@@ -81,7 +115,7 @@ pub async fn run_scaffold(options: ScaffoldOptions, raw_args: &[String], cwd: &P
         return 1;
     }
 
-    if let Err(msg) = install_prompt(&root_dir, cwd, &args) {
+    if let Err(msg) = install_prompt(&root_dir, cwd, &resolved, &args) {
         eprintln!("error {msg}");
         return 1;
     }
@@ -132,6 +166,181 @@ fn confirm(message: &str) -> bool {
             trimmed.is_empty() || trimmed == "y" || trimmed == "yes"
         }
     }
+}
+
+fn select_template_interactive() -> Option<BuiltinTemplate> {
+    println!("Select a template:");
+    for (idx, &tpl) in BUILTIN_TEMPLATES.iter().enumerate() {
+        println!("  {}) {:<12} - {}", idx + 1, tpl.name(), tpl.description());
+    }
+    loop {
+        print!("Template [1-3 or name] (rust-server): ");
+        let _ = io::stdout().flush();
+        let mut line = String::new();
+        match io::stdin().lock().read_line(&mut line) {
+            Ok(0) | Err(_) => return None,
+            Ok(_) => {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    return Some(BuiltinTemplate::RustServer);
+                }
+                match trimmed {
+                    "1" => return Some(BuiltinTemplate::RustServer),
+                    "2" => return Some(BuiltinTemplate::WasmPlugin),
+                    "3" => return Some(BuiltinTemplate::TsApp),
+                    other => {
+                        if let Some(tpl) = BuiltinTemplate::from_name(other) {
+                            return Some(tpl);
+                        }
+                        eprintln!(
+                            "Invalid template selection. Enter 1-3 or rust-server, wasm-plugin, ts-app."
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn resolve_template(
+    args: &CreateArgs,
+    options: &ScaffoldOptions,
+) -> Result<ResolvedTemplate, StepError> {
+    if args.has_mirror || args.ref_tag.is_some() {
+        let pkg = args
+            .template
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&options.template);
+        return Ok(ResolvedTemplate::Remote(pkg.to_string()));
+    }
+
+    if let Some(tpl) = args
+        .template
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Ok(match BuiltinTemplate::from_name(tpl) {
+            Some(builtin) => ResolvedTemplate::Builtin(builtin),
+            None => ResolvedTemplate::Remote(tpl.to_string()),
+        });
+    }
+
+    if args.yes {
+        return Ok(ResolvedTemplate::Builtin(BuiltinTemplate::RustServer));
+    }
+
+    select_template_interactive()
+        .map(ResolvedTemplate::Builtin)
+        .ok_or(StepError::Cancelled)
+}
+
+fn plan_target_action(
+    root_dir: &Path,
+    project: &str,
+    args: &CreateArgs,
+) -> Result<String, StepError> {
+    match std::fs::metadata(root_dir) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            Ok(format!("create directory \"{project}\""))
+        }
+        Err(err) => Err(StepError::Failed(format!(
+            "failed to access target \"{project}\": {err}"
+        ))),
+        Ok(meta) if meta.is_dir() => {
+            let mut is_empty = true;
+            for entry_res in std::fs::read_dir(root_dir).map_err(|e| {
+                StepError::Failed(format!(
+                    "failed to read target directory \"{project}\": {e}"
+                ))
+            })? {
+                let entry = entry_res.map_err(|e| {
+                    StepError::Failed(format!(
+                        "failed to read target directory \"{project}\": {e}"
+                    ))
+                })?;
+                if entry.file_name() != ".git" {
+                    is_empty = false;
+                    break;
+                }
+            }
+            if is_empty {
+                Ok(format!("use existing directory \"{project}\""))
+            } else if args.forced {
+                Ok(format!(
+                    "overwrite non-empty directory \"{project}\" (preserving .git)"
+                ))
+            } else if args.yes {
+                Err(StepError::Failed(format!(
+                    "target directory \"{project}\" is not empty. Pass --forced to overwrite."
+                )))
+            } else {
+                Ok(format!(
+                    "prompt to overwrite non-empty directory \"{project}\" (preserving .git)"
+                ))
+            }
+        }
+        Ok(_) => {
+            if args.forced {
+                Ok(format!("replace file \"{project}\" with directory"))
+            } else if args.yes {
+                Err(StepError::Failed(format!(
+                    "target \"{project}\" is not a directory. Pass --forced to overwrite."
+                )))
+            } else {
+                Ok(format!(
+                    "prompt to replace file \"{project}\" with directory"
+                ))
+            }
+        }
+    }
+}
+
+fn run_dry_run(
+    root_dir: &Path,
+    project: &str,
+    raw_name: &str,
+    resolved: &ResolvedTemplate,
+    args: &CreateArgs,
+    cwd: &Path,
+) -> Result<(), StepError> {
+    let target_action = plan_target_action(root_dir, project, args)?;
+    println!("  Dry run (no files will be modified)");
+    println!("  Target action: {target_action}");
+
+    match resolved {
+        ResolvedTemplate::Builtin(tpl) => {
+            println!("  Template: {} (built-in offline)", tpl.name());
+            println!("  Planned files:");
+            for file in tpl.files() {
+                validate_template_rel_path(file.path).map_err(StepError::Failed)?;
+                if raw_name == "." {
+                    println!("    - {}", file.path);
+                } else {
+                    println!("    - {project}/{}", file.path);
+                }
+            }
+        }
+        ResolvedTemplate::Remote(template) => {
+            let registry = resolve_registry(args, cwd)?;
+            let dist_tag = args
+                .ref_tag
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("latest");
+            println!("  Template: {template} (remote npm, ref: {dist_tag})");
+            println!("  Registry server: {registry}");
+            println!("  Planned action: download and extract tarball into {project}");
+        }
+    }
+
+    if args.git {
+        println!("  Planned git: git init");
+    }
+    println!();
+    Ok(())
 }
 
 fn prepare_dir(root_dir: &Path, project: &str, args: &CreateArgs) -> Result<(), StepError> {
@@ -359,14 +568,7 @@ fn resolve_package_name(
     }
 }
 
-async fn scaffold_project(
-    root_dir: &Path,
-    project: &str,
-    args: &CreateArgs,
-    options: &ScaffoldOptions,
-    cwd: &Path,
-    timeout: Option<Duration>,
-) -> Result<(), StepError> {
+fn resolve_registry(args: &CreateArgs, cwd: &Path) -> Result<String, StepError> {
     let raw_registry = if args.has_mirror {
         args.mirror.as_deref().unwrap_or("").trim().to_string()
     } else {
@@ -390,15 +592,69 @@ async fn scaffold_project(
         };
     }
 
-    let registry = raw_registry.trim_end_matches('/').to_string();
+    Ok(raw_registry.trim_end_matches('/').to_string())
+}
+
+fn scaffold_builtin_template(
+    root_dir: &Path,
+    project: &str,
+    tpl: BuiltinTemplate,
+    args: &CreateArgs,
+    options: &ScaffoldOptions,
+) -> Result<(), StepError> {
+    println!("  Scaffolding {} project in {project} ...", tpl.name());
+
+    let (project_name, crate_name) = if tpl.is_rust() {
+        let cargo_name = to_valid_cargo_name(project);
+        let crate_ident = cargo_name.replace('-', "_");
+        (cargo_name, crate_ident)
+    } else {
+        let Some(pkg_name) = resolve_package_name(project, args, options) else {
+            return Err(StepError::Cancelled);
+        };
+        (pkg_name.clone(), pkg_name)
+    };
+
+    for file in tpl.files() {
+        let rel = validate_template_rel_path(file.path).map_err(StepError::Failed)?;
+        let target = root_dir.join(&rel);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| StepError::Failed(e.to_string()))?;
+        }
+        let rendered = render_template_contents(file.contents, &project_name, &crate_name);
+        let final_contents = if !tpl.is_rust() && file.path == "package.json" {
+            update_package_json_str(&rendered, &project_name, args.prod).map_err(|_| {
+                StepError::Failed(format!("invalid package.json from {}", tpl.name()))
+            })?
+        } else {
+            rendered
+        };
+        std::fs::write(&target, final_contents).map_err(|e| StepError::Failed(e.to_string()))?;
+    }
+
+    println!("  Done.\n");
+    Ok(())
+}
+
+async fn scaffold_project(
+    root_dir: &Path,
+    project: &str,
+    resolved: &ResolvedTemplate,
+    args: &CreateArgs,
+    options: &ScaffoldOptions,
+    cwd: &Path,
+    timeout: Option<Duration>,
+) -> Result<(), StepError> {
+    let template = match resolved {
+        ResolvedTemplate::Builtin(tpl) => {
+            return scaffold_builtin_template(root_dir, project, *tpl, args, options);
+        }
+        ResolvedTemplate::Remote(pkg) => pkg.as_str(),
+    };
+
+    let registry = resolve_registry(args, cwd)?;
     println!("  Registry server: {registry}");
     println!("  Scaffolding project in {project} ...");
-
-    let template = args
-        .template
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&options.template);
 
     let meta_url = format!("{registry}/{template}");
     let meta_bytes = http::get_bytes(&meta_url, timeout)
@@ -657,40 +913,79 @@ fn init_git(root_dir: &Path, args: &CreateArgs) -> Result<(), String> {
     Ok(())
 }
 
-fn print_next_steps(root_dir: &Path, cwd: &Path, agent: &str, installed: bool) {
-    println!("  You can start it later by:\n");
+fn print_cd_step(root_dir: &Path, cwd: &Path) {
     if root_dir != cwd {
         let related = root_dir.strip_prefix(cwd).unwrap_or(root_dir);
         if !related.as_os_str().is_empty() {
             println!("  cd {}", related.display());
         }
     }
-    if !installed {
-        if agent == "yarn" {
-            println!("  yarn");
-        } else {
-            println!("  {agent} install");
-        }
-    }
-    if agent == "yarn" {
-        println!("  yarn start");
-    } else {
-        println!("  {agent} run start");
-    }
-    println!();
 }
 
-fn install_prompt(root_dir: &Path, cwd: &Path, args: &CreateArgs) -> Result<(), String> {
+fn print_next_steps(
+    root_dir: &Path,
+    cwd: &Path,
+    resolved: &ResolvedTemplate,
+    agent: &str,
+    installed: bool,
+) {
+    match resolved {
+        ResolvedTemplate::Builtin(BuiltinTemplate::RustServer) => {
+            println!("  You can start it later by:\n");
+            print_cd_step(root_dir, cwd);
+            println!("  cargo run");
+            println!();
+        }
+        ResolvedTemplate::Builtin(BuiltinTemplate::WasmPlugin) => {
+            println!("  You can build it later by:\n");
+            print_cd_step(root_dir, cwd);
+            println!("  cargo build --target wasm32-unknown-unknown --release");
+            println!();
+        }
+        ResolvedTemplate::Builtin(BuiltinTemplate::TsApp) | ResolvedTemplate::Remote(_) => {
+            println!("  You can start it later by:\n");
+            print_cd_step(root_dir, cwd);
+            if !installed {
+                if agent == "yarn" {
+                    println!("  yarn");
+                } else {
+                    println!("  {agent} install");
+                }
+            }
+            if agent == "yarn" {
+                println!("  yarn start");
+            } else {
+                println!("  {agent} run start");
+            }
+            println!();
+        }
+    }
+}
+
+fn install_prompt(
+    root_dir: &Path,
+    cwd: &Path,
+    resolved: &ResolvedTemplate,
+    args: &CreateArgs,
+) -> Result<(), String> {
+    if matches!(
+        resolved,
+        ResolvedTemplate::Builtin(BuiltinTemplate::RustServer | BuiltinTemplate::WasmPlugin)
+    ) {
+        print_next_steps(root_dir, cwd, resolved, "", false);
+        return Ok(());
+    }
+
     let detected = detected_user_agent();
     let agent = resolve_package_manager(args.package_manager.as_deref(), detected.as_ref());
 
     if args.skip_install || args.yes {
-        print_next_steps(root_dir, cwd, &agent, false);
+        print_next_steps(root_dir, cwd, resolved, &agent, false);
         return Ok(());
     }
 
     if !confirm("Install dependencies now?") {
-        print_next_steps(root_dir, cwd, &agent, false);
+        print_next_steps(root_dir, cwd, resolved, &agent, false);
         return Ok(());
     }
 
@@ -717,7 +1012,7 @@ fn install_prompt(root_dir: &Path, cwd: &Path, args: &CreateArgs) -> Result<(), 
             ));
         }
     } else {
-        print_next_steps(root_dir, cwd, &agent, true);
+        print_next_steps(root_dir, cwd, resolved, &agent, true);
     }
 
     Ok(())

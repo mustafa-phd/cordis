@@ -7,7 +7,7 @@ use cordis_config_core::{
     EmbeddedKey, EntryOwner, GroupAction, HostError, IsolatePlan, IsolateSnapshot, IsolateTarget,
     Journal, JournalRecord, LineCounter, LoadReconcileError, ModuleHandle, OverrideIndex,
     ParentTarget, ParsedDocument, PatchOptions, PathSegment, ProviderSnapshot, SourceLocation,
-    SpecHostBoundary, Utf16Range, YamlError, YamlNode, YamlScalarStyle, GROUP_NAME,
+    SpecHostBoundary, Utf16Range, YamlError, YamlNode, YamlScalarStyle, GROUP_NAME, MAX_EVAL_DEPTH,
 };
 
 fn raw(val: ConfigValue) -> ConfigValue {
@@ -1644,4 +1644,138 @@ fn yaml_block_scalars_and_anchors_aliases_seek_and_cycle_guard() {
         ],
     );
     assert!(cyclic_range.is_some());
+}
+
+fn build_six_level_alias_bomb() -> String {
+    let mut lines = vec!["a: &a [x, x, x, x, x, x, x, x, x, x]".to_string()];
+    let names = ['a', 'b', 'c', 'd', 'e', 'f'];
+    for i in 1..names.len() {
+        let prev = names[i - 1];
+        let cur = names[i];
+        let refs = std::iter::repeat_n(format!("*{prev}"), 10)
+            .collect::<Vec<_>>()
+            .join(", ");
+        lines.push(format!("{cur}: &{cur} [{refs}]"));
+    }
+    lines.join("\n") + "\n"
+}
+
+#[test]
+fn yaml_alias_bomb_aborts_with_node_budget_error() {
+    let bomb = build_six_level_alias_bomb();
+    assert!(bomb.len() < 300, "bomb payload len = {}", bomb.len());
+
+    let doc = parse_yaml(&bomb);
+    assert!(
+        !doc.errors.is_empty(),
+        "expected node budget error for 6-level alias bomb"
+    );
+    assert!(
+        doc.errors[0].message.contains("node budget"),
+        "unexpected error message: {:?}",
+        doc.errors[0]
+    );
+    assert!(
+        doc.errors[0].range.start < doc.errors[0].range.end,
+        "expected non-empty offending range: {:?}",
+        doc.errors[0].range
+    );
+    assert_eq!(doc.value, ConfigValue::Null);
+
+    // ConfigEngine::load_and_reconcile must also reject the alias bomb via doc.errors.
+    let mut host = MockNativeHost::new();
+    let mut engine = ConfigEngine::new("bomb.yml");
+    let err = engine
+        .load_and_reconcile(&bomb, &mut host)
+        .expect_err("ConfigEngine should reject alias bomb");
+    assert!(
+        matches!(err, LoadReconcileError::Yaml(ref errs) if !errs.is_empty()),
+        "expected Yaml error, got: {err:?}"
+    );
+}
+
+#[test]
+fn yaml_deep_nesting_exceeding_max_eval_depth_returns_error() {
+    // 1. Deeply nested sequence without aliases (> MAX_EVAL_DEPTH)
+    let over = MAX_EVAL_DEPTH + 1;
+    let deep_seq = format!("{}1{}", "[".repeat(over), "]".repeat(over));
+    let seq_doc = parse_yaml(&deep_seq);
+    assert!(
+        !seq_doc.errors.is_empty(),
+        "expected depth error for {over}-level nested sequence"
+    );
+    assert_eq!(seq_doc.value, ConfigValue::Null);
+
+    // 2. Deeply nested mapping without aliases (> MAX_EVAL_DEPTH)
+    let deep_map = format!("{}1{}", "{a: ".repeat(over), "}".repeat(over));
+    let map_doc = parse_yaml(&deep_map);
+    assert!(
+        !map_doc.errors.is_empty(),
+        "expected depth error for {over}-level nested mapping"
+    );
+    assert_eq!(map_doc.value, ConfigValue::Null);
+
+    // 3. Deeply nested sequence with anchor and alias (> MAX_EVAL_DEPTH)
+    let deep_alias = format!(
+        "base: &base [1, 2]\ndeep: {}*base{}",
+        "[".repeat(MAX_EVAL_DEPTH),
+        "]".repeat(MAX_EVAL_DEPTH)
+    );
+    let alias_doc = parse_yaml(&deep_alias);
+    assert!(
+        !alias_doc.errors.is_empty(),
+        "expected depth error for deeply nested container with alias"
+    );
+    assert_eq!(alias_doc.value, ConfigValue::Null);
+
+    // 4. Nesting right at MAX_EVAL_DEPTH succeeds cleanly
+    let ok_seq = format!(
+        "{}1{}",
+        "[".repeat(MAX_EVAL_DEPTH),
+        "]".repeat(MAX_EVAL_DEPTH)
+    );
+    let ok_doc = parse_yaml(&ok_seq);
+    assert!(
+        ok_doc.errors.is_empty(),
+        "unexpected errors at MAX_EVAL_DEPTH: {:?}",
+        ok_doc.errors
+    );
+    assert_ne!(ok_doc.value, ConfigValue::Null);
+}
+
+#[test]
+fn yaml_valid_anchors_and_aliases_within_budget_parse_normally() {
+    let source = [
+        "defaults: &defaults",
+        "  host: 127.0.0.1",
+        "  ports: &ports [80, 443]",
+        "services:",
+        "  - name: web",
+        "    config: *defaults",
+        "  - name: api",
+        "    config: *defaults",
+        "    extra_ports: *ports",
+        "",
+    ]
+    .join("\n");
+
+    let doc = parse_yaml(&source);
+    assert!(doc.errors.is_empty(), "unexpected errors: {:?}", doc.errors);
+
+    let defaults = doc.value.get("defaults").expect("defaults should exist");
+    let services = doc
+        .value
+        .get("services")
+        .and_then(ConfigValue::as_array)
+        .expect("services should be array");
+    assert_eq!(services.len(), 2);
+    assert_eq!(services[0].get("config"), Some(defaults));
+    assert_eq!(services[1].get("config"), Some(defaults));
+    assert_eq!(
+        services[1].get("extra_ports"),
+        Some(&ConfigValue::Array(vec![
+            ConfigValue::Int(80),
+            ConfigValue::Int(443),
+        ]))
+    );
 }

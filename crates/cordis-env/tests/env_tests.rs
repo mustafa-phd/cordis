@@ -1,12 +1,15 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 
 use cordis_env::{
-    expand_env_bytes, load_env_bytes, load_env_with_config, load_env_with_reader,
-    parse_dotenv_bytes, resolve_env_files, resolve_env_files_bytes, validate_env_bytes,
-    EnvCoercedValue, EnvConfig, EnvError, EnvFieldSchema, EnvMap, EnvSchema, EnvValidationIssue,
-    EnvValueType, ExpandEnvRequest, FileReader, LoadEnvRequest, LoadedEnv, MemoryFileReader,
-    PopulateGuard, ResolveEnvFilesRequest, ValidateEnvRequest, ValidateEnvResponse,
+    expand_env_bytes, load_env_bytes, load_env_with_config, load_env_with_reader, parse_dotenv,
+    parse_dotenv_bytes, parse_dotenv_with_diagnostics, parse_dotenv_with_diagnostics_bytes,
+    resolve_env_files, resolve_env_files_bytes, validate_env_bytes, validate_env_with_sources,
+    EnvCoercedValue, EnvConfig, EnvError, EnvFieldSchema, EnvMap, EnvParseDiagnostic,
+    EnvParseDiagnosticKind, EnvSchema, EnvValidationIssue, EnvValueSource, EnvValueType,
+    ExpandEnvRequest, FileReader, LoadEnvRequest, LoadedEnv, MemoryFileReader, ParseDotenvRequest,
+    ParsedDotenv, ParsedEnvEntry, PopulateGuard, ResolveEnvFilesRequest, ValidateEnvRequest,
+    ValidateEnvResponse,
 };
 
 // Serialize tests that mutate process-wide std::env.
@@ -211,6 +214,7 @@ fn postcard_round_trip_for_env_config_and_map() {
                 },
             )]),
         }),
+        env_prefix: vec!["PUBLIC_".into()],
     };
     let cfg_bytes = postcard::to_allocvec(&cfg).unwrap();
     let cfg_back: EnvConfig = postcard::from_bytes(&cfg_bytes).unwrap();
@@ -635,4 +639,359 @@ fn postcard_wire_entrypoints_round_trip() {
         validated.unwrap().typed.get("PORT"),
         Some(&EnvCoercedValue::Int(8080))
     );
+}
+
+#[test]
+fn parse_dotenv_with_diagnostics_tracks_lines_and_reports_syntax_issues() {
+    let src = "\
+# comment on line 1
+VALID=1
+MISSING_SEP_LINE
+=empty_key
+BAD$KEY=secret_value
+DUP=first
+DUP=second
+MULTILINE=\"line1\nline2\"
+AFTER_MULTI=ok
+";
+    let parsed = parse_dotenv_with_diagnostics(src, Some("./.env"));
+
+    assert_eq!(
+        parsed.entries,
+        vec![
+            ParsedEnvEntry {
+                key: "VALID".into(),
+                value: "1".into(),
+                line: 2,
+            },
+            ParsedEnvEntry {
+                key: "DUP".into(),
+                value: "second".into(),
+                line: 7,
+            },
+            ParsedEnvEntry {
+                key: "MULTILINE".into(),
+                value: "line1\nline2".into(),
+                line: 8,
+            },
+            ParsedEnvEntry {
+                key: "AFTER_MULTI".into(),
+                value: "ok".into(),
+                line: 10,
+            },
+        ]
+    );
+
+    assert_eq!(parsed.diagnostics.len(), 3);
+    assert_eq!(
+        parsed.diagnostics[0],
+        EnvParseDiagnostic {
+            file: Some("./.env".into()),
+            line: 3,
+            kind: EnvParseDiagnosticKind::MissingSeparator,
+            message: "missing '=' or ':' separator".into(),
+        }
+    );
+    assert_eq!(parsed.diagnostics[1].line, 4);
+    assert_eq!(
+        parsed.diagnostics[1].kind,
+        EnvParseDiagnosticKind::InvalidKey
+    );
+    assert_eq!(parsed.diagnostics[2].line, 5);
+    assert_eq!(
+        parsed.diagnostics[2].kind,
+        EnvParseDiagnosticKind::InvalidKey
+    );
+    // Diagnostic message must not leak the value on an invalid-key line.
+    assert!(!parsed.diagnostics[2].message.contains("secret_value"));
+
+    // Thin wrapper preserves exact (key, value) output.
+    assert_eq!(
+        parse_dotenv(src),
+        parsed
+            .entries
+            .into_iter()
+            .map(|e| (e.key, e.value))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn parse_dotenv_with_diagnostics_reports_unclosed_quotes_at_opening_line_without_duplicates() {
+    for (quote, name) in [('"', "double"), ('\'', "single"), ('`', "backtick")] {
+        let src = format!("A=1\r\nA={quote}line one\r\nline two without closing quote",);
+        let parsed = parse_dotenv_with_diagnostics(&src, Some(".env"));
+        assert_eq!(
+            parsed.entries.len(),
+            1,
+            "unclosed {name} quote must not duplicate existing key on EOF"
+        );
+        assert_eq!(parsed.entries[0].key, "A");
+        assert_eq!(parsed.entries[0].line, 2);
+        assert_eq!(
+            parsed.entries[0].value,
+            "line one\nline two without closing quote"
+        );
+        assert_eq!(parsed.diagnostics.len(), 1);
+        assert_eq!(parsed.diagnostics[0].file.as_deref(), Some(".env"));
+        assert_eq!(parsed.diagnostics[0].line, 2);
+        assert_eq!(
+            parsed.diagnostics[0].kind,
+            EnvParseDiagnosticKind::UnclosedQuote
+        );
+        assert!(parsed.diagnostics[0].message.contains(quote));
+    }
+}
+
+#[test]
+fn validation_provenance_tracks_cascade_overrides_process_env_and_defaults() {
+    let mut reader = MemoryFileReader::new();
+    reader
+        .insert(
+            ".env",
+            "# base file\nPORT=3000\nRETRY_LIMIT=bad-base\nAPI_SECRET=not-a-number-secret\n",
+        )
+        .insert(".env.local", "\n# override on line 3\nPORT=not-an-int\n");
+
+    let mut process_env = BTreeMap::new();
+    process_env.insert("RETRY_LIMIT".into(), "still-not-an-int".into());
+
+    let schema = EnvSchema {
+        fields: BTreeMap::from([
+            (
+                "PORT".into(),
+                EnvFieldSchema {
+                    value_type: EnvValueType::Int,
+                    required: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "RETRY_LIMIT".into(),
+                EnvFieldSchema {
+                    value_type: EnvValueType::Int,
+                    required: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "API_SECRET".into(),
+                EnvFieldSchema {
+                    value_type: EnvValueType::Int,
+                    required: true,
+                    secret: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "BAD_DEFAULT".into(),
+                EnvFieldSchema {
+                    value_type: EnvValueType::Int,
+                    required: true,
+                    default: Some("oops".into()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "MISSING_REQ".into(),
+                EnvFieldSchema {
+                    value_type: EnvValueType::String,
+                    required: true,
+                    ..Default::default()
+                },
+            ),
+        ]),
+    };
+
+    let cfg = EnvConfig {
+        schema: Some(schema),
+        ..Default::default()
+    };
+
+    let err = load_env_with_config(&reader, &process_env, &cfg).unwrap_err();
+    let msg = err.to_string();
+
+    let EnvError::Validation(issues) = err else {
+        panic!("expected Validation error, got {err:?}");
+    };
+    let by_key: HashMap<&str, &EnvValidationIssue> =
+        issues.iter().map(|i| (i.key.as_str(), i)).collect();
+
+    assert_eq!(
+        by_key["PORT"].source,
+        Some(EnvValueSource::File {
+            file: "./.env.local".into(),
+            line: 3,
+        })
+    );
+    assert_eq!(
+        by_key["RETRY_LIMIT"].source,
+        Some(EnvValueSource::ProcessEnv)
+    );
+    assert_eq!(
+        by_key["API_SECRET"].source,
+        Some(EnvValueSource::File {
+            file: "./.env".into(),
+            line: 4,
+        })
+    );
+    assert_eq!(
+        by_key["BAD_DEFAULT"].source,
+        Some(EnvValueSource::SchemaDefault)
+    );
+    assert_eq!(by_key["MISSING_REQ"].source, None);
+
+    assert!(msg.contains("PORT (env.PORT) [./.env.local:3]"));
+    assert!(msg.contains("RETRY_LIMIT (env.RETRY_LIMIT) [process_env]"));
+    assert!(msg.contains("API_SECRET (env.API_SECRET) [./.env:4]: invalid int value [REDACTED]"));
+    assert!(msg.contains("BAD_DEFAULT (env.BAD_DEFAULT) [schema default]"));
+    assert!(msg.contains("MISSING_REQ (env.MISSING_REQ): missing required environment variable"));
+    assert!(!msg.contains("not-a-number-secret"));
+}
+
+#[test]
+fn validate_env_with_sources_attaches_explicit_provenance() {
+    let mut env = BTreeMap::from([("PORT".into(), "bad".into())]);
+    let schema = EnvSchema {
+        fields: BTreeMap::from([(
+            "PORT".into(),
+            EnvFieldSchema {
+                value_type: EnvValueType::Int,
+                required: true,
+                ..Default::default()
+            },
+        )]),
+    };
+    let sources = HashMap::from([(
+        "PORT".into(),
+        EnvValueSource::File {
+            file: "custom.env".into(),
+            line: 12,
+        },
+    )]);
+
+    let issues = validate_env_with_sources(&mut env, &schema, &sources).unwrap_err();
+    assert_eq!(issues.len(), 1);
+    assert_eq!(
+        issues[0].source,
+        Some(EnvValueSource::File {
+            file: "custom.env".into(),
+            line: 12,
+        })
+    );
+}
+
+#[test]
+fn env_prefix_filters_secrets_after_expansion_and_ignores_empty_prefixes() {
+    let mut reader = MemoryFileReader::new();
+    reader.insert(
+        ".env",
+        "\
+INTERNAL_HOST=api.internal
+DATABASE_SECRET=super-secret-db-password
+PUBLIC_API_URL=https://${INTERNAL_HOST}/v1
+PUB_TAG=beta
+VITE_APP_NAME=cordis
+MALFORMED_LINE_WITHOUT_EQUALS
+",
+    );
+
+    let mut process_env = BTreeMap::new();
+    process_env.insert("AWS_SECRET_ACCESS_KEY".into(), "aws-secret".into());
+    process_env.insert("VITE_MODE".into(), "sandbox".into());
+
+    // Empty prefix in list must be ignored so it cannot bypass filtering.
+    let cfg = EnvConfig {
+        env_prefix: vec!["".into(), "PUBLIC_".into(), "PUB_".into(), "VITE_".into()],
+        ..Default::default()
+    };
+
+    let loaded = load_env_with_config(&reader, &process_env, &cfg).unwrap();
+
+    // Prefixed keys are exposed, including values expanded from unprefixed internal keys.
+    assert_eq!(
+        loaded.env.get("PUBLIC_API_URL"),
+        Some("https://api.internal/v1")
+    );
+    assert_eq!(loaded.env.get("PUB_TAG"), Some("beta"));
+    assert_eq!(loaded.env.get("VITE_APP_NAME"), Some("cordis"));
+    assert_eq!(loaded.env.get("VITE_MODE"), Some("sandbox"));
+
+    // Unprefixed secrets from both files and process_env are blocked.
+    assert_eq!(loaded.env.get("INTERNAL_HOST"), None);
+    assert_eq!(loaded.env.get("DATABASE_SECRET"), None);
+    assert_eq!(loaded.env.get("AWS_SECRET_ACCESS_KEY"), None);
+
+    // file_keys is also filtered to matching prefixes.
+    assert_eq!(
+        loaded.file_keys,
+        vec![
+            "PUBLIC_API_URL".to_string(),
+            "PUB_TAG".to_string(),
+            "VITE_APP_NAME".to_string(),
+        ]
+    );
+
+    // Parse diagnostics are still collected from the loaded file.
+    assert_eq!(loaded.diagnostics.len(), 1);
+    assert_eq!(loaded.diagnostics[0].line, 6);
+    assert_eq!(
+        loaded.diagnostics[0].kind,
+        EnvParseDiagnosticKind::MissingSeparator
+    );
+
+    // A non-empty env_prefix list containing only "" must expose nothing (no bypass).
+    let empty_only_cfg = EnvConfig {
+        env_prefix: vec!["".into()],
+        ..Default::default()
+    };
+    let empty_only_loaded = load_env_with_config(&reader, &process_env, &empty_only_cfg).unwrap();
+    assert!(empty_only_loaded.env.is_empty());
+    assert!(empty_only_loaded.file_keys.is_empty());
+}
+
+#[test]
+fn postcard_wire_parse_diagnostics_and_load_with_prefix_round_trip() {
+    let req = ParseDotenvRequest {
+        source: "OK=1\nBROKEN\nUNCLOSED=\"abc".into(),
+        file: Some("./.env.test".into()),
+    };
+    let resp_bytes =
+        parse_dotenv_with_diagnostics_bytes(&postcard::to_allocvec(&req).unwrap()).unwrap();
+    let parsed: ParsedDotenv = postcard::from_bytes(&resp_bytes).unwrap();
+    assert_eq!(parsed.entries.len(), 2);
+    assert_eq!(parsed.entries[0].key, "OK");
+    assert_eq!(parsed.entries[0].line, 1);
+    assert_eq!(parsed.entries[1].key, "UNCLOSED");
+    assert_eq!(parsed.entries[1].line, 3);
+    assert_eq!(parsed.diagnostics.len(), 2);
+    assert_eq!(
+        parsed.diagnostics[0].kind,
+        EnvParseDiagnosticKind::MissingSeparator
+    );
+    assert_eq!(parsed.diagnostics[0].line, 2);
+    assert_eq!(
+        parsed.diagnostics[1].kind,
+        EnvParseDiagnosticKind::UnclosedQuote
+    );
+    assert_eq!(parsed.diagnostics[1].line, 3);
+
+    let load_req = LoadEnvRequest {
+        config: EnvConfig {
+            env_prefix: vec!["PUBLIC_".into()],
+            ..Default::default()
+        },
+        process_env: BTreeMap::new(),
+        files: BTreeMap::from([(
+            "./.env".into(),
+            "SECRET=hidden\nPUBLIC_VAL=${SECRET}_ok\nNO_SEP\n".into(),
+        )]),
+    };
+    let loaded_bytes = load_env_bytes(&postcard::to_allocvec(&load_req).unwrap()).unwrap();
+    let loaded: Result<LoadedEnv, EnvError> = postcard::from_bytes(&loaded_bytes).unwrap();
+    let loaded = loaded.unwrap();
+    assert_eq!(loaded.env.get("PUBLIC_VAL"), Some("hidden_ok"));
+    assert_eq!(loaded.env.get("SECRET"), None);
+    assert_eq!(loaded.diagnostics.len(), 1);
+    assert_eq!(loaded.diagnostics[0].line, 3);
 }

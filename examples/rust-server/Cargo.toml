@@ -1,0 +1,17 @@
+[workspace]
+
+[package]
+name = "cordis-example-rust-server"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "Minimal native Rust HTTP server example built on cordis-core, cordis-server, ntex, tokio, serde, and postcard"
+
+[dependencies]
+cordis-core = { path = "../../crates/cordis-core" }
+cordis-server = { path = "../../crates/cordis-server" }
+ntex = { version = "4.13.2", features = ["tokio"] }
+postcard = { version = "1.2.0", features = ["alloc"] }
+serde = { version = "1.0.230", features = ["derive"] }
+tokio = { version = "1.54.2", features = ["io-util", "macros", "net", "rt-multi-thread", "signal"] }

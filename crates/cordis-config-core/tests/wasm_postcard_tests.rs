@@ -14,7 +14,9 @@ use cordis_config_core::wire::{
     HandleSeekExprRequest, ParsedYamlDocument, ReconcileRequest, ReconcileResponse,
     RouteJournalRequest, SeekExprRequest, SeekRequest,
 };
-use cordis_config_core::yaml::{parse_yaml, seek, seek_expr, ParsedDocument, Utf16Range};
+use cordis_config_core::yaml::{
+    parse_yaml, seek, seek_expr, ParsedDocument, Utf16Range, MAX_EVAL_DEPTH,
+};
 use cordis_config_core::{decode_wire, encode_wire};
 
 fn obj(entries: Vec<(&str, ConfigValue)>) -> ConfigValue {
@@ -549,5 +551,71 @@ fn postcard_large_quoted_json_parse_and_500_query_batch_seek_expr() {
         json_178k.len(),
         parse_178k_ms,
         batch_500_ms
+    );
+}
+
+#[test]
+fn postcard_parse_yaml_bytes_rejects_alias_bomb_with_bounded_output() {
+    let mut lines = vec!["a: &a [x, x, x, x, x, x, x, x, x, x]".to_string()];
+    let names = ['a', 'b', 'c', 'd', 'e', 'f'];
+    for i in 1..names.len() {
+        let prev = names[i - 1];
+        let cur = names[i];
+        let refs = std::iter::repeat_n(format!("*{prev}"), 10)
+            .collect::<Vec<_>>()
+            .join(", ");
+        lines.push(format!("{cur}: &{cur} [{refs}]"));
+    }
+    let bomb = lines.join("\n") + "\n";
+
+    let req_bytes = encode_wire(&bomb).unwrap();
+    let out_bytes = parse_yaml_bytes(&req_bytes).unwrap();
+    assert!(
+        out_bytes.len() < 8_192,
+        "expected bounded postcard output for alias bomb, got {} bytes",
+        out_bytes.len()
+    );
+
+    let parsed: ParsedDocument = decode_wire(&out_bytes).unwrap();
+    assert!(
+        !parsed.errors.is_empty(),
+        "expected non-empty errors for 6-level alias bomb"
+    );
+    assert_eq!(parsed.value, ConfigValue::Null);
+}
+
+#[test]
+fn postcard_parse_yaml_bytes_rejects_deep_nesting_and_allows_valid_aliases() {
+    // Deeply nested sequence exceeding MAX_EVAL_DEPTH
+    let over = MAX_EVAL_DEPTH + 1;
+    let deep_seq = format!("{}1{}", "[".repeat(over), "]".repeat(over));
+    let seq_out = parse_yaml_bytes(&encode_wire(&deep_seq).unwrap()).unwrap();
+    let seq_doc: ParsedDocument = decode_wire(&seq_out).unwrap();
+    assert!(!seq_doc.errors.is_empty());
+    assert_eq!(seq_doc.value, ConfigValue::Null);
+
+    // Deeply nested mapping exceeding MAX_EVAL_DEPTH
+    let deep_map = format!("{}1{}", "{a: ".repeat(over), "}".repeat(over));
+    let map_out = parse_yaml_bytes(&encode_wire(&deep_map).unwrap()).unwrap();
+    let map_doc: ParsedDocument = decode_wire(&map_out).unwrap();
+    assert!(!map_doc.errors.is_empty());
+    assert_eq!(map_doc.value, ConfigValue::Null);
+
+    // Valid anchors and aliases within budget
+    let valid = "base: &base [1, 2, 3]\ncopy: *base\n".to_string();
+    let valid_out = parse_yaml_bytes(&encode_wire(&valid).unwrap()).unwrap();
+    let valid_doc: ParsedDocument = decode_wire(&valid_out).unwrap();
+    assert!(
+        valid_doc.errors.is_empty(),
+        "unexpected errors: {:?}",
+        valid_doc.errors
+    );
+    assert_eq!(
+        valid_doc.value.get("copy"),
+        Some(&ConfigValue::Array(vec![
+            ConfigValue::Int(1),
+            ConfigValue::Int(2),
+            ConfigValue::Int(3),
+        ]))
     );
 }

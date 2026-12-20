@@ -103,3 +103,6 @@ await ctx.fiber.dispose()
 ## Native Rust Counterpart (`cordis-server`)
 
 The native Rust HTTP and WebSocket server in [`crates/cordis-server`](https://github.com/cordiverse/cordis/tree/main/crates/cordis-server) is built on **`ntex`**, **`tokio`**, **`serde`**, and **`futures-util`**, providing fiber-scoped dynamic routing and binary `postcard` protocol envelopes for WASM plugins.
+
+- Runnable native Rust starter: [`examples/rust-server`](https://github.com/cordiverse/cordis/tree/main/examples/rust-server) (`cargo run --manifest-path examples/rust-server/Cargo.toml`).
+- Step-by-step setup: [Rust Quickstart](../rust-quickstart.md).

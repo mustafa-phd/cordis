@@ -2360,3 +2360,225 @@ async fn static_65_streams_chunks_incrementally_before_eof() {
 
     env.dispose().await;
 }
+
+// ============================================================================
+// 20. Precompressed .br / .gz static sibling serving
+// ============================================================================
+
+#[tokio::test]
+async fn static_66_precompressed_br_gz_negotiation_and_fallback() {
+    let raw_js = "console.log('hello world');\n".repeat(100);
+    let fake_br = b"PRECOMPRESSED-BROTLI-BYTES".to_vec();
+    let fake_gz = b"PRECOMPRESSED-GZIP-BYTES".to_vec();
+
+    let mut files = BTreeMap::new();
+    files.insert("app.js".to_owned(), MemoryTree::text(&raw_js));
+    files.insert("app.js.br".to_owned(), MemoryTree::bytes(fake_br.clone()));
+    files.insert("app.js.gz".to_owned(), MemoryTree::bytes(fake_gz.clone()));
+    files.insert(
+        "only-gz.css".to_owned(),
+        MemoryTree::text("body{color:red}"),
+    );
+    files.insert(
+        "only-gz.css.gz".to_owned(),
+        MemoryTree::bytes(b"GZIP-CSS".to_vec()),
+    );
+    files.insert(
+        "archive.gz".to_owned(),
+        MemoryTree::bytes(b"RAW-GZ-ARCHIVE".to_vec()),
+    );
+    files.insert(
+        "archive.gz.br".to_owned(),
+        MemoryTree::bytes(b"SHOULD-NOT-BE-SERVED".to_vec()),
+    );
+
+    let env = TestEnv::setup_files(StaticConfig::new("memory:///site/"), files.clone()).await;
+
+    // 1. Accept-Encoding: br, gzip -> prefers .br, preserves original Content-Type, sets Vary
+    let r_br = env
+        .req("GET", "/app.js", &[("accept-encoding", "gzip, br")])
+        .await;
+    assert_eq!(r_br.status, 200);
+    assert_eq!(r_br.headers.get("content-encoding"), Some("br"));
+    assert_eq!(r_br.headers.get("vary"), Some("Accept-Encoding"));
+    assert_eq!(
+        r_br.headers.get("content-type"),
+        Some("text/javascript; charset=utf-8")
+    );
+    assert_eq!(
+        r_br.headers.get("content-length"),
+        Some(fake_br.len().to_string().as_str())
+    );
+    assert_eq!(r_br.bytes().await.unwrap().as_ref(), fake_br.as_slice());
+
+    // 2. Client q-value preference: gzip;q=1.0, br;q=0.5 -> serves .gz
+    let r_gz = env
+        .req(
+            "GET",
+            "/app.js",
+            &[("accept-encoding", "gzip;q=1.0, br;q=0.5")],
+        )
+        .await;
+    assert_eq!(r_gz.status, 200);
+    assert_eq!(r_gz.headers.get("content-encoding"), Some("gzip"));
+    assert_eq!(r_gz.headers.get("vary"), Some("Accept-Encoding"));
+    assert_eq!(r_gz.bytes().await.unwrap().as_ref(), fake_gz.as_slice());
+
+    // 3. Fallback from missing .br to available .gz
+    let r_fallback = env
+        .req("GET", "/only-gz.css", &[("accept-encoding", "br, gzip")])
+        .await;
+    assert_eq!(r_fallback.status, 200);
+    assert_eq!(r_fallback.headers.get("content-encoding"), Some("gzip"));
+    assert_eq!(r_fallback.headers.get("vary"), Some("Accept-Encoding"));
+    assert_eq!(
+        r_fallback.headers.get("content-type"),
+        Some("text/css; charset=utf-8")
+    );
+    assert_eq!(r_fallback.bytes().await.unwrap().as_ref(), b"GZIP-CSS");
+
+    // 4. Filename already ending in .gz skips precompressed sibling lookup
+    let r_already = env
+        .req("GET", "/archive.gz", &[("accept-encoding", "br, gzip")])
+        .await;
+    assert_eq!(r_already.status, 200);
+    assert_eq!(r_already.headers.get("content-encoding"), None);
+    assert_eq!(r_already.bytes().await.unwrap().as_ref(), b"RAW-GZ-ARCHIVE");
+
+    env.dispose().await;
+
+    // 5. pre_compressed = false disables sibling lookup
+    let mut disabled_cfg = StaticConfig::new("memory:///site/");
+    disabled_cfg.pre_compressed = false;
+    let env_off = TestEnv::setup_files(disabled_cfg, files).await;
+    let r_off = env_off
+        .req("GET", "/only-gz.css", &[("accept-encoding", "gzip")])
+        .await;
+    assert_eq!(r_off.status, 200);
+    assert_eq!(r_off.headers.get("content-encoding"), None);
+    assert_eq!(r_off.text().await.unwrap(), "body{color:red}");
+    env_off.dispose().await;
+}
+
+#[tokio::test]
+async fn static_67_precompressed_range_bypass_and_encoding_distinct_etags() {
+    let mut files = BTreeMap::new();
+    files.insert("data.txt".to_owned(), MemoryTree::text("0123456789abcdef"));
+    files.insert(
+        "data.txt.br".to_owned(),
+        MemoryTree::bytes(b"BR-PAYLOAD".to_vec()),
+    );
+    files.insert(
+        "data.txt.gz".to_owned(),
+        MemoryTree::bytes(b"GZIP-PAYLOAD-123".to_vec()),
+    );
+
+    let env = TestEnv::setup_files(StaticConfig::new("memory:///site/"), files).await;
+
+    // 1. Range header bypasses precompressed sibling and serves 206 from uncompressed file
+    let r_range = env
+        .req(
+            "GET",
+            "/data.txt",
+            &[("accept-encoding", "br, gzip"), ("range", "bytes=2-5")],
+        )
+        .await;
+    assert_eq!(r_range.status, 206);
+    assert_eq!(r_range.headers.get("content-encoding"), None);
+    assert_eq!(r_range.headers.get("content-range"), Some("bytes 2-5/16"));
+    assert_eq!(r_range.text().await.unwrap(), "2345");
+
+    // 2. Encoding-distinct ETags for uncompressed, br, and gzip
+    let r_raw = env.req("GET", "/data.txt", &[]).await;
+    let r_br = env
+        .req("GET", "/data.txt", &[("accept-encoding", "br")])
+        .await;
+    let r_gz = env
+        .req("GET", "/data.txt", &[("accept-encoding", "gzip")])
+        .await;
+
+    let etag_raw = r_raw.headers.get("etag").unwrap().to_owned();
+    let etag_br = r_br.headers.get("etag").unwrap().to_owned();
+    let etag_gz = r_gz.headers.get("etag").unwrap().to_owned();
+
+    assert!(etag_br.ends_with("-br\""), "expected -br suffix: {etag_br}");
+    assert!(
+        etag_gz.ends_with("-gzip\""),
+        "expected -gzip suffix: {etag_gz}"
+    );
+    assert_ne!(etag_raw, etag_br);
+    assert_ne!(etag_raw, etag_gz);
+    assert_ne!(etag_br, etag_gz);
+
+    // 3. If-None-Match matches only the matching encoding's ETag
+    let r_304 = env
+        .req(
+            "GET",
+            "/data.txt",
+            &[("accept-encoding", "br"), ("if-none-match", &etag_br)],
+        )
+        .await;
+    assert_eq!(r_304.status, 304);
+    assert_eq!(r_304.headers.get("content-encoding"), Some("br"));
+    assert_eq!(r_304.headers.get("vary"), Some("Accept-Encoding"));
+
+    let r_mismatch = env
+        .req(
+            "GET",
+            "/data.txt",
+            &[("accept-encoding", "gzip"), ("if-none-match", &etag_br)],
+        )
+        .await;
+    assert_eq!(r_mismatch.status, 200);
+    assert_eq!(r_mismatch.headers.get("content-encoding"), Some("gzip"));
+
+    env.dispose().await;
+}
+
+#[tokio::test]
+async fn static_68_precompressed_preserves_exclude_and_root_containment() {
+    // 1. Exclude glob prevents serving excluded .br sibling and falls back to .gz
+    let mut files = BTreeMap::new();
+    files.insert("app.txt".to_owned(), MemoryTree::text("plain text"));
+    files.insert(
+        "app.txt.br".to_owned(),
+        MemoryTree::bytes(b"EXCLUDED-BR".to_vec()),
+    );
+    files.insert(
+        "app.txt.gz".to_owned(),
+        MemoryTree::bytes(b"ALLOWED-GZ".to_vec()),
+    );
+
+    let mut cfg = StaticConfig::new("memory:///site/");
+    cfg.exclude = vec!["*.br".to_owned()];
+    let env = TestEnv::setup_files(cfg, files).await;
+
+    let res = env
+        .req("GET", "/app.txt", &[("accept-encoding", "br, gzip")])
+        .await;
+    assert_eq!(res.status, 200);
+    assert_eq!(res.headers.get("content-encoding"), Some("gzip"));
+    assert_eq!(res.bytes().await.unwrap().as_ref(), b"ALLOWED-GZ");
+    env.dispose().await;
+
+    // 2. Canonical root containment rejects symlinked .br sibling escaping root
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let tmp = TempDirGuard(make_temp_dir("precompressed-escape"));
+        let root_dir = tmp.0.join("root");
+        std::fs::create_dir_all(&root_dir).unwrap();
+        std::fs::write(root_dir.join("safe.txt"), "SAFE-PLAIN").unwrap();
+        std::fs::write(tmp.0.join("secret.br"), "OUTSIDE-SECRET").unwrap();
+        symlink("../secret.br", root_dir.join("safe.txt.br")).unwrap();
+
+        let env_local = TestEnv::setup_local(&root_dir, StaticConfig::new("")).await;
+        let r = env_local
+            .req("GET", "/safe.txt", &[("accept-encoding", "br")])
+            .await;
+        assert_eq!(r.status, 200);
+        assert_eq!(r.headers.get("content-encoding"), None);
+        assert_eq!(r.text().await.unwrap(), "SAFE-PLAIN");
+        env_local.dispose().await;
+    }
+}

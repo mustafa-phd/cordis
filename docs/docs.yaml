@@ -1,6 +1,7 @@
 sidebar:
   guide:
     - index.md
+    - rust-quickstart.md
     - text: Essentials
       items:
         - essentials/effects.md

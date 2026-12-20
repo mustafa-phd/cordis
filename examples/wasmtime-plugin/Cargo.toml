@@ -1,0 +1,16 @@
+[workspace]
+
+[package]
+name = "cordis-example-wasmtime-plugin"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "Minimal Wasmtime Component Model plugin host example using cordis-core, cordis-wasm-host, and binary postcard payloads"
+
+[dependencies]
+cordis-core = { path = "../../crates/cordis-core" }
+cordis-wasm-host = { path = "../../crates/cordis-wasm-host" }
+postcard = { version = "1.2.0", features = ["alloc"] }
+serde = { version = "1.0.230", features = ["derive"] }
+tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread"] }

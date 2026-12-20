@@ -11,8 +11,8 @@ use cordis_core::Context;
 use cordis_http::{
     bypass_proxy, negotiate_http_connect, negotiate_socks4, open_http_connect_stream,
     open_socks_stream, proxy_cache_key, AbortController, HeaderPatch, Http, HttpConfig,
-    HttpProxyScope, LruProxyPool, ProxyDescriptor, RequestBody, RequestConfig, SocksDnsMode,
-    SocksProxyDescriptor, SocksVersion, PROXY_DISPATCHER_CACHE_LIMIT,
+    HttpProxyScope, LruProxyPool, ProxyConnector, ProxyDescriptor, RequestBody, RequestConfig,
+    SocksDnsMode, SocksProxyDescriptor, SocksVersion, PROXY_DISPATCHER_CACHE_LIMIT,
 };
 use futures_util::stream::StreamExt;
 use percent_encoding::percent_decode_str;
@@ -1784,4 +1784,125 @@ async fn redirect_re_evaluates_no_proxy_on_every_hop() {
 
     proxy_task.abort();
     direct_task.abort();
+}
+
+#[tokio::test]
+async fn http_connect_enforces_line_and_header_bounds_and_rejects_premature_eof() {
+    // 1. Normal 200 responses with CRLF and LF line endings still succeed.
+    for (label, raw) in [
+        (
+            "normal CRLF response",
+            b"HTTP/1.1 200 Connection Established\r\nProxy-Agent: test\r\n\r\n".to_vec(),
+        ),
+        (
+            "normal LF response",
+            b"HTTP/1.1 200 Connection Established\nProxy-Agent: test\n\n".to_vec(),
+        ),
+    ] {
+        let (port, task) = spawn_raw_response_proxy(raw).await;
+        let connector = ProxyConnector::http_connect(&format!("http://127.0.0.1:{port}")).unwrap();
+        let stream = connector.connect_tcp("example.invalid", 443).await;
+        assert!(
+            stream.is_ok(),
+            "expected {label} to succeed via ProxyConnector, got {stream:?}"
+        );
+
+        let raw_stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let negotiated = negotiate_http_connect(raw_stream, None, "example.invalid", 443).await;
+        assert!(
+            negotiated.is_ok(),
+            "expected {label} to succeed via negotiate_http_connect, got {negotiated:?}"
+        );
+        task.abort();
+    }
+
+    // 2. Oversized status line (> 8 KiB) -> InvalidData.
+    let mut oversized_status = b"HTTP/1.1 200 ".to_vec();
+    oversized_status.extend(std::iter::repeat_n(b'A', 9 * 1024));
+    oversized_status.extend_from_slice(b"\r\n\r\n");
+
+    // 3. Oversized single header line (> 8 KiB) -> InvalidData.
+    let mut oversized_header = b"HTTP/1.1 200 Connection Established\r\nX-Pad: ".to_vec();
+    oversized_header.extend(std::iter::repeat_n(b'B', 9 * 1024));
+    oversized_header.extend_from_slice(b"\r\n\r\n");
+
+    // 4. Excessive header count (> 128 headers, well below 64 KiB total) -> InvalidData.
+    let mut too_many_headers = b"HTTP/1.1 200 Connection Established\r\n".to_vec();
+    for i in 0..129 {
+        too_many_headers.extend_from_slice(format!("X-H-{i}: 1\r\n").as_bytes());
+    }
+    too_many_headers.extend_from_slice(b"\r\n");
+
+    // 5. Excessive total header bytes (> 64 KiB across <= 128 headers, each <= 8 KiB) -> InvalidData.
+    let mut oversized_header_block = b"HTTP/1.1 200 Connection Established\r\n".to_vec();
+    let pad_4k = "C".repeat(4 * 1024);
+    for i in 0..17 {
+        oversized_header_block.extend_from_slice(format!("X-Block-{i}: {pad_4k}\r\n").as_bytes());
+    }
+    oversized_header_block.extend_from_slice(b"\r\n");
+
+    for (label, raw) in [
+        ("oversized status line", oversized_status),
+        ("oversized header line", oversized_header),
+        ("excessive header count", too_many_headers),
+        ("excessive total header bytes", oversized_header_block),
+    ] {
+        let (port, task) = spawn_raw_response_proxy(raw).await;
+        let connector = ProxyConnector::http_connect(&format!("http://127.0.0.1:{port}")).unwrap();
+        let err = connector
+            .connect_tcp("example.invalid", 443)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.kind(),
+            io::ErrorKind::InvalidData,
+            "expected InvalidData for {label} via ProxyConnector, got {err:?}"
+        );
+
+        let raw_stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let err = negotiate_http_connect(raw_stream, None, "example.invalid", 443)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.kind(),
+            io::ErrorKind::InvalidData,
+            "expected InvalidData for {label} via negotiate_http_connect, got {err:?}"
+        );
+        task.abort();
+    }
+
+    // 6. Premature EOF before the blank terminator line -> UnexpectedEof.
+    for (label, raw) in [
+        (
+            "EOF immediately after status line",
+            b"HTTP/1.1 200 Connection Established\r\n".to_vec(),
+        ),
+        (
+            "EOF mid-headers without blank line",
+            b"HTTP/1.1 200 Connection Established\r\nProxy-Agent: test\r\n".to_vec(),
+        ),
+    ] {
+        let (port, task) = spawn_raw_response_proxy(raw).await;
+        let connector = ProxyConnector::http_connect(&format!("http://127.0.0.1:{port}")).unwrap();
+        let err = connector
+            .connect_tcp("example.invalid", 443)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.kind(),
+            io::ErrorKind::UnexpectedEof,
+            "expected UnexpectedEof for {label} via ProxyConnector, got {err:?}"
+        );
+
+        let raw_stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let err = negotiate_http_connect(raw_stream, None, "example.invalid", 443)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.kind(),
+            io::ErrorKind::UnexpectedEof,
+            "expected UnexpectedEof for {label} via negotiate_http_connect, got {err:?}"
+        );
+        task.abort();
+    }
 }

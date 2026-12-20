@@ -10,6 +10,9 @@ repository.workspace = true
 futures-util = { workspace = true }
 serde = { workspace = true }
 
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tokio = { workspace = true, features = ["rt", "time"] }
+
 [dev-dependencies]
 postcard = { workspace = true }
 

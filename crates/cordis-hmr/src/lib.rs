@@ -1,0 +1,37 @@
+#![forbid(unsafe_code)]
+
+//! Automatic WASM plugin hot reload for Cordis.
+//!
+//! Provides:
+//! - A registry of watched `.wasm` plugins mapping canonical paths to active `cordis-core`
+//!   [`cordis_core::Component`]s, [`cordis_core::Inject`] capabilities, and optional
+//!   [`cordis_wasm_host::WasmPluginObserver`] instances.
+//! - Filesystem watching via [`cordis_fs::Fs::watch`] (`cordis-fs-local` `notify` watcher +
+//!   `WatchFilter::Patterns`) with configurable `tokio::time` debouncing and serialized reload
+//!   transactions.
+//! - WASM-only enforcement rejecting forbidden native addon extensions (`.node`, `.so`, `.dylib`,
+//!   `.dll`, `.pyd`, `.sl`) using plain suffix checks with zero regular expressions.
+//! - Rollback-safe async compilation via `WasmPluginLoader::compile_file_async` before calling
+//!   `WasmPluginLoader::reload` (`ComponentRegistry::replace`).
+//! - Typed `postcard`-serializable [`ReloadEvent`] notifications and an optional loopback-only
+//!   (`127.0.0.1`) `ntex` binary control endpoint using `application/x-postcard` (zero JSON).
+//!
+//! On `wasm32` targets, only [`protocol`] types and suffix validators are compiled so
+//! workspace-wide `wasm32-unknown-unknown` builds succeed cleanly.
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "ntex"))]
+pub mod http;
+pub mod protocol;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod watcher;
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "ntex"))]
+pub use http::{loopback_bind_addr, HmrHttpControl, HMR_RELOAD_ROUTE, HMR_STATUS_ROUTE};
+pub use protocol::{
+    decode_postcard, encode_postcard, is_forbidden_native_extension, is_wasm_path,
+    validate_wasm_path, HmrConfig, HmrError, HmrErrorEnvelope, HmrReloadRequest, HmrReloadResponse,
+    HmrStatusResponse, ReloadEvent, DEFAULT_DEBOUNCE, DEFAULT_EVENT_CHANNEL_CAPACITY,
+    FORBIDDEN_NATIVE_EXTENSIONS, POSTCARD_CONTENT_TYPE,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use watcher::{WasmHmr, WatchedPlugin};
