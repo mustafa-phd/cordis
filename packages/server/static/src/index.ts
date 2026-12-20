@@ -38,6 +38,8 @@ namespace Static {
     immutable: boolean
     /** Advertise `Accept-Ranges: bytes` and serve single byte-range requests with `206 Partial Content`. */
     acceptRanges: boolean
+    /** Serve precompressed `.br` or `.gz` sibling files when accepted by the client. */
+    preCompressed: boolean
     /** Fallback file relative to `root` served with status `200 OK` when a `GET` or `HEAD` request misses a file. */
     spaFallback?: string
   }
@@ -111,6 +113,10 @@ const Config: z<Static.Config> = z.object({
     .description(
       'Advertise `Accept-Ranges: bytes` and serve single byte-range requests with `206 Partial Content`.',
     ),
+  preCompressed: z
+    .boolean()
+    .default(true)
+    .description('Serve precompressed `.br` or `.gz` sibling files when accepted by the client.'),
   spaFallback: z
     .string()
     .description(
@@ -169,12 +175,66 @@ function getStatus(error?: FsError): [status: number, statusText: string] {
 }
 
 // Computes a weak ETag from `Stats.version` when available, or from `size` and `mtime`.
-function computeEtag(stats: Stats): string {
+function computeEtag(stats: Stats, encoding?: string): string {
+  const suffix = encoding ? `-${encoding}` : ''
   if (stats.version !== undefined) {
-    return `W/"${encodeURIComponent(stats.version)}"`
+    return `W/"${encodeURIComponent(stats.version)}${suffix}"`
   }
   const mtimeMs = Number.isNaN(stats.mtime.getTime()) ? 0 : stats.mtime.getTime()
-  return `W/"${stats.size.toString(16)}-${mtimeMs.toString(16)}"`
+  return `W/"${stats.size.toString(16)}-${mtimeMs.toString(16)}${suffix}"`
+}
+
+interface PreCompressedCandidate {
+  readonly encoding: 'br' | 'gzip'
+  readonly ext: '.br' | '.gz'
+}
+
+const PRE_COMPRESSED_BR: PreCompressedCandidate = { encoding: 'br', ext: '.br' }
+const PRE_COMPRESSED_GZIP: PreCompressedCandidate = { encoding: 'gzip', ext: '.gz' }
+
+// Returns accepted precompressed candidates (`.br`, `.gz`) in negotiated client/server preference order.
+function getPreCompressedCandidates(req: Request): readonly PreCompressedCandidate[] {
+  const first = req.acceptsEncodings('br', 'gzip')
+  if (!first) return []
+  if (first === 'br') {
+    return req.acceptsEncodings('gzip')
+      ? [PRE_COMPRESSED_BR, PRE_COMPRESSED_GZIP]
+      : [PRE_COMPRESSED_BR]
+  }
+  return req.acceptsEncodings('br')
+    ? [PRE_COMPRESSED_GZIP, PRE_COMPRESSED_BR]
+    : [PRE_COMPRESSED_GZIP]
+}
+
+// Appends `field` to `Vary` without duplicating existing tokens or mutating `Vary: *`.
+function appendVary(headers: Headers, field: string): void {
+  const existing = headers.get('vary')
+  if (!existing) {
+    headers.set('vary', field)
+    return
+  }
+  const target = field.toLowerCase()
+  const len = existing.length
+  let start = 0
+  while (start < len) {
+    let comma = existing.indexOf(',', start)
+    if (comma === -1) comma = len
+
+    let s = start
+    let e = comma
+    while (s < e && (existing.charCodeAt(s) === 32 || existing.charCodeAt(s) === 9)) s++
+    while (e > s && (existing.charCodeAt(e - 1) === 32 || existing.charCodeAt(e - 1) === 9)) e--
+
+    const tokenLen = e - s
+    if (tokenLen === 1 && existing.charCodeAt(s) === 42) {
+      return
+    }
+    if (tokenLen === target.length && existing.slice(s, e).toLowerCase() === target) {
+      return
+    }
+    start = comma + 1
+  }
+  headers.set('vary', `${existing}, ${field}`)
 }
 
 // Formats a `Cache-Control` header value from `maxAge` (seconds) and `immutable`.
@@ -597,6 +657,7 @@ const Static = Component.define({
       head?: boolean
       cache?: boolean
       range?: boolean
+      checkExclude?: boolean
     }
 
     // Builds the HTTP response for a probed regular file, opening a stream only
@@ -607,20 +668,57 @@ const Static = Component.define({
       req: Request,
       options: ReadOptions = {},
     ): Promise<Response | FsError> {
-      const { disposition, head = false, cache = true, range: allowRange = true } = options
+      const {
+        disposition,
+        head = false,
+        cache = true,
+        range: allowRange = true,
+        checkExclude = true,
+      } = options
+
+      const filename = decodeURIComponent(url.pathname.slice(url.pathname.lastIndexOf('/') + 1))
+      const hasRangeHeader = req.headers.get('range') !== null
+
+      let servedUrl = url
+      let servedStats = stats
+      let preCompressedEncoding: 'br' | 'gzip' | undefined
+
+      if (
+        config.preCompressed &&
+        !hasRangeHeader &&
+        !filename.endsWith('.br') &&
+        !filename.endsWith('.gz')
+      ) {
+        const candidates = getPreCompressedCandidates(req)
+        for (let i = 0; i < candidates.length; i++) {
+          const candidate = candidates[i]
+          const siblingUrl = new URL(url.href + candidate.ext)
+          const outcome = await probeCandidate(siblingUrl, checkExclude)
+          if (outcome.kind === 'file') {
+            servedUrl = outcome.canonical
+            servedStats = outcome.stats
+            preCompressedEncoding = candidate.encoding
+            break
+          }
+        }
+      }
 
       const headers = new Headers()
+      if (preCompressedEncoding) {
+        headers.set('content-encoding', preCompressedEncoding)
+        appendVary(headers, 'Accept-Encoding')
+      }
       if (cache) {
-        const etag = config.etag ? computeEtag(stats) : undefined
+        const etag = config.etag ? computeEtag(servedStats, preCompressedEncoding) : undefined
         if (etag) headers.set('etag', etag)
-        const hasValidMtime = !Number.isNaN(stats.mtime.getTime())
+        const hasValidMtime = !Number.isNaN(servedStats.mtime.getTime())
         if (config.lastModified && hasValidMtime) {
-          headers.set('last-modified', stats.mtime.toUTCString())
+          headers.set('last-modified', servedStats.mtime.toUTCString())
         }
         if (cacheControlHeader !== undefined) {
           headers.set('cache-control', cacheControlHeader)
         }
-        if (isFresh(req.headers, etag, config.lastModified ? stats.mtime : undefined)) {
+        if (isFresh(req.headers, etag, config.lastModified ? servedStats.mtime : undefined)) {
           return new Response(null, { status: 304, statusText: 'Not Modified', headers })
         }
       }
@@ -630,9 +728,9 @@ const Static = Component.define({
         headers.set('accept-ranges', 'bytes')
         const rangeHeader = req.headers.get('range')
         if (rangeHeader !== null) {
-          const parsed = parseRange(rangeHeader, stats.size)
+          const parsed = parseRange(rangeHeader, servedStats.size)
           if (parsed === 'unsatisfiable') {
-            headers.set('content-range', `bytes */${stats.size}`)
+            headers.set('content-range', `bytes */${servedStats.size}`)
             return new Response(null, {
               status: 416,
               statusText: 'Range Not Satisfiable',
@@ -645,12 +743,14 @@ const Static = Component.define({
         }
       }
 
-      const filename = decodeURIComponent(url.pathname.slice(url.pathname.lastIndexOf('/') + 1))
       const knownMime = contentType(filename)
-      const contentLength = byteRange ? byteRange.end - byteRange.start + 1 : stats.size
+      const contentLength = byteRange ? byteRange.end - byteRange.start + 1 : servedStats.size
       headers.set('content-length', String(contentLength))
       if (byteRange) {
-        headers.set('content-range', `bytes ${byteRange.start}-${byteRange.end}/${stats.size}`)
+        headers.set(
+          'content-range',
+          `bytes ${byteRange.start}-${byteRange.end}/${servedStats.size}`,
+        )
       }
       if (disposition === 'attachment') {
         headers.set(
@@ -664,11 +764,15 @@ const Static = Component.define({
       const status = byteRange ? 206 : 200
       const statusText = byteRange ? 'Partial Content' : 'OK'
       const fileRef = byteRange
-        ? ctx.std.fs.file(url).slice(byteRange.start, byteRange.end + 1)
-        : ctx.std.fs.file(url)
+        ? ctx.std.fs.file(servedUrl).slice(byteRange.start, byteRange.end + 1)
+        : ctx.std.fs.file(servedUrl)
 
       if (knownMime) {
         headers.set('content-type', knownMime)
+        return new Response(head ? null : fileRef.stream(), { status, statusText, headers })
+      }
+      if (preCompressedEncoding) {
+        headers.set('content-type', 'application/octet-stream')
         return new Response(head ? null : fileRef.stream(), { status, statusText, headers })
       }
       if (head && contentLength === 0) {
@@ -942,6 +1046,7 @@ const Static = Component.define({
                 head: isHead,
                 cache: false,
                 range: false,
+                checkExclude: false,
               })
             : undefined
         if (errorPage instanceof Response) {

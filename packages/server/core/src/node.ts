@@ -2,7 +2,18 @@ import { isNullable } from 'cosmokit'
 import * as http from 'node:http'
 import { type Duplex, Readable } from 'node:stream'
 import { WebSocketServer, WebSocket as WsWebSocket } from 'ws'
+import { negotiateAcceptEncoding } from './accept.ts'
 import { Request, Response, ServerRequestInit } from './body.ts'
+import {
+  applyCompressionHeaders,
+  compressBuffer,
+  type CompressionConfig,
+  type ContentEncoding,
+  createCompressor,
+  hasNoTransform,
+  isCompressibleContentType,
+  resolveCompressionConfig,
+} from './compression.ts'
 import { getBlockedHeaders, HOP_BY_HOP_HEADERS } from './headers.ts'
 import { listen, ListenOptions } from './listen.ts'
 import type {
@@ -53,6 +64,8 @@ export interface NodeServerTransportOptions {
   requestIdHeader?: string | false
   /** Custom function to generate a request ID when no valid incoming header is present. Defaults to `crypto.randomUUID()`. */
   genReqId?: (req: Request) => string
+  /** Server-wide HTTP response compression configuration. Defaults to `true`. */
+  compression?: CompressionConfig
 }
 
 /** Strategy for closing open HTTP keep-alive connections during server shutdown. */
@@ -240,9 +253,175 @@ function pipeWebStream(body: ReadableStream, raw: http.ServerResponse) {
   stream.pipe(raw, { end: true })
 }
 
-function flushResponse(res: Response, raw: http.ServerResponse) {
-  if (raw.headersSent) return
-  const payload = res._readPayload()
+function pipeCompressedWebStream(
+  body: ReadableStream,
+  encoding: ContentEncoding,
+  raw: http.ServerResponse,
+) {
+  const stream = Readable.fromWeb(body as any)
+  const compressor = createCompressor(encoding)
+  stream.on('error', () => {
+    compressor.destroy()
+    raw.destroy()
+  })
+  compressor.on('error', () => {
+    stream.destroy()
+    raw.destroy()
+  })
+  raw.on('close', () => {
+    if (!raw.writableEnded) {
+      stream.destroy()
+      compressor.destroy()
+    }
+  })
+  stream.pipe(compressor).pipe(raw, { end: true })
+}
+
+function createReplayReadable(
+  buffered: Uint8Array[],
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+): Readable {
+  let index = 0
+  let reading = false
+  let done = false
+
+  return new Readable({
+    read() {
+      if (index < buffered.length) {
+        const chunk = buffered[index]
+        buffered[index++] = undefined as unknown as Uint8Array
+        if (index === buffered.length) {
+          buffered.length = 0
+        }
+        this.push(chunk)
+        return
+      }
+      if (reading || done) return
+      reading = true
+      reader.read().then(
+        (result) => {
+          reading = false
+          if (result.done) {
+            done = true
+            reader.releaseLock()
+            this.push(null)
+            return
+          }
+          if (result.value.byteLength === 0) {
+            this.read(0)
+            return
+          }
+          this.push(result.value)
+        },
+        (err) => {
+          reading = false
+          done = true
+          reader.releaseLock()
+          this.destroy(err)
+        },
+      )
+    },
+    destroy(err, callback) {
+      buffered.length = 0
+      if (!done) {
+        done = true
+        reader.cancel(err).catch(() => {})
+      }
+      callback(err)
+    },
+  })
+}
+
+async function flushThresholdStream(
+  body: ReadableStream<Uint8Array>,
+  payload: ReturnType<Response['_readPayload']>,
+  encoding: ContentEncoding,
+  threshold: number,
+  raw: http.ServerResponse,
+) {
+  const reader = body.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  let aborted = false
+
+  const onClose = () => {
+    if (!raw.writableEnded) {
+      aborted = true
+      reader.cancel().catch(() => {})
+    }
+  }
+  raw.on('close', onClose)
+
+  try {
+    while (total < threshold) {
+      const { done, value } = await reader.read()
+      if (aborted || raw.destroyed || raw.writableEnded) {
+        reader.cancel().catch(() => {})
+        return
+      }
+      if (done) {
+        reader.releaseLock()
+        raw.removeListener('close', onClose)
+        if (!raw.headersSent) {
+          raw.writeHead(
+            payload.status,
+            payload.statusText || undefined,
+            toOutgoingHeaders(payload.headers),
+          )
+        }
+        if (chunks.length === 0) {
+          raw.end()
+        } else if (chunks.length === 1) {
+          raw.end(chunks[0])
+        } else {
+          raw.end(Buffer.concat(chunks, total))
+        }
+        return
+      }
+      if (value.byteLength > 0) {
+        chunks.push(value)
+        total += value.byteLength
+      }
+    }
+  } catch {
+    raw.removeListener('close', onClose)
+    reader.releaseLock()
+    raw.destroy()
+    return
+  }
+
+  raw.removeListener('close', onClose)
+  if (aborted || raw.destroyed || raw.writableEnded) {
+    reader.cancel().catch(() => {})
+    return
+  }
+
+  applyCompressionHeaders(payload.headers, encoding)
+  raw.writeHead(payload.status, payload.statusText || undefined, toOutgoingHeaders(payload.headers))
+
+  const source = createReplayReadable(chunks, reader)
+  const compressor = createCompressor(encoding)
+  source.on('error', () => {
+    compressor.destroy()
+    raw.destroy()
+  })
+  compressor.on('error', () => {
+    source.destroy()
+    raw.destroy()
+  })
+  raw.on('close', () => {
+    if (!raw.writableEnded) {
+      source.destroy()
+      compressor.destroy()
+    }
+  })
+  source.pipe(compressor).pipe(raw, { end: true })
+}
+
+function flushUncompressed(
+  payload: ReturnType<Response['_readPayload']>,
+  raw: http.ServerResponse,
+) {
   raw.writeHead(payload.status, payload.statusText || undefined, toOutgoingHeaders(payload.headers))
   const bodyInit = payload.bodyInit
   if (isNullable(bodyInit)) {
@@ -274,6 +453,188 @@ function flushResponse(res: Response, raw: http.ServerResponse) {
     return
   }
   pipeWebStream(new globalThis.Response(bodyInit).body!, raw)
+}
+
+function flushCompressedBuffer(
+  payload: ReturnType<Response['_readPayload']>,
+  encoding: ContentEncoding,
+  data: Uint8Array | string,
+  raw: http.ServerResponse,
+) {
+  applyCompressionHeaders(payload.headers, encoding)
+  compressBuffer(encoding, data, (err, compressed) => {
+    if (raw.destroyed || raw.writableEnded) return
+    if (err) {
+      raw.destroy(err)
+      return
+    }
+    if (!raw.headersSent) {
+      raw.writeHead(
+        payload.status,
+        payload.statusText || undefined,
+        toOutgoingHeaders(payload.headers),
+      )
+    }
+    raw.end(compressed)
+  })
+}
+
+function flushResponse(
+  req: Request,
+  res: Response,
+  raw: http.ServerResponse,
+  serverCompression: CompressionConfig | undefined,
+) {
+  if (raw.headersSent) return
+  const payload = res._readPayload()
+  const bodyInit = payload.bodyInit
+  if (isNullable(bodyInit)) {
+    raw.writeHead(
+      payload.status,
+      payload.statusText || undefined,
+      toOutgoingHeaders(payload.headers),
+    )
+    raw.end()
+    return
+  }
+
+  const compression = resolveCompressionConfig(serverCompression, payload.compression)
+  if (
+    !compression ||
+    req.method === 'HEAD' ||
+    payload.status < 200 ||
+    payload.status === 204 ||
+    payload.status === 206 ||
+    payload.status === 304 ||
+    payload.headers.has('content-encoding') ||
+    hasNoTransform(payload.headers.get('cache-control')) ||
+    !isCompressibleContentType(
+      payload.headers.get('content-type'),
+      compression.filter,
+      typeof bodyInit === 'string',
+    )
+  ) {
+    flushUncompressed(payload, raw)
+    return
+  }
+
+  const encoding = negotiateAcceptEncoding(req.headers, compression.encodings) as
+    | ContentEncoding
+    | false
+  if (!encoding) {
+    flushUncompressed(payload, raw)
+    return
+  }
+
+  const threshold = compression.threshold
+
+  if (typeof bodyInit === 'string') {
+    if (Buffer.byteLength(bodyInit, 'utf8') < threshold) {
+      flushUncompressed(payload, raw)
+      return
+    }
+    flushCompressedBuffer(payload, encoding, bodyInit, raw)
+    return
+  }
+  if (bodyInit instanceof Uint8Array) {
+    if (bodyInit.byteLength < threshold) {
+      flushUncompressed(payload, raw)
+      return
+    }
+    flushCompressedBuffer(payload, encoding, bodyInit, raw)
+    return
+  }
+  if (bodyInit instanceof ArrayBuffer) {
+    if (bodyInit.byteLength < threshold) {
+      flushUncompressed(payload, raw)
+      return
+    }
+    flushCompressedBuffer(payload, encoding, new Uint8Array(bodyInit), raw)
+    return
+  }
+  if (ArrayBuffer.isView(bodyInit)) {
+    if (bodyInit.byteLength < threshold) {
+      flushUncompressed(payload, raw)
+      return
+    }
+    flushCompressedBuffer(
+      payload,
+      encoding,
+      new Uint8Array(bodyInit.buffer, bodyInit.byteOffset, bodyInit.byteLength),
+      raw,
+    )
+    return
+  }
+  if (bodyInit instanceof URLSearchParams) {
+    const serialized = bodyInit.toString()
+    if (Buffer.byteLength(serialized, 'utf8') < threshold) {
+      raw.writeHead(
+        payload.status,
+        payload.statusText || undefined,
+        toOutgoingHeaders(payload.headers),
+      )
+      raw.end(serialized)
+      return
+    }
+    flushCompressedBuffer(payload, encoding, serialized, raw)
+    return
+  }
+  if (bodyInit instanceof Blob) {
+    if (bodyInit.size < threshold) {
+      flushUncompressed(payload, raw)
+      return
+    }
+    applyCompressionHeaders(payload.headers, encoding)
+    raw.writeHead(
+      payload.status,
+      payload.statusText || undefined,
+      toOutgoingHeaders(payload.headers),
+    )
+    pipeCompressedWebStream(bodyInit.stream(), encoding, raw)
+    return
+  }
+
+  const stream =
+    bodyInit instanceof ReadableStream
+      ? (bodyInit as ReadableStream<Uint8Array>)
+      : (new globalThis.Response(bodyInit).body as ReadableStream<Uint8Array>)
+
+  const rawContentLength = payload.headers.get('content-length')
+  const knownLength = rawContentLength !== null ? Number(rawContentLength) : NaN
+  if (Number.isFinite(knownLength) && knownLength >= 0) {
+    if (knownLength < threshold) {
+      raw.writeHead(
+        payload.status,
+        payload.statusText || undefined,
+        toOutgoingHeaders(payload.headers),
+      )
+      pipeWebStream(stream, raw)
+      return
+    }
+    applyCompressionHeaders(payload.headers, encoding)
+    raw.writeHead(
+      payload.status,
+      payload.statusText || undefined,
+      toOutgoingHeaders(payload.headers),
+    )
+    pipeCompressedWebStream(stream, encoding, raw)
+    return
+  }
+
+  if (threshold === 0) {
+    applyCompressionHeaders(payload.headers, encoding)
+    raw.writeHead(
+      payload.status,
+      payload.statusText || undefined,
+      toOutgoingHeaders(payload.headers),
+    )
+    pipeCompressedWebStream(stream, encoding, raw)
+    return
+  }
+
+  flushThresholdStream(stream, payload, encoding, threshold, raw).catch(() => {
+    if (!raw.destroyed) raw.destroy()
+  })
 }
 
 async function writeUpgradeResponse(socket: Duplex, response: globalThis.Response) {
@@ -396,7 +757,7 @@ export function createNodeServerTransport(
     if (!res.headers.has('x-request-id')) {
       res.headers.set('x-request-id', req.id)
     }
-    flushResponse(res, _res)
+    flushResponse(req, res, _res, options.compression)
   })
 
   httpServer.on('upgrade', async (_req, socket, head) => {

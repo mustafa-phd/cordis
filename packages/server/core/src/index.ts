@@ -4,6 +4,11 @@ import { Awaitable, defineProperty, Dict, trimSlash } from 'cosmokit'
 import type { ExtractParams } from 'path-to-regexp-typed'
 import z from 'schemastery'
 import { Request, Response } from './body.ts'
+import {
+  type CompressionConfig,
+  DEFAULT_COMPRESSION_ENCODINGS,
+  DEFAULT_COMPRESSION_THRESHOLD,
+} from './compression.ts'
 import { DEFAULT_BODY_LIMIT, HttpError } from './error.ts'
 import {
   createNodeServerTransport,
@@ -19,6 +24,13 @@ import { CompiledRoute, compileRoute, RouteIndex, RouteMatch, RoutePattern } fro
 import type { ServerWebSocket, WebSocketAcceptOptions } from './websocket.ts'
 
 export * from './body.ts'
+export {
+  type CompressionConfig,
+  type CompressionOptions,
+  type ContentEncoding,
+  DEFAULT_COMPRESSION_ENCODINGS,
+  DEFAULT_COMPRESSION_THRESHOLD,
+} from './compression.ts'
 export * from './error.ts'
 export { getBlockedHeaders, HOP_BY_HOP_HEADERS } from './headers.ts'
 export {
@@ -108,6 +120,8 @@ export namespace Route {
   export interface Options {
     /** Maximum incoming request body size in bytes for this route, overriding `Server.Config.bodyLimit`. Set to `0` or `Infinity` to disable the limit. */
     bodyLimit?: number
+    /** Enable, disable (`false`), or override response compression settings for this route. */
+    compression?: CompressionConfig
   }
 }
 
@@ -477,6 +491,7 @@ class Server extends Service<Server.Intercept> {
         maxPayload: this.config.maxPayload,
         requestIdHeader: this.config.requestIdHeader,
         genReqId: this.config.genReqId,
+        compression: this.config.compression,
       },
     )
 
@@ -510,9 +525,16 @@ class Server extends Service<Server.Intercept> {
           if (route.options.bodyLimit !== undefined) {
             matched._setBodyLimit(route.options.bodyLimit)
           }
+          const prevCompression = res._getCompression()
+          if (route.options.compression !== undefined) {
+            res._setCompression(route.options.compression)
+          }
           await matched._checkContentLength()
           return this.ctx.cascade(this, 'server/route-request', matched, res, route, () => {
-            return route['callback'](matched, res, () => runRoute(i + 1))
+            return route['callback'](matched, res, () => {
+              res._setCompression(prevCompression)
+              return runRoute(i + 1)
+            })
           })
         }
         await next()
@@ -831,6 +853,8 @@ namespace Server {
     requestIdHeader?: string | false
     /** Custom function to generate a request ID when no valid incoming header is present. Defaults to `crypto.randomUUID()`. */
     genReqId?: (req: Request) => string
+    /** Enable or configure automatic HTTP response compression (`br`, `gzip`, `deflate`). Defaults to `true`. */
+    compression?: CompressionConfig
   }
 
   /** Configuration schema for the `Server` service. */
@@ -908,6 +932,23 @@ namespace Server {
         'Incoming request header name to read the request ID from, or `false` to disable reading incoming headers.',
       ),
     genReqId: z.function().hidden(),
+    compression: z
+      .union([
+        z.boolean(),
+        z.object({
+          threshold: z
+            .natural()
+            .default(DEFAULT_COMPRESSION_THRESHOLD)
+            .description('Minimum response size in bytes before dynamic compression is applied.'),
+          encodings: z
+            .array(z.union([z.const('br'), z.const('gzip'), z.const('deflate')]))
+            .default([...DEFAULT_COMPRESSION_ENCODINGS])
+            .description('Preferred content encodings in server preference order.'),
+          filter: z.union([z.function(), z.array(z.string())]).hidden(),
+        }),
+      ])
+      .default(true)
+      .description('Enable or configure automatic HTTP response compression.'),
   })
 }
 
