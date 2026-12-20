@@ -1,10 +1,8 @@
 name: Build
 
+# Temporarily paused: manual dispatch only. Restore `push` / `pull_request` triggers to re-enable CI.
 on:
-  push:
-    branches:
-      - main
-  pull_request:
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}

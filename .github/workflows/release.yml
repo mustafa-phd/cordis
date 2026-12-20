@@ -1,9 +1,7 @@
 name: Release
 
+# Temporarily paused: manual dispatch only. Restore `push` tag triggers to re-enable automatic releases.
 on:
-  push:
-    tags:
-      - 'v*'
   workflow_dispatch:
 
 concurrency:
