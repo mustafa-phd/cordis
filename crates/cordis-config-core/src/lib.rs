@@ -40,7 +40,7 @@ pub use value::{
 pub use yaml::{
     dump_yaml, parse_yaml, resolve_core_scalar, scan_scalar_utf16, seek, seek_expr,
     unresolved_aliases, LineCounter, ParsedDocument, Utf16Range, YamlError, YamlNode,
-    YamlScalarStyle,
+    YamlScalarStyle, MAX_EVAL_DEPTH, MAX_EVAL_NODES,
 };
 
 /// Encode any serializable config engine payload using the workspace binary `postcard` format.

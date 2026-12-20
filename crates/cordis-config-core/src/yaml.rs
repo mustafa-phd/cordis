@@ -5,6 +5,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::value::{ConfigValue, PathSegment};
 
+/// Maximum number of evaluated YAML nodes (including alias expansions) allowed per document.
+pub const MAX_EVAL_NODES: usize = 65_536;
+
+/// Maximum recursion depth allowed when traversing or evaluating a YAML syntax tree.
+pub const MAX_EVAL_DEPTH: usize = 128;
+
 /// Scalar presentation style tracked in the syntax tree for `seek_expr`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum YamlScalarStyle {
@@ -764,6 +770,15 @@ pub(crate) fn parse_yaml_with_offsets(content: &str) -> (ParsedDocument, OffsetI
                 );
             }
             Event::SequenceStart(anchor_id, tag) => {
+                if stack.len() >= MAX_EVAL_DEPTH {
+                    errors.push(YamlError {
+                        message: format!(
+                            "YAML evaluation nesting depth exceeded (limit: {MAX_EVAL_DEPTH})"
+                        ),
+                        range,
+                    });
+                    break;
+                }
                 let (anchor, tag_kind) = resolve_anchor_and_tag(
                     anchor_id,
                     tag.as_deref(),
@@ -800,6 +815,15 @@ pub(crate) fn parse_yaml_with_offsets(content: &str) -> (ParsedDocument, OffsetI
                 }
             }
             Event::MappingStart(anchor_id, tag) => {
+                if stack.len() >= MAX_EVAL_DEPTH {
+                    errors.push(YamlError {
+                        message: format!(
+                            "YAML evaluation nesting depth exceeded (limit: {MAX_EVAL_DEPTH})"
+                        ),
+                        range,
+                    });
+                    break;
+                }
                 let (anchor, tag_kind) = resolve_anchor_and_tag(
                     anchor_id,
                     tag.as_deref(),
@@ -847,7 +871,14 @@ pub(crate) fn parse_yaml_with_offsets(content: &str) -> (ParsedDocument, OffsetI
     let value = match &root {
         Some(node) if errors.is_empty() => {
             let mut anchors = HashMap::new();
-            eval_node(node, &mut anchors)
+            let mut budget = EvalBudget::new();
+            match eval_node(node, &mut anchors, &mut budget) {
+                Ok((value, _)) => value,
+                Err(err) => {
+                    errors.push(err);
+                    ConfigValue::Null
+                }
+            }
         }
         _ => ConfigValue::Null,
     };
@@ -868,7 +899,7 @@ pub(crate) fn parse_yaml_with_offsets(content: &str) -> (ParsedDocument, OffsetI
 pub fn unresolved_aliases(root: &YamlNode) -> Vec<YamlError> {
     let mut seen_anchors = HashSet::new();
     let mut unresolved: Vec<(String, Utf16Range)> = Vec::new();
-    collect_alias_issues(root, &mut seen_anchors, &mut unresolved);
+    collect_alias_issues(root, &mut seen_anchors, &mut unresolved, 0);
 
     format_unresolved_aliases(unresolved, &seen_anchors)
 }
@@ -877,6 +908,7 @@ fn collect_alias_issues(
     node: &YamlNode,
     seen_anchors: &mut HashSet<String>,
     unresolved: &mut Vec<(String, Utf16Range)>,
+    depth: usize,
 ) {
     if let Some(anchor) = node.anchor() {
         seen_anchors.insert(anchor.to_string());
@@ -889,49 +921,154 @@ fn collect_alias_issues(
         }
         YamlNode::Scalar { .. } => {}
         YamlNode::Seq { items, .. } => {
+            if depth >= MAX_EVAL_DEPTH {
+                return;
+            }
             for item in items {
-                collect_alias_issues(item, seen_anchors, unresolved);
+                collect_alias_issues(item, seen_anchors, unresolved, depth + 1);
             }
         }
         YamlNode::Map { entries, .. } => {
+            if depth >= MAX_EVAL_DEPTH {
+                return;
+            }
             for (k, v) in entries {
-                collect_alias_issues(k, seen_anchors, unresolved);
-                collect_alias_issues(v, seen_anchors, unresolved);
+                collect_alias_issues(k, seen_anchors, unresolved, depth + 1);
+                collect_alias_issues(v, seen_anchors, unresolved, depth + 1);
             }
         }
     }
 }
 
-fn eval_node(node: &YamlNode, anchors: &mut HashMap<String, ConfigValue>) -> ConfigValue {
-    let result = match node {
-        YamlNode::Scalar { value, .. } => value.clone(),
-        YamlNode::Seq { items, raw, .. } => {
-            let evaluated: Vec<ConfigValue> = items.iter().map(|i| eval_node(i, anchors)).collect();
+struct EvalBudget {
+    remaining_nodes: usize,
+    depth: usize,
+}
+
+impl EvalBudget {
+    fn new() -> Self {
+        Self {
+            remaining_nodes: MAX_EVAL_NODES,
+            depth: 0,
+        }
+    }
+
+    fn charge(&mut self, nodes: usize, range: Utf16Range) -> Result<(), YamlError> {
+        match self.remaining_nodes.checked_sub(nodes) {
+            Some(remaining) => {
+                self.remaining_nodes = remaining;
+                Ok(())
+            }
+            None => Err(YamlError {
+                message: format!(
+                    "YAML evaluation node budget exceeded (limit: {MAX_EVAL_NODES} nodes)"
+                ),
+                range,
+            }),
+        }
+    }
+
+    fn enter(&mut self, range: Utf16Range) -> Result<(), YamlError> {
+        if self.depth >= MAX_EVAL_DEPTH {
+            return Err(YamlError {
+                message: format!(
+                    "YAML evaluation nesting depth exceeded (limit: {MAX_EVAL_DEPTH})"
+                ),
+                range,
+            });
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
+    fn exit(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
+    }
+}
+
+fn eval_node(
+    node: &YamlNode,
+    anchors: &mut HashMap<String, (ConfigValue, usize)>,
+    budget: &mut EvalBudget,
+) -> Result<(ConfigValue, usize), YamlError> {
+    let (result, count) = match node {
+        YamlNode::Scalar { value, range, .. } => {
+            budget.charge(1, *range)?;
+            (value.clone(), 1)
+        }
+        YamlNode::Seq {
+            items, raw, range, ..
+        } => {
+            budget.charge(1, *range)?;
+            budget.enter(*range)?;
+            let mut evaluated = Vec::with_capacity(items.len());
+            let mut total_nodes = 1usize;
+            for item in items {
+                match eval_node(item, anchors, budget) {
+                    Ok((val, item_nodes)) => {
+                        total_nodes = total_nodes.saturating_add(item_nodes);
+                        evaluated.push(val);
+                    }
+                    Err(err) => {
+                        budget.exit();
+                        return Err(err);
+                    }
+                }
+            }
+            budget.exit();
             let seq = ConfigValue::Array(evaluated);
-            if *raw {
+            let val = if *raw {
                 ConfigValue::RawValue(Box::new(seq))
             } else {
                 seq
-            }
+            };
+            (val, total_nodes)
         }
-        YamlNode::Map { entries, raw, .. } => {
-            let evaluated: Vec<(String, ConfigValue)> = entries
-                .iter()
-                .map(|(k, v)| (k.scalar_key_string(), eval_node(v, anchors)))
-                .collect();
+        YamlNode::Map {
+            entries,
+            raw,
+            range,
+            ..
+        } => {
+            budget.charge(1, *range)?;
+            budget.enter(*range)?;
+            let mut evaluated = Vec::with_capacity(entries.len());
+            let mut total_nodes = 1usize;
+            for (k, v) in entries {
+                match eval_node(v, anchors, budget) {
+                    Ok((val, val_nodes)) => {
+                        total_nodes = total_nodes.saturating_add(val_nodes);
+                        evaluated.push((k.scalar_key_string(), val));
+                    }
+                    Err(err) => {
+                        budget.exit();
+                        return Err(err);
+                    }
+                }
+            }
+            budget.exit();
             let map = ConfigValue::Object(evaluated);
-            if *raw {
+            let val = if *raw {
                 ConfigValue::RawValue(Box::new(map))
             } else {
                 map
+            };
+            (val, total_nodes)
+        }
+        YamlNode::Alias { name, range } => {
+            if let Some((val, cached_nodes)) = anchors.get(name) {
+                budget.charge(*cached_nodes, *range)?;
+                (val.clone(), *cached_nodes)
+            } else {
+                budget.charge(1, *range)?;
+                (ConfigValue::Null, 1)
             }
         }
-        YamlNode::Alias { name, .. } => anchors.get(name).cloned().unwrap_or(ConfigValue::Null),
     };
     if let Some(anchor) = node.anchor() {
-        anchors.insert(anchor.to_string(), result.clone());
+        anchors.insert(anchor.to_string(), (result.clone(), count));
     }
-    result
+    Ok((result, count))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -960,6 +1097,9 @@ impl AnchorIndex {
     fn collect(&mut self, node: &YamlNode, path: &mut Vec<AnchorStep>) {
         if let Some(anchor) = node.anchor() {
             self.anchors.insert(anchor.to_string(), path.clone());
+        }
+        if path.len() >= MAX_EVAL_DEPTH {
+            return;
         }
         match node {
             YamlNode::Seq { items, .. } => {
@@ -998,20 +1138,27 @@ impl AnchorIndex {
     }
 }
 
-fn build_anchor_map<'a>(node: &'a YamlNode, map: &mut HashMap<&'a str, &'a YamlNode>) {
+fn build_anchor_map<'a>(
+    node: &'a YamlNode,
+    map: &mut HashMap<&'a str, &'a YamlNode>,
+    depth: usize,
+) {
     if let Some(anchor) = node.anchor() {
         map.insert(anchor, node);
+    }
+    if depth >= MAX_EVAL_DEPTH {
+        return;
     }
     match node {
         YamlNode::Seq { items, .. } => {
             for item in items {
-                build_anchor_map(item, map);
+                build_anchor_map(item, map, depth + 1);
             }
         }
         YamlNode::Map { entries, .. } => {
             for (k, v) in entries {
-                build_anchor_map(k, map);
-                build_anchor_map(v, map);
+                build_anchor_map(k, map, depth + 1);
+                build_anchor_map(v, map, depth + 1);
             }
         }
         YamlNode::Scalar { .. } | YamlNode::Alias { .. } => {}
@@ -1040,7 +1187,7 @@ fn resolve_alias<'a>(mut node: &'a YamlNode, resolver: &mut AnchorResolver<'a>) 
             AnchorResolver::Lazy { root, map } => {
                 let anchors = map.get_or_insert_with(|| {
                     let mut m = HashMap::new();
-                    build_anchor_map(root, &mut m);
+                    build_anchor_map(root, &mut m, 0);
                     m
                 });
                 anchors.get(name.as_str()).copied()
@@ -1728,5 +1875,70 @@ fn write_yaml_map_entry(key: &str, val: &ConfigValue, indent: usize, out: &mut S
             out.push('\n');
             write_yaml_value(val, indent + 2, out);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn nested_seq_ast(depth: usize) -> YamlNode {
+        let mut node = YamlNode::Scalar {
+            value: ConfigValue::Int(1),
+            raw_text: "1".into(),
+            style: YamlScalarStyle::Plain,
+            anchor: None,
+            range: Utf16Range { start: 0, end: 1 },
+        };
+        for level in 0..depth {
+            node = YamlNode::Seq {
+                items: vec![node],
+                raw: false,
+                anchor: None,
+                range: Utf16Range {
+                    start: level,
+                    end: level + 1,
+                },
+            };
+        }
+        node
+    }
+
+    #[test]
+    fn eval_node_enforces_exact_max_eval_depth_boundary() {
+        let ok_root = nested_seq_ast(MAX_EVAL_DEPTH);
+        let mut anchors = HashMap::new();
+        let mut budget = EvalBudget::new();
+        let (_, count) = eval_node(&ok_root, &mut anchors, &mut budget)
+            .expect("nesting at MAX_EVAL_DEPTH should succeed");
+        assert_eq!(count, MAX_EVAL_DEPTH + 1);
+
+        let too_deep = nested_seq_ast(MAX_EVAL_DEPTH + 1);
+        let mut anchors = HashMap::new();
+        let mut budget = EvalBudget::new();
+        let err = eval_node(&too_deep, &mut anchors, &mut budget)
+            .expect_err("nesting above MAX_EVAL_DEPTH should fail");
+        assert!(
+            err.message.contains("nesting depth"),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn ast_walks_terminate_cleanly_beyond_max_eval_depth() {
+        let deep = nested_seq_ast(MAX_EVAL_DEPTH + 32);
+        assert!(unresolved_aliases(&deep).is_empty());
+
+        let doc = ParsedDocument {
+            root: Some(deep.clone()),
+            value: ConfigValue::Null,
+            lines: LineCounter::new(""),
+            errors: Vec::new(),
+        };
+        let _index = AnchorIndex::from_doc(&doc);
+
+        let mut map = HashMap::new();
+        build_anchor_map(&deep, &mut map, 0);
+        assert!(map.is_empty());
     }
 }
