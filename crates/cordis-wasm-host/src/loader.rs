@@ -1,15 +1,17 @@
 use crate::abi::{decode_postcard, encode_postcard, WasmPluginConfig};
 use crate::error::WasmHostError;
 use crate::host::{Plugin, WasmFsScope, WasmStoreState};
-use crate::limits::{StoreDropTracker, WasmResourceLimits};
+use crate::limits::{StoreDropTracker, WasmResourceLimits, DEFAULT_EVENT_QUEUE_CAPACITY};
 use cordis_core::{Component, ComponentRegistry, CoreError, EffectOutput, Fiber, Inject};
 use serde::{de::DeserializeOwned, Serialize};
 use std::any::Any;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio::sync::Mutex as AsyncMutex;
+use std::time::Duration;
+use tokio::sync::{mpsc, Mutex as AsyncMutex};
 use wasmtime::component::{Component as WasmComponent, Linker};
-use wasmtime::{Config, Engine, Store};
+use wasmtime::{Config, Engine, Store, UpdateDeadline};
 
 /// File extensions forbidden across all Cordis plugin loaders (native addons).
 pub const FORBIDDEN_NATIVE_EXTENSIONS: &[&str] = &["node", "so", "dylib", "dll"];
@@ -51,7 +53,35 @@ struct LivePluginInstance {
     store: Store<WasmStoreState>,
     bindings: Plugin,
     limits: WasmResourceLimits,
+    aborted: Arc<AtomicBool>,
+    tick_epoch: Arc<AtomicU64>,
+    deadline_tick: Arc<AtomicU64>,
     disposed: bool,
+}
+
+impl LivePluginInstance {
+    fn arm_epoch_deadline(&mut self) {
+        arm_store_epoch_deadline(
+            &mut self.store,
+            &self.tick_epoch,
+            &self.deadline_tick,
+            self.limits.epoch_deadline,
+        );
+    }
+}
+
+fn arm_store_epoch_deadline(
+    store: &mut Store<WasmStoreState>,
+    tick_epoch: &AtomicU64,
+    deadline_tick: &AtomicU64,
+    budget: Option<u64>,
+) {
+    let deadline = match budget {
+        Some(ticks) => tick_epoch.load(Ordering::Acquire).saturating_add(ticks),
+        None => u64::MAX,
+    };
+    deadline_tick.store(deadline, Ordering::Release);
+    store.set_epoch_deadline(1);
 }
 
 /// Handle to a running WASM plugin instance inside a `cordis-core` [`Fiber`].
@@ -92,12 +122,15 @@ impl WasmPluginHandle {
         let live = guard.as_mut().ok_or_else(|| {
             WasmHostError::GuestError(format!("plugin \"{}\" has been disposed", self.plugin_name))
         })?;
-        if let Some(fuel) = live.limits.initial_fuel {
-            live.store.set_fuel(fuel)?;
+        if live.aborted.load(Ordering::Acquire) {
+            return Err(WasmHostError::GuestError(format!(
+                "plugin \"{}\" has been aborted",
+                self.plugin_name
+            )));
         }
-        if let Some(deadline) = live.limits.epoch_deadline {
-            live.store.set_epoch_deadline(deadline);
-        }
+        live.store
+            .set_fuel(live.limits.initial_fuel.unwrap_or(u64::MAX))?;
+        live.arm_epoch_deadline();
         let result = live
             .bindings
             .cordis_plugin_lifecycle()
@@ -169,6 +202,7 @@ pub struct WasmPluginLoader {
     linker: Arc<Linker<WasmStoreState>>,
     limits: WasmResourceLimits,
     fs_scope: Option<WasmFsScope>,
+    tick_epoch: Arc<AtomicU64>,
 }
 
 impl WasmPluginLoader {
@@ -183,11 +217,17 @@ impl WasmPluginLoader {
         let mut linker = Linker::<WasmStoreState>::new(&engine);
         Plugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |state| state)?;
 
+        let tick_epoch = Arc::new(AtomicU64::new(0));
+        if let Some(interval) = limits.epoch_tick_interval {
+            spawn_epoch_ticker(&engine, Arc::clone(&tick_epoch), interval);
+        }
+
         Ok(Self {
             engine,
             linker: Arc::new(linker),
             limits,
             fs_scope: None,
+            tick_epoch,
         })
     }
 
@@ -215,6 +255,7 @@ impl WasmPluginLoader {
     /// Advances the Wasmtime engine epoch by 1 tick, interrupting any stores
     /// whose epoch deadline has been reached.
     pub fn increment_epoch(&self) {
+        self.tick_epoch.fetch_add(1, Ordering::Release);
         self.engine.increment_epoch();
     }
 
@@ -331,6 +372,7 @@ impl WasmPluginLoader {
         let linker = Arc::clone(&self.linker);
         let limits = self.limits.clone();
         let fs_scope = self.fs_scope.clone();
+        let tick_epoch = Arc::clone(&self.tick_epoch);
         let plugin_name = compiled.name.clone();
         let wasm_component = compiled.component;
         let inject_for_exec = inject.clone();
@@ -340,6 +382,7 @@ impl WasmPluginLoader {
             let linker = Arc::clone(&linker);
             let limits = limits.clone();
             let fs_scope = fs_scope.clone();
+            let tick_epoch = Arc::clone(&tick_epoch);
             let plugin_name = plugin_name.clone();
             let wasm_component = wasm_component.clone();
             let inject_for_exec = inject_for_exec.clone();
@@ -347,29 +390,55 @@ impl WasmPluginLoader {
 
             Box::pin(async move {
                 let config_bytes = extract_postcard_config(&raw_config)?;
+                let (event_tx, mut event_rx) = mpsc::channel(DEFAULT_EVENT_QUEUE_CAPACITY);
 
                 let state = WasmStoreState::new(
                     ctx.clone(),
                     inject_for_exec,
                     &limits,
                     fs_scope,
+                    event_tx,
                     observer.as_ref().map(WasmPluginObserver::drop_tracker),
                 );
                 let mut store = Store::new(&engine, state);
                 store.limiter(|s| &mut s.limits);
 
-                if let Some(fuel) = limits.initial_fuel {
-                    store.set_fuel(fuel).map_err(WasmHostError::from)?;
-                }
-                if let Some(deadline) = limits.epoch_deadline {
-                    store.set_epoch_deadline(deadline);
-                    store.epoch_deadline_trap();
-                }
+                store
+                    .set_fuel(limits.initial_fuel.unwrap_or(u64::MAX))
+                    .map_err(WasmHostError::from)?;
+
+                // Isolate epoch traps per plugin store: only trap when this plugin's
+                // abort flag is set or its own tick deadline expires.
+                let aborted = Arc::new(AtomicBool::new(false));
+                let deadline_tick = Arc::new(AtomicU64::new(u64::MAX));
+                let aborted_for_cb = Arc::clone(&aborted);
+                let tick_epoch_for_cb = Arc::clone(&tick_epoch);
+                let deadline_tick_for_cb = Arc::clone(&deadline_tick);
+                store.epoch_deadline_callback(move |_store_ctx| {
+                    if aborted_for_cb.load(Ordering::Acquire) {
+                        return Ok(UpdateDeadline::Interrupt);
+                    }
+                    let deadline = deadline_tick_for_cb.load(Ordering::Acquire);
+                    if deadline != u64::MAX && tick_epoch_for_cb.load(Ordering::Acquire) >= deadline
+                    {
+                        return Ok(UpdateDeadline::Interrupt);
+                    }
+                    Ok(UpdateDeadline::Continue(1))
+                });
+                arm_store_epoch_deadline(
+                    &mut store,
+                    &tick_epoch,
+                    &deadline_tick,
+                    limits.epoch_deadline,
+                );
 
                 // Tie epoch interruption directly to the owning Fiber's AbortSignal so
-                // disposal or hot-reload immediately interrupts runaway WASM code.
+                // disposal or hot-reload interrupts only this plugin without trapping
+                // healthy sibling plugins sharing the Engine.
                 let engine_for_abort = engine.clone();
+                let aborted_for_signal = Arc::clone(&aborted);
                 ctx.fiber().signal().on_abort(move || {
+                    aborted_for_signal.store(true, Ordering::Release);
                     engine_for_abort.increment_epoch();
                 });
 
@@ -388,6 +457,9 @@ impl WasmPluginLoader {
                     store,
                     bindings,
                     limits: limits.clone(),
+                    aborted,
+                    tick_epoch,
+                    deadline_tick,
                     disposed: false,
                 })));
 
@@ -401,21 +473,41 @@ impl WasmPluginLoader {
                     obs.record_handle(handle.clone());
                 }
 
+                // Spawn a fiber-scoped delivery task draining subscribed WasmEvent frames
+                // into guest `lifecycle.on-event` asynchronously to avoid re-entrant Store locks.
+                let delivery_handle = handle.clone();
+                let delivery_task = tokio::spawn(async move {
+                    while let Some(envelope) = event_rx.recv().await {
+                        if delivery_handle
+                            .call_event(&envelope.event_name, envelope.payload)
+                            .await
+                            .is_err()
+                            && !delivery_handle.is_alive().await
+                        {
+                            break;
+                        }
+                    }
+                });
+
                 // Register the live handle in an async disposer so Fiber teardown or
-                // `ComponentRegistry::replace` calls `lifecycle.dispose()` and drops
-                // the `wasmtime::Store` cleanly.
+                // `ComponentRegistry::replace` stops event delivery, calls
+                // `lifecycle.dispose()`, and drops the `wasmtime::Store` cleanly.
                 Ok(EffectOutput::async_disposer(move || {
                     Box::pin(async move {
+                        delivery_task.abort();
+                        let _ = delivery_task.await;
+
                         let mut guard = live_slot.lock().await;
                         if let Some(mut live) = guard.take() {
                             if !live.disposed {
                                 live.disposed = true;
-                                if let Some(fuel) = live.limits.dispose_fuel {
-                                    let _ = live.store.set_fuel(fuel);
-                                }
-                                if let Some(deadline) = live.limits.epoch_deadline {
-                                    live.store.set_epoch_deadline(deadline);
-                                }
+                                // Clear the abort flag so `lifecycle.dispose()` can run
+                                // with its dedicated fuel and epoch budget.
+                                live.aborted.store(false, Ordering::Release);
+                                let _ = live
+                                    .store
+                                    .set_fuel(live.limits.dispose_fuel.unwrap_or(u64::MAX));
+                                live.arm_epoch_deadline();
                                 let _ = live
                                     .bindings
                                     .cordis_plugin_lifecycle()
@@ -448,6 +540,21 @@ impl WasmPluginLoader {
         let fibers = registry.replace(old_component, new_component.clone());
         (new_component, fibers)
     }
+}
+
+fn spawn_epoch_ticker(engine: &Engine, tick_epoch: Arc<AtomicU64>, interval: Duration) {
+    let interval = interval.max(Duration::from_nanos(1));
+    let engine_weak = engine.weak();
+    let _ = std::thread::Builder::new()
+        .name("cordis-wasm-epoch-ticker".to_owned())
+        .spawn(move || loop {
+            std::thread::sleep(interval);
+            let Some(engine) = engine_weak.upgrade() else {
+                break;
+            };
+            tick_epoch.fetch_add(1, Ordering::Release);
+            engine.increment_epoch();
+        });
 }
 
 fn extract_postcard_config(raw: &Arc<dyn Any + Send + Sync>) -> Result<Vec<u8>, CoreError> {
