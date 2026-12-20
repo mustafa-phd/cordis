@@ -28,6 +28,8 @@ Matches `.github/workflows/rust.yml` (applicable whenever a `Cargo.toml` is pres
 ```bash
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --workspace --target wasm32-unknown-unknown -- -D warnings
 cargo check --workspace --all-targets
 cargo test --workspace --all-targets
+cargo test --workspace --doc
 ```
