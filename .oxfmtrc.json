@@ -14,6 +14,9 @@
     "wasm",
     "crates/*/pkg",
     "crates/**/*.toml",
+    "examples/*/pkg",
+    "examples/*/target",
+    "examples/**/*.toml",
     "node_modules",
     "yarn.lock"
   ]

@@ -122,11 +122,19 @@ Create a `cordis.yml` file listing the components to load:
 Then run the application:
 
 ```bash
-npx cordis
+npx cordis ./cordis.yml
 ```
+
+For full runnable starter projects in this repository, see:
+
+- [`examples/http-api`](https://github.com/cordiverse/cordis/tree/main/examples/http-api) — Minimal `@cordisjs/server` HTTP API with `cordis.yml`, route component, and ephemeral-port smoke test.
+- [`examples/wasm-plugin`](https://github.com/cordiverse/cordis/tree/main/examples/wasm-plugin) — Standalone Rust `1.99.1` WASM-only plugin targeting `wasm32-unknown-unknown` with binary `postcard` and `serde-wasm-bindgen` round-trip tests.
 
 ## Next Steps
 
 - [Effects](./essentials/effects.md): learn how `ctx.effect()` handles synchronous, asynchronous, and generator teardowns.
+- [HTTP Server](./essentials/http-server.md): build HTTP and WebSocket routes with `@cordisjs/server` and `examples/http-api`.
+- [CLI Reference](./essentials/cli.md): exact usage for `npx cordis ./cordis.yml` and `@cordisjs/cli-cordis` (`run --watch --inspect --log-level --daemon`).
 - [Fiber](./advanced/fiber.md): explore fiber lifecycle states, dynamic configuration updates, and graceful shutdown.
+- [Rust & WASM Plugins](./advanced/rust-wasm-plugins.md): author WASM-only Rust `1.99.1` plugins with binary `postcard` and `serde-wasm-bindgen` (`examples/wasm-plugin`).
 - [API Reference](../reference/cordis/index.md): browse the reference documentation for `Context`, `Fiber`, `Component`, `Service`, and `EventEmitter`.

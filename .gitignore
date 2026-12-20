@@ -4,6 +4,8 @@ dist
 /wasm/
 packages/*/wasm/
 crates/*/pkg/
+examples/*/pkg/
+examples/*/target/
 
 /external
 /docs/.release

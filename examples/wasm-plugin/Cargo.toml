@@ -1,0 +1,21 @@
+[workspace]
+
+[package]
+name = "cordis-example-wasm-plugin"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "Minimal WASM-only Cordis plugin example using serde, postcard, wasm-bindgen, and serde-wasm-bindgen"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+postcard = { version = "1.2.0", features = ["alloc"] }
+serde = { version = "1.0.230", features = ["derive"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = "0.3"
+serde-wasm-bindgen = "0.6.5"
+wasm-bindgen = "=0.2.130"
