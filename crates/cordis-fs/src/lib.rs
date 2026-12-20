@@ -39,7 +39,8 @@ pub use ref_::{DirEntryRef, DirRef, EntryRef, FileRef, WriteSource};
 pub use slice::{append_slice, resolve_slices, slice_stream, SliceRange};
 pub use version::match_version;
 pub use watcher::{
-    ChangeListener, ErrorListener, ReadyListener, WatchDisposer, WatchOptions, Watcher,
+    ChangeListener, ErrorListener, EventListener, ReadyListener, WatchDisposer, WatchEvent,
+    WatchEventKind, WatchOptions, Watcher,
 };
 pub use write::{is_temporary_file, temporary_url};
 
