@@ -83,25 +83,88 @@ function sanitizeUrl(url: string | URL): string {
 }
 
 const defaultPorts: Dict<string> = { 'http:': '80', 'https:': '443', 'ws:': '80', 'wss:': '443' }
+const NO_PROXY_RE = /^(\[[\da-f:.]+\]|[\w.*\-\u0080-\uffff]+)(?::(\d+))?$/i
+const DATA_URL_RE = /^data:([^,]*),(.*)$/
+const PROXY_RESOLUTION_CACHE_LIMIT = 128
 
-function bypassProxy(url: URL, noProxy: string[] = []) {
-  const hostname = url.hostname.replace(/\.$/, '')
-  const port = +(url.port || defaultPorts[url.protocol])
-  return noProxy.some((entry) => {
-    if (entry === '*') return true
+interface CompiledNoProxyRule {
+  domain: string
+  dotDomain: string
+  port: number | undefined
+}
+
+interface CompiledNoProxy {
+  frozen: boolean
+  snapshot?: readonly string[]
+  hasWildcard: boolean
+  rules: readonly CompiledNoProxyRule[]
+}
+
+const compiledNoProxyCache = new WeakMap<readonly string[], CompiledNoProxy>()
+
+function arraysEqual<T>(a: readonly T[] | undefined, b: readonly T[]): boolean {
+  if (!a || a.length !== b.length) return false
+  for (let i = 0; i < b.length; i++) {
+    if (a[i] !== b[i]) return false
+  }
+  return true
+}
+
+function compileNoProxy(noProxy: readonly string[]): CompiledNoProxy {
+  const cached = compiledNoProxyCache.get(noProxy)
+  if (cached && (cached.frozen || arraysEqual(cached.snapshot, noProxy))) {
+    return cached
+  }
+  const rules: CompiledNoProxyRule[] = []
+  let hasWildcard = false
+  for (let i = 0; i < noProxy.length; i++) {
+    let entry = noProxy[i]
+    if (entry === '*') {
+      hasWildcard = true
+      break
+    }
     if (entry.indexOf(':') !== entry.lastIndexOf(':') && !entry.startsWith('[')) {
       entry = `[${entry}]`
     }
-    const capture = /^(\[[\da-f:.]+\]|[\w.*\-\u0080-\uffff]+)(?::(\d+))?$/i.exec(entry)
-    if (!capture || (capture[2] && +capture[2] !== port)) return false
+    const capture = NO_PROXY_RE.exec(entry)
+    if (!capture) continue
     let domain: string
     try {
       domain = new URL(`http://${capture[1]}`).hostname.replace(/^\*?\./, '').replace(/\.$/, '')
     } catch {
-      return false
+      continue
     }
-    return hostname === domain || hostname.endsWith(`.${domain}`)
-  })
+    rules.push({
+      domain,
+      dotDomain: `.${domain}`,
+      port: capture[2] ? +capture[2] : undefined,
+    })
+  }
+  const frozen = Object.isFrozen(noProxy)
+  const compiled: CompiledNoProxy = {
+    frozen,
+    snapshot: frozen ? undefined : noProxy.slice(),
+    hasWildcard,
+    rules,
+  }
+  compiledNoProxyCache.set(noProxy, compiled)
+  return compiled
+}
+
+function bypassProxy(url: URL, noProxy?: readonly string[]) {
+  if (!noProxy || noProxy.length === 0) return false
+  const compiled = compileNoProxy(noProxy)
+  if (compiled.hasWildcard) return true
+  const rawHostname = url.hostname
+  const hostname = rawHostname.endsWith('.') ? rawHostname.slice(0, -1) : rawHostname
+  const port = +(url.port || defaultPorts[url.protocol])
+  const { rules } = compiled
+  for (let i = 0; i < rules.length; i++) {
+    const rule = rules[i]
+    if (rule.port !== undefined && rule.port !== port) continue
+    if (hostname === rule.domain || hostname.endsWith(rule.dotDomain)) return true
+  }
+  return false
 }
 
 /**
@@ -385,25 +448,86 @@ function normalizeMethod(method: string) {
 // we don't use `raw.ok` because it may be a 3xx redirect
 const validateStatus = (status: number) => status < 400
 
-function mergeHeaders(...sources: (Dict | Headers | undefined)[]): Dict {
+function isEmptyHeaders(source: Dict | Headers | undefined): boolean {
+  if (!source) return true
+  if (typeof (source as any)[Symbol.iterator] === 'function') {
+    const iterator = (source as Iterable<unknown>)[Symbol.iterator]()
+    const first = iterator.next()
+    if (!first.done) {
+      iterator.return?.()
+      return false
+    }
+    return true
+  }
+  for (const key in source) {
+    if (Object.prototype.hasOwnProperty.call(source, key)) return false
+  }
+  return true
+}
+
+function mergeSingleHeaders(source: Dict | Headers): Dict {
+  if (source instanceof Headers) {
+    const result: Dict = {}
+    for (const [key, value] of source) {
+      result[key] = value
+    }
+    return result
+  }
+  if (typeof (source as any)[Symbol.iterator] === 'function') {
+    return mergeHeaders([source])
+  }
+  let firstKey: string | undefined
+  let multi = false
+  for (const key in source) {
+    if (!Object.prototype.hasOwnProperty.call(source, key)) continue
+    if (firstKey === undefined) {
+      firstKey = key
+    } else {
+      multi = true
+      break
+    }
+  }
+  if (firstKey === undefined) return {}
+  if (!multi) {
+    const value = source[firstKey]
+    return isNullable(value) ? {} : { [firstKey]: value }
+  }
+  return mergeHeaders([source])
+}
+
+function mergeHeaders(sources: readonly (Dict | Headers | undefined)[]): Dict {
   const result: Dict = {}
   const keys = new Map<string, string>()
-  for (const source of sources) {
+  for (let i = 0; i < sources.length; i++) {
+    const source = sources[i]
     if (!source) continue
-    const entries: Iterable<[string, any]> =
-      typeof (source as any)[Symbol.iterator] === 'function'
-        ? (source as Iterable<[string, any]>)
-        : Object.entries(source)
-    for (const [key, value] of entries) {
-      const lower = key.toLowerCase()
-      const prev = keys.get(lower)
-      if (prev !== undefined) {
-        delete result[prev]
-        keys.delete(lower)
+    if (typeof (source as any)[Symbol.iterator] === 'function') {
+      for (const [key, value] of source as Iterable<[string, any]>) {
+        const lower = key.toLowerCase()
+        const prev = keys.get(lower)
+        if (prev !== undefined) {
+          delete result[prev]
+          keys.delete(lower)
+        }
+        if (!isNullable(value)) {
+          result[key] = value
+          keys.set(lower, key)
+        }
       }
-      if (!isNullable(value)) {
-        result[key] = value
-        keys.set(lower, key)
+    } else {
+      for (const key in source) {
+        if (!Object.prototype.hasOwnProperty.call(source, key)) continue
+        const value = source[key]
+        const lower = key.toLowerCase()
+        const prev = keys.get(lower)
+        if (prev !== undefined) {
+          delete result[prev]
+          keys.delete(lower)
+        }
+        if (!isNullable(value)) {
+          result[key] = value
+          keys.set(lower, key)
+        }
       }
     }
   }
@@ -415,13 +539,101 @@ const DEFAULT_RETRY_MAX_DELAY = 10_000
 const DEFAULT_RETRY_BACKOFF_FACTOR = 2
 const DEFAULT_RETRY_METHODS = ['GET', 'HEAD', 'OPTIONS', 'PUT', 'DELETE'] as const
 const DEFAULT_RETRY_STATUS_CODES = [408, 429, 500, 502, 503, 504] as const
+const DEFAULT_RETRY_METHOD_SET: ReadonlySet<string> = new Set(DEFAULT_RETRY_METHODS)
+const DEFAULT_RETRY_STATUS_CODE_SET: ReadonlySet<number> = new Set(DEFAULT_RETRY_STATUS_CODES)
 
 interface ResolvedRetryPolicy {
-  maxRetries: number
-  delay: number
-  maxDelay: number
-  backoffFactor: number
-  statusCodes: Set<number>
+  readonly maxRetries: number
+  readonly delay: number
+  readonly maxDelay: number
+  readonly backoffFactor: number
+  readonly statusCodes: ReadonlySet<number>
+}
+
+const DISABLED_RETRY_POLICY: ResolvedRetryPolicy = Object.freeze({
+  maxRetries: 0,
+  delay: DEFAULT_RETRY_DELAY,
+  maxDelay: DEFAULT_RETRY_MAX_DELAY,
+  backoffFactor: DEFAULT_RETRY_BACKOFF_FACTOR,
+  statusCodes: Object.freeze(new Set<number>()),
+})
+
+interface CompiledRetryPolicy extends ResolvedRetryPolicy {
+  readonly methods: ReadonlySet<string>
+  readonly rawMaxRetries: number | undefined
+  readonly rawDelay: number | undefined
+  readonly rawMaxDelay: number | undefined
+  readonly rawBackoffFactor: number | undefined
+  readonly rawMethods: readonly string[] | undefined
+  readonly methodsFrozen: boolean
+  readonly methodsSnapshot?: readonly string[]
+  readonly rawStatusCodes: readonly number[] | undefined
+  readonly statusCodesFrozen: boolean
+  readonly statusCodesSnapshot?: readonly number[]
+}
+
+const retryPolicyCache = new WeakMap<Http.RetryConfig, CompiledRetryPolicy>()
+
+function compileRetryConfig(retry: Http.RetryConfig): CompiledRetryPolicy {
+  const cached = retryPolicyCache.get(retry)
+  if (
+    cached &&
+    cached.rawMaxRetries === retry.maxRetries &&
+    cached.rawDelay === retry.delay &&
+    cached.rawMaxDelay === retry.maxDelay &&
+    cached.rawBackoffFactor === retry.backoffFactor &&
+    cached.rawMethods === retry.methods &&
+    cached.rawStatusCodes === retry.statusCodes &&
+    (retry.methods === undefined ||
+      cached.methodsFrozen ||
+      arraysEqual(cached.methodsSnapshot, retry.methods)) &&
+    (retry.statusCodes === undefined ||
+      cached.statusCodesFrozen ||
+      arraysEqual(cached.statusCodesSnapshot, retry.statusCodes))
+  ) {
+    return cached
+  }
+  const rawMax = retry.maxRetries ?? 0
+  const maxRetries = Number.isFinite(rawMax) && rawMax > 0 ? Math.floor(rawMax) : 0
+  const delay = Math.max(0, retry.delay ?? DEFAULT_RETRY_DELAY)
+  const maxDelay = Math.max(0, retry.maxDelay ?? DEFAULT_RETRY_MAX_DELAY)
+  const backoffFactor = Math.max(1, retry.backoffFactor ?? DEFAULT_RETRY_BACKOFF_FACTOR)
+  let methods: ReadonlySet<string>
+  if (retry.methods === undefined) {
+    methods = DEFAULT_RETRY_METHOD_SET
+  } else {
+    const set = new Set<string>()
+    for (let i = 0; i < retry.methods.length; i++) {
+      set.add(retry.methods[i].toUpperCase())
+    }
+    methods = set
+  }
+  const statusCodes: ReadonlySet<number> =
+    retry.statusCodes === undefined ? DEFAULT_RETRY_STATUS_CODE_SET : new Set(retry.statusCodes)
+  const methodsFrozen = retry.methods !== undefined && Object.isFrozen(retry.methods)
+  const statusCodesFrozen = retry.statusCodes !== undefined && Object.isFrozen(retry.statusCodes)
+  const compiled: CompiledRetryPolicy = Object.freeze({
+    maxRetries,
+    delay,
+    maxDelay,
+    backoffFactor,
+    methods,
+    statusCodes,
+    rawMaxRetries: retry.maxRetries,
+    rawDelay: retry.delay,
+    rawMaxDelay: retry.maxDelay,
+    rawBackoffFactor: retry.backoffFactor,
+    rawMethods: retry.methods,
+    methodsFrozen,
+    methodsSnapshot:
+      retry.methods !== undefined && !methodsFrozen ? retry.methods.slice() : undefined,
+    rawStatusCodes: retry.statusCodes,
+    statusCodesFrozen,
+    statusCodesSnapshot:
+      retry.statusCodes !== undefined && !statusCodesFrozen ? retry.statusCodes.slice() : undefined,
+  })
+  retryPolicyCache.set(retry, compiled)
+  return compiled
 }
 
 function resolveRetryPolicy(
@@ -429,36 +641,17 @@ function resolveRetryPolicy(
   method: string,
   body: unknown,
 ): ResolvedRetryPolicy {
-  const rawMax = retry?.maxRetries ?? 0
-  if (!retry || !Number.isFinite(rawMax) || rawMax <= 0 || body instanceof ReadableStream) {
-    return {
-      maxRetries: 0,
-      delay: DEFAULT_RETRY_DELAY,
-      maxDelay: DEFAULT_RETRY_MAX_DELAY,
-      backoffFactor: DEFAULT_RETRY_BACKOFF_FACTOR,
-      statusCodes: new Set(),
-    }
+  if (!retry || body instanceof ReadableStream) {
+    return DISABLED_RETRY_POLICY
   }
-  const methods = new Set((retry.methods ?? DEFAULT_RETRY_METHODS).map((m) => m.toUpperCase()))
-  if (!methods.has(method.toUpperCase())) {
-    return {
-      maxRetries: 0,
-      delay: DEFAULT_RETRY_DELAY,
-      maxDelay: DEFAULT_RETRY_MAX_DELAY,
-      backoffFactor: DEFAULT_RETRY_BACKOFF_FACTOR,
-      statusCodes: new Set(),
-    }
+  const compiled = compileRetryConfig(retry)
+  if (compiled.maxRetries <= 0) {
+    return DISABLED_RETRY_POLICY
   }
-  const delay = Math.max(0, retry.delay ?? DEFAULT_RETRY_DELAY)
-  const maxDelay = Math.max(0, retry.maxDelay ?? DEFAULT_RETRY_MAX_DELAY)
-  const backoffFactor = Math.max(1, retry.backoffFactor ?? DEFAULT_RETRY_BACKOFF_FACTOR)
-  return {
-    maxRetries: Math.floor(rawMax),
-    delay,
-    maxDelay,
-    backoffFactor,
-    statusCodes: new Set(retry.statusCodes ?? DEFAULT_RETRY_STATUS_CODES),
+  if (!compiled.methods.has(method) && !compiled.methods.has(method.toUpperCase())) {
+    return DISABLED_RETRY_POLICY
   }
+  return compiled
 }
 
 function parseRetryAfter(value: string | null): number | undefined {
@@ -503,25 +696,68 @@ function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
   })
 }
 
-function mergeRetry(...sources: (Http.RetryConfig | undefined)[]): Http.RetryConfig | undefined {
-  let result: Http.RetryConfig | undefined
-  for (const source of sources) {
-    if (!source) continue
-    result = result ? { ...result, ...source } : { ...source }
-  }
-  return result
-}
-
 function mergeConfig<T extends Http.Config>(...configs: (T | undefined)[]): T {
   const result = Object.assign({}, ...configs) as T
-  result.headers = mergeHeaders(...configs.map((config) => config?.headers))
-  const retry = mergeRetry(...configs.map((config) => config?.retry))
+  let headerCount = 0
+  let singleHeaders: Dict | Headers | undefined
+  let retry: Http.RetryConfig | undefined
+  let retryCount = 0
+  for (let i = 0; i < configs.length; i++) {
+    const config = configs[i]
+    if (!config) continue
+    if (!isEmptyHeaders(config.headers)) {
+      headerCount++
+      singleHeaders = config.headers
+    }
+    if (config.retry) {
+      retryCount++
+      retry = retryCount === 1 ? config.retry : { ...retry, ...config.retry }
+    }
+  }
+  if (headerCount === 0) {
+    result.headers = {}
+  } else if (headerCount === 1) {
+    result.headers = mergeSingleHeaders(singleHeaders!)
+  } else {
+    const headerSources: (Dict | Headers | undefined)[] = []
+    for (let i = 0; i < configs.length; i++) {
+      const headers = configs[i]?.headers
+      if (headers) headerSources.push(headers)
+    }
+    result.headers = mergeHeaders(headerSources)
+  }
   if (retry !== undefined) {
     result.retry = retry
   } else {
     delete result.retry
   }
   return result
+}
+
+async function handleDataUrl(capture: RegExpExecArray, init: Http.FetchInit): Promise<Response> {
+  if (init.method !== 'GET') {
+    return new Response(null, { status: 405, statusText: 'Method Not Allowed' })
+  }
+  let [, type, data] = capture
+  let bodyInit: BodyInit = data
+  if (type.endsWith(';base64')) {
+    type = type.slice(0, -7)
+    bodyInit = Binary.fromBase64(data)
+  } else {
+    bodyInit = decodeURIComponent(data)
+  }
+  return new Response(bodyInit, {
+    status: 200,
+    statusText: 'OK',
+    headers: { 'content-type': type },
+  })
+}
+
+interface ResolvedProxyCacheEntry {
+  registrationId: number
+  scheme: string
+  proxy: Http.ProxyDescriptor
+  scope: HttpProxyScope
 }
 
 const retryConfigSchema: z<Http.RetryConfig> = z
@@ -624,6 +860,7 @@ export class Http extends Service<Http.Intercept> {
 
   private _decoders: Dict = Object.create(null)
   private _proxies: Dict<ProxyRegistration> = Object.create(null)
+  private _proxyCache = new Map<string, ResolvedProxyCacheEntry>()
   private _transport: HttpTransport
 
   constructor(
@@ -635,6 +872,7 @@ export class Http extends Service<Http.Intercept> {
 
     this.ctx.effect(
       () => () => {
+        this._proxyCache.clear()
         this._transport.close?.()
       },
       'ctx.std.http.transport',
@@ -654,46 +892,31 @@ export class Http extends Service<Http.Intercept> {
       url: url.href,
     }))
 
-    // file: URL
-    this.ctx.on(
-      'http/fetch',
-      async (url, init, config, next) => {
-        if (url.protocol !== 'file:') return next()
-        if (init.method !== 'GET') {
-          return new Response(null, { status: 405, statusText: 'Method Not Allowed' })
-        }
-        return fetchFile(url, init, {
-          download: true,
-          onError: (error) => ctx.get('std:logger')?.error(error),
-        })
-      },
-      { prepend: true },
-    )
-
-    // data: URL
+    // file: and data: URLs
     // https://developer.mozilla.org/en-US/docs/Web/URI/Reference/Schemes/data
     this.ctx.on(
       'http/fetch',
-      async (url, init, config, next) => {
-        // data:[<media-type>][;base64],<data>
-        const capture = /^data:([^,]*),(.*)$/.exec(url.href)
-        if (!capture) return next()
-        if (init.method !== 'GET') {
-          return new Response(null, { status: 405, statusText: 'Method Not Allowed' })
+      (url, init, _config, next) => {
+        const { protocol } = url
+        if (protocol === 'http:' || protocol === 'https:') return next()
+        if (protocol === 'file:') {
+          if (init.method !== 'GET') {
+            return Promise.resolve(
+              new Response(null, { status: 405, statusText: 'Method Not Allowed' }),
+            )
+          }
+          return fetchFile(url, init, {
+            download: true,
+            onError: (error) => ctx.get('std:logger')?.error(error),
+          })
         }
-        let [, type, data] = capture
-        let bodyInit: BodyInit = data
-        if (type.endsWith(';base64')) {
-          type = type.slice(0, -7)
-          bodyInit = Binary.fromBase64(data)
-        } else {
-          bodyInit = decodeURIComponent(data)
+        if (protocol === 'data:') {
+          // data:[<media-type>][;base64],<data>
+          const capture = DATA_URL_RE.exec(url.href)
+          if (!capture) return next()
+          return handleDataUrl(capture, init)
         }
-        return new Response(bodyInit, {
-          status: 200,
-          statusText: 'OK',
-          headers: { 'content-type': type },
-        })
+        return next()
       },
       { prepend: true },
     )
@@ -726,11 +949,13 @@ export class Http extends Service<Http.Intercept> {
       for (const key of name) {
         const prev = this._proxies[key]
         if (prev && prev !== registration) {
+          this._evictProxyCache(prev.id, key)
           this._transport.evictProxy?.(prev.id, key)
         }
         this._proxies[key] = registration
       }
       return () => {
+        this._evictProxyCache(registration.id)
         this._transport.evictProxy?.(registration.id)
         for (const key of name) {
           if (this._proxies[key] === registration) {
@@ -739,6 +964,14 @@ export class Http extends Service<Http.Intercept> {
         }
       }
     }, 'ctx.std.http.proxy()')
+  }
+
+  private _evictProxyCache(registrationId: number, scheme?: string) {
+    for (const [key, entry] of this._proxyCache) {
+      if (entry.registrationId !== registrationId) continue
+      if (scheme !== undefined && entry.scheme !== scheme) continue
+      this._proxyCache.delete(key)
+    }
   }
 
   /**
@@ -931,15 +1164,28 @@ export class Http extends Service<Http.Intercept> {
     url: URL,
     config: Http.Config,
   ): { proxy: Http.ProxyDescriptor; scope: HttpProxyScope } | undefined {
-    if (!config.proxyAgent || bypassProxy(url, config.noProxy)) return
-    const proxyURL = new URL(config.proxyAgent)
+    const { proxyAgent } = config
+    if (!proxyAgent || bypassProxy(url, config.noProxy)) return
+    const cached = this._proxyCache.get(proxyAgent)
+    if (cached && this._proxies[cached.scheme]?.id === cached.registrationId) {
+      return cached
+    }
+    const proxyURL = new URL(proxyAgent)
     const scheme = proxyURL.protocol.slice(0, -1)
     const registration = this._proxies[scheme]
     if (!registration) throw new Error(`Cannot resolve proxy agent ${proxyURL}`)
-    return {
+    const entry: ResolvedProxyCacheEntry = {
+      registrationId: registration.id,
+      scheme,
       proxy: registration.resolver(proxyURL),
       scope: { registrationId: registration.id, scheme },
     }
+    if (this._proxyCache.size >= PROXY_RESOLUTION_CACHE_LIMIT) {
+      const oldestKey = this._proxyCache.keys().next().value
+      if (oldestKey !== undefined) this._proxyCache.delete(oldestKey)
+    }
+    this._proxyCache.set(proxyAgent, entry)
+    return entry
   }
 
   private async _decode(response: Response) {

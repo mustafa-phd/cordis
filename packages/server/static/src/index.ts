@@ -248,6 +248,53 @@ function isSpaRoute(req: Request, url: URL): boolean {
 // Maximum bytes buffered while probing MIME type from the first open stream.
 const MAX_PROBE_BYTES = 1024 * 1024
 
+// Maximum number of concurrent filesystem metadata probes per request.
+const MAX_PROBE_CONCURRENCY = 8
+
+// Executes `tasks` with at most `limit` in-flight promises while preserving
+// input index order in the returned array. When `shouldStop` returns `true`,
+// no further queued tasks are started and all already in-flight tasks settle.
+async function runBounded<T>(
+  tasks: readonly (() => Promise<T>)[],
+  limit: number,
+  shouldStop?: (results: (T | undefined)[]) => boolean,
+): Promise<(T | undefined)[]> {
+  if (tasks.length === 0) return []
+  if (tasks.length === 1) return [await tasks[0]()]
+
+  const results: (T | undefined)[] = new Array(tasks.length)
+  let nextIndex = 0
+  let stopped = false
+  let fatalError: unknown
+  let hasFatalError = false
+
+  const workerCount = Math.min(Math.max(1, limit), tasks.length)
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (!stopped) {
+      const index = nextIndex++
+      if (index >= tasks.length) return
+      try {
+        results[index] = await tasks[index]()
+      } catch (error) {
+        if (!hasFatalError) {
+          hasFatalError = true
+          fatalError = error
+        }
+        stopped = true
+        return
+      }
+      if (!stopped && shouldStop?.(results)) {
+        stopped = true
+        return
+      }
+    }
+  })
+
+  await Promise.all(workers)
+  if (hasFatalError) throw fatalError
+  return results
+}
+
 interface StreamProbeResult {
   mime?: string
   buffered: (Uint8Array | undefined)[]
@@ -392,6 +439,10 @@ const Static = Component.define({
     const isExcluded = config.exclude.length
       ? picomatch(config.exclude, { dot: true })
       : () => false
+    const cacheControlHeader = config.cacheControl
+      ? buildCacheControl(config.maxAge, config.immutable)
+      : undefined
+    const encodedExtensions = config.extensions.map((ext) => encodeURIComponent(ext))
 
     // The location of a path under the root, or `undefined` outside of it. The
     // URL parser removes dot segments, and collapsing consecutive slashes ensures
@@ -410,6 +461,10 @@ const Static = Component.define({
       )
     }
 
+    const spaFallbackLocation = config.spaFallback ? locate(config.spaFallback) : undefined
+    const spaFallbackEligible =
+      spaFallbackLocation !== undefined && !isExcluded(relativePath(spaFallbackLocation))
+
     // whether `candidate` is `base` (with or without a trailing slash) or lies below it
     function isWithinRoot(candidate: URL, base: URL) {
       return candidate.href.startsWith(base.href) || candidate.href + '/' === base.href
@@ -423,35 +478,118 @@ const Static = Component.define({
       return canonical
     }
 
+    // Component-scoped canonical root cache; cleared on rejection or stale mount/symlink errors.
+    let canonicalRootPromise: Promise<URL> | undefined
+
+    function invalidateCanonicalRoot(expected?: Promise<URL>) {
+      if (!expected || canonicalRootPromise === expected) {
+        canonicalRootPromise = undefined
+      }
+    }
+
+    function getCanonicalRoot(): Promise<URL> {
+      if (!canonicalRootPromise) {
+        const promise = resolveCanonicalRoot().catch((error) => {
+          invalidateCanonicalRoot(promise)
+          throw error
+        })
+        canonicalRootPromise = promise
+      }
+      return canonicalRootPromise
+    }
+
+    // Rethrows non-`FsError` values, invalidates cached root and logs on 500-class errors, and returns the `FsError`.
+    function handleFsError(error: unknown, expectedRoot?: Promise<URL>): FsError {
+      if (!(error instanceof FsError)) throw error
+      if (getStatus(error)[0] === 500) {
+        invalidateCanonicalRoot(expectedRoot)
+        ctx.get('std:logger')?.warn(error)
+      }
+      return error
+    }
+
     // Resolves `url` to its canonical location and enforces canonical root
     // containment (and `config.exclude` when `checkExclude` is true).
     async function resolveTarget(
       url: URL,
-      getCanonicalRoot: () => Promise<URL>,
       checkExclude: boolean,
     ): Promise<URL | FsError | undefined> {
+      const rootPromise = getCanonicalRoot()
+      const targetPromise = ctx.std.fs.realpath(url)
       let canonicalRoot: URL
       let canonical: URL
       try {
-        canonicalRoot = await getCanonicalRoot()
-        canonical = new URL(await ctx.std.fs.realpath(url))
+        const [resolvedRoot, resolvedTarget] = await Promise.all([rootPromise, targetPromise])
+        canonicalRoot = resolvedRoot
+        canonical = new URL(resolvedTarget)
       } catch (error) {
-        if (!(error instanceof FsError)) throw error
-        if (getStatus(error)[0] === 500) ctx.get('std:logger')?.warn(error)
-        return error
+        rootPromise.catch(() => {})
+        targetPromise.catch(() => {})
+        const fsError = handleFsError(error, rootPromise)
+        if (url.href === root.href) {
+          invalidateCanonicalRoot(rootPromise)
+        }
+        return fsError
       }
       canonical.pathname = collapseSlashes(canonical.pathname)
       if (!isWithinRoot(canonical, canonicalRoot)) {
-        return new FsError(
-          'PermissionDenied',
-          url,
-          `canonical path ${canonical.href} escapes root ${canonicalRoot.href}`,
-        )
+        // Re-verify canonical root once in case root itself is a symlink whose target changed.
+        invalidateCanonicalRoot(rootPromise)
+        try {
+          canonicalRoot = await getCanonicalRoot()
+        } catch (error) {
+          return handleFsError(error)
+        }
+        if (!isWithinRoot(canonical, canonicalRoot)) {
+          return new FsError(
+            'PermissionDenied',
+            url,
+            `canonical path ${canonical.href} escapes root ${canonicalRoot.href}`,
+          )
+        }
       }
       if (checkExclude && isExcluded(relativePath(canonical, canonicalRoot))) {
         return undefined
       }
       return canonical
+    }
+
+    type ProbeOutcome =
+      | { kind: 'file'; canonical: URL; stats: Stats }
+      | { kind: 'excluded' }
+      | { kind: 'error'; error: FsError }
+
+    // Metadata-only probe (`realpath` + `stat`) that never opens a file stream.
+    async function probeCandidate(url: URL, checkExclude: boolean): Promise<ProbeOutcome> {
+      if (checkExclude && isExcluded(relativePath(url))) {
+        return { kind: 'excluded' }
+      }
+      const target = await resolveTarget(url, checkExclude)
+      if (target === undefined) {
+        return { kind: 'excluded' }
+      }
+      if (target instanceof FsError) {
+        return { kind: 'error', error: target }
+      }
+      let stats: Stats
+      try {
+        stats = await ctx.std.fs.stat(target)
+      } catch (error) {
+        return { kind: 'error', error: handleFsError(error) }
+      }
+      if (stats.type === 'directory') {
+        return {
+          kind: 'error',
+          error: new FsError('IsADirectory', target, `is a directory: ${target.href}`),
+        }
+      }
+      if (stats.type !== 'file') {
+        return {
+          kind: 'error',
+          error: new FsError('InvalidPath', target, `not a regular file: ${target.href}`),
+        }
+      }
+      return { kind: 'file', canonical: target, stats }
     }
 
     interface ReadOptions {
@@ -461,29 +599,15 @@ const Static = Component.define({
       range?: boolean
     }
 
-    // The response of a file, or the error that prevents reading it. Metadata is
-    // queried with `ctx.std.fs.stat()` before opening any stream so conditional
-    // 304, 416, and known-extension HEAD requests perform zero file reads.
-    async function read(
+    // Builds the HTTP response for a probed regular file, opening a stream only
+    // when required (conditional 304, 416, and known-extension/empty HEAD perform zero reads).
+    async function serveFile(
       url: URL,
+      stats: Stats,
       req: Request,
       options: ReadOptions = {},
     ): Promise<Response | FsError> {
       const { disposition, head = false, cache = true, range: allowRange = true } = options
-      let stats: Stats
-      try {
-        stats = await ctx.std.fs.stat(url)
-      } catch (error) {
-        if (!(error instanceof FsError)) throw error
-        if (getStatus(error)[0] === 500) ctx.get('std:logger')?.warn(error)
-        return error
-      }
-      if (stats.type === 'directory') {
-        return new FsError('IsADirectory', url, `is a directory: ${url.href}`)
-      }
-      if (stats.type !== 'file') {
-        return new FsError('InvalidPath', url, `not a regular file: ${url.href}`)
-      }
 
       const headers = new Headers()
       if (cache) {
@@ -493,8 +617,8 @@ const Static = Component.define({
         if (config.lastModified && hasValidMtime) {
           headers.set('last-modified', stats.mtime.toUTCString())
         }
-        if (config.cacheControl) {
-          headers.set('cache-control', buildCacheControl(config.maxAge, config.immutable))
+        if (cacheControlHeader !== undefined) {
+          headers.set('cache-control', cacheControlHeader)
         }
         if (isFresh(req.headers, etag, config.lastModified ? stats.mtime : undefined)) {
           return new Response(null, { status: 304, statusText: 'Not Modified', headers })
@@ -543,36 +667,13 @@ const Static = Component.define({
         ? ctx.std.fs.file(url).slice(byteRange.start, byteRange.end + 1)
         : ctx.std.fs.file(url)
 
-      if (head) {
-        if (knownMime || contentLength === 0) {
-          headers.set('content-type', knownMime || 'application/octet-stream')
-          return new Response(null, { status, statusText, headers })
-        }
-        let reader: ReadableStreamDefaultReader<Uint8Array>
-        let first: ReadableStreamReadResult<Uint8Array>
-        try {
-          reader = fileRef.stream().getReader()
-          first = await reader.read()
-        } catch (error) {
-          if (!(error instanceof FsError)) throw error
-          if (getStatus(error)[0] === 500) ctx.get('std:logger')?.warn(error)
-          return error
-        }
-        let mime: string | undefined
-        if (!first.done) {
-          const probe = await probeStreamMime(reader, first.value)
-          mime = probe.mime
-          if (!probe.eof && !probe.hasError) {
-            await reader.cancel().catch(() => {})
-          }
-        }
-        headers.set('content-type', mime || 'application/octet-stream')
-        return new Response(null, { status, statusText, headers })
-      }
-
       if (knownMime) {
         headers.set('content-type', knownMime)
-        return new Response(fileRef.stream(), { status, statusText, headers })
+        return new Response(head ? null : fileRef.stream(), { status, statusText, headers })
+      }
+      if (head && contentLength === 0) {
+        headers.set('content-type', 'application/octet-stream')
+        return new Response(null, { status, statusText, headers })
       }
 
       let reader: ReadableStreamDefaultReader<Uint8Array>
@@ -581,64 +682,116 @@ const Static = Component.define({
         reader = fileRef.stream().getReader()
         first = await reader.read()
       } catch (error) {
-        if (!(error instanceof FsError)) throw error
-        if (getStatus(error)[0] === 500) ctx.get('std:logger')?.warn(error)
-        return error
+        return handleFsError(error)
       }
-      let mime: string | undefined
-      let body: ReadableStream<Uint8Array>
-      if (first.done) {
-        body = new ReadableStream<Uint8Array>({
-          start(controller) {
-            controller.close()
-          },
-        })
-      } else {
-        const probe = await probeStreamMime(reader, first.value)
-        mime = probe.mime
-        body = createReplayStream(reader, probe)
+
+      const probe = first.done ? undefined : await probeStreamMime(reader, first.value)
+      headers.set('content-type', probe?.mime || 'application/octet-stream')
+
+      if (head) {
+        if (probe && !probe.eof && !probe.hasError) {
+          await reader.cancel().catch(() => {})
+        }
+        return new Response(null, { status, statusText, headers })
       }
-      headers.set('content-type', mime || 'application/octet-stream')
+
+      const body = probe
+        ? createReplayStream(reader, probe)
+        : new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.close()
+            },
+          })
       return new Response(body, { status, statusText, headers })
     }
 
-    // A file and its alternatives with the configured extensions, which apply to
-    // a missing file but not to a directory. The error is that of the file
-    // itself, and absent if it is excluded.
+    // Builds the ordered candidate URLs for `url` and its configured extensions.
+    function buildExtensionCandidates(url: URL): URL[] {
+      const candidates: URL[] = [url]
+      for (const encodedExt of encodedExtensions) {
+        candidates.push(new URL(url.href + encodedExt))
+      }
+      return candidates
+    }
+
+    // Probes a file and its configured extension alternatives (plus an optional
+    // speculative SPA fallback) in bounded parallel, then resolves the winner in
+    // strict precedence order so only the winning candidate opens a file stream.
     async function tryFile(
       url: URL,
       req: Request,
       isHead: boolean,
-      getCanonicalRoot: () => Promise<URL>,
-    ): Promise<{ result: Response | FsError | undefined; excluded: boolean }> {
+      includeSpaFallback: boolean,
+    ): Promise<{
+      result: Response | FsError | undefined
+      excluded: boolean
+      spaFallbackOutcome?: ProbeOutcome
+    }> {
+      const candidates = buildExtensionCandidates(url)
+      const extCount = candidates.length
+      const hasSpaProbe =
+        includeSpaFallback &&
+        spaFallbackEligible &&
+        spaFallbackLocation !== undefined &&
+        !candidates.some((candidate) => candidate.href === spaFallbackLocation.href)
+      if (hasSpaProbe) {
+        candidates.push(spaFallbackLocation!)
+      }
+
+      const outcomes = await runBounded(
+        candidates.map((candidate) => () => probeCandidate(candidate, true)),
+        MAX_PROBE_CONCURRENCY,
+        (results) => {
+          const base = results[0]
+          if (!base) return false
+          if (base.kind === 'file') return true
+          if (base.kind === 'error' && base.error.code === 'IsADirectory') return true
+          for (let i = 1; i < extCount; i++) {
+            const extOutcome = results[i]
+            if (!extOutcome) return false
+            if (extOutcome.kind === 'file') return true
+          }
+          return false
+        },
+      )
+
+      const baseOutcome = outcomes[0]!
       let result: Response | FsError | undefined
       let excluded = false
-      if (isExcluded(relativePath(url))) {
+      if (baseOutcome.kind === 'excluded') {
         excluded = true
+      } else if (baseOutcome.kind === 'file') {
+        result = await serveFile(baseOutcome.canonical, baseOutcome.stats, req, {
+          disposition: config.disposition,
+          head: isHead,
+        })
+        if (result instanceof Response) return { result, excluded: false }
       } else {
-        const target = await resolveTarget(url, getCanonicalRoot, true)
-        if (target === undefined) {
-          excluded = true
-        } else {
-          result =
-            target instanceof URL
-              ? await read(target, req, { disposition: config.disposition, head: isHead })
-              : target
-          if (result instanceof Response) return { result, excluded: false }
-          if (result?.code === 'IsADirectory') return { result, excluded: false }
+        result = baseOutcome.error
+        if (result.code === 'IsADirectory') {
+          return {
+            result,
+            excluded: false,
+            spaFallbackOutcome: hasSpaProbe ? outcomes[extCount] : undefined,
+          }
         }
       }
-      for (const ext of config.extensions) {
-        const candidate = new URL(url.href + encodeURIComponent(ext))
-        if (isExcluded(relativePath(candidate))) continue
-        const target = await resolveTarget(candidate, getCanonicalRoot, true)
-        const response =
-          target instanceof URL
-            ? await read(target, req, { disposition: config.disposition, head: isHead })
-            : undefined
+
+      for (let i = 1; i < extCount; i++) {
+        const extOutcome = outcomes[i] ?? (await probeCandidate(candidates[i], true))
+        if (extOutcome.kind !== 'file') continue
+        const response = await serveFile(extOutcome.canonical, extOutcome.stats, req, {
+          disposition: config.disposition,
+          head: isHead,
+        })
         if (response instanceof Response) return { result: response, excluded: false }
       }
-      return { result, excluded }
+
+      return {
+        result,
+        excluded,
+        spaFallbackOutcome: hasSpaProbe ? outcomes[extCount] : undefined,
+      }
     }
 
     const handle = async (
@@ -648,10 +801,11 @@ const Static = Component.define({
     ) => {
       const isHead = req.method === 'HEAD'
       const url = locate(req.params.path?.replace(/^\/+/, '') ?? '')
-      let canonicalRootPromise: Promise<URL> | undefined
-      const getCanonicalRoot = () => (canonicalRootPromise ??= resolveCanonicalRoot())
       let status: number, statusText: string
       let excluded = false
+      let spaFallbackOutcome: ProbeOutcome | undefined
+      const canSpaRoute = Boolean(spaFallbackEligible && url && isSpaRoute(req, url))
+
       if (!url) {
         status = 403
         statusText = 'Forbidden'
@@ -661,23 +815,98 @@ const Static = Component.define({
         if (rel && isExcluded(rel)) {
           excluded = true
         } else {
-          let allExcluded = config.index.length > 0
+          interface IndexGroup {
+            valid: boolean
+            start: number
+            end: number
+          }
+          const groups: IndexGroup[] = []
+          const probeUrls: URL[] = []
           for (const index of config.index) {
             const location = locate(index, url)
             if (!location) {
+              groups.push({ valid: false, start: 0, end: 0 })
+              continue
+            }
+            const start = probeUrls.length
+            probeUrls.push(...buildExtensionCandidates(location))
+            groups.push({ valid: true, start, end: probeUrls.length })
+          }
+          const hasSpaProbe =
+            canSpaRoute &&
+            spaFallbackLocation !== undefined &&
+            !probeUrls.some((candidate) => candidate.href === spaFallbackLocation.href)
+          const spaProbeIndex = hasSpaProbe ? probeUrls.length : -1
+          if (hasSpaProbe) {
+            probeUrls.push(spaFallbackLocation!)
+          }
+
+          const outcomes = await runBounded(
+            probeUrls.map((candidate) => () => probeCandidate(candidate, true)),
+            MAX_PROBE_CONCURRENCY,
+            (results) => {
+              for (const group of groups) {
+                if (!group.valid) continue
+                const base = results[group.start]
+                if (!base) return false
+                if (base.kind === 'file') return true
+                if (base.kind === 'error' && base.error.code === 'IsADirectory') continue
+                for (let i = group.start + 1; i < group.end; i++) {
+                  const extOutcome = results[i]
+                  if (!extOutcome) return false
+                  if (extOutcome.kind === 'file') return true
+                }
+              }
+              return false
+            },
+          )
+
+          let allExcluded = config.index.length > 0
+          for (const group of groups) {
+            if (!group.valid) {
               allExcluded = false
               continue
             }
-            const attempt = await tryFile(location, req, isHead, getCanonicalRoot)
-            if (attempt.result instanceof Response) return attempt.result
-            if (!attempt.excluded) allExcluded = false
+            const baseOutcome =
+              outcomes[group.start] ?? (await probeCandidate(probeUrls[group.start], true))
+            let groupExcluded = false
+            if (baseOutcome.kind === 'file') {
+              const response = await serveFile(baseOutcome.canonical, baseOutcome.stats, req, {
+                disposition: config.disposition,
+                head: isHead,
+              })
+              if (response instanceof Response) return response
+            } else if (baseOutcome.kind === 'error' && baseOutcome.error.code === 'IsADirectory') {
+              allExcluded = false
+              continue
+            } else if (baseOutcome.kind === 'excluded') {
+              groupExcluded = true
+            }
+
+            for (let i = group.start + 1; i < group.end; i++) {
+              const extOutcome = outcomes[i] ?? (await probeCandidate(probeUrls[i], true))
+              if (extOutcome.kind !== 'file') continue
+              const response = await serveFile(extOutcome.canonical, extOutcome.stats, req, {
+                disposition: config.disposition,
+                head: isHead,
+              })
+              if (response instanceof Response) return response
+            }
+            if (!groupExcluded) allExcluded = false
           }
           if (allExcluded) excluded = true
+          if (hasSpaProbe) spaFallbackOutcome = outcomes[spaProbeIndex]
         }
       } else {
-        const attempt = await tryFile(url, req, isHead, getCanonicalRoot)
+        const attempt = await tryFile(
+          url,
+          req,
+          isHead,
+          canSpaRoute && !isExcluded(relativePath(url)),
+        )
         if (attempt.result instanceof Response) return attempt.result
         excluded = attempt.excluded
+        spaFallbackOutcome = attempt.spaFallbackOutcome
         ;[status, statusText] = getStatus(attempt.result)
         if (attempt.result?.code === 'IsADirectory' && config.redirect && !req.path.endsWith('/')) {
           const location = buildRedirectLocation(
@@ -691,14 +920,13 @@ const Static = Component.define({
           })
         }
       }
-      if (status === 404 && !excluded && config.spaFallback && url && isSpaRoute(req, url)) {
-        const fallbackLocation = locate(config.spaFallback)
-        if (fallbackLocation && !isExcluded(relativePath(fallbackLocation))) {
-          const fallbackTarget = await resolveTarget(fallbackLocation, getCanonicalRoot, true)
-          const fallback =
-            fallbackTarget instanceof URL
-              ? await read(fallbackTarget, req, { head: isHead })
-              : undefined
+      if (status === 404 && !excluded && canSpaRoute && spaFallbackLocation) {
+        const fallbackOutcome =
+          spaFallbackOutcome ?? (await probeCandidate(spaFallbackLocation, true))
+        if (fallbackOutcome.kind === 'file') {
+          const fallback = await serveFile(fallbackOutcome.canonical, fallbackOutcome.stats, req, {
+            head: isHead,
+          })
           if (fallback instanceof Response) return fallback
         }
       }
@@ -706,11 +934,11 @@ const Static = Component.define({
       const errorPagePath = config.errorPages[status]
       if (errorPagePath) {
         const errorPageLocation = locate(errorPagePath)
-        const errorPageTarget =
-          errorPageLocation && (await resolveTarget(errorPageLocation, getCanonicalRoot, false))
+        const errorPageOutcome =
+          errorPageLocation && (await probeCandidate(errorPageLocation, false))
         const errorPage =
-          errorPageTarget instanceof URL
-            ? await read(errorPageTarget, req, {
+          errorPageOutcome?.kind === 'file'
+            ? await serveFile(errorPageOutcome.canonical, errorPageOutcome.stats, req, {
                 head: isHead,
                 cache: false,
                 range: false,

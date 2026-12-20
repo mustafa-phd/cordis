@@ -255,7 +255,7 @@ pub fn apply_patches(data: &[ConfigValue], patches: &[PatchOptions]) -> PatchRes
             if actual_name != expected_name.as_str() {
                 warnings.push(DiagnosticWarning::new(
                     "patch: name mismatch for %C (expected %C, got %C), skipping",
-                    vec![id.clone(), actual_name.to_string(), expected_name.clone()],
+                    vec![id.clone(), expected_name.clone(), actual_name.to_string()],
                 ));
                 continue;
             }

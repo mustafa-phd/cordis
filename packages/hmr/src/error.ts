@@ -4,6 +4,7 @@ import { codeFrameColumns } from '@babel/code-frame'
 import { readFileSync } from 'node:fs'
 import { basename, extname, isAbsolute } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { format } from 'node:util'
 import { requireInternal } from './runtime/internal.ts'
 
 interface ErrorLocation {
@@ -217,23 +218,52 @@ function formatErrorMessage(e: any): string {
   return String(e)
 }
 
-export function handleError(ctx: Context, e: any) {
+/** Report a warning through `std:logger` when available, otherwise through `console.warn`. */
+export function reportWarn(ctx: Context, message: unknown, ...args: unknown[]) {
   const logger = ctx.get('std:logger')
+  if (logger) {
+    logger.warn(message as any, ...args)
+  } else {
+    try {
+      if (typeof message === 'string' && args.length > 0) {
+        const template = message.replace(/%([%C])/g, (_, token) => (token === 'C' ? '%s' : '%%'))
+        // oxlint-disable-next-line no-console
+        globalThis.console?.warn?.('[cordis:hmr]', format(template, ...args))
+      } else if (args.length > 0) {
+        // oxlint-disable-next-line no-console
+        globalThis.console?.warn?.('[cordis:hmr]', message, ...args)
+      } else {
+        // oxlint-disable-next-line no-console
+        globalThis.console?.warn?.('[cordis:hmr]', message)
+      }
+    } catch {}
+  }
+}
+
+export function handleError(ctx: Context, e: any) {
   if (isBuildFailure(e)) {
     for (const error of e.errors) {
       if (!error.location) {
-        logger?.warn(error.text)
+        reportWarn(ctx, error.text)
         continue
       }
       const { file, line, column } = error.location
-      const formatted = renderCodeFrame(
-        { file, line, column: column !== undefined ? column : undefined },
-        error.text,
-      )
+      const oneBasedColumn =
+        typeof column === 'number' && Number.isInteger(column) && column >= 0
+          ? column + 1
+          : undefined
+      const formatted = renderCodeFrame({ file, line, column: oneBasedColumn }, error.text)
       if (formatted) {
-        logger?.warn(formatted)
+        reportWarn(ctx, formatted)
       } else {
-        logger?.warn(error.text)
+        const location = file
+          ? typeof line === 'number'
+            ? oneBasedColumn !== undefined
+              ? `${file}:${line}:${oneBasedColumn}`
+              : `${file}:${line}`
+            : file
+          : ''
+        reportWarn(ctx, location ? `${location}: ${error.text}` : error.text)
       }
     }
     return
@@ -243,10 +273,10 @@ export function handleError(ctx: Context, e: any) {
   for (const location of extractLocations(e)) {
     const formatted = renderCodeFrame(location, message)
     if (formatted) {
-      logger?.warn(formatted)
+      reportWarn(ctx, formatted)
       return
     }
   }
 
-  logger?.warn(e)
+  reportWarn(ctx, e)
 }

@@ -1,7 +1,7 @@
 import { Component, Service } from 'cordis'
 import type {} from '@cordisjs/logger'
 import { HttpError } from '@cordisjs/http'
-import type { Request } from '@cordisjs/server'
+import { type Request, HttpError as ServerHttpError } from '@cordisjs/server'
 import z from 'schemastery'
 
 namespace Proxy {
@@ -66,6 +66,20 @@ const wsHandshakeHeaders = [
 ]
 // Undici decodes the body, so its upstream encoding and length no longer describe it.
 const reservedResponseHeaders = [...hopByHopHeaders, 'content-encoding', 'content-length']
+
+function findServerHttpError(error: unknown): ServerHttpError | undefined {
+  const seen = new Set<unknown>()
+  let current: unknown = error
+  while (current && !seen.has(current)) {
+    if (ServerHttpError.is(current)) return current
+    seen.add(current)
+    if (typeof current === 'object' && 'cause' in current) {
+      current = (current as { cause?: unknown }).cause
+    } else {
+      break
+    }
+  }
+}
 
 function blockedHeaders(incoming: Headers, reserved: Iterable<string>) {
   const blocked = new Set(reserved)
@@ -192,6 +206,8 @@ const Proxy = Component.define({
           redirect: 'manual',
         })) as unknown as Response
       } catch (error) {
+        const serverError = findServerHttpError(error)
+        if (serverError) throw serverError
         if (HttpError.is(error)) {
           ctx.get('std:logger')?.warn(error)
           if (error.code === 'TIMEOUT') {
@@ -267,7 +283,12 @@ const Proxy = Component.define({
         return new Response(null, { status: 502, statusText: 'Bad Gateway' })
       }
 
-      const downstream = await accept()
+      const acceptOptions = upstream.protocol
+        ? { protocol: upstream.protocol }
+        : req.headers.has('sec-websocket-protocol')
+          ? { protocol: '' }
+          : undefined
+      const downstream = await accept(acceptOptions)
       downstream.binaryType = 'arraybuffer'
 
       // Both sockets have opened, so forwarding never calls send() on a connecting socket.

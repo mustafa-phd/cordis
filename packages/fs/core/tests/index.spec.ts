@@ -1101,6 +1101,191 @@ describe('Fs', () => {
       expect(calls).to.deep.equal([])
       await ctx.std.fs.copy('mem://bucket/dir', 'mem://bucket/dir2')
     })
+
+    it('copies sibling files concurrently within the concurrency bound for flat and nested trees', async () => {
+      const ctx = await setup()
+      const makeConcurrentProvider = (entries: Record<string, string | null>, delayMs: number) => {
+        const base = tree(entries)
+        let inFlight = 0
+        let peak = 0
+        const provider: FsProvider = {
+          ...base.provider,
+          async copy(src, dest) {
+            inFlight++
+            if (inFlight > peak) peak = inFlight
+            try {
+              await new Promise<void>((resolve) => setTimeout(resolve, delayMs))
+              const srcPath = src.pathname.replace(/\/+$/, '')
+              const destPath = dest.pathname.replace(/\/+$/, '')
+              base.entries[destPath] = base.entries[srcPath]
+            } finally {
+              inFlight--
+            }
+          },
+        }
+        return { provider, entries: base.entries, getPeak: () => peak }
+      }
+
+      const flatEntries: Record<string, string | null> = { '/src': null }
+      for (let i = 0; i < 40; i++) {
+        flatEntries[`/src/f${String(i).padStart(2, '0')}.txt`] = `data-${i}`
+      }
+      const flat = makeConcurrentProvider(flatEntries, 15)
+      ctx.std.fs.mount('flat:', flat.provider)
+      await ctx.std.fs.copy('flat:///src', 'flat:///dest', { recursive: true })
+      expect(flat.getPeak()).toBeGreaterThan(1)
+      expect(flat.getPeak()).toBeLessThanOrEqual(16)
+      for (let i = 0; i < 40; i++) {
+        expect(flat.entries[`/dest/f${String(i).padStart(2, '0')}.txt`]).toBe(`data-${i}`)
+      }
+
+      const nestedEntries: Record<string, string | null> = { '/root': null }
+      for (let d = 0; d < 20; d++) {
+        const dir = `/root/d${String(d).padStart(2, '0')}`
+        nestedEntries[dir] = null
+        for (let f = 0; f < 3; f++) {
+          nestedEntries[`${dir}/f${f}.txt`] = `nested-${d}-${f}`
+        }
+      }
+      const nested = makeConcurrentProvider(nestedEntries, 10)
+      ctx.std.fs.mount('nested:', nested.provider)
+      await ctx.std.fs.copy('nested:///root', 'nested:///out', { recursive: true })
+      expect(nested.getPeak()).toBeGreaterThan(1)
+      expect(nested.getPeak()).toBeLessThanOrEqual(16)
+      for (let d = 0; d < 20; d++) {
+        const dir = `/out/d${String(d).padStart(2, '0')}`
+        for (let f = 0; f < 3; f++) {
+          expect(nested.entries[`${dir}/f${f}.txt`]).toBe(`nested-${d}-${f}`)
+        }
+      }
+    })
+
+    it('handles dereference symlinks and exclusive conflicts during concurrent directory copy', async () => {
+      const ctx = await setup()
+      const entries: Record<string, string | null> = {
+        '/target.txt': 'resolved-file',
+        '/target-dir': null,
+        '/target-dir/inner.txt': 'resolved-inner',
+        '/src': null,
+        '/src/plain.txt': 'plain',
+      }
+      const links: Record<string, string> = {
+        '/src/file-link': '/target.txt',
+        '/src/dir-link': '/target-dir',
+      }
+      const norm = (url: URL) => url.pathname.replace(/\/+$/, '')
+      const resolveLink = (path: string) => {
+        if (path in links) return links[path]
+        for (const [link, target] of Object.entries(links)) {
+          if (path.startsWith(link + '/')) return target + path.slice(link.length)
+        }
+        return path
+      }
+      const provider: FsProvider = {
+        capabilities: { exclusive: true },
+        async stat(url, { follow }) {
+          let path = norm(url)
+          if (path in links && !follow) {
+            return { type: 'symlink', size: 0, mtime: new Date(0) }
+          }
+          path = resolveLink(path)
+          if (!(path in entries)) throw new FsError('NotFound', url, 'NotFound')
+          return {
+            type: entries[path] === null ? 'directory' : 'file',
+            size: 0,
+            mtime: new Date(0),
+          }
+        },
+        async *readdir(url) {
+          const path = resolveLink(norm(url))
+          for (const key of [...Object.keys(entries), ...Object.keys(links)]) {
+            if (key.startsWith(path + '/') && !key.slice(path.length + 1).includes('/')) {
+              yield {
+                name: key.slice(path.length + 1),
+                type: key in links ? 'symlink' : entries[key] === null ? 'directory' : 'file',
+              }
+            }
+          }
+        },
+        async mkdir(url) {
+          entries[norm(url)] = null
+        },
+        async copy(src, dest, options) {
+          const srcPath = resolveLink(norm(src))
+          const destPath = norm(dest)
+          if (options.exclusive && destPath in entries) {
+            throw new FsError('AlreadyExists', dest, 'exists')
+          }
+          entries[destPath] = entries[srcPath]
+        },
+      }
+      ctx.std.fs.mount('sym:', provider)
+
+      await ctx.std.fs.copy('sym:///src', 'sym:///dest', { recursive: true, dereference: true })
+      expect(entries['/dest/plain.txt']).toBe('plain')
+      expect(entries['/dest/file-link']).toBe('resolved-file')
+      expect(entries['/dest/dir-link/inner.txt']).toBe('resolved-inner')
+
+      expect(
+        await code(
+          ctx.std.fs.copy('sym:///src', 'sym:///dest', {
+            recursive: true,
+            dereference: true,
+            exclusive: true,
+          }),
+        ),
+      ).toBe('AlreadyExists')
+    })
+
+    it('fails fast on error, settles in-flight workers cleanly, and stops starting new entries', async () => {
+      const ctx = await setup()
+      const entries: Record<string, string | null> = { '/src': null }
+      for (let i = 0; i < 40; i++) {
+        entries[`/src/f${String(i).padStart(2, '0')}.txt`] = `v${i}`
+      }
+      const base = tree(entries)
+      let started = 0
+      let settled = 0
+      const unhandled: unknown[] = []
+      const onUnhandled = (reason: unknown) => {
+        unhandled.push(reason)
+      }
+      process.on('unhandledRejection', onUnhandled)
+      try {
+        ctx.std.fs.mount('fail:', {
+          ...base.provider,
+          async copy(src, dest) {
+            started++
+            const path = src.pathname.replace(/\/+$/, '')
+            try {
+              if (path === '/src/f00.txt') {
+                await new Promise<void>((resolve) => setTimeout(resolve, 5))
+                throw new FsError('PermissionDenied', src, 'first failure')
+              }
+              if (path === '/src/f01.txt') {
+                await new Promise<void>((resolve) => setTimeout(resolve, 20))
+                throw new FsError('Busy', src, 'second failure')
+              }
+              await new Promise<void>((resolve) => setTimeout(resolve, 15))
+              base.entries[dest.pathname.replace(/\/+$/, '')] = base.entries[path]
+            } finally {
+              settled++
+            }
+          },
+        })
+
+        expect(
+          await code(ctx.std.fs.copy('fail:///src', 'fail:///dest', { recursive: true })),
+        ).toBe('PermissionDenied')
+        expect(started).toBeLessThan(40)
+        expect(settled).toBe(started)
+        // Give the event loop a tick to surface any stray unhandled rejections
+        await new Promise<void>((resolve) => setTimeout(resolve, 10))
+        expect(unhandled).toEqual([])
+      } finally {
+        process.off('unhandledRejection', onUnhandled)
+      }
+    })
   })
 
   describe('file', () => {

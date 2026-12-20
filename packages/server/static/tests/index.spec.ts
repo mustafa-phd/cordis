@@ -5,7 +5,7 @@ import * as http from 'node:http'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { pathToFileURL } from 'node:url'
-import Fs from '@cordisjs/fs'
+import Fs, { FsError } from '@cordisjs/fs'
 import MemoryFs from '@cordisjs/fs-memory'
 import NodeFs from '@cordisjs/fs-node'
 import Server from '@cordisjs/server'
@@ -1095,6 +1095,93 @@ describe('@cordisjs/server-static', () => {
       expect(await headPng.text()).to.equal('')
       expect(reads).to.equal(1)
     })
+
+    it('should match GET headers for unknown-MIME files, avoid reads on zero-byte HEAD, and cancel HEAD probe streams', async () => {
+      let reads = 0
+      let active = 0
+      const largePng = Buffer.concat([png, Buffer.alloc(64 * 1024, 0x42)])
+      class ChunkedCountingFs extends MemoryFs {
+        async read(target: URL, options?: Parameters<MemoryFs['read']>[1]) {
+          reads++
+          const { stream } = await super.read(target, options)
+          const reader = stream.getReader()
+          const chunks: Uint8Array[] = []
+          for (;;) {
+            const { done, value } = await reader.read()
+            if (done) break
+            chunks.push(value)
+          }
+          const data = Buffer.concat(chunks)
+          let offset = 0
+          active++
+          let closed = false
+          const release = () => {
+            if (!closed) {
+              closed = true
+              active--
+            }
+          }
+          return {
+            stream: new ReadableStream<Uint8Array>({
+              pull(controller) {
+                if (offset >= data.length) {
+                  release()
+                  controller.close()
+                  return
+                }
+                const end = Math.min(offset + 1024, data.length)
+                controller.enqueue(data.subarray(offset, end))
+                offset = end
+              },
+              cancel() {
+                release()
+              },
+            }),
+          }
+        }
+      }
+
+      ;({ ctx, url } = await setup(
+        {},
+        { files: { image: largePng, empty: '' }, Provider: ChunkedCountingFs },
+      ))
+
+      // Extensionless binary file: GET vs HEAD parity and reader cancellation on HEAD
+      const getRes = await fetch(`${url}/image`)
+      expect(getRes.status).to.equal(200)
+      expect(getRes.headers.get('content-type')).to.equal('image/png')
+      expect(Buffer.from(await getRes.arrayBuffer())).to.deep.equal(largePng)
+      expect(reads).to.equal(1)
+      expect(active).to.equal(0)
+
+      reads = 0
+      const headRes = await fetch(`${url}/image`, { method: 'HEAD' })
+      expect(headRes.status).to.equal(200)
+      expect(headRes.headers.get('content-type')).to.equal(getRes.headers.get('content-type'))
+      expect(headRes.headers.get('content-length')).to.equal(String(largePng.length))
+      expect(headRes.headers.get('etag')).to.equal(getRes.headers.get('etag'))
+      expect(await headRes.text()).to.equal('')
+      expect(reads).to.equal(1)
+      expect(active).to.equal(0)
+
+      // Zero-byte extensionless file: HEAD performs zero reads, GET returns empty closed stream
+      reads = 0
+      const headEmpty = await fetch(`${url}/empty`, { method: 'HEAD' })
+      expect(headEmpty.status).to.equal(200)
+      expect(headEmpty.headers.get('content-type')).to.equal('application/octet-stream')
+      expect(headEmpty.headers.get('content-length')).to.equal('0')
+      expect(await headEmpty.text()).to.equal('')
+      expect(reads).to.equal(0)
+
+      reads = 0
+      const getEmpty = await fetch(`${url}/empty`)
+      expect(getEmpty.status).to.equal(200)
+      expect(getEmpty.headers.get('content-type')).to.equal('application/octet-stream')
+      expect(getEmpty.headers.get('content-length')).to.equal('0')
+      expect(await getEmpty.text()).to.equal('')
+      expect(reads).to.equal(1)
+      expect(active).to.equal(0)
+    })
   })
 
   describe('SPA fallback', () => {
@@ -1211,6 +1298,361 @@ describe('@cordisjs/server-static', () => {
         await ctx.fiber.dispose()
         await fs.rm(baseDir, { recursive: true, force: true })
       }
+    })
+  })
+
+  describe('canonical root caching and parallel candidate probing', () => {
+    it('should cache canonical root across GET, 304, HEAD, and 404 requests', async () => {
+      let realpathRootCalls = 0
+      const realpathTargets: string[] = []
+      class TrackingFs extends MemoryFs {
+        async realpath(target: URL) {
+          realpathTargets.push(target.href)
+          if (target.href === 'memory:///site/') {
+            realpathRootCalls++
+          }
+          return { url: target }
+        }
+      }
+      ;({ ctx, url } = await setup({}, { Provider: TrackingFs }))
+
+      const r1 = await fetch(`${url}/hello.html`)
+      expect(r1.status).to.equal(200)
+      expect(await r1.text()).to.equal('<h1>Hello</h1>\n')
+      expect(realpathRootCalls).to.equal(1)
+
+      const etag = r1.headers.get('etag')!
+      const r2 = await fetch(`${url}/hello.html`, { headers: { 'if-none-match': etag } })
+      expect(r2.status).to.equal(304)
+      expect(realpathRootCalls).to.equal(1)
+
+      const r3 = await fetch(`${url}/hello.html`, { method: 'HEAD' })
+      expect(r3.status).to.equal(200)
+      expect(realpathRootCalls).to.equal(1)
+
+      const r4 = await fetch(`${url}/missing-file.txt`)
+      expect(r4.status).to.equal(404)
+      expect(realpathRootCalls).to.equal(1)
+    })
+
+    it('should clear failed canonical root promise so transient startup failures recover', async () => {
+      let realpathRootCalls = 0
+      let failRootOnce = true
+      class TransientRootFs extends MemoryFs {
+        async realpath(target: URL) {
+          if (target.href === 'memory:///site/') {
+            realpathRootCalls++
+            if (failRootOnce) {
+              failRootOnce = false
+              throw new FsError('NotFound', target, 'transient root unavailable')
+            }
+          }
+          return { url: target }
+        }
+      }
+      ;({ ctx, url } = await setup({}, { Provider: TransientRootFs }))
+
+      const first = await fetch(`${url}/hello.html`)
+      expect(first.status).to.equal(404)
+      expect(realpathRootCalls).to.equal(1)
+
+      const second = await fetch(`${url}/hello.html`)
+      expect(second.status).to.equal(200)
+      expect(await second.text()).to.equal('<h1>Hello</h1>\n')
+      expect(realpathRootCalls).to.equal(2)
+
+      const third = await fetch(`${url}/hello.html`)
+      expect(third.status).to.equal(200)
+      expect(realpathRootCalls).to.equal(2)
+    })
+
+    it('should refresh cached canonical root when a symlinked root target changes while still blocking escapes (NodeFs)', async () => {
+      const baseDir = await fs.mkdtemp(path.join(os.tmpdir(), 'cordis-static-retarget-'))
+      try {
+        const v1Dir = path.join(baseDir, 'v1')
+        const v2Dir = path.join(baseDir, 'v2')
+        const currentLink = path.join(baseDir, 'current')
+        await fs.mkdir(v1Dir, { recursive: true })
+        await fs.mkdir(v2Dir, { recursive: true })
+        await fs.writeFile(path.join(v1Dir, 'app.txt'), 'VERSION 1\n')
+        await fs.writeFile(path.join(v2Dir, 'app.txt'), 'VERSION 2\n')
+        await fs.writeFile(path.join(baseDir, 'secret.txt'), 'OUTSIDE SECRET\n')
+        await fs.symlink('../secret.txt', path.join(v2Dir, 'escape.txt'))
+        await fs.symlink(v1Dir, currentLink)
+
+        const nodeCtx = new Context()
+        const rootUrl = pathToFileURL(currentLink + path.sep).href
+        await nodeCtx.use(Fs, { baseUrl: rootUrl })
+        await nodeCtx.use(NodeFs)
+        await nodeCtx.use(Server, { host: '127.0.0.1', port: 0 })
+        await nodeCtx.use(Static, { root: rootUrl } as Static.Config)
+        ctx = nodeCtx
+        url = nodeCtx.std.server.publicUrl
+
+        const res1 = await fetch(`${url}/app.txt`)
+        expect(res1.status).to.equal(200)
+        expect(await res1.text()).to.equal('VERSION 1\n')
+
+        // Atomically retarget the symlinked root to v2
+        const nextLink = path.join(baseDir, 'current-next')
+        await fs.symlink(v2Dir, nextLink)
+        await fs.rename(nextLink, currentLink)
+
+        const res2 = await fetch(`${url}/app.txt`)
+        expect(res2.status).to.equal(200)
+        expect(await res2.text()).to.equal('VERSION 2\n')
+
+        // Symlink escapes must still be rejected after root refresh
+        const escaped = await fetch(`${url}/escape.txt`)
+        expect(escaped.status).to.be.oneOf([403, 404])
+        expect(await escaped.text()).to.equal('')
+      } finally {
+        await ctx?.fiber.dispose()
+        await fs.rm(baseDir, { recursive: true, force: true })
+      }
+    })
+
+    it('should preserve extension and index precedence under out-of-order async completion and open only the winning stream', async () => {
+      let inFlight = 0
+      let maxConcurrent = 0
+      const openedStreams: string[] = []
+      const delays: Record<string, number> = {
+        'memory:///site/doc.first': 35,
+        'memory:///site/doc.second': 2,
+        'memory:///site/dir/first.html': 35,
+        'memory:///site/dir/second.html': 2,
+        'memory:///site/index.html': 2,
+      }
+
+      class DelayedProbeFs extends MemoryFs {
+        async realpath(target: URL) {
+          inFlight++
+          maxConcurrent = Math.max(maxConcurrent, inFlight)
+          try {
+            const delay = delays[target.href] ?? 10
+            await sleep(delay)
+            return { url: target }
+          } finally {
+            inFlight--
+          }
+        }
+
+        async read(target: URL, options?: Parameters<MemoryFs['read']>[1]) {
+          openedStreams.push(target.href)
+          return super.read(target, options)
+        }
+      }
+
+      ;({ ctx, url } = await setup(
+        {
+          extensions: ['.first', '.second'],
+          index: ['first.html', 'second.html'],
+          spaFallback: 'index.html',
+        },
+        {
+          files: {
+            'doc.first': 'FIRST EXTENSION\n',
+            'doc.second': 'SECOND EXTENSION\n',
+            'dir/first.html': 'FIRST INDEX\n',
+            'dir/second.html': 'SECOND INDEX\n',
+            'index.html': 'SPA FALLBACK\n',
+          },
+          Provider: DelayedProbeFs,
+        },
+      ))
+
+      // Extension fallback: .first resolves slower than .second and spaFallback, but .first must win
+      maxConcurrent = 0
+      openedStreams.length = 0
+      const extRes = await fetch(`${url}/doc`)
+      expect(extRes.status).to.equal(200)
+      expect(await extRes.text()).to.equal('FIRST EXTENSION\n')
+      expect(maxConcurrent).to.be.greaterThan(1)
+      expect(openedStreams).to.deep.equal(['memory:///site/doc.first'])
+
+      // Directory index: first.html resolves slower than second.html, but first.html must win
+      maxConcurrent = 0
+      openedStreams.length = 0
+      const dirRes = await fetch(`${url}/dir/`)
+      expect(dirRes.status).to.equal(200)
+      expect(await dirRes.text()).to.equal('FIRST INDEX\n')
+      expect(maxConcurrent).to.be.greaterThan(1)
+      expect(openedStreams).to.deep.equal(['memory:///site/dir/first.html'])
+
+      // SPA fallback: missing route probes candidates and spaFallback in parallel, opening only index.html
+      maxConcurrent = 0
+      openedStreams.length = 0
+      const spaRes = await fetch(`${url}/app/route`, { headers: { accept: 'text/html' } })
+      expect(spaRes.status).to.equal(200)
+      expect(await spaRes.text()).to.equal('SPA FALLBACK\n')
+      expect(maxConcurrent).to.be.greaterThan(1)
+      expect(openedStreams).to.deep.equal(['memory:///site/index.html'])
+    })
+
+    it('should bound concurrent candidate probes for large index and extension lists', async () => {
+      let inFlight = 0
+      let maxConcurrent = 0
+      class ConcurrencyFs extends MemoryFs {
+        async realpath(target: URL) {
+          inFlight++
+          maxConcurrent = Math.max(maxConcurrent, inFlight)
+          try {
+            await sleep(5)
+            return { url: target }
+          } finally {
+            inFlight--
+          }
+        }
+      }
+
+      const manyExtensions = Array.from({ length: 20 }, (_, i) => `.ext${i}`)
+      ;({ ctx, url } = await setup(
+        { extensions: manyExtensions },
+        { files: { 'target.ext19': 'FOUND LAST\n' }, Provider: ConcurrencyFs },
+      ))
+
+      // Warm canonical root cache
+      await fetch(`${url}/target.ext19`)
+
+      maxConcurrent = 0
+      const res = await fetch(`${url}/target`)
+      expect(res.status).to.equal(200)
+      expect(await res.text()).to.equal('FOUND LAST\n')
+      expect(maxConcurrent).to.be.greaterThan(1)
+      expect(maxConcurrent).to.be.at.most(8)
+    })
+
+    it('should still reject symlink escapes when canonical root is cached and probed alongside extensions (NodeFs)', async () => {
+      const baseDir = await fs.mkdtemp(path.join(os.tmpdir(), 'cordis-static-cached-escape-'))
+      try {
+        const rootDir = path.join(baseDir, 'root')
+        await fs.mkdir(rootDir, { recursive: true })
+        await fs.writeFile(path.join(rootDir, 'ok.txt'), 'OK\n')
+        await fs.writeFile(path.join(baseDir, 'outside.html'), 'OUTSIDE HTML\n')
+        await fs.symlink('../outside.html', path.join(rootDir, 'escaped.html'))
+        await fs.symlink('../outside.html', path.join(rootDir, 'index.html'))
+
+        const nodeCtx = new Context()
+        const rootUrl = pathToFileURL(rootDir + path.sep).href
+        await nodeCtx.use(Fs, { baseUrl: rootUrl })
+        await nodeCtx.use(NodeFs)
+        await nodeCtx.use(Server, { host: '127.0.0.1', port: 0 })
+        await nodeCtx.use(Static, {
+          root: rootUrl,
+          extensions: ['.html'],
+          index: ['index.html'],
+        } as Static.Config)
+        ctx = nodeCtx
+        url = nodeCtx.std.server.publicUrl
+
+        // Warm cached canonical root with a legitimate request
+        const warm = await fetch(`${url}/ok.txt`)
+        expect(warm.status).to.equal(200)
+        expect(await warm.text()).to.equal('OK\n')
+
+        // Direct symlink escape
+        const directEscape = await fetch(`${url}/escaped.html`)
+        expect(directEscape.status).to.be.oneOf([403, 404])
+        expect(await directEscape.text()).to.equal('')
+
+        // Extension fallback pointing to a symlink escape
+        const extEscape = await fetch(`${url}/escaped`)
+        expect(extEscape.status).to.be.oneOf([403, 404])
+        expect(await extEscape.text()).to.equal('')
+
+        // Directory index pointing to a symlink escape
+        const indexEscape = await fetch(`${url}/`)
+        expect(indexEscape.status).to.be.oneOf([403, 404])
+        expect(await indexEscape.text()).to.equal('')
+      } finally {
+        await ctx?.fiber.dispose()
+        await fs.rm(baseDir, { recursive: true, force: true })
+      }
+    })
+  })
+
+  describe('FsError logging and root invalidation', () => {
+    it('should log 500-status FsErrors via std:logger and invalidate cached root across realpath, stat, and stream reads', async () => {
+      const warnings: unknown[] = []
+      let realpathRootCalls = 0
+      let failRealpath = false
+      let failStat = false
+      let failRead = false
+
+      class FailingFs extends MemoryFs {
+        async realpath(target: URL) {
+          if (target.href === 'memory:///site/') {
+            realpathRootCalls++
+          }
+          if (failRealpath && target.href.endsWith('/noext')) {
+            throw new FsError('Unknown', target, 'realpath failure')
+          }
+          return { url: target }
+        }
+
+        async stat(target: URL, options: Parameters<MemoryFs['stat']>[1]) {
+          if (failStat && target.href.endsWith('/noext')) {
+            throw new FsError('Unknown', target, 'stat failure')
+          }
+          return super.stat(target, options)
+        }
+
+        async read(target: URL, options?: Parameters<MemoryFs['read']>[1]) {
+          if (failRead && target.href.endsWith('/noext')) {
+            throw new FsError('Unknown', target, 'read failure')
+          }
+          return super.read(target, options)
+        }
+      }
+
+      const localCtx = new Context()
+      const fakeLogger = Object.assign(() => fakeLogger, {
+        debug: () => {},
+        info: () => {},
+        warn: (err: unknown) => {
+          warnings.push(err)
+        },
+        error: () => {},
+      })
+      localCtx.provide('std:logger', fakeLogger as any)
+      await localCtx.use(Fs, { baseUrl: 'memory:///' })
+      await localCtx.use(FailingFs, { files: { site } })
+      await localCtx.use(Server, { host: '127.0.0.1', port: 0 })
+      await localCtx.use(Static, { root: 'memory:///site/' } as Static.Config)
+      ctx = localCtx
+      url = localCtx.std.server.publicUrl
+
+      // Warm canonical root cache
+      expect((await fetch(`${url}/hello.html`)).status).to.equal(200)
+      expect(realpathRootCalls).to.equal(1)
+
+      // 404 does not log a warning
+      expect((await fetch(`${url}/does-not-exist`)).status).to.equal(404)
+      expect(warnings).to.have.lengthOf(0)
+
+      // 500 from realpath logs warning and invalidates cached root
+      failRealpath = true
+      expect((await fetch(`${url}/noext`)).status).to.equal(500)
+      failRealpath = false
+      expect(warnings).to.have.lengthOf(1)
+      expect(warnings[0]).to.be.instanceOf(FsError)
+      expect((await fetch(`${url}/hello.html`)).status).to.equal(200)
+      expect(realpathRootCalls).to.equal(2)
+
+      // 500 from stat logs warning and invalidates cached root
+      failStat = true
+      expect((await fetch(`${url}/noext`)).status).to.equal(500)
+      failStat = false
+      expect(warnings).to.have.lengthOf(2)
+      expect((await fetch(`${url}/hello.html`)).status).to.equal(200)
+      expect(realpathRootCalls).to.equal(3)
+
+      // 500 from stream read on unknown-MIME GET and HEAD logs warning for both
+      failRead = true
+      expect((await fetch(`${url}/noext`)).status).to.equal(500)
+      expect((await fetch(`${url}/noext`, { method: 'HEAD' })).status).to.equal(500)
+      failRead = false
+      expect(warnings).to.have.lengthOf(4)
     })
   })
 })

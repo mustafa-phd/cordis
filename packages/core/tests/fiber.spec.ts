@@ -1180,3 +1180,103 @@ describe('fiber.leak()', () => {
     expect(dispose.mock.calls).to.have.length(1)
   })
 })
+
+describe('FiberError diagnostics', () => {
+  it('includes component name, FiberState, and recovery hints for NOT_RUNNING and DISPOSED errors', async () => {
+    const root = new Context()
+
+    // NOT_RUNNING while PENDING
+    const pending = root.use({
+      name: 'PendingWorker',
+      inject: ['missingService'],
+      apply() {},
+    })
+    let notRunningPending: unknown
+    try {
+      pending.assertRunning()
+    } catch (error) {
+      notRunningPending = error
+    }
+    expect(FiberError.is(notRunningPending)).toBe(true)
+    if (!FiberError.is(notRunningPending)) throw new Error('expected FiberError')
+    expect(notRunningPending.code).toBe('NOT_RUNNING')
+    expect(notRunningPending.component).toBe('PendingWorker')
+    expect(notRunningPending.state).toBe(FiberState.PENDING)
+    expect(notRunningPending.message).toContain('<PendingWorker>')
+    expect(notRunningPending.message).toContain('state: PENDING')
+    expect(notRunningPending.message).toContain('while the fiber is running')
+    await pending.dispose()
+
+    // DISPOSED across assertRunning(), then(), restart(), update(), setInject()
+    const fiber = root.use({
+      name: 'DisposedWorker',
+      apply() {},
+    })
+    await fiber
+    await fiber.dispose()
+
+    let notRunningDisposed: unknown
+    try {
+      fiber.assertRunning()
+    } catch (error) {
+      notRunningDisposed = error
+    }
+    expect(FiberError.is(notRunningDisposed)).toBe(true)
+    if (!FiberError.is(notRunningDisposed)) throw new Error('expected FiberError')
+    expect(notRunningDisposed.code).toBe('NOT_RUNNING')
+    expect(notRunningDisposed.component).toBe('DisposedWorker')
+    expect(notRunningDisposed.state).toBe(FiberState.DISPOSED)
+    expect(notRunningDisposed.message).toContain('<DisposedWorker>')
+    expect(notRunningDisposed.message).toContain('state: DISPOSED')
+
+    const thenErr = await fiber.then(undefined, (reason) => reason)
+    expect(FiberError.is(thenErr)).toBe(true)
+    if (!FiberError.is(thenErr)) throw new Error('expected FiberError')
+    expect(thenErr.code).toBe('DISPOSED')
+    expect(thenErr.component).toBe('DisposedWorker')
+    expect(thenErr.state).toBe(FiberState.DISPOSED)
+    expect(thenErr.message).toContain('<DisposedWorker>')
+    expect(thenErr.message).toContain('state: DISPOSED')
+    expect(thenErr.message).toContain('fiber.settle()')
+
+    let restartErr: unknown
+    try {
+      fiber.restart()
+    } catch (error) {
+      restartErr = error
+    }
+    expect(FiberError.is(restartErr)).toBe(true)
+    if (!FiberError.is(restartErr)) throw new Error('expected FiberError')
+    expect(restartErr.code).toBe('DISPOSED')
+    expect(restartErr.component).toBe('DisposedWorker')
+    expect(restartErr.state).toBe(FiberState.DISPOSED)
+    expect(restartErr.message).toContain('<DisposedWorker>')
+    expect(restartErr.message).toContain('state: DISPOSED')
+    expect(restartErr.message).toContain('ctx.use()')
+
+    const updateErr = await fiber.update({}).catch((reason) => reason)
+    expect(FiberError.is(updateErr)).toBe(true)
+    if (!FiberError.is(updateErr)) throw new Error('expected FiberError')
+    expect(updateErr.code).toBe('DISPOSED')
+    expect(updateErr.component).toBe('DisposedWorker')
+    expect(updateErr.state).toBe(FiberState.DISPOSED)
+    expect(updateErr.message).toContain('<DisposedWorker>')
+    expect(updateErr.message).toContain('state: DISPOSED')
+    expect(updateErr.message).toContain('ctx.use()')
+
+    let setInjectErr: unknown
+    try {
+      fiber.setInject(['foo'])
+    } catch (error) {
+      setInjectErr = error
+    }
+    expect(FiberError.is(setInjectErr)).toBe(true)
+    if (!FiberError.is(setInjectErr)) throw new Error('expected FiberError')
+    expect(setInjectErr.code).toBe('DISPOSED')
+    expect(setInjectErr.component).toBe('DisposedWorker')
+    expect(setInjectErr.state).toBe(FiberState.DISPOSED)
+    expect(setInjectErr.message).toContain('<DisposedWorker>')
+    expect(setInjectErr.message).toContain('state: DISPOSED')
+    expect(setInjectErr.message).toContain('ctx.use()')
+  })
+})

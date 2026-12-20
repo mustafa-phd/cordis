@@ -29,6 +29,42 @@ export interface NodeHttpTransportOptions {
 }
 
 const PROXY_DISPATCHER_CACHE_LIMIT = 64
+const NORMALIZED_URL_CACHE_LIMIT = 128
+
+const normalizedUrlCache = new Map<string, string>()
+
+function normalizeHttpProxyUrl(href: string): string {
+  const cached = normalizedUrlCache.get(href)
+  if (cached !== undefined) return cached
+  let normalized = href
+  try {
+    normalized = new URL(href).href
+  } catch {}
+  if (normalizedUrlCache.size >= NORMALIZED_URL_CACHE_LIMIT) {
+    const oldest = normalizedUrlCache.keys().next().value
+    if (oldest !== undefined) normalizedUrlCache.delete(oldest)
+  }
+  normalizedUrlCache.set(href, normalized)
+  return normalized
+}
+
+function hasAnyHeader(headers: globalThis.HeadersInit | undefined): boolean {
+  if (!headers) return false
+  if (Array.isArray(headers)) return headers.length > 0
+  if (typeof (headers as any)[Symbol.iterator] === 'function') {
+    const iterator = (headers as Iterable<unknown>)[Symbol.iterator]()
+    const first = iterator.next()
+    if (!first.done) {
+      iterator.return?.()
+      return true
+    }
+    return false
+  }
+  for (const key in headers) {
+    if (Object.prototype.hasOwnProperty.call(headers, key)) return true
+  }
+  return false
+}
 
 interface ProxyCacheEntry {
   registrationId?: number
@@ -46,23 +82,15 @@ function closeDispatcher(dispatcher: Dispatcher | undefined) {
 function getProxyCacheKey(proxy: Http.ProxyDescriptor, proxyScope?: HttpProxyScope): string {
   const prefix = proxyScope ? `${proxyScope.registrationId}:${proxyScope.scheme}:` : ''
   if (proxy.type === 'http') {
-    let href = (proxy as Http.HttpProxyDescriptor).url
-    try {
-      href = new URL(href).href
-    } catch {}
-    return `${prefix}http:${href}`
+    return `${prefix}http:${normalizeHttpProxyUrl((proxy as Http.HttpProxyDescriptor).url)}`
   }
   if (proxy.type === 'socks') {
     const socks = proxy as Http.SocksProxyDescriptor
-    return `${prefix}socks:${JSON.stringify([
-      socks.version,
-      socks.host.toLowerCase(),
-      socks.port,
-      socks.dns,
-      socks.username ?? null,
-      socks.password ?? null,
-      socks.timeout ?? null,
-    ])}`
+    const host = socks.host.toLowerCase()
+    const u = socks.username === undefined ? '-' : `${socks.username.length}:${socks.username}`
+    const p = socks.password === undefined ? '-' : `${socks.password.length}:${socks.password}`
+    const t = socks.timeout === undefined ? '-' : String(socks.timeout)
+    return `${prefix}socks:${socks.version}|${host.length}:${host}|${socks.port}|${socks.dns}|${u}|${p}|${t}`
   }
   return `${prefix}custom:${JSON.stringify(proxy)}`
 }
@@ -478,7 +506,7 @@ export function createNodeHttpTransport(options?: NodeHttpTransportOptions): Htt
 
     websocket(url, init, proxyScope) {
       const { proxy, headers, protocols } = init
-      const hasHeaders = headers !== undefined && [...new Headers(headers)].length > 0
+      const hasHeaders = hasAnyHeader(headers)
       const undici = resolveUndici(Boolean(proxy || hasHeaders))
       if (!undici) {
         return new globalThis.WebSocket(url, protocols)

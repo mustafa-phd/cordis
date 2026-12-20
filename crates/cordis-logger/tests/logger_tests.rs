@@ -3,8 +3,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use cordis_logger::{
-    expand_error, hyphenate, ExportOutcome, Exporter, ExporterConfig, LogError, LogValue, Logger,
-    LoggerLevel, LoggerService, LoggerType, Message,
+    expand_error, hyphenate, parse_log_level, redact_value, resolve_env_log_level_from,
+    EncodedRecord, ExportOutcome, Exporter, ExporterConfig, ExporterMeta, LogError, LogValue,
+    Logger, LoggerLevel, LoggerService, LoggerType, Message, OutputFormat, RedactConfig,
 };
 
 struct CaptureExporter {
@@ -119,6 +120,7 @@ fn format_printf_circular_bigint_truncation_and_custom_formatters() {
             level: LoggerLevel::Info.as_u8(),
             args,
             fiber: None,
+            bindings: BTreeMap::new(),
         };
         Logger::format(&cfg, &msg)
     };
@@ -148,6 +150,7 @@ fn format_printf_circular_bigint_truncation_and_custom_formatters() {
         level: 2,
         args: vec!["secret=%x".into(), "value".into()],
         fiber: None,
+        bindings: BTreeMap::new(),
     };
     assert_eq!(Logger::format(&broken_cfg, &msg1), "secret=[unformattable]");
 
@@ -161,6 +164,7 @@ fn format_printf_circular_bigint_truncation_and_custom_formatters() {
         level: 2,
         args: vec!["secret".into(), LogValue::Object(map)],
         fiber: None,
+        bindings: BTreeMap::new(),
     };
     assert_eq!(Logger::format(&broken_cfg, &msg2), "secret [unformattable]");
 
@@ -174,6 +178,7 @@ fn format_printf_circular_bigint_truncation_and_custom_formatters() {
         level: 2,
         args: vec!["1234567\r\nabc".into()],
         fiber: None,
+        bindings: BTreeMap::new(),
     };
     assert_eq!(Logger::format(&short_cfg, &msg3), "12345...\nabc");
 }
@@ -379,6 +384,7 @@ fn hyphenate_and_postcard_round_trip() {
         level: LoggerLevel::Warn.as_u8(),
         args: vec!["hello".into(), 123i64.into()],
         fiber: Some("root".into()),
+        bindings: BTreeMap::new(),
     };
     let bytes = msg.to_postcard().unwrap();
     let decoded = Message::from_postcard(&bytes).unwrap();
@@ -422,5 +428,213 @@ fn ansi_hashing_matches_shared_json_parity_fixture() {
             "color0 mismatch for {:?}",
             case.name
         );
+    }
+}
+
+fn json_to_log_value(v: &serde_json::Value) -> LogValue {
+    match v {
+        serde_json::Value::Null => LogValue::Null,
+        serde_json::Value::Bool(b) => LogValue::Bool(*b),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                LogValue::Int(i)
+            } else {
+                LogValue::Float(n.as_f64().unwrap_or(0.0))
+            }
+        }
+        serde_json::Value::String(s) => LogValue::String(s.clone()),
+        serde_json::Value::Array(arr) => {
+            LogValue::Array(arr.iter().map(json_to_log_value).collect())
+        }
+        serde_json::Value::Object(map) => LogValue::Object(
+            map.iter()
+                .map(|(k, val)| (k.clone(), json_to_log_value(val)))
+                .collect(),
+        ),
+    }
+}
+
+#[test]
+fn child_logger_merges_bindings_without_mutating_parent() {
+    let service = LoggerService::with_clock(Arc::new(|| 1_700_000_000_000));
+    let (cap, captured) = CaptureExporter::new(3);
+    service.register_exporter(cap);
+
+    let parent = service.logger("http");
+    let req_logger = parent.child([("reqId", LogValue::from("1"))]);
+    let user_logger = req_logger.child([("user", LogValue::from("a"))]);
+
+    parent.info(vec!["parent".into()]);
+    req_logger.info(vec!["req".into()]);
+    user_logger.info(vec!["user".into()]);
+
+    let msgs = captured.lock().unwrap();
+    assert_eq!(msgs.len(), 3);
+    assert!(msgs[0].bindings.is_empty());
+    assert_eq!(
+        msgs[1].bindings,
+        BTreeMap::from([("reqId".into(), LogValue::from("1"))])
+    );
+    assert_eq!(
+        msgs[2].bindings,
+        BTreeMap::from([
+            ("reqId".into(), LogValue::from("1")),
+            ("user".into(), LogValue::from("a")),
+        ])
+    );
+}
+
+#[test]
+fn redaction_applies_before_buffer_json_and_postcard_encoding() {
+    let service = LoggerService::with_clock(Arc::new(|| 1_700_000_000_123));
+    service.set_redact(Some(RedactConfig::new([
+        "req.headers.authorization",
+        "*.password",
+    ])));
+
+    let mut headers = BTreeMap::new();
+    headers.insert("authorization".into(), LogValue::from("Bearer top-secret"));
+    headers.insert("host".into(), LogValue::from("api.example.com"));
+    let mut req = BTreeMap::new();
+    req.insert("headers".into(), LogValue::Object(headers));
+    let mut payload = BTreeMap::new();
+    payload.insert("req".into(), LogValue::Object(req));
+
+    let mut creds = BTreeMap::new();
+    creds.insert("password".into(), LogValue::from("hunter2"));
+    creds.insert("username".into(), LogValue::from("alice"));
+
+    let child = service
+        .logger("auth")
+        .child([("creds", LogValue::Object(creds))]);
+    child.info(vec!["request %o".into(), LogValue::Object(payload)]);
+
+    // Verify ring buffer never stores unredacted secrets
+    let buffered = service.buffer_snapshot();
+    assert_eq!(buffered.len(), 1);
+    let msg = &buffered[0];
+    let json_cfg = ExporterConfig::new().with_format(OutputFormat::Json);
+    let EncodedRecord::Text(ndjson) = Logger::encode(&json_cfg, msg).unwrap() else {
+        panic!("expected Text for Json format");
+    };
+    assert!(!ndjson.contains('\n'));
+    assert!(!ndjson.contains("Bearer top-secret"));
+    assert!(!ndjson.contains("hunter2"));
+
+    let parsed: serde_json::Value = serde_json::from_str(&ndjson).unwrap();
+    assert_eq!(parsed["ts"], 1_700_000_000_123u64);
+    assert_eq!(parsed["level"], 2);
+    assert_eq!(parsed["type"], "info");
+    assert_eq!(parsed["name"], "auth");
+    assert!(parsed["msg"].as_str().unwrap().contains("[Redacted]"));
+    assert_eq!(parsed["bindings"]["creds"]["password"], "[Redacted]");
+    assert_eq!(parsed["bindings"]["creds"]["username"], "alice");
+
+    // Verify postcard binary round-trip preserves redacted message & bindings
+    let postcard_cfg = ExporterConfig::new().with_format(OutputFormat::Postcard);
+    let EncodedRecord::Binary(bytes) = Logger::encode(&postcard_cfg, msg).unwrap() else {
+        panic!("expected Binary for Postcard format");
+    };
+    let decoded = Message::from_postcard(&bytes).unwrap();
+    assert_eq!(decoded, *msg);
+    assert_eq!(
+        decoded.bindings.get("creds"),
+        Some(&LogValue::Object(BTreeMap::from([
+            ("password".into(), LogValue::from("[Redacted]")),
+            ("username".into(), LogValue::from("alice")),
+        ])))
+    );
+}
+
+#[test]
+fn exporter_meta_deserializes_string_and_numeric_levels_and_roundtrips_postcard() {
+    let raw = r#"{
+        "colors": 2,
+        "format": "json",
+        "levels": { "default": "debug", "http": "warn", "db": 0 },
+        "redact": { "paths": ["req.headers.authorization"], "remove": true }
+    }"#;
+    let meta: ExporterMeta = serde_json::from_str(raw).unwrap();
+    assert_eq!(meta.format, OutputFormat::Json);
+    let levels = meta.levels.as_ref().unwrap();
+    assert_eq!(levels.get("default"), Some(&3));
+    assert_eq!(levels.get("http"), Some(&1));
+    assert_eq!(levels.get("db"), Some(&0));
+    assert!(meta.redact.as_ref().unwrap().remove);
+
+    // Postcard binary round-trip of ExporterMeta
+    let bytes = postcard::to_allocvec(&meta).unwrap();
+    let decoded: ExporterMeta = postcard::from_bytes(&bytes).unwrap();
+    assert_eq!(decoded, meta);
+}
+
+#[test]
+fn structured_logging_matches_shared_conformance_fixture() {
+    let raw = include_str!("fixtures/structured_logging_conformance.json");
+    let fixture: serde_json::Value = serde_json::from_str(raw).unwrap();
+
+    // 1. Redaction conformance
+    for case in fixture["redaction"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        let paths: Vec<String> = case["paths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        let cfg = RedactConfig::new(paths)
+            .with_censor(case["censor"].as_str().unwrap())
+            .with_remove(case["remove"].as_bool().unwrap());
+        let input = json_to_log_value(&case["input"]);
+        let expected = json_to_log_value(&case["expected"]);
+        let actual = redact_value(&input, &cfg);
+        assert_eq!(actual, expected, "redaction mismatch for {name}");
+    }
+
+    // 2. Child bindings conformance
+    for case in fixture["childBindings"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        let service = LoggerService::new();
+        let (cap, captured) = CaptureExporter::new(3);
+        service.register_exporter(cap);
+
+        let mut logger = service.logger("conformance");
+        for step in case["steps"].as_array().unwrap() {
+            let LogValue::Object(map) = json_to_log_value(step) else {
+                panic!("step must be object");
+            };
+            logger = logger.child(map);
+        }
+        logger.info(vec!["hello".into()]);
+        let msgs = captured.lock().unwrap();
+        let LogValue::Object(expected) = json_to_log_value(&case["expected"]) else {
+            panic!("expected must be object");
+        };
+        assert_eq!(msgs[0].bindings, expected, "bindings mismatch for {name}");
+    }
+
+    // 3. Level parsing conformance
+    for case in fixture["levelParsing"].as_array().unwrap() {
+        let input = case["input"].as_str().unwrap();
+        let expected = case["expected"].as_u64().map(|n| n as u8);
+        assert_eq!(
+            parse_log_level(input),
+            expected,
+            "level mismatch for {input:?}"
+        );
+    }
+
+    // 4. Env precedence conformance
+    for case in fixture["envPrecedence"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        let cordis = case["cordisLogLevel"].as_str().map(ToString::to_string);
+        let log = case["logLevel"].as_str().map(ToString::to_string);
+        let expected = case["expected"].as_u64().map(|n| n as u8);
+        let actual = resolve_env_log_level_from(|k| match k {
+            "CORDIS_LOG_LEVEL" => cordis.clone(),
+            "LOG_LEVEL" => log.clone(),
+            _ => None,
+        });
+        assert_eq!(actual, expected, "env precedence mismatch for {name}");
     }
 }

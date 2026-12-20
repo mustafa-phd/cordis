@@ -1,0 +1,308 @@
+//! Header-only `Accept` content negotiation matching `packages/server/core/src/accept.ts`.
+
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
+
+fn extension_mime_type(ext: &str) -> Option<&'static str> {
+    match ext {
+        "avif" => Some("image/avif"),
+        "bin" => Some("application/octet-stream"),
+        "css" => Some("text/css"),
+        "csv" => Some("text/csv"),
+        "event-stream" => Some("text/event-stream"),
+        "form" => Some("application/x-www-form-urlencoded"),
+        "gif" => Some("image/gif"),
+        "gz" => Some("application/gzip"),
+        "htm" => Some("text/html"),
+        "html" => Some("text/html"),
+        "ico" => Some("image/vnd.microsoft.icon"),
+        "jpeg" => Some("image/jpeg"),
+        "jpg" => Some("image/jpeg"),
+        "js" => Some("text/javascript"),
+        "json" => Some("application/json"),
+        "jsonld" => Some("application/ld+json"),
+        "md" => Some("text/markdown"),
+        "mjs" => Some("text/javascript"),
+        "mp3" => Some("audio/mpeg"),
+        "mp4" => Some("video/mp4"),
+        "multipart" => Some("multipart/form-data"),
+        "octet-stream" => Some("application/octet-stream"),
+        "ogg" => Some("audio/ogg"),
+        "otf" => Some("font/otf"),
+        "pdf" => Some("application/pdf"),
+        "png" => Some("image/png"),
+        "sse" => Some("text/event-stream"),
+        "svg" => Some("image/svg+xml"),
+        "tar" => Some("application/x-tar"),
+        "text" => Some("text/plain"),
+        "ttf" => Some("font/ttf"),
+        "txt" => Some("text/plain"),
+        "urlencoded" => Some("application/x-www-form-urlencoded"),
+        "wasm" => Some("application/wasm"),
+        "wav" => Some("audio/wav"),
+        "webm" => Some("video/webm"),
+        "webp" => Some("image/webp"),
+        "woff" => Some("font/woff"),
+        "woff2" => Some("font/woff2"),
+        "xhtml" => Some("application/xhtml+xml"),
+        "xml" => Some("application/xml"),
+        "yaml" => Some("text/yaml"),
+        "yml" => Some("text/yaml"),
+        "zip" => Some("application/zip"),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone)]
+struct MediaSpec {
+    media_type: String,
+    subtype: String,
+    params: BTreeMap<String, String>,
+    q: f64,
+    i: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Priority {
+    i: usize,
+    o: isize,
+    q: f64,
+    s: u8,
+}
+
+fn quote_count(s: &str) -> usize {
+    s.bytes().filter(|&b| b == b'"').count()
+}
+
+fn split_respecting_quotes(input: &str, sep: char) -> Vec<String> {
+    let raw: Vec<&str> = input.split(sep).collect();
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    let mut parts = Vec::with_capacity(raw.len());
+    parts.push(raw[0].to_owned());
+    for part in raw.into_iter().skip(1) {
+        if quote_count(parts.last().unwrap()).is_multiple_of(2) {
+            parts.push(part.to_owned());
+        } else {
+            let last = parts.last_mut().unwrap();
+            last.push(sep);
+            last.push_str(part);
+        }
+    }
+    parts
+}
+
+fn split_parameters(s: &str) -> Vec<String> {
+    split_respecting_quotes(s, ';')
+        .into_iter()
+        .map(|p| p.trim().to_owned())
+        .collect()
+}
+
+fn split_key_value_pair(s: &str) -> (&str, Option<&str>) {
+    match s.find('=') {
+        Some(idx) => (&s[..idx], Some(&s[idx + 1..])),
+        None => (s, None),
+    }
+}
+
+fn parse_media_type(input: &str, i: usize) -> Option<MediaSpec> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let (type_part, rest_params) = match trimmed.find(';') {
+        Some(idx) => (trimmed[..idx].trim(), Some(&trimmed[idx + 1..])),
+        None => (trimmed, None),
+    };
+
+    let slash = type_part.find('/')?;
+    let media_type = &type_part[..slash];
+    let subtype = &type_part[slash + 1..];
+
+    if media_type.is_empty()
+        || subtype.is_empty()
+        || media_type.contains(|c: char| c.is_whitespace() || c == '/' || c == ';')
+        || subtype.contains(|c: char| c.is_whitespace() || c == ';')
+    {
+        return None;
+    }
+
+    let mut params = BTreeMap::new();
+    let mut q = 1.0_f64;
+
+    if let Some(raw_params) = rest_params {
+        for kvp in split_parameters(raw_params) {
+            let (raw_key, raw_val) = split_key_value_pair(&kvp);
+            let key = raw_key.to_ascii_lowercase();
+            let value = raw_val.map(|v| {
+                if v.len() >= 2 && v.starts_with('"') && v.ends_with('"') {
+                    &v[1..v.len() - 1]
+                } else {
+                    v
+                }
+            });
+            if key == "q" {
+                q = value
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .unwrap_or(f64::NAN);
+                break;
+            }
+            if let Some(val) = value {
+                params.insert(key, val.to_owned());
+            }
+        }
+    }
+
+    Some(MediaSpec {
+        media_type: media_type.to_owned(),
+        subtype: subtype.to_owned(),
+        params,
+        q,
+        i,
+    })
+}
+
+fn parse_accept(accept: &str) -> Vec<MediaSpec> {
+    split_respecting_quotes(accept, ',')
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, part)| parse_media_type(part.trim(), i))
+        .collect()
+}
+
+fn specify(candidate: &str, spec: &MediaSpec, index: usize) -> Option<Priority> {
+    let parsed = parse_media_type(candidate, 0)?;
+
+    let mut s = 0u8;
+    if spec.media_type.eq_ignore_ascii_case(&parsed.media_type) {
+        s |= 4;
+    } else if spec.media_type != "*" {
+        return None;
+    }
+
+    if spec.subtype.eq_ignore_ascii_case(&parsed.subtype) {
+        s |= 2;
+    } else if spec.subtype != "*" {
+        return None;
+    }
+
+    if !spec.params.is_empty() {
+        let all_match = spec.params.iter().all(|(k, v)| {
+            v == "*"
+                || parsed
+                    .params
+                    .get(k)
+                    .map(|pv| pv.eq_ignore_ascii_case(v))
+                    .unwrap_or_else(|| v.is_empty())
+        });
+        if all_match {
+            s |= 1;
+        } else {
+            return None;
+        }
+    }
+
+    Some(Priority {
+        i: index,
+        o: spec.i as isize,
+        q: spec.q,
+        s,
+    })
+}
+
+fn get_media_type_priority(candidate: &str, accepted: &[MediaSpec], index: usize) -> Priority {
+    let mut priority = Priority {
+        o: -1,
+        q: 0.0,
+        s: 0,
+        i: index,
+    };
+    for spec in accepted {
+        if let Some(matched) = specify(candidate, spec, index) {
+            let s_diff = (priority.s as i16) - (matched.s as i16);
+            let better = if s_diff != 0 {
+                s_diff < 0
+            } else {
+                let q_diff = priority.q - matched.q;
+                if q_diff != 0.0 && !q_diff.is_nan() {
+                    q_diff < 0.0
+                } else {
+                    priority.o - matched.o < 0
+                }
+            };
+            if better {
+                priority = matched;
+            }
+        }
+    }
+    priority
+}
+
+fn compare_priorities(a: &Priority, b: &Priority) -> Ordering {
+    b.q.partial_cmp(&a.q)
+        .unwrap_or(Ordering::Equal)
+        .then_with(|| b.s.cmp(&a.s))
+        .then_with(|| a.o.cmp(&b.o))
+        .then_with(|| a.i.cmp(&b.i))
+}
+
+fn ext_to_mime(candidate: &str) -> Option<String> {
+    if candidate.contains('/') {
+        return Some(candidate.to_owned());
+    }
+    let ext = candidate.strip_prefix('.').unwrap_or(candidate);
+    let lower = ext.to_ascii_lowercase();
+    extension_mime_type(&lower).map(str::to_owned)
+}
+
+/// Returns all media types accepted by the `Accept` header, ordered by preference.
+/// Defaults to `["*/*"]` when the header is absent.
+pub fn negotiate_accept_all(accept_header: Option<&str>) -> Vec<String> {
+    let mut specs = parse_accept(accept_header.unwrap_or("*/*"));
+    specs.retain(|spec| spec.q > 0.0);
+    specs.sort_by(|a, b| {
+        b.q.partial_cmp(&a.q)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| a.i.cmp(&b.i))
+    });
+    specs
+        .into_iter()
+        .map(|spec| format!("{}/{}", spec.media_type, spec.subtype))
+        .collect()
+}
+
+/// Returns the best matching media type from `types` against the `Accept` header,
+/// or `None` if no candidate matches.
+pub fn negotiate_accept<'a>(accept_header: Option<&str>, types: &'a [&'a str]) -> Option<&'a str> {
+    if types.is_empty() {
+        return None;
+    }
+
+    let Some(accept) = accept_header else {
+        return Some(types[0]);
+    };
+    if accept.is_empty() {
+        return Some(types[0]);
+    }
+
+    let accepts = parse_accept(accept);
+    let mimes: Vec<Option<String>> = types.iter().map(|t| ext_to_mime(t)).collect();
+    let valid_mimes: Vec<String> = mimes.iter().filter_map(Clone::clone).collect();
+
+    let mut priorities: Vec<Priority> = valid_mimes
+        .iter()
+        .enumerate()
+        .map(|(idx, mime)| get_media_type_priority(mime, &accepts, idx))
+        .filter(|p| p.q > 0.0)
+        .collect();
+    priorities.sort_by(compare_priorities);
+
+    let best_mime = priorities.first().map(|p| &valid_mimes[p.i])?;
+    let pos = mimes
+        .iter()
+        .position(|m| m.as_deref() == Some(best_mime.as_str()))?;
+    Some(types[pos])
+}

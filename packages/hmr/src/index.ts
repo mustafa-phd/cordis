@@ -3,7 +3,7 @@ import type {} from '@cordisjs/logger'
 import type {} from '@cordisjs/fs'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path'
-import { handleError } from './error.ts'
+import { handleError, reportWarn } from './error.ts'
 import {
   activate,
   canonical,
@@ -37,19 +37,31 @@ declare module 'cordis' {
      * @dispatch bail
      */
     'hmr/restart'(skipped: Hmr.Skip[]): boolean | void
+    /**
+     * Dispatched when compiled `.wasm` plugin artifacts change so the Rust WASM host
+     * (`cordis-wasm-host`) can hot-reload them in place via `ComponentRegistry::replace`
+     * without restarting the process.
+     * Returning `true` indicates that the WASM host accepted the reload request.
+     * @experimental
+     * @dispatch bail
+     */
+    'hmr/wasm-reload'(urls: string[]): boolean | void
   }
 }
 
 // A specifier that is a URL, e.g. `file:` or `data:`.
 const scheme = /^[a-z][a-z\d+.-]*:/i
 
-// A native addon cannot be loaded again in the same process: requiring its
-// file once more returns the library that is already loaded.
+// Maximum number of stale components imported concurrently in stage 1.
+const importConcurrency = 8
+
+// Native addons (.node, .so, .dylib, .dll) are forbidden; plugins must run inside WASM sandboxes.
+const nativeAddonExt = /\.(?:node|so|dylib|dll)$/i
 function isNativeAddon(url: string) {
-  return url.startsWith('file:') && url.endsWith('.node')
+  return url.startsWith('file:') && nativeAddonExt.test(url)
 }
 
-// A WebAssembly module/plugin artifact requires a process restart to reload cleanly.
+// A WebAssembly component/plugin artifact reloaded in place by the Rust WASM host.
 function isWasmModule(url: string) {
   return url.startsWith('file:') && url.endsWith('.wasm')
 }
@@ -138,8 +150,6 @@ interface ImportAttempt {
   error?: unknown
   /** why the component cannot be replaced in place, if it cannot */
   skip?: Hmr.SkipReason
-  /** the modules that were not cached before this import, other than evicted modules */
-  loaded: string[]
 }
 
 /** A set of stale components that commit, abort or are skipped together. */
@@ -197,12 +207,18 @@ class Hmr extends Service {
         'loader internals are unavailable; run under `cordis run` (default supervised mode) or pass `--expose-internals` to Node.js',
       )
     }
+    const baseUrl = ctx.std.fs.baseUrl
+    if (!baseUrl || baseUrl.protocol !== 'file:') {
+      throw new TypeError(
+        `HMR requires a local file: filesystem baseUrl${baseUrl ? `, received ${baseUrl.href}` : ''}`,
+      )
+    }
+
     this._loader = loader
     this._modules = new ModuleCaches(loader)
     ctx.effect(() => activate())
 
-    // Node.js has a working directory, so `baseUrl` is set
-    this.baseDir = fileURLToPath(ctx.std.fs.baseUrl!)
+    this.baseDir = fileURLToPath(baseUrl)
 
     this._watch(ctx)
   }
@@ -212,9 +228,7 @@ class Hmr extends Service {
     if (!policy) return new Set()
     if (policy === true) {
       return new Set([
-        Hmr.SkipReason.WasmModule,
         Hmr.SkipReason.HostModule,
-        Hmr.SkipReason.NativeAddon,
         Hmr.SkipReason.AmbiguousImport,
         Hmr.SkipReason.AmbiguousExport,
       ])
@@ -254,13 +268,22 @@ class Hmr extends Service {
         const result = await this.reconcile(() => batch)
         const skipped = [...result.skipped]
         if (wasmPaths.size) {
-          const seen = new Set(skipped.flatMap(({ urls }) => urls))
-          for (const path of wasmPaths) {
-            const url = pathToFileURL(path).href
-            if (!seen.has(url)) {
-              skipped.push({ urls: [url], reason: Hmr.SkipReason.WasmModule })
-              seen.add(url)
-            }
+          const wasmUrls = [...wasmPaths].map((path) => pathToFileURL(path).href)
+          const handled = this.ctx.bail('hmr/wasm-reload', wasmUrls)
+          if (handled) {
+            this.ctx
+              .get('std:logger')
+              ?.info(
+                'delegated .wasm hot reload to Rust host:\n%s',
+                wasmUrls.map((url) => `- ${this._relative(url)}`).join('\n'),
+              )
+          } else {
+            this.ctx
+              .get('std:logger')
+              ?.warn(
+                'detected .wasm changes with no Rust WASM host listener attached to `hmr/wasm-reload`:\n%s',
+                wasmUrls.map((url) => `- ${this._relative(url)}`).join('\n'),
+              )
           }
         }
         if (skipped.length) {
@@ -285,23 +308,21 @@ class Hmr extends Service {
                 )
               return
             }
-            this.ctx
-              .get('std:logger')
-              ?.warn(
-                [
-                  'skipped changes require a manual restart because no supervisor is active (run with `cordis run` without `--in-process` or enable daemon mode for automatic restarts):',
-                  ...formatSkipped(skipped),
-                ].join('\n'),
-              )
+            reportWarn(
+              this.ctx,
+              [
+                'skipped changes require a manual restart because no supervisor is active (run with `cordis run` without `--in-process` or enable daemon mode for automatic restarts):',
+                ...formatSkipped(skipped),
+              ].join('\n'),
+            )
           } else {
-            this.ctx
-              .get('std:logger')
-              ?.warn(
-                [
-                  'skipped changes require a manual restart (set `watch.restartOnSkip: true` under a supervisor to restart automatically):',
-                  ...formatSkipped(skipped),
-                ].join('\n'),
-              )
+            reportWarn(
+              this.ctx,
+              [
+                'skipped changes require a manual restart (set `watch.restartOnSkip: true` under a supervisor to restart automatically):',
+                ...formatSkipped(skipped),
+              ].join('\n'),
+            )
           }
         }
         // An aborted unit has been logged by the transaction itself. The next
@@ -312,7 +333,7 @@ class Hmr extends Service {
           if (paths.some((path) => covers(file, path))) retained.add(file)
         }
       } catch (error) {
-        this.ctx.get('std:logger')?.warn(error)
+        reportWarn(this.ctx, error)
         for (const path of batch) retained.add(path)
       }
     }
@@ -546,16 +567,17 @@ class Hmr extends Service {
    *   request;
    * - otherwise, the component is skipped as `AmbiguousImport`.
    */
-  private _locate(url: string, removed: Resolution[], evicted: Set<string>) {
-    const sources = removed.filter((resolution) => {
-      return resolution.url === url && !evicted.has(resolution.parentURL) && isRequest(resolution)
-    })
-    if (!sources.length) return { url }
-    const targets = new Set(sources.map((source) => resolveRequest(this._loader, source)))
+  private _locate(url: string, removedByUrl: Map<string, Resolution[]>) {
+    const sources = removedByUrl.get(url)
+    if (!sources?.length) return { url }
+    const targets = new Set<string>()
+    for (const source of sources) {
+      targets.add(resolveRequest(this._loader, source))
+    }
     if (targets.size > 1) {
       throw new SkipError(Hmr.SkipReason.AmbiguousImport)
     }
-    return { url: [...targets][0], source: sources[0] }
+    return { url: targets.values().next().value!, source: sources[0] }
   }
 
   /**
@@ -662,16 +684,25 @@ class Hmr extends Service {
 
     const matched = this._match(roots)
     const changed = new Set<string>()
+    const wasmUrls: string[] = []
     for (const url of new Set([...matched, ...(await this._moved(roots, matched, removed))])) {
       if (this.hostModules.has(url)) {
         result.skipped.push({ urls: [url], reason: Hmr.SkipReason.HostModule })
       } else if (isNativeAddon(url)) {
-        result.skipped.push({ urls: [url], reason: Hmr.SkipReason.NativeAddon })
+        result.aborted.push({
+          urls: [url],
+          error: new Error(
+            `native addon plugin loading is forbidden (use sandboxed .wasm plugins): ${url}`,
+          ),
+        })
       } else if (isWasmModule(url)) {
-        result.skipped.push({ urls: [url], reason: Hmr.SkipReason.WasmModule })
+        wasmUrls.push(url)
       } else {
         changed.add(url)
       }
+    }
+    if (wasmUrls.length) {
+      this.ctx.bail('hmr/wasm-reload', wasmUrls)
     }
     if (!changed.size) return result
 
@@ -740,54 +771,69 @@ class Hmr extends Service {
     // - no cache entry is restored before every component has been imported, so
     //   that no new module links against an evicted one.
     const retained = caches.urls()
-    const attempts: ImportAttempt[] = []
-    for (const stale of staleComponents) {
-      const before = caches.urls()
-      const attempt: ImportAttempt = { stale, imported: [], loaded: [], failed: false }
-      // The new module is recorded before it is imported, so that the new
-      // module graph is taken from it also when the import fails.
-      const load = async (url: string) => {
-        const { url: target, source } = this._locate(url, removed, evicted)
-        attempt.imported.push(target)
-        // through the request, which records it in the resolve cache again
-        return unwrapExports(
-          await (source
-            ? this._loader.import(source.specifier, source.parentURL, source.attributes)
-            : this._loader.import(url, import.meta.url, {})),
-        )
-      }
-      try {
-        // Import the other entries of the component too, so that their failures
-        // abort its unit as well. A module that another entry imports is
-        // imported through it, also when it has moved.
-        const others: unknown[] = []
-        for (const url of stale.entries) {
-          if (url !== stale.url) others.push(await load(url))
+    const removedByUrl = new Map<string, Resolution[]>()
+    for (const resolution of removed) {
+      if (evicted.has(resolution.parentURL) || !isRequest(resolution)) continue
+      let list = removedByUrl.get(resolution.url)
+      if (!list) removedByUrl.set(resolution.url, (list = []))
+      list.push(resolution)
+    }
+    const attempts = new Array<ImportAttempt>(staleComponents.length)
+    let nextIndex = 0
+    const workerCount = Math.min(importConcurrency, staleComponents.length)
+    await Promise.all(
+      Array.from({ length: workerCount }, async () => {
+        while (nextIndex < staleComponents.length) {
+          const index = nextIndex++
+          const stale = staleComponents[index]
+          const attempt: ImportAttempt = { stale, imported: [], failed: false }
+          // The new module is recorded before it is imported, so that the new
+          // module graph is taken from it also when the import fails.
+          const load = async (url: string) => {
+            const { url: target, source } = this._locate(url, removedByUrl)
+            attempt.imported.push(target)
+            // through the request, which records it in the resolve cache again
+            return unwrapExports(
+              await (source
+                ? this._loader.import(source.specifier, source.parentURL, source.attributes)
+                : this._loader.import(url, import.meta.url, {})),
+            )
+          }
+          try {
+            // Import the other entries of the component too, so that their failures
+            // abort its unit as well. A module that another entry imports is
+            // imported through it, also when it has moved.
+            const others: unknown[] = []
+            for (const url of stale.entries) {
+              if (url !== stale.url) others.push(await load(url))
+            }
+            const exports = await load(stale.url)
+            if (!this.ctx[Context.components].resolve(exports)) {
+              throw new Error(
+                `invalid component at ${this._relative(stale.url)}, ` +
+                  `expect function or object with an "apply" method, received ${typeof exports}`,
+              )
+            }
+            if (others.some((other) => other !== exports)) {
+              throw new SkipError(Hmr.SkipReason.AmbiguousExport)
+            }
+            attempt.replacement = exports
+          } catch (error) {
+            if (error instanceof SkipError) {
+              attempt.skip = error.reason
+            } else {
+              handleError(this.ctx, error)
+              attempt.failed = true
+              attempt.error = error
+            }
+          }
+          attempts[index] = attempt
         }
-        const exports = await load(stale.url)
-        if (!this.ctx[Context.components].resolve(exports)) {
-          throw new Error(
-            `invalid component at ${this._relative(stale.url)}, ` +
-              `expect function or object with an "apply" method, received ${typeof exports}`,
-          )
-        }
-        if (others.some((other) => other !== exports)) {
-          throw new SkipError(Hmr.SkipReason.AmbiguousExport)
-        }
-        attempt.replacement = exports
-      } catch (error) {
-        if (error instanceof SkipError) {
-          attempt.skip = error.reason
-        } else {
-          handleError(this.ctx, error)
-          attempt.failed = true
-          attempt.error = error
-        }
-      }
-      for (const url of caches.urls()) {
-        if (!before.has(url) && !evicted.has(url)) attempt.loaded.push(url)
-      }
-      attempts.push(attempt)
+      }),
+    )
+    const loaded: string[] = []
+    for (const url of caches.urls()) {
+      if (!retained.has(url) && !evicted.has(url)) loaded.push(url)
     }
 
     // The new module graph is read once, before any cache entry is restored.
@@ -829,7 +875,7 @@ class Hmr extends Service {
     //   unit that imported it shares its instance with later imports.
     // A job of it that failed is removed by the sweep of the next transaction.
     const restored = new Set(kept.flatMap((unit) => [...unit.modules]))
-    for (const url of attempts.flatMap((attempt) => attempt.loaded)) {
+    for (const url of loaded) {
       const reached = await closure([url], newEdges, (url) => retained.has(url))
       if ([...reached].some((url) => restored.has(url))) caches.evict([url])
     }
@@ -874,8 +920,8 @@ class Hmr extends Service {
         this.ctx.get('std:logger')?.info('reload component at %C', path)
         fibers.push(...replaced)
       } catch (error) {
-        this.ctx.get('std:logger')?.warn('failed to reload component at %C', path)
-        this.ctx.get('std:logger')?.warn(error)
+        reportWarn(this.ctx, 'failed to reload component at %C', path)
+        reportWarn(this.ctx, error)
       }
     }
 
@@ -903,7 +949,8 @@ namespace Hmr {
     wasmFiles?: string[]
     /**
      * Request a process restart when watched changes are skipped.
-     * - `true` (default): request a restart for all skipped reasons (`WasmModule`, `HostModule`, `NativeAddon`, `AmbiguousImport`, `AmbiguousExport`).
+     * - `true` (default): request a restart for skipped reasons (`HostModule`, `AmbiguousImport`, `AmbiguousExport`).
+     *   Compiled `.wasm` artifacts are delegated to the Rust WASM host via `hmr/wasm-reload` instead of restarting.
      * - `false`: only log a warning.
      * - `SkipReason[]`: request a restart for the specified skip reasons.
      */
@@ -921,7 +968,6 @@ namespace Hmr {
 
   const skipReasonSchema = z.union([
     z.const(SkipReason.HostModule),
-    z.const(SkipReason.NativeAddon),
     z.const(SkipReason.WasmModule),
     z.const(SkipReason.AmbiguousImport),
     z.const(SkipReason.AmbiguousExport),
@@ -1014,9 +1060,7 @@ namespace Hmr {
   export const enum SkipReason {
     /** The module is reached statically from the main entry point, which runs once. */
     HostModule = 'host-module',
-    /** The module is a native addon, which a process cannot load again. */
-    NativeAddon = 'native-addon',
-    /** The module is a compiled WebAssembly artifact, which requires a process restart to reload. */
+    /** Legacy skip reason retained for schema compatibility; `.wasm` updates are delegated via `hmr/wasm-reload`. */
     WasmModule = 'wasm-module',
     /**
      * The imports that resolved to a component module now resolve to different

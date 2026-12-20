@@ -220,7 +220,7 @@ export class Spec {
     const host = ctx[Spec.hostKey]
     if (!host) throw new TypeError('spec host is not available on the context')
     this.host = host
-    this._baseUrl = host.ctx.std.fs.baseUrl?.href
+    this._baseUrl = host.ctx.get('std:fs')?.baseUrl?.href
     if (host.locate) {
       this._locate = (path, offset) => host.locate!(this, path, offset)
     }

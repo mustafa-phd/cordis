@@ -1,3 +1,5 @@
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 
 use crate::group::{diff_group, GroupAction};
@@ -34,6 +36,52 @@ impl HostError {
     pub fn with_location(mut self, location: SourceLocation) -> Self {
         self.location = Some(location);
         self
+    }
+}
+
+impl fmt::Display for HostError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for HostError {}
+
+/// Error returned by [`ConfigEngine::load_and_reconcile`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LoadReconcileError {
+    /// YAML/JSON parsing or top-level validation failed.
+    Yaml(Vec<YamlError>),
+    /// Host execution failed while applying group actions.
+    Host(HostError),
+}
+
+impl fmt::Display for LoadReconcileError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            LoadReconcileError::Yaml(errors) => {
+                if let Some(first) = errors.first() {
+                    write!(f, "YAML error: {}", first.message)
+                } else {
+                    write!(f, "YAML error")
+                }
+            }
+            LoadReconcileError::Host(err) => write!(f, "host error: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for LoadReconcileError {}
+
+impl From<Vec<YamlError>> for LoadReconcileError {
+    fn from(errors: Vec<YamlError>) -> Self {
+        Self::Yaml(errors)
+    }
+}
+
+impl From<HostError> for LoadReconcileError {
+    fn from(error: HostError) -> Self {
+        Self::Host(error)
     }
 }
 
@@ -106,6 +154,10 @@ impl ConfigEngine {
         &self.filename
     }
 
+    pub fn base_data(&self) -> &[ConfigValue] {
+        &self.base_data
+    }
+
     pub fn effective_tree(&self) -> &[ConfigValue] {
         &self.effective_tree
     }
@@ -133,22 +185,22 @@ impl ConfigEngine {
         &mut self,
         content: &str,
         host: &mut H,
-    ) -> Result<ApplySnapshotResult, Vec<YamlError>> {
+    ) -> Result<ApplySnapshotResult, LoadReconcileError> {
         let doc = parse_yaml(content);
         if !doc.errors.is_empty() {
-            return Err(doc.errors);
+            return Err(LoadReconcileError::Yaml(doc.errors));
         }
         let next_data = match &doc.value {
             ConfigValue::Array(items) => items.clone(),
             _ => {
-                return Err(vec![YamlError {
+                return Err(LoadReconcileError::Yaml(vec![YamlError {
                     message: "config file must be a top-level array".to_string(),
                     range: doc
                         .root
                         .as_ref()
                         .map(|n| n.range())
                         .unwrap_or(crate::yaml::Utf16Range { start: 0, end: 0 }),
-                }]);
+                }]));
             }
         };
 
@@ -156,10 +208,11 @@ impl ConfigEngine {
         let mut warnings = patch_res.warnings;
         let index = patch_res.index;
 
+        let mut next_journal = self.journal.clone();
         let conflicts = if self.content.is_some() {
             let base_flat = flatten(&self.base_data);
             let next_flat = flatten(&next_data);
-            reconcile(&mut self.journal, &base_flat, &next_flat, |id, key| {
+            reconcile(&mut next_journal, &base_flat, &next_flat, |id, key| {
                 index.file_owned(id, key)
             })
         } else {
@@ -167,7 +220,7 @@ impl ConfigEngine {
         };
 
         let mut next_tree = patch_res.data;
-        warnings.extend(apply_journal(&mut next_tree, &self.journal, |_, _| true));
+        warnings.extend(apply_journal(&mut next_tree, &next_journal, |_, _| true));
 
         for w in &warnings {
             host.report_warning(w);
@@ -175,7 +228,7 @@ impl ConfigEngine {
 
         let group_actions = diff_group(&self.effective_tree, &next_tree);
         if !group_actions.is_empty() {
-            let _ = host.apply_group_actions(&group_actions);
+            host.apply_group_actions(&group_actions)?;
         }
 
         self.content = Some(content.to_string());
@@ -183,6 +236,7 @@ impl ConfigEngine {
         self.base_data = next_data;
         self.effective_tree = next_tree.clone();
         self.patch_index = index;
+        self.journal = next_journal;
 
         Ok(ApplySnapshotResult {
             effective_tree: next_tree,

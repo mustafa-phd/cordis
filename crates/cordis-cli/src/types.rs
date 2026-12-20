@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 pub struct CliSyntaxError {
     pub message: String,
     pub command: String,
+    pub token: Option<String>,
 }
 
 impl CliSyntaxError {
@@ -15,6 +16,7 @@ impl CliSyntaxError {
         Self {
             message: message.into(),
             command: String::new(),
+            token: None,
         }
     }
 
@@ -22,6 +24,11 @@ impl CliSyntaxError {
         if self.command.is_empty() {
             self.command = command.into();
         }
+        self
+    }
+
+    pub fn with_token(mut self, token: impl Into<String>) -> Self {
+        self.token = Some(token.into());
         self
     }
 }
@@ -143,6 +150,7 @@ impl ParamType {
 
     /// Creates an enum validator that accepts only values in `allowed`.
     pub fn from_enum(allowed: Vec<String>) -> Self {
+        let name = (!allowed.is_empty()).then(|| allowed.join("|"));
         let parse: TypeParser = Arc::new(move |source: &str| {
             if allowed.iter().any(|item| item == source) {
                 Ok(Value::String(source.to_string()))
@@ -153,7 +161,7 @@ impl ParamType {
                 )))
             }
         });
-        Self::new(None, parse, false, false)
+        Self::new(name, parse, false, false)
     }
 
     /// Creates a custom validator predicate with a display description.
@@ -162,6 +170,7 @@ impl ParamType {
         predicate: impl Fn(&str) -> bool + Send + Sync + 'static,
     ) -> Self {
         let desc = description.into();
+        let name = (!desc.is_empty()).then(|| desc.clone());
         let parse: TypeParser = Arc::new(move |source: &str| {
             if predicate(source) {
                 Ok(Value::String(source.to_string()))
@@ -171,7 +180,7 @@ impl ParamType {
                 )))
             }
         });
-        Self::new(None, parse, false, false)
+        Self::new(name, parse, false, false)
     }
 }
 

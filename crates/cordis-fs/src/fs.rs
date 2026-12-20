@@ -1,6 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, Weak};
+use std::task::{Context as TaskContext, Poll, Waker};
 
 use futures_util::{stream, StreamExt};
 use url::Url;
@@ -12,7 +14,7 @@ use crate::entry::{
 use crate::error::{FsError, FsErrorCode, FsResult};
 use crate::path::{assert_location, is_hierarchical, resolve_path, PathInput};
 use crate::provider::{
-    bytes_stream, empty_stream, BoxFuture, ByteStream, FsProvider, RangeCapability,
+    bytes_stream, empty_stream, BoxFuture, ByteStream, FsProvider, RangeCapability, SupportedOps,
 };
 use crate::ref_::{DirEntryRef, DirRef, EntryRef, FileRef, WriteSource};
 use crate::slice::{resolve_slices, slice_stream, SliceRange};
@@ -24,6 +26,123 @@ use crate::write::{create_temporary, file_target, reserve_file, Attempts};
 const RENAME_RETRIES: usize = 10;
 /// Base linear backoff delay (ms) between rename retries.
 const RENAME_BACKOFF_MS: u64 = 20;
+/// Maximum number of concurrent child operations during a recursive directory copy.
+const COPY_DIRECTORY_CONCURRENCY: usize = 16;
+
+struct CopyLimiterState {
+    available: usize,
+    next_id: u64,
+    waiters: VecDeque<(u64, Waker)>,
+}
+
+struct CopyLimiter {
+    state: Mutex<CopyLimiterState>,
+}
+
+impl CopyLimiter {
+    fn new(limit: usize) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(CopyLimiterState {
+                available: limit,
+                next_id: 0,
+                waiters: VecDeque::new(),
+            }),
+        })
+    }
+
+    fn acquire(self: &Arc<Self>) -> CopyAcquireFuture {
+        CopyAcquireFuture {
+            limiter: Arc::clone(self),
+            id: None,
+            acquired: false,
+        }
+    }
+}
+
+struct CopyPermit {
+    limiter: Arc<CopyLimiter>,
+}
+
+impl Drop for CopyPermit {
+    fn drop(&mut self) {
+        let waker = {
+            let mut state = self.limiter.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.available += 1;
+            state.waiters.pop_front().map(|(_, w)| w)
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+}
+
+struct CopyAcquireFuture {
+    limiter: Arc<CopyLimiter>,
+    id: Option<u64>,
+    acquired: bool,
+}
+
+impl Future for CopyAcquireFuture {
+    type Output = CopyPermit;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let mut state = this.limiter.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.available > 0 {
+            if let Some(my_id) = this.id.take() {
+                if let Some(pos) = state.waiters.iter().position(|(id, _)| *id == my_id) {
+                    state.waiters.remove(pos);
+                }
+            }
+            state.available -= 1;
+            this.acquired = true;
+            return Poll::Ready(CopyPermit {
+                limiter: Arc::clone(&this.limiter),
+            });
+        }
+        match this.id {
+            Some(my_id) => {
+                if let Some((_, waker)) = state.waiters.iter_mut().find(|(id, _)| *id == my_id) {
+                    waker.clone_from(cx.waker());
+                } else {
+                    state.waiters.push_back((my_id, cx.waker().clone()));
+                }
+            }
+            None => {
+                let id = state.next_id;
+                state.next_id += 1;
+                this.id = Some(id);
+                state.waiters.push_back((id, cx.waker().clone()));
+            }
+        }
+        Poll::Pending
+    }
+}
+
+impl Drop for CopyAcquireFuture {
+    fn drop(&mut self) {
+        if self.acquired {
+            return;
+        }
+        let Some(my_id) = self.id.take() else {
+            return;
+        };
+        let waker = {
+            let mut state = self.limiter.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = state.waiters.iter().position(|(id, _)| *id == my_id) {
+                state.waiters.remove(pos);
+                None
+            } else if state.available > 0 {
+                state.waiters.pop_front().map(|(_, w)| w)
+            } else {
+                None
+            }
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+}
 
 async fn sleep_ms(ms: u64) {
     #[cfg(not(target_arch = "wasm32"))]
@@ -148,11 +267,77 @@ async fn primed(mut source: ByteStream) -> FsResult<ByteStream> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum FsOp {
+    Read,
+    Write,
+    Access,
+    Rename,
+    Remove,
+    Stat,
+    Readdir,
+    Mkdir,
+    Symlink,
+    Readlink,
+    Watch,
+}
+
+impl FsOp {
+    fn is_supported(self, ops: SupportedOps) -> bool {
+        match self {
+            Self::Read => ops.read,
+            Self::Write => ops.write,
+            Self::Access => ops.access,
+            Self::Rename => ops.rename,
+            Self::Remove => ops.remove,
+            Self::Stat => ops.stat,
+            Self::Readdir => ops.readdir,
+            Self::Mkdir => ops.mkdir,
+            Self::Symlink => ops.symlink,
+            Self::Readlink => ops.readlink,
+            Self::Watch => ops.watch,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Write => "write",
+            Self::Access => "access",
+            Self::Rename => "rename",
+            Self::Remove => "remove",
+            Self::Stat => "stat",
+            Self::Readdir => "readdir",
+            Self::Mkdir => "mkdir",
+            Self::Symlink => "symlink",
+            Self::Readlink => "readlink",
+            Self::Watch => "watch",
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Mount {
     id: u64,
     prefix: String,
     provider: Arc<dyn FsProvider>,
+}
+
+impl Mount {
+    fn require_op(&self, op: FsOp, url: &Url) -> FsResult<()> {
+        if op.is_supported(self.provider.supported_ops()) {
+            return Ok(());
+        }
+        Err(FsError::new(
+            FsErrorCode::NotSupported,
+            Some(url.clone()),
+            format!(
+                "the provider mounted at {} does not support {}()",
+                self.prefix,
+                op.name()
+            ),
+        ))
+    }
 }
 
 struct WatchEntry {
@@ -358,15 +543,8 @@ impl Fs {
             dispose();
         }
         for (watcher, mount) in to_connect {
-            if !mount.provider.supported_ops().watch {
-                watcher.emit_error(FsError::new(
-                    FsErrorCode::NotSupported,
-                    Some(watcher.url().clone()),
-                    format!(
-                        "the provider mounted at {} does not support watch()",
-                        mount.prefix
-                    ),
-                ));
+            if let Err(err) = mount.require_op(FsOp::Watch, watcher.url()) {
+                watcher.emit_error(err);
                 continue;
             }
             match mount.provider.watch(Arc::clone(&watcher)) {
@@ -413,17 +591,8 @@ impl Fs {
         if_match: Option<String>,
     ) -> FsResult<ByteStream> {
         let mount = self.route(url)?;
+        mount.require_op(FsOp::Read, url)?;
         let ops = mount.provider.supported_ops();
-        if !ops.read {
-            return Err(FsError::new(
-                FsErrorCode::NotSupported,
-                Some(url.clone()),
-                format!(
-                    "the provider mounted at {} does not support read()",
-                    mount.prefix
-                ),
-            ));
-        }
         let caps = mount.provider.capabilities();
         let versioned = has_versioned_stat(mount.provider.as_ref());
         let native = if_match.is_some() && caps.conditional.read;
@@ -534,16 +703,7 @@ impl Fs {
             ));
         }
         let mount = self.route(url)?;
-        if !mount.provider.supported_ops().write {
-            return Err(FsError::new(
-                FsErrorCode::NotSupported,
-                Some(url.clone()),
-                format!(
-                    "the provider mounted at {} does not support write()",
-                    mount.prefix
-                ),
-            ));
-        }
+        mount.require_op(FsOp::Write, url)?;
 
         match source {
             WriteSource::Bytes(bytes) => {
@@ -555,16 +715,7 @@ impl Fs {
                     move |dest_mount, dest, transfer_opts| {
                         let bytes = Arc::clone(&bytes);
                         Box::pin(async move {
-                            if !dest_mount.provider.supported_ops().write {
-                                return Err(FsError::new(
-                                    FsErrorCode::NotSupported,
-                                    Some(dest.clone()),
-                                    format!(
-                                        "the provider mounted at {} does not support write()",
-                                        dest_mount.prefix
-                                    ),
-                                ));
-                            }
+                            dest_mount.require_op(FsOp::Write, &dest)?;
                             let body = bytes_stream((*bytes).clone());
                             dest_mount.provider.write(dest, body, transfer_opts).await
                         })
@@ -581,16 +732,7 @@ impl Fs {
                     move |dest_mount, dest, transfer_opts| {
                         let body_cell = Arc::clone(&body_cell);
                         Box::pin(async move {
-                            if !dest_mount.provider.supported_ops().write {
-                                return Err(FsError::new(
-                                    FsErrorCode::NotSupported,
-                                    Some(dest.clone()),
-                                    format!(
-                                        "the provider mounted at {} does not support write()",
-                                        dest_mount.prefix
-                                    ),
-                                ));
-                            }
+                            dest_mount.require_op(FsOp::Write, &dest)?;
                             let stream = body_cell
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
@@ -787,16 +929,7 @@ impl Fs {
             )
             .await?
         } else {
-            if !ops.write {
-                return Err(FsError::new(
-                    FsErrorCode::NotSupported,
-                    Some(dest.clone()),
-                    format!(
-                        "the provider mounted at {} does not support write()",
-                        mount.prefix
-                    ),
-                ));
-            }
+            mount.require_op(FsOp::Write, &dest)?;
             let reservation = reserve_file(
                 &dest,
                 provider,
@@ -842,16 +975,7 @@ impl Fs {
     pub async fn access(&self, path: impl Into<PathInput>, mode: AccessMode) -> FsResult<()> {
         let url = self.resolve(path)?;
         let mount = self.route(&url)?;
-        if !mount.provider.supported_ops().access {
-            return Err(FsError::new(
-                FsErrorCode::NotSupported,
-                Some(url),
-                format!(
-                    "the provider mounted at {} does not support access()",
-                    mount.prefix
-                ),
-            ));
-        }
+        mount.require_op(FsOp::Access, &url)?;
         mount.provider.access(url, mode).await
     }
 
@@ -871,16 +995,7 @@ impl Fs {
                 format!("cannot rename {from} to {to} of another mount"),
             ));
         }
-        if !mount.provider.supported_ops().rename {
-            return Err(FsError::new(
-                FsErrorCode::NotSupported,
-                Some(from),
-                format!(
-                    "the provider mounted at {} does not support rename()",
-                    mount.prefix
-                ),
-            ));
-        }
+        mount.require_op(FsOp::Rename, &from)?;
         mount.provider.rename(from, to).await
     }
 
@@ -888,16 +1003,7 @@ impl Fs {
     pub async fn remove(&self, path: impl Into<PathInput>, options: RemoveOptions) -> FsResult<()> {
         let url = self.resolve(path)?;
         let mount = self.route(&url)?;
-        if !mount.provider.supported_ops().remove {
-            return Err(FsError::new(
-                FsErrorCode::NotSupported,
-                Some(url),
-                format!(
-                    "the provider mounted at {} does not support remove()",
-                    mount.prefix
-                ),
-            ));
-        }
+        mount.require_op(FsOp::Remove, &url)?;
         match mount.provider.remove(url, options.recursive).await {
             Ok(()) => Ok(()),
             Err(err) if options.force && err.code == FsErrorCode::NotFound => Ok(()),
@@ -909,16 +1015,7 @@ impl Fs {
     pub async fn stat(&self, path: impl Into<PathInput>, options: StatOptions) -> FsResult<Stats> {
         let url = self.resolve(path)?;
         let mount = self.route(&url)?;
-        if !mount.provider.supported_ops().stat {
-            return Err(FsError::new(
-                FsErrorCode::NotSupported,
-                Some(url),
-                format!(
-                    "the provider mounted at {} does not support stat()",
-                    mount.prefix
-                ),
-            ));
-        }
+        mount.require_op(FsOp::Stat, &url)?;
         mount.provider.stat(url, options.follow).await
     }
 
@@ -940,16 +1037,7 @@ impl Fs {
 
     pub(crate) async fn list_dir(&self, url: &Url) -> FsResult<Vec<DirEntryRef>> {
         let mount = self.route(url)?;
-        if !mount.provider.supported_ops().readdir {
-            return Err(FsError::new(
-                FsErrorCode::NotSupported,
-                Some(url.clone()),
-                format!(
-                    "the provider mounted at {} does not support readdir()",
-                    mount.prefix
-                ),
-            ));
-        }
+        mount.require_op(FsOp::Readdir, url)?;
         let mut stream = mount.provider.readdir(url.clone()).await?;
         let mut out = Vec::new();
         while let Some(item) = stream.next().await {
@@ -977,16 +1065,7 @@ impl Fs {
     pub async fn mkdir(&self, path: impl Into<PathInput>, options: MkdirOptions) -> FsResult<()> {
         let url = self.resolve(path)?;
         let mount = self.route(&url)?;
-        if !mount.provider.supported_ops().mkdir {
-            return Err(FsError::new(
-                FsErrorCode::NotSupported,
-                Some(url),
-                format!(
-                    "the provider mounted at {} does not support mkdir()",
-                    mount.prefix
-                ),
-            ));
-        }
+        mount.require_op(FsOp::Mkdir, &url)?;
         mount.provider.mkdir(url, options.recursive).await
     }
 
@@ -998,16 +1077,7 @@ impl Fs {
     ) -> FsResult<()> {
         let url = self.resolve(path)?;
         let mount = self.route(&url)?;
-        if !mount.provider.supported_ops().symlink {
-            return Err(FsError::new(
-                FsErrorCode::NotSupported,
-                Some(url),
-                format!(
-                    "the provider mounted at {} does not support symlink()",
-                    mount.prefix
-                ),
-            ));
-        }
+        mount.require_op(FsOp::Symlink, &url)?;
         mount.provider.symlink(target.into(), url).await
     }
 
@@ -1015,16 +1085,7 @@ impl Fs {
     pub async fn readlink(&self, path: impl Into<PathInput>) -> FsResult<String> {
         let url = self.resolve(path)?;
         let mount = self.route(&url)?;
-        if !mount.provider.supported_ops().readlink {
-            return Err(FsError::new(
-                FsErrorCode::NotSupported,
-                Some(url),
-                format!(
-                    "the provider mounted at {} does not support readlink()",
-                    mount.prefix
-                ),
-            ));
-        }
+        mount.require_op(FsOp::Readlink, &url)?;
         Ok(mount.provider.readlink(url).await?.target)
     }
 
@@ -1062,7 +1123,7 @@ impl Fs {
                 },
             )
             .await?;
-        self.copy_entry(from, to, stats.entry_type, options, Some(stats))
+        self.copy_entry(from, to, stats.entry_type, options, Some(stats), None)
             .await
     }
 
@@ -1073,6 +1134,7 @@ impl Fs {
         entry_type: EntryType,
         options: CopyOptions,
         stats: Option<Stats>,
+        limiter: Option<Arc<CopyLimiter>>,
     ) -> BoxFuture<'a, FsResult<()>> {
         Box::pin(async move {
             if options.atomic && entry_type != EntryType::File {
@@ -1084,7 +1146,11 @@ impl Fs {
             }
             match entry_type {
                 EntryType::Symlink => self.copy_link(from, to, options).await,
-                EntryType::Directory => self.copy_directory(from, to, options).await,
+                EntryType::Directory => {
+                    let limiter =
+                        limiter.unwrap_or_else(|| CopyLimiter::new(COPY_DIRECTORY_CONCURRENCY));
+                    self.copy_directory(from, to, options, limiter).await
+                }
                 EntryType::Other => Err(FsError::new(
                     FsErrorCode::NotSupported,
                     Some(from.clone()),
@@ -1106,26 +1172,8 @@ impl Fs {
         let dest_mount = self.route(&to)?;
         let retryable = dest_mount.id == source.id && source.provider.supported_ops().copy;
         if !retryable {
-            if !source.provider.supported_ops().read {
-                return Err(FsError::new(
-                    FsErrorCode::NotSupported,
-                    Some(from.clone()),
-                    format!(
-                        "the provider mounted at {} does not support read()",
-                        source.prefix
-                    ),
-                ));
-            }
-            if !dest_mount.provider.supported_ops().write {
-                return Err(FsError::new(
-                    FsErrorCode::NotSupported,
-                    Some(to.clone()),
-                    format!(
-                        "the provider mounted at {} does not support write()",
-                        dest_mount.prefix
-                    ),
-                ));
-            }
+            source.require_op(FsOp::Read, &from)?;
+            dest_mount.require_op(FsOp::Write, &to)?;
         }
 
         let write_opts = WriteOptions {
@@ -1149,16 +1197,7 @@ impl Fs {
                         .await?;
                     return Ok(WriteResult::default());
                 }
-                if !mount.provider.supported_ops().write {
-                    return Err(FsError::new(
-                        FsErrorCode::NotSupported,
-                        Some(dest.clone()),
-                        format!(
-                            "the provider mounted at {} does not support write()",
-                            mount.prefix
-                        ),
-                    ));
-                }
+                mount.require_op(FsOp::Write, &dest)?;
                 let effective_mode = match src_mode {
                     Some(m) => Some(m),
                     None => fs
@@ -1179,7 +1218,13 @@ impl Fs {
         Ok(())
     }
 
-    async fn copy_directory(&self, from: Url, to: Url, options: CopyOptions) -> FsResult<()> {
+    async fn copy_directory(
+        &self,
+        from: Url,
+        to: Url,
+        options: CopyOptions,
+        limiter: Arc<CopyLimiter>,
+    ) -> FsResult<()> {
         if !options.recursive {
             return Err(FsError::new(
                 FsErrorCode::IsADirectory,
@@ -1187,55 +1232,77 @@ impl Fs {
                 format!("cannot copy the directory {from} without `recursive`"),
             ));
         }
-        let entries = self.list_dir(&from).await?;
-        let existing = self.stat_if_exists(&to, true).await?;
-        match existing {
-            None => self.mkdir(to.clone(), MkdirOptions::default()).await?,
-            Some(s) if s.entry_type != EntryType::Directory => {
-                return Err(FsError::new(
-                    FsErrorCode::NotADirectory,
-                    Some(to.clone()),
-                    format!("cannot copy the directory {from} onto the non-directory {to}"),
-                ));
+        let entries = {
+            let _permit = limiter.acquire().await;
+            let entries = self.list_dir(&from).await?;
+            let existing = self.stat_if_exists(&to, true).await?;
+            match existing {
+                None => self.mkdir(to.clone(), MkdirOptions::default()).await?,
+                Some(s) if s.entry_type != EntryType::Directory => {
+                    return Err(FsError::new(
+                        FsErrorCode::NotADirectory,
+                        Some(to.clone()),
+                        format!("cannot copy the directory {from} onto the non-directory {to}"),
+                    ));
+                }
+                Some(_) => {}
             }
-            Some(_) => {}
-        }
-        for entry in entries {
-            let child_name = entry.name();
-            let child_url = entry.url().clone();
-            let child_type = entry.entry_type();
-            let dest_child = resolve_path(vec![child_name], Some(&to))?;
-            if child_type == EntryType::Symlink && options.dereference {
-                let target_stats = self.stat(child_url.clone(), StatOptions::default()).await?;
-                let target_type = target_stats.entry_type;
-                self.copy_entry(
-                    child_url,
-                    dest_child,
-                    target_type,
-                    options,
-                    Some(target_stats),
-                )
-                .await?;
-            } else {
-                self.copy_entry(child_url, dest_child, child_type, options, None)
-                    .await?;
-            }
+            entries
+        };
+
+        let mut copies = stream::iter(entries)
+            .map(|entry| {
+                let to = to.clone();
+                let limiter = Arc::clone(&limiter);
+                async move {
+                    let child_name = entry.name();
+                    let child_url = entry.url().clone();
+                    let child_type = entry.entry_type();
+                    let dest_child = resolve_path(vec![child_name], Some(&to))?;
+                    let (target_type, target_stats) = if child_type == EntryType::Symlink
+                        && options.dereference
+                    {
+                        let _permit = limiter.acquire().await;
+                        let stats = self.stat(child_url.clone(), StatOptions::default()).await?;
+                        (stats.entry_type, Some(stats))
+                    } else {
+                        (child_type, None)
+                    };
+                    if target_type == EntryType::Directory {
+                        self.copy_entry(
+                            child_url,
+                            dest_child,
+                            target_type,
+                            options,
+                            target_stats,
+                            Some(limiter),
+                        )
+                        .await
+                    } else {
+                        let _permit = limiter.acquire().await;
+                        self.copy_entry(
+                            child_url,
+                            dest_child,
+                            target_type,
+                            options,
+                            target_stats,
+                            None,
+                        )
+                        .await
+                    }
+                }
+            })
+            .buffer_unordered(COPY_DIRECTORY_CONCURRENCY);
+
+        while let Some(res) = copies.next().await {
+            res?;
         }
         Ok(())
     }
 
     async fn copy_link(&self, from: Url, to: Url, options: CopyOptions) -> FsResult<()> {
         let dest_mount = self.route(&to)?;
-        if !dest_mount.provider.supported_ops().symlink {
-            return Err(FsError::new(
-                FsErrorCode::NotSupported,
-                Some(to.clone()),
-                format!(
-                    "the provider mounted at {} does not support symlink()",
-                    dest_mount.prefix
-                ),
-            ));
-        }
+        dest_mount.require_op(FsOp::Symlink, &to)?;
         let target = self.readlink(from.clone()).await?;
         let existing = self.stat_if_exists(&to, false).await?;
         if let Some(ref s) = existing {
@@ -1274,16 +1341,7 @@ impl Fs {
     ) -> FsResult<Arc<Watcher>> {
         let url = self.resolve(path)?;
         let mount = self.route(&url)?;
-        if !mount.provider.supported_ops().watch {
-            return Err(FsError::new(
-                FsErrorCode::NotSupported,
-                Some(url),
-                format!(
-                    "the provider mounted at {} does not support watch()",
-                    mount.prefix
-                ),
-            ));
-        }
+        mount.require_op(FsOp::Watch, &url)?;
         let watcher = Arc::new(Watcher::new(url, options));
         let disposer = mount.provider.watch(Arc::clone(&watcher))?;
         watcher.set_disposer(Some(disposer));
@@ -1302,5 +1360,687 @@ impl Fs {
         Fut: Future<Output = T>,
     {
         f(self.clone()).await
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use crate::watcher::WatchDisposer;
+
+    struct MockProvider {
+        ops: SupportedOps,
+        stat_type: EntryType,
+    }
+
+    impl MockProvider {
+        fn with_ops(ops: SupportedOps) -> Arc<Self> {
+            Arc::new(Self {
+                ops,
+                stat_type: EntryType::File,
+            })
+        }
+
+        fn with_stat_type(ops: SupportedOps, stat_type: EntryType) -> Arc<Self> {
+            Arc::new(Self { ops, stat_type })
+        }
+    }
+
+    impl FsProvider for MockProvider {
+        fn supported_ops(&self) -> SupportedOps {
+            self.ops
+        }
+
+        fn stat(&self, _url: Url, _follow: bool) -> BoxFuture<'_, FsResult<Stats>> {
+            let entry_type = self.stat_type;
+            Box::pin(async move {
+                Ok(Stats {
+                    entry_type,
+                    size: 0,
+                    mtime_ms: 0,
+                    mode: None,
+                    ino: None,
+                    dev: None,
+                    version: None,
+                })
+            })
+        }
+
+        fn copy(
+            &self,
+            _src: Url,
+            _dest: Url,
+            _exclusive: bool,
+            _atomic: bool,
+        ) -> BoxFuture<'_, FsResult<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn watch(&self, _watcher: Arc<Watcher>) -> FsResult<WatchDisposer> {
+            Ok(Box::new(|| {}))
+        }
+    }
+
+    fn assert_not_supported(err: FsError, expected_url: &str, prefix: &str, op: &str) {
+        assert_eq!(err.code, FsErrorCode::NotSupported);
+        assert_eq!(err.url().map(Url::as_str), Some(expected_url));
+        assert_eq!(
+            err.message,
+            format!("the provider mounted at {prefix} does not support {op}()")
+        );
+    }
+
+    #[tokio::test]
+    async fn unsupported_returning_ops_report_exact_error() {
+        let fs = Fs::new();
+        let _guard = fs
+            .mount("mock:", MockProvider::with_ops(SupportedOps::default()))
+            .unwrap();
+
+        let err = fs.file("mock:///a").unwrap().stream(None).err().unwrap();
+        assert_not_supported(err, "mock:///a", "mock:", "read");
+
+        let err = fs
+            .file("mock:///a")
+            .unwrap()
+            .write(b"hello".to_vec(), WriteOptions::default())
+            .await
+            .unwrap_err();
+        assert_not_supported(err, "mock:///a", "mock:", "write");
+
+        let err = fs.access("mock:///a", AccessMode::Write).await.unwrap_err();
+        assert_not_supported(err, "mock:///a", "mock:", "access");
+
+        let err = fs.rename("mock:///from", "mock:///to").await.unwrap_err();
+        assert_not_supported(err, "mock:///from", "mock:", "rename");
+
+        let err = fs
+            .remove("mock:///a", RemoveOptions::default())
+            .await
+            .unwrap_err();
+        assert_not_supported(err, "mock:///a", "mock:", "remove");
+
+        let err = fs
+            .stat("mock:///a", StatOptions::default())
+            .await
+            .unwrap_err();
+        assert_not_supported(err, "mock:///a", "mock:", "stat");
+
+        let err = fs.readdir("mock:///dir").await.unwrap_err();
+        assert_not_supported(err, "mock:///dir/", "mock:", "readdir");
+
+        let err = fs
+            .mkdir("mock:///dir", MkdirOptions::default())
+            .await
+            .unwrap_err();
+        assert_not_supported(err, "mock:///dir", "mock:", "mkdir");
+
+        let err = fs.symlink("target", "mock:///link").await.unwrap_err();
+        assert_not_supported(err, "mock:///link", "mock:", "symlink");
+
+        let err = fs.readlink("mock:///link").await.unwrap_err();
+        assert_not_supported(err, "mock:///link", "mock:", "readlink");
+
+        let err = fs
+            .watch("mock:///a", WatchOptions::default())
+            .err()
+            .unwrap();
+        assert_not_supported(err, "mock:///a", "mock:", "watch");
+    }
+
+    #[tokio::test]
+    async fn copy_file_and_copy_link_capability_guards() {
+        let fs = Fs::new();
+        let src_no_read = MockProvider::with_ops(SupportedOps {
+            stat: true,
+            ..SupportedOps::default()
+        });
+        let dst_with_write = MockProvider::with_ops(SupportedOps {
+            write: true,
+            ..SupportedOps::default()
+        });
+        let _g1 = fs.mount("src1:", src_no_read).unwrap();
+        let _g2 = fs.mount("dst1:", dst_with_write).unwrap();
+
+        let err = fs
+            .copy("src1:///file", "dst1:///file", CopyOptions::default())
+            .await
+            .unwrap_err();
+        assert_not_supported(err, "src1:///file", "src1:", "read");
+
+        let src_with_read = MockProvider::with_ops(SupportedOps {
+            stat: true,
+            read: true,
+            ..SupportedOps::default()
+        });
+        let dst_no_write = MockProvider::with_ops(SupportedOps::default());
+        let _g3 = fs.mount("src2:", src_with_read).unwrap();
+        let _g4 = fs.mount("dst2:", dst_no_write).unwrap();
+
+        let err = fs
+            .copy("src2:///file", "dst2:///file", CopyOptions::default())
+            .await
+            .unwrap_err();
+        assert_not_supported(err, "dst2:///file", "dst2:", "write");
+
+        // Native same-mount copy must work without requiring ops.write or ops.read.
+        let native_copy = MockProvider::with_ops(SupportedOps {
+            stat: true,
+            copy: true,
+            ..SupportedOps::default()
+        });
+        let _g5 = fs.mount("same:", native_copy).unwrap();
+        fs.copy("same:///a", "same:///b", CopyOptions::default())
+            .await
+            .unwrap();
+
+        // copy_link guards destination symlink() and attaches `to`.
+        let src_symlink = MockProvider::with_stat_type(
+            SupportedOps {
+                stat: true,
+                ..SupportedOps::default()
+            },
+            EntryType::Symlink,
+        );
+        let dst_no_symlink = MockProvider::with_ops(SupportedOps::default());
+        let _g6 = fs.mount("lsrc:", src_symlink).unwrap();
+        let _g7 = fs.mount("ldst:", dst_no_symlink).unwrap();
+
+        let err = fs
+            .copy("lsrc:///link", "ldst:///link", CopyOptions::default())
+            .await
+            .unwrap_err();
+        assert_not_supported(err, "ldst:///link", "ldst:", "symlink");
+    }
+
+    #[test]
+    fn reroute_watchers_emits_not_supported_error() {
+        let fs = Fs::new();
+        let watch_provider = MockProvider::with_ops(SupportedOps {
+            watch: true,
+            ..SupportedOps::default()
+        });
+        let first_guard = fs.mount("mock:", watch_provider).unwrap();
+
+        let watcher = fs
+            .watch("mock:///watched", WatchOptions::default())
+            .unwrap();
+        let errors = Arc::new(Mutex::new(Vec::new()));
+        let errors_clone = Arc::clone(&errors);
+        let _unsub = watcher.on_error(move |err| {
+            errors_clone.lock().unwrap().push(err);
+        });
+
+        first_guard.unmount();
+
+        let no_watch_provider = MockProvider::with_ops(SupportedOps::default());
+        let _second_guard = fs.mount("mock:", no_watch_provider).unwrap();
+
+        let captured = errors.lock().unwrap();
+        assert_eq!(captured.len(), 1);
+        assert_not_supported(captured[0].clone(), "mock:///watched", "mock:", "watch");
+    }
+
+    struct ConcurrentCopyProvider {
+        state: Mutex<ConcurrentCopyState>,
+        delay_ms: u64,
+        fail_on: Option<String>,
+        in_flight: std::sync::atomic::AtomicUsize,
+        peak_in_flight: std::sync::atomic::AtomicUsize,
+        started_copies: std::sync::atomic::AtomicUsize,
+    }
+
+    struct ConcurrentCopyState {
+        entries: HashMap<String, Option<String>>, // None = dir, Some(content) = file
+        links: HashMap<String, String>,
+    }
+
+    impl ConcurrentCopyProvider {
+        fn new(
+            entries: HashMap<String, Option<String>>,
+            links: HashMap<String, String>,
+            delay_ms: u64,
+            fail_on: Option<String>,
+        ) -> Arc<Self> {
+            Arc::new(Self {
+                state: Mutex::new(ConcurrentCopyState { entries, links }),
+                delay_ms,
+                fail_on,
+                in_flight: std::sync::atomic::AtomicUsize::new(0),
+                peak_in_flight: std::sync::atomic::AtomicUsize::new(0),
+                started_copies: std::sync::atomic::AtomicUsize::new(0),
+            })
+        }
+
+        fn norm(url: &Url) -> String {
+            let p = url.path().trim_end_matches('/');
+            if p.is_empty() {
+                "/".to_owned()
+            } else {
+                p.to_owned()
+            }
+        }
+
+        fn resolve_link_path(state: &ConcurrentCopyState, path: &str) -> String {
+            if let Some(target) = state.links.get(path) {
+                return target.clone();
+            }
+            for (link, target) in &state.links {
+                if let Some(rest) = path.strip_prefix(&format!("{link}/")) {
+                    return format!("{target}/{rest}");
+                }
+            }
+            path.to_owned()
+        }
+
+        fn peak(&self) -> usize {
+            self.peak_in_flight
+                .load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn started(&self) -> usize {
+            self.started_copies
+                .load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl FsProvider for ConcurrentCopyProvider {
+        fn supported_ops(&self) -> SupportedOps {
+            SupportedOps {
+                stat: true,
+                readdir: true,
+                mkdir: true,
+                copy: true,
+                readlink: true,
+                symlink: true,
+                remove: true,
+                ..SupportedOps::default()
+            }
+        }
+
+        fn capabilities(&self) -> crate::provider::Capabilities {
+            crate::provider::Capabilities {
+                exclusive: true,
+                ..crate::provider::Capabilities::default()
+            }
+        }
+
+        fn stat(&self, url: Url, follow: bool) -> BoxFuture<'_, FsResult<Stats>> {
+            Box::pin(async move {
+                let mut key = Self::norm(&url);
+                let state = self.state.lock().unwrap();
+                if let Some(target) = state.links.get(&key) {
+                    if !follow {
+                        return Ok(Stats {
+                            entry_type: EntryType::Symlink,
+                            size: 0,
+                            mtime_ms: 0,
+                            mode: None,
+                            ino: None,
+                            dev: None,
+                            version: None,
+                        });
+                    }
+                    key = target.clone();
+                }
+                match state.entries.get(&key) {
+                    Some(None) => Ok(Stats {
+                        entry_type: EntryType::Directory,
+                        size: 0,
+                        mtime_ms: 0,
+                        mode: None,
+                        ino: None,
+                        dev: None,
+                        version: None,
+                    }),
+                    Some(Some(content)) => Ok(Stats {
+                        entry_type: EntryType::File,
+                        size: content.len() as u64,
+                        mtime_ms: 0,
+                        mode: None,
+                        ino: None,
+                        dev: None,
+                        version: None,
+                    }),
+                    None => Err(FsError::new(FsErrorCode::NotFound, Some(url), "not found")),
+                }
+            })
+        }
+
+        fn readdir(&self, url: Url) -> BoxFuture<'_, FsResult<crate::provider::DirEntryStream>> {
+            Box::pin(async move {
+                let raw = Self::norm(&url);
+                let state = self.state.lock().unwrap();
+                let resolved = Self::resolve_link_path(&state, &raw);
+                let prefix = format!("{}/", resolved.trim_end_matches('/'));
+                let mut items = Vec::new();
+                for (k, v) in &state.entries {
+                    if let Some(rest) = k.strip_prefix(&prefix) {
+                        if !rest.is_empty() && !rest.contains('/') {
+                            items.push(Ok(crate::entry::DirEntry {
+                                name: rest.to_owned(),
+                                entry_type: if v.is_none() {
+                                    EntryType::Directory
+                                } else {
+                                    EntryType::File
+                                },
+                            }));
+                        }
+                    }
+                }
+                for k in state.links.keys() {
+                    if let Some(rest) = k.strip_prefix(&prefix) {
+                        if !rest.is_empty() && !rest.contains('/') {
+                            items.push(Ok(crate::entry::DirEntry {
+                                name: rest.to_owned(),
+                                entry_type: EntryType::Symlink,
+                            }));
+                        }
+                    }
+                }
+                items.sort_by(|a, b| a.as_ref().unwrap().name.cmp(&b.as_ref().unwrap().name));
+                Ok(Box::pin(stream::iter(items)) as crate::provider::DirEntryStream)
+            })
+        }
+
+        fn mkdir(&self, url: Url, _recursive: bool) -> BoxFuture<'_, FsResult<()>> {
+            Box::pin(async move {
+                let key = Self::norm(&url);
+                self.state.lock().unwrap().entries.insert(key, None);
+                Ok(())
+            })
+        }
+
+        fn copy(
+            &self,
+            src: Url,
+            dest: Url,
+            exclusive: bool,
+            _atomic: bool,
+        ) -> BoxFuture<'_, FsResult<()>> {
+            Box::pin(async move {
+                self.started_copies
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let current = self
+                    .in_flight
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    + 1;
+                self.peak_in_flight
+                    .fetch_max(current, std::sync::atomic::Ordering::SeqCst);
+
+                struct InFlightGuard<'a>(&'a std::sync::atomic::AtomicUsize);
+                impl Drop for InFlightGuard<'_> {
+                    fn drop(&mut self) {
+                        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+                let _guard = InFlightGuard(&self.in_flight);
+
+                if self.delay_ms > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(self.delay_ms)).await;
+                }
+
+                let src_key = Self::norm(&src);
+                let dest_key = Self::norm(&dest);
+                if self.fail_on.as_deref() == Some(src_key.as_str()) {
+                    return Err(FsError::new(
+                        FsErrorCode::PermissionDenied,
+                        Some(src),
+                        "injected copy failure",
+                    ));
+                }
+
+                let mut state = self.state.lock().unwrap();
+                if exclusive && state.entries.contains_key(&dest_key) {
+                    return Err(FsError::new(
+                        FsErrorCode::AlreadyExists,
+                        Some(dest),
+                        "destination already exists",
+                    ));
+                }
+                let resolved_src = Self::resolve_link_path(&state, &src_key);
+                let content = state
+                    .entries
+                    .get(&resolved_src)
+                    .and_then(|v| v.clone())
+                    .ok_or_else(|| FsError::new(FsErrorCode::NotFound, Some(src), "missing src"))?;
+                state.entries.insert(dest_key, Some(content));
+                Ok(())
+            })
+        }
+
+        fn readlink(&self, url: Url) -> BoxFuture<'_, FsResult<crate::entry::ReadlinkResult>> {
+            Box::pin(async move {
+                let key = Self::norm(&url);
+                let target = self
+                    .state
+                    .lock()
+                    .unwrap()
+                    .links
+                    .get(&key)
+                    .cloned()
+                    .ok_or_else(|| {
+                        FsError::new(FsErrorCode::NotFound, Some(url), "missing link")
+                    })?;
+                Ok(crate::entry::ReadlinkResult { target })
+            })
+        }
+
+        fn symlink(&self, target: String, url: Url) -> BoxFuture<'_, FsResult<()>> {
+            Box::pin(async move {
+                let key = Self::norm(&url);
+                self.state.lock().unwrap().links.insert(key, target);
+                Ok(())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn copy_directory_runs_concurrently_within_bound_for_flat_and_nested_trees() {
+        // Flat directory with 40 files (> COPY_DIRECTORY_CONCURRENCY)
+        let mut entries = HashMap::new();
+        entries.insert("/src".to_owned(), None);
+        for i in 0..40 {
+            entries.insert(format!("/src/f{i:02}.txt"), Some(format!("data-{i}")));
+        }
+        let provider = ConcurrentCopyProvider::new(entries, HashMap::new(), 15, None);
+        let fs = Fs::new();
+        let _guard = fs
+            .mount("conc:", Arc::clone(&provider) as Arc<dyn FsProvider>)
+            .unwrap();
+
+        fs.copy(
+            "conc:///src",
+            "conc:///dest",
+            CopyOptions {
+                recursive: true,
+                ..CopyOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            provider.peak() > 1,
+            "expected concurrent execution, got peak={}",
+            provider.peak()
+        );
+        assert!(
+            provider.peak() <= COPY_DIRECTORY_CONCURRENCY,
+            "expected peak <= {COPY_DIRECTORY_CONCURRENCY}, got {}",
+            provider.peak()
+        );
+        {
+            let state = provider.state.lock().unwrap();
+            for i in 0..40 {
+                assert_eq!(
+                    state.entries.get(&format!("/dest/f{i:02}.txt")),
+                    Some(&Some(format!("data-{i}")))
+                );
+            }
+        }
+
+        // Nested directory tree: 20 subdirectories x 3 files = 60 files
+        let mut nested = HashMap::new();
+        nested.insert("/root".to_owned(), None);
+        for d in 0..20 {
+            nested.insert(format!("/root/d{d:02}"), None);
+            for f in 0..3 {
+                nested.insert(
+                    format!("/root/d{d:02}/f{f}.txt"),
+                    Some(format!("nested-{d}-{f}")),
+                );
+            }
+        }
+        let nested_provider = ConcurrentCopyProvider::new(nested, HashMap::new(), 10, None);
+        let fs_nested = Fs::new();
+        let _guard2 = fs_nested
+            .mount(
+                "nested:",
+                Arc::clone(&nested_provider) as Arc<dyn FsProvider>,
+            )
+            .unwrap();
+
+        fs_nested
+            .copy(
+                "nested:///root",
+                "nested:///out",
+                CopyOptions {
+                    recursive: true,
+                    ..CopyOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        assert!(nested_provider.peak() > 1);
+        assert!(
+            nested_provider.peak() <= COPY_DIRECTORY_CONCURRENCY,
+            "nested peak {} exceeded {COPY_DIRECTORY_CONCURRENCY}",
+            nested_provider.peak()
+        );
+        let nested_state = nested_provider.state.lock().unwrap();
+        for d in 0..20 {
+            for f in 0..3 {
+                assert_eq!(
+                    nested_state.entries.get(&format!("/out/d{d:02}/f{f}.txt")),
+                    Some(&Some(format!("nested-{d}-{f}")))
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn copy_directory_dereference_symlinks_and_exclusive_conflicts() {
+        let mut entries = HashMap::new();
+        entries.insert(
+            "/target_file.txt".to_owned(),
+            Some("resolved-file".to_owned()),
+        );
+        entries.insert("/target_dir".to_owned(), None);
+        entries.insert(
+            "/target_dir/inner.txt".to_owned(),
+            Some("resolved-inner".to_owned()),
+        );
+        entries.insert("/src".to_owned(), None);
+        entries.insert("/src/plain.txt".to_owned(), Some("plain".to_owned()));
+
+        let mut links = HashMap::new();
+        links.insert("/src/file_link".to_owned(), "/target_file.txt".to_owned());
+        links.insert("/src/dir_link".to_owned(), "/target_dir".to_owned());
+
+        let provider = ConcurrentCopyProvider::new(entries, links, 2, None);
+        let fs = Fs::new();
+        let _guard = fs
+            .mount("sym:", Arc::clone(&provider) as Arc<dyn FsProvider>)
+            .unwrap();
+
+        fs.copy(
+            "sym:///src",
+            "sym:///dest",
+            CopyOptions {
+                recursive: true,
+                dereference: true,
+                ..CopyOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        {
+            let state = provider.state.lock().unwrap();
+            assert_eq!(
+                state.entries.get("/dest/plain.txt"),
+                Some(&Some("plain".to_owned()))
+            );
+            assert_eq!(
+                state.entries.get("/dest/file_link"),
+                Some(&Some("resolved-file".to_owned()))
+            );
+            assert_eq!(
+                state.entries.get("/dest/dir_link/inner.txt"),
+                Some(&Some("resolved-inner".to_owned()))
+            );
+            assert!(!state.links.contains_key("/dest/file_link"));
+            assert!(!state.links.contains_key("/dest/dir_link"));
+        }
+
+        // Exclusive copy into the already-populated destination fails with AlreadyExists
+        let err = fs
+            .copy(
+                "sym:///src",
+                "sym:///dest",
+                CopyOptions {
+                    recursive: true,
+                    dereference: true,
+                    exclusive: true,
+                    ..CopyOptions::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, FsErrorCode::AlreadyExists);
+    }
+
+    #[tokio::test]
+    async fn copy_directory_fails_fast_and_stops_starting_remaining_entries() {
+        let mut entries = HashMap::new();
+        entries.insert("/src".to_owned(), None);
+        for i in 0..40 {
+            entries.insert(format!("/src/f{i:02}.txt"), Some(format!("v{i}")));
+        }
+        let provider = ConcurrentCopyProvider::new(
+            entries,
+            HashMap::new(),
+            10,
+            Some("/src/f00.txt".to_owned()),
+        );
+        let fs = Fs::new();
+        let _guard = fs
+            .mount("fail:", Arc::clone(&provider) as Arc<dyn FsProvider>)
+            .unwrap();
+
+        let err = fs
+            .copy(
+                "fail:///src",
+                "fail:///dest",
+                CopyOptions {
+                    recursive: true,
+                    ..CopyOptions::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, FsErrorCode::PermissionDenied);
+        assert!(
+            provider.started() < 40,
+            "expected fail-fast to stop before starting all 40 entries, started={}",
+            provider.started()
+        );
+        assert_eq!(
+            provider.in_flight.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "in-flight count must return to 0 after fail-fast drop"
+        );
     }
 }

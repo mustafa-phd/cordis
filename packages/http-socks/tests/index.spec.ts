@@ -231,6 +231,54 @@ describe('@cordisjs/http-socks', () => {
     ])
   })
 
+  it('keeps distinct descriptors for SOCKS credentials containing delimiters', async () => {
+    const captured: (Http.ProxyDescriptor | undefined)[] = []
+    ctx.on('http/fetch', async (_url, init) => {
+      captured.push(init.proxy)
+      return new Response('ok')
+    })
+
+    await ctx.std.http('http://example.com/', {
+      proxyAgent: 'socks5://a%7Cb:c@proxy.local:1080',
+    })
+    await ctx.std.http('http://example.com/', {
+      proxyAgent: 'socks5://a:b%7Cc@proxy.local:1080',
+    })
+    await ctx.std.http('http://example.com/', {
+      proxyAgent: 'socks5://a%3Ab:c@proxy.local:1080',
+    })
+
+    expect(captured).to.deep.equal([
+      {
+        type: 'socks',
+        version: 5,
+        host: 'proxy.local',
+        port: 1080,
+        dns: 'local',
+        username: 'a|b',
+        password: 'c',
+      },
+      {
+        type: 'socks',
+        version: 5,
+        host: 'proxy.local',
+        port: 1080,
+        dns: 'local',
+        username: 'a',
+        password: 'b|c',
+      },
+      {
+        type: 'socks',
+        version: 5,
+        host: 'proxy.local',
+        port: 1080,
+        dns: 'local',
+        username: 'a:b',
+        password: 'c',
+      },
+    ])
+  })
+
   describe('end-to-end SOCKS proxy transport', () => {
     let targetServer: Server
     let targetPort: number

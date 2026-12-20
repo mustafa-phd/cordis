@@ -4,7 +4,14 @@ import * as http from 'node:http'
 import * as net from 'node:net'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { WebSocket } from 'ws'
-import Server, { DEFAULT_BODY_LIMIT, HttpError, Request } from '../src/index.ts'
+import Server, {
+  DEFAULT_BODY_LIMIT,
+  DEFAULT_HEARTBEAT_INTERVAL,
+  DEFAULT_HEARTBEAT_TIMEOUT,
+  DEFAULT_MAX_PAYLOAD,
+  HttpError,
+  Request,
+} from '../src/index.ts'
 import { listen } from '../src/listen.ts'
 
 function sleep(ms = 0) {
@@ -1562,6 +1569,195 @@ describe('@cordisjs/server', () => {
       expect(resServerInf.status).to.equal(200)
       expect(await resServerInf.text()).to.equal('2048')
     })
+
+    it('should cache wrapped Request.body stream and preserve bodyUsed and null body semantics', async () => {
+      const bodiless = new Request({
+        url: '/empty',
+        method: 'GET',
+        bodyLimit: 64,
+      })
+      expect(bodiless.body).to.equal(null)
+      expect(bodiless.bodyUsed).to.equal(false)
+
+      const req = new Request({
+        url: '/stream',
+        method: 'POST',
+        body: 'hello world',
+        bodyLimit: 64,
+      })
+      const first = req.body
+      const second = req.body
+      expect(first).to.equal(second)
+      expect(first).to.be.instanceOf(ReadableStream)
+      expect(req.bodyUsed).to.equal(false)
+
+      const reader = first!.getReader()
+      const chunks: Uint8Array[] = []
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+        chunks.push(value)
+      }
+      expect(req.bodyUsed).to.equal(true)
+      expect(Buffer.concat(chunks).toString()).to.equal('hello world')
+    })
+
+    it('should error Request.body with 413 and cancel underlying reader on oversized Content-Length or stream', async () => {
+      let clCancelled = false
+      const clStream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          controller.enqueue(new Uint8Array(4))
+        },
+        cancel() {
+          clCancelled = true
+        },
+      })
+      const clReq = new Request({
+        url: '/cl-stream',
+        method: 'POST',
+        headers: { 'content-length': '1024' },
+        body: clStream,
+        bodyLimit: 64,
+      })
+
+      let clCaught: unknown
+      try {
+        await clReq.body!.getReader().read()
+      } catch (err) {
+        clCaught = err
+      }
+      expect(HttpError.is(clCaught)).to.equal(true)
+      expect((clCaught as HttpError).status).to.equal(413)
+      expect((clCaught as HttpError).code).to.equal('PAYLOAD_TOO_LARGE')
+      expect(clCancelled).to.equal(true)
+
+      let pulls = 0
+      let cancelled = false
+      const chunkedStream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          pulls += 1
+          controller.enqueue(new Uint8Array(20))
+        },
+        cancel() {
+          cancelled = true
+        },
+      })
+      const chunkedReq = new Request({
+        url: '/chunked-stream',
+        method: 'POST',
+        body: chunkedStream,
+        bodyLimit: 64,
+      })
+
+      const reader = chunkedReq.body!.getReader()
+      let chunkedCaught: unknown
+      let received = 0
+      try {
+        while (true) {
+          const { done, value } = await reader.read()
+          if (done) break
+          received += value.byteLength
+        }
+      } catch (err) {
+        chunkedCaught = err
+      }
+      expect(HttpError.is(chunkedCaught)).to.equal(true)
+      expect((chunkedCaught as HttpError).status).to.equal(413)
+      expect((chunkedCaught as HttpError).code).to.equal('PAYLOAD_TOO_LARGE')
+      expect(cancelled).to.equal(true)
+      expect(received).to.equal(60)
+      expect(pulls).to.be.lessThan(10)
+    })
+
+    it('should enforce bodyLimit on streaming req.body routes with route-level overrides', async () => {
+      ;({ ctx, url } = await setup({ bodyLimit: 64 }))
+      let defaultHandlerCalled = false
+      ctx.std.server.post('/stream-default', async (req, res) => {
+        defaultHandlerCalled = true
+        const reader = req.body!.getReader()
+        let total = 0
+        while (true) {
+          const { done, value } = await reader.read()
+          if (done) break
+          total += value.byteLength
+        }
+        res.text(String(total))
+      })
+      ctx.std.server.post(
+        '/stream-2048',
+        async (req, res) => {
+          const reader = req.body!.getReader()
+          let total = 0
+          while (true) {
+            const { done, value } = await reader.read()
+            if (done) break
+            total += value.byteLength
+          }
+          res.text(String(total))
+        },
+        { bodyLimit: 2048 },
+      )
+      ctx.std.server.post(
+        '/stream-zero',
+        async (req, res) => {
+          const reader = req.body!.getReader()
+          let total = 0
+          while (true) {
+            const { done, value } = await reader.read()
+            if (done) break
+            total += value.byteLength
+          }
+          res.text(String(total))
+        },
+        { bodyLimit: 0 },
+      )
+      ctx.std.server.post(
+        '/stream-inf',
+        async (req, res) => {
+          const reader = req.body!.getReader()
+          let total = 0
+          while (true) {
+            const { done, value } = await reader.read()
+            if (done) break
+            total += value.byteLength
+          }
+          res.text(String(total))
+        },
+        { bodyLimit: Infinity },
+      )
+      await sleep()
+
+      const payload = 'a'.repeat(1024)
+
+      // Fixed-length exceeding limit is rejected before invoking route callback
+      const fixedRes = await fetch(`${url}/stream-default`, { method: 'POST', body: payload })
+      expect(fixedRes.status).to.equal(413)
+      expect(await fixedRes.json()).to.deep.equal({
+        status: 413,
+        message: 'Payload Too Large',
+        code: 'PAYLOAD_TOO_LARGE',
+      })
+      expect(defaultHandlerCalled).to.equal(false)
+
+      // Chunked stream without Content-Length aborts with 413 once cumulative bytes exceed 64
+      const chunkedRes = await sendChunked(
+        `${url}/stream-default`,
+        Array.from({ length: 16 }, () => 'a'.repeat(64)),
+      )
+      expect(chunkedRes.statusCode).to.equal(413)
+      expect(JSON.parse(chunkedRes.body)).to.deep.equal({
+        status: 413,
+        message: 'Payload Too Large',
+        code: 'PAYLOAD_TOO_LARGE',
+      })
+
+      // Per-route overrides allow 1024-byte body even when server bodyLimit is 64
+      for (const path of ['/stream-2048', '/stream-zero', '/stream-inf']) {
+        const res = await fetch(`${url}${path}`, { method: 'POST', body: payload })
+        expect(res.status).to.equal(200)
+        expect(await res.text()).to.equal('1024')
+      }
+    })
   })
 
   describe('HttpError, JSON parse errors, and server/error cascade', () => {
@@ -2051,6 +2247,305 @@ describe('@cordisjs/server', () => {
       await ctx.fiber.dispose()
       expect(Date.now() - startedAt).to.be.lessThan(2000)
       expect(await hangingRequest).to.equal('aborted')
+    })
+  })
+
+  describe('WebSocket safeguards', () => {
+    it('should expose WebSocket transport defaults in Server.Config schema', () => {
+      expect(DEFAULT_MAX_PAYLOAD).to.equal(1048576)
+      expect(DEFAULT_HEARTBEAT_INTERVAL).to.equal(30000)
+      expect(DEFAULT_HEARTBEAT_TIMEOUT).to.equal(10000)
+      const parsed = Server.Config({ host: '127.0.0.1', port: 8080 })
+      expect(parsed.maxPayload).to.equal(1048576)
+      expect(parsed.heartbeatInterval).to.equal(30000)
+      expect(parsed.heartbeatTimeout).to.equal(10000)
+    })
+
+    it('should reject WebSocket messages exceeding maxPayload with close code 1009', async () => {
+      ;({ ctx, url } = await setup({ maxPayload: 64 }))
+      ctx.std.server.ws('/limited', async (_req, accept) => {
+        const ws = await accept()
+        ws.addEventListener('message', ({ data }) => ws.send(data))
+      })
+      await sleep()
+
+      const wsUrl = url.replace('http', 'ws') + '/limited'
+      const ws = new WebSocket(wsUrl)
+      await new Promise<void>((resolve, reject) => {
+        ws.on('open', () => resolve())
+        ws.on('error', reject)
+      })
+
+      const echo = new Promise<string>((resolve) =>
+        ws.once('message', (data) => resolve(data.toString())),
+      )
+      ws.send('a'.repeat(64))
+      expect(await echo).to.equal('a'.repeat(64))
+
+      const closed = new Promise<number>((resolve) => ws.once('close', (code) => resolve(code)))
+      ws.send('b'.repeat(65))
+      expect(await closed).to.equal(1009)
+    })
+
+    it('should allow opting out of maxPayload with 0 or Infinity', async () => {
+      for (const maxPayload of [0, Infinity]) {
+        ;({ ctx, url } = await setup({ maxPayload }))
+        ctx.std.server.ws('/unlimited', async (_req, accept) => {
+          const ws = await accept()
+          ws.addEventListener('message', ({ data }) => {
+            ws.send(String(typeof data === 'string' ? data.length : data.byteLength))
+          })
+        })
+        await sleep()
+
+        const ws = new WebSocket(url.replace('http', 'ws') + '/unlimited')
+        await new Promise<void>((resolve, reject) => {
+          ws.on('open', () => resolve())
+          ws.on('error', reject)
+        })
+        const reply = new Promise<string>((resolve) =>
+          ws.once('message', (data) => resolve(data.toString())),
+        )
+        const large = 'x'.repeat(1024 * 1024 + 128)
+        ws.send(large)
+        expect(await reply).to.equal(String(large.length))
+        ws.close()
+        await ctx.fiber.dispose()
+        await sleep()
+      }
+    })
+
+    it('should negotiate subprotocol and custom headers via accept(options)', async () => {
+      ;({ ctx, url } = await setup())
+      let serverProtocol = ''
+      ctx.std.server.ws('/proto', async (_req, accept) => {
+        const ws = await accept({
+          protocol: 'graphql-ws',
+          headers: {
+            'x-ws-version': '2',
+            connection: 'ignored',
+            'sec-websocket-accept': 'ignored',
+          },
+        })
+        serverProtocol = ws.protocol
+      })
+      await sleep()
+
+      const ws = new WebSocket(url.replace('http', 'ws') + '/proto', ['chat', 'graphql-ws'])
+      let upgradeHeaders: http.IncomingHttpHeaders = {}
+      ws.on('upgrade', (res) => {
+        upgradeHeaders = res.headers
+      })
+      await new Promise<void>((resolve, reject) => {
+        ws.on('open', () => resolve())
+        ws.on('error', reject)
+      })
+
+      expect(ws.protocol).to.equal('graphql-ws')
+      expect(serverProtocol).to.equal('graphql-ws')
+      expect(upgradeHeaders['sec-websocket-protocol']).to.equal('graphql-ws')
+      expect(upgradeHeaders['x-ws-version']).to.equal('2')
+      ws.close()
+    })
+
+    it('should support ping(), pong(), terminate(), and pong events on ServerWebSocket', async () => {
+      ;({ ctx, url } = await setup({ heartbeatInterval: 0 }))
+      const pongs: string[] = []
+      let serverWs!: import('../src/websocket.ts').ServerWebSocket
+      const route = ctx.std.server.ws('/ctrl', async (_req, accept) => {
+        serverWs = await accept()
+      })
+      await sleep()
+
+      const ws = new WebSocket(url.replace('http', 'ws') + '/ctrl')
+      await new Promise<void>((resolve, reject) => {
+        ws.on('open', () => resolve())
+        ws.on('error', reject)
+      })
+
+      const pongReceived = new Promise<void>((resolve) => {
+        const onPong = (event: MessageEvent<ArrayBuffer>) => {
+          pongs.push(new TextDecoder().decode(event.data))
+          serverWs.removeEventListener('pong', onPong)
+          resolve()
+        }
+        serverWs.addEventListener('pong', onPong)
+      })
+      serverWs.ping('hb-1')
+      await pongReceived
+      expect(pongs).to.deep.equal(['hb-1'])
+
+      // Listener was removed so subsequent pongs should not append
+      const secondPong = new Promise<string>((resolve) => {
+        serverWs.addEventListener(
+          'pong',
+          (event) => {
+            resolve(new TextDecoder().decode(event.data))
+          },
+          { once: true },
+        )
+      })
+      serverWs.ping('hb-2')
+      expect(await secondPong).to.equal('hb-2')
+      expect(pongs).to.deep.equal(['hb-1'])
+
+      // Server-initiated pong frame reaches client
+      const clientPong = new Promise<string>((resolve) => {
+        ws.once('pong', (data) => resolve(data.toString()))
+      })
+      serverWs.pong('ok')
+      expect(await clientPong).to.equal('ok')
+
+      // terminate() forcefully closes socket and removes from route.clients
+      const closed = new Promise<number>((resolve) => ws.once('close', (code) => resolve(code)))
+      serverWs.terminate()
+      expect(await closed).to.equal(1006)
+      await sleep(20)
+      expect(route.clients.size).to.equal(0)
+    })
+
+    it('should keep responsive clients open and terminate stalled clients via heartbeat sweep', async () => {
+      ;({ ctx, url } = await setup({ heartbeatInterval: 40, heartbeatTimeout: 30 }))
+      const route = ctx.std.server.ws('/hb')
+      await sleep()
+
+      const wsUrl = url.replace('http', 'ws') + '/hb'
+      const healthy = new WebSocket(wsUrl)
+      const stalled = new WebSocket(wsUrl, { autoPong: false })
+
+      await Promise.all([
+        new Promise<void>((resolve, reject) => {
+          healthy.on('open', () => resolve())
+          healthy.on('error', reject)
+        }),
+        new Promise<void>((resolve, reject) => {
+          stalled.on('open', () => resolve())
+          stalled.on('error', reject)
+        }),
+      ])
+      expect(route.clients.size).to.equal(2)
+
+      const stalledClosed = new Promise<number>((resolve) =>
+        stalled.once('close', (code) => resolve(code)),
+      )
+      expect(await stalledClosed).to.equal(1006)
+      await sleep(60)
+
+      expect(healthy.readyState).to.equal(WebSocket.OPEN)
+      expect(route.clients.size).to.equal(1)
+      healthy.close()
+    })
+
+    it('should terminate stalled clients after one missed pong interval when heartbeatTimeout is disabled', async () => {
+      ;({ ctx, url } = await setup({ heartbeatInterval: 40, heartbeatTimeout: 0 }))
+      const route = ctx.std.server.ws('/hb-interval')
+      await sleep()
+
+      const stalled = new WebSocket(url.replace('http', 'ws') + '/hb-interval', {
+        autoPong: false,
+      })
+      await new Promise<void>((resolve, reject) => {
+        stalled.on('open', () => resolve())
+        stalled.on('error', reject)
+      })
+      expect(route.clients.size).to.equal(1)
+
+      const stalledClosed = new Promise<number>((resolve) =>
+        stalled.once('close', (code) => resolve(code)),
+      )
+      expect(await stalledClosed).to.equal(1006)
+      await sleep(20)
+      expect(route.clients.size).to.equal(0)
+    })
+
+    it('should close clients with code 1001 on WsRoute disposal', async () => {
+      ;({ ctx, url } = await setup())
+      const route = ctx.std.server.ws('/dispose-code')
+      await sleep()
+
+      const ws = new WebSocket(url.replace('http', 'ws') + '/dispose-code')
+      await new Promise<void>((resolve, reject) => {
+        ws.on('open', () => resolve())
+        ws.on('error', reject)
+      })
+
+      const closed = new Promise<number>((resolve) => ws.once('close', (code) => resolve(code)))
+      route.dispose()
+      expect(await closed).to.equal(1001)
+    })
+
+    it('should close with 1008 on post-accept ValidationError and 1011 on unexpected post-accept error', async () => {
+      ;({ ctx, url } = await setup())
+      ctx.std.server.ws('/val-err', async (_req, accept) => {
+        await accept()
+        throw new ValidationError([{ message: 'bad ws payload' }])
+      })
+      ctx.std.server.ws('/int-err', async (_req, accept) => {
+        await accept()
+        throw new Error('unexpected ws failure')
+      })
+      await sleep()
+
+      const ws1 = new WebSocket(url.replace('http', 'ws') + '/val-err')
+      const code1 = await new Promise<number>((resolve) =>
+        ws1.once('close', (code) => resolve(code)),
+      )
+      expect(code1).to.equal(1008)
+
+      const ws2 = new WebSocket(url.replace('http', 'ws') + '/int-err')
+      const code2 = await new Promise<number>((resolve) =>
+        ws2.once('close', (code) => resolve(code)),
+      )
+      expect(code2).to.equal(1011)
+    })
+
+    it('should close open WebSocket clients with code 1001 on server shutdown and force terminate after closeTimeout', async () => {
+      ;({ ctx, url } = await setup({ closeTimeout: 100 }))
+      ctx.std.server.ws('/shutdown')
+      await sleep()
+
+      // Normal client receives 1001 Going Away on shutdown
+      const ws = new WebSocket(url.replace('http', 'ws') + '/shutdown')
+      await new Promise<void>((resolve, reject) => {
+        ws.on('open', () => resolve())
+        ws.on('error', reject)
+      })
+
+      // Raw TCP client that completes the WS handshake but ignores close frames
+      const { hostname, port } = new URL(url)
+      const rawSocket = net.connect(Number(port), hostname)
+      let rawResponse = ''
+      await new Promise<void>((resolve, reject) => {
+        rawSocket.once('error', reject)
+        rawSocket.once('connect', () => {
+          rawSocket.write(
+            'GET /shutdown HTTP/1.1\r\n' +
+              'Host: localhost\r\n' +
+              'Upgrade: websocket\r\n' +
+              'Connection: Upgrade\r\n' +
+              'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n' +
+              'Sec-WebSocket-Version: 13\r\n\r\n',
+          )
+        })
+        rawSocket.on('data', (chunk) => {
+          rawResponse += chunk.toString('latin1')
+          if (rawResponse.includes('\r\n\r\n')) {
+            rawSocket.pause()
+            resolve()
+          }
+        })
+      })
+      expect(rawResponse).to.include('101 Switching Protocols')
+
+      const closed = new Promise<number>((resolve) => ws.once('close', (code) => resolve(code)))
+      const startedAt = Date.now()
+      await ctx.fiber.dispose()
+      const elapsed = Date.now() - startedAt
+      rawSocket.destroy()
+
+      expect(await closed).to.equal(1001)
+      expect(elapsed).to.be.greaterThanOrEqual(80)
+      expect(elapsed).to.be.lessThan(3000)
     })
   })
 })

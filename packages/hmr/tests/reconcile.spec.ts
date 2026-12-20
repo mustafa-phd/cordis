@@ -7,7 +7,7 @@ import { dirname, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import Hmr from '../src/index.ts'
-import { ModuleLoader } from '../src/runtime/index.ts'
+import { ModuleCaches, ModuleLoader } from '../src/runtime/index.ts'
 import { realpathESM } from './utils.ts'
 
 const testDir = dirname(fileURLToPath(import.meta.url))
@@ -812,7 +812,7 @@ export const derived = value + extra
     expect(ctx.bail('reconcile/other' as any)).to.equal('v2')
   })
 
-  it('skips a changed native addon', async () => {
+  it('rejects a changed native addon', async () => {
     await setup()
     // A loaded addon is represented by its cache entry, which `require()`
     // returns without opening the file.
@@ -837,10 +837,10 @@ exports.apply = (ctx) => ctx.on('reconcile/addon', () => value)
 
       const result = await ctx.std.hmr.reconcile(() => [addon])
 
-      expect(result.skipped).to.deep.equal([
-        { urls: [pathToFileURL(addon).href], reason: Hmr.SkipReason.NativeAddon },
-      ])
-      expect(result.aborted).to.deep.equal([])
+      expect(result.skipped).to.deep.equal([])
+      expect(result.aborted).to.have.lengthOf(1)
+      expect(result.aborted[0].urls).to.deep.equal([pathToFileURL(addon).href])
+      expect(String(result.aborted[0].error)).to.include('native addon plugin loading is forbidden')
       expect(ctx.bail('reconcile/addon' as any)).to.equal('v1')
     } finally {
       delete cache[addon]
@@ -1290,5 +1290,299 @@ exports.apply = ctx => ctx.on('reconcile/required', () => value)
     // once the transaction is over, its async context no longer counts
     stats.open()
     expect(await stats.later).to.equal('resolved')
+  })
+
+  describe('stage 1 optimization', () => {
+    it('keeps ModuleCaches.urls() call count constant as stale components grow', async () => {
+      await setup()
+      const paths: string[] = []
+      for (let i = 0; i < 3; i++) {
+        paths.push(await load(`scale-${i}.ts`, component(`scale-${i}`, 'v1')))
+      }
+
+      const spy = vi.spyOn(ModuleCaches.prototype, 'urls')
+      try {
+        for (let i = 0; i < 3; i++) {
+          writeFileSync(paths[i], component(`scale-${i}`, 'v2'))
+        }
+        const small = await ctx.std.hmr.reconcile(() => paths.slice(0, 3))
+        const smallCalls = spy.mock.calls.length
+        expect(small.settled).to.have.length(3)
+        expect(small.aborted).to.deep.equal([])
+
+        for (let i = 3; i < 15; i++) {
+          paths.push(await load(`scale-${i}.ts`, component(`scale-${i}`, 'v1')))
+        }
+        spy.mockClear()
+        for (let i = 0; i < 15; i++) {
+          writeFileSync(paths[i], component(`scale-${i}`, 'v3'))
+        }
+        const large = await ctx.std.hmr.reconcile(() => paths)
+        const largeCalls = spy.mock.calls.length
+
+        expect(large.settled).to.have.length(15)
+        expect(large.aborted).to.deep.equal([])
+        expect(largeCalls).to.equal(smallCalls)
+        expect(largeCalls).to.be.lessThanOrEqual(6)
+        for (let i = 0; i < 15; i++) {
+          expect(ctx.bail(`reconcile/scale-${i}` as any)).to.equal('v3')
+        }
+      } finally {
+        spy.mockRestore()
+      }
+    })
+
+    it('rolls back partial failures deterministically under bounded concurrency', async () => {
+      await setup()
+      const total = 12
+      const failingIndices = new Set([1, 5, 9])
+      const mjsComponent = (name: string, value: string, prefix = '') =>
+        `${prefix}export async function apply(ctx) { ctx.on('reconcile/${name}', () => '${value}') }\n`
+      const paths: string[] = []
+      for (let i = 0; i < total; i++) {
+        paths.push(await load(`partial-${i}.mjs`, mjsComponent(`partial-${i}`, 'v1')))
+      }
+
+      // Stagger top-level await delays so completion order differs from registration order.
+      for (let i = 0; i < total; i++) {
+        const delay = (total - i) * 5
+        if (failingIndices.has(i)) {
+          writeFileSync(
+            paths[i],
+            `await new Promise((r) => setTimeout(r, ${delay}))\nthrow new Error('partial-${i} failed')\n`,
+          )
+        } else {
+          writeFileSync(
+            paths[i],
+            mjsComponent(
+              `partial-${i}`,
+              'v2',
+              `await new Promise((r) => setTimeout(r, ${delay}))\n`,
+            ),
+          )
+        }
+      }
+
+      const result = await ctx.std.hmr.reconcile(() => paths)
+      expect(result.settled).to.have.length(total - failingIndices.size)
+      expect(result.aborted).to.have.length(failingIndices.size)
+      expect(result.aborted.map((unit) => unit.urls[0])).to.deep.equal(
+        [...failingIndices].map((i) => pathToFileURL(paths[i]).href),
+      )
+
+      for (let i = 0; i < total; i++) {
+        expect(ctx.bail(`reconcile/partial-${i}` as any)).to.equal(
+          failingIndices.has(i) ? 'v1' : 'v2',
+        )
+      }
+
+      // Fixing the failed components reconciles cleanly in the next transaction.
+      const retryPaths = [...failingIndices].map((i) => {
+        writeFileSync(paths[i], mjsComponent(`partial-${i}`, 'v2'))
+        return paths[i]
+      })
+      const retried = await ctx.std.hmr.reconcile(() => retryPaths)
+      expect(retried.aborted).to.deep.equal([])
+      expect(retried.settled).to.have.length(failingIndices.size)
+      for (const i of failingIndices) {
+        expect(ctx.bail(`reconcile/partial-${i}` as any)).to.equal('v2')
+      }
+    })
+
+    it('deduplicates a shared evicted dependency imported concurrently', async () => {
+      await setup()
+      const shared = fixture('concurrent-shared.mjs', `export const token = { version: 'v1' }\n`)
+      const count = 10
+      for (let i = 0; i < count; i++) {
+        await load(
+          `concurrent-shared-${i}.mjs`,
+          `
+import { token } from './concurrent-shared.mjs'
+export function apply(ctx) {
+  ctx.on('reconcile/concurrent-shared-${i}', () => token)
+}
+`,
+        )
+      }
+
+      writeFileSync(shared, `export const token = { version: 'v2' }\n`)
+      const result = await ctx.std.hmr.reconcile(() => [shared])
+
+      expect(result.aborted).to.deep.equal([])
+      expect(result.settled).to.have.length(count)
+      const firstToken = ctx.bail('reconcile/concurrent-shared-0' as any)
+      expect(firstToken).to.deep.equal({ version: 'v2' })
+      for (let i = 1; i < count; i++) {
+        expect(ctx.bail(`reconcile/concurrent-shared-${i}` as any)).to.equal(firstToken)
+      }
+    })
+
+    it('aborts components sharing a failing evicted dependency without affecting healthy units', async () => {
+      await setup()
+      const shared = fixture('concurrent-fail-shared.mjs', `export const value = 'v1'\n`)
+      for (let i = 0; i < 4; i++) {
+        await load(
+          `concurrent-fail-dep-${i}.mjs`,
+          `
+import { value } from './concurrent-fail-shared.mjs'
+export function apply(ctx) {
+  ctx.on('reconcile/concurrent-fail-dep-${i}', () => value)
+}
+`,
+        )
+      }
+      const healthyPaths: string[] = []
+      for (let i = 0; i < 6; i++) {
+        healthyPaths.push(
+          await load(`concurrent-fail-ok-${i}.ts`, component(`concurrent-fail-ok-${i}`, 'v1')),
+        )
+      }
+
+      writeFileSync(shared, `throw new Error('shared dep broken')\n`)
+      for (let i = 0; i < 6; i++) {
+        writeFileSync(healthyPaths[i], component(`concurrent-fail-ok-${i}`, 'v2'))
+      }
+
+      const result = await ctx.std.hmr.reconcile(() => [shared, ...healthyPaths])
+      expect(result.settled).to.have.length(6)
+      expect(result.aborted).to.have.length(1)
+      expect(result.aborted[0].urls).to.include(pathToFileURL(shared).href)
+      for (let i = 0; i < 4; i++) {
+        expect(ctx.bail(`reconcile/concurrent-fail-dep-${i}` as any)).to.equal('v1')
+      }
+      for (let i = 0; i < 6; i++) {
+        expect(ctx.bail(`reconcile/concurrent-fail-ok-${i}` as any)).to.equal('v2')
+      }
+    })
+
+    it('locates a moved component imported from multiple non-evicted parents via pre-indexed resolutions', async () => {
+      await setup(pathToFileURL(fixtureDir + sep).href)
+      const pkg = 'reconcile-locate-moved'
+      const pkgDir = resolve(fixtureDir, 'node_modules', pkg)
+      mkdirSync(pkgDir, { recursive: true })
+      writeFileSync(
+        resolve(pkgDir, 'package.json'),
+        JSON.stringify({ name: pkg, type: 'module', exports: './a.mjs' }),
+      )
+      writeFileSync(
+        resolve(pkgDir, 'a.mjs'),
+        `export const apply = (ctx) => ctx.on('reconcile/locate-moved', () => 'a1')\n`,
+      )
+
+      const parent1 = pathToFileURL(resolve(fixtureDir, 'locate-p1') + sep).href
+      const parent2 = pathToFileURL(resolve(fixtureDir, 'locate-p2') + sep).href
+      const exports1 = await importModule(pkg, parent1)
+      const exports2 = await importModule(pkg, parent2)
+      expect(exports2).to.equal(exports1)
+      await ctx.use(unwrapExports(exports1))
+      expect(ctx.bail('reconcile/locate-moved' as any)).to.equal('a1')
+
+      writeFileSync(
+        resolve(pkgDir, 'package.json'),
+        JSON.stringify({ name: pkg, type: 'module', exports: './b.mjs' }),
+      )
+      writeFileSync(
+        resolve(pkgDir, 'b.mjs'),
+        `export const apply = (ctx) => ctx.on('reconcile/locate-moved', () => 'b2')\n`,
+      )
+
+      const result = await ctx.std.hmr.reconcile(() => [pkgDir])
+      expect(result.aborted).to.deep.equal([])
+      expect(result.skipped).to.deep.equal([])
+      expect(result.settled).to.have.length(1)
+      expect(ctx.bail('reconcile/locate-moved' as any)).to.equal('b2')
+    })
+
+    it.runIf(realpathESM)(
+      'skips an ambiguous moved import while settling other stale components in the same batch',
+      async () => {
+        await setup()
+        const writeLinked = (dir: string, value: string) => {
+          const full = resolve(fixtureDir, dir)
+          mkdirSync(full, { recursive: true })
+          writeFileSync(
+            resolve(full, 'package.json'),
+            '{ "name": "reconcile-locate-ambig", "type": "module", "exports": "./index.mjs" }',
+          )
+          writeFileSync(
+            resolve(full, 'index.mjs'),
+            `export const apply = (ctx) => ctx.on('reconcile/locate-ambig', () => '${value}')\n`,
+          )
+        }
+        const linkPkg = (from: string, target: string) => {
+          const location = resolve(fixtureDir, from, 'node_modules/reconcile-locate-ambig')
+          mkdirSync(dirname(location), { recursive: true })
+          try {
+            unlinkSync(location)
+          } catch {}
+          symlinkSync(resolve(fixtureDir, target), location, 'junction')
+          return location
+        }
+
+        writeLinked('store/locate-ambig@1', 'v1')
+        writeLinked('store/locate-ambig@2', 'v2')
+        const location = linkPkg('locate-ambig-a', 'store/locate-ambig@1')
+        linkPkg('locate-ambig-b', 'store/locate-ambig@1')
+
+        const parent = (dir: string) => pathToFileURL(resolve(fixtureDir, dir) + sep).href
+        const exports = await importModule('reconcile-locate-ambig', parent('locate-ambig-a'))
+        expect(await importModule('reconcile-locate-ambig', parent('locate-ambig-b'))).to.equal(
+          exports,
+        )
+        await ctx.use(unwrapExports(exports))
+
+        const healthy = await load(
+          'locate-ambig-healthy.ts',
+          component('locate-ambig-healthy', 'v1'),
+        )
+
+        linkPkg('locate-ambig-a', 'store/locate-ambig@2')
+        writeFileSync(healthy, component('locate-ambig-healthy', 'v2'))
+
+        const result = await ctx.std.hmr.reconcile(() => [
+          location,
+          resolve(fixtureDir, 'store/locate-ambig@1'),
+          healthy,
+        ])
+
+        expect(result.aborted).to.deep.equal([])
+        expect(result.skipped.map((skip) => skip.reason)).to.deep.equal([
+          Hmr.SkipReason.AmbiguousImport,
+        ])
+        expect(result.settled).to.have.length(1)
+        expect(ctx.bail('reconcile/locate-ambig' as any)).to.equal('v1')
+        expect(ctx.bail('reconcile/locate-ambig-healthy' as any)).to.equal('v2')
+      },
+    )
+
+    it('warns via console.warn on component replacement failure when std:logger is absent', async () => {
+      // oxlint-disable-next-line no-console
+      const consoleWarn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+      try {
+        await setup()
+        const path = await load('replace-fail.ts', component('replace-fail', 'v1'))
+        writeFileSync(path, component('replace-fail', 'v2'))
+        const replaceError = new Error('replace boom')
+        const replaceSpy = vi
+          .spyOn(ctx[Context.components], 'replace')
+          .mockImplementationOnce(() => {
+            throw replaceError
+          })
+        try {
+          await ctx.std.hmr.reconcile(() => [path])
+        } finally {
+          replaceSpy.mockRestore()
+        }
+
+        expect(consoleWarn).toHaveBeenCalledTimes(2)
+        expect(consoleWarn.mock.calls[0][0]).toBe('[cordis:hmr]')
+        expect(String(consoleWarn.mock.calls[0][1])).toContain('failed to reload component at ')
+        expect(String(consoleWarn.mock.calls[0][1])).toContain('replace-fail.ts')
+        expect(String(consoleWarn.mock.calls[0][1])).not.toContain('%C')
+        expect(consoleWarn).toHaveBeenNthCalledWith(2, '[cordis:hmr]', replaceError)
+      } finally {
+        consoleWarn.mockRestore()
+      }
+    })
   })
 })

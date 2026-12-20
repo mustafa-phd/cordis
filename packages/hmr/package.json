@@ -47,13 +47,7 @@
   },
   "peerDependencies": {
     "@cordisjs/fs": "^2.0.0-rc.2",
-    "cordis": "^4.0.0-rc.15",
-    "node-addon-require-builtin": "^0.1.0"
-  },
-  "peerDependenciesMeta": {
-    "node-addon-require-builtin": {
-      "optional": true
-    }
+    "cordis": "^4.0.0-rc.15"
   },
   "cordis": {
     "description": {

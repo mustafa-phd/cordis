@@ -1,5 +1,8 @@
 use crate::context::Context;
-use crate::error::CoreError;
+use crate::diagnostics::{
+    collect_pending_diagnostic, collect_pending_diagnostics, PendingDiagnostic,
+};
+use crate::error::{AggregateError, CoreError};
 use crate::events::{EventEmitter, EventEmitterInner, EventKey, EventOptions};
 use crate::fiber::{Disposable, EffectOutput, Fiber, FiberOptions, FiberState};
 use crate::service::Service;
@@ -134,6 +137,7 @@ pub(crate) struct ComponentSpec {
     pub(crate) id: u64,
     pub(crate) name: Option<String>,
     pub(crate) inject: Inject,
+    pub(crate) provide: Vec<String>,
     pub(crate) config_validator: Option<ConfigValidator>,
     pub(crate) executor: ComponentExecutor,
 }
@@ -219,6 +223,7 @@ impl Component {
                 id: NEXT_COMPONENT_ID.fetch_add(1, Ordering::Relaxed),
                 name: None,
                 inject: Inject::empty(),
+                provide: Vec::new(),
                 config_validator: None,
                 executor,
             }),
@@ -240,6 +245,11 @@ impl Component {
         &self.spec.inject
     }
 
+    /// Returns the list of service names declared as provided by this component.
+    pub fn provide_deps(&self) -> &[String] {
+        &self.spec.provide
+    }
+
     /// Returns a new [`Component`] with the given display name.
     pub fn with_name(self, name: impl Into<String>) -> Self {
         Self {
@@ -247,6 +257,7 @@ impl Component {
                 id: self.spec.id,
                 name: Some(name.into()),
                 inject: self.spec.inject.clone(),
+                provide: self.spec.provide.clone(),
                 config_validator: self.spec.config_validator.clone(),
                 executor: Arc::clone(&self.spec.executor),
             }),
@@ -260,6 +271,28 @@ impl Component {
                 id: self.spec.id,
                 name: self.spec.name.clone(),
                 inject: inject.into(),
+                provide: self.spec.provide.clone(),
+                config_validator: self.spec.config_validator.clone(),
+                executor: Arc::clone(&self.spec.executor),
+            }),
+        }
+    }
+
+    /// Returns a new [`Component`] declaring the service names it provides.
+    ///
+    /// Declaring `provide` metadata allows pending-fiber cycle detection to identify
+    /// circular dependencies even before the component has executed.
+    pub fn with_provide<I, S>(self, provide: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self {
+            spec: Arc::new(ComponentSpec {
+                id: self.spec.id,
+                name: self.spec.name.clone(),
+                inject: self.spec.inject.clone(),
+                provide: provide.into_iter().map(Into::into).collect(),
                 config_validator: self.spec.config_validator.clone(),
                 executor: Arc::clone(&self.spec.executor),
             }),
@@ -273,6 +306,7 @@ impl Component {
                 id: self.spec.id,
                 name: self.spec.name.clone(),
                 inject: self.spec.inject.clone(),
+                provide: self.spec.provide.clone(),
                 config_validator: Some(validator),
                 executor: Arc::clone(&self.spec.executor),
             }),
@@ -306,6 +340,11 @@ impl ComponentRuntime {
     /// Returns the display name of this component runtime, if any.
     pub fn name(&self) -> Option<&str> {
         self.name.as_deref()
+    }
+
+    /// Returns the service names declared as provided by this component runtime.
+    pub fn provide(&self) -> &[String] {
+        &self.spec.provide
     }
 
     /// Returns a snapshot of live fibers associated with this runtime.
@@ -412,6 +451,10 @@ impl ComponentRegistryInner {
     pub(crate) fn unregister(&self, runtime_id: u64) {
         self.runtimes.lock().unwrap().remove(&runtime_id);
     }
+
+    pub(crate) fn runtimes_snapshot(&self) -> Vec<Arc<ComponentRuntime>> {
+        self.runtimes.lock().unwrap().values().cloned().collect()
+    }
 }
 
 /// Component registry bound to a [`Context`], managing component runtimes,
@@ -468,13 +511,24 @@ impl ComponentRegistry {
             .on::<ErrorEvent, F>(listener, EventOptions::default())
     }
 
-    /// Reports an unthrowable error in `fiber` to `error` listeners, dropping any errors from listeners.
+    /// Reports an unthrowable error in `fiber` to `error` listeners, writing a
+    /// formatted diagnostic to `stderr` when zero active listeners handle the
+    /// event or when an `error` listener fails.
     pub(crate) fn report_error(&self, fiber: &Fiber, error: CoreError) {
         let report = FiberErrorReport {
             fiber: fiber.clone(),
-            error,
+            error: error.clone(),
         };
-        let _ = self.events().emit::<ErrorEvent>(&report);
+        let (matched, result) = self.events().emit_with_count::<ErrorEvent>(&report);
+        match result {
+            Ok(()) if matched == 0 => {
+                write_stderr_diagnostic(&format_unhandled_error(fiber, &error));
+            }
+            Ok(()) => {}
+            Err(listener_err) => {
+                write_stderr_diagnostic(&format_listener_error(fiber, &error, &listener_err));
+            }
+        }
     }
 
     /// Returns the runtime record for `component` (following replacement aliases), if registered.
@@ -501,6 +555,19 @@ impl ComponentRegistry {
     /// Returns whether there are no registered component runtimes.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// Returns read-only diagnostic records for all live fibers currently in
+    /// [`FiberState::Pending`], including component names, missing services,
+    /// typo suggestions, and realm-aware dependency cycles.
+    pub fn get_pending_diagnostics(&self) -> Vec<PendingDiagnostic> {
+        collect_pending_diagnostics(&self.inner)
+    }
+
+    /// Returns a read-only diagnostic record for `fiber` if it is currently in
+    /// [`FiberState::Pending`].
+    pub fn get_pending_diagnostic(&self, fiber: &Fiber) -> Option<PendingDiagnostic> {
+        collect_pending_diagnostic(&self.inner, fiber)
     }
 
     /// Instantiates `component` with default unit configuration in this context.
@@ -597,3 +664,33 @@ impl ComponentRegistry {
         fibers
     }
 }
+
+fn format_unhandled_error(fiber: &Fiber, error: &CoreError) -> String {
+    format!(
+        "[cordis] unhandled fiber error in {} (fiber #{}): {error}",
+        fiber.name(),
+        fiber.id(),
+    )
+}
+
+fn format_listener_error(
+    fiber: &Fiber,
+    error: &CoreError,
+    listener_err: &AggregateError,
+) -> String {
+    format!(
+        "[cordis] error listener failed for {} (fiber #{}): {error} (listener errors: {})",
+        fiber.name(),
+        fiber.id(),
+        listener_err.errors.join("; "),
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn write_stderr_diagnostic(message: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "{message}");
+}
+
+#[cfg(target_arch = "wasm32")]
+fn write_stderr_diagnostic(_message: &str) {}

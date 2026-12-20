@@ -94,6 +94,32 @@ export class Context {
       return ((ctx as any)[symbols.original] ?? ctx)[symbols.events]
     }
 
+    const getComponents = (ctx: Context): ComponentRegistry => {
+      return ((ctx as any)[symbols.original] ?? ctx)[symbols.components]
+    }
+
+    defineProperty(
+      Context.prototype,
+      'use',
+      function use(this: Context, component: any, config?: any, options?: any) {
+        return getComponents(this)._use(getUseSite(this), component, config, options)
+      },
+    )
+    defineProperty(
+      Context.prototype,
+      'plugin',
+      function plugin(this: Context, component: any, config?: any, options?: any) {
+        return getComponents(this)._plugin(getUseSite(this), component, config, options)
+      },
+    )
+    defineProperty(
+      Context.prototype,
+      'inject',
+      function inject(this: Context, deps: any, callback: any) {
+        return getComponents(this)._inject(getUseSite(this), deps, callback)
+      },
+    )
+
     defineProperty(
       Context.prototype,
       'on',

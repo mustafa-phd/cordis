@@ -76,8 +76,8 @@ async function createNpmProject(extraFiles: Record<string, string> = {}) {
     '.npmrc': `registry=${registry.url}\ncache=${cache}\naudit=false\nfund=false\nupdate-notifier=false\n`,
     ...extraFiles,
   })
-  const env = createEnv()
-  await run(which('npm', env)!, adapters.npm.installArgs, { cwd: dir, env })
+  const env = await createEnv()
+  await run((await which('npm', env))!, adapters.npm.installArgs, { cwd: dir, env })
   return dir
 }
 
@@ -85,8 +85,8 @@ beforeAll(async () => {
   rmSync(temp, { recursive: true, force: true })
   mkdirSync(temp, { recursive: true })
   await registry.start()
-  const env = createEnv()
-  const { stdout } = await run(which('npm', env)!, ['--version'], { cwd: temp, env })
+  const env = await createEnv()
+  const { stdout } = await run((await which('npm', env))!, ['--version'], { cwd: temp, env })
   npmSpec = `npm@${stdout.trim()}`
 })
 
@@ -101,7 +101,7 @@ describe('RunError export', () => {
     try {
       await run(process.execPath, ['-e', 'process.stderr.write("boom-output"); process.exit(7)'], {
         cwd: temp,
-        env: createEnv(),
+        env: await createEnv(),
       })
     } catch (error) {
       caught = error
@@ -121,7 +121,7 @@ describe('RunError export', () => {
         ['-e', 'process.stdout.write("waiting"); setInterval(() => {}, 1000)'],
         {
           cwd: temp,
-          env: createEnv(),
+          env: await createEnv(),
           timeout: 200,
         },
       )

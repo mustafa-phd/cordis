@@ -88,8 +88,8 @@ const fixtures: Fixture[] = [
     kind: 'npm',
     layout: 'hoisted',
     packageManager: async () => {
-      const env = createEnv()
-      const { stdout } = await run(which('npm', env)!, ['--version'], { cwd: temp, env })
+      const env = await createEnv()
+      const { stdout } = await run((await which('npm', env))!, ['--version'], { cwd: temp, env })
       return `npm@${stdout.trim()}`
     },
     files: (cache) => ({
@@ -225,8 +225,8 @@ async function prefetchAgents() {
   for (const fixture of [...fixtures, ...preconditions.map(([, fixture]) => fixture)]) {
     if (fixture.kind !== 'npm') specs.add(await fixture.packageManager())
   }
-  const env = createEnv()
-  const corepack = which('corepack', env)
+  const env = await createEnv()
+  const corepack = await which('corepack', env)
   if (!corepack) throw new Error('corepack is not found in PATH')
   for (let attempt = 1; ; attempt++) {
     try {
@@ -425,7 +425,10 @@ describe.each(fixtures)('$name', (fixture) => {
     pm = await setup(dir)
     // a project has a lockfile before the service changes it
     const agent = await pm.agent()
-    await run(agent.executable, adapters[agent.kind].installArgs, { cwd: dir, env: createEnv() })
+    await run(agent.executable, adapters[agent.kind].installArgs, {
+      cwd: dir,
+      env: await createEnv(),
+    })
   })
 
   it('detects the agent', async () => {

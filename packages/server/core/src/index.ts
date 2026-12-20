@@ -8,17 +8,30 @@ import { DEFAULT_BODY_LIMIT, HttpError } from './error.ts'
 import {
   createNodeServerTransport,
   DEFAULT_CLOSE_TIMEOUT,
+  DEFAULT_HEARTBEAT_INTERVAL,
+  DEFAULT_HEARTBEAT_TIMEOUT,
+  DEFAULT_MAX_PAYLOAD,
   ForceCloseConnections,
   ServerTransport,
 } from './node.ts'
 import { CompiledRoute, compileRoute, RoutePattern } from './route.ts'
-import type { ServerWebSocket } from './websocket.ts'
+import type { ServerWebSocket, WebSocketAcceptOptions } from './websocket.ts'
 
 export * from './body.ts'
 export * from './error.ts'
-export { DEFAULT_CLOSE_TIMEOUT, type ForceCloseConnections } from './node.ts'
+export {
+  DEFAULT_CLOSE_TIMEOUT,
+  DEFAULT_HEARTBEAT_INTERVAL,
+  DEFAULT_HEARTBEAT_TIMEOUT,
+  DEFAULT_MAX_PAYLOAD,
+  type ForceCloseConnections,
+} from './node.ts'
 export type { RegExpRoutePattern, RoutePattern, StringRoutePattern } from './route.ts'
-export type { ServerWebSocket, ServerWebSocketEventMap } from './websocket.ts'
+export type {
+  ServerWebSocket,
+  ServerWebSocketEventMap,
+  WebSocketAcceptOptions,
+} from './websocket.ts'
 
 declare module 'cordis' {
   interface Context {
@@ -159,7 +172,7 @@ export abstract class Route {
 
 export type WsHandler<P = any> = (
   req: Request & { params: P },
-  accept: () => Promise<ServerWebSocket>,
+  accept: (options?: WebSocketAcceptOptions) => Promise<ServerWebSocket>,
 ) => Awaitable<globalThis.Response | void>
 
 /** Registered WebSocket route tracking its active client connections. */
@@ -181,7 +194,7 @@ export class WsRoute extends Route {
         yield () => server.wsRoutes.delete(this)
         yield () => {
           for (const socket of this.clients) {
-            socket.close()
+            socket.close(1001, 'Route disposed')
           }
         }
       }.bind(this),
@@ -277,6 +290,11 @@ class Server extends Service<Server.Intercept> {
 
   private _transport: ServerTransport
   private _closing = false
+  private _heartbeatTimer?: ReturnType<typeof setInterval>
+  private _heartbeats = new Map<
+    ServerWebSocket,
+    { alive: boolean; timer?: ReturnType<typeof setTimeout> }
+  >()
   /**
    * Registered HTTP routes evaluated in registration order.
    * @experimental
@@ -299,118 +317,123 @@ class Server extends Service<Server.Intercept> {
   ) {
     super(ctx, 'std:server')
 
-    this._transport = createNodeServerTransport({
-      onRequest: async (req, res, onFinish) => {
-        req._setBodyLimit(this.config.bodyLimit ?? DEFAULT_BODY_LIMIT)
-        this.ctx.get('std:logger')?.('server:request').debug('%C %s', req.method, req.url)
-        onFinish((status, statusText) => {
-          this.ctx
-            .get('std:logger')?.('server:response')
-            .debug('%C %s %s %s', req.method, req.url, status, statusText)
-        })
-        if (this._closing && (this.config.return503OnClosing ?? true)) {
-          res.status = 503
-          res.statusText = 'Service Unavailable'
-          res.headers.set('connection', 'close')
-          return
-        }
-        try {
-          if (isEncoded(req.path)) {
-            await this.ctx.cascade(this, 'server/request', req, res, async () => {})
-          } else {
-            res.status = 400
+    this._transport = createNodeServerTransport(
+      {
+        onRequest: async (req, res, onFinish) => {
+          req._setBodyLimit(this.config.bodyLimit ?? DEFAULT_BODY_LIMIT)
+          this.ctx.get('std:logger')?.('server:request').debug('%C %s', req.method, req.url)
+          onFinish((status, statusText) => {
+            this.ctx
+              .get('std:logger')?.('server:response')
+              .debug('%C %s %s %s', req.method, req.url, status, statusText)
+          })
+          if (this._closing && (this.config.return503OnClosing ?? true)) {
+            res.status = 503
+            res.statusText = 'Service Unavailable'
+            res.headers.set('connection', 'close')
+            return
           }
-        } catch (error) {
           try {
-            await this.ctx.cascade(this, 'server/error', error, req, res, async () => {
-              this._handleError(error, res)
-            })
-          } catch (handlerError) {
-            this._handleError(handlerError, res)
+            if (isEncoded(req.path)) {
+              await this.ctx.cascade(this, 'server/request', req, res, async () => {})
+            } else {
+              res.status = 400
+            }
+          } catch (error) {
+            try {
+              await this.ctx.cascade(this, 'server/error', error, req, res, async () => {
+                this._handleError(error, res)
+              })
+            } catch (handlerError) {
+              this._handleError(handlerError, res)
+            }
           }
-        }
-      },
-      onUpgrade: async (req, upgrade) => {
-        if (this._closing && (this.config.return503OnClosing ?? true)) {
-          await upgrade.respond(
-            new globalThis.Response(null, {
-              status: 503,
-              statusText: 'Service Unavailable',
-              headers: { connection: 'close' },
-            }),
-          )
-          return
-        }
-        if (!isEncoded(req.path)) {
-          await upgrade.respond(new globalThis.Response(null, { status: 400 }))
-          return
-        }
-        this.ctx.get('std:logger')?.('server:ws').debug('upgrade %s', req.path)
-        let connection: ServerWebSocket | undefined
-        let fallbackResponse: globalThis.Response | undefined
-        try {
-          const response = await this.ctx.cascade(this, 'server/upgrade', req, async () => {
-            for (const route of this.wsRoutes) {
-              const params = route.check(req)
-              if (!params) continue
-              const matched = Object.assign(Object.create(req), { params })
-              const accept = async () => {
-                const ws = await upgrade.accept()
-                connection = ws
-                route.clients.add(ws)
-                ws.addEventListener('close', () => {
-                  route.clients.delete(ws)
-                  this.ctx.get('std:logger')?.('server:ws').debug('close %s', req.path)
-                })
-                this.ctx.get('std:logger')?.('server:ws').debug('accept %s', req.path)
-                return ws
-              }
-              if (!route['handle']) {
-                await accept()
+        },
+        onUpgrade: async (req, upgrade) => {
+          if (this._closing && (this.config.return503OnClosing ?? true)) {
+            await upgrade.respond(
+              new globalThis.Response(null, {
+                status: 503,
+                statusText: 'Service Unavailable',
+                headers: { connection: 'close' },
+              }),
+            )
+            return
+          }
+          if (!isEncoded(req.path)) {
+            await upgrade.respond(new globalThis.Response(null, { status: 400 }))
+            return
+          }
+          this.ctx.get('std:logger')?.('server:ws').debug('upgrade %s', req.path)
+          let connection: ServerWebSocket | undefined
+          let fallbackResponse: globalThis.Response | undefined
+          try {
+            const response = await this.ctx.cascade(this, 'server/upgrade', req, async () => {
+              for (const route of this.wsRoutes) {
+                const params = route.check(req)
+                if (!params) continue
+                const matched = Object.assign(Object.create(req), { params })
+                const accept = async (options?: WebSocketAcceptOptions) => {
+                  const ws = await upgrade.accept(options)
+                  connection = ws
+                  route.clients.add(ws)
+                  this._trackHeartbeat(ws)
+                  ws.addEventListener('close', () => {
+                    route.clients.delete(ws)
+                    this._untrackHeartbeat(ws)
+                    this.ctx.get('std:logger')?.('server:ws').debug('close %s', req.path)
+                  })
+                  this.ctx.get('std:logger')?.('server:ws').debug('accept %s', req.path)
+                  return ws
+                }
+                if (!route['handle']) {
+                  await accept()
+                  return
+                }
+                const result = await route['handle'](matched, accept)
+                if (result) {
+                  fallbackResponse = result
+                  return result
+                }
+                if (!connection && !upgrade.destroyed) {
+                  this.ctx
+                    .get('std:logger')?.('server:ws')
+                    .warn('ws handler for %s did not call accept()', req.path)
+                  fallbackResponse = new globalThis.Response(null, { status: 500 })
+                  return fallbackResponse
+                }
                 return
               }
-              const result = await route['handle'](matched, accept)
-              if (result) {
-                fallbackResponse = result
-                return result
-              }
-              if (!connection && !upgrade.destroyed) {
-                this.ctx
-                  .get('std:logger')?.('server:ws')
-                  .warn('ws handler for %s did not call accept()', req.path)
-                fallbackResponse = new globalThis.Response(null, { status: 500 })
-                return fallbackResponse
-              }
-              return
+              this.ctx.get('std:logger')?.('server:ws').debug('refuse %s', req.path)
+              fallbackResponse = new globalThis.Response(null, { status: 404 })
+              return fallbackResponse
+            })
+            const finalResponse = response ?? fallbackResponse
+            if (!connection && !upgrade.destroyed) {
+              await upgrade.respond(finalResponse ?? new globalThis.Response(null, { status: 500 }))
             }
-            this.ctx.get('std:logger')?.('server:ws').debug('refuse %s', req.path)
-            fallbackResponse = new globalThis.Response(null, { status: 404 })
-            return fallbackResponse
-          })
-          const finalResponse = response ?? fallbackResponse
-          if (!connection && !upgrade.destroyed) {
-            await upgrade.respond(finalResponse ?? new globalThis.Response(null, { status: 500 }))
-          }
-        } catch (error) {
-          if (ValidationError.is(error)) {
-            if (connection) {
-              connection.close()
-            } else if (!upgrade.destroyed) {
-              await upgrade.respond(
-                globalThis.Response.json({ issues: error.issues }, { status: 422 }),
-              )
-            }
-          } else {
-            this.ctx.get('std:logger')?.error(error)
-            if (connection) {
-              connection.close()
-            } else if (!upgrade.destroyed) {
-              await upgrade.respond(new globalThis.Response(null, { status: 500 }))
+          } catch (error) {
+            if (ValidationError.is(error)) {
+              if (connection) {
+                connection.close(1008, 'Validation error')
+              } else if (!upgrade.destroyed) {
+                await upgrade.respond(
+                  globalThis.Response.json({ issues: error.issues }, { status: 422 }),
+                )
+              }
+            } else {
+              this.ctx.get('std:logger')?.error(error)
+              if (connection) {
+                connection.close(1011, 'Internal server error')
+              } else if (!upgrade.destroyed) {
+                await upgrade.respond(new globalThis.Response(null, { status: 500 }))
+              }
             }
           }
-        }
+        },
       },
-    })
+      { maxPayload: this.config.maxPayload },
+    )
 
     this.ctx.on('server/request', async (req, res, next) => {
       const routes = [...this.httpRoutes]
@@ -424,6 +447,7 @@ class Server extends Service<Server.Intercept> {
           if (route.options.bodyLimit !== undefined) {
             matched._setBodyLimit(route.options.bodyLimit)
           }
+          await matched._checkContentLength()
           return this.ctx.cascade(this, 'server/route-request', matched, res, route, () => {
             return route['callback'](matched, res, () => runRoute(i + 1))
           })
@@ -499,6 +523,70 @@ class Server extends Service<Server.Intercept> {
     }
   }
 
+  private _trackHeartbeat(ws: ServerWebSocket) {
+    const state: { alive: boolean; timer?: ReturnType<typeof setTimeout> } = { alive: true }
+    this._heartbeats.set(ws, state)
+    ws.addEventListener('pong', () => {
+      state.alive = true
+      if (state.timer) {
+        clearTimeout(state.timer)
+        state.timer = undefined
+      }
+    })
+  }
+
+  private _untrackHeartbeat(ws: ServerWebSocket) {
+    const state = this._heartbeats.get(ws)
+    if (!state) return
+    if (state.timer) {
+      clearTimeout(state.timer)
+      state.timer = undefined
+    }
+    this._heartbeats.delete(ws)
+  }
+
+  private _startHeartbeat() {
+    const interval = this.config.heartbeatInterval ?? DEFAULT_HEARTBEAT_INTERVAL
+    if (interval <= 0 || !Number.isFinite(interval)) return
+    this._heartbeatTimer = setInterval(() => {
+      const timeout = this.config.heartbeatTimeout ?? DEFAULT_HEARTBEAT_TIMEOUT
+      for (const [ws, state] of this._heartbeats) {
+        if (!state.alive) {
+          this._untrackHeartbeat(ws)
+          ws.terminate()
+          continue
+        }
+        state.alive = false
+        ws.ping()
+        if (timeout > 0 && Number.isFinite(timeout)) {
+          state.timer = setTimeout(() => {
+            state.timer = undefined
+            if (!state.alive) {
+              this._untrackHeartbeat(ws)
+              ws.terminate()
+            }
+          }, timeout)
+          state.timer.unref()
+        }
+      }
+    }, interval)
+    this._heartbeatTimer.unref()
+  }
+
+  private _stopHeartbeat() {
+    if (this._heartbeatTimer) {
+      clearInterval(this._heartbeatTimer)
+      this._heartbeatTimer = undefined
+    }
+    for (const state of this._heartbeats.values()) {
+      if (state.timer) {
+        clearTimeout(state.timer)
+        state.timer = undefined
+      }
+    }
+    this._heartbeats.clear()
+  }
+
   /** Whether the server is currently shutting down. */
   get closing() {
     return this._closing
@@ -508,8 +596,10 @@ class Server extends Service<Server.Intercept> {
     this._closing = false
     this.host = this.config.host
     this.port = await this._transport.listen(this.config)
+    this._startHeartbeat()
     yield () => {
       this._closing = true
+      this._stopHeartbeat()
       return this._transport.close({
         forceCloseConnections: this.config.forceCloseConnections,
         closeTimeout: this.config.closeTimeout,
@@ -595,6 +685,12 @@ namespace Server {
     return503OnClosing?: boolean
     /** Maximum time in milliseconds to wait for active connections to drain before forcefully closing them. Set to `0` or `Infinity` to disable forced escalation. Defaults to `10000`. */
     closeTimeout?: number
+    /** Maximum WebSocket message payload size in bytes. Set to `0` or `Infinity` to disable the limit. Defaults to `1048576` (1 MiB). */
+    maxPayload?: number
+    /** Interval in milliseconds between server-side WebSocket heartbeat pings. Set to `0` or `Infinity` to disable heartbeats. Defaults to `30000`. */
+    heartbeatInterval?: number
+    /** Maximum time in milliseconds to wait for a WebSocket pong response before terminating the connection. Set to `0` or `Infinity` to wait until the next heartbeat interval. Defaults to `10000`. */
+    heartbeatTimeout?: number
   }
 
   /** Configuration schema for the `Server` service. */
@@ -643,6 +739,27 @@ namespace Server {
       .default(DEFAULT_CLOSE_TIMEOUT)
       .description(
         'The maximum time in milliseconds to wait for active connections to drain before forcefully closing them. Set to `0` or `Infinity` to disable forced escalation.',
+      ),
+    maxPayload: z
+      .number()
+      .min(0)
+      .default(DEFAULT_MAX_PAYLOAD)
+      .description(
+        'The maximum WebSocket message payload size in bytes. Set to `0` or `Infinity` to disable the limit.',
+      ),
+    heartbeatInterval: z
+      .number()
+      .min(0)
+      .default(DEFAULT_HEARTBEAT_INTERVAL)
+      .description(
+        'Interval in milliseconds between server-side WebSocket heartbeat pings. Set to `0` or `Infinity` to disable heartbeats.',
+      ),
+    heartbeatTimeout: z
+      .number()
+      .min(0)
+      .default(DEFAULT_HEARTBEAT_TIMEOUT)
+      .description(
+        'Maximum time in milliseconds to wait for a WebSocket pong response before terminating the connection. Set to `0` or `Infinity` to wait until the next heartbeat interval.',
       ),
   })
 }
