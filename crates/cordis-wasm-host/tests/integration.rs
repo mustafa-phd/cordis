@@ -217,6 +217,285 @@ async fn mediates_virtual_fs_through_cordis_fs_and_blocks_escapes() {
     );
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn local_fs_blocks_symlink_escapes_across_all_fs_operations_and_allows_in_sandbox_paths() {
+    use cordis_fs::{DirEntry, Stats};
+    use cordis_fs_local::LocalFs;
+    use std::os::unix::fs::symlink;
+
+    let base_dir = std::env::temp_dir().join(format!(
+        "cordis-wasm-symlink-escape-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let sandbox_dir = base_dir.join("sandbox");
+    let sibling_dir = base_dir.join("sandbox-other");
+    let outside_dir = base_dir.join("outside");
+    let subdir = sandbox_dir.join("subdir");
+
+    std::fs::create_dir_all(&subdir).unwrap();
+    std::fs::create_dir_all(&sibling_dir).unwrap();
+    std::fs::create_dir_all(&outside_dir).unwrap();
+
+    std::fs::write(
+        sandbox_dir.join("allowed.txt"),
+        b"CORDIS_ALLOWED_SANDBOX_FILE",
+    )
+    .unwrap();
+    std::fs::write(subdir.join("nested.txt"), b"CORDIS_NESTED_FILE").unwrap();
+    std::fs::write(
+        outside_dir.join("canary.txt"),
+        b"CORDIS_SYMLINK_ESCAPE_CANARY_42",
+    )
+    .unwrap();
+    std::fs::write(
+        sibling_dir.join("sibling.txt"),
+        b"CORDIS_SIBLING_PREFIX_SECRET",
+    )
+    .unwrap();
+
+    // Symlinks pointing outside the sandbox (directory, sibling-prefix directory, dangling leaf).
+    symlink(&outside_dir, sandbox_dir.join("escape_link")).unwrap();
+    symlink(&sibling_dir, sandbox_dir.join("sibling_link")).unwrap();
+    symlink(
+        outside_dir.join("dangling_target.txt"),
+        sandbox_dir.join("dangling_outside"),
+    )
+    .unwrap();
+
+    // Symlinks staying strictly inside the sandbox.
+    symlink(
+        sandbox_dir.join("allowed.txt"),
+        sandbox_dir.join("in_sandbox_file_link"),
+    )
+    .unwrap();
+    symlink(&subdir, sandbox_dir.join("in_sandbox_dir_link")).unwrap();
+
+    let fs = Fs::new();
+    let _guard = fs.mount("file:", Arc::new(LocalFs::new())).unwrap();
+    let root_url = Url::from_directory_path(&sandbox_dir).unwrap();
+    let scope = WasmFsScope::new(fs, root_url).unwrap();
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_fs_scope(scope);
+
+    async fn run_plugin(
+        loader: &WasmPluginLoader,
+        name: &str,
+        wasm_bytes: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        let ctx = Context::new();
+        let compiled = loader.compile_bytes(name, wasm_bytes).unwrap();
+        let observer = WasmPluginObserver::new();
+        let component =
+            loader.into_component_with_observer(compiled, Inject::empty(), Some(observer.clone()));
+        let fiber = ctx
+            .components()
+            .use_component_with(
+                component,
+                Arc::new(WasmPluginConfig::empty()),
+                FiberOptions::default(),
+            )
+            .unwrap();
+        match fiber.settle().await {
+            FiberSnapshot::Active => {
+                let bytes = observer
+                    .latest_handle()
+                    .unwrap()
+                    .init_output_bytes()
+                    .to_vec();
+                fiber.dispose().await.unwrap();
+                Ok(bytes)
+            }
+            FiberSnapshot::Failed { reason } => Err(reason),
+            other => panic!("unexpected fiber snapshot for {name}: {other:?}"),
+        }
+    }
+
+    let outside_canon = std::fs::canonicalize(&outside_dir).unwrap();
+    let outside_canon_str = outside_canon.to_string_lossy();
+    let sibling_canon = std::fs::canonicalize(&sibling_dir).unwrap();
+    let sibling_canon_str = sibling_canon.to_string_lossy();
+
+    // 1. read-file: allowed regular file & in-sandbox symlink succeed.
+    let allowed_bytes = run_plugin(
+        &loader,
+        "read-allowed",
+        &common::build_fs_reader_plugin_wasm("allowed.txt"),
+    )
+    .await
+    .expect("read-file on allowed.txt must succeed");
+    assert_eq!(allowed_bytes, b"CORDIS_ALLOWED_SANDBOX_FILE");
+
+    let in_link_bytes = run_plugin(
+        &loader,
+        "read-in-sandbox-link",
+        &common::build_fs_reader_plugin_wasm("in_sandbox_file_link"),
+    )
+    .await
+    .expect("read-file on in-sandbox symlink must succeed");
+    assert_eq!(in_link_bytes, b"CORDIS_ALLOWED_SANDBOX_FILE");
+
+    // 1b. read-file: symlink escapes (outside dir & sibling prefix dir) are denied without leaking host paths.
+    for (name, path) in [
+        ("read-escape-outside", "escape_link/canary.txt"),
+        ("read-escape-sibling", "sibling_link/sibling.txt"),
+    ] {
+        let err = run_plugin(&loader, name, &common::build_fs_reader_plugin_wasm(path))
+            .await
+            .expect_err("read-file through outside symlink must fail");
+        assert!(
+            err.contains("access denied") && err.contains("escapes sandbox root"),
+            "expected generic access denied error for {name}, got: {err}"
+        );
+        assert!(
+            !err.contains(outside_canon_str.as_ref()) && !err.contains(sibling_canon_str.as_ref()),
+            "error must not leak outside canonical host path: {err}"
+        );
+    }
+
+    // 2. write-file: in-sandbox regular file & in-sandbox dir symlink succeed.
+    run_plugin(
+        &loader,
+        "write-in-sandbox",
+        &common::build_fs_writer_plugin_wasm("created.txt", b"in-sandbox-write"),
+    )
+    .await
+    .expect("write-file inside sandbox must succeed");
+    assert_eq!(
+        std::fs::read(sandbox_dir.join("created.txt")).unwrap(),
+        b"in-sandbox-write"
+    );
+
+    run_plugin(
+        &loader,
+        "write-in-sandbox-dir-link",
+        &common::build_fs_writer_plugin_wasm("in_sandbox_dir_link/via_link.txt", b"via-link"),
+    )
+    .await
+    .expect("write-file through in-sandbox dir symlink must succeed");
+    assert_eq!(
+        std::fs::read(subdir.join("via_link.txt")).unwrap(),
+        b"via-link"
+    );
+
+    // 2b. write-file: symlink escapes (dir symlink, sibling prefix, dangling leaf symlink) are denied.
+    for (name, path, target_file) in [
+        (
+            "write-escape-outside",
+            "escape_link/written_canary.txt",
+            outside_dir.join("written_canary.txt"),
+        ),
+        (
+            "write-escape-sibling",
+            "sibling_link/written_sibling.txt",
+            sibling_dir.join("written_sibling.txt"),
+        ),
+        (
+            "write-dangling-outside",
+            "dangling_outside",
+            outside_dir.join("dangling_target.txt"),
+        ),
+    ] {
+        let err = run_plugin(
+            &loader,
+            name,
+            &common::build_fs_writer_plugin_wasm(path, b"CORDIS_WROTE_OUTSIDE_SANDBOX"),
+        )
+        .await
+        .expect_err("write-file through outside symlink must fail");
+        assert!(
+            err.contains("access denied") && err.contains("escapes sandbox root"),
+            "expected generic access denied error for {name}, got: {err}"
+        );
+        assert!(
+            !err.contains(outside_canon_str.as_ref()) && !err.contains(sibling_canon_str.as_ref()),
+            "error must not leak outside canonical host path: {err}"
+        );
+        assert!(
+            !target_file.exists(),
+            "outside file must not be created: {}",
+            target_file.display()
+        );
+    }
+
+    // 2c. write-file: missing parent directory fails closed.
+    let err = run_plugin(
+        &loader,
+        "write-missing-parent",
+        &common::build_fs_writer_plugin_wasm("nonexistent_parent/file.txt", b"nope"),
+    )
+    .await
+    .expect_err("write-file with nonexistent parent must fail closed");
+    assert!(
+        err.contains("access denied"),
+        "expected fail-closed error for nonexistent parent, got: {err}"
+    );
+
+    // 3. stat: root ("" and "."), regular file, and in-sandbox symlink succeed.
+    for (name, path) in [
+        ("stat-root-empty", ""),
+        ("stat-root-dot", "."),
+        ("stat-allowed", "allowed.txt"),
+        ("stat-in-sandbox-link", "in_sandbox_file_link"),
+    ] {
+        let bytes = run_plugin(&loader, name, &common::build_fs_stat_plugin_wasm(path))
+            .await
+            .unwrap_or_else(|e| panic!("stat({path:?}) must succeed, got: {e}"));
+        let _stats: Stats = decode_postcard(&bytes).expect("valid postcard Stats");
+    }
+
+    // 3b. stat: outside symlinks are denied.
+    for (name, path) in [
+        ("stat-escape-outside", "escape_link/canary.txt"),
+        ("stat-escape-sibling", "sibling_link/sibling.txt"),
+    ] {
+        let err = run_plugin(&loader, name, &common::build_fs_stat_plugin_wasm(path))
+            .await
+            .expect_err("stat through outside symlink must fail");
+        assert!(
+            err.contains("access denied") && err.contains("escapes sandbox root"),
+            "expected generic access denied error for {name}, got: {err}"
+        );
+    }
+
+    // 4. read-dir: root ("" and ".") and in-sandbox dir symlink succeed.
+    for (name, path) in [
+        ("readdir-root-empty", ""),
+        ("readdir-root-dot", "."),
+        ("readdir-in-sandbox-dir-link", "in_sandbox_dir_link"),
+    ] {
+        let bytes = run_plugin(&loader, name, &common::build_fs_readdir_plugin_wasm(path))
+            .await
+            .unwrap_or_else(|e| panic!("read-dir({path:?}) must succeed, got: {e}"));
+        let entries: Vec<DirEntry> = decode_postcard(&bytes).expect("valid postcard DirEntry list");
+        assert!(
+            !entries.is_empty(),
+            "expected non-empty directory for {name}"
+        );
+    }
+
+    // 4b. read-dir: outside symlinks are denied.
+    for (name, path) in [
+        ("readdir-escape-outside", "escape_link"),
+        ("readdir-escape-sibling", "sibling_link"),
+    ] {
+        let err = run_plugin(&loader, name, &common::build_fs_readdir_plugin_wasm(path))
+            .await
+            .expect_err("read-dir through outside symlink must fail");
+        assert!(
+            err.contains("access denied") && err.contains("escapes sandbox root"),
+            "expected generic access denied error for {name}, got: {err}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&base_dir);
+}
+
 #[test]
 fn rejects_native_addon_artifacts() {
     let loader = WasmPluginLoader::with_defaults().unwrap();
