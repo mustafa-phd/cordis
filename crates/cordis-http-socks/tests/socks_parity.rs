@@ -1,13 +1,15 @@
 #![forbid(unsafe_code)]
 #![cfg(not(target_arch = "wasm32"))]
 
+use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use cordis_core::Context;
 use cordis_http::{
-    from_postcard_bytes, to_postcard_bytes, Http, HttpConfig, ProxyDescriptor, RequestConfig,
-    SocksDnsMode, SocksVersion,
+    from_postcard_bytes, open_socks_stream, to_postcard_bytes, Http, HttpConfig, ProxyDescriptor,
+    RequestConfig, SocksDnsMode, SocksVersion,
 };
 use cordis_http_socks::{
     http_socks_component, register_http_socks, resolve_socks_descriptor, DEFAULT_SOCKS_PORT,
@@ -455,4 +457,57 @@ async fn component_pooling_20_requests_and_disposal_eviction() {
 
     origin_task.abort();
     socks_task.abort();
+}
+
+#[tokio::test]
+async fn socks4_and_socks4a_percent_encoded_nul_username_rejected_before_writing() {
+    let bytes_received = Arc::new(AtomicUsize::new(0));
+    let bytes_srv = Arc::clone(&bytes_received);
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_port = proxy_listener.local_addr().unwrap().port();
+    let proxy_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = proxy_listener.accept().await else {
+                break;
+            };
+            let bytes_srv = Arc::clone(&bytes_srv);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                if let Ok(n) = sock.read(&mut buf).await {
+                    bytes_srv.fetch_add(n, Ordering::SeqCst);
+                }
+            });
+        }
+    });
+
+    for (raw_url, dest_host) in [
+        (
+            format!("socks4a://user%00injected.invalid@127.0.0.1:{proxy_port}"),
+            "intended.invalid",
+        ),
+        (
+            format!("socks4://user%00trailing@127.0.0.1:{proxy_port}"),
+            "127.0.0.1",
+        ),
+    ] {
+        let desc = resolve_socks_descriptor(&Url::parse(&raw_url).unwrap());
+        let err = open_socks_stream(&desc, dest_host, 80, Duration::from_secs(3))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.kind(),
+            io::ErrorKind::InvalidInput,
+            "expected InvalidInput for {raw_url}"
+        );
+    }
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        bytes_received.load(Ordering::SeqCst),
+        0,
+        "mock SOCKS proxy must receive zero bytes for NUL-injected URLs"
+    );
+
+    proxy_task.abort();
 }

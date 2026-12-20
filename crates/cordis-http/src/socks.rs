@@ -250,6 +250,9 @@ pub async fn open_socks_stream(
     dest_port: u16,
     timeout: Duration,
 ) -> Result<TcpStream, io::Error> {
+    if proxy.version == SocksVersion::V4 {
+        validate_socks4_inputs(proxy, dest_host)?;
+    }
     let fut = async {
         let addr = format_host_port(&proxy.host, proxy.port);
         let mut stream = TcpStream::connect(&addr).await?;
@@ -264,6 +267,24 @@ pub async fn open_socks_stream(
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SOCKS proxy handshake timeout"))?
 }
 
+fn validate_socks4_inputs(proxy: &SocksProxyDescriptor, dest_host: &str) -> Result<(), io::Error> {
+    let user_bytes = proxy.username.as_deref().unwrap_or("").as_bytes();
+    if user_bytes.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "SOCKS4 username must not contain NUL bytes",
+        ));
+    }
+    let clean_host = strip_ipv6_brackets(dest_host);
+    if clean_host.as_bytes().contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "SOCKS4 destination host must not contain NUL bytes",
+        ));
+    }
+    Ok(())
+}
+
 /// Performs a SOCKS4 or SOCKS4a handshake on `stream`.
 pub async fn negotiate_socks4(
     stream: &mut TcpStream,
@@ -271,7 +292,9 @@ pub async fn negotiate_socks4(
     dest_host: &str,
     dest_port: u16,
 ) -> Result<(), io::Error> {
+    validate_socks4_inputs(proxy, dest_host)?;
     let clean_host = strip_ipv6_brackets(dest_host);
+    let user_bytes = proxy.username.as_deref().unwrap_or("").as_bytes();
     let (ip_bytes, domain_bytes): ([u8; 4], Option<Vec<u8>>) =
         if let Ok(ipv4) = clean_host.parse::<Ipv4Addr>() {
             (ipv4.octets(), None)
@@ -283,7 +306,6 @@ pub async fn negotiate_socks4(
             ([0, 0, 0, 1], Some(clean_host.as_bytes().to_vec()))
         };
 
-    let user_bytes = proxy.username.as_deref().unwrap_or("").as_bytes();
     let mut req =
         Vec::with_capacity(9 + user_bytes.len() + domain_bytes.as_ref().map_or(0, |d| d.len() + 1));
     req.push(0x04);
