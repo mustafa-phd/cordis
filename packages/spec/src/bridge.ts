@@ -32,6 +32,11 @@ export function isConfigCoreWasmLoaded(): boolean {
   return configCoreLoader.isLoaded()
 }
 
+/** Returns the cached `cordis-config-core` WASM module, throwing if not built. */
+export function requireConfigCoreWasm(): ConfigCoreWasm {
+  return configCoreLoader.require()
+}
+
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false
   const proto = Object.getPrototypeOf(value)
@@ -114,14 +119,9 @@ export interface GroupDiffAction {
 
 /**
  * Delegates keyed group diffing to `cordis-config-core` over WASM + `serde-wasm-bindgen`.
- * Returns `undefined` if the WASM artifact is not available.
  */
-export function diffGroupViaWasm(
-  prev: readonly any[],
-  next: readonly any[],
-): GroupDiffAction[] | undefined {
-  const wasm = getConfigCoreWasm()
-  if (!wasm) return undefined
+export function diffGroupViaWasm(prev: readonly any[], next: readonly any[]): GroupDiffAction[] {
+  const wasm = requireConfigCoreWasm()
   const codec = new ConfigValueCodec()
   const rawActions = wasm.diff_group_wasm({
     prev: prev.map((item) => codec.encode(item)),
@@ -152,17 +152,6 @@ export function diffGroupViaWasm(
   })
 }
 
-export interface WasmIsolateSnapshot {
-  parent_map: Record<string, number>
-  old_map: Record<string, number>
-  spec_isolate: Record<string, 'Local' | { Global: string }>
-  existing_local_realms: Record<string, number>
-  existing_global_realms: [string, string][] extends never ? never : unknown
-  spec_realm: number
-  next_realm_id: number
-  providers: unknown
-}
-
 export interface WasmIsolatePlan {
   new_local_realms: { name: string; realm_id: number }[]
   new_global_realms: { name: string; label: string; realm_id: number }[]
@@ -179,7 +168,6 @@ export interface WasmIsolatePlan {
 
 /**
  * Delegates isolation map diffing and realm transfer planning to `cordis-config-core` over WASM.
- * Returns `undefined` if the WASM artifact is not available.
  */
 export function planIsolateViaWasm(snapshot: {
   parent_map: Record<string, number>
@@ -190,8 +178,7 @@ export function planIsolateViaWasm(snapshot: {
   spec_realm: number
   next_realm_id: number
   providers: Map<[string, number], { has_fiber: boolean; inside: boolean }>
-}): WasmIsolatePlan | undefined {
-  const wasm = getConfigCoreWasm()
-  if (!wasm) return undefined
+}): WasmIsolatePlan {
+  const wasm = requireConfigCoreWasm()
   return wasm.plan_isolate_wasm(snapshot) as WasmIsolatePlan
 }

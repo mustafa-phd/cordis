@@ -4,6 +4,7 @@ import {
   diffGroupViaWasm,
   getConfigCoreWasm,
   isConfigCoreWasmLoaded,
+  requireConfigCoreWasm,
 } from '../src/index.ts'
 
 describe('cordis-config-core WASM bridge & JS host boundary', () => {
@@ -12,6 +13,12 @@ describe('cordis-config-core WASM bridge & JS host boundary', () => {
     const wasm = getConfigCoreWasm()
     expect(wasm).toBeDefined()
     expect(wasm!.config_core_version()).toBe('0.1.0')
+  })
+
+  it('returns the loaded WASM module from requireConfigCoreWasm()', () => {
+    const wasm = requireConfigCoreWasm()
+    expect(wasm).toBe(getConfigCoreWasm())
+    expect(wasm.config_core_version()).toBe('0.1.0')
   })
 
   it('delegates keyed group diffing through serde-wasm-bindgen', () => {
