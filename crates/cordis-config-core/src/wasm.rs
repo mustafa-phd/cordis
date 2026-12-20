@@ -3,11 +3,14 @@ use wasm_bindgen::prelude::*;
 
 use crate::group::{diff_group, GroupAction};
 use crate::isolate::{plan_isolate, IsolatePlan, IsolateSnapshot};
-use crate::journal::{apply_journal, flatten, reconcile, Conflict, Journal};
-use crate::patch::{
-    apply_patches, route_journal, PatchIndex, PatchOptions, PatchResult, RouteResult,
+use crate::journal::{apply_journal, flatten, reconcile};
+use crate::patch::{apply_patches, route_journal, PatchResult, RouteResult};
+use crate::value::ConfigValue;
+use crate::wire::{
+    self, ApplyJournalRequest, ApplyJournalResponse, ApplyPatchesRequest, DiffGroupRequest,
+    ParsedYamlDocument, ReconcileRequest, ReconcileResponse, RouteJournalRequest, SeekExprRequest,
+    SeekRequest,
 };
-use crate::value::{ConfigValue, DiagnosticWarning, PathSegment};
 use crate::yaml::{dump_yaml, parse_yaml, seek, seek_expr, ParsedDocument, Utf16Range};
 
 fn to_js<T: Serialize>(value: &T) -> Result<JsValue, JsValue> {
@@ -21,67 +24,8 @@ fn from_js<T: for<'de> Deserialize<'de>>(value: JsValue) -> Result<T, JsValue> {
     serde_wasm_bindgen::from_value(value).map_err(|err| JsValue::from_str(&err.to_string()))
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-struct DiffGroupRequest {
-    prev: Vec<ConfigValue>,
-    next: Vec<ConfigValue>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct ApplyJournalRequest {
-    data: Vec<ConfigValue>,
-    journal: Journal,
-    /// Optional patch index; if provided, only file-owned entries/keys are applied when `file_owned_only` is true.
-    patch_index: Option<PatchIndex>,
-    #[serde(default)]
-    file_owned_only: bool,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct ApplyJournalResponse {
-    data: Vec<ConfigValue>,
-    warnings: Vec<DiagnosticWarning>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct ReconcileRequest {
-    journal: Journal,
-    base: Vec<ConfigValue>,
-    theirs: Vec<ConfigValue>,
-    patch_index: PatchIndex,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct ReconcileResponse {
-    journal: Journal,
-    conflicts: Vec<Conflict>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct ApplyPatchesRequest {
-    data: Vec<ConfigValue>,
-    patches: Vec<PatchOptions>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct RouteJournalRequest {
-    journal: Journal,
-    data: Vec<ConfigValue>,
-    patches: Vec<PatchOptions>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct SeekRequest {
-    content: String,
-    path: Vec<PathSegment>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct SeekExprRequest {
-    content: String,
-    path: Vec<PathSegment>,
-    expr: String,
-    offset: usize,
+fn map_wire_err(err: postcard::Error) -> JsValue {
+    JsValue::from_str(&err.to_string())
 }
 
 /// Keyed group reconciliation over `serde-wasm-bindgen` (no JSON strings).
@@ -95,10 +39,7 @@ pub fn diff_group_wasm(request: JsValue) -> Result<JsValue, JsValue> {
 /// Keyed group reconciliation over compact binary `postcard` wire format.
 #[wasm_bindgen]
 pub fn diff_group_bytes(bytes: &[u8]) -> Result<Vec<u8>, JsValue> {
-    let req: DiffGroupRequest =
-        postcard::from_bytes(bytes).map_err(|err| JsValue::from_str(&err.to_string()))?;
-    let actions = diff_group(&req.prev, &req.next);
-    postcard::to_allocvec(&actions).map_err(|err| JsValue::from_str(&err.to_string()))
+    wire::diff_group_bytes(bytes).map_err(map_wire_err)
 }
 
 /// Isolation map diffing & realm transfer planner over `serde-wasm-bindgen`.
@@ -112,10 +53,7 @@ pub fn plan_isolate_wasm(request: JsValue) -> Result<JsValue, JsValue> {
 /// Isolation map diffing & realm transfer planner over binary `postcard`.
 #[wasm_bindgen]
 pub fn plan_isolate_bytes(bytes: &[u8]) -> Result<Vec<u8>, JsValue> {
-    let snapshot: IsolateSnapshot =
-        postcard::from_bytes(bytes).map_err(|err| JsValue::from_str(&err.to_string()))?;
-    let plan = plan_isolate(&snapshot);
-    postcard::to_allocvec(&plan).map_err(|err| JsValue::from_str(&err.to_string()))
+    wire::plan_isolate_bytes(bytes).map_err(map_wire_err)
 }
 
 /// Overlay a journal onto config data in Rust over `serde-wasm-bindgen`.
@@ -139,6 +77,12 @@ pub fn apply_journal_wasm(request: JsValue) -> Result<JsValue, JsValue> {
     })
 }
 
+/// Overlay a journal onto config data in Rust over binary `postcard`.
+#[wasm_bindgen]
+pub fn apply_journal_bytes(bytes: &[u8]) -> Result<Vec<u8>, JsValue> {
+    wire::apply_journal_bytes(bytes).map_err(map_wire_err)
+}
+
 /// Three-way journal reconciliation over `serde-wasm-bindgen`.
 #[wasm_bindgen]
 pub fn reconcile_journal_wasm(request: JsValue) -> Result<JsValue, JsValue> {
@@ -154,12 +98,24 @@ pub fn reconcile_journal_wasm(request: JsValue) -> Result<JsValue, JsValue> {
     })
 }
 
+/// Three-way journal reconciliation over binary `postcard`.
+#[wasm_bindgen]
+pub fn reconcile_journal_bytes(bytes: &[u8]) -> Result<Vec<u8>, JsValue> {
+    wire::reconcile_journal_bytes(bytes).map_err(map_wire_err)
+}
+
 /// Patch overlay & ownership index construction over `serde-wasm-bindgen`.
 #[wasm_bindgen]
 pub fn apply_patches_wasm(request: JsValue) -> Result<JsValue, JsValue> {
     let req: ApplyPatchesRequest = from_js(request)?;
     let result: PatchResult = apply_patches(&req.data, &req.patches);
     to_js(&result)
+}
+
+/// Patch overlay & ownership index construction over binary `postcard`.
+#[wasm_bindgen]
+pub fn apply_patches_bytes(bytes: &[u8]) -> Result<Vec<u8>, JsValue> {
+    wire::apply_patches_bytes(bytes).map_err(map_wire_err)
 }
 
 /// Journal ownership routing across file data and patches over `serde-wasm-bindgen`.
@@ -170,6 +126,12 @@ pub fn route_journal_wasm(request: JsValue) -> Result<JsValue, JsValue> {
     to_js(&result)
 }
 
+/// Journal ownership routing across file data and patches over binary `postcard`.
+#[wasm_bindgen]
+pub fn route_journal_bytes(bytes: &[u8]) -> Result<Vec<u8>, JsValue> {
+    wire::route_journal_bytes(bytes).map_err(map_wire_err)
+}
+
 /// Parse YAML/JSON with `!!js` and `!!raw` tags and source ranges over `serde-wasm-bindgen`.
 #[wasm_bindgen]
 pub fn parse_yaml_wasm(content: &str) -> Result<JsValue, JsValue> {
@@ -177,11 +139,23 @@ pub fn parse_yaml_wasm(content: &str) -> Result<JsValue, JsValue> {
     to_js(&doc)
 }
 
+/// Parse YAML/JSON with `!!js` and `!!raw` tags and source ranges over binary `postcard`.
+#[wasm_bindgen]
+pub fn parse_yaml_bytes(bytes: &[u8]) -> Result<Vec<u8>, JsValue> {
+    wire::parse_yaml_bytes(bytes).map_err(map_wire_err)
+}
+
 /// Dump a `ConfigValue` to YAML with `!!js` and `!!raw` tags.
 #[wasm_bindgen]
 pub fn dump_yaml_wasm(value: JsValue) -> Result<String, JsValue> {
     let val: ConfigValue = from_js(value)?;
     Ok(dump_yaml(&val))
+}
+
+/// Dump a `ConfigValue` to YAML with `!!js` and `!!raw` tags over binary `postcard`.
+#[wasm_bindgen]
+pub fn dump_yaml_bytes(bytes: &[u8]) -> Result<Vec<u8>, JsValue> {
+    wire::dump_yaml_bytes(bytes).map_err(map_wire_err)
 }
 
 /// Locate a path's UTF-16 range in YAML/JSON content.
@@ -193,6 +167,12 @@ pub fn seek_wasm(request: JsValue) -> Result<JsValue, JsValue> {
     to_js(&range)
 }
 
+/// Locate a path's UTF-16 range in YAML/JSON content over binary `postcard`.
+#[wasm_bindgen]
+pub fn seek_bytes(bytes: &[u8]) -> Result<Vec<u8>, JsValue> {
+    wire::seek_bytes(bytes).map_err(map_wire_err)
+}
+
 /// Locate a UTF-16 offset inside a `!!js` expression in YAML/JSON content.
 #[wasm_bindgen]
 pub fn seek_expr_wasm(request: JsValue) -> Result<JsValue, JsValue> {
@@ -200,6 +180,43 @@ pub fn seek_expr_wasm(request: JsValue) -> Result<JsValue, JsValue> {
     let doc = parse_yaml(&req.content);
     let pos: Option<usize> = seek_expr(&req.content, &doc, &req.path, &req.expr, req.offset);
     to_js(&pos)
+}
+
+/// Locate a UTF-16 offset inside a `!!js` expression in YAML/JSON content over binary `postcard`.
+#[wasm_bindgen]
+pub fn seek_expr_bytes(bytes: &[u8]) -> Result<Vec<u8>, JsValue> {
+    wire::seek_expr_bytes(bytes).map_err(map_wire_err)
+}
+
+/// Stateful WASM handle that parses YAML/JSON once into a `ParsedDocument` and serves
+/// repeated `seek` and `seek_expr` lookups over binary `postcard` without reparsing.
+#[wasm_bindgen]
+pub struct ParsedYamlHandle {
+    inner: ParsedYamlDocument,
+}
+
+#[wasm_bindgen]
+impl ParsedYamlHandle {
+    #[wasm_bindgen(constructor)]
+    pub fn new(content: String) -> Self {
+        Self {
+            inner: ParsedYamlDocument::new(content),
+        }
+    }
+
+    pub fn seek_bytes(&self, bytes: &[u8]) -> Result<Vec<u8>, JsValue> {
+        self.inner.seek_bytes(bytes).map_err(map_wire_err)
+    }
+
+    pub fn seek_expr_bytes(&self, bytes: &[u8]) -> Result<Vec<u8>, JsValue> {
+        self.inner.seek_expr_bytes(bytes).map_err(map_wire_err)
+    }
+
+    pub fn seek_expr_batch_bytes(&self, bytes: &[u8]) -> Result<Vec<u8>, JsValue> {
+        self.inner
+            .seek_expr_batch_bytes(bytes)
+            .map_err(map_wire_err)
+    }
 }
 
 /// Returns the crate version string for bridge diagnostics.

@@ -1,0 +1,199 @@
+use serde::{Deserialize, Serialize};
+
+use crate::group::{diff_group, GroupAction};
+use crate::isolate::{plan_isolate, IsolatePlan, IsolateSnapshot};
+use crate::journal::{apply_journal, flatten, reconcile, Conflict, Journal};
+use crate::patch::{
+    apply_patches, route_journal, PatchIndex, PatchOptions, PatchResult, RouteResult,
+};
+use crate::value::{ConfigValue, DiagnosticWarning, PathSegment};
+use crate::yaml::{dump_yaml, parse_yaml, seek, seek_expr, ParsedDocument, Utf16Range};
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DiffGroupRequest {
+    pub prev: Vec<ConfigValue>,
+    pub next: Vec<ConfigValue>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApplyJournalRequest {
+    pub data: Vec<ConfigValue>,
+    pub journal: Journal,
+    /// Optional patch index; if provided, only file-owned entries/keys are applied when `file_owned_only` is true.
+    pub patch_index: Option<PatchIndex>,
+    #[serde(default)]
+    pub file_owned_only: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApplyJournalResponse {
+    pub data: Vec<ConfigValue>,
+    pub warnings: Vec<DiagnosticWarning>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReconcileRequest {
+    pub journal: Journal,
+    pub base: Vec<ConfigValue>,
+    pub theirs: Vec<ConfigValue>,
+    pub patch_index: PatchIndex,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReconcileResponse {
+    pub journal: Journal,
+    pub conflicts: Vec<Conflict>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApplyPatchesRequest {
+    pub data: Vec<ConfigValue>,
+    pub patches: Vec<PatchOptions>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RouteJournalRequest {
+    pub journal: Journal,
+    pub data: Vec<ConfigValue>,
+    pub patches: Vec<PatchOptions>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SeekRequest {
+    pub content: String,
+    pub path: Vec<PathSegment>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SeekExprRequest {
+    pub content: String,
+    pub path: Vec<PathSegment>,
+    pub expr: String,
+    pub offset: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HandleSeekExprRequest {
+    pub path: Vec<PathSegment>,
+    pub expr: String,
+    pub offset: usize,
+}
+
+pub fn diff_group_bytes(bytes: &[u8]) -> Result<Vec<u8>, postcard::Error> {
+    let req: DiffGroupRequest = postcard::from_bytes(bytes)?;
+    let actions: Vec<GroupAction> = diff_group(&req.prev, &req.next);
+    postcard::to_allocvec(&actions)
+}
+
+pub fn plan_isolate_bytes(bytes: &[u8]) -> Result<Vec<u8>, postcard::Error> {
+    let snapshot: IsolateSnapshot = postcard::from_bytes(bytes)?;
+    let plan: IsolatePlan = plan_isolate(&snapshot);
+    postcard::to_allocvec(&plan)
+}
+
+pub fn apply_journal_bytes(bytes: &[u8]) -> Result<Vec<u8>, postcard::Error> {
+    let mut req: ApplyJournalRequest = postcard::from_bytes(bytes)?;
+    let warnings = if req.file_owned_only {
+        if let Some(ref index) = req.patch_index {
+            apply_journal(&mut req.data, &req.journal, |id, key| {
+                index.file_owned(id, key)
+            })
+        } else {
+            apply_journal(&mut req.data, &req.journal, |_, _| true)
+        }
+    } else {
+        apply_journal(&mut req.data, &req.journal, |_, _| true)
+    };
+    postcard::to_allocvec(&ApplyJournalResponse {
+        data: req.data,
+        warnings,
+    })
+}
+
+pub fn reconcile_journal_bytes(bytes: &[u8]) -> Result<Vec<u8>, postcard::Error> {
+    let mut req: ReconcileRequest = postcard::from_bytes(bytes)?;
+    let base_flat = flatten(&req.base);
+    let theirs_flat = flatten(&req.theirs);
+    let conflicts = reconcile(&mut req.journal, &base_flat, &theirs_flat, |id, key| {
+        req.patch_index.file_owned(id, key)
+    });
+    postcard::to_allocvec(&ReconcileResponse {
+        journal: req.journal,
+        conflicts,
+    })
+}
+
+pub fn apply_patches_bytes(bytes: &[u8]) -> Result<Vec<u8>, postcard::Error> {
+    let req: ApplyPatchesRequest = postcard::from_bytes(bytes)?;
+    let result: PatchResult = apply_patches(&req.data, &req.patches);
+    postcard::to_allocvec(&result)
+}
+
+pub fn route_journal_bytes(bytes: &[u8]) -> Result<Vec<u8>, postcard::Error> {
+    let req: RouteJournalRequest = postcard::from_bytes(bytes)?;
+    let result: RouteResult = route_journal(&req.journal, &req.data, &req.patches);
+    postcard::to_allocvec(&result)
+}
+
+pub fn parse_yaml_bytes(bytes: &[u8]) -> Result<Vec<u8>, postcard::Error> {
+    let content: String = postcard::from_bytes(bytes)?;
+    let doc: ParsedDocument = parse_yaml(&content);
+    postcard::to_allocvec(&doc)
+}
+
+pub fn dump_yaml_bytes(bytes: &[u8]) -> Result<Vec<u8>, postcard::Error> {
+    let val: ConfigValue = postcard::from_bytes(bytes)?;
+    let yaml = dump_yaml(&val);
+    postcard::to_allocvec(&yaml)
+}
+
+pub fn seek_bytes(bytes: &[u8]) -> Result<Vec<u8>, postcard::Error> {
+    let req: SeekRequest = postcard::from_bytes(bytes)?;
+    let doc = parse_yaml(&req.content);
+    let range: Option<Utf16Range> = seek(&doc, &req.path);
+    postcard::to_allocvec(&range)
+}
+
+pub fn seek_expr_bytes(bytes: &[u8]) -> Result<Vec<u8>, postcard::Error> {
+    let req: SeekExprRequest = postcard::from_bytes(bytes)?;
+    let doc = parse_yaml(&req.content);
+    let pos: Option<usize> = seek_expr(&req.content, &doc, &req.path, &req.expr, req.offset);
+    postcard::to_allocvec(&pos)
+}
+
+/// Stateful parsed YAML/JSON document for repeated `seek` and `seek_expr` lookups
+/// without reparsing the document on every call.
+#[derive(Debug, Clone)]
+pub struct ParsedYamlDocument {
+    content: String,
+    doc: ParsedDocument,
+}
+
+impl ParsedYamlDocument {
+    pub fn new(content: String) -> Self {
+        let doc = parse_yaml(&content);
+        Self { content, doc }
+    }
+
+    pub fn seek_bytes(&self, bytes: &[u8]) -> Result<Vec<u8>, postcard::Error> {
+        let path: Vec<PathSegment> = postcard::from_bytes(bytes)?;
+        let range: Option<Utf16Range> = seek(&self.doc, &path);
+        postcard::to_allocvec(&range)
+    }
+
+    pub fn seek_expr_bytes(&self, bytes: &[u8]) -> Result<Vec<u8>, postcard::Error> {
+        let req: HandleSeekExprRequest = postcard::from_bytes(bytes)?;
+        let pos: Option<usize> =
+            seek_expr(&self.content, &self.doc, &req.path, &req.expr, req.offset);
+        postcard::to_allocvec(&pos)
+    }
+
+    pub fn seek_expr_batch_bytes(&self, bytes: &[u8]) -> Result<Vec<u8>, postcard::Error> {
+        let requests: Vec<HandleSeekExprRequest> = postcard::from_bytes(bytes)?;
+        let results: Vec<Option<usize>> = requests
+            .iter()
+            .map(|req| seek_expr(&self.content, &self.doc, &req.path, &req.expr, req.offset))
+            .collect();
+        postcard::to_allocvec(&results)
+    }
+}

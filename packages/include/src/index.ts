@@ -9,6 +9,7 @@ import { LineCounter, YAMLError } from 'yaml'
 import {
   isJsExpr,
   isRawValue,
+  ParsedYamlHandle,
   SourceLocation,
   Spec,
   SpecConfig,
@@ -29,7 +30,7 @@ import {
   merge,
 } from './journal.ts'
 import { applyPatches, embeddedList, PatchIndex, PatchOptions, routeJournal } from './patch.ts'
-import { reconcileViaWasm } from './wasm-bridge.ts'
+import { createParsedYamlHandle, disposeParsedYamlHandle, reconcileViaWasm } from './wasm-bridge.ts'
 import { dumpYaml, parseSyntax, seek, seekExpr, Syntax, unresolvedAliases } from './yaml.ts'
 
 export type { PatchOptions } from './patch.ts'
@@ -53,6 +54,8 @@ interface Snapshot {
   data: SpecConfig[]
   /** Parsed on first use. */
   syntax?: Syntax
+  /** Lazily created stateful WASM handle for seek / seekExpr. */
+  yamlHandle?: ParsedYamlHandle
 }
 
 // e.g. `at position 17 (line 2 column 16)`
@@ -503,6 +506,8 @@ export class Include implements SpecHost {
     }
     await this.flush()
     await this._rootFiber?.dispose()
+    this._disposeSnapshot(this.cache)
+    this.cache = undefined
   }
 
   /**
@@ -1025,6 +1030,17 @@ export class Include implements SpecHost {
     return prefix && { outer: false, path: [...prefix, ...path] }
   }
 
+  private _yamlHandle(snapshot: Snapshot): ParsedYamlHandle {
+    return (snapshot.yamlHandle ??= createParsedYamlHandle(snapshot.content, snapshot))
+  }
+
+  private _disposeSnapshot(snapshot?: Snapshot) {
+    if (!snapshot?.yamlHandle) return
+    const handle = snapshot.yamlHandle
+    snapshot.yamlHandle = undefined
+    disposeParsedYamlHandle(snapshot, handle)
+  }
+
   /** The location of a route; a route into the outer declaration is located by the outer host. */
   private _at(route: Route, snapshot?: Snapshot, offset?: number): SourceLocation | undefined {
     if (route.outer) {
@@ -1033,13 +1049,14 @@ export class Include implements SpecHost {
     }
     if (!snapshot) return
     const { document, lines } = (snapshot.syntax ??= parseSyntax(snapshot.content))
+    const handle = this._yamlHandle(snapshot)
     if (offset === undefined) {
-      const range = seek(document, route.path)
+      const range = seek(document, route.path, handle)
       return range ? this._locate(lines, range[0]) : undefined
     }
     const expr = valueAt(snapshot.data, route.path)
     if (!isJsExpr(expr)) return
-    const position = seekExpr(snapshot.content, document, route.path, expr.__jsExpr, offset)
+    const position = seekExpr(snapshot.content, document, route.path, expr.__jsExpr, offset, handle)
     if (position !== undefined) return this._locate(lines, position)
   }
 
@@ -1153,41 +1170,48 @@ export class Include implements SpecHost {
     const fail = (issues: ConfigIssue[]) =>
       new ConfigFileError('validate', this.filename, undefined, issues)
 
-    // An empty, `null` or truncated file (routine mid-edit) parses to a non-array
-    // value, so every non-array shape is rejected here as one "invalid file" signal.
-    if (!Array.isArray(data)) {
-      const message = 'config file must be a top-level array'
-      const range = (snapshot.syntax ??= parseSyntax(content)).document.contents?.range
-      if (!range) throw new ConfigFileError('validate', this.filename, new TypeError(message))
-      throw fail([{ message, location: this._locate(snapshot.syntax.lines, range[0]) }])
-    }
-    const invalid = findInvalidEntries(data)
-    if (invalid.length) {
-      throw fail(
-        invalid.map((path) => ({
-          message: 'entry must be an object',
-          location: this._at({ outer: false, path }, snapshot),
-        })),
-      )
-    }
+    let index: PatchIndex
+    try {
+      // An empty, `null` or truncated file (routine mid-edit) parses to a non-array
+      // value, so every non-array shape is rejected here as one "invalid file" signal.
+      if (!Array.isArray(data)) {
+        const message = 'config file must be a top-level array'
+        const range = (snapshot.syntax ??= parseSyntax(content)).document.contents?.range
+        if (!range) throw new ConfigFileError('validate', this.filename, new TypeError(message))
+        throw fail([{ message, location: this._locate(snapshot.syntax.lines, range[0]) }])
+      }
+      const invalid = findInvalidEntries(data)
+      if (invalid.length) {
+        throw fail(
+          invalid.map((path) => ({
+            message: 'entry must be an object',
+            location: this._at({ outer: false, path }, snapshot),
+          })),
+        )
+      }
 
-    separateMembers(data)
+      separateMembers(data)
 
-    // step 1: the file on its own
-    const fileIssues = validateTree(data)
-    if (fileIssues.length) {
-      throw fail(
-        fileIssues.map(({ message, path }) => ({
-          message,
-          location: this._at({ outer: false, path }, snapshot),
-        })),
-      )
+      // step 1: the file on its own
+      const fileIssues = validateTree(data)
+      if (fileIssues.length) {
+        throw fail(
+          fileIssues.map(({ message, path }) => ({
+            message,
+            location: this._at({ outer: false, path }, snapshot),
+          })),
+        )
+      }
+      // step 2: the file under the accepted patches
+      const patches = this._applied?.patches ?? this.config.patches ?? []
+      const applied = applyPatches(data, patches)
+      index = applied.index
+      const treeIssues = this._checkTree(applied.data, index, 'file', snapshot, patches)
+      if (treeIssues.length) throw fail(treeIssues)
+    } catch (error) {
+      this._disposeSnapshot(snapshot)
+      throw error
     }
-    // step 2: the file under the accepted patches
-    const patches = this._applied?.patches ?? this.config.patches ?? []
-    const { data: tree, index } = applyPatches(data, patches)
-    const treeIssues = this._checkTree(tree, index, 'file', snapshot, patches)
-    if (treeIssues.length) throw fail(treeIssues)
 
     if (this.cache) {
       const conflicts = reconcileViaWasm(this.journal, this.cache.data, data, index)
@@ -1201,6 +1225,7 @@ export class Include implements SpecHost {
       }
     }
 
+    this._disposeSnapshot(this.cache)
     this.cache = snapshot
     this._scheduleApply()
     // the file changed while changes were pending: write the merge
@@ -1312,6 +1337,7 @@ export class Include implements SpecHost {
       )
       throw error
     }
+    this._disposeSnapshot(this.cache)
     this.cache = { content: text, data }
     accept()
   }
