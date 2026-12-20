@@ -106,4 +106,3 @@ The native Rust HTTP and WebSocket server in [`crates/cordis-server`](https://gi
 
 - Runnable native Rust starter: [`examples/rust-server`](https://github.com/cordiverse/cordis/tree/main/examples/rust-server) (`cargo run --manifest-path examples/rust-server/Cargo.toml`).
 - Step-by-step setup: [Rust Quickstart](../rust-quickstart.md).
-- Side-by-side API comparison: [Migrating from TypeScript to Rust](../migration/typescript-to-rust.md).

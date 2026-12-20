@@ -11,7 +11,7 @@ For complete runnable starter projects, see:
 - [`examples/wasm-plugin`](https://github.com/cordiverse/cordis/tree/main/examples/wasm-plugin) — Node.js `wasm-bindgen` + `serde-wasm-bindgen` / binary `postcard` plugin targeting `wasm32-unknown-unknown`.
 - [`examples/wasmtime-plugin`](https://github.com/cordiverse/cordis/tree/main/examples/wasmtime-plugin) — Native Rust Wasmtime Component Model host (`cordis-wasm-host`) implementing `cordis:plugin@0.1.0` over binary `postcard`.
 
-See also the [Rust Quickstart](../rust-quickstart.md) and [Migrating from TypeScript to Rust](../migration/typescript-to-rust.md).
+See also the [Rust Quickstart](../rust-quickstart.md).
 
 ## Toolchain Prerequisites
 

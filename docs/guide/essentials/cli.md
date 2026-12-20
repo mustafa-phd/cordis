@@ -85,4 +85,3 @@ When configuring `@cordisjs/cli-cordis` programmatically, `config.daemon` suppor
 The Rust port in [`crates/cordis-cli-cordis`](https://github.com/cordiverse/cordis/tree/main/crates/cordis-cli-cordis) implements the same `run` flags (`-d/--daemon`, `-w/--watch`, `--log-level`, `--in-process`) and daemon supervision semantics using length-prefixed binary `postcard` IPC instead of JSON environment variables.
 
 - Copy-pasteable commands: [Rust Quickstart](../rust-quickstart.md).
-- Side-by-side comparison: [Migrating from TypeScript to Rust](../migration/typescript-to-rust.md).
