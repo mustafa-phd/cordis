@@ -14,7 +14,7 @@ permissions:
   contents: read
 
 jobs:
-  lint:
+  format:
     runs-on: ubuntu-latest
 
     steps:
@@ -24,6 +24,15 @@ jobs:
         uses: ./.github/actions/setup-yarn
       - name: Format Check
         run: yarn format:check
+
+  lint:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Setup Yarn
+        uses: ./.github/actions/setup-yarn
       - name: Lint
         run: yarn lint
 

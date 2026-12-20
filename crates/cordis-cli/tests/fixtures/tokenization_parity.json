@@ -1,31 +1,19 @@
 [
   {
     "input": "foo bar baz",
-    "tokens": [
-      { "content": "foo" },
-      { "content": "bar" },
-      { "content": "baz" }
-    ]
+    "tokens": [{ "content": "foo" }, { "content": "bar" }, { "content": "baz" }]
   },
   {
     "input": "  leading   spaces",
-    "tokens": [
-      { "content": "leading" },
-      { "content": "spaces" }
-    ]
+    "tokens": [{ "content": "leading" }, { "content": "spaces" }]
   },
   {
     "input": "\"foo bar\" baz",
-    "tokens": [
-      { "content": "foo bar", "quotes": ["\"", ""] },
-      { "content": "baz" }
-    ]
+    "tokens": [{ "content": "foo bar", "quotes": ["\"", ""] }, { "content": "baz" }]
   },
   {
     "input": "'single quoted'",
-    "tokens": [
-      { "content": "single quoted", "quotes": ["'", "'"] }
-    ]
+    "tokens": [{ "content": "single quoted", "quotes": ["'", "'"] }]
   },
   {
     "input": "\u201csmart double\u201d \u2018smart single\u2019",
