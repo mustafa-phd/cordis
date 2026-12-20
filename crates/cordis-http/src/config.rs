@@ -206,6 +206,8 @@ pub struct RetryConfig {
     pub max_delay: Option<u64>,
     /// Exponential backoff multiplier applied per retry attempt (default `2.0`).
     pub backoff_factor: Option<f64>,
+    /// Whether to apply decorrelated jitter to retry backoff delays (default `true`).
+    pub jitter: Option<bool>,
     /// HTTP methods eligible for automatic retry (default `GET, HEAD, OPTIONS, PUT, DELETE`).
     pub methods: Option<Vec<String>>,
     /// HTTP status codes eligible for automatic retry (default `408, 429, 500, 502, 503, 504`).
@@ -220,6 +222,7 @@ impl RetryConfig {
             delay: override_cfg.delay.or(self.delay),
             max_delay: override_cfg.max_delay.or(self.max_delay),
             backoff_factor: override_cfg.backoff_factor.or(self.backoff_factor),
+            jitter: override_cfg.jitter.or(self.jitter),
             methods: override_cfg
                 .methods
                 .clone()
@@ -276,8 +279,18 @@ pub struct HttpConfig {
     pub base_url: Option<String>,
     /// Default request headers merged into outgoing requests.
     pub headers: HeaderPatch,
-    /// Request timeout in milliseconds before aborting with `HttpError(Timeout)`.
+    /// Overall request-start timeout in milliseconds before aborting with `HttpError(Timeout)`.
     pub timeout: Option<u64>,
+    /// TCP/proxy connection handshake timeout in milliseconds (`Some(0)` disables).
+    pub connect_timeout: Option<u64>,
+    /// Response headers timeout in milliseconds (`Some(0)` disables).
+    pub headers_timeout: Option<u64>,
+    /// Idle response body read timeout per chunk in milliseconds (`None` or `Some(0)` disables).
+    pub body_timeout: Option<u64>,
+    /// Default redirect handling mode (`follow`, `manual`, `error`).
+    pub redirect: Option<RedirectMode>,
+    /// Maximum number of redirect hops when following redirects (defaults to `20`).
+    pub max_redirects: Option<usize>,
     /// Keep-alive hint for outgoing requests.
     pub keep_alive: Option<bool>,
     /// Proxy server URL whose scheme is resolved via `Http::proxy()`.
@@ -297,6 +310,11 @@ impl PartialEq for HttpConfig {
         self.base_url == other.base_url
             && self.headers == other.headers
             && self.timeout == other.timeout
+            && self.connect_timeout == other.connect_timeout
+            && self.headers_timeout == other.headers_timeout
+            && self.body_timeout == other.body_timeout
+            && self.redirect == other.redirect
+            && self.max_redirects == other.max_redirects
             && self.keep_alive == other.keep_alive
             && self.proxy_agent == other.proxy_agent
             && self.no_proxy == other.no_proxy
@@ -372,6 +390,21 @@ impl HttpConfig {
             }
             if cfg.timeout.is_some() {
                 merged.timeout = cfg.timeout;
+            }
+            if cfg.connect_timeout.is_some() {
+                merged.connect_timeout = cfg.connect_timeout;
+            }
+            if cfg.headers_timeout.is_some() {
+                merged.headers_timeout = cfg.headers_timeout;
+            }
+            if cfg.body_timeout.is_some() {
+                merged.body_timeout = cfg.body_timeout;
+            }
+            if cfg.redirect.is_some() {
+                merged.redirect = cfg.redirect;
+            }
+            if cfg.max_redirects.is_some() {
+                merged.max_redirects = cfg.max_redirects;
             }
             if cfg.keep_alive.is_some() {
                 merged.keep_alive = cfg.keep_alive;
@@ -487,6 +520,7 @@ pub fn http_config_schema(allow_base_url: bool) -> SchemaType {
             },
             false,
         )
+        .field("jitter", SchemaType::Boolean, false)
         .field(
             "methods",
             SchemaType::Array {
@@ -524,6 +558,31 @@ pub fn http_config_schema(allow_base_url: bool) -> SchemaType {
             false,
         )
         .field("timeout", natural_u64_schema(), false)
+        .field("connectTimeout", natural_u64_schema(), false)
+        .field("headersTimeout", natural_u64_schema(), false)
+        .field("bodyTimeout", natural_u64_schema(), false)
+        .field(
+            "redirect",
+            SchemaType::String {
+                min_len: None,
+                max_len: None,
+                one_of: Some(vec![
+                    "follow".to_owned(),
+                    "manual".to_owned(),
+                    "error".to_owned(),
+                ]),
+            },
+            false,
+        )
+        .field(
+            "maxRedirects",
+            SchemaType::Number {
+                min: Some(0.0),
+                max: Some(usize::MAX as f64),
+                integer: true,
+            },
+            false,
+        )
         .field("keepAlive", SchemaType::Boolean, false)
         .field("proxyAgent", string_schema(), false)
         .field(
@@ -595,6 +654,42 @@ pub fn validate_raw_config_json(
         cfg.timeout = Some(parse_natural_u64(v, "timeout")?);
     }
 
+    if let Some(v) = value.get("connectTimeout") {
+        cfg.connect_timeout = Some(parse_natural_u64(v, "connectTimeout")?);
+    }
+
+    if let Some(v) = value.get("headersTimeout") {
+        cfg.headers_timeout = Some(parse_natural_u64(v, "headersTimeout")?);
+    }
+
+    if let Some(v) = value.get("bodyTimeout") {
+        cfg.body_timeout = Some(parse_natural_u64(v, "bodyTimeout")?);
+    }
+
+    if let Some(v) = value.get("redirect") {
+        let mode = match v.as_str() {
+            Some("follow") => RedirectMode::Follow,
+            Some("manual") => RedirectMode::Manual,
+            Some("error") => RedirectMode::Error,
+            _ => {
+                return Err(ConfigValidationError {
+                    field: "redirect".to_owned(),
+                    message: "expected one of \"follow\", \"manual\", \"error\"".to_owned(),
+                });
+            }
+        };
+        cfg.redirect = Some(mode);
+    }
+
+    if let Some(v) = value.get("maxRedirects") {
+        let raw = parse_natural_u64(v, "maxRedirects")?;
+        let max_redirects = usize::try_from(raw).map_err(|_| ConfigValidationError {
+            field: "maxRedirects".to_owned(),
+            message: "maxRedirects exceeds supported range".to_owned(),
+        })?;
+        cfg.max_redirects = Some(max_redirects);
+    }
+
     if let Some(ConfigValue::Bool(b)) = value.get("keepAlive") {
         cfg.keep_alive = Some(*b);
     }
@@ -626,6 +721,9 @@ pub fn validate_raw_config_json(
             }
             if let Some(bf) = v.get("backoffFactor") {
                 retry.backoff_factor = Some(parse_finite_f64(bf, "retry.backoffFactor")?);
+            }
+            if let Some(ConfigValue::Bool(j)) = v.get("jitter") {
+                retry.jitter = Some(*j);
             }
             if let Some(arr) = v.get("methods").and_then(ConfigValue::as_array) {
                 retry.methods = Some(
@@ -756,6 +854,45 @@ impl RequestConfig {
     pub fn timeout(mut self, timeout_ms: u64) -> Self {
         self.config.timeout = Some(timeout_ms);
         self
+    }
+
+    pub fn connect_timeout(mut self, timeout_ms: u64) -> Self {
+        self.config.connect_timeout = Some(timeout_ms);
+        self
+    }
+
+    pub fn headers_timeout(mut self, timeout_ms: u64) -> Self {
+        self.config.headers_timeout = Some(timeout_ms);
+        self
+    }
+
+    pub fn body_timeout(mut self, timeout_ms: u64) -> Self {
+        self.config.body_timeout = Some(timeout_ms);
+        self
+    }
+
+    pub fn redirect(mut self, mode: RedirectMode) -> Self {
+        self.config.redirect = Some(mode);
+        self.redirect = mode;
+        self
+    }
+
+    pub fn max_redirects(mut self, max_redirects: usize) -> Self {
+        self.config.max_redirects = Some(max_redirects);
+        self
+    }
+
+    /// Resolves the effective [`RedirectMode`] by preferring an explicit per-request override
+    /// (via `.redirect(...)`, `self.config.redirect`, or direct assignment to `self.redirect`)
+    /// and otherwise inheriting `resolved_config.redirect` (defaulting to [`RedirectMode::Follow`]).
+    pub fn effective_redirect(&self, resolved_config: &HttpConfig) -> RedirectMode {
+        if let Some(explicit) = self.config.redirect {
+            return explicit;
+        }
+        if self.redirect != RedirectMode::default() {
+            return self.redirect;
+        }
+        resolved_config.redirect.unwrap_or(RedirectMode::Follow)
     }
 
     pub fn proxy_agent(mut self, proxy: impl Into<String>) -> Self {
@@ -1407,5 +1544,136 @@ mod tests {
         assert!(!base_err.to_string().contains("bob"));
         assert!(!base_err.to_string().contains("pw"));
         assert!(base_err.to_string().contains("http://bad host:99999"));
+    }
+
+    #[test]
+    fn merge_all_and_validate_raw_config_json_handle_split_timeouts_redirects_and_jitter() {
+        let base = HttpConfig {
+            timeout: Some(5000),
+            connect_timeout: Some(1000),
+            headers_timeout: Some(2000),
+            body_timeout: Some(3000),
+            redirect: Some(RedirectMode::Manual),
+            max_redirects: Some(5),
+            retry: Some(RetryConfig {
+                max_retries: Some(3),
+                jitter: Some(true),
+                ..RetryConfig::default()
+            }),
+            ..HttpConfig::default()
+        };
+        let child = HttpConfig {
+            headers_timeout: Some(2500),
+            body_timeout: Some(0),
+            redirect: Some(RedirectMode::Error),
+            max_redirects: Some(0),
+            retry: Some(RetryConfig {
+                jitter: Some(false),
+                ..RetryConfig::default()
+            }),
+            ..HttpConfig::default()
+        };
+
+        let merged = HttpConfig::merge_all([&base, &child]);
+        assert_eq!(merged.timeout, Some(5000));
+        assert_eq!(merged.connect_timeout, Some(1000));
+        assert_eq!(merged.headers_timeout, Some(2500));
+        assert_eq!(merged.body_timeout, Some(0));
+        assert_eq!(merged.redirect, Some(RedirectMode::Error));
+        assert_eq!(merged.max_redirects, Some(0));
+        assert_eq!(merged.retry.as_ref().unwrap().max_retries, Some(3));
+        assert_eq!(merged.retry.as_ref().unwrap().jitter, Some(false));
+
+        // RequestConfig builder + effective_redirect inheritance
+        let default_req = RequestConfig::new();
+        assert_eq!(default_req.effective_redirect(&base), RedirectMode::Manual);
+        assert_eq!(
+            RequestConfig::new()
+                .redirect(RedirectMode::Follow)
+                .effective_redirect(&base),
+            RedirectMode::Follow
+        );
+        let built = RequestConfig::new()
+            .connect_timeout(150)
+            .headers_timeout(250)
+            .body_timeout(350)
+            .redirect(RedirectMode::Manual)
+            .max_redirects(2);
+        assert_eq!(built.config.connect_timeout, Some(150));
+        assert_eq!(built.config.headers_timeout, Some(250));
+        assert_eq!(built.config.body_timeout, Some(350));
+        assert_eq!(built.config.redirect, Some(RedirectMode::Manual));
+        assert_eq!(built.redirect, RedirectMode::Manual);
+        assert_eq!(built.config.max_redirects, Some(2));
+
+        // Valid camelCase ConfigValue parsing
+        let raw_valid = ConfigValue::Object(vec![
+            ("connectTimeout".into(), ConfigValue::Int(1200)),
+            ("headersTimeout".into(), ConfigValue::Int(2400)),
+            ("bodyTimeout".into(), ConfigValue::Int(0)),
+            ("redirect".into(), ConfigValue::String("manual".into())),
+            ("maxRedirects".into(), ConfigValue::Int(0)),
+            (
+                "retry".into(),
+                ConfigValue::Object(vec![
+                    ("maxRetries".into(), ConfigValue::Int(2)),
+                    ("jitter".into(), ConfigValue::Bool(false)),
+                ]),
+            ),
+        ]);
+        let parsed = validate_raw_config_json(&raw_valid, true).unwrap();
+        assert_eq!(parsed.connect_timeout, Some(1200));
+        assert_eq!(parsed.headers_timeout, Some(2400));
+        assert_eq!(parsed.body_timeout, Some(0));
+        assert_eq!(parsed.redirect, Some(RedirectMode::Manual));
+        assert_eq!(parsed.max_redirects, Some(0));
+        assert_eq!(parsed.retry.as_ref().unwrap().jitter, Some(false));
+
+        // Postcard round-trip preserves all new fields
+        let bytes = to_postcard_bytes(&parsed).unwrap();
+        let decoded: HttpConfig = from_postcard_bytes(&bytes).unwrap();
+        assert_eq!(decoded, parsed);
+
+        // Invalid camelCase values are rejected with matching field names
+        let invalid_cases: Vec<(&str, ConfigValue)> = vec![
+            (
+                "connectTimeout",
+                ConfigValue::Object(vec![("connectTimeout".into(), ConfigValue::Int(-1))]),
+            ),
+            (
+                "headersTimeout",
+                ConfigValue::Object(vec![("headersTimeout".into(), ConfigValue::Float(12.5))]),
+            ),
+            (
+                "bodyTimeout",
+                ConfigValue::Object(vec![(
+                    "bodyTimeout".into(),
+                    ConfigValue::String("100".into()),
+                )]),
+            ),
+            (
+                "redirect",
+                ConfigValue::Object(vec![(
+                    "redirect".into(),
+                    ConfigValue::String("auto".into()),
+                )]),
+            ),
+            (
+                "maxRedirects",
+                ConfigValue::Object(vec![("maxRedirects".into(), ConfigValue::Int(-5))]),
+            ),
+            (
+                "retry.jitter",
+                ConfigValue::Object(vec![(
+                    "retry".into(),
+                    ConfigValue::Object(vec![("jitter".into(), ConfigValue::String("yes".into()))]),
+                )]),
+            ),
+        ];
+
+        for (expected_field, raw) in invalid_cases {
+            let err = validate_raw_config_json(&raw, true).unwrap_err();
+            assert_eq!(err.field, expected_field, "unexpected error field: {err:?}");
+        }
     }
 }

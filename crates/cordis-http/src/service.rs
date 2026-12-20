@@ -31,6 +31,7 @@ use crate::retry::{compute_backoff_delay, resolve_retry_policy};
 use crate::transport::HttpTransport;
 
 const PROXY_RESOLUTION_CACHE_LIMIT: usize = 128;
+const DEFAULT_MAX_REDIRECTS: usize = 20;
 
 static NEXT_PROXY_REGISTRATION_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -477,7 +478,11 @@ impl Http {
                 headers,
                 body: req_cfg.body.clone(),
                 keep_alive: config.keep_alive,
-                redirect: req_cfg.redirect,
+                redirect: req_cfg.effective_redirect(&config),
+                max_redirects: config.max_redirects,
+                connect_timeout: config.connect_timeout,
+                headers_timeout: config.headers_timeout,
+                body_timeout: config.body_timeout,
                 signal: attempt_signal.as_ref().map(|(sig, _)| sig.clone()),
                 proxy: resolved_proxy.as_ref().map(|(p, _)| p.clone()),
             };
@@ -517,7 +522,8 @@ impl Http {
                         // Drive RedirectMode::Follow here so every redirect hop re-evaluates
                         // `no_proxy` / `resolve_proxy(&next_url, &config)` unless an `http/fetch`
                         // listener explicitly overrode `init.proxy`.
-                        const MAX_REDIRECTS: usize = 20;
+                        let max_redirects =
+                            current_init.max_redirects.unwrap_or(DEFAULT_MAX_REDIRECTS);
                         let listener_overrode_proxy = current_init.proxy
                             != resolved_proxy_for_inner.as_ref().map(|(p, _)| p.clone());
                         let mut cur_url = payload_for_inner.url.clone();
@@ -549,7 +555,7 @@ impl Http {
                             };
 
                             response.cancel();
-                            if hops >= MAX_REDIRECTS {
+                            if hops >= max_redirects {
                                 break Err(HttpError::redirect_error(
                                     &cur_init.method,
                                     cur_url.as_str(),

@@ -53,9 +53,10 @@ pub use proxy_pool::{
     proxy_cache_key, LruProxyPool, ProxyKey, ProxyScopeKey, PROXY_DISPATCHER_CACHE_LIMIT,
 };
 pub use retry::{
-    compute_backoff_delay, parse_retry_after, parse_retry_after_at, resolve_retry_policy,
-    ResolvedRetryPolicy, DEFAULT_RETRY_BACKOFF_FACTOR, DEFAULT_RETRY_DELAY,
-    DEFAULT_RETRY_MAX_DELAY, DEFAULT_RETRY_METHODS, DEFAULT_RETRY_STATUS_CODES,
+    compute_backoff_delay, compute_backoff_delay_with_random, parse_retry_after,
+    parse_retry_after_at, resolve_retry_policy, ResolvedRetryPolicy, DEFAULT_RETRY_BACKOFF_FACTOR,
+    DEFAULT_RETRY_DELAY, DEFAULT_RETRY_JITTER, DEFAULT_RETRY_MAX_DELAY, DEFAULT_RETRY_METHODS,
+    DEFAULT_RETRY_STATUS_CODES,
 };
 pub use service::{DecoderFn, Http, WsOpenError};
 #[cfg(not(target_arch = "wasm32"))]
