@@ -268,8 +268,8 @@ fn path_to_regexp(pattern: &str) -> Result<(String, Vec<String>), ServerError> {
 
     compile_tokens(&chars, &mut idx, false, &mut out, &mut keys)?;
 
-    // Match path-to-regexp default `trailing: true` (optional trailing `/` unless pattern already ends with optional group or wildcard).
-    if !out.ends_with("/?") && !out.ends_with(")?") {
+    // Match path-to-regexp default `trailing: true` (optional trailing `/` so `{/*path}` also matches `/`).
+    if !out.ends_with("/?") {
         out.push_str("/?");
     }
     out.push('$');

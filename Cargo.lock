@@ -472,6 +472,68 @@ dependencies = [
 ]
 
 [[package]]
+name = "cordis-server-acl"
+version = "0.1.0"
+dependencies = [
+ "cordis-core",
+ "cordis-http",
+ "cordis-server",
+ "postcard",
+ "serde",
+ "tokio",
+]
+
+[[package]]
+name = "cordis-server-echo"
+version = "0.1.0"
+dependencies = [
+ "cordis-core",
+ "cordis-http",
+ "cordis-server",
+ "postcard",
+ "serde",
+ "tokio",
+]
+
+[[package]]
+name = "cordis-server-proxy"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "cordis-core",
+ "cordis-http",
+ "cordis-server",
+ "futures-util",
+ "ntex",
+ "postcard",
+ "serde",
+ "serde_json",
+ "tokio",
+ "url",
+]
+
+[[package]]
+name = "cordis-server-static"
+version = "0.1.0"
+dependencies = [
+ "cordis-core",
+ "cordis-fs",
+ "cordis-fs-local",
+ "cordis-fs-memory",
+ "cordis-http",
+ "cordis-server",
+ "futures-util",
+ "httpdate",
+ "percent-encoding",
+ "postcard",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "cordis-timer"
 version = "0.1.0"
 dependencies = [
@@ -1917,7 +1979,7 @@ dependencies = [
  "nix 0.31.4",
  "ntex-error",
  "oneshot",
- "parking_lot",
+ "parking_lot 0.13.0",
  "scoped-tls",
  "signal-hook",
  "slab",
@@ -1943,7 +2005,7 @@ dependencies = [
  "ntex-service",
  "ntex-util",
  "oneshot",
- "parking_lot",
+ "parking_lot 0.13.0",
  "socket2",
  "uuid",
  "windows-sys 0.61.2",
@@ -2133,12 +2195,35 @@ checksum = "f38d5652c16fde515bb1ecef450ab0f6a219d619a7274976324d5e377f7dceba"
 
 [[package]]
 name = "parking_lot"
+version = "0.12.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "93857453250e3077bd71ff98b6a65ea6621a19bb0f559a85248955ac12c45a1a"
+dependencies = [
+ "lock_api 0.4.14",
+ "parking_lot_core 0.9.12",
+]
+
+[[package]]
+name = "parking_lot"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a9cf937ca4e1d0b7578784559063422fc39ae7c5a00f02471f2614d5486fd226"
 dependencies = [
  "lock_api 0.5.0",
- "parking_lot_core",
+ "parking_lot_core 0.10.0",
+]
+
+[[package]]
+name = "parking_lot_core"
+version = "0.9.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2621685985a2ebf1c516881c026032ac7deafcda1a2c9b7850dc81e3dfcb64c1"
+dependencies = [
+ "cfg-if",
+ "libc",
+ "redox_syscall 0.5.18",
+ "smallvec",
+ "windows-link 0.2.1",
 ]
 
 [[package]]
@@ -2148,7 +2233,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9cfff060068cc18aa7815010fcaf80c68c7fb9e85fc7f5c0f9bf142c21d19826"
 dependencies = [
  "libc",
- "redox_syscall",
+ "redox_syscall 0.9.5",
  "smallvec",
  "windows-link 0.2.1",
 ]
@@ -2301,6 +2386,15 @@ dependencies = [
  "time",
  "x509-parser",
  "yasna",
+]
+
+[[package]]
+name = "redox_syscall"
+version = "0.5.18"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ed2bf2547551a7053d6fdfafda3f938979645c44812fbfcda098faae3f1a362d"
+dependencies = [
+ "bitflags",
 ]
 
 [[package]]
@@ -2879,6 +2973,7 @@ dependencies = [
  "bytes",
  "libc",
  "mio",
+ "parking_lot 0.12.5",
  "pin-project-lite",
  "signal-hook-registry",
  "socket2",
