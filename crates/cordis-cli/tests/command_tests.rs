@@ -1,6 +1,6 @@
 use cordis_cli::{
-    ArgvInput, Cli, CliConfig, CliError, CommandAlias, CommandConfig, OptionConfig, ParamType,
-    StringInput, UnknownOption, Value,
+    edit_distance, find_closest_match, ArgvInput, Cli, CliConfig, CliError, CliSyntaxError,
+    CommandAlias, CommandConfig, OptionConfig, ParamType, StringInput, UnknownOption, Value,
 };
 
 #[test]
@@ -286,4 +286,207 @@ fn multi_level_subcommands_greedy_and_error_formatting() {
     assert!(stderr_text.contains("invalid number"));
     assert!(stderr_text.contains("Usage:"));
     assert!(stderr_text.contains("--help"));
+}
+
+#[test]
+fn suggest_edit_distance_and_closest_match() {
+    assert_eq!(edit_distance("", ""), 0);
+    assert_eq!(edit_distance("run", ""), 3);
+    assert_eq!(edit_distance("", "run"), 3);
+    assert_eq!(edit_distance("rnu", "run"), 1);
+    assert_eq!(edit_distance("bulid", "build"), 1);
+    assert_eq!(edit_distance("dry-rn", "dry-run"), 1);
+
+    let cmds = ["run", "build", "test", "deploy"];
+    assert_eq!(find_closest_match("rnu", cmds), Some("run".to_string()));
+    assert_eq!(find_closest_match("bulid", cmds), Some("build".to_string()));
+    assert_eq!(find_closest_match("RUN", cmds), Some("run".to_string()));
+    assert_eq!(find_closest_match("completely-unrelated", cmds), None);
+    assert_eq!(find_closest_match("", cmds), None);
+
+    // Single-character input only matches case-differing exact candidate
+    assert_eq!(find_closest_match("a", ["b", "c"]), None);
+    assert_eq!(find_closest_match("a", ["A", "b"]), Some("A".to_string()));
+}
+
+#[test]
+fn cli_syntax_error_token_and_postcard_roundtrip() {
+    let err_with_token = CliSyntaxError::new("unknown option: \"--dry-rn\"")
+        .with_command("deploy")
+        .with_token("--dry-rn");
+    let bytes = postcard::to_allocvec(&err_with_token).unwrap();
+    let decoded: CliSyntaxError = postcard::from_bytes(&bytes).unwrap();
+    assert_eq!(decoded, err_with_token);
+    assert_eq!(decoded.token.as_deref(), Some("--dry-rn"));
+
+    let err_no_token = CliSyntaxError::new("no command provided");
+    let bytes_none = postcard::to_allocvec(&err_no_token).unwrap();
+    let decoded_none: CliSyntaxError = postcard::from_bytes(&bytes_none).unwrap();
+    assert_eq!(decoded_none, err_no_token);
+    assert_eq!(decoded_none.token, None);
+
+    let json = serde_json::to_string(&err_with_token).unwrap();
+    let from_json: CliSyntaxError = serde_json::from_str(&json).unwrap();
+    assert_eq!(from_json, err_with_token);
+}
+
+#[test]
+fn optional_option_parameter_lookahead_and_defaults() {
+    let cli = Cli::default();
+    let cmd = cli
+        .command("opt-optional", "", CommandConfig::default())
+        .unwrap();
+    cmd.option("--inspect [address]", "", OptionConfig::default())
+        .unwrap();
+    cmd.option("-w, --watch", "", OptionConfig::default())
+        .unwrap();
+    cmd.option("--port <port:number>", "", OptionConfig::default())
+        .unwrap();
+
+    // End of input defaults optional option to Bool(true)
+    let r1 = cmd
+        .parse(&mut StringInput::new("--port 3000 --inspect"))
+        .unwrap();
+    assert_eq!(r1.options.get("inspect"), Some(&Value::Bool(true)));
+    assert_eq!(r1.options.get("port"), Some(&Value::Number(3000.0)));
+
+    // Followed by another flag: unshifts next flag and defaults to Bool(true)
+    let r2 = cmd
+        .parse(&mut StringInput::new("--port 3000 --inspect --watch"))
+        .unwrap();
+    assert_eq!(r2.options.get("inspect"), Some(&Value::Bool(true)));
+    assert_eq!(r2.options.get("watch"), Some(&Value::Bool(true)));
+    assert_eq!(r2.options.get("w"), Some(&Value::Bool(true)));
+
+    // Followed by a value token: consumes value
+    let r3 = cmd
+        .parse(&mut StringInput::new(
+            "--port 3000 --inspect 127.0.0.1:9229",
+        ))
+        .unwrap();
+    assert_eq!(
+        r3.options.get("inspect"),
+        Some(&Value::String("127.0.0.1:9229".into()))
+    );
+
+    // Inline = syntax: consumes value
+    let r4 = cmd
+        .parse(&mut StringInput::new("--port 3000 --inspect=0.0.0.0:9229"))
+        .unwrap();
+    assert_eq!(
+        r4.options.get("inspect"),
+        Some(&Value::String("0.0.0.0:9229".into()))
+    );
+
+    // Required option still rejects missing value
+    let err = cmd.parse(&mut StringInput::new("--port")).unwrap_err();
+    assert!(err.message.contains("requires a value"));
+}
+
+#[test]
+fn unknown_option_raw_flag_names_and_suggestions() {
+    let cli = Cli::default();
+    let cmd = cli.command("deploy", "", CommandConfig::default()).unwrap();
+    cmd.option("--dry-run", "Simulate deploy", OptionConfig::default())
+        .unwrap();
+    cmd.option("-w, --watch", "Watch mode", OptionConfig::default())
+        .unwrap();
+
+    let err_long = cmd.parse(&mut StringInput::new("--dry-rn")).unwrap_err();
+    assert_eq!(
+        err_long.message,
+        "unknown option: \"--dry-rn\". Did you mean \"--dry-run\"?"
+    );
+    assert_eq!(err_long.token.as_deref(), Some("--dry-rn"));
+
+    let err_short = cmd.parse(&mut StringInput::new("-z")).unwrap_err();
+    assert_eq!(err_short.message, "unknown option: \"-z\"");
+    assert_eq!(err_short.token.as_deref(), Some("-z"));
+
+    let err_unrelated = cmd
+        .parse(&mut StringInput::new("--completely-unrelated"))
+        .unwrap_err();
+    assert_eq!(
+        err_unrelated.message,
+        "unknown option: \"--completely-unrelated\""
+    );
+    assert_eq!(
+        err_unrelated.token.as_deref(),
+        Some("--completely-unrelated")
+    );
+}
+
+#[test]
+fn execute_suggests_top_level_and_sibling_subcommands() {
+    let cli = Cli::new(CliConfig {
+        name: None,
+        ansi: false,
+    });
+    cli.command("run", "Run app", CommandConfig::default())
+        .unwrap();
+    cli.command("pkg", "Package manager", CommandConfig::default())
+        .unwrap();
+    cli.command("pkg.build", "Build packages", CommandConfig::default())
+        .unwrap();
+    cli.command("pkg.test", "Test packages", CommandConfig::default())
+        .unwrap();
+
+    let top_err = cli.execute(&mut StringInput::new("rnu")).unwrap_err();
+    match top_err {
+        CliError::Syntax(s) => {
+            assert_eq!(
+                s.message,
+                "command \"rnu\" not found. Did you mean \"run\"?"
+            );
+            assert_eq!(s.token.as_deref(), Some("rnu"));
+        }
+        other => panic!("expected syntax error, got {other:?}"),
+    }
+
+    let sub_err = cli.execute(&mut StringInput::new("pkg bulid")).unwrap_err();
+    match sub_err {
+        CliError::Syntax(s) => {
+            assert_eq!(
+                s.message,
+                "unknown command \"bulid\". Did you mean \"build\"?"
+            );
+            assert_eq!(s.token.as_deref(), Some("bulid"));
+            assert_eq!(s.command, "pkg");
+        }
+        other => panic!("expected syntax error, got {other:?}"),
+    }
+}
+
+#[test]
+fn resolve_ansi_respects_tty_and_no_color() {
+    assert!(Cli::resolve_ansi(true, true, true, false));
+    assert!(!Cli::resolve_ansi(false, true, true, false));
+    assert!(!Cli::resolve_ansi(true, false, true, false));
+    assert!(!Cli::resolve_ansi(true, true, false, false));
+    assert!(!Cli::resolve_ansi(true, true, true, true));
+
+    // execute_with_writers honors CliConfig.ansi directly
+    let cli_plain = Cli::new(CliConfig {
+        name: None,
+        ansi: false,
+    });
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    assert_eq!(
+        cli_plain.execute_with_writers(&mut StringInput::new("help"), &mut out, &mut err),
+        0
+    );
+    assert!(!String::from_utf8(out).unwrap().contains('\u{001b}'));
+
+    let cli_ansi = Cli::new(CliConfig {
+        name: None,
+        ansi: true,
+    });
+    let mut out2 = Vec::new();
+    let mut err2 = Vec::new();
+    assert_eq!(
+        cli_ansi.execute_with_writers(&mut StringInput::new("help"), &mut out2, &mut err2),
+        0
+    );
+    assert!(String::from_utf8(out2).unwrap().contains('\u{001b}'));
 }

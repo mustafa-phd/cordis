@@ -12,9 +12,10 @@
 pub mod command;
 pub mod help;
 pub mod parser;
+pub mod suggest;
 pub mod types;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
@@ -24,10 +25,11 @@ pub use command::{
     DefinitionError, OptionConfig, OptionDef, Param, ParamKind, UnknownNegative, UnknownOption,
 };
 pub use help::{
-    format_error, format_help_not_found, intercept_help, resolve_command_name, show_command_help,
-    show_command_list, strip_ansi,
+    create_unknown_help_error, format_error, format_help_not_found, intercept_help,
+    resolve_command_name, show_command_help, show_command_list, strip_ansi,
 };
 pub use parser::{ArgvInput, Input, StringInput, Token};
+pub use suggest::{edit_distance, find_closest_match};
 pub use types::{builtin_types, parse_js_number, CliSyntaxError, ParamType, TypeParser, Value};
 
 /// Configuration for [`Cli`].
@@ -125,6 +127,17 @@ impl CommandHandle {
         self
     }
 
+    pub(crate) fn cli_action<F>(&self, handler: F) -> &Self
+    where
+        F: Fn(&Argv) -> Result<Option<String>, CliError> + Send + Sync + 'static,
+    {
+        let mut guard = self.cli.inner.lock().unwrap();
+        if let Some((_, cmd)) = guard.commands.iter_mut().find(|(id, _)| *id == self.id) {
+            cmd.set_cli_action(Arc::new(handler));
+        }
+        self
+    }
+
     /// Returns a cloned read-only snapshot of this [`Command`].
     pub fn snapshot(&self) -> Option<Command> {
         let guard = self.cli.inner.lock().unwrap();
@@ -193,7 +206,7 @@ impl Cli {
         handle
             .option("-H, --show-hidden", "", OptionConfig::default())
             .expect("help -H option should register");
-        handle.action(move |argv| {
+        handle.cli_action(move |argv| {
             let show_hidden = argv
                 .options
                 .get("showHidden")
@@ -203,7 +216,6 @@ impl Cli {
             if parts.is_empty() {
                 return Ok(Some(show_command_list(&cli_for_action, show_hidden)));
             }
-            let target = parts.join(" ");
             match resolve_command_name(&cli_for_action, parts[0], &parts[1..], true) {
                 Some((cmd, name)) => Ok(Some(show_command_help(
                     &cli_for_action,
@@ -211,7 +223,10 @@ impl Cli {
                     &name,
                     show_hidden,
                 ))),
-                None => Ok(Some(format_help_not_found(&cli_for_action, &target))),
+                None => Err(CliError::Syntax(create_unknown_help_error(
+                    &cli_for_action,
+                    &parts,
+                ))),
             }
         });
     }
@@ -292,6 +307,37 @@ impl Cli {
         self.list_commands(parent_name, show_hidden, false)
     }
 
+    /// Returns visible direct child command/alias names under `parent_name`, sorted alphabetically.
+    pub fn subcommand_names(&self, parent_name: &str) -> Vec<String> {
+        let guard = self.inner.lock().unwrap();
+        let prefix = if parent_name.is_empty() {
+            String::new()
+        } else {
+            format!("{parent_name}.")
+        };
+        let mut names = BTreeSet::new();
+        for (_, cmd) in &guard.commands {
+            if cmd.config().hidden {
+                continue;
+            }
+            for alias in cmd.aliases() {
+                if alias.is_empty() || alias.starts_with('.') {
+                    continue;
+                }
+                if parent_name.is_empty() {
+                    if !alias.contains('.') {
+                        names.insert(alias.clone());
+                    }
+                } else if let Some(rest) = alias.strip_prefix(&prefix) {
+                    if !rest.is_empty() && !rest.contains('.') {
+                        names.insert(rest.to_string());
+                    }
+                }
+            }
+        }
+        names.into_iter().collect()
+    }
+
     // ---- Registration & mutation ----
 
     /// Registers a named parameter type for command arguments and options.
@@ -352,7 +398,7 @@ impl Cli {
 
     /// Resolves and executes a command from `input`, returning its output string if any.
     pub fn execute(&self, input: &mut dyn Input) -> Result<Option<String>, CliError> {
-        if let Some(help_text) = intercept_help(self, input) {
+        if let Some(help_text) = intercept_help(self, input).map_err(CliError::Syntax)? {
             return Ok(Some(help_text));
         }
 
@@ -381,30 +427,88 @@ impl Cli {
             if input.is_empty() {
                 return Err(CliError::Syntax(CliSyntaxError::new("no command provided")));
             }
-            let first = input.next_token().map(|t| t.content).unwrap_or_default();
-            return Err(CliError::Syntax(CliSyntaxError::new(format!(
-                "command \"{first}\" not found"
-            ))));
+            let unknown = input.next_token().map(|t| t.content).unwrap_or_default();
+            let candidates = self.subcommand_names("");
+            let suggestion = find_closest_match(&unknown, &candidates);
+            let hint = suggestion
+                .map(|s| format!(". Did you mean \"{s}\"?"))
+                .unwrap_or_default();
+            return Err(CliError::Syntax(
+                CliSyntaxError::new(format!("command \"{unknown}\" not found{hint}"))
+                    .with_token(unknown),
+            ));
         };
 
         let argv = match cmd.parse(input, Vec::new(), BTreeMap::new()) {
             Ok(a) => a,
             Err(mut err) => {
-                if err.message == "too many arguments" && !self.subcommands(&name, true).is_empty()
-                {
-                    err.message = "unknown command".to_string();
+                if err.message == "too many arguments" {
+                    let candidates = self.subcommand_names(&name);
+                    if !candidates.is_empty() {
+                        let suggestion = err
+                            .token
+                            .as_deref()
+                            .and_then(|tok| find_closest_match(tok, &candidates));
+                        let hint = suggestion
+                            .map(|s| format!(". Did you mean \"{s}\"?"))
+                            .unwrap_or_default();
+                        err.message = match &err.token {
+                            Some(tok) => format!("unknown command \"{tok}\"{hint}"),
+                            None => "unknown command".to_string(),
+                        };
+                    }
                 }
                 return Err(CliError::Syntax(err.with_command(name)));
             }
         };
 
-        cmd.run_action(&argv).map_err(CliError::Runtime)
+        cmd.run_action(&argv).map_err(|err| match err {
+            CliError::Syntax(s) => CliError::Syntax(s.with_command(name)),
+            other => other,
+        })
+    }
+
+    /// Resolves effective ANSI color output given configured `ansi`, stream TTY states, and `NO_COLOR`.
+    pub fn resolve_ansi(
+        configured_ansi: bool,
+        stdout_is_tty: bool,
+        stderr_is_tty: bool,
+        no_color: bool,
+    ) -> bool {
+        configured_ansi && stdout_is_tty && stderr_is_tty && !no_color
     }
 
     /// Native-only adapter that executes `std::env::args().skip(1)`, writing output
     /// to stdout or formatted errors to stderr and returning an exit code (`0` or `1`).
+    ///
+    /// Disables ANSI escape sequences when stdout or stderr is not a TTY or `NO_COLOR` is set.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn execute_argv(&self) -> i32 {
+        use std::io::IsTerminal;
+
+        let stdout_is_tty = std::io::stdout().is_terminal();
+        let stderr_is_tty = std::io::stderr().is_terminal();
+        let no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
+        let prev_ansi = {
+            let mut guard = self.inner.lock().unwrap();
+            let prev = guard.config.ansi;
+            guard.config.ansi = Self::resolve_ansi(prev, stdout_is_tty, stderr_is_tty, no_color);
+            prev
+        };
+        struct RestoreAnsi<'a> {
+            cli: &'a Cli,
+            prev: bool,
+        }
+        impl Drop for RestoreAnsi<'_> {
+            fn drop(&mut self) {
+                self.cli.inner.lock().unwrap().config.ansi = self.prev;
+            }
+        }
+        let _restore = RestoreAnsi {
+            cli: self,
+            prev: prev_ansi,
+        };
+
         let mut input = ArgvInput::from_env();
         self.execute_with_writers(&mut input, &mut std::io::stdout(), &mut std::io::stderr())
     }

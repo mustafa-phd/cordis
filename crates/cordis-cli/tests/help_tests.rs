@@ -1,5 +1,6 @@
 use cordis_cli::{
-    format_error, strip_ansi, ArgvInput, Cli, CliConfig, CommandConfig, OptionConfig, StringInput,
+    format_error, strip_ansi, ArgvInput, Cli, CliConfig, CliError, CommandConfig, OptionConfig,
+    ParamType, StringInput,
 };
 
 #[test]
@@ -31,10 +32,14 @@ fn help_command_and_flags() {
 
     let missing = cli
         .execute(&mut StringInput::new("help nonexistent"))
-        .unwrap()
-        .unwrap();
-    assert!(missing.contains("Error:"));
-    assert!(missing.contains("not found"));
+        .unwrap_err();
+    match missing {
+        CliError::Syntax(s) => {
+            assert!(s.message.contains("command \"nonexistent\" not found"));
+            assert_eq!(s.token.as_deref(), Some("nonexistent"));
+        }
+        other => panic!("expected syntax error, got {other:?}"),
+    }
 
     // -h / --help interception skips action even when required args are missing
     let strict = cli
@@ -99,9 +104,14 @@ fn nested_subcommand_help_and_hidden_items() {
 
     let not_found = cli
         .execute(&mut StringInput::new("help pkg missing"))
-        .unwrap()
-        .unwrap();
-    assert!(not_found.contains("command \"pkg missing\" not found"));
+        .unwrap_err();
+    match not_found {
+        CliError::Syntax(s) => {
+            assert!(s.message.contains("command \"pkg missing\" not found"));
+            assert_eq!(s.token.as_deref(), Some("pkg missing"));
+        }
+        other => panic!("expected syntax error, got {other:?}"),
+    }
 
     let list_default = cli.execute(&mut StringInput::new("help")).unwrap().unwrap();
     assert!(!list_default.contains("secret-cmd"));
@@ -204,4 +214,165 @@ fn two_column_padding_and_root_command_regressions() {
         .unwrap();
     assert_eq!(strip_ansi(err_usage), "Usage: [OPTIONS] [COMMAND]");
     assert_eq!(err_usage, help_usage);
+}
+
+#[test]
+fn show_command_help_renders_types_defaults_options_and_help_flag() {
+    let cli = Cli::new(CliConfig {
+        name: None,
+        ansi: false,
+    });
+    let serve = cli
+        .command(
+            "serve <host> <port:posint> [tag:string]",
+            "Start server",
+            CommandConfig::default(),
+        )
+        .unwrap();
+    serve
+        .option(
+            "-p, --port <port>",
+            "Port number",
+            OptionConfig::default()
+                .with_type_name("number")
+                .with_default(3000_i64),
+        )
+        .unwrap();
+    serve
+        .option(
+            "--log-level <level>",
+            "Log verbosity",
+            OptionConfig::default()
+                .with_type(ParamType::from_enum(vec![
+                    "error".into(),
+                    "warn".into(),
+                    "info".into(),
+                    "debug".into(),
+                ]))
+                .with_default("info"),
+        )
+        .unwrap();
+    serve
+        .option(
+            "-w, --watch",
+            "Watch files",
+            OptionConfig::default().with_default(false),
+        )
+        .unwrap();
+
+    let output = cli
+        .execute(&mut StringInput::new("serve --help"))
+        .unwrap()
+        .unwrap();
+    assert!(output.contains("Usage: serve [OPTIONS] <host> <port:posint> [tag:string]"));
+    assert!(output.contains("<host>"));
+    assert!(output.contains("<port:posint>"));
+    assert!(output.contains("[tag:string]"));
+    assert!(output.contains("-p, --port <port:number>"));
+    assert!(output.contains("Port number (default: 3000)"));
+    assert!(output.contains("--log-level <level:error|warn|info|debug>"));
+    assert!(output.contains("Log verbosity (default: \"info\")"));
+    assert!(output.contains("Watch files (default: false)"));
+    assert!(output.contains("-h, --help"));
+    assert!(output.contains("Show help"));
+
+    // Command with no custom options still shows [OPTIONS] and -h, --help
+    cli.command("bare", "Bare command", CommandConfig::default())
+        .unwrap();
+    let bare_help = cli
+        .execute(&mut StringInput::new("bare --help"))
+        .unwrap()
+        .unwrap();
+    assert!(bare_help.contains("Usage: bare [OPTIONS]"));
+    assert!(bare_help.contains("-h, --help"));
+    assert!(bare_help.contains("Show help"));
+
+    // Command defining its own -h / --help does not duplicate the built-in entry
+    let custom = cli
+        .command("custom-help", "Custom", CommandConfig::default())
+        .unwrap();
+    custom
+        .option("-h, --help", "Custom help", OptionConfig::default())
+        .unwrap();
+    let custom_out = cli
+        .execute(&mut StringInput::new("help custom-help"))
+        .unwrap()
+        .unwrap();
+    assert!(custom_out.contains("Custom help"));
+    assert!(!custom_out.contains("Show help"));
+}
+
+#[test]
+fn unknown_help_targets_return_syntax_error_with_suggestions_and_exit_1() {
+    let cli = Cli::new(CliConfig {
+        name: None,
+        ansi: false,
+    });
+    cli.command("run", "Run app", CommandConfig::default())
+        .unwrap();
+    cli.command("pkg", "Package manager", CommandConfig::default())
+        .unwrap();
+    cli.command("pkg.build", "Build packages", CommandConfig::default())
+        .unwrap();
+
+    // <unknown> --help suggests closest top-level command
+    let err1 = cli
+        .execute(&mut StringInput::new("rnu --help"))
+        .unwrap_err();
+    match err1 {
+        CliError::Syntax(s) => {
+            assert_eq!(
+                s.message,
+                "command \"rnu\" not found. Did you mean \"run\"?"
+            );
+            assert_eq!(s.token.as_deref(), Some("rnu"));
+        }
+        other => panic!("expected syntax error, got {other:?}"),
+    }
+
+    // <cmd> <badsub> --help suggests closest sibling subcommand
+    let err2 = cli
+        .execute(&mut StringInput::new("pkg bulid --help"))
+        .unwrap_err();
+    match err2 {
+        CliError::Syntax(s) => {
+            assert_eq!(
+                s.message,
+                "command \"pkg bulid\" not found. Did you mean \"pkg build\"?"
+            );
+            assert_eq!(s.token.as_deref(), Some("pkg bulid"));
+        }
+        other => panic!("expected syntax error, got {other:?}"),
+    }
+
+    // help <cmd> <badsub> suggests closest sibling subcommand
+    let err3 = cli
+        .execute(&mut StringInput::new("help pkg bulid"))
+        .unwrap_err();
+    match err3 {
+        CliError::Syntax(s) => {
+            assert_eq!(
+                s.message,
+                "command \"pkg bulid\" not found. Did you mean \"pkg build\"?"
+            );
+            assert_eq!(s.token.as_deref(), Some("pkg bulid"));
+        }
+        other => panic!("expected syntax error, got {other:?}"),
+    }
+
+    // execute_with_writers writes to stderr (not stdout) and returns exit code 1
+    for args in [
+        vec!["help", "nonexistent"],
+        vec!["nonexistent", "--help"],
+        vec!["pkg", "bulid", "--help"],
+    ] {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = cli.execute_with_writers(&mut ArgvInput::new(args), &mut out, &mut err);
+        assert_eq!(code, 1);
+        assert!(out.is_empty(), "expected empty stdout");
+        let stderr_text = String::from_utf8(err).unwrap();
+        assert!(stderr_text.contains("Error:"));
+        assert!(stderr_text.contains("not found"));
+    }
 }
