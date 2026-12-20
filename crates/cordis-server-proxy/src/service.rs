@@ -8,9 +8,10 @@ use cordis_http::{
     merge_headers, Http, HttpConfig, HttpErrorCode, RedirectMode, RequestBody, RequestConfig,
 };
 use cordis_server::{
-    HttpMiddleware, HttpResponseData, HttpRoute, RouteOptions, Server, WsHandler, WsMessage,
-    WsRoute,
+    BoxByteStream, HttpMiddleware, HttpResponseData, HttpRoute, RouteOptions, Server, ServerError,
+    WsHandler, WsMessage, WsRoute,
 };
+use futures_util::StreamExt;
 use ntex::http::header::{HeaderName, HeaderValue};
 use ntex::util::Bytes as NtexBytes;
 use ntex::ws::{CloseCode, CloseReason, Frame, Message, WsClient, WsClientConfig};
@@ -73,7 +74,7 @@ pub fn register(ctx: &Context, config: ProxyConfig) -> Result<ProxyHandle, Proxy
     let http_policy = Arc::clone(&policy_cell);
     let http_prefix = prefix.clone();
     let http_client = http.clone();
-    let http_handler: HttpMiddleware = Arc::new(move |req, _res, _next| {
+    let http_handler: HttpMiddleware = Arc::new(move |req, res, _next| {
         let policy_cell = Arc::clone(&http_policy);
         let prefix = http_prefix.clone();
         let http = http_client.clone();
@@ -129,27 +130,31 @@ pub fn register(ctx: &Context, config: ProxyConfig) -> Result<ProxyHandle, Proxy
 
             let status = upstream_resp.status;
             let status_text = upstream_resp.status_text.clone();
-            let headers = filter_response_headers(&upstream_resp.headers, policy.isolate_origin);
-            let resp_body = match upstream_resp.bytes().await {
-                Ok(b) => b.to_vec(),
-                Err(err) => {
-                    if err.code() == Some(HttpErrorCode::Timeout) {
-                        return Ok(Some(
-                            HttpResponseData::empty(504).with_status_text("Gateway Timeout"),
-                        ));
-                    }
-                    return Ok(Some(
-                        HttpResponseData::empty(502).with_status_text("Bad Gateway"),
-                    ));
+            let mut headers =
+                filter_response_headers(&upstream_resp.headers, policy.isolate_origin);
+            if upstream_resp.headers.get("content-encoding").is_none()
+                && upstream_resp.headers.get("transfer-encoding").is_none()
+            {
+                if let Some(cl) = upstream_resp.headers.get("content-length") {
+                    headers.set("content-length", cl);
                 }
-            };
+            }
 
-            Ok(Some(HttpResponseData {
-                status,
-                status_text,
-                headers,
-                body: resp_body,
-            }))
+            res.set_status(status);
+            res.set_status_text(status_text);
+            res.with_headers_mut(|h| {
+                for (k, v) in headers.iter() {
+                    h.append(k, v);
+                }
+            });
+
+            let upstream_stream = upstream_resp.stream();
+            let mapped: BoxByteStream = Box::pin(upstream_stream.map(|item| {
+                item.map_err(|err| ServerError::internal(format!("upstream stream error: {err}")))
+            }));
+            res.set_body_stream(mapped);
+
+            Ok(None)
         })
     });
 

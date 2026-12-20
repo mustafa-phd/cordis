@@ -4,10 +4,12 @@
 //! `ntex` service into copy-on-write `Arc<RouteIndex<...>>` snapshots scoped to `cordis-core` fibers.
 
 use std::collections::BTreeSet;
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
+use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use futures_util::stream::StreamExt;
 use ntex::http::header::{HeaderName, HeaderValue};
@@ -19,7 +21,12 @@ use tokio::sync::{mpsc, oneshot, Notify};
 
 use cordis_core::{Context, CoreError, Disposable, EffectOutput, EventOptions, Service};
 
-use crate::body::{BoxByteStream, Headers, HttpResponseData, Request, Response};
+use crate::body::{
+    BoxByteStream, FinalizedBody, Headers, HttpResponseData, Request, Response, ResponseBody,
+};
+use crate::compression::{
+    apply_compression_headers, compress_bytes, compress_stream, select_compression,
+};
 use crate::error::ServerError;
 use crate::events::{
     ServerErrorEvent, ServerErrorPayload, ServerRequestEvent, ServerRequestPayload,
@@ -205,7 +212,8 @@ struct NtexRuntime {
 
 struct ServerState {
     ctx: Context,
-    config: Mutex<ServerConfig>,
+    config: ServerConfig,
+    worker_count: usize,
     host: Mutex<String>,
     port: AtomicU16,
     closing: AtomicBool,
@@ -216,6 +224,18 @@ struct ServerState {
     runtime: Mutex<Option<NtexRuntime>>,
     active_requests: AtomicUsize,
     drain_notify: Notify,
+}
+
+/// Resolves the `ntex` worker count from [`ServerConfig::workers`]:
+/// `None` -> `std::thread::available_parallelism()` (fallback `1`), `Some(0)` -> `1`, `Some(n)` -> `n`.
+pub fn resolve_worker_count(workers: Option<usize>) -> usize {
+    match workers {
+        None => std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(1),
+        Some(0) => 1,
+        Some(n) => n,
+    }
 }
 
 impl ServerState {
@@ -350,11 +370,14 @@ impl Server {
 
         let (listener, bound_port) = bind_port_range(&config.host, config.port, config.max_port)
             .map_err(bind_to_server_err)?;
+        let worker_count = resolve_worker_count(config.workers);
+        let initial_host = config.host.clone();
 
         let state = Arc::new(ServerState {
             ctx: ctx.use_site(),
-            config: Mutex::new(config.clone()),
-            host: Mutex::new(config.host.clone()),
+            config,
+            worker_count,
+            host: Mutex::new(initial_host),
             port: AtomicU16::new(bound_port),
             closing: AtomicBool::new(false),
             http_routes: Mutex::new(Vec::new()),
@@ -504,7 +527,7 @@ impl Server {
                             },
                         ))
                     })
-                    .workers(1)
+                    .workers(worker_count)
                     .disable_signals()
                     .listen(listener, shared_cfg)
                     {
@@ -574,6 +597,11 @@ impl Server {
         self.state.port.store(port, Ordering::SeqCst);
     }
 
+    /// Returns the resolved number of `ntex` worker threads running for this server.
+    pub fn workers(&self) -> usize {
+        self.state.worker_count
+    }
+
     /// Returns whether the server is currently shutting down.
     pub fn closing(&self) -> bool {
         self.state.closing.load(Ordering::SeqCst)
@@ -583,11 +611,9 @@ impl Server {
     pub fn public_url_for(&self, ctx: &Context) -> String {
         let intercept = self.resolve_intercept(ctx);
         let path_prefix = intercept.path.as_deref().unwrap_or("");
-        let config = self.state.config.lock().unwrap();
-        if let Some(ref public_url) = config.public_url {
+        if let Some(ref public_url) = self.state.config.public_url {
             return format!("{public_url}{path_prefix}");
         }
-        drop(config);
 
         let raw_host = self.host();
         let host = if raw_host == "0.0.0.0" || raw_host == "::" {
@@ -890,10 +916,8 @@ impl Server {
             return;
         };
 
-        let (force_mode, close_timeout_ms) = {
-            let cfg = self.state.config.lock().unwrap();
-            (cfg.force_close_connections, cfg.close_timeout_ms)
-        };
+        let force_mode = self.state.config.force_close_connections;
+        let close_timeout_ms = self.state.config.close_timeout_ms;
 
         match force_mode {
             ForceCloseConnections::Force => {
@@ -997,6 +1021,9 @@ fn run_http_routes(
                 continue;
             }
             let matched = req.with_match(candidate.params.clone(), route.options().body_limit);
+            if let Some(ref comp) = route.options().compression {
+                res.apply_compression_override(comp);
+            }
             let next_state = Arc::clone(&state);
             let next_candidates = Arc::clone(&candidates);
             let next_checked = Arc::clone(&checked);
@@ -1052,12 +1079,11 @@ fn ntex_headers_to_headers(req: &HttpRequest) -> Headers {
     headers
 }
 
-fn payload_to_stream(mut payload: Payload) -> BoxByteStream {
-    let (tx, mut rx) = mpsc::channel::<Result<Vec<u8>, ServerError>>(4);
+fn spawn_payload_pump(mut payload: Payload, tx: mpsc::Sender<Result<Bytes, ServerError>>) {
     ntex::rt::spawn(async move {
         while let Some(chunk_res) = payload.next().await {
             let item = match chunk_res {
-                Ok(bytes) => Ok(bytes.to_vec()),
+                Ok(bytes) => Ok(Bytes::from_owner(bytes)),
                 Err(err) => Err(ServerError::internal(format!("payload read error: {err}"))),
             };
             if tx.send(item).await.is_err() {
@@ -1066,8 +1092,57 @@ fn payload_to_stream(mut payload: Payload) -> BoxByteStream {
             }
         }
     });
+}
 
-    Box::pin(futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx)))
+async fn drive_with_lazy_payload<F, T>(
+    payload: Payload,
+    demand_rx: oneshot::Receiver<mpsc::Sender<Result<Bytes, ServerError>>>,
+    fut: F,
+) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    let mut fut = std::pin::pin!(fut);
+    let mut demand_rx = Some(demand_rx);
+    let mut payload = Some(payload);
+
+    std::future::poll_fn(|cx| {
+        if let Some(rx) = demand_rx.as_mut() {
+            if let std::task::Poll::Ready(res) = std::pin::Pin::new(rx).poll(cx) {
+                demand_rx = None;
+                if let (Ok(tx), Some(p)) = (res, payload.take()) {
+                    spawn_payload_pump(p, tx);
+                }
+            }
+        }
+        let poll = fut.as_mut().poll(cx);
+        if poll.is_ready() {
+            return poll;
+        }
+        if let Some(rx) = demand_rx.as_mut() {
+            if let std::task::Poll::Ready(res) = std::pin::Pin::new(rx).poll(cx) {
+                demand_rx = None;
+                if let (Ok(tx), Some(p)) = (res, payload.take()) {
+                    spawn_payload_pump(p, tx);
+                }
+            }
+        }
+        std::task::Poll::Pending
+    })
+    .await
+}
+
+fn is_bodyless_request(payload: &Payload, headers: &Headers) -> bool {
+    if matches!(payload.0, ntex::http::Payload::None) {
+        return true;
+    }
+    if headers.has("transfer-encoding") {
+        return false;
+    }
+    match headers.get("content-length") {
+        None => true,
+        Some(v) => v.trim() == "0",
+    }
 }
 
 struct ActiveRequestGuard {
@@ -1089,35 +1164,7 @@ impl Drop for ActiveRequestGuard {
     }
 }
 
-async fn handle_ntex_request(
-    state: Arc<ServerState>,
-    ntex_req: HttpRequest,
-    payload: Payload,
-) -> HttpResponse {
-    let _guard = ActiveRequestGuard::new(Arc::clone(&state));
-
-    if ntex_req.head().upgrade() {
-        handle_upgrade(state, ntex_req).await;
-        return HttpResponse::Ok().build();
-    }
-
-    let url = ntex_req.uri().path_and_query().as_str().to_owned();
-    let method = ntex_req.method().as_str().to_owned();
-    let is_head = method == "HEAD";
-    let headers = ntex_headers_to_headers(&ntex_req);
-    let body_limit = state.config.lock().unwrap().body_limit;
-    let stream = payload_to_stream(payload);
-    let req = Request::from_stream(method, url, headers, stream, body_limit);
-    let res = Response::new();
-
-    let return_503 = state.config.lock().unwrap().return_503_on_closing;
-    if state.closing.load(Ordering::SeqCst) && return_503 {
-        res.set_status(503);
-        res.set_status_text("Service Unavailable");
-        res.set_header("connection", "close");
-        return build_ntex_response(&res, true, is_head).await;
-    }
-
+async fn dispatch_http_request(state: &Arc<ServerState>, req: &Request, res: &Response) {
     let request_result: Result<(), ServerError> = if is_encoded(req.path()) {
         let payload = Arc::new(ServerRequestPayload {
             req: req.clone(),
@@ -1138,7 +1185,7 @@ async fn handle_ntex_request(
     };
 
     if let Err(err) = request_result {
-        let err_state = Arc::clone(&state);
+        let err_state = Arc::clone(state);
         let err_clone = err.clone();
         let res_clone = res.clone();
         let err_payload = Arc::new(ServerErrorPayload {
@@ -1159,32 +1206,232 @@ async fn handle_ntex_request(
 
         match cascade_res {
             Ok(Ok(())) => {}
-            Ok(Err(handler_err)) => state.handle_error(&handler_err, &res),
-            Err(core_err) => state.handle_error(&ServerError::from(core_err), &res),
+            Ok(Err(handler_err)) => state.handle_error(&handler_err, res),
+            Err(core_err) => state.handle_error(&ServerError::from(core_err), res),
         }
     }
-
-    build_ntex_response(&res, false, is_head).await
 }
 
-async fn build_ntex_response(res: &Response, force_close: bool, is_head: bool) -> HttpResponse {
-    let (status, _status_text, headers, body) = match res.into_parts().await {
-        Ok(parts) => parts,
-        Err(_) => (
-            500,
-            String::new(),
-            Headers::new(),
-            b"Internal Server Error".to_vec(),
-        ),
+async fn handle_ntex_request(
+    state: Arc<ServerState>,
+    ntex_req: HttpRequest,
+    payload: Payload,
+) -> HttpResponse {
+    let _guard = ActiveRequestGuard::new(Arc::clone(&state));
+
+    if ntex_req.head().upgrade() {
+        handle_upgrade(state, ntex_req).await;
+        return HttpResponse::Ok().build();
+    }
+
+    let url = ntex_req.uri().path_and_query().as_str().to_owned();
+    let method = ntex_req.method().as_str().to_owned();
+    let is_head = method == "HEAD";
+    let headers = ntex_headers_to_headers(&ntex_req);
+    let accept_encoding = headers.get("accept-encoding");
+    let body_limit = state.config.body_limit;
+    let res = Response::new();
+
+    if state.closing.load(Ordering::SeqCst) && state.config.return_503_on_closing {
+        res.set_status(503);
+        res.set_status_text("Service Unavailable");
+        res.set_header("connection", "close");
+        return build_ntex_response(&state, &res, true, is_head, accept_encoding.as_deref()).await;
+    }
+
+    if is_bodyless_request(&payload, &headers) {
+        let req = Request::new(method, url, headers, None, body_limit);
+        dispatch_http_request(&state, &req, &res).await;
+    } else {
+        let (demand_tx, demand_rx) = oneshot::channel::<mpsc::Sender<Result<Bytes, ServerError>>>();
+        let req = Request::from_lazy_stream(
+            method,
+            url,
+            headers,
+            move || {
+                let (tx, mut rx) = mpsc::channel::<Result<Bytes, ServerError>>(4);
+                let _ = demand_tx.send(tx);
+                Box::pin(futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx)))
+            },
+            body_limit,
+        );
+        drive_with_lazy_payload(
+            payload,
+            demand_rx,
+            dispatch_http_request(&state, &req, &res),
+        )
+        .await;
+    }
+
+    build_ntex_response(&state, &res, false, is_head, accept_encoding.as_deref()).await
+}
+
+fn box_stream_to_ntex(
+    stream: BoxByteStream,
+) -> impl futures_util::Stream<Item = Result<ntex::util::Bytes, std::io::Error>> {
+    stream.map(|item| match item {
+        Ok(chunk) => Ok(ntex::util::Bytes::from(Vec::from(chunk))),
+        Err(err) => Err(std::io::Error::other(err.to_string())),
+    })
+}
+
+async fn build_ntex_response(
+    state: &ServerState,
+    res: &Response,
+    force_close: bool,
+    is_head: bool,
+    accept_encoding: Option<&str>,
+) -> HttpResponse {
+    let (status, _status_text, mut headers, raw_body, compression_override) = res.take_raw_parts();
+    let status_code = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+
+    // RFC-compliant HEAD handling: inspect before reading/draining any body stream.
+    if is_head {
+        let explicit_len = headers
+            .get("content-length")
+            .and_then(|v| v.trim().parse::<u64>().ok());
+        let head_len = explicit_len.or(match &raw_body {
+            ResponseBody::Bytes(b)
+                if !b.is_empty() && status >= 200 && !matches!(status, 204 | 304) =>
+            {
+                Some(b.len() as u64)
+            }
+            _ => None,
+        });
+        // Drop any unread body or stream immediately without polling.
+        drop(raw_body);
+
+        let mut builder = HttpResponse::builder(status_code);
+        let mut wants_close = force_close;
+        apply_headers_to_builder(&headers, &mut builder, &mut wants_close);
+
+        let mut resp = if let Some(len) = head_len {
+            builder.body(ntex::http::body::Body::from_message(
+                ntex::http::body::SizedStream::new(
+                    len,
+                    futures_util::stream::empty::<
+                        Result<ntex::util::Bytes, std::rc::Rc<dyn std::error::Error>>,
+                    >(),
+                ),
+            ))
+        } else {
+            builder.body(ntex::http::body::Body::None)
+        };
+        if wants_close {
+            resp.head_mut().set_connection_type(ConnectionType::Close);
+        }
+        return resp;
+    }
+
+    let body = match raw_body {
+        ResponseBody::Empty => FinalizedBody::Empty,
+        ResponseBody::Bytes(b) if b.is_empty() => FinalizedBody::Empty,
+        ResponseBody::Bytes(b) => FinalizedBody::Bytes(b),
+        ResponseBody::Stream(tee) => tee.into_body().await,
     };
 
-    let status_code = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let known_len = match &body {
+        FinalizedBody::Empty => Some(0),
+        FinalizedBody::Bytes(b) => Some(b.len() as u64),
+        FinalizedBody::Stream(_) => headers
+            .get("content-length")
+            .and_then(|v| v.trim().parse::<u64>().ok()),
+    };
+
+    let comp_cfg = state
+        .config
+        .compression
+        .resolve(compression_override.as_ref());
+    let chosen_encoding = if matches!(body, FinalizedBody::Empty) {
+        None
+    } else {
+        select_compression(
+            &comp_cfg,
+            false,
+            status,
+            accept_encoding,
+            &headers,
+            known_len,
+        )
+    };
+
+    let (final_body, is_compressed) = match (body, chosen_encoding) {
+        (FinalizedBody::Bytes(raw), Some(encoding)) => match compress_bytes(encoding, &raw) {
+            Ok(compressed) => {
+                apply_compression_headers(&mut headers, encoding);
+                (FinalizedBody::Bytes(compressed), true)
+            }
+            Err(_) => (FinalizedBody::Bytes(raw), false),
+        },
+        (FinalizedBody::Stream(stream), Some(encoding)) => {
+            apply_compression_headers(&mut headers, encoding);
+            (
+                FinalizedBody::Stream(compress_stream(encoding, stream)),
+                true,
+            )
+        }
+        (other, _) => (other, false),
+    };
+
     let mut builder = HttpResponse::builder(status_code);
     let mut wants_close = force_close;
+    apply_headers_to_builder(&headers, &mut builder, &mut wants_close);
 
+    let mut resp = match final_body {
+        FinalizedBody::Empty => builder.build(),
+        FinalizedBody::Bytes(bytes) => builder.body(ntex::util::Bytes::from(bytes)),
+        FinalizedBody::Stream(mut stream) => {
+            if !is_compressed {
+                if let Some(len) = headers
+                    .get("content-length")
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                {
+                    if len == 0 {
+                        // Poll once so lazy 0-byte streams (e.g. cordis-fs) open and close cleanly.
+                        if let Some(Err(_)) = stream.next().await {
+                            let mut resp =
+                                HttpResponse::InternalServerError().body("Internal Server Error");
+                            if wants_close {
+                                resp.head_mut().set_connection_type(ConnectionType::Close);
+                            }
+                            return resp;
+                        }
+                        let mut resp = builder.build();
+                        if wants_close {
+                            resp.head_mut().set_connection_type(ConnectionType::Close);
+                        }
+                        return resp;
+                    }
+                    let ntex_stream = box_stream_to_ntex(stream);
+                    let sized_stream = ntex_stream.map(|item| {
+                        item.map_err(|e| std::rc::Rc::new(e) as std::rc::Rc<dyn std::error::Error>)
+                    });
+                    let mut resp = builder.body(ntex::http::body::Body::from_message(
+                        ntex::http::body::SizedStream::new(len, sized_stream),
+                    ));
+                    if wants_close {
+                        resp.head_mut().set_connection_type(ConnectionType::Close);
+                    }
+                    return resp;
+                }
+            }
+            builder.streaming(box_stream_to_ntex(stream))
+        }
+    };
+    if wants_close {
+        resp.head_mut().set_connection_type(ConnectionType::Close);
+    }
+    resp
+}
+
+fn apply_headers_to_builder(
+    headers: &Headers,
+    builder: &mut ntex::http::ResponseBuilder,
+    wants_close: &mut bool,
+) {
     for (k, v) in headers.iter() {
         if k.eq_ignore_ascii_case("connection") && v.eq_ignore_ascii_case("close") {
-            wants_close = true;
+            *wants_close = true;
         }
         if let (Ok(name), Ok(val)) = (
             HeaderName::from_bytes(k.as_bytes()),
@@ -1193,34 +1440,6 @@ async fn build_ntex_response(res: &Response, force_close: bool, is_head: bool) -
             builder.header(name, val);
         }
     }
-
-    let mut resp = if body.is_empty() {
-        if is_head {
-            if let Some(len) = headers
-                .get("content-length")
-                .and_then(|v| v.parse::<u64>().ok())
-            {
-                builder.body(ntex::http::body::Body::from_message(
-                    ntex::http::body::SizedStream::new(
-                        len,
-                        futures_util::stream::empty::<
-                            Result<ntex::util::Bytes, std::rc::Rc<dyn std::error::Error>>,
-                        >(),
-                    ),
-                ))
-            } else {
-                builder.body(ntex::http::body::Body::None)
-            }
-        } else {
-            builder.build()
-        }
-    } else {
-        builder.body(body)
-    };
-    if wants_close {
-        resp.head_mut().set_connection_type(ConnectionType::Close);
-    }
-    resp
 }
 
 enum UpgradeAction {
@@ -1232,11 +1451,10 @@ async fn handle_upgrade(state: Arc<ServerState>, ntex_req: HttpRequest) {
     let url = ntex_req.uri().path_and_query().as_str().to_owned();
     let method = ntex_req.method().as_str().to_owned();
     let headers = ntex_headers_to_headers(&ntex_req);
-    let body_limit = state.config.lock().unwrap().body_limit;
+    let body_limit = state.config.body_limit;
     let req = Request::new(method, url, headers, None, body_limit);
 
-    let return_503 = state.config.lock().unwrap().return_503_on_closing;
-    if state.closing.load(Ordering::SeqCst) && return_503 {
+    if state.closing.load(Ordering::SeqCst) && state.config.return_503_on_closing {
         if let Some((io, _codec)) = ntex_req.head().take_io() {
             let mut resp = HttpResponseData::empty(503).with_status_text("Service Unavailable");
             resp.headers.set("connection", "close");

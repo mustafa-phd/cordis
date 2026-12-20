@@ -12,6 +12,146 @@ pub const DEFAULT_BODY_LIMIT: usize = 1_048_576;
 /// drain before forcefully closing them.
 pub const DEFAULT_CLOSE_TIMEOUT_MS: u64 = 10_000;
 
+/// Default minimum response body size in bytes before dynamic compression is applied.
+pub const DEFAULT_COMPRESSION_THRESHOLD: usize = 1024;
+
+/// Supported HTTP `Content-Encoding` algorithms for dynamic response compression.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CompressionEncoding {
+    /// Brotli (`br`).
+    Br,
+    /// Gzip (`gzip`).
+    Gzip,
+    /// Zlib-wrapped Deflate (`deflate`).
+    Deflate,
+}
+
+impl CompressionEncoding {
+    /// Returns the HTTP `Content-Encoding` / `Accept-Encoding` token.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Br => "br",
+            Self::Gzip => "gzip",
+            Self::Deflate => "deflate",
+        }
+    }
+
+    /// Parses an ASCII case-insensitive HTTP encoding token.
+    pub fn parse(token: &str) -> Option<Self> {
+        if token.eq_ignore_ascii_case("br") {
+            Some(Self::Br)
+        } else if token.eq_ignore_ascii_case("gzip") || token.eq_ignore_ascii_case("x-gzip") {
+            Some(Self::Gzip)
+        } else if token.eq_ignore_ascii_case("deflate") {
+            Some(Self::Deflate)
+        } else {
+            None
+        }
+    }
+}
+
+/// Server-wide dynamic HTTP response compression configuration, serializable via `postcard`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompressionConfig {
+    /// Whether dynamic HTTP response compression is enabled. Defaults to `true`.
+    pub enabled: bool,
+    /// Minimum response body size in bytes to compress. Defaults to `1024`.
+    pub threshold: usize,
+    /// Server preference order of supported encodings. Defaults to `[Br, Gzip, Deflate]`.
+    pub encodings: Vec<CompressionEncoding>,
+    /// Optional custom MIME type filter rules (e.g. `"text/*"`, `"application/json"`, `"+json"`).
+    /// When `None`, the built-in default compressible MIME types are used.
+    pub mime_types: Option<Vec<String>>,
+}
+
+impl Default for CompressionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            threshold: DEFAULT_COMPRESSION_THRESHOLD,
+            encodings: vec![
+                CompressionEncoding::Br,
+                CompressionEncoding::Gzip,
+                CompressionEncoding::Deflate,
+            ],
+            mime_types: None,
+        }
+    }
+}
+
+impl CompressionConfig {
+    /// Returns a [`CompressionConfig`] with dynamic compression disabled.
+    pub fn disabled() -> Self {
+        Self {
+            enabled: false,
+            ..Self::default()
+        }
+    }
+
+    /// Resolves effective compression settings by applying an optional per-route override.
+    pub fn resolve(&self, overrides: Option<&CompressionOptions>) -> Self {
+        let Some(ov) = overrides else {
+            return self.clone();
+        };
+        Self {
+            enabled: ov.enabled.unwrap_or(self.enabled),
+            threshold: ov.threshold.unwrap_or(self.threshold),
+            encodings: ov
+                .encodings
+                .clone()
+                .unwrap_or_else(|| self.encodings.clone()),
+            mime_types: ov.mime_types.clone().or_else(|| self.mime_types.clone()),
+        }
+    }
+}
+
+/// Per-route dynamic compression override merged on top of [`ServerConfig::compression`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompressionOptions {
+    /// Override whether compression is enabled for this route.
+    pub enabled: Option<bool>,
+    /// Override minimum response size threshold in bytes for this route.
+    pub threshold: Option<usize>,
+    /// Override preferred encodings for this route.
+    pub encodings: Option<Vec<CompressionEncoding>>,
+    /// Override custom compressible MIME type filters for this route.
+    pub mime_types: Option<Vec<String>>,
+}
+
+impl CompressionOptions {
+    /// Disables dynamic compression for a route.
+    pub fn disabled() -> Self {
+        Self {
+            enabled: Some(false),
+            ..Self::default()
+        }
+    }
+
+    /// Explicitly enables dynamic compression for a route.
+    pub fn enabled() -> Self {
+        Self {
+            enabled: Some(true),
+            ..Self::default()
+        }
+    }
+
+    /// Merges `other` on top of `self`.
+    pub fn merge_overrides(&mut self, other: &Self) {
+        if let Some(enabled) = other.enabled {
+            self.enabled = Some(enabled);
+        }
+        if let Some(threshold) = other.threshold {
+            self.threshold = Some(threshold);
+        }
+        if let Some(ref encodings) = other.encodings {
+            self.encodings = Some(encodings.clone());
+        }
+        if let Some(ref mime_types) = other.mime_types {
+            self.mime_types = Some(mime_types.clone());
+        }
+    }
+}
+
 /// Incoming request body size limit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BodyLimit {
@@ -78,6 +218,11 @@ pub struct ServerConfig {
     /// Maximum time in milliseconds to wait for active connections to drain before forcefully closing them.
     /// `None` or `Some(0)` disables forced escalation. Defaults to `Some(10_000)`.
     pub close_timeout_ms: Option<u64>,
+    /// Number of `ntex` worker threads to spawn.
+    /// `None` defaults to `std::thread::available_parallelism()` (fallback `1`); `Some(0)` clamps to `1`.
+    pub workers: Option<usize>,
+    /// Dynamic HTTP response compression configuration.
+    pub compression: CompressionConfig,
 }
 
 impl Default for ServerConfig {
@@ -91,6 +236,8 @@ impl Default for ServerConfig {
             force_close_connections: ForceCloseConnections::Idle,
             return_503_on_closing: true,
             close_timeout_ms: Some(DEFAULT_CLOSE_TIMEOUT_MS),
+            workers: None,
+            compression: CompressionConfig::default(),
         }
     }
 }
@@ -183,6 +330,8 @@ impl From<bool> for RouteOptionValue {
 pub struct RouteOptions {
     /// Optional per-route body size limit overriding `ServerConfig::body_limit`.
     pub body_limit: Option<BodyLimit>,
+    /// Optional per-route dynamic compression override.
+    pub compression: Option<CompressionOptions>,
     /// Extensible route metadata exposed to `server/route-request` and `server/route-check` listeners.
     pub metadata: BTreeMap<String, RouteOptionValue>,
 }
@@ -199,6 +348,12 @@ impl RouteOptions {
         self
     }
 
+    /// Sets a per-route compression override.
+    pub fn with_compression(mut self, compression: CompressionOptions) -> Self {
+        self.compression = Some(compression);
+        self
+    }
+
     /// Inserts a custom metadata key-value entry.
     pub fn with_meta(mut self, key: impl Into<String>, value: impl Into<RouteOptionValue>) -> Self {
         self.metadata.insert(key.into(), value.into());
@@ -210,6 +365,12 @@ impl RouteOptions {
     pub fn merge_overrides(&mut self, overrides: &RouteOptions) {
         if let Some(limit) = overrides.body_limit {
             self.body_limit = Some(limit);
+        }
+        if let Some(ref comp) = overrides.compression {
+            match &mut self.compression {
+                Some(existing) => existing.merge_overrides(comp),
+                None => self.compression = Some(comp.clone()),
+            }
         }
         for (k, v) in &overrides.metadata {
             self.metadata.insert(k.clone(), v.clone());
