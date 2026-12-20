@@ -6,9 +6,9 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import z from 'schemastery'
 import type {} from '@cordisjs/fs'
-import { AgentInfo, detectAgent } from './agent.ts'
+import { Agent, AgentInfo, detectAgent } from './agent.ts'
 import { applyChanges, DependencyChanges, normalizeChanges, stringifyManifest } from './manifest.ts'
-import { createEnv, run } from './process.ts'
+import { clearPathCache, createEnv, Env, run } from './process.ts'
 import { FileBackup } from './backup.ts'
 import { realpath } from './files.ts'
 import { diffState, StateDiff } from './state.ts'
@@ -37,6 +37,7 @@ class PackageManager extends Service {
   protected root!: string
 
   private _queue: Promise<unknown> = Promise.resolve()
+  private _agentCache = new Map<string, Promise<{ agent: Agent; env: Env }>>()
 
   constructor(
     ctx: Context,
@@ -61,9 +62,34 @@ class PackageManager extends Service {
     this.root = root
   }
 
+  private _detectAgent(): Promise<{ agent: Agent; env: Env }> {
+    const root = this.root
+    let entry = this._agentCache.get(root)
+    if (!entry) {
+      entry = (async () => {
+        const env = await createEnv()
+        const agent = await detectAgent(root, env)
+        return { agent, env }
+      })()
+      this._agentCache.set(root, entry)
+      entry.catch(() => {
+        if (this._agentCache.get(root) === entry) {
+          this._agentCache.delete(root)
+        }
+      })
+    }
+    return entry
+  }
+
+  /** Clear the cached package manager detection result and PATH lookup cache. */
+  invalidateAgent() {
+    this._agentCache.clear()
+    clearPathCache()
+  }
+
   /** Detect and return metadata for the active package manager at `root`. */
   async agent(): Promise<AgentInfo> {
-    return (await detectAgent(this.root, createEnv())).info
+    return (await this._detectAgent()).agent.info
   }
 
   /**
@@ -86,21 +112,25 @@ class PackageManager extends Service {
   ): Promise<PackageManager.InstallResult> {
     options.signal?.throwIfAborted()
     const root = this.root
-    const env = createEnv()
-    const { info: agent, adapter, readState } = await detectAgent(root, env)
+    const {
+      agent: { info: agent, adapter, readState },
+      env,
+    } = await this._detectAgent()
     if (!adapter.lockfiles.some((file) => existsSync(resolve(root, file)))) {
       throw new Error(`${root} has no lockfile, expected ${adapter.lockfiles.join(' or ')}`)
     }
 
     const manifestPath = resolve(root, 'package.json')
-    const original = await readFile(manifestPath, 'utf8')
-    const manifest = JSON.parse(original)
-    const before = await readState()
-    const backup = await FileBackup.create(
-      ['package.json', ...adapter.lockfiles, ...adapter.restoredFiles].map((file) =>
-        resolve(root, file),
+    const [original, before, backup] = await Promise.all([
+      readFile(manifestPath, 'utf8'),
+      readState(),
+      FileBackup.create(
+        ['package.json', ...adapter.lockfiles, ...adapter.restoredFiles].map((file) =>
+          resolve(root, file),
+        ),
       ),
-    )
+    ])
+    const manifest = JSON.parse(original)
     options.signal?.throwIfAborted()
 
     const runOptions = {
