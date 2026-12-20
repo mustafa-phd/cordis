@@ -3276,3 +3276,265 @@ async fn postcard_round_trips_and_wasm_plugin_route() {
 
     ctx.fiber().dispose().await.unwrap();
 }
+
+// ============================================================================
+// 26. RouteIndex: 500-route dispatch, registration order, single-pass Allow,
+//     fiber disposal snapshot swap, and MAX_COMBINATIONS rejection
+// ============================================================================
+
+#[tokio::test]
+async fn route_index_500_routes_registration_order_allow_and_snapshot_swap() {
+    let (ctx, server) = setup_default().await;
+
+    // 1. Register 500 routes (400 static + 100 radix parameterized).
+    for i in 0..400 {
+        let path = format!("/bench/static-{i}");
+        let label = format!("static-{i}");
+        server
+            .get(
+                &ctx,
+                path,
+                Arc::new(move |_req, res, _next| {
+                    let label = label.clone();
+                    Box::pin(async move {
+                        res.text(label);
+                        Ok(None)
+                    })
+                }),
+                RouteOptions::default(),
+            )
+            .unwrap();
+    }
+    for i in 0..100 {
+        let path = format!("/bench/radix-{i}/:item");
+        let group = format!("radix-{i}");
+        server
+            .get(
+                &ctx,
+                path,
+                Arc::new(move |req, res, _next| {
+                    let group = group.clone();
+                    Box::pin(async move {
+                        let item = req.params().get("item").unwrap_or("").to_owned();
+                        res.text(format!("{group}:{item}"));
+                        Ok(None)
+                    })
+                }),
+                RouteOptions::default(),
+            )
+            .unwrap();
+    }
+
+    let p = server.port();
+
+    // Verify O(1) static and O(segments) radix lookups on the last registered routes.
+    let r = http_request(p, "GET", "/bench/static-399", &[], None).await;
+    assert_eq!(r.status, 200);
+    assert_eq!(r.text(), "static-399");
+
+    // Case-insensitive path lookup on static route.
+    let r = http_request(p, "GET", "/BENCH/Static-399/", &[], None).await;
+    assert_eq!(r.status, 200);
+    assert_eq!(r.text(), "static-399");
+
+    let r = http_request(p, "GET", "/bench/radix-99/hello%20world", &[], None).await;
+    assert_eq!(r.status, 200);
+    assert_eq!(r.text(), "radix-99:hello world");
+
+    // 405 & OPTIONS 204 Allow accuracy from single candidate pass.
+    let r = http_request(p, "POST", "/bench/static-399", &[], None).await;
+    assert_eq!(r.status, 405);
+    assert_eq!(r.header("allow").as_deref(), Some("GET"));
+
+    let r = http_request(p, "OPTIONS", "/bench/radix-99/probe", &[], None).await;
+    assert_eq!(r.status, 204);
+    assert_eq!(r.header("allow").as_deref(), Some("GET"));
+
+    // 2. Registration-order preservation across wildcard (radix), complex, param (radix), and static routes.
+    let order = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    let o0 = Arc::clone(&order);
+    server
+        .all(
+            &ctx,
+            "/ordered{/*rest}",
+            Arc::new(move |_req, _res, next| {
+                let o = Arc::clone(&o0);
+                Box::pin(async move {
+                    o.lock().unwrap().push("wildcard".to_owned());
+                    next().await
+                })
+            }),
+            RouteOptions::default(),
+        )
+        .unwrap();
+
+    let o1 = Arc::clone(&order);
+    server
+        .get(
+            &ctx,
+            "/ordered/:name.json",
+            Arc::new(move |req, _res, next| {
+                let o = Arc::clone(&o1);
+                Box::pin(async move {
+                    let name = req.params().get("name").unwrap_or("").to_owned();
+                    o.lock().unwrap().push(format!("complex:{name}"));
+                    next().await
+                })
+            }),
+            RouteOptions::default(),
+        )
+        .unwrap();
+
+    let o2 = Arc::clone(&order);
+    server
+        .get(
+            &ctx,
+            "/ordered/:file",
+            Arc::new(move |req, _res, next| {
+                let o = Arc::clone(&o2);
+                Box::pin(async move {
+                    let file = req.params().get("file").unwrap_or("").to_owned();
+                    o.lock().unwrap().push(format!("radix:{file}"));
+                    next().await
+                })
+            }),
+            RouteOptions::default(),
+        )
+        .unwrap();
+
+    let o3 = Arc::clone(&order);
+    server
+        .get(
+            &ctx,
+            "/ordered/data.json",
+            Arc::new(move |_req, res, _next| {
+                let o = Arc::clone(&o3);
+                Box::pin(async move {
+                    o.lock().unwrap().push("static".to_owned());
+                    res.text("done");
+                    Ok(None)
+                })
+            }),
+            RouteOptions::default(),
+        )
+        .unwrap();
+
+    let r = http_request(p, "GET", "/ordered/data.json", &[], None).await;
+    assert_eq!(r.status, 200);
+    assert_eq!(r.text(), "done");
+    assert_eq!(
+        *order.lock().unwrap(),
+        vec![
+            "wildcard".to_owned(),
+            "complex:data".to_owned(),
+            "radix:data.json".to_owned(),
+            "static".to_owned(),
+        ]
+    );
+
+    // 3. Single-pass `server/route-check` invocation count & `Allow` accuracy.
+    let check_calls = Arc::new(AtomicUsize::new(0));
+    let check_calls_cb = Arc::clone(&check_calls);
+    let _check_disp = ctx
+        .events()
+        .on::<ServerRouteCheckEvent, _>(
+            move |payload| {
+                if payload.req.path() == "/guarded" {
+                    check_calls_cb.fetch_add(1, Ordering::SeqCst);
+                    if payload.req.header("x-block").as_deref() == Some("1") {
+                        return Ok(Some(true));
+                    }
+                }
+                Ok(None)
+            },
+            EventOptions::default(),
+        )
+        .unwrap();
+
+    server
+        .get(
+            &ctx,
+            "/guarded",
+            Arc::new(|_req, _res, next| Box::pin(async move { next().await })),
+            RouteOptions::default(),
+        )
+        .unwrap();
+    server
+        .post(
+            &ctx,
+            "/guarded",
+            Arc::new(|_req, res, _next| {
+                Box::pin(async move {
+                    res.text("posted");
+                    Ok(None)
+                })
+            }),
+            RouteOptions::default(),
+        )
+        .unwrap();
+
+    // GET passes through via next() without claiming -> 405 with Allow: GET, POST
+    // and each of the 2 routes is checked at most once (not re-checked in 405 pass).
+    check_calls.store(0, Ordering::SeqCst);
+    let r = http_request(p, "GET", "/guarded", &[], None).await;
+    assert_eq!(r.status, 405);
+    assert_eq!(r.header("allow").as_deref(), Some("GET, POST"));
+    assert_eq!(check_calls.load(Ordering::SeqCst), 2);
+
+    // Blocked by server/route-check -> 404.
+    let r = http_request(p, "GET", "/guarded", &[("x-block", "1")], None).await;
+    assert_eq!(r.status, 404);
+
+    // 4. Fiber disposal snapshot swap.
+    let srv_clone = server.clone();
+    let plugin = ctx
+        .use_component(Component::new(move |sub_ctx| {
+            srv_clone
+                .get(
+                    &sub_ctx,
+                    "/ephemeral/:id",
+                    Arc::new(|req, res, _next| {
+                        Box::pin(async move {
+                            res.text(format!("live:{}", req.params().get("id").unwrap_or("")));
+                            Ok(None)
+                        })
+                    }),
+                    RouteOptions::default(),
+                )
+                .map_err(|e| CoreError::custom(e.to_string()))?;
+            Ok(EffectOutput::None)
+        }))
+        .unwrap();
+    ctx.flush().await;
+
+    let r = http_request(p, "GET", "/ephemeral/42", &[], None).await;
+    assert_eq!(r.status, 200);
+    assert_eq!(r.text(), "live:42");
+
+    plugin.dispose().await.unwrap();
+
+    let r = http_request(p, "GET", "/ephemeral/42", &[], None).await;
+    assert_eq!(r.status, 404);
+    // Existing routes remain intact after snapshot swap.
+    let r = http_request(p, "GET", "/bench/static-399", &[], None).await;
+    assert_eq!(r.status, 200);
+    assert_eq!(r.text(), "static-399");
+
+    // 5. Optional-group MAX_COMBINATIONS (256) rejection at registration time.
+    let too_many_groups = format!("/{}end", "{a}".repeat(9));
+    let reg_err = server.get(
+        &ctx,
+        too_many_groups,
+        Arc::new(|_req, res, _next| {
+            Box::pin(async move {
+                res.text("unreachable");
+                Ok(None)
+            })
+        }),
+        RouteOptions::default(),
+    );
+    assert!(reg_err.is_err());
+
+    ctx.fiber().dispose().await.unwrap();
+}
