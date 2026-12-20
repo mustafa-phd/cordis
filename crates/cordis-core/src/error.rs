@@ -37,6 +37,16 @@ impl FiberErrorCode {
     }
 }
 
+/// Structured timeout metadata recorded on a [`FiberErrorCode::Timeout`] error.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FiberTimeoutDetails {
+    /// Lifecycle phase (`"apply"` or `"dispose"`) that timed out.
+    pub phase: String,
+    /// Configured timeout duration in milliseconds, if known.
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
 /// An operation cannot complete in the fiber's current lifecycle state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FiberError {
@@ -44,14 +54,17 @@ pub struct FiberError {
     pub code: FiberErrorCode,
     /// Human-readable diagnostic message.
     pub message: String,
-    /// Required services unavailable when the awaited fiber settled in `Pending`.
+    /// Required services unavailable when the awaited fiber settled in `Pending` or timed out.
     pub missing: Option<Vec<String>>,
-    /// Display name of the pending component, if known.
+    /// Display name of the affected component, if known.
     pub component: Option<String>,
     /// Closest registered service names (within edit distance 2) for missing tokens.
     pub suggestions: Option<Box<BTreeMap<String, Vec<String>>>>,
     /// Detected circular dependency chain across blocked components, if any.
     pub cycle: Option<Vec<String>>,
+    /// Structured timeout phase and duration details when `code == FiberErrorCode::Timeout`.
+    #[serde(default)]
+    pub timeout: Option<Box<FiberTimeoutDetails>>,
 }
 
 impl FiberError {
@@ -64,6 +77,7 @@ impl FiberError {
             component: None,
             suggestions: None,
             cycle: None,
+            timeout: None,
         }
     }
 
@@ -85,6 +99,7 @@ impl FiberError {
             component: None,
             suggestions: None,
             cycle: None,
+            timeout: None,
         }
     }
 
@@ -115,6 +130,7 @@ impl FiberError {
             component,
             suggestions: Some(Box::new(suggestions)),
             cycle,
+            timeout: None,
         }
     }
 
@@ -129,6 +145,7 @@ impl FiberError {
             component: None,
             suggestions: None,
             cycle: None,
+            timeout: None,
         }
     }
 
@@ -141,7 +158,55 @@ impl FiberError {
             component: None,
             suggestions: None,
             cycle: None,
+            timeout: Some(Box::new(FiberTimeoutDetails {
+                phase: phase.to_owned(),
+                timeout_ms: None,
+            })),
         }
+    }
+
+    /// Creates an enriched `TIMEOUT` [`FiberError`] recording the component name,
+    /// lifecycle phase, configured timeout duration in milliseconds, and any missing
+    /// dependencies.
+    pub fn timeout_with_details(
+        component: Option<String>,
+        phase: &str,
+        timeout_ms: u64,
+        missing: Option<Vec<String>>,
+    ) -> Self {
+        let missing = missing.filter(|deps| !deps.is_empty());
+        let base = match component.as_deref() {
+            Some(name) if !name.is_empty() => {
+                format!("fiber <{name}> {phase} timed out after {timeout_ms}ms")
+            }
+            _ => format!("fiber {phase} timed out after {timeout_ms}ms"),
+        };
+        let message = match missing.as_deref() {
+            Some(deps) => format!("{base}: missing {}", deps.join(", ")),
+            None => base,
+        };
+        Self {
+            code: FiberErrorCode::Timeout,
+            message,
+            missing,
+            component,
+            suggestions: None,
+            cycle: None,
+            timeout: Some(Box::new(FiberTimeoutDetails {
+                phase: phase.to_owned(),
+                timeout_ms: Some(timeout_ms),
+            })),
+        }
+    }
+
+    /// Returns the lifecycle phase (`"apply"` or `"dispose"`) that timed out, if applicable.
+    pub fn phase(&self) -> Option<&str> {
+        self.timeout.as_deref().map(|t| t.phase.as_str())
+    }
+
+    /// Returns the configured timeout duration in milliseconds, if applicable.
+    pub fn timeout_ms(&self) -> Option<u64> {
+        self.timeout.as_deref().and_then(|t| t.timeout_ms)
     }
 }
 
