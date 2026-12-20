@@ -139,7 +139,7 @@ impl CancellationScope {
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
     use std::collections::VecDeque;
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, PoisonError};
     use std::time::Duration;
 
     use tokio::sync::oneshot;
@@ -147,6 +147,14 @@ mod native {
     use tokio::time::Instant;
 
     use crate::{CancellationScope, TimerError};
+
+    fn normalize_interval_delay(delay: Duration) -> Duration {
+        if delay.is_zero() {
+            Duration::from_millis(1)
+        } else {
+            delay
+        }
+    }
 
     /// Disposer handle returned by callback-based timers (`timeout_cb`, `interval_cb`).
     #[derive(Clone)]
@@ -280,6 +288,7 @@ mod native {
 
             let cb = Arc::new(callback);
             let scope = self.scope.clone();
+            let delay = normalize_interval_delay(delay);
             let start = Instant::now() + delay;
             let join = tokio::spawn(async move {
                 let mut ticker = tokio::time::interval_at(start, delay);
@@ -351,6 +360,26 @@ mod native {
         disposer_id: Option<u64>,
     }
 
+    struct TickerDropGuard {
+        state: Arc<Mutex<IntervalState>>,
+    }
+
+    impl Drop for TickerDropGuard {
+        fn drop(&mut self) {
+            let waiters = {
+                let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                if guard.done.is_some() {
+                    return;
+                }
+                guard.done = Some(StreamDone::Error(TimerError::Disposed));
+                std::mem::take(&mut guard.waiters)
+            };
+            for tx in waiters {
+                let _ = tx.send(Err(TimerError::Disposed));
+            }
+        }
+    }
+
     /// Async interval stream mirroring `packages/timer/src/index.ts:L85-L125`.
     #[derive(Clone)]
     pub struct IntervalStream {
@@ -373,8 +402,13 @@ mod native {
 
             if !scope.is_disposed() {
                 let state_task = Arc::clone(&state);
+                let drop_guard = TickerDropGuard {
+                    state: Arc::clone(&state_task),
+                };
+                let delay = normalize_interval_delay(delay);
                 let start = Instant::now() + delay;
                 let join = tokio::spawn(async move {
+                    let _drop_guard = drop_guard;
                     let mut ticker = tokio::time::interval_at(start, delay);
                     loop {
                         ticker.tick().await;
@@ -673,6 +707,102 @@ mod native {
             if let Some(id) = disposer_id {
                 self.scope.remove_disposer(id);
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn normalize_interval_delay_clamps_only_zero() {
+            assert_eq!(
+                normalize_interval_delay(Duration::ZERO),
+                Duration::from_millis(1)
+            );
+            assert_eq!(
+                normalize_interval_delay(Duration::from_nanos(1)),
+                Duration::from_nanos(1)
+            );
+            assert_eq!(
+                normalize_interval_delay(Duration::from_micros(500)),
+                Duration::from_micros(500)
+            );
+            assert_eq!(
+                normalize_interval_delay(Duration::from_millis(25)),
+                Duration::from_millis(25)
+            );
+        }
+
+        #[tokio::test]
+        async fn ticker_drop_guard_marks_done_and_wakes_waiters() {
+            let state = Arc::new(Mutex::new(IntervalState {
+                done: None,
+                waiters: VecDeque::new(),
+                abort: None,
+                disposer_id: None,
+            }));
+            let (tx, rx) = oneshot::channel();
+            state.lock().unwrap().waiters.push_back(tx);
+
+            drop(TickerDropGuard {
+                state: Arc::clone(&state),
+            });
+
+            assert_eq!(rx.await.unwrap(), Err(TimerError::Disposed));
+            assert!(matches!(
+                state.lock().unwrap().done,
+                Some(StreamDone::Error(TimerError::Disposed))
+            ));
+        }
+
+        #[tokio::test]
+        async fn ticker_drop_guard_recovers_from_poisoned_mutex() {
+            let state = Arc::new(Mutex::new(IntervalState {
+                done: None,
+                waiters: VecDeque::new(),
+                abort: None,
+                disposer_id: None,
+            }));
+            let (tx, rx) = oneshot::channel();
+            state.lock().unwrap().waiters.push_back(tx);
+
+            let state_poison = Arc::clone(&state);
+            let _ = std::panic::catch_unwind(move || {
+                let _guard = state_poison.lock().unwrap();
+                panic!("poison interval state mutex");
+            });
+            assert!(state.is_poisoned());
+
+            drop(TickerDropGuard {
+                state: Arc::clone(&state),
+            });
+
+            assert_eq!(rx.await.unwrap(), Err(TimerError::Disposed));
+            let guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+            assert!(matches!(
+                guard.done,
+                Some(StreamDone::Error(TimerError::Disposed))
+            ));
+        }
+
+        #[tokio::test]
+        async fn ticker_drop_guard_preserves_existing_done_state() {
+            let state = Arc::new(Mutex::new(IntervalState {
+                done: Some(StreamDone::Returned),
+                waiters: VecDeque::new(),
+                abort: None,
+                disposer_id: None,
+            }));
+
+            drop(TickerDropGuard {
+                state: Arc::clone(&state),
+            });
+
+            assert!(matches!(
+                state.lock().unwrap().done,
+                Some(StreamDone::Returned)
+            ));
         }
     }
 }
