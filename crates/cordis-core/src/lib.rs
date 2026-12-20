@@ -9,6 +9,7 @@
 
 pub mod component;
 pub mod context;
+pub mod diagnostics;
 pub mod error;
 pub mod events;
 pub mod fiber;
@@ -22,6 +23,7 @@ pub use component::{
     FiberErrorReport, FiberLifecycleEvent, Inject, ReplaceEvent, StatusChange, StatusEvent,
 };
 pub use context::{Context, ContextFilter, RealmId};
+pub use diagnostics::{format_pending_details, PendingDiagnostic};
 pub use error::{
     AccessError, AccessErrorKind, AggregateError, CoreError, FiberError, FiberErrorCode,
     UpdateSupersededError, ValidationError, ValidationIssue,
