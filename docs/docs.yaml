@@ -4,9 +4,12 @@ sidebar:
     - text: Essentials
       items:
         - essentials/effects.md
+        - essentials/http-server.md
+        - essentials/cli.md
     - text: Advanced
       items:
         - advanced/fiber.md
+        - advanced/rust-wasm-plugins.md
   reference:
     - link: cordis/index.md
       items:

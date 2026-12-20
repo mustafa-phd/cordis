@@ -28,7 +28,8 @@
     "rust:test": "cargo test --locked --workspace --all-targets && cargo test --locked --workspace --doc",
     "rust:test:doc": "cargo test --locked --workspace --doc",
     "wasm:build": "node scripts/build-wasm.mjs",
-    "wasm:verify": "node scripts/verify-wasm-packages.mjs"
+    "wasm:verify": "node scripts/verify-wasm-packages.mjs",
+    "examples:smoke": "node scripts/smoke-examples.mjs"
   },
   "devDependencies": {
     "@cordisjs/unyaml": "^3.0.0",

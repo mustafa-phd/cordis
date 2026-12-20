@@ -28,7 +28,48 @@ npm install cordis
 yarn add cordis
 ```
 
-### Minimal example
+### Minimal HTTP API example
+
+Register HTTP routes with [`@cordisjs/server`](https://github.com/cordiverse/cordis/tree/main/packages/server/core) and run declaratively via `cordis.yml`:
+
+```js
+// routes.mjs
+import { Component } from 'cordis'
+
+export default Component.define({
+  name: 'example:http-api',
+  inject: ['std:server'],
+  apply(ctx) {
+    ctx.std.server.get('/health', async (_req, res) => {
+      res.json({ ok: true, service: 'cordis-http-api' })
+    })
+  },
+})
+```
+
+```yaml
+# cordis.yml
+- id: server
+  name: '@cordisjs/server'
+  config:
+    host: 127.0.0.1
+    port: 3000
+
+- id: routes
+  name: ./routes.mjs
+```
+
+```bash
+# Built-in cordis binary (passes config path directly)
+npx cordis ./cordis.yml
+
+# Or with @cordisjs/cli-cordis (supports hot reload, inspector, log level, and daemon mode)
+cordis run ./cordis.yml --watch --inspect --log-level debug --daemon
+```
+
+See the complete runnable starters in [`examples/http-api`](https://github.com/cordiverse/cordis/tree/main/examples/http-api) and [`examples/wasm-plugin`](https://github.com/cordiverse/cordis/tree/main/examples/wasm-plugin), or run `yarn examples:smoke` from the repository root.
+
+### Minimal effect example
 
 ```ts
 import { Context } from 'cordis'
@@ -48,7 +89,8 @@ dispose()
 
 ## Documentation & Resources
 
-- **Guide**: [Getting Started](https://github.com/cordiverse/cordis/blob/main/docs/guide/index.md) · [Effects](https://github.com/cordiverse/cordis/blob/main/docs/guide/essentials/effects.md) · [Fiber](https://github.com/cordiverse/cordis/blob/main/docs/guide/advanced/fiber.md)
+- **Guides**: [Getting Started](https://github.com/cordiverse/cordis/blob/main/docs/guide/index.md) · [Effects](https://github.com/cordiverse/cordis/blob/main/docs/guide/essentials/effects.md) · [HTTP Server](https://github.com/cordiverse/cordis/blob/main/docs/guide/essentials/http-server.md) · [CLI](https://github.com/cordiverse/cordis/blob/main/docs/guide/essentials/cli.md) · [Fiber](https://github.com/cordiverse/cordis/blob/main/docs/guide/advanced/fiber.md) · [Rust & WASM Plugins](https://github.com/cordiverse/cordis/blob/main/docs/guide/advanced/rust-wasm-plugins.md)
+- **Runnable Examples**: [`examples/http-api`](https://github.com/cordiverse/cordis/tree/main/examples/http-api) · [`examples/wasm-plugin`](https://github.com/cordiverse/cordis/tree/main/examples/wasm-plugin)
 - **API Reference**: [cordis](https://github.com/cordiverse/cordis/blob/main/docs/reference/cordis/index.md)
 - **Paper**: _A Programming Paradigm for Spatiotemporal Composability_ [[arXiv](https://arxiv.org/abs/2608.25512)] [[repository](https://github.com/cordiverse/paper)]
 
@@ -91,6 +133,7 @@ Cordis is a hybrid monorepo combining TypeScript/Yarn packages in `packages/` wi
 | Crate                                                                                                    | Description                                                                                 |
 | -------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
 | [`cordis-cli`](https://github.com/cordiverse/cordis/tree/main/crates/cordis-cli)                         | Pure command-line parser, command registry, validator, and help renderer                    |
+| [`cordis-cli-cordis`](https://github.com/cordiverse/cordis/tree/main/crates/cordis-cli-cordis)           | Native Rust CLI and daemon process supervisor with length-prefixed `postcard` IPC           |
 | [`cordis-config-core`](https://github.com/cordiverse/cordis/tree/main/crates/cordis-config-core)         | Hybrid Rust/WASM config engine (YAML/JSON AST, 3-way journal reconciliation, group diffing) |
 | [`cordis-core`](https://github.com/cordiverse/cordis/tree/main/crates/cordis-core)                       | Native Rust core runtime with scoped handles, typed services, fibers, and event dispatch    |
 | [`cordis-env`](https://github.com/cordiverse/cordis/tree/main/crates/cordis-env)                         | Environment file loader (`.env` cascade, variable expansion, scoped process env)            |
@@ -98,10 +141,13 @@ Cordis is a hybrid monorepo combining TypeScript/Yarn packages in `packages/` wi
 | [`cordis-fs-conformance`](https://github.com/cordiverse/cordis/tree/main/crates/cordis-fs-conformance)   | Parameterized conformance test suite for `FsProvider` implementations                       |
 | [`cordis-fs-local`](https://github.com/cordiverse/cordis/tree/main/crates/cordis-fs-local)               | Native local filesystem provider on `tokio::fs` and `notify`                                |
 | [`cordis-fs-memory`](https://github.com/cordiverse/cordis/tree/main/crates/cordis-fs-memory)             | Zero-dependency in-memory virtual filesystem provider with revision versioning              |
+| [`cordis-http`](https://github.com/cordiverse/cordis/tree/main/crates/cordis-http)                       | Pure-Rust HTTP, WebSocket, SSE, and proxy client service (`std:http`) built on `ntex`       |
+| [`cordis-http-socks`](https://github.com/cordiverse/cordis/tree/main/crates/cordis-http-socks)           | Declarative SOCKS4, SOCKS4a, SOCKS5, and SOCKS5h proxy descriptors for `cordis-http`        |
 | [`cordis-logger`](https://github.com/cordiverse/cordis/tree/main/crates/cordis-logger)                   | Structured logging service with ANSI palette hashing, printf formatting, and buffering      |
 | [`cordis-package-manager`](https://github.com/cordiverse/cordis/tree/main/crates/cordis-package-manager) | Pure-logic Rust + WASM core for `@cordisjs/package-manager`                                 |
 | [`cordis-server`](https://github.com/cordiverse/cordis/tree/main/crates/cordis-server)                   | Native Rust HTTP and WebSocket server on `ntex` with fiber-scoped routing                   |
 | [`cordis-timer`](https://github.com/cordiverse/cordis/tree/main/crates/cordis-timer)                     | Cancellation-scoped timeout, interval, throttle, and debounce timers                        |
+| [`cordis-wasm-bridge`](https://github.com/cordiverse/cordis/tree/main/crates/cordis-wasm-bridge)         | Shared WebAssembly host boundary `serde-wasm-bindgen` and `postcard` error helpers          |
 | [`cordis-wasm-host`](https://github.com/cordiverse/cordis/tree/main/crates/cordis-wasm-host)             | Wasmtime Component Model host runtime with versioned WIT interfaces and in-process reload   |
 | [`create-cordis`](https://github.com/cordiverse/cordis/tree/main/crates/create-cordis)                   | Standalone Rust CLI scaffolder for Cordis applications                                      |
 

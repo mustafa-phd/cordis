@@ -1,0 +1,12 @@
+{
+  "name": "@cordisjs/example-wasm-plugin",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Runnable Rust 1.99.1 WASM-only Cordis plugin example using serde, postcard, and serde-wasm-bindgen",
+  "type": "module",
+  "scripts": {
+    "build": "node ./build.mjs",
+    "test:rust": "cargo test --manifest-path ./Cargo.toml --all-targets",
+    "smoke": "node ./smoke.mjs"
+  }
+}
