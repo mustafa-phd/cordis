@@ -1,6 +1,6 @@
 //! Typed `serde` models and binary `postcard` wire endpoints for `cordis-package-manager`.
 
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{Map, Number, Value};
 
 use crate::manifest::{apply_changes, normalize_changes, stringify_manifest, ManifestError};
@@ -220,25 +220,34 @@ pub fn stringify_manifest_typed(
     stringify_manifest(&json, original)
 }
 
+fn decode_exact<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
+    let (value, trailing) = postcard::take_from_bytes(bytes).map_err(|err| err.to_string())?;
+    if !trailing.is_empty() {
+        return Err(format!(
+            "trailing bytes after postcard payload: {} unconsumed byte(s)",
+            trailing.len()
+        ));
+    }
+    Ok(value)
+}
+
 /// Binary `postcard` endpoint for `normalize_changes`.
 pub fn normalize_changes_bytes(bytes: &[u8]) -> Result<Vec<u8>, String> {
-    let entries: Vec<(String, Option<String>)> =
-        postcard::from_bytes(bytes).map_err(|err| err.to_string())?;
+    let entries: Vec<(String, Option<String>)> = decode_exact(bytes)?;
     let normalized = normalize_changes(entries)?;
     postcard::to_allocvec(&normalized).map_err(|err| err.to_string())
 }
 
 /// Binary `postcard` endpoint for `apply_changes`.
 pub fn apply_changes_bytes(bytes: &[u8]) -> Result<Vec<u8>, String> {
-    let req: ApplyChangesRequest = postcard::from_bytes(bytes).map_err(|err| err.to_string())?;
+    let req: ApplyChangesRequest = decode_exact(bytes)?;
     let updated = apply_changes_typed(req.manifest, &req.changes);
     postcard::to_allocvec(&updated).map_err(|err| err.to_string())
 }
 
 /// Binary `postcard` endpoint for `stringify_manifest`.
 pub fn stringify_manifest_bytes(bytes: &[u8]) -> Result<Vec<u8>, String> {
-    let req: StringifyManifestRequest =
-        postcard::from_bytes(bytes).map_err(|err| err.to_string())?;
+    let req: StringifyManifestRequest = decode_exact(bytes)?;
     let text =
         stringify_manifest_typed(req.manifest, &req.original).map_err(|err| err.to_string())?;
     postcard::to_allocvec(&text).map_err(|err| err.to_string())
@@ -246,21 +255,21 @@ pub fn stringify_manifest_bytes(bytes: &[u8]) -> Result<Vec<u8>, String> {
 
 /// Binary `postcard` endpoint for `parse_dep_path`.
 pub fn parse_dep_path_bytes(bytes: &[u8]) -> Result<Vec<u8>, String> {
-    let dep_path: String = postcard::from_bytes(bytes).map_err(|err| err.to_string())?;
+    let dep_path: String = decode_exact(bytes)?;
     let parsed: Option<WireParsedDepPath> = parse_dep_path(&dep_path).map(Into::into);
     postcard::to_allocvec(&parsed).map_err(|err| err.to_string())
 }
 
 /// Binary `postcard` endpoint for `split_name`.
 pub fn split_name_bytes(bytes: &[u8]) -> Result<Vec<u8>, String> {
-    let spec: String = postcard::from_bytes(bytes).map_err(|err| err.to_string())?;
+    let spec: String = decode_exact(bytes)?;
     let pair = split_name(&spec);
     postcard::to_allocvec(&pair).map_err(|err| err.to_string())
 }
 
 /// Binary `postcard` endpoint for `diff_state`.
 pub fn diff_state_bytes(bytes: &[u8]) -> Result<Vec<u8>, String> {
-    let req: WireDiffStateRequest = postcard::from_bytes(bytes).map_err(|err| err.to_string())?;
+    let req: WireDiffStateRequest = decode_exact(bytes)?;
     let before = req
         .before
         .into_iter()
@@ -277,7 +286,7 @@ pub fn diff_state_bytes(bytes: &[u8]) -> Result<Vec<u8>, String> {
 
 /// Binary `postcard` endpoint for `parse_lock_versions`.
 pub fn parse_lock_versions_bytes(bytes: &[u8]) -> Result<Vec<u8>, String> {
-    let text: String = postcard::from_bytes(bytes).map_err(|err| err.to_string())?;
+    let text: String = decode_exact(bytes)?;
     let versions: Vec<(String, String)> = parse_lock_versions(&text).into_iter().collect();
     postcard::to_allocvec(&versions).map_err(|err| err.to_string())
 }
@@ -387,5 +396,40 @@ mod tests {
             versions,
             vec![("alpha@^1.0.0".to_owned(), "1.2.3".to_owned())]
         );
+    }
+
+    #[test]
+    fn postcard_wire_endpoints_reject_trailing_bytes() {
+        fn with_trailing<T: Serialize + ?Sized>(value: &T) -> Vec<u8> {
+            let mut bytes = postcard::to_allocvec(value).unwrap();
+            bytes.push(0xFF);
+            bytes
+        }
+
+        let entries = vec![("pkg".to_owned(), Some("1.0.0".to_owned()))];
+        assert!(normalize_changes_bytes(&with_trailing(&entries)).is_err());
+
+        let apply_req = ApplyChangesRequest {
+            manifest: ManifestValue::Object(Vec::new()),
+            changes: Vec::new(),
+        };
+        assert!(apply_changes_bytes(&with_trailing(&apply_req)).is_err());
+
+        let str_req = StringifyManifestRequest {
+            manifest: ManifestValue::Object(Vec::new()),
+            original: "{}\n".to_owned(),
+        };
+        assert!(stringify_manifest_bytes(&with_trailing(&str_req)).is_err());
+
+        assert!(parse_dep_path_bytes(&with_trailing("/pkg@1.0.0")).is_err());
+        assert!(split_name_bytes(&with_trailing("pkg@1.0.0")).is_err());
+
+        let diff_req = WireDiffStateRequest {
+            before: Vec::new(),
+            after: Vec::new(),
+        };
+        assert!(diff_state_bytes(&with_trailing(&diff_req)).is_err());
+
+        assert!(parse_lock_versions_bytes(&with_trailing("")).is_err());
     }
 }

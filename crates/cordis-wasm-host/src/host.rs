@@ -6,9 +6,9 @@ use cordis_fs::{
     assert_location, resolve_path, DirEntry, Fs, StatOptions, WriteOptions, WriteSource,
 };
 use futures_util::future::BoxFuture;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::mpsc;
 use url::Url;
 use wasmtime::StoreLimits;
@@ -183,6 +183,11 @@ pub struct WasmStoreState {
     ctx: Context,
     inject: Inject,
     fs_scope: Option<WasmFsScope>,
+    allowed_events: Arc<HashSet<String>>,
+    max_payload_bytes: usize,
+    max_subscriptions: usize,
+    max_event_hops: u8,
+    active_event_hops: u8,
     event_tx: mpsc::Sender<WasmEventEnvelope>,
     next_sub_id: AtomicU64,
     subscriptions: Mutex<HashMap<u64, (String, Disposable)>>,
@@ -196,6 +201,7 @@ impl WasmStoreState {
         inject: Inject,
         limits: &WasmResourceLimits,
         fs_scope: Option<WasmFsScope>,
+        allowed_events: Arc<HashSet<String>>,
         event_tx: mpsc::Sender<WasmEventEnvelope>,
         drop_tracker: Option<&Arc<StoreDropTracker>>,
     ) -> Self {
@@ -204,11 +210,45 @@ impl WasmStoreState {
             ctx,
             inject,
             fs_scope,
+            allowed_events,
+            max_payload_bytes: limits.max_payload_bytes,
+            max_subscriptions: limits.max_subscriptions,
+            max_event_hops: limits.max_event_hops,
+            active_event_hops: 0,
             event_tx,
             next_sub_id: AtomicU64::new(1),
             subscriptions: Mutex::new(HashMap::new()),
             _drop_guard: drop_tracker.map(StoreDropTracker::guard),
         }
+    }
+
+    pub(crate) fn set_active_event_hops(&mut self, hops: u8) {
+        self.active_event_hops = hops;
+    }
+
+    fn lock_subscriptions(&self) -> MutexGuard<'_, HashMap<u64, (String, Disposable)>> {
+        self.subscriptions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn check_payload_size(&self, len: usize) -> Result<(), String> {
+        if len > self.max_payload_bytes {
+            return Err(format!(
+                "payload size {len} exceeds maximum allowed {} bytes",
+                self.max_payload_bytes
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_event_capability(&self, event_name: &str) -> Result<(), String> {
+        if !self.allowed_events.contains(event_name) {
+            return Err(format!(
+                "capability denied: event \"{event_name}\" is not permitted"
+            ));
+        }
+        Ok(())
     }
 
     /// Returns the plugin's `cordis-core` [`Context`].
@@ -234,6 +274,7 @@ impl cordis::plugin::service::Host for WasmStoreState {
                 "capability denied: service \"{service_name}\" is not declared in Inject"
             ));
         }
+        self.check_payload_size(payload.len())?;
 
         let scoped = self
             .ctx
@@ -255,9 +296,22 @@ impl cordis::plugin::service::Host for WasmStoreState {
 
 impl cordis::plugin::events::Host for WasmStoreState {
     async fn emit(&mut self, event_name: String, payload: Vec<u8>) -> Result<(), String> {
+        self.check_event_capability(&event_name)?;
+        self.check_payload_size(payload.len())?;
+        let next_hops = self
+            .active_event_hops
+            .checked_add(1)
+            .filter(|&hops| hops <= self.max_event_hops)
+            .ok_or_else(|| {
+                format!(
+                    "event hop limit exceeded: max {} hops allowed for \"{event_name}\"",
+                    self.max_event_hops
+                )
+            })?;
         let envelope = WasmEventEnvelope {
             event_name,
             payload,
+            hops: next_hops,
         };
         self.ctx
             .events()
@@ -266,6 +320,13 @@ impl cordis::plugin::events::Host for WasmStoreState {
     }
 
     async fn subscribe(&mut self, event_name: String) -> Result<u64, String> {
+        self.check_event_capability(&event_name)?;
+        if self.lock_subscriptions().len() >= self.max_subscriptions {
+            return Err(format!(
+                "subscription limit exceeded: max {} subscriptions allowed",
+                self.max_subscriptions
+            ));
+        }
         let id = self.next_sub_id.fetch_add(1, Ordering::Relaxed);
         let filter_name = event_name.clone();
         let event_tx = self.event_tx.clone();
@@ -282,15 +343,13 @@ impl cordis::plugin::events::Host for WasmStoreState {
                 EventOptions::default(),
             )
             .map_err(|err| err.to_string())?;
-        self.subscriptions
-            .lock()
-            .unwrap()
+        self.lock_subscriptions()
             .insert(id, (event_name, disposable));
         Ok(id)
     }
 
     async fn unsubscribe(&mut self, subscription_id: u64) -> Result<(), String> {
-        let entry = self.subscriptions.lock().unwrap().remove(&subscription_id);
+        let entry = self.lock_subscriptions().remove(&subscription_id);
         match entry {
             Some((_, disposable)) => disposable.dispose_sync().map_err(|err| err.to_string()),
             None => Err(format!("unknown subscription id {subscription_id}")),
@@ -314,6 +373,7 @@ impl cordis::plugin::fs::Host for WasmStoreState {
             .fs_scope
             .as_ref()
             .ok_or_else(|| "capability denied: virtual filesystem not granted".to_owned())?;
+        self.check_payload_size(data.len())?;
         let url = scope.resolve_canonical(&virtual_path).await?;
         let file = scope.fs().file(url).map_err(|err| err.to_string())?;
         file.write(WriteSource::Bytes(data), WriteOptions::default())

@@ -9,9 +9,16 @@ pub fn encode_postcard<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, Wasm
     postcard::to_allocvec(value).map_err(WasmHostError::from)
 }
 
-/// Decodes a `postcard` binary frame into a typed `DeserializeOwned` value.
+/// Decodes a `postcard` binary frame into a typed `DeserializeOwned` value,
+/// rejecting any trailing unconsumed bytes.
 pub fn decode_postcard<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, WasmHostError> {
-    postcard::from_bytes(bytes).map_err(WasmHostError::from)
+    let (value, trailing) = postcard::take_from_bytes(bytes).map_err(WasmHostError::from)?;
+    if !trailing.is_empty() {
+        return Err(WasmHostError::Postcard(
+            postcard::Error::DeserializeBadEncoding,
+        ));
+    }
+    Ok(value)
 }
 
 /// Configuration payload passed to a WASM plugin component via
@@ -64,6 +71,9 @@ pub struct WasmEventEnvelope {
     pub event_name: String,
     /// `postcard`-encoded binary payload.
     pub payload: Vec<u8>,
+    /// Number of host/guest hops this event has already traversed.
+    #[serde(default)]
+    pub hops: u8,
 }
 
 /// Binary HTTP request envelope exchanged between `ntex` and WASM route handlers.
@@ -109,5 +119,37 @@ impl HttpResponseEnvelope {
             headers: vec![("content-type".to_owned(), POSTCARD_CONTENT_TYPE.to_owned())],
             body,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_postcard_accepts_exact_and_unit_payloads_and_rejects_trailing_bytes() {
+        let encoded = encode_postcard(&42u32).unwrap();
+        assert_eq!(decode_postcard::<u32>(&encoded).unwrap(), 42);
+
+        let mut with_trailing = encoded.clone();
+        with_trailing.push(0x99);
+        assert!(
+            matches!(
+                decode_postcard::<u32>(&with_trailing),
+                Err(WasmHostError::Postcard(
+                    postcard::Error::DeserializeBadEncoding
+                ))
+            ),
+            "expected trailing bytes to be rejected"
+        );
+
+        // Empty payload decodes unit `()` cleanly with zero remaining bytes.
+        let unit_bytes = encode_postcard(&()).unwrap();
+        assert!(unit_bytes.is_empty());
+        decode_postcard::<()>(&unit_bytes).unwrap();
+        assert!(
+            decode_postcard::<()>(&[0x01]).is_err(),
+            "expected trailing byte after unit payload to be rejected"
+        );
     }
 }
