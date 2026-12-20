@@ -591,6 +591,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "cordis-ssr"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "postcard",
+ "serde",
+ "tokio",
+]
+
+[[package]]
 name = "cordis-timer"
 version = "0.1.0"
 dependencies = [
