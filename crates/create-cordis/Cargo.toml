@@ -23,7 +23,7 @@ serde_json = "1"
 cordis-config-core = { path = "../cordis-config-core" }
 flate2 = "1"
 ntex = { workspace = true, features = ["tokio", "rustls"] }
-rustls = { version = "0.23", default-features = false, features = ["logging", "ring", "std", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "logging", "prefer-post-quantum", "std", "tls12"] }
 tar = "0.4"
 tokio = { workspace = true, features = ["time"] }
 webpki-roots = "1"
@@ -31,4 +31,4 @@ webpki-roots = "1"
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 rcgen = "0.14"
 tokio = { workspace = true, features = ["io-util", "net", "rt", "time"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "ring", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "logging", "tls12"] }
