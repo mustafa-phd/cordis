@@ -172,6 +172,79 @@ fn yaml_unresolved_aliases_are_reported_in_order() {
 }
 
 #[test]
+fn yaml_unknown_tags_on_scalar_sequence_and_mapping_report_messages_and_ranges() {
+    let source = [
+        "emoji: 😀",
+        "scalarPlain: !custom hello",
+        "scalarQuoted: !!unknown \"hi\"",
+        "seq: !badseq [1, 2]",
+        "map: !badmap { a: 1 }",
+        "",
+    ]
+    .join("\n");
+
+    let utf16_offset = |needle: &str| {
+        let byte_idx = source.find(needle).expect("needle should exist in source");
+        source[..byte_idx].encode_utf16().count()
+    };
+
+    let doc = parse_yaml(&source);
+    assert_eq!(doc.errors.len(), 4, "errors: {:?}", doc.errors);
+
+    // 1. Plain scalar with unknown primary tag
+    let plain_start = utf16_offset("hello");
+    assert_eq!(
+        doc.errors[0],
+        YamlError {
+            message: "Unresolved tag: !custom".into(),
+            range: Utf16Range {
+                start: plain_start,
+                end: plain_start + "hello".encode_utf16().count(),
+            },
+        }
+    );
+
+    // 2. Quoted scalar with unknown secondary tag preserves normalized quote range
+    let quoted_start = utf16_offset("\"hi\"");
+    assert_eq!(
+        doc.errors[1],
+        YamlError {
+            message: "Unresolved tag: tag:yaml.org,2002:unknown".into(),
+            range: Utf16Range {
+                start: quoted_start,
+                end: quoted_start + "\"hi\"".encode_utf16().count(),
+            },
+        }
+    );
+
+    // 3. Sequence with unknown tag uses container event UTF-16 range
+    let seq_start = utf16_offset("[1, 2]");
+    assert_eq!(
+        doc.errors[2],
+        YamlError {
+            message: "Unresolved tag: !badseq".into(),
+            range: Utf16Range {
+                start: seq_start,
+                end: seq_start + 1,
+            },
+        }
+    );
+
+    // 4. Mapping with unknown tag uses container event UTF-16 range (`{ ` span from saphyr-parser)
+    let map_start = utf16_offset("{ a: 1 }");
+    assert_eq!(
+        doc.errors[3],
+        YamlError {
+            message: "Unresolved tag: !badmap".into(),
+            range: Utf16Range {
+                start: map_start,
+                end: map_start + "{ ".encode_utf16().count(),
+            },
+        }
+    );
+}
+
+#[test]
 fn seek_and_seek_expr_locate_yaml_and_json_offsets() {
     let yaml_source = [
         "- id: a",

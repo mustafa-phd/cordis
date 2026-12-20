@@ -397,6 +397,13 @@ fn scan_unresolved_aliases_lexically(content: &str) -> Vec<YamlError> {
         utf16_pos += ch_utf16;
     }
 
+    format_unresolved_aliases(unresolved, &seen_anchors)
+}
+
+fn format_unresolved_aliases(
+    unresolved: Vec<(String, Utf16Range)>,
+    seen_anchors: &HashSet<String>,
+) -> Vec<YamlError> {
     unresolved
         .into_iter()
         .map(|(name, range)| {
@@ -597,6 +604,36 @@ pub fn parse_yaml(content: &str) -> ParsedDocument {
             }
         };
 
+    let resolve_anchor_and_tag = |anchor_id: usize,
+                                  tag: Option<&saphyr_parser::Tag>,
+                                  span: Span,
+                                  range: Utf16Range,
+                                  anchor_id_to_name: &mut HashMap<usize, String>,
+                                  errors: &mut Vec<YamlError>|
+     -> (Option<String>, TagKind) {
+        let anchor = if anchor_id != 0 {
+            let name = find_anchor_name(content, &offsets, span)
+                .unwrap_or_else(|| format!("anchor_{anchor_id}"));
+            anchor_id_to_name.insert(anchor_id, name.clone());
+            Some(name)
+        } else {
+            None
+        };
+
+        let tag_kind = classify_tag(tag);
+        if tag_kind == TagKind::Unknown {
+            let tag_str = tag
+                .map(|t| format!("{}{}", t.handle, t.suffix))
+                .unwrap_or_default();
+            errors.push(YamlError {
+                message: format!("Unresolved tag: {tag_str}"),
+                range,
+            });
+        }
+
+        (anchor, tag_kind)
+    };
+
     let mut parser = Parser::new_from_str(content);
     for item in parser.by_ref() {
         let (event, span) = match item {
@@ -638,26 +675,14 @@ pub fn parse_yaml(content: &str) -> ParsedDocument {
             Event::Scalar(text, style, anchor_id, tag) => {
                 let yaml_style: YamlScalarStyle = style.into();
                 let range = normalize_scalar_range(content, &offsets, span, yaml_style);
-                let anchor = if anchor_id != 0 {
-                    let name = find_anchor_name(content, &offsets, span)
-                        .unwrap_or_else(|| format!("anchor_{anchor_id}"));
-                    anchor_id_to_name.insert(anchor_id, name.clone());
-                    Some(name)
-                } else {
-                    None
-                };
-
-                let tag_kind = classify_tag(tag.as_deref());
-                if tag_kind == TagKind::Unknown {
-                    let tag_str = tag
-                        .as_ref()
-                        .map(|t| format!("{}{}", t.handle, t.suffix))
-                        .unwrap_or_default();
-                    errors.push(YamlError {
-                        message: format!("Unresolved tag: {tag_str}"),
-                        range,
-                    });
-                }
+                let (anchor, tag_kind) = resolve_anchor_and_tag(
+                    anchor_id,
+                    tag.as_deref(),
+                    span,
+                    range,
+                    &mut anchor_id_to_name,
+                    &mut errors,
+                );
 
                 let raw_text = text.into_owned();
                 let value = match tag_kind {
@@ -698,25 +723,14 @@ pub fn parse_yaml(content: &str) -> ParsedDocument {
                 );
             }
             Event::SequenceStart(anchor_id, tag) => {
-                let anchor = if anchor_id != 0 {
-                    let name = find_anchor_name(content, &offsets, span)
-                        .unwrap_or_else(|| format!("anchor_{anchor_id}"));
-                    anchor_id_to_name.insert(anchor_id, name.clone());
-                    Some(name)
-                } else {
-                    None
-                };
-                let tag_kind = classify_tag(tag.as_deref());
-                if tag_kind == TagKind::Unknown {
-                    let tag_str = tag
-                        .as_ref()
-                        .map(|t| format!("{}{}", t.handle, t.suffix))
-                        .unwrap_or_default();
-                    errors.push(YamlError {
-                        message: format!("Unresolved tag: {tag_str}"),
-                        range,
-                    });
-                }
+                let (anchor, tag_kind) = resolve_anchor_and_tag(
+                    anchor_id,
+                    tag.as_deref(),
+                    span,
+                    range,
+                    &mut anchor_id_to_name,
+                    &mut errors,
+                );
                 stack.push(ContainerFrame::Seq {
                     items: Vec::new(),
                     raw: tag_kind == TagKind::Raw,
@@ -745,25 +759,14 @@ pub fn parse_yaml(content: &str) -> ParsedDocument {
                 }
             }
             Event::MappingStart(anchor_id, tag) => {
-                let anchor = if anchor_id != 0 {
-                    let name = find_anchor_name(content, &offsets, span)
-                        .unwrap_or_else(|| format!("anchor_{anchor_id}"));
-                    anchor_id_to_name.insert(anchor_id, name.clone());
-                    Some(name)
-                } else {
-                    None
-                };
-                let tag_kind = classify_tag(tag.as_deref());
-                if tag_kind == TagKind::Unknown {
-                    let tag_str = tag
-                        .as_ref()
-                        .map(|t| format!("{}{}", t.handle, t.suffix))
-                        .unwrap_or_default();
-                    errors.push(YamlError {
-                        message: format!("Unresolved tag: {tag_str}"),
-                        range,
-                    });
-                }
+                let (anchor, tag_kind) = resolve_anchor_and_tag(
+                    anchor_id,
+                    tag.as_deref(),
+                    span,
+                    range,
+                    &mut anchor_id_to_name,
+                    &mut errors,
+                );
                 stack.push(ContainerFrame::Map {
                     entries: Vec::new(),
                     pending_key: None,
@@ -823,17 +826,7 @@ pub fn unresolved_aliases(root: &YamlNode) -> Vec<YamlError> {
     let mut unresolved: Vec<(String, Utf16Range)> = Vec::new();
     collect_alias_issues(root, &mut seen_anchors, &mut unresolved);
 
-    unresolved
-        .into_iter()
-        .map(|(name, range)| {
-            let message = if seen_anchors.contains(&name) {
-                format!("Alias *{name} must follow its anchor")
-            } else {
-                format!("Unresolved alias: *{name}")
-            };
-            YamlError { message, range }
-        })
-        .collect()
+    format_unresolved_aliases(unresolved, &seen_anchors)
 }
 
 fn collect_alias_issues(
