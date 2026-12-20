@@ -17,6 +17,8 @@ postcard = { workspace = true }
 serde = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+cordis-logger = { path = "../cordis-logger" }
+cordis-timer = { path = "../cordis-timer" }
 futures-util = { workspace = true }
 ntex = { workspace = true, features = ["tokio"], optional = true }
 tokio = { workspace = true, features = ["fs", "rt", "sync"] }
@@ -26,5 +28,6 @@ wasmtime = { workspace = true }
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 cordis-fs-local = { path = "../cordis-fs-local" }
 cordis-fs-memory = { path = "../cordis-fs-memory" }
+cordis-guest = { path = "../cordis-guest" }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
 wat = "1"
