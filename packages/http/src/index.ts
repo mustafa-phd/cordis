@@ -5,7 +5,7 @@ import fetchFile from '@cordisjs/fetch-file'
 import z from 'schemastery'
 import { parseEventStream } from './event-stream.ts'
 import type { ServerSentEvent } from './event-stream.ts'
-import { createNodeHttpTransport } from './transport.ts'
+import { createNodeHttpTransport, hasAnyHeader } from './transport.ts'
 import type { HttpProxyScope, HttpTransport } from './transport.ts'
 
 export * from './event-stream.ts'
@@ -448,23 +448,6 @@ function normalizeMethod(method: string) {
 // we don't use `raw.ok` because it may be a 3xx redirect
 const validateStatus = (status: number) => status < 400
 
-function isEmptyHeaders(source: Dict | Headers | undefined): boolean {
-  if (!source) return true
-  if (typeof (source as any)[Symbol.iterator] === 'function') {
-    const iterator = (source as Iterable<unknown>)[Symbol.iterator]()
-    const first = iterator.next()
-    if (!first.done) {
-      iterator.return?.()
-      return false
-    }
-    return true
-  }
-  for (const key in source) {
-    if (Object.prototype.hasOwnProperty.call(source, key)) return false
-  }
-  return true
-}
-
 function mergeSingleHeaders(source: Dict | Headers): Dict {
   if (source instanceof Headers) {
     const result: Dict = {}
@@ -479,7 +462,7 @@ function mergeSingleHeaders(source: Dict | Headers): Dict {
   let firstKey: string | undefined
   let multi = false
   for (const key in source) {
-    if (!Object.prototype.hasOwnProperty.call(source, key)) continue
+    if (!Object.hasOwn(source, key)) continue
     if (firstKey === undefined) {
       firstKey = key
     } else {
@@ -495,6 +478,19 @@ function mergeSingleHeaders(source: Dict | Headers): Dict {
   return mergeHeaders([source])
 }
 
+function setMergedHeader(result: Dict, keys: Map<string, string>, key: string, value: any) {
+  const lower = key.toLowerCase()
+  const prev = keys.get(lower)
+  if (prev !== undefined) {
+    delete result[prev]
+    keys.delete(lower)
+  }
+  if (!isNullable(value)) {
+    result[key] = value
+    keys.set(lower, key)
+  }
+}
+
 function mergeHeaders(sources: readonly (Dict | Headers | undefined)[]): Dict {
   const result: Dict = {}
   const keys = new Map<string, string>()
@@ -503,31 +499,12 @@ function mergeHeaders(sources: readonly (Dict | Headers | undefined)[]): Dict {
     if (!source) continue
     if (typeof (source as any)[Symbol.iterator] === 'function') {
       for (const [key, value] of source as Iterable<[string, any]>) {
-        const lower = key.toLowerCase()
-        const prev = keys.get(lower)
-        if (prev !== undefined) {
-          delete result[prev]
-          keys.delete(lower)
-        }
-        if (!isNullable(value)) {
-          result[key] = value
-          keys.set(lower, key)
-        }
+        setMergedHeader(result, keys, key, value)
       }
     } else {
       for (const key in source) {
-        if (!Object.prototype.hasOwnProperty.call(source, key)) continue
-        const value = source[key]
-        const lower = key.toLowerCase()
-        const prev = keys.get(lower)
-        if (prev !== undefined) {
-          delete result[prev]
-          keys.delete(lower)
-        }
-        if (!isNullable(value)) {
-          result[key] = value
-          keys.set(lower, key)
-        }
+        if (!Object.hasOwn(source, key)) continue
+        setMergedHeader(result, keys, key, source[key])
       }
     }
   }
@@ -705,7 +682,7 @@ function mergeConfig<T extends Http.Config>(...configs: (T | undefined)[]): T {
   for (let i = 0; i < configs.length; i++) {
     const config = configs[i]
     if (!config) continue
-    if (!isEmptyHeaders(config.headers)) {
+    if (hasAnyHeader(config.headers)) {
       headerCount++
       singleHeaders = config.headers
     }

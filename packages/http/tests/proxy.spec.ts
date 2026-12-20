@@ -4,7 +4,7 @@ import * as net from 'node:net'
 import type { AddressInfo } from 'node:net'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import Http from '../src/index.ts'
-import { createNodeHttpTransport } from '../src/transport.ts'
+import { createNodeHttpTransport, hasAnyHeader } from '../src/transport.ts'
 
 describe('noProxy', () => {
   const proxy: Http.CustomProxyDescriptor = { type: 'fake', url: 'fake://proxy' }
@@ -384,6 +384,46 @@ describe('proxy dispatcher cache', () => {
     expect(receivedHeaders[5]).toBe(plainObj)
     expect(receivedHeaders[6]).toBe(tupleArr)
     transport.close?.()
+  })
+
+  it('detects header presence across arrays, iterables, null-prototype objects, and shadowed hasOwnProperty', () => {
+    expect(hasAnyHeader(undefined)).toBe(false)
+    expect(hasAnyHeader([])).toBe(false)
+    expect(hasAnyHeader([['x-tuple', '1']])).toBe(true)
+    expect(hasAnyHeader(new Headers())).toBe(false)
+    expect(hasAnyHeader(new Headers({ 'x-token': 'abc' }))).toBe(true)
+
+    let returned = false
+    const iterable: Iterable<[string, string]> = {
+      [Symbol.iterator]() {
+        let yielded = false
+        return {
+          next() {
+            if (!yielded) {
+              yielded = true
+              return { value: ['x-iter', '1'], done: false }
+            }
+            return { value: undefined, done: true }
+          },
+          return() {
+            returned = true
+            return { value: undefined, done: true }
+          },
+        }
+      },
+    }
+    expect(hasAnyHeader(iterable as any)).toBe(true)
+    expect(returned).toBe(true)
+
+    const emptyNullProto = Object.create(null)
+    const nonEmptyNullProto = Object.assign(Object.create(null), { 'x-null-proto': '1' })
+    const inheritedOnly = Object.create({ 'x-inherited': '1' })
+    const shadowed = { hasOwnProperty: '1' }
+
+    expect(hasAnyHeader(emptyNullProto)).toBe(false)
+    expect(hasAnyHeader(nonEmptyNullProto)).toBe(true)
+    expect(hasAnyHeader(inheritedOnly)).toBe(false)
+    expect(hasAnyHeader(shadowed)).toBe(true)
   })
 
   it('evicts the least recently used entry beyond the cache limit and calls close() once', async () => {
