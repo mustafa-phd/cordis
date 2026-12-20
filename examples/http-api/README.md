@@ -10,10 +10,9 @@ A minimal runnable HTTP API built with Cordis, `@cordisjs/server`, and declarati
 
 ## Run Locally
 
-From the repository root, build workspace WASM bindings and TypeScript packages first:
+From the repository root, build the TypeScript workspace packages first:
 
 ```bash
-yarn wasm:build
 yarn build core
 yarn build
 ```
