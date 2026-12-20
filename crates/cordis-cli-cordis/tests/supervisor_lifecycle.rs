@@ -63,8 +63,8 @@ async fn run_scripted_worker(socket_path: std::path::PathBuf, scenario: String) 
 
     use cordis_cli_cordis::ipc::async_io::{read_frame, write_frame};
     use cordis_cli_cordis::{
-        HeartbeatPayload, IpcMessage, StartPayload, DEFAULT_MAX_FRAME_SIZE, EXIT_CODE_FATAL,
-        EXIT_CODE_RELOAD,
+        ExitPayload, HeartbeatPayload, IpcMessage, StartPayload, DEFAULT_MAX_FRAME_SIZE,
+        EXIT_CODE_FATAL, EXIT_CODE_RELOAD,
     };
     use tokio::net::UnixStream;
 
@@ -128,6 +128,18 @@ async fn run_scripted_worker(socket_path: std::path::PathBuf, scenario: String) 
             rogue_status.success(),
             "rogue client must be rejected without receiving ConfigBootstrap (status: {rogue_status:?})"
         );
+    }
+
+    if scenario == "oversized_bootstrap" {
+        write_pid_file_from_env();
+        let stream = UnixStream::connect(&socket_path)
+            .await
+            .expect("worker should connect to Unix socket");
+        let (mut reader, _writer) = stream.into_split();
+        // Block awaiting ConfigBootstrap (mirrors run_supervised_worker).
+        let _ = read_frame(&mut reader, DEFAULT_MAX_FRAME_SIZE).await;
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        return 0;
     }
 
     let stream = UnixStream::connect(&socket_path)
@@ -262,7 +274,90 @@ async fn run_scripted_worker(socket_path: std::path::PathBuf, scenario: String) 
             .unwrap();
             0
         }
+        "stall_on_exit" => {
+            // Receive IpcMessage::Exit and intentionally stall so supervisor enforces exit_timeout_ms.
+            let _ = read_frame(&mut reader, DEFAULT_MAX_FRAME_SIZE).await;
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            0
+        }
+        "worker_exit_then_stall" => {
+            write_frame(
+                &mut writer,
+                &IpcMessage::Exit(ExitPayload {
+                    signal: None,
+                    reason: Some("worker initiated shutdown then stalled".to_string()),
+                }),
+                DEFAULT_MAX_FRAME_SIZE,
+            )
+            .await
+            .unwrap();
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            0
+        }
+        "hold_for_drop" => {
+            write_pid_file_from_env();
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            0
+        }
         other => panic!("unknown test scenario: {other}"),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn write_pid_file_from_env() {
+    if let Some(pid_path) = std::env::var_os("CORDIS_TEST_PID_FILE") {
+        let pid_path = std::path::PathBuf::from(pid_path);
+        let tmp_path = pid_path.with_extension("tmp");
+        std::fs::write(&tmp_path, std::process::id().to_string())
+            .expect("write temporary pid file");
+        std::fs::rename(&tmp_path, &pid_path).expect("rename pid file into place");
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn wait_for_pid_file(path: &std::path::Path) -> u32 {
+    for _ in 0..200 {
+        if let Ok(contents) = std::fs::read_to_string(path) {
+            if let Ok(pid) = contents.trim().parse::<u32>() {
+                return pid;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+    panic!("timed out waiting for worker pid file: {}", path.display());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn is_process_alive(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        tokio::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .await
+            .map(|status| status.success())
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn wait_for_process_exit(pid: u32, timeout: std::time::Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if !is_process_alive(pid).await {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
 }
 
@@ -276,7 +371,11 @@ async fn run_all_integration_tests() {
     test_signal_forwarding_sends_exit_ipc_frame().await;
     test_socket_isolation_and_rogue_peer_rejection().await;
     test_cordis_binary_version_and_supervised_worker().await;
-    println!("all 8 supervisor_lifecycle integration tests passed");
+    test_shutdown_timeout_force_kills_stalled_worker().await;
+    test_worker_initiated_exit_timeout_force_kills_stalled_worker().await;
+    test_oversized_bootstrap_fails_fast_without_orphan().await;
+    test_dropping_supervisor_future_kills_worker().await;
+    println!("all 12 supervisor_lifecycle integration tests passed");
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -539,4 +638,166 @@ async fn test_cordis_binary_version_and_supervised_worker() {
     assert_eq!(outcome.exit_code, 0);
     assert_eq!(outcome.spawns, 1);
     assert_eq!(outcome.heartbeat_timeouts, 0);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn test_shutdown_timeout_force_kills_stalled_worker() {
+    use std::time::Duration;
+
+    use cordis_cli_cordis::{DaemonConfig, SignalKind, Supervisor, WorkerConfig};
+    use tokio::sync::mpsc;
+
+    let (tx, rx) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let _ = tx.send(SignalKind::SigTerm);
+    });
+
+    let config = WorkerConfig {
+        daemon: DaemonConfig {
+            enabled: true,
+            auto_restart: true,
+            exit_timeout_ms: 150,
+            ..DaemonConfig::default()
+        },
+        ..WorkerConfig::default()
+    };
+
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(5),
+        Supervisor::new(config, self_spec("stall_on_exit"))
+            .with_signal_receiver(rx)
+            .run(),
+    )
+    .await
+    .expect("supervisor should force-kill stalled worker instead of hanging")
+    .expect("supervisor run");
+    assert_eq!(outcome.spawns, 1);
+    assert_eq!(outcome.restarts, 0);
+    assert_eq!(outcome.heartbeat_timeouts, 0);
+    assert_eq!(outcome.exit_code, 137); // 128 + SIGKILL(9)
+    assert_eq!(
+        outcome.stop_reason,
+        "worker exited during graceful shutdown"
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn test_worker_initiated_exit_timeout_force_kills_stalled_worker() {
+    use std::time::Duration;
+
+    use cordis_cli_cordis::{DaemonConfig, Supervisor, WorkerConfig};
+
+    let config = WorkerConfig {
+        daemon: DaemonConfig {
+            enabled: true,
+            auto_restart: true,
+            exit_timeout_ms: 100,
+            ..DaemonConfig::default()
+        },
+        ..WorkerConfig::default()
+    };
+
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(5),
+        Supervisor::new(config, self_spec("worker_exit_then_stall")).run(),
+    )
+    .await
+    .expect("supervisor should force-kill worker stalling after emitting Exit")
+    .expect("supervisor run");
+    assert_eq!(outcome.spawns, 1);
+    assert_eq!(outcome.restarts, 0);
+    assert_eq!(outcome.heartbeat_timeouts, 0);
+    assert_eq!(outcome.exit_code, 137); // 128 + SIGKILL(9)
+    assert_eq!(
+        outcome.stop_reason,
+        "worker exited during graceful shutdown"
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn test_oversized_bootstrap_fails_fast_without_orphan() {
+    use std::time::Duration;
+
+    use cordis_cli_cordis::{DaemonConfig, IpcError, Supervisor, WorkerConfig};
+
+    let pid_file = std::env::temp_dir().join(format!(
+        "cordis-test-oversized-bootstrap-{}.pid",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&pid_file);
+
+    let config = WorkerConfig {
+        daemon: DaemonConfig {
+            enabled: true,
+            auto_restart: true,
+            ..DaemonConfig::default()
+        },
+        ..WorkerConfig::default()
+    };
+
+    let spec = self_spec("oversized_bootstrap")
+        .with_env("CORDIS_TEST_PID_FILE", pid_file.to_string_lossy().as_ref());
+
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        Supervisor::new(config, spec).with_max_frame_size(32).run(),
+    )
+    .await
+    .expect("supervisor should fail fast on oversized ConfigBootstrap");
+
+    match result {
+        Err(IpcError::FrameTooLarge { len, max }) => {
+            assert_eq!(max, 32);
+            assert!(len > max);
+        }
+        other => panic!("expected Err(IpcError::FrameTooLarge), got {other:?}"),
+    }
+
+    let worker_pid = wait_for_pid_file(&pid_file).await;
+    let _ = std::fs::remove_file(&pid_file);
+    assert!(
+        wait_for_process_exit(worker_pid, Duration::from_secs(2)).await,
+        "worker process {worker_pid} should be terminated after bootstrap failure"
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn test_dropping_supervisor_future_kills_worker() {
+    use std::time::Duration;
+
+    use cordis_cli_cordis::{DaemonConfig, Supervisor, WorkerConfig};
+
+    let pid_file = std::env::temp_dir().join(format!(
+        "cordis-test-kill-on-drop-{}.pid",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&pid_file);
+
+    let config = WorkerConfig {
+        daemon: DaemonConfig {
+            enabled: true,
+            auto_restart: true,
+            ..DaemonConfig::default()
+        },
+        ..WorkerConfig::default()
+    };
+
+    let spec = self_spec("hold_for_drop")
+        .with_env("CORDIS_TEST_PID_FILE", pid_file.to_string_lossy().as_ref());
+
+    let worker_pid = {
+        let sup_fut = Supervisor::new(config, spec).run();
+        tokio::pin!(sup_fut);
+        tokio::select! {
+            res = &mut sup_fut => panic!("supervisor unexpectedly completed before drop: {res:?}"),
+            pid = wait_for_pid_file(&pid_file) => pid,
+        }
+    };
+
+    let _ = std::fs::remove_file(&pid_file);
+    assert!(
+        wait_for_process_exit(worker_pid, Duration::from_secs(2)).await,
+        "worker process {worker_pid} should be killed when supervisor future is dropped"
+    );
 }

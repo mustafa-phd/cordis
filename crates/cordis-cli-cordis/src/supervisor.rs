@@ -340,6 +340,7 @@ impl Supervisor {
         let expected_uid = current_effective_uid(guard.dir());
 
         let mut cmd = Command::new(&self.launch_spec.program);
+        cmd.kill_on_drop(true);
         cmd.arg(WORKER_IPC_FLAG).arg(guard.socket_path());
         for arg in &self.launch_spec.extra_args {
             cmd.arg(arg);
@@ -407,16 +408,27 @@ impl Supervisor {
             config: self.config.clone(),
             shared: shared.clone(),
         });
-        let _ = write_frame(&mut writer, &bootstrap, self.max_frame_size).await;
+        if let Err(err) = write_frame(&mut writer, &bootstrap, self.max_frame_size).await {
+            drop(writer);
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            logger.error(vec![format!(
+                "daemon: failed to send ConfigBootstrap: {err}"
+            )
+            .into()]);
+            return Err(err);
+        }
 
         let mut ipc_stream = Box::pin(into_message_stream(reader, self.max_frame_size));
         let mut ipc_open = true;
+        let mut signals_open = true;
         let mut started = false;
         let mut started_at: Option<Instant> = None;
         let mut exiting = false;
         let mut heartbeat_timed_out = false;
         let mut active_heartbeat_timeout_ms: Option<u64> = None;
         let mut heartbeat_sleep: Option<Pin<Box<Sleep>>> = None;
+        let mut shutdown_sleep: Option<Pin<Box<Sleep>>> = None;
 
         let exit_status = loop {
             tokio::select! {
@@ -452,8 +464,18 @@ impl Supervisor {
                             }
                         }
                         Some(Ok(IpcMessage::Exit(_))) => {
+                            let already_exiting = exiting;
                             exiting = true;
                             heartbeat_sleep = None;
+                            if !already_exiting {
+                                if self.config.daemon.exit_timeout_ms == 0 {
+                                    let _ = child.start_kill();
+                                } else {
+                                    shutdown_sleep = Some(Box::pin(tokio::time::sleep(
+                                        Duration::from_millis(self.config.daemon.exit_timeout_ms),
+                                    )));
+                                }
+                            }
                         }
                         Some(Ok(IpcMessage::ConfigBootstrap(_))) => {
                             // Unexpected from worker; ignore safely.
@@ -477,8 +499,22 @@ impl Supervisor {
                     logger.error(vec!["daemon: heartbeat timeout".into()]);
                     let _ = child.start_kill();
                 }
-                maybe_sig = signal_rx.recv() => {
+                () = async {
+                    if let Some(sleep) = shutdown_sleep.as_mut() {
+                        sleep.as_mut().await;
+                    }
+                }, if shutdown_sleep.is_some() => {
+                    shutdown_sleep = None;
+                    logger.warn(vec![format!(
+                        "daemon: worker shutdown timed out after {}ms, sending SIGKILL",
+                        self.config.daemon.exit_timeout_ms
+                    )
+                    .into()]);
+                    let _ = child.start_kill();
+                }
+                maybe_sig = signal_rx.recv(), if signals_open => {
                     let Some(sig) = maybe_sig else {
+                        signals_open = false;
                         continue;
                     };
                     let already_exiting = exiting;
@@ -492,10 +528,16 @@ impl Supervisor {
                         if write_frame(&mut writer, &exit_msg, self.max_frame_size)
                             .await
                             .is_err()
+                            || self.config.daemon.exit_timeout_ms == 0
                         {
                             let _ = child.start_kill();
+                        } else {
+                            shutdown_sleep = Some(Box::pin(tokio::time::sleep(
+                                Duration::from_millis(self.config.daemon.exit_timeout_ms),
+                            )));
                         }
                     } else {
+                        shutdown_sleep = None;
                         let _ = child.start_kill();
                     }
                 }
