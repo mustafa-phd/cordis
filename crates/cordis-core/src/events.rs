@@ -1,12 +1,12 @@
-use crate::context::Context;
+use crate::context::{Context, ContextFilter};
 use crate::error::{AggregateError, CoreError};
 use crate::fiber::{Disposable, EffectOutput};
 use futures_util::future::{join_all, BoxFuture};
 use serde::{Deserialize, Serialize};
 use std::any::Any;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 static NEXT_HOOK_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -90,79 +90,141 @@ struct HookEntry {
     callback: HookCallback,
 }
 
+struct HookBucket {
+    entries: BTreeMap<i64, Arc<HookEntry>>,
+    index: HashMap<u64, i64>,
+    next_prepend_key: i64,
+    next_append_key: i64,
+    snapshot: Option<Arc<[Arc<HookEntry>]>>,
+}
+
+impl HookBucket {
+    fn new() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            index: HashMap::new(),
+            next_prepend_key: -1,
+            next_append_key: 1,
+            snapshot: None,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn insert(&mut self, entry: Arc<HookEntry>, prepend: bool) {
+        let key = if prepend {
+            let k = self.next_prepend_key;
+            self.next_prepend_key -= 1;
+            k
+        } else {
+            let k = self.next_append_key;
+            self.next_append_key += 1;
+            k
+        };
+        let id = entry.id;
+        self.entries.insert(key, entry);
+        self.index.insert(id, key);
+        self.snapshot = None;
+    }
+
+    fn remove(&mut self, id: u64) {
+        if let Some(key) = self.index.remove(&id) {
+            self.entries.remove(&key);
+            self.snapshot = None;
+        }
+    }
+
+    fn get_or_build_snapshot(&mut self) -> Arc<[Arc<HookEntry>]> {
+        if let Some(snap) = &self.snapshot {
+            return Arc::clone(snap);
+        }
+        let snap: Arc<[Arc<HookEntry>]> = self.entries.values().cloned().collect();
+        self.snapshot = Some(Arc::clone(&snap));
+        snap
+    }
+}
+
+#[inline]
+fn hook_matches<F>(
+    hook: &HookEntry,
+    source_filter: Option<&ContextFilter>,
+    custom_filter: Option<&F>,
+) -> bool
+where
+    F: Fn(&Context) -> bool + ?Sized,
+{
+    if hook.removed.load(Ordering::SeqCst) {
+        return false;
+    }
+    if hook.options.global {
+        return true;
+    }
+    if let Some(f) = custom_filter {
+        if !f(&hook.ctx) {
+            return false;
+        }
+    }
+    if let Some(f) = source_filter {
+        if !f(&hook.ctx) {
+            return false;
+        }
+    }
+    true
+}
+
 pub(crate) struct EventEmitterInner {
     label: String,
-    hooks: Mutex<HashMap<String, Vec<Arc<HookEntry>>>>,
+    hooks: RwLock<HashMap<String, HookBucket>>,
 }
 
 impl EventEmitterInner {
     pub(crate) fn new(label: impl Into<String>) -> Self {
         Self {
             label: label.into(),
-            hooks: Mutex::new(HashMap::new()),
+            hooks: RwLock::new(HashMap::new()),
         }
     }
 
     pub(crate) fn has_hooks(&self, name: &str) -> bool {
-        let hooks = self.hooks.lock().unwrap();
-        hooks.get(name).is_some_and(|list| !list.is_empty())
+        let hooks = self.hooks.read().unwrap();
+        hooks.get(name).is_some_and(|bucket| !bucket.is_empty())
     }
 
     pub(crate) fn bucket_count(&self, name: &str) -> usize {
-        let hooks = self.hooks.lock().unwrap();
-        hooks.get(name).map_or(0, Vec::len)
+        let hooks = self.hooks.read().unwrap();
+        hooks.get(name).map_or(0, HookBucket::len)
     }
 
     pub(crate) fn has_bucket(&self, name: &str) -> bool {
-        let hooks = self.hooks.lock().unwrap();
+        let hooks = self.hooks.read().unwrap();
         hooks.contains_key(name)
     }
 
-    fn snapshot_hooks(
-        &self,
-        name: &str,
-        source: Option<&Context>,
-        custom_filter: Option<&dyn Fn(&Context) -> bool>,
-    ) -> Vec<Arc<HookEntry>> {
-        let list = {
-            let hooks = self.hooks.lock().unwrap();
-            match hooks.get(name) {
-                Some(v) => v.clone(),
-                None => return Vec::new(),
+    fn snapshot_hooks(&self, name: &str) -> Option<Arc<[Arc<HookEntry>]>> {
+        {
+            let hooks = self.hooks.read().unwrap();
+            let bucket = hooks.get(name)?;
+            if let Some(snap) = &bucket.snapshot {
+                return Some(Arc::clone(snap));
             }
-        };
-        let source_filter = source.and_then(|ctx| ctx.filter_predicate());
-        list.into_iter()
-            .filter(|hook| {
-                if hook.removed.load(Ordering::SeqCst) {
-                    return false;
-                }
-                if hook.options.global {
-                    return true;
-                }
-                if let Some(f) = custom_filter {
-                    if !f(&hook.ctx) {
-                        return false;
-                    }
-                }
-                if let Some(f) = source_filter {
-                    if !f(&hook.ctx) {
-                        return false;
-                    }
-                }
-                true
-            })
-            .collect()
+        }
+        let mut hooks = self.hooks.write().unwrap();
+        let bucket = hooks.get_mut(name)?;
+        Some(bucket.get_or_build_snapshot())
     }
 
     fn unregister(&self, name: &str, hook: &Arc<HookEntry>) {
         hook.removed.store(true, Ordering::SeqCst);
-        let mut hooks = self.hooks.lock().unwrap();
-        if let Some(list) = hooks.get_mut(name) {
-            if let Some(pos) = list.iter().position(|h| h.id == hook.id) {
-                list.remove(pos);
-            }
-            if list.is_empty() {
+        let mut hooks = self.hooks.write().unwrap();
+        if let Some(bucket) = hooks.get_mut(name) {
+            bucket.remove(hook.id);
+            if bucket.is_empty() {
                 hooks.remove(name);
             }
         }
@@ -190,13 +252,11 @@ impl EventEmitterInner {
                     callback,
                 });
                 {
-                    let mut hooks = inner.hooks.lock().unwrap();
-                    let list = hooks.entry(name_owned.clone()).or_default();
-                    if options.prepend {
-                        list.insert(0, Arc::clone(&entry));
-                    } else {
-                        list.push(Arc::clone(&entry));
-                    }
+                    let mut hooks = inner.hooks.write().unwrap();
+                    let bucket = hooks
+                        .entry(name_owned.clone())
+                        .or_insert_with(HookBucket::new);
+                    bucket.insert(Arc::clone(&entry), options.prepend);
                 }
                 let inner_dispose = Arc::clone(&inner);
                 let name_dispose = name_owned.clone();
@@ -507,11 +567,14 @@ impl EventEmitter {
         filter: Option<&dyn Fn(&Context) -> bool>,
         payload: &E::Payload,
     ) -> (usize, Result<(), AggregateError>) {
-        let hooks = self.inner.snapshot_hooks(E::NAME, source, filter);
+        let Some(hooks) = self.inner.snapshot_hooks(E::NAME) else {
+            return (0, Ok(()));
+        };
+        let source_filter = source.and_then(|ctx| ctx.filter_predicate());
         let mut matched = 0usize;
         let mut errors = Vec::new();
-        for hook in hooks {
-            if hook.removed.load(Ordering::SeqCst) {
+        for hook in hooks.iter() {
+            if !hook_matches(hook, source_filter, filter) {
                 continue;
             }
             if let HookCallback::Sync(cb) = &hook.callback {
@@ -561,18 +624,18 @@ impl EventEmitter {
         filter: Option<&(dyn Fn(&Context) -> bool + Sync)>,
         payload: Arc<E::Payload>,
     ) -> Result<(), AggregateError> {
-        let hooks = self.inner.snapshot_hooks(
-            E::NAME,
-            source,
-            filter.map(|f| f as &dyn Fn(&Context) -> bool),
-        );
+        let Some(hooks) = self.inner.snapshot_hooks(E::NAME) else {
+            return Ok(());
+        };
+        let source_filter = source.and_then(|ctx| ctx.filter_predicate());
         let mut futs: Vec<BoxFuture<'static, Result<(), CoreError>>> = Vec::new();
-        for hook in hooks {
-            if hook.removed.load(Ordering::SeqCst) {
+        for hook in hooks.iter() {
+            if !hook_matches(hook, source_filter, filter) {
                 continue;
             }
             match &hook.callback {
                 HookCallback::Sync(cb) => {
+                    let hook = Arc::clone(hook);
                     let cb = Arc::clone(cb);
                     let payload = Arc::clone(&payload);
                     futs.push(Box::pin(async move {
@@ -583,6 +646,7 @@ impl EventEmitter {
                     }));
                 }
                 HookCallback::Async(cb) => {
+                    let hook = Arc::clone(hook);
                     let cb = Arc::clone(cb);
                     let payload: Arc<dyn Any + Send + Sync> = payload.clone();
                     futs.push(Box::pin(async move {
@@ -630,9 +694,12 @@ impl EventEmitter {
         E: EventKey<Output = Option<R>>,
         R: Send + Sync + 'static,
     {
-        let hooks = self.inner.snapshot_hooks(E::NAME, source, filter);
-        for hook in hooks {
-            if hook.removed.load(Ordering::SeqCst) {
+        let Some(hooks) = self.inner.snapshot_hooks(E::NAME) else {
+            return Ok(None);
+        };
+        let source_filter = source.and_then(|ctx| ctx.filter_predicate());
+        for hook in hooks.iter() {
+            if !hook_matches(hook, source_filter, filter) {
                 continue;
             }
             if let HookCallback::Sync(cb) = &hook.callback {
@@ -675,13 +742,12 @@ impl EventEmitter {
         E: EventKey<Output = Option<R>>,
         R: Send + Sync + 'static,
     {
-        let hooks = self.inner.snapshot_hooks(
-            E::NAME,
-            source,
-            filter.map(|f| f as &dyn Fn(&Context) -> bool),
-        );
-        for hook in hooks {
-            if hook.removed.load(Ordering::SeqCst) {
+        let Some(hooks) = self.inner.snapshot_hooks(E::NAME) else {
+            return Ok(None);
+        };
+        let source_filter = source.and_then(|ctx| ctx.filter_predicate());
+        for hook in hooks.iter() {
+            if !hook_matches(hook, source_filter, filter) {
                 continue;
             }
             let res = match &hook.callback {
@@ -732,15 +798,15 @@ impl EventEmitter {
         E: EventKey,
         F: FnOnce() -> Result<E::Output, CoreError>,
     {
-        if !self.inner.has_hooks(E::NAME) {
+        let Some(hooks) = self.inner.snapshot_hooks(E::NAME) else {
             return inner();
-        }
-        let hooks = self.inner.snapshot_hooks(E::NAME, source, filter);
+        };
         if hooks.is_empty() {
             return inner();
         }
+        let source_filter = source.and_then(|ctx| ctx.filter_predicate());
         let mut inner_opt = Some(inner);
-        let boxed = dispatch_cascade_sync(&hooks, 0, payload, &mut || {
+        let boxed = dispatch_cascade_sync(&hooks, 0, source_filter, filter, payload, &mut || {
             let f = inner_opt
                 .take()
                 .ok_or_else(|| CoreError::custom("next() called multiple times"))?;
@@ -779,17 +845,26 @@ impl EventEmitter {
         E: EventKey,
         F: FnOnce() -> BoxFuture<'static, Result<E::Output, CoreError>> + Send + 'static,
     {
-        if !self.inner.has_hooks(E::NAME) {
+        let Some(hooks) = self.inner.snapshot_hooks(E::NAME) else {
             return inner().await;
-        }
-        let hooks = self.inner.snapshot_hooks(
-            E::NAME,
-            source,
-            filter.map(|f| f as &dyn Fn(&Context) -> bool),
-        );
+        };
         if hooks.is_empty() {
             return inner().await;
         }
+        let source_filter = source.and_then(|ctx| ctx.filter_predicate()).cloned();
+        let (hooks, source_filter) = if filter.is_some() {
+            let filtered: Arc<[Arc<HookEntry>]> = hooks
+                .iter()
+                .filter(|hook| hook_matches(hook, source_filter.as_ref(), filter))
+                .cloned()
+                .collect();
+            if filtered.is_empty() {
+                return inner().await;
+            }
+            (filtered, None)
+        } else {
+            (hooks, source_filter)
+        };
         let inner_cell: AsyncInnerCell = Arc::new(Mutex::new(Some(Box::new(move || {
             let fut = inner();
             Box::pin(async move {
@@ -797,9 +872,9 @@ impl EventEmitter {
                 Ok(Box::new(out) as Box<dyn Any + Send + Sync>)
             })
         }))));
-        let hooks = Arc::new(hooks);
         let any_payload: Arc<dyn Any + Send + Sync> = payload;
-        let boxed = dispatch_cascade_async(hooks, 0, any_payload, inner_cell).await?;
+        let boxed =
+            dispatch_cascade_async(hooks, 0, source_filter, any_payload, inner_cell).await?;
         boxed
             .downcast::<E::Output>()
             .map(|b| *b)
@@ -810,10 +885,12 @@ impl EventEmitter {
 fn dispatch_cascade_sync(
     hooks: &[Arc<HookEntry>],
     mut index: usize,
+    source_filter: Option<&ContextFilter>,
+    custom_filter: Option<&dyn Fn(&Context) -> bool>,
     payload: &dyn Any,
     inner: &mut dyn FnMut() -> Result<Box<dyn Any + Send + Sync>, CoreError>,
 ) -> Result<Box<dyn Any + Send + Sync>, CoreError> {
-    while index < hooks.len() && hooks[index].removed.load(Ordering::SeqCst) {
+    while index < hooks.len() && !hook_matches(&hooks[index], source_filter, custom_filter) {
         index += 1;
     }
     if index >= hooks.len() {
@@ -828,11 +905,25 @@ fn dispatch_cascade_sync(
                     return Err(CoreError::custom("next() called multiple times"));
                 }
                 called = true;
-                dispatch_cascade_sync(hooks, index + 1, payload, inner)
+                dispatch_cascade_sync(
+                    hooks,
+                    index + 1,
+                    source_filter,
+                    custom_filter,
+                    payload,
+                    inner,
+                )
             };
             cb(payload, &mut next)
         }
-        _ => dispatch_cascade_sync(hooks, index + 1, payload, inner),
+        _ => dispatch_cascade_sync(
+            hooks,
+            index + 1,
+            source_filter,
+            custom_filter,
+            payload,
+            inner,
+        ),
     }
 }
 
@@ -848,13 +939,16 @@ type AsyncInnerCell = Arc<
 >;
 
 fn dispatch_cascade_async(
-    hooks: Arc<Vec<Arc<HookEntry>>>,
+    hooks: Arc<[Arc<HookEntry>]>,
     mut index: usize,
+    source_filter: Option<ContextFilter>,
     payload: Arc<dyn Any + Send + Sync>,
     inner: AsyncInnerCell,
 ) -> BoxFuture<'static, Result<Box<dyn Any + Send + Sync>, CoreError>> {
     Box::pin(async move {
-        while index < hooks.len() && hooks[index].removed.load(Ordering::SeqCst) {
+        let no_custom: Option<&dyn Fn(&Context) -> bool> = None;
+        while index < hooks.len() && !hook_matches(&hooks[index], source_filter.as_ref(), no_custom)
+        {
             index += 1;
         }
         if index >= hooks.len() {
@@ -870,6 +964,7 @@ fn dispatch_cascade_async(
             HookCallback::CascadeAsync(cb) => {
                 let called = Arc::new(AtomicBool::new(false));
                 let hooks_next = Arc::clone(&hooks);
+                let source_filter_next = source_filter.clone();
                 let payload_next = Arc::clone(&payload);
                 let inner_next = Arc::clone(&inner);
                 let next: AsyncCascadeNext = Arc::new(move || {
@@ -881,13 +976,14 @@ fn dispatch_cascade_async(
                     dispatch_cascade_async(
                         Arc::clone(&hooks_next),
                         index + 1,
+                        source_filter_next.clone(),
                         Arc::clone(&payload_next),
                         Arc::clone(&inner_next),
                     )
                 });
                 cb(payload, next).await
             }
-            _ => dispatch_cascade_async(hooks, index + 1, payload, inner).await,
+            _ => dispatch_cascade_async(hooks, index + 1, source_filter, payload, inner).await,
         }
     })
 }

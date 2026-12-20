@@ -5,11 +5,11 @@ use crate::fiber::{Disposable, EffectOutput, Fiber};
 use crate::scoped::Scoped;
 use crate::service::Service;
 use std::any::Any;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context as TaskContext, Poll, Waker};
 
 static NEXT_IMPL_ID: AtomicU64 = AtomicU64::new(1);
@@ -54,34 +54,30 @@ pub struct ServiceImpl {
     pub(crate) name: String,
     pub(crate) ctx: Context,
     pub(crate) isolate: RealmId,
-    pub(crate) value: Mutex<Arc<dyn Any + Send + Sync>>,
+    pub(crate) value: RwLock<Arc<dyn Any + Send + Sync>>,
     pub(crate) check: Option<CheckFn>,
-    pub(crate) dependents: Mutex<Vec<Fiber>>,
+    pub(crate) dependents: Mutex<HashMap<u64, Fiber>>,
     pub(crate) release_waiters: Mutex<Vec<Waker>>,
 }
 
 impl ServiceImpl {
     pub(crate) fn value(&self) -> Arc<dyn Any + Send + Sync> {
-        Arc::clone(&self.value.lock().unwrap())
+        Arc::clone(&self.value.read().unwrap())
     }
 
     pub(crate) fn set_value(&self, val: Arc<dyn Any + Send + Sync>) {
-        *self.value.lock().unwrap() = val;
+        *self.value.write().unwrap() = val;
     }
 
     pub(crate) fn add_dependent(&self, fiber: Fiber) {
         let mut deps = self.dependents.lock().unwrap();
-        if !deps.iter().any(|f| f.id() == fiber.id()) {
-            deps.push(fiber);
-        }
+        deps.entry(fiber.id()).or_insert(fiber);
     }
 
     pub(crate) fn remove_dependent(&self, fiber_id: u64) -> bool {
         let (removed, now_empty, waiters) = {
             let mut deps = self.dependents.lock().unwrap();
-            let before = deps.len();
-            deps.retain(|f| f.id() != fiber_id);
-            let removed = deps.len() != before;
+            let removed = deps.remove(&fiber_id).is_some();
             let now_empty = deps.is_empty();
             let waiters = if removed && now_empty {
                 std::mem::take(&mut *self.release_waiters.lock().unwrap())
@@ -193,17 +189,17 @@ pub fn locate(ctx: &Context, name: &str) -> Option<Located> {
 }
 
 pub(crate) struct ServiceRegistryInner {
-    pub(crate) store: Mutex<HashMap<RealmId, Arc<ServiceImpl>>>,
-    pub(crate) props: Mutex<HashMap<String, PropertyKind>>,
-    pub(crate) dependents: Mutex<HashMap<String, Vec<Fiber>>>,
+    pub(crate) store: RwLock<HashMap<RealmId, Arc<ServiceImpl>>>,
+    pub(crate) props: RwLock<HashMap<String, PropertyKind>>,
+    pub(crate) dependents: Mutex<HashMap<String, HashMap<u64, Fiber>>>,
     pub(crate) events: Arc<EventEmitterInner>,
 }
 
 impl ServiceRegistryInner {
     pub(crate) fn new() -> Self {
         Self {
-            store: Mutex::new(HashMap::new()),
-            props: Mutex::new(HashMap::new()),
+            store: RwLock::new(HashMap::new()),
+            props: RwLock::new(HashMap::new()),
             dependents: Mutex::new(HashMap::new()),
             events: Arc::new(EventEmitterInner::new("ctx[Context.services]")),
         }
@@ -217,7 +213,7 @@ impl ServiceRegistryInner {
     ) -> Option<Arc<ServiceImpl>> {
         let key = ctx.realm_of(name)?;
         let impl_ = {
-            let store = self.store.lock().unwrap();
+            let store = self.store.read().unwrap();
             store.get(&key).cloned()?
         };
         if strict && !impl_.ctx.fiber().is_ready() {
@@ -228,17 +224,17 @@ impl ServiceRegistryInner {
 
     pub(crate) fn track(&self, fiber: &Fiber, name: &str) {
         let mut deps = self.dependents.lock().unwrap();
-        let list = deps.entry(name.to_owned()).or_default();
-        if !list.iter().any(|f| f.id() == fiber.id()) {
-            list.push(fiber.clone());
-        }
+        deps.entry(name.to_owned())
+            .or_default()
+            .entry(fiber.id())
+            .or_insert_with(|| fiber.clone());
     }
 
     pub(crate) fn untrack(&self, fiber_id: u64, name: &str) {
         let mut deps = self.dependents.lock().unwrap();
-        if let Some(list) = deps.get_mut(name) {
-            list.retain(|f| f.id() != fiber_id);
-            if list.is_empty() {
+        if let Some(map) = deps.get_mut(name) {
+            map.remove(&fiber_id);
+            if map.is_empty() {
                 deps.remove(name);
             }
         }
@@ -343,7 +339,7 @@ impl ServiceRegistry {
 
     /// Returns whether a property or service `name` is declared on the registry.
     pub fn has_property(&self, name: &str) -> bool {
-        let props = self.inner.props.lock().unwrap();
+        let props = self.inner.props.read().unwrap();
         props.contains_key(name)
     }
 
@@ -363,7 +359,7 @@ impl ServiceRegistry {
             .realm_of(name)
             .ok_or_else(|| AccessError::cannot_set_without_provide(name))?;
         let impl_ = {
-            let store = self.inner.store.lock().unwrap();
+            let store = self.inner.store.read().unwrap();
             store
                 .get(&key)
                 .cloned()
@@ -407,7 +403,7 @@ impl ServiceRegistry {
         owner_ctx.clone().fiber().effect(
             move || {
                 {
-                    let mut props = inner.props.lock().unwrap();
+                    let mut props = inner.props.write().unwrap();
                     if let Some(existing) = props.get(&name) {
                         if *existing != PropertyKind::Service {
                             return Err(
@@ -425,14 +421,14 @@ impl ServiceRegistry {
                     name: name.clone(),
                     ctx: owner_ctx.clone(),
                     isolate: key,
-                    value: Mutex::new(value),
+                    value: RwLock::new(value),
                     check,
-                    dependents: Mutex::new(Vec::new()),
+                    dependents: Mutex::new(HashMap::new()),
                     release_waiters: Mutex::new(Vec::new()),
                 });
 
                 {
-                    let mut store = inner.store.lock().unwrap();
+                    let mut store = inner.store.write().unwrap();
                     if let Some(existing) = store.get(&key) {
                         return Err(AccessError::already_registered(
                             &name,
@@ -455,7 +451,7 @@ impl ServiceRegistry {
                 Ok(EffectOutput::async_disposer(move || {
                     Box::pin(async move {
                         {
-                            let mut store = inner_dispose.store.lock().unwrap();
+                            let mut store = inner_dispose.store.write().unwrap();
                             if store
                                 .get(&impl_dispose.isolate)
                                 .is_some_and(|cur| cur.id == impl_dispose.id)
@@ -489,7 +485,7 @@ impl ServiceRegistry {
         owner_ctx.fiber().effect(
             move || {
                 {
-                    let mut props = inner.props.lock().unwrap();
+                    let mut props = inner.props.write().unwrap();
                     if let Some(existing) = props.get(&name) {
                         return Err(AccessError::already_declared(&name, existing.as_str()).into());
                     }
@@ -498,7 +494,7 @@ impl ServiceRegistry {
                 let inner_dispose = Arc::clone(&inner);
                 let name_dispose = name.clone();
                 Ok(EffectOutput::sync(move || {
-                    inner_dispose.props.lock().unwrap().remove(&name_dispose);
+                    inner_dispose.props.write().unwrap().remove(&name_dispose);
                     Ok(())
                 }))
             },
@@ -522,10 +518,11 @@ impl ServiceRegistry {
         let mut fibers: Vec<Fiber> = Vec::new();
         {
             let deps = self.inner.dependents.lock().unwrap();
+            let mut seen = HashSet::new();
             for &name in names {
-                if let Some(list) = deps.get(name) {
-                    for fiber in list {
-                        if !fibers.iter().any(|f| f.id() == fiber.id()) {
+                if let Some(map) = deps.get(name) {
+                    for (&fiber_id, fiber) in map {
+                        if seen.insert(fiber_id) {
                             fibers.push(fiber.clone());
                         }
                     }
