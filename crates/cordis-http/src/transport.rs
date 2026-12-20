@@ -74,8 +74,6 @@ mod native {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-    use base64::Engine;
     use bytes::Bytes;
     use futures_util::future::BoxFuture;
     use futures_util::{stream, StreamExt};
@@ -84,7 +82,6 @@ mod native {
     use ntex::http::Method;
     use ntex::ws::{CloseCode, CloseReason, Frame, Message, WsClient, WsClientConfig, WsSink};
     use ntex::SharedCfg;
-    use percent_encoding::percent_decode_str;
     use tokio::io::{
         AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader,
     };
@@ -141,38 +138,11 @@ mod native {
 
     impl HttpForwardProxyConn {
         fn new(proxy_url: &str) -> Result<Self, io::Error> {
-            let parsed = Url::parse(proxy_url).map_err(|e| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("invalid proxy URL: {e}"),
-                )
-            })?;
-            let proxy_host = parsed
-                .host_str()
-                .ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "proxy URL missing host")
-                })?
-                .to_owned();
-            let proxy_port = parsed.port_or_known_default().unwrap_or(8080);
-            let proxy_auth = if !parsed.username().is_empty() || parsed.password().is_some() {
-                let user = percent_decode_str(parsed.username())
-                    .decode_utf8_lossy()
-                    .into_owned();
-                let pass = parsed
-                    .password()
-                    .map(|p| percent_decode_str(p).decode_utf8_lossy().into_owned())
-                    .unwrap_or_default();
-                Some(format!(
-                    "Basic {}",
-                    BASE64_STANDARD.encode(format!("{user}:{pass}"))
-                ))
-            } else {
-                None
-            };
+            let parsed = crate::socks::parse_http_proxy_url(proxy_url)?;
             Ok(Self {
-                proxy_host,
-                proxy_port,
-                proxy_auth,
+                proxy_host: parsed.host,
+                proxy_port: parsed.port,
+                proxy_auth: parsed.auth,
                 idle: Rc::new(RefCell::new(None)),
             })
         }

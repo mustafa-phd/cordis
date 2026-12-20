@@ -43,38 +43,53 @@ pub struct ProxyConnector {
     kind: ProxyConnectorKind,
 }
 
+/// Parsed components of an HTTP proxy URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ParsedHttpProxy {
+    pub(crate) host: String,
+    pub(crate) port: u16,
+    pub(crate) auth: Option<String>,
+}
+
+/// Parses an HTTP proxy URL into host, port (falling back to scheme default or `8080`),
+/// and an optional `Basic` `Proxy-Authorization` header value with percent-decoded credentials.
+pub(crate) fn parse_http_proxy_url(proxy_url: &str) -> Result<ParsedHttpProxy, io::Error> {
+    let parsed = Url::parse(proxy_url).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid proxy URL: {e}"),
+        )
+    })?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "proxy URL missing host"))?
+        .to_owned();
+    let port = parsed.port_or_known_default().unwrap_or(8080);
+    let auth = if !parsed.username().is_empty() || parsed.password().is_some() {
+        let user = percent_decode_str(parsed.username())
+            .decode_utf8_lossy()
+            .into_owned();
+        let pass = parsed
+            .password()
+            .map(|p| percent_decode_str(p).decode_utf8_lossy().into_owned())
+            .unwrap_or_default();
+        let token = BASE64_STANDARD.encode(format!("{user}:{pass}"));
+        Some(format!("Basic {token}"))
+    } else {
+        None
+    };
+    Ok(ParsedHttpProxy { host, port, auth })
+}
+
 impl ProxyConnector {
     /// Creates an HTTP CONNECT proxy connector from a proxy URL (e.g. `http://user:pass@127.0.0.1:8080`).
     pub fn http_connect(proxy_url: &str) -> Result<Self, io::Error> {
-        let parsed = Url::parse(proxy_url).map_err(|e| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("invalid proxy URL: {e}"),
-            )
-        })?;
-        let host = parsed
-            .host_str()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "proxy URL missing host"))?
-            .to_owned();
-        let port = parsed.port_or_known_default().unwrap_or(8080);
-        let proxy_auth = if !parsed.username().is_empty() || parsed.password().is_some() {
-            let user = percent_decode_str(parsed.username())
-                .decode_utf8_lossy()
-                .into_owned();
-            let pass = parsed
-                .password()
-                .map(|p| percent_decode_str(p).decode_utf8_lossy().into_owned())
-                .unwrap_or_default();
-            let token = BASE64_STANDARD.encode(format!("{user}:{pass}"));
-            Some(format!("Basic {token}"))
-        } else {
-            None
-        };
+        let parsed = parse_http_proxy_url(proxy_url)?;
         Ok(Self {
             kind: ProxyConnectorKind::HttpConnect {
-                proxy_host: host,
-                proxy_port: port,
-                proxy_auth,
+                proxy_host: parsed.host,
+                proxy_port: parsed.port,
+                proxy_auth: parsed.auth,
                 timeout_ms: DEFAULT_PROXY_HANDSHAKE_TIMEOUT_MS,
             },
         })
@@ -517,5 +532,108 @@ fn format_host_port(host: &str, port: u16) -> String {
         format!("[{clean}]:{port}")
     } else {
         format!("{clean}:{port}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_http_proxy_url_explicit_ports() {
+        let ipv4 = parse_http_proxy_url("http://127.0.0.1:8888").unwrap();
+        assert_eq!(
+            ipv4,
+            ParsedHttpProxy {
+                host: "127.0.0.1".to_owned(),
+                port: 8888,
+                auth: None,
+            }
+        );
+
+        let ipv6 = parse_http_proxy_url("http://[::1]:3128").unwrap();
+        assert_eq!(
+            ipv6,
+            ParsedHttpProxy {
+                host: "[::1]".to_owned(),
+                port: 3128,
+                auth: None,
+            }
+        );
+    }
+
+    #[test]
+    fn parse_http_proxy_url_default_scheme_ports() {
+        let http = parse_http_proxy_url("http://proxy.example.com").unwrap();
+        assert_eq!(http.host, "proxy.example.com");
+        assert_eq!(http.port, 80);
+        assert_eq!(http.auth, None);
+
+        let https = parse_http_proxy_url("https://proxy.example.com").unwrap();
+        assert_eq!(https.host, "proxy.example.com");
+        assert_eq!(https.port, 443);
+        assert_eq!(https.auth, None);
+    }
+
+    #[test]
+    fn parse_http_proxy_url_port_8080_fallback() {
+        let unknown_scheme = parse_http_proxy_url("proxy://proxy.example.com").unwrap();
+        assert_eq!(unknown_scheme.host, "proxy.example.com");
+        assert_eq!(unknown_scheme.port, 8080);
+        assert_eq!(unknown_scheme.auth, None);
+    }
+
+    #[test]
+    fn parse_http_proxy_url_percent_decoded_credentials() {
+        let parsed =
+            parse_http_proxy_url("http://alice%40example.com:p%3Ass%20word@127.0.0.1:8080")
+                .unwrap();
+        assert_eq!(parsed.host, "127.0.0.1");
+        assert_eq!(parsed.port, 8080);
+        assert_eq!(
+            parsed.auth,
+            Some(format!(
+                "Basic {}",
+                BASE64_STANDARD.encode("alice@example.com:p:ss word")
+            ))
+        );
+    }
+
+    #[test]
+    fn parse_http_proxy_url_username_only_and_password_only_auth() {
+        let user_only = parse_http_proxy_url("http://alice@127.0.0.1:8080").unwrap();
+        assert_eq!(
+            user_only.auth,
+            Some(format!("Basic {}", BASE64_STANDARD.encode("alice:")))
+        );
+
+        let pass_only = parse_http_proxy_url("http://:secret@127.0.0.1:8080").unwrap();
+        assert_eq!(
+            pass_only.auth,
+            Some(format!("Basic {}", BASE64_STANDARD.encode(":secret")))
+        );
+
+        let empty_pass = parse_http_proxy_url("http://alice:@127.0.0.1:8080").unwrap();
+        assert_eq!(
+            empty_pass.auth,
+            Some(format!("Basic {}", BASE64_STANDARD.encode("alice:")))
+        );
+    }
+
+    #[test]
+    fn parse_http_proxy_url_missing_host_error() {
+        let err = parse_http_proxy_url("mailto:user@example.com").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(err.to_string(), "proxy URL missing host");
+    }
+
+    #[test]
+    fn parse_http_proxy_url_invalid_url_error() {
+        let err = parse_http_proxy_url("not a valid url").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().starts_with("invalid proxy URL: "),
+            "unexpected error message: {err}"
+        );
     }
 }
