@@ -1,0 +1,175 @@
+//! Zero-allocation HTML text, attribute, and inline `<style>` escaping helpers.
+
+use std::borrow::Cow;
+
+/// All 13 HTML5 void elements that must never emit a closing tag.
+pub const VOID_TAGS: [&str; 13] = [
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track",
+    "wbr",
+];
+
+/// Returns `true` if `tag` is one of the 13 HTML5 void elements (ASCII case-insensitive).
+#[inline]
+pub fn is_void_tag(tag: &str) -> bool {
+    VOID_TAGS.iter().any(|&v| v.eq_ignore_ascii_case(tag))
+}
+
+/// Defense-in-depth check that a tag or attribute name contains only `[A-Za-z0-9_:-]`.
+#[inline]
+pub(crate) fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':'))
+}
+
+/// Escapes HTML text content (`&`, `<`, `>`).
+///
+/// Returns `Cow::Borrowed(s)` with zero heap allocation when `s` contains no
+/// special characters.
+#[inline]
+pub fn escape_text(s: &str) -> Cow<'_, str> {
+    let bytes = s.as_bytes();
+    let Some(first) = bytes.iter().position(|&b| matches!(b, b'&' | b'<' | b'>')) else {
+        return Cow::Borrowed(s);
+    };
+    let mut out = String::with_capacity(s.len() + 8);
+    out.push_str(&s[..first]);
+    write_escaped_text_from(s, first, &mut out);
+    Cow::Owned(out)
+}
+
+/// Appends HTML-escaped text directly into `out` without intermediate allocations.
+#[inline]
+pub(crate) fn write_escaped_text(s: &str, out: &mut String) {
+    let bytes = s.as_bytes();
+    let Some(first) = bytes.iter().position(|&b| matches!(b, b'&' | b'<' | b'>')) else {
+        out.push_str(s);
+        return;
+    };
+    out.push_str(&s[..first]);
+    write_escaped_text_from(s, first, out);
+}
+
+fn write_escaped_text_from(s: &str, start: usize, out: &mut String) {
+    let bytes = s.as_bytes();
+    let mut last = start;
+    for (offset, &b) in bytes[start..].iter().enumerate() {
+        let esc = match b {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            _ => continue,
+        };
+        let idx = start + offset;
+        if last < idx {
+            out.push_str(&s[last..idx]);
+        }
+        out.push_str(esc);
+        last = idx + 1;
+    }
+    if last < s.len() {
+        out.push_str(&s[last..]);
+    }
+}
+
+/// Escapes HTML attribute values (`&`, `<`, `>`, `"`, `'`).
+///
+/// Returns `Cow::Borrowed(s)` with zero heap allocation when `s` contains no
+/// special characters.
+#[inline]
+pub fn escape_attr(s: &str) -> Cow<'_, str> {
+    let bytes = s.as_bytes();
+    let Some(first) = bytes
+        .iter()
+        .position(|&b| matches!(b, b'&' | b'<' | b'>' | b'"' | b'\''))
+    else {
+        return Cow::Borrowed(s);
+    };
+    let mut out = String::with_capacity(s.len() + 8);
+    out.push_str(&s[..first]);
+    write_escaped_attr_from(s, first, &mut out);
+    Cow::Owned(out)
+}
+
+/// Appends HTML-escaped attribute text directly into `out` without intermediate allocations.
+#[inline]
+pub(crate) fn write_escaped_attr(s: &str, out: &mut String) {
+    let bytes = s.as_bytes();
+    let Some(first) = bytes
+        .iter()
+        .position(|&b| matches!(b, b'&' | b'<' | b'>' | b'"' | b'\''))
+    else {
+        out.push_str(s);
+        return;
+    };
+    out.push_str(&s[..first]);
+    write_escaped_attr_from(s, first, out);
+}
+
+fn write_escaped_attr_from(s: &str, start: usize, out: &mut String) {
+    let bytes = s.as_bytes();
+    let mut last = start;
+    for (offset, &b) in bytes[start..].iter().enumerate() {
+        let esc = match b {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&quot;",
+            b'\'' => "&#39;",
+            _ => continue,
+        };
+        let idx = start + offset;
+        if last < idx {
+            out.push_str(&s[last..idx]);
+        }
+        out.push_str(esc);
+        last = idx + 1;
+    }
+    if last < s.len() {
+        out.push_str(&s[last..]);
+    }
+}
+
+/// Escapes inline `<style>` content by replacing every `</` sequence with `<\/`
+/// so closing tags (regardless of case, e.g. `</style>` or `</STYLE>`) cannot
+/// break out of the `<style>` element.
+///
+/// Returns `Cow::Borrowed(css)` with zero heap allocation when `css` contains no `</`.
+#[inline]
+pub fn escape_style(css: &str) -> Cow<'_, str> {
+    let bytes = css.as_bytes();
+    let Some(first) = find_close_seq(bytes, 0) else {
+        return Cow::Borrowed(css);
+    };
+    let mut out = String::with_capacity(css.len() + 8);
+    let mut last = 0;
+    let mut pos = first;
+    loop {
+        if last < pos {
+            out.push_str(&css[last..pos]);
+        }
+        out.push_str("<\\/");
+        last = pos + 2;
+        match find_close_seq(bytes, last) {
+            Some(next) => pos = next,
+            None => break,
+        }
+    }
+    if last < css.len() {
+        out.push_str(&css[last..]);
+    }
+    Cow::Owned(out)
+}
+
+#[inline]
+fn find_close_seq(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'<' && bytes[i + 1] == b'/' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}

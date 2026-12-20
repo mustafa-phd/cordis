@@ -1,0 +1,15 @@
+[package]
+name = "cordis-ssr"
+description = "Escaped-by-default streaming server-side HTML renderer with out-of-order Suspense and WASM postcard fragment envelopes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+futures-util = { workspace = true }
+postcard = { workspace = true }
+serde = { workspace = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt", "time"] }
