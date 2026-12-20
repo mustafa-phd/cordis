@@ -103,7 +103,7 @@ pub fn forward_request_headers(
     for (name, value) in incoming.iter() {
         let lower = name.to_ascii_lowercase();
         if !blocked.contains(&lower) && !policy.skip_passthrough.contains(&lower) {
-            patch = patch.set(lower, value);
+            patch = patch.append(lower, value);
         }
     }
     // Read all mappings from the original request so their order has no effect.

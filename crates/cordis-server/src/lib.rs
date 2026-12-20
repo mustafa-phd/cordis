@@ -68,6 +68,6 @@ pub use server::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use websocket::{
-    format_upgrade_rejection, sanitize_ws_accept_headers, ServerWebSocket, WsConfig, WsMessage,
-    WsReadyState,
+    format_upgrade_rejection, sanitize_ws_accept_headers, ServerWebSocket, WsAssembleError,
+    WsConfig, WsMessage, WsMessageAssembler, WsReadyState,
 };

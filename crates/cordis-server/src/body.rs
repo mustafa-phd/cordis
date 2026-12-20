@@ -591,22 +591,31 @@ impl Request {
         negotiate_encodings(accept_encoding.as_deref(), encodings)
     }
 
+    /// Validates the `Content-Length` header against the effective [`BodyLimit`],
+    /// returning `413 Payload Too Large` immediately when exceeded.
+    pub fn check_content_length(&self) -> Result<(), ServerError> {
+        if let Some(max_bytes) = self.body_limit().effective_bytes() {
+            if let Some(cl_header) = self.header("content-length") {
+                if let Ok(cl) = cl_header.trim().parse::<usize>() {
+                    if cl > max_bytes {
+                        return Err(HttpError::payload_too_large().into());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Reads the entire request body as raw bytes while enforcing [`BodyLimit`] via both
     /// `Content-Length` pre-check and streaming byte counting.
     pub async fn bytes(&self) -> Result<Vec<u8>, ServerError> {
         let limit = self.body_limit().effective_bytes();
 
-        if let Some(max_bytes) = limit {
-            if let Some(cl_header) = self.header("content-length") {
-                if let Ok(cl) = cl_header.trim().parse::<usize>() {
-                    if cl > max_bytes {
-                        // Drop/cancel any underlying stream immediately.
-                        let mut guard = self.inner.body.lock().await;
-                        *guard = RequestBodyState::Consumed;
-                        return Err(HttpError::payload_too_large().into());
-                    }
-                }
-            }
+        if let Err(err) = self.check_content_length() {
+            // Drop/cancel any underlying stream immediately.
+            let mut guard = self.inner.body.lock().await;
+            *guard = RequestBodyState::Consumed;
+            return Err(err);
         }
 
         let state = {
