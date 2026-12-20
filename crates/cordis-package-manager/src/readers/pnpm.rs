@@ -178,7 +178,7 @@ pub async fn read_pnpm_hoisted_state(root: &Path) -> Result<InstallState, Reader
                 == Some("directory");
             let local = is_dir || version.starts_with("file:") || version.starts_with("link:");
             let res_json = match resolution_val {
-                Some(v) => serde_json::to_string(v)?,
+                Some(v) => v.to_json_string(),
                 None => "null".to_string(),
             };
             let resolution = format!("{dep_path} {res_json}");
@@ -474,7 +474,7 @@ pub async fn read_pnpm_isolated_state(root: &Path) -> Result<InstallState, Reade
 
     let settings = modules.unwrap_or(YamlValue::Null);
     let workspace_state: PnpmWorkspaceState = match workspace_state_text {
-        Some(text) => serde_json::from_str(&text)?,
+        Some(text) => crate::json::from_str(&text)?,
         None => PnpmWorkspaceState::default(),
     };
 

@@ -1,11 +1,11 @@
 //! Package manifest validation, dependency updates, and format-preserving serialization.
 
 use std::cmp::Ordering;
-use std::fmt;
+use std::fmt::{self, Write as _};
 
-use serde::de::{self, MapAccess, SeqAccess, Visitor};
-use serde::ser::{SerializeMap, SerializeSeq};
-use serde::{Deserialize, Serialize, Serializer};
+use serde::{Deserialize, Serialize};
+
+use crate::json::{self, JsonError};
 
 /// The dependency fields that an installation reads. `peerDependencies` is not one of them.
 pub const FIELDS: [&str; 3] = ["dependencies", "devDependencies", "optionalDependencies"];
@@ -26,13 +26,9 @@ pub enum ManifestValue {
 }
 
 impl ManifestValue {
-    /// Parse a JSON string directly into a [`ManifestValue`] preserving object key order,
-    /// without allocating an intermediate `serde_json::Value`.
+    /// Parse a JSON string directly into a [`ManifestValue`] preserving object key order.
     pub fn parse_json(text: &str) -> Result<Self, ManifestError> {
-        let mut de = serde_json::Deserializer::from_str(text);
-        let value = deserialize_json_manifest(&mut de).map_err(ManifestError::Serialize)?;
-        de.end().map_err(ManifestError::Serialize)?;
-        Ok(value)
+        json::parse_manifest_value(text).map_err(ManifestError::Json)
     }
 
     /// Returns a reference to the object entries if this value is an object.
@@ -78,146 +74,82 @@ impl ManifestValue {
     }
 }
 
-fn deserialize_json_manifest<'de, D>(deserializer: D) -> Result<ManifestValue, D::Error>
-where
-    D: de::Deserializer<'de>,
-{
-    struct ManifestJsonVisitor;
-
-    impl<'de> Visitor<'de> for ManifestJsonVisitor {
-        type Value = ManifestValue;
-
-        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            formatter.write_str("any valid JSON value")
-        }
-
-        fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
-            Ok(ManifestValue::Bool(v))
-        }
-
-        fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
-            Ok(ManifestValue::Int(v))
-        }
-
-        fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
-            if let Ok(i) = i64::try_from(v) {
-                Ok(ManifestValue::Int(i))
-            } else {
-                Ok(ManifestValue::Float(v as f64))
-            }
-        }
-
-        fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
-            Ok(ManifestValue::Float(v))
-        }
-
-        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
-            Ok(ManifestValue::String(v.to_owned()))
-        }
-
-        fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
-            Ok(ManifestValue::String(v))
-        }
-
-        fn visit_none<E>(self) -> Result<Self::Value, E> {
-            Ok(ManifestValue::Null)
-        }
-
-        fn visit_unit<E>(self) -> Result<Self::Value, E> {
-            Ok(ManifestValue::Null)
-        }
-
-        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
-        where
-            A: SeqAccess<'de>,
-        {
-            let mut items = Vec::with_capacity(seq.size_hint().unwrap_or(0));
-            while let Some(elem) = seq.next_element_seed(ManifestJsonSeed)? {
-                items.push(elem);
-            }
-            Ok(ManifestValue::Array(items))
-        }
-
-        fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
-        where
-            A: MapAccess<'de>,
-        {
-            let mut entries: Vec<(String, ManifestValue)> =
-                Vec::with_capacity(map.size_hint().unwrap_or(0));
-            while let Some(key) = map.next_key::<String>()? {
-                let value = map.next_value_seed(ManifestJsonSeed)?;
-                if let Some((_, existing)) = entries.iter_mut().find(|(k, _)| k == &key) {
-                    *existing = value;
-                } else {
-                    entries.push((key, value));
-                }
-            }
-            Ok(ManifestValue::Object(entries))
-        }
+fn write_indent(out: &mut String, indent: &str, depth: usize) {
+    for _ in 0..depth {
+        out.push_str(indent);
     }
-
-    struct ManifestJsonSeed;
-
-    impl<'de> de::DeserializeSeed<'de> for ManifestJsonSeed {
-        type Value = ManifestValue;
-
-        fn deserialize<D2>(self, deserializer: D2) -> Result<Self::Value, D2::Error>
-        where
-            D2: de::Deserializer<'de>,
-        {
-            deserializer.deserialize_any(ManifestJsonVisitor)
-        }
-    }
-
-    deserializer.deserialize_any(ManifestJsonVisitor)
 }
 
-/// Zero-copy JSON serializer wrapper for [`ManifestValue`] preserving object key order
-/// and matching JavaScript `JSON.stringify` number formatting.
-struct ManifestJson<'a>(&'a ManifestValue);
-
-impl Serialize for ManifestJson<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self.0 {
-            ManifestValue::Null => serializer.serialize_unit(),
-            ManifestValue::Bool(b) => serializer.serialize_bool(*b),
-            ManifestValue::Int(i) => serializer.serialize_i64(*i),
-            ManifestValue::Float(f) => {
-                if !f.is_finite() {
-                    serializer.serialize_unit()
-                } else if f.fract() == 0.0
-                    && *f >= -(1i64 << 53) as f64
-                    && *f <= (1i64 << 53) as f64
-                {
-                    serializer.serialize_i64(*f as i64)
+fn write_manifest_value(
+    value: &ManifestValue,
+    indent: &str,
+    eol: &str,
+    depth: usize,
+    out: &mut String,
+) {
+    match value {
+        ManifestValue::Null => out.push_str("null"),
+        ManifestValue::Bool(true) => out.push_str("true"),
+        ManifestValue::Bool(false) => out.push_str("false"),
+        ManifestValue::Int(i) => {
+            let _ = write!(out, "{i}");
+        }
+        ManifestValue::Float(f) => {
+            if !f.is_finite() {
+                out.push_str("null");
+            } else if f.fract() == 0.0 && *f >= -(1i64 << 53) as f64 && *f <= (1i64 << 53) as f64 {
+                let _ = write!(out, "{}", *f as i64);
+            } else {
+                let _ = write!(out, "{f}");
+            }
+        }
+        ManifestValue::String(s) => json::write_escaped_string(s, out),
+        ManifestValue::Array(items) => {
+            if items.is_empty() {
+                out.push_str("[]");
+                return;
+            }
+            out.push('[');
+            out.push_str(eol);
+            for (idx, item) in items.iter().enumerate() {
+                write_indent(out, indent, depth + 1);
+                write_manifest_value(item, indent, eol, depth + 1, out);
+                if idx + 1 < items.len() {
+                    out.push(',');
+                }
+                out.push_str(eol);
+            }
+            write_indent(out, indent, depth);
+            out.push(']');
+        }
+        ManifestValue::Object(entries) => {
+            // Deduplicate keys (last occurrence wins, keeping first position like JS objects)
+            let mut deduped: Vec<(&str, &ManifestValue)> = Vec::with_capacity(entries.len());
+            for (k, v) in entries {
+                if let Some((_, existing)) = deduped.iter_mut().find(|(ek, _)| *ek == k) {
+                    *existing = v;
                 } else {
-                    serializer.serialize_f64(*f)
+                    deduped.push((k.as_str(), v));
                 }
             }
-            ManifestValue::String(s) => serializer.serialize_str(s),
-            ManifestValue::Array(items) => {
-                let mut seq = serializer.serialize_seq(Some(items.len()))?;
-                for item in items {
-                    seq.serialize_element(&ManifestJson(item))?;
-                }
-                seq.end()
+            if deduped.is_empty() {
+                out.push_str("{}");
+                return;
             }
-            ManifestValue::Object(entries) => {
-                // Deduplicate keys (last occurrence wins, keeping first position like JS / serde_json::Map)
-                let mut deduped: Vec<(&str, &ManifestValue)> = Vec::with_capacity(entries.len());
-                for (k, v) in entries {
-                    if let Some((_, existing)) = deduped.iter_mut().find(|(ek, _)| *ek == k) {
-                        *existing = v;
-                    } else {
-                        deduped.push((k.as_str(), v));
-                    }
+            out.push('{');
+            out.push_str(eol);
+            for (idx, (k, v)) in deduped.iter().enumerate() {
+                write_indent(out, indent, depth + 1);
+                json::write_escaped_string(k, out);
+                out.push_str(": ");
+                write_manifest_value(v, indent, eol, depth + 1, out);
+                if idx + 1 < deduped.len() {
+                    out.push(',');
                 }
-                let mut map = serializer.serialize_map(Some(deduped.len()))?;
-                for (k, v) in deduped {
-                    map.serialize_entry(k, &ManifestJson(v))?;
-                }
-                map.end()
+                out.push_str(eol);
             }
+            write_indent(out, indent, depth);
+            out.push('}');
         }
     }
 }
@@ -470,18 +402,16 @@ fn detect_indent(original: &str) -> &str {
     }
 }
 
-/// Error returned when parsing or serializing a package manifest fails.
-#[derive(Debug)]
+/// Error returned when parsing a package manifest fails.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ManifestError {
-    Serialize(serde_json::Error),
-    Utf8(std::string::FromUtf8Error),
+    Json(JsonError),
 }
 
 impl fmt::Display for ManifestError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Serialize(err) => write!(f, "manifest JSON serialization failed: {err}"),
-            Self::Utf8(err) => write!(f, "manifest UTF-8 encoding failed: {err}"),
+            Self::Json(err) => write!(f, "manifest JSON parse failed: {err}"),
         }
     }
 }
@@ -489,23 +419,15 @@ impl fmt::Display for ManifestError {
 impl std::error::Error for ManifestError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Serialize(err) => Some(err),
-            Self::Utf8(err) => Some(err),
+            Self::Json(err) => Some(err),
         }
     }
 }
 
 /// Serialize a [`ManifestValue`] directly to JSON with the indentation and line endings of
-/// its original text, with zero intermediate `serde_json::Value` allocation.
+/// its original text.
 pub fn stringify_manifest(
     manifest: &ManifestValue,
-    original: &str,
-) -> Result<String, ManifestError> {
-    stringify_serializable(&ManifestJson(manifest), original)
-}
-
-fn stringify_serializable<T: Serialize + ?Sized>(
-    manifest: &T,
     original: &str,
 ) -> Result<String, ManifestError> {
     let indent = detect_indent(original);
@@ -515,21 +437,12 @@ fn stringify_serializable<T: Serialize + ?Sized>(
         "\n"
     };
 
-    let mut buf = Vec::new();
-    let formatter = serde_json::ser::PrettyFormatter::with_indent(indent.as_bytes());
-    let mut ser = serde_json::Serializer::with_formatter(&mut buf, formatter);
-    manifest
-        .serialize(&mut ser)
-        .map_err(ManifestError::Serialize)?;
-    let mut text = String::from_utf8(buf).map_err(ManifestError::Utf8)?;
-
-    if eol != "\n" {
-        text = text.replace('\n', eol);
-    }
+    let mut out = String::with_capacity(original.len().max(64));
+    write_manifest_value(manifest, indent, eol, 0, &mut out);
     if original.ends_with('\n') {
-        text.push_str(eol);
+        out.push_str(eol);
     }
-    Ok(text)
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -651,18 +564,50 @@ mod tests {
     }
 
     #[test]
-    fn propagates_serialization_errors_without_panicking() {
-        struct FailingManifest;
+    fn deduplicates_keys_escapes_strings_and_formats_nested_arrays() {
+        let manifest = obj(vec![
+            ("first", s("old")),
+            ("escaped", s("line1\n\"quote\"\\path\x07")),
+            ("first", s("new")),
+            (
+                "list",
+                ManifestValue::Array(vec![
+                    ManifestValue::Bool(true),
+                    ManifestValue::Bool(false),
+                    ManifestValue::Null,
+                    ManifestValue::Int(-7),
+                    ManifestValue::Float(-0.0),
+                    ManifestValue::Array(vec![]),
+                    obj(vec![]),
+                ]),
+            ),
+        ]);
+        let formatted = stringify_manifest(&manifest, "{\r\n    \"a\": 1\r\n}\r\n").unwrap();
+        let expected = [
+            "{",
+            "    \"first\": \"new\",",
+            "    \"escaped\": \"line1\\n\\\"quote\\\"\\\\path\\u0007\",",
+            "    \"list\": [",
+            "        true,",
+            "        false,",
+            "        null,",
+            "        -7,",
+            "        0,",
+            "        [],",
+            "        {}",
+            "    ]",
+            "}",
+            "",
+        ]
+        .join("\r\n");
+        assert_eq!(formatted, expected);
+    }
 
-        impl Serialize for FailingManifest {
-            fn serialize<S: Serializer>(&self, _serializer: S) -> Result<S::Ok, S::Error> {
-                Err(serde::ser::Error::custom("injected serialization failure"))
-            }
-        }
-
-        let err = stringify_serializable(&FailingManifest, "{}").unwrap_err();
-        assert!(matches!(err, ManifestError::Serialize(_)));
-        assert!(err.to_string().contains("injected serialization failure"));
+    #[test]
+    fn propagates_parse_errors_without_panicking() {
+        let err = ManifestValue::parse_json("{\"broken\": }").unwrap_err();
+        assert!(matches!(err, ManifestError::Json(_)));
+        assert!(err.to_string().contains("manifest JSON parse failed"));
         assert!(std::error::Error::source(&err).is_some());
     }
 

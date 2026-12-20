@@ -1,3 +1,4 @@
+pub(crate) mod json;
 pub mod manifest;
 pub mod pnpm_path;
 pub mod state;

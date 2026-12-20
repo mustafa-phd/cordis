@@ -537,7 +537,6 @@ dependencies = [
  "postcard",
  "saphyr-parser",
  "serde",
- "serde_json",
  "sha2",
  "tokio",
  "wasm-bindgen",

@@ -14,7 +14,7 @@ fn unquote_cow(value: &str) -> Cow<'_, str> {
         {
             return Cow::Borrowed(inner);
         }
-        if let Ok(parsed) = serde_json::from_str::<String>(value) {
+        if let Some(parsed) = crate::json::unescape_json_str_inner(inner) {
             return Cow::Owned(parsed);
         }
     }
@@ -193,5 +193,26 @@ mod tests {
         let lock = "\"bad\\escape\":\n  version 1.2.3\n";
         let versions = parse_lock_versions(lock);
         assert_eq!(versions.get("\"bad\\escape\""), Some(&"1.2.3".to_string()));
+    }
+
+    #[test]
+    fn unquotes_rfc8259_escapes_unicode_surrogates_and_rejects_control_chars() {
+        assert_eq!(
+            unquote_cow(r#""a\"b\\c\/d\b\f\n\r\t""#),
+            Cow::<str>::Owned("a\"b\\c/d\x08\x0c\n\r\t".into())
+        );
+        assert_eq!(
+            unquote_cow(r#""\u0041\uD83D\uDE00""#),
+            Cow::<str>::Owned("A😀".into())
+        );
+        // Unescaped control byte < 0x20 falls back to borrowed original
+        let with_ctrl = "\"foo\x01bar\"";
+        assert_eq!(unquote_cow(with_ctrl), Cow::Borrowed(with_ctrl));
+        // Lone high surrogate falls back to borrowed original
+        let lone_hi = r#""\uD83D""#;
+        assert_eq!(unquote_cow(lone_hi), Cow::Borrowed(lone_hi));
+        // Lone low surrogate falls back to borrowed original
+        let lone_lo = r#""\uDE00""#;
+        assert_eq!(unquote_cow(lone_lo), Cow::Borrowed(lone_lo));
     }
 }

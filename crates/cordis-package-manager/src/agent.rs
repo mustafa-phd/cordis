@@ -321,11 +321,15 @@ async fn get_config(
     Ok(last_line_trimmed(&res.stdout))
 }
 
-#[derive(Debug, Deserialize)]
-struct YarnConfigLine {
-    #[serde(rename = "type")]
-    kind: Option<String>,
-    data: Option<serde_json::Map<String, serde_json::Value>>,
+fn is_manifest_truthy(v: &ManifestValue) -> bool {
+    match v {
+        ManifestValue::Null => false,
+        ManifestValue::Bool(b) => *b,
+        ManifestValue::Int(i) => *i != 0,
+        ManifestValue::Float(f) => *f != 0.0 && !f.is_nan(),
+        ManifestValue::String(s) => !s.is_empty(),
+        ManifestValue::Array(_) | ManifestValue::Object(_) => true,
+    }
 }
 
 fn parse_yarn_classic_layout(
@@ -334,26 +338,41 @@ fn parse_yarn_classic_layout(
 ) -> (bool, Option<String>, bool) {
     let mut inspect_objects = Vec::new();
     for line in stdout.lines() {
-        if let Ok(parsed) = serde_json::from_str::<YarnConfigLine>(line) {
-            if parsed.kind.as_deref() == Some("inspect") {
-                inspect_objects.push(parsed.data.unwrap_or_default());
-            }
+        let Ok(parsed) = ManifestValue::parse_json(line) else {
+            continue;
+        };
+        if parsed.get("type").and_then(ManifestValue::as_str) == Some("inspect") {
+            let data = match parsed.get("data") {
+                None | Some(ManifestValue::Null) => ManifestValue::Object(Vec::new()),
+                Some(obj @ ManifestValue::Object(_)) => obj.clone(),
+                Some(_) => continue,
+            };
+            inspect_objects.push(data);
         }
     }
     let yarnrc = inspect_objects.first();
     let npmrc = inspect_objects.get(1);
 
-    let option = |name: &str| -> Option<&serde_json::Value> {
+    let option = |name: &str| -> Option<&ManifestValue> {
         yarnrc
             .and_then(|m| m.get(name))
-            .filter(|v| !v.is_null())
-            .or_else(|| npmrc.and_then(|m| m.get(name)).filter(|v| !v.is_null()))
+            .filter(|v| !matches!(v, ManifestValue::Null))
+            .or_else(|| {
+                npmrc
+                    .and_then(|m| m.get(name))
+                    .filter(|v| !matches!(v, ManifestValue::Null))
+            })
     };
     let flag = |name: &str| -> bool {
         let k1 = format!("--{name}");
         let k2 = format!("--install.{name}");
-        yarnrc.and_then(|m| m.get(&k1)).and_then(|v| v.as_bool()) == Some(true)
-            || yarnrc.and_then(|m| m.get(&k2)).and_then(|v| v.as_bool()) == Some(true)
+        matches!(
+            yarnrc.and_then(|m| m.get(&k1)),
+            Some(ManifestValue::Bool(true))
+        ) || matches!(
+            yarnrc.and_then(|m| m.get(&k2)),
+            Some(ManifestValue::Bool(true))
+        )
     };
 
     let pnp = if let Some(override_val) = option("plugnplay-override") {
@@ -364,14 +383,7 @@ fn parse_yarn_classic_layout(
         manifest
             .get("installConfig")
             .and_then(|v| v.get("pnp"))
-            .is_some_and(|v| match v {
-                ManifestValue::Bool(b) => *b,
-                ManifestValue::String(s) => !s.is_empty(),
-                ManifestValue::Int(i) => *i != 0,
-                ManifestValue::Float(f) => *f != 0.0 && !f.is_nan(),
-                ManifestValue::Null => false,
-                _ => true,
-            })
+            .is_some_and(is_manifest_truthy)
     };
 
     let modules_folder = yarnrc
@@ -379,17 +391,11 @@ fn parse_yarn_classic_layout(
             m.get("--install.modules-folder")
                 .or_else(|| m.get("--modules-folder"))
         })
-        .and_then(|v| v.as_str())
+        .and_then(ManifestValue::as_str)
         .map(str::to_string);
 
     // Yarn converts `enable-meta-folder` with JS `Boolean()`, so any non-empty string (including `"false"`) is truthy.
-    let meta_folder = option("enable-meta-folder").is_some_and(|v| match v {
-        serde_json::Value::Null => false,
-        serde_json::Value::Bool(b) => *b,
-        serde_json::Value::Number(n) => n.as_f64().is_some_and(|f| f != 0.0 && !f.is_nan()),
-        serde_json::Value::String(s) => !s.is_empty(),
-        _ => true,
-    });
+    let meta_folder = option("enable-meta-folder").is_some_and(is_manifest_truthy);
 
     (pnp, modules_folder, meta_folder)
 }

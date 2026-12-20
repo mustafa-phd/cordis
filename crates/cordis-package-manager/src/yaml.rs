@@ -1,11 +1,13 @@
 //! Lightweight YAML 1.2 (and JSON) value parser built on `saphyr-parser`.
 
 use std::collections::HashMap;
-use std::fmt;
+use std::fmt::{self, Write as _};
 
 use saphyr_parser::{Event, Parser, ScalarStyle};
 use serde::ser::{SerializeMap, SerializeSeq};
 use serde::{Serialize, Serializer};
+
+use crate::json;
 
 /// Parsed YAML value preserving mapping key order.
 #[derive(Debug, Clone, PartialEq)]
@@ -64,6 +66,58 @@ impl YamlValue {
             .map(|(_, v)| v)
     }
 
+    /// Formats this YAML value as compact RFC 8259 JSON without `serde_json`.
+    pub fn to_json_string(&self) -> String {
+        let mut out = String::new();
+        self.write_compact_json(&mut out);
+        out
+    }
+
+    fn write_compact_json(&self, out: &mut String) {
+        match self {
+            Self::Null => out.push_str("null"),
+            Self::Bool(true) => out.push_str("true"),
+            Self::Bool(false) => out.push_str("false"),
+            Self::Int(i) => {
+                let _ = write!(out, "{i}");
+            }
+            Self::Float(f) => {
+                if !f.is_finite() {
+                    out.push_str("null");
+                } else {
+                    let s = f.to_string();
+                    out.push_str(&s);
+                    if !s.contains('.') && !s.contains('e') && !s.contains('E') {
+                        out.push_str(".0");
+                    }
+                }
+            }
+            Self::String(s) => json::write_escaped_string(s, out),
+            Self::Seq(items) => {
+                out.push('[');
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    item.write_compact_json(out);
+                }
+                out.push(']');
+            }
+            Self::Map(entries) => {
+                out.push('{');
+                for (i, (k, v)) in entries.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    json::write_escaped_string(k, out);
+                    out.push(':');
+                    v.write_compact_json(out);
+                }
+                out.push('}');
+            }
+        }
+    }
+
     fn into_key_string(self) -> String {
         match self {
             Self::String(s) => s,
@@ -71,7 +125,7 @@ impl YamlValue {
             Self::Float(f) => f.to_string(),
             Self::Bool(b) => b.to_string(),
             Self::Null => "null".to_string(),
-            other => serde_json::to_string(&other).unwrap_or_default(),
+            other => other.to_json_string(),
         }
     }
 }
