@@ -1,0 +1,28 @@
+[package]
+name = "cordis-http"
+description = "Pure-Rust HTTP, WebSocket, SSE, and proxy client service (std:http) for Cordis built on ntex"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+base64 = "0.23"
+bytes = "1"
+cordis-core = { path = "../cordis-core" }
+cordis-fs = { path = "../cordis-fs" }
+futures-util = { workspace = true }
+httpdate = "1"
+percent-encoding = "2"
+postcard = { workspace = true }
+serde = { workspace = true }
+serde_json = "1"
+url = { version = "2", features = ["serde"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+cordis-fs-local = { path = "../cordis-fs-local" }
+ntex = { workspace = true, features = ["tokio"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+cordis-fs-memory = { path = "../cordis-fs-memory" }

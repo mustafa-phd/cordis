@@ -1,0 +1,66 @@
+#![forbid(unsafe_code)]
+
+//! Pure-Rust HTTP, WebSocket, SSE, and proxy client service (`std:http`) for Cordis built on `ntex`.
+//!
+//! Port of `@cordisjs/http`:
+//! - `std:http` service on `cordis-core` with `ntex::client::Client` and `ntex::ws::WsClient`
+//! - Config/intercept merging, case-insensitive header merging with nullable omission, `baseUrl` & query resolution
+//! - `noProxy` host/port/IPv6 matching and `sanitize_url` credential stripping
+//! - `HttpError` (`TIMEOUT`, `STATUS_ERROR`, `NETWORK_ERROR`) with sanitized URLs and `postcard`-serializable metadata
+//! - `resolve_retry_policy`, `parse_retry_after` (delta-seconds & HTTP-date), and `compute_backoff_delay`
+//! - Custom `ntex` `ProxyConnector` supporting HTTP CONNECT tunneling and SOCKS4/4a/5/5h handshakes
+//! - 64-entry LRU proxy connector pool with registration-scope eviction
+//! - WHATWG `parse_event_stream` SSE parser over `futures-util` streams
+//! - `file:` URL handling via `cordis-fs` and `data:` URL decoding as prepended `http/fetch` handlers
+//! - Context-scoped `ws()` connections closing automatically with code `1000` on fiber disposal
+//! - Binary `postcard` serialization for all internal config, descriptor, error metadata, and SSE types
+
+pub mod body;
+pub mod config;
+pub mod error;
+pub mod event_stream;
+pub mod events;
+pub mod protocol;
+pub mod proxy_pool;
+pub mod retry;
+pub mod service;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod socks;
+pub mod transport;
+
+pub use body::{
+    BoxByteStream, DecodedValue, HttpRequestMeta, HttpResponse, RequestBody, ResponseBody,
+};
+pub use config::{
+    bypass_proxy, compile_no_proxy, default_port, default_validate_status, from_postcard_bytes,
+    merge_headers, normalize_method, resolve_url, sanitize_parsed_url, sanitize_url,
+    to_postcard_bytes, validate_http_config, validate_raw_config_json, CompiledNoProxy,
+    CompiledNoProxyRule, ConfigValidationError, HeaderPatch, HttpConfig, HttpHeaders,
+    HttpIntercept, HttpProxyScope, ProxyDescriptor, ProxyResolver, RedirectMode, RequestConfig,
+    ResponseType, RetryConfig, SocksDnsMode, SocksProxyDescriptor, SocksVersion, StatusValidator,
+};
+pub use error::{HttpError, HttpErrorCode, HttpErrorMeta};
+pub use event_stream::{parse_event_stream, EventStream, ServerSentEvent};
+pub use events::{
+    AbortController, AbortFuture, AbortSignal, ClientWebSocket, FetchInit, HttpFetchEvent,
+    HttpFetchPayload, HttpWebSocketEvent, HttpWebSocketPayload, WebSocketInit, WsHandleBackend,
+    WsMessage,
+};
+pub use protocol::{handle_data_url, handle_file_url};
+pub use proxy_pool::{proxy_cache_key, LruProxyPool, PROXY_DISPATCHER_CACHE_LIMIT};
+pub use retry::{
+    compute_backoff_delay, parse_retry_after, parse_retry_after_at, resolve_retry_policy,
+    ResolvedRetryPolicy, DEFAULT_RETRY_BACKOFF_FACTOR, DEFAULT_RETRY_DELAY,
+    DEFAULT_RETRY_MAX_DELAY, DEFAULT_RETRY_METHODS, DEFAULT_RETRY_STATUS_CODES,
+};
+pub use service::{DecoderFn, Http, WsOpenError};
+#[cfg(not(target_arch = "wasm32"))]
+pub use socks::{
+    negotiate_http_connect, negotiate_socks4, negotiate_socks5, open_http_connect_stream,
+    open_socks_stream, ProxyConnector, ProxyConnectorKind,
+};
+pub use transport::HttpTransport;
+#[cfg(not(target_arch = "wasm32"))]
+pub use transport::NtexHttpTransport;
+#[cfg(target_arch = "wasm32")]
+pub use transport::WasmStubTransport;
