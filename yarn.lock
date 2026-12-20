@@ -325,6 +325,20 @@ __metadata:
   languageName: unknown
   linkType: soft
 
+"@cordisjs/server-cors@workspace:packages/server/cors":
+  version: 0.0.0-use.local
+  resolution: "@cordisjs/server-cors@workspace:packages/server/cors"
+  dependencies:
+    "@cordisjs/logger": "npm:^1.0.0-rc.0"
+    "@cordisjs/server": "npm:^2.0.0-rc.1"
+    cordis: "npm:^4.0.0-rc.15"
+    schemastery: "npm:^3.18.0"
+  peerDependencies:
+    "@cordisjs/server": ^2.0.0-rc.1
+    cordis: ^4.0.0-rc.15
+  languageName: unknown
+  linkType: soft
+
 "@cordisjs/server-echo@workspace:packages/server/echo":
   version: 0.0.0-use.local
   resolution: "@cordisjs/server-echo@workspace:packages/server/echo"

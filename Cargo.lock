@@ -485,6 +485,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "cordis-server-cors"
+version = "0.1.0"
+dependencies = [
+ "cordis-core",
+ "cordis-server",
+ "futures-util",
+ "ntex",
+ "postcard",
+ "serde",
+ "tokio",
+]
+
+[[package]]
 name = "cordis-server-echo"
 version = "0.1.0"
 dependencies = [
