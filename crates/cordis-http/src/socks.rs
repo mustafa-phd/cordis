@@ -340,12 +340,38 @@ pub async fn negotiate_socks4(
     let mut reply = [0u8; 8];
     stream.read_exact(&mut reply).await?;
     if reply[0] != 0x00 || reply[1] != 0x5a {
+        let code = reply[1];
+        let reason = socks4_reply_reason(code);
         return Err(io::Error::other(format!(
-            "SOCKS4 proxy rejected connection (code 0x{:x})",
-            reply[1]
+            "SOCKS4 proxy rejected connection: 0x{code:02x} ({reason})"
         )));
     }
     Ok(())
+}
+
+/// Maps a SOCKS4/4a reply status byte to its human-readable reason string.
+pub(crate) fn socks4_reply_reason(code: u8) -> &'static str {
+    match code {
+        0x5b => "request rejected or failed",
+        0x5c => "request rejected because SOCKS server cannot connect to identd on the client",
+        0x5d => "request rejected because the client program and identd report different user-ids",
+        _ => "unknown error",
+    }
+}
+
+/// Maps an RFC 1928 SOCKS5 reply field byte (`REP`) to its human-readable reason string.
+pub(crate) fn socks5_reply_reason(code: u8) -> &'static str {
+    match code {
+        0x01 => "general SOCKS server failure",
+        0x02 => "connection not allowed by ruleset",
+        0x03 => "network unreachable",
+        0x04 => "host unreachable",
+        0x05 => "connection refused",
+        0x06 => "TTL expired",
+        0x07 => "command not supported",
+        0x08 => "address type not supported",
+        _ => "unassigned error",
+    }
 }
 
 /// Performs a SOCKS5 or SOCKS5h handshake (including optional RFC 1929 auth) on `stream`.
@@ -465,9 +491,10 @@ pub async fn negotiate_socks5(
         ));
     }
     if header[1] != 0x00 {
+        let code = header[1];
+        let reason = socks5_reply_reason(code);
         return Err(io::Error::other(format!(
-            "SOCKS5 proxy rejected connection (code 0x{:x})",
-            header[1]
+            "SOCKS5 proxy rejected connection: 0x{code:02x} ({reason})"
         )));
     }
 
@@ -635,5 +662,96 @@ mod tests {
             err.to_string().starts_with("invalid proxy URL: "),
             "unexpected error message: {err}"
         );
+    }
+
+    #[test]
+    fn socks4_and_socks5_reply_reasons_cover_standard_codes() {
+        assert_eq!(socks4_reply_reason(0x5b), "request rejected or failed");
+        assert!(socks4_reply_reason(0x5c).contains("identd"));
+        assert!(socks4_reply_reason(0x5d).contains("user-ids"));
+        assert_eq!(socks4_reply_reason(0x99), "unknown error");
+
+        assert_eq!(socks5_reply_reason(0x01), "general SOCKS server failure");
+        assert_eq!(
+            socks5_reply_reason(0x02),
+            "connection not allowed by ruleset"
+        );
+        assert_eq!(socks5_reply_reason(0x03), "network unreachable");
+        assert_eq!(socks5_reply_reason(0x04), "host unreachable");
+        assert_eq!(socks5_reply_reason(0x05), "connection refused");
+        assert_eq!(socks5_reply_reason(0x06), "TTL expired");
+        assert_eq!(socks5_reply_reason(0x07), "command not supported");
+        assert_eq!(socks5_reply_reason(0x08), "address type not supported");
+        assert_eq!(socks5_reply_reason(0xff), "unassigned error");
+    }
+
+    #[tokio::test]
+    async fn negotiate_socks4_and_socks5_include_hex_code_and_reason_text() {
+        use tokio::net::TcpListener;
+
+        // SOCKS4 rejection with 0x5b
+        let listener4 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr4 = listener4.local_addr().unwrap();
+        let server4 = tokio::spawn(async move {
+            let (mut sock, _) = listener4.accept().await.unwrap();
+            let mut buf = [0u8; 64];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(&[0x00, 0x5b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
+                .await;
+        });
+
+        let desc4 = SocksProxyDescriptor {
+            version: SocksVersion::V4,
+            host: "127.0.0.1".to_owned(),
+            port: addr4.port(),
+            dns: SocksDnsMode::Remote,
+            username: None,
+            password: None,
+            timeout: Some(2000),
+        };
+        let mut client4 = TcpStream::connect(addr4).await.unwrap();
+        let err4 = negotiate_socks4(&mut client4, &desc4, "127.0.0.1", 80)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err4.to_string(),
+            "SOCKS4 proxy rejected connection: 0x5b (request rejected or failed)"
+        );
+        server4.await.unwrap();
+
+        // SOCKS5 rejection with 0x05 (connection refused)
+        let listener5 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr5 = listener5.local_addr().unwrap();
+        let server5 = tokio::spawn(async move {
+            let (mut sock, _) = listener5.accept().await.unwrap();
+            let mut greeting = [0u8; 3];
+            sock.read_exact(&mut greeting).await.unwrap();
+            sock.write_all(&[0x05, 0x00]).await.unwrap();
+            let mut req = [0u8; 64];
+            let _ = sock.read(&mut req).await;
+            sock.write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .await
+                .unwrap();
+        });
+
+        let desc5 = SocksProxyDescriptor {
+            version: SocksVersion::V5,
+            host: "127.0.0.1".to_owned(),
+            port: addr5.port(),
+            dns: SocksDnsMode::Remote,
+            username: None,
+            password: None,
+            timeout: Some(2000),
+        };
+        let mut client5 = TcpStream::connect(addr5).await.unwrap();
+        let err5 = negotiate_socks5(&mut client5, &desc5, "127.0.0.1", 80)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err5.to_string(),
+            "SOCKS5 proxy rejected connection: 0x05 (connection refused)"
+        );
+        server5.await.unwrap();
     }
 }

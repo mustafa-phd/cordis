@@ -18,8 +18,8 @@ use url::Url;
 use crate::body::{DecodedValue, HttpRequestMeta, HttpResponse, RequestBody};
 use crate::config::{
     default_validate_status, merge_headers, normalize_method, resolve_url, sanitize_parsed_url,
-    HttpConfig, HttpIntercept, HttpProxyScope, ProxyDescriptor, ProxyResolver, RedirectMode,
-    RequestConfig, ResponseType,
+    sanitize_url, HttpConfig, HttpIntercept, HttpProxyScope, ProxyDescriptor, ProxyResolver,
+    RedirectMode, RequestConfig, ResponseType,
 };
 use crate::error::{HttpError, HttpErrorCode};
 use crate::events::{
@@ -170,14 +170,20 @@ impl SharedHttpState {
             }
         }
 
-        let proxy_url = Url::parse(proxy_agent)
-            .map_err(|_| HttpError::invalid_url(format!("Invalid proxy URL: {proxy_agent}")))?;
+        let proxy_url = Url::parse(proxy_agent).map_err(|_| {
+            HttpError::config_error(format!("Invalid proxy URL: {}", sanitize_url(proxy_agent)))
+        })?;
         let scheme = proxy_url.scheme().to_owned();
         let registration = {
             let proxies = self.proxies.lock().unwrap();
             proxies.get(&scheme).cloned()
         }
-        .ok_or_else(|| HttpError::invalid_url(format!("Cannot resolve proxy agent {proxy_url}")))?;
+        .ok_or_else(|| {
+            HttpError::config_error(format!(
+                "Cannot resolve proxy agent {}",
+                sanitize_parsed_url(&proxy_url)
+            ))
+        })?;
 
         let proxy = normalize_proxy_descriptor((registration.resolver)(&proxy_url));
         let scope = HttpProxyScope {
@@ -544,21 +550,22 @@ impl Http {
 
                             response.cancel();
                             if hops >= MAX_REDIRECTS {
-                                break Err(HttpError::network(
+                                break Err(HttpError::redirect_error(
                                     &cur_init.method,
                                     cur_url.as_str(),
-                                    Some(Arc::new(std::io::Error::other("too many redirects"))),
+                                    "too many redirects",
                                 ));
                             }
                             let next_url = match cur_url.join(&loc) {
                                 Ok(u) => u,
                                 Err(e) => {
-                                    break Err(HttpError::network(
+                                    break Err(HttpError::redirect_error(
                                         &cur_init.method,
                                         cur_url.as_str(),
-                                        Some(Arc::new(std::io::Error::other(format!(
-                                            "invalid redirect location {loc}: {e}"
-                                        )))),
+                                        format!(
+                                            "invalid redirect location {}: {e}",
+                                            sanitize_url(&loc)
+                                        ),
                                     ));
                                 }
                             };
@@ -609,10 +616,7 @@ impl Http {
                 Err(err) => {
                     let caller_aborted =
                         req_cfg.signal.as_ref().is_some_and(AbortSignal::is_aborted);
-                    let retryable_err = matches!(
-                        err.code(),
-                        Some(HttpErrorCode::NetworkError | HttpErrorCode::Timeout)
-                    );
+                    let retryable_err = err.code().is_some_and(HttpErrorCode::is_retryable);
                     if !caller_aborted && attempt < retry_policy.max_retries && retryable_err {
                         let wait_ms = compute_backoff_delay(attempt, &retry_policy, None);
                         sleep_with_signal(wait_ms, req_cfg.signal.as_ref()).await?;
@@ -692,7 +696,7 @@ impl Http {
                 let decoder = self.shared.decoders.lock().unwrap().get(name).cloned();
                 match decoder {
                     Some(f) => f(response).await,
-                    None => Err(HttpError::invalid_url(format!(
+                    None => Err(HttpError::config_error(format!(
                         "Unknown responseType: {name}"
                     ))),
                 }
@@ -872,7 +876,7 @@ impl Http {
         }
 
         let socket = socket_slot.lock().unwrap().take().ok_or_else(|| {
-            WsOpenError::Http(HttpError::invalid_url("WebSocket creation failed"))
+            WsOpenError::Http(HttpError::config_error("WebSocket creation failed"))
         })?;
 
         socket.add_close_listener(move || {

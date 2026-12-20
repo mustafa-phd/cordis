@@ -6,7 +6,7 @@
 //! - `std:http` service on `cordis-core` with `ntex::client::Client` and `ntex::ws::WsClient`
 //! - Config/intercept merging, case-insensitive header merging with nullable omission, `baseUrl` & query resolution
 //! - `noProxy` host/port/IPv6 matching and `sanitize_url` credential stripping
-//! - `HttpError` (`TIMEOUT`, `STATUS_ERROR`, `NETWORK_ERROR`) with sanitized URLs and `postcard`-serializable metadata
+//! - `HttpError` (`TIMEOUT`, `STATUS_ERROR`, `NETWORK_ERROR`, `CONFIG_ERROR`, `DECODE_ERROR`, `REDIRECT_ERROR`, `ABORTED`) with sanitized URLs, causes, and `postcard`-serializable metadata
 //! - `resolve_retry_policy`, `parse_retry_after` (delta-seconds & HTTP-date), and `compute_backoff_delay`
 //! - Custom `ntex` `ProxyConnector` supporting HTTP CONNECT tunneling and SOCKS4/4a/5/5h handshakes
 //! - 64-entry LRU proxy connector pool with registration-scope eviction

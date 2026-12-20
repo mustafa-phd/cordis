@@ -860,10 +860,86 @@ pub fn normalize_method(method: &str) -> String {
 }
 
 /// Strips embedded username and password credentials from a URL string for safe diagnostics.
+///
+/// Uses a zero-regex fallback when `url` cannot be parsed by [`Url::parse`] so malformed URLs
+/// still have authority userinfo before `@` redacted.
 pub fn sanitize_url(url: &str) -> String {
     match Url::parse(url) {
         Ok(parsed) => sanitize_parsed_url(&parsed),
-        Err(_) => url.to_owned(),
+        Err(_) => sanitize_unparseable_url(url),
+    }
+}
+
+fn sanitize_unparseable_url(url: &str) -> String {
+    let authority_start = if let Some(idx) = url.find("://") {
+        idx + 3
+    } else if url.starts_with("//") {
+        2
+    } else {
+        return url.to_owned();
+    };
+
+    let rest = &url[authority_start..];
+    let authority_end = rest.find(['/', '\\', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+
+    let Some(at_pos) = authority.rfind('@') else {
+        return url.to_owned();
+    };
+
+    let mut out = String::with_capacity(url.len().saturating_sub(at_pos + 1));
+    out.push_str(&url[..authority_start]);
+    out.push_str(&rest[at_pos + 1..]);
+    out
+}
+
+/// Redacts embedded URL credentials (`scheme://user:pass@host`) inside arbitrary diagnostic text
+/// without using regular expressions.
+pub fn sanitize_text(text: &str) -> String {
+    let mut out: Option<String> = None;
+    let mut cursor = 0usize;
+
+    while let Some(rel_sep) = text[cursor..].find("://") {
+        let scheme_end = cursor + rel_sep + 3;
+        let rest = &text[scheme_end..];
+        let authority_end = rest
+            .find(|c: char| {
+                matches!(
+                    c,
+                    '/' | '\\'
+                        | '?'
+                        | '#'
+                        | ' '
+                        | '\t'
+                        | '\r'
+                        | '\n'
+                        | '"'
+                        | '\''
+                        | ')'
+                        | '>'
+                        | ','
+                )
+            })
+            .unwrap_or(rest.len());
+        let authority = &rest[..authority_end];
+        if let Some(at_pos) = authority.rfind('@') {
+            let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+            buf.push_str(&text[cursor..scheme_end]);
+            cursor = scheme_end + at_pos + 1;
+        } else {
+            if let Some(buf) = out.as_mut() {
+                buf.push_str(&text[cursor..scheme_end + authority_end]);
+            }
+            cursor = scheme_end + authority_end;
+        }
+    }
+
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&text[cursor..]);
+            buf
+        }
+        None => text.to_owned(),
     }
 }
 
@@ -888,15 +964,15 @@ pub fn resolve_url(
 ) -> Result<Url, HttpError> {
     let mut url = match base_url {
         Some(base) => {
-            let base_parsed = Url::parse(base)
-                .map_err(|_| HttpError::invalid_url(format!("Invalid base URL: {base}")))?;
-            base_parsed
-                .join(raw)
-                .map_err(|_| HttpError::invalid_url(format!("Invalid URL: {raw}")))?
+            let base_parsed = Url::parse(base).map_err(|_| {
+                HttpError::invalid_url(format!("Invalid base URL: {}", sanitize_url(base)))
+            })?;
+            base_parsed.join(raw).map_err(|_| {
+                HttpError::invalid_url(format!("Invalid URL: {}", sanitize_url(raw)))
+            })?
         }
-        None => {
-            Url::parse(raw).map_err(|_| HttpError::invalid_url(format!("Invalid URL: {raw}")))?
-        }
+        None => Url::parse(raw)
+            .map_err(|_| HttpError::invalid_url(format!("Invalid URL: {}", sanitize_url(raw))))?,
     };
 
     if is_websocket {
@@ -1261,5 +1337,75 @@ mod tests {
         assert_eq!(decoded, precompiled);
         assert!(decoded.compiled_no_proxy().is_none());
         assert!(decoded.bypass_proxy(&Url::parse("http://svc.corp.local/").unwrap()));
+    }
+
+    #[test]
+    fn sanitize_url_strips_credentials_from_valid_and_malformed_urls() {
+        assert_eq!(
+            sanitize_url("https://alice:secret@example.com:8443/v1?email=a@b"),
+            "https://example.com:8443/v1?email=a@b"
+        );
+        // Unparseable port
+        assert_eq!(
+            sanitize_url("http://alice:secret@127.0.0.1:99999/path?k=1@2"),
+            "http://127.0.0.1:99999/path?k=1@2"
+        );
+        // Unparseable host with spaces
+        assert_eq!(
+            sanitize_url("http://alice:secret@bad host/path?a=b@c"),
+            "http://bad host/path?a=b@c"
+        );
+        // Multiple `@` in authority (unencoded `@` in password)
+        assert_eq!(
+            sanitize_url("http://alice:p@ss@bad host/x"),
+            "http://bad host/x"
+        );
+        // Broken IPv6 bracket
+        assert_eq!(
+            sanitize_url("socks5://alice:secret@[::1:bad/x"),
+            "socks5://[::1:bad/x"
+        );
+        // Scheme-relative malformed URL
+        assert_eq!(
+            sanitize_url("//alice:secret@bad host/path"),
+            "//bad host/path"
+        );
+        // No userinfo in authority; `@` in query must stay intact
+        assert_eq!(
+            sanitize_url("http://example.com:99999/path?email=alice@example.com"),
+            "http://example.com:99999/path?email=alice@example.com"
+        );
+        // Plain non-URL string unchanged
+        assert_eq!(sanitize_url("alice@example.com"), "alice@example.com");
+    }
+
+    #[test]
+    fn sanitize_text_redacts_embedded_urls_without_touching_plain_emails() {
+        let input =
+            "dial http://u:p@proxy.local:8080/a and https://a:b@bad:99999/b for user@corp.test";
+        assert_eq!(
+            sanitize_text(input),
+            "dial http://proxy.local:8080/a and https://bad:99999/b for user@corp.test"
+        );
+    }
+
+    #[test]
+    fn resolve_url_redacts_credentials_in_parse_errors() {
+        let err =
+            resolve_url("http://alice:secret@127.0.0.1:99999/x", None, &[], false).unwrap_err();
+        assert_eq!(err.code(), Some(crate::error::HttpErrorCode::ConfigError));
+        assert!(!err.to_string().contains("alice"));
+        assert!(!err.to_string().contains("secret"));
+        assert!(err.to_string().contains("http://127.0.0.1:99999/x"));
+
+        let base_err =
+            resolve_url("/v1", Some("http://bob:pw@bad host:99999"), &[], false).unwrap_err();
+        assert_eq!(
+            base_err.code(),
+            Some(crate::error::HttpErrorCode::ConfigError)
+        );
+        assert!(!base_err.to_string().contains("bob"));
+        assert!(!base_err.to_string().contains("pw"));
+        assert!(base_err.to_string().contains("http://bad host:99999"));
     }
 }
