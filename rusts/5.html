@@ -1,0 +1,4563 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>cordis-rs — Cordis rebuilt in Rust</title>
+<meta name="description" content="A type-safe plugin runtime in Rust: fibers, typed services and events, async streaming SSR, sandboxed WASM plugins, and an ntex HTTP server plugin.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&family=Instrument+Serif:ital@0;1&display=swap" rel="stylesheet">
+<style>
+:root{
+  --paper:#f3efe6; --paper-2:#e9e3d5; --ink:#1b1a17; --ink-2:#55514a; --line:#cfc7b6;
+  --rust:#b4410f; --rust-dark:#8f3209; --teal:#0f5c5c;
+  --panel:#17150f; --panel-2:#221f17; --panel-line:#3a3528; --panel-ink:#e9e3d3; --panel-dim:#9c9482;
+  --sans:"IBM Plex Sans",system-ui,-apple-system,"Segoe UI",sans-serif;
+  --mono:"IBM Plex Mono",ui-monospace,"SFMono-Regular",Menlo,Consolas,monospace;
+  --serif:"Instrument Serif",Georgia,"Times New Roman",serif;
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+@media (prefers-reduced-motion:reduce){html{scroll-behavior:auto}*{transition:none!important}}
+body{margin:0;background:var(--paper);color:var(--ink);font:400 16px/1.6 var(--sans);-webkit-font-smoothing:antialiased}
+a{color:var(--rust-dark)}
+code,kbd{font-family:var(--mono);font-size:.9em}
+p code,li code,td code{background:var(--paper-2);padding:.1em .35em;border-radius:3px;color:var(--ink)}
+.wrap{max-width:1180px;margin:0 auto;padding:0 24px}
+:focus-visible{outline:2px solid var(--rust);outline-offset:2px}
+
+header.top{position:sticky;top:0;z-index:20;background:rgba(243,239,230,.94);backdrop-filter:blur(6px);border-bottom:1px solid var(--line)}
+header.top .wrap{display:flex;align-items:center;gap:20px;min-height:58px;flex-wrap:wrap}
+.mark{font:500 15px var(--mono);color:var(--ink);text-decoration:none;display:flex;align-items:center;gap:9px}
+.mark i{width:11px;height:11px;background:var(--rust);border-radius:2px;transform:rotate(45deg);display:inline-block}
+nav.main{display:flex;gap:4px;margin-left:auto;flex-wrap:wrap}
+nav.main a{color:var(--ink-2);text-decoration:none;font-size:14px;padding:7px 10px;border-radius:4px}
+nav.main a:hover{color:var(--ink);background:var(--paper-2)}
+.btn{font:500 14px var(--sans);border:1px solid var(--ink);background:var(--ink);color:var(--paper);padding:9px 15px;border-radius:4px;cursor:pointer;text-decoration:none;display:inline-flex;align-items:center;gap:8px;transition:background .15s,color .15s,border-color .15s}
+.btn:hover{background:var(--rust-dark);border-color:var(--rust-dark);color:#fff}
+.btn.ghost{background:transparent;color:var(--ink)}
+.btn.ghost:hover{background:var(--ink);color:var(--paper);border-color:var(--ink)}
+
+.hero{padding:72px 0 56px;border-bottom:1px solid var(--line)}
+.hero .wrap{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,.85fr);gap:56px;align-items:center}
+.eyebrow{font:500 12px var(--mono);letter-spacing:.12em;text-transform:uppercase;color:var(--rust-dark);margin:0 0 18px}
+h1{font:400 clamp(44px,7vw,84px)/.98 var(--serif);margin:0 0 22px;letter-spacing:-.01em}
+h1 em{color:var(--rust);font-style:italic}
+.lede{font-size:18px;color:var(--ink-2);max-width:54ch;margin:0 0 28px}
+.cta{display:flex;gap:12px;flex-wrap:wrap}
+.facts{display:flex;gap:28px;flex-wrap:wrap;margin:36px 0 0;padding:0;list-style:none}
+.facts li{font-size:13px;color:var(--ink-2)}
+.facts b{display:block;font:400 34px/1.1 var(--serif);color:var(--ink)}
+
+.fiber{background:var(--panel);color:var(--panel-ink);border-radius:8px;padding:26px 24px;font:400 13px/1.5 var(--mono)}
+.fiber h2{font:500 12px var(--mono);letter-spacing:.12em;text-transform:uppercase;color:var(--panel-dim);margin:0 0 18px}
+.fiber ol{list-style:none;margin:0;padding:0;display:grid;gap:8px}
+.fiber li{display:grid;grid-template-columns:92px 1fr;gap:12px;align-items:baseline;padding:9px 12px;background:var(--panel-2);border-left:3px solid var(--panel-line);border-radius:0 4px 4px 0}
+.fiber li b{font-weight:500;color:#fff}
+.fiber li span{color:var(--panel-dim)}
+.fiber li.ok{border-left-color:#6fbf8f}.fiber li.warn{border-left-color:#e0a23c}.fiber li.bad{border-left-color:#e06a4a}
+
+section.block{padding:72px 0;border-bottom:1px solid var(--line)}
+h2.title{font:400 clamp(32px,4.4vw,48px)/1.05 var(--serif);margin:0 0 12px}
+.sub{color:var(--ink-2);max-width:68ch;margin:0 0 36px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:0;border-top:1px solid var(--ink);border-left:1px solid var(--line)}
+.cell{padding:22px 22px 24px;border-right:1px solid var(--line);border-bottom:1px solid var(--line)}
+.cell h3{font:500 13px var(--mono);margin:0 0 8px;color:var(--rust-dark)}
+.cell p{margin:0;font-size:15px;color:var(--ink-2)}
+.cell button{margin-top:12px;font:500 12px var(--mono);background:none;border:0;padding:0;color:var(--ink);cursor:pointer;text-decoration:underline;text-underline-offset:3px}
+.cell button:hover{color:var(--rust-dark)}
+
+.explorer{display:grid;grid-template-columns:270px minmax(0,1fr);background:var(--panel);border-radius:8px;overflow:hidden;color:var(--panel-ink);min-height:560px}
+.tree{border-right:1px solid var(--panel-line);padding:14px 0;overflow:auto;max-height:720px}
+.tree .dir{font:500 11px var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--panel-dim);padding:12px 18px 5px}
+.tree button{display:block;width:100%;text-align:left;font:400 13px var(--mono);color:var(--panel-ink);background:none;border:0;border-left:3px solid transparent;padding:6px 18px 6px 15px;cursor:pointer}
+.tree button:hover{background:var(--panel-2)}
+.tree button[aria-current="true"]{background:var(--panel-2);border-left-color:var(--rust);color:#fff}
+.viewer{min-width:0;display:flex;flex-direction:column}
+.bar{display:flex;align-items:center;gap:10px;padding:10px 14px;border-bottom:1px solid var(--panel-line);flex-wrap:wrap}
+.bar .path{font:400 13px var(--mono);color:#fff;margin-right:auto;overflow-wrap:anywhere}
+.bar .meta{font:400 12px var(--mono);color:var(--panel-dim)}
+.bar button,.cmd button{font:500 12px var(--mono);color:var(--panel-ink);background:var(--panel-2);border:1px solid var(--panel-line);border-radius:4px;padding:6px 10px;cursor:pointer}
+.bar button:hover,.cmd button:hover{border-color:var(--panel-dim);color:#fff}
+#fileSelect{display:none;width:100%;font:400 13px var(--mono);background:var(--panel-2);color:var(--panel-ink);border:1px solid var(--panel-line);border-radius:4px;padding:9px}
+.code{display:flex;overflow:auto;max-height:680px;flex:1}
+.code pre{margin:0;padding:16px 0;font:400 13px/1.55 var(--mono);tab-size:4}
+#gutter{color:#6d6656;text-align:right;padding-left:14px;padding-right:14px;user-select:none;position:sticky;left:0;background:var(--panel)}
+#src{padding-right:24px;color:var(--panel-ink);white-space:pre}
+.c{color:#8a826f;font-style:italic}.s{color:#b9d08a}.k{color:#e8935c}.t{color:#8cc7c0}.n{color:#d9b56a}.a{color:#a79fd0}.m{color:#e6cf8f}
+.empty{padding:40px;color:var(--panel-dim);font:400 14px var(--mono)}
+
+.steps{display:grid;gap:14px}
+.cmd{background:var(--panel);border-radius:6px;padding:14px 16px;display:grid;grid-template-columns:minmax(0,1fr) auto;gap:12px;align-items:start}
+.cmd small{display:block;font:500 11px var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--panel-dim);margin-bottom:6px}
+.cmd pre{margin:0;font:400 13px/1.6 var(--mono);color:var(--panel-ink);white-space:pre-wrap;overflow-wrap:anywhere}
+.note{margin:0 0 28px;padding:16px 18px;border:1px solid var(--rust);border-left-width:4px;background:#fbf4ea;border-radius:0 6px 6px 0;color:var(--ink)}
+.note b{color:var(--rust-dark)}
+
+.tablewrap{overflow-x:auto;border-top:1px solid var(--ink)}
+table{border-collapse:collapse;width:100%;min-width:640px;font-size:15px}
+th,td{text-align:left;padding:12px 14px;border-bottom:1px solid var(--line);vertical-align:top}
+th{font:500 12px var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--ink-2)}
+.yes{color:var(--teal);font-weight:600}.no{color:var(--rust-dark);font-weight:600}
+footer{padding:36px 0 56px;color:var(--ink-2);font-size:14px}
+
+@media (max-width:900px){
+  .hero{padding:48px 0 40px}.hero .wrap{grid-template-columns:minmax(0,1fr);gap:36px}
+  section.block{padding:52px 0}
+  .explorer{grid-template-columns:minmax(0,1fr)}.tree{display:none}#fileSelect{display:block}
+  nav.main{margin-left:0;width:100%;order:3;padding-bottom:8px}
+  header.top .btn{margin-left:auto}
+  .cmd{grid-template-columns:minmax(0,1fr)}
+}
+</style>
+</head>
+<body>
+<header class="top"><div class="wrap">
+  <a class="mark" href="#top"><i></i>cordis-rs</a>
+  <nav class="main" aria-label="Sections">
+    <a href="#architecture">Architecture</a><a href="#source">Source</a><a href="#run">Build &amp; verify</a><a href="#parity">Parity</a>
+  </nav>
+  <button class="btn" id="zipTop" type="button">Download .zip</button>
+</div></header>
+
+<main id="top">
+<section class="hero"><div class="wrap">
+  <div>
+    <p class="eyebrow">Rust 1.99.1 · edition 2024 · tokio + serde + futures-util</p>
+    <h1>Cordis, rebuilt in <em>Rust</em>.</h1>
+    <p class="lede">A plugin runtime where every side effect belongs to a fiber and is undone when that fiber unloads. Typed services and events, async streaming SSR, WASM plugins run by an in-tree interpreter, and an HTTP server that is itself a plugin on ntex.</p>
+    <div class="cta">
+      <a class="btn" href="#source">Read the source</a>
+      <a class="btn ghost" href="#run">Build &amp; verify</a>
+    </div>
+    <ul class="facts">
+      <li><b id="statFiles">–</b>source files</li>
+      <li><b id="statLines">–</b>lines</li>
+      <li><b>3</b>core dependencies</li>
+    </ul>
+  </div>
+  <aside class="fiber" aria-label="Fiber lifecycle">
+    <h2>Fiber lifecycle</h2>
+    <ol>
+      <li class="warn"><b>Pending</b><span>a required service is missing; apply has not run</span></li>
+      <li><b>Loading</b><span>apply() is running; effects attach to this generation</span></li>
+      <li class="ok"><b>Active</b><span>apply returned Ok; listeners and services are live</span></li>
+      <li><b>Unloading</b><span>children first, then effects in reverse order</span></li>
+      <li class="bad"><b>Failed</b><span>apply returned Err or panicked; effects rolled back</span></li>
+      <li><b>Disposed</b><span>removed from the registry for good</span></li>
+    </ol>
+  </aside>
+</div></section>
+
+<section class="block" id="architecture"><div class="wrap">
+  <h2 class="title">Seven modules, one ownership rule</h2>
+  <p class="sub">Whatever a plugin registers through its <code>Context</code> — a listener, a service, a task, a route — is recorded on its fiber. Disposing the fiber reverses all of it, and any plugin that depended on a removed service drops back to Pending until the service returns.</p>
+  <div class="grid">
+    <div class="cell"><h3>context.rs</h3><p>Context, Fiber, Plugin and the reconciler that loads and unloads fibers as services appear and disappear.</p><button type="button" data-open="crates/cordis/src/context.rs">Open file</button></div>
+    <div class="cell"><h3>events.rs</h3><p>Events are Rust types. Listeners are checked against the event's payload and output at compile time.</p><button type="button" data-open="crates/cordis/src/events.rs">Open file</button></div>
+    <div class="cell"><h3>json.rs</h3><p>A JSON value, parser and printer with serde Serializer and Deserializer impls, so plugin config is typed without serde_json.</p><button type="button" data-open="crates/cordis/src/json.rs">Open file</button></div>
+    <div class="cell"><h3>loader.rs</h3><p>Loads plugins by name from a manifest and deserializes each config into the plugin's own struct.</p><button type="button" data-open="crates/cordis/src/loader.rs">Open file</button></div>
+    <div class="cell"><h3>ssr.rs</h3><p>Escaped-by-construction markup, async components rendered concurrently, and an ordered stream for chunked responses.</p><button type="button" data-open="crates/cordis/src/ssr.rs">Open file</button></div>
+    <div class="cell"><h3>wasm/</h3><p>A WebAssembly decoder and interpreter with fuel, memory and call-depth limits, plus the host ABI that turns a module into a plugin.</p><button type="button" data-open="crates/cordis/src/wasm/exec.rs">Open file</button></div>
+    <div class="cell"><h3>cordis-http</h3><p>The ntex server as a plugin. Other plugins mount pages on its <code>Pages</code> service; unloading a plugin unmounts its routes.</p><button type="button" data-open="crates/cordis-http/src/lib.rs">Open file</button></div>
+  </div>
+</div></section>
+
+<section class="block" id="source"><div class="wrap">
+  <h2 class="title">Source</h2>
+  <p class="sub">Every file of the workspace is embedded in this page. Browse it here, copy a single file, or download the whole tree as a zip and run <code>cargo</code> on it.</p>
+  <div class="explorer">
+    <nav class="tree" id="tree" aria-label="Files"></nav>
+    <div class="viewer">
+      <div class="bar">
+        <select id="fileSelect" aria-label="Choose a file"></select>
+        <span class="path" id="curPath"></span><span class="meta" id="curMeta"></span>
+        <button type="button" id="copyFile">Copy</button>
+        <button type="button" id="saveFile">Save file</button>
+      </div>
+      <div class="code" id="code" tabindex="0" aria-label="File contents"><pre id="gutter" aria-hidden="true"></pre><pre id="src"></pre></div>
+    </div>
+  </div>
+</div></section>
+
+<section class="block" id="run"><div class="wrap">
+  <h2 class="title">Build &amp; verify</h2>
+  <p class="sub">The workspace pins Rust 1.99.1 through <code>rust-toolchain.toml</code>. The core crate depends on tokio, serde and futures-util; only the HTTP crate adds ntex.</p>
+  <p class="note"><b>Status: not yet compiled.</b> This source was written and reviewed by hand in an environment without a Rust toolchain, so <code>cargo test</code> has not been run against it. Run the first two commands below before relying on it, and expect to fix compiler errors on the first pass.</p>
+  <div class="steps" id="steps"></div>
+</div></section>
+
+<section class="block" id="parity"><div class="wrap">
+  <h2 class="title">Parity with Cordis</h2>
+  <p class="sub">What maps across from the TypeScript original, and what this rebuild leaves out.</p>
+  <div class="tablewrap"><table>
+    <thead><tr><th>Cordis</th><th>cordis-rs</th><th>Status</th></tr></thead>
+    <tbody>
+      <tr><td><code>ctx.plugin(p, config)</code></td><td><code>ctx.plugin(P { .. }).await</code> — config is the plugin struct's fields</td><td class="yes">Implemented</td></tr>
+      <tr><td><code>inject</code></td><td><code>Inject::new().required::&lt;S&gt;()</code>, gating and automatic reload</td><td class="yes">Implemented</td></tr>
+      <tr><td><code>ctx.provide / ctx.get</code></td><td><code>provide::&lt;S&gt;</code>, <code>get::&lt;S&gt;</code>, <code>require::&lt;S&gt;</code> keyed by type, trait objects allowed</td><td class="yes">Implemented</td></tr>
+      <tr><td><code>on / emit / parallel / serial</code></td><td>Same four, generic over an <code>Event</code> type</td><td class="yes">Implemented</td></tr>
+      <tr><td><code>ctx.effect</code>, dispose</td><td><code>on_dispose</code>, <code>spawn</code>, reverse-order teardown</td><td class="yes">Implemented</td></tr>
+      <tr><td>Fiber restart / dispose</td><td><code>Fiber::restart</code>, <code>Fiber::dispose</code>, panic isolation</td><td class="yes">Implemented</td></tr>
+      <tr><td>Loader</td><td><code>Loader::register::&lt;P&gt;</code> + serde-typed config</td><td class="yes">Implemented</td></tr>
+      <tr><td><code>bail</code>, waterfall</td><td>—</td><td class="no">Not implemented</td></tr>
+      <tr><td><code>isolate</code>, <code>intercept</code></td><td>—</td><td class="no">Not implemented</td></tr>
+      <tr><td><code>fiber.update(config)</code></td><td>Dispose and load a new plugin value instead</td><td class="no">Not implemented</td></tr>
+      <tr><td>WASM plugins</td><td>MVP instruction set, sign-extension, saturating truncation, bulk memory; no SIMD, threads or GC; modules are bounds-checked at run time rather than type-validated up front</td><td class="yes">Implemented</td></tr>
+    </tbody>
+  </table></div>
+</div></section>
+</main>
+
+<footer><div class="wrap">cordis-rs is an independent rebuild in the lineage of <a href="https://github.com/cordiverse/cordis">cordiverse/cordis</a>. MIT licensed.</div></footer>
+
+<script type="text/plain" data-file="Cargo.toml">
+[workspace]
+resolver = "3"
+members = ["crates/cordis", "crates/cordis-http"]
+# The guest plugin is no_std and built for wasm32 only, so it stays out of the host workspace.
+exclude = ["plugins/hello-wasm"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+
+[workspace.dependencies]
+tokio = { version = "1", default-features = false }
+serde = { version = "1", features = ["derive"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+overflow-checks = true
+</script>
+<script type="text/plain" data-file="rust-toolchain.toml">
+[toolchain]
+channel = "1.99.1"
+components = ["rustfmt", "clippy"]
+targets = ["wasm32-unknown-unknown"]
+</script>
+<script type="text/plain" data-file="crates/cordis/Cargo.toml">
+[package]
+name = "cordis"
+description = "Type-safe plugin runtime: fibers, services, events, SSR and WASM plugins."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+tokio = { workspace = true, features = ["rt", "sync"] }
+serde = { workspace = true }
+futures-util = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }
+</script>
+<script type="text/plain" data-file="crates/cordis/src/lib.rs">
+//! cordis-rs: a type-safe plugin runtime.
+//!
+//! * [`Context`] is a cheap handle onto one activation of one fiber.
+//! * A [`Plugin`] is applied on a fiber; everything it registers through its
+//!   context is undone, in reverse order, when the fiber unloads.
+//! * Services and events are keyed by Rust types, so lookups and listeners
+//!   are checked by the compiler.
+#![forbid(unsafe_code)]
+
+pub mod context;
+pub mod error;
+pub mod events;
+pub mod json;
+pub mod loader;
+pub mod ssr;
+pub mod wasm;
+
+pub use context::{Context, Fiber, FiberState, Inject, Plugin, Service, plugin_fn};
+pub use error::{Error, Result};
+pub use events::{Event, Level, Lifecycle, Log, Signal};
+pub use json::Value;
+pub use loader::Loader;
+</script>
+<script type="text/plain" data-file="crates/cordis/src/error.rs">
+use std::fmt;
+
+/// Every failure the runtime can report. Cloneable so a fiber can keep the
+/// error that put it into the `Failed` state.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Error {
+    /// The context belongs to a fiber activation that has ended.
+    Disposed,
+    /// A service of this type is already provided.
+    ServiceConflict(&'static str),
+    /// A service was required but is not provided.
+    MissingService(&'static str),
+    /// A plugin's `apply` returned an error or panicked.
+    Plugin { plugin: String, message: String },
+    /// Configuration could not be parsed or did not match the plugin's type.
+    Config(String),
+    /// A WASM module failed to decode, link or run.
+    Wasm(String),
+    /// A component failed while rendering.
+    Render(String),
+}
+
+impl Error {
+    pub fn plugin(plugin: impl Into<String>, message: impl fmt::Display) -> Self {
+        Error::Plugin { plugin: plugin.into(), message: message.to_string() }
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Disposed => f.write_str("context is disposed"),
+            Error::ServiceConflict(name) => write!(f, "service `{name}` is already provided"),
+            Error::MissingService(name) => write!(f, "service `{name}` is not available"),
+            Error::Plugin { plugin, message } => write!(f, "plugin `{plugin}` failed: {message}"),
+            Error::Config(message) => write!(f, "invalid configuration: {message}"),
+            Error::Wasm(message) => write!(f, "wasm: {message}"),
+            Error::Render(message) => write!(f, "render failed: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+</script>
+<script type="text/plain" data-file="crates/cordis/src/events.rs">
+use std::sync::Arc;
+
+use futures_util::future::BoxFuture;
+
+use crate::context::FiberState;
+use crate::json::Value;
+
+/// An event is a Rust type. `Output` is what a listener may answer with;
+/// `Context::serial` returns the first answer, `Context::parallel` all of them.
+pub trait Event: Send + Sync + 'static {
+    type Output: Send + 'static;
+}
+
+pub(crate) type Listener<E> =
+    Arc<dyn Fn(Arc<E>) -> BoxFuture<'static, Option<<E as Event>::Output>> + Send + Sync>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Level {
+    Debug,
+    Info,
+    Warn,
+    Error,
+}
+
+impl Level {
+    pub fn from_code(code: i32) -> Level {
+        match code {
+            0 => Level::Debug,
+            1 => Level::Info,
+            2 => Level::Warn,
+            _ => Level::Error,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Level::Debug => "debug",
+            Level::Info => "info",
+            Level::Warn => "warn",
+            Level::Error => "error",
+        }
+    }
+}
+
+/// A log record. Nothing is printed unless a plugin listens for it.
+#[derive(Debug, Clone)]
+pub struct Log {
+    pub level: Level,
+    pub source: String,
+    pub message: String,
+}
+
+impl Event for Log {
+    type Output = ();
+}
+
+/// A named event with a JSON payload. This is how WASM guests and
+/// manifest-driven wiring talk to the typed world.
+#[derive(Debug, Clone)]
+pub struct Signal {
+    pub name: String,
+    pub payload: Value,
+    /// Incremented each time a guest re-emits in response; bounded by the host.
+    pub hops: u8,
+}
+
+impl Signal {
+    pub fn new(name: impl Into<String>, payload: Value) -> Self {
+        Signal { name: name.into(), payload, hops: 0 }
+    }
+}
+
+impl Event for Signal {
+    type Output = ();
+}
+
+/// Emitted whenever a fiber settles into a new state.
+#[derive(Debug, Clone)]
+pub struct Lifecycle {
+    pub fiber: u64,
+    pub plugin: String,
+    pub state: FiberState,
+}
+
+impl Event for Lifecycle {
+    type Output = ();
+}
+</script>
+<script type="text/plain" data-file="crates/cordis/src/context.rs">
+use std::any::{Any, TypeId};
+use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
+use std::panic::AssertUnwindSafe;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use futures_util::FutureExt;
+use futures_util::future::{BoxFuture, join_all};
+
+use crate::error::{Error, Result};
+use crate::events::{Event, Level, Lifecycle, Listener, Log};
+
+/// A capability published under its own type. Implement it for a struct or
+/// for `dyn Trait` to publish a trait object.
+pub trait Service: Send + Sync + 'static {
+    const NAME: &'static str;
+}
+
+#[derive(Clone)]
+pub(crate) struct Dep {
+    id: TypeId,
+    name: &'static str,
+    required: bool,
+}
+
+/// The services a plugin needs before `apply` may run.
+#[derive(Clone, Default)]
+pub struct Inject(pub(crate) Vec<Dep>);
+
+impl Inject {
+    pub fn new() -> Self {
+        Inject(Vec::new())
+    }
+
+    /// The fiber stays `Pending` until `S` is provided, and unloads when `S` goes away.
+    pub fn required<S: Service + ?Sized>(mut self) -> Self {
+        self.0.push(Dep { id: TypeId::of::<S>(), name: S::NAME, required: true });
+        self
+    }
+
+    /// Declared for documentation and tooling; never blocks activation.
+    pub fn optional<S: Service + ?Sized>(mut self) -> Self {
+        self.0.push(Dep { id: TypeId::of::<S>(), name: S::NAME, required: false });
+        self
+    }
+
+    pub fn names(&self) -> Vec<&'static str> {
+        self.0.iter().map(|d| d.name).collect()
+    }
+}
+
+/// Reusable behaviour. The plugin value carries its own typed configuration.
+pub trait Plugin: Send + Sync + 'static {
+    fn name(&self) -> &str;
+
+    fn inject(&self) -> Inject {
+        Inject::new()
+    }
+
+    fn apply(&self, ctx: Context) -> impl Future<Output = Result<()>> + Send;
+}
+
+/// Object-safe view of [`Plugin`], used to store plugins on fibers.
+#[doc(hidden)]
+pub trait DynPlugin: Send + Sync + 'static {
+    fn name(&self) -> &str;
+    fn inject(&self) -> Inject;
+    fn apply_boxed(&self, ctx: Context) -> BoxFuture<'_, Result<()>>;
+}
+
+impl<P: Plugin> DynPlugin for P {
+    fn name(&self) -> &str {
+        Plugin::name(self)
+    }
+
+    fn inject(&self) -> Inject {
+        Plugin::inject(self)
+    }
+
+    fn apply_boxed(&self, ctx: Context) -> BoxFuture<'_, Result<()>> {
+        Box::pin(Plugin::apply(self, ctx))
+    }
+}
+
+/// A plugin built from an async closure. See [`plugin_fn`].
+pub struct FnPlugin<F> {
+    name: String,
+    inject: Inject,
+    f: F,
+}
+
+pub fn plugin_fn<F, Fut>(name: impl Into<String>, inject: Inject, f: F) -> FnPlugin<F>
+where
+    F: Fn(Context) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<()>> + Send + 'static,
+{
+    FnPlugin { name: name.into(), inject, f }
+}
+
+impl<F, Fut> Plugin for FnPlugin<F>
+where
+    F: Fn(Context) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<()>> + Send + 'static,
+{
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn inject(&self) -> Inject {
+        self.inject.clone()
+    }
+
+    fn apply(&self, ctx: Context) -> impl Future<Output = Result<()>> + Send {
+        (self.f)(ctx)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FiberState {
+    Pending,
+    Loading,
+    Active,
+    Failed,
+    Unloading,
+    Disposed,
+}
+
+enum Disposable {
+    Service(TypeId),
+    Listener(TypeId, u64),
+    Task(tokio::task::AbortHandle),
+    Callback(Box<dyn FnOnce() -> BoxFuture<'static, ()> + Send>),
+}
+
+struct FiberData {
+    parent: Option<u64>,
+    name: String,
+    plugin: Option<Arc<dyn DynPlugin>>,
+    inject: Inject,
+    state: FiberState,
+    generation: u64,
+    error: Option<Error>,
+    effects: Vec<Disposable>,
+    children: Vec<u64>,
+}
+
+struct ListenerEntry {
+    id: u64,
+    f: Box<dyn Any + Send + Sync>,
+}
+
+struct Registry {
+    services: HashMap<TypeId, Box<dyn Any + Send + Sync>>,
+    listeners: HashMap<TypeId, Vec<ListenerEntry>>,
+    fibers: BTreeMap<u64, FiberData>,
+}
+
+enum Action {
+    Load { id: u64, plugin: Arc<dyn DynPlugin>, generation: u64 },
+    Unload(u64),
+}
+
+/// Picks the next lifecycle step, marking a load under the lock so that two
+/// concurrent reconcilers never apply the same fiber twice.
+fn next_action(reg: &mut Registry) -> Option<Action> {
+    let Registry { fibers, services, .. } = reg;
+    let ids: Vec<u64> = fibers.keys().copied().collect();
+    for id in ids {
+        let parent_ok = match fibers.get(&id).and_then(|f| f.parent) {
+            Some(p) => fibers
+                .get(&p)
+                .is_some_and(|pf| matches!(pf.state, FiberState::Loading | FiberState::Active)),
+            None => true,
+        };
+        let Some(f) = fibers.get_mut(&id) else { continue };
+        let Some(plugin) = f.plugin.clone() else { continue };
+        let ready = f.inject.0.iter().all(|d| !d.required || services.contains_key(&d.id));
+        match f.state {
+            FiberState::Pending if ready && parent_ok => {
+                f.state = FiberState::Loading;
+                f.generation += 1;
+                return Some(Action::Load { id, plugin, generation: f.generation });
+            }
+            FiberState::Active if !ready => return Some(Action::Unload(id)),
+            _ => {}
+        }
+    }
+    None
+}
+
+pub(crate) struct Inner {
+    ids: AtomicU64,
+    reg: Mutex<Registry>,
+}
+
+impl Inner {
+    fn lock(&self) -> MutexGuard<'_, Registry> {
+        self.reg.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn next_id(&self) -> u64 {
+        self.ids.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn listeners<E: Event>(&self) -> Vec<Listener<E>> {
+        let reg = self.lock();
+        match reg.listeners.get(&TypeId::of::<E>()) {
+            Some(list) => list.iter().filter_map(|l| l.f.downcast_ref::<Listener<E>>().cloned()).collect(),
+            None => Vec::new(),
+        }
+    }
+
+    async fn parallel<E: Event>(&self, event: Arc<E>) -> Vec<E::Output> {
+        let listeners = self.listeners::<E>();
+        let pending: Vec<_> = listeners.iter().map(|l| l(event.clone())).collect();
+        join_all(pending).await.into_iter().flatten().collect()
+    }
+
+    async fn notify(&self, fiber: u64, plugin: String, state: FiberState) {
+        self.parallel(Arc::new(Lifecycle { fiber, plugin, state })).await;
+    }
+
+    /// Runs lifecycle steps until nothing is left to load or unload.
+    async fn reconcile(self: &Arc<Self>) {
+        loop {
+            let action = {
+                let mut reg = self.lock();
+                next_action(&mut reg)
+            };
+            match action {
+                None => break,
+                Some(Action::Load { id, plugin, generation }) => self.run_apply(id, plugin, generation).await,
+                Some(Action::Unload(id)) => self.teardown(id, FiberState::Pending).await,
+            }
+        }
+    }
+
+    async fn run_apply(self: &Arc<Self>, id: u64, plugin: Arc<dyn DynPlugin>, generation: u64) {
+        let name = plugin.name().to_owned();
+        let ctx = Context { inner: self.clone(), fiber: id, generation };
+        let result = match AssertUnwindSafe(plugin.apply_boxed(ctx)).catch_unwind().await {
+            Ok(result) => result,
+            Err(_) => Err(Error::plugin(name.clone(), "apply panicked")),
+        };
+        // Only settle if this activation is still the current one; a concurrent
+        // dispose or restart owns the fiber otherwise.
+        let failed = {
+            let mut reg = self.lock();
+            match reg.fibers.get_mut(&id) {
+                Some(f) if f.generation == generation && f.state == FiberState::Loading => match result {
+                    Ok(()) => {
+                        f.state = FiberState::Active;
+                        Some(false)
+                    }
+                    Err(e) => {
+                        f.error = Some(e);
+                        Some(true)
+                    }
+                },
+                _ => None,
+            }
+        };
+        match failed {
+            Some(true) => self.teardown(id, FiberState::Failed).await,
+            Some(false) => self.notify(id, name, FiberState::Active).await,
+            None => {}
+        }
+    }
+
+    /// Unloads a fiber: children first, then its effects in reverse order.
+    /// Exactly one caller wins the transition into `Unloading`.
+    fn teardown(self: &Arc<Self>, id: u64, target: FiberState) -> BoxFuture<'static, ()> {
+        let this = self.clone();
+        Box::pin(async move {
+            let (children, effects, name) = {
+                let mut reg = this.lock();
+                let Some(f) = reg.fibers.get_mut(&id) else { return };
+                if matches!(f.state, FiberState::Unloading | FiberState::Disposed) {
+                    return;
+                }
+                f.state = FiberState::Unloading;
+                (std::mem::take(&mut f.children), std::mem::take(&mut f.effects), f.name.clone())
+            };
+            for child in children.into_iter().rev() {
+                this.teardown(child, FiberState::Disposed).await;
+            }
+            for effect in effects.into_iter().rev() {
+                match effect {
+                    Disposable::Service(key) => {
+                        this.lock().services.remove(&key);
+                    }
+                    Disposable::Listener(key, listener) => {
+                        if let Some(list) = this.lock().listeners.get_mut(&key) {
+                            list.retain(|l| l.id != listener);
+                        }
+                    }
+                    Disposable::Task(handle) => handle.abort(),
+                    Disposable::Callback(callback) => callback().await,
+                }
+            }
+            {
+                let mut reg = this.lock();
+                if target == FiberState::Disposed {
+                    let parent = reg.fibers.remove(&id).and_then(|f| f.parent);
+                    if let Some(pf) = parent.and_then(|p| reg.fibers.get_mut(&p)) {
+                        pf.children.retain(|c| *c != id);
+                    }
+                } else if let Some(f) = reg.fibers.get_mut(&id) {
+                    f.state = target;
+                }
+            }
+            this.notify(id, name, target).await;
+        })
+    }
+}
+
+/// A handle onto one activation of one fiber. Cloning is cheap. Once the
+/// activation ends, registrations through this handle are refused.
+#[derive(Clone)]
+pub struct Context {
+    inner: Arc<Inner>,
+    fiber: u64,
+    generation: u64,
+}
+
+impl Context {
+    /// Creates a new runtime and returns the context of its root fiber.
+    pub fn root() -> Context {
+        let mut fibers = BTreeMap::new();
+        fibers.insert(
+            0,
+            FiberData {
+                parent: None,
+                name: "root".to_owned(),
+                plugin: None,
+                inject: Inject::new(),
+                state: FiberState::Active,
+                generation: 0,
+                error: None,
+                effects: Vec::new(),
+                children: Vec::new(),
+            },
+        );
+        let reg = Registry { services: HashMap::new(), listeners: HashMap::new(), fibers };
+        Context { inner: Arc::new(Inner { ids: AtomicU64::new(1), reg: Mutex::new(reg) }), fiber: 0, generation: 0 }
+    }
+
+    fn live<'a>(&self, reg: &'a mut Registry) -> Option<&'a mut FiberData> {
+        reg.fibers.get_mut(&self.fiber).filter(|f| {
+            f.generation == self.generation && matches!(f.state, FiberState::Loading | FiberState::Active)
+        })
+    }
+
+    /// The fiber this context belongs to.
+    pub fn fiber(&self) -> Fiber {
+        Fiber { inner: self.inner.clone(), id: self.fiber }
+    }
+
+    /// Loads a plugin on a child fiber. Returns once the fiber has settled:
+    /// `Active`, `Pending` (a required service is missing) or `Failed`.
+    pub async fn plugin<P: Plugin>(&self, plugin: P) -> Result<Fiber> {
+        self.plugin_arc(Arc::new(plugin)).await
+    }
+
+    #[doc(hidden)]
+    pub async fn plugin_arc(&self, plugin: Arc<dyn DynPlugin>) -> Result<Fiber> {
+        let id = self.inner.next_id();
+        {
+            let mut reg = self.inner.lock();
+            self.live(&mut reg).ok_or(Error::Disposed)?.children.push(id);
+            reg.fibers.insert(
+                id,
+                FiberData {
+                    parent: Some(self.fiber),
+                    name: plugin.name().to_owned(),
+                    inject: plugin.inject(),
+                    plugin: Some(plugin),
+                    state: FiberState::Pending,
+                    generation: 0,
+                    error: None,
+                    effects: Vec::new(),
+                    children: Vec::new(),
+                },
+            );
+        }
+        self.inner.reconcile().await;
+        Ok(Fiber { inner: self.inner.clone(), id })
+    }
+
+    /// Publishes a service owned by this fiber, then activates every plugin
+    /// that was waiting for it.
+    pub async fn provide<S: Service + ?Sized>(&self, value: Arc<S>) -> Result<()> {
+        let key = TypeId::of::<S>();
+        {
+            let mut reg = self.inner.lock();
+            if reg.services.contains_key(&key) {
+                return Err(Error::ServiceConflict(S::NAME));
+            }
+            self.live(&mut reg).ok_or(Error::Disposed)?.effects.push(Disposable::Service(key));
+            reg.services.insert(key, Box::new(value));
+        }
+        self.inner.reconcile().await;
+        Ok(())
+    }
+
+    pub fn get<S: Service + ?Sized>(&self) -> Option<Arc<S>> {
+        let reg = self.inner.lock();
+        reg.services.get(&TypeId::of::<S>()).and_then(|v| v.downcast_ref::<Arc<S>>()).cloned()
+    }
+
+    pub fn require<S: Service + ?Sized>(&self) -> Result<Arc<S>> {
+        self.get::<S>().ok_or(Error::MissingService(S::NAME))
+    }
+
+    /// Registers a listener that lives as long as this fiber activation.
+    /// On an ended activation the listener is dropped without being added.
+    pub fn on<E, F, Fut>(&self, f: F)
+    where
+        E: Event,
+        F: Fn(Arc<E>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Option<E::Output>> + Send + 'static,
+    {
+        let listener: Listener<E> = Arc::new(move |event| f(event).boxed());
+        let key = TypeId::of::<E>();
+        let id = self.inner.next_id();
+        let mut reg = self.inner.lock();
+        match self.live(&mut reg) {
+            Some(fiber) => fiber.effects.push(Disposable::Listener(key, id)),
+            None => return,
+        }
+        reg.listeners.entry(key).or_default().push(ListenerEntry { id, f: Box::new(listener) });
+    }
+
+    /// Runs every listener concurrently and collects their answers.
+    pub async fn parallel<E: Event>(&self, event: E) -> Vec<E::Output> {
+        self.inner.parallel(Arc::new(event)).await
+    }
+
+    /// Runs listeners one at a time, in registration order, and stops at the first answer.
+    pub async fn serial<E: Event>(&self, event: E) -> Option<E::Output> {
+        let event = Arc::new(event);
+        for listener in self.inner.listeners::<E>() {
+            if let Some(output) = listener(event.clone()).await {
+                return Some(output);
+            }
+        }
+        None
+    }
+
+    /// Fire and forget. Does nothing when called outside a Tokio runtime.
+    pub fn emit<E: Event>(&self, event: E) {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let inner = self.inner.clone();
+            handle.spawn(async move {
+                inner.parallel(Arc::new(event)).await;
+            });
+        }
+    }
+
+    /// Emits a [`Log`] event tagged with this fiber's plugin name.
+    pub fn log(&self, level: Level, message: impl Into<String>) {
+        let source = self.fiber().name();
+        self.emit(Log { level, source, message: message.into() });
+    }
+
+    /// Registers async cleanup that runs when this activation unloads.
+    pub fn on_dispose<F, Fut>(&self, f: F) -> Result<()>
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let mut reg = self.inner.lock();
+        let fiber = self.live(&mut reg).ok_or(Error::Disposed)?;
+        fiber.effects.push(Disposable::Callback(Box::new(move || f().boxed())));
+        Ok(())
+    }
+
+    /// Spawns a task that is aborted when this activation unloads.
+    pub fn spawn<Fut>(&self, future: Fut) -> Result<()>
+    where
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let handle = tokio::spawn(future).abort_handle();
+        let mut reg = self.inner.lock();
+        match self.live(&mut reg) {
+            Some(fiber) => {
+                fiber.effects.push(Disposable::Task(handle));
+                Ok(())
+            }
+            None => {
+                handle.abort();
+                Err(Error::Disposed)
+            }
+        }
+    }
+
+    /// Unloads every plugin and effect in the runtime, newest first.
+    pub async fn shutdown(&self) {
+        self.inner.teardown(0, FiberState::Disposed).await;
+    }
+}
+
+/// Lifecycle handle for a fiber. Dropping it does not dispose the fiber.
+#[derive(Clone)]
+pub struct Fiber {
+    inner: Arc<Inner>,
+    id: u64,
+}
+
+impl Fiber {
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub fn state(&self) -> FiberState {
+        self.inner.lock().fibers.get(&self.id).map_or(FiberState::Disposed, |f| f.state)
+    }
+
+    pub fn name(&self) -> String {
+        self.inner.lock().fibers.get(&self.id).map(|f| f.name.clone()).unwrap_or_default()
+    }
+
+    /// The error that put this fiber into `Failed`, if any.
+    pub fn error(&self) -> Option<Error> {
+        self.inner.lock().fibers.get(&self.id).and_then(|f| f.error.clone())
+    }
+
+    /// Unloads the fiber for good, then settles every fiber that depended on it.
+    pub async fn dispose(&self) {
+        self.inner.teardown(self.id, FiberState::Disposed).await;
+        self.inner.reconcile().await;
+    }
+
+    /// Unloads the fiber and applies its plugin again.
+    pub async fn restart(&self) {
+        self.inner.teardown(self.id, FiberState::Pending).await;
+        if let Some(f) = self.inner.lock().fibers.get_mut(&self.id) {
+            f.error = None;
+        }
+        self.inner.reconcile().await;
+    }
+}
+</script>
+<script type="text/plain" data-file="crates/cordis/src/json.rs">
+//! JSON without `serde_json`: a value type, a parser, a printer, and the
+//! serde glue that turns any `Serialize`/`Deserialize` type into and out of it.
+use std::collections::BTreeMap;
+use std::fmt;
+
+use serde::de::value::{MapDeserializer, SeqDeserializer, StringDeserializer};
+use serde::de::{self, DeserializeOwned, DeserializeSeed, IntoDeserializer, MapAccess, SeqAccess, Visitor};
+use serde::ser::{self, Serialize};
+use serde::{Deserialize, Deserializer, Serializer, forward_to_deserialize_any};
+
+const MAX_DEPTH: usize = 128;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Value {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    String(String),
+    Array(Vec<Value>),
+    Object(BTreeMap<String, Value>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct JsonError(pub String);
+
+impl fmt::Display for JsonError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for JsonError {}
+
+impl ser::Error for JsonError {
+    fn custom<T: fmt::Display>(msg: T) -> Self {
+        JsonError(msg.to_string())
+    }
+}
+
+impl de::Error for JsonError {
+    fn custom<T: fmt::Display>(msg: T) -> Self {
+        JsonError(msg.to_string())
+    }
+}
+
+impl Value {
+    pub fn parse(text: &str) -> Result<Value, JsonError> {
+        let mut p = Parser { s: text.as_bytes(), i: 0, depth: 0 };
+        let value = p.value()?;
+        p.ws();
+        if p.i != p.s.len() {
+            return Err(p.err("trailing characters"));
+        }
+        Ok(value)
+    }
+
+    pub fn object() -> Value {
+        Value::Object(BTreeMap::new())
+    }
+
+    /// Looks up a key on an object; `None` for any other kind of value.
+    pub fn get(&self, key: &str) -> Option<&Value> {
+        match self {
+            Value::Object(map) => map.get(key),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Value::String(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            Value::Int(i) => Some(*i),
+            _ => None,
+        }
+    }
+}
+
+impl From<&str> for Value {
+    fn from(v: &str) -> Self {
+        Value::String(v.to_owned())
+    }
+}
+
+impl From<String> for Value {
+    fn from(v: String) -> Self {
+        Value::String(v)
+    }
+}
+
+impl From<i64> for Value {
+    fn from(v: i64) -> Self {
+        Value::Int(v)
+    }
+}
+
+impl From<bool> for Value {
+    fn from(v: bool) -> Self {
+        Value::Bool(v)
+    }
+}
+
+struct Parser<'a> {
+    s: &'a [u8],
+    i: usize,
+    depth: usize,
+}
+
+impl Parser<'_> {
+    fn err(&self, msg: &str) -> JsonError {
+        JsonError(format!("{msg} at byte {}", self.i))
+    }
+
+    fn ws(&mut self) {
+        while matches!(self.s.get(self.i), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+            self.i += 1;
+        }
+    }
+
+    fn eat(&mut self, word: &[u8], value: Value) -> Result<Value, JsonError> {
+        if self.s[self.i..].starts_with(word) {
+            self.i += word.len();
+            Ok(value)
+        } else {
+            Err(self.err("unexpected token"))
+        }
+    }
+
+    fn value(&mut self) -> Result<Value, JsonError> {
+        self.ws();
+        match self.s.get(self.i).copied() {
+            Some(b'n') => self.eat(b"null", Value::Null),
+            Some(b't') => self.eat(b"true", Value::Bool(true)),
+            Some(b'f') => self.eat(b"false", Value::Bool(false)),
+            Some(b'"') => self.string().map(Value::String),
+            Some(b'[') => self.nested(|p| {
+                let mut items = Vec::new();
+                p.ws();
+                if p.s.get(p.i) == Some(&b']') {
+                    p.i += 1;
+                    return Ok(Value::Array(items));
+                }
+                loop {
+                    items.push(p.value()?);
+                    p.ws();
+                    match p.s.get(p.i) {
+                        Some(b',') => p.i += 1,
+                        Some(b']') => {
+                            p.i += 1;
+                            return Ok(Value::Array(items));
+                        }
+                        _ => return Err(p.err("expected `,` or `]`")),
+                    }
+                }
+            }),
+            Some(b'{') => self.nested(|p| {
+                let mut map = BTreeMap::new();
+                p.ws();
+                if p.s.get(p.i) == Some(&b'}') {
+                    p.i += 1;
+                    return Ok(Value::Object(map));
+                }
+                loop {
+                    p.ws();
+                    if p.s.get(p.i) != Some(&b'"') {
+                        return Err(p.err("expected a string key"));
+                    }
+                    let key = p.string()?;
+                    p.ws();
+                    if p.s.get(p.i) != Some(&b':') {
+                        return Err(p.err("expected `:`"));
+                    }
+                    p.i += 1;
+                    map.insert(key, p.value()?);
+                    p.ws();
+                    match p.s.get(p.i) {
+                        Some(b',') => p.i += 1,
+                        Some(b'}') => {
+                            p.i += 1;
+                            return Ok(Value::Object(map));
+                        }
+                        _ => return Err(p.err("expected `,` or `}`")),
+                    }
+                }
+            }),
+            Some(b'-' | b'0'..=b'9') => self.number(),
+            _ => Err(self.err("unexpected token")),
+        }
+    }
+
+    /// Consumes the opening bracket and enforces the nesting limit.
+    fn nested(&mut self, f: impl FnOnce(&mut Self) -> Result<Value, JsonError>) -> Result<Value, JsonError> {
+        if self.depth >= MAX_DEPTH {
+            return Err(self.err("nesting too deep"));
+        }
+        self.i += 1;
+        self.depth += 1;
+        let out = f(self);
+        self.depth -= 1;
+        out
+    }
+
+    fn number(&mut self) -> Result<Value, JsonError> {
+        let start = self.i;
+        while matches!(self.s.get(self.i), Some(b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')) {
+            self.i += 1;
+        }
+        let text = std::str::from_utf8(&self.s[start..self.i]).map_err(|_| self.err("invalid number"))?;
+        if let Ok(int) = text.parse::<i64>() {
+            return Ok(Value::Int(int));
+        }
+        match text.parse::<f64>() {
+            Ok(float) if float.is_finite() => Ok(Value::Float(float)),
+            _ => Err(self.err("invalid number")),
+        }
+    }
+
+    fn hex4(&mut self) -> Result<u32, JsonError> {
+        let digits = self.s.get(self.i..self.i + 4).ok_or_else(|| self.err("truncated \\u escape"))?;
+        let text = std::str::from_utf8(digits).map_err(|_| self.err("invalid \\u escape"))?;
+        let code = u32::from_str_radix(text, 16).map_err(|_| self.err("invalid \\u escape"))?;
+        self.i += 4;
+        Ok(code)
+    }
+
+    fn string(&mut self) -> Result<String, JsonError> {
+        self.i += 1;
+        let mut out = String::new();
+        loop {
+            let start = self.i;
+            while let Some(&b) = self.s.get(self.i) {
+                if b == b'"' || b == b'\\' {
+                    break;
+                }
+                if b < 0x20 {
+                    return Err(self.err("control character in string"));
+                }
+                self.i += 1;
+            }
+            out.push_str(std::str::from_utf8(&self.s[start..self.i]).map_err(|_| self.err("invalid utf-8"))?);
+            match self.s.get(self.i).copied() {
+                Some(b'"') => {
+                    self.i += 1;
+                    return Ok(out);
+                }
+                Some(b'\\') => {
+                    let escape = self.s.get(self.i + 1).copied().ok_or_else(|| self.err("truncated escape"))?;
+                    self.i += 2;
+                    match escape {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{8}'),
+                        b'f' => out.push('\u{c}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let mut code = self.hex4()?;
+                            if (0xD800..0xDC00).contains(&code) {
+                                if self.s.get(self.i..self.i + 2) != Some(&b"\\u"[..]) {
+                                    return Err(self.err("unpaired surrogate"));
+                                }
+                                self.i += 2;
+                                let low = self.hex4()?;
+                                if !(0xDC00..0xE000).contains(&low) {
+                                    return Err(self.err("unpaired surrogate"));
+                                }
+                                code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+                            }
+                            out.push(char::from_u32(code).ok_or_else(|| self.err("invalid code point"))?);
+                        }
+                        _ => return Err(self.err("invalid escape")),
+                    }
+                }
+                _ => return Err(self.err("unterminated string")),
+            }
+        }
+    }
+}
+
+fn write_string(f: &mut fmt::Formatter<'_>, s: &str) -> fmt::Result {
+    f.write_str("\"")?;
+    for c in s.chars() {
+        match c {
+            '"' => f.write_str("\\\"")?,
+            '\\' => f.write_str("\\\\")?,
+            '\n' => f.write_str("\\n")?,
+            '\r' => f.write_str("\\r")?,
+            '\t' => f.write_str("\\t")?,
+            // `<` is escaped so the output can sit inside an HTML document.
+            c if (c as u32) < 0x20 || c == '<' => write!(f, "\\u{:04x}", c as u32)?,
+            c => fmt::Write::write_char(f, c)?,
+        }
+    }
+    f.write_str("\"")
+}
+
+/// Compact JSON text.
+impl fmt::Display for Value {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Value::Null => f.write_str("null"),
+            Value::Bool(b) => write!(f, "{b}"),
+            Value::Int(i) => write!(f, "{i}"),
+            Value::Float(x) if x.is_finite() => write!(f, "{x}"),
+            Value::Float(_) => f.write_str("null"),
+            Value::String(s) => write_string(f, s),
+            Value::Array(items) => {
+                f.write_str("[")?;
+                for (n, item) in items.iter().enumerate() {
+                    if n > 0 {
+                        f.write_str(",")?;
+                    }
+                    write!(f, "{item}")?;
+                }
+                f.write_str("]")
+            }
+            Value::Object(map) => {
+                f.write_str("{")?;
+                for (n, (key, value)) in map.iter().enumerate() {
+                    if n > 0 {
+                        f.write_str(",")?;
+                    }
+                    write_string(f, key)?;
+                    write!(f, ":{value}")?;
+                }
+                f.write_str("}")
+            }
+        }
+    }
+}
+
+pub fn to_value<T: Serialize + ?Sized>(value: &T) -> Result<Value, JsonError> {
+    value.serialize(ValueSerializer)
+}
+
+pub fn to_string<T: Serialize + ?Sized>(value: &T) -> Result<String, JsonError> {
+    to_value(value).map(|v| v.to_string())
+}
+
+pub fn from_value<T: DeserializeOwned>(value: Value) -> Result<T, JsonError> {
+    T::deserialize(value)
+}
+
+pub fn from_str<T: DeserializeOwned>(text: &str) -> Result<T, JsonError> {
+    from_value(Value::parse(text)?)
+}
+
+// ---- Serialize / Deserialize for Value itself ------------------------------
+
+impl Serialize for Value {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Value::Null => serializer.serialize_unit(),
+            Value::Bool(b) => serializer.serialize_bool(*b),
+            Value::Int(i) => serializer.serialize_i64(*i),
+            Value::Float(x) => serializer.serialize_f64(*x),
+            Value::String(s) => serializer.serialize_str(s),
+            Value::Array(items) => serializer.collect_seq(items),
+            Value::Object(map) => serializer.collect_map(map),
+        }
+    }
+}
+
+struct ValueVisitor;
+
+impl<'de> Visitor<'de> for ValueVisitor {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("any JSON value")
+    }
+
+    fn visit_bool<E: de::Error>(self, v: bool) -> Result<Value, E> {
+        Ok(Value::Bool(v))
+    }
+
+    fn visit_i64<E: de::Error>(self, v: i64) -> Result<Value, E> {
+        Ok(Value::Int(v))
+    }
+
+    fn visit_u64<E: de::Error>(self, v: u64) -> Result<Value, E> {
+        i64::try_from(v).map(Value::Int).map_err(|_| E::custom("integer out of range"))
+    }
+
+    fn visit_f64<E: de::Error>(self, v: f64) -> Result<Value, E> {
+        Ok(Value::Float(v))
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<Value, E> {
+        Ok(Value::String(v.to_owned()))
+    }
+
+    fn visit_string<E: de::Error>(self, v: String) -> Result<Value, E> {
+        Ok(Value::String(v))
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_none<E: de::Error>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
+        Value::deserialize(d)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        let mut items = Vec::new();
+        while let Some(item) = seq.next_element::<Value>()? {
+            items.push(item);
+        }
+        Ok(Value::Array(items))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Value, A::Error> {
+        let mut map = BTreeMap::new();
+        while let Some((key, value)) = access.next_entry::<String, Value>()? {
+            map.insert(key, value);
+        }
+        Ok(Value::Object(map))
+    }
+}
+
+impl<'de> Deserialize<'de> for Value {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Value, D::Error> {
+        d.deserialize_any(ValueVisitor)
+    }
+}
+
+// ---- Value as a serde Deserializer -----------------------------------------
+
+impl<'de> IntoDeserializer<'de, JsonError> for Value {
+    type Deserializer = Value;
+
+    fn into_deserializer(self) -> Value {
+        self
+    }
+}
+
+impl<'de> Deserializer<'de> for Value {
+    type Error = JsonError;
+
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, JsonError> {
+        match self {
+            Value::Null => visitor.visit_unit(),
+            Value::Bool(b) => visitor.visit_bool(b),
+            Value::Int(i) => visitor.visit_i64(i),
+            Value::Float(x) => visitor.visit_f64(x),
+            Value::String(s) => visitor.visit_string(s),
+            Value::Array(items) => {
+                let mut seq = SeqDeserializer::<_, JsonError>::new(items.into_iter());
+                let out = visitor.visit_seq(&mut seq)?;
+                seq.end()?;
+                Ok(out)
+            }
+            Value::Object(map) => {
+                let mut access = MapDeserializer::<_, JsonError>::new(map.into_iter());
+                let out = visitor.visit_map(&mut access)?;
+                access.end()?;
+                Ok(out)
+            }
+        }
+    }
+
+    fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, JsonError> {
+        match self {
+            Value::Null => visitor.visit_none(),
+            other => visitor.visit_some(other),
+        }
+    }
+
+    fn deserialize_newtype_struct<V: Visitor<'de>>(self, _name: &'static str, visitor: V) -> Result<V::Value, JsonError> {
+        visitor.visit_newtype_struct(self)
+    }
+
+    fn deserialize_enum<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        _variants: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, JsonError> {
+        match self {
+            Value::String(variant) => visitor.visit_enum(EnumDe { variant, value: None }),
+            Value::Object(map) if map.len() == 1 => {
+                let (variant, value) = map.into_iter().next().ok_or_else(|| JsonError("empty enum object".into()))?;
+                visitor.visit_enum(EnumDe { variant, value: Some(value) })
+            }
+            _ => Err(JsonError("expected a string or a single-key object for an enum".into())),
+        }
+    }
+
+    forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf
+        unit unit_struct seq tuple tuple_struct map struct identifier ignored_any
+    }
+}
+
+struct EnumDe {
+    variant: String,
+    value: Option<Value>,
+}
+
+impl<'de> de::EnumAccess<'de> for EnumDe {
+    type Error = JsonError;
+    type Variant = VariantDe;
+
+    fn variant_seed<S: DeserializeSeed<'de>>(self, seed: S) -> Result<(S::Value, VariantDe), JsonError> {
+        let name: StringDeserializer<JsonError> = self.variant.into_deserializer();
+        Ok((seed.deserialize(name)?, VariantDe(self.value)))
+    }
+}
+
+struct VariantDe(Option<Value>);
+
+impl<'de> de::VariantAccess<'de> for VariantDe {
+    type Error = JsonError;
+
+    fn unit_variant(self) -> Result<(), JsonError> {
+        match self.0 {
+            None | Some(Value::Null) => Ok(()),
+            Some(_) => Err(JsonError("unit variant takes no value".into())),
+        }
+    }
+
+    fn newtype_variant_seed<T: DeserializeSeed<'de>>(self, seed: T) -> Result<T::Value, JsonError> {
+        seed.deserialize(self.0.unwrap_or(Value::Null))
+    }
+
+    fn tuple_variant<V: Visitor<'de>>(self, _len: usize, visitor: V) -> Result<V::Value, JsonError> {
+        self.0.unwrap_or(Value::Null).deserialize_any(visitor)
+    }
+
+    fn struct_variant<V: Visitor<'de>>(self, _fields: &'static [&'static str], visitor: V) -> Result<V::Value, JsonError> {
+        self.0.unwrap_or(Value::Null).deserialize_any(visitor)
+    }
+}
+
+// ---- serde Serializer producing a Value ------------------------------------
+
+struct ValueSerializer;
+
+fn variant(name: &'static str, value: Value) -> Value {
+    let mut map = BTreeMap::new();
+    map.insert(name.to_owned(), value);
+    Value::Object(map)
+}
+
+macro_rules! small_ints {
+    ($($name:ident: $t:ty),*) => {
+        $(fn $name(self, v: $t) -> Result<Value, JsonError> { Ok(Value::Int(i64::from(v))) })*
+    };
+}
+
+impl Serializer for ValueSerializer {
+    type Ok = Value;
+    type Error = JsonError;
+    type SerializeSeq = SeqSer;
+    type SerializeTuple = SeqSer;
+    type SerializeTupleStruct = SeqSer;
+    type SerializeTupleVariant = SeqSer;
+    type SerializeMap = MapSer;
+    type SerializeStruct = MapSer;
+    type SerializeStructVariant = MapSer;
+
+    small_ints!(serialize_i8: i8, serialize_i16: i16, serialize_i32: i32, serialize_u8: u8, serialize_u16: u16, serialize_u32: u32);
+
+    fn serialize_bool(self, v: bool) -> Result<Value, JsonError> {
+        Ok(Value::Bool(v))
+    }
+
+    fn serialize_i64(self, v: i64) -> Result<Value, JsonError> {
+        Ok(Value::Int(v))
+    }
+
+    fn serialize_u64(self, v: u64) -> Result<Value, JsonError> {
+        i64::try_from(v).map(Value::Int).map_err(|_| JsonError("u64 value does not fit a JSON integer".into()))
+    }
+
+    fn serialize_f32(self, v: f32) -> Result<Value, JsonError> {
+        Ok(Value::Float(f64::from(v)))
+    }
+
+    fn serialize_f64(self, v: f64) -> Result<Value, JsonError> {
+        Ok(Value::Float(v))
+    }
+
+    fn serialize_char(self, v: char) -> Result<Value, JsonError> {
+        Ok(Value::String(v.to_string()))
+    }
+
+    fn serialize_str(self, v: &str) -> Result<Value, JsonError> {
+        Ok(Value::String(v.to_owned()))
+    }
+
+    fn serialize_bytes(self, v: &[u8]) -> Result<Value, JsonError> {
+        Ok(Value::Array(v.iter().map(|b| Value::Int(i64::from(*b))).collect()))
+    }
+
+    fn serialize_none(self) -> Result<Value, JsonError> {
+        Ok(Value::Null)
+    }
+
+    fn serialize_some<T: Serialize + ?Sized>(self, value: &T) -> Result<Value, JsonError> {
+        value.serialize(self)
+    }
+
+    fn serialize_unit(self) -> Result<Value, JsonError> {
+        Ok(Value::Null)
+    }
+
+    fn serialize_unit_struct(self, _name: &'static str) -> Result<Value, JsonError> {
+        Ok(Value::Null)
+    }
+
+    fn serialize_unit_variant(self, _name: &'static str, _index: u32, name: &'static str) -> Result<Value, JsonError> {
+        Ok(Value::String(name.to_owned()))
+    }
+
+    fn serialize_newtype_struct<T: Serialize + ?Sized>(self, _name: &'static str, value: &T) -> Result<Value, JsonError> {
+        value.serialize(self)
+    }
+
+    fn serialize_newtype_variant<T: Serialize + ?Sized>(
+        self,
+        _name: &'static str,
+        _index: u32,
+        name: &'static str,
+        value: &T,
+    ) -> Result<Value, JsonError> {
+        Ok(variant(name, to_value(value)?))
+    }
+
+    fn serialize_seq(self, len: Option<usize>) -> Result<SeqSer, JsonError> {
+        Ok(SeqSer { items: Vec::with_capacity(len.unwrap_or(0)), variant: None })
+    }
+
+    fn serialize_tuple(self, len: usize) -> Result<SeqSer, JsonError> {
+        self.serialize_seq(Some(len))
+    }
+
+    fn serialize_tuple_struct(self, _name: &'static str, len: usize) -> Result<SeqSer, JsonError> {
+        self.serialize_seq(Some(len))
+    }
+
+    fn serialize_tuple_variant(self, _name: &'static str, _index: u32, name: &'static str, len: usize) -> Result<SeqSer, JsonError> {
+        Ok(SeqSer { items: Vec::with_capacity(len), variant: Some(name) })
+    }
+
+    fn serialize_map(self, _len: Option<usize>) -> Result<MapSer, JsonError> {
+        Ok(MapSer { map: BTreeMap::new(), key: None, variant: None })
+    }
+
+    fn serialize_struct(self, _name: &'static str, _len: usize) -> Result<MapSer, JsonError> {
+        self.serialize_map(None)
+    }
+
+    fn serialize_struct_variant(self, _name: &'static str, _index: u32, name: &'static str, _len: usize) -> Result<MapSer, JsonError> {
+        Ok(MapSer { map: BTreeMap::new(), key: None, variant: Some(name) })
+    }
+}
+
+struct SeqSer {
+    items: Vec<Value>,
+    variant: Option<&'static str>,
+}
+
+impl SeqSer {
+    fn push<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), JsonError> {
+        self.items.push(to_value(value)?);
+        Ok(())
+    }
+
+    fn finish(self) -> Result<Value, JsonError> {
+        let array = Value::Array(self.items);
+        Ok(match self.variant {
+            Some(name) => variant(name, array),
+            None => array,
+        })
+    }
+}
+
+impl ser::SerializeSeq for SeqSer {
+    type Ok = Value;
+    type Error = JsonError;
+
+    fn serialize_element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), JsonError> {
+        self.push(value)
+    }
+
+    fn end(self) -> Result<Value, JsonError> {
+        self.finish()
+    }
+}
+
+impl ser::SerializeTuple for SeqSer {
+    type Ok = Value;
+    type Error = JsonError;
+
+    fn serialize_element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), JsonError> {
+        self.push(value)
+    }
+
+    fn end(self) -> Result<Value, JsonError> {
+        self.finish()
+    }
+}
+
+impl ser::SerializeTupleStruct for SeqSer {
+    type Ok = Value;
+    type Error = JsonError;
+
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), JsonError> {
+        self.push(value)
+    }
+
+    fn end(self) -> Result<Value, JsonError> {
+        self.finish()
+    }
+}
+
+impl ser::SerializeTupleVariant for SeqSer {
+    type Ok = Value;
+    type Error = JsonError;
+
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), JsonError> {
+        self.push(value)
+    }
+
+    fn end(self) -> Result<Value, JsonError> {
+        self.finish()
+    }
+}
+
+struct MapSer {
+    map: BTreeMap<String, Value>,
+    key: Option<String>,
+    variant: Option<&'static str>,
+}
+
+impl MapSer {
+    fn put<T: Serialize + ?Sized>(&mut self, key: &str, value: &T) -> Result<(), JsonError> {
+        self.map.insert(key.to_owned(), to_value(value)?);
+        Ok(())
+    }
+
+    fn finish(self) -> Result<Value, JsonError> {
+        let object = Value::Object(self.map);
+        Ok(match self.variant {
+            Some(name) => variant(name, object),
+            None => object,
+        })
+    }
+}
+
+impl ser::SerializeMap for MapSer {
+    type Ok = Value;
+    type Error = JsonError;
+
+    fn serialize_key<T: Serialize + ?Sized>(&mut self, key: &T) -> Result<(), JsonError> {
+        self.key = Some(match to_value(key)? {
+            Value::String(s) => s,
+            Value::Int(i) => i.to_string(),
+            Value::Bool(b) => b.to_string(),
+            _ => return Err(JsonError("map keys must be strings, integers or booleans".into())),
+        });
+        Ok(())
+    }
+
+    fn serialize_value<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), JsonError> {
+        let key = self.key.take().ok_or_else(|| JsonError("map value without a key".into()))?;
+        self.put(&key, value)
+    }
+
+    fn end(self) -> Result<Value, JsonError> {
+        self.finish()
+    }
+}
+
+impl ser::SerializeStruct for MapSer {
+    type Ok = Value;
+    type Error = JsonError;
+
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, key: &'static str, value: &T) -> Result<(), JsonError> {
+        self.put(key, value)
+    }
+
+    fn end(self) -> Result<Value, JsonError> {
+        self.finish()
+    }
+}
+
+impl ser::SerializeStructVariant for MapSer {
+    type Ok = Value;
+    type Error = JsonError;
+
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, key: &'static str, value: &T) -> Result<(), JsonError> {
+        self.put(key, value)
+    }
+
+    fn end(self) -> Result<Value, JsonError> {
+        self.finish()
+    }
+}
+</script>
+<script type="text/plain" data-file="crates/cordis/src/loader.rs">
+//! Load plugins by name with configuration that is checked against the
+//! plugin's own type before anything runs.
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use serde::de::DeserializeOwned;
+
+use crate::context::{Context, DynPlugin, Fiber, Plugin};
+use crate::error::{Error, Result};
+use crate::json::{self, Value};
+
+type Factory = Box<dyn Fn(Value) -> Result<Arc<dyn DynPlugin>> + Send + Sync>;
+
+#[derive(Default)]
+pub struct Loader {
+    factories: HashMap<String, Factory>,
+}
+
+impl Loader {
+    pub fn new() -> Self {
+        Loader::default()
+    }
+
+    /// Registers a plugin type under a name. Its config is the plugin struct
+    /// itself, deserialized with serde.
+    pub fn register<P: Plugin + DeserializeOwned>(&mut self, name: &str) -> &mut Self {
+        let factory: Factory = Box::new(|config| {
+            let plugin: P = json::from_value(config).map_err(|e| Error::Config(e.to_string()))?;
+            Ok(Arc::new(plugin) as Arc<dyn DynPlugin>)
+        });
+        self.factories.insert(name.to_owned(), factory);
+        self
+    }
+
+    pub async fn load(&self, ctx: &Context, name: &str, config: Value) -> Result<Fiber> {
+        let factory = self.factories.get(name).ok_or_else(|| Error::Config(format!("unknown plugin `{name}`")))?;
+        // A missing config means "all defaults".
+        let config = if config == Value::Null { Value::object() } else { config };
+        let plugin = factory(config).map_err(|e| match e {
+            Error::Config(message) => Error::Config(format!("plugin `{name}`: {message}")),
+            other => other,
+        })?;
+        ctx.plugin_arc(plugin).await
+    }
+
+    /// Loads a manifest of the form `[{"use": "http", "config": {...}}, ...]`.
+    /// Every entry is validated before the first plugin is applied.
+    pub async fn load_manifest(&self, ctx: &Context, manifest: &str) -> Result<Vec<Fiber>> {
+        let parsed = Value::parse(manifest).map_err(|e| Error::Config(e.to_string()))?;
+        let Value::Array(entries) = parsed else {
+            return Err(Error::Config("manifest must be a JSON array".into()));
+        };
+        let mut plan = Vec::new();
+        for entry in &entries {
+            let name = entry
+                .get("use")
+                .and_then(Value::as_str)
+                .ok_or_else(|| Error::Config("manifest entry needs a `use` string".into()))?;
+            if !self.factories.contains_key(name) {
+                return Err(Error::Config(format!("unknown plugin `{name}`")));
+            }
+            plan.push((name.to_owned(), entry.get("config").cloned().unwrap_or(Value::Null)));
+        }
+        let mut fibers = Vec::new();
+        for (name, config) in plan {
+            fibers.push(self.load(ctx, &name, config).await?);
+        }
+        Ok(fibers)
+    }
+}
+</script>
+<script type="text/plain" data-file="crates/cordis/src/ssr.rs">
+//! Async server-side rendering.
+//!
+//! [`Markup`] can only be built through escaping constructors, so text that
+//! reaches the page is escaped by construction. Sections of a [`Page`] render
+//! concurrently; [`Page::stream`] yields them in document order as they finish.
+use std::future::Future;
+use std::sync::Arc;
+
+use futures_util::FutureExt;
+use futures_util::future::{self, BoxFuture, join_all};
+use futures_util::stream::{self, FuturesOrdered, Stream, StreamExt};
+
+use crate::context::Context;
+use crate::error::Result;
+use crate::events::Level;
+
+pub fn escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// An HTML fragment that is already safe to send.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Markup(String);
+
+impl Markup {
+    /// Escapes plain text.
+    pub fn text(text: impl AsRef<str>) -> Markup {
+        Markup(escape(text.as_ref()))
+    }
+
+    /// Wraps HTML you wrote yourself. Never pass user input here.
+    pub fn trusted(html: impl Into<String>) -> Markup {
+        Markup(html.into())
+    }
+
+    pub fn push(&mut self, other: impl Into<Markup>) {
+        self.0.push_str(&other.into().0);
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn into_string(self) -> String {
+        self.0
+    }
+}
+
+const VOID: [&str; 8] = ["br", "hr", "img", "input", "link", "meta", "source", "wbr"];
+
+/// Builder for one element. Tag and attribute names are `'static` so they
+/// come from source code, never from a request.
+pub struct Element {
+    tag: &'static str,
+    attrs: String,
+    body: String,
+}
+
+pub fn el(tag: &'static str) -> Element {
+    Element { tag, attrs: String::new(), body: String::new() }
+}
+
+impl Element {
+    pub fn attr(mut self, name: &'static str, value: impl AsRef<str>) -> Self {
+        self.attrs.push(' ');
+        self.attrs.push_str(name);
+        self.attrs.push_str("=\"");
+        self.attrs.push_str(&escape(value.as_ref()));
+        self.attrs.push('"');
+        self
+    }
+
+    pub fn text(mut self, text: impl AsRef<str>) -> Self {
+        self.body.push_str(&escape(text.as_ref()));
+        self
+    }
+
+    pub fn child(mut self, child: impl Into<Markup>) -> Self {
+        self.body.push_str(&child.into().0);
+        self
+    }
+
+    pub fn children<I, M>(mut self, children: I) -> Self
+    where
+        I: IntoIterator<Item = M>,
+        M: Into<Markup>,
+    {
+        for child in children {
+            self.body.push_str(&child.into().0);
+        }
+        self
+    }
+}
+
+impl From<Element> for Markup {
+    fn from(e: Element) -> Markup {
+        if VOID.contains(&e.tag) {
+            Markup(format!("<{}{}>", e.tag, e.attrs))
+        } else {
+            Markup(format!("<{}{}>{}</{}>", e.tag, e.attrs, e.body, e.tag))
+        }
+    }
+}
+
+/// A piece of a page that may await data before it renders.
+pub trait Component: Send + Sync + 'static {
+    fn render<'a>(&'a self, ctx: &'a Context) -> BoxFuture<'a, Result<Markup>>;
+}
+
+/// Static markup is a component too.
+impl Component for Markup {
+    fn render<'a>(&'a self, _ctx: &'a Context) -> BoxFuture<'a, Result<Markup>> {
+        future::ready(Ok(self.clone())).boxed()
+    }
+}
+
+pub struct FnComponent<F>(F);
+
+/// Builds a component from an async closure.
+pub fn component<F, Fut>(f: F) -> FnComponent<F>
+where
+    F: Fn(Context) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<Markup>> + Send + 'static,
+{
+    FnComponent(f)
+}
+
+impl<F, Fut> Component for FnComponent<F>
+where
+    F: Fn(Context) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<Markup>> + Send + 'static,
+{
+    fn render<'a>(&'a self, ctx: &'a Context) -> BoxFuture<'a, Result<Markup>> {
+        (self.0)(ctx.clone()).boxed()
+    }
+}
+
+const CLOSE: &str = "</body></html>";
+const FALLBACK: &str = "<section role=\"alert\"><p>This section is temporarily unavailable.</p></section>";
+
+/// One HTML document: a head and an ordered list of sections.
+pub struct Page {
+    title: String,
+    lang: String,
+    head: String,
+    sections: Vec<Arc<dyn Component>>,
+}
+
+impl Page {
+    pub fn new(title: impl Into<String>) -> Page {
+        Page { title: title.into(), lang: "en".to_owned(), head: String::new(), sections: Vec::new() }
+    }
+
+    pub fn lang(mut self, lang: impl Into<String>) -> Page {
+        self.lang = lang.into();
+        self
+    }
+
+    /// Adds an element to the document head.
+    pub fn head(mut self, markup: impl Into<Markup>) -> Page {
+        self.head.push_str(&markup.into().0);
+        self
+    }
+
+    /// Adds an inline stylesheet. A closing tag inside the CSS cannot end the element early.
+    pub fn style(mut self, css: &str) -> Page {
+        self.head.push_str("<style>");
+        self.head.push_str(&css.replace("</", "<\\/"));
+        self.head.push_str("</style>");
+        self
+    }
+
+    pub fn section(mut self, component: impl Component) -> Page {
+        self.sections.push(Arc::new(component));
+        self
+    }
+
+    fn open(&self) -> String {
+        format!(
+            "<!DOCTYPE html><html lang=\"{}\"><head><meta charset=\"utf-8\">\
+             <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+             <title>{}</title>{}</head><body>",
+            escape(&self.lang),
+            escape(&self.title),
+            self.head
+        )
+    }
+
+    /// Renders every section concurrently and fails if any section fails.
+    pub async fn render(&self, ctx: &Context) -> Result<String> {
+        let parts = join_all(self.sections.iter().map(|s| s.render(ctx))).await;
+        let mut html = self.open();
+        for part in parts {
+            html.push_str(part?.as_str());
+        }
+        html.push_str(CLOSE);
+        Ok(html)
+    }
+
+    /// Streams the document: the head at once, then each section in order as
+    /// soon as it is ready. The status line is already sent by then, so a
+    /// failing section is logged and replaced with a fallback block.
+    pub fn stream(&self, ctx: &Context) -> impl Stream<Item = String> + Send + use<> {
+        let mut pending = FuturesOrdered::new();
+        for section in &self.sections {
+            let section = section.clone();
+            let ctx = ctx.clone();
+            pending.push_back(async move {
+                match section.render(&ctx).await {
+                    Ok(markup) => markup.into_string(),
+                    Err(error) => {
+                        ctx.log(Level::Error, format!("section failed: {error}"));
+                        FALLBACK.to_owned()
+                    }
+                }
+            });
+        }
+        stream::once(future::ready(self.open()))
+            .chain(pending)
+            .chain(stream::once(future::ready(CLOSE.to_owned())))
+    }
+}
+</script>
+<script type="text/plain" data-file="crates/cordis/src/wasm/module.rs">
+//! WebAssembly binary decoder. Function bodies are lowered to [`Op`]s with
+//! branch targets resolved, so the interpreter never scans for `end`.
+use std::fmt;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValType {
+    I32,
+    I64,
+    F32,
+    F64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FuncType {
+    pub params: Vec<ValType>,
+    pub results: Vec<ValType>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecodeError(pub String);
+
+impl fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "invalid module: {}", self.0)
+    }
+}
+
+impl std::error::Error for DecodeError {}
+
+fn bad(message: impl Into<String>) -> DecodeError {
+    DecodeError(message.into())
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum Op {
+    Unreachable,
+    Nop,
+    Block { params: u32, results: u32, end: u32 },
+    Loop { params: u32 },
+    If { params: u32, results: u32, else_: u32, end: u32 },
+    Else { end: u32 },
+    End,
+    Br(u32),
+    BrIf(u32),
+    BrTable(Vec<u32>),
+    Return,
+    Call(u32),
+    CallIndirect(u32),
+    Drop,
+    Select,
+    LocalGet(u32),
+    LocalSet(u32),
+    LocalTee(u32),
+    GlobalGet(u32),
+    GlobalSet(u32),
+    Load(u8, u32),
+    Store(u8, u32),
+    MemorySize,
+    MemoryGrow,
+    Const(u64),
+    Num(u8),
+    TruncSat(u8),
+    MemoryCopy,
+    MemoryFill,
+}
+
+pub(crate) struct Func {
+    pub ty: u32,
+    pub locals: u32,
+    pub ops: Vec<Op>,
+}
+
+pub(crate) struct Import {
+    pub module: String,
+    pub name: String,
+    pub ty: u32,
+}
+
+/// A decoded module. Immutable and shareable between instances.
+pub struct Module {
+    pub(crate) types: Vec<FuncType>,
+    pub(crate) imports: Vec<Import>,
+    pub(crate) funcs: Vec<Func>,
+    pub(crate) table_min: u32,
+    pub(crate) memory: Option<(u32, Option<u32>)>,
+    pub(crate) globals: Vec<u64>,
+    /// (name, kind, index); kind 0 is a function, 2 a memory.
+    pub(crate) exports: Vec<(String, u8, u32)>,
+    pub(crate) start: Option<u32>,
+    pub(crate) elems: Vec<(u32, Vec<Option<u32>>)>,
+    pub(crate) data: Vec<(u32, Vec<u8>)>,
+}
+
+struct Reader<'a> {
+    b: &'a [u8],
+    i: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn done(&self) -> bool {
+        self.i >= self.b.len()
+    }
+
+    fn u8(&mut self) -> Result<u8, DecodeError> {
+        let byte = *self.b.get(self.i).ok_or_else(|| bad("unexpected end of input"))?;
+        self.i += 1;
+        Ok(byte)
+    }
+
+    fn bytes(&mut self, n: usize) -> Result<&'a [u8], DecodeError> {
+        let end = self.i.checked_add(n).filter(|end| *end <= self.b.len()).ok_or_else(|| bad("unexpected end of input"))?;
+        let slice = &self.b[self.i..end];
+        self.i = end;
+        Ok(slice)
+    }
+
+    fn array<const N: usize>(&mut self) -> Result<[u8; N], DecodeError> {
+        let mut out = [0u8; N];
+        out.copy_from_slice(self.bytes(N)?);
+        Ok(out)
+    }
+
+    fn u32(&mut self) -> Result<u32, DecodeError> {
+        let mut out = 0u64;
+        let mut shift = 0u32;
+        loop {
+            let byte = self.u8()?;
+            out |= u64::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                return u32::try_from(out).map_err(|_| bad("integer out of range"));
+            }
+            shift += 7;
+            if shift > 28 {
+                return Err(bad("integer encoding too long"));
+            }
+        }
+    }
+
+    /// Signed LEB128, wide enough for i32, i64 and block types.
+    fn i64(&mut self) -> Result<i64, DecodeError> {
+        let mut out = 0i64;
+        let mut shift = 0u32;
+        loop {
+            let byte = self.u8()?;
+            out |= i64::from(byte & 0x7f) << shift;
+            shift += 7;
+            if byte & 0x80 == 0 {
+                if shift < 64 && byte & 0x40 != 0 {
+                    out |= -1i64 << shift;
+                }
+                return Ok(out);
+            }
+            if shift >= 64 {
+                return Err(bad("integer encoding too long"));
+            }
+        }
+    }
+
+    fn name(&mut self) -> Result<String, DecodeError> {
+        let len = self.u32()? as usize;
+        String::from_utf8(self.bytes(len)?.to_vec()).map_err(|_| bad("name is not valid UTF-8"))
+    }
+
+    fn sub(&mut self) -> Result<Reader<'a>, DecodeError> {
+        let len = self.u32()? as usize;
+        Ok(Reader { b: self.bytes(len)?, i: 0 })
+    }
+
+    fn val_type(&mut self) -> Result<ValType, DecodeError> {
+        match self.u8()? {
+            0x7F => Ok(ValType::I32),
+            0x7E => Ok(ValType::I64),
+            0x7D => Ok(ValType::F32),
+            0x7C => Ok(ValType::F64),
+            other => Err(bad(format!("unsupported value type 0x{other:02x}"))),
+        }
+    }
+
+    fn val_types(&mut self) -> Result<Vec<ValType>, DecodeError> {
+        let n = self.u32()?;
+        (0..n).map(|_| self.val_type()).collect()
+    }
+
+    fn limits(&mut self) -> Result<(u32, Option<u32>), DecodeError> {
+        match self.u8()? {
+            0 => Ok((self.u32()?, None)),
+            1 => Ok((self.u32()?, Some(self.u32()?))),
+            _ => Err(bad("shared and 64-bit memories are not supported")),
+        }
+    }
+
+    /// Evaluates a constant initialiser. `ref.null` yields `u64::MAX`.
+    fn const_expr(&mut self, globals: &[u64]) -> Result<u64, DecodeError> {
+        let value = match self.u8()? {
+            0x41 => self.i64()? as i32 as u32 as u64,
+            0x42 => self.i64()? as u64,
+            0x43 => u64::from(u32::from_le_bytes(self.array()?)),
+            0x44 => u64::from_le_bytes(self.array()?),
+            0x23 => {
+                let index = self.u32()? as usize;
+                *globals.get(index).ok_or_else(|| bad("initialiser reads an unknown global"))?
+            }
+            0xD2 => u64::from(self.u32()?),
+            0xD0 => {
+                self.u8()?;
+                u64::MAX
+            }
+            other => return Err(bad(format!("unsupported constant opcode 0x{other:02x}"))),
+        };
+        if self.u8()? != 0x0B {
+            return Err(bad("constant expression must end after one instruction"));
+        }
+        Ok(value)
+    }
+
+    fn block_type(&mut self, types: &[FuncType]) -> Result<(u32, u32), DecodeError> {
+        match self.i64()? {
+            -64 => Ok((0, 0)),
+            n if n < 0 => Ok((0, 1)),
+            n => {
+                let ty = types.get(n as usize).ok_or_else(|| bad("block refers to an unknown type"))?;
+                Ok((ty.params.len() as u32, ty.results.len() as u32))
+            }
+        }
+    }
+}
+
+fn compile(r: &mut Reader<'_>, types: &[FuncType]) -> Result<Vec<Op>, DecodeError> {
+    let mut ops: Vec<Op> = Vec::new();
+    let mut open: Vec<usize> = Vec::new();
+    loop {
+        let code = r.u8()?;
+        let op = match code {
+            0x00 => Op::Unreachable,
+            0x01 => Op::Nop,
+            0x02..=0x04 => {
+                let (params, results) = r.block_type(types)?;
+                open.push(ops.len());
+                match code {
+                    0x02 => Op::Block { params, results, end: 0 },
+                    0x03 => Op::Loop { params },
+                    _ => Op::If { params, results, else_: 0, end: 0 },
+                }
+            }
+            0x05 => {
+                let here = ops.len() as u32;
+                match open.last().and_then(|i| ops.get_mut(*i)) {
+                    Some(Op::If { else_, .. }) => *else_ = here,
+                    _ => return Err(bad("`else` without a matching `if`")),
+                }
+                Op::Else { end: 0 }
+            }
+            0x0B => {
+                let here = ops.len() as u32;
+                let Some(start) = open.pop() else {
+                    ops.push(Op::End);
+                    return if r.done() { Ok(ops) } else { Err(bad("bytes after the end of a function")) };
+                };
+                let mut else_at = 0;
+                match &mut ops[start] {
+                    Op::Block { end, .. } => *end = here,
+                    Op::If { end, else_, .. } => {
+                        *end = here;
+                        else_at = *else_ as usize;
+                    }
+                    _ => {}
+                }
+                if let Some(Op::Else { end }) = ops.get_mut(else_at).filter(|_| else_at != 0) {
+                    *end = here;
+                }
+                Op::End
+            }
+            0x0C => Op::Br(r.u32()?),
+            0x0D => Op::BrIf(r.u32()?),
+            0x0E => {
+                let n = r.u32()?;
+                let mut targets = Vec::new();
+                for _ in 0..=n {
+                    targets.push(r.u32()?);
+                }
+                Op::BrTable(targets)
+            }
+            0x0F => Op::Return,
+            0x10 => Op::Call(r.u32()?),
+            0x11 => {
+                let ty = r.u32()?;
+                if r.u32()? != 0 {
+                    return Err(bad("only table 0 is supported"));
+                }
+                Op::CallIndirect(ty)
+            }
+            0x1A => Op::Drop,
+            0x1B => Op::Select,
+            0x1C => {
+                for _ in 0..r.u32()? {
+                    r.u8()?;
+                }
+                Op::Select
+            }
+            0x20..=0x24 => {
+                let index = r.u32()?;
+                match code {
+                    0x20 => Op::LocalGet(index),
+                    0x21 => Op::LocalSet(index),
+                    0x22 => Op::LocalTee(index),
+                    0x23 => Op::GlobalGet(index),
+                    _ => Op::GlobalSet(index),
+                }
+            }
+            0x28..=0x3E => {
+                let _align = r.u32()?;
+                let offset = r.u32()?;
+                if code <= 0x35 { Op::Load(code, offset) } else { Op::Store(code, offset) }
+            }
+            0x3F | 0x40 => {
+                r.u8()?;
+                if code == 0x3F { Op::MemorySize } else { Op::MemoryGrow }
+            }
+            0x41 => Op::Const(r.i64()? as i32 as u32 as u64),
+            0x42 => Op::Const(r.i64()? as u64),
+            0x43 => Op::Const(u64::from(u32::from_le_bytes(r.array()?))),
+            0x44 => Op::Const(u64::from_le_bytes(r.array()?)),
+            0x45..=0xC4 => Op::Num(code),
+            0xFC => match r.u32()? {
+                n @ 0..=7 => Op::TruncSat(n as u8),
+                10 => {
+                    r.u8()?;
+                    r.u8()?;
+                    Op::MemoryCopy
+                }
+                11 => {
+                    r.u8()?;
+                    Op::MemoryFill
+                }
+                n => return Err(bad(format!("unsupported instruction 0xFC {n}"))),
+            },
+            other => return Err(bad(format!("unsupported instruction 0x{other:02x}"))),
+        };
+        ops.push(op);
+    }
+}
+
+impl Module {
+    pub fn decode(bytes: &[u8]) -> Result<Module, DecodeError> {
+        let mut r = Reader { b: bytes, i: 0 };
+        if r.bytes(8)? != b"\0asm\x01\0\0\0" {
+            return Err(bad("not a WebAssembly 1.0 binary"));
+        }
+        let mut m = Module {
+            types: Vec::new(),
+            imports: Vec::new(),
+            funcs: Vec::new(),
+            table_min: 0,
+            memory: None,
+            globals: Vec::new(),
+            exports: Vec::new(),
+            start: None,
+            elems: Vec::new(),
+            data: Vec::new(),
+        };
+        let mut func_types: Vec<u32> = Vec::new();
+        while !r.done() {
+            let id = r.u8()?;
+            let mut s = r.sub()?;
+            match id {
+                1 => {
+                    for _ in 0..s.u32()? {
+                        if s.u8()? != 0x60 {
+                            return Err(bad("expected a function type"));
+                        }
+                        let params = s.val_types()?;
+                        let results = s.val_types()?;
+                        m.types.push(FuncType { params, results });
+                    }
+                }
+                2 => {
+                    for _ in 0..s.u32()? {
+                        let module = s.name()?;
+                        let name = s.name()?;
+                        if s.u8()? != 0 {
+                            return Err(bad(format!("import `{module}.{name}` is not a function")));
+                        }
+                        m.imports.push(Import { module, name, ty: s.u32()? });
+                    }
+                }
+                3 => {
+                    for _ in 0..s.u32()? {
+                        func_types.push(s.u32()?);
+                    }
+                }
+                4 => {
+                    for n in 0..s.u32()? {
+                        s.u8()?;
+                        let (min, _) = s.limits()?;
+                        if n == 0 {
+                            m.table_min = min;
+                        }
+                    }
+                }
+                5 => {
+                    for n in 0..s.u32()? {
+                        let limits = s.limits()?;
+                        if n == 0 {
+                            m.memory = Some(limits);
+                        }
+                    }
+                }
+                6 => {
+                    for _ in 0..s.u32()? {
+                        s.u8()?;
+                        s.u8()?;
+                        let value = s.const_expr(&m.globals)?;
+                        m.globals.push(value);
+                    }
+                }
+                7 => {
+                    for _ in 0..s.u32()? {
+                        let name = s.name()?;
+                        let kind = s.u8()?;
+                        m.exports.push((name, kind, s.u32()?));
+                    }
+                }
+                8 => m.start = Some(s.u32()?),
+                9 => {
+                    for _ in 0..s.u32()? {
+                        let flags = s.u32()?;
+                        let active = flags & 1 == 0;
+                        if active && flags & 2 != 0 && s.u32()? != 0 {
+                            return Err(bad("only table 0 is supported"));
+                        }
+                        let offset = if active { s.const_expr(&m.globals)? as u32 } else { 0 };
+                        if flags & 3 != 0 {
+                            s.u8()?;
+                        }
+                        let mut funcs = Vec::new();
+                        for _ in 0..s.u32()? {
+                            if flags & 4 == 0 {
+                                funcs.push(Some(s.u32()?));
+                            } else {
+                                let value = s.const_expr(&m.globals)?;
+                                funcs.push(if value == u64::MAX { None } else { Some(value as u32) });
+                            }
+                        }
+                        if active {
+                            m.elems.push((offset, funcs));
+                        }
+                    }
+                }
+                10 => {
+                    let count = s.u32()? as usize;
+                    if count != func_types.len() {
+                        return Err(bad("function and code sections disagree"));
+                    }
+                    for ty in &func_types {
+                        let mut body = s.sub()?;
+                        let mut locals = 0u32;
+                        for _ in 0..body.u32()? {
+                            let n = body.u32()?;
+                            body.u8()?;
+                            locals = locals.checked_add(n).filter(|total| *total <= 50_000).ok_or_else(|| bad("too many locals"))?;
+                        }
+                        let ops = compile(&mut body, &m.types)?;
+                        m.funcs.push(Func { ty: *ty, locals, ops });
+                    }
+                }
+                11 => {
+                    for _ in 0..s.u32()? {
+                        let flags = s.u32()?;
+                        if flags == 2 && s.u32()? != 0 {
+                            return Err(bad("only memory 0 is supported"));
+                        }
+                        let offset = if flags == 1 { None } else { Some(s.const_expr(&m.globals)? as u32) };
+                        let len = s.u32()? as usize;
+                        let bytes = s.bytes(len)?.to_vec();
+                        // Passive segments need `memory.init`, which is not supported.
+                        if let Some(offset) = offset {
+                            m.data.push((offset, bytes));
+                        }
+                    }
+                }
+                // Custom sections and the data count carry nothing we execute.
+                _ => {}
+            }
+        }
+        if m.funcs.len() != func_types.len() {
+            return Err(bad("module declares functions without bodies"));
+        }
+        Ok(m)
+    }
+
+    /// Whether the module exports a function with this name.
+    pub fn exports_func(&self, name: &str) -> bool {
+        self.exports.iter().any(|(n, kind, _)| *kind == 0 && n == name)
+    }
+}
+</script>
+<script type="text/plain" data-file="crates/cordis/src/wasm/exec.rs">
+//! A WebAssembly interpreter in safe Rust.
+//!
+//! Operands live in untyped 64-bit slots. Modules are not type-validated up
+//! front; every stack, local, table and memory access is bounds-checked at
+//! run time instead, so a malformed module traps rather than misbehaving.
+//! Each call is bounded by fuel, call depth, stack size and memory pages.
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::Arc;
+
+use super::module::{FuncType, Module, Op, ValType};
+
+const PAGE: usize = 65_536;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Val {
+    I32(i32),
+    I64(i64),
+    F32(f32),
+    F64(f64),
+}
+
+impl Val {
+    pub fn ty(self) -> ValType {
+        match self {
+            Val::I32(_) => ValType::I32,
+            Val::I64(_) => ValType::I64,
+            Val::F32(_) => ValType::F32,
+            Val::F64(_) => ValType::F64,
+        }
+    }
+
+    fn to_raw(self) -> u64 {
+        match self {
+            Val::I32(v) => ri32(v),
+            Val::I64(v) => ri64(v),
+            Val::F32(v) => rf32(v),
+            Val::F64(v) => rf64(v),
+        }
+    }
+
+    fn from_raw(raw: u64, ty: ValType) -> Val {
+        match ty {
+            ValType::I32 => Val::I32(i32v(raw)),
+            ValType::I64 => Val::I64(i64v(raw)),
+            ValType::F32 => Val::F32(f32v(raw)),
+            ValType::F64 => Val::F64(f64v(raw)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Trap {
+    Unreachable,
+    OutOfBounds,
+    DivideByZero,
+    IntegerOverflow,
+    InvalidConversion,
+    OutOfFuel,
+    StackExhausted,
+    IndirectCall,
+    /// The module broke an invariant a validator would have rejected.
+    Invalid(&'static str),
+    /// An import is missing or has the wrong signature, or an export is unknown.
+    Link(String),
+    /// A host function refused the call.
+    Host(String),
+}
+
+impl fmt::Display for Trap {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Trap::Unreachable => f.write_str("unreachable executed"),
+            Trap::OutOfBounds => f.write_str("out of bounds memory access"),
+            Trap::DivideByZero => f.write_str("integer divide by zero"),
+            Trap::IntegerOverflow => f.write_str("integer overflow"),
+            Trap::InvalidConversion => f.write_str("invalid conversion to integer"),
+            Trap::OutOfFuel => f.write_str("fuel exhausted"),
+            Trap::StackExhausted => f.write_str("call stack exhausted"),
+            Trap::IndirectCall => f.write_str("indirect call to a null or mistyped function"),
+            Trap::Invalid(what) => write!(f, "invalid module: {what}"),
+            Trap::Link(what) => write!(f, "link error: {what}"),
+            Trap::Host(what) => write!(f, "host error: {what}"),
+        }
+    }
+}
+
+impl std::error::Error for Trap {}
+
+/// Resource bounds applied to every call into an instance.
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    /// Instructions a single call may execute.
+    pub fuel: u64,
+    /// Linear memory ceiling, in 64 KiB pages.
+    pub max_pages: u32,
+    pub max_depth: usize,
+    /// Operand stack ceiling, in 8-byte slots.
+    pub max_stack: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits { fuel: 50_000_000, max_pages: 256, max_depth: 1024, max_stack: 262_144 }
+    }
+}
+
+/// A host function: guest memory, typed arguments, optional typed result.
+pub type HostFn = Arc<dyn Fn(&mut [u8], &[Val]) -> Result<Option<Val>, Trap> + Send + Sync>;
+
+/// Host functions offered to a module, each with a declared signature that
+/// is checked against the module's import at instantiation.
+#[derive(Clone, Default)]
+pub struct Imports {
+    funcs: HashMap<(String, String), (FuncType, HostFn)>,
+}
+
+impl Imports {
+    pub fn new() -> Self {
+        Imports::default()
+    }
+
+    pub fn func<F>(mut self, module: &str, name: &str, params: &[ValType], results: &[ValType], f: F) -> Self
+    where
+        F: Fn(&mut [u8], &[Val]) -> Result<Option<Val>, Trap> + Send + Sync + 'static,
+    {
+        let ty = FuncType { params: params.to_vec(), results: results.to_vec() };
+        let host: HostFn = Arc::new(f);
+        self.funcs.insert((module.to_owned(), name.to_owned()), (ty, host));
+        self
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Frame {
+    func: usize,
+    pc: usize,
+    base: usize,
+    labels: usize,
+    arity: usize,
+}
+
+#[derive(Clone, Copy)]
+struct Label {
+    height: usize,
+    arity: usize,
+    cont: usize,
+    keep: bool,
+}
+
+const UNDERFLOW: Trap = Trap::Invalid("operand stack underflow");
+
+fn pop(stack: &mut Vec<u64>) -> Result<u64, Trap> {
+    stack.pop().ok_or(UNDERFLOW)
+}
+
+fn height(stack: &[u64], params: u32) -> Result<usize, Trap> {
+    stack.len().checked_sub(params as usize).ok_or(UNDERFLOW)
+}
+
+/// Moves the top `arity` slots down to `to` and drops everything above them.
+fn collapse(stack: &mut Vec<u64>, to: usize, arity: usize) -> Result<(), Trap> {
+    let from = stack.len().checked_sub(arity).filter(|from| *from >= to).ok_or(UNDERFLOW)?;
+    stack.copy_within(from.., to);
+    stack.truncate(to + arity);
+    Ok(())
+}
+
+fn span(addr: u64, len: usize, memory_len: usize) -> Result<std::ops::Range<usize>, Trap> {
+    let start = usize::try_from(addr).map_err(|_| Trap::OutOfBounds)?;
+    let end = start.checked_add(len).filter(|end| *end <= memory_len).ok_or(Trap::OutOfBounds)?;
+    Ok(start..end)
+}
+
+fn read<const N: usize>(memory: &[u8], addr: u64) -> Result<[u8; N], Trap> {
+    let mut out = [0u8; N];
+    out.copy_from_slice(&memory[span(addr, N, memory.len())?]);
+    Ok(out)
+}
+
+fn load(memory: &[u8], addr: u64, code: u8) -> Result<u64, Trap> {
+    Ok(match code {
+        0x28 | 0x2A | 0x35 => u64::from(u32::from_le_bytes(read(memory, addr)?)),
+        0x29 | 0x2B => u64::from_le_bytes(read(memory, addr)?),
+        0x2C => ri32(i32::from(i8::from_le_bytes(read(memory, addr)?))),
+        0x2D | 0x31 => u64::from(u8::from_le_bytes(read(memory, addr)?)),
+        0x2E => ri32(i32::from(i16::from_le_bytes(read(memory, addr)?))),
+        0x2F | 0x33 => u64::from(u16::from_le_bytes(read(memory, addr)?)),
+        0x30 => ri64(i64::from(i8::from_le_bytes(read(memory, addr)?))),
+        0x32 => ri64(i64::from(i16::from_le_bytes(read(memory, addr)?))),
+        0x34 => ri64(i64::from(i32::from_le_bytes(read(memory, addr)?))),
+        _ => return Err(Trap::Invalid("unknown load")),
+    })
+}
+
+fn store(memory: &mut [u8], addr: u64, code: u8, value: u64) -> Result<(), Trap> {
+    let size = match code {
+        0x36 | 0x38 | 0x3E => 4,
+        0x37 | 0x39 => 8,
+        0x3A | 0x3C => 1,
+        0x3B | 0x3D => 2,
+        _ => return Err(Trap::Invalid("unknown store")),
+    };
+    let range = span(addr, size, memory.len())?;
+    memory[range].copy_from_slice(&value.to_le_bytes()[..size]);
+    Ok(())
+}
+
+/// One running copy of a module: its memory, globals and table.
+pub struct Instance {
+    module: Arc<Module>,
+    host: Vec<HostFn>,
+    memory: Vec<u8>,
+    globals: Vec<u64>,
+    table: Vec<Option<u32>>,
+    limits: Limits,
+    max_pages: u32,
+}
+
+impl Instance {
+    pub fn new(module: Arc<Module>, imports: &Imports, limits: Limits) -> Result<Instance, Trap> {
+        let mut host = Vec::with_capacity(module.imports.len());
+        for import in &module.imports {
+            let key = (import.module.clone(), import.name.clone());
+            let label = format!("{}.{}", import.module, import.name);
+            let (ty, f) = imports.funcs.get(&key).ok_or_else(|| Trap::Link(format!("missing import `{label}`")))?;
+            if module.types.get(import.ty as usize) != Some(ty) {
+                return Err(Trap::Link(format!("import `{label}` has the wrong signature")));
+            }
+            host.push(f.clone());
+        }
+        let (min_pages, declared_max) = module.memory.unwrap_or((0, None));
+        let max_pages = limits.max_pages.min(declared_max.unwrap_or(u32::MAX));
+        if min_pages > max_pages {
+            return Err(Trap::Link(format!("module needs {min_pages} memory pages, limit is {max_pages}")));
+        }
+        let mut memory = vec![0u8; min_pages as usize * PAGE];
+        for (offset, bytes) in &module.data {
+            let range = span(u64::from(*offset), bytes.len(), memory.len())?;
+            memory[range].copy_from_slice(bytes);
+        }
+        if module.table_min > 1_000_000 {
+            return Err(Trap::Link("module declares a table that is too large".into()));
+        }
+        let mut table = vec![None; module.table_min as usize];
+        for (offset, funcs) in &module.elems {
+            let range = span(u64::from(*offset), funcs.len(), table.len())?;
+            table[range].copy_from_slice(funcs);
+        }
+        let mut instance =
+            Instance { globals: module.globals.clone(), module, host, memory, table, limits, max_pages };
+        if let Some(start) = instance.module.start {
+            instance.run(start, &[])?;
+        }
+        Ok(instance)
+    }
+
+    pub fn memory(&self) -> &[u8] {
+        &self.memory
+    }
+
+    pub fn memory_mut(&mut self) -> &mut [u8] {
+        &mut self.memory
+    }
+
+    fn type_of(module: &Module, func: usize) -> Result<&FuncType, Trap> {
+        let imports = module.imports.len();
+        let index = if func < imports {
+            module.imports[func].ty
+        } else {
+            module.funcs.get(func - imports).ok_or(Trap::Invalid("unknown function"))?.ty
+        };
+        module.types.get(index as usize).ok_or(Trap::Invalid("unknown type"))
+    }
+
+    /// Calls an exported function with typed arguments.
+    pub fn invoke(&mut self, name: &str, args: &[Val]) -> Result<Vec<Val>, Trap> {
+        let module = self.module.clone();
+        let func = module
+            .exports
+            .iter()
+            .find(|(n, kind, _)| *kind == 0 && n == name)
+            .map(|(_, _, index)| *index)
+            .ok_or_else(|| Trap::Link(format!("no exported function `{name}`")))?;
+        let ty = Self::type_of(&module, func as usize)?;
+        if ty.params.len() != args.len() || ty.params.iter().zip(args).any(|(t, a)| *t != a.ty()) {
+            return Err(Trap::Link(format!("`{name}` called with the wrong argument types")));
+        }
+        let raw: Vec<u64> = args.iter().map(|a| a.to_raw()).collect();
+        let out = self.run(func, &raw)?;
+        Ok(out.iter().zip(&ty.results).map(|(raw, t)| Val::from_raw(*raw, *t)).collect())
+    }
+
+    fn enter(&self, module: &Module, func: usize, stack: &mut Vec<u64>, labels: usize, depth: usize) -> Result<Frame, Trap> {
+        let imports = module.imports.len();
+        let f = func.checked_sub(imports).and_then(|i| module.funcs.get(i)).ok_or(Trap::Invalid("unknown function"))?;
+        let ty = module.types.get(f.ty as usize).ok_or(Trap::Invalid("unknown type"))?;
+        let base = stack.len().checked_sub(ty.params.len()).ok_or(UNDERFLOW)?;
+        let grown = stack.len() + f.locals as usize;
+        if depth >= self.limits.max_depth || grown > self.limits.max_stack {
+            return Err(Trap::StackExhausted);
+        }
+        stack.resize(grown, 0);
+        Ok(Frame { func: func - imports, pc: 0, base, labels, arity: ty.results.len() })
+    }
+
+    fn run(&mut self, func: u32, args: &[u64]) -> Result<Vec<u64>, Trap> {
+        let module = self.module.clone();
+        let imports = module.imports.len();
+        let mut stack: Vec<u64> = args.to_vec();
+        let mut labels: Vec<Label> = Vec::new();
+        let mut frames: Vec<Frame> = Vec::new();
+        let mut fuel = self.limits.fuel;
+        let mut cur = self.enter(&module, func as usize, &mut stack, 0, 0)?;
+        loop {
+            if fuel == 0 {
+                return Err(Trap::OutOfFuel);
+            }
+            fuel -= 1;
+            let op = module.funcs[cur.func].ops.get(cur.pc).ok_or(Trap::Invalid("fell off the end of a function"))?;
+            cur.pc += 1;
+            // `Some(depth)` requests a branch; a depth past the open labels is a return.
+            let mut branch: Option<usize> = None;
+            let mut call: Option<usize> = None;
+            match op {
+                Op::Unreachable => return Err(Trap::Unreachable),
+                Op::Nop => {}
+                Op::Block { params, results, end } => labels.push(Label {
+                    height: height(&stack, *params)?,
+                    arity: *results as usize,
+                    cont: *end as usize + 1,
+                    keep: false,
+                }),
+                Op::Loop { params } => labels.push(Label {
+                    height: height(&stack, *params)?,
+                    arity: *params as usize,
+                    cont: cur.pc,
+                    keep: true,
+                }),
+                Op::If { params, results, else_, end } => {
+                    let taken = u32v(pop(&mut stack)?) != 0;
+                    if taken || *else_ != 0 {
+                        labels.push(Label {
+                            height: height(&stack, *params)?,
+                            arity: *results as usize,
+                            cont: *end as usize + 1,
+                            keep: false,
+                        });
+                        if !taken {
+                            cur.pc = *else_ as usize + 1;
+                        }
+                    } else {
+                        cur.pc = *end as usize + 1;
+                    }
+                }
+                Op::Else { end } => cur.pc = *end as usize,
+                Op::End => {
+                    if labels.len() > cur.labels {
+                        labels.pop();
+                    } else {
+                        branch = Some(usize::MAX);
+                    }
+                }
+                Op::Br(depth) => branch = Some(*depth as usize),
+                Op::BrIf(depth) => {
+                    if u32v(pop(&mut stack)?) != 0 {
+                        branch = Some(*depth as usize);
+                    }
+                }
+                Op::BrTable(targets) => {
+                    let index = u32v(pop(&mut stack)?) as usize;
+                    let depth = targets.get(index).or(targets.last()).ok_or(Trap::Invalid("empty branch table"))?;
+                    branch = Some(*depth as usize);
+                }
+                Op::Return => branch = Some(usize::MAX),
+                Op::Call(index) => call = Some(*index as usize),
+                Op::CallIndirect(ty) => {
+                    let slot = u32v(pop(&mut stack)?) as usize;
+                    let target = self.table.get(slot).copied().flatten().ok_or(Trap::IndirectCall)? as usize;
+                    if module.types.get(*ty as usize) != Some(Self::type_of(&module, target)?) {
+                        return Err(Trap::IndirectCall);
+                    }
+                    call = Some(target);
+                }
+                Op::Drop => {
+                    pop(&mut stack)?;
+                }
+                Op::Select => {
+                    let cond = u32v(pop(&mut stack)?);
+                    let b = pop(&mut stack)?;
+                    let a = pop(&mut stack)?;
+                    stack.push(if cond != 0 { a } else { b });
+                }
+                Op::LocalGet(index) => {
+                    let value = *stack.get(cur.base + *index as usize).ok_or(Trap::Invalid("unknown local"))?;
+                    stack.push(value);
+                }
+                Op::LocalSet(index) => {
+                    let value = pop(&mut stack)?;
+                    *stack.get_mut(cur.base + *index as usize).ok_or(Trap::Invalid("unknown local"))? = value;
+                }
+                Op::LocalTee(index) => {
+                    let value = *stack.last().ok_or(UNDERFLOW)?;
+                    *stack.get_mut(cur.base + *index as usize).ok_or(Trap::Invalid("unknown local"))? = value;
+                }
+                Op::GlobalGet(index) => {
+                    stack.push(*self.globals.get(*index as usize).ok_or(Trap::Invalid("unknown global"))?);
+                }
+                Op::GlobalSet(index) => {
+                    let value = pop(&mut stack)?;
+                    *self.globals.get_mut(*index as usize).ok_or(Trap::Invalid("unknown global"))? = value;
+                }
+                Op::Load(code, offset) => {
+                    let addr = u64::from(u32v(pop(&mut stack)?)) + u64::from(*offset);
+                    stack.push(load(&self.memory, addr, *code)?);
+                }
+                Op::Store(code, offset) => {
+                    let value = pop(&mut stack)?;
+                    let addr = u64::from(u32v(pop(&mut stack)?)) + u64::from(*offset);
+                    store(&mut self.memory, addr, *code, value)?;
+                }
+                Op::MemorySize => stack.push((self.memory.len() / PAGE) as u64),
+                Op::MemoryGrow => {
+                    let delta = u64::from(u32v(pop(&mut stack)?));
+                    let old = (self.memory.len() / PAGE) as u64;
+                    if old + delta > u64::from(self.max_pages) {
+                        stack.push(u64::from(u32::MAX));
+                    } else {
+                        self.memory.resize((old + delta) as usize * PAGE, 0);
+                        stack.push(old);
+                    }
+                }
+                Op::Const(value) => stack.push(*value),
+                Op::Num(code) => numeric(*code, &mut stack)?,
+                Op::TruncSat(kind) => trunc_sat(*kind, &mut stack)?,
+                Op::MemoryCopy => {
+                    let len = u32v(pop(&mut stack)?) as usize;
+                    let src = span(u64::from(u32v(pop(&mut stack)?)), len, self.memory.len())?;
+                    let dst = span(u64::from(u32v(pop(&mut stack)?)), len, self.memory.len())?;
+                    self.memory.copy_within(src, dst.start);
+                }
+                Op::MemoryFill => {
+                    let len = u32v(pop(&mut stack)?) as usize;
+                    let byte = pop(&mut stack)? as u8;
+                    let dst = span(u64::from(u32v(pop(&mut stack)?)), len, self.memory.len())?;
+                    self.memory[dst].fill(byte);
+                }
+            }
+            if let Some(target) = call {
+                if target < imports {
+                    let ty = Self::type_of(&module, target)?;
+                    let at = stack.len().checked_sub(ty.params.len()).ok_or(UNDERFLOW)?;
+                    let args: Vec<Val> = stack[at..].iter().zip(&ty.params).map(|(raw, t)| Val::from_raw(*raw, *t)).collect();
+                    stack.truncate(at);
+                    let host = self.host.get(target).ok_or(Trap::Invalid("unknown import"))?.clone();
+                    if let Some(value) = host(&mut self.memory, &args)? {
+                        stack.push(value.to_raw());
+                    }
+                } else {
+                    let callee = self.enter(&module, target, &mut stack, labels.len(), frames.len() + 1)?;
+                    frames.push(cur);
+                    cur = callee;
+                }
+            }
+            if let Some(depth) = branch {
+                let open = labels.len() - cur.labels;
+                if depth < open {
+                    let index = labels.len() - 1 - depth;
+                    let label = labels[index];
+                    collapse(&mut stack, label.height, label.arity)?;
+                    labels.truncate(if label.keep { index + 1 } else { index });
+                    cur.pc = label.cont;
+                } else {
+                    collapse(&mut stack, cur.base, cur.arity)?;
+                    labels.truncate(cur.labels);
+                    match frames.pop() {
+                        Some(caller) => cur = caller,
+                        None => return Ok(stack),
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- slot conversions -------------------------------------------------------
+
+fn u32v(x: u64) -> u32 {
+    x as u32
+}
+fn i32v(x: u64) -> i32 {
+    x as u32 as i32
+}
+fn u64v(x: u64) -> u64 {
+    x
+}
+fn i64v(x: u64) -> i64 {
+    x as i64
+}
+fn f32v(x: u64) -> f32 {
+    f32::from_bits(x as u32)
+}
+fn f64v(x: u64) -> f64 {
+    f64::from_bits(x)
+}
+fn r32(x: u32) -> u64 {
+    u64::from(x)
+}
+fn ri32(x: i32) -> u64 {
+    u64::from(x as u32)
+}
+fn r64(x: u64) -> u64 {
+    x
+}
+fn ri64(x: i64) -> u64 {
+    x as u64
+}
+fn rf32(x: f32) -> u64 {
+    u64::from(x.to_bits())
+}
+fn rf64(x: f64) -> u64 {
+    x.to_bits()
+}
+fn rb(x: bool) -> u64 {
+    u64::from(x)
+}
+
+/// Division helper: zero divisor traps, `None` means the quotient overflowed.
+fn div<T: PartialEq + Default>(divisor: T, result: Option<T>) -> Result<T, Trap> {
+    if divisor == T::default() { Err(Trap::DivideByZero) } else { result.ok_or(Trap::IntegerOverflow) }
+}
+
+/// Trapping float-to-int truncation; `lo` is inclusive, `hi` exclusive.
+fn trunc(x: f64, lo: f64, hi: f64) -> Result<f64, Trap> {
+    if x.is_nan() {
+        return Err(Trap::InvalidConversion);
+    }
+    let t = x.trunc();
+    if t >= lo && t < hi { Ok(t) } else { Err(Trap::IntegerOverflow) }
+}
+
+macro_rules! float_minmax {
+    ($min:ident, $max:ident, $t:ty) => {
+        fn $min(a: $t, b: $t) -> $t {
+            if a.is_nan() || b.is_nan() {
+                <$t>::NAN
+            } else if a == b {
+                if a.is_sign_negative() { a } else { b }
+            } else if a < b {
+                a
+            } else {
+                b
+            }
+        }
+        fn $max(a: $t, b: $t) -> $t {
+            if a.is_nan() || b.is_nan() {
+                <$t>::NAN
+            } else if a == b {
+                if a.is_sign_positive() { a } else { b }
+            } else if a > b {
+                a
+            } else {
+                b
+            }
+        }
+    };
+}
+float_minmax!(min32, max32, f32);
+float_minmax!(min64, max64, f64);
+
+macro_rules! un {
+    ($st:ident, $from:ident, $to:ident, |$a:ident| $e:expr) => {{
+        let $a = $from(pop($st)?);
+        $st.push($to($e));
+    }};
+}
+
+macro_rules! bin {
+    ($st:ident, $from:ident, $to:ident, |$a:ident, $b:ident| $e:expr) => {{
+        let $b = $from(pop($st)?);
+        let $a = $from(pop($st)?);
+        $st.push($to($e));
+    }};
+}
+
+const I32_LO: f64 = -2_147_483_648.0;
+const I32_HI: f64 = 2_147_483_648.0;
+const U32_HI: f64 = 4_294_967_296.0;
+const I64_LO: f64 = -9_223_372_036_854_775_808.0;
+const I64_HI: f64 = 9_223_372_036_854_775_808.0;
+const U64_HI: f64 = 18_446_744_073_709_551_616.0;
+
+fn trunc_sat(kind: u8, st: &mut Vec<u64>) -> Result<(), Trap> {
+    // Rust's `as` casts saturate and map NaN to zero, which is exactly the wasm rule.
+    match kind {
+        0 => un!(st, f32v, ri32, |a| a as i32),
+        1 => un!(st, f32v, r32, |a| a as u32),
+        2 => un!(st, f64v, ri32, |a| a as i32),
+        3 => un!(st, f64v, r32, |a| a as u32),
+        4 => un!(st, f32v, ri64, |a| a as i64),
+        5 => un!(st, f32v, r64, |a| a as u64),
+        6 => un!(st, f64v, ri64, |a| a as i64),
+        _ => un!(st, f64v, r64, |a| a as u64),
+    }
+    Ok(())
+}
+
+fn numeric(code: u8, st: &mut Vec<u64>) -> Result<(), Trap> {
+    match code {
+        // i32 comparisons
+        0x45 => un!(st, u32v, rb, |a| a == 0),
+        0x46 => bin!(st, u32v, rb, |a, b| a == b),
+        0x47 => bin!(st, u32v, rb, |a, b| a != b),
+        0x48 => bin!(st, i32v, rb, |a, b| a < b),
+        0x49 => bin!(st, u32v, rb, |a, b| a < b),
+        0x4A => bin!(st, i32v, rb, |a, b| a > b),
+        0x4B => bin!(st, u32v, rb, |a, b| a > b),
+        0x4C => bin!(st, i32v, rb, |a, b| a <= b),
+        0x4D => bin!(st, u32v, rb, |a, b| a <= b),
+        0x4E => bin!(st, i32v, rb, |a, b| a >= b),
+        0x4F => bin!(st, u32v, rb, |a, b| a >= b),
+        // i64 comparisons
+        0x50 => un!(st, u64v, rb, |a| a == 0),
+        0x51 => bin!(st, u64v, rb, |a, b| a == b),
+        0x52 => bin!(st, u64v, rb, |a, b| a != b),
+        0x53 => bin!(st, i64v, rb, |a, b| a < b),
+        0x54 => bin!(st, u64v, rb, |a, b| a < b),
+        0x55 => bin!(st, i64v, rb, |a, b| a > b),
+        0x56 => bin!(st, u64v, rb, |a, b| a > b),
+        0x57 => bin!(st, i64v, rb, |a, b| a <= b),
+        0x58 => bin!(st, u64v, rb, |a, b| a <= b),
+        0x59 => bin!(st, i64v, rb, |a, b| a >= b),
+        0x5A => bin!(st, u64v, rb, |a, b| a >= b),
+        // float comparisons
+        0x5B => bin!(st, f32v, rb, |a, b| a == b),
+        0x5C => bin!(st, f32v, rb, |a, b| a != b),
+        0x5D => bin!(st, f32v, rb, |a, b| a < b),
+        0x5E => bin!(st, f32v, rb, |a, b| a > b),
+        0x5F => bin!(st, f32v, rb, |a, b| a <= b),
+        0x60 => bin!(st, f32v, rb, |a, b| a >= b),
+        0x61 => bin!(st, f64v, rb, |a, b| a == b),
+        0x62 => bin!(st, f64v, rb, |a, b| a != b),
+        0x63 => bin!(st, f64v, rb, |a, b| a < b),
+        0x64 => bin!(st, f64v, rb, |a, b| a > b),
+        0x65 => bin!(st, f64v, rb, |a, b| a <= b),
+        0x66 => bin!(st, f64v, rb, |a, b| a >= b),
+        // i32 arithmetic
+        0x67 => un!(st, u32v, r32, |a| a.leading_zeros()),
+        0x68 => un!(st, u32v, r32, |a| a.trailing_zeros()),
+        0x69 => un!(st, u32v, r32, |a| a.count_ones()),
+        0x6A => bin!(st, u32v, r32, |a, b| a.wrapping_add(b)),
+        0x6B => bin!(st, u32v, r32, |a, b| a.wrapping_sub(b)),
+        0x6C => bin!(st, u32v, r32, |a, b| a.wrapping_mul(b)),
+        0x6D => bin!(st, i32v, ri32, |a, b| div(b, a.checked_div(b))?),
+        0x6E => bin!(st, u32v, r32, |a, b| div(b, a.checked_div(b))?),
+        0x6F => bin!(st, i32v, ri32, |a, b| div(b, a.checked_rem(b).or(Some(0)))?),
+        0x70 => bin!(st, u32v, r32, |a, b| div(b, a.checked_rem(b))?),
+        0x71 => bin!(st, u32v, r32, |a, b| a & b),
+        0x72 => bin!(st, u32v, r32, |a, b| a | b),
+        0x73 => bin!(st, u32v, r32, |a, b| a ^ b),
+        0x74 => bin!(st, u32v, r32, |a, b| a.wrapping_shl(b)),
+        0x75 => bin!(st, u32v, ri32, |a, b| (a as i32).wrapping_shr(b)),
+        0x76 => bin!(st, u32v, r32, |a, b| a.wrapping_shr(b)),
+        0x77 => bin!(st, u32v, r32, |a, b| a.rotate_left(b & 31)),
+        0x78 => bin!(st, u32v, r32, |a, b| a.rotate_right(b & 31)),
+        // i64 arithmetic
+        0x79 => un!(st, u64v, r64, |a| u64::from(a.leading_zeros())),
+        0x7A => un!(st, u64v, r64, |a| u64::from(a.trailing_zeros())),
+        0x7B => un!(st, u64v, r64, |a| u64::from(a.count_ones())),
+        0x7C => bin!(st, u64v, r64, |a, b| a.wrapping_add(b)),
+        0x7D => bin!(st, u64v, r64, |a, b| a.wrapping_sub(b)),
+        0x7E => bin!(st, u64v, r64, |a, b| a.wrapping_mul(b)),
+        0x7F => bin!(st, i64v, ri64, |a, b| div(b, a.checked_div(b))?),
+        0x80 => bin!(st, u64v, r64, |a, b| div(b, a.checked_div(b))?),
+        0x81 => bin!(st, i64v, ri64, |a, b| div(b, a.checked_rem(b).or(Some(0)))?),
+        0x82 => bin!(st, u64v, r64, |a, b| div(b, a.checked_rem(b))?),
+        0x83 => bin!(st, u64v, r64, |a, b| a & b),
+        0x84 => bin!(st, u64v, r64, |a, b| a | b),
+        0x85 => bin!(st, u64v, r64, |a, b| a ^ b),
+        0x86 => bin!(st, u64v, r64, |a, b| a.wrapping_shl(b as u32)),
+        0x87 => bin!(st, u64v, ri64, |a, b| (a as i64).wrapping_shr(b as u32)),
+        0x88 => bin!(st, u64v, r64, |a, b| a.wrapping_shr(b as u32)),
+        0x89 => bin!(st, u64v, r64, |a, b| a.rotate_left((b & 63) as u32)),
+        0x8A => bin!(st, u64v, r64, |a, b| a.rotate_right((b & 63) as u32)),
+        // f32 arithmetic
+        0x8B => un!(st, f32v, rf32, |a| a.abs()),
+        0x8C => un!(st, f32v, rf32, |a| -a),
+        0x8D => un!(st, f32v, rf32, |a| a.ceil()),
+        0x8E => un!(st, f32v, rf32, |a| a.floor()),
+        0x8F => un!(st, f32v, rf32, |a| a.trunc()),
+        0x90 => un!(st, f32v, rf32, |a| a.round_ties_even()),
+        0x91 => un!(st, f32v, rf32, |a| a.sqrt()),
+        0x92 => bin!(st, f32v, rf32, |a, b| a + b),
+        0x93 => bin!(st, f32v, rf32, |a, b| a - b),
+        0x94 => bin!(st, f32v, rf32, |a, b| a * b),
+        0x95 => bin!(st, f32v, rf32, |a, b| a / b),
+        0x96 => bin!(st, f32v, rf32, |a, b| min32(a, b)),
+        0x97 => bin!(st, f32v, rf32, |a, b| max32(a, b)),
+        0x98 => bin!(st, f32v, rf32, |a, b| a.copysign(b)),
+        // f64 arithmetic
+        0x99 => un!(st, f64v, rf64, |a| a.abs()),
+        0x9A => un!(st, f64v, rf64, |a| -a),
+        0x9B => un!(st, f64v, rf64, |a| a.ceil()),
+        0x9C => un!(st, f64v, rf64, |a| a.floor()),
+        0x9D => un!(st, f64v, rf64, |a| a.trunc()),
+        0x9E => un!(st, f64v, rf64, |a| a.round_ties_even()),
+        0x9F => un!(st, f64v, rf64, |a| a.sqrt()),
+        0xA0 => bin!(st, f64v, rf64, |a, b| a + b),
+        0xA1 => bin!(st, f64v, rf64, |a, b| a - b),
+        0xA2 => bin!(st, f64v, rf64, |a, b| a * b),
+        0xA3 => bin!(st, f64v, rf64, |a, b| a / b),
+        0xA4 => bin!(st, f64v, rf64, |a, b| min64(a, b)),
+        0xA5 => bin!(st, f64v, rf64, |a, b| max64(a, b)),
+        0xA6 => bin!(st, f64v, rf64, |a, b| a.copysign(b)),
+        // conversions
+        0xA7 => un!(st, u64v, r32, |a| a as u32),
+        0xA8 => un!(st, f32v, ri32, |a| trunc(f64::from(a), I32_LO, I32_HI)? as i32),
+        0xA9 => un!(st, f32v, r32, |a| trunc(f64::from(a), 0.0, U32_HI)? as u32),
+        0xAA => un!(st, f64v, ri32, |a| trunc(a, I32_LO, I32_HI)? as i32),
+        0xAB => un!(st, f64v, r32, |a| trunc(a, 0.0, U32_HI)? as u32),
+        0xAC => un!(st, i32v, ri64, |a| i64::from(a)),
+        0xAD => un!(st, u32v, r64, |a| u64::from(a)),
+        0xAE => un!(st, f32v, ri64, |a| trunc(f64::from(a), I64_LO, I64_HI)? as i64),
+        0xAF => un!(st, f32v, r64, |a| trunc(f64::from(a), 0.0, U64_HI)? as u64),
+        0xB0 => un!(st, f64v, ri64, |a| trunc(a, I64_LO, I64_HI)? as i64),
+        0xB1 => un!(st, f64v, r64, |a| trunc(a, 0.0, U64_HI)? as u64),
+        0xB2 => un!(st, i32v, rf32, |a| a as f32),
+        0xB3 => un!(st, u32v, rf32, |a| a as f32),
+        0xB4 => un!(st, i64v, rf32, |a| a as f32),
+        0xB5 => un!(st, u64v, rf32, |a| a as f32),
+        0xB6 => un!(st, f64v, rf32, |a| a as f32),
+        0xB7 => un!(st, i32v, rf64, |a| f64::from(a)),
+        0xB8 => un!(st, u32v, rf64, |a| f64::from(a)),
+        0xB9 => un!(st, i64v, rf64, |a| a as f64),
+        0xBA => un!(st, u64v, rf64, |a| a as f64),
+        0xBB => un!(st, f32v, rf64, |a| f64::from(a)),
+        // Reinterpretations are free: slots already hold raw bits.
+        0xBC..=0xBF => {}
+        // sign extension
+        0xC0 => un!(st, u32v, ri32, |a| i32::from(a as i8)),
+        0xC1 => un!(st, u32v, ri32, |a| i32::from(a as i16)),
+        0xC2 => un!(st, u64v, ri64, |a| i64::from(a as i8)),
+        0xC3 => un!(st, u64v, ri64, |a| i64::from(a as i16)),
+        0xC4 => un!(st, u64v, ri64, |a| i64::from(a as i32)),
+        _ => return Err(Trap::Invalid("unknown numeric instruction")),
+    }
+    Ok(())
+}
+</script>
+<script type="text/plain" data-file="crates/cordis/src/wasm/mod.rs">
+//! WASM plugins.
+//!
+//! Guest ABI, version 1. The guest exports:
+//!
+//! * `cordis_alloc(len: i32) -> i32` — a buffer the host may write `len` bytes into
+//! * `cordis_apply(config_ptr: i32, config_len: i32) -> i32` — `0` on success; config is JSON
+//! * `cordis_on_event(topic: i32, ptr: i32, len: i32)` — optional; payload is JSON
+//! * `cordis_dispose()` — optional
+//!
+//! and may import, from module `cordis`:
+//!
+//! * `log(level: i32, ptr: i32, len: i32)`
+//! * `on(name_ptr: i32, name_len: i32) -> i32` — subscribe to a [`Signal`] name, returns the topic id
+//! * `emit(name_ptr: i32, name_len: i32, payload_ptr: i32, payload_len: i32)`
+//!
+//! Host calls made by the guest are queued and applied after the guest
+//! returns, so a guest can never re-enter itself or hold a host lock.
+mod exec;
+mod module;
+
+pub use exec::{HostFn, Imports, Instance, Limits, Trap, Val};
+pub use module::{DecodeError, FuncType, Module, ValType};
+
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use crate::context::{Context, Plugin};
+use crate::error::{Error, Result};
+use crate::events::{Level, Signal};
+use crate::json::Value;
+
+/// How many times a signal may bounce between guests before it is dropped.
+const MAX_HOPS: u8 = 8;
+const MAX_TEXT: usize = 64 * 1024;
+const MAX_QUEUE: usize = 1024;
+const MAX_TOPICS: usize = 256;
+
+enum Effect {
+    Log(Level, String),
+    Emit(String, String),
+}
+
+#[derive(Default)]
+struct Shared {
+    effects: Vec<Effect>,
+    topics: Vec<String>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Reads a UTF-8 string described by `args[at]` (pointer) and `args[at + 1]` (length).
+fn text(memory: &[u8], args: &[Val], at: usize) -> std::result::Result<String, Trap> {
+    let (Some(Val::I32(ptr)), Some(Val::I32(len))) = (args.get(at), args.get(at + 1)) else {
+        return Err(Trap::Host("expected a pointer and a length".into()));
+    };
+    let (start, len) = (*ptr as u32 as usize, *len as u32 as usize);
+    if len > MAX_TEXT {
+        return Err(Trap::Host("string is too long".into()));
+    }
+    let bytes = start.checked_add(len).and_then(|end| memory.get(start..end)).ok_or(Trap::OutOfBounds)?;
+    String::from_utf8(bytes.to_vec()).map_err(|_| Trap::Host("string is not valid UTF-8".into()))
+}
+
+fn queue(shared: &Mutex<Shared>, effect: Effect) -> std::result::Result<Option<Val>, Trap> {
+    let mut shared = lock(shared);
+    if shared.effects.len() >= MAX_QUEUE {
+        return Err(Trap::Host("too many host calls in one guest call".into()));
+    }
+    shared.effects.push(effect);
+    Ok(None)
+}
+
+fn host_imports(shared: &Arc<Mutex<Shared>>) -> Imports {
+    use ValType::I32;
+    let (for_log, for_on, for_emit) = (shared.clone(), shared.clone(), shared.clone());
+    Imports::new()
+        .func("cordis", "log", &[I32, I32, I32], &[], move |memory, args| {
+            let level = match args.first() {
+                Some(Val::I32(code)) => Level::from_code(*code),
+                _ => Level::Info,
+            };
+            queue(&for_log, Effect::Log(level, text(memory, args, 1)?))
+        })
+        .func("cordis", "on", &[I32, I32], &[I32], move |memory, args| {
+            let topic = text(memory, args, 0)?;
+            let mut shared = lock(&for_on);
+            if shared.topics.len() >= MAX_TOPICS {
+                return Err(Trap::Host("too many subscriptions".into()));
+            }
+            shared.topics.push(topic);
+            Ok(Some(Val::I32(shared.topics.len() as i32 - 1)))
+        })
+        .func("cordis", "emit", &[I32, I32, I32, I32], &[], move |memory, args| {
+            queue(&for_emit, Effect::Emit(text(memory, args, 0)?, text(memory, args, 2)?))
+        })
+}
+
+struct Guest {
+    instance: Mutex<Instance>,
+    shared: Arc<Mutex<Shared>>,
+}
+
+impl Guest {
+    /// Calls an export on the blocking pool. When `payload` is given it is
+    /// copied into guest memory and appended to `args` as (pointer, length).
+    async fn call(self: &Arc<Self>, export: &'static str, payload: Option<Vec<u8>>, mut args: Vec<Val>) -> Result<Vec<Val>> {
+        let guest = self.clone();
+        let joined = tokio::task::spawn_blocking(move || {
+            let mut instance = lock(&guest.instance);
+            if let Some(bytes) = payload {
+                let len = i32::try_from(bytes.len()).map_err(|_| Trap::Host("payload is too large".into()))?;
+                let ptr = match instance.invoke("cordis_alloc", &[Val::I32(len)])?.first() {
+                    Some(Val::I32(ptr)) => *ptr,
+                    _ => return Err(Trap::Host("cordis_alloc must return an i32".into())),
+                };
+                let start = ptr as u32 as usize;
+                let end = start.saturating_add(bytes.len());
+                instance.memory_mut().get_mut(start..end).ok_or(Trap::OutOfBounds)?.copy_from_slice(&bytes);
+                args.push(Val::I32(ptr));
+                args.push(Val::I32(len));
+            }
+            instance.invoke(export, &args)
+        })
+        .await;
+        match joined {
+            Ok(result) => result.map_err(|trap| Error::Wasm(format!("{export}: {trap}"))),
+            Err(join) => Err(Error::Wasm(format!("{export}: {join}"))),
+        }
+    }
+
+    /// Applies what the guest asked for during its last call.
+    fn flush(&self, ctx: &Context, hops: u8) {
+        let effects = std::mem::take(&mut lock(&self.shared).effects);
+        for effect in effects {
+            match effect {
+                Effect::Log(level, message) => ctx.log(level, message),
+                Effect::Emit(name, _) if hops >= MAX_HOPS => {
+                    ctx.log(Level::Warn, format!("dropped signal `{name}`: hop limit reached"));
+                }
+                Effect::Emit(name, payload) => match Value::parse(&payload) {
+                    Ok(payload) => ctx.emit(Signal { name, payload, hops: hops + 1 }),
+                    Err(error) => ctx.log(Level::Warn, format!("signal `{name}` has an invalid payload: {error}")),
+                },
+            }
+        }
+    }
+}
+
+/// A plugin backed by a WebAssembly module.
+pub struct WasmPlugin {
+    name: String,
+    module: Arc<Module>,
+    config: Value,
+    limits: Limits,
+}
+
+impl WasmPlugin {
+    /// Decodes the module. Nothing runs until the plugin is applied.
+    pub fn new(name: impl Into<String>, bytes: &[u8]) -> Result<WasmPlugin> {
+        let module = Module::decode(bytes).map_err(|e| Error::Wasm(e.to_string()))?;
+        for export in ["cordis_alloc", "cordis_apply"] {
+            if !module.exports_func(export) {
+                return Err(Error::Wasm(format!("module does not export `{export}`")));
+            }
+        }
+        Ok(WasmPlugin { name: name.into(), module: Arc::new(module), config: Value::object(), limits: Limits::default() })
+    }
+
+    /// JSON handed to the guest's `cordis_apply`.
+    pub fn config(mut self, config: Value) -> WasmPlugin {
+        self.config = config;
+        self
+    }
+
+    pub fn limits(mut self, limits: Limits) -> WasmPlugin {
+        self.limits = limits;
+        self
+    }
+}
+
+impl Plugin for WasmPlugin {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    async fn apply(&self, ctx: Context) -> Result<()> {
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        let instance = Instance::new(self.module.clone(), &host_imports(&shared), self.limits)
+            .map_err(|trap| Error::Wasm(trap.to_string()))?;
+        let guest = Arc::new(Guest { instance: Mutex::new(instance), shared });
+
+        let config = self.config.to_string().into_bytes();
+        let outcome = guest.call("cordis_apply", Some(config), Vec::new()).await;
+        guest.flush(&ctx, 0);
+        match outcome?.first() {
+            Some(Val::I32(0)) => {}
+            Some(Val::I32(code)) => return Err(Error::plugin(self.name.clone(), format!("guest returned error code {code}"))),
+            _ => return Err(Error::plugin(self.name.clone(), "cordis_apply must return an i32")),
+        }
+
+        if self.module.exports_func("cordis_on_event") {
+            let (listener, listener_ctx) = (guest.clone(), ctx.clone());
+            ctx.on::<Signal, _, _>(move |signal: Arc<Signal>| {
+                let (guest, ctx) = (listener.clone(), listener_ctx.clone());
+                async move {
+                    let topic = lock(&guest.shared).topics.iter().position(|t| *t == signal.name);
+                    if let Some(topic) = topic {
+                        let payload = signal.payload.to_string().into_bytes();
+                        let outcome = guest.call("cordis_on_event", Some(payload), vec![Val::I32(topic as i32)]).await;
+                        guest.flush(&ctx, signal.hops);
+                        if let Err(error) = outcome {
+                            ctx.log(Level::Error, error.to_string());
+                        }
+                    }
+                    None
+                }
+            });
+        }
+
+        if self.module.exports_func("cordis_dispose") {
+            ctx.on_dispose(move || async move {
+                let _ = guest.call("cordis_dispose", None, Vec::new()).await;
+            })?;
+        }
+        Ok(())
+    }
+}
+</script>
+<script type="text/plain" data-file="plugins/hello-wasm/Cargo.toml">
+[package]
+name = "hello-wasm"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"
+
+# Stand-alone: this crate is built for wasm32 only and is not a member of the host workspace.
+[workspace]
+</script>
+<script type="text/plain" data-file="plugins/hello-wasm/src/lib.rs">
+//! A guest plugin. Build with:
+//!
+//!     cargo build --release --target wasm32-unknown-unknown
+//!
+//! It logs on apply, subscribes to the `greet` signal, and answers every
+//! `greet` by emitting `greeted` with the same JSON payload.
+#![no_std]
+#![cfg(target_arch = "wasm32")]
+
+use core::panic::PanicInfo;
+use core::sync::atomic::{AtomicI32, Ordering};
+
+#[link(wasm_import_module = "cordis")]
+unsafe extern "C" {
+    fn log(level: i32, ptr: *const u8, len: usize);
+    fn on(name: *const u8, name_len: usize) -> i32;
+    fn emit(name: *const u8, name_len: usize, payload: *const u8, payload_len: usize);
+}
+
+const ARENA: usize = 64 * 1024;
+
+/// Scratch space the host writes payloads into. A payload is only valid for
+/// the duration of the call it was passed to, so the arena is simply reused.
+static mut BUFFER: [u8; ARENA] = [0; ARENA];
+static GREET: AtomicI32 = AtomicI32::new(-1);
+
+fn say(message: &str) {
+    // SAFETY: the pointer and length describe a live string in this module's memory.
+    unsafe { log(1, message.as_ptr(), message.len()) }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cordis_alloc(len: usize) -> *mut u8 {
+    if len > ARENA {
+        core::arch::wasm32::unreachable()
+    }
+    (&raw mut BUFFER).cast::<u8>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cordis_apply(_config: *const u8, _config_len: usize) -> i32 {
+    say("hello from wasm");
+    let topic = "greet";
+    // SAFETY: as in `say`.
+    let id = unsafe { on(topic.as_ptr(), topic.len()) };
+    GREET.store(id, Ordering::Relaxed);
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cordis_on_event(topic: i32, payload: *const u8, payload_len: usize) {
+    if topic != GREET.load(Ordering::Relaxed) {
+        return;
+    }
+    let name = "greeted";
+    // SAFETY: `payload` points at `payload_len` bytes the host just wrote into BUFFER.
+    unsafe { emit(name.as_ptr(), name.len(), payload, payload_len) }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cordis_dispose() {
+    say("goodbye from wasm");
+}
+
+#[panic_handler]
+fn panic(_info: &PanicInfo) -> ! {
+    core::arch::wasm32::unreachable()
+}
+</script>
+<script type="text/plain" data-file="crates/cordis-http/Cargo.toml">
+[package]
+name = "cordis-http"
+description = "HTTP server plugin for cordis, built on ntex."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+cordis = { path = "../cordis" }
+ntex = { version = "4.7", features = ["tokio"] }
+tokio = { workspace = true, features = ["rt", "sync"] }
+serde = { workspace = true }
+futures-util = { workspace = true }
+</script>
+<script type="text/plain" data-file="crates/cordis-http/src/lib.rs">
+//! The HTTP server as a plugin.
+//!
+//! [`HttpServer`] starts an ntex server and provides two services: [`Pages`],
+//! the route table other plugins mount onto, and [`HttpHandle`], for
+//! observing the running server. Disposing the plugin stops the server
+//! gracefully; disposing a plugin that mounted a page unmounts it.
+//!
+//! The plugin must be applied from inside an ntex runtime (`#[ntex::main]`),
+//! because ntex builds servers on the current runtime thread.
+use std::collections::BTreeMap;
+use std::convert::Infallible;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+
+use cordis::ssr::Page;
+use cordis::{Context, Error, Level, Plugin, Result, Service, json};
+use futures_util::StreamExt;
+use futures_util::future::{self, Either};
+use ntex::SharedCfg;
+use ntex::time::Seconds;
+use ntex::util::Bytes;
+use ntex::web::{self, App, HttpRequest, HttpResponse, WebAppConfig};
+use serde::{Deserialize, Serialize};
+use tokio::sync::{oneshot, watch};
+
+/// The route table. Paths are matched exactly.
+#[derive(Default)]
+pub struct Pages {
+    routes: RwLock<BTreeMap<String, Arc<Page>>>,
+}
+
+impl Service for Pages {
+    const NAME: &'static str = "http.pages";
+}
+
+impl Pages {
+    /// Mounts a page for as long as `ctx`'s fiber stays loaded.
+    pub fn mount(self: &Arc<Self>, ctx: &Context, path: &str, page: Page) -> Result<()> {
+        if !path.starts_with('/') {
+            return Err(Error::Config(format!("route `{path}` must start with `/`")));
+        }
+        {
+            let mut routes = self.routes.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if routes.contains_key(path) {
+                return Err(Error::Config(format!("route `{path}` is already mounted")));
+            }
+            routes.insert(path.to_owned(), Arc::new(page));
+        }
+        let (pages, owned) = (self.clone(), path.to_owned());
+        let registered = ctx.on_dispose(move || async move { pages.unmount(&owned) });
+        if registered.is_err() {
+            self.unmount(path);
+        }
+        registered
+    }
+
+    fn unmount(&self, path: &str) {
+        self.routes.write().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(path);
+    }
+
+    pub fn find(&self, path: &str) -> Option<Arc<Page>> {
+        self.routes.read().unwrap_or_else(|poisoned| poisoned.into_inner()).get(path).cloned()
+    }
+
+    pub fn paths(&self) -> Vec<String> {
+        self.routes.read().unwrap_or_else(|poisoned| poisoned.into_inner()).keys().cloned().collect()
+    }
+}
+
+/// A view onto the running server.
+pub struct HttpHandle {
+    addr: String,
+    done: watch::Receiver<bool>,
+    requests: Arc<AtomicU64>,
+}
+
+impl Service for HttpHandle {
+    const NAME: &'static str = "http.handle";
+}
+
+impl HttpHandle {
+    pub fn addr(&self) -> &str {
+        &self.addr
+    }
+
+    pub fn requests(&self) -> u64 {
+        self.requests.load(Ordering::Relaxed)
+    }
+
+    /// Resolves once the server has stopped, whether by signal or by dispose.
+    pub async fn stopped(&self) {
+        let mut done = self.done.clone();
+        let _ = done.wait_for(|stopped| *stopped).await;
+    }
+}
+
+/// Server configuration. Unknown keys are rejected when loaded from a manifest.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HttpServer {
+    pub host: String,
+    pub port: u16,
+    /// Worker threads; `0` lets ntex use one per logical CPU.
+    pub workers: usize,
+    /// How long workers get to finish in-flight requests on shutdown.
+    pub shutdown_timeout_secs: u16,
+}
+
+impl Default for HttpServer {
+    fn default() -> Self {
+        HttpServer { host: "127.0.0.1".to_owned(), port: 8080, workers: 0, shutdown_timeout_secs: 30 }
+    }
+}
+
+#[derive(Clone)]
+struct AppState {
+    ctx: Context,
+    pages: Arc<Pages>,
+    requests: Arc<AtomicU64>,
+}
+
+#[derive(Serialize)]
+struct Health {
+    status: &'static str,
+    routes: Vec<String>,
+    requests: u64,
+}
+
+fn health(state: &AppState) -> HttpResponse {
+    let report = Health { status: "ok", routes: state.pages.paths(), requests: state.requests.load(Ordering::Relaxed) };
+    match json::to_string(&report) {
+        Ok(body) => HttpResponse::Ok().content_type("application/json").body(body),
+        Err(_) => HttpResponse::InternalServerError().body("could not serialize the health report"),
+    }
+}
+
+async fn dispatch(req: HttpRequest) -> HttpResponse {
+    let Some(state) = req.app_value::<AppState>() else {
+        return HttpResponse::InternalServerError().body("server state is not configured");
+    };
+    state.requests.fetch_add(1, Ordering::Relaxed);
+    if !matches!(req.method().as_str(), "GET" | "HEAD") {
+        return HttpResponse::MethodNotAllowed().set_header("allow", "GET, HEAD").body("method not allowed");
+    }
+    if req.path() == "/healthz" {
+        return health(state);
+    }
+    match state.pages.find(req.path()) {
+        Some(page) => {
+            let chunks = page.stream(&state.ctx).map(|chunk| Ok::<Bytes, Infallible>(Bytes::from(chunk)));
+            HttpResponse::Ok()
+                .content_type("text/html; charset=utf-8")
+                .set_header("x-content-type-options", "nosniff")
+                .streaming(Box::pin(chunks))
+        }
+        None => HttpResponse::NotFound().content_type("text/plain; charset=utf-8").body("not found"),
+    }
+}
+
+impl Plugin for HttpServer {
+    fn name(&self) -> &str {
+        "http"
+    }
+
+    async fn apply(&self, ctx: Context) -> Result<()> {
+        let pages = Arc::new(Pages::default());
+        let requests = Arc::new(AtomicU64::new(0));
+        let state = AppState { ctx: ctx.clone(), pages: pages.clone(), requests: requests.clone() };
+        let addr = format!("{}:{}", self.host, self.port);
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let (done_tx, done_rx) = watch::channel(false);
+        {
+            // The server handle never leaves this thread: a local task owns it
+            // and waits for either a stop request or the server ending by itself.
+            let mut builder = web::HttpServer::new(async move |_| {
+                App::new().with_config(WebAppConfig::new().set_value(state.clone())).default_service(web::to(dispatch))
+            })
+            .graceful_shutdown_timeout(Seconds(self.shutdown_timeout_secs));
+            if self.workers > 0 {
+                builder = builder.workers(self.workers);
+            }
+            let server = builder
+                .bind(addr.as_str(), SharedCfg::default())
+                .map_err(|e| Error::plugin("http", format!("cannot bind {addr}: {e}")))?
+                .run();
+            ntex::rt::spawn_detached(async move {
+                let requested = matches!(future::select(stop_rx, Box::pin(server.clone())).await, Either::Left(_));
+                if requested {
+                    server.stop(true).await;
+                }
+                let _ = done_tx.send(true);
+            });
+        }
+        let mut stopped = done_rx.clone();
+        ctx.on_dispose(move || async move {
+            let _ = stop_tx.send(());
+            let _ = stopped.wait_for(|done| *done).await;
+        })?;
+        ctx.log(Level::Info, format!("listening on http://{addr}"));
+        ctx.provide(Arc::new(HttpHandle { addr, done: done_rx, requests })).await?;
+        // Providing the route table last lets waiting plugins mount onto a server that is already up.
+        ctx.provide(pages).await
+    }
+}
+</script>
+<script type="text/plain" data-file="crates/cordis-http/src/main.rs">
+//! Example server: a console logger, the HTTP plugin loaded from a manifest,
+//! a page plugin that depends on it, and optionally a WASM guest.
+//!
+//!     cargo run -p cordis-http -- path/to/hello_wasm.wasm
+use std::sync::Arc;
+
+use cordis::ssr::{Markup, Page, component, el};
+use cordis::wasm::WasmPlugin;
+use cordis::{Context, Error, Inject, Loader, Log, Plugin, Result, Signal, Value};
+use cordis_http::{HttpHandle, HttpServer, Pages};
+
+const CSS: &str = "body{font:16px/1.6 system-ui,sans-serif;max-width:40rem;margin:4rem auto;padding:0 1.5rem;color:#1b1a17;background:#f3efe6}\
+h1{font-size:2.5rem;line-height:1.1}code{background:#e9e3d5;padding:.1em .35em;border-radius:3px}";
+
+/// Prints every `Log` event. Without it, logging is silent by design.
+struct ConsoleLog;
+
+impl Plugin for ConsoleLog {
+    fn name(&self) -> &str {
+        "console-log"
+    }
+
+    async fn apply(&self, ctx: Context) -> Result<()> {
+        ctx.on::<Log, _, _>(|log: Arc<Log>| async move {
+            eprintln!("[{}] {}: {}", log.level.as_str(), log.source, log.message);
+            None
+        });
+        ctx.on::<Signal, _, _>(|signal: Arc<Signal>| async move {
+            if signal.name == "greeted" {
+                eprintln!("[info] guest answered: {}", signal.payload);
+            }
+            None
+        });
+        Ok(())
+    }
+}
+
+/// Mounts the home page. It stays pending until the HTTP plugin provides `Pages`.
+struct Home;
+
+impl Plugin for Home {
+    fn name(&self) -> &str {
+        "home"
+    }
+
+    fn inject(&self) -> Inject {
+        Inject::new().required::<Pages>()
+    }
+
+    async fn apply(&self, ctx: Context) -> Result<()> {
+        let intro = el("header")
+            .child(el("h1").text("Served by a plugin"))
+            .child(el("p").text("This page is rendered on the server and streamed section by section."));
+        let live = component(|ctx: Context| async move {
+            let served = ctx.get::<HttpHandle>().map_or(0, |http| http.requests());
+            Ok(Markup::from(
+                el("section")
+                    .child(el("h2").text("Live state"))
+                    .child(el("p").text(format!("{served} requests served since start.")))
+                    .child(el("p").child(el("a").attr("href", "/healthz").text("Health report"))),
+            ))
+        });
+        let page = Page::new("cordis-rs").style(CSS).section(Markup::from(intro)).section(live);
+        ctx.require::<Pages>()?.mount(&ctx, "/", page)
+    }
+}
+
+#[ntex::main(signals = true)]
+async fn main() -> Result<()> {
+    let root = Context::root();
+    root.plugin(ConsoleLog).await?;
+
+    let mut loader = Loader::new();
+    loader.register::<HttpServer>("http");
+    let manifest = r#"[{"use": "http", "config": {"host": "127.0.0.1", "port": 8080}}]"#;
+    let mut fibers = loader.load_manifest(&root, manifest).await?;
+    fibers.push(root.plugin(Home).await?);
+
+    if let Some(path) = std::env::args().nth(1) {
+        let bytes = std::fs::read(&path).map_err(|e| Error::Config(format!("{path}: {e}")))?;
+        fibers.push(root.plugin(WasmPlugin::new("hello-wasm", &bytes)?).await?);
+        root.emit(Signal::new("greet", Value::from("world")));
+    }
+
+    // Fail fast: a plugin that did not come up is a startup error, not a log line.
+    if let Some(error) = fibers.iter().find_map(|fiber| fiber.error()) {
+        root.shutdown().await;
+        return Err(error);
+    }
+
+    // ntex stops the server on SIGINT or SIGTERM; then everything else unloads in reverse order.
+    root.require::<HttpHandle>()?.stopped().await;
+    root.shutdown().await;
+    Ok(())
+}
+</script>
+<script type="text/plain" data-file="crates/cordis/tests/runtime.rs">
+//! Integration tests. The WASM modules are assembled byte by byte here, so
+//! the suite needs no wasm toolchain.
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use cordis::ssr::{Markup, Page, component, el};
+use cordis::wasm::{Imports, Instance, Limits, Module, Trap, Val, ValType, WasmPlugin};
+use cordis::{Context, Error, Event, FiberState, Inject, Loader, Log, Plugin, Result, Service, Value, json, plugin_fn};
+use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
+
+struct Db;
+
+impl Service for Db {
+    const NAME: &'static str = "db";
+}
+
+fn provider() -> impl Plugin {
+    plugin_fn("provider", Inject::new(), |ctx: Context| async move { ctx.provide(Arc::new(Db)).await })
+}
+
+#[tokio::test]
+async fn consumer_waits_for_its_service_and_reloads_with_it() {
+    let root = Context::root();
+    let applied = Arc::new(AtomicUsize::new(0));
+    let counter = applied.clone();
+    let consumer = root
+        .plugin(plugin_fn("consumer", Inject::new().required::<Db>(), move |ctx: Context| {
+            let counter = counter.clone();
+            async move {
+                ctx.require::<Db>()?;
+                counter.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }))
+        .await
+        .unwrap();
+    assert_eq!(consumer.state(), FiberState::Pending);
+
+    let first = root.plugin(provider()).await.unwrap();
+    assert_eq!(consumer.state(), FiberState::Active);
+    assert_eq!(applied.load(Ordering::SeqCst), 1);
+
+    first.dispose().await;
+    assert_eq!(first.state(), FiberState::Disposed);
+    assert_eq!(consumer.state(), FiberState::Pending);
+    assert!(root.get::<Db>().is_none());
+
+    root.plugin(provider()).await.unwrap();
+    assert_eq!(consumer.state(), FiberState::Active);
+    assert_eq!(applied.load(Ordering::SeqCst), 2);
+
+    root.shutdown().await;
+    assert_eq!(consumer.state(), FiberState::Disposed);
+    assert!(matches!(root.plugin(provider()).await, Err(Error::Disposed)));
+}
+
+#[tokio::test]
+async fn failed_or_panicking_apply_is_rolled_back() {
+    let root = Context::root();
+    let broken = root
+        .plugin(plugin_fn("broken", Inject::new(), |ctx: Context| async move {
+            ctx.provide(Arc::new(Db)).await?;
+            Err(Error::Config("nope".into()))
+        }))
+        .await
+        .unwrap();
+    assert_eq!(broken.state(), FiberState::Failed);
+    assert_eq!(broken.error(), Some(Error::Config("nope".into())));
+    assert!(root.get::<Db>().is_none(), "the service of a failed plugin must be withdrawn");
+
+    let panics = root
+        .plugin(plugin_fn("panics", Inject::new(), |ctx: Context| async move {
+            assert!(ctx.get::<Db>().is_some(), "boom");
+            Ok(())
+        }))
+        .await
+        .unwrap();
+    assert_eq!(panics.state(), FiberState::Failed);
+
+    // A second provider of the same service type is refused.
+    root.plugin(provider()).await.unwrap();
+    let duplicate = root.plugin(provider()).await.unwrap();
+    assert_eq!(duplicate.error(), Some(Error::ServiceConflict("db")));
+}
+
+struct Ask(u32);
+
+impl Event for Ask {
+    type Output = u32;
+}
+
+#[tokio::test]
+async fn events_are_typed_and_end_with_their_fiber() {
+    let root = Context::root();
+    let fiber = root
+        .plugin(plugin_fn("answers", Inject::new(), |ctx: Context| async move {
+            ctx.on::<Ask, _, _>(|ask: Arc<Ask>| async move { Some(ask.0 * 2) });
+            ctx.on::<Ask, _, _>(|ask: Arc<Ask>| async move { Some(ask.0 + 1) });
+            Ok(())
+        }))
+        .await
+        .unwrap();
+    assert_eq!(root.serial(Ask(20)).await, Some(40));
+    assert_eq!(root.parallel(Ask(20)).await, vec![40, 21]);
+    fiber.dispose().await;
+    assert_eq!(root.serial(Ask(20)).await, None);
+}
+
+#[tokio::test]
+async fn effects_unwind_in_reverse_order_and_restart_reapplies() {
+    let root = Context::root();
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let sink = order.clone();
+    let fiber = root
+        .plugin(plugin_fn("ordered", Inject::new(), move |ctx: Context| {
+            let sink = sink.clone();
+            async move {
+                for step in ["first", "second"] {
+                    let sink = sink.clone();
+                    ctx.on_dispose(move || async move { sink.lock().unwrap().push(step) })?;
+                }
+                Ok(())
+            }
+        }))
+        .await
+        .unwrap();
+    fiber.restart().await;
+    assert_eq!(fiber.state(), FiberState::Active);
+    assert_eq!(*order.lock().unwrap(), ["second", "first"]);
+    fiber.dispose().await;
+    assert_eq!(*order.lock().unwrap(), ["second", "first", "second", "first"]);
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+enum Mode {
+    Quiet,
+    Loud { volume: u8 },
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Greeter {
+    name: String,
+    #[serde(default)]
+    times: u8,
+    mode: Mode,
+}
+
+struct Greeting(String);
+
+impl Service for Greeting {
+    const NAME: &'static str = "greeting";
+}
+
+impl Plugin for Greeter {
+    fn name(&self) -> &str {
+        "greeter"
+    }
+
+    async fn apply(&self, ctx: Context) -> Result<()> {
+        ctx.provide(Arc::new(Greeting(format!("hello, {}", self.name)))).await
+    }
+}
+
+#[test]
+fn json_round_trips_through_serde() {
+    let text = r#"{"name":"a\u00e9\n<b>","times":3,"mode":{"Loud":{"volume":11}}}"#;
+    let greeter: Greeter = json::from_str(text).unwrap();
+    assert_eq!(greeter, Greeter { name: "a\u{e9}\n<b>".into(), times: 3, mode: Mode::Loud { volume: 11 } });
+
+    let printed = json::to_string(&greeter).unwrap();
+    assert!(!printed.contains('<'), "`<` must be escaped for safe embedding in HTML");
+    assert_eq!(json::from_str::<Greeter>(&printed).unwrap(), greeter);
+
+    assert!(json::from_str::<Greeter>(r#"{"name":"x","mode":"Quiet","extra":1}"#).is_err());
+    assert!(json::from_str::<Greeter>(r#"{"name":"x","times":300,"mode":"Quiet"}"#).is_err());
+    assert!(Value::parse("[1,]").is_err());
+    assert_eq!(Value::parse(r#""\ud83d\ude00""#).unwrap(), Value::from("\u{1F600}"));
+}
+
+#[tokio::test]
+async fn loader_checks_config_before_anything_runs() {
+    let root = Context::root();
+    let mut loader = Loader::new();
+    loader.register::<Greeter>("greeter");
+
+    let bad = loader.load_manifest(&root, r#"[{"use":"greeter","config":{"name":1,"mode":"Quiet"}}]"#).await;
+    assert!(matches!(bad, Err(Error::Config(_))));
+    let unknown = loader.load_manifest(&root, r#"[{"use":"nope"}]"#).await;
+    assert!(matches!(unknown, Err(Error::Config(_))));
+
+    let fibers =
+        loader.load_manifest(&root, r#"[{"use":"greeter","config":{"name":"Ada","mode":"Quiet"}}]"#).await.unwrap();
+    assert_eq!(fibers[0].state(), FiberState::Active);
+    assert_eq!(root.require::<Greeting>().unwrap().0, "hello, Ada");
+}
+
+#[tokio::test]
+async fn ssr_escapes_text_and_streams_sections_in_order() {
+    let root = Context::root();
+    let page = Page::new("T & <t>")
+        .section(Markup::from(el("p").attr("title", "\"q\"").text("<img onerror=x>")))
+        .section(component(|_ctx: Context| async move {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            Ok(Markup::text("slow"))
+        }))
+        .section(component(|_ctx: Context| async move { Err(Error::Render("db down".into())) }));
+
+    let chunks: Vec<String> = page.stream(&root).collect().await;
+    assert_eq!(chunks.len(), 5);
+    assert!(chunks[0].contains("<title>T &amp; &lt;t&gt;</title>"));
+    assert_eq!(chunks[1], "<p title=\"&quot;q&quot;\">&lt;img onerror=x&gt;</p>");
+    assert_eq!(chunks[2], "slow");
+    assert!(chunks[3].contains("temporarily unavailable"));
+    assert!(!chunks[3].contains("db down"), "error details must not reach the client");
+    assert_eq!(page.render(&root).await, Err(Error::Render("db down".into())));
+}
+
+// ---- a tiny WebAssembly assembler -------------------------------------------
+
+const I32: u8 = 0x7F;
+
+fn leb(mut v: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    loop {
+        let byte = (v & 0x7f) as u8;
+        v >>= 7;
+        if v == 0 {
+            out.push(byte);
+            return out;
+        }
+        out.push(byte | 0x80);
+    }
+}
+
+fn section(id: u8, body: Vec<u8>) -> Vec<u8> {
+    let mut out = vec![id];
+    out.extend(leb(body.len() as u32));
+    out.extend(body);
+    out
+}
+
+fn list(items: Vec<Vec<u8>>) -> Vec<u8> {
+    let mut out = leb(items.len() as u32);
+    out.extend(items.into_iter().flatten());
+    out
+}
+
+fn name(text: &str) -> Vec<u8> {
+    let mut out = leb(text.len() as u32);
+    out.extend(text.as_bytes());
+    out
+}
+
+fn func_type(params: &[u8], results: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x60];
+    out.extend(leb(params.len() as u32));
+    out.extend(params);
+    out.extend(leb(results.len() as u32));
+    out.extend(results);
+    out
+}
+
+fn import(module: &str, field: &str, ty: u32) -> Vec<u8> {
+    let mut out = name(module);
+    out.extend(name(field));
+    out.push(0x00);
+    out.extend(leb(ty));
+    out
+}
+
+fn export(field: &str, index: u32) -> Vec<u8> {
+    let mut out = name(field);
+    out.push(0x00);
+    out.extend(leb(index));
+    out
+}
+
+/// A function body with `locals` extra i32 locals.
+fn body(locals: u8, code: &[u8]) -> Vec<u8> {
+    let mut inner = if locals == 0 { vec![0x00] } else { vec![0x01, locals, I32] };
+    inner.extend(code);
+    let mut out = leb(inner.len() as u32);
+    out.extend(inner);
+    out
+}
+
+/// An active data segment for memory 0 at a small constant offset.
+fn data(offset: u8, bytes: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x00, 0x41, offset, 0x0B];
+    out.extend(leb(bytes.len() as u32));
+    out.extend(bytes);
+    out
+}
+
+fn assemble(sections: Vec<Vec<u8>>) -> Vec<u8> {
+    let mut out = b"\0asm\x01\0\0\0".to_vec();
+    out.extend(sections.into_iter().flatten());
+    out
+}
+
+/// Exports `sum(n)` (n + n-1 + ... + 1, with a loop) and `div(a, b)`.
+fn math_module() -> Vec<u8> {
+    let sum = [
+        0x02, 0x40, // block
+        0x03, 0x40, //   loop
+        0x20, 0x00, 0x45, 0x0D, 0x01, //     br_if 1 (local.get 0, i32.eqz)
+        0x20, 0x01, 0x20, 0x00, 0x6A, 0x21, 0x01, //     acc += n
+        0x20, 0x00, 0x41, 0x01, 0x6B, 0x21, 0x00, //     n -= 1
+        0x0C, 0x00, //     br 0
+        0x0B, 0x0B, //   end, end
+        0x20, 0x01, 0x0B, // local.get 1, end
+    ];
+    let div = [0x20, 0x00, 0x20, 0x01, 0x6D, 0x0B];
+    assemble(vec![
+        section(1, list(vec![func_type(&[I32], &[I32]), func_type(&[I32, I32], &[I32])])),
+        section(3, list(vec![leb(0), leb(1)])),
+        section(7, list(vec![export("sum", 0), export("div", 1)])),
+        section(10, list(vec![body(1, &sum), body(0, &div)])),
+    ])
+}
+
+#[test]
+fn interpreter_runs_loops_and_traps_cleanly() {
+    let module = Arc::new(Module::decode(&math_module()).unwrap());
+    let mut instance = Instance::new(module.clone(), &Imports::new(), Limits::default()).unwrap();
+    assert_eq!(instance.invoke("sum", &[Val::I32(10)]).unwrap(), vec![Val::I32(55)]);
+    assert_eq!(instance.invoke("div", &[Val::I32(7), Val::I32(2)]).unwrap(), vec![Val::I32(3)]);
+    assert_eq!(instance.invoke("div", &[Val::I32(7), Val::I32(0)]), Err(Trap::DivideByZero));
+    assert_eq!(instance.invoke("div", &[Val::I32(i32::MIN), Val::I32(-1)]), Err(Trap::IntegerOverflow));
+    assert!(matches!(instance.invoke("sum", &[Val::I64(1)]), Err(Trap::Link(_))));
+    assert!(matches!(instance.invoke("missing", &[]), Err(Trap::Link(_))));
+
+    let tight = Limits { fuel: 100, ..Limits::default() };
+    let mut metered = Instance::new(module, &Imports::new(), tight).unwrap();
+    assert_eq!(metered.invoke("sum", &[Val::I32(1_000_000)]), Err(Trap::OutOfFuel));
+    assert!(Module::decode(b"not wasm").is_err());
+}
+
+#[test]
+fn host_imports_are_linked_by_signature() {
+    // run(): load the byte at address 8 and pass it to env.double.
+    let run = [0x41, 0x08, 0x2D, 0x00, 0x00, 0x10, 0x00, 0x0B];
+    let bytes = assemble(vec![
+        section(1, list(vec![func_type(&[I32], &[I32]), func_type(&[], &[I32])])),
+        section(2, list(vec![import("env", "double", 0)])),
+        section(3, list(vec![leb(1)])),
+        section(5, list(vec![vec![0x00, 0x01]])),
+        section(7, list(vec![export("run", 1)])),
+        section(10, list(vec![body(0, &run)])),
+        section(11, list(vec![data(8, b"hi")])),
+    ]);
+    let module = Arc::new(Module::decode(&bytes).unwrap());
+
+    let imports = Imports::new().func("env", "double", &[ValType::I32], &[ValType::I32], |_memory, args| match args {
+        [Val::I32(v)] => Ok(Some(Val::I32(v * 2))),
+        _ => Err(Trap::Host("bad arguments".into())),
+    });
+    let mut instance = Instance::new(module.clone(), &imports, Limits::default()).unwrap();
+    assert_eq!(instance.invoke("run", &[]).unwrap(), vec![Val::I32(i32::from(b'h') * 2)]);
+
+    assert!(matches!(Instance::new(module.clone(), &Imports::new(), Limits::default()), Err(Trap::Link(_))));
+    let mistyped = Imports::new().func("env", "double", &[ValType::I64], &[ValType::I32], |_memory, _args| Ok(None));
+    assert!(matches!(Instance::new(module, &mistyped, Limits::default()), Err(Trap::Link(_))));
+}
+
+/// A guest that logs "hello" from `cordis_apply` and returns 0.
+fn guest_module() -> Vec<u8> {
+    let alloc = [0x41, 0x80, 0x08, 0x0B]; // i32.const 1024
+    let apply = [0x41, 0x01, 0x41, 0x10, 0x41, 0x05, 0x10, 0x00, 0x41, 0x00, 0x0B]; // log(1, 16, 5); 0
+    assemble(vec![
+        section(1, list(vec![func_type(&[I32, I32, I32], &[]), func_type(&[I32], &[I32]), func_type(&[I32, I32], &[I32])])),
+        section(2, list(vec![import("cordis", "log", 0)])),
+        section(3, list(vec![leb(1), leb(2)])),
+        section(5, list(vec![vec![0x00, 0x01]])),
+        section(7, list(vec![export("cordis_alloc", 1), export("cordis_apply", 2)])),
+        section(10, list(vec![body(0, &alloc), body(0, &apply)])),
+        section(11, list(vec![data(16, b"hello")])),
+    ])
+}
+
+#[tokio::test]
+async fn wasm_guest_runs_as_a_plugin() {
+    let root = Context::root();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    root.on::<Log, _, _>(move |log: Arc<Log>| {
+        let tx = tx.clone();
+        async move {
+            let _ = tx.send(format!("{}: {}", log.source, log.message));
+            None
+        }
+    });
+
+    let plugin = WasmPlugin::new("guest", &guest_module()).unwrap().config(Value::object());
+    let fiber = root.plugin(plugin).await.unwrap();
+    assert_eq!(fiber.state(), FiberState::Active, "{:?}", fiber.error());
+
+    let line = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap();
+    assert_eq!(line.as_deref(), Some("guest: hello"));
+
+    assert!(WasmPlugin::new("empty", &math_module()).is_err(), "a module without the ABI exports is refused");
+}
+</script>
+<script type="text/plain" data-file="README.md">
+# cordis-rs
+
+Cordis rebuilt in Rust: a plugin runtime where every side effect belongs to a
+fiber and is undone when that fiber unloads.
+
+    crates/cordis        core runtime (tokio, serde, futures-util)
+    crates/cordis-http   HTTP server plugin on ntex, plus an example binary
+    plugins/hello-wasm   guest plugin, built for wasm32-unknown-unknown
+
+## Verify
+
+    cargo test --workspace
+
+## Run
+
+    (cd plugins/hello-wasm && cargo build --release --target wasm32-unknown-unknown)
+    cargo run -p cordis-http --release -- \
+      plugins/hello-wasm/target/wasm32-unknown-unknown/release/hello_wasm.wasm
+    curl -i http://127.0.0.1:8080/
+
+## Writing a plugin
+
+    struct Home;
+
+    impl Plugin for Home {
+        fn name(&self) -> &str { "home" }
+        fn inject(&self) -> Inject { Inject::new().required::<Pages>() }
+        async fn apply(&self, ctx: Context) -> Result<()> {
+            ctx.require::<Pages>()?.mount(&ctx, "/", Page::new("Home"))
+        }
+    }
+
+`Home` stays `Pending` until some plugin provides `Pages`, becomes `Active`
+when it does, and drops back to `Pending` if that plugin is disposed.
+
+## Limits of the WASM engine
+
+The interpreter covers the WebAssembly 1.0 instruction set plus sign
+extension, saturating truncation and `memory.copy` / `memory.fill`. It has no
+SIMD, threads, reference-typed values, multiple memories or passive segments.
+Modules are not type-validated ahead of time; every access is bounds-checked
+at run time, and each call is bounded by fuel, call depth, stack and memory.
+</script>
+<script type="text/plain" id="more-files"></script>
+
+<script>
+(function(){
+  var files = Array.prototype.map.call(document.querySelectorAll('script[data-file]'), function(s){
+    return { path: s.getAttribute('data-file'), text: s.textContent.replace(/^\r?\n/, '').replace(/\s+$/, '') + '\n' };
+  });
+  function dirOf(p){ var cut = p.lastIndexOf('/'); return cut < 0 ? '' : p.slice(0, cut); }
+  files.sort(function(a, b){
+    var da = dirOf(a.path), db = dirOf(b.path);
+    if (da !== db) return da < db ? -1 : 1;
+    return a.path < b.path ? -1 : a.path > b.path ? 1 : 0;
+  });
+  var $ = function(id){ return document.getElementById(id); };
+  var current = null;
+
+  function esc(s){ return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+  var RUST = /(\/\/[^\n]*|\/\*[\s\S]*?\*\/)|(b?'(?:\\(?:u\{[0-9a-fA-F]+\}|.)|[^'\\\n])'|b?"(?:\\[\s\S]|[^"\\])*")|\b(as|async|await|break|const|continue|crate|dyn|else|enum|extern|false|fn|for|if|impl|in|let|loop|match|mod|move|mut|pub|ref|return|self|Self|static|struct|super|trait|true|type|unsafe|use|where|while)\b|\b([A-Z][A-Za-z0-9_]*)\b|\b(0x[0-9a-fA-F_]+|\d[\d_]*(?:\.\d+)?(?:[iuf](?:8|16|32|64|128|size))?)\b|(#!?\[[^\]\n]*\])|\b([a-z_][a-z0-9_]*!)/g;
+  var TOML = /(#[^\n]*)|("(?:\\.|[^"\\\n])*")|(^\[[^\]\n]*\])/gm;
+  function highlight(text, path){
+    var isRust = /\.rs$/.test(path), re = isRust ? RUST : TOML, cls = isRust ? ['c','s','k','t','n','a','m'] : ['c','s','k'];
+    if (!isRust && !/\.toml$/.test(path)) return esc(text);
+    var out = '', last = 0, m; re.lastIndex = 0;
+    while ((m = re.exec(text))) {
+      out += esc(text.slice(last, m.index));
+      for (var i = 1; i < m.length; i++) if (m[i] !== undefined) { out += '<span class="' + cls[i-1] + '">' + esc(m[0]) + '</span>'; break; }
+      last = m.index + m[0].length;
+      if (m[0].length === 0) re.lastIndex++;
+    }
+    return out + esc(text.slice(last));
+  }
+
+  function show(path){
+    var f = null;
+    for (var i = 0; i < files.length; i++) if (files[i].path === path) f = files[i];
+    if (!f) return false;
+    current = f;
+    var lines = f.text.split('\n').length - 1, nums = '';
+    for (var n = 1; n <= lines; n++) nums += n + '\n';
+    $('gutter').textContent = nums;
+    $('src').innerHTML = highlight(f.text, f.path);
+    $('curPath').textContent = f.path;
+    $('curMeta').textContent = lines + ' lines';
+    $('code').scrollTop = 0; $('code').scrollLeft = 0;
+    $('fileSelect').value = f.path;
+    Array.prototype.forEach.call($('tree').querySelectorAll('button'), function(b){
+      b.setAttribute('aria-current', b.getAttribute('data-path') === f.path ? 'true' : 'false');
+    });
+    return true;
+  }
+
+  function buildTree(){
+    var tree = $('tree'), sel = $('fileSelect'), lastDir = null;
+    files.forEach(function(f){
+      var cut = f.path.lastIndexOf('/'), dir = cut < 0 ? 'workspace root' : f.path.slice(0, cut), name = f.path.slice(cut + 1);
+      if (dir !== lastDir) { var d = document.createElement('div'); d.className = 'dir'; d.textContent = dir; tree.appendChild(d); lastDir = dir; }
+      var b = document.createElement('button'); b.type = 'button'; b.textContent = name; b.setAttribute('data-path', f.path);
+      b.addEventListener('click', function(){ show(f.path); });
+      tree.appendChild(b);
+      var o = document.createElement('option'); o.value = f.path; o.textContent = f.path; sel.appendChild(o);
+    });
+    sel.addEventListener('change', function(){ show(sel.value); });
+  }
+
+  function flash(btn, label){ var old = btn.textContent; btn.textContent = label; setTimeout(function(){ btn.textContent = old; }, 1400); }
+  function copyText(text, btn){
+    function fallback(){
+      var ta = document.createElement('textarea'); ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
+      document.body.appendChild(ta); ta.select();
+      var ok = false; try { ok = document.execCommand('copy'); } catch (e) {}
+      document.body.removeChild(ta); flash(btn, ok ? 'Copied' : 'Copy failed');
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(function(){ flash(btn, 'Copied'); }, fallback);
+    else fallback();
+  }
+  function download(name, blob){
+    var a = document.createElement('a'), url = URL.createObjectURL(blob);
+    a.href = url; a.download = name; document.body.appendChild(a); a.click(); document.body.removeChild(a);
+    setTimeout(function(){ URL.revokeObjectURL(url); }, 2000);
+  }
+
+  var crcTable = (function(){ var t = new Uint32Array(256); for (var n = 0; n < 256; n++) { var c = n; for (var k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1); t[n] = c >>> 0; } return t; })();
+  function crc32(b){ var c = 0xFFFFFFFF; for (var i = 0; i < b.length; i++) c = crcTable[(c ^ b[i]) & 0xFF] ^ (c >>> 8); return (c ^ 0xFFFFFFFF) >>> 0; }
+  function makeZip(root){
+    var enc = new TextEncoder(), parts = [], central = [], offset = 0;
+    function head(sig, extra){ var a = new Uint8Array(extra), v = new DataView(a.buffer); v.setUint32(0, sig, true); return [a, v]; }
+    files.forEach(function(f){
+      var name = enc.encode(root + '/' + f.path), data = enc.encode(f.text), crc = crc32(data);
+      var l = head(0x04034b50, 30), lv = l[1];
+      lv.setUint16(4, 20, true); lv.setUint16(6, 0x0800, true); lv.setUint16(8, 0, true); lv.setUint16(10, 0, true); lv.setUint16(12, 0x21, true);
+      lv.setUint32(14, crc, true); lv.setUint32(18, data.length, true); lv.setUint32(22, data.length, true); lv.setUint16(26, name.length, true); lv.setUint16(28, 0, true);
+      parts.push(l[0], name, data);
+      var c = head(0x02014b50, 46), cv = c[1];
+      cv.setUint16(4, 20, true); cv.setUint16(6, 20, true); cv.setUint16(8, 0x0800, true); cv.setUint16(10, 0, true); cv.setUint16(12, 0, true); cv.setUint16(14, 0x21, true);
+      cv.setUint32(16, crc, true); cv.setUint32(20, data.length, true); cv.setUint32(24, data.length, true); cv.setUint16(28, name.length, true);
+      cv.setUint32(42, offset, true);
+      central.push(c[0], name);
+      offset += 30 + name.length + data.length;
+    });
+    var size = 0; central.forEach(function(p){ size += p.length; });
+    var e = head(0x06054b50, 22), ev = e[1];
+    ev.setUint16(8, files.length, true); ev.setUint16(10, files.length, true); ev.setUint32(12, size, true); ev.setUint32(16, offset, true);
+    return new Blob(parts.concat(central, [e[0]]), { type: 'application/zip' });
+  }
+
+  var steps = [
+    ['1 · Type-check everything', 'cargo check --workspace --all-targets'],
+    ['2 · Run the test suite', 'cargo test --workspace'],
+    ['3 · Build the WASM guest plugin', 'cd plugins/hello-wasm\ncargo build --release --target wasm32-unknown-unknown'],
+    ['4 · Start the server with the guest loaded', 'cargo run -p cordis-http --release -- \\\n  plugins/hello-wasm/target/wasm32-unknown-unknown/release/hello_wasm.wasm'],
+    ['5 · Try it', 'curl -i http://127.0.0.1:8080/\ncurl -s http://127.0.0.1:8080/healthz']
+  ];
+  steps.forEach(function(s){
+    var d = document.createElement('div'); d.className = 'cmd';
+    var left = document.createElement('div'), sm = document.createElement('small'), pre = document.createElement('pre'), b = document.createElement('button');
+    sm.textContent = s[0]; pre.textContent = s[1]; b.type = 'button'; b.textContent = 'Copy';
+    b.addEventListener('click', function(){ copyText(s[1].replace(/\\\n\s*/g, ''), b); });
+    left.appendChild(sm); left.appendChild(pre); d.appendChild(left); d.appendChild(b); $('steps').appendChild(d);
+  });
+
+  buildTree();
+  var total = 0; files.forEach(function(f){ total += f.text.split('\n').length - 1; });
+  $('statFiles').textContent = files.length; $('statLines').textContent = total.toLocaleString('en-US');
+  show('crates/cordis/src/lib.rs') || (files[0] && show(files[0].path));
+
+  $('copyFile').addEventListener('click', function(){ if (current) copyText(current.text, $('copyFile')); });
+  $('saveFile').addEventListener('click', function(){ if (current) download(current.path.split('/').pop(), new Blob([current.text], { type: 'text/plain' })); });
+  $('zipTop').addEventListener('click', function(){ download('cordis-rs.zip', makeZip('cordis-rs')); });
+  Array.prototype.forEach.call(document.querySelectorAll('[data-open]'), function(b){
+    b.addEventListener('click', function(){
+      if (show(b.getAttribute('data-open'))) $('source').scrollIntoView();
+      else flash(b, 'File not found');
+    });
+  });
+})();
+</script>
+</body>
+</html>
