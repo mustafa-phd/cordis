@@ -241,8 +241,35 @@ pub enum RedirectMode {
     Error,
 }
 
+/// Cached precompiled `no_proxy` matcher paired with the rule snapshot it was compiled from.
+#[doc(hidden)]
+#[derive(Debug, Clone)]
+pub struct CachedNoProxy {
+    source: Vec<String>,
+    compiled: Arc<CompiledNoProxy>,
+}
+
+impl CachedNoProxy {
+    fn compile(entries: &[String]) -> Self {
+        Self {
+            source: entries.to_vec(),
+            compiled: Arc::new(compile_no_proxy(entries)),
+        }
+    }
+
+    #[inline]
+    fn matches_source(&self, entries: &[String]) -> bool {
+        self.source.as_slice() == entries
+    }
+
+    #[inline]
+    fn compiled(&self) -> &Arc<CompiledNoProxy> {
+        &self.compiled
+    }
+}
+
 /// Shared HTTP client configuration and `std:http` intercept metadata.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HttpConfig {
     /// Base URL against which relative request URLs are resolved.
     pub base_url: Option<String>,
@@ -258,18 +285,85 @@ pub struct HttpConfig {
     pub no_proxy: Option<Vec<String>>,
     /// Opt-in retry policy for transient HTTP failures.
     pub retry: Option<RetryConfig>,
+    /// Optional precompiled `no_proxy` matcher cache (excluded from `serde`/`postcard`).
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub compiled_no_proxy: Option<Arc<CachedNoProxy>>,
+}
+
+impl PartialEq for HttpConfig {
+    fn eq(&self, other: &Self) -> bool {
+        self.base_url == other.base_url
+            && self.headers == other.headers
+            && self.timeout == other.timeout
+            && self.keep_alive == other.keep_alive
+            && self.proxy_agent == other.proxy_agent
+            && self.no_proxy == other.no_proxy
+            && self.retry == other.retry
+    }
 }
 
 /// Alias for `std:http` intercept metadata.
 pub type HttpIntercept = HttpConfig;
 
 impl HttpConfig {
+    /// Precompiles and caches `self.no_proxy` if present and not already up to date.
+    pub fn precompile_no_proxy(&mut self) {
+        match self.no_proxy.as_deref() {
+            Some(entries) => {
+                let is_fresh = self
+                    .compiled_no_proxy
+                    .as_ref()
+                    .is_some_and(|cached| cached.matches_source(entries));
+                if !is_fresh {
+                    self.compiled_no_proxy = Some(Arc::new(CachedNoProxy::compile(entries)));
+                }
+            }
+            None => {
+                self.compiled_no_proxy = None;
+            }
+        }
+    }
+
+    /// Returns the precompiled [`CompiledNoProxy`] matcher if present and matching `self.no_proxy`.
+    pub fn compiled_no_proxy(&self) -> Option<Arc<CompiledNoProxy>> {
+        let entries = self.no_proxy.as_deref()?;
+        let cached = self.compiled_no_proxy.as_ref()?;
+        if cached.matches_source(entries) {
+            Some(Arc::clone(cached.compiled()))
+        } else {
+            None
+        }
+    }
+
+    /// Returns `true` if `url` matches `self.no_proxy` and should bypass `proxy_agent`.
+    ///
+    /// Uses the precompiled matcher with zero heap allocations when `compiled_no_proxy` is
+    /// populated and matches `self.no_proxy`, falling back to lazy compilation if `no_proxy`
+    /// was populated or mutated directly.
+    #[inline]
+    pub fn bypass_proxy(&self, url: &Url) -> bool {
+        let Some(entries) = self.no_proxy.as_deref() else {
+            return false;
+        };
+        if entries.is_empty() {
+            return false;
+        }
+        if let Some(ref cached) = self.compiled_no_proxy {
+            if cached.matches_source(entries) {
+                return cached.compiled().matches(url);
+            }
+        }
+        compile_no_proxy(entries).matches(url)
+    }
+
     /// Merges `configs` from lowest to highest precedence.
     pub fn merge_all<'a>(configs: impl IntoIterator<Item = &'a HttpConfig>) -> HttpConfig {
         let list: Vec<&'a HttpConfig> = configs.into_iter().collect();
         let mut merged = HttpConfig::default();
         let mut header_sources: Vec<&'a HeaderPatch> = Vec::new();
         let mut retry: Option<RetryConfig> = None;
+        let mut winning_no_proxy: Option<(&'a [String], Option<&'a Arc<CachedNoProxy>>)> = None;
 
         for cfg in &list {
             if cfg.base_url.is_some() {
@@ -284,8 +378,8 @@ impl HttpConfig {
             if cfg.proxy_agent.is_some() {
                 merged.proxy_agent = cfg.proxy_agent.clone();
             }
-            if cfg.no_proxy.is_some() {
-                merged.no_proxy = cfg.no_proxy.clone();
+            if let Some(ref entries) = cfg.no_proxy {
+                winning_no_proxy = Some((entries.as_slice(), cfg.compiled_no_proxy.as_ref()));
             }
             if !cfg.headers.is_empty() {
                 header_sources.push(&cfg.headers);
@@ -296,6 +390,14 @@ impl HttpConfig {
                     Some(prev) => prev.merge(r),
                 });
             }
+        }
+
+        if let Some((entries, cached)) = winning_no_proxy {
+            merged.no_proxy = Some(entries.to_vec());
+            merged.compiled_no_proxy = Some(match cached {
+                Some(c) if c.matches_source(entries) => Arc::clone(c),
+                _ => Arc::new(CachedNoProxy::compile(entries)),
+            });
         }
 
         merged.headers = merge_headers(header_sources).to_patch();
@@ -420,6 +522,7 @@ pub fn validate_raw_config_json(
             out.push(s.to_owned());
         }
         cfg.no_proxy = Some(out);
+        cfg.precompile_no_proxy();
     }
 
     if let Some(v) = obj.get("retry") {
@@ -590,6 +693,7 @@ impl RequestConfig {
 
     pub fn no_proxy(mut self, entries: Vec<String>) -> Self {
         self.config.no_proxy = Some(entries);
+        self.config.precompile_no_proxy();
         self
     }
 
@@ -771,6 +875,57 @@ pub struct CompiledNoProxy {
     pub rules: Vec<CompiledNoProxyRule>,
 }
 
+impl CompiledNoProxy {
+    /// Returns `true` if `url` matches this compiled `noProxy` rule set and should bypass
+    /// `proxy_agent`. Performs zero heap allocations on the hot path.
+    #[inline]
+    pub fn matches(&self, url: &Url) -> bool {
+        if self.has_wildcard {
+            return true;
+        }
+        if self.rules.is_empty() {
+            return false;
+        }
+        let Some(raw_host) = url.host_str() else {
+            return false;
+        };
+        let hostname = raw_host.strip_suffix('.').unwrap_or(raw_host).as_bytes();
+        let host_len = hostname.len();
+        if host_len == 0 {
+            return false;
+        }
+        let host_last = hostname[host_len - 1];
+        let mut port: Option<Option<u16>> = None;
+
+        for rule in &self.rules {
+            let domain = rule.domain.as_bytes();
+            let Some(&domain_last) = domain.last() else {
+                continue;
+            };
+            let domain_len = domain.len();
+            if host_len < domain_len || host_last != domain_last {
+                continue;
+            }
+            let prefix_len = host_len - domain_len;
+            if prefix_len > 0 && hostname[prefix_len - 1] != b'.' {
+                continue;
+            }
+            if &hostname[prefix_len..] != domain {
+                continue;
+            }
+            if let Some(rule_port) = rule.port {
+                let resolved_port =
+                    *port.get_or_insert_with(|| url.port().or_else(|| default_port(url.scheme())));
+                if resolved_port != Some(rule_port) {
+                    continue;
+                }
+            }
+            return true;
+        }
+        false
+    }
+}
+
 /// Compiles `noProxy` host/port patterns into a [`CompiledNoProxy`] matcher.
 pub fn compile_no_proxy(entries: &[String]) -> CompiledNoProxy {
     let mut rules = Vec::new();
@@ -884,25 +1039,155 @@ pub fn bypass_proxy(url: &Url, no_proxy: Option<&[String]>) -> bool {
     if entries.is_empty() {
         return false;
     }
-    let compiled = compile_no_proxy(entries);
-    if compiled.has_wildcard {
-        return true;
-    }
-    let Some(raw_host) = url.host_str() else {
-        return false;
-    };
-    let hostname = raw_host.strip_suffix('.').unwrap_or(raw_host);
-    let port = url.port().or_else(|| default_port(url.scheme()));
+    compile_no_proxy(entries).matches(url)
+}
 
-    for rule in &compiled.rules {
-        if let Some(rule_port) = rule.port {
-            if port != Some(rule_port) {
-                continue;
-            }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compiled_no_proxy_matches_all_rules() {
+        let rules = vec![
+            "example.com".to_owned(),
+            ".corp.local".to_owned(),
+            "*.wild.internal".to_owned(),
+            "port-only.test:8080".to_owned(),
+            "default-http.test:80".to_owned(),
+            "default-https.test:443".to_owned(),
+            "[::1]".to_owned(),
+            "[2001:db8::1]:9443".to_owned(),
+        ];
+        let compiled = compile_no_proxy(&rules);
+
+        let cases = [
+            ("http://example.com/a", true),
+            ("https://sub.example.com./a", true),
+            ("https://notexample.com/a", false),
+            ("http://corp.local/", true),
+            ("http://a.b.corp.local/", true),
+            ("https://svc.wild.internal/", true),
+            ("http://port-only.test:8080/", true),
+            ("http://port-only.test:9090/", false),
+            ("http://default-http.test/", true),
+            ("ws://default-http.test/ws", true),
+            ("https://default-http.test/", false),
+            ("https://default-https.test/", true),
+            ("wss://default-https.test/ws", true),
+            ("http://[::1]:3000/", true),
+            ("https://[2001:db8::1]:9443/", true),
+            ("https://[2001:db8::1]:443/", false),
+        ];
+
+        for (raw, expected) in cases {
+            let url = Url::parse(raw).unwrap();
+            assert_eq!(
+                compiled.matches(&url),
+                expected,
+                "compiled mismatch for {raw}"
+            );
+            assert_eq!(
+                bypass_proxy(&url, Some(&rules)),
+                expected,
+                "bypass_proxy mismatch for {raw}"
+            );
         }
-        if hostname == rule.domain || hostname.ends_with(&rule.dot_domain) {
-            return true;
-        }
+
+        let wild = compile_no_proxy(&["*".to_owned()]);
+        assert!(wild.matches(&Url::parse("https://anything.invalid/").unwrap()));
     }
-    false
+
+    #[test]
+    fn http_config_direct_no_proxy_mutation_invalidates_cache() {
+        let mut cfg = RequestConfig::new()
+            .no_proxy(vec!["internal.local".to_owned()])
+            .config;
+        assert!(cfg.compiled_no_proxy().is_some());
+
+        let internal = Url::parse("https://api.internal.local/v1").unwrap();
+        let added = Url::parse("https://added.local/v1").unwrap();
+        assert!(cfg.bypass_proxy(&internal));
+        assert!(!cfg.bypass_proxy(&added));
+
+        // Direct in-place push invalidates the precompiled snapshot.
+        cfg.no_proxy
+            .as_mut()
+            .unwrap()
+            .push("added.local".to_owned());
+        assert!(cfg.compiled_no_proxy().is_none());
+        assert!(cfg.bypass_proxy(&internal));
+        assert!(cfg.bypass_proxy(&added));
+
+        // Direct in-place replacement invalidates the precompiled snapshot.
+        cfg.no_proxy.as_mut().unwrap()[0] = "other.local".to_owned();
+        assert!(!cfg.bypass_proxy(&internal));
+        assert!(cfg.bypass_proxy(&Url::parse("https://other.local/").unwrap()));
+
+        // Direct mutation to empty or None disables bypass.
+        cfg.no_proxy.as_mut().unwrap().clear();
+        assert!(!cfg.bypass_proxy(&added));
+        cfg.no_proxy = None;
+        assert!(!cfg.bypass_proxy(&added));
+    }
+
+    #[test]
+    fn http_config_merge_all_reuses_fresh_cache_and_recompiles_stale() {
+        let base = RequestConfig::new()
+            .no_proxy(vec!["internal.local".to_owned()])
+            .config;
+        let base_arc = base
+            .compiled_no_proxy()
+            .expect("base should be precompiled");
+
+        let merged = HttpConfig::merge_all([&base, &HttpConfig::default()]);
+        let merged_arc = merged
+            .compiled_no_proxy()
+            .expect("merged should reuse precompiled cache");
+        assert!(Arc::ptr_eq(&base_arc, &merged_arc));
+
+        // Mutating `base.no_proxy` directly causes `merge_all` to recompile cleanly.
+        let mut mutated = base.clone();
+        mutated
+            .no_proxy
+            .as_mut()
+            .unwrap()
+            .push("extra.local".to_owned());
+        let remerged = HttpConfig::merge_all([&mutated]);
+        let remerged_arc = remerged
+            .compiled_no_proxy()
+            .expect("remerged should compile mutated rules");
+        assert!(!Arc::ptr_eq(&base_arc, &remerged_arc));
+        assert!(remerged.bypass_proxy(&Url::parse("https://extra.local/").unwrap()));
+    }
+
+    #[test]
+    fn http_config_postcard_round_trip_identical_with_precompiled_cache() {
+        let raw = HttpConfig {
+            base_url: Some("https://api.example.com".to_owned()),
+            timeout: Some(1500),
+            keep_alive: Some(true),
+            proxy_agent: Some("http://127.0.0.1:8080".to_owned()),
+            no_proxy: Some(vec!["localhost".to_owned(), ".corp.local".to_owned()]),
+            headers: HeaderPatch::new().set("x-a", "1"),
+            retry: Some(RetryConfig {
+                max_retries: Some(3),
+                ..RetryConfig::default()
+            }),
+            ..HttpConfig::default()
+        };
+        let mut precompiled = raw.clone();
+        precompiled.precompile_no_proxy();
+        assert!(raw.compiled_no_proxy().is_none());
+        assert!(precompiled.compiled_no_proxy().is_some());
+        assert_eq!(raw, precompiled);
+
+        let raw_bytes = to_postcard_bytes(&raw).unwrap();
+        let precompiled_bytes = to_postcard_bytes(&precompiled).unwrap();
+        assert_eq!(raw_bytes, precompiled_bytes);
+
+        let decoded: HttpConfig = from_postcard_bytes(&precompiled_bytes).unwrap();
+        assert_eq!(decoded, precompiled);
+        assert!(decoded.compiled_no_proxy().is_none());
+        assert!(decoded.bypass_proxy(&Url::parse("http://svc.corp.local/").unwrap()));
+    }
 }
