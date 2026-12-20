@@ -8,6 +8,73 @@ const escapeFormData = (value: string) =>
   value.replace(/\n/g, '%0A').replace(/\r/g, '%0D').replace(/"/g, '%22')
 const normalizeLinefeeds = (value: string) => value.replace(/\r?\n|\r/g, '\r\n')
 
+function isBodyLimitEnabled(limit: number | undefined): limit is number {
+  return typeof limit === 'number' && limit > 0 && Number.isFinite(limit)
+}
+
+function createPayloadTooLargeError() {
+  return new HttpError(413, 'Payload Too Large', { code: 'PAYLOAD_TOO_LARGE' })
+}
+
+function exceedsContentLength(headers: Headers, limit: number): boolean {
+  const contentLengthHeader = headers.get('content-length')
+  if (contentLengthHeader === null) return false
+  const contentLength = Number(contentLengthHeader)
+  return Number.isFinite(contentLength) && contentLength > limit
+}
+
+function createLimitedBodyStream(
+  stream: ReadableStream<Uint8Array>,
+  headers: Headers,
+  limit: number,
+): ReadableStream<Uint8Array> {
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined
+  let checkedContentLength = false
+  let total = 0
+
+  const getReader = () => (reader ??= stream.getReader())
+
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        if (!checkedContentLength) {
+          checkedContentLength = true
+          if (exceedsContentLength(headers, limit)) {
+            const err = createPayloadTooLargeError()
+            await getReader()
+              .cancel(err)
+              .catch(() => {})
+            controller.error(err)
+            return
+          }
+        }
+        const { done, value } = await getReader().read()
+        if (done) {
+          controller.close()
+          return
+        }
+        total += value.byteLength
+        if (total > limit) {
+          const err = createPayloadTooLargeError()
+          await reader!.cancel(err).catch(() => {})
+          controller.error(err)
+          return
+        }
+        controller.enqueue(value)
+      } catch (err) {
+        controller.error(err)
+      }
+    },
+    async cancel(reason) {
+      if (reader) {
+        await reader.cancel(reason).catch(() => {})
+      } else {
+        await stream.cancel(reason).catch(() => {})
+      }
+    },
+  })
+}
+
 /**
  * Encodes form data with the multipart/form-data encoding algorithm. The native encoder
  * generates a boundary for every serialization, and its result can only be read asynchronously,
@@ -74,6 +141,8 @@ export class Request {
 
   private _bodyImpl: globalThis.Response
   private _bodyLimit?: number
+  private _limitedBody?: ReadableStream<Uint8Array>
+  private _limitedBodyLimit?: number
 
   constructor(init: ServerRequestInit) {
     defineProperty(this, Service.tracker, { associate: 'std:server:request' })
@@ -91,6 +160,21 @@ export class Request {
   /** @internal */
   _setBodyLimit(limit: number | undefined) {
     this._bodyLimit = limit
+  }
+
+  /** @internal */
+  async _checkContentLength() {
+    const limit = this._bodyLimit
+    if (!isBodyLimitEnabled(limit)) return
+    if (exceedsContentLength(this.headers, limit)) {
+      const err = createPayloadTooLargeError()
+      if (this._limitedBody) {
+        await this._limitedBody.cancel(err).catch(() => {})
+      } else {
+        await this._bodyImpl.body?.cancel(err).catch(() => {})
+      }
+      throw err
+    }
   }
 
   /** Return the media types accepted by the request `Accept` header, ordered by preference. */
@@ -112,7 +196,19 @@ export class Request {
 
   /** Readable byte stream of the request body. */
   get body() {
-    return this._bodyImpl.body
+    const stream = this._bodyImpl.body
+    if (!stream) return null
+    const limit = this._bodyLimit
+    if (!isBodyLimitEnabled(limit)) {
+      return stream
+    }
+    if (this._limitedBody && this._limitedBodyLimit === limit) {
+      return this._limitedBody
+    }
+    const limited = createLimitedBodyStream(stream, this.headers, limit)
+    this._limitedBody = limited
+    this._limitedBodyLimit = limit
+    return limited
   }
 
   /** Whether the request body stream has already been consumed. */
@@ -122,46 +218,12 @@ export class Request {
 
   private async _resolveBodyImpl(): Promise<globalThis.Response> {
     const limit = this._bodyLimit
-    if (typeof limit !== 'number' || limit <= 0 || !Number.isFinite(limit)) {
+    if (!isBodyLimitEnabled(limit)) {
       return this._bodyImpl
     }
-    const contentLengthHeader = this.headers.get('content-length')
-    if (contentLengthHeader !== null) {
-      const contentLength = Number(contentLengthHeader)
-      if (Number.isFinite(contentLength) && contentLength > limit) {
-        const err = new HttpError(413, 'Payload Too Large', { code: 'PAYLOAD_TOO_LARGE' })
-        await this._bodyImpl.body?.cancel(err).catch(() => {})
-        throw err
-      }
-    }
-    const stream = this._bodyImpl.body
-    if (!stream) return this._bodyImpl
-    const reader = stream.getReader()
-    let total = 0
-    const limited = new ReadableStream<Uint8Array>({
-      async pull(controller) {
-        try {
-          const { done, value } = await reader.read()
-          if (done) {
-            controller.close()
-            return
-          }
-          total += value.byteLength
-          if (total > limit) {
-            const err = new HttpError(413, 'Payload Too Large', { code: 'PAYLOAD_TOO_LARGE' })
-            await reader.cancel(err).catch(() => {})
-            controller.error(err)
-            return
-          }
-          controller.enqueue(value)
-        } catch (err) {
-          controller.error(err)
-        }
-      },
-      async cancel(reason) {
-        await reader.cancel(reason).catch(() => {})
-      },
-    })
+    await this._checkContentLength()
+    const limited = this.body
+    if (!limited) return this._bodyImpl
     return new globalThis.Response(limited, { headers: this.headers })
   }
 

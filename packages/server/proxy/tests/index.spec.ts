@@ -840,4 +840,143 @@ describe('@cordisjs/server-proxy', () => {
       }
     })
   })
+
+  describe('bodyLimit enforcement', () => {
+    let limited: Context
+
+    afterEach(async () => {
+      await limited?.fiber.dispose()
+      await sleep()
+    })
+
+    function sendChunked(
+      targetUrl: string,
+      chunks: string[],
+    ): Promise<{ statusCode: number; body: string }> {
+      const { hostname, port, pathname } = new URL(targetUrl)
+      return new Promise((resolve, reject) => {
+        let settled = false
+        const req = http.request(
+          {
+            hostname,
+            port,
+            path: pathname,
+            method: 'POST',
+            headers: { 'transfer-encoding': 'chunked' },
+          },
+          (res) => {
+            const received: Buffer[] = []
+            res.on('data', (chunk: Buffer) => received.push(chunk))
+            res.on('end', () => {
+              if (!settled) {
+                settled = true
+                resolve({
+                  statusCode: res.statusCode!,
+                  body: Buffer.concat(received).toString('utf8'),
+                })
+              }
+            })
+          },
+        )
+        req.on('error', (err) => {
+          if (!settled) {
+            settled = true
+            reject(err)
+          }
+        })
+        for (const chunk of chunks) {
+          if (!req.destroyed) req.write(chunk)
+        }
+        req.end()
+      })
+    }
+
+    it('returns 413 on fixed-length POST exceeding bodyLimit without forwarding upstream', async () => {
+      let upstreamHits = 0
+      upstream.std.server.post('/upload', async (req, res) => {
+        upstreamHits += 1
+        res.text(await req.text())
+      })
+      await sleep()
+
+      limited = new Context().intercept('std:logger', { level: 3 })
+      await limited.use(Logger)
+      await limited.use(LoggerConsole)
+      await limited.use(Server, { host: '127.0.0.1', port: 0, bodyLimit: 64 })
+      await limited.use(HTTP)
+      await limited.use(Proxy, { target: upstreamUrl + '/' })
+
+      const res = await fetch(`${limited.std.server.publicUrl}/upload`, {
+        method: 'POST',
+        body: 'a'.repeat(1024),
+      })
+      expect(res.status).to.equal(413)
+      expect(await res.json()).to.deep.equal({
+        status: 413,
+        message: 'Payload Too Large',
+        code: 'PAYLOAD_TOO_LARGE',
+      })
+      expect(upstreamHits).to.equal(0)
+    })
+
+    it('returns 413 (not 502) on chunked POST exceeding bodyLimit', async () => {
+      upstream.std.server.post('/chunked', async (req, res) => {
+        res.text(await req.text())
+      })
+      await sleep()
+
+      limited = new Context().intercept('std:logger', { level: 3 })
+      await limited.use(Logger)
+      await limited.use(LoggerConsole)
+      await limited.use(Server, { host: '127.0.0.1', port: 0, bodyLimit: 64 })
+      await limited.use(HTTP)
+      await limited.use(Proxy, { target: upstreamUrl + '/' })
+
+      const res = await sendChunked(
+        `${limited.std.server.publicUrl}/chunked`,
+        Array.from({ length: 16 }, () => 'a'.repeat(64)),
+      )
+      expect(res.statusCode).to.equal(413)
+      expect(JSON.parse(res.body)).to.deep.equal({
+        status: 413,
+        message: 'Payload Too Large',
+        code: 'PAYLOAD_TOO_LARGE',
+      })
+    })
+
+    it('honors per-route bodyLimit overrides (2048, 0, Infinity) on proxied routes', async () => {
+      upstream.std.server.post('/upload', async (req, res) => {
+        res.text(String((await req.bytes()).byteLength))
+      })
+      await sleep()
+
+      limited = new Context().intercept('std:logger', { level: 3 })
+      await limited.use(Logger)
+      await limited.use(LoggerConsole)
+      await limited.use(Server, { host: '127.0.0.1', port: 0, bodyLimit: 64 })
+      await limited.use(HTTP)
+
+      for (const [prefix, bodyLimit] of [
+        ['/limit-2048', 2048],
+        ['/limit-zero', 0],
+        ['/limit-inf', Infinity],
+      ] as const) {
+        const scoped = limited.intercept('std:server', {
+          path: prefix,
+          routes: { 'ALL {/*path}': { bodyLimit } },
+        })
+        await scoped.use(Proxy, { target: upstreamUrl + '/' })
+      }
+
+      const payload = 'a'.repeat(1024)
+      for (const prefix of ['/limit-2048', '/limit-zero', '/limit-inf']) {
+        const res = await fetch(`${limited.std.server.publicUrl}${prefix}/upload`, {
+          method: 'POST',
+          body: payload,
+        })
+        expect(res.status).to.equal(200)
+        expect(await res.text()).to.equal('1024')
+      }
+    })
+  })
 })
