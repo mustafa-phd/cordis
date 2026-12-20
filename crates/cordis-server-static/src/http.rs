@@ -312,6 +312,118 @@ pub fn is_spa_route(req: &Request, url: &Url) -> bool {
     }
 }
 
+/// Returns `true` if any `/`-delimited path segment starts with `.` (e.g. `.env`, `nested/.git/config`).
+///
+/// Runs in a single O(n) pass with zero allocations.
+pub fn has_dotfile_segment(path: &str) -> bool {
+    path.split('/').any(|segment| segment.starts_with('.'))
+}
+
+/// Supported precompressed sidecar encodings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrecompressedEncoding {
+    /// Brotli (`.br`).
+    Brotli,
+    /// Gzip (`.gz`).
+    Gzip,
+}
+
+impl PrecompressedEncoding {
+    /// Returns the HTTP `Content-Encoding` token for this encoding.
+    pub const fn content_encoding(self) -> &'static str {
+        match self {
+            Self::Brotli => "br",
+            Self::Gzip => "gzip",
+        }
+    }
+
+    /// Returns the sidecar filename extension for this encoding.
+    pub const fn extension(self) -> &'static str {
+        match self {
+            Self::Brotli => ".br",
+            Self::Gzip => ".gz",
+        }
+    }
+}
+
+/// Parses an RFC 9110 quality value (`0.0..=1.0`, at most 5 ASCII characters).
+fn parse_qvalue(raw: &str) -> Option<f32> {
+    if raw.is_empty() || raw.len() > 5 {
+        return None;
+    }
+    let val: f32 = raw.parse().ok()?;
+    if val.is_finite() && (0.0..=1.0).contains(&val) {
+        Some(val)
+    } else {
+        None
+    }
+}
+
+/// Parses an `Accept-Encoding` header without regex and returns acceptable precompressed
+/// encodings (`br`, `gzip`) ordered by descending quality weight, ranking `br` ahead of `gzip`
+/// on equal weights and rejecting `q=0`.
+pub fn parse_accept_encoding(header: &str) -> Vec<PrecompressedEncoding> {
+    let mut br_q: Option<f32> = None;
+    let mut gzip_q: Option<f32> = None;
+    let mut wildcard_q: Option<f32> = None;
+
+    for raw_item in header.split(',') {
+        let item = raw_item.trim();
+        if item.is_empty() {
+            continue;
+        }
+        let mut parts = item.split(';');
+        let coding = parts.next().unwrap_or("").trim();
+        if coding.is_empty() {
+            continue;
+        }
+
+        let mut q: f32 = 1.0;
+        let mut valid_q = true;
+        for param in parts {
+            let param = param.trim();
+            if let Some((k, v)) = param.split_once('=') {
+                if k.trim().eq_ignore_ascii_case("q") {
+                    match parse_qvalue(v.trim()) {
+                        Some(parsed) => q = parsed,
+                        None => {
+                            valid_q = false;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if !valid_q {
+            continue;
+        }
+
+        if coding == "*" {
+            wildcard_q = Some(wildcard_q.map_or(q, |prev| prev.max(q)));
+        } else if coding.eq_ignore_ascii_case("br") {
+            br_q = Some(br_q.map_or(q, |prev| prev.max(q)));
+        } else if coding.eq_ignore_ascii_case("gzip") || coding.eq_ignore_ascii_case("x-gzip") {
+            gzip_q = Some(gzip_q.map_or(q, |prev| prev.max(q)));
+        }
+    }
+
+    let effective_br = br_q.or(wildcard_q).unwrap_or(0.0);
+    let effective_gzip = gzip_q.or(wildcard_q).unwrap_or(0.0);
+
+    match (effective_br > 0.0, effective_gzip > 0.0) {
+        (true, true) => {
+            if effective_gzip > effective_br {
+                vec![PrecompressedEncoding::Gzip, PrecompressedEncoding::Brotli]
+            } else {
+                vec![PrecompressedEncoding::Brotli, PrecompressedEncoding::Gzip]
+            }
+        }
+        (true, false) => vec![PrecompressedEncoding::Brotli],
+        (false, true) => vec![PrecompressedEncoding::Gzip],
+        (false, false) => Vec::new(),
+    }
+}
+
 /// Ensures `SystemTime` conversion helper is available for tests.
 #[allow(dead_code)]
 pub fn system_time_ms(t: SystemTime) -> i64 {
