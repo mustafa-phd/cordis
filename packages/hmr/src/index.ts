@@ -37,6 +37,15 @@ declare module 'cordis' {
      * @dispatch bail
      */
     'hmr/restart'(skipped: Hmr.Skip[]): boolean | void
+    /**
+     * Dispatched when compiled `.wasm` plugin artifacts change so the Rust WASM host
+     * (`cordis-wasm-host`) can hot-reload them in place via `ComponentRegistry::replace`
+     * without restarting the process.
+     * Returning `true` indicates that the WASM host accepted the reload request.
+     * @experimental
+     * @dispatch bail
+     */
+    'hmr/wasm-reload'(urls: string[]): boolean | void
   }
 }
 
@@ -46,13 +55,13 @@ const scheme = /^[a-z][a-z\d+.-]*:/i
 // Maximum number of stale components imported concurrently in stage 1.
 const importConcurrency = 8
 
-// A native addon cannot be loaded again in the same process: requiring its
-// file once more returns the library that is already loaded.
+// Native addons (.node, .so, .dylib, .dll) are forbidden; plugins must run inside WASM sandboxes.
+const nativeAddonExt = /\.(?:node|so|dylib|dll)$/i
 function isNativeAddon(url: string) {
-  return url.startsWith('file:') && url.endsWith('.node')
+  return url.startsWith('file:') && nativeAddonExt.test(url)
 }
 
-// A WebAssembly module/plugin artifact requires a process restart to reload cleanly.
+// A WebAssembly component/plugin artifact reloaded in place by the Rust WASM host.
 function isWasmModule(url: string) {
   return url.startsWith('file:') && url.endsWith('.wasm')
 }
@@ -213,9 +222,7 @@ class Hmr extends Service {
     if (!policy) return new Set()
     if (policy === true) {
       return new Set([
-        Hmr.SkipReason.WasmModule,
         Hmr.SkipReason.HostModule,
-        Hmr.SkipReason.NativeAddon,
         Hmr.SkipReason.AmbiguousImport,
         Hmr.SkipReason.AmbiguousExport,
       ])
@@ -255,13 +262,22 @@ class Hmr extends Service {
         const result = await this.reconcile(() => batch)
         const skipped = [...result.skipped]
         if (wasmPaths.size) {
-          const seen = new Set(skipped.flatMap(({ urls }) => urls))
-          for (const path of wasmPaths) {
-            const url = pathToFileURL(path).href
-            if (!seen.has(url)) {
-              skipped.push({ urls: [url], reason: Hmr.SkipReason.WasmModule })
-              seen.add(url)
-            }
+          const wasmUrls = [...wasmPaths].map((path) => pathToFileURL(path).href)
+          const handled = this.ctx.bail('hmr/wasm-reload', wasmUrls)
+          if (handled) {
+            this.ctx
+              .get('std:logger')
+              ?.info(
+                'delegated .wasm hot reload to Rust host:\n%s',
+                wasmUrls.map((url) => `- ${this._relative(url)}`).join('\n'),
+              )
+          } else {
+            this.ctx
+              .get('std:logger')
+              ?.warn(
+                'detected .wasm changes with no Rust WASM host listener attached to `hmr/wasm-reload`:\n%s',
+                wasmUrls.map((url) => `- ${this._relative(url)}`).join('\n'),
+              )
           }
         }
         if (skipped.length) {
@@ -664,16 +680,25 @@ class Hmr extends Service {
 
     const matched = this._match(roots)
     const changed = new Set<string>()
+    const wasmUrls: string[] = []
     for (const url of new Set([...matched, ...(await this._moved(roots, matched, removed))])) {
       if (this.hostModules.has(url)) {
         result.skipped.push({ urls: [url], reason: Hmr.SkipReason.HostModule })
       } else if (isNativeAddon(url)) {
-        result.skipped.push({ urls: [url], reason: Hmr.SkipReason.NativeAddon })
+        result.aborted.push({
+          urls: [url],
+          error: new Error(
+            `native addon plugin loading is forbidden (use sandboxed .wasm plugins): ${url}`,
+          ),
+        })
       } else if (isWasmModule(url)) {
-        result.skipped.push({ urls: [url], reason: Hmr.SkipReason.WasmModule })
+        wasmUrls.push(url)
       } else {
         changed.add(url)
       }
+    }
+    if (wasmUrls.length) {
+      this.ctx.bail('hmr/wasm-reload', wasmUrls)
     }
     if (!changed.size) return result
 
@@ -920,7 +945,8 @@ namespace Hmr {
     wasmFiles?: string[]
     /**
      * Request a process restart when watched changes are skipped.
-     * - `true` (default): request a restart for all skipped reasons (`WasmModule`, `HostModule`, `NativeAddon`, `AmbiguousImport`, `AmbiguousExport`).
+     * - `true` (default): request a restart for skipped reasons (`HostModule`, `AmbiguousImport`, `AmbiguousExport`).
+     *   Compiled `.wasm` artifacts are delegated to the Rust WASM host via `hmr/wasm-reload` instead of restarting.
      * - `false`: only log a warning.
      * - `SkipReason[]`: request a restart for the specified skip reasons.
      */
@@ -938,7 +964,6 @@ namespace Hmr {
 
   const skipReasonSchema = z.union([
     z.const(SkipReason.HostModule),
-    z.const(SkipReason.NativeAddon),
     z.const(SkipReason.WasmModule),
     z.const(SkipReason.AmbiguousImport),
     z.const(SkipReason.AmbiguousExport),
@@ -1031,9 +1056,7 @@ namespace Hmr {
   export const enum SkipReason {
     /** The module is reached statically from the main entry point, which runs once. */
     HostModule = 'host-module',
-    /** The module is a native addon, which a process cannot load again. */
-    NativeAddon = 'native-addon',
-    /** The module is a compiled WebAssembly artifact, which requires a process restart to reload. */
+    /** Legacy skip reason retained for schema compatibility; `.wasm` updates are delegated via `hmr/wasm-reload`. */
     WasmModule = 'wasm-module',
     /**
      * The imports that resolved to a component module now resolve to different
