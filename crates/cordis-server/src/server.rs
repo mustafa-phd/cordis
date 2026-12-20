@@ -706,6 +706,37 @@ impl Server {
         self.register_http(ctx, "head", path, callback, options)
     }
 
+    /// Registers an `OPTIONS` HTTP route.
+    pub fn options(
+        &self,
+        ctx: &Context,
+        path: impl Into<RoutePath>,
+        callback: HttpMiddleware,
+        options: RouteOptions,
+    ) -> Result<Arc<HttpRoute>, ServerError> {
+        self.register_http(ctx, "options", path, callback, options)
+    }
+
+    /// Finds the first registered HTTP route matching `method` (or `"all"`) and `req`,
+    /// returning its merged [`RouteOptions`] if matched.
+    pub fn match_http_route_options(&self, req: &Request, method: &str) -> Option<RouteOptions> {
+        let routes = self.state.http_routes.read().unwrap().clone();
+        for route in &routes {
+            let route_method = route.method();
+            if route_method != "all" && !method.eq_ignore_ascii_case(route_method) {
+                continue;
+            }
+            if self
+                .state
+                .check_route(req, &route.compiled, &route.descriptor)
+                .is_some()
+            {
+                return Some(route.options().clone());
+            }
+        }
+        None
+    }
+
     /// Registers a WASM-only plugin route communicating exclusively via `postcard`-encoded
     /// [`crate::protocol::WasmRequestEnvelope`] and [`crate::protocol::WasmResponseEnvelope`].
     pub fn register_wasm_route(

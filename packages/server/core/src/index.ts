@@ -291,7 +291,16 @@ interface Server extends Record<(typeof Server.methods)[number], RouteImpl> {}
 /** HTTP and WebSocket server service supporting route registration, middleware and path-prefix intercepts. */
 class Server extends Service<Server.Intercept> {
   /** HTTP route registration method names defined on `Server` instances. */
-  static readonly methods = ['all', 'get', 'delete', 'head', 'post', 'put', 'patch'] as const
+  static readonly methods = [
+    'all',
+    'get',
+    'delete',
+    'head',
+    'post',
+    'put',
+    'patch',
+    'options',
+  ] as const
 
   static {
     for (const method of Server.methods) {
