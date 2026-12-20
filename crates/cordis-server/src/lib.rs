@@ -3,7 +3,7 @@
 //! Native Rust HTTP and WebSocket server for Cordis built on `ntex::web::HttpServer`.
 //!
 //! Port of `@cordisjs/server`:
-//! - Single catch-all `ntex` service dispatching into dynamic `Arc<RwLock<...>>` HTTP and WebSocket route tables scoped to `cordis-core` fibers
+//! - Single catch-all `ntex` service dispatching into copy-on-write `Arc<RouteIndex<...>>` HTTP and WebSocket route snapshots scoped to `cordis-core` fibers
 //! - Portable `StringRoutePattern` matching (`path-to-regexp` v8 token semantics, prefix stripping, `decodeURIComponent`)
 //! - `405 Method Not Allowed` with `Allow` header, `OPTIONS 204`, and `publicUrl` resolution
 //! - `server/route-check` bail and `server/request`, `server/route-request`, `server/error`, and `server/upgrade` cascades on `cordis-core::EventEmitter`
@@ -43,7 +43,10 @@ pub use protocol::{
     RouteOptions, RoutePatternDescriptor, ServerConfig, ServerIntercept, WasmRequestEnvelope,
     WasmResponseEnvelope, DEFAULT_BODY_LIMIT, DEFAULT_CLOSE_TIMEOUT_MS,
 };
-pub use route::{decode_uri_component, is_encoded, CompiledRoute, RouteParams, RoutePath};
+pub use route::{
+    decode_uri_component, is_encoded, CompiledRoute, RouteIndex, RouteMatch, RouteParams,
+    RoutePath, MAX_COMBINATIONS,
+};
 pub use wasm::{
     decode_response_envelope, encode_request_envelope, wrap_wasm_handler, WasmPluginHandler,
 };

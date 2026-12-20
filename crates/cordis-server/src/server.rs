@@ -1,7 +1,7 @@
 //! Native `ntex::web::HttpServer` implementation of the Cordis `std:server` service.
 //!
 //! Dispatches all HTTP requests and WebSocket upgrades through a single catch-all
-//! `ntex` service into dynamic `Arc<RwLock<...>>` route tables scoped to `cordis-core` fibers.
+//! `ntex` service into copy-on-write `Arc<RouteIndex<...>>` snapshots scoped to `cordis-core` fibers.
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
@@ -31,7 +31,7 @@ use crate::protocol::{
     ForceCloseConnections, RouteDescriptor, RouteKind, RouteOptions, RoutePatternDescriptor,
     ServerConfig, ServerIntercept,
 };
-use crate::route::{is_encoded, CompiledRoute, RouteParams, RoutePath};
+use crate::route::{is_encoded, CompiledRoute, RouteIndex, RouteMatch, RouteParams, RoutePath};
 use crate::wasm::{decode_response_envelope, encode_request_envelope, WasmPluginHandler};
 use crate::websocket::{accept_ntex_websocket, write_upgrade_rejection, ServerWebSocket};
 
@@ -209,8 +209,10 @@ struct ServerState {
     host: Mutex<String>,
     port: AtomicU16,
     closing: AtomicBool,
-    http_routes: RwLock<Vec<Arc<HttpRoute>>>,
-    ws_routes: RwLock<Vec<Arc<WsRoute>>>,
+    http_routes: Mutex<Vec<Arc<HttpRoute>>>,
+    http_index: RwLock<Arc<RouteIndex<Arc<HttpRoute>>>>,
+    ws_routes: Mutex<Vec<Arc<WsRoute>>>,
+    ws_index: RwLock<Arc<RouteIndex<Arc<WsRoute>>>>,
     runtime: Mutex<Option<NtexRuntime>>,
     active_requests: AtomicUsize,
     drain_notify: Notify,
@@ -223,26 +225,53 @@ impl ServerState {
         }
     }
 
-    fn check_route(
+    fn http_snapshot(&self) -> Arc<RouteIndex<Arc<HttpRoute>>> {
+        Arc::clone(&self.http_index.read().unwrap())
+    }
+
+    fn ws_snapshot(&self) -> Arc<RouteIndex<Arc<WsRoute>>> {
+        Arc::clone(&self.ws_index.read().unwrap())
+    }
+
+    fn rebuild_http_index_locked(
+        routes: &[Arc<HttpRoute>],
+        index_lock: &RwLock<Arc<RouteIndex<Arc<HttpRoute>>>>,
+    ) {
+        let mut index = RouteIndex::new();
+        for (seq, route) in routes.iter().enumerate() {
+            index.add(Arc::clone(route), &route.compiled, seq);
+        }
+        *index_lock.write().unwrap() = Arc::new(index);
+    }
+
+    fn rebuild_ws_index_locked(
+        routes: &[Arc<WsRoute>],
+        index_lock: &RwLock<Arc<RouteIndex<Arc<WsRoute>>>>,
+    ) {
+        let mut index = RouteIndex::new();
+        for (seq, route) in routes.iter().enumerate() {
+            index.add(Arc::clone(route), &route.compiled, seq);
+        }
+        *index_lock.write().unwrap() = Arc::new(index);
+    }
+
+    fn check_route_params(
         &self,
         req: &Request,
-        compiled: &CompiledRoute,
+        params: &RouteParams,
         descriptor: &Arc<RouteDescriptor>,
-    ) -> Option<RouteParams> {
-        let params = compiled.match_path(req.path())?;
+    ) -> bool {
         let matched = req.with_match(params.clone(), None);
         let payload = ServerRouteCheckPayload {
             req: matched,
             route: Arc::clone(descriptor),
         };
-        if let Ok(Some(true)) = self
-            .ctx
-            .events()
-            .bail::<ServerRouteCheckEvent, bool>(&payload)
-        {
-            return None;
-        }
-        Some(params)
+        !matches!(
+            self.ctx
+                .events()
+                .bail::<ServerRouteCheckEvent, bool>(&payload),
+            Ok(Some(true))
+        )
     }
 
     fn handle_error(&self, error: &ServerError, res: &Response) {
@@ -328,8 +357,10 @@ impl Server {
             host: Mutex::new(config.host.clone()),
             port: AtomicU16::new(bound_port),
             closing: AtomicBool::new(false),
-            http_routes: RwLock::new(Vec::new()),
-            ws_routes: RwLock::new(Vec::new()),
+            http_routes: Mutex::new(Vec::new()),
+            http_index: RwLock::new(Arc::new(RouteIndex::new())),
+            ws_routes: Mutex::new(Vec::new()),
+            ws_index: RwLock::new(Arc::new(RouteIndex::new())),
             runtime: Mutex::new(None),
             active_requests: AtomicUsize::new(0),
             drain_notify: Notify::new(),
@@ -345,10 +376,13 @@ impl Server {
             move |payload, next| {
                 let state = Arc::clone(&dispatch_state);
                 Box::pin(async move {
-                    let routes = state.http_routes.read().unwrap().clone();
+                    let snapshot = state.http_snapshot();
+                    let candidates = Arc::new(snapshot.match_path(payload.req.path()));
+                    let checked = Arc::new(Mutex::new(Vec::<(usize, bool)>::new()));
                     let response = match run_http_routes(
                         Arc::clone(&state),
-                        Arc::new(routes),
+                        Arc::clone(&candidates),
+                        Arc::clone(&checked),
                         0,
                         payload.req.clone(),
                         payload.res.clone(),
@@ -368,26 +402,58 @@ impl Server {
                         return Ok(Ok(()));
                     }
 
-                    // Compute 404 / 405 Allow / OPTIONS 204.
-                    let all_routes = state.http_routes.read().unwrap().clone();
+                    // Compute 404 / 405 Allow / OPTIONS 204 from the single candidate pass
+                    // (or fresh snapshot only if routes were mutated mid-request).
+                    let current_snapshot = state.http_snapshot();
                     let mut methods = Vec::<String>::new();
                     let mut seen = BTreeSet::<String>::new();
                     let mut asterisk = false;
-                    for route in &all_routes {
-                        if state
-                            .check_route(&payload.req, &route.compiled, &route.descriptor)
-                            .is_none()
-                        {
-                            continue;
+
+                    if Arc::ptr_eq(&current_snapshot, &snapshot) {
+                        let checked_cache = checked.lock().unwrap();
+                        for (idx, candidate) in candidates.iter().enumerate() {
+                            let accepted = checked_cache
+                                .iter()
+                                .find_map(|&(checked_idx, ok)| (checked_idx == idx).then_some(ok))
+                                .unwrap_or_else(|| {
+                                    state.check_route_params(
+                                        &payload.req,
+                                        &candidate.params,
+                                        &candidate.route.descriptor,
+                                    )
+                                });
+                            if !accepted {
+                                continue;
+                            }
+                            let m = candidate.route.method();
+                            if m == "all" {
+                                asterisk = true;
+                                break;
+                            }
+                            let upper = m.to_ascii_uppercase();
+                            if seen.insert(upper.clone()) {
+                                methods.push(upper);
+                            }
                         }
-                        let m = route.method();
-                        if m == "all" {
-                            asterisk = true;
-                            break;
-                        }
-                        let upper = m.to_ascii_uppercase();
-                        if seen.insert(upper.clone()) {
-                            methods.push(upper);
+                    } else {
+                        let fresh_candidates = current_snapshot.match_path(payload.req.path());
+                        for candidate in &fresh_candidates {
+                            if !state.check_route_params(
+                                &payload.req,
+                                &candidate.params,
+                                &candidate.route.descriptor,
+                            ) {
+                                continue;
+                            }
+                            let m = candidate.route.method();
+                            if m == "all" {
+                                asterisk = true;
+                                break;
+                            }
+                            let upper = m.to_ascii_uppercase();
+                            if seen.insert(upper.clone()) {
+                                methods.push(upper);
+                            }
                         }
                     }
 
@@ -604,19 +670,17 @@ impl Server {
         let label = format!("ctx.std.server.{method_lower}");
         let disposable = ctx.effect(
             move || {
-                state_add
-                    .http_routes
-                    .write()
-                    .unwrap()
-                    .push(Arc::clone(&route_add));
+                {
+                    let mut routes = state_add.http_routes.lock().unwrap();
+                    routes.push(Arc::clone(&route_add));
+                    ServerState::rebuild_http_index_locked(&routes, &state_add.http_index);
+                }
                 let state_rm = Arc::clone(&state_add);
                 let rm_id = route_add.descriptor.id;
                 Ok(EffectOutput::sync(move || {
-                    state_rm
-                        .http_routes
-                        .write()
-                        .unwrap()
-                        .retain(|r| r.descriptor.id != rm_id);
+                    let mut routes = state_rm.http_routes.lock().unwrap();
+                    routes.retain(|r| r.descriptor.id != rm_id);
+                    ServerState::rebuild_http_index_locked(&routes, &state_rm.http_index);
                     Ok(())
                 }))
             },
@@ -718,18 +782,17 @@ impl Server {
     /// Finds the first registered HTTP route matching `method` (or `"all"`) and `req`,
     /// returning its merged [`RouteOptions`] if matched.
     pub fn match_http_route_options(&self, req: &Request, method: &str) -> Option<RouteOptions> {
-        let routes = self.state.http_routes.read().unwrap().clone();
-        for route in &routes {
-            let route_method = route.method();
+        let snapshot = self.state.http_snapshot();
+        for candidate in snapshot.match_path(req.path()) {
+            let route_method = candidate.route.method();
             if route_method != "all" && !method.eq_ignore_ascii_case(route_method) {
                 continue;
             }
             if self
                 .state
-                .check_route(req, &route.compiled, &route.descriptor)
-                .is_some()
+                .check_route_params(req, &candidate.params, &candidate.route.descriptor)
             {
-                return Some(route.options().clone());
+                return Some(candidate.route.options().clone());
             }
         }
         None
@@ -788,19 +851,19 @@ impl Server {
         let route_add = Arc::clone(&route);
         let disposable = ctx.effect(
             move || {
-                state_add
-                    .ws_routes
-                    .write()
-                    .unwrap()
-                    .push(Arc::clone(&route_add));
+                {
+                    let mut routes = state_add.ws_routes.lock().unwrap();
+                    routes.push(Arc::clone(&route_add));
+                    ServerState::rebuild_ws_index_locked(&routes, &state_add.ws_index);
+                }
                 let state_rm = Arc::clone(&state_add);
                 let route_rm = Arc::clone(&route_add);
                 Ok(EffectOutput::sync(move || {
-                    state_rm
-                        .ws_routes
-                        .write()
-                        .unwrap()
-                        .retain(|r| r.descriptor.id != route_rm.descriptor.id);
+                    {
+                        let mut routes = state_rm.ws_routes.lock().unwrap();
+                        routes.retain(|r| r.descriptor.id != route_rm.descriptor.id);
+                        ServerState::rebuild_ws_index_locked(&routes, &state_rm.ws_index);
+                    }
                     route_rm.close_all_clients();
                     Ok(())
                 }))
@@ -817,7 +880,7 @@ impl Server {
         self.state.closing.store(true, Ordering::SeqCst);
 
         // Close all active WebSocket clients registered on routes.
-        let ws_routes = self.state.ws_routes.read().unwrap().clone();
+        let ws_routes = self.state.ws_routes.lock().unwrap().clone();
         for route in ws_routes {
             route.close_all_clients();
         }
@@ -913,32 +976,38 @@ fn bind_to_server_err(err: BindError) -> ServerError {
 
 fn run_http_routes(
     state: Arc<ServerState>,
-    routes: Arc<Vec<Arc<HttpRoute>>>,
+    candidates: Arc<Vec<RouteMatch<Arc<HttpRoute>>>>,
+    checked: Arc<Mutex<Vec<(usize, bool)>>>,
     index: usize,
     req: Request,
     res: Response,
     outer_next: RequestCascadeNext,
 ) -> BoxFuture<'static, Result<Option<HttpResponseData>, ServerError>> {
     Box::pin(async move {
-        for i in index..routes.len() {
-            let route = Arc::clone(&routes[i]);
+        for i in index..candidates.len() {
+            let candidate = &candidates[i];
+            let route = Arc::clone(&candidate.route);
             let method = route.method();
             if method != "all" && !req.method().eq_ignore_ascii_case(method) {
                 continue;
             }
-            let Some(params) = state.check_route(&req, &route.compiled, &route.descriptor) else {
+            let accepted = state.check_route_params(&req, &candidate.params, &route.descriptor);
+            checked.lock().unwrap().push((i, accepted));
+            if !accepted {
                 continue;
-            };
-            let matched = req.with_match(params, route.options().body_limit);
+            }
+            let matched = req.with_match(candidate.params.clone(), route.options().body_limit);
             let next_state = Arc::clone(&state);
-            let next_routes = Arc::clone(&routes);
+            let next_candidates = Arc::clone(&candidates);
+            let next_checked = Arc::clone(&checked);
             let next_req = req.clone();
             let next_res = res.clone();
             let next_outer = Arc::clone(&outer_next);
             let route_next: RouteNext = Arc::new(move || {
                 run_http_routes(
                     Arc::clone(&next_state),
-                    Arc::clone(&next_routes),
+                    Arc::clone(&next_candidates),
+                    Arc::clone(&next_checked),
                     i + 1,
                     next_req.clone(),
                     next_res.clone(),
@@ -1227,14 +1296,18 @@ async fn handle_upgrade(state: Arc<ServerState>, ntex_req: HttpRequest) {
         .events()
         .cascade_async::<ServerUpgradeEvent, _>(upgrade_payload, move || {
             Box::pin(async move {
-                let routes = inner_state.ws_routes.read().unwrap().clone();
-                for route in routes {
-                    let Some(params) =
-                        inner_state.check_route(&inner_req, &route.compiled, &route.descriptor)
-                    else {
+                let snapshot = inner_state.ws_snapshot();
+                for candidate in snapshot.match_path(inner_req.path()) {
+                    let route = candidate.route;
+                    if !inner_state.check_route_params(
+                        &inner_req,
+                        &candidate.params,
+                        &route.descriptor,
+                    ) {
                         continue;
-                    };
-                    let matched = inner_req.with_match(params, route.descriptor.options.body_limit);
+                    }
+                    let matched =
+                        inner_req.with_match(candidate.params, route.descriptor.options.body_limit);
                     let route_for_accept = Arc::clone(&route);
                     let conn_for_accept = Arc::clone(&inner_conn);
                     let tx_for_accept = inner_action_tx.clone();
