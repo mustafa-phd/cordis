@@ -11,7 +11,7 @@ use std::fmt;
 #[derive(Debug)]
 pub enum ReaderError {
     Io(std::io::Error),
-    Json(serde_json::Error),
+    Json(crate::json::JsonError),
     Yaml(crate::yaml::YamlParseError),
     V8(crate::v8_decode::V8DecodeError),
     Unsupported(String),
@@ -47,8 +47,8 @@ impl From<std::io::Error> for ReaderError {
     }
 }
 
-impl From<serde_json::Error> for ReaderError {
-    fn from(err: serde_json::Error) -> Self {
+impl From<crate::json::JsonError> for ReaderError {
+    fn from(err: crate::json::JsonError) -> Self {
         Self::Json(err)
     }
 }

@@ -105,7 +105,7 @@ pub async fn read_yarn_classic_state(root: &Path) -> Result<InstallState, Reader
         return Ok(InstallState::new());
     };
 
-    let integrity: YarnIntegrity = serde_json::from_str(&integrity_text)?;
+    let integrity: YarnIntegrity = crate::json::from_str(&integrity_text)?;
     let versions = parse_lock_versions(lock_text.as_deref().unwrap_or(""));
     let locate = Locator::new(root).await;
 
@@ -246,7 +246,7 @@ async fn visit_package(
             _ => return,
         }
     };
-    let Ok(manifest) = serde_json::from_str::<PackageManifest>(&manifest_text) else {
+    let Ok(manifest) = crate::json::from_str::<PackageManifest>(&manifest_text) else {
         return;
     };
     let key = name_of(&location);

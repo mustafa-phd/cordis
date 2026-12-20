@@ -76,7 +76,7 @@ pub async fn read_npm_state(root: &Path) -> Result<InstallState, ReaderError> {
         return Ok(state);
     };
 
-    let parsed: NpmHiddenLockfile = serde_json::from_str(&text)?;
+    let parsed: NpmHiddenLockfile = crate::json::from_str(&text)?;
     let packages = parsed.packages;
     let locate = Locator::new(root).await;
     let manifests = ManifestReader::new();

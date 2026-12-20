@@ -168,7 +168,7 @@ struct RawManifestSummary {
 }
 
 fn parse_manifest_summary(text: &str) -> Option<ManifestSummary> {
-    let raw: RawManifestSummary = serde_json::from_str(text).ok()?;
+    let raw: RawManifestSummary = crate::json::from_str(text).ok()?;
     Some(ManifestSummary {
         name: raw.name,
         version: raw.version,
