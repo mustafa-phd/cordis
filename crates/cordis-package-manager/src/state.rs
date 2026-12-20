@@ -1,8 +1,120 @@
 //! Install state helpers and deterministic state diffing.
 
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+
+/// The packages of a project by location (relative to the project root with `/` separators).
+pub type InstallState = BTreeMap<String, PackageState>;
+
+/// The package that a location resolves to in an isolated layout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Target {
+    pub name: String,
+    pub version: Option<String>,
+    pub realpath: String,
+    pub local: bool,
+}
+
+/// A package added, removed, or updated at an absolute path below the real project root.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackageChange {
+    pub name: String,
+    pub path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<PackageState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<PackageState>,
+}
+
+/// Deterministic diff between two install states with resolved absolute paths.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct StateDiff {
+    pub added: Vec<PackageChange>,
+    pub removed: Vec<PackageChange>,
+    pub updated: Vec<PackageChange>,
+}
+
+/// Compute the deterministic diff between two install states, resolving each location
+/// relative to `root`.
+pub fn diff_state_with_root(root: &Path, before: &InstallState, after: &InstallState) -> StateDiff {
+    let before_vec: Vec<(String, PackageState)> =
+        before.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    let after_vec: Vec<(String, PackageState)> =
+        after.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    let raw = diff_state(before_vec, after_vec);
+    let convert = |items: Vec<RawPackageChange>| -> Vec<PackageChange> {
+        items
+            .into_iter()
+            .map(|c| PackageChange {
+                name: c.name,
+                path: root.join(&c.location),
+                before: c.before,
+                after: c.after,
+            })
+            .collect()
+    };
+    StateDiff {
+        added: convert(raw.added),
+        removed: convert(raw.removed),
+        updated: convert(raw.updated),
+    }
+}
+
+/// Insert an isolated-layout package into `state` using a POSIX relative location key.
+pub fn insert_isolated_target(
+    state: &mut InstallState,
+    real_root: &Path,
+    path: &Path,
+    target: Target,
+) {
+    let rel = relative_posix(real_root, path);
+    let resolution = if target.local {
+        format!("link:{}", target.realpath)
+    } else {
+        target.realpath.clone()
+    };
+    state.insert(
+        rel,
+        PackageState {
+            name: target.name,
+            version: target.version,
+            resolution,
+            local: target.local,
+            realpath: target.realpath,
+        },
+    );
+}
+
+/// Compute a POSIX relative path (`/` separators) from `base` to `target`.
+pub fn relative_posix(base: &Path, target: &Path) -> String {
+    use std::path::Component;
+    let base_parts: Vec<Component<'_>> = base.components().collect();
+    let target_parts: Vec<Component<'_>> = target.components().collect();
+    let mut common = 0;
+    while common < base_parts.len()
+        && common < target_parts.len()
+        && base_parts[common] == target_parts[common]
+    {
+        common += 1;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for comp in &base_parts[common..] {
+        if matches!(comp, Component::Normal(_)) {
+            parts.push("..".to_string());
+        }
+    }
+    for comp in &target_parts[common..] {
+        match comp {
+            Component::Normal(s) => parts.push(s.to_string_lossy().into_owned()),
+            Component::ParentDir => parts.push("..".to_string()),
+            _ => {}
+        }
+    }
+    parts.join("/")
+}
 
 /// A package installed at a location.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

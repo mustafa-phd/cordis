@@ -1,6 +1,6 @@
 [package]
 name = "cordis-package-manager"
-description = "Pure-logic Rust + WASM core for @cordisjs/package-manager (semver comparison, manifest editing and formatting, pnpm path escaping and SHA-256 hashing, state diffing, and yarn classic lockfile parsing)"
+description = "Native Rust + WASM core for @cordisjs/package-manager (async runtime, lockfile readers, semver comparison, manifest editing and formatting, pnpm path escaping and SHA-256 hashing, state diffing, and yarn classic lockfile parsing)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -12,8 +12,20 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 postcard = { workspace = true }
 serde = { workspace = true }
-serde_json = { version = "1.0.157", features = ["preserve_order"] }
+serde_json = "1.0.157"
 sha2 = "0.10"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+flate2 = "1.1"
+futures-util = { workspace = true }
+saphyr-parser = "0.0.6"
+tokio = { workspace = true, features = ["fs", "io-util", "process", "rt", "sync", "time"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "process", "rt", "rt-multi-thread", "sync", "time"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 cordis-wasm-bridge = { workspace = true }
