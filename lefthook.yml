@@ -8,4 +8,4 @@ pre-commit:
       run: yarn oxlint --deny-warnings {staged_files}
     rust-fmt:
       glob: '*.rs'
-      run: cargo fmt -- --check {staged_files}
+      run: rustfmt --edition 2021 --check {staged_files}
