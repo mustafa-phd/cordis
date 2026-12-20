@@ -342,6 +342,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "cordis-server"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "cordis-core",
+ "futures-util",
+ "ntex",
+ "postcard",
+ "regex",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "cordis-timer"
 version = "0.1.0"
 dependencies = [
