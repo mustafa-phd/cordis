@@ -216,21 +216,64 @@ function toOutgoingHeaders(headers: Headers): http.OutgoingHttpHeaders {
   return result
 }
 
-function flushResponse(res: Response, raw: http.ServerResponse) {
-  if (raw.headersSent) return
-  const payload = res._readPayload()
-  raw.writeHead(payload.status, payload.statusText || undefined, toOutgoingHeaders(payload.headers))
-  if (isNullable(payload.bodyInit)) {
-    raw.end()
-    return
+function stripCrLf(value: string): string {
+  if (value.indexOf('\r') === -1 && value.indexOf('\n') === -1) return value
+  let out = ''
+  let start = 0
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i)
+    if (code === 13 || code === 10) {
+      if (i > start) out += value.slice(start, i)
+      start = i + 1
+    }
   }
-  const body = new globalThis.Response(payload.bodyInit).body! as any
-  const stream = Readable.fromWeb(body)
+  if (start < value.length) out += value.slice(start)
+  return out
+}
+
+function pipeWebStream(body: ReadableStream, raw: http.ServerResponse) {
+  const stream = Readable.fromWeb(body as any)
   stream.on('error', () => raw.destroy())
   raw.on('close', () => {
     if (!raw.writableEnded) stream.destroy()
   })
   stream.pipe(raw, { end: true })
+}
+
+function flushResponse(res: Response, raw: http.ServerResponse) {
+  if (raw.headersSent) return
+  const payload = res._readPayload()
+  raw.writeHead(payload.status, payload.statusText || undefined, toOutgoingHeaders(payload.headers))
+  const bodyInit = payload.bodyInit
+  if (isNullable(bodyInit)) {
+    raw.end()
+    return
+  }
+  if (typeof bodyInit === 'string' || bodyInit instanceof Uint8Array) {
+    raw.end(bodyInit)
+    return
+  }
+  if (bodyInit instanceof ArrayBuffer) {
+    raw.end(new Uint8Array(bodyInit))
+    return
+  }
+  if (ArrayBuffer.isView(bodyInit)) {
+    raw.end(new Uint8Array(bodyInit.buffer, bodyInit.byteOffset, bodyInit.byteLength))
+    return
+  }
+  if (bodyInit instanceof URLSearchParams) {
+    raw.end(bodyInit.toString())
+    return
+  }
+  if (bodyInit instanceof ReadableStream) {
+    pipeWebStream(bodyInit, raw)
+    return
+  }
+  if (bodyInit instanceof Blob) {
+    pipeWebStream(bodyInit.stream(), raw)
+    return
+  }
+  pipeWebStream(new globalThis.Response(bodyInit).body!, raw)
 }
 
 async function writeUpgradeResponse(socket: Duplex, response: globalThis.Response) {
@@ -239,18 +282,15 @@ async function writeUpgradeResponse(socket: Duplex, response: globalThis.Respons
   if (socket.destroyed || !socket.writable) return
 
   const status = response.status
-  const statusText = (response.statusText || http.STATUS_CODES[status] || '').replace(
-    /[\r\n]+/g,
-    '',
-  )
+  const statusText = stripCrLf(response.statusText || http.STATUS_CODES[status] || '')
   const lines = [`HTTP/1.1 ${status}${statusText ? ` ${statusText}` : ''}`]
 
   const blocked = getBlockedHeaders(response.headers, ['content-length'])
 
   for (const [rawName, rawValue] of response.headers) {
-    const name = rawName.replace(/[\r\n]+/g, '').trim()
+    const name = stripCrLf(rawName).trim()
     if (!name || blocked.has(name.toLowerCase())) continue
-    const value = rawValue.replace(/[\r\n]+/g, '')
+    const value = stripCrLf(rawValue)
     lines.push(`${name}: ${value}`)
   }
 
@@ -268,15 +308,19 @@ async function writeUpgradeResponse(socket: Duplex, response: globalThis.Respons
 function createRequest(
   init: Omit<ServerRequestInit, 'id'> & { headers: Headers },
   options: NodeServerTransportOptions,
+  rawBody?: Readable,
 ): Request {
   const headerConfig =
     options.requestIdHeader === undefined ? DEFAULT_REQUEST_ID_HEADER : options.requestIdHeader
   const headerName = typeof headerConfig === 'string' ? headerConfig.trim() : ''
   const incomingId = headerName ? init.headers.get(headerName)?.trim() : undefined
   if (incomingId) {
-    return new Request({ ...init, id: incomingId })
+    const req = new Request({ ...init, id: incomingId })
+    if (rawBody) req._setRawBody(rawBody)
+    return req
   }
   const req = new Request(init)
+  if (rawBody) req._setRawBody(rawBody)
   if (options.genReqId) {
     const generated = options.genReqId(req)
     const trimmed = typeof generated === 'string' ? generated.trim() : ''
@@ -302,7 +346,7 @@ export function createNodeServerTransport(
     handleProtocols(protocols, req) {
       const opts = upgradeOptions.get(req)
       if (opts?.protocol !== undefined) {
-        const sanitized = opts.protocol.replace(/[\r\n]+/g, '').trim()
+        const sanitized = stripCrLf(opts.protocol).trim()
         return sanitized || false
       }
       return protocols.values().next().value ?? false
@@ -314,7 +358,7 @@ export function createNodeServerTransport(
     if (!opts?.headers) return
     const extra = new Headers(opts.headers)
     for (const [rawName, rawValue] of extra) {
-      const name = rawName.replace(/[\r\n]+/g, '').trim()
+      const name = stripCrLf(rawName).trim()
       const lower = name.toLowerCase()
       if (
         !name ||
@@ -325,7 +369,7 @@ export function createNodeServerTransport(
       ) {
         continue
       }
-      const value = rawValue.replace(/[\r\n]+/g, '')
+      const value = stripCrLf(rawValue)
       headers.push(`${name}: ${value}`)
     }
   })
@@ -337,9 +381,9 @@ export function createNodeServerTransport(
         url: _req.url!,
         method: _req.method!,
         headers,
-        body: Readable.toWeb(_req) as ReadableStream,
       },
       options,
+      _req,
     )
     const res = new Response()
     let finishListener: ((status: number, statusText: string) => void) | undefined
