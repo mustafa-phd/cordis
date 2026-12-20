@@ -941,5 +941,28 @@ describe('cli-cordis daemon supervision', () => {
         else process.env.LOG_LEVEL = prevLog
       }
     })
+
+    it('forwards --mode, --env-dir, --env-file, and --no-env into workerConfig.env', async () => {
+      const config: Config = {
+        baseUrl: 'file:///tmp/test/',
+        path: './cordis.yml',
+      }
+      const cli = await setupCli(config)
+      mockStart.mockResolvedValue(undefined)
+
+      await cli.execute(
+        'run --in-process --mode production --env-dir ./deploy --env-file custom.env',
+      )
+      expect((mockStart.mock.calls.at(-1)![0] as Config).env).toEqual({
+        mode: 'production',
+        envDir: './deploy',
+        envFilePath: 'custom.env',
+      })
+
+      await cli.execute('run --in-process --no-env')
+      expect((mockStart.mock.calls.at(-1)![0] as Config).env).toBe(false)
+
+      await cli.dispose()
+    })
   })
 })

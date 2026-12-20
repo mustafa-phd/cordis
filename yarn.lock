@@ -70,6 +70,7 @@ __metadata:
   resolution: "@cordisjs/cli-cordis@workspace:packages/cli-cordis"
   dependencies:
     "@cordisjs/cli": "npm:^5.0.0-rc.1"
+    "@cordisjs/env": "npm:^2.0.0-rc.1"
     "@cordisjs/fs": "npm:^2.0.0-rc.2"
     "@cordisjs/fs-node": "npm:^1.0.0-rc.0"
     "@cordisjs/include": "npm:^2.0.0-rc.2"
@@ -80,6 +81,7 @@ __metadata:
     kleur: "npm:^4.1.5"
   peerDependencies:
     "@cordisjs/cli": ^5.0.0-rc.1
+    "@cordisjs/env": ^2.0.0-rc.1
     "@cordisjs/fs": ^2.0.0-rc.2
     "@cordisjs/fs-node": ^1.0.0-rc.0
     "@cordisjs/include": ^2.0.0-rc.2
@@ -101,15 +103,14 @@ __metadata:
   languageName: unknown
   linkType: soft
 
-"@cordisjs/env@workspace:packages/env":
+"@cordisjs/env@npm:^2.0.0-rc.1, @cordisjs/env@workspace:packages/env":
   version: 0.0.0-use.local
   resolution: "@cordisjs/env@workspace:packages/env"
   dependencies:
     "@cordisjs/fs": "npm:^2.0.0-rc.2"
     "@cordisjs/fs-memory": "npm:^1.0.0-rc.0"
+    "@cordisjs/wasm-loader": "npm:^1.0.0-rc.0"
     cordis: "npm:^4.0.0-rc.15"
-    dotenv: "npm:^17.4.2"
-    dotenv-expand: "npm:^13.0.0"
     schemastery: "npm:^3.18.0"
   peerDependencies:
     "@cordisjs/fs": ^2.0.0-rc.2
@@ -1945,22 +1946,6 @@ __metadata:
   dependencies:
     path-type: "npm:^4.0.0"
   checksum: 10c0/dcac00920a4d503e38bb64001acb19df4efc14536ada475725e12f52c16777afdee4db827f55f13a908ee7efc0cb282e2e3dbaeeb98c0993dd93d1802d3bf00c
-  languageName: node
-  linkType: hard
-
-"dotenv-expand@npm:^13.0.0":
-  version: 13.0.0
-  resolution: "dotenv-expand@npm:13.0.0"
-  dependencies:
-    dotenv: "npm:^17.4.2"
-  checksum: 10c0/debebb7807fedebb21078dc661d28d69d373f3a673165afea7f7a8c3b82f0da675e417b2d42c40b1f3d357741c8b24a77d6f4376886092a82456225b3d241b88
-  languageName: node
-  linkType: hard
-
-"dotenv@npm:^17.4.2":
-  version: 17.4.2
-  resolution: "dotenv@npm:17.4.2"
-  checksum: 10c0/164f8e77a646c8446867d5b588d26ea6005c8ea7c5eb41cf926f6113d23f2191355f6e0cfd95ea9bab98394a5b0a3f1e51a8399711b666fe55cc7b0bd745f942
   languageName: node
   linkType: hard
 

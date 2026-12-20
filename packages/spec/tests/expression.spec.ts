@@ -70,4 +70,68 @@ describe('expression evaluation', () => {
     expect(result.items[1]).toBe(rawList)
     expect(result.raw).toBe(rawList)
   })
+
+  /* oxlint-disable no-template-curly-in-string */
+  it('runs declarative ${VAR} interpolation via WASM before legacy JsExpr evaluation and skips RawValue', () => {
+    const result = interpolate(
+      {
+        n: 10,
+        env: {
+          HOST: 'db.local',
+          PORT: 5432,
+          EMPTY: '',
+        },
+      },
+      {
+        dsn: 'postgres://${HOST}:${PORT:-3306}/app',
+        fallback: '${MISSING:-default-val}',
+        fallbackEmpty: '${EMPTY:-from-empty}',
+        literal: '$${HOST}',
+        requiredOk: '${HOST:?host required}',
+        raw: { __rawValue: { template: '${UNTOUCHED} ${MISSING:?never}' } },
+        computed: { __jsExpr: 'n + 5' },
+      },
+      ['config'],
+    )
+
+    expect(result).toEqual({
+      dsn: 'postgres://db.local:5432/app',
+      fallback: 'default-val',
+      fallbackEmpty: 'from-empty',
+      literal: '${HOST}',
+      requiredOk: 'db.local',
+      raw: { template: '${UNTOUCHED} ${MISSING:?never}' },
+      computed: 15,
+    })
+  })
+  /* oxlint-enable no-template-curly-in-string */
+
+  it('aggregates missing and required interpolation errors with source locations', () => {
+    const locate = (path: PropertyKey[]) => ({
+      filename: '/app/cordis.yml',
+      line: path.includes('db') ? 4 : 7,
+      column: 3,
+    })
+
+    expect(() =>
+      interpolate(
+        { env: { EMPTY_TOKEN: '' } },
+        {
+          // oxlint-disable-next-line no-template-curly-in-string
+          db: { url: '${DATABASE_URL}' },
+          // oxlint-disable-next-line no-template-curly-in-string
+          auth: ['${EMPTY_TOKEN:?auth token required}'],
+        },
+        ['config'],
+        locate,
+        () => ['    at app (/app/cordis.yml:1:1)'],
+      ),
+    ).toThrow(
+      [
+        'failed to interpolate environment variables:',
+        '  - missing environment variable DATABASE_URL (at config.db.url, /app/cordis.yml:4:3)',
+        '  - missing required environment variable EMPTY_TOKEN: auth token required (at config.auth.0, /app/cordis.yml:7:3)',
+      ].join('\n'),
+    )
+  })
 })

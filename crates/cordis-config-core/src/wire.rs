@@ -1,6 +1,9 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::group::{diff_group, GroupAction};
+use crate::interpolate::{interpolate_env, InterpolateEnvResponse};
 use crate::isolate::{plan_isolate, IsolatePlan, IsolateSnapshot};
 use crate::journal::{apply_journal, flatten, reconcile, Conflict, Journal};
 use crate::patch::{
@@ -77,6 +80,14 @@ pub struct HandleSeekExprRequest {
     pub path: Vec<PathSegment>,
     pub expr: String,
     pub offset: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InterpolateEnvRequest {
+    pub value: ConfigValue,
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub base_path: Vec<PathSegment>,
 }
 
 pub fn diff_group_bytes(bytes: &[u8]) -> Result<Vec<u8>, postcard::Error> {
@@ -159,6 +170,12 @@ pub fn seek_expr_bytes(bytes: &[u8]) -> Result<Vec<u8>, postcard::Error> {
     let doc = parse_yaml(&req.content);
     let pos: Option<usize> = seek_expr(&req.content, &doc, &req.path, &req.expr, req.offset);
     postcard::to_allocvec(&pos)
+}
+
+pub fn interpolate_env_bytes(bytes: &[u8]) -> Result<Vec<u8>, postcard::Error> {
+    let req: InterpolateEnvRequest = postcard::from_bytes(bytes)?;
+    let resp: InterpolateEnvResponse = interpolate_env(&req.value, &req.env, &req.base_path);
+    postcard::to_allocvec(&resp)
 }
 
 /// Stateful parsed YAML/JSON document for repeated `seek` and `seek_expr` lookups

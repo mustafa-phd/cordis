@@ -29,6 +29,7 @@ export interface ConfigCoreWasm {
   seek_bytes(bytes: Uint8Array): Uint8Array
   seek_expr_wasm(request: unknown): unknown
   seek_expr_bytes(bytes: Uint8Array): Uint8Array
+  interpolate_env_bytes(bytes: Uint8Array): Uint8Array
   ParsedYamlHandle: new (content: string) => ParsedYamlHandle
   config_core_version(): string
 }
@@ -700,4 +701,122 @@ export function planIsolateViaWasm(snapshot: {
     notifications,
     warnings,
   }
+}
+
+export interface InterpolationIssue {
+  key: string
+  path: PropertyKey[]
+  message: string
+  location?: { filename: string; line: number; column: number }
+}
+
+export interface InterpolateEnvResult<T = any> {
+  value: T
+  issues: InterpolationIssue[]
+}
+
+function hasInterpolatableString(value: unknown): boolean {
+  if (typeof value === 'string') {
+    return value.includes('$')
+  }
+  if (!value || typeof value !== 'object') return false
+  if (isRawValue(value) || isJsExpr(value)) return false
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) {
+      if (hasInterpolatableString(value[i])) return true
+    }
+    return false
+  }
+  if (isPlainObject(value)) {
+    for (const v of Object.values(value)) {
+      if (hasInterpolatableString(v)) return true
+    }
+  }
+  return false
+}
+
+function writePathSegments(writer: PostcardWriter, path: readonly PropertyKey[]) {
+  writer.writeU32(path.length)
+  for (let i = 0; i < path.length; i++) {
+    const seg = path[i]
+    if (typeof seg === 'number' && Number.isInteger(seg) && seg >= 0) {
+      writer.writeByte(1) // PathSegment::Index
+      writer.writeU32(seg)
+    } else {
+      writer.writeByte(0) // PathSegment::Key
+      writer.writeString(String(seg))
+    }
+  }
+}
+
+function readPathSegments(reader: PostcardReader): PropertyKey[] {
+  const len = reader.readU32()
+  const path: PropertyKey[] = new Array(len)
+  for (let i = 0; i < len; i++) {
+    const tag = reader.readU32()
+    if (tag === 0) {
+      path[i] = reader.readString()
+    } else if (tag === 1) {
+      path[i] = reader.readU32()
+    } else {
+      throw new RangeError(`Unknown PathSegment variant tag: ${tag}`)
+    }
+  }
+  return path
+}
+
+/**
+ * Delegates declarative `${VAR}`, `${VAR:-default}`, `${VAR:?message}`, and `$${LITERAL}`
+ * interpolation across a config value tree to `cordis-config-core` over binary `postcard` WASM.
+ *
+ * Skips `RawValue` nodes and leaves `JsExpr` nodes untouched.
+ */
+export function interpolateEnvViaWasm<T = any>(
+  value: T,
+  env: Readonly<Record<string, unknown>>,
+  basePath: readonly PropertyKey[] = [],
+): InterpolateEnvResult<T> {
+  if (!hasInterpolatableString(value)) {
+    return { value, issues: [] }
+  }
+
+  const wasm = requireConfigCoreWasm()
+  const codec = new PostcardConfigCodec()
+  const writer = new PostcardWriter()
+
+  codec.writeValue(writer, value)
+
+  const envEntries: [string, string][] = []
+  for (const [k, v] of Object.entries(env)) {
+    if (v !== undefined && v !== null) {
+      envEntries.push([k, typeof v === 'string' ? v : String(v)])
+    }
+  }
+  writer.writeU32(envEntries.length)
+  for (let i = 0; i < envEntries.length; i++) {
+    writer.writeString(envEntries[i][0])
+    writer.writeString(envEntries[i][1])
+  }
+
+  writePathSegments(writer, basePath)
+
+  const resBytes = wasm.interpolate_env_bytes(writer.finish())
+  const reader = new PostcardReader(resBytes)
+  const interpolatedValue = codec.readValue(reader) as T
+
+  const issueCount = reader.readU32()
+  const issues: InterpolationIssue[] = new Array(issueCount)
+  for (let i = 0; i < issueCount; i++) {
+    const key = reader.readString()
+    const path = readPathSegments(reader)
+    const message = reader.readString()
+    const location = reader.readOption(() => ({
+      filename: reader.readString(),
+      line: reader.readU32(),
+      column: reader.readU32(),
+    }))
+    issues[i] = location ? { key, path, message, location } : { key, path, message }
+  }
+
+  return { value: interpolatedValue, issues }
 }

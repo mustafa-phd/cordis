@@ -1,5 +1,6 @@
 import { Context } from 'cordis'
 import { noop } from 'cosmokit'
+import Env from '@cordisjs/env'
 import Fs from '@cordisjs/fs'
 import NodeFs from '@cordisjs/fs-node'
 import Include from '@cordisjs/include'
@@ -28,6 +29,8 @@ export interface Config {
   watch?: boolean
   /** Minimum log verbosity level (`error`, `warn`, `info`, or `debug`). */
   logLevel?: LogLevelName
+  /** Environment loading options passed to `@cordisjs/env`, or `false` to disable auto-loading. */
+  env?: false | Env.Config
 }
 
 /**
@@ -100,6 +103,9 @@ export async function start(config: Config) {
   try {
     await appCtx.use(Fs, { baseUrl: config.baseUrl })
     await appCtx.use(NodeFs)
+    if (config.env !== false) {
+      await appCtx.use(Env, config.env ?? {})
+    }
     if (config.prelude?.length) {
       const hosted = appCtx.extend({ [Spec.hostKey]: { ctx: appCtx } })
       for (const item of config.prelude) {

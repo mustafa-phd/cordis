@@ -1,5 +1,5 @@
 import { ChildProcess, fork } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -1324,6 +1324,153 @@ export function apply(ctx) {
       expect(code).toBe(1)
       expect(stderr).toContain('rejection after logger dispose')
       expect(stderr).toContain('exception after logger dispose')
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
+    }
+  }, 10000)
+
+  /* oxlint-disable no-template-curly-in-string */
+  it('auto-loads @cordisjs/env before prelude and Include and interpolates ${VAR} in cordis.yml', async () => {
+    const outFile = join(dir, 'interpolated.json')
+    mkdirSync(join(dir, 'deploy'), { recursive: true })
+    writeFileSync(join(dir, 'deploy', '.env'), 'APP_HOST=base.local\nAPP_PORT=3000\n')
+    writeFileSync(join(dir, 'deploy', '.env.production'), 'APP_HOST=prod.local\n')
+    writeFileSync(
+      join(dir, 'capture.mjs'),
+      `
+import { writeFileSync } from 'node:fs'
+
+export function apply(ctx, config) {
+  writeFileSync(${JSON.stringify(outFile)}, JSON.stringify({
+    config,
+    stdEnvHost: ctx.get('std:env')?.APP_HOST,
+  }))
+  process.exit(0)
+}
+`,
+    )
+    writeFileSync(
+      join(dir, 'cordis.yml'),
+      [
+        '- id: capture',
+        '  name: ./capture.mjs',
+        '  config:',
+        '    endpoint: "https://${APP_HOST}:${APP_PORT:-8080}"',
+        '    fallback: "${MISSING_VAR:-fallback-val}"',
+        '    literal: "$${APP_HOST}"',
+        '',
+      ].join('\n'),
+    )
+
+    const main = fileURLToPath(new URL('../src/worker/main.ts', import.meta.url))
+    const options: Config = {
+      baseUrl: pathToFileURL(dir + '/').href,
+      path: './cordis.yml',
+      daemon: { enabled: false },
+      env: { mode: 'production', envDir: './deploy' },
+    }
+    const child = fork(main, [], {
+      execArgv: ['--import', 'tsx'],
+      env: { ...process.env, CORDIS_LOADER_OPTIONS: JSON.stringify(options) },
+      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+    })
+    let stderr = ''
+    child.stderr?.on('data', (chunk) => {
+      stderr += String(chunk)
+    })
+    try {
+      const [code] = await new Promise<[number | null, NodeJS.Signals | null]>((resolve) =>
+        child.once('exit', (c, s) => resolve([c, s])),
+      )
+      expect(code, stderr).toBe(0)
+      expect(existsSync(outFile)).toBe(true)
+      const captured = JSON.parse(readFileSync(outFile, 'utf8'))
+      expect(captured).toEqual({
+        config: {
+          endpoint: 'https://prod.local:3000',
+          fallback: 'fallback-val',
+          literal: '${APP_HOST}',
+        },
+        stdEnvHost: 'prod.local',
+      })
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
+    }
+  }, 10000)
+  /* oxlint-enable no-template-curly-in-string */
+
+  it('skips @cordisjs/env auto-loading when env is false (--no-env)', async () => {
+    const outFile = join(dir, 'no-env.json')
+    writeFileSync(join(dir, '.env'), 'SHOULD_NOT_LOAD=yes\n')
+    writeFileSync(
+      join(dir, 'check-no-env.mjs'),
+      `
+import { writeFileSync } from 'node:fs'
+
+export function apply(ctx) {
+  writeFileSync(${JSON.stringify(outFile)}, JSON.stringify({ hasStdEnv: ctx.get('std:env') !== undefined }))
+  process.exit(0)
+}
+`,
+    )
+    writeFileSync(join(dir, 'cordis.yml'), '- id: check-no-env\n  name: ./check-no-env.mjs\n')
+
+    const main = fileURLToPath(new URL('../src/worker/main.ts', import.meta.url))
+    const options: Config = {
+      baseUrl: pathToFileURL(dir + '/').href,
+      path: './cordis.yml',
+      daemon: { enabled: false },
+      env: false,
+    }
+    const child = fork(main, [], {
+      execArgv: ['--import', 'tsx'],
+      env: { ...process.env, CORDIS_LOADER_OPTIONS: JSON.stringify(options) },
+      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+    })
+    let stderr = ''
+    child.stderr?.on('data', (chunk) => {
+      stderr += String(chunk)
+    })
+    try {
+      const [code] = await new Promise<[number | null, NodeJS.Signals | null]>((resolve) =>
+        child.once('exit', (c, s) => resolve([c, s])),
+      )
+      expect(code, stderr).toBe(0)
+      expect(JSON.parse(readFileSync(outFile, 'utf8'))).toEqual({ hasStdEnv: false })
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
+    }
+  }, 10000)
+
+  it('aborts startup with aggregated validation error when required env schema variables fail', async () => {
+    const main = fileURLToPath(new URL('../src/worker/main.ts', import.meta.url))
+    const options: Config = {
+      baseUrl: pathToFileURL(dir + '/').href,
+      path: './cordis.yml',
+      daemon: { enabled: false },
+      env: {
+        schema: {
+          REQUIRED_DB_URL: { type: 'string', required: true },
+          REQUIRED_PORT: { type: 'int', required: true },
+        },
+      },
+    }
+    const child = fork(main, [], {
+      execArgv: ['--import', 'tsx'],
+      env: { ...process.env, CORDIS_LOADER_OPTIONS: JSON.stringify(options) },
+      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+    })
+    let stderr = ''
+    child.stderr?.on('data', (chunk) => {
+      stderr += String(chunk)
+    })
+    try {
+      const [code] = await new Promise<[number | null, NodeJS.Signals | null]>((resolve) =>
+        child.once('exit', (c, s) => resolve([c, s])),
+      )
+      expect(code).not.toBe(0)
+      expect(stderr).toContain('REQUIRED_DB_URL (env.REQUIRED_DB_URL)')
+      expect(stderr).toContain('REQUIRED_PORT (env.REQUIRED_PORT)')
     } finally {
       if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
     }

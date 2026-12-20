@@ -4,6 +4,7 @@ import { join, resolve } from 'node:path'
 const rootDir = resolve(import.meta.dirname, '..')
 
 const REQUIRED_ARTIFACTS = [
+  'packages/env/wasm/cordis_env/cordis_env.js',
   'packages/package-manager/wasm/cordis_package_manager/cordis_package_manager.js',
   'packages/spec/wasm/cordis_config_core/cordis_config_core.js',
 ]

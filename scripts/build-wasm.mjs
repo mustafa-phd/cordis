@@ -11,6 +11,10 @@ const WASM_TARGETS = [
     wasmRoot: join(rootDir, 'packages', 'spec', 'wasm'),
   },
   {
+    crateName: 'cordis_env',
+    wasmRoot: join(rootDir, 'packages', 'env', 'wasm'),
+  },
+  {
     crateName: 'cordis_package_manager',
     wasmRoot: join(rootDir, 'packages', 'package-manager', 'wasm'),
   },
