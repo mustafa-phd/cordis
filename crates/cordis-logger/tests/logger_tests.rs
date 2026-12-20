@@ -1,11 +1,13 @@
 use std::collections::BTreeMap;
+use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use cordis_logger::{
     expand_error, hyphenate, parse_log_level, redact_value, resolve_env_log_level_from,
-    EncodedRecord, ExportOutcome, Exporter, ExporterConfig, ExporterMeta, LogError, LogValue,
-    Logger, LoggerLevel, LoggerService, LoggerType, Message, OutputFormat, RedactConfig,
+    ConsoleExporter, EncodedRecord, ExportOutcome, Exporter, ExporterConfig, ExporterMeta,
+    LogError, LogValue, Logger, LoggerLevel, LoggerService, LoggerType, Message, OutputFormat,
+    RedactConfig,
 };
 
 struct CaptureExporter {
@@ -637,4 +639,267 @@ fn structured_logging_matches_shared_conformance_fixture() {
         });
         assert_eq!(actual, expected, "env precedence mismatch for {name}");
     }
+}
+
+#[derive(Clone, Default)]
+struct SharedWriter(Arc<Mutex<Vec<u8>>>);
+
+impl SharedWriter {
+    fn take_string(&self) -> String {
+        let mut guard = self.0.lock().unwrap();
+        let out = String::from_utf8(guard.clone()).unwrap();
+        guard.clear();
+        out
+    }
+
+    fn take_bytes(&self) -> Vec<u8> {
+        let mut guard = self.0.lock().unwrap();
+        std::mem::take(&mut *guard)
+    }
+}
+
+impl Write for SharedWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn has_external_exporter_tracks_default_console_custom_and_clear_transitions() {
+    let service = LoggerService::new();
+
+    // Default ConsoleExporter is registered alongside BufferExporter.
+    assert!(service.has_external_exporter());
+    let console_id = service
+        .console_exporter_id()
+        .expect("default ConsoleExporter should be registered");
+
+    // Removing the default ConsoleExporter leaves only BufferExporter.
+    assert!(service.remove_exporter(console_id));
+    assert!(!service.remove_exporter(console_id));
+    assert_eq!(service.console_exporter_id(), None);
+    assert!(!service.has_external_exporter());
+
+    // BufferExporter still captures snapshots when ConsoleExporter is removed.
+    service.logger("root").info(vec!["buffered only".into()]);
+    let snap = service.buffer_snapshot();
+    assert_eq!(snap.len(), 1);
+    assert_eq!(snap[0].args[0].to_display_string(), "buffered only");
+
+    // Registering and removing a custom exporter toggles has_external_exporter.
+    let (cap, _captured) = CaptureExporter::new(3);
+    let cap_id = service.register_exporter(cap);
+    assert!(service.has_external_exporter());
+    assert!(service.remove_exporter(cap_id));
+    assert!(!service.has_external_exporter());
+
+    // clear_exporters removes all exporters (including BufferExporter and ConsoleExporter).
+    let service2 = LoggerService::new();
+    assert!(service2.has_external_exporter());
+    service2.clear_exporters();
+    assert!(!service2.has_external_exporter());
+    assert_eq!(service2.console_exporter_id(), None);
+    service2.logger("root").info(vec!["dropped".into()]);
+    assert!(service2.buffer_snapshot().is_empty());
+
+    // Registering a new exporter after clear_exporters re-enables has_external_exporter.
+    let (cap2, captured2) = CaptureExporter::new(3);
+    service2.register_exporter(cap2);
+    assert!(service2.has_external_exporter());
+    service2.logger("root").info(vec!["after clear".into()]);
+    assert_eq!(captured2.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn console_exporter_formats_pretty_json_and_postcard_with_custom_writer() {
+    let service = LoggerService::with_clock(Arc::new(|| 1_700_000_000_555));
+    let console_id = service.console_exporter_id().unwrap();
+    assert!(service.remove_exporter(console_id));
+
+    // Pretty mode (default) with debug level enabled and multiline output.
+    let pretty_writer = SharedWriter::default();
+    let pretty_exporter = Arc::new(ConsoleExporter::with_writer(
+        ExporterConfig::new().with_default_level(LoggerLevel::Debug.as_u8()),
+        pretty_writer.clone(),
+    ));
+    let pretty_id = service.register_exporter(pretty_exporter);
+
+    let logger = service.logger("app");
+    logger.info(vec!["hello %s %d".into(), "world".into(), 42i64.into()]);
+    logger.warn(vec!["line1\nline2".into()]);
+    logger.error(vec!["boom".into()]);
+    logger.debug(vec!["trace".into()]);
+
+    let pretty_out = pretty_writer.take_string();
+    assert_eq!(
+        pretty_out,
+        "[I] app hello world 42\n[W] app line1\n    line2\n[E] app boom\n[D] app trace\n"
+    );
+    assert!(service.remove_exporter(pretty_id));
+
+    // Pretty mode with ANSI colors enabled.
+    let color_writer = SharedWriter::default();
+    let color_exporter = Arc::new(ConsoleExporter::with_writer(
+        ExporterConfig::new().with_colors(Some(2)),
+        color_writer.clone(),
+    ));
+    let color_id = service.register_exporter(color_exporter);
+    logger.info(vec!["colored".into()]);
+    let code = Logger::code("app", Some(2)).unwrap();
+    let expected_label = Logger::color(Some(2), code, "app", ";1");
+    assert_eq!(
+        color_writer.take_string(),
+        format!("[I] {expected_label} colored\n")
+    );
+    assert!(service.remove_exporter(color_id));
+
+    // JSON (NDJSON) mode.
+    let json_writer = SharedWriter::default();
+    let json_exporter = Arc::new(ConsoleExporter::with_writer(
+        ExporterConfig::new().with_format(OutputFormat::Json),
+        json_writer.clone(),
+    ));
+    let json_id = service.register_exporter(json_exporter);
+    logger.info(vec!["structured %s".into(), "ok".into()]);
+    let json_line = json_writer.take_string();
+    assert!(json_line.ends_with('\n'));
+    let parsed: serde_json::Value = serde_json::from_str(json_line.trim_end()).unwrap();
+    assert_eq!(parsed["ts"], 1_700_000_000_555u64);
+    assert_eq!(parsed["level"], 2);
+    assert_eq!(parsed["type"], "info");
+    assert_eq!(parsed["name"], "app");
+    assert_eq!(parsed["msg"], "structured ok");
+    assert!(service.remove_exporter(json_id));
+
+    // Postcard binary mode.
+    let bin_writer = SharedWriter::default();
+    let bin_exporter = Arc::new(ConsoleExporter::with_writer(
+        ExporterConfig::new().with_format(OutputFormat::Postcard),
+        bin_writer.clone(),
+    ));
+    service.register_exporter(bin_exporter);
+    logger.warn(vec!["binary".into()]);
+    let bytes = bin_writer.take_bytes();
+    let decoded = Message::from_postcard(&bytes).unwrap();
+    assert_eq!(decoded.name, "app");
+    assert_eq!(decoded.kind, LoggerType::Warn);
+    assert_eq!(decoded.args, vec![LogValue::from("binary")]);
+}
+
+#[test]
+fn console_exporter_redacts_secrets_and_renders_child_bindings() {
+    let service = LoggerService::with_clock(Arc::new(|| 1_700_000_000_999));
+    let console_id = service.console_exporter_id().unwrap();
+    assert!(service.remove_exporter(console_id));
+
+    // Service-wide redaction for auth headers, plus exporter-level redaction for api_key.
+    service.set_redact(Some(RedactConfig::new(["req.authorization"])));
+
+    let pretty_writer = SharedWriter::default();
+    let pretty_exporter = Arc::new(ConsoleExporter::with_writer(
+        ExporterConfig::new().with_redact(RedactConfig::new(["*.api_key"])),
+        pretty_writer.clone(),
+    ));
+    service.register_exporter(pretty_exporter);
+
+    let json_writer = SharedWriter::default();
+    let json_exporter = Arc::new(ConsoleExporter::with_writer(
+        ExporterConfig::new()
+            .with_format(OutputFormat::Json)
+            .with_redact(RedactConfig::new(["*.api_key"])),
+        json_writer.clone(),
+    ));
+    service.register_exporter(json_exporter);
+
+    let mut req = BTreeMap::new();
+    req.insert("authorization".into(), LogValue::from("Bearer secret-jwt"));
+    req.insert("method".into(), LogValue::from("POST"));
+    let mut payload = BTreeMap::new();
+    payload.insert("req".into(), LogValue::Object(req));
+
+    let mut ctx_binding = BTreeMap::new();
+    ctx_binding.insert("api_key".into(), LogValue::from("sk-live-123"));
+    ctx_binding.insert("tenant".into(), LogValue::from("acme"));
+
+    let child = service
+        .logger("http")
+        .child([("reqId", LogValue::from("req-7"))])
+        .child([("auth", LogValue::Object(ctx_binding))]);
+
+    child.info(vec!["handled %o".into(), LogValue::Object(payload)]);
+
+    let pretty_out = pretty_writer.take_string();
+    assert!(!pretty_out.contains("Bearer secret-jwt"));
+    assert!(!pretty_out.contains("sk-live-123"));
+    assert!(pretty_out.starts_with("[I] http handled "));
+    assert!(pretty_out.contains("\"authorization\":\"[Redacted]\""));
+    assert!(pretty_out.contains("\"api_key\":\"[Redacted]\""));
+    assert!(pretty_out.contains("\"reqId\":\"req-7\""));
+    assert!(pretty_out.contains("\"tenant\":\"acme\""));
+
+    let json_out = json_writer.take_string();
+    assert!(!json_out.contains("Bearer secret-jwt"));
+    assert!(!json_out.contains("sk-live-123"));
+    let parsed: serde_json::Value = serde_json::from_str(json_out.trim_end()).unwrap();
+    assert_eq!(parsed["bindings"]["reqId"], "req-7");
+    assert_eq!(parsed["bindings"]["auth"]["api_key"], "[Redacted]");
+    assert_eq!(parsed["bindings"]["auth"]["tenant"], "acme");
+}
+
+#[test]
+fn console_exporter_reports_writer_errors_with_failure_suppression() {
+    struct FailingWriter;
+    impl Write for FailingWriter {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err(io::Error::other("disk full"))
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let service = LoggerService::new();
+    let console_id = service.console_exporter_id().unwrap();
+    assert!(service.remove_exporter(console_id));
+
+    service.register_exporter(Arc::new(ConsoleExporter::with_writer(
+        ExporterConfig::new(),
+        FailingWriter,
+    )));
+    let (cap, captured) = CaptureExporter::new(3);
+    service.register_exporter(cap);
+
+    let logger = service.logger("root");
+    logger.info(vec!["first".into()]);
+    logger.info(vec!["second".into()]);
+
+    let reports: Vec<String> = captured
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|m| m.name == "logger")
+        .map(|m| m.args[0].to_display_string())
+        .collect();
+    assert_eq!(reports, vec!["Error: disk full"]);
+}
+
+#[test]
+fn clear_exporters_preserves_lazy_sn_and_clock_skip() {
+    let clock_calls = Arc::new(AtomicUsize::new(0));
+    let clock_clone = Arc::clone(&clock_calls);
+    let service = LoggerService::with_clock(Arc::new(move || {
+        clock_clone.fetch_add(1, Ordering::SeqCst);
+        999
+    }));
+    service.clear_exporters();
+
+    service.logger("root").info(vec!["no exporters".into()]);
+    assert_eq!(service.sequence_number(), 0);
+    assert_eq!(clock_calls.load(Ordering::SeqCst), 0);
+    assert!(!service.has_external_exporter());
 }

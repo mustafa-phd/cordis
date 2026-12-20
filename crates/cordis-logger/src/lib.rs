@@ -13,6 +13,7 @@
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fmt;
+use std::io::Write;
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
@@ -891,6 +892,151 @@ pub trait Exporter: Send + Sync {
     fn export(&self, message: &Message) -> ExportOutcome;
 }
 
+enum ConsoleTarget {
+    Stderr,
+    Writer(Mutex<Box<dyn Write + Send>>),
+}
+
+/// Built-in console exporter that formats log records using [`Logger::format`] (or
+/// [`Logger::format_json`] / `postcard` according to [`ExporterMeta::format`]) and writes
+/// lines to `stderr` on native targets, a safe no-op on `wasm32`, or a custom writer.
+pub struct ConsoleExporter {
+    config: ExporterConfig,
+    target: ConsoleTarget,
+}
+
+impl Default for ConsoleExporter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ConsoleExporter {
+    /// Creates a `ConsoleExporter` with default configuration writing to `stderr` on native
+    /// targets (and acting as a safe no-op on `wasm32`).
+    pub fn new() -> Self {
+        Self::with_config(ExporterConfig::new())
+    }
+
+    /// Creates a `ConsoleExporter` with an explicit [`ExporterConfig`] writing to `stderr` on
+    /// native targets (and acting as a safe no-op on `wasm32`).
+    pub fn with_config(config: ExporterConfig) -> Self {
+        Self {
+            config,
+            target: ConsoleTarget::Stderr,
+        }
+    }
+
+    /// Creates a `ConsoleExporter` backed by a custom [`Write`] sink (useful for deterministic
+    /// tests and custom destinations on both native and `wasm32` targets).
+    pub fn with_writer<W: Write + Send + 'static>(config: ExporterConfig, writer: W) -> Self {
+        Self {
+            config,
+            target: ConsoleTarget::Writer(Mutex::new(Box::new(writer))),
+        }
+    }
+
+    /// Formats `message` into a single console text record (`Pretty` or `Json`), applying
+    /// `self.config.meta.redact` when configured.
+    pub fn render(&self, message: &Message) -> String {
+        let effective = match &self.config.meta.redact {
+            Some(redact) if !redact.paths.is_empty() => {
+                std::borrow::Cow::Owned(redact_message(message, redact))
+            }
+            _ => std::borrow::Cow::Borrowed(message),
+        };
+
+        if self.config.meta.format == OutputFormat::Json {
+            let mut plain_cfg = self.config.clone();
+            plain_cfg.meta.redact = None;
+            return Logger::format_json(&plain_cfg, &effective);
+        }
+
+        let prefix = match effective.kind {
+            LoggerType::Error => "[E]",
+            LoggerType::Warn => "[W]",
+            LoggerType::Info => "[I]",
+            LoggerType::Debug => "[D]",
+        };
+        let code = Logger::code(&effective.name, self.config.meta.colors).unwrap_or(0);
+        let label = Logger::color(self.config.meta.colors, code, &effective.name, ";1");
+        let body = Logger::format_redacted(&self.config, &effective).replace('\n', "\n    ");
+
+        if effective.bindings.is_empty() {
+            format!("{prefix} {label} {body}")
+        } else {
+            let bindings = LogValue::Object(effective.bindings.clone())
+                .stringify()
+                .unwrap_or_else(|_| "{}".to_string());
+            format!("{prefix} {label} {body} {bindings}")
+        }
+    }
+
+    fn write_line(&self, line: &str) -> ExportOutcome {
+        match &self.target {
+            ConsoleTarget::Stderr => {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let _ = writeln!(std::io::stderr(), "{line}");
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let _ = line;
+                }
+                ExportOutcome::Delivered
+            }
+            ConsoleTarget::Writer(writer) => {
+                let mut guard = writer.lock().unwrap();
+                match writeln!(guard, "{line}") {
+                    Ok(()) => ExportOutcome::Delivered,
+                    Err(err) => ExportOutcome::Failed(LogError::new(err.to_string())),
+                }
+            }
+        }
+    }
+
+    fn write_bytes(&self, bytes: &[u8]) -> ExportOutcome {
+        match &self.target {
+            ConsoleTarget::Stderr => {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let _ = std::io::stderr().write_all(bytes);
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let _ = bytes;
+                }
+                ExportOutcome::Delivered
+            }
+            ConsoleTarget::Writer(writer) => {
+                let mut guard = writer.lock().unwrap();
+                match guard.write_all(bytes) {
+                    Ok(()) => ExportOutcome::Delivered,
+                    Err(err) => ExportOutcome::Failed(LogError::new(err.to_string())),
+                }
+            }
+        }
+    }
+}
+
+impl Exporter for ConsoleExporter {
+    fn config(&self) -> Result<ExporterConfig, LogError> {
+        Ok(self.config.clone())
+    }
+
+    fn export(&self, message: &Message) -> ExportOutcome {
+        if self.config.meta.format == OutputFormat::Postcard {
+            return match Logger::encode(&self.config, message) {
+                Ok(EncodedRecord::Binary(bytes)) => self.write_bytes(&bytes),
+                Ok(EncodedRecord::Text(text)) => self.write_line(&text),
+                Err(err) => ExportOutcome::Failed(LogError::new(err.to_string())),
+            };
+        }
+        let line = self.render(message);
+        self.write_line(&line)
+    }
+}
+
 /// Static utility methods and named logging facade.
 #[derive(Clone)]
 pub struct Logger {
@@ -1272,6 +1418,8 @@ struct ServiceInner {
     buffer: VecDeque<Message>,
     sn_message: u64,
     sn_exporter: u64,
+    buffer_exporter_id: Option<u64>,
+    console_exporter_id: Option<u64>,
     exporters: Vec<RegisteredExporter>,
     clock: ClockFn,
     redact: Option<RedactConfig>,
@@ -1291,7 +1439,8 @@ impl Default for LoggerService {
 }
 
 impl LoggerService {
-    /// Creates a new `LoggerService` with a default 1,000-entry bounded buffer exporter.
+    /// Creates a new `LoggerService` with a default 1,000-entry bounded buffer exporter
+    /// and a default [`ConsoleExporter`] sink.
     pub fn new() -> Self {
         Self::with_clock(default_clock())
     }
@@ -1304,6 +1453,8 @@ impl LoggerService {
                 buffer: VecDeque::new(),
                 sn_message: 0,
                 sn_exporter: 0,
+                buffer_exporter_id: None,
+                console_exporter_id: None,
                 exporters: Vec::new(),
                 clock,
                 redact: None,
@@ -1331,8 +1482,30 @@ impl LoggerService {
                 ExportOutcome::Delivered
             }
         }
-        service.register_exporter(Arc::new(BufferExporter { inner: weak_inner }));
+        let buffer_id = service.register_exporter(Arc::new(BufferExporter { inner: weak_inner }));
+        let console_id = service.register_exporter(Arc::new(ConsoleExporter::new()));
+        {
+            let mut guard = service.inner.lock().unwrap();
+            guard.buffer_exporter_id = Some(buffer_id);
+            guard.console_exporter_id = Some(console_id);
+        }
         service
+    }
+
+    /// Returns `true` if at least one external log exporter (excluding the built-in
+    /// in-memory buffer exporter) is currently registered.
+    pub fn has_external_exporter(&self) -> bool {
+        let guard = self.inner.lock().unwrap();
+        guard
+            .exporters
+            .iter()
+            .any(|entry| Some(entry.id) != guard.buffer_exporter_id)
+    }
+
+    /// Returns the numeric exporter ID of the default [`ConsoleExporter`] if it is still
+    /// registered, or `None` if it has been removed or cleared.
+    pub fn console_exporter_id(&self) -> Option<u64> {
+        self.inner.lock().unwrap().console_exporter_id
     }
 
     /// Configures service-wide declarative path redaction applied before dispatch to all
@@ -1405,12 +1578,24 @@ impl LoggerService {
         let mut guard = self.inner.lock().unwrap();
         let before = guard.exporters.len();
         guard.exporters.retain(|entry| entry.id != id);
-        guard.exporters.len() < before
+        let removed = guard.exporters.len() < before;
+        if removed {
+            if guard.buffer_exporter_id == Some(id) {
+                guard.buffer_exporter_id = None;
+            }
+            if guard.console_exporter_id == Some(id) {
+                guard.console_exporter_id = None;
+            }
+        }
+        removed
     }
 
-    /// Removes all registered exporters (including the default buffer exporter).
+    /// Removes all registered exporters (including the default buffer and console exporters).
     pub fn clear_exporters(&self) {
-        self.inner.lock().unwrap().exporters.clear();
+        let mut guard = self.inner.lock().unwrap();
+        guard.exporters.clear();
+        guard.buffer_exporter_id = None;
+        guard.console_exporter_id = None;
     }
 
     /// Marks an asynchronous export `(exporter_id, sn)` as delivered.
