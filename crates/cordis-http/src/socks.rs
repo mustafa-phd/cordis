@@ -13,12 +13,15 @@ use ntex::io::{Base, Io};
 use ntex::service::{Ctx, Service};
 use ntex::{Error as NtexError, SharedCfg};
 use percent_encoding::percent_decode_str;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use url::Url;
 
 use crate::config::{SocksDnsMode, SocksProxyDescriptor, SocksVersion};
-use crate::wire::{is_valid_http_field_value, is_valid_http_host};
+use crate::wire::{
+    is_valid_http_field_value, is_valid_http_host, read_line_bounded, MAX_HTTP1_HEADERS,
+    MAX_HTTP1_HEADER_BYTES, MAX_HTTP1_LINE_BYTES,
+};
 
 const DEFAULT_PROXY_HANDSHAKE_TIMEOUT_MS: u64 = 10_000;
 
@@ -220,14 +223,12 @@ pub async fn negotiate_http_connect(
     stream.flush().await?;
 
     let mut reader = BufReader::new(stream);
-    let mut status_line = String::new();
-    let n = reader.read_line(&mut status_line).await?;
-    if n == 0 {
+    let Some(status_line) = read_line_bounded(&mut reader, MAX_HTTP1_LINE_BYTES).await? else {
         return Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
             "HTTP CONNECT proxy closed connection unexpectedly",
         ));
-    }
+    };
 
     let status_code = status_line
         .split_whitespace()
@@ -240,12 +241,32 @@ pub async fn negotiate_http_connect(
             )
         })?;
 
-    // Drain remaining response headers until blank line.
+    // Drain remaining response headers until blank line with strict bounds.
+    let mut header_count = 0usize;
+    let mut total_header_bytes = 0usize;
     loop {
-        let mut line = String::new();
-        let read = reader.read_line(&mut line).await?;
-        if read == 0 || line == "\r\n" || line == "\n" {
+        let Some(line) = read_line_bounded(&mut reader, MAX_HTTP1_LINE_BYTES).await? else {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "HTTP CONNECT proxy closed connection before end of headers",
+            ));
+        };
+        total_header_bytes = total_header_bytes.saturating_add(line.len());
+        if total_header_bytes > MAX_HTTP1_HEADER_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "HTTP CONNECT response headers exceed maximum size",
+            ));
+        }
+        if line == "\r\n" || line == "\n" {
             break;
+        }
+        header_count += 1;
+        if header_count > MAX_HTTP1_HEADERS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "HTTP CONNECT response exceeds maximum header count",
+            ));
         }
     }
 

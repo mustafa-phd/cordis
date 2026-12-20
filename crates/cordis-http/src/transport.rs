@@ -83,7 +83,7 @@ mod native {
     use ntex::http::Method;
     use ntex::ws::{CloseCode, CloseReason, Frame, Message, WsClient, WsClientConfig, WsSink};
     use ntex::SharedCfg;
-    use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpStream;
     use tokio::sync::{mpsc, oneshot};
     use url::Url;
@@ -99,7 +99,9 @@ mod native {
     use crate::proxy_pool::{LruProxyPool, PROXY_DISPATCHER_CACHE_LIMIT};
     use crate::socks::ProxyConnector;
     use crate::wire::{
-        is_valid_http_field_value, is_valid_http_host, is_valid_http_token, is_valid_request_target,
+        is_valid_http_field_value, is_valid_http_host, is_valid_http_token,
+        is_valid_request_target, read_line_bounded, MAX_HTTP1_HEADERS, MAX_HTTP1_HEADER_BYTES,
+        MAX_HTTP1_LINE_BYTES,
     };
 
     use super::HttpTransport;
@@ -671,12 +673,6 @@ mod native {
         )
     }
 
-    /// Maximum length in bytes of a single HTTP/1.1 status, header, chunk-size, or trailer line.
-    const MAX_HTTP1_LINE_BYTES: usize = 8 * 1024;
-    /// Maximum number of HTTP/1.1 response header (or trailer) lines accepted from a forward proxy.
-    const MAX_HTTP1_HEADERS: usize = 128;
-    /// Maximum total bytes across the HTTP/1.1 response header (or trailer) block.
-    const MAX_HTTP1_HEADER_BYTES: usize = 64 * 1024;
     /// Maximum number of hex digits allowed in an HTTP/1.1 chunk-size line.
     const MAX_HTTP1_CHUNK_HEX_DIGITS: usize = 16;
     /// Maximum HTTP/1.1 forward proxy response body size (16 MiB).
@@ -698,46 +694,6 @@ mod native {
         headers: HttpHeaders,
         framing: Http1BodyFraming,
         keep_alive: bool,
-    }
-
-    async fn read_line_bounded<R: AsyncBufRead + Unpin>(
-        reader: &mut R,
-        max_bytes: usize,
-    ) -> io::Result<Option<String>> {
-        let mut bytes = Vec::new();
-        loop {
-            let available = reader.fill_buf().await?;
-            if available.is_empty() {
-                if bytes.is_empty() {
-                    return Ok(None);
-                }
-                break;
-            }
-            if let Some(pos) = available.iter().position(|&b| b == b'\n') {
-                let take_len = pos + 1;
-                if bytes.len().saturating_add(take_len) > max_bytes {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "HTTP/1.1 response line exceeds maximum length",
-                    ));
-                }
-                bytes.extend_from_slice(&available[..take_len]);
-                reader.consume(take_len);
-                break;
-            }
-            let avail_len = available.len();
-            if bytes.len().saturating_add(avail_len) > max_bytes {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "HTTP/1.1 response line exceeds maximum length",
-                ));
-            }
-            bytes.extend_from_slice(available);
-            reader.consume(avail_len);
-        }
-        String::from_utf8(bytes).map(Some).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-8 in HTTP/1.1 line")
-        })
     }
 
     async fn race_abort<T, F>(signal: Option<&AbortSignal>, fut: F) -> Result<T, HttpError>
