@@ -70,6 +70,9 @@ describe('manifest', () => {
     for (const loaderError of [notFound, loadFailed]) {
       vi.resetModules()
       vi.doMock('../src/wasm.ts', () => ({
+        normalizeChangesViaWasm: () => {
+          throw loaderError
+        },
         requirePackageManagerWasm: () => {
           throw loaderError
         },

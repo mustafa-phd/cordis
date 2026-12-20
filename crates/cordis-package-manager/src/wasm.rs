@@ -1,7 +1,6 @@
-//! WebAssembly (`wasm-bindgen` + `serde-wasm-bindgen`) host boundary for `@cordisjs/package-manager`.
+//! WebAssembly (`wasm-bindgen` + binary `postcard`) host boundary for `@cordisjs/package-manager`.
 
 use cordis_wasm_bridge::{from_js, js_error, js_type_error, to_js, to_js_with_nulls};
-use serde::Deserialize;
 use serde_json::Value;
 use wasm_bindgen::prelude::*;
 
@@ -11,15 +10,10 @@ use crate::manifest::{
 use crate::pnpm_path::{
     dep_path_to_filename, may_be_file_directory, parse_dep_path, ref_to_relative,
 };
-use crate::state::{diff_state, name_of, split_name, PackageState};
+use crate::state::{diff_state, name_of, split_name};
 use crate::version::{compare_versions, is_in_range};
+use crate::wire::{self, DiffStateRequest};
 use crate::yarn_classic::parse_lock_versions;
-
-#[derive(Debug, Deserialize)]
-struct DiffStateRequest {
-    before: Vec<(String, PackageState)>,
-    after: Vec<(String, PackageState)>,
-}
 
 /// Returns the crate version string for bridge diagnostics.
 #[wasm_bindgen]
@@ -39,6 +33,13 @@ pub fn is_in_range_wasm(version: &str, min: &str, max: &str) -> bool {
     is_in_range(version, min, max)
 }
 
+/// Validate and normalize dependency change tuples over binary `postcard`.
+#[wasm_bindgen]
+pub fn normalize_changes_bytes(bytes: &[u8]) -> Result<Vec<u8>, JsValue> {
+    wire::normalize_changes_bytes(bytes)
+        .map_err(|err| js_type_error("normalize_changes_bytes", err))
+}
+
 /// Validate and normalize dependency change tuples over `serde-wasm-bindgen`.
 #[wasm_bindgen]
 pub fn normalize_changes_wasm(entries: JsValue) -> Result<JsValue, JsValue> {
@@ -46,6 +47,12 @@ pub fn normalize_changes_wasm(entries: JsValue) -> Result<JsValue, JsValue> {
     let normalized =
         normalize_changes(entries).map_err(|err| js_type_error("normalize_changes_wasm", err))?;
     to_js_with_nulls("normalize_changes_wasm", &normalized)
+}
+
+/// Apply dependency changes to a typed manifest over binary `postcard`.
+#[wasm_bindgen]
+pub fn apply_changes_bytes(bytes: &[u8]) -> Result<Vec<u8>, JsValue> {
+    wire::apply_changes_bytes(bytes).map_err(|err| js_type_error("apply_changes_bytes", err))
 }
 
 /// Apply dependency changes to a manifest object over `serde-wasm-bindgen`.
@@ -58,7 +65,13 @@ pub fn apply_changes_wasm(manifest: JsValue, changes: JsValue) -> Result<JsValue
     to_js("apply_changes_wasm", &manifest)
 }
 
-/// Serialize a manifest object preserving indentation, EOL, and trailing newline of `original`.
+/// Serialize a typed manifest preserving indentation, EOL, and trailing newline over binary `postcard`.
+#[wasm_bindgen]
+pub fn stringify_manifest_bytes(bytes: &[u8]) -> Result<Vec<u8>, JsValue> {
+    wire::stringify_manifest_bytes(bytes).map_err(|err| js_error("stringify_manifest_bytes", err))
+}
+
+/// Serialize a manifest preserving indentation, EOL, and trailing newline of `original`.
 #[wasm_bindgen]
 pub fn stringify_manifest_wasm(manifest: JsValue, original: &str) -> Result<String, JsValue> {
     let mut manifest: Value = from_js("stringify_manifest_wasm", manifest)?;
@@ -70,6 +83,12 @@ pub fn stringify_manifest_wasm(manifest: JsValue, original: &str) -> Result<Stri
 #[wasm_bindgen]
 pub fn ref_to_relative_wasm(reference: &str, alias: &str) -> String {
     ref_to_relative(reference, alias)
+}
+
+/// Parse a pnpm dependency path over binary `postcard`.
+#[wasm_bindgen]
+pub fn parse_dep_path_bytes(bytes: &[u8]) -> Result<Vec<u8>, JsValue> {
+    wire::parse_dep_path_bytes(bytes).map_err(|err| js_type_error("parse_dep_path_bytes", err))
 }
 
 /// Parse a pnpm dependency path into `{ name, version?, local }`.
@@ -91,6 +110,12 @@ pub fn may_be_file_directory_wasm(directory: &str, max_length: usize) -> bool {
     may_be_file_directory(directory, max_length)
 }
 
+/// Split a specifier `<name>@<rest>` over binary `postcard`.
+#[wasm_bindgen]
+pub fn split_name_bytes(bytes: &[u8]) -> Result<Vec<u8>, JsValue> {
+    wire::split_name_bytes(bytes).map_err(|err| js_type_error("split_name_bytes", err))
+}
+
 /// Split a specifier `<name>@<rest>`, whose name may be scoped.
 #[wasm_bindgen]
 pub fn split_name_wasm(spec: &str) -> Result<JsValue, JsValue> {
@@ -104,12 +129,25 @@ pub fn name_of_wasm(location: &str) -> String {
     name_of(location)
 }
 
+/// Compute the deterministic diff between two install states over binary `postcard`.
+#[wasm_bindgen]
+pub fn diff_state_bytes(bytes: &[u8]) -> Result<Vec<u8>, JsValue> {
+    wire::diff_state_bytes(bytes).map_err(|err| js_type_error("diff_state_bytes", err))
+}
+
 /// Compute the deterministic diff between two install states over `serde-wasm-bindgen`.
 #[wasm_bindgen]
 pub fn diff_state_wasm(request: JsValue) -> Result<JsValue, JsValue> {
     let req: DiffStateRequest = from_js("diff_state_wasm", request)?;
     let diff = diff_state(req.before, req.after);
     to_js("diff_state_wasm", &diff)
+}
+
+/// Parse a Yarn Classic `yarn.lock` into pattern -> version entries over binary `postcard`.
+#[wasm_bindgen]
+pub fn parse_lock_versions_bytes(bytes: &[u8]) -> Result<Vec<u8>, JsValue> {
+    wire::parse_lock_versions_bytes(bytes)
+        .map_err(|err| js_type_error("parse_lock_versions_bytes", err))
 }
 
 /// Parse a Yarn Classic `yarn.lock` into a pattern -> version object.

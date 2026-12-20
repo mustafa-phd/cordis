@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context as TaskContext, Poll, Waker};
 
-use cordis_core::EventKey;
+use cordis_core::{AsyncCascadeMode, CascadeMode, EventKey};
 use url::Url;
 
 use crate::body::{HttpResponse, RequestBody};
@@ -203,6 +203,7 @@ pub struct HttpFetchEvent;
 
 impl EventKey for HttpFetchEvent {
     const NAME: &'static str = "http/fetch";
+    type Mode = AsyncCascadeMode;
     type Payload = HttpFetchPayload;
     type Output = Result<HttpResponse, HttpError>;
 }
@@ -351,6 +352,7 @@ pub struct HttpWebSocketEvent;
 
 impl EventKey for HttpWebSocketEvent {
     const NAME: &'static str = "http/websocket";
+    type Mode = CascadeMode;
     type Payload = HttpWebSocketPayload;
     type Output = Result<ClientWebSocket, HttpError>;
 }

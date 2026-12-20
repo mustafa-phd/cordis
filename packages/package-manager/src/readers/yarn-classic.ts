@@ -3,11 +3,11 @@ import { readdir, readlink } from 'node:fs/promises'
 import { posix, resolve } from 'node:path'
 import { createLocator, readText } from '../files.ts'
 import { InstallState, nameOf, PackageState, splitName } from '../state.ts'
-import { requirePackageManagerWasm } from '../wasm.ts'
+import { parseLockVersionsViaWasm } from '../wasm.ts'
 
 /** the version of each pattern of `yarn.lock` */
 function parseLockVersions(text: string) {
-  return new Map(Object.entries(requirePackageManagerWasm().parse_lock_versions_wasm(text)))
+  return parseLockVersionsViaWasm(text)
 }
 
 /** the fields of `node_modules/.yarn-integrity` that the reader uses */
