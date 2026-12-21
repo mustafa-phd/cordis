@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use url::Url;
 
 use crate::error::HttpError;
@@ -167,120 +169,321 @@ pub(crate) fn redirect_changes_host_or_port(current: &Url, next: &Url) -> bool {
         || next.port_or_known_default() != current.port_or_known_default()
 }
 
+/// Maximum number of compiled `noProxy` rules kept in the contiguous linear fast path
+/// before switching to the `HashMap` suffix index.
+pub(crate) const NO_PROXY_INDEX_THRESHOLD: usize = 16;
+
 /// Compiled `noProxy` rule.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompiledNoProxyRule {
     pub domain: String,
-    pub dot_domain: String,
     pub port: Option<u16>,
 }
 
+/// Port restriction set associated with a single normalized domain in the suffix index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PortMatcher {
+    /// Unrestricted: matches any port and subsumes any specific port rules.
+    Any,
+    /// Single specific port without heap allocation.
+    Single(u16),
+    /// Sorted, deduplicated list of specific ports.
+    Multiple(Vec<u16>),
+}
+
+impl PortMatcher {
+    #[inline]
+    fn from_port(port: Option<u16>) -> Self {
+        match port {
+            None => Self::Any,
+            Some(p) => Self::Single(p),
+        }
+    }
+
+    fn insert(&mut self, port: Option<u16>) {
+        let Some(p) = port else {
+            *self = Self::Any;
+            return;
+        };
+        match self {
+            Self::Any => {}
+            Self::Single(existing) => {
+                if *existing != p {
+                    let lo = (*existing).min(p);
+                    let hi = (*existing).max(p);
+                    *self = Self::Multiple(vec![lo, hi]);
+                }
+            }
+            Self::Multiple(ports) => {
+                if let Err(idx) = ports.binary_search(&p) {
+                    ports.insert(idx, p);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn matches(&self, url: &Url, cached_port: &mut Option<Option<u16>>) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Single(rule_port) => resolve_url_port(url, cached_port) == Some(*rule_port),
+            Self::Multiple(ports) => {
+                resolve_url_port(url, cached_port).is_some_and(|p| ports.contains(&p))
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CompiledNoProxyMode {
+    Wildcard,
+    Linear(Vec<CompiledNoProxyRule>),
+    Indexed(HashMap<String, PortMatcher>),
+}
+
 /// Compiled `noProxy` rule set.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompiledNoProxy {
-    pub has_wildcard: bool,
-    pub rules: Vec<CompiledNoProxyRule>,
+    mode: CompiledNoProxyMode,
+}
+
+impl Default for CompiledNoProxy {
+    fn default() -> Self {
+        Self {
+            mode: CompiledNoProxyMode::Linear(Vec::new()),
+        }
+    }
 }
 
 impl CompiledNoProxy {
+    /// Returns `true` if this matcher contains a catch-all `*` rule.
+    #[inline]
+    pub fn is_wildcard(&self) -> bool {
+        matches!(self.mode, CompiledNoProxyMode::Wildcard)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_linear(&self) -> bool {
+        matches!(self.mode, CompiledNoProxyMode::Linear(_))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_indexed(&self) -> bool {
+        matches!(self.mode, CompiledNoProxyMode::Indexed(_))
+    }
+
     /// Returns `true` if `url` matches this compiled `noProxy` rule set and should bypass
     /// `proxy_agent`. Performs zero heap allocations on the hot path.
     #[inline]
     pub fn matches(&self, url: &Url) -> bool {
-        if self.has_wildcard {
-            return true;
-        }
-        if self.rules.is_empty() {
-            return false;
-        }
-        let Some(raw_host) = url.host_str() else {
-            return false;
-        };
-        let hostname = raw_host.strip_suffix('.').unwrap_or(raw_host).as_bytes();
-        let host_len = hostname.len();
-        if host_len == 0 {
-            return false;
-        }
-        let host_last = hostname[host_len - 1];
-        let mut port: Option<Option<u16>> = None;
-
-        for rule in &self.rules {
-            let domain = rule.domain.as_bytes();
-            let Some(&domain_last) = domain.last() else {
-                continue;
-            };
-            let domain_len = domain.len();
-            if host_len < domain_len || host_last != domain_last {
-                continue;
-            }
-            let prefix_len = host_len - domain_len;
-            if prefix_len > 0 && hostname[prefix_len - 1] != b'.' {
-                continue;
-            }
-            if &hostname[prefix_len..] != domain {
-                continue;
-            }
-            if let Some(rule_port) = rule.port {
-                let resolved_port =
-                    *port.get_or_insert_with(|| url.port().or_else(|| default_port(url.scheme())));
-                if resolved_port != Some(rule_port) {
-                    continue;
+        match &self.mode {
+            CompiledNoProxyMode::Wildcard => true,
+            CompiledNoProxyMode::Linear(rules) => {
+                if rules.is_empty() {
+                    return false;
                 }
+                let Some(hostname) = normalized_url_host(url) else {
+                    return false;
+                };
+                let host_bytes = hostname.as_bytes();
+                let host_len = host_bytes.len();
+                let host_last = host_bytes[host_len - 1];
+                let mut port: Option<Option<u16>> = None;
+
+                for rule in rules {
+                    let domain = rule.domain.as_bytes();
+                    let Some(&domain_last) = domain.last() else {
+                        continue;
+                    };
+                    let domain_len = domain.len();
+                    if host_len < domain_len || host_last != domain_last {
+                        continue;
+                    }
+                    let prefix_len = host_len - domain_len;
+                    if prefix_len > 0 && host_bytes[prefix_len - 1] != b'.' {
+                        continue;
+                    }
+                    if &host_bytes[prefix_len..] != domain {
+                        continue;
+                    }
+                    if let Some(rule_port) = rule.port
+                        && resolve_url_port(url, &mut port) != Some(rule_port)
+                    {
+                        continue;
+                    }
+                    return true;
+                }
+                false
             }
-            return true;
+            CompiledNoProxyMode::Indexed(index) => {
+                let Some(hostname) = normalized_url_host(url) else {
+                    return false;
+                };
+                let mut port: Option<Option<u16>> = None;
+
+                if let Some(port_matcher) = index.get(hostname)
+                    && port_matcher.matches(url, &mut port)
+                {
+                    return true;
+                }
+                for (idx, b) in hostname.bytes().enumerate() {
+                    if b == b'.' {
+                        let suffix = &hostname[idx + 1..];
+                        if !suffix.is_empty()
+                            && let Some(port_matcher) = index.get(suffix)
+                            && port_matcher.matches(url, &mut port)
+                        {
+                            return true;
+                        }
+                    }
+                }
+                false
+            }
         }
-        false
     }
+}
+
+#[inline]
+fn normalized_url_host(url: &Url) -> Option<&str> {
+    let raw_host = url.host_str()?;
+    let hostname = raw_host.strip_suffix('.').unwrap_or(raw_host);
+    if hostname.is_empty() {
+        None
+    } else {
+        Some(hostname)
+    }
+}
+
+#[inline]
+fn resolve_url_port(url: &Url, cached: &mut Option<Option<u16>>) -> Option<u16> {
+    *cached.get_or_insert_with(|| url.port().or_else(|| default_port(url.scheme())))
+}
+
+#[inline]
+fn insert_indexed_rule(
+    index: &mut HashMap<String, PortMatcher>,
+    domain: String,
+    port: Option<u16>,
+) {
+    index
+        .entry(domain)
+        .and_modify(|matcher| matcher.insert(port))
+        .or_insert_with(|| PortMatcher::from_port(port));
+}
+
+/// Fast zero-allocation domain extraction for standard ASCII hostnames (excluding IPv4, IPv6,
+/// Punycode `xn--`, underscores, wildcards inside labels, and empty labels). Returns `None`
+/// for anything that requires full WHATWG `Url::parse` normalization.
+#[inline]
+fn try_fast_ascii_domain(host_part: &str) -> Option<&str> {
+    if !host_part.is_ascii() || host_part.starts_with('[') {
+        return None;
+    }
+    let domain = host_part
+        .strip_prefix("*.")
+        .or_else(|| host_part.strip_prefix('.'))
+        .unwrap_or(host_part);
+    let domain = domain.strip_suffix('.').unwrap_or(domain);
+    if domain.is_empty() {
+        return None;
+    }
+    if !domain
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+    {
+        return None;
+    }
+    let mut last_label = "";
+    for label in domain.split('.') {
+        if label.is_empty() {
+            return None;
+        }
+        if label.len() >= 4 && label.as_bytes()[..4].eq_ignore_ascii_case(b"xn--") {
+            return None;
+        }
+        last_label = label;
+    }
+    if !last_label
+        .as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_alphabetic)
+    {
+        return None;
+    }
+    Some(domain)
+}
+
+fn parse_no_proxy_rule_via_url(host_part: &str, port: Option<u16>) -> Option<CompiledNoProxyRule> {
+    let parsed = Url::parse(&format!("http://{host_part}")).ok()?;
+    let hostname = parsed.host_str()?;
+    let domain = hostname
+        .strip_prefix("*.")
+        .or_else(|| hostname.strip_prefix('.'))
+        .unwrap_or(hostname);
+    let domain = domain.strip_suffix('.').unwrap_or(domain);
+    if domain.is_empty() {
+        return None;
+    }
+    Some(CompiledNoProxyRule {
+        domain: domain.to_owned(),
+        port,
+    })
+}
+
+fn parse_no_proxy_entry(raw: &str) -> Option<CompiledNoProxyRule> {
+    let owned;
+    let entry = if raw.find(':') != raw.rfind(':') && !raw.starts_with('[') {
+        owned = format!("[{raw}]");
+        owned.as_str()
+    } else {
+        raw
+    };
+
+    let (host_part, port) = split_no_proxy_entry(entry)?;
+    if let Some(fast_domain) = try_fast_ascii_domain(host_part) {
+        return Some(CompiledNoProxyRule {
+            domain: fast_domain.to_ascii_lowercase(),
+            port,
+        });
+    }
+    parse_no_proxy_rule_via_url(host_part, port)
 }
 
 /// Compiles `noProxy` host/port patterns into a [`CompiledNoProxy`] matcher.
 pub fn compile_no_proxy(entries: &[String]) -> CompiledNoProxy {
-    let mut rules = Vec::new();
-    let mut has_wildcard = false;
+    if entries.iter().any(|raw| raw == "*") {
+        return CompiledNoProxy {
+            mode: CompiledNoProxyMode::Wildcard,
+        };
+    }
+
+    let mut linear = Vec::with_capacity(entries.len().min(NO_PROXY_INDEX_THRESHOLD));
+    let mut indexed: Option<HashMap<String, PortMatcher>> = None;
 
     for raw in entries {
-        if raw == "*" {
-            has_wildcard = true;
-            break;
-        }
-        let owned;
-        let entry = if raw.find(':') != raw.rfind(':') && !raw.starts_with('[') {
-            owned = format!("[{raw}]");
-            owned.as_str()
+        let Some(rule) = parse_no_proxy_entry(raw) else {
+            continue;
+        };
+
+        if let Some(ref mut map) = indexed {
+            insert_indexed_rule(map, rule.domain, rule.port);
+        } else if linear.len() < NO_PROXY_INDEX_THRESHOLD {
+            linear.push(rule);
         } else {
-            raw.as_str()
-        };
-
-        let Some((host_part, port)) = split_no_proxy_entry(entry) else {
-            continue;
-        };
-
-        let Ok(parsed) = Url::parse(&format!("http://{host_part}")) else {
-            continue;
-        };
-        let Some(hostname) = parsed.host_str() else {
-            continue;
-        };
-        let domain = hostname
-            .strip_prefix("*.")
-            .or_else(|| hostname.strip_prefix('.'))
-            .unwrap_or(hostname);
-        let domain = domain.strip_suffix('.').unwrap_or(domain).to_owned();
-        if domain.is_empty() {
-            continue;
+            let mut map = HashMap::with_capacity(entries.len());
+            for existing in linear.drain(..) {
+                insert_indexed_rule(&mut map, existing.domain, existing.port);
+            }
+            insert_indexed_rule(&mut map, rule.domain, rule.port);
+            indexed = Some(map);
         }
-
-        rules.push(CompiledNoProxyRule {
-            dot_domain: format!(".{domain}"),
-            domain,
-            port,
-        });
     }
 
-    CompiledNoProxy {
-        has_wildcard,
-        rules,
-    }
+    let mode = match indexed {
+        Some(map) => CompiledNoProxyMode::Indexed(map),
+        None => CompiledNoProxyMode::Linear(linear),
+    };
+    CompiledNoProxy { mode }
 }
 
 fn split_no_proxy_entry(entry: &str) -> Option<(&str, Option<u16>)> {
@@ -338,7 +541,41 @@ fn split_no_proxy_entry(entry: &str) -> Option<(&str, Option<u16>)> {
     Some((host, port_opt))
 }
 
+#[inline]
+fn host_matches_domain_bytes(
+    host_bytes: &[u8],
+    domain_bytes: &[u8],
+    ignore_ascii_case: bool,
+) -> bool {
+    let host_len = host_bytes.len();
+    let domain_len = domain_bytes.len();
+    if domain_len == 0 || host_len < domain_len {
+        return false;
+    }
+    let host_last = host_bytes[host_len - 1];
+    let domain_last = domain_bytes[domain_len - 1];
+    if ignore_ascii_case {
+        if host_last != domain_last.to_ascii_lowercase() {
+            return false;
+        }
+    } else if host_last != domain_last {
+        return false;
+    }
+    let prefix_len = host_len - domain_len;
+    if prefix_len > 0 && host_bytes[prefix_len - 1] != b'.' {
+        return false;
+    }
+    if ignore_ascii_case {
+        host_bytes[prefix_len..].eq_ignore_ascii_case(domain_bytes)
+    } else {
+        &host_bytes[prefix_len..] == domain_bytes
+    }
+}
+
 /// Returns `true` if `url` matches any entry in `no_proxy` and should bypass `proxy_agent`.
+///
+/// Evaluates `no_proxy` in a single streaming pass with early exit on first match, avoiding
+/// full rule-list compilation allocations.
 pub fn bypass_proxy(url: &Url, no_proxy: Option<&[String]>) -> bool {
     let Some(entries) = no_proxy else {
         return false;
@@ -346,5 +583,50 @@ pub fn bypass_proxy(url: &Url, no_proxy: Option<&[String]>) -> bool {
     if entries.is_empty() {
         return false;
     }
-    compile_no_proxy(entries).matches(url)
+
+    let Some(hostname) = normalized_url_host(url) else {
+        return entries.iter().any(|raw| raw == "*");
+    };
+    let host_bytes = hostname.as_bytes();
+    let mut port: Option<Option<u16>> = None;
+
+    for raw in entries {
+        if raw == "*" {
+            return true;
+        }
+
+        let owned;
+        let entry = if raw.find(':') != raw.rfind(':') && !raw.starts_with('[') {
+            owned = format!("[{raw}]");
+            owned.as_str()
+        } else {
+            raw.as_str()
+        };
+
+        let Some((host_part, rule_port)) = split_no_proxy_entry(entry) else {
+            continue;
+        };
+
+        if let Some(required_port) = rule_port
+            && resolve_url_port(url, &mut port) != Some(required_port)
+        {
+            continue;
+        }
+
+        if let Some(fast_domain) = try_fast_ascii_domain(host_part) {
+            if host_matches_domain_bytes(host_bytes, fast_domain.as_bytes(), true) {
+                return true;
+            }
+            continue;
+        }
+
+        let Some(rule) = parse_no_proxy_rule_via_url(host_part, rule_port) else {
+            continue;
+        };
+        if host_matches_domain_bytes(host_bytes, rule.domain.as_bytes(), false) {
+            return true;
+        }
+    }
+
+    false
 }

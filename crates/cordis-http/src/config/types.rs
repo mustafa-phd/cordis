@@ -8,7 +8,7 @@ use crate::cookie::CookieStore;
 use crate::tls::HttpTlsConfig;
 
 use super::headers::{HeaderPatch, merge_headers};
-use super::url_proxy::{CompiledNoProxy, compile_no_proxy};
+use super::url_proxy::{CompiledNoProxy, bypass_proxy, compile_no_proxy};
 
 /// Default maximum buffered response body size in bytes (16 MiB) for `bytes`/`text`/`json`/`json_bytes`.
 pub const DEFAULT_MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
@@ -241,8 +241,8 @@ impl HttpConfig {
     /// Returns `true` if `url` matches `self.no_proxy` and should bypass `proxy_agent`.
     ///
     /// Uses the precompiled matcher with zero heap allocations when `compiled_no_proxy` is
-    /// populated and matches `self.no_proxy`, falling back to lazy compilation if `no_proxy`
-    /// was populated or mutated directly.
+    /// populated and matches `self.no_proxy`, falling back to streaming rule evaluation if
+    /// `no_proxy` was populated or mutated directly.
     #[inline]
     pub fn bypass_proxy(&self, url: &Url) -> bool {
         let Some(entries) = self.no_proxy.as_deref() else {
@@ -256,7 +256,7 @@ impl HttpConfig {
         {
             return cached.compiled().matches(url);
         }
-        compile_no_proxy(entries).matches(url)
+        bypass_proxy(url, Some(entries))
     }
 
     /// Resolves the effective buffered response body limit (`None` defaults to
