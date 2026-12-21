@@ -13,8 +13,8 @@ use super::options::{
     register_wasm_runtime_options, shell_param_type, template_param_type,
 };
 use super::types::{
-    BuildOptions, CORDIS_VERSION, CheckOptions, CliAction, DevOptions, DoctorOptions, InfoOptions,
-    KeygenOptions, RunOptions, SignWasmOptions, VerifyWasmOptions,
+    BuildOptions, CORDIS_VERSION, CheckOptions, CliAction, ConfigFormat, ConfigOptions, DevOptions,
+    DoctorOptions, InfoOptions, KeygenOptions, RunOptions, SignWasmOptions, VerifyWasmOptions,
 };
 use crate::config::{DEFAULT_DEV_DEBOUNCE_MS, WorkerConfig};
 use crate::{
@@ -23,8 +23,8 @@ use crate::{
 };
 
 /// Registers the root `--version` option and `init`, `new`, `run`, `build`, `dev`, `info`,
-/// `check`, `doctor`, `keygen`, `sign-wasm`, `verify-wasm`, and `completions` subcommands on a
-/// [`Cli`] instance.
+/// `check`, `config`, `doctor`, `keygen`, `sign-wasm`, `verify-wasm`, and `completions`
+/// subcommands on a [`Cli`] instance.
 ///
 /// Mirrors `packages/cli-cordis/src/index.ts` while intentionally omitting Node.js-specific
 /// `--inspect` and `--expose-internals` flags.
@@ -173,6 +173,92 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
             env,
             json,
             graph,
+        }));
+        Ok(None)
+    });
+
+    // `cordis config [path]`
+    let config_cmd = cli
+        .command(
+            "config [path]",
+            "Inspect effective merged configuration with optional origin tracking",
+            CommandConfig::default(),
+        )
+        .expect("config command should register");
+    register_env_options(&config_cmd);
+    config_cmd
+        .option(
+            "--format [format:string]",
+            "Output format (yaml, json, postcard; defaults to yaml)",
+            OptionConfig::default(),
+        )
+        .expect("--format option should register");
+    config_cmd
+        .option(
+            "--key [path:string]",
+            "Filter output to a dot-separated key path (e.g. server.port or 0.config.port)",
+            OptionConfig::default(),
+        )
+        .expect("--key option should register");
+    config_cmd
+        .option(
+            "--show-origin",
+            "Show winning overlay file layer and environment source for resolved values",
+            OptionConfig::default(),
+        )
+        .expect("--show-origin option should register");
+    config_cmd
+        .option(
+            "--show-secrets",
+            "Reveal sensitive values instead of redacting them as [REDACTED]",
+            OptionConfig::default(),
+        )
+        .expect("--show-secrets option should register");
+    let config_slot = Arc::clone(&pending_action);
+    let config_default_path = base_config.path.clone();
+    config_cmd.action(move |argv| {
+        let path = argv
+            .args
+            .first()
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| config_default_path.clone());
+        let env = extract_env_options(argv)?;
+        let format = match argv.options.get("format") {
+            None => ConfigFormat::Yaml,
+            Some(Value::String(raw)) if !raw.trim().is_empty() => ConfigFormat::parse(raw)?,
+            Some(_) => {
+                return Err(
+                    "--format requires a format (expected one of: yaml, json, postcard)"
+                        .to_string(),
+                );
+            }
+        };
+        let key = match argv.options.get("key") {
+            None => None,
+            Some(Value::String(raw)) if !raw.trim().is_empty() => Some(raw.trim().to_string()),
+            Some(_) => {
+                return Err("--key requires a non-empty dot-separated path".to_string());
+            }
+        };
+        let show_origin = argv
+            .options
+            .get("showOrigin")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let show_secrets = argv
+            .options
+            .get("showSecrets")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        *lock(&config_slot) = Some(CliAction::Config(ConfigOptions {
+            path,
+            env,
+            format,
+            key,
+            show_origin,
+            show_secrets,
         }));
         Ok(None)
     });

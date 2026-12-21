@@ -19,7 +19,10 @@ use super::watch::{SourceWatchIndex, try_source_watch_filter};
 use crate::cli::DevOptions;
 use crate::integrity_cli::load_secret_key;
 use crate::runtime::build_logger;
-use crate::worker::{NativeRuntime, wait_for_termination_signal};
+use crate::worker::{
+    NativeRuntime, SHORTCUT_HELP_HINT, ShortcutCommand, clear_terminal, format_shortcut_help,
+    spawn_tty_shortcut_listener, wait_for_termination_signal,
+};
 
 /// Lifecycle event emitted by [`DevWatchCoordinator::next_event`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -289,6 +292,20 @@ impl DevWatchCoordinator {
         }
     }
 
+    /// Clears any pending debounce deadlines (and drains stale queued file events) and
+    /// immediately triggers a rebuild for every configured plugin, cancelling stale in-flight builds.
+    ///
+    /// Returns the number of plugins scheduled for rebuild.
+    pub fn rebuild_all(&mut self, logger: &Logger) -> usize {
+        while self.change_rx.try_recv().is_ok() {}
+        self.pending_deadlines.clear();
+        let count = self.specs.len();
+        for plugin_idx in 0..count {
+            self.spawn_plugin_build(plugin_idx, logger);
+        }
+        count
+    }
+
     fn spawn_plugin_build(&mut self, plugin_idx: usize, logger: &Logger) {
         if let Some(stale) = self.in_flight.remove(&plugin_idx) {
             stale.handle.abort();
@@ -507,6 +524,8 @@ pub async fn run_dev(
         signing_key,
     )?;
 
+    let mut shortcut_rx = spawn_tty_shortcut_listener();
+
     logger.info(vec![
         format!(
             "cordis dev ready (config: {}, watching {} source target(s), {} wasm plugin(s))",
@@ -516,6 +535,9 @@ pub async fn run_dev(
         )
         .into(),
     ]);
+    if shortcut_rx.is_some() {
+        logger.info(vec![SHORTCUT_HELP_HINT.into()]);
+    }
 
     let shutdown_signal = loop {
         tokio::select! {
@@ -525,6 +547,48 @@ pub async fn run_dev(
             }
             () = runtime.next_watch_event(&logger) => {}
             _event = coordinator.next_event(&logger) => {}
+            maybe_cmd = async {
+                match shortcut_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                match maybe_cmd {
+                    Some(ShortcutCommand::Help) => {
+                        logger.info(vec![format_shortcut_help().into()]);
+                    }
+                    Some(ShortcutCommand::Rebuild) => {
+                        let rebuilt = coordinator.rebuild_all(&logger);
+                        if rebuilt == 0 {
+                            logger.info(vec![
+                                "reloading config (no plugin source builds configured)...".into(),
+                            ]);
+                        }
+                        runtime.reload_config(&logger).await;
+                    }
+                    Some(ShortcutCommand::Status) => {
+                        logger.info(vec![
+                            format!(
+                                "cordis dev status (config: {}, watching {} source target(s), {} wasm plugin(s))",
+                                runtime.include().url(),
+                                coordinator.watched_count(),
+                                runtime.watched_wasm_count()
+                            )
+                            .into(),
+                        ]);
+                    }
+                    Some(ShortcutCommand::Clear) => {
+                        clear_terminal();
+                    }
+                    Some(ShortcutCommand::Quit) => {
+                        logger.info(vec!["shutting down cordis dev (keyboard shortcut)".into()]);
+                        break None;
+                    }
+                    None => {
+                        shortcut_rx = None;
+                    }
+                }
+            }
         }
     };
 

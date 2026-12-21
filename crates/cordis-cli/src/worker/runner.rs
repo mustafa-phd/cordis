@@ -7,6 +7,10 @@ use tokio::net::UnixStream;
 
 use super::errors::{StartupErrorKind, io_err, startup_io_err};
 use super::runtime::NativeRuntime;
+use super::shortcuts::{
+    SHORTCUT_HELP_HINT, ShortcutCommand, clear_terminal, format_shortcut_help,
+    spawn_tty_shortcut_listener,
+};
 use crate::config::{SignalKind, WorkerConfig};
 use crate::ipc::async_io::{into_message_stream, read_frame, write_frame};
 use crate::ipc::{
@@ -33,6 +37,12 @@ pub async fn run_in_process_with_env(
     ]);
 
     let mut runtime = NativeRuntime::boot_with_options(&config, &logger, env_map, &[]).await?;
+    let mut shortcut_rx = if config.watch {
+        spawn_tty_shortcut_listener()
+    } else {
+        None
+    };
+
     logger.info(vec![
         format!(
             "cordis runtime ready (config: {}, watch: {})",
@@ -41,6 +51,9 @@ pub async fn run_in_process_with_env(
         )
         .into(),
     ]);
+    if shortcut_rx.is_some() {
+        logger.info(vec![SHORTCUT_HELP_HINT.into()]);
+    }
 
     let shutdown_signal = loop {
         tokio::select! {
@@ -49,6 +62,44 @@ pub async fn run_in_process_with_env(
                 break Some(sig);
             }
             () = runtime.next_watch_event(&logger), if config.watch => {}
+            maybe_cmd = async {
+                match shortcut_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            }, if config.watch => {
+                match maybe_cmd {
+                    Some(ShortcutCommand::Help) => {
+                        logger.info(vec![format_shortcut_help().into()]);
+                    }
+                    Some(ShortcutCommand::Rebuild) => {
+                        runtime.reload_config(&logger).await;
+                    }
+                    Some(ShortcutCommand::Status) => {
+                        logger.info(vec![
+                            format!(
+                                "cordis runtime status (config: {}, watch: {}, {} wasm plugin(s))",
+                                runtime.include().url(),
+                                config.watch,
+                                runtime.watched_wasm_count()
+                            )
+                            .into(),
+                        ]);
+                    }
+                    Some(ShortcutCommand::Clear) => {
+                        clear_terminal();
+                    }
+                    Some(ShortcutCommand::Quit) => {
+                        logger.info(vec![
+                            "shutting down cordis in-process (keyboard shortcut)".into(),
+                        ]);
+                        break None;
+                    }
+                    None => {
+                        shortcut_rx = None;
+                    }
+                }
+            }
         }
     };
 

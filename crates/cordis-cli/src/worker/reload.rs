@@ -236,6 +236,36 @@ impl NativeRuntime {
         }
     }
 
+    /// Manually refreshes the active configuration (`Include::refresh` / `Include::flush`),
+    /// settles fibers, and synchronizes declarative `.wasm` plugin watches.
+    ///
+    /// Returns `true` when the reload and settle succeeded, or `false` if an error was logged.
+    pub async fn reload_config(&mut self, logger: &Logger) -> bool {
+        let flush_res = if self.include.has_pending_read() {
+            self.include.flush().await
+        } else {
+            self.include.refresh().await
+        };
+        if let Err(err) = flush_res {
+            logger.warn(vec![
+                format!("config reload failed for {}: {err}", self.include.url()).into(),
+            ]);
+            return false;
+        }
+        if let Err(err) = self.include.settle().await {
+            logger.warn(vec![
+                format!("config settle failed for {}: {err}", self.include.url()).into(),
+            ]);
+            return false;
+        }
+
+        logger.info(vec![
+            format!("reloaded config {}", self.include.url()).into(),
+        ]);
+        self.sync_declarative_wasm_watches(logger);
+        true
+    }
+
     /// Coalesces rapid config file notifications, drives `Include::flush` + `Include::settle`,
     /// and watches any newly declared `.wasm` plugins.
     async fn handle_config_change(&mut self, logger: &Logger) {
@@ -255,28 +285,7 @@ impl NativeRuntime {
             }
         }
 
-        let flush_res = if self.include.has_pending_read() {
-            self.include.flush().await
-        } else {
-            self.include.refresh().await
-        };
-        if let Err(err) = flush_res {
-            logger.warn(vec![
-                format!("config reload failed for {}: {err}", self.include.url()).into(),
-            ]);
-            return;
-        }
-        if let Err(err) = self.include.settle().await {
-            logger.warn(vec![
-                format!("config settle failed for {}: {err}", self.include.url()).into(),
-            ]);
-            return;
-        }
-
-        logger.info(vec![
-            format!("reloaded config {}", self.include.url()).into(),
-        ]);
-        self.sync_declarative_wasm_watches(logger);
+        self.reload_config(logger).await;
     }
 
     pub(super) fn register_preloaded_wasm_watches(&mut self, logger: &Logger) {

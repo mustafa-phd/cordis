@@ -28,14 +28,14 @@ fn main() {
     use std::path::PathBuf;
 
     use cordis_cli::{
-        Cli, CliAction, CliError, GraphOutput, Supervisor, WORKER_IPC_FLAG, WorkerConfig,
-        WorkerLaunchSpec, build_cli, build_dependency_graph_for_config, collect_info,
+        Cli, CliAction, CliError, ConfigOutput, GraphOutput, Supervisor, WORKER_IPC_FLAG,
+        WorkerConfig, WorkerLaunchSpec, build_cli, build_dependency_graph_for_config, collect_info,
         extra_env_pairs, format_check_report, format_dependency_graph, format_doctor_report,
         format_error, format_info, format_keygen_output, format_sign_wasm_output,
         format_startup_error, format_verify_wasm_output, load_cli_env_for_config, parse_args,
-        render_completions, report_env_parse_warnings, run_build, run_check, run_dev, run_doctor,
-        run_in_process_with_env, run_keygen, run_sign_wasm, run_supervised_worker_default,
-        run_verify_wasm,
+        render_completions, report_env_parse_warnings, run_build, run_check, run_config, run_dev,
+        run_doctor, run_in_process_with_env, run_keygen, run_sign_wasm,
+        run_supervised_worker_default, run_verify_wasm,
     };
 
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -178,6 +178,25 @@ fn main() {
                 println!("{}", format_check_report(&report));
             }
         }
+        Ok(CliAction::Config(options)) => match run_config(&options) {
+            Ok(ConfigOutput::Text(text)) => {
+                if text.ends_with('\n') {
+                    print!("{text}");
+                } else {
+                    println!("{text}");
+                }
+            }
+            Ok(ConfigOutput::Binary(bytes)) => {
+                if let Err(err) = std::io::stdout().write_all(&bytes) {
+                    eprintln!("cordis config error: failed to write postcard config: {err}");
+                    std::process::exit(1);
+                }
+            }
+            Err(err) => {
+                eprintln!("cordis config error: {err}");
+                std::process::exit(1);
+            }
+        },
         Ok(CliAction::Doctor(options)) => {
             let report = run_doctor(&options);
             if options.json {
