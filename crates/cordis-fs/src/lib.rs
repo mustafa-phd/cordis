@@ -27,8 +27,8 @@ pub mod write;
 
 pub use entry::{
     AccessMode, CopyOptions, DirEntry, EntryRefData, EntryType, MkdirOptions, ReadOptions,
-    ReadlinkResult, RealpathResult, RemoveOptions, StatOptions, Stats, TransferOptions,
-    WriteOptions, WriteResult, now_millis,
+    ReadlinkResult, RealpathResult, RemoveOptions, ResolveAndStatResult, StatOptions, Stats,
+    TransferOptions, WriteOptions, WriteResult, now_millis,
 };
 pub use error::{FsError, FsErrorCode, FsResult};
 pub use filter::{CompiledWatchFilter, FilterPredicate, WatchFilter, create_filter};

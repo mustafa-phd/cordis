@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::entry::{
-    AccessMode, DirEntry, ReadOptions, ReadlinkResult, RealpathResult, Stats, TransferOptions,
-    WriteResult,
+    AccessMode, DirEntry, ReadOptions, ReadlinkResult, RealpathResult, ResolveAndStatResult, Stats,
+    TransferOptions, WriteResult,
 };
 use crate::error::{FsError, FsErrorCode, FsResult};
 use crate::watcher::{WatchDisposer, Watcher};
@@ -313,6 +313,31 @@ pub trait FsProvider: Send + Sync {
                 Some(url),
                 "provider does not support realpath()",
             ))
+        })
+    }
+
+    /// Resolve all symbolic links in `url` (when `SupportedOps::realpath` is true) and report
+    /// metadata for the resolved entry.
+    ///
+    /// Defaults to calling [`Self::realpath`] (when supported) followed by [`Self::stat`].
+    /// Local providers can override this to perform canonicalization and metadata lookup in a
+    /// single blocking filesystem hop.
+    fn resolve_and_stat(
+        &self,
+        url: Url,
+        follow: bool,
+    ) -> BoxFuture<'_, FsResult<ResolveAndStatResult>> {
+        Box::pin(async move {
+            let canonical = if self.supported_ops().realpath {
+                self.realpath(url).await?.url
+            } else {
+                url
+            };
+            let stats = self.stat(canonical.clone(), follow).await?;
+            Ok(ResolveAndStatResult {
+                url: canonical,
+                stats,
+            })
         })
     }
 

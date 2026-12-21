@@ -143,16 +143,71 @@ impl StaticState {
         self.check_dotfiles(rel).is_some() || self.exclude.is_match(rel)
     }
 
-    pub(super) async fn resolve_target(
+    async fn verify_canonical_path(
+        self: &Arc<Self>,
+        url: &Url,
+        canonical: &Url,
+        canonical_root: &mut Arc<Url>,
+        gen_id: u64,
+        check_exclude: bool,
+    ) -> Result<Option<ResolveOutcome>, FsError> {
+        if !Self::is_within_root(canonical, canonical_root) {
+            // Re-verify canonical root once in case root itself is a symlink whose target changed.
+            self.invalidate_canonical_root(Some(gen_id));
+            let (next_gen, next_root_lookup) = self.get_canonical_root();
+            let next_res = match next_root_lookup {
+                CanonicalRootLookup::Ready(r) => Ok(r),
+                CanonicalRootLookup::Pending(fut) => fut.await,
+            };
+            *canonical_root = match next_res {
+                Ok(r) => r,
+                Err(err) => return Err(self.handle_fs_error(err, Some(next_gen))),
+            };
+            if !Self::is_within_root(canonical, canonical_root) {
+                return Err(FsError::new(
+                    FsErrorCode::PermissionDenied,
+                    Some(url.clone()),
+                    format!(
+                        "canonical path {} escapes root {}",
+                        canonical.as_str(),
+                        canonical_root.as_str()
+                    ),
+                ));
+            }
+        }
+
+        if check_exclude {
+            let canonical_rel = self.relative_path(canonical, Some(canonical_root));
+            match self.check_dotfiles(&canonical_rel) {
+                Some(ProbeOutcome::Denied) => return Ok(Some(ResolveOutcome::Denied)),
+                Some(ProbeOutcome::Excluded) => return Ok(Some(ResolveOutcome::Excluded)),
+                _ => {}
+            }
+            if self.exclude.is_match(&canonical_rel) {
+                return Ok(Some(ResolveOutcome::Excluded));
+            }
+        }
+
+        Ok(None)
+    }
+
+    pub(super) async fn resolve_and_stat_target(
         self: &Arc<Self>,
         url: &Url,
         check_exclude: bool,
     ) -> Result<ResolveOutcome, FsError> {
         let (gen_id, root_lookup) = self.get_canonical_root();
         let (root_res, target_res) = match root_lookup {
-            CanonicalRootLookup::Ready(r) => (Ok(r), self.fs.realpath(url.clone()).await),
+            CanonicalRootLookup::Ready(r) => (
+                Ok(r),
+                self.fs
+                    .resolve_and_stat(url.clone(), StatOptions::default())
+                    .await,
+            ),
             CanonicalRootLookup::Pending(root_fut) => {
-                let target_fut = self.fs.realpath(url.clone());
+                let target_fut = self
+                    .fs
+                    .resolve_and_stat(url.clone(), StatOptions::default());
                 futures_util::future::join(root_fut, target_fut).await
             }
         };
@@ -168,9 +223,28 @@ impl StaticState {
             }
         };
 
-        let mut canonical = match target_res {
-            Ok(c) => c,
+        let resolved = match target_res {
+            Ok(r) => r,
             Err(err) => {
+                if err.code == FsErrorCode::NotFound
+                    && let Some(ref err_url) = err.url
+                {
+                    let mut canonical = err_url.clone();
+                    let collapsed = collapse_slashes(canonical.path());
+                    canonical.set_path(&collapsed);
+                    if let Some(blocked) = self
+                        .verify_canonical_path(
+                            url,
+                            &canonical,
+                            &mut canonical_root,
+                            gen_id,
+                            check_exclude,
+                        )
+                        .await?
+                    {
+                        return Ok(blocked);
+                    }
+                }
                 let fs_err = self.handle_fs_error(err, Some(gen_id));
                 if url.as_str() == self.root.as_str() {
                     self.invalidate_canonical_root(Some(gen_id));
@@ -179,47 +253,21 @@ impl StaticState {
             }
         };
 
+        let mut canonical = resolved.url;
         let collapsed = collapse_slashes(canonical.path());
         canonical.set_path(&collapsed);
 
-        if !Self::is_within_root(&canonical, &canonical_root) {
-            // Re-verify canonical root once in case root itself is a symlink whose target changed.
-            self.invalidate_canonical_root(Some(gen_id));
-            let (next_gen, next_root_lookup) = self.get_canonical_root();
-            let next_res = match next_root_lookup {
-                CanonicalRootLookup::Ready(r) => Ok(r),
-                CanonicalRootLookup::Pending(fut) => fut.await,
-            };
-            canonical_root = match next_res {
-                Ok(r) => r,
-                Err(err) => return Err(self.handle_fs_error(err, Some(next_gen))),
-            };
-            if !Self::is_within_root(&canonical, &canonical_root) {
-                return Err(FsError::new(
-                    FsErrorCode::PermissionDenied,
-                    Some(url.clone()),
-                    format!(
-                        "canonical path {} escapes root {}",
-                        canonical.as_str(),
-                        canonical_root.as_str()
-                    ),
-                ));
-            }
+        if let Some(blocked) = self
+            .verify_canonical_path(url, &canonical, &mut canonical_root, gen_id, check_exclude)
+            .await?
+        {
+            return Ok(blocked);
         }
 
-        if check_exclude {
-            let canonical_rel = self.relative_path(&canonical, Some(&canonical_root));
-            match self.check_dotfiles(&canonical_rel) {
-                Some(ProbeOutcome::Denied) => return Ok(ResolveOutcome::Denied),
-                Some(ProbeOutcome::Excluded) => return Ok(ResolveOutcome::Excluded),
-                _ => {}
-            }
-            if self.exclude.is_match(&canonical_rel) {
-                return Ok(ResolveOutcome::Excluded);
-            }
-        }
-
-        Ok(ResolveOutcome::Target(canonical))
+        Ok(ResolveOutcome::Target {
+            canonical,
+            stats: resolved.stats,
+        })
     }
 
     pub(super) async fn probe_candidate(
@@ -236,15 +284,11 @@ impl StaticState {
                 return ProbeOutcome::Excluded;
             }
         }
-        let target = match self.resolve_target(&url, check_exclude).await {
-            Ok(ResolveOutcome::Target(t)) => t,
+        let (target, stats) = match self.resolve_and_stat_target(&url, check_exclude).await {
+            Ok(ResolveOutcome::Target { canonical, stats }) => (canonical, stats),
             Ok(ResolveOutcome::Excluded) => return ProbeOutcome::Excluded,
             Ok(ResolveOutcome::Denied) => return ProbeOutcome::Denied,
             Err(err) => return ProbeOutcome::Error(err),
-        };
-        let stats = match self.fs.stat(target.clone(), StatOptions::default()).await {
-            Ok(s) => s,
-            Err(err) => return ProbeOutcome::Error(self.handle_fs_error(err, None)),
         };
         if stats.entry_type == EntryType::Directory {
             return ProbeOutcome::Error(FsError::new(
@@ -279,18 +323,12 @@ impl StaticState {
         if self.check_dotfiles(&rel).is_some() || self.exclude.is_match(&rel) {
             return SidecarSlot::Missing;
         }
-        // `stat`-first short-circuit: only run full canonicalization & root containment
-        // when the sidecar actually exists as a regular file.
-        let stats = match self
-            .fs
-            .stat(sibling_url.clone(), StatOptions::default())
-            .await
-        {
-            Ok(s) if s.entry_type == EntryType::File => s,
-            _ => return SidecarSlot::Missing,
-        };
-        match self.resolve_target(&sibling_url, true).await {
-            Ok(ResolveOutcome::Target(canonical)) => SidecarSlot::Present { canonical, stats },
+        match self.resolve_and_stat_target(&sibling_url, true).await {
+            Ok(ResolveOutcome::Target { canonical, stats })
+                if stats.entry_type == EntryType::File =>
+            {
+                SidecarSlot::Present { canonical, stats }
+            }
             _ => SidecarSlot::Missing,
         }
     }

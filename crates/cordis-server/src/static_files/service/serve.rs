@@ -1,4 +1,5 @@
 use cordis_core::lock::write;
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::RwLock;
 
@@ -9,8 +10,8 @@ use futures_util::stream::{self, StreamExt};
 use url::Url;
 
 use crate::{
-    BoxByteStream, Headers, HttpMiddleware, HttpResponseData, Request, Response, RouteOptions,
-    Server, ServerError,
+    BoxByteStream, HttpMiddleware, HttpResponseData, Request, Response, RouteOptions, Server,
+    ServerError,
 };
 
 use super::super::config::{Disposition, StaticConfig};
@@ -90,7 +91,7 @@ impl StaticState {
         options: ReadOptions,
         override_status: Option<(u16, &'static str)>,
     ) -> Result<(), FsError> {
-        let mut headers = Headers::new();
+        let mut headers: Vec<(&'static str, Cow<'static, str>)> = Vec::with_capacity(10);
 
         let raw_name = url.path().rsplit('/').next().unwrap_or("");
         let filename = decode_uri_component(raw_name);
@@ -104,7 +105,7 @@ impl StaticState {
             && !is_already_compressed
             && !req.with_headers(|h| h.has("range"));
         let precompressed = if negotiable {
-            headers.set("vary", "Accept-Encoding");
+            headers.push(("vary", Cow::Borrowed("Accept-Encoding")));
             self.probe_precompressed(url, stats, req).await
         } else {
             None
@@ -113,7 +114,7 @@ impl StaticState {
             match &precompressed {
                 Some((comp_url, comp_stats, enc)) => {
                     let token = enc.content_encoding();
-                    headers.set("content-encoding", token);
+                    headers.push(("content-encoding", Cow::Borrowed(token)));
                     (comp_url, comp_stats, Some(token))
                 }
                 None => (url, stats, None),
@@ -121,27 +122,29 @@ impl StaticState {
 
         if options.cache {
             let etag = if self.config.etag {
-                let e = compute_etag_with_encoding(serve_stats, content_encoding);
-                headers.set("etag", e.clone());
-                Some(e)
+                Some(compute_etag_with_encoding(serve_stats, content_encoding))
             } else {
                 None
             };
             if self.config.last_modified
                 && let Some(lm) = format_http_date(serve_stats.mtime_ms)
             {
-                headers.set("last-modified", lm);
+                headers.push(("last-modified", Cow::Owned(lm)));
             }
             if let Some(cc) = &self.cache_control_header {
-                headers.set("cache-control", cc.clone());
+                headers.push(("cache-control", Cow::Owned(cc.clone())));
             }
             let mtime_opt = if self.config.last_modified {
                 Some(serve_stats.mtime_ms)
             } else {
                 None
             };
-            if req.with_headers(|h| is_fresh(h, etag.as_deref(), mtime_opt)) {
-                apply_headers(res, &headers);
+            let fresh = req.with_headers(|h| is_fresh(h, etag.as_deref(), mtime_opt));
+            if let Some(e) = etag {
+                headers.push(("etag", Cow::Owned(e)));
+            }
+            if fresh {
+                apply_headers(res, headers);
                 res.set_status(304);
                 res.set_status_text("Not Modified");
                 res.set_body_stream(Box::pin(stream::empty()));
@@ -151,7 +154,7 @@ impl StaticState {
 
         let mut byte_range: Option<(u64, u64)> = None;
         if options.range && self.config.accept_ranges {
-            headers.set("accept-ranges", "bytes");
+            headers.push(("accept-ranges", Cow::Borrowed("bytes")));
             let parsed_range = req.with_headers(|h| {
                 h.get_cow("range")
                     .map(|range_header| parse_range(&range_header, serve_stats.size))
@@ -159,8 +162,11 @@ impl StaticState {
             if let Some(parsed) = parsed_range {
                 match parsed {
                     ParsedRange::Unsatisfiable => {
-                        headers.set("content-range", format!("bytes */{}", serve_stats.size));
-                        apply_headers(res, &headers);
+                        headers.push((
+                            "content-range",
+                            Cow::Owned(format!("bytes */{}", serve_stats.size)),
+                        ));
+                        apply_headers(res, headers);
                         res.set_status(416);
                         res.set_status_text("Range Not Satisfiable");
                         res.set_body_stream(Box::pin(stream::empty()));
@@ -178,25 +184,25 @@ impl StaticState {
             Some((start, end)) => end - start + 1,
             None => serve_stats.size,
         };
-        headers.set("content-length", content_length.to_string());
+        headers.push(("content-length", Cow::Owned(content_length.to_string())));
         if let Some((start, end)) = byte_range {
-            headers.set(
+            headers.push((
                 "content-range",
-                format!("bytes {start}-{end}/{}", serve_stats.size),
-            );
+                Cow::Owned(format!("bytes {start}-{end}/{}", serve_stats.size)),
+            ));
         }
         match options.disposition {
             Some(Disposition::Attachment) => {
-                headers.set(
+                headers.push((
                     "content-disposition",
-                    format!(
+                    Cow::Owned(format!(
                         "attachment; filename*=UTF-8''{}",
                         encode_uri_component(&filename)
-                    ),
-                );
+                    )),
+                ));
             }
             Some(Disposition::Inline) => {
-                headers.set("content-disposition", "inline");
+                headers.push(("content-disposition", Cow::Borrowed("inline")));
             }
             None => {}
         }
@@ -220,9 +226,9 @@ impl StaticState {
             known_mime.or_else(|| content_encoding.map(|_| "application/octet-stream"));
 
         if let Some(mime) = resolved_mime {
-            headers.set("content-type", mime);
+            headers.push(("content-type", Cow::Borrowed(mime)));
             if options.head {
-                apply_headers(res, &headers);
+                apply_headers(res, headers);
                 res.set_status(status);
                 res.set_status_text(status_text);
                 res.set_body_stream(Box::pin(stream::empty()));
@@ -234,27 +240,32 @@ impl StaticState {
                 Some(Err(err)) => return Err(err),
                 None => None,
             };
-            apply_headers(res, &headers);
+            apply_headers(res, headers);
             res.set_status(status);
             res.set_status_text(status_text);
-            let box_stream: BoxByteStream = match first_chunk {
+            match first_chunk {
+                Some(chunk) if !chunk.is_empty() && chunk.len() as u64 == content_length => {
+                    drop(fs_stream);
+                    res.bytes(chunk);
+                }
                 Some(chunk) => {
                     let head_stream = stream::once(async move { Ok(crate::Bytes::from(chunk)) });
                     let tail_stream = fs_stream.map(|item| {
                         item.map(crate::Bytes::from)
                             .map_err(|e| ServerError::internal(e.to_string()))
                     });
-                    Box::pin(head_stream.chain(tail_stream))
+                    res.set_body_stream(Box::pin(head_stream.chain(tail_stream)));
                 }
-                None => Box::pin(stream::empty()),
-            };
-            res.set_body_stream(box_stream);
+                None => {
+                    res.set_body_stream(Box::pin(stream::empty()));
+                }
+            }
             return Ok(());
         }
 
         if options.head && content_length == 0 {
-            headers.set("content-type", "application/octet-stream");
-            apply_headers(res, &headers);
+            headers.push(("content-type", Cow::Borrowed("application/octet-stream")));
+            apply_headers(res, headers);
             res.set_status(status);
             res.set_status_text(status_text);
             res.set_body_stream(Box::pin(stream::empty()));
@@ -284,8 +295,8 @@ impl StaticState {
             .as_ref()
             .and_then(|p| p.mime)
             .unwrap_or("application/octet-stream");
-        headers.set("content-type", mime);
-        apply_headers(res, &headers);
+        headers.push(("content-type", Cow::Borrowed(mime)));
+        apply_headers(res, headers);
         res.set_status(status);
         res.set_status_text(status_text);
 
@@ -623,10 +634,12 @@ impl StaticState {
     }
 }
 
-fn apply_headers(res: &Response, headers: &Headers) {
-    for (k, v) in headers.iter() {
-        res.set_header(k.to_owned(), v.to_owned());
-    }
+fn apply_headers(res: &Response, headers: Vec<(&'static str, Cow<'static, str>)>) {
+    res.with_headers_mut(|dst| {
+        for (k, v) in headers {
+            dst.set(k, v.into_owned());
+        }
+    });
 }
 
 /// Registers the static file middleware (`GET {/*path}` and `HEAD {/*path}`) on `ctx`'s
@@ -704,4 +717,43 @@ pub fn register(ctx: &Context, config: StaticConfig) -> Result<StaticHandle, Sta
         get_route,
         head_route,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_headers_batches_owned_and_borrowed_entries_preserving_unrelated_headers() {
+        let res = Response::new();
+        res.set_header("x-request-id", "req-123");
+        res.set_header("content-type", "text/plain");
+
+        let headers = vec![
+            (
+                "content-type",
+                Cow::Borrowed("text/javascript; charset=utf-8"),
+            ),
+            ("etag", Cow::Owned("\"abc\"".to_owned())),
+            ("cache-control", Cow::Owned("public, max-age=60".to_owned())),
+            ("accept-ranges", Cow::Borrowed("bytes")),
+            ("content-length", Cow::Owned("4096".to_owned())),
+        ];
+        apply_headers(&res, headers);
+
+        res.with_headers(|h| {
+            assert_eq!(h.get("x-request-id").as_deref(), Some("req-123"));
+            assert_eq!(
+                h.get("content-type").as_deref(),
+                Some("text/javascript; charset=utf-8")
+            );
+            assert_eq!(h.get("etag").as_deref(), Some("\"abc\""));
+            assert_eq!(
+                h.get("cache-control").as_deref(),
+                Some("public, max-age=60")
+            );
+            assert_eq!(h.get("accept-ranges").as_deref(), Some("bytes"));
+            assert_eq!(h.get("content-length").as_deref(), Some("4096"));
+        });
+    }
 }
