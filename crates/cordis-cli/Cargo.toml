@@ -7,13 +7,21 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-default = ["runtime"]
+default = ["runtime", "full-services"]
 runtime = [
   "dep:cordis-config-core",
   "dep:cordis-env",
+  "dep:cordis-hmr",
   "dep:cordis-logger",
   "dep:futures-util",
 ]
+full-services = ["server", "http", "timer", "ssr", "hmr", "package-manager"]
+server = ["dep:cordis-server", "cordis-wasm-host/ntex"]
+http = ["dep:cordis-http"]
+timer = ["dep:cordis-timer"]
+ssr = ["dep:cordis-ssr"]
+hmr = ["dep:cordis-hmr"]
+package-manager = ["dep:cordis-package-manager"]
 
 [[bin]]
 name = "cordis"
@@ -37,9 +45,16 @@ serde = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 cordis-fs = { path = "../cordis-fs" }
+cordis-hmr = { path = "../cordis-hmr", default-features = false, optional = true }
+cordis-http = { path = "../cordis-http", optional = true }
 cordis-include = { path = "../cordis-include" }
+cordis-package-manager = { path = "../cordis-package-manager", optional = true }
+cordis-server = { path = "../cordis-server", optional = true }
+cordis-ssr = { path = "../cordis-ssr", optional = true }
+cordis-timer = { path = "../cordis-timer", optional = true }
 cordis-wasm-host = { path = "../cordis-wasm-host", default-features = false }
 tokio = { workspace = true, features = [
+  "fs",
   "io-util",
   "macros",
   "net",

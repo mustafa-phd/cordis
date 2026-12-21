@@ -196,6 +196,42 @@ fn wasm_only_plugin_policy_rejects_native_addons() {
         false,
     );
     assert!(matches!(missing_wasm, Err(CliError::Runtime(_))));
+
+    // `--wasm-inject` and `--env-allow` parse comma-separated and repeated values.
+    let cap_action = parse_args(
+        &args(&[
+            "run",
+            "--wasm",
+            "./demo.wasm",
+            "--wasm-inject",
+            "logger,env",
+            "--wasm-inject=timer",
+            "--env-allow",
+            "PUBLIC_A,PUBLIC_B",
+            "--env-allow=PUBLIC_C",
+        ]),
+        WorkerConfig::default(),
+        false,
+    )
+    .expect("parse --wasm-inject and --env-allow");
+    match cap_action {
+        CliAction::Run(opts) => {
+            assert_eq!(opts.config.wasm_plugins, vec!["./demo.wasm".to_string()]);
+            assert_eq!(
+                opts.config.wasm_inject,
+                vec!["logger".to_string(), "env".to_string(), "timer".to_string()]
+            );
+            assert_eq!(
+                opts.config.env_allow,
+                vec![
+                    "PUBLIC_A".to_string(),
+                    "PUBLIC_B".to_string(),
+                    "PUBLIC_C".to_string()
+                ]
+            );
+        }
+        other => panic!("expected Run action, got {other:?}"),
+    }
 }
 
 #[test]
@@ -221,6 +257,8 @@ fn postcard_ipc_roundtrips_all_message_types_and_enforces_frame_limits() {
                 watch: true,
                 log_level: Some("info,http=debug,http:client=warn".to_string()),
                 wasm_plugins: vec!["plugin.wasm".to_string()],
+                wasm_inject: vec!["logger".to_string(), "env".to_string()],
+                env_allow: vec!["PUBLIC_API".to_string()],
             },
             shared: shared.clone(),
         }),

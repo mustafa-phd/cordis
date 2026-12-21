@@ -5,7 +5,9 @@ use std::sync::{Arc, Mutex, Weak};
 
 use cordis_core::{Component, Context, FiberSnapshot, Inject};
 use cordis_fs::{Fs, PathInput, WatchFilter, WatchOptions, Watcher};
-use cordis_wasm_host::{WasmPluginLoader, WasmPluginObserver};
+use cordis_wasm_host::{CompiledWasmPlugin, WasmPluginLoader, WasmPluginObserver};
+use futures_util::future::join_all;
+use futures_util::stream::{self, StreamExt};
 use tokio::sync::{broadcast, mpsc, Mutex as AsyncMutex};
 use tokio::task::JoinHandle;
 
@@ -53,16 +55,22 @@ struct WasmHmrInner {
     reloaded_count: AtomicU64,
     failed_count: AtomicU64,
     skipped_count: AtomicU64,
-    watches: Mutex<Vec<WatchBinding>>,
+    dir_watches: Mutex<Vec<WatchBinding>>,
+    file_watches: Mutex<HashMap<PathBuf, WatchBinding>>,
 }
 
 impl Drop for WasmHmrInner {
     fn drop(&mut self) {
-        let mut watches = self.watches.lock().unwrap_or_else(|e| e.into_inner());
-        for binding in watches.iter_mut() {
+        let mut dir_watches = self.dir_watches.lock().unwrap_or_else(|e| e.into_inner());
+        for binding in dir_watches.iter_mut() {
             binding.dispose();
         }
-        watches.clear();
+        dir_watches.clear();
+
+        let mut file_watches = self.file_watches.lock().unwrap_or_else(|e| e.into_inner());
+        for (_, mut binding) in file_watches.drain() {
+            binding.dispose();
+        }
     }
 }
 
@@ -93,7 +101,8 @@ impl WasmHmr {
                 reloaded_count: AtomicU64::new(0),
                 failed_count: AtomicU64::new(0),
                 skipped_count: AtomicU64::new(0),
-                watches: Mutex::new(Vec::new()),
+                dir_watches: Mutex::new(Vec::new()),
+                file_watches: Mutex::new(HashMap::new()),
             }),
         }
     }
@@ -136,12 +145,40 @@ impl WasmHmr {
         Ok(canonical)
     }
 
-    /// Unregisters a previously watched `.wasm` plugin path.
+    /// Unregisters a previously watched `.wasm` plugin path and disposes any matching
+    /// single-file watcher and debounce task in O(1) time.
     pub fn unregister(&self, path: impl AsRef<Path>) -> bool {
         let path = path.as_ref();
-        let canonical = canonicalize_best_effort(path);
-        let mut plugins = self.inner.plugins.lock().unwrap_or_else(|e| e.into_inner());
-        plugins.remove(&canonical).is_some() || plugins.remove(path).is_some()
+        let (removed_plugin, canonical_key) = {
+            let mut plugins = self.inner.plugins.lock().unwrap_or_else(|e| e.into_inner());
+            if plugins.remove(path).is_some() {
+                (true, Some(path.to_path_buf()))
+            } else {
+                drop(plugins);
+                let canonical = canonicalize_best_effort(path);
+                let mut plugins = self.inner.plugins.lock().unwrap_or_else(|e| e.into_inner());
+                let removed = plugins.remove(&canonical).is_some();
+                (removed, Some(canonical))
+            }
+        };
+
+        let mut binding = {
+            let mut file_watches = self
+                .inner
+                .file_watches
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            file_watches.remove(path).or_else(|| {
+                canonical_key
+                    .as_ref()
+                    .and_then(|canon| file_watches.remove(canon))
+            })
+        };
+        if let Some(ref mut b) = binding {
+            b.dispose();
+        }
+
+        removed_plugin || binding.is_some()
     }
 
     /// Returns the sorted canonical paths of all currently registered `.wasm` plugins.
@@ -158,9 +195,25 @@ impl WasmHmr {
         paths
     }
 
+    /// Returns the number of active single-file watchers tracked by this [`WasmHmr`] instance.
+    pub fn watched_file_count(&self) -> usize {
+        self.inner
+            .file_watches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
     /// Returns the currently active [`Component`] for `path`, if registered.
     pub fn get_component(&self, path: impl AsRef<Path>) -> Option<Component> {
-        let canonical = canonicalize_best_effort(path.as_ref());
+        let path = path.as_ref();
+        {
+            let plugins = self.inner.plugins.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = plugins.get(path) {
+                return Some(entry.component.clone());
+            }
+        }
+        let canonical = canonicalize_best_effort(path);
         self.inner
             .plugins
             .lock()
@@ -171,7 +224,14 @@ impl WasmHmr {
 
     /// Returns the latest [`WasmPluginObserver`] for `path`, if registered with observation enabled.
     pub fn latest_observer(&self, path: impl AsRef<Path>) -> Option<WasmPluginObserver> {
-        let canonical = canonicalize_best_effort(path.as_ref());
+        let path = path.as_ref();
+        {
+            let plugins = self.inner.plugins.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = plugins.get(path) {
+                return entry.observer.clone();
+            }
+        }
+        let canonical = canonicalize_best_effort(path);
         self.inner
             .plugins
             .lock()
@@ -206,24 +266,48 @@ impl WasmHmr {
             )),
             ..WatchOptions::default()
         };
-        self.attach_watch(fs, dir, options)
+        let (watcher, binding) = self.build_watch_binding(fs, dir, options)?;
+        self.inner
+            .dir_watches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(binding);
+        Ok(watcher)
     }
 
     /// Watches a single `.wasm` file via [`cordis_fs::Fs::watch`] and spawns a debounced reload task.
+    ///
+    /// Tracked in an O(1) `HashMap` keyed by canonical path so [`WasmHmr::unregister`] disposes
+    /// the watcher and aborts its debounce task without leaking handles.
     pub fn watch_file(
         &self,
         fs: &Fs,
         file: impl Into<PathInput>,
     ) -> Result<Arc<Watcher>, HmrError> {
-        self.attach_watch(fs, file, WatchOptions::default())
+        let (watcher, binding) = self.build_watch_binding(fs, file, WatchOptions::default())?;
+        let key = watcher
+            .url()
+            .to_file_path()
+            .map(|p| canonicalize_best_effort(&p))
+            .unwrap_or_else(|()| PathBuf::from(watcher.url().as_str()));
+        let mut prev = self
+            .inner
+            .file_watches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, binding);
+        if let Some(ref mut old) = prev {
+            old.dispose();
+        }
+        Ok(watcher)
     }
 
-    fn attach_watch(
+    fn build_watch_binding(
         &self,
         fs: &Fs,
         target: impl Into<PathInput>,
         options: WatchOptions,
-    ) -> Result<Arc<Watcher>, HmrError> {
+    ) -> Result<(Arc<Watcher>, WatchBinding), HmrError> {
         let watcher = fs.watch(target, options)?;
         let (tx, rx) = mpsc::unbounded_channel::<PathBuf>();
         let weak_for_cb = Arc::downgrade(&self.inner);
@@ -249,16 +333,12 @@ impl WasmHmr {
             run_debounce_loop(weak_for_loop, rx, debounce).await;
         });
 
-        self.inner
-            .watches
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(WatchBinding {
-                watcher: Arc::clone(&watcher),
-                unsub: Some(unsub),
-                task,
-            });
-        Ok(watcher)
+        let binding = WatchBinding {
+            watcher: Arc::clone(&watcher),
+            unsub: Some(unsub),
+            task,
+        };
+        Ok((watcher, binding))
     }
 
     /// Reloads a single `.wasm` path inside a serialized reload transaction.
@@ -270,11 +350,17 @@ impl WasmHmr {
     ///   [`ReloadEvent::Failed`].
     pub async fn reload_path(&self, path: impl AsRef<Path>) -> ReloadEvent {
         let _guard = self.inner.reload_lock.lock().await;
-        self.reload_path_locked(path.as_ref()).await
+        let mut events = self
+            .reload_batch_locked(vec![path.as_ref().to_path_buf()])
+            .await;
+        events
+            .pop()
+            .expect("single-path reload batch must produce one event")
     }
 
-    /// Reloads the specified paths (or all registered plugins if `paths` is empty) sequentially
-    /// inside a serialized reload transaction.
+    /// Reloads the specified paths (or all registered plugins if `paths` is empty) using
+    /// bounded parallel compilation and deterministic ordered commit inside a serialized
+    /// reload transaction.
     pub async fn reload_paths(&self, paths: &[String]) -> Vec<ReloadEvent> {
         let _guard = self.inner.reload_lock.lock().await;
         let targets: Vec<PathBuf> = if paths.is_empty() {
@@ -282,82 +368,155 @@ impl WasmHmr {
         } else {
             paths.iter().map(PathBuf::from).collect()
         };
-        let mut results = Vec::with_capacity(targets.len());
-        for target in targets {
-            results.push(self.reload_path_locked(&target).await);
-        }
-        results
+        self.reload_batch_locked(targets).await
     }
 
     /// Disposes all active filesystem watchers and aborts background debounce tasks.
     pub fn dispose(&self) {
-        let mut watches = self.inner.watches.lock().unwrap_or_else(|e| e.into_inner());
-        for binding in watches.iter_mut() {
+        let mut dir_watches = self
+            .inner
+            .dir_watches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for binding in dir_watches.iter_mut() {
             binding.dispose();
         }
-        watches.clear();
+        dir_watches.clear();
+
+        let mut file_watches = self
+            .inner
+            .file_watches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for (_, mut binding) in file_watches.drain() {
+            binding.dispose();
+        }
     }
 
-    async fn reload_path_locked(&self, raw_path: &Path) -> ReloadEvent {
+    async fn reload_batch_locked(&self, targets: Vec<PathBuf>) -> Vec<ReloadEvent> {
+        if targets.is_empty() {
+            return Vec::new();
+        }
+
+        let concurrency = reload_concurrency();
+
+        // Phase 1: Bounded-parallel preparation (async canonicalize, registry lookup, async compile).
+        let mut prepared: Vec<(usize, PreparedReload)> =
+            stream::iter(targets.into_iter().enumerate())
+                .map(|(idx, raw_path)| async move {
+                    let outcome = self.prepare_reload(raw_path).await;
+                    (idx, outcome)
+                })
+                .buffer_unordered(concurrency)
+                .collect()
+                .await;
+
+        // Phase 2: Deterministic commit in original input order.
+        prepared.sort_by_key(|(idx, _)| *idx);
+
+        let mut results = Vec::with_capacity(prepared.len());
+        for (_, item) in prepared {
+            match item {
+                PreparedReload::Immediate(event) => {
+                    results.push(self.emit_event(event));
+                }
+                PreparedReload::Ready {
+                    canonical_str,
+                    entry,
+                    compiled,
+                } => {
+                    results.push(self.commit_reload(canonical_str, entry, compiled).await);
+                }
+            }
+        }
+        results
+    }
+
+    async fn prepare_reload(&self, raw_path: PathBuf) -> PreparedReload {
         let display_path = raw_path.to_string_lossy().into_owned();
         if is_forbidden_native_extension(&display_path) {
-            return self.emit_event(ReloadEvent::Skipped {
+            return PreparedReload::Immediate(ReloadEvent::Skipped {
                 path: display_path,
                 reason: "forbidden native addon extension rejected".to_owned(),
             });
         }
         if !is_wasm_path(&display_path) {
-            return self.emit_event(ReloadEvent::Skipped {
+            return PreparedReload::Immediate(ReloadEvent::Skipped {
                 path: display_path,
                 reason: "non-.wasm file ignored".to_owned(),
             });
         }
 
-        let canonical = canonicalize_best_effort(raw_path);
+        let canonical = tokio::fs::canonicalize(&raw_path)
+            .await
+            .unwrap_or_else(|_| raw_path.clone());
         let canonical_str = canonical.to_string_lossy().into_owned();
 
         let existing = {
             let plugins = self.inner.plugins.lock().unwrap_or_else(|e| e.into_inner());
             plugins
                 .get(&canonical)
-                .or_else(|| plugins.get(raw_path))
+                .or_else(|| plugins.get(&raw_path))
                 .cloned()
         };
 
         let Some(entry) = existing else {
-            return self.emit_event(ReloadEvent::Skipped {
+            return PreparedReload::Immediate(ReloadEvent::Skipped {
                 path: canonical_str,
                 reason: "plugin path is not registered".to_owned(),
             });
         };
 
         // Compile asynchronously BEFORE touching the live component for rollback safety.
-        let compiled = match self.inner.loader.compile_file_async(&entry.path).await {
-            Ok(compiled) => compiled,
-            Err(err) => {
-                return self.emit_event(ReloadEvent::Failed {
-                    path: canonical_str,
-                    error: err.to_string(),
-                });
-            }
+        match self.inner.loader.compile_file_async(&entry.path).await {
+            Ok(compiled) => PreparedReload::Ready {
+                canonical_str,
+                entry,
+                compiled,
+            },
+            Err(err) => PreparedReload::Immediate(ReloadEvent::Failed {
+                path: canonical_str,
+                error: err.to_string(),
+            }),
+        }
+    }
+
+    async fn commit_reload(
+        &self,
+        canonical_str: String,
+        entry: WatchedPlugin,
+        compiled: CompiledWasmPlugin,
+    ) -> ReloadEvent {
+        // Re-read the active slot so duplicate paths within the same batch swap against
+        // the latest live Component rather than a stale snapshot.
+        let current = {
+            let plugins = self.inner.plugins.lock().unwrap_or_else(|e| e.into_inner());
+            plugins.get(&entry.path).cloned()
+        };
+        let Some(current) = current else {
+            return self.emit_event(ReloadEvent::Skipped {
+                path: canonical_str,
+                reason: "plugin path is not registered".to_owned(),
+            });
         };
 
         let plugin_name = compiled.name().to_owned();
         // Create a fresh observer for the new generation so the previous generation's
         // StoreDropTracker deterministically reaches `all_dropped() == true`.
-        let next_observer = entry.observer.as_ref().map(|_| WasmPluginObserver::new());
+        let next_observer = current.observer.as_ref().map(|_| WasmPluginObserver::new());
 
         let (new_component, replaced_fibers) = self.inner.loader.reload(
             &self.inner.ctx.components(),
-            &entry.component,
+            &current.component,
             compiled,
-            entry.inject.clone(),
+            current.inject.clone(),
             next_observer.clone(),
         );
 
+        let snapshots = join_all(replaced_fibers.iter().map(|fiber| fiber.settle())).await;
         let mut settle_failures: Vec<String> = Vec::new();
-        for fiber in &replaced_fibers {
-            match fiber.settle().await {
+        for (fiber, snapshot) in replaced_fibers.iter().zip(snapshots) {
+            match snapshot {
                 FiberSnapshot::Active => {}
                 FiberSnapshot::Failed { reason } => {
                     settle_failures.push(format!(
@@ -387,15 +546,13 @@ impl WasmHmr {
 
         if !settle_failures.is_empty() {
             // Transactional rollback: restore the previous working component and settle
-            // all restored fibers without updating the registered slot state.
+            // all restored fibers concurrently without updating the registered slot state.
             let restored_fibers = self
                 .inner
                 .ctx
                 .components()
-                .replace(&new_component, entry.component.clone());
-            for fiber in &restored_fibers {
-                let _ = fiber.settle().await;
-            }
+                .replace(&new_component, current.component.clone());
+            let _ = join_all(restored_fibers.iter().map(|fiber| fiber.settle())).await;
             return self.emit_event(ReloadEvent::Failed {
                 path: canonical_str,
                 error: settle_failures.join("; "),
@@ -404,7 +561,7 @@ impl WasmHmr {
 
         {
             let mut plugins = self.inner.plugins.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(slot) = plugins.get_mut(&entry.path) {
+            if let Some(slot) = plugins.get_mut(&current.path) {
                 slot.component = new_component;
                 slot.observer = next_observer;
             }
@@ -479,6 +636,22 @@ async fn run_debounce_loop(
     }
 }
 
+enum PreparedReload {
+    Immediate(ReloadEvent),
+    Ready {
+        canonical_str: String,
+        entry: WatchedPlugin,
+        compiled: CompiledWasmPlugin,
+    },
+}
+
+fn reload_concurrency() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .max(1)
+}
+
 async fn flush_pending(hmr: &Weak<WasmHmrInner>, pending: &mut HashSet<PathBuf>) -> bool {
     let Some(inner) = hmr.upgrade() else {
         pending.clear();
@@ -487,9 +660,8 @@ async fn flush_pending(hmr: &Weak<WasmHmrInner>, pending: &mut HashSet<PathBuf>)
     let handle = WasmHmr { inner };
     let mut batch: Vec<PathBuf> = pending.drain().collect();
     batch.sort();
-    for path in batch {
-        let _ = handle.reload_path(&path).await;
-    }
+    let _guard = handle.inner.reload_lock.lock().await;
+    let _ = handle.reload_batch_locked(batch).await;
     true
 }
 

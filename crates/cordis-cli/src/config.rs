@@ -121,6 +121,14 @@ pub struct WorkerConfig {
     pub log_level: Option<String>,
     /// Optional list of WASM plugin module paths (strictly `.wasm` only; native addons rejected).
     pub wasm_plugins: Vec<String>,
+    /// Optional host service capability names injected into preloaded `--wasm` plugins
+    /// (e.g. `"logger"`, `"timer"`, `"env"`, `"http"`, `"server"`).
+    #[serde(default)]
+    pub wasm_inject: Vec<String>,
+    /// Explicit O(1) allowlist of host environment variable keys exposed via the `env` WASM RPC bridge.
+    /// Empty by default so no host secrets leak to WASM plugins.
+    #[serde(default)]
+    pub env_allow: Vec<String>,
 }
 
 impl Default for WorkerConfig {
@@ -132,6 +140,8 @@ impl Default for WorkerConfig {
             watch: false,
             log_level: None,
             wasm_plugins: Vec::new(),
+            wasm_inject: Vec::new(),
+            env_allow: Vec::new(),
         }
     }
 }
