@@ -38,6 +38,8 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::io::Write;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
@@ -1085,15 +1087,20 @@ fn redact_message_compiled<'a>(
         return Cow::Borrowed(message);
     }
 
+    let bindings = match bindings_cow {
+        Cow::Borrowed(_) => Arc::clone(&message.bindings),
+        Cow::Owned(redacted) => Arc::new(redacted),
+    };
+
     Cow::Owned(Message {
         sn: message.sn,
         ts: message.ts,
-        name: message.name.clone(),
+        name: Arc::clone(&message.name),
         kind: message.kind,
         level: message.level,
         args: new_args.unwrap_or_else(|| message.args.clone()),
         fiber: message.fiber.clone(),
-        bindings: bindings_cow.into_owned(),
+        bindings,
         trace_id: message.trace_id.clone(),
         span_id: message.span_id.clone(),
         trace_flags: message.trace_flags,
@@ -1659,7 +1666,7 @@ pub fn encode_message_postcard(
         level: redacted.level,
         args: new_args.unwrap_or_else(|| redacted.args.clone()),
         fiber: redacted.fiber.clone(),
-        bindings: new_bindings.unwrap_or_else(|| redacted.bindings.clone()),
+        bindings: new_bindings.map_or_else(|| Arc::clone(&redacted.bindings), Arc::new),
         trace_id: redacted.trace_id.clone(),
         span_id: redacted.span_id.clone(),
         trace_flags: redacted.trace_flags,
@@ -2415,7 +2422,7 @@ pub struct Message {
     /// Dispatch timestamp in milliseconds since the Unix epoch.
     pub ts: u64,
     /// Logger name.
-    pub name: String,
+    pub name: Arc<str>,
     /// Severity method name.
     pub kind: LoggerType,
     /// Numeric severity level (`LoggerLevel`).
@@ -2425,7 +2432,7 @@ pub struct Message {
     /// Optional originating fiber identifier.
     pub fiber: Option<String>,
     /// Structured key-value bindings inherited from parent and child loggers.
-    pub bindings: BTreeMap<String, LogValue>,
+    pub bindings: Arc<BTreeMap<String, LogValue>>,
     /// Optional W3C trace identifier (32 lowercase hex characters).
     pub trace_id: Option<String>,
     /// Optional W3C span identifier (16 lowercase hex characters).
@@ -2551,12 +2558,12 @@ impl<'de> Deserialize<'de> for Message {
         Ok(Self {
             sn: wire.sn,
             ts: wire.ts,
-            name: wire.name,
+            name: Arc::from(wire.name),
             kind: wire.kind,
             level: wire.level,
             args: wire.args,
             fiber: wire.fiber,
-            bindings: wire.bindings,
+            bindings: Arc::new(wire.bindings),
             trace_id: wire.trace_id,
             span_id: wire.span_id,
             trace_flags: wire.trace_flags,
@@ -2580,12 +2587,12 @@ impl Message {
                 Ok(Self {
                     sn: legacy.sn,
                     ts: legacy.ts,
-                    name: legacy.name,
+                    name: Arc::from(legacy.name),
                     kind: legacy.kind,
                     level: legacy.level,
                     args: legacy.args,
                     fiber: legacy.fiber,
-                    bindings: legacy.bindings,
+                    bindings: Arc::new(legacy.bindings),
                     trace_id: None,
                     span_id: None,
                     trace_flags: None,
@@ -2824,6 +2831,9 @@ pub trait Exporter: Send + Sync {
         _on_reject: Arc<dyn Fn(u64, LogError) + Send + Sync>,
     ) {
     }
+
+    #[doc(hidden)]
+    fn detach_settlement(&self) {}
 }
 
 /// Default timestamp template prefixed by [`ConsoleExporter`] when `show_time` is enabled.
@@ -3083,8 +3093,122 @@ fn write_duration_ms(out: &mut String, ms: u64) {
 const SCRATCH_MAX_CAPACITY: usize = 64 * 1024;
 
 thread_local! {
+    #[cfg(target_arch = "wasm32")]
     static FORMAT_SCRATCH: RefCell<String> = RefCell::new(String::with_capacity(512));
     static MSG_SCRATCH: RefCell<String> = RefCell::new(String::with_capacity(256));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+const THREAD_BUFFER_POOL_LIMIT: usize = 256;
+#[cfg(not(target_arch = "wasm32"))]
+const THREAD_SENDER_CACHE_LIMIT: usize = 8;
+
+#[cfg(not(target_arch = "wasm32"))]
+static NEXT_WRITER_ID: AtomicU64 = AtomicU64::new(1);
+#[cfg(not(target_arch = "wasm32"))]
+static NEXT_BUFFER_POOL_ID: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(not(target_arch = "wasm32"))]
+struct ThreadBufferPool {
+    id: u64,
+    local_free: Vec<Vec<u8>>,
+    return_rx: std::sync::mpsc::Receiver<Vec<u8>>,
+    return_tx: std::sync::mpsc::SyncSender<Vec<u8>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ThreadBufferPool {
+    fn new() -> Self {
+        let id = NEXT_BUFFER_POOL_ID.fetch_add(1, Ordering::Relaxed);
+        let (return_tx, return_rx) = std::sync::mpsc::sync_channel(THREAD_BUFFER_POOL_LIMIT);
+        Self {
+            id,
+            local_free: Vec::with_capacity(8),
+            return_rx,
+            return_tx,
+        }
+    }
+
+    #[inline]
+    fn acquire(&mut self) -> (String, u64) {
+        if let Some(buf) = self.local_free.pop() {
+            return (empty_vec_to_string(buf), self.id);
+        }
+        while let Ok(buf) = self.return_rx.try_recv() {
+            if self.local_free.len() < THREAD_BUFFER_POOL_LIMIT {
+                self.local_free.push(buf);
+            }
+        }
+        if let Some(buf) = self.local_free.pop() {
+            return (empty_vec_to_string(buf), self.id);
+        }
+        (String::with_capacity(512), self.id)
+    }
+
+    #[inline]
+    fn release(&mut self, mut buf: Vec<u8>) {
+        if self.local_free.len() < THREAD_BUFFER_POOL_LIMIT {
+            buf.clear();
+            if buf.capacity() > SCRATCH_MAX_CAPACITY {
+                buf.shrink_to(SCRATCH_MAX_CAPACITY);
+            }
+            self.local_free.push(buf);
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+fn empty_vec_to_string(mut buf: Vec<u8>) -> String {
+    buf.clear();
+    String::from_utf8(buf).unwrap_or_else(|_| String::with_capacity(512))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct CachedSender {
+    writer_id: u64,
+    tx: std::sync::mpsc::SyncSender<ConsoleWriteOp>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+thread_local! {
+    static BUFFER_POOL: RefCell<ThreadBufferPool> = RefCell::new(ThreadBufferPool::new());
+    static CONSOLE_SENDER_CACHE: RefCell<Vec<CachedSender>> = const { RefCell::new(Vec::new()) };
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+fn acquire_format_buffer() -> (String, u64) {
+    BUFFER_POOL.with(|cell| {
+        if let Ok(mut pool) = cell.try_borrow_mut() {
+            pool.acquire()
+        } else {
+            (String::with_capacity(512), 0)
+        }
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+fn release_format_buffer(buf: Vec<u8>) {
+    let _ = BUFFER_POOL.try_with(|cell| {
+        if let Ok(mut pool) = cell.try_borrow_mut() {
+            pool.release(buf);
+        }
+    });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+fn current_thread_recycler() -> Option<(u64, std::sync::mpsc::SyncSender<Vec<u8>>)> {
+    BUFFER_POOL
+        .try_with(|cell| {
+            cell.try_borrow()
+                .ok()
+                .map(|pool| (pool.id, pool.return_tx.clone()))
+        })
+        .ok()
+        .flatten()
 }
 
 fn with_scratch_buf<R>(
@@ -3121,6 +3245,7 @@ enum ConsoleWriteOp {
         bytes: Vec<u8>,
         sn: u64,
         is_report: bool,
+        recycler_id: u64,
     },
     Flush(std::sync::mpsc::SyncSender<()>),
     Shutdown,
@@ -3316,6 +3441,7 @@ impl BatchSettlement {
         &mut self,
         sink: &mut WorkerSink,
         settlement: &Mutex<Option<SettlementCallbacks>>,
+        has_settlement: &AtomicBool,
         force_flush: bool,
     ) {
         if sink.is_single() {
@@ -3338,6 +3464,10 @@ impl BatchSettlement {
         }
 
         if !self.events.is_empty() {
+            if !has_settlement.load(Ordering::Acquire) {
+                self.events.clear();
+                return;
+            }
             let callbacks = {
                 let guard = lock(settlement);
                 guard
@@ -3360,41 +3490,143 @@ impl BatchSettlement {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+type PendingRecyclerList = Arc<Mutex<Vec<(u64, std::sync::mpsc::SyncSender<Vec<u8>>)>>>;
+
+#[cfg(not(target_arch = "wasm32"))]
+fn worker_recycle_buffer(
+    recyclers: &mut HashMap<u64, std::sync::mpsc::SyncSender<Vec<u8>>>,
+    pending_recyclers: &PendingRecyclerList,
+    has_pending_recyclers: &AtomicBool,
+    recycler_id: u64,
+    mut bytes: Vec<u8>,
+) {
+    if recycler_id == 0 {
+        return;
+    }
+    if !recyclers.contains_key(&recycler_id) && has_pending_recyclers.swap(false, Ordering::AcqRel)
+    {
+        let mut guard = lock(pending_recyclers);
+        for (id, tx) in guard.drain(..) {
+            recyclers.insert(id, tx);
+        }
+    }
+    if let Some(tx) = recyclers.get(&recycler_id) {
+        bytes.clear();
+        if bytes.capacity() > SCRATCH_MAX_CAPACITY {
+            bytes.shrink_to(SCRATCH_MAX_CAPACITY);
+        }
+        if let Err(std::sync::mpsc::TrySendError::Disconnected(_)) = tx.try_send(bytes) {
+            recyclers.remove(&recycler_id);
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 struct BackgroundConsoleWriter {
+    id: u64,
     sender: Mutex<Option<std::sync::mpsc::SyncSender<ConsoleWriteOp>>>,
     worker: Mutex<Option<std::thread::JoinHandle<()>>>,
     dropped: AtomicU64,
+    has_settlement: Arc<AtomicBool>,
     settlement: Arc<Mutex<Option<SettlementCallbacks>>>,
+    shutdown_requested: Arc<AtomicBool>,
+    has_pending_recyclers: Arc<AtomicBool>,
+    pending_recyclers: PendingRecyclerList,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl BackgroundConsoleWriter {
     fn spawn(mut sink: WorkerSink, capacity: usize) -> Self {
+        let id = NEXT_WRITER_ID.fetch_add(1, Ordering::Relaxed);
         let cap = capacity.max(1);
         let (tx, rx) = std::sync::mpsc::sync_channel::<ConsoleWriteOp>(cap);
+        let has_settlement = Arc::new(AtomicBool::new(false));
+        let worker_has_settlement = Arc::clone(&has_settlement);
         let settlement = Arc::new(Mutex::new(None));
         let worker_settlement = Arc::clone(&settlement);
+        let shutdown_requested = Arc::new(AtomicBool::new(false));
+        let worker_shutdown = Arc::clone(&shutdown_requested);
+        let has_pending_recyclers = Arc::new(AtomicBool::new(false));
+        let worker_has_pending_recyclers = Arc::clone(&has_pending_recyclers);
+        let pending_recyclers: PendingRecyclerList = Arc::new(Mutex::new(Vec::new()));
+        let worker_pending_recyclers = Arc::clone(&pending_recyclers);
         let handle = std::thread::Builder::new()
             .name("cordis-logger-console".to_string())
             .spawn(move || {
                 let mut batch = BatchSettlement::new();
-                while let Ok(first) = rx.recv() {
+                let mut recyclers: HashMap<u64, std::sync::mpsc::SyncSender<Vec<u8>>> =
+                    HashMap::new();
+                loop {
+                    let first = match rx.try_recv() {
+                        Ok(op) => op,
+                        Err(std::sync::mpsc::TryRecvError::Empty) => {
+                            if worker_shutdown.load(Ordering::SeqCst) {
+                                batch.flush_and_settle(
+                                    &mut sink,
+                                    &worker_settlement,
+                                    &worker_has_settlement,
+                                    true,
+                                );
+                                break;
+                            }
+                            match rx.recv() {
+                                Ok(op) => op,
+                                Err(_) => {
+                                    batch.flush_and_settle(
+                                        &mut sink,
+                                        &worker_settlement,
+                                        &worker_has_settlement,
+                                        true,
+                                    );
+                                    break;
+                                }
+                            }
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            batch.flush_and_settle(
+                                &mut sink,
+                                &worker_settlement,
+                                &worker_has_settlement,
+                                true,
+                            );
+                            break;
+                        }
+                    };
+
                     match first {
                         ConsoleWriteOp::Write {
                             stream,
                             bytes,
                             sn,
                             is_report,
+                            recycler_id,
                         } => {
                             batch.apply_write(&mut sink, stream, &bytes, sn, is_report);
+                            worker_recycle_buffer(
+                                &mut recyclers,
+                                &worker_pending_recyclers,
+                                &worker_has_pending_recyclers,
+                                recycler_id,
+                                bytes,
+                            );
                         }
                         ConsoleWriteOp::Flush(ack) => {
-                            batch.flush_and_settle(&mut sink, &worker_settlement, true);
+                            batch.flush_and_settle(
+                                &mut sink,
+                                &worker_settlement,
+                                &worker_has_settlement,
+                                false,
+                            );
                             let _ = ack.send(());
                             continue;
                         }
                         ConsoleWriteOp::Shutdown => {
-                            batch.flush_and_settle(&mut sink, &worker_settlement, true);
+                            batch.flush_and_settle(
+                                &mut sink,
+                                &worker_settlement,
+                                &worker_has_settlement,
+                                true,
+                            );
                             break;
                         }
                     }
@@ -3407,25 +3639,57 @@ impl BackgroundConsoleWriter {
                                 bytes,
                                 sn,
                                 is_report,
+                                recycler_id,
                             }) => {
                                 batch.apply_write(&mut sink, stream, &bytes, sn, is_report);
+                                worker_recycle_buffer(
+                                    &mut recyclers,
+                                    &worker_pending_recyclers,
+                                    &worker_has_pending_recyclers,
+                                    recycler_id,
+                                    bytes,
+                                );
                             }
                             Ok(ConsoleWriteOp::Flush(ack)) => {
-                                batch.flush_and_settle(&mut sink, &worker_settlement, true);
+                                batch.flush_and_settle(
+                                    &mut sink,
+                                    &worker_settlement,
+                                    &worker_has_settlement,
+                                    false,
+                                );
                                 let _ = ack.send(());
                                 break;
                             }
                             Ok(ConsoleWriteOp::Shutdown) => {
-                                batch.flush_and_settle(&mut sink, &worker_settlement, true);
+                                batch.flush_and_settle(
+                                    &mut sink,
+                                    &worker_settlement,
+                                    &worker_has_settlement,
+                                    true,
+                                );
                                 shutdown = true;
                                 break;
                             }
                             Err(std::sync::mpsc::TryRecvError::Empty) => {
-                                batch.flush_and_settle(&mut sink, &worker_settlement, false);
+                                let force = worker_shutdown.load(Ordering::SeqCst);
+                                batch.flush_and_settle(
+                                    &mut sink,
+                                    &worker_settlement,
+                                    &worker_has_settlement,
+                                    force,
+                                );
+                                if force {
+                                    shutdown = true;
+                                }
                                 break;
                             }
                             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                                batch.flush_and_settle(&mut sink, &worker_settlement, true);
+                                batch.flush_and_settle(
+                                    &mut sink,
+                                    &worker_settlement,
+                                    &worker_has_settlement,
+                                    true,
+                                );
                                 shutdown = true;
                                 break;
                             }
@@ -3439,11 +3703,58 @@ impl BackgroundConsoleWriter {
             })
             .expect("failed to spawn cordis-logger console writer thread");
         Self {
+            id,
             sender: Mutex::new(Some(tx)),
             worker: Mutex::new(Some(handle)),
             dropped: AtomicU64::new(0),
+            has_settlement,
             settlement,
+            shutdown_requested,
+            has_pending_recyclers,
+            pending_recyclers,
         }
+    }
+
+    #[inline]
+    fn try_send_lock_free(
+        &self,
+        op: ConsoleWriteOp,
+    ) -> Result<(), std::sync::mpsc::TrySendError<ConsoleWriteOp>> {
+        let writer_id = self.id;
+        CONSOLE_SENDER_CACHE.with(|cell| {
+            if let Ok(mut cache) = cell.try_borrow_mut() {
+                if let Some(pos) = cache.iter().position(|entry| entry.writer_id == writer_id) {
+                    let res = cache[pos].tx.try_send(op);
+                    if matches!(res, Err(std::sync::mpsc::TrySendError::Disconnected(_))) {
+                        cache.remove(pos);
+                    }
+                    return res;
+                }
+                // Cold path: clone sender once per thread per writer and register this thread's recycler.
+                let cloned = lock(&self.sender).clone();
+                if let Some(tx) = cloned {
+                    if let Some(recycler) = current_thread_recycler() {
+                        lock(&self.pending_recyclers).push(recycler);
+                        self.has_pending_recyclers.store(true, Ordering::Release);
+                    }
+                    let res = tx.try_send(op);
+                    if !matches!(res, Err(std::sync::mpsc::TrySendError::Disconnected(_))) {
+                        if cache.len() >= THREAD_SENDER_CACHE_LIMIT {
+                            cache.remove(0);
+                        }
+                        cache.push(CachedSender { writer_id, tx });
+                    }
+                    return res;
+                }
+                return Err(std::sync::mpsc::TrySendError::Disconnected(op));
+            }
+            // Re-entrant fallback: lock sender directly.
+            let guard = lock(&self.sender);
+            match guard.as_ref() {
+                Some(tx) => tx.try_send(op),
+                None => Err(std::sync::mpsc::TrySendError::Disconnected(op)),
+            }
+        })
     }
 
     fn enqueue(
@@ -3452,22 +3763,25 @@ impl BackgroundConsoleWriter {
         bytes: Vec<u8>,
         sn: u64,
         is_report: bool,
+        recycler_id: u64,
     ) -> ExportOutcome {
-        let has_settlement = lock(&self.settlement).is_some();
-        let sent = {
-            let guard = lock(&self.sender);
-            match guard.as_ref() {
-                Some(tx) => tx.try_send(ConsoleWriteOp::Write {
-                    stream,
-                    bytes,
-                    sn,
-                    is_report,
-                }),
-                None => Err(std::sync::mpsc::TrySendError::Disconnected(
-                    ConsoleWriteOp::Shutdown,
-                )),
+        if self.shutdown_requested.load(Ordering::Acquire) {
+            if recycler_id != 0 {
+                release_format_buffer(bytes);
             }
-        };
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return ExportOutcome::Failed(LogError::new(
+                "console exporter background writer disconnected: record dropped",
+            ));
+        }
+        let has_settlement = self.has_settlement.load(Ordering::Acquire);
+        let sent = self.try_send_lock_free(ConsoleWriteOp::Write {
+            stream,
+            bytes,
+            sn,
+            is_report,
+            recycler_id,
+        });
         match sent {
             Ok(()) => {
                 if has_settlement && !is_report && sn > 0 {
@@ -3476,13 +3790,27 @@ impl BackgroundConsoleWriter {
                     ExportOutcome::Delivered
                 }
             }
-            Err(std::sync::mpsc::TrySendError::Full(_)) => {
+            Err(std::sync::mpsc::TrySendError::Full(op)) => {
+                if let ConsoleWriteOp::Write {
+                    bytes, recycler_id, ..
+                } = op
+                    && recycler_id != 0
+                {
+                    release_format_buffer(bytes);
+                }
                 self.dropped.fetch_add(1, Ordering::Relaxed);
                 ExportOutcome::Failed(LogError::new(
                     "console exporter queue full (backpressure): record dropped",
                 ))
             }
-            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+            Err(std::sync::mpsc::TrySendError::Disconnected(op)) => {
+                if let ConsoleWriteOp::Write {
+                    bytes, recycler_id, ..
+                } = op
+                    && recycler_id != 0
+                {
+                    release_format_buffer(bytes);
+                }
                 self.dropped.fetch_add(1, Ordering::Relaxed);
                 ExportOutcome::Failed(LogError::new(
                     "console exporter background writer disconnected: record dropped",
@@ -3514,9 +3842,22 @@ impl BackgroundConsoleWriter {
             on_resolve,
             on_reject,
         });
+        self.has_settlement.store(true, Ordering::Release);
+    }
+
+    fn detach_settlement(&self) {
+        self.has_settlement.store(false, Ordering::Release);
+        *lock(&self.settlement) = None;
     }
 
     fn shutdown_and_join(&self) {
+        self.shutdown_requested.store(true, Ordering::SeqCst);
+        let writer_id = self.id;
+        let _ = CONSOLE_SENDER_CACHE.try_with(|cell| {
+            if let Ok(mut cache) = cell.try_borrow_mut() {
+                cache.retain(|entry| entry.writer_id != writer_id);
+            }
+        });
         if let Some(tx) = lock(&self.sender).take() {
             let _ = tx.try_send(ConsoleWriteOp::Shutdown);
             drop(tx);
@@ -3883,6 +4224,25 @@ impl ConsoleExporter {
         Logger::encode_redacted(&self.config, message)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn write_owned_line_bytes(
+        &self,
+        kind: LoggerType,
+        bytes: Vec<u8>,
+        sn: u64,
+        is_report: bool,
+        recycler_id: u64,
+    ) -> ExportOutcome {
+        let stream = if matches!(kind, LoggerType::Error | LoggerType::Warn) {
+            ConsoleStream::Stderr
+        } else {
+            ConsoleStream::Stdout
+        };
+        self.writer
+            .enqueue(stream, bytes, sn, is_report, recycler_id)
+    }
+
+    #[cfg(target_arch = "wasm32")]
     fn write_line_bytes(
         &self,
         kind: LoggerType,
@@ -3891,32 +4251,20 @@ impl ConsoleExporter {
         is_report: bool,
     ) -> ExportOutcome {
         let to_stderr = matches!(kind, LoggerType::Error | LoggerType::Warn);
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let stream = if to_stderr {
-                ConsoleStream::Stderr
-            } else {
-                ConsoleStream::Stdout
-            };
-            self.writer.enqueue(stream, bytes.to_vec(), sn, is_report)
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            let _ = (sn, is_report);
-            match &self.target {
-                ConsoleTarget::Stdio => {
-                    let _ = (to_stderr, bytes);
-                    ExportOutcome::Delivered
-                }
-                ConsoleTarget::SingleWriter(writer) => {
-                    let mut guard = lock(writer);
-                    handle_write_result(guard.write_all(bytes))
-                }
-                ConsoleTarget::SplitWriters { stdout, stderr } => {
-                    let target = if to_stderr { stderr } else { stdout };
-                    let mut guard = lock(target);
-                    handle_write_result(guard.write_all(bytes))
-                }
+        let _ = (sn, is_report);
+        match &self.target {
+            ConsoleTarget::Stdio => {
+                let _ = (to_stderr, bytes);
+                ExportOutcome::Delivered
+            }
+            ConsoleTarget::SingleWriter(writer) => {
+                let mut guard = lock(writer);
+                handle_write_result(guard.write_all(bytes))
+            }
+            ConsoleTarget::SplitWriters { stdout, stderr } => {
+                let target = if to_stderr { stderr } else { stdout };
+                let mut guard = lock(target);
+                handle_write_result(guard.write_all(bytes))
             }
         }
     }
@@ -3925,7 +4273,7 @@ impl ConsoleExporter {
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.writer
-                .enqueue(ConsoleStream::Stdout, bytes, sn, is_report)
+                .enqueue(ConsoleStream::Stdout, bytes, sn, is_report, 0)
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -3983,16 +4331,45 @@ impl Exporter for ConsoleExporter {
                 Ok(EncodedRecord::Binary(bytes)) => self.write_bytes(bytes, message.sn, is_report),
                 Ok(EncodedRecord::Text(mut text)) => {
                     text.push('\n');
-                    self.write_line_bytes(message.kind, text.as_bytes(), message.sn, is_report)
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        self.write_owned_line_bytes(
+                            message.kind,
+                            text.into_bytes(),
+                            message.sn,
+                            is_report,
+                            0,
+                        )
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        self.write_line_bytes(message.kind, text.as_bytes(), message.sn, is_report)
+                    }
                 }
                 Err(err) => ExportOutcome::Failed(LogError::new(err.to_string())),
             };
         }
-        with_scratch_buf(&FORMAT_SCRATCH, |buf| {
-            self.render_pre_redacted_into(message, buf);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (mut buf, recycler_id) = acquire_format_buffer();
+            self.render_pre_redacted_into(message, &mut buf);
             buf.push('\n');
-            self.write_line_bytes(message.kind, buf.as_bytes(), message.sn, is_report)
-        })
+            self.write_owned_line_bytes(
+                message.kind,
+                buf.into_bytes(),
+                message.sn,
+                is_report,
+                recycler_id,
+            )
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            with_scratch_buf(&FORMAT_SCRATCH, |buf| {
+                self.render_pre_redacted_into(message, buf);
+                buf.push('\n');
+                self.write_line_bytes(message.kind, buf.as_bytes(), message.sn, is_report)
+            })
+        }
     }
 
     fn attach_settlement(
@@ -4009,6 +4386,13 @@ impl Exporter for ConsoleExporter {
             let _ = (on_resolve, on_reject);
         }
     }
+
+    fn detach_settlement(&self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.writer.detach_settlement();
+        }
+    }
 }
 
 /// Static utility methods and named logging facade.
@@ -4017,8 +4401,9 @@ pub struct Logger {
     pub name: String,
     pub level: Option<u8>,
     pub fiber: Option<String>,
-    pub bindings: BTreeMap<String, LogValue>,
+    pub bindings: Arc<BTreeMap<String, LogValue>>,
     pub trace_context: Option<TraceContext>,
+    shared_name: Arc<str>,
     service: LoggerService,
 }
 
@@ -4301,12 +4686,23 @@ impl Logger {
     {
         let overrides: BTreeMap<String, LogValue> =
             bindings.into_iter().map(|(k, v)| (k.into(), v)).collect();
+        let merged = if overrides.is_empty() {
+            Arc::clone(&self.bindings)
+        } else {
+            Arc::new(merge_bindings(&self.bindings, &overrides))
+        };
+        let shared_name = if self.shared_name.as_ref() == self.name.as_str() {
+            Arc::clone(&self.shared_name)
+        } else {
+            Arc::from(self.name.as_str())
+        };
         Self {
             name: self.name.clone(),
             level: self.level,
             fiber: self.fiber.clone(),
-            bindings: merge_bindings(&self.bindings, &overrides),
+            bindings: merged,
             trace_context: self.trace_context,
+            shared_name,
             service: self.service.clone(),
         }
     }
@@ -4348,12 +4744,22 @@ impl Logger {
         cloned
     }
 
+    #[inline]
+    fn resolved_shared_name(&self) -> Cow<'_, Arc<str>> {
+        if self.shared_name.as_ref() == self.name.as_str() {
+            Cow::Borrowed(&self.shared_name)
+        } else {
+            Cow::Owned(Arc::from(self.name.as_str()))
+        }
+    }
+
     pub fn error(&self, args: Vec<LogValue>) {
-        self.service.log_with_bindings_and_trace(
+        let name = self.resolved_shared_name();
+        self.service.log_shared_with_trace(
             LoggerType::Error,
             LoggerLevel::Error.as_u8(),
             args,
-            &self.name,
+            name.as_ref(),
             self.level,
             self.fiber.as_deref(),
             &self.bindings,
@@ -4362,11 +4768,12 @@ impl Logger {
     }
 
     pub fn warn(&self, args: Vec<LogValue>) {
-        self.service.log_with_bindings_and_trace(
+        let name = self.resolved_shared_name();
+        self.service.log_shared_with_trace(
             LoggerType::Warn,
             LoggerLevel::Warn.as_u8(),
             args,
-            &self.name,
+            name.as_ref(),
             self.level,
             self.fiber.as_deref(),
             &self.bindings,
@@ -4375,11 +4782,12 @@ impl Logger {
     }
 
     pub fn info(&self, args: Vec<LogValue>) {
-        self.service.log_with_bindings_and_trace(
+        let name = self.resolved_shared_name();
+        self.service.log_shared_with_trace(
             LoggerType::Info,
             LoggerLevel::Info.as_u8(),
             args,
-            &self.name,
+            name.as_ref(),
             self.level,
             self.fiber.as_deref(),
             &self.bindings,
@@ -4388,11 +4796,12 @@ impl Logger {
     }
 
     pub fn debug(&self, args: Vec<LogValue>) {
-        self.service.log_with_bindings_and_trace(
+        let name = self.resolved_shared_name();
+        self.service.log_shared_with_trace(
             LoggerType::Debug,
             LoggerLevel::Debug.as_u8(),
             args,
-            &self.name,
+            name.as_ref(),
             self.level,
             self.fiber.as_deref(),
             &self.bindings,
@@ -4923,6 +5332,8 @@ struct ServiceState {
     sn_message: AtomicU64,
     max_active_level: AtomicU8,
     clock: ClockFn,
+    empty_bindings: Arc<BTreeMap<String, LogValue>>,
+    report_logger_name: Arc<str>,
     buffer: Mutex<RingBuffer>,
     registry: RwLock<RegistryState>,
 }
@@ -4955,6 +5366,8 @@ impl LoggerService {
                 sn_message: AtomicU64::new(0),
                 max_active_level: AtomicU8::new(0),
                 clock,
+                empty_bindings: Arc::new(BTreeMap::new()),
+                report_logger_name: Arc::from("logger"),
                 buffer: Mutex::new(RingBuffer {
                     limit: DEFAULT_BUFFER_SIZE,
                     messages: VecDeque::new(),
@@ -5085,12 +5498,15 @@ impl LoggerService {
 
     /// Creates a named [`Logger`] backed by this service.
     pub fn logger(&self, name: impl Into<String>) -> Logger {
+        let name = name.into();
+        let shared_name: Arc<str> = Arc::from(name.as_str());
         Logger {
-            name: name.into(),
+            name,
             level: None,
             fiber: None,
-            bindings: BTreeMap::new(),
+            bindings: Arc::clone(&self.state.empty_bindings),
             trace_context: None,
+            shared_name,
             service: self.clone(),
         }
     }
@@ -5102,12 +5518,15 @@ impl LoggerService {
         level: Option<u8>,
         fiber: Option<String>,
     ) -> Logger {
+        let name = name.into();
+        let shared_name: Arc<str> = Arc::from(name.as_str());
         Logger {
-            name: name.into(),
+            name,
             level,
             fiber,
-            bindings: BTreeMap::new(),
+            bindings: Arc::clone(&self.state.empty_bindings),
             trace_context: None,
+            shared_name,
             service: self.clone(),
         }
     }
@@ -5176,15 +5595,12 @@ impl LoggerService {
             (id, entry)
         };
         if !is_buffer {
-            let weak_resolve = Arc::downgrade(&self.state);
+            let weak_entry = Arc::downgrade(&registered);
             let weak_reject = Arc::downgrade(&self.state);
             registered.exporter.attach_settlement(
                 Arc::new(move |sn| {
-                    if let Some(state) = weak_resolve.upgrade() {
-                        let guard = read(&state.registry);
-                        if let Some(entry) = guard.exporter_index.get(&id) {
-                            entry.success.fetch_max(sn, Ordering::AcqRel);
-                        }
+                    if let Some(entry) = weak_entry.upgrade() {
+                        entry.success.fetch_max(sn, Ordering::AcqRel);
                     }
                 }),
                 Arc::new(move |sn, err| {
@@ -5200,34 +5616,49 @@ impl LoggerService {
 
     /// Removes a previously registered exporter by ID. Returns `true` if removed.
     pub fn remove_exporter(&self, id: u64) -> bool {
-        let mut guard = write(&self.state.registry);
-        let removed = guard.exporter_index.remove(&id).is_some();
-        if removed {
-            let mut next = (*guard.exporters).clone();
-            next.retain(|entry| entry.id != id);
-            if guard.buffer_exporter_id == Some(id) {
-                guard.buffer_exporter_id = None;
+        let removed_entry = {
+            let mut guard = write(&self.state.registry);
+            let entry = guard.exporter_index.remove(&id);
+            if entry.is_some() {
+                let mut next = (*guard.exporters).clone();
+                next.retain(|item| item.id != id);
+                if guard.buffer_exporter_id == Some(id) {
+                    guard.buffer_exporter_id = None;
+                }
+                if guard.console_exporter_id == Some(id) {
+                    guard.console_exporter_id = None;
+                }
+                let max_level = recompute_max_active_level(&next, guard.env_filter.as_deref());
+                guard.exporters = Arc::new(next);
+                self.state
+                    .max_active_level
+                    .store(max_level, Ordering::Release);
             }
-            if guard.console_exporter_id == Some(id) {
-                guard.console_exporter_id = None;
-            }
-            let max_level = recompute_max_active_level(&next, guard.env_filter.as_deref());
-            guard.exporters = Arc::new(next);
-            self.state
-                .max_active_level
-                .store(max_level, Ordering::Release);
+            entry
+        };
+        if let Some(entry) = removed_entry {
+            entry.exporter.detach_settlement();
+            true
+        } else {
+            false
         }
-        removed
     }
 
     /// Removes all registered exporters (including the default buffer and console exporters).
     pub fn clear_exporters(&self) {
-        let mut guard = write(&self.state.registry);
-        guard.exporters = Arc::new(Vec::new());
-        guard.exporter_index.clear();
-        guard.buffer_exporter_id = None;
-        guard.console_exporter_id = None;
-        self.state.max_active_level.store(0, Ordering::Release);
+        let old_exporters = {
+            let mut guard = write(&self.state.registry);
+            let old = Arc::clone(&guard.exporters);
+            guard.exporters = Arc::new(Vec::new());
+            guard.exporter_index.clear();
+            guard.buffer_exporter_id = None;
+            guard.console_exporter_id = None;
+            self.state.max_active_level.store(0, Ordering::Release);
+            old
+        };
+        for entry in old_exporters.iter() {
+            entry.exporter.detach_settlement();
+        }
     }
 
     /// Marks an asynchronous export `(exporter_id, sn)` as delivered.
@@ -5266,14 +5697,16 @@ impl LoggerService {
         logger_level: Option<u8>,
         fiber: Option<&str>,
     ) {
-        self.log_with_bindings(
+        let shared_name: Arc<str> = Arc::from(name);
+        self.log_shared_with_trace(
             kind,
             level,
             args,
-            name,
+            &shared_name,
             logger_level,
             fiber,
-            &BTreeMap::new(),
+            &self.state.empty_bindings,
+            None,
         );
     }
 
@@ -5288,28 +5721,34 @@ impl LoggerService {
         fiber: Option<&str>,
         bindings: &BTreeMap<String, LogValue>,
     ) {
-        self.log_with_bindings_and_trace(
+        let shared_name: Arc<str> = Arc::from(name);
+        let shared_bindings = if bindings.is_empty() {
+            Arc::clone(&self.state.empty_bindings)
+        } else {
+            Arc::new(bindings.clone())
+        };
+        self.log_shared_with_trace(
             kind,
             level,
             args,
-            name,
+            &shared_name,
             logger_level,
             fiber,
-            bindings,
+            &shared_bindings,
             None,
         );
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn log_with_bindings_and_trace(
+    fn log_shared_with_trace(
         &self,
         kind: LoggerType,
         level: u8,
         args: Vec<LogValue>,
-        name: &str,
+        name: &Arc<str>,
         logger_level: Option<u8>,
         fiber: Option<&str>,
-        bindings: &BTreeMap<String, LogValue>,
+        bindings: &Arc<BTreeMap<String, LogValue>>,
         explicit_trace: Option<TraceContext>,
     ) {
         if args.len() == 1
@@ -5360,17 +5799,16 @@ impl LoggerService {
     }
 
     fn report_error(&self, error: &LogError) {
-        let empty = BTreeMap::new();
         for expanded in expand_error(error) {
             self.dispatch(
                 LoggerType::Error,
                 LoggerLevel::Error.as_u8(),
                 vec![LogValue::Error(expanded)],
                 true,
-                "logger",
+                &self.state.report_logger_name,
                 None,
                 None,
-                &empty,
+                &self.state.empty_bindings,
                 None,
             );
         }
@@ -5383,10 +5821,10 @@ impl LoggerService {
         level: u8,
         args: Vec<LogValue>,
         is_report: bool,
-        name: &str,
+        name: &Arc<str>,
         logger_level: Option<u8>,
         fiber: Option<&str>,
-        bindings: &BTreeMap<String, LogValue>,
+        bindings: &Arc<BTreeMap<String, LogValue>>,
         explicit_trace: Option<TraceContext>,
     ) {
         let max_active = self.state.max_active_level.load(Ordering::Acquire);
@@ -5412,11 +5850,42 @@ impl LoggerService {
             return;
         }
 
+        enum LazyMessage {
+            Empty,
+            Owned(Message),
+            Shared(Arc<Message>),
+        }
+        impl LazyMessage {
+            #[inline]
+            fn as_message(&self) -> &Message {
+                match self {
+                    Self::Owned(m) => m,
+                    Self::Shared(m) => m,
+                    Self::Empty => unreachable!(),
+                }
+            }
+            #[inline]
+            fn as_shared(&mut self) -> Arc<Message> {
+                match self {
+                    Self::Shared(m) => Arc::clone(m),
+                    Self::Owned(_) => {
+                        let Self::Owned(msg) = std::mem::replace(self, Self::Empty) else {
+                            unreachable!();
+                        };
+                        let shared = Arc::new(msg);
+                        *self = Self::Shared(Arc::clone(&shared));
+                        shared
+                    }
+                    Self::Empty => unreachable!(),
+                }
+            }
+        }
+
         let mut sn: Option<u64> = None;
         let mut ts: Option<u64> = None;
         let mut errors: Vec<LogError> = Vec::new();
         let mut raw_args = Some(args);
-        let mut base_message: Option<Arc<Message>> = None;
+        let mut base_message: Option<LazyMessage> = None;
 
         let alloc_sn_ts = |sn: &mut Option<u64>, ts: &mut Option<u64>| {
             if sn.is_none() {
@@ -5488,12 +5957,20 @@ impl LoggerService {
                             })
                             .collect();
                         ancestors.clear();
-                        let redacted_bindings =
-                            redact_map_cow(bindings, &refs, censor, remove, 0, &mut ancestors)
-                                .into_owned();
+                        let redacted_bindings = match redact_map_cow(
+                            bindings,
+                            &refs,
+                            censor,
+                            remove,
+                            0,
+                            &mut ancestors,
+                        ) {
+                            Cow::Borrowed(_) => Arc::clone(bindings),
+                            Cow::Owned(redacted) => Arc::new(redacted),
+                        };
                         (redacted_args, redacted_bindings)
                     }
-                    None => (owned_args, bindings.clone()),
+                    None => (owned_args, Arc::clone(bindings)),
                 };
                 let active_trace = explicit_trace.or_else(current_trace_context);
                 let (trace_id, span_id, trace_flags) = match active_trace {
@@ -5504,10 +5981,10 @@ impl LoggerService {
                     ),
                     None => (None, None, None),
                 };
-                Arc::new(Message {
+                LazyMessage::Owned(Message {
                     sn: cur_sn,
                     ts: ts.unwrap(),
-                    name: name.to_string(),
+                    name: Arc::clone(name),
                     kind,
                     level,
                     args: final_args,
@@ -5520,31 +5997,32 @@ impl LoggerService {
             });
 
             if entry.is_buffer {
-                push_ring_buffer(&self.state.buffer, Arc::clone(base_msg));
+                push_ring_buffer(&self.state.buffer, base_msg.as_shared());
                 if !is_report {
                     entry.success.fetch_max(cur_sn, Ordering::AcqRel);
                 }
                 continue;
             }
 
+            let msg_ref = base_msg.as_message();
             let outcome = if let Some(compiled) = &entry.static_redact {
-                let redacted = redact_message_compiled(base_msg, compiled);
+                let redacted = redact_message_compiled(msg_ref, compiled);
                 entry
                     .exporter
                     .export_pre_redacted_with_context(redacted.as_ref(), is_report)
             } else if entry.static_config.is_some() {
                 entry
                     .exporter
-                    .export_pre_redacted_with_context(base_msg, is_report)
+                    .export_pre_redacted_with_context(msg_ref, is_report)
             } else if let Some(compiled) = cfg.resolve_compiled_redact() {
-                let redacted = redact_message_compiled(base_msg, &compiled);
+                let redacted = redact_message_compiled(msg_ref, &compiled);
                 entry
                     .exporter
                     .export_pre_redacted_with_context(redacted.as_ref(), is_report)
             } else {
                 entry
                     .exporter
-                    .export_pre_redacted_with_context(base_msg, is_report)
+                    .export_pre_redacted_with_context(msg_ref, is_report)
             };
 
             match outcome {
@@ -5602,5 +6080,188 @@ fn default_clock() -> ClockFn {
     #[cfg(target_arch = "wasm32")]
     {
         Arc::new(|| 0)
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+    use std::sync::Barrier;
+
+    #[test]
+    fn buffer_pool_recycles_backing_allocations_in_steady_state() {
+        let exporter = ConsoleExporter::with_writer(ExporterConfig::new(), std::io::sink());
+        let msg = Message {
+            sn: 1,
+            ts: 1_700_000_000_000,
+            name: Arc::from("recycle"),
+            kind: LoggerType::Info,
+            level: LoggerLevel::Info.as_u8(),
+            args: vec!["steady-state line".into()],
+            fiber: None,
+            bindings: Arc::new(BTreeMap::new()),
+            trace_id: None,
+            span_id: None,
+            trace_flags: None,
+        };
+
+        // Warm up sender cache and recycler registration.
+        for _ in 0..4 {
+            assert_eq!(exporter.export_pre_redacted(&msg), ExportOutcome::Delivered);
+            exporter.flush();
+        }
+
+        // Track buffer pointers across 32 sequential format + flush cycles.
+        let mut seen_ptrs = HashSet::new();
+        let mut reuse_hits = 0usize;
+        for _ in 0..32 {
+            let (mut buf, recycler_id) = acquire_format_buffer();
+            assert_ne!(recycler_id, 0);
+            let ptr = buf.as_ptr() as usize;
+            if !seen_ptrs.insert(ptr) {
+                reuse_hits += 1;
+            }
+            exporter.render_pre_redacted_into(&msg, &mut buf);
+            buf.push('\n');
+            assert_eq!(
+                exporter.write_owned_line_bytes(
+                    msg.kind,
+                    buf.into_bytes(),
+                    msg.sn,
+                    false,
+                    recycler_id,
+                ),
+                ExportOutcome::Delivered
+            );
+            exporter.flush();
+        }
+
+        assert!(
+            reuse_hits >= 28,
+            "expected steady-state buffer pointer reuse across cycles, got {reuse_hits} hits across {} unique pointers",
+            seen_ptrs.len()
+        );
+    }
+
+    #[test]
+    fn background_writer_settlement_flag_toggles_atomically_on_attach_and_detach() {
+        let writer = BackgroundConsoleWriter::spawn(
+            WorkerSink::Single(std::io::BufWriter::new(Box::new(std::io::sink()))),
+            64,
+        );
+        assert!(!writer.has_settlement.load(Ordering::Acquire));
+
+        assert_eq!(
+            writer.enqueue(ConsoleStream::Stdout, b"before\n".to_vec(), 1, false, 0),
+            ExportOutcome::Delivered
+        );
+        writer.flush();
+
+        let resolved = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let resolved_cb = Arc::clone(&resolved);
+        writer.attach_settlement(
+            Arc::new(move |sn| lock(&resolved_cb).push(sn)),
+            Arc::new(|_, _| {}),
+        );
+        assert!(writer.has_settlement.load(Ordering::Acquire));
+
+        assert_eq!(
+            writer.enqueue(ConsoleStream::Stdout, b"attached\n".to_vec(), 2, false, 0),
+            ExportOutcome::Pending
+        );
+        writer.flush();
+        assert_eq!(*lock(&resolved), vec![2]);
+
+        writer.detach_settlement();
+        assert!(!writer.has_settlement.load(Ordering::Acquire));
+
+        assert_eq!(
+            writer.enqueue(ConsoleStream::Stdout, b"detached\n".to_vec(), 3, false, 0),
+            ExportOutcome::Delivered
+        );
+        writer.flush();
+        assert_eq!(*lock(&resolved), vec![2]);
+
+        writer.shutdown_and_join();
+    }
+
+    #[test]
+    fn background_writer_ordered_flush_and_clean_shutdown_with_cached_senders() {
+        let output = Arc::new(Mutex::new(Vec::<u8>::new()));
+        struct VecSink(Arc<Mutex<Vec<u8>>>);
+        impl Write for VecSink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                lock(&self.0).extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let writer = Arc::new(BackgroundConsoleWriter::spawn(
+            WorkerSink::Single(std::io::BufWriter::new(Box::new(VecSink(Arc::clone(
+                &output,
+            ))))),
+            1024,
+        ));
+
+        let done_enqueue = Arc::new(Barrier::new(4));
+        let allow_exit = Arc::new(Barrier::new(4));
+        let mut handles = Vec::new();
+        for tid in 0..3usize {
+            let w = Arc::clone(&writer);
+            let b1 = Arc::clone(&done_enqueue);
+            let b2 = Arc::clone(&allow_exit);
+            handles.push(std::thread::spawn(move || {
+                for i in 0..100usize {
+                    let line = format!("t{tid}-{i}\n").into_bytes();
+                    assert_eq!(
+                        w.enqueue(
+                            ConsoleStream::Stdout,
+                            line,
+                            (tid * 100 + i + 1) as u64,
+                            false,
+                            0
+                        ),
+                        ExportOutcome::Delivered
+                    );
+                }
+                // Keep thread alive (retaining TLS cached SyncSender) while main thread shuts down.
+                b1.wait();
+                b2.wait();
+            }));
+        }
+
+        done_enqueue.wait();
+        writer.flush();
+        writer.shutdown_and_join();
+        allow_exit.wait();
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        assert_eq!(writer.dropped_count(), 0);
+        let text = String::from_utf8(lock(&output).clone()).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 300);
+
+        // Verify per-thread ordering is preserved.
+        for tid in 0..3usize {
+            let prefix = format!("t{tid}-");
+            let seq: Vec<usize> = lines
+                .iter()
+                .filter_map(|line| line.strip_prefix(&prefix)?.parse::<usize>().ok())
+                .collect();
+            assert_eq!(seq, (0..100).collect::<Vec<_>>());
+        }
+
+        // Enqueue after shutdown must fail cleanly and increment dropped count.
+        assert!(matches!(
+            writer.enqueue(ConsoleStream::Stdout, b"after\n".to_vec(), 999, false, 0),
+            ExportOutcome::Failed(_)
+        ));
+        assert_eq!(writer.dropped_count(), 1);
     }
 }

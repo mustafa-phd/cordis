@@ -127,7 +127,7 @@ fn format_printf_circular_bigint_truncation_and_custom_formatters() {
             level: LoggerLevel::Info.as_u8(),
             args,
             fiber: None,
-            bindings: BTreeMap::new(),
+            bindings: Arc::new(BTreeMap::new()),
             trace_id: None,
             span_id: None,
             trace_flags: None,
@@ -160,7 +160,7 @@ fn format_printf_circular_bigint_truncation_and_custom_formatters() {
         level: 2,
         args: vec!["secret=%x".into(), "value".into()],
         fiber: None,
-        bindings: BTreeMap::new(),
+        bindings: Arc::new(BTreeMap::new()),
         trace_id: None,
         span_id: None,
         trace_flags: None,
@@ -177,7 +177,7 @@ fn format_printf_circular_bigint_truncation_and_custom_formatters() {
         level: 2,
         args: vec!["secret".into(), LogValue::Object(map)],
         fiber: None,
-        bindings: BTreeMap::new(),
+        bindings: Arc::new(BTreeMap::new()),
         trace_id: None,
         span_id: None,
         trace_flags: None,
@@ -194,7 +194,7 @@ fn format_printf_circular_bigint_truncation_and_custom_formatters() {
         level: 2,
         args: vec!["1234567\r\nabc".into()],
         fiber: None,
-        bindings: BTreeMap::new(),
+        bindings: Arc::new(BTreeMap::new()),
         trace_id: None,
         span_id: None,
         trace_flags: None,
@@ -244,7 +244,7 @@ fn exporter_failure_suppression_and_out_of_order_async_settlement() {
             Ok(ExporterConfig::new().with_default_level(3))
         }
         fn export(&self, message: &Message) -> ExportOutcome {
-            if self.broken.load(Ordering::SeqCst) && message.name != "logger" {
+            if self.broken.load(Ordering::SeqCst) && message.name.as_ref() != "logger" {
                 ExportOutcome::Failed(LogError::new(format!(
                     "cannot export {}",
                     message.args[0].to_display_string()
@@ -269,7 +269,7 @@ fn exporter_failure_suppression_and_out_of_order_async_settlement() {
             .lock()
             .unwrap()
             .iter()
-            .filter(|m| m.name == "logger")
+            .filter(|m| m.name.as_ref() == "logger")
             .count(),
         1
     );
@@ -283,7 +283,7 @@ fn exporter_failure_suppression_and_out_of_order_async_settlement() {
             .lock()
             .unwrap()
             .iter()
-            .filter(|m| m.name == "logger")
+            .filter(|m| m.name.as_ref() == "logger")
             .count(),
         2
     );
@@ -303,7 +303,7 @@ fn out_of_order_async_runs_report_once_per_run() {
             Ok(ExporterConfig::new().with_default_level(3))
         }
         fn export(&self, message: &Message) -> ExportOutcome {
-            if message.name == "logger" {
+            if message.name.as_ref() == "logger" {
                 return ExportOutcome::Delivered;
             }
             let label = message.args[0].to_display_string();
@@ -335,7 +335,7 @@ fn out_of_order_async_runs_report_once_per_run() {
             .lock()
             .unwrap()
             .iter()
-            .filter(|m| m.name == "logger")
+            .filter(|m| m.name.as_ref() == "logger")
             .count(),
         2
     );
@@ -383,7 +383,7 @@ fn isolates_exporter_with_failing_config_and_deduplicates_failures() {
     let msgs = captured.lock().unwrap();
     let reports: Vec<String> = msgs
         .iter()
-        .filter(|m| m.name == "logger")
+        .filter(|m| m.name.as_ref() == "logger")
         .map(|m| m.args[0].to_display_string())
         .collect();
     assert_eq!(reports, vec!["Error: broken levels"]);
@@ -403,7 +403,7 @@ fn hyphenate_and_postcard_round_trip() {
         level: LoggerLevel::Warn.as_u8(),
         args: vec!["hello".into(), 123i64.into()],
         fiber: Some("root".into()),
-        bindings: BTreeMap::new(),
+        bindings: Arc::new(BTreeMap::new()),
         trace_id: None,
         span_id: None,
         trace_flags: None,
@@ -494,11 +494,11 @@ fn child_logger_merges_bindings_without_mutating_parent() {
     assert_eq!(msgs.len(), 3);
     assert!(msgs[0].bindings.is_empty());
     assert_eq!(
-        msgs[1].bindings,
+        *msgs[1].bindings,
         BTreeMap::from([("reqId".into(), LogValue::from("1"))])
     );
     assert_eq!(
-        msgs[2].bindings,
+        *msgs[2].bindings,
         BTreeMap::from([
             ("reqId".into(), LogValue::from("1")),
             ("user".into(), LogValue::from("a")),
@@ -632,7 +632,7 @@ fn structured_logging_matches_shared_conformance_fixture() {
         let LogValue::Object(expected) = json_to_log_value(&case["expected"]) else {
             panic!("expected must be object");
         };
-        assert_eq!(msgs[0].bindings, expected, "bindings mismatch for {name}");
+        assert_eq!(*msgs[0].bindings, expected, "bindings mismatch for {name}");
     }
 
     // 3. Level parsing conformance
@@ -810,7 +810,7 @@ fn console_exporter_formats_pretty_json_and_postcard_with_custom_writer() {
     service.flush();
     let bytes = bin_writer.take_bytes();
     let decoded = Message::from_postcard(&bytes).unwrap();
-    assert_eq!(decoded.name, "app");
+    assert_eq!(decoded.name.as_ref(), "app");
     assert_eq!(decoded.kind, LoggerType::Warn);
     assert_eq!(decoded.args, vec![LogValue::from("binary")]);
 }
@@ -908,7 +908,7 @@ fn console_exporter_reports_writer_errors_with_failure_suppression() {
         .lock()
         .unwrap()
         .iter()
-        .filter(|m| m.name == "logger")
+        .filter(|m| m.name.as_ref() == "logger")
         .map(|m| m.args[0].to_display_string())
         .collect();
     assert_eq!(reports, vec!["Error: disk full"]);
@@ -1004,12 +1004,12 @@ fn console_exporter_renders_label_style_show_time_show_diff_and_multiline_indent
     let msg = Message {
         sn: 1,
         ts: 1_700_000_000_000,
-        name: "app".to_string(),
+        name: Arc::from("app"),
         kind: LoggerType::Info,
         level: LoggerLevel::Info.as_u8(),
         args: vec!["line1\nline2".into()],
         fiber: None,
-        bindings: BTreeMap::new(),
+        bindings: Arc::new(BTreeMap::new()),
         trace_id: None,
         span_id: None,
         trace_flags: None,
@@ -1038,12 +1038,12 @@ fn console_exporter_renders_label_style_show_time_show_diff_and_multiline_indent
     let right_msg = Message {
         sn: 2,
         ts: 1_700_000_001_000,
-        name: "api".to_string(),
+        name: Arc::from("api"),
         kind: LoggerType::Warn,
         level: LoggerLevel::Warn.as_u8(),
         args: vec!["first\nsecond".into()],
         fiber: None,
-        bindings: BTreeMap::new(),
+        bindings: Arc::new(BTreeMap::new()),
         trace_id: None,
         span_id: None,
         trace_flags: None,
@@ -1097,12 +1097,12 @@ fn console_exporter_swallows_broken_pipe_epipe_gracefully() {
     let msg = Message {
         sn: 1,
         ts: 1_700_000_000_000,
-        name: "pipe".to_string(),
+        name: Arc::from("pipe"),
         kind: LoggerType::Info,
         level: LoggerLevel::Info.as_u8(),
         args: vec!["hello".into()],
         fiber: None,
-        bindings: BTreeMap::new(),
+        bindings: Arc::new(BTreeMap::new()),
         trace_id: None,
         span_id: None,
         trace_flags: None,
@@ -1255,12 +1255,15 @@ fn console_exporter_single_pass_redaction_and_pre_redacted_dispatch() {
     let raw_msg = Message {
         sn: 1,
         ts: 1_700_000_000_200,
-        name: "auth".to_string(),
+        name: Arc::from("auth"),
         kind: LoggerType::Info,
         level: LoggerLevel::Info.as_u8(),
         args: vec!["payload %o".into(), LogValue::Object(secret_obj.clone())],
         fiber: None,
-        bindings: BTreeMap::from([("token".to_string(), LogValue::from("binding-secret"))]),
+        bindings: Arc::new(BTreeMap::from([(
+            "token".to_string(),
+            LogValue::from("binding-secret"),
+        )])),
         trace_id: None,
         span_id: None,
         trace_flags: None,
@@ -1462,12 +1465,12 @@ fn redacts_tagged_non_plain_objects_across_json_postcard_format_and_buffer() {
     let msg = Message {
         sn: 1,
         ts: 1_700_000_000_000,
-        name: "auth".to_string(),
+        name: Arc::from("auth"),
         kind: LoggerType::Info,
         level: LoggerLevel::Info.as_u8(),
         args: vec!["login".into(), payload.clone()],
         fiber: None,
-        bindings: BTreeMap::from([(
+        bindings: Arc::new(BTreeMap::from([(
             "session".to_string(),
             LogValue::tagged_object(
                 "SessionContext",
@@ -1476,7 +1479,7 @@ fn redacts_tagged_non_plain_objects_across_json_postcard_format_and_buffer() {
                     ("token", LogValue::from(BINDING_MARKER)),
                 ],
             ),
-        )]),
+        )])),
         trace_id: None,
         span_id: None,
         trace_flags: None,
@@ -1710,12 +1713,12 @@ fn redacts_error_chains_and_own_properties_without_mutating_inputs() {
     let err_msg = Message {
         sn: 2,
         ts: 1_700_000_000_000,
-        name: "svc".to_string(),
+        name: Arc::from("svc"),
         kind: LoggerType::Error,
         level: LoggerLevel::Error.as_u8(),
         args: vec![redacted],
         fiber: None,
-        bindings: BTreeMap::new(),
+        bindings: Arc::new(BTreeMap::new()),
         trace_id: None,
         span_id: None,
         trace_flags: None,
@@ -1795,12 +1798,12 @@ fn leaves_atomic_values_intact_and_handles_cycles_and_depth_limits_safely() {
     let deep_msg = Message {
         sn: 3,
         ts: 1_700_000_000_000,
-        name: "depth".to_string(),
+        name: Arc::from("depth"),
         kind: LoggerType::Info,
         level: LoggerLevel::Info.as_u8(),
         args: vec![deep],
         fiber: None,
-        bindings: BTreeMap::new(),
+        bindings: Arc::new(BTreeMap::new()),
         trace_id: None,
         span_id: None,
         trace_flags: None,
@@ -1869,12 +1872,12 @@ fn postcard_redaction_helpers_round_trip_tagged_objects_and_messages() {
     let msg = Message {
         sn: 9,
         ts: 1_700_000_000_000,
-        name: "wasm".to_string(),
+        name: Arc::from("wasm"),
         kind: LoggerType::Info,
         level: LoggerLevel::Info.as_u8(),
         args: vec!["event".into(), value],
         fiber: Some("f1".to_string()),
-        bindings: BTreeMap::new(),
+        bindings: Arc::new(BTreeMap::new()),
         trace_id: None,
         span_id: None,
         trace_flags: None,
@@ -1929,12 +1932,12 @@ fn console_exporter_backpressure_never_blocks_and_counts_drops() {
     let mk_msg = |sn: u64| Message {
         sn,
         ts: 1_700_000_000_000 + sn,
-        name: "bp".to_string(),
+        name: Arc::from("bp"),
         kind: LoggerType::Info,
         level: LoggerLevel::Info.as_u8(),
         args: vec![format!("msg-{sn}").into()],
         fiber: None,
-        bindings: BTreeMap::new(),
+        bindings: Arc::new(BTreeMap::new()),
         trace_id: None,
         span_id: None,
         trace_flags: None,
@@ -2003,12 +2006,12 @@ fn console_exporter_flushes_buffered_records_on_drop() {
             let msg = Message {
                 sn,
                 ts: 1_700_000_000_000,
-                name: "drop".to_string(),
+                name: Arc::from("drop"),
                 kind: LoggerType::Info,
                 level: LoggerLevel::Info.as_u8(),
                 args: vec![format!("direct-{sn}").into()],
                 fiber: None,
-                bindings: BTreeMap::new(),
+                bindings: Arc::new(BTreeMap::new()),
                 trace_id: None,
                 span_id: None,
                 trace_flags: None,
@@ -2079,7 +2082,7 @@ fn console_exporter_broken_pipe_in_background_worker_reports_no_errors() {
         .lock()
         .unwrap()
         .iter()
-        .filter(|m| m.name == "logger")
+        .filter(|m| m.name.as_ref() == "logger")
         .cloned()
         .collect();
     assert!(
@@ -2177,12 +2180,12 @@ fn single_pass_formatter_preserves_exact_parity_across_edge_cases() {
     let mk = |args: Vec<LogValue>, bindings: BTreeMap<String, LogValue>| Message {
         sn: 1,
         ts: 1_700_000_000_000,
-        name: "parity".to_string(),
+        name: Arc::from("parity"),
         kind: LoggerType::Info,
         level: LoggerLevel::Info.as_u8(),
         args,
         fiber: None,
-        bindings,
+        bindings: Arc::new(bindings),
         trace_id: None,
         span_id: None,
         trace_flags: None,
@@ -2314,7 +2317,7 @@ fn ansi_aware_streaming_truncation_colors_osc8_split_writes_and_edge_cases() {
         level: LoggerLevel::Info.as_u8(),
         args,
         fiber: None,
-        bindings: BTreeMap::new(),
+        bindings: Arc::new(BTreeMap::new()),
         trace_id: None,
         span_id: None,
         trace_flags: None,
@@ -2891,7 +2894,7 @@ fn console_exporter_single_sink_flush_failure_does_not_double_flush_or_advance_s
     let reports: Vec<Message> = service
         .buffer_snapshot()
         .into_iter()
-        .filter(|m| m.name == "logger" && m.kind == LoggerType::Error)
+        .filter(|m| m.name.as_ref() == "logger" && m.kind == LoggerType::Error)
         .collect();
     assert_eq!(
         reports.len(),
@@ -2981,7 +2984,7 @@ fn console_exporter_split_sink_settles_earlier_stderr_failure_before_newer_stdou
     let reports_before = service
         .buffer_snapshot()
         .into_iter()
-        .filter(|m| m.name == "logger" && m.kind == LoggerType::Error)
+        .filter(|m| m.name.as_ref() == "logger" && m.kind == LoggerType::Error)
         .count();
     assert_eq!(reports_before, 1);
 
@@ -3017,7 +3020,7 @@ fn console_exporter_split_sink_settles_earlier_stderr_failure_before_newer_stdou
     let reports_after = service
         .buffer_snapshot()
         .into_iter()
-        .filter(|m| m.name == "logger" && m.kind == LoggerType::Error)
+        .filter(|m| m.name.as_ref() == "logger" && m.kind == LoggerType::Error)
         .count();
     assert_eq!(
         reports_after, 2,
@@ -3097,7 +3100,7 @@ fn console_exporter_backpressure_reports_failure_once_via_logger_service() {
     let reports: Vec<Message> = service
         .buffer_snapshot()
         .into_iter()
-        .filter(|m| m.name == "logger" && m.kind == LoggerType::Error)
+        .filter(|m| m.name.as_ref() == "logger" && m.kind == LoggerType::Error)
         .collect();
     assert_eq!(
         reports.len(),
@@ -3388,7 +3391,7 @@ fn message_serialization_backwards_compatible_for_json_and_legacy_postcard() {
     let legacy_bytes = postcard::to_allocvec(&legacy).unwrap();
     let decoded = Message::from_postcard(&legacy_bytes).unwrap();
     assert_eq!(decoded.sn, 7);
-    assert_eq!(decoded.name, "legacy");
+    assert_eq!(decoded.name.as_ref(), "legacy");
     assert_eq!(decoded.trace_id, None);
     assert_eq!(decoded.span_id, None);
     assert_eq!(decoded.trace_flags, None);
@@ -3402,4 +3405,267 @@ fn message_serialization_backwards_compatible_for_json_and_legacy_postcard() {
     let legacy_json = serde_json::to_string(&legacy).unwrap();
     let from_legacy_json: Message = serde_json::from_str(&legacy_json).unwrap();
     assert_eq!(from_legacy_json, decoded);
+}
+
+#[test]
+fn lock_free_enqueue_multithreaded_contention_zero_drops() {
+    use std::sync::Barrier;
+    use std::sync::atomic::AtomicUsize;
+
+    struct LineCounterWriter {
+        lines: Arc<AtomicUsize>,
+    }
+
+    impl Write for LineCounterWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let count = buf.iter().filter(|&&b| b == b'\n').count();
+            self.lines.fetch_add(count, Ordering::Relaxed);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let lines = Arc::new(AtomicUsize::new(0));
+    let service = LoggerService::with_clock(Arc::new(|| 1_700_000_010_000));
+    service.clear_exporters();
+
+    let exporter = Arc::new(ConsoleExporter::with_writer_capacity(
+        ExporterConfig::new(),
+        LineCounterWriter {
+            lines: Arc::clone(&lines),
+        },
+        65_536,
+    ));
+    service.register_exporter(exporter.clone());
+
+    let base_logger = service.logger("http").child([
+        ("reqId", LogValue::from("req-123")),
+        ("tenant", LogValue::from("acme")),
+        ("region", LogValue::from("us-east-1")),
+        ("service", LogValue::from("api-gateway")),
+        ("env", LogValue::from("prod")),
+    ]);
+
+    let threads = 4usize;
+    let per_thread = 5_000usize;
+    let start = Arc::new(Barrier::new(threads));
+    let mut handles = Vec::with_capacity(threads);
+
+    for tid in 0..threads {
+        let logger = base_logger.clone();
+        let barrier = Arc::clone(&start);
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            for i in 0..per_thread {
+                logger.info(vec![format!("worker {tid} msg {i}").into()]);
+            }
+        }));
+    }
+
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    service.flush();
+    assert_eq!(exporter.dropped_count(), 0);
+    assert_eq!(lines.load(Ordering::Acquire), threads * per_thread);
+}
+
+#[test]
+fn dynamic_settlement_attachment_detachment_and_ordered_shutdown() {
+    let writer = SharedWriter::default();
+    let exporter = Arc::new(ConsoleExporter::with_writer(
+        ExporterConfig::new(),
+        writer.clone(),
+    ));
+
+    let mk_msg = |sn: u64, text: &str| Message {
+        sn,
+        ts: 1_700_000_011_000 + sn,
+        name: Arc::from("settle"),
+        kind: LoggerType::Info,
+        level: LoggerLevel::Info.as_u8(),
+        args: vec![text.into()],
+        fiber: None,
+        bindings: Arc::new(BTreeMap::new()),
+        trace_id: None,
+        span_id: None,
+        trace_flags: None,
+    };
+
+    // Unregistered exporter has no settlement callbacks attached -> Delivered immediately.
+    assert_eq!(
+        exporter.export(&mk_msg(1, "unregistered")),
+        ExportOutcome::Delivered
+    );
+
+    // Registering with LoggerService attaches settlement callbacks -> Pending.
+    let service = LoggerService::with_clock(Arc::new(|| 1_700_000_011_000));
+    service.clear_exporters();
+    let id = service.register_exporter(exporter.clone());
+    assert_eq!(
+        exporter.export(&mk_msg(2, "registered")),
+        ExportOutcome::Pending
+    );
+    service.flush();
+
+    // Removing from LoggerService detaches settlement callbacks -> Delivered again.
+    assert!(service.remove_exporter(id));
+    assert_eq!(
+        exporter.export(&mk_msg(3, "detached")),
+        ExportOutcome::Delivered
+    );
+
+    // Dropping the last Arc flushes and joins cleanly in order.
+    drop(exporter);
+    let output = writer.take_string();
+    let lines: Vec<&str> = output.lines().collect();
+    assert_eq!(lines.len(), 3);
+    assert!(lines[0].contains("unregistered"));
+    assert!(lines[1].contains("registered"));
+    assert!(lines[2].contains("detached"));
+}
+
+#[test]
+fn shared_bindings_and_name_arc_reuse_with_redaction_copy_on_write() {
+    let service = LoggerService::with_clock(Arc::new(|| 1_700_000_012_000));
+    let console_id = service.console_exporter_id().unwrap();
+    assert!(service.remove_exporter(console_id));
+
+    let logger = service.logger("shared-meta").child([
+        ("reqId", LogValue::from("req-1")),
+        ("tenant", LogValue::from("acme")),
+        ("region", LogValue::from("us-west")),
+        ("token", LogValue::from("super-secret-value")),
+        ("version", LogValue::from(2i64)),
+    ]);
+
+    // Empty child inherits exact same Arc<BTreeMap> without reallocating.
+    let same_child = logger.child(std::iter::empty::<(&str, LogValue)>());
+    assert!(Arc::ptr_eq(&same_child.bindings, &logger.bindings));
+    assert_eq!(same_child.name, logger.name);
+
+    // 1. No service redaction -> Message shares exact Arc<BTreeMap> and Arc<str>.
+    logger.info(vec!["plain one".into()]);
+    logger.info(vec!["plain two".into()]);
+
+    // 2. Non-matching service redaction -> still shares exact Arc<BTreeMap> (no deep clone).
+    service.set_redact(Some(RedactConfig::new(["nonexistent"])));
+    logger.info(vec!["unmatched redact".into()]);
+
+    // 3. Matching service redaction -> copy-on-write allocates redacted map without mutating logger.
+    service.set_redact(Some(RedactConfig::new(["token"])));
+    logger.info(vec!["matched redact".into()]);
+
+    // 4. Direct mutation of public `logger.name` is respected.
+    let mut renamed = logger.clone();
+    renamed.name = "renamed-meta".to_string();
+    renamed.info(vec!["renamed".into()]);
+
+    let msgs = service.buffer_snapshot();
+    assert_eq!(msgs.len(), 5);
+
+    assert_eq!(msgs[0].name.as_ref(), "shared-meta");
+    assert!(Arc::ptr_eq(&msgs[0].name, &msgs[1].name));
+    assert!(Arc::ptr_eq(&msgs[0].name, &msgs[2].name));
+    assert!(Arc::ptr_eq(&msgs[0].name, &msgs[3].name));
+    assert!(Arc::ptr_eq(&msgs[0].bindings, &logger.bindings));
+    assert!(Arc::ptr_eq(&msgs[1].bindings, &logger.bindings));
+    assert!(Arc::ptr_eq(&msgs[2].bindings, &logger.bindings));
+
+    assert!(!Arc::ptr_eq(&msgs[3].bindings, &logger.bindings));
+    assert_eq!(
+        msgs[3].bindings.get("token"),
+        Some(&LogValue::from("[Redacted]"))
+    );
+    assert_eq!(
+        logger.bindings.get("token"),
+        Some(&LogValue::from("super-secret-value"))
+    );
+    assert_eq!(msgs[4].name.as_ref(), "renamed-meta");
+}
+
+#[test]
+#[ignore = "manual release-mode throughput benchmark"]
+fn bench_logger_info_throughput_1t_and_4t() {
+    use std::sync::Barrier;
+    use std::time::Instant;
+
+    let run_bench = |threads: usize, total_calls: usize| -> (f64, u64) {
+        let service = LoggerService::with_clock(Arc::new(|| 1_700_000_020_000));
+        service.clear_exporters();
+        let exporter = Arc::new(ConsoleExporter::with_writer_capacity(
+            ExporterConfig::new(),
+            io::sink(),
+            total_calls.max(65_536),
+        ));
+        service.register_exporter(exporter.clone());
+
+        let logger = service.logger("bench").child([
+            ("reqId", LogValue::from("req-0001")),
+            ("tenant", LogValue::from("acme-corp")),
+            ("region", LogValue::from("us-east-1")),
+            ("service", LogValue::from("api-gateway")),
+            ("env", LogValue::from("production")),
+        ]);
+
+        // Warm up thread caches.
+        logger.info(vec!["warmup".into()]);
+        service.flush();
+
+        let per_thread = total_calls / threads;
+        let barrier = Arc::new(Barrier::new(threads));
+        let start = Instant::now();
+        if threads == 1 {
+            for _ in 0..per_thread {
+                logger.info(vec!["request completed".into()]);
+            }
+        } else {
+            let mut handles = Vec::with_capacity(threads);
+            for _ in 0..threads {
+                let l = logger.clone();
+                let b = Arc::clone(&barrier);
+                handles.push(std::thread::spawn(move || {
+                    // Warm up this worker's TLS sender & buffer pool before timing barrier.
+                    l.info(vec!["warmup".into()]);
+                    b.wait();
+                    for _ in 0..per_thread {
+                        l.info(vec!["request completed".into()]);
+                    }
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+        }
+        let elapsed = start.elapsed();
+        service.flush();
+        let dropped = exporter.dropped_count();
+        let throughput = (total_calls as f64) / elapsed.as_secs_f64();
+        (throughput, dropped)
+    };
+
+    let mut t1_samples = Vec::new();
+    let mut t4_samples = Vec::new();
+    for _ in 0..3 {
+        let (t1, d1) = run_bench(1, 100_000);
+        assert_eq!(d1, 0, "1-thread benchmark dropped {d1} records");
+        t1_samples.push(t1);
+
+        let (t4, d4) = run_bench(4, 100_000);
+        assert_eq!(d4, 0, "4-thread benchmark dropped {d4} records");
+        t4_samples.push(t4);
+    }
+    t1_samples.sort_by(|a, b| a.total_cmp(b));
+    t4_samples.sort_by(|a, b| a.total_cmp(b));
+    eprintln!(
+        "1-thread median: {:.0} logs/s (samples: {:?})",
+        t1_samples[1], t1_samples
+    );
+    eprintln!(
+        "4-thread median: {:.0} logs/s (samples: {:?})",
+        t4_samples[1], t4_samples
+    );
 }
