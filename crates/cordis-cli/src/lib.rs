@@ -11,6 +11,8 @@
 
 use cordis_core::lock::lock;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+pub mod builder;
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub mod builtin_registry;
 #[cfg(feature = "runtime")]
 pub mod cli;
@@ -42,10 +44,17 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+pub use builder::{
+    BuildError, BuildRunOptions, BuildSummary, DevBuildEvent, DevWatchCoordinator,
+    PluginBuildOutcome, PluginBuildSuccess, ResolvedPluginBuild, SourceWatchIndex,
+    atomic_write_wasm, build_all_plugins, build_single_plugin, load_plugin_builds_from_file,
+    matches_source_watch_path, resolve_plugin_builds, run_build, run_dev, source_watch_filter,
+};
 #[cfg(feature = "runtime")]
 pub use cli::{
-    CORDIS_VERSION, CheckOptions, CliAction, DoctorOptions, InfoOptions, RunOptions, build_cli,
-    parse_args, parse_input, render_completions,
+    BuildOptions, CORDIS_VERSION, CheckOptions, CliAction, DevOptions, DoctorOptions, InfoOptions,
+    RunOptions, build_cli, parse_args, parse_input, render_completions,
 };
 pub use command::{
     ActionFn, Argv, Command, CommandAlias, CommandConfig, DefinitionError, OptionConfig, OptionDef,
@@ -54,8 +63,9 @@ pub use command::{
 pub use completions::{SUPPORTED_SHELLS, Shell, generate_completions};
 #[cfg(feature = "runtime")]
 pub use config::{
-    DEFAULT_CONFIG_PATH, DaemonConfig, EXIT_CODE_FATAL, EXIT_CODE_RELOAD, EnvLoadOptions,
-    PluginPolicyError, SignalKind, WorkerConfig, validate_wasm_plugin_path,
+    DEFAULT_CONFIG_PATH, DEFAULT_DEV_DEBOUNCE_MS, DEFAULT_WASM_BUILD_TARGET, DaemonConfig,
+    EXIT_CODE_FATAL, EXIT_CODE_RELOAD, EnvLoadOptions, PluginBuildConfig, PluginBuildConfigError,
+    PluginPolicyError, SignalKind, WorkerConfig, extract_plugin_builds, validate_wasm_plugin_path,
 };
 #[cfg(feature = "runtime")]
 pub use diagnostics::{

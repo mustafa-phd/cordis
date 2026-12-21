@@ -7,7 +7,9 @@ use crate::{
 };
 use cordis_logger::LogLevelFilter;
 
-use crate::config::{EnvLoadOptions, WorkerConfig};
+use crate::config::{
+    DEFAULT_DEV_DEBOUNCE_MS, DEFAULT_WASM_BUILD_TARGET, EnvLoadOptions, WorkerConfig,
+};
 
 /// Package version reported by `cordis --version`.
 pub const CORDIS_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -19,6 +21,10 @@ pub enum CliAction {
     Output(String),
     /// Run a Cordis application (either supervised or `--in-process`).
     Run(Box<RunOptions>),
+    /// Compile declared WASM plugin sources (`cordis build [path]`).
+    Build(BuildOptions),
+    /// Build, boot `NativeRuntime` in watch mode, and live-rebuild WASM plugin sources (`cordis dev [path]`).
+    Dev(Box<DevOptions>),
     /// Print runtime environment and configuration summary (`cordis info`).
     Info(InfoOptions),
     /// Validate a Cordis configuration file (`cordis check [path]`).
@@ -36,6 +42,27 @@ pub enum CliAction {
 pub struct RunOptions {
     pub config: WorkerConfig,
     pub in_process: bool,
+    pub env: EnvLoadOptions,
+}
+
+/// Resolved options for the `cordis build [path]` command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildOptions {
+    pub path: String,
+    pub release: bool,
+    pub target: String,
+    pub jobs: Option<usize>,
+    pub env: EnvLoadOptions,
+}
+
+/// Resolved options for the `cordis dev [path]` command.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DevOptions {
+    pub config: WorkerConfig,
+    pub release: bool,
+    pub target: String,
+    pub debounce_ms: u64,
+    pub jobs: Option<usize>,
     pub env: EnvLoadOptions,
 }
 
@@ -191,6 +218,45 @@ fn extract_string_list(opt: &Value, flag: &str, out: &mut Vec<String>) -> Result
             Ok(())
         }
         _ => Err(format!("{flag} requires a string value")),
+    }
+}
+
+fn extract_posint_option(argv: &Argv, key: &str, flag: &str) -> Result<Option<u64>, String> {
+    match argv.options.get(key) {
+        None => Ok(None),
+        Some(Value::Number(n)) if n.is_finite() && *n >= 1.0 && n.fract() == 0.0 => {
+            Ok(Some(*n as u64))
+        }
+        Some(Value::String(s)) => {
+            let parsed = s
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| format!("{flag} requires a positive integer"))?;
+            if parsed == 0 {
+                return Err(format!("{flag} requires a positive integer"));
+            }
+            Ok(Some(parsed))
+        }
+        Some(_) => Err(format!("{flag} requires a positive integer")),
+    }
+}
+
+fn extract_wasm_paths(opt: &Value, out: &mut Vec<String>) -> Result<(), String> {
+    match opt {
+        Value::List(items) => {
+            for item in items {
+                let Some(path) = item.as_str() else {
+                    return Err("--wasm requires a .wasm plugin path".to_string());
+                };
+                out.push(path.to_string());
+            }
+            Ok(())
+        }
+        Value::String(path) => {
+            out.push(path.clone());
+            Ok(())
+        }
+        _ => Err("--wasm requires a .wasm plugin path".to_string()),
     }
 }
 
@@ -404,6 +470,7 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
     register_env_options(&run_cmd);
 
     let run_slot = Arc::clone(&pending_action);
+    let run_base_config = base_config.clone();
     run_cmd.action(move |argv| {
         let in_process = argv
             .options
@@ -415,12 +482,12 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
                 .options
                 .get("daemon")
                 .and_then(Value::as_bool)
-                .unwrap_or(base_config.daemon.enabled);
+                .unwrap_or(run_base_config.daemon.enabled);
         let watch_enabled = argv
             .options
             .get("watch")
             .and_then(Value::as_bool)
-            .unwrap_or(base_config.watch);
+            .unwrap_or(run_base_config.watch);
 
         let cli_log_level = argv
             .options
@@ -428,32 +495,17 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
             .and_then(Value::as_str)
             .map(ToString::to_string);
 
-        let mut worker_config = base_config.clone();
+        let mut worker_config = run_base_config.clone();
         worker_config.daemon.enabled = daemon_enabled;
         worker_config.watch = watch_enabled;
         worker_config.log_level = cli_log_level
-            .or_else(|| base_config.log_level.clone())
+            .or_else(|| run_base_config.log_level.clone())
             .or_else(resolve_env_log_filter_spec);
 
         let env = extract_env_options(argv)?;
 
         if let Some(wasm_opt) = argv.options.get("wasm") {
-            match wasm_opt {
-                Value::List(items) => {
-                    for item in items {
-                        let Some(path) = item.as_str() else {
-                            return Err("--wasm requires a .wasm plugin path".to_string());
-                        };
-                        worker_config.wasm_plugins.push(path.to_string());
-                    }
-                }
-                Value::String(path) => {
-                    worker_config.wasm_plugins.push(path.clone());
-                }
-                _ => {
-                    return Err("--wasm requires a .wasm plugin path".to_string());
-                }
-            }
+            extract_wasm_paths(wasm_opt, &mut worker_config.wasm_plugins)?;
         }
 
         if let Some(inject_opt) = argv.options.get("wasmInject") {
@@ -477,6 +529,202 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
         *lock(&run_slot) = Some(CliAction::Run(Box::new(RunOptions {
             config: worker_config,
             in_process,
+            env,
+        })));
+        Ok(None)
+    });
+
+    // `cordis build [path]`
+    let build_cmd = cli
+        .command(
+            "build [path]",
+            "Compile declared Rust WASM plugin sources into .wasm modules",
+            CommandConfig::default(),
+        )
+        .expect("build command should register");
+    build_cmd
+        .option(
+            "--release",
+            "Build WASM plugins in release mode",
+            OptionConfig::default(),
+        )
+        .expect("--release option should register");
+    build_cmd
+        .option(
+            "--target [target:string]",
+            "Rust compilation target triple for default cargo builds (defaults to wasm32-wasip2)",
+            OptionConfig::default(),
+        )
+        .expect("--target option should register");
+    build_cmd
+        .option(
+            "-j, --jobs [jobs:posint]",
+            "Maximum number of independent plugins to compile in parallel",
+            OptionConfig::default(),
+        )
+        .expect("--jobs option should register");
+    register_env_options(&build_cmd);
+
+    let build_slot = Arc::clone(&pending_action);
+    let build_default_path = base_config.path.clone();
+    build_cmd.action(move |argv| {
+        let path = argv
+            .args
+            .first()
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| build_default_path.clone());
+        let release = argv
+            .options
+            .get("release")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let target = match argv.options.get("target") {
+            None => DEFAULT_WASM_BUILD_TARGET.to_string(),
+            Some(Value::String(s)) if !s.trim().is_empty() => s.trim().to_string(),
+            Some(_) => return Err("--target requires a non-empty target triple".to_string()),
+        };
+        let jobs = extract_posint_option(argv, "jobs", "--jobs")?
+            .map(|n| usize::try_from(n).unwrap_or(usize::MAX));
+        let env = extract_env_options(argv)?;
+
+        *lock(&build_slot) = Some(CliAction::Build(BuildOptions {
+            path,
+            release,
+            target,
+            jobs,
+            env,
+        }));
+        Ok(None)
+    });
+
+    // `cordis dev [path]`
+    let dev_cmd = cli
+        .command(
+            "dev [path]",
+            "Build WASM plugins, start Cordis in watch mode, and rebuild/reload on source changes",
+            CommandConfig::default(),
+        )
+        .expect("dev command should register");
+    dev_cmd
+        .option(
+            "--release",
+            "Build WASM plugins in release mode",
+            OptionConfig::default(),
+        )
+        .expect("--release option should register");
+    dev_cmd
+        .option(
+            "--target [target:string]",
+            "Rust compilation target triple for default cargo builds (defaults to wasm32-wasip2)",
+            OptionConfig::default(),
+        )
+        .expect("--target option should register");
+    dev_cmd
+        .option(
+            "--debounce [ms:posint]",
+            "Debounce window in milliseconds for plugin source edits (defaults to 150)",
+            OptionConfig::default(),
+        )
+        .expect("--debounce option should register");
+    dev_cmd
+        .option(
+            "-j, --jobs [jobs:posint]",
+            "Maximum number of independent plugins to compile in parallel on startup",
+            OptionConfig::default(),
+        )
+        .expect("--jobs option should register");
+    dev_cmd
+        .option(
+            "--log-level [level:log-level]",
+            "Set log verbosity level or target filter (e.g. info, http=debug, db::pool=warn)",
+            OptionConfig::default(),
+        )
+        .expect("--log-level option should register");
+    dev_cmd
+        .option(
+            "--wasm [...path:string]",
+            "Preload a WebAssembly (.wasm) plugin module (repeatable)",
+            OptionConfig::default(),
+        )
+        .expect("--wasm option should register");
+    dev_cmd
+        .option(
+            "--wasm-inject [...service:string]",
+            "Grant host service capabilities to preloaded --wasm plugins (repeatable)",
+            OptionConfig::default(),
+        )
+        .expect("--wasm-inject option should register");
+    dev_cmd
+        .option(
+            "--env-allow [...key:string]",
+            "Allowlist host environment variable keys for the WASM env RPC bridge (repeatable)",
+            OptionConfig::default(),
+        )
+        .expect("--env-allow option should register");
+    register_env_options(&dev_cmd);
+
+    let dev_slot = Arc::clone(&pending_action);
+    let dev_base_config = base_config;
+    dev_cmd.action(move |argv| {
+        let release = argv
+            .options
+            .get("release")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let target = match argv.options.get("target") {
+            None => DEFAULT_WASM_BUILD_TARGET.to_string(),
+            Some(Value::String(s)) if !s.trim().is_empty() => s.trim().to_string(),
+            Some(_) => return Err("--target requires a non-empty target triple".to_string()),
+        };
+        let debounce_ms = extract_posint_option(argv, "debounce", "--debounce")?
+            .unwrap_or(DEFAULT_DEV_DEBOUNCE_MS);
+        let jobs = extract_posint_option(argv, "jobs", "--jobs")?
+            .map(|n| usize::try_from(n).unwrap_or(usize::MAX));
+        let cli_log_level = argv
+            .options
+            .get("logLevel")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+
+        let mut worker_config = dev_base_config.clone();
+        worker_config.daemon.enabled = false;
+        worker_config.watch = true;
+        worker_config.log_level = cli_log_level
+            .or_else(|| dev_base_config.log_level.clone())
+            .or_else(resolve_env_log_filter_spec);
+
+        let env = extract_env_options(argv)?;
+
+        if let Some(wasm_opt) = argv.options.get("wasm") {
+            extract_wasm_paths(wasm_opt, &mut worker_config.wasm_plugins)?;
+        }
+
+        if let Some(inject_opt) = argv.options.get("wasmInject") {
+            extract_string_list(inject_opt, "--wasm-inject", &mut worker_config.wasm_inject)?;
+        }
+
+        if let Some(env_allow_opt) = argv.options.get("envAllow") {
+            extract_string_list(env_allow_opt, "--env-allow", &mut worker_config.env_allow)?;
+        }
+
+        if let Some(path) = argv.args.first().and_then(Value::as_str)
+            && !path.is_empty()
+        {
+            worker_config.path = path.to_string();
+        }
+
+        worker_config
+            .validate_plugins()
+            .map_err(|err| err.to_string())?;
+
+        *lock(&dev_slot) = Some(CliAction::Dev(Box::new(DevOptions {
+            config: worker_config,
+            release,
+            target,
+            debounce_ms,
+            jobs,
             env,
         })));
         Ok(None)

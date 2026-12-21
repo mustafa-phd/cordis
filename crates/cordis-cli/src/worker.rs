@@ -911,7 +911,7 @@ async fn dispose_preloaded_and_root(preloaded: &[PreloadedWasmPlugin], ctx: &Con
     let _ = ctx.fiber().dispose().await;
 }
 
-async fn wait_for_termination_signal() -> SignalKind {
+pub(crate) async fn wait_for_termination_signal() -> SignalKind {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind as TokioSignalKind, signal};

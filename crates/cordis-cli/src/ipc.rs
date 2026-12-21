@@ -48,6 +48,7 @@ pub struct ExitPayload {
 
 /// Typed binary IPC message enum serialized with `postcard` and framed with a 4-byte length prefix.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[allow(clippy::large_enum_variant)]
 pub enum IpcMessage {
     ConfigBootstrap(ConfigBootstrap),
     Start(StartPayload),
