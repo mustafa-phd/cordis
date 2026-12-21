@@ -507,7 +507,7 @@ pub struct WsRoute {
     descriptor: Arc<RouteDescriptor>,
     compiled: CompiledRoute,
     handler: Option<WsRouteHandler>,
-    clients: [Mutex<HashMap<u64, ServerWebSocket>>; WS_CLIENT_SHARDS],
+    clients: [RwLock<HashMap<u64, ServerWebSocket>>; WS_CLIENT_SHARDS],
     client_count: AtomicUsize,
     disposable: Mutex<Option<Disposable>>,
 }
@@ -537,7 +537,7 @@ impl WsRoute {
     pub fn clients(&self) -> Vec<ServerWebSocket> {
         let mut out = Vec::with_capacity(self.client_count());
         for shard in &self.clients {
-            let guard = lock(shard);
+            let guard = read(shard);
             out.extend(guard.values().cloned());
         }
         out
@@ -545,14 +545,14 @@ impl WsRoute {
 
     fn add_client(&self, ws: ServerWebSocket) {
         let id = ws.id();
-        let mut guard = lock(&self.clients[Self::shard_index(id)]);
+        let mut guard = write(&self.clients[Self::shard_index(id)]);
         if guard.insert(id, ws).is_none() {
             self.client_count.fetch_add(1, Ordering::Relaxed);
         }
     }
 
     fn remove_client(&self, id: u64) {
-        let mut guard = lock(&self.clients[Self::shard_index(id)]);
+        let mut guard = write(&self.clients[Self::shard_index(id)]);
         if guard.remove(&id).is_some() {
             self.client_count.fetch_sub(1, Ordering::Relaxed);
         }
@@ -562,7 +562,7 @@ impl WsRoute {
         let mut clients = Vec::with_capacity(self.client_count());
         for shard in &self.clients {
             let drained = {
-                let mut guard = lock(shard);
+                let mut guard = write(shard);
                 let map = std::mem::take(&mut *guard);
                 let count = map.len();
                 if count > 0 {
@@ -2051,7 +2051,7 @@ impl Server {
             descriptor,
             compiled,
             handler,
-            clients: std::array::from_fn(|_| Mutex::new(HashMap::new())),
+            clients: std::array::from_fn(|_| RwLock::new(HashMap::new())),
             client_count: AtomicUsize::new(0),
             disposable: Mutex::new(None),
         });
@@ -3849,7 +3849,7 @@ mod batch1_tests {
             descriptor,
             compiled,
             handler: None,
-            clients: std::array::from_fn(|_| Mutex::new(HashMap::new())),
+            clients: std::array::from_fn(|_| RwLock::new(HashMap::new())),
             client_count: AtomicUsize::new(0),
             disposable: Mutex::new(None),
         });

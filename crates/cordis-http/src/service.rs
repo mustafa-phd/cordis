@@ -4,10 +4,10 @@
 //! registration & caching, custom response decoders, `file:` (via `cordis-fs`) and `data:`
 //! URL handlers, automatic retries with `Retry-After` backoff, and context-scoped `ws()`.
 
-use cordis_core::lock::lock;
-use std::collections::{HashMap, VecDeque};
+use cordis_core::lock::{lock, read, write};
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use cordis_core::{
     Context, CoreError, Disposable, EffectOutput, EventOptions, FiberError, Service,
@@ -54,71 +54,205 @@ struct ResolvedProxyCacheEntry {
     scope: HttpProxyScope,
 }
 
+struct CacheNode {
+    key: String,
+    entry: ResolvedProxyCacheEntry,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
 /// Bounded O(1)-lookup proxy resolution cache enforcing `PROXY_RESOLUTION_CACHE_LIMIT`
-/// with scope-based eviction by `(registration_id, Option<scheme>)`.
+/// with O(1) FIFO eviction and O(1)-per-entry scope eviction by `(registration_id, Option<scheme>)`.
 struct ProxyResolutionCache {
     max_entries: usize,
-    entries: HashMap<String, ResolvedProxyCacheEntry>,
-    order: VecDeque<String>,
+    nodes: Vec<Option<CacheNode>>,
+    free_slots: Vec<usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
+    by_key: HashMap<String, usize>,
+    by_scope: HashMap<u64, HashMap<String, HashSet<usize>>>,
 }
 
 impl ProxyResolutionCache {
     fn new(max_entries: usize) -> Self {
+        let cap = max_entries.min(PROXY_RESOLUTION_CACHE_LIMIT);
         Self {
             max_entries,
-            entries: HashMap::with_capacity(max_entries.min(PROXY_RESOLUTION_CACHE_LIMIT)),
-            order: VecDeque::with_capacity(max_entries.min(PROXY_RESOLUTION_CACHE_LIMIT)),
+            nodes: Vec::with_capacity(cap),
+            free_slots: Vec::new(),
+            head: None,
+            tail: None,
+            by_key: HashMap::with_capacity(cap),
+            by_scope: HashMap::new(),
         }
     }
 
     #[inline]
     fn get(&self, proxy_agent: &str) -> Option<&ResolvedProxyCacheEntry> {
-        self.entries.get(proxy_agent)
+        let &slot = self.by_key.get(proxy_agent)?;
+        self.nodes[slot].as_ref().map(|node| &node.entry)
+    }
+
+    fn unlink_slot(&mut self, prev: Option<usize>, next: Option<usize>) {
+        match prev {
+            Some(p) => {
+                if let Some(prev_node) = self.nodes[p].as_mut() {
+                    prev_node.next = next;
+                }
+            }
+            None => self.head = next,
+        }
+        match next {
+            Some(n) => {
+                if let Some(next_node) = self.nodes[n].as_mut() {
+                    next_node.prev = prev;
+                }
+            }
+            None => self.tail = prev,
+        }
+    }
+
+    fn remove_from_scope(&mut self, registration_id: u64, scheme: &str, slot: usize) {
+        let remove_reg = if let Some(schemes) = self.by_scope.get_mut(&registration_id) {
+            let remove_scheme = if let Some(slots) = schemes.get_mut(scheme) {
+                slots.remove(&slot);
+                slots.is_empty()
+            } else {
+                false
+            };
+            if remove_scheme {
+                schemes.remove(scheme);
+            }
+            schemes.is_empty()
+        } else {
+            false
+        };
+        if remove_reg {
+            self.by_scope.remove(&registration_id);
+        }
+    }
+
+    fn remove_slot(&mut self, slot: usize, remove_scope: bool) {
+        let Some(node) = self.nodes[slot].take() else {
+            return;
+        };
+        self.unlink_slot(node.prev, node.next);
+        self.by_key.remove(&node.key);
+        if remove_scope {
+            self.remove_from_scope(node.entry.registration_id, &node.entry.scheme, slot);
+        }
+        self.free_slots.push(slot);
     }
 
     fn insert(&mut self, proxy_agent: String, entry: ResolvedProxyCacheEntry) {
         if self.max_entries == 0 {
             return;
         }
-        if let Some(existing) = self.entries.get_mut(&proxy_agent) {
-            *existing = entry;
+        if let Some(&slot) = self.by_key.get(&proxy_agent) {
+            let scope_change = self.nodes[slot].as_ref().and_then(|existing| {
+                if existing.entry.registration_id != entry.registration_id
+                    || existing.entry.scheme != entry.scheme
+                {
+                    Some((
+                        existing.entry.registration_id,
+                        existing.entry.scheme.clone(),
+                    ))
+                } else {
+                    None
+                }
+            });
+            if let Some((old_reg_id, old_scheme)) = scope_change {
+                self.remove_from_scope(old_reg_id, &old_scheme, slot);
+                self.by_scope
+                    .entry(entry.registration_id)
+                    .or_default()
+                    .entry(entry.scheme.clone())
+                    .or_default()
+                    .insert(slot);
+            }
+            if let Some(existing) = self.nodes[slot].as_mut() {
+                existing.entry = entry;
+            }
             return;
         }
-        while self.entries.len() >= self.max_entries {
-            let Some(oldest) = self.order.pop_front() else {
+        while self.by_key.len() >= self.max_entries {
+            let Some(oldest_slot) = self.head else {
                 break;
             };
-            self.entries.remove(&oldest);
+            self.remove_slot(oldest_slot, true);
         }
-        if self.order.len() > self.max_entries.saturating_mul(2) {
-            self.order.retain(|k| self.entries.contains_key(k));
+        let reg_id = entry.registration_id;
+        let scheme = entry.scheme.clone();
+        let prev = self.tail;
+        let node = CacheNode {
+            key: proxy_agent.clone(),
+            entry,
+            prev,
+            next: None,
+        };
+        let slot = if let Some(reused) = self.free_slots.pop() {
+            self.nodes[reused] = Some(node);
+            reused
+        } else {
+            let idx = self.nodes.len();
+            self.nodes.push(Some(node));
+            idx
+        };
+        match prev {
+            Some(p) => {
+                if let Some(prev_node) = self.nodes[p].as_mut() {
+                    prev_node.next = Some(slot);
+                }
+            }
+            None => self.head = Some(slot),
         }
-        self.order.push_back(proxy_agent.clone());
-        self.entries.insert(proxy_agent, entry);
+        self.tail = Some(slot);
+        self.by_key.insert(proxy_agent, slot);
+        self.by_scope
+            .entry(reg_id)
+            .or_default()
+            .entry(scheme)
+            .or_default()
+            .insert(slot);
     }
 
     fn evict(&mut self, registration_id: u64, scheme: Option<&str>) {
-        self.entries.retain(|_, entry| {
-            if entry.registration_id != registration_id {
-                return true;
-            }
-            if let Some(s) = scheme {
-                entry.scheme != s
+        if let Some(scheme_name) = scheme {
+            let slots = if let Some(schemes) = self.by_scope.get_mut(&registration_id) {
+                let removed = schemes.remove(scheme_name);
+                if schemes.is_empty() {
+                    self.by_scope.remove(&registration_id);
+                }
+                removed
             } else {
-                false
+                None
+            };
+            if let Some(slots) = slots {
+                for slot in slots {
+                    self.remove_slot(slot, false);
+                }
             }
-        });
-        self.order.retain(|k| self.entries.contains_key(k));
+        } else if let Some(schemes) = self.by_scope.remove(&registration_id) {
+            for (_, slots) in schemes {
+                for slot in slots {
+                    self.remove_slot(slot, false);
+                }
+            }
+        }
     }
 
     fn clear(&mut self) {
-        self.entries.clear();
-        self.order.clear();
+        self.nodes.clear();
+        self.free_slots.clear();
+        self.head = None;
+        self.tail = None;
+        self.by_key.clear();
+        self.by_scope.clear();
     }
 
     #[cfg(test)]
     fn len(&self) -> usize {
-        self.entries.len()
+        self.by_key.len()
     }
 }
 
@@ -133,15 +267,15 @@ fn normalize_proxy_descriptor(proxy: ProxyDescriptor) -> ProxyDescriptor {
 }
 
 struct SharedHttpState {
-    proxies: Mutex<HashMap<String, ProxyRegistration>>,
-    proxy_cache: Mutex<ProxyResolutionCache>,
-    decoders: Mutex<HashMap<String, DecoderFn>>,
+    proxies: RwLock<HashMap<String, ProxyRegistration>>,
+    proxy_cache: RwLock<ProxyResolutionCache>,
+    decoders: RwLock<HashMap<String, DecoderFn>>,
     transport: Arc<dyn HttpTransport>,
 }
 
 impl SharedHttpState {
     fn evict_proxy_cache(&self, registration_id: u64, scheme: Option<&str>) {
-        lock(&self.proxy_cache).evict(registration_id, scheme);
+        write(&self.proxy_cache).evict(registration_id, scheme);
     }
 
     fn resolve_proxy(
@@ -156,9 +290,9 @@ impl SharedHttpState {
             return Ok(None);
         }
 
-        let cached = lock(&self.proxy_cache).get(proxy_agent).cloned();
+        let cached = read(&self.proxy_cache).get(proxy_agent).cloned();
         if let Some(entry) = cached {
-            let is_valid = lock(&self.proxies)
+            let is_valid = read(&self.proxies)
                 .get(&entry.scheme)
                 .is_some_and(|reg| reg.id == entry.registration_id);
             if is_valid {
@@ -171,7 +305,7 @@ impl SharedHttpState {
         })?;
         let scheme = proxy_url.scheme().to_owned();
         let registration = {
-            let proxies = lock(&self.proxies);
+            let proxies = read(&self.proxies);
             proxies.get(&scheme).cloned()
         }
         .ok_or_else(|| {
@@ -193,7 +327,7 @@ impl SharedHttpState {
             scope: scope.clone(),
         };
 
-        lock(&self.proxy_cache).insert(proxy_agent.clone(), entry);
+        write(&self.proxy_cache).insert(proxy_agent.clone(), entry);
 
         Ok(Some((proxy, scope)))
     }
@@ -237,9 +371,9 @@ impl Http {
     ) -> Result<Self, CoreError> {
         config.precompile_no_proxy();
         let shared = Arc::new(SharedHttpState {
-            proxies: Mutex::new(HashMap::new()),
-            proxy_cache: Mutex::new(ProxyResolutionCache::new(PROXY_RESOLUTION_CACHE_LIMIT)),
-            decoders: Mutex::new(HashMap::new()),
+            proxies: RwLock::new(HashMap::new()),
+            proxy_cache: RwLock::new(ProxyResolutionCache::new(PROXY_RESOLUTION_CACHE_LIMIT)),
+            decoders: RwLock::new(HashMap::new()),
             transport: Arc::clone(&transport),
         });
 
@@ -255,7 +389,7 @@ impl Http {
             move || {
                 let s = Arc::clone(&shared_dispose);
                 Ok(EffectOutput::sync(move || {
-                    lock(&s.proxy_cache).clear();
+                    write(&s.proxy_cache).clear();
                     s.transport.close();
                     Ok(())
                 }))
@@ -351,17 +485,22 @@ impl Http {
                     resolver: Arc::clone(&resolver),
                 };
 
-                {
-                    let mut proxies = lock(&shared.proxies);
+                let evicted: Vec<(u64, String)> = {
+                    let mut proxies = write(&shared.proxies);
+                    let mut evicted = Vec::new();
                     for key in &scheme_names {
                         if let Some(prev) = proxies.get(key)
                             && prev.id != reg.id
                         {
-                            shared.evict_proxy_cache(prev.id, Some(key));
-                            shared.transport.evict_proxy(prev.id, Some(key));
+                            evicted.push((prev.id, key.clone()));
                         }
                         proxies.insert(key.clone(), reg.clone());
                     }
+                    evicted
+                };
+                for (prev_id, key) in evicted {
+                    shared.evict_proxy_cache(prev_id, Some(&key));
+                    shared.transport.evict_proxy(prev_id, Some(&key));
                 }
 
                 let shared_dispose = Arc::clone(&shared);
@@ -369,7 +508,7 @@ impl Http {
                 Ok(EffectOutput::sync(move || {
                     shared_dispose.evict_proxy_cache(id, None);
                     shared_dispose.transport.evict_proxy(id, None);
-                    let mut proxies = lock(&shared_dispose.proxies);
+                    let mut proxies = write(&shared_dispose.proxies);
                     for key in &names_dispose {
                         if proxies.get(key).is_some_and(|cur| cur.id == id) {
                             proxies.remove(key);
@@ -395,11 +534,11 @@ impl Http {
         let decoder: DecoderFn = Arc::new(decoder);
         self.ctx.fiber().effect(
             move || {
-                lock(&shared.decoders).insert(key.clone(), Arc::clone(&decoder));
+                write(&shared.decoders).insert(key.clone(), Arc::clone(&decoder));
                 let shared_dispose = Arc::clone(&shared);
                 let key_dispose = key.clone();
                 Ok(EffectOutput::sync(move || {
-                    lock(&shared_dispose.decoders).remove(&key_dispose);
+                    write(&shared_dispose.decoders).remove(&key_dispose);
                     Ok(())
                 }))
             },
@@ -697,7 +836,7 @@ impl Http {
                 Ok(DecodedValue::EventStream(response.event_stream()))
             }
             Some(ResponseType::Custom(name)) => {
-                let decoder = lock(&self.shared.decoders).get(name).cloned();
+                let decoder = read(&self.shared.decoders).get(name).cloned();
                 match decoder {
                     Some(f) => f(response).await,
                     None => Err(HttpError::config_error(format!(
@@ -1202,6 +1341,25 @@ mod tests {
         assert_eq!(cache.len(), 32);
         assert!(cache.get("http://127.0.0.1:10064").is_none());
         assert!(cache.get("http://127.0.0.1:20000").is_some());
+
+        // Re-keying an existing entry to a different (registration_id, scheme) updates scope index.
+        cache.insert(
+            "http://127.0.0.1:20000".to_owned(),
+            make_entry(99, "socks5", "http://127.0.0.1:20000/v2"),
+        );
+        cache.evict(3, Some("http"));
+        assert!(cache.get("http://127.0.0.1:20000").is_some());
+        cache.evict(99, Some("socks5"));
+        assert!(cache.get("http://127.0.0.1:20000").is_none());
+
+        // Clear resets all internal structures cleanly and allows subsequent reuse.
+        cache.clear();
+        assert_eq!(cache.len(), 0);
+        cache.insert(
+            "http://127.0.0.1:30000".to_owned(),
+            make_entry(10, "http", "http://127.0.0.1:30000/"),
+        );
+        assert_eq!(cache.len(), 1);
     }
 
     #[test]
