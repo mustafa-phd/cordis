@@ -29,6 +29,7 @@ function run(command, args) {
 
 run('cargo', [
   'build',
+  '--locked',
   '--manifest-path',
   manifestPath,
   '--target',
