@@ -18,8 +18,10 @@ pub mod error;
 pub mod events;
 pub mod health;
 pub mod http_util;
+pub mod openapi;
 pub mod protocol;
 pub mod route;
+pub mod schema;
 pub mod wasm;
 
 #[cfg(feature = "acl")]
@@ -60,23 +62,28 @@ pub use events::{
     ServerRouteRequestPayload, ServerUpgradeEvent, ServerUpgradePayload,
 };
 pub use health::{encode_health_report, wants_postcard, HealthIndicatorFn, HealthRegistry};
+pub use openapi::{
+    build_openapi_document_bytes, build_openapi_document_value, schema_type_to_openapi,
+    translate_route_pattern, OpenApiInfo,
+};
 pub use protocol::{
     BodyLimit, CompressionConfig, CompressionEncoding, CompressionOptions, ErrorEnvelope,
-    ForceCloseConnections, HealthProbeConfig, HealthReport, HealthStatus, HttpRequestEnvelope,
-    HttpResponseEnvelope, IndicatorReport, RouteDescriptor, RouteKind, RouteOptionValue,
-    RouteOptions, RoutePatternDescriptor, SecurityHeadersConfig, ServerConfig, ServerIntercept,
-    WasmRequestEnvelope, WasmResponseEnvelope, WsAcceptOptions, DEFAULT_BODY_LIMIT,
-    DEFAULT_CLIENT_REQUEST_TIMEOUT_MS, DEFAULT_CLOSE_TIMEOUT_MS, DEFAULT_COMPRESSION_THRESHOLD,
-    DEFAULT_HEALTH_INDICATOR_TIMEOUT_MS, DEFAULT_HEALTH_LIVENESS_PATH,
-    DEFAULT_HEALTH_READINESS_PATH, DEFAULT_KEEP_ALIVE_MS, DEFAULT_MAX_CONNECTIONS,
-    DEFAULT_MAX_HEADER_BYTES, DEFAULT_REFERRER_POLICY, DEFAULT_REQUEST_ID_HEADER,
-    DEFAULT_REQUEST_TIMEOUT_MS, DEFAULT_WS_MAX_PAYLOAD, DEFAULT_X_CONTENT_TYPE_OPTIONS,
-    DEFAULT_X_FRAME_OPTIONS, POSTCARD_CONTENT_TYPE,
+    ErrorFormat, ForceCloseConnections, HealthProbeConfig, HealthReport, HealthStatus,
+    HttpRequestEnvelope, HttpResponseEnvelope, IndicatorReport, ProblemDetails, RouteDescriptor,
+    RouteKind, RouteOptionValue, RouteOptions, RoutePatternDescriptor, SecurityHeadersConfig,
+    ServerConfig, ServerIntercept, WasmRequestEnvelope, WasmResponseEnvelope, WsAcceptOptions,
+    DEFAULT_BODY_LIMIT, DEFAULT_CLIENT_REQUEST_TIMEOUT_MS, DEFAULT_CLOSE_TIMEOUT_MS,
+    DEFAULT_COMPRESSION_THRESHOLD, DEFAULT_HEALTH_INDICATOR_TIMEOUT_MS,
+    DEFAULT_HEALTH_LIVENESS_PATH, DEFAULT_HEALTH_READINESS_PATH, DEFAULT_KEEP_ALIVE_MS,
+    DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_HEADER_BYTES, DEFAULT_REFERRER_POLICY,
+    DEFAULT_REQUEST_ID_HEADER, DEFAULT_REQUEST_TIMEOUT_MS, DEFAULT_WS_MAX_PAYLOAD,
+    DEFAULT_X_CONTENT_TYPE_OPTIONS, DEFAULT_X_FRAME_OPTIONS, POSTCARD_CONTENT_TYPE,
 };
 pub use route::{
     decode_uri_component, is_encoded, CompiledRoute, RouteIndex, RouteMatch, RouteParams,
     RoutePath, MAX_COMBINATIONS,
 };
+pub use schema::{CompiledRouteSchema, ResponseSchema, RouteSchema, SchemaType};
 pub use wasm::{
     decode_response_envelope, encode_request_envelope, wrap_async_wasm_handler, wrap_wasm_handler,
     WasmPluginHandler,
@@ -86,8 +93,10 @@ pub use wasm::{
 pub use listen::{bind_port_range, bind_port_range_with, BindError};
 #[cfg(not(target_arch = "wasm32"))]
 pub use server::{
-    resolve_worker_count, ErrorLogEntry, HttpMiddleware, HttpRoute, RequestLogEntry, RouteNext,
-    Server, ServerLogger, WsAcceptFn, WsAcceptWithOptionsFn, WsHandler, WsOptionsHandler, WsRoute,
+    resolve_worker_count, CompiledHooks, ErrorHandler, ErrorLogEntry, HttpMiddleware, HttpRoute,
+    MethodNotAllowedHandler, NotFoundHandler, OnErrorHook, OnResponseHook, OnSendHook,
+    PreHandlerHook, RequestLogEntry, ResponseHookInfo, RouteGroup, RouteHooks, RouteNext, Server,
+    ServerLogger, WsAcceptFn, WsAcceptWithOptionsFn, WsHandler, WsOptionsHandler, WsRoute,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use websocket::{

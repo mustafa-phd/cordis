@@ -19,7 +19,7 @@ use crate::accept::{
     negotiate_accept, negotiate_accept_all, negotiate_encodings, negotiate_encodings_all,
 };
 use crate::error::{HttpError, ServerError};
-use crate::protocol::{BodyLimit, CompressionOptions, RouteDescriptor};
+use crate::protocol::{BodyLimit, CompressionOptions, ProblemDetails, RouteDescriptor};
 use crate::route::RouteParams;
 
 static NEXT_BOUNDARY_ID: AtomicU64 = AtomicU64::new(1);
@@ -830,6 +830,21 @@ impl Request {
         }
     }
 
+    /// Reads the entire request body (enforcing [`BodyLimit`]) and caches the buffered bytes
+    /// back onto this [`Request`] so subsequent handler calls to [`Self::json`],
+    /// [`Self::json_value`], [`Self::bytes`], or [`Self::text`] succeed without re-reading
+    /// the underlying network stream.
+    pub async fn read_and_cache_bytes(&self) -> Result<Vec<u8>, ServerError> {
+        let bytes = self.bytes().await?;
+        let mut guard = self.inner.body.lock().await;
+        *guard = if bytes.is_empty() {
+            RequestBodyState::Empty
+        } else {
+            RequestBodyState::Buffered(bytes.clone())
+        };
+        Ok(bytes)
+    }
+
     /// Reads the request body as UTF-8 text, enforcing [`BodyLimit`].
     pub async fn text(&self) -> Result<String, ServerError> {
         let bytes = self.bytes().await?;
@@ -970,6 +985,8 @@ struct ResponseInner {
     form_type: Option<String>,
     compression: Option<CompressionOptions>,
     matched_route: Option<Arc<RouteDescriptor>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    matched_hooks: Option<Arc<crate::server::CompiledHooks>>,
 }
 
 /// Standalone HTTP response value that can be returned from route handlers,
@@ -1024,6 +1041,22 @@ impl HttpResponseData {
         })
     }
 
+    /// Creates an RFC 9457 Problem Details [`HttpResponseData`] with `problem.status`
+    /// and `content-type: application/problem+json`.
+    pub fn problem_json(problem: &ProblemDetails) -> Result<Self, ServerError> {
+        let body = problem
+            .to_json_bytes()
+            .map_err(|err| ServerError::internal(format!("problem json encode failed: {err}")))?;
+        let mut headers = Headers::new();
+        headers.set("content-type", "application/problem+json");
+        Ok(Self {
+            status: problem.status,
+            status_text: String::new(),
+            headers,
+            body,
+        })
+    }
+
     /// Appends a response header.
     pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.headers.append(name, value);
@@ -1062,6 +1095,8 @@ impl Response {
                 form_type: None,
                 compression: None,
                 matched_route: None,
+                #[cfg(not(target_arch = "wasm32"))]
+                matched_hooks: None,
             })),
         }
     }
@@ -1074,6 +1109,18 @@ impl Response {
     /// Returns the last matched [`RouteDescriptor`] for this response, if any.
     pub fn matched_route(&self) -> Option<Arc<RouteDescriptor>> {
         self.inner.lock().unwrap().matched_route.clone()
+    }
+
+    /// Records the matched route's precompiled lifecycle hooks (if any).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn set_matched_hooks(&self, hooks: Option<Arc<crate::server::CompiledHooks>>) {
+        self.inner.lock().unwrap().matched_hooks = hooks;
+    }
+
+    /// Returns the matched route's precompiled lifecycle hooks (if any).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn matched_hooks(&self) -> Option<Arc<crate::server::CompiledHooks>> {
+        self.inner.lock().unwrap().matched_hooks.clone()
     }
 
     /// Merges a per-route [`CompressionOptions`] override onto this response.
@@ -1202,6 +1249,25 @@ impl Response {
         let mut guard = self.inner.lock().unwrap();
         if !guard.headers.has("content-type") {
             guard.headers.set("content-type", "application/json");
+        }
+        guard.body = ResponseBody::Bytes(encoded);
+        guard.claimed = true;
+        Ok(self)
+    }
+
+    /// Serializes `problem` as RFC 9457 Problem Details (`application/problem+json`),
+    /// sets the HTTP status to `problem.status`, sets the response body, and marks
+    /// the response as claimed.
+    pub fn problem_json(&self, problem: &ProblemDetails) -> Result<&Self, ServerError> {
+        let encoded = problem
+            .to_json_bytes()
+            .map_err(|err| ServerError::internal(format!("problem json encode failed: {err}")))?;
+        let mut guard = self.inner.lock().unwrap();
+        guard.status = problem.status;
+        if !guard.headers.has("content-type") {
+            guard
+                .headers
+                .set("content-type", "application/problem+json");
         }
         guard.body = ResponseBody::Bytes(encoded);
         guard.claimed = true;
