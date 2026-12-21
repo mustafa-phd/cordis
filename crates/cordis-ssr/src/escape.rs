@@ -313,3 +313,113 @@ pub fn escape_script_json(json: &str) -> Cow<'_, str> {
     }
     Cow::Owned(out)
 }
+
+/// Sanitizes a URL attribute value (such as `href`, `src`, `action`, `formaction`,
+/// `poster`, `cite`, `data`, or `xlink:href`) against dangerous URI schemes without
+/// regular expressions or heap allocation.
+///
+/// - Strips leading ASCII whitespace and control characters (`<= 0x20`).
+/// - Permits relative URLs (no `:` before `/`, `?`, `#`, or no `:` at all).
+/// - Permits allowlisted schemes (`http:`, `https:`, `mailto:`, `tel:`) matched
+///   ASCII case-insensitively.
+/// - Replaces any disallowed scheme (e.g. `javascript:`, `vbscript:`, `data:`)
+///   with `"about:blank"`.
+#[inline]
+pub fn sanitize_url_attr(url: &str) -> Cow<'_, str> {
+    let trimmed = url.trim_start_matches(|c: char| (c as u32) <= 0x20);
+    let bytes = trimmed.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'/' | b'?' | b'#' => return Cow::Borrowed(trimmed),
+            b':' => {
+                let scheme = &trimmed[..i];
+                let allowed = match scheme.len() {
+                    3 => scheme.eq_ignore_ascii_case("tel"),
+                    4 => scheme.eq_ignore_ascii_case("http"),
+                    5 => scheme.eq_ignore_ascii_case("https"),
+                    6 => scheme.eq_ignore_ascii_case("mailto"),
+                    _ => false,
+                };
+                return if allowed {
+                    Cow::Borrowed(trimmed)
+                } else {
+                    Cow::Borrowed("about:blank")
+                };
+            }
+            _ => {}
+        }
+    }
+    Cow::Borrowed(trimmed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_url_attr_allows_relative_and_safe_schemes_zero_alloc() {
+        for safe in [
+            "",
+            "/relative/path",
+            "/path/with:colon",
+            "./this:that",
+            "?query=http://example.com",
+            "#section:1",
+            "page.html",
+            "http://example.com",
+            "HTTP://example.com/a?b=1",
+            "https://example.com/path",
+            "HtTpS://example.com",
+            "mailto:user@example.com",
+            "MAILTO:USER@EXAMPLE.COM",
+            "tel:+15551234567",
+            "TeL:911",
+        ] {
+            let res = sanitize_url_attr(safe);
+            assert!(
+                matches!(res, Cow::Borrowed(_)),
+                "must not allocate for {safe}"
+            );
+            assert_eq!(res.as_ref(), safe);
+        }
+
+        // Strips leading ASCII whitespace and control characters <= 0x20
+        let padded = " \t\n\r\x00\x1fhttps://example.com/ok";
+        let res = sanitize_url_attr(padded);
+        assert!(matches!(res, Cow::Borrowed(_)));
+        assert_eq!(res.as_ref(), "https://example.com/ok");
+
+        let padded_rel = "  \x01/dashboard";
+        let res_rel = sanitize_url_attr(padded_rel);
+        assert!(matches!(res_rel, Cow::Borrowed(_)));
+        assert_eq!(res_rel.as_ref(), "/dashboard");
+    }
+
+    #[test]
+    fn sanitize_url_attr_blocks_disallowed_and_obfuscated_schemes() {
+        for unsafe_url in [
+            "javascript:alert(1)",
+            "JAVASCRIPT:alert(1)",
+            "JaVaScRiPt:alert(1)",
+            "  \t\n\x00javascript:alert(1)",
+            "java\tscript:alert(1)",
+            "java\nscript:alert(1)",
+            "java\rscript:alert(1)",
+            "vbscript:msgbox(1)",
+            "VBSCRIPT:msgbox(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "DATA:text/html;base64,PHNjcmlwdD4=",
+            "file:///etc/passwd",
+            "blob:https://example.com/123",
+            ":alert(1)",
+        ] {
+            let res = sanitize_url_attr(unsafe_url);
+            assert!(matches!(res, Cow::Borrowed(_)));
+            assert_eq!(
+                res.as_ref(),
+                "about:blank",
+                "expected about:blank for {unsafe_url:?}"
+            );
+        }
+    }
+}

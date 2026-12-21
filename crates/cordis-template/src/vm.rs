@@ -650,6 +650,7 @@ enum TokenKind {
     RBracket,
     Comma,
     Colon,
+    Question,
     Semicolon,
     Dot,
     // Operators
@@ -661,7 +662,9 @@ enum TokenKind {
     Percent,
     Bang,
     EqEq,
+    EqEqEq,
     BangEq,
+    BangEqEq,
     Lt,
     LtEq,
     Gt,
@@ -821,6 +824,10 @@ impl<'a> Lexer<'a> {
                     self.bump();
                     TokenKind::Colon
                 }
+                b'?' => {
+                    self.bump();
+                    TokenKind::Question
+                }
                 b';' => {
                     self.bump();
                     TokenKind::Semicolon
@@ -853,7 +860,12 @@ impl<'a> Lexer<'a> {
                     self.bump();
                     if self.peek() == Some(b'=') {
                         self.bump();
-                        TokenKind::EqEq
+                        if self.peek() == Some(b'=') {
+                            self.bump();
+                            TokenKind::EqEqEq
+                        } else {
+                            TokenKind::EqEq
+                        }
                     } else {
                         TokenKind::Assign
                     }
@@ -862,7 +874,12 @@ impl<'a> Lexer<'a> {
                     self.bump();
                     if self.peek() == Some(b'=') {
                         self.bump();
-                        TokenKind::BangEq
+                        if self.peek() == Some(b'=') {
+                            self.bump();
+                            TokenKind::BangEqEq
+                        } else {
+                            TokenKind::BangEq
+                        }
                     } else {
                         TokenKind::Bang
                     }
@@ -1429,9 +1446,26 @@ impl<'a> Compiler<'a> {
     fn compile_expr(&mut self) -> Result<(), TemplateError> {
         let span = self.peek().span;
         self.enter_depth(span)?;
-        let res = self.compile_or();
+        let res = self.compile_ternary();
         self.leave_depth();
         res
+    }
+
+    fn compile_ternary(&mut self) -> Result<(), TemplateError> {
+        self.compile_or()?;
+        if self.peek().kind == TokenKind::Question {
+            let span = self.bump().span;
+            let jump_false = self.emit(Op::JumpIfFalse(0), span);
+            self.compile_expr()?;
+            self.expect(&TokenKind::Colon, "`:`")?;
+            let jump_end = self.emit(Op::Jump(0), span);
+            let else_start = self.ops.len() as u32;
+            self.ops[jump_false as usize] = Op::JumpIfFalse(else_start);
+            self.compile_expr()?;
+            let end = self.ops.len() as u32;
+            self.ops[jump_end as usize] = Op::Jump(end);
+        }
+        Ok(())
     }
 
     fn compile_or(&mut self) -> Result<(), TemplateError> {
@@ -1464,8 +1498,8 @@ impl<'a> Compiler<'a> {
         self.compile_comparison()?;
         loop {
             let op = match self.peek().kind {
-                TokenKind::EqEq => Op::Eq,
-                TokenKind::BangEq => Op::Ne,
+                TokenKind::EqEq | TokenKind::EqEqEq => Op::Eq,
+                TokenKind::BangEq | TokenKind::BangEqEq => Op::Ne,
                 _ => break,
             };
             let span = self.bump().span;
@@ -2775,5 +2809,72 @@ mod tests {
                 "expected InvalidBytecode, got {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn strict_equality_and_right_associative_short_circuit_ternary() {
+        let script = r#"
+            const eq_int = 1 === 1;
+            const eq_str_mismatch = 1 === "1";
+            const eq_bool_mismatch = 0 === false;
+            const ne_str = 1 !== "1";
+            const ne_same = "a" !== "a";
+            const simple_t = true ? "yes" : "no";
+            const simple_f = false ? "yes" : "no";
+            const right_assoc = false ? "a" : true ? "b" : "c";
+            const right_assoc_else = false ? "a" : false ? "b" : "c";
+            const nested_then = true ? (false ? "x" : "y") : "z";
+            const short_circuit_then = true ? 42 : (1 / 0);
+            const short_circuit_else = false ? (1 / 0) : 99;
+            const prec = (1 === 1 || false) ? "ok" : "bad";
+        "#;
+        let limits = VmLimits::default();
+        let chunk = compile_frontmatter(script, &limits).expect("compile");
+        let bytes = chunk.to_postcard().expect("encode");
+        let decoded = BytecodeChunk::from_postcard(&bytes).expect("decode");
+        assert_eq!(decoded, chunk);
+
+        let frame =
+            execute_chunk(&decoded, Vec::new(), &HostRegistry::new(), &limits).expect("execute");
+        let get = |name: &str| frame.get_slot(decoded.slot_map[name]).cloned();
+
+        assert_eq!(get("eq_int"), Some(TemplateValue::Bool(true)));
+        assert_eq!(get("eq_str_mismatch"), Some(TemplateValue::Bool(false)));
+        assert_eq!(get("eq_bool_mismatch"), Some(TemplateValue::Bool(false)));
+        assert_eq!(get("ne_str"), Some(TemplateValue::Bool(true)));
+        assert_eq!(get("ne_same"), Some(TemplateValue::Bool(false)));
+        assert_eq!(get("simple_t"), Some(TemplateValue::from("yes")));
+        assert_eq!(get("simple_f"), Some(TemplateValue::from("no")));
+        assert_eq!(get("right_assoc"), Some(TemplateValue::from("b")));
+        assert_eq!(get("right_assoc_else"), Some(TemplateValue::from("c")));
+        assert_eq!(get("nested_then"), Some(TemplateValue::from("y")));
+        assert_eq!(get("short_circuit_then"), Some(TemplateValue::Int(42)));
+        assert_eq!(get("short_circuit_else"), Some(TemplateValue::Int(99)));
+        assert_eq!(get("prec"), Some(TemplateValue::from("ok")));
+
+        // Deeply nested ternary respects VmLimits::max_depth
+        let tight = VmLimits {
+            max_depth: 4,
+            ..VmLimits::default()
+        };
+        let deep_ternary = "const x = a ? 1 : b ? 2 : c ? 3 : d ? 4 : 5;";
+        let err = compile_frontmatter_with_prebound(
+            deep_ternary,
+            &[
+                "a".to_owned(),
+                "b".to_owned(),
+                "c".to_owned(),
+                "d".to_owned(),
+            ],
+            &tight,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            TemplateError::Vm {
+                kind: VmErrorKind::DepthExceeded { limit: 4 },
+                ..
+            }
+        ));
     }
 }

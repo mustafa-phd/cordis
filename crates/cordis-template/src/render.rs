@@ -6,6 +6,7 @@
 //! with [`cordis_ssr::RenderOptions`], [`cordis_ssr::HtmlStream`], and
 //! [`cordis_ssr::render_stream_with_options`].
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -16,8 +17,8 @@ use cordis_ssr::{
     ClientDirective, ErrorMode, FALLBACK, Html, HtmlStream, PageInfo, RenderHead, RenderOptions,
     SsrError, encode_island_props, escape_attr, escape_script_json, escape_style, escape_template,
     escape_text, fragment, h, raw, render_stream_with_options,
-    render_to_string_with_options as ssr_render_to_string_with_options, try_suspense,
-    write_island_open_with_encoded_props,
+    render_to_string_with_options as ssr_render_to_string_with_options, sanitize_url_attr,
+    try_suspense, write_island_open_with_encoded_props,
 };
 use futures_util::future::BoxFuture;
 use futures_util::stream::{FuturesOrdered, Stream, StreamExt};
@@ -570,6 +571,7 @@ fn eval_ops_into(
                 name,
                 expr,
                 standalone,
+                is_url,
             } => {
                 let val =
                     eval_expression_with_stack_and_budget(expr, locals, &ctx.hosts, stack, budget)?;
@@ -582,7 +584,12 @@ fn eval_ops_into(
                         }
                         other => {
                             let s = other.to_display_string();
-                            let escaped = escape_attr(&s);
+                            let sanitized = if *is_url {
+                                sanitize_url_attr(&s)
+                            } else {
+                                Cow::Borrowed(s.as_str())
+                            };
+                            let escaped = escape_attr(sanitized.as_ref());
                             sink.push_str(" ");
                             sink.push_str(name);
                             sink.push_str("=\"");
@@ -592,7 +599,12 @@ fn eval_ops_into(
                     }
                 } else {
                     let s = val.to_display_string();
-                    let escaped = escape_attr(&s);
+                    let sanitized = if *is_url {
+                        sanitize_url_attr(&s)
+                    } else {
+                        Cow::Borrowed(s.as_str())
+                    };
+                    let escaped = escape_attr(sanitized.as_ref());
                     sink.push_str(escaped.as_ref());
                 }
             }

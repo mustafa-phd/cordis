@@ -377,7 +377,7 @@ const cssVal = "body{} </style><script>xss()</script> </STYLE>";
 const tplVal = "hi</TEMPLATE><script>evil()</script>";
 const state = { html: "</script><img src=x>&\u2028\u2029", ok: true };
 ---
-<p title={attrVal}>{textVal}</p><style>{cssVal}</style><template>{@html tplVal}</template><script type="application/json">{state}</script>"#;
+<p title={attrVal}>{textVal}</p><style set:text={cssVal}></style><template>{@html tplVal}</template><script type="application/json" set:json={state}></script>"#;
 
     // Note: construct state via props so \u{2028} and \u{2029} are literal Unicode chars
     let src_with_props = r#"---
@@ -387,7 +387,7 @@ const cssVal = props.cssVal;
 const tplVal = props.tplVal;
 const state = props.state;
 ---
-<p title={attrVal}>{textVal}</p><style>{cssVal}</style><template>{@html tplVal}</template><script type="application/json">{state}</script>"#;
+<p title={attrVal}>{textVal}</p><style set:text={cssVal}></style><template>{@html tplVal}</template><script type="application/json" set:json={state}></script>"#;
     let _ = src;
 
     let compiled = compiler.compile(src_with_props).expect("compile");
@@ -862,9 +862,8 @@ fn css_is_global_strips_attribute_and_preserves_dynamic_style_escaping() {
     assert!(!rendered_global.contains("is:global"));
     assert!(!rendered_global.contains("data-cordis-cid-"));
 
-    // Dynamic expression inside scoped <style> still applies `escape_style`
-    let dyn_src =
-        "---\nconst accent = props.accent;\n---\n<p>Hi</p><style>p { color: {accent}; }</style>";
+    // Explicit dynamic style injection via `set:text={expr}` applies `escape_style`
+    let dyn_src = "---\nconst css = \"p { color: \" + props.accent + \"; }\";\n---\n<p>Hi</p><style set:text={css}></style>";
     let compiled_dyn = compiler.compile(dyn_src).expect("compile dynamic style");
     let scope = cordis_template::derive_scope_attr(&compiled_dyn.hash);
     let mut props = HashMap::new();
@@ -874,9 +873,10 @@ fn css_is_global_strips_attribute_and_preserves_dynamic_style_escaping() {
     );
     let html = render_to_string(&compiled_dyn, &props, &RenderContext::new()).expect("render");
     assert!(html.contains(&format!("<p {scope}>Hi</p>")));
-    assert!(html.contains(&format!(
-        "<style>p:where([{scope}]) {{ color: red; }}<\\/style><script>evil()<\\/script>; }}</style>"
-    )));
+    assert!(
+        html.contains("<style>p { color: red; }<\\/style><script>evil()<\\/script>; }</style>")
+    );
+    assert!(!html.contains("set:text"));
 }
 
 #[tokio::test]
@@ -2013,8 +2013,8 @@ fn render_enforces_shared_cumulative_vm_budget_across_expressions_and_components
 fn non_json_script_expressions_rejected_at_compile_time_while_json_script_escapes_safely() {
     let compiler = TemplateCompiler::new();
 
-    // 1. Plain <script> with dynamic expression fails at compile time with exact SourceSpan
-    let unsafe_src = "---\nconst user = props.user;\n---\n<script>const x = {user};</script>";
+    // 1. Plain <script> with dynamic `set:json` or `set:text` fails at compile time with exact SourceSpan
+    let unsafe_src = "---\nconst user = props.user;\n---\n<script set:json={user}></script>";
     let err = compiler.compile(unsafe_src).unwrap_err();
     match &err {
         TemplateError::Compile { message, span } => {
@@ -2027,23 +2027,36 @@ fn non_json_script_expressions_rejected_at_compile_time_while_json_script_escape
         other => panic!("expected TemplateError::Compile, got {other:?}"),
     }
 
-    // 2. Non-JSON typed <script type="text/javascript"> with dynamic expression is also rejected
-    let typed_js_src = "---\nconst user = props.user;\n---\n<script type=\"text/javascript\">const x = {user};</script>";
+    let unsafe_text_src = "---\nconst user = props.user;\n---\n<script set:text={user}></script>";
+    let err = compiler.compile(unsafe_text_src).unwrap_err();
+    assert!(matches!(err, TemplateError::Compile { .. }));
+    assert_eq!(err.span().unwrap().line, 4);
+
+    // 2. Non-JSON typed <script type="text/javascript"> with dynamic `set:json` is also rejected
+    let typed_js_src = "---\nconst user = props.user;\n---\n<script type=\"text/javascript\" set:json={user}></script>";
     let err = compiler.compile(typed_js_src).unwrap_err();
     assert!(matches!(err, TemplateError::Compile { .. }));
     assert_eq!(err.span().unwrap().line, 4);
 
-    // 3. Static <script> with no dynamic expressions still compiles and renders normally
-    let static_script = "<script>const x = 42;</script>";
+    // 3. Static <script> with literal braces (JS or JSON) compiles and renders verbatim
+    let static_script = "<script>const x = { a: 42 };</script>";
     let compiled_static = compiler.compile(static_script).expect("static script ok");
     assert_eq!(
         render_to_string(&compiled_static, &HashMap::new(), &RenderContext::new()).unwrap(),
         static_script
     );
 
-    // 4. <script type="application/json">{user}</script> compiles to ScriptJsonExpr and escapes safely
-    let safe_src =
-        "---\nconst user = props.user;\n---\n<script type=\"application/json\">{user}</script>";
+    let static_json = "<script type=\"application/json\">{\"a\": 1}</script>";
+    let compiled_json = compiler
+        .compile(static_json)
+        .expect("static JSON script ok");
+    assert_eq!(
+        render_to_string(&compiled_json, &HashMap::new(), &RenderContext::new()).unwrap(),
+        static_json
+    );
+
+    // 4. <script type="application/json" set:json={user}></script> compiles to ScriptJsonExpr and escapes safely
+    let safe_src = "---\nconst user = props.user;\n---\n<script type=\"application/json\" set:json={user}></script>";
     let compiled_safe = compiler.compile(safe_src).expect("json script compiles");
     assert!(
         compiled_safe
@@ -2060,6 +2073,7 @@ fn non_json_script_expressions_rejected_at_compile_time_while_json_script_escape
     let rendered = render_to_string(&compiled_safe, &props, &RenderContext::new()).expect("render");
     assert!(rendered.contains(r"\u003c/script\u003e\u003cimg src=x\u003e\u0026\u2028\u2029"));
     assert!(!rendered.contains("</script><img"));
+    assert!(!rendered.contains("set:json"));
 }
 
 #[test]
@@ -2278,4 +2292,252 @@ fn template_watcher_refreshes_and_removes_live_component_snapshots() {
     );
 
     let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+// ===========================================================================
+// Explicit Raw-Text Directives, URL Sanitization, Control Flow & VM Operators
+// ===========================================================================
+
+#[test]
+fn raw_text_literal_style_and_json_script_compile_verbatim_and_support_explicit_directives() {
+    let compiler = TemplateCompiler::new();
+
+    // 1. Literal <style>body { color: red; }</style> (global and scoped) and literal JSON <script>
+    let literal_global = "<style is:global>body { color: red; }</style><script type=\"application/json\">{\"a\": 1}</script>";
+    let compiled_global = compiler
+        .compile(literal_global)
+        .expect("compile literal global style + json");
+    let rendered_global =
+        render_to_string(&compiled_global, &HashMap::new(), &RenderContext::new())
+            .expect("render literal global");
+    assert_eq!(
+        rendered_global,
+        "<style>body { color: red; }</style><script type=\"application/json\">{\"a\": 1}</script>"
+    );
+
+    let literal_scoped = "<body><p>Hi</p><style>body { color: red; }</style><script type=\"application/json\">{\"a\": 1}</script></body>";
+    let compiled_scoped = compiler
+        .compile(literal_scoped)
+        .expect("compile literal scoped style + json");
+    let scope = cordis_template::derive_scope_attr(&compiled_scoped.hash);
+    let rendered_scoped =
+        render_to_string(&compiled_scoped, &HashMap::new(), &RenderContext::new())
+            .expect("render literal scoped");
+    assert!(rendered_scoped.contains(&format!("body:where([{scope}]) {{ color: red; }}")));
+    assert!(rendered_scoped.contains("<script type=\"application/json\">{\"a\": 1}</script>"));
+
+    // 2. Invalid directive combinations rejected at compile time
+    assert!(
+        compiler
+            .compile("<style set:text=\"literal\"></style>")
+            .is_err()
+    );
+    assert!(compiler.compile("<style set:text></style>").is_err());
+    assert!(
+        compiler
+            .compile("<style set:text={props.css}>body { color: red; }</style>")
+            .is_err()
+    );
+    assert!(
+        compiler
+            .compile("<style set:json={props.css}></style>")
+            .is_err()
+    );
+    assert!(
+        compiler
+            .compile("<script type=\"application/json\" set:json=\"literal\"></script>")
+            .is_err()
+    );
+    assert!(
+        compiler
+            .compile("<script type=\"application/json\" set:json={props.x}>{\"a\":1}</script>")
+            .is_err()
+    );
+}
+
+#[test]
+fn url_attribute_sanitization_blocks_dangerous_schemes_in_dynamic_and_interpolated_attrs() {
+    use cordis_template::{IrOp, is_url_attr};
+
+    // O(1) classifier checks
+    for attr in [
+        "href",
+        "HREF",
+        "src",
+        "Src",
+        "action",
+        "formaction",
+        "poster",
+        "cite",
+        "data",
+        "xlink:href",
+        "XLINK:HREF",
+    ] {
+        assert!(is_url_attr(attr), "{attr} must be classified as URL attr");
+    }
+    for non_url in ["class", "id", "title", "data-href", "srcset", "aria-label"] {
+        assert!(
+            !is_url_attr(non_url),
+            "{non_url} must not be classified as URL attr"
+        );
+    }
+
+    let compiler = TemplateCompiler::new();
+    let src = concat!(
+        "<a href={props.url} title={props.url}>Direct</a>",
+        "<a href=\"{props.scheme}:alert(1)\">Interp</a>",
+        "<img src={props.img} />",
+        "<form action={props.action}><button formaction={props.formaction}>Go</button></form>",
+        "<video poster={props.poster}></video>",
+        "<blockquote cite={props.cite}></blockquote>",
+        "<object data={props.data}></object>",
+        "<svg><use xlink:href={props.xlink} /></svg>",
+    );
+    let compiled = compiler.compile(src).expect("compile URL template");
+
+    // Verify postcard round-trip preserves `is_url` on `IrOp::AttrExpr`
+    let encoded = compiled.to_postcard().expect("encode");
+    let decoded = CompiledTemplate::from_postcard(&encoded).expect("decode");
+    assert_eq!(decoded, compiled);
+    assert!(decoded.ops.iter().any(|op| matches!(
+        op,
+        IrOp::AttrExpr {
+            name,
+            is_url: true,
+            ..
+        } if name == "href"
+    )));
+    assert!(decoded.ops.iter().any(|op| matches!(
+        op,
+        IrOp::AttrExpr {
+            name,
+            is_url: false,
+            ..
+        } if name == "title"
+    )));
+
+    // 1. Dangerous schemes neutralized to about:blank; non-URL `title` left intact (escaped)
+    let mut bad_props = HashMap::new();
+    bad_props.insert("url".to_owned(), TemplateValue::from("javascript:alert(1)"));
+    bad_props.insert("scheme".to_owned(), TemplateValue::from("  \tJaVaScRiPt"));
+    bad_props.insert(
+        "img".to_owned(),
+        TemplateValue::from("data:text/html,<svg>"),
+    );
+    bad_props.insert(
+        "action".to_owned(),
+        TemplateValue::from("vbscript:msgbox(1)"),
+    );
+    bad_props.insert(
+        "formaction".to_owned(),
+        TemplateValue::from("java\tscript:alert(2)"),
+    );
+    bad_props.insert(
+        "poster".to_owned(),
+        TemplateValue::from("\x00javascript:evil()"),
+    );
+    bad_props.insert("cite".to_owned(), TemplateValue::from("file:///etc/passwd"));
+    bad_props.insert("data".to_owned(), TemplateValue::from("javascript:void(0)"));
+    bad_props.insert(
+        "xlink".to_owned(),
+        TemplateValue::from("javascript:alert(3)"),
+    );
+
+    let bad_html = render_to_string(&decoded, &bad_props, &RenderContext::new()).expect("render");
+    assert!(bad_html.contains("<a href=\"about:blank\" title=\"javascript:alert(1)\">Direct</a>"));
+    assert!(bad_html.contains("<a href=\"about:blank\">Interp</a>"));
+    assert!(bad_html.contains("<img src=\"about:blank\">"));
+    assert!(bad_html.contains(
+        "<form action=\"about:blank\"><button formaction=\"about:blank\">Go</button></form>"
+    ));
+    assert!(bad_html.contains("<video poster=\"about:blank\"></video>"));
+    assert!(bad_html.contains("<blockquote cite=\"about:blank\"></blockquote>"));
+    assert!(bad_html.contains("<object data=\"about:blank\"></object>"));
+    assert!(bad_html.contains("<use xlink:href=\"about:blank\">"));
+
+    // 2. Safe URLs (https, http, mailto, tel, relative) preserved and attribute-escaped
+    let mut safe_props = HashMap::new();
+    safe_props.insert(
+        "url".to_owned(),
+        TemplateValue::from("https://example.com/a?x=1&y=2"),
+    );
+    safe_props.insert("scheme".to_owned(), TemplateValue::from("mailto"));
+    safe_props.insert("img".to_owned(), TemplateValue::from("/images/logo.png"));
+    safe_props.insert("action".to_owned(), TemplateValue::from("./submit:now"));
+    safe_props.insert(
+        "formaction".to_owned(),
+        TemplateValue::from("HTTP://example.com/post"),
+    );
+    safe_props.insert("poster".to_owned(), TemplateValue::from("poster.jpg"));
+    safe_props.insert("cite".to_owned(), TemplateValue::from("#ref:1"));
+    safe_props.insert("data".to_owned(), TemplateValue::from("?item=1:2"));
+    safe_props.insert("xlink".to_owned(), TemplateValue::from("tel:+15551234"));
+
+    let safe_html = render_to_string(&decoded, &safe_props, &RenderContext::new()).expect("render");
+    assert!(safe_html.contains(
+        "<a href=\"https://example.com/a?x=1&amp;y=2\" title=\"https://example.com/a?x=1&amp;y=2\">Direct</a>"
+    ));
+    assert!(safe_html.contains("<a href=\"mailto:alert(1)\">Interp</a>"));
+    assert!(safe_html.contains("<img src=\"/images/logo.png\">"));
+    assert!(safe_html.contains("<form action=\"./submit:now\"><button formaction=\"HTTP://example.com/post\">Go</button></form>"));
+    assert!(safe_html.contains("<video poster=\"poster.jpg\"></video>"));
+    assert!(safe_html.contains("<blockquote cite=\"#ref:1\"></blockquote>"));
+    assert!(safe_html.contains("<object data=\"?item=1:2\"></object>"));
+    assert!(safe_html.contains("<use xlink:href=\"tel:+15551234\">"));
+}
+
+#[tokio::test]
+async fn vm_strict_equality_ternary_and_control_flow_buffered_streaming_and_postcard() {
+    let compiler = TemplateCompiler::new();
+    let src = r#"---
+const tier = props.score === 100 ? "perfect" : props.score !== 0 ? "active" : "empty";
+const list = props.usePrimary === true ? props.primary : props.secondary;
+---
+<div data-tier={tier}>{#if tier === "perfect"}<b>Top</b>{:else if tier !== "empty"}<i>Mid</i>{:else}<span>Zero</span>{/if}|{#each list as item, idx}<em>{idx}:{item === "hi" ? "HI" : item}</em>{:else}<u>None</u>{/each}</div>"#;
+
+    let compiled = compiler.compile(src).expect("compile");
+    let bytes = compiled.to_postcard().expect("encode");
+    let decoded = CompiledTemplate::from_postcard(&bytes).expect("decode");
+    assert_eq!(decoded, compiled);
+
+    let mut props = HashMap::new();
+    props.insert("score".to_owned(), TemplateValue::Int(50));
+    props.insert("usePrimary".to_owned(), TemplateValue::Bool(true));
+    props.insert(
+        "primary".to_owned(),
+        TemplateValue::List(vec![
+            TemplateValue::from("hi"),
+            TemplateValue::from("there"),
+        ]),
+    );
+    props.insert("secondary".to_owned(), TemplateValue::List(Vec::new()));
+
+    let ctx = RenderContext::new();
+    let buffered = render_to_string(&decoded, &props, &ctx).expect("buffered");
+    let mut stream = render_stream(&decoded, &props, &ctx).expect("stream");
+    let mut chunks = Vec::new();
+    while let Some(c) = stream.next().await {
+        chunks.push(c.expect("chunk"));
+    }
+    let streamed = chunks.concat();
+    let expected = "<div data-tier=\"active\"><i>Mid</i>|<em>0:HI</em><em>1:there</em></div>";
+    assert_eq!(buffered, expected);
+    assert_eq!(streamed, expected);
+
+    // Streaming renderer also enforces VmLimits::max_loop_iterations
+    let tight_ctx = RenderContext::new().with_limits(VmLimits {
+        max_loop_iterations: 1,
+        ..VmLimits::default()
+    });
+    let err = match render_stream(&decoded, &props, &tight_ctx) {
+        Ok(_) => panic!("expected LoopLimitExceeded in streaming render"),
+        Err(e) => e,
+    };
+    assert!(matches!(
+        err,
+        TemplateError::Vm {
+            kind: VmErrorKind::LoopLimitExceeded { limit: 1 },
+            ..
+        }
+    ));
 }
