@@ -59,6 +59,8 @@ use cordis_server::{
 
 #[cfg(feature = "ssr")]
 use cordis_ssr::RenderHead;
+#[cfg(feature = "template")]
+use cordis_template::{TemplateConfig, TemplateService};
 #[cfg(feature = "ssr")]
 use cordis_wasm_host::{SERVICE_SSR, SsrBridge, ssr_rpc_service};
 
@@ -254,6 +256,14 @@ pub fn build_builtin_components(services: BuiltinServiceContext) -> ComponentMap
         feature_disabled_component("@cordisjs/ssr", "ssr"),
     );
 
+    #[cfg(feature = "template")]
+    register_template_component(&map);
+    #[cfg(not(feature = "template"))]
+    map.register(
+        "@cordisjs/template",
+        feature_disabled_component("@cordisjs/template", "template"),
+    );
+
     #[cfg(feature = "hmr")]
     register_hmr_component(&map, services.loader.clone());
     #[cfg(not(feature = "hmr"))]
@@ -280,6 +290,7 @@ pub fn build_builtin_components(services: BuiltinServiceContext) -> ComponentMap
     feature = "http",
     feature = "timer",
     feature = "ssr",
+    feature = "template",
     feature = "hmr",
     feature = "package-manager"
 )))]
@@ -1559,6 +1570,17 @@ fn register_ssr_component(map: &ComponentMap) {
     map.register("@cordisjs/ssr", comp);
 }
 
+#[cfg(feature = "template")]
+fn register_template_component(map: &ComponentMap) {
+    let comp = Component::with_config::<ConfigValue, _>(|ctx, _decl| {
+        let service = Arc::new(TemplateService::with_config(TemplateConfig::default()));
+        let disposable = ctx.provide(service)?;
+        Ok(EffectOutput::children(vec![disposable]))
+    })
+    .with_name("@cordisjs/template");
+    map.register("@cordisjs/template", comp);
+}
+
 #[cfg(feature = "hmr")]
 fn register_hmr_component(map: &ComponentMap, loader: WasmPluginLoader) {
     let comp = Component::with_config::<ConfigValue, _>(move |ctx, decl| {
@@ -1611,4 +1633,81 @@ fn register_package_manager_component(map: &ComponentMap, base_dir: Option<PathB
     }))
     .with_name("@cordisjs/package-manager");
     map.register("@cordisjs/package-manager", comp);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cordis_logger::LoggerService;
+
+    fn test_service_context() -> BuiltinServiceContext {
+        let logger_service = LoggerService::new();
+        BuiltinServiceContext {
+            fs: Fs::new(),
+            loader: WasmPluginLoader::with_defaults().expect("create wasm plugin loader"),
+            logger: logger_service.logger("builtin-registry-test"),
+            base_dir: None,
+            server_route_registry: ServerRouteRegistry::new(),
+            env_map: None,
+        }
+    }
+
+    #[cfg(feature = "template")]
+    #[tokio::test]
+    async fn builtin_registry_registers_template_service_when_feature_enabled() {
+        let components = build_builtin_components(test_service_context());
+        let comp = components
+            .get("@cordisjs/template")
+            .expect("@cordisjs/template must be registered");
+        let ctx = Context::new();
+        let fiber = ctx
+            .use_component_with(
+                comp,
+                Arc::new(ConfigValue::Null),
+                cordis_core::FiberOptions::default(),
+            )
+            .expect("create @cordisjs/template fiber");
+        fiber
+            .await_active()
+            .await
+            .expect("@cordisjs/template must mount cleanly");
+        assert!(
+            ctx.get_service::<TemplateService>().is_some(),
+            "TemplateService must be provided by type"
+        );
+        assert!(
+            ctx.get_named::<TemplateService>(cordis_template::TEMPLATE_SERVICE_NAME)
+                .is_some(),
+            "std:template must be provided by name"
+        );
+    }
+
+    #[cfg(not(feature = "template"))]
+    #[tokio::test]
+    async fn builtin_registry_registers_feature_disabled_stub_when_template_feature_off() {
+        let components = build_builtin_components(test_service_context());
+        let comp = components
+            .get("@cordisjs/template")
+            .expect("@cordisjs/template stub must be registered");
+        let ctx = Context::new();
+        let fiber = ctx
+            .use_component_with(
+                comp,
+                Arc::new(ConfigValue::Null),
+                cordis_core::FiberOptions::default(),
+            )
+            .expect("create @cordisjs/template stub fiber");
+        let err = fiber
+            .await_active()
+            .await
+            .err()
+            .expect("@cordisjs/template stub must return FEATURE_DISABLED error");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("FEATURE_DISABLED")
+                && msg.contains("@cordisjs/template")
+                && msg.contains("template"),
+            "unexpected error message: {msg}"
+        );
+    }
 }

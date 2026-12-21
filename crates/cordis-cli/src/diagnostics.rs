@@ -229,6 +229,7 @@ fn builtin_plugin_wiring(specifier: &str) -> (&'static [&'static str], &'static 
         "@cordisjs/http" => (&["http"], &[]),
         "@cordisjs/timer" => (&["timer"], &[]),
         "@cordisjs/ssr" => (&["ssr", "std:ssr-bridge"], &["server"]),
+        "@cordisjs/template" => (&["std:template"], &[]),
         "@cordisjs/hmr" => (&["hmr"], &[]),
         "@cordisjs/package-manager" => (&["package-manager"], &[]),
         "@cordisjs/logger" => (&["logger"], &[]),
@@ -1761,6 +1762,10 @@ fn builtin_schema_registry() -> &'static HashMap<&'static str, SchemaType> {
         // `@cordisjs/ssr`
         let ssr_schema = SchemaType::object().build();
         map.insert("@cordisjs/ssr", ssr_schema);
+
+        // `@cordisjs/template`
+        let template_schema = SchemaType::object().build();
+        map.insert("@cordisjs/template", template_schema);
 
         // `@cordisjs/hmr`
         let hmr_schema = SchemaType::object()
