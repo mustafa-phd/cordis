@@ -648,3 +648,142 @@ async fn package_manager_bridge_uses_cached_package_index_for_get_list_and_resol
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[cfg(feature = "ntex")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn server_route_registry_late_binds_mounts_detaches_and_reattaches() {
+    use cordis_server::{Server, ServerConfig};
+    use cordis_wasm_host::WasmHttpBridge;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    async fn http_get(base_url: &str, path: &str) -> (u16, String) {
+        let host_port = base_url.strip_prefix("http://").expect("http:// base url");
+        let mut stream = TcpStream::connect(host_port).await.expect("tcp connect");
+        let req = format!("GET {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n");
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).await.unwrap();
+        let text = String::from_utf8_lossy(&raw).into_owned();
+        let status = text
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        let body = text
+            .split_once("\r\n\r\n")
+            .map(|(_, b)| b.to_owned())
+            .unwrap_or_default();
+        (status, body)
+    }
+
+    let ctx = Context::new();
+    let registry = ServerRouteRegistry::new();
+    let server_svc = Arc::new(server_rpc_service(registry.clone()));
+    ctx.provide_named(SERVICE_SERVER, server_svc).unwrap();
+
+    let static_http_resp = encode_postcard(&HttpResponseEnvelope {
+        status: 200,
+        status_text: "OK".to_owned(),
+        headers: vec![("content-type".to_owned(), "text/plain".to_owned())],
+        body: b"late-bound-ok".to_vec(),
+    })
+    .unwrap();
+
+    // 1. Preload WASM plugin BEFORE any Server / WasmHttpBridge exists.
+    let wasm = common::build_service_calling_plugin_wasm(
+        SERVICE_SERVER,
+        "register_route",
+        Some(&static_http_resp),
+    );
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+    let compiled = loader.compile_bytes("late-server-plugin", &wasm).unwrap();
+    let observer = WasmPluginObserver::new();
+    let component = loader.into_component_with_observer(
+        compiled,
+        Inject::from([SERVICE_SERVER]),
+        Some(observer.clone()),
+    );
+    let cfg = WasmPluginConfig::from_value(&RegisterRouteRequest {
+        method: "GET".to_owned(),
+        path: "/api/late".to_owned(),
+        event_name: "route:late".to_owned(),
+    })
+    .unwrap();
+    let fiber = ctx
+        .components()
+        .use_component_with(component, Arc::new(cfg), FiberOptions::default())
+        .unwrap();
+    assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+    assert_eq!(registry.len(), 1);
+    assert!(!registry.has_http_bridge());
+    assert_eq!(registry.mounted_len(), 0);
+
+    // 2. Start live ntex Server #1 and attach WasmHttpBridge after registration.
+    let server_ctx1 = Context::new();
+    let server1 = Server::start(
+        &server_ctx1,
+        ServerConfig {
+            host: "127.0.0.1".to_owned(),
+            port: 0,
+            ..ServerConfig::default()
+        },
+    )
+    .await
+    .expect("start server #1");
+    let url1 = server1.public_url();
+    let bridge1 = WasmHttpBridge::new(server1);
+    let token1 = registry
+        .attach_http_bridge(bridge1)
+        .expect("attach bridge #1");
+    assert!(registry.has_http_bridge());
+    assert_eq!(registry.mounted_len(), 1);
+
+    let (status1, body1) = http_get(&url1, "/api/late").await;
+    assert_eq!(status1, 200);
+    assert_eq!(body1, "late-bound-ok");
+
+    // 3. Detach bridge #1 and verify route is cleanly unmounted (404) while registration persists.
+    assert_eq!(registry.detach_http_bridge_if(token1), 1);
+    assert!(!registry.has_http_bridge());
+    assert_eq!(registry.mounted_len(), 0);
+    assert_eq!(registry.len(), 1);
+
+    let (status_after_detach, _) = http_get(&url1, "/api/late").await;
+    assert_eq!(status_after_detach, 404);
+
+    // 4. Attach Server #2 (simulating reload) and verify route mounts cleanly on Server #2.
+    let server_ctx2 = Context::new();
+    let server2 = Server::start(
+        &server_ctx2,
+        ServerConfig {
+            host: "127.0.0.1".to_owned(),
+            port: 0,
+            ..ServerConfig::default()
+        },
+    )
+    .await
+    .expect("start server #2");
+    let url2 = server2.public_url();
+    let bridge2 = WasmHttpBridge::new(server2);
+    let token2 = registry
+        .attach_http_bridge(bridge2)
+        .expect("attach bridge #2");
+    assert_eq!(registry.mounted_len(), 1);
+    // Stale detach with token1 must be a no-op.
+    assert_eq!(registry.detach_http_bridge_if(token1), 0);
+    assert_eq!(registry.mounted_len(), 1);
+
+    let (status2, body2) = http_get(&url2, "/api/late").await;
+    assert_eq!(status2, 200);
+    assert_eq!(body2, "late-bound-ok");
+
+    assert_eq!(registry.detach_http_bridge_if(token2), 1);
+    fiber.dispose().await.unwrap();
+    assert_eq!(registry.len(), 0);
+    server_ctx2.fiber().dispose().await.unwrap();
+    server_ctx1.fiber().dispose().await.unwrap();
+}

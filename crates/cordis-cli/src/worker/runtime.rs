@@ -159,6 +159,19 @@ impl NativeRuntime {
 
         let workspace_root_dir = workspace_root_url.to_file_path().ok();
         let ctx = Context::new();
+        ctx.provide(Arc::new(fs.clone())).map_err(|err| {
+            io_err(
+                std::io::ErrorKind::Other,
+                format!("failed to provide root std:fs service: {err}"),
+            )
+        })?;
+        ctx.provide_named("std:logger", Arc::new(logger.clone()))
+            .map_err(|err| {
+                io_err(
+                    std::io::ErrorKind::Other,
+                    format!("failed to provide root std:logger service: {err}"),
+                )
+            })?;
         let fs_scope = WasmFsScope::new(fs.clone(), workspace_root_url).map_err(|err| {
             io_err(
                 std::io::ErrorKind::InvalidInput,
@@ -376,6 +389,9 @@ impl NativeRuntime {
             base_dir: workspace_root_dir,
             server_route_registry,
             env_map: shared_env_map,
+            allow_loopback_http: config.allow_loopback_http,
+            #[cfg(feature = "http")]
+            http_bridge: rpc_bridges.http_bridge().clone(),
         });
 
         // Load declarative configuration via Include with `watch: false` so NativeRuntime

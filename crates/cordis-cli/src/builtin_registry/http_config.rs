@@ -5,12 +5,13 @@ use cordis_config_core::ConfigValue;
 use cordis_core::{Component, CoreError, EffectOutput};
 use cordis_http::{Http, HttpConfig, RedirectMode, RetryConfig, validate_http_config};
 use cordis_include::ComponentMap;
-use cordis_wasm_host::{SERVICE_HTTP, http_client_rpc_service};
+use cordis_wasm_host::SERVICE_HTTP;
 
 use super::config_parsers::{
     parse_bool_strict, parse_string_list_strict, parse_string_strict, parse_u16_strict,
     parse_u64_strict, parse_usize_strict, unwrap_decl_config, unwrap_raw_value,
 };
+use super::wasm_bridges::{LateBindingHttpBridge, build_cli_http_rpc_service};
 
 fn parse_retry_config(value: &ConfigValue, field: &str) -> Result<Option<RetryConfig>, CoreError> {
     match unwrap_raw_value(value) {
@@ -215,21 +216,37 @@ pub fn parse_http_config_value(raw: &ConfigValue) -> Result<HttpConfig, CoreErro
     Ok(cfg)
 }
 
-pub(super) fn register_http_component(map: &ComponentMap, _base_dir: Option<PathBuf>) {
-    let comp = Component::with_config::<ConfigValue, _>(|ctx, decl| {
+pub(super) fn register_http_component(
+    map: &ComponentMap,
+    _base_dir: Option<PathBuf>,
+    allow_loopback_http: bool,
+    http_bridge: LateBindingHttpBridge,
+) {
+    let comp = Component::with_config::<ConfigValue, _>(move |ctx, decl| {
         let cfg = match unwrap_decl_config(&decl) {
             Some(raw) => parse_http_config_value(raw)?,
             None => HttpConfig::default(),
         };
         let http = Http::register(&ctx, cfg)?;
-        let rpc_svc = Arc::new(http_client_rpc_service(Arc::new(http)));
+        let active_rpc = Arc::new(build_cli_http_rpc_service(
+            Arc::new(http),
+            allow_loopback_http,
+        ));
+        let generation = http_bridge.set_active(active_rpc);
         if ctx
             .get_named::<cordis_wasm_host::WasmRpcService>(SERVICE_HTTP)
             .is_none()
+            && let Err(err) =
+                ctx.provide_named(SERVICE_HTTP, Arc::new(http_bridge.as_rpc_service()))
         {
-            ctx.provide_named(SERVICE_HTTP, rpc_svc)?;
+            http_bridge.clear_active_if(generation);
+            return Err(err);
         }
-        Ok(EffectOutput::None)
+        let bridge_for_dispose = http_bridge.clone();
+        Ok(EffectOutput::sync(move || {
+            bridge_for_dispose.clear_active_if(generation);
+            Ok(())
+        }))
     })
     .with_name("@cordisjs/http");
     map.register("@cordisjs/http", comp);

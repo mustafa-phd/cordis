@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-#[cfg(feature = "server")]
 use std::sync::Arc;
 #[cfg(any(feature = "hmr", feature = "package-manager"))]
 use std::time::Duration;
@@ -10,7 +9,7 @@ use cordis_config_core::ConfigValue;
 use cordis_core::Inject;
 use cordis_core::{Component, CoreError, EffectOutput};
 use cordis_env::{EnvConfig, FsFileReader, load_env_with_config};
-use cordis_fs::Fs;
+use cordis_fs::{Fs, FsIntercept, FsPermissionSet};
 #[cfg(feature = "hmr")]
 use cordis_hmr::{HmrConfig, WasmHmr};
 use cordis_include::ComponentMap;
@@ -35,18 +34,24 @@ use cordis_timer::{CancellationScope, TimerService};
 #[cfg(feature = "package-manager")]
 use cordis_wasm_host::{SERVICE_PACKAGE_MANAGER, package_manager_rpc_service};
 #[cfg(feature = "server")]
-use cordis_wasm_host::{SERVICE_SERVER, WasmHttpBridge, server_rpc_service_with_bridge};
+use cordis_wasm_host::{SERVICE_SERVER, WasmHttpBridge, server_rpc_service};
 #[cfg(feature = "ssr")]
 use cordis_wasm_host::{SERVICE_SSR, SsrBridge, ssr_rpc_service};
 use cordis_wasm_host::{ServerRouteRegistry, WasmPluginLoader};
+use url::Url;
 
 #[cfg(any(feature = "server", feature = "hmr", feature = "package-manager"))]
 use super::config_parsers::cfg_u64;
-use super::config_parsers::{cfg_bool, cfg_str, cfg_string_list, unwrap_decl_config};
+use super::config_parsers::{
+    cfg_bool, cfg_str, cfg_string_list, parse_bool_strict, parse_string_strict, unwrap_decl_config,
+    unwrap_raw_value,
+};
 #[cfg(feature = "http")]
 use super::http_config::register_http_component;
 #[cfg(feature = "server")]
 use super::server_config::parse_server_config;
+#[cfg(feature = "http")]
+use super::wasm_bridges::LateBindingHttpBridge;
 #[cfg(feature = "ssr")]
 use super::wasm_bridges::SSR_BRIDGE_SERVICE;
 #[cfg(feature = "server")]
@@ -61,6 +66,9 @@ pub struct BuiltinServiceContext {
     pub base_dir: Option<PathBuf>,
     pub server_route_registry: ServerRouteRegistry,
     pub env_map: Option<Arc<BTreeMap<String, String>>>,
+    pub allow_loopback_http: bool,
+    #[cfg(feature = "http")]
+    pub http_bridge: LateBindingHttpBridge,
 }
 
 /// Builds an O(1) [`ComponentMap`] containing all built-in `@cordisjs/*` service components.
@@ -73,13 +81,19 @@ pub fn build_builtin_components(services: BuiltinServiceContext) -> ComponentMap
 
     // Always-available runtime services.
     register_env_component(&map, services.base_dir.clone(), services.env_map.clone());
+    register_fs_component(&map, services.fs.clone(), services.base_dir.clone());
     register_logger_component(&map, services.logger.clone());
 
     // Feature-gated services.
     #[cfg(feature = "server")]
-    register_server_components(&map, services.base_dir.clone());
+    register_server_components(
+        &map,
+        services.base_dir.clone(),
+        services.server_route_registry.clone(),
+    );
     #[cfg(not(feature = "server"))]
     {
+        let _ = services.server_route_registry;
         for (specifier, feature) in [
             ("@cordisjs/server", "server"),
             ("@cordisjs/wasm-http", "server"),
@@ -94,12 +108,20 @@ pub fn build_builtin_components(services: BuiltinServiceContext) -> ComponentMap
     }
 
     #[cfg(feature = "http")]
-    register_http_component(&map, services.base_dir.clone());
-    #[cfg(not(feature = "http"))]
-    map.register(
-        "@cordisjs/http",
-        feature_disabled_component("@cordisjs/http", "http"),
+    register_http_component(
+        &map,
+        services.base_dir.clone(),
+        services.allow_loopback_http,
+        services.http_bridge.clone(),
     );
+    #[cfg(not(feature = "http"))]
+    {
+        let _ = services.allow_loopback_http;
+        map.register(
+            "@cordisjs/http",
+            feature_disabled_component("@cordisjs/http", "http"),
+        );
+    }
 
     #[cfg(feature = "timer")]
     register_timer_component(&map);
@@ -141,8 +163,6 @@ pub fn build_builtin_components(services: BuiltinServiceContext) -> ComponentMap
         feature_disabled_component("@cordisjs/package-manager", "package-manager"),
     );
 
-    let _ = services.fs;
-    let _ = services.server_route_registry;
     map
 }
 
@@ -211,6 +231,100 @@ fn register_env_component(
     map.register("@cordisjs/env", comp);
 }
 
+fn register_fs_component(map: &ComponentMap, fs: Fs, base_dir: Option<PathBuf>) {
+    let comp = Component::with_config::<ConfigValue, _>(move |ctx, decl| {
+        let mut root: Option<String> = None;
+        let mut base_url: Option<String> = None;
+        let mut readonly = false;
+
+        if let Some(raw) = unwrap_decl_config(&decl) {
+            let raw = unwrap_raw_value(raw);
+            if !matches!(raw, ConfigValue::Null) {
+                let Some(entries) = raw.as_object() else {
+                    return Err(CoreError::custom(
+                        "@cordisjs/fs config must be a mapping object",
+                    ));
+                };
+                for (k, v) in entries {
+                    match k.as_str() {
+                        "root" => {
+                            root = if matches!(unwrap_raw_value(v), ConfigValue::Null) {
+                                None
+                            } else {
+                                Some(parse_string_strict(v, k)?)
+                            };
+                        }
+                        "base_url" | "baseUrl" => {
+                            base_url = if matches!(unwrap_raw_value(v), ConfigValue::Null) {
+                                None
+                            } else {
+                                Some(parse_string_strict(v, k)?)
+                            };
+                        }
+                        "readonly" => {
+                            readonly = if matches!(unwrap_raw_value(v), ConfigValue::Null) {
+                                false
+                            } else {
+                                parse_bool_strict(v, k)?
+                            };
+                        }
+                        unknown => {
+                            return Err(CoreError::custom(format!(
+                                "@cordisjs/fs: unknown configuration key `{unknown}`"
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+
+        let fallback_base: Option<Url> = fs.base_url().cloned().or_else(|| {
+            base_dir
+                .as_deref()
+                .and_then(|d| Url::from_directory_path(d).ok())
+        });
+
+        let resolved_root =
+            match root.as_deref() {
+                Some(r) => Some(fs.resolve_from(r, fallback_base.as_ref()).map_err(|err| {
+                    CoreError::custom(format!("@cordisjs/fs invalid root: {err}"))
+                })?),
+                None => None,
+            };
+        let resolved_base_url = match base_url.as_deref() {
+            Some(b) => Some(fs.resolve_from(b, fallback_base.as_ref()).map_err(|err| {
+                CoreError::custom(format!("@cordisjs/fs invalid base_url: {err}"))
+            })?),
+            None => None,
+        };
+
+        let perms = if readonly {
+            FsPermissionSet::READ_WATCH
+        } else {
+            FsPermissionSet::ALL
+        };
+        let mut intercept = match &resolved_root {
+            Some(root_url) => FsIntercept::allow(root_url.as_str(), perms),
+            None if readonly => FsIntercept::allow("", perms),
+            None => FsIntercept::unrestricted(),
+        };
+        if let Some(view_base) = resolved_base_url.or(resolved_root) {
+            intercept = intercept.with_base_url(view_base);
+        }
+
+        let scoped_fs = fs
+            .with_intercept(intercept)
+            .map_err(|err| CoreError::custom(format!("@cordisjs/fs failed: {err}")))?;
+
+        if ctx.get_service::<Fs>().is_none() {
+            ctx.provide(Arc::new(scoped_fs))?;
+        }
+        Ok(EffectOutput::None)
+    })
+    .with_name("@cordisjs/fs");
+    map.register("@cordisjs/fs", comp);
+}
+
 fn register_logger_component(map: &ComponentMap, logger: Logger) {
     let comp = Component::with_config::<ConfigValue, _>(move |ctx, decl| {
         let mut child = logger.clone();
@@ -220,7 +334,9 @@ fn register_logger_component(map: &ComponentMap, logger: Logger) {
         {
             child.name = name.to_owned();
         }
-        ctx.provide_named("std:logger", Arc::new(child))?;
+        if ctx.get_named::<Logger>("std:logger").is_none() {
+            ctx.provide_named("std:logger", Arc::new(child))?;
+        }
         Ok(EffectOutput::None)
     })
     .with_name("@cordisjs/logger");
@@ -228,11 +344,16 @@ fn register_logger_component(map: &ComponentMap, logger: Logger) {
 }
 
 #[cfg(feature = "server")]
-fn register_server_components(map: &ComponentMap, base_dir: Option<PathBuf>) {
+fn register_server_components(
+    map: &ComponentMap,
+    base_dir: Option<PathBuf>,
+    server_route_registry: ServerRouteRegistry,
+) {
     // @cordisjs/server
     let server_base_dir = base_dir;
     let server_comp = Component::from_executor(Arc::new(move |ctx, raw_config| {
         let base_dir = server_base_dir.clone();
+        let route_registry = server_route_registry.clone();
         Box::pin(async move {
             let decl = raw_config
                 .downcast::<ConfigValue>()
@@ -245,15 +366,29 @@ fn register_server_components(map: &ComponentMap, base_dir: Option<PathBuf>) {
             let bridge = Arc::new(WasmHttpBridge::new(server));
             ctx.provide_named(WASM_HTTP_BRIDGE_SERVICE, Arc::clone(&bridge))?;
 
-            let rpc_svc = Arc::new(server_rpc_service_with_bridge((*bridge).clone()));
+            let attachment_id = route_registry
+                .attach_http_bridge((*bridge).clone())
+                .map_err(|err| {
+                    CoreError::custom(format!(
+                        "@cordisjs/server failed to attach WASM route registry: {err}"
+                    ))
+                })?;
+
             if ctx
                 .get_named::<cordis_wasm_host::WasmRpcService>(SERVICE_SERVER)
                 .is_none()
             {
-                ctx.provide_named(SERVICE_SERVER, rpc_svc)?;
+                let rpc_svc = Arc::new(server_rpc_service(route_registry.clone()));
+                if let Err(err) = ctx.provide_named(SERVICE_SERVER, rpc_svc) {
+                    route_registry.detach_http_bridge_if(attachment_id);
+                    return Err(err);
+                }
             }
 
-            Ok(EffectOutput::None)
+            Ok(EffectOutput::sync(move || {
+                route_registry.detach_http_bridge_if(attachment_id);
+                Ok(())
+            }))
         })
     }))
     .with_name("@cordisjs/server");
