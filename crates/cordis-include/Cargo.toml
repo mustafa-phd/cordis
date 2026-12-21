@@ -18,7 +18,7 @@ url = "2.5"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 cordis-wasm-host = { path = "../cordis-wasm-host", default-features = false }
-tokio = { workspace = true, features = ["time"] }
+tokio = { workspace = true, features = ["fs", "rt", "sync", "time"] }
 
 [dev-dependencies]
 cordis-fs-memory = { path = "../cordis-fs-memory" }

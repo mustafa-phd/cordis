@@ -554,3 +554,261 @@ fn extract_body_bytes(resp: ntex::web::HttpResponse) -> ntex::util::Bytes {
         other => panic!("expected in-memory Bytes body, got: {other:?}"),
     }
 }
+
+/// Builds a Component Model `.wasm` binary whose `lifecycle.init` traps with `unreachable`.
+fn build_trapping_init_plugin_wasm() -> Vec<u8> {
+    let wat = r#"
+(component
+  (core module $impl_mod
+    (memory (export "memory") 1)
+    (global $bump (mut i32) (i32.const 4096))
+    (func (export "realloc") (param $old_ptr i32) (param $old_size i32) (param $align i32) (param $new_size i32) (result i32)
+      (local $ptr i32)
+      (local $mask i32)
+      (local.set $mask (i32.sub (local.get $align) (i32.const 1)))
+      (local.set $ptr (i32.and (i32.add (global.get $bump) (local.get $mask)) (i32.xor (local.get $mask) (i32.const -1))))
+      (global.set $bump (i32.add (local.get $ptr) (local.get $new_size)))
+      (local.get $ptr)
+    )
+
+    (func (export "init") (param $cfg_ptr i32) (param $cfg_len i32) (result i32)
+      unreachable
+    )
+
+    (func (export "on-event") (param $ev_ptr i32) (param $ev_len i32) (param $payload_ptr i32) (param $payload_len i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.store (i32.const 260) (i32.const 0))
+      (i32.store (i32.const 264) (i32.const 0))
+      (i32.const 256)
+    )
+
+    (func (export "dispose") (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.const 256)
+    )
+  )
+
+  (core instance $impl_inst (instantiate $impl_mod))
+  (alias core export $impl_inst "memory" (core memory $memory))
+  (alias core export $impl_inst "realloc" (core func $realloc))
+
+  (func $lifted_init (param "config" (list u8)) (result (result (list u8) (error string)))
+    (canon lift (core func $impl_inst "init") (memory $memory) (realloc $realloc))
+  )
+  (func $lifted_on_event (param "event-name" string) (param "payload" (list u8)) (result (result (list u8) (error string)))
+    (canon lift (core func $impl_inst "on-event") (memory $memory) (realloc $realloc))
+  )
+  (func $lifted_dispose (result (result (error string)))
+    (canon lift (core func $impl_inst "dispose") (memory $memory) (realloc $realloc))
+  )
+
+  (instance $lifecycle_inst
+    (export "init" (func $lifted_init))
+    (export "on-event" (func $lifted_on_event))
+    (export "dispose" (func $lifted_dispose))
+  )
+  (export "cordis:plugin/lifecycle@0.1.0" (instance $lifecycle_inst))
+)
+"#;
+    wat::parse_str(wat).expect("valid trapping component WAT")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn watch_dir_sets_debounce_ms_to_none() {
+    let temp = TempDir::new("watch-dir-opts");
+    let ctx = Context::new();
+    let loader = WasmPluginLoader::with_defaults().unwrap();
+    let hmr = WasmHmr::with_defaults(ctx, loader);
+    let fs = setup_local_fs();
+    let dir_url = Url::from_directory_path(temp.path()).unwrap();
+
+    let watcher = hmr.watch_dir(&fs, PathInput::from(dir_url)).unwrap();
+    assert_eq!(
+        watcher.options().debounce_ms,
+        None,
+        "watch_dir must leave provider debounce_ms as None to avoid double-debouncing"
+    );
+
+    hmr.dispose();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn trapping_wasm_init_rolls_back_to_prior_component_and_emits_failed() {
+    let temp = TempDir::new("rollback-trap");
+    let plugin_path = temp.path().join("trappy.wasm");
+
+    let v1_payload = encode_postcard(&PluginVersion {
+        version: "v1-good".to_owned(),
+        build: 1,
+    })
+    .unwrap();
+    std::fs::write(
+        &plugin_path,
+        build_static_plugin_wasm(&v1_payload, &v1_payload),
+    )
+    .unwrap();
+
+    let ctx = Context::new();
+    let loader = WasmPluginLoader::with_defaults().unwrap();
+    let v1_observer = WasmPluginObserver::new();
+    let v1_comp = loader.into_component_with_observer(
+        loader.compile_file(&plugin_path).unwrap(),
+        Inject::empty(),
+        Some(v1_observer.clone()),
+    );
+    let fiber = ctx
+        .components()
+        .use_component_with(
+            v1_comp.clone(),
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+
+    let hmr = WasmHmr::with_defaults(ctx, loader);
+    let mut events = hmr.subscribe();
+    let canonical = hmr
+        .register(
+            &plugin_path,
+            v1_comp.clone(),
+            Inject::empty(),
+            Some(v1_observer.clone()),
+        )
+        .unwrap();
+
+    // Overwrite with a valid WASM binary whose `init` traps at runtime.
+    std::fs::write(&plugin_path, build_trapping_init_plugin_wasm()).unwrap();
+
+    let outcome = hmr.reload_path(&plugin_path).await;
+    match &outcome {
+        ReloadEvent::Failed { path, error } => {
+            assert_eq!(PathBuf::from(path), canonical);
+            assert!(
+                !error.is_empty(),
+                "expected non-empty error reason on rollback"
+            );
+        }
+        other => panic!("expected ReloadEvent::Failed on trapping init, got: {other:?}"),
+    }
+
+    let broadcast_ev = tokio::time::timeout(Duration::from_secs(2), events.recv())
+        .await
+        .expect("timed out waiting for broadcast ReloadEvent::Failed")
+        .expect("event channel closed");
+    assert_eq!(broadcast_ev, outcome);
+
+    // Counters: reloaded_count must stay 0, failed_count must increment to 1.
+    let status = hmr.status();
+    assert_eq!(status.reloaded_count, 0);
+    assert_eq!(status.failed_count, 1);
+
+    // Prior component must be restored, active, and serving v1 responses.
+    assert_eq!(fiber.state(), FiberState::Active);
+    assert_eq!(
+        hmr.get_component(&plugin_path).map(|c| c.id()),
+        Some(v1_comp.id()),
+        "prior component slot must be preserved on rollback"
+    );
+    let restored_resp: PluginVersion = v1_observer
+        .latest_handle()
+        .expect("restored v1 handle")
+        .call_event_typed("ping", &())
+        .await
+        .expect("restored v1 must remain responsive after rollback");
+    assert_eq!(restored_resp.version, "v1-good");
+
+    fiber.dispose().await.unwrap();
+    assert!(v1_observer.drop_tracker().all_dropped());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropping_wasm_hmr_without_dispose_releases_watcher_and_stops_loop() {
+    let temp = TempDir::new("drop-lifecycle");
+    let ctx = Context::new();
+    let loader = WasmPluginLoader::with_defaults().unwrap();
+    let hmr = WasmHmr::with_defaults(ctx, loader);
+    let mut events = hmr.subscribe();
+
+    let fs = setup_local_fs();
+    let dir_url = Url::from_directory_path(temp.path()).unwrap();
+    let watcher = hmr.watch_dir(&fs, PathInput::from(dir_url)).unwrap();
+    assert!(!watcher.is_closed());
+
+    // Drop the last external WasmHmr handle WITHOUT calling dispose().
+    drop(hmr);
+
+    assert!(
+        watcher.is_closed(),
+        "dropping WasmHmr must automatically dispose its watcher"
+    );
+    // The broadcast sender lives in WasmHmrInner; receiving Closed proves there is no Arc cycle.
+    let recv_res = tokio::time::timeout(Duration::from_secs(2), events.recv())
+        .await
+        .expect("event channel should close promptly when WasmHmrInner drops");
+    assert!(
+        matches!(
+            recv_res,
+            Err(tokio::sync::broadcast::error::RecvError::Closed)
+        ),
+        "expected closed event channel proving WasmHmrInner dropped, got: {recv_res:?}"
+    );
+}
+
+struct MockNonFileWatchFs;
+
+impl FsProvider for MockNonFileWatchFs {
+    fn capabilities(&self) -> cordis_fs::Capabilities {
+        cordis_fs::Capabilities::default()
+    }
+
+    fn supported_ops(&self) -> cordis_fs::SupportedOps {
+        cordis_fs::SupportedOps {
+            watch: true,
+            ..cordis_fs::SupportedOps::default()
+        }
+    }
+
+    fn watch(
+        &self,
+        watcher: Arc<cordis_fs::Watcher>,
+    ) -> cordis_fs::FsResult<cordis_fs::WatchDisposer> {
+        watcher.emit_ready();
+        Ok(Box::new(|| {}))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn non_file_watch_event_emits_reload_skipped() {
+    let ctx = Context::new();
+    let loader = WasmPluginLoader::with_defaults().unwrap();
+    let hmr = WasmHmr::with_defaults(ctx, loader);
+    let mut events = hmr.subscribe();
+
+    let fs = Fs::new();
+    let guard = fs.mount("mem:", Arc::new(MockNonFileWatchFs) as Arc<dyn FsProvider>);
+    std::mem::forget(guard);
+
+    let watcher = hmr
+        .watch_file(&fs, PathInput::from("mem:///plugins/demo.wasm"))
+        .unwrap();
+    watcher.emit_change(Url::parse("mem:///plugins/demo.wasm").unwrap());
+
+    let ev = tokio::time::timeout(Duration::from_secs(2), events.recv())
+        .await
+        .expect("timed out waiting for ReloadEvent::Skipped")
+        .expect("event channel closed");
+    match ev {
+        ReloadEvent::Skipped { path, reason } => {
+            assert_eq!(path, "mem:///plugins/demo.wasm");
+            assert!(
+                reason.contains("non-file://"),
+                "expected non-file:// reason, got: {reason}"
+            );
+        }
+        other => panic!("expected ReloadEvent::Skipped for non-file:// URL, got: {other:?}"),
+    }
+    assert_eq!(hmr.status().skipped_count, 1);
+
+    hmr.dispose();
+}

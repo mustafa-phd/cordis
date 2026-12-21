@@ -10,7 +10,7 @@
 
 pub mod host;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -29,8 +29,8 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 pub use host::{
-    build_spec_spawner, is_native_dynamic_library, is_wasm_specifier, ComponentMap, NativeSpecHost,
-    WasmExprEvaluator,
+    build_spec_spawner, is_native_dynamic_library, is_wasm_specifier, ActiveIsolateMap,
+    ComponentMap, NativeSpecHost, WasmExprEvaluator,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use host::{build_spec_spawner_with_wasm, ActiveWasmPlugin, WasmPluginTable};
@@ -172,22 +172,49 @@ struct IncludeInner {
     warnings: Vec<DiagnosticWarning>,
     watcher: Option<Arc<Watcher>>,
     watch_unsub: Option<Box<dyn FnOnce() + Send>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    watch_task: Option<tokio::task::JoinHandle<()>>,
     disposed: bool,
+}
+
+struct IncludeState {
+    ctx: Context,
+    fs: Fs,
+    url: Url,
+    format: ConfigFormat,
+    dirty_read: AtomicBool,
+    dirty_write: AtomicBool,
+    write_seq: AtomicU64,
+    stale_retries: AtomicU64,
+    #[cfg(not(target_arch = "wasm32"))]
+    watch_notify: Arc<tokio::sync::Notify>,
+    #[cfg(not(target_arch = "wasm32"))]
+    flush_lock: tokio::sync::Mutex<()>,
+    inner: Mutex<IncludeInner>,
+}
+
+impl Drop for IncludeState {
+    fn drop(&mut self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.disposed = true;
+        if let Some(unsub) = inner.watch_unsub.take() {
+            unsub();
+        }
+        if let Some(watcher) = inner.watcher.take() {
+            watcher.dispose();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(task) = inner.watch_task.take() {
+            task.abort();
+        }
+    }
 }
 
 /// Native Rust `Include` orchestrator backed by `cordis-config-core::ConfigEngine`,
 /// `cordis-fs::Fs`, `cordis-group::Group`, and `cordis-core::Context`.
 #[derive(Clone)]
 pub struct Include {
-    ctx: Context,
-    fs: Fs,
-    url: Url,
-    format: ConfigFormat,
-    dirty_read: Arc<AtomicBool>,
-    dirty_write: Arc<AtomicBool>,
-    write_seq: Arc<AtomicU64>,
-    stale_retries: Arc<AtomicU64>,
-    inner: Arc<Mutex<IncludeInner>>,
+    state: Arc<IncludeState>,
 }
 
 impl Include {
@@ -252,6 +279,7 @@ impl Include {
     ) -> Result<Self, IncludeError> {
         let url = fs.resolve(PathInput::from(config.path.as_str()))?;
         let format = ConfigFormat::from_url(&url)?;
+        let active_isolates: ActiveIsolateMap = Arc::new(Mutex::new(BTreeMap::new()));
         #[cfg(not(target_arch = "wasm32"))]
         let wasm_plugins = WasmPluginTable::new();
         #[cfg(not(target_arch = "wasm32"))]
@@ -260,16 +288,20 @@ impl Include {
             .ok()
             .and_then(|p| p.parent().map(std::path::Path::to_path_buf));
         #[cfg(not(target_arch = "wasm32"))]
-        let spawner = build_spec_spawner_with_wasm(
+        let spawner = host::build_spec_spawner_with_wasm_and_isolates(
             components.clone(),
             wasm_loader.clone(),
             wasm_plugins.clone(),
             base_dir.clone(),
+            Arc::clone(&active_isolates),
         );
         #[cfg(target_arch = "wasm32")]
-        let spawner = build_spec_spawner(components.clone());
+        let spawner = host::build_spec_spawner_with_isolates(
+            components.clone(),
+            Arc::clone(&active_isolates),
+        );
         let group = cordis_group::Group::new(ctx.clone(), spawner);
-        let mut host = NativeSpecHost::new(group, components);
+        let mut host = NativeSpecHost::new(group, components).with_active_isolates(active_isolates);
         #[cfg(not(target_arch = "wasm32"))]
         {
             host = host.with_wasm_plugins(wasm_plugins);
@@ -287,106 +319,148 @@ impl Include {
         let mut engine = ConfigEngine::new(url.as_str());
         engine.set_patches(config.patches.clone());
 
-        let dirty_read = Arc::new(AtomicBool::new(false));
-        let dirty_write = Arc::new(AtomicBool::new(false));
+        #[cfg(not(target_arch = "wasm32"))]
+        let watch_notify = Arc::new(tokio::sync::Notify::new());
 
-        let (watcher, watch_unsub) = if config.watch {
-            let watcher = fs.watch(PathInput::from(url.clone()), WatchOptions::default())?;
-            let dr = Arc::clone(&dirty_read);
-            let unsub = watcher.on_change(move |_changed_url| {
-                dr.store(true, Ordering::SeqCst);
-            });
-            (Some(watcher), Some(unsub))
-        } else {
-            (None, None)
-        };
-
-        let instance = Self {
+        let state = Arc::new(IncludeState {
             ctx,
-            fs,
-            url,
+            fs: fs.clone(),
+            url: url.clone(),
             format,
-            dirty_read,
-            dirty_write,
-            write_seq: Arc::new(AtomicU64::new(1)),
-            stale_retries: Arc::new(AtomicU64::new(0)),
-            inner: Arc::new(Mutex::new(IncludeInner {
+            dirty_read: AtomicBool::new(false),
+            dirty_write: AtomicBool::new(false),
+            write_seq: AtomicU64::new(1),
+            stale_retries: AtomicU64::new(0),
+            #[cfg(not(target_arch = "wasm32"))]
+            watch_notify: Arc::clone(&watch_notify),
+            #[cfg(not(target_arch = "wasm32"))]
+            flush_lock: tokio::sync::Mutex::new(()),
+            inner: Mutex::new(IncludeInner {
                 engine,
                 host,
                 cached_content: None,
                 patches: config.patches,
                 conflicts: Vec::new(),
                 warnings: Vec::new(),
-                watcher,
-                watch_unsub,
+                watcher: None,
+                watch_unsub: None,
+                #[cfg(not(target_arch = "wasm32"))]
+                watch_task: None,
                 disposed: false,
-            })),
-        };
+            }),
+        });
 
+        if config.watch {
+            let watcher = fs.watch(PathInput::from(url), WatchOptions::default())?;
+            let weak_for_cb = Arc::downgrade(&state);
+            #[cfg(not(target_arch = "wasm32"))]
+            let notify_for_cb = Arc::clone(&watch_notify);
+            let unsub = watcher.on_change(move |_changed_url| {
+                if let Some(st) = weak_for_cb.upgrade() {
+                    st.dirty_read.store(true, Ordering::SeqCst);
+                    #[cfg(not(target_arch = "wasm32"))]
+                    notify_for_cb.notify_one();
+                }
+            });
+            let mut inner = state.inner.lock().unwrap();
+            inner.watcher = Some(watcher);
+            inner.watch_unsub = Some(unsub);
+        }
+
+        let instance = Self { state };
         instance.read_initial(config.initial).await?;
+
+        #[cfg(not(target_arch = "wasm32"))]
+        if config.watch {
+            let weak_for_task = Arc::downgrade(&instance.state);
+            let notify_for_task = Arc::clone(&instance.state.watch_notify);
+            let task = tokio::spawn(async move {
+                loop {
+                    notify_for_task.notified().await;
+                    let Some(st) = weak_for_task.upgrade() else {
+                        break;
+                    };
+                    if st.inner.lock().unwrap_or_else(|e| e.into_inner()).disposed {
+                        break;
+                    }
+                    let include = Include { state: st };
+                    if include.has_pending_read() {
+                        let _ = include.settle().await;
+                    }
+                }
+            });
+            instance.state.inner.lock().unwrap().watch_task = Some(task);
+        }
+
         Ok(instance)
     }
 
     /// Resolved URL of the included configuration file.
     pub fn url(&self) -> &Url {
-        &self.url
+        &self.state.url
     }
 
     /// Context owning this include's root group.
     pub fn ctx(&self) -> &Context {
-        &self.ctx
+        &self.state.ctx
     }
 
     /// Returns the active [`WasmPluginTable`] recording all declarative `.wasm` plugins
     /// spawned by this [`Include`] instance.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn wasm_plugins(&self) -> WasmPluginTable {
-        self.inner.lock().unwrap().host.wasm_plugins().clone()
+        self.state.inner.lock().unwrap().host.wasm_plugins().clone()
     }
 
     /// Returns a snapshot of child fibers managed by this [`Include`]'s root [`cordis_group::Group`].
     pub fn children(&self) -> Vec<(String, cordis_core::Fiber)> {
-        self.inner.lock().unwrap().host.group().children()
+        self.state.inner.lock().unwrap().host.group().children()
     }
 
     /// Returns the number of stale-write retries that have occurred.
     pub fn stale_write_retries(&self) -> u64 {
-        self.stale_retries.load(Ordering::SeqCst)
+        self.state.stale_retries.load(Ordering::SeqCst)
     }
 
     /// Returns the effective declaration tree currently applied.
     pub fn effective_tree(&self) -> Vec<ConfigValue> {
-        self.inner.lock().unwrap().engine.effective_tree().to_vec()
+        self.state
+            .inner
+            .lock()
+            .unwrap()
+            .engine
+            .effective_tree()
+            .to_vec()
     }
 
     /// Returns the accumulated reconciliation conflicts (file wins).
     pub fn conflicts(&self) -> Vec<Conflict> {
-        self.inner.lock().unwrap().conflicts.clone()
+        self.state.inner.lock().unwrap().conflicts.clone()
     }
 
     /// Drain and return accumulated conflicts.
     pub fn take_conflicts(&self) -> Vec<Conflict> {
-        std::mem::take(&mut self.inner.lock().unwrap().conflicts)
+        std::mem::take(&mut self.state.inner.lock().unwrap().conflicts)
     }
 
     /// Returns accumulated diagnostic warnings.
     pub fn warnings(&self) -> Vec<DiagnosticWarning> {
-        self.inner.lock().unwrap().warnings.clone()
+        self.state.inner.lock().unwrap().warnings.clone()
     }
 
     /// Returns whether a watcher event has marked the file dirty for reload.
     pub fn has_pending_read(&self) -> bool {
-        self.dirty_read.load(Ordering::SeqCst)
+        self.state.dirty_read.load(Ordering::SeqCst)
     }
 
     /// Returns whether pending journal mutations await persistence.
     pub fn has_pending_write(&self) -> bool {
-        self.dirty_write.load(Ordering::SeqCst)
+        self.state.dirty_write.load(Ordering::SeqCst)
     }
 
     /// Update the overlay patches and re-reconcile against the current cached file content.
     pub fn set_patches(&self, patches: Vec<PatchOptions>) -> Result<(), IncludeError> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.state.inner.lock().unwrap();
         inner.patches = patches.clone();
         inner.engine.set_patches(patches);
         if let Some(content) = inner.cached_content.clone() {
@@ -417,7 +491,7 @@ impl Include {
             return Err(IncludeError::InvalidConfig("id is required".to_owned()));
         }
         {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.state.inner.lock().unwrap();
             merge_journal(
                 inner.engine.journal_mut(),
                 &id,
@@ -430,7 +504,7 @@ impl Include {
             );
             Self::apply_in_memory_locked(&mut inner)?;
         }
-        self.dirty_write.store(true, Ordering::SeqCst);
+        self.state.dirty_write.store(true, Ordering::SeqCst);
         Ok(id)
     }
 
@@ -445,7 +519,7 @@ impl Include {
     ) -> Result<(), IncludeError> {
         let id = id.into();
         {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.state.inner.lock().unwrap();
             merge_journal(
                 inner.engine.journal_mut(),
                 &id,
@@ -458,7 +532,7 @@ impl Include {
             );
             Self::apply_in_memory_locked(&mut inner)?;
         }
-        self.dirty_write.store(true, Ordering::SeqCst);
+        self.state.dirty_write.store(true, Ordering::SeqCst);
         Ok(())
     }
 
@@ -467,29 +541,32 @@ impl Include {
     pub fn remove(&self, id: impl Into<String>) -> Result<(), IncludeError> {
         let id = id.into();
         {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.state.inner.lock().unwrap();
             merge_journal(inner.engine.journal_mut(), &id, JournalRecord::Remove);
             Self::apply_in_memory_locked(&mut inner)?;
         }
-        self.dirty_write.store(true, Ordering::SeqCst);
+        self.state.dirty_write.store(true, Ordering::SeqCst);
         Ok(())
     }
 
     /// Re-read the configuration file, reconcile pending journal edits, and flush any pending writes.
     pub async fn refresh(&self) -> Result<(), IncludeError> {
-        self.dirty_read.store(true, Ordering::SeqCst);
+        self.state.dirty_read.store(true, Ordering::SeqCst);
         self.flush().await
     }
 
     /// Drain all pending reads and writes until the file and runtime state are synchronized.
     pub async fn flush(&self) -> Result<(), IncludeError> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let _flush_guard = self.state.flush_lock.lock().await;
+
         loop {
-            let need_read = self.dirty_read.swap(false, Ordering::SeqCst);
+            let need_read = self.state.dirty_read.swap(false, Ordering::SeqCst);
             if need_read {
                 self.read_and_reconcile().await?;
                 continue;
             }
-            let need_write = self.dirty_write.swap(false, Ordering::SeqCst);
+            let need_write = self.state.dirty_write.swap(false, Ordering::SeqCst);
             if need_write {
                 self.write_pending_journal().await?;
                 continue;
@@ -503,9 +580,11 @@ impl Include {
     pub async fn settle(&self) -> Result<(), IncludeError> {
         loop {
             self.flush().await?;
-            let group = self.inner.lock().unwrap().host.group().clone();
+            let group = self.state.inner.lock().unwrap().host.group().clone();
             group.settle().await?;
-            if !self.dirty_read.load(Ordering::SeqCst) && !self.dirty_write.load(Ordering::SeqCst) {
+            if !self.state.dirty_read.load(Ordering::SeqCst)
+                && !self.state.dirty_write.load(Ordering::SeqCst)
+            {
                 return Ok(());
             }
         }
@@ -515,28 +594,39 @@ impl Include {
     /// in [`FiberState::Pending`].
     pub fn pending_specs(&self) -> Vec<PendingSpecDiagnostic> {
         let (effective_tree, children) = {
-            let inner = self.inner.lock().unwrap();
+            let inner = self.state.inner.lock().unwrap();
             (
                 inner.engine.effective_tree().to_vec(),
                 inner.host.group().children(),
             )
         };
 
+        let decl_names: HashMap<&str, &str> = effective_tree
+            .iter()
+            .filter_map(|entry| {
+                let id = entry.get("id").and_then(ConfigValue::as_str)?;
+                let name = entry
+                    .get("name")
+                    .and_then(ConfigValue::as_str)
+                    .unwrap_or_default();
+                Some((id, name))
+            })
+            .collect();
+
         let mut results = Vec::new();
         for (id, fiber) in children {
             if fiber.state() != FiberState::Pending {
                 continue;
             }
-            let decl_name = effective_tree
-                .iter()
-                .find(|entry| entry.get("id").and_then(ConfigValue::as_str) == Some(id.as_str()))
-                .and_then(|entry| entry.get("name").and_then(ConfigValue::as_str))
+            let decl_name = decl_names
+                .get(id.as_str())
+                .copied()
                 .unwrap_or_default()
                 .to_owned();
             if decl_name == GROUP_NAME {
                 continue;
             }
-            if let Some(diag) = self.ctx.components().get_pending_diagnostic(&fiber) {
+            if let Some(diag) = self.state.ctx.components().get_pending_diagnostic(&fiber) {
                 let details = format_pending_details(
                     &diag.missing,
                     Some(&diag.suggestions),
@@ -560,7 +650,7 @@ impl Include {
     /// Evaluate a `ConfigValue` tree through `ConfigEngine::interpolate_value` using
     /// this include's [`NativeSpecHost`].
     pub fn interpolate_value(&self, value: &ConfigValue) -> Result<ConfigValue, IncludeError> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.state.inner.lock().unwrap();
         let IncludeInner { engine, host, .. } = &mut *inner;
         Ok(engine.interpolate_value(value, &[], host)?)
     }
@@ -571,19 +661,31 @@ impl Include {
         specifier: &str,
         base_url: Option<&str>,
     ) -> Result<cordis_config_core::ModuleHandle, IncludeError> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.state.inner.lock().unwrap();
         Ok(inner.host.import_module(specifier, base_url)?)
     }
 
     /// Flush any pending changes, close the file watcher, and dispose the managed group.
     pub async fn dispose(&self) -> Result<(), IncludeError> {
-        let has_journal = !self.inner.lock().unwrap().engine.journal().is_empty();
+        let has_journal = !self.state.inner.lock().unwrap().engine.journal().is_empty();
         if has_journal {
-            self.dirty_write.store(true, Ordering::SeqCst);
+            self.state.dirty_write.store(true, Ordering::SeqCst);
             let _ = self.flush().await;
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        let (watcher, unsub, watch_task, group) = {
+            let mut inner = self.state.inner.lock().unwrap();
+            inner.disposed = true;
+            (
+                inner.watcher.take(),
+                inner.watch_unsub.take(),
+                inner.watch_task.take(),
+                inner.host.group().clone(),
+            )
+        };
+        #[cfg(target_arch = "wasm32")]
         let (watcher, unsub, group) = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.state.inner.lock().unwrap();
             inner.disposed = true;
             (
                 inner.watcher.take(),
@@ -597,6 +699,10 @@ impl Include {
         if let Some(watcher) = watcher {
             watcher.dispose();
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(task) = watch_task {
+            task.abort();
+        }
         group.dispose().await;
         Ok(())
     }
@@ -606,7 +712,7 @@ impl Include {
             Ok(()) => Ok(()),
             Err(IncludeError::Fs(err)) if err.code == FsErrorCode::NotFound => {
                 let Some(initial_decls) = initial else {
-                    return Err(IncludeError::NotFound(self.url.as_str().to_owned()));
+                    return Err(IncludeError::NotFound(self.state.url.as_str().to_owned()));
                 };
                 let text = self.dump_declarations(&initial_decls)?;
                 self.write_atomic(&text, None).await?;
@@ -618,13 +724,14 @@ impl Include {
 
     async fn read_and_reconcile(&self) -> Result<(), IncludeError> {
         let content = self
+            .state
             .fs
-            .file(PathInput::from(self.url.clone()))?
+            .file(PathInput::from(self.state.url.clone()))?
             .text(None)
             .await?;
 
         let should_write_after = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.state.inner.lock().unwrap();
             if inner.cached_content.as_deref() == Some(content.as_str()) {
                 return Ok(());
             }
@@ -645,7 +752,7 @@ impl Include {
         };
 
         if should_write_after {
-            self.dirty_write.store(true, Ordering::SeqCst);
+            self.state.dirty_write.store(true, Ordering::SeqCst);
         }
         Ok(())
     }
@@ -668,7 +775,7 @@ impl Include {
 
     async fn write_pending_journal(&self) -> Result<(), IncludeError> {
         let expected = {
-            let inner = self.inner.lock().unwrap();
+            let inner = self.state.inner.lock().unwrap();
             if inner.engine.journal().is_empty() {
                 return Ok(());
             }
@@ -680,8 +787,9 @@ impl Include {
 
         // Pre-check whether disk changed before routing the journal.
         let current = match self
+            .state
             .fs
-            .file(PathInput::from(self.url.clone()))?
+            .file(PathInput::from(self.state.url.clone()))?
             .text(None)
             .await
         {
@@ -692,15 +800,15 @@ impl Include {
 
         if current != expected {
             // External edit occurred: reconcile first, then retry write.
-            self.stale_retries.fetch_add(1, Ordering::SeqCst);
-            self.dirty_read.store(true, Ordering::SeqCst);
-            self.dirty_write.store(true, Ordering::SeqCst);
+            self.state.stale_retries.fetch_add(1, Ordering::SeqCst);
+            self.state.dirty_read.store(true, Ordering::SeqCst);
+            self.state.dirty_write.store(true, Ordering::SeqCst);
             return Ok(());
         }
 
         // Snapshot and drain the current journal batch.
         let (batch, routed_data, routed_patches, patched, unchanged) = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.state.inner.lock().unwrap();
             let route = inner.engine.route_pending_journal();
             let unchanged = deep_equal(
                 &ConfigValue::Array(route.data.clone()),
@@ -722,8 +830,9 @@ impl Include {
 
         // Check write permission before atomic rename (POSIX rename can overwrite read-only files).
         if let Err(err) = self
+            .state
             .fs
-            .access(PathInput::from(self.url.clone()), AccessMode::Write)
+            .access(PathInput::from(self.state.url.clone()), AccessMode::Write)
             .await
         {
             self.restore_journal(batch);
@@ -732,7 +841,7 @@ impl Include {
 
         match self.write_atomic(&text, Some(&expected)).await {
             Ok(()) => {
-                let mut inner = self.inner.lock().unwrap();
+                let mut inner = self.state.inner.lock().unwrap();
                 if patched {
                     inner.patches = routed_patches.clone();
                     inner.engine.set_patches(routed_patches);
@@ -753,9 +862,9 @@ impl Include {
             }
             Err(IncludeError::StaleWrite) => {
                 self.restore_journal(batch);
-                self.stale_retries.fetch_add(1, Ordering::SeqCst);
-                self.dirty_read.store(true, Ordering::SeqCst);
-                self.dirty_write.store(true, Ordering::SeqCst);
+                self.state.stale_retries.fetch_add(1, Ordering::SeqCst);
+                self.state.dirty_read.store(true, Ordering::SeqCst);
+                self.state.dirty_write.store(true, Ordering::SeqCst);
                 Ok(())
             }
             Err(err) => {
@@ -766,7 +875,7 @@ impl Include {
     }
 
     fn restore_journal(&self, mut batch: Journal) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.state.inner.lock().unwrap();
         let later = std::mem::take(inner.engine.journal_mut());
         for (id, record) in later.entries {
             merge_journal(&mut batch, &id, record);
@@ -775,14 +884,16 @@ impl Include {
     }
 
     async fn write_atomic(&self, text: &str, expected: Option<&str>) -> Result<(), IncludeError> {
-        let seq = self.write_seq.fetch_add(1, Ordering::Relaxed);
+        let seq = self.state.write_seq.fetch_add(1, Ordering::Relaxed);
         let tmp_name = format!(".cordis-{seq:012x}.tmp");
         let tmp_url = self
+            .state
             .url
             .join(&tmp_name)
             .map_err(|err| IncludeError::InvalidConfig(err.to_string()))?;
 
         let write_res = self
+            .state
             .fs
             .file(PathInput::from(tmp_url.clone()))?
             .write(text, WriteOptions::default())
@@ -790,6 +901,7 @@ impl Include {
 
         if let Err(err) = write_res {
             let _ = self
+                .state
                 .fs
                 .remove(
                     PathInput::from(tmp_url),
@@ -805,13 +917,15 @@ impl Include {
         for attempt in 0..=RENAME_RETRIES {
             if let Some(expected_content) = expected {
                 let current = self
+                    .state
                     .fs
-                    .file(PathInput::from(self.url.clone()))?
+                    .file(PathInput::from(self.state.url.clone()))?
                     .text(None)
                     .await
                     .ok();
                 if current.as_deref() != Some(expected_content) {
                     let _ = self
+                        .state
                         .fs
                         .remove(
                             PathInput::from(tmp_url),
@@ -826,10 +940,11 @@ impl Include {
             }
 
             match self
+                .state
                 .fs
                 .rename(
                     PathInput::from(tmp_url.clone()),
-                    PathInput::from(self.url.clone()),
+                    PathInput::from(self.state.url.clone()),
                 )
                 .await
             {
@@ -839,6 +954,7 @@ impl Include {
                 }
                 Err(err) => {
                     let _ = self
+                        .state
                         .fs
                         .remove(
                             PathInput::from(tmp_url),
@@ -858,7 +974,7 @@ impl Include {
 
     fn dump_declarations(&self, data: &[ConfigValue]) -> Result<String, IncludeError> {
         let root = ConfigValue::Array(data.to_vec());
-        match self.format {
+        match self.state.format {
             ConfigFormat::Yaml => Ok(dump_yaml(&root)),
             ConfigFormat::Json => {
                 let mut s = dump_json(&root);
@@ -1427,5 +1543,119 @@ mod tests {
             rendered.contains('^'),
             "expected caret pointer in code frame, got:\n{rendered}"
         );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn watched_config_file_reconciles_automatically_without_manual_flush() {
+        let yaml_v1 = "- id: a\n  name: demo\n  config:\n    value: 10\n";
+        let yaml_v2 = "- id: a\n  name: demo\n  config:\n    value: 20\n";
+        let (fs, _mem) = setup_memory_fs(vec![("cordis.yml", yaml_v1)]);
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let components = ComponentMap::new();
+        components.register("demo", recorder_component("demo", Arc::clone(&seen)));
+
+        let ctx = Context::new();
+        let include = Include::start(
+            ctx,
+            fs.clone(),
+            IncludeConfig {
+                path: "memory:///cordis.yml".to_owned(),
+                watch: true,
+                ..IncludeConfig::default()
+            },
+            components,
+        )
+        .await
+        .unwrap();
+
+        include.settle().await.unwrap();
+        assert_eq!(*seen.lock().unwrap(), vec![10]);
+
+        // Modify the watched file externally without calling flush() or settle().
+        fs.file(PathInput::from("memory:///cordis.yml"))
+            .unwrap()
+            .write(yaml_v2, WriteOptions::default())
+            .await
+            .unwrap();
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while *seen.lock().unwrap() != vec![10, 20] {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for automatic watch reconciliation; seen={:?}",
+                *seen.lock().unwrap()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(!include.has_pending_read());
+
+        // Dropping Include without calling dispose() should still release its watcher cleanly.
+        let watcher = include
+            .state
+            .inner
+            .lock()
+            .unwrap()
+            .watcher
+            .clone()
+            .expect("watcher attached");
+        assert!(!watcher.is_closed());
+        drop(include);
+        assert!(
+            watcher.is_closed(),
+            "dropping Include must dispose its watcher"
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_specs_resolves_many_entries_via_hashmap_index() {
+        let mut yaml = String::new();
+        for i in 0..25 {
+            yaml.push_str(&format!("- id: active-{i:02}\n  name: ready-comp\n"));
+        }
+        for i in 0..10 {
+            yaml.push_str(&format!("- id: pending-{i:02}\n  name: needs-db\n"));
+        }
+        let (fs, _mem) = setup_memory_fs(vec![("cordis.yml", &yaml)]);
+
+        let ctx = Context::new();
+        ctx.provide_named("database", Arc::new(1u32)).unwrap();
+
+        let components = ComponentMap::new();
+        components.register(
+            "ready-comp",
+            Component::with_config::<ConfigValue, _>(|_ctx, _cfg| Ok(EffectOutput::None))
+                .with_name("ready-comp"),
+        );
+        components.register(
+            "needs-db",
+            Component::with_config::<ConfigValue, _>(|_ctx, _cfg| Ok(EffectOutput::None))
+                .with_name("needs-db")
+                .with_inject(Inject::from_names(["databse"])),
+        );
+
+        let include = Include::start(
+            ctx,
+            fs,
+            IncludeConfig {
+                path: "memory:///cordis.yml".to_owned(),
+                ..IncludeConfig::default()
+            },
+            components,
+        )
+        .await
+        .unwrap();
+        include.settle().await.unwrap();
+
+        let pending = include.pending_specs();
+        assert_eq!(pending.len(), 10);
+        for (idx, diag) in pending.iter().enumerate() {
+            assert_eq!(diag.id, format!("pending-{idx:02}"));
+            assert_eq!(diag.name, "needs-db");
+            assert_eq!(diag.missing, vec!["databse".to_owned()]);
+        }
+
+        include.dispose().await.unwrap();
     }
 }

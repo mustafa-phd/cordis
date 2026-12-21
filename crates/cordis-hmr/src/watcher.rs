@@ -1,9 +1,9 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
-use cordis_core::{Component, Context, Inject};
+use cordis_core::{Component, Context, FiberSnapshot, Inject};
 use cordis_fs::{Fs, PathInput, WatchFilter, WatchOptions, Watcher};
 use cordis_wasm_host::{WasmPluginLoader, WasmPluginObserver};
 use tokio::sync::{broadcast, mpsc, Mutex as AsyncMutex};
@@ -54,6 +54,16 @@ struct WasmHmrInner {
     failed_count: AtomicU64,
     skipped_count: AtomicU64,
     watches: Mutex<Vec<WatchBinding>>,
+}
+
+impl Drop for WasmHmrInner {
+    fn drop(&mut self) {
+        let mut watches = self.watches.lock().unwrap_or_else(|e| e.into_inner());
+        for binding in watches.iter_mut() {
+            binding.dispose();
+        }
+        watches.clear();
+    }
 }
 
 /// Native Rust hot-module-replacement manager for sandboxed `.wasm` plugins.
@@ -188,10 +198,13 @@ impl WasmHmr {
     /// Watches a directory via [`cordis_fs::Fs::watch`] using [`WatchFilter::Patterns`]
     /// and spawns a debounced reload task for changed `.wasm` files.
     pub fn watch_dir(&self, fs: &Fs, dir: impl Into<PathInput>) -> Result<Arc<Watcher>, HmrError> {
+        // Keep `debounce_ms` as `None` (default) so `HmrConfig::debounce` in
+        // `run_debounce_loop` remains the single debounce window without double-debouncing.
         let options = WatchOptions {
             filter: Some(WatchFilter::Patterns(
                 self.inner.config.watch_patterns.clone(),
             )),
+            ..WatchOptions::default()
         };
         self.attach_watch(fs, dir, options)
     }
@@ -213,16 +226,27 @@ impl WasmHmr {
     ) -> Result<Arc<Watcher>, HmrError> {
         let watcher = fs.watch(target, options)?;
         let (tx, rx) = mpsc::unbounded_channel::<PathBuf>();
+        let weak_for_cb = Arc::downgrade(&self.inner);
         let unsub = watcher.on_change(move |url| {
-            if let Ok(path) = url.to_file_path() {
-                let _ = tx.send(path);
+            if url.scheme() == "file" {
+                if let Ok(path) = url.to_file_path() {
+                    let _ = tx.send(path);
+                    return;
+                }
+            }
+            if let Some(inner) = weak_for_cb.upgrade() {
+                let hmr = WasmHmr { inner };
+                let _ = hmr.emit_event(ReloadEvent::Skipped {
+                    path: url.to_string(),
+                    reason: format!("non-file:// watch URL ignored (scheme: {})", url.scheme()),
+                });
             }
         });
 
-        let hmr = self.clone();
+        let weak_for_loop = Arc::downgrade(&self.inner);
         let debounce = self.inner.config.debounce;
         let task = tokio::spawn(async move {
-            run_debounce_loop(hmr, rx, debounce).await;
+            run_debounce_loop(weak_for_loop, rx, debounce).await;
         });
 
         self.inner
@@ -331,8 +355,51 @@ impl WasmHmr {
             next_observer.clone(),
         );
 
+        let mut settle_failures: Vec<String> = Vec::new();
         for fiber in &replaced_fibers {
-            let _ = fiber.settle().await;
+            match fiber.settle().await {
+                FiberSnapshot::Active => {}
+                FiberSnapshot::Failed { reason } => {
+                    settle_failures.push(format!(
+                        "fiber #{} failed to settle after reload: {reason}",
+                        fiber.id()
+                    ));
+                }
+                FiberSnapshot::Pending { missing } => {
+                    settle_failures.push(format!(
+                        "fiber #{} remained pending after reload (missing: {})",
+                        fiber.id(),
+                        missing.join(", ")
+                    ));
+                }
+                FiberSnapshot::Disposed => {
+                    settle_failures
+                        .push(format!("fiber #{} was disposed during reload", fiber.id()));
+                }
+                other => {
+                    settle_failures.push(format!(
+                        "fiber #{} settled to unexpected state: {other:?}",
+                        fiber.id()
+                    ));
+                }
+            }
+        }
+
+        if !settle_failures.is_empty() {
+            // Transactional rollback: restore the previous working component and settle
+            // all restored fibers without updating the registered slot state.
+            let restored_fibers = self
+                .inner
+                .ctx
+                .components()
+                .replace(&new_component, entry.component.clone());
+            for fiber in &restored_fibers {
+                let _ = fiber.settle().await;
+            }
+            return self.emit_event(ReloadEvent::Failed {
+                path: canonical_str,
+                error: settle_failures.join("; "),
+            });
         }
 
         {
@@ -368,13 +435,16 @@ impl WasmHmr {
 }
 
 async fn run_debounce_loop(
-    hmr: WasmHmr,
+    hmr: Weak<WasmHmrInner>,
     mut rx: mpsc::UnboundedReceiver<PathBuf>,
     debounce: std::time::Duration,
 ) {
     let mut pending: HashSet<PathBuf> = HashSet::new();
 
     while let Some(first) = rx.recv().await {
+        if hmr.strong_count() == 0 {
+            return;
+        }
         pending.insert(first);
 
         let timer = tokio::time::sleep(debounce);
@@ -385,18 +455,23 @@ async fn run_debounce_loop(
                 maybe_path = rx.recv() => {
                     match maybe_path {
                         Some(path) => {
+                            if hmr.strong_count() == 0 {
+                                return;
+                            }
                             pending.insert(path);
                             timer.as_mut().reset(tokio::time::Instant::now() + debounce);
                         }
                         None => {
                             // Channel closed; flush any pending paths before exiting.
-                            flush_pending(&hmr, &mut pending).await;
+                            let _ = flush_pending(&hmr, &mut pending).await;
                             return;
                         }
                     }
                 }
                 () = &mut timer => {
-                    flush_pending(&hmr, &mut pending).await;
+                    if !flush_pending(&hmr, &mut pending).await {
+                        return;
+                    }
                     break;
                 }
             }
@@ -404,12 +479,18 @@ async fn run_debounce_loop(
     }
 }
 
-async fn flush_pending(hmr: &WasmHmr, pending: &mut HashSet<PathBuf>) {
+async fn flush_pending(hmr: &Weak<WasmHmrInner>, pending: &mut HashSet<PathBuf>) -> bool {
+    let Some(inner) = hmr.upgrade() else {
+        pending.clear();
+        return false;
+    };
+    let handle = WasmHmr { inner };
     let mut batch: Vec<PathBuf> = pending.drain().collect();
     batch.sort();
     for path in batch {
-        let _ = hmr.reload_path(&path).await;
+        let _ = handle.reload_path(&path).await;
     }
+    true
 }
 
 fn canonicalize_best_effort(path: &Path) -> PathBuf {
