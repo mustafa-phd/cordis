@@ -22,7 +22,7 @@ use crate::escape::{
     is_void_tag, valid_name, write_escaped_attr, write_escaped_template, write_escaped_text,
 };
 use crate::head::HeadCollector;
-use crate::html::{ClientDirective, FALLBACK, Html, SsrError, encode_base64};
+use crate::html::{ClientDirective, FALLBACK, Html, SsrError, write_base64};
 
 /// Default per-boundary timeout for deferred `Suspense` futures (15 seconds).
 pub const DEFAULT_BOUNDARY_TIMEOUT: Duration = Duration::from_secs(15);
@@ -177,14 +177,7 @@ fn estimate_html_size(html: &Html) -> usize {
     }
 }
 
-/// Writes the canonical `<cordis-island ...>` opening tag using pre-encoded base64
-/// `postcard` props and an optional [`ClientDirective`].
-pub fn write_island_open_with_encoded_props(
-    name: &str,
-    encoded_props: &str,
-    directive: Option<&ClientDirective>,
-    out: &mut String,
-) {
+fn write_island_open_prefix(name: &str, directive: Option<&ClientDirective>, out: &mut String) {
     out.push_str("<cordis-island data-cordis-island=\"");
     write_escaped_attr(name, out);
     out.push('"');
@@ -210,6 +203,17 @@ pub fn write_island_open_with_encoded_props(
         }
     }
     out.push_str(" data-cordis-props=\"");
+}
+
+/// Writes the canonical `<cordis-island ...>` opening tag using pre-encoded base64
+/// `postcard` props and an optional [`ClientDirective`].
+pub fn write_island_open_with_encoded_props(
+    name: &str,
+    encoded_props: &str,
+    directive: Option<&ClientDirective>,
+    out: &mut String,
+) {
+    write_island_open_prefix(name, directive, out);
     out.push_str(encoded_props);
     out.push_str("\">");
 }
@@ -222,24 +226,25 @@ pub fn write_island_open(
     directive: Option<&ClientDirective>,
     out: &mut String,
 ) {
-    let encoded = encode_base64(props);
-    write_island_open_with_encoded_props(name, &encoded, directive, out);
+    write_island_open_prefix(name, directive, out);
+    write_base64(props, out);
+    out.push_str("\">");
 }
 
-fn inject_head_markup(html: String, head_markup: &str) -> String {
+fn splice_head_markup(
+    mut html: String,
+    head_markup: &str,
+    head_close_offset: Option<usize>,
+) -> String {
     if head_markup.is_empty() {
         return html;
     }
-    let mut out = String::with_capacity(html.len() + head_markup.len());
-    if let Some(pos) = html.find("</head>") {
-        out.push_str(&html[..pos]);
-        out.push_str(head_markup);
-        out.push_str(&html[pos..]);
-    } else {
-        out.push_str(head_markup);
-        out.push_str(&html);
+    let pos = head_close_offset.or_else(|| html.find("</head>"));
+    match pos {
+        Some(pos) => html.insert_str(pos, head_markup),
+        None => html.insert_str(0, head_markup),
     }
-    out
+    html
 }
 
 #[derive(Clone, Copy)]
@@ -358,25 +363,26 @@ struct Pending {
     content: BoxFuture<'static, Result<Html, SsrError>>,
 }
 
+struct StreamWriteCtx<'a> {
+    head_collector: Option<&'a mut HeadCollector>,
+    head_close_offset: Option<&'a mut Option<usize>>,
+    pending: &'a mut Vec<Pending>,
+    next_id: &'a mut u64,
+    inside_template: bool,
+    collect_head_tag: bool,
+}
+
 /// Writes an [`Html`] tree for streaming shells or deferred `<template>` chunks.
 ///
 /// Each `Suspense` boundary emits an HTML5-safe empty `<template id="cordis-s-{id}" data-cordis-s="{id}"></template>`
 /// start marker, the un-wrapped fallback nodes directly, and a `<!--/cordis-s-{id}-->`
 /// end comment so tables, lists, paragraphs, and Grid/Flexbox layouts stay valid.
-fn write_stream_node(
-    html: Html,
-    out: &mut String,
-    mut head_collector: Option<&mut HeadCollector>,
-    pending: &mut Vec<Pending>,
-    next_id: &mut u64,
-    inside_template: bool,
-    collect_head_tag: bool,
-) {
+fn write_stream_node(html: Html, out: &mut String, ctx: &mut StreamWriteCtx<'_>) {
     match html {
         Html::Empty => {}
         Html::Text(t) => write_escaped_text(&t, out),
         Html::Raw(r) => {
-            if inside_template {
+            if ctx.inside_template {
                 write_escaped_template(&r, out);
             } else {
                 out.push_str(&r);
@@ -384,38 +390,25 @@ fn write_stream_node(
         }
         Html::Fragment(items) => {
             for item in items {
-                write_stream_node(
-                    item,
-                    out,
-                    head_collector.as_deref_mut(),
-                    pending,
-                    next_id,
-                    inside_template,
-                    collect_head_tag,
-                );
+                write_stream_node(item, out, ctx);
             }
         }
         Html::Head(items) => {
-            if let Some(hc) = head_collector {
+            if let Some(hc) = ctx.head_collector.as_deref_mut() {
                 hc.extend(items);
             } else {
+                let prev_collect = ctx.collect_head_tag;
+                ctx.collect_head_tag = false;
                 for item in items {
-                    write_stream_node(item, out, None, pending, next_id, inside_template, false);
+                    write_stream_node(item, out, ctx);
                 }
+                ctx.collect_head_tag = prev_collect;
             }
         }
         Html::Element(e) => {
             if !valid_name(e.tag) {
                 for child in e.children {
-                    write_stream_node(
-                        child,
-                        out,
-                        head_collector.as_deref_mut(),
-                        pending,
-                        next_id,
-                        inside_template,
-                        collect_head_tag,
-                    );
+                    write_stream_node(child, out, ctx);
                 }
                 return;
             }
@@ -437,27 +430,24 @@ fn write_stream_node(
             if is_void_tag(e.tag) {
                 return;
             }
-            if collect_head_tag
-                && !inside_template
+            if ctx.collect_head_tag
+                && !ctx.inside_template
                 && e.tag.eq_ignore_ascii_case("head")
-                && let Some(hc) = head_collector
+                && let Some(hc) = ctx.head_collector.as_deref_mut()
             {
                 hc.extend(e.children);
+                if let Some(offset) = ctx.head_close_offset.as_deref_mut()
+                    && offset.is_none()
+                {
+                    *offset = Some(out.len());
+                }
                 out.push_str("</");
                 out.push_str(e.tag);
                 out.push('>');
                 return;
             }
             for child in e.children {
-                write_stream_node(
-                    child,
-                    out,
-                    head_collector.as_deref_mut(),
-                    pending,
-                    next_id,
-                    inside_template,
-                    collect_head_tag,
-                );
+                write_stream_node(child, out, ctx);
             }
             out.push_str("</");
             out.push_str(e.tag);
@@ -470,15 +460,10 @@ fn write_stream_node(
             children,
         } => {
             write_island_open(&name, &props, directive.as_ref(), out);
-            write_stream_node(
-                *children,
-                out,
-                head_collector,
-                pending,
-                next_id,
-                inside_template,
-                false,
-            );
+            let prev_collect = ctx.collect_head_tag;
+            ctx.collect_head_tag = false;
+            write_stream_node(*children, out, ctx);
+            ctx.collect_head_tag = prev_collect;
             out.push_str("</cordis-island>");
         }
         Html::Suspense {
@@ -486,23 +471,18 @@ fn write_stream_node(
             error_fallback,
             content,
         } => {
-            let id = *next_id;
-            *next_id += 1;
+            let id = *ctx.next_id;
+            *ctx.next_id += 1;
             let _ = write!(
                 out,
                 "<template id=\"cordis-s-{id}\" data-cordis-s=\"{id}\"></template>"
             );
-            write_stream_node(
-                *fallback,
-                out,
-                head_collector,
-                pending,
-                next_id,
-                inside_template,
-                false,
-            );
+            let prev_collect = ctx.collect_head_tag;
+            ctx.collect_head_tag = false;
+            write_stream_node(*fallback, out, ctx);
+            ctx.collect_head_tag = prev_collect;
             let _ = write!(out, "<!--/cordis-s-{id}-->");
-            pending.push(Pending {
+            ctx.pending.push(Pending {
                 id,
                 error_fallback,
                 content,
@@ -586,65 +566,66 @@ fn write_static_fallback(
 
 enum BufferedPiece {
     Static(String),
+    Slot(usize),
+    HeadSlot,
+}
+
+#[derive(Default)]
+enum HeadInsertion {
+    #[default]
+    None,
+    /// Byte offset into the initial `current` buffer (and thus into `root_pieces[0]` if flushed).
+    OffsetInFirstStatic(usize),
+    /// A `BufferedPiece::HeadSlot` was pushed into `pieces`.
     Slot,
 }
 
 struct BufferedPending {
     id: u64,
+    slot_idx: usize,
     error_fallback: Option<Box<Html>>,
     content: BoxFuture<'static, Result<Html, SsrError>>,
 }
 
-/// Synchronously walks an [`Html`] tree for buffered rendering, writing static
-/// markup directly into `current` and collecting only `Suspense` futures into a
-/// flat vector with zero per-node `BoxFuture` allocations.
-fn write_buffered(
-    html: Html,
-    current: &mut String,
-    mut head_collector: Option<&mut HeadCollector>,
-    pieces: &mut Vec<BufferedPiece>,
-    wave: &mut Vec<BufferedPending>,
-    next_id: &mut u64,
+struct BufferedWriteCtx<'a> {
+    head_collector: Option<&'a mut HeadCollector>,
+    head_insertion: Option<&'a mut HeadInsertion>,
+    pieces: &'a mut Vec<BufferedPiece>,
+    slot_arena: &'a mut Vec<Vec<BufferedPiece>>,
+    wave: &'a mut Vec<BufferedPending>,
+    next_id: &'a mut u64,
     collect_head_tag: bool,
-) {
+}
+
+/// Synchronously walks an [`Html`] tree for buffered rendering, writing static
+/// markup directly into `current` and collecting only `Suspense` futures into an
+/// indexed slot arena with zero per-node `BoxFuture` allocations.
+fn write_buffered(html: Html, current: &mut String, ctx: &mut BufferedWriteCtx<'_>) {
     match html {
         Html::Empty => {}
         Html::Text(t) => write_escaped_text(&t, current),
         Html::Raw(r) => current.push_str(&r),
         Html::Fragment(items) => {
             for item in items {
-                write_buffered(
-                    item,
-                    current,
-                    head_collector.as_deref_mut(),
-                    pieces,
-                    wave,
-                    next_id,
-                    collect_head_tag,
-                );
+                write_buffered(item, current, ctx);
             }
         }
         Html::Head(items) => {
-            if let Some(hc) = head_collector {
+            if let Some(hc) = ctx.head_collector.as_deref_mut() {
                 hc.extend(items);
             } else {
+                let prev_collect = ctx.collect_head_tag;
+                ctx.collect_head_tag = false;
                 for item in items {
-                    write_buffered(item, current, None, pieces, wave, next_id, false);
+                    write_buffered(item, current, ctx);
                 }
+                ctx.collect_head_tag = prev_collect;
             }
         }
         Html::Element(e) => {
             if !valid_name(e.tag) {
                 for child in e.children {
-                    write_buffered(
-                        child,
-                        current,
-                        head_collector.as_deref_mut(),
-                        pieces,
-                        wave,
-                        next_id,
-                        collect_head_tag,
-                    );
+                    write_buffered(child, current, ctx);
                 }
                 return;
             }
@@ -666,26 +647,32 @@ fn write_buffered(
             if is_void_tag(e.tag) {
                 return;
             }
-            if collect_head_tag
+            if ctx.collect_head_tag
                 && e.tag.eq_ignore_ascii_case("head")
-                && let Some(hc) = head_collector
+                && let Some(hc) = ctx.head_collector.as_deref_mut()
             {
                 hc.extend(e.children);
+                if let Some(insertion) = ctx.head_insertion.as_deref_mut()
+                    && matches!(insertion, HeadInsertion::None)
+                {
+                    if ctx.pieces.is_empty() {
+                        *insertion = HeadInsertion::OffsetInFirstStatic(current.len());
+                    } else {
+                        if !current.is_empty() {
+                            ctx.pieces
+                                .push(BufferedPiece::Static(std::mem::take(current)));
+                        }
+                        ctx.pieces.push(BufferedPiece::HeadSlot);
+                        *insertion = HeadInsertion::Slot;
+                    }
+                }
                 current.push_str("</");
                 current.push_str(e.tag);
                 current.push('>');
                 return;
             }
             for child in e.children {
-                write_buffered(
-                    child,
-                    current,
-                    head_collector.as_deref_mut(),
-                    pieces,
-                    wave,
-                    next_id,
-                    collect_head_tag,
-                );
+                write_buffered(child, current, ctx);
             }
             current.push_str("</");
             current.push_str(e.tag);
@@ -698,15 +685,10 @@ fn write_buffered(
             children,
         } => {
             write_island_open(&name, &props, directive.as_ref(), current);
-            write_buffered(
-                *children,
-                current,
-                head_collector,
-                pieces,
-                wave,
-                next_id,
-                false,
-            );
+            let prev_collect = ctx.collect_head_tag;
+            ctx.collect_head_tag = false;
+            write_buffered(*children, current, ctx);
+            ctx.collect_head_tag = prev_collect;
             current.push_str("</cordis-island>");
         }
         Html::Suspense {
@@ -715,13 +697,17 @@ fn write_buffered(
             ..
         } => {
             if !current.is_empty() {
-                pieces.push(BufferedPiece::Static(std::mem::take(current)));
+                ctx.pieces
+                    .push(BufferedPiece::Static(std::mem::take(current)));
             }
-            let id = *next_id;
-            *next_id += 1;
-            pieces.push(BufferedPiece::Slot);
-            wave.push(BufferedPending {
+            let id = *ctx.next_id;
+            *ctx.next_id += 1;
+            let slot_idx = ctx.slot_arena.len();
+            ctx.slot_arena.push(Vec::new());
+            ctx.pieces.push(BufferedPiece::Slot(slot_idx));
+            ctx.wave.push(BufferedPending {
                 id,
+                slot_idx,
                 error_fallback,
                 content,
             });
@@ -737,18 +723,20 @@ fn render_head_collector_buffered(head_collector: HeadCollector) -> String {
     let est: usize = nodes.iter().map(estimate_html_size).sum();
     let mut head_buf = String::with_capacity(est);
     let mut dummy_pieces = Vec::new();
+    let mut dummy_arena = Vec::new();
     let mut dummy_wave = Vec::new();
     let mut dummy_id = 0u64;
+    let mut ctx = BufferedWriteCtx {
+        head_collector: None,
+        head_insertion: None,
+        pieces: &mut dummy_pieces,
+        slot_arena: &mut dummy_arena,
+        wave: &mut dummy_wave,
+        next_id: &mut dummy_id,
+        collect_head_tag: false,
+    };
     for node in nodes {
-        write_buffered(
-            node,
-            &mut head_buf,
-            None,
-            &mut dummy_pieces,
-            &mut dummy_wave,
-            &mut dummy_id,
-            false,
-        );
+        write_buffered(node, &mut head_buf, &mut ctx);
     }
     head_buf
 }
@@ -776,27 +764,36 @@ pub async fn render_to_string_with_options(
 ) -> Result<String, SsrError> {
     let mut current = String::with_capacity(estimate_html_size(&html));
     let mut head_collector = HeadCollector::new();
-    let mut pieces = Vec::new();
+    let mut head_insertion = HeadInsertion::None;
+    let mut root_pieces = Vec::new();
+    let mut slot_arena = Vec::new();
     let mut wave = Vec::new();
     let mut next_id = 0u64;
 
-    write_buffered(
-        html,
-        &mut current,
-        Some(&mut head_collector),
-        &mut pieces,
-        &mut wave,
-        &mut next_id,
-        true,
-    );
+    {
+        let mut ctx = BufferedWriteCtx {
+            head_collector: Some(&mut head_collector),
+            head_insertion: Some(&mut head_insertion),
+            pieces: &mut root_pieces,
+            slot_arena: &mut slot_arena,
+            wave: &mut wave,
+            next_id: &mut next_id,
+            collect_head_tag: true,
+        };
+        write_buffered(html, &mut current, &mut ctx);
+    }
 
     if wave.is_empty() {
         let head_buf = render_head_collector_buffered(head_collector);
-        return Ok(inject_head_markup(current, &head_buf));
+        let head_close_offset = match head_insertion {
+            HeadInsertion::OffsetInFirstStatic(offset) => Some(offset),
+            HeadInsertion::None | HeadInsertion::Slot => None,
+        };
+        return Ok(splice_head_markup(current, &head_buf, head_close_offset));
     }
 
     if !current.is_empty() {
-        pieces.push(BufferedPiece::Static(current));
+        root_pieces.push(BufferedPiece::Static(current));
     }
 
     let deadline = RenderDeadline::new(options.render_timeout);
@@ -806,19 +803,19 @@ pub async fn render_to_string_with_options(
         let futs = wave.into_iter().map(|slot| {
             let limit = effective_timeout(options.boundary_timeout, remaining);
             let id = slot.id;
+            let slot_idx = slot.slot_idx;
             let error_fallback = slot.error_fallback;
             let content = slot.content;
             async move {
                 let res = await_with_timeout(content, limit, id).await;
-                (error_fallback, res)
+                (slot_idx, error_fallback, res)
             }
         });
         let results = join_all(futs).await;
 
         let mut next_wave = Vec::new();
-        let mut resolved_slots: Vec<Vec<BufferedPiece>> = Vec::with_capacity(results.len());
 
-        for (error_fallback, result) in results {
+        for (slot_idx, error_fallback, result) in results {
             let resolved_html = match result {
                 Ok(node) => node,
                 Err(err) => match options.error_mode {
@@ -831,53 +828,76 @@ pub async fn render_to_string_with_options(
 
             let mut sub_buf = String::with_capacity(estimate_html_size(&resolved_html));
             let mut sub_pieces = Vec::new();
-            write_buffered(
-                resolved_html,
-                &mut sub_buf,
-                Some(&mut head_collector),
-                &mut sub_pieces,
-                &mut next_wave,
-                &mut next_id,
-                false,
-            );
+            {
+                let mut ctx = BufferedWriteCtx {
+                    head_collector: Some(&mut head_collector),
+                    head_insertion: None,
+                    pieces: &mut sub_pieces,
+                    slot_arena: &mut slot_arena,
+                    wave: &mut next_wave,
+                    next_id: &mut next_id,
+                    collect_head_tag: false,
+                };
+                write_buffered(resolved_html, &mut sub_buf, &mut ctx);
+            }
             if !sub_buf.is_empty() {
                 sub_pieces.push(BufferedPiece::Static(sub_buf));
             }
-            resolved_slots.push(sub_pieces);
+            slot_arena[slot_idx] = sub_pieces;
         }
 
-        let mut next_pieces = Vec::with_capacity(pieces.len() + resolved_slots.len());
-        let mut slots_iter = resolved_slots.into_iter();
-        for piece in pieces {
-            match piece {
-                BufferedPiece::Static(s) => next_pieces.push(BufferedPiece::Static(s)),
-                BufferedPiece::Slot => {
-                    if let Some(sub) = slots_iter.next() {
-                        next_pieces.extend(sub);
-                    }
-                }
-            }
-        }
-        pieces = next_pieces;
         wave = next_wave;
     }
 
-    let total_len: usize = pieces
+    let head_buf = render_head_collector_buffered(head_collector);
+    let static_len: usize = root_pieces
         .iter()
+        .chain(slot_arena.iter().flat_map(|slot| slot.iter()))
         .map(|p| match p {
             BufferedPiece::Static(s) => s.len(),
-            BufferedPiece::Slot => 0,
+            BufferedPiece::Slot(_) | BufferedPiece::HeadSlot => 0,
         })
         .sum();
-    let mut out = String::with_capacity(total_len);
-    for piece in pieces {
-        if let BufferedPiece::Static(s) = piece {
-            out.push_str(&s);
+    let mut out = String::with_capacity(static_len + head_buf.len());
+
+    let mut head_injected = false;
+    let mut first_static_offset = match head_insertion {
+        HeadInsertion::OffsetInFirstStatic(offset) => Some(offset),
+        HeadInsertion::None | HeadInsertion::Slot => None,
+    };
+    let mut stack: Vec<std::vec::IntoIter<BufferedPiece>> = Vec::new();
+    stack.push(root_pieces.into_iter());
+
+    while let Some(iter) = stack.last_mut() {
+        match iter.next() {
+            Some(BufferedPiece::Static(s)) => {
+                if let Some(offset) = first_static_offset.take() {
+                    out.push_str(&s[..offset]);
+                    out.push_str(&head_buf);
+                    out.push_str(&s[offset..]);
+                    head_injected = true;
+                } else {
+                    out.push_str(&s);
+                }
+            }
+            Some(BufferedPiece::HeadSlot) => {
+                out.push_str(&head_buf);
+                head_injected = true;
+            }
+            Some(BufferedPiece::Slot(slot_idx)) => {
+                let slot_pieces = std::mem::take(&mut slot_arena[slot_idx]);
+                stack.push(slot_pieces.into_iter());
+            }
+            None => {
+                stack.pop();
+            }
         }
     }
 
-    let head_buf = render_head_collector_buffered(head_collector);
-    Ok(inject_head_markup(out, &head_buf))
+    if !head_injected && !head_buf.is_empty() {
+        out = splice_head_markup(out, &head_buf, None);
+    }
+    Ok(out)
 }
 
 type InFlightFuture = BoxFuture<'static, (u64, Option<Box<Html>>, Result<Html, SsrError>)>;
@@ -912,32 +932,39 @@ impl HtmlStream {
     fn new(html: Html, options: RenderOptions) -> Self {
         let mut shell = String::with_capacity(estimate_html_size(&html));
         let mut head_collector = HeadCollector::new();
+        let mut head_close_offset = None;
         let mut pending = Vec::new();
         let mut next_id = 0u64;
-        write_stream_node(
-            html,
-            &mut shell,
-            Some(&mut head_collector),
-            &mut pending,
-            &mut next_id,
-            false,
-            true,
-        );
+        {
+            let mut ctx = StreamWriteCtx {
+                head_collector: Some(&mut head_collector),
+                head_close_offset: Some(&mut head_close_offset),
+                pending: &mut pending,
+                next_id: &mut next_id,
+                inside_template: false,
+                collect_head_tag: true,
+            };
+            write_stream_node(html, &mut shell, &mut ctx);
+        }
         let mut emitted_stylesheets = HashSet::new();
         head_collector.record_stylesheets(&mut emitted_stylesheets);
-        let mut head_buf = String::new();
-        for node in head_collector.into_vec() {
-            write_stream_node(
-                node,
-                &mut head_buf,
-                None,
-                &mut pending,
-                &mut next_id,
-                false,
-                false,
-            );
+        let head_nodes = head_collector.into_vec();
+        let head_est: usize = head_nodes.iter().map(estimate_html_size).sum();
+        let mut head_buf = String::with_capacity(head_est);
+        {
+            let mut ctx = StreamWriteCtx {
+                head_collector: None,
+                head_close_offset: None,
+                pending: &mut pending,
+                next_id: &mut next_id,
+                inside_template: false,
+                collect_head_tag: false,
+            };
+            for node in head_nodes {
+                write_stream_node(node, &mut head_buf, &mut ctx);
+            }
         }
-        shell = inject_head_markup(shell, &head_buf);
+        shell = splice_head_markup(shell, &head_buf, head_close_offset);
 
         let inflight = FuturesUnordered::new();
         let mut active: Vec<Option<Option<Box<Html>>>> = Vec::new();
@@ -1033,32 +1060,52 @@ impl HtmlStream {
 
     fn build_deferred_chunk(&mut self, id: u64, island: Html) -> String {
         let est = estimate_html_size(&island);
-        let mut body_buf = String::with_capacity(est);
+        let script_open_len = self.script_open.as_deref().map_or(8, str::len);
+        let tail_est = self.closing_tail.as_ref().map_or(0, String::len);
+        let mut chunk = String::with_capacity(est + script_open_len + 128 + tail_est);
+
+        let _ = write!(
+            chunk,
+            "<template id=\"cordis-c-{id}\" data-cordis-c=\"{id}\">"
+        );
         let mut head_collector = HeadCollector::new();
         let mut nested = Vec::new();
         let mut next_id = self.next_id;
-        write_stream_node(
-            island,
-            &mut body_buf,
-            Some(&mut head_collector),
-            &mut nested,
-            &mut next_id,
-            true,
-            false,
-        );
+        {
+            let mut ctx = StreamWriteCtx {
+                head_collector: Some(&mut head_collector),
+                head_close_offset: None,
+                pending: &mut nested,
+                next_id: &mut next_id,
+                inside_template: true,
+                collect_head_tag: false,
+            };
+            write_stream_node(island, &mut chunk, &mut ctx);
+        }
+        chunk.push_str("</template>");
+
         let head_nodes =
             head_collector.into_vec_filtering_stylesheets(&mut self.emitted_stylesheets);
-        let mut head_buf = String::new();
-        for node in head_nodes {
-            write_stream_node(
-                node,
-                &mut head_buf,
-                None,
-                &mut nested,
-                &mut next_id,
-                true,
-                false,
-            );
+        if !head_nodes.is_empty() {
+            let head_start = chunk.len();
+            let _ = write!(chunk, "<template id=\"cordis-head-{id}\">");
+            let content_start = chunk.len();
+            let mut ctx = StreamWriteCtx {
+                head_collector: None,
+                head_close_offset: None,
+                pending: &mut nested,
+                next_id: &mut next_id,
+                inside_template: true,
+                collect_head_tag: false,
+            };
+            for node in head_nodes {
+                write_stream_node(node, &mut chunk, &mut ctx);
+            }
+            if chunk.len() == content_start {
+                chunk.truncate(head_start);
+            } else {
+                chunk.push_str("</template>");
+            }
         }
         self.next_id = next_id;
 
@@ -1072,27 +1119,7 @@ impl HtmlStream {
             None
         };
         let script_open = self.script_open.as_deref().unwrap_or("<script>");
-        let head_overhead = if head_buf.is_empty() {
-            0
-        } else {
-            head_buf.len() + 48
-        };
-        let tail_overhead = tail.as_ref().map_or(0, String::len);
-        let mut chunk = String::with_capacity(
-            body_buf.len() + head_overhead + script_open.len() + 96 + tail_overhead,
-        );
-
-        if !head_buf.is_empty() {
-            let _ = write!(
-                chunk,
-                "<template id=\"cordis-head-{id}\">{head_buf}</template>"
-            );
-        }
-        let _ = write!(
-            chunk,
-            "<template id=\"cordis-c-{id}\" data-cordis-c=\"{id}\">{body_buf}</template>{script_open}$cordisRC({id})</script>"
-        );
-
+        let _ = write!(chunk, "{script_open}$cordisRC({id})</script>");
         if let Some(tail) = tail {
             chunk.push_str(&tail);
         }
@@ -1102,37 +1129,49 @@ impl HtmlStream {
     fn build_terminal_cleanup_chunk(&mut self, failed: Option<(u64, Option<Box<Html>>)>) -> String {
         let remaining = std::mem::take(&mut self.active);
         let tail = self.closing_tail.take();
-        let script_open = self.script_open.as_deref().unwrap_or("<script>");
+        let script_open_len = self.script_open.as_deref().map_or(8, str::len);
+        let active_count =
+            usize::from(failed.is_some()) + remaining.iter().filter(|slot| slot.is_some()).count();
+        let tail_len = tail.as_ref().map_or(0, String::len);
+        let mut chunk = String::with_capacity(
+            active_count * (FALLBACK.len() + script_open_len + 128) + tail_len,
+        );
+
         let remaining_slots = remaining
             .into_iter()
             .enumerate()
             .filter_map(|(idx, slot)| slot.map(|fb| (idx as u64, fb)));
-        let mut chunk = String::with_capacity(128);
 
         for (id, error_fallback) in failed.into_iter().chain(remaining_slots) {
             let fb = error_fallback
                 .map(|b| *b)
                 .unwrap_or_else(|| Html::Raw(Cow::Borrowed(FALLBACK)));
-            let mut body_buf = String::with_capacity(estimate_html_size(&fb));
-            let mut head_collector = HeadCollector::new();
-            write_static_fallback(fb, &mut body_buf, Some(&mut head_collector));
-            let head_nodes =
-                head_collector.into_vec_filtering_stylesheets(&mut self.emitted_stylesheets);
-            let mut head_buf = String::new();
-            for node in head_nodes {
-                write_static_fallback(node, &mut head_buf, None);
-            }
-
-            if !head_buf.is_empty() {
-                let _ = write!(
-                    chunk,
-                    "<template id=\"cordis-head-{id}\">{head_buf}</template>"
-                );
-            }
             let _ = write!(
                 chunk,
-                "<template id=\"cordis-c-{id}\" data-cordis-c=\"{id}\">{body_buf}</template>{script_open}$cordisRC({id})</script>"
+                "<template id=\"cordis-c-{id}\" data-cordis-c=\"{id}\">"
             );
+            let mut head_collector = HeadCollector::new();
+            write_static_fallback(fb, &mut chunk, Some(&mut head_collector));
+            chunk.push_str("</template>");
+
+            let head_nodes =
+                head_collector.into_vec_filtering_stylesheets(&mut self.emitted_stylesheets);
+            if !head_nodes.is_empty() {
+                let head_start = chunk.len();
+                let _ = write!(chunk, "<template id=\"cordis-head-{id}\">");
+                let content_start = chunk.len();
+                for node in head_nodes {
+                    write_static_fallback(node, &mut chunk, None);
+                }
+                if chunk.len() == content_start {
+                    chunk.truncate(head_start);
+                } else {
+                    chunk.push_str("</template>");
+                }
+            }
+
+            let script_open = self.script_open.as_deref().unwrap_or("<script>");
+            let _ = write!(chunk, "{script_open}$cordisRC({id})</script>");
         }
 
         if let Some(tail) = tail {

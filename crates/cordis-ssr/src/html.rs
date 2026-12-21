@@ -299,12 +299,12 @@ pub fn decode_island_props<T: DeserializeOwned>(encoded: &str) -> Result<T, SsrE
     postcard::from_bytes(&bytes).map_err(SsrError::from)
 }
 
-pub(crate) fn encode_base64(bytes: &[u8]) -> String {
+pub(crate) fn write_base64(bytes: &[u8], out: &mut String) {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     if bytes.is_empty() {
-        return String::new();
+        return;
     }
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    out.reserve(bytes.len().div_ceil(3) * 4);
     let (chunks, remainder) = bytes.as_chunks::<3>();
     for chunk in chunks {
         let n = (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
@@ -330,6 +330,14 @@ pub(crate) fn encode_base64(bytes: &[u8]) -> String {
         }
         _ => {}
     }
+}
+
+pub(crate) fn encode_base64(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    write_base64(bytes, &mut out);
     out
 }
 

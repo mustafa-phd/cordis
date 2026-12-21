@@ -911,6 +911,274 @@ mod tests {
             ));
             assert!(!chunks[2].contains("/app.css"));
         }
+
+        #[tokio::test]
+        async fn raw_html_head_close_fallback_injection_in_sync_async_and_stream() {
+            // Sync buffered path with raw </head> (head_close_offset is None).
+            let sync_tree = fragment([
+                raw("<!doctype html><html><head><title>Raw</title></head><body>"),
+                Html::Head(vec![
+                    h("meta")
+                        .attr("name", "description")
+                        .attr("content", "raw-sync"),
+                ]),
+                h("p").text("body"),
+                raw("</body></html>"),
+            ]);
+            let sync_html = render_sync(sync_tree);
+            assert_eq!(
+                sync_html,
+                "<!doctype html><html><head><title>Raw</title><meta name=\"description\" content=\"raw-sync\"></head><body><p>body</p></body></html>"
+            );
+
+            // Async buffered path with raw </head> and Suspense contributing Html::Head.
+            let async_tree = fragment([
+                raw("<!doctype html><html><head><title>Raw</title></head><body>"),
+                suspense("wait", async {
+                    fragment([
+                        Html::Head(vec![
+                            h("meta").attr("name", "robots").attr("content", "noindex"),
+                        ]),
+                        h("p").text("async-body"),
+                    ])
+                }),
+                raw("</body></html>"),
+            ]);
+            let async_html = render_to_string(async_tree).await;
+            assert_eq!(
+                async_html,
+                "<!doctype html><html><head><title>Raw</title><meta name=\"robots\" content=\"noindex\"></head><body><p>async-body</p></body></html>"
+            );
+
+            // Streaming shell path with raw </head> (head_close_offset is None).
+            let stream_tree = fragment([
+                raw("<!doctype html><html><head><title>Raw</title></head><body>"),
+                Html::Head(vec![
+                    h("link").attr("rel", "stylesheet").attr("href", "/raw.css"),
+                ]),
+                h("p").text("stream-body"),
+                raw("</body></html>"),
+            ]);
+            let mut chunks = Vec::new();
+            let mut stream = render_stream(stream_tree);
+            while let Some(item) = stream.next().await {
+                chunks.push(item.expect("chunk"));
+            }
+            assert_eq!(chunks.len(), 1);
+            assert_eq!(
+                chunks[0],
+                "<!doctype html><html><head><title>Raw</title><link rel=\"stylesheet\" href=\"/raw.css\"></head><body><p>stream-body</p></body></html>"
+            );
+
+            // BufferedPiece::HeadSlot path when <head> appears after a Suspense boundary.
+            let head_after_suspense = fragment([
+                suspense("wait", async {
+                    fragment([
+                        Html::Head(vec![h("meta").attr("name", "slot").attr("content", "ok")]),
+                        h("span").text("before"),
+                    ])
+                }),
+                h("head").child(h("title").text("Late")),
+            ]);
+            let late_html = render_to_string(head_after_suspense).await;
+            assert_eq!(
+                late_html,
+                "<span>before</span><head><title>Late</title><meta name=\"slot\" content=\"ok\"></head>"
+            );
+        }
+
+        #[tokio::test]
+        async fn deeply_nested_suspense_wave_order_depth_40() {
+            const DEPTH: usize = 40;
+            fn build_nested(depth: usize) -> Html {
+                if depth == 0 {
+                    return fragment([
+                        Html::Head(vec![h("meta").attr("name", "depth").attr("content", "40")]),
+                        h("em").text("leaf"),
+                    ]);
+                }
+                fragment([
+                    text(format!("[open-{depth}]")),
+                    suspense(
+                        format!("fb-{depth}"),
+                        async move { build_nested(depth - 1) },
+                    ),
+                    text(format!("[close-{depth}]")),
+                ])
+            }
+
+            let doc = document(
+                "en",
+                h("head").child(h("title").text("Deep")),
+                h("body").child(build_nested(DEPTH)),
+            );
+            let rendered = render_to_string(doc).await;
+
+            let mut expected = String::from(
+                "<!doctype html><html lang=\"en\"><head><title>Deep</title><meta name=\"depth\" content=\"40\"></head><body>",
+            );
+            for d in (1..=DEPTH).rev() {
+                expected.push_str(&format!("[open-{d}]"));
+            }
+            expected.push_str("<em>leaf</em>");
+            for d in 1..=DEPTH {
+                expected.push_str(&format!("[close-{d}]"));
+            }
+            expected.push_str("</body></html>");
+            assert_eq!(rendered, expected);
+        }
+
+        #[tokio::test]
+        async fn deferred_head_template_swapping_in_single_buffer_chunks() {
+            // Normal deferred chunk emits cordis-c-{id}, then cordis-head-{id}, then swap script, then tail.
+            let page = document(
+                "en",
+                h("head").child(h("title").text("Shell")),
+                h("body").child(suspense("loading", async {
+                    fragment([
+                        Html::Head(vec![
+                            h("title").text("Swapped"),
+                            h("meta")
+                                .attr("name", "description")
+                                .attr("content", "deferred"),
+                        ]),
+                        h("article").text("content"),
+                    ])
+                })),
+            );
+            let mut chunks = Vec::new();
+            let mut stream = render_stream(page);
+            while let Some(item) = stream.next().await {
+                chunks.push(item.expect("chunk"));
+            }
+            assert_eq!(chunks.len(), 3);
+            let deferred = &chunks[2];
+            let pos_body = deferred
+                .find("<template id=\"cordis-c-0\" data-cordis-c=\"0\"><article>content</article></template>")
+                .expect("body template missing");
+            let pos_head = deferred
+                .find("<template id=\"cordis-head-0\"><title>Swapped</title><meta name=\"description\" content=\"deferred\"></template>")
+                .expect("head template missing");
+            let pos_script = deferred
+                .find("<script>$cordisRC(0)</script>")
+                .expect("swap script missing");
+            let pos_tail = deferred
+                .find("</body></html>")
+                .expect("closing tail missing");
+            assert!(pos_body < pos_head && pos_head < pos_script && pos_script < pos_tail);
+
+            // Terminal cleanup chunk also emits cordis-c-{id}, then cordis-head-{id}, then swap script.
+            let strict_doc = document(
+                "en",
+                h("head"),
+                h("body").child(try_suspense_with_error_fallback(
+                    "loading",
+                    fragment([
+                        Html::Head(vec![h("title").text("Error Title")]),
+                        h("p").text("fallback-body"),
+                    ]),
+                    async { Err::<Html, _>("boom") },
+                )),
+            );
+            let mut strict_stream = render_stream_with_options(
+                strict_doc,
+                RenderOptions::new().with_error_mode(ErrorMode::Strict),
+            );
+            let _shell = strict_stream.next().await.unwrap().unwrap();
+            let _rt = strict_stream.next().await.unwrap().unwrap();
+            let cleanup = strict_stream.next().await.unwrap().unwrap();
+            let c_body = cleanup
+                .find("<template id=\"cordis-c-0\" data-cordis-c=\"0\"><p>fallback-body</p></template>")
+                .expect("cleanup body template missing");
+            let c_head = cleanup
+                .find("<template id=\"cordis-head-0\"><title>Error Title</title></template>")
+                .expect("cleanup head template missing");
+            let c_script = cleanup
+                .find("<script>$cordisRC(0)</script>")
+                .expect("cleanup swap script missing");
+            assert!(c_body < c_head && c_head < c_script);
+            assert!(cleanup.ends_with("</body></html>"));
+            assert_eq!(
+                strict_stream.next().await.unwrap().unwrap_err(),
+                SsrError::Deferred("boom".to_owned())
+            );
+        }
+
+        #[tokio::test]
+        async fn template_breakout_neutralization_for_into_html_and_into_deferred_html() {
+            let make_attack_response = || FragmentResponse {
+                slot_id: 0,
+                head: vec![
+                    HeadElement::Meta {
+                        name: "description".to_owned(),
+                        content: "first".to_owned(),
+                    },
+                    HeadElement::Meta {
+                        name: "DESCRIPTION".to_owned(),
+                        content: "second".to_owned(),
+                    },
+                    HeadElement::Style("div{}</style></TEMPLATE>".to_owned()),
+                ],
+                body: FragmentBody::Markup(
+                    "<p>ok</p></template><script>a()</script></TEMPLATE></TeMpLaTe>".to_owned(),
+                ),
+            };
+
+            // Standalone FragmentResponse::into_html neutralizes </template and deduplicates head via renderer.
+            let sync_rendered = render_sync(make_attack_response().into_html().expect("into_html"));
+            assert!(!sync_rendered.to_ascii_lowercase().contains("</template"));
+            assert!(
+                sync_rendered
+                    .contains("&lt;/template><script>a()</script>&lt;/TEMPLATE>&lt;/TeMpLaTe>")
+            );
+            assert_eq!(sync_rendered.matches("DESCRIPTION").count(), 1);
+            assert!(!sync_rendered.contains("content=\"first\""));
+
+            // Deferred streaming with FragmentResponse::into_deferred_html neutralizes </template once in HtmlStream.
+            let deferred_page = document(
+                "en",
+                h("head"),
+                h("body").child(suspense("loading", async move {
+                    make_attack_response()
+                        .into_deferred_html()
+                        .expect("into_deferred_html")
+                })),
+            );
+            let mut chunks = Vec::new();
+            let mut stream = render_stream(deferred_page);
+            while let Some(item) = stream.next().await {
+                chunks.push(item.expect("chunk"));
+            }
+            assert_eq!(chunks.len(), 3);
+            let deferred = &chunks[2];
+            assert!(deferred.contains(
+                "<template id=\"cordis-c-0\" data-cordis-c=\"0\"><p>ok</p>&lt;/template><script>a()</script>&lt;/TEMPLATE>&lt;/TeMpLaTe></template>"
+            ));
+            assert!(deferred.contains(
+                r#"<template id="cordis-head-0"><meta name="DESCRIPTION" content="second"><style>div{}<\/style><\/TEMPLATE></style></template>"#
+            ));
+            assert!(!deferred.contains("content=\"first\""));
+
+            // into_deferred_html handles Text and Error bodies identically.
+            let text_res = FragmentResponse {
+                slot_id: 1,
+                head: Vec::new(),
+                body: FragmentBody::Text("<b>hi</b>".to_owned()),
+            };
+            assert_eq!(
+                render_sync(text_res.into_deferred_html().expect("text deferred")),
+                "&lt;b&gt;hi&lt;/b&gt;"
+            );
+            let err_res = FragmentResponse {
+                slot_id: 2,
+                head: Vec::new(),
+                body: FragmentBody::Error("guest err".to_owned()),
+            };
+            assert_eq!(
+                err_res.into_deferred_html().err(),
+                Some(SsrError::Deferred("guest err".to_owned()))
+            );
+        }
     }
 
     #[test]
