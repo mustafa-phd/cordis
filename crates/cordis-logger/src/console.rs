@@ -1,4 +1,3 @@
-mod pool;
 mod style;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
@@ -20,11 +19,10 @@ use crate::lock::lock;
 use crate::redact::redact_message_compiled;
 use crate::value::{LogError, LoggerType, Message, write_hex_lower};
 
-#[cfg(target_arch = "wasm32")]
-use pool::FORMAT_SCRATCH;
 #[cfg(not(target_arch = "wasm32"))]
-use pool::acquire_format_buffer;
-pub(crate) use pool::{MSG_SCRATCH, with_scratch_buf};
+use crate::pool::acquire_format_buffer;
+#[cfg(target_arch = "wasm32")]
+use crate::pool::{FORMAT_SCRATCH, with_scratch_buf};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use style::utc_parts_from_millis;
 pub use style::{

@@ -9,9 +9,10 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 
 use crate::console::{LabelAlign, LabelStyle, write_duration_ms, write_timestamp_template};
-use crate::exporter::{EncodedRecord, ExportOutcome, Exporter, ExporterConfig, OutputFormat};
+use crate::exporter::{ExportOutcome, Exporter, ExporterConfig, OutputFormat};
 use crate::format::{Logger, write_bindings_json_or_empty, write_spaces};
 use crate::lock::lock;
+use crate::pool::{acquire_byte_buffer, acquire_format_buffer, release_format_buffer};
 use crate::redact::redact_message_compiled;
 use crate::value::{LogError, LoggerType, Message, write_hex_lower};
 
@@ -428,33 +429,37 @@ impl Exporter for FileExporter {
         is_report: bool,
     ) -> ExportOutcome {
         if self.config.meta.format == OutputFormat::Postcard {
-            return match Logger::encode_redacted(&self.config, message) {
-                Ok(EncodedRecord::Binary(payload)) => {
-                    let Ok(len_u32) = u32::try_from(payload.len()) else {
+            let (mut buf, recycler_id) = acquire_byte_buffer();
+            buf.extend_from_slice(&[0u8; 4]);
+            return match postcard::to_extend(message, buf) {
+                Ok(mut frame) => {
+                    let payload_len = frame.len() - 4;
+                    let Ok(len_u32) = u32::try_from(payload_len) else {
+                        if recycler_id != 0 {
+                            release_format_buffer(frame);
+                        }
                         return ExportOutcome::Failed(LogError::new(
                             "postcard log frame exceeds u32::MAX bytes",
                         ));
                     };
-                    let mut frame = Vec::with_capacity(4 + payload.len());
-                    frame.extend_from_slice(&len_u32.to_be_bytes());
-                    frame.extend_from_slice(&payload);
+                    frame[..4].copy_from_slice(&len_u32.to_be_bytes());
                     self.writer
-                        .enqueue(frame, message.ts, message.sn, is_report)
-                }
-                Ok(EncodedRecord::Text(mut text)) => {
-                    text.push('\n');
-                    self.writer
-                        .enqueue(text.into_bytes(), message.ts, message.sn, is_report)
+                        .enqueue(frame, message.ts, message.sn, is_report, recycler_id)
                 }
                 Err(err) => ExportOutcome::Failed(LogError::new(err.to_string())),
             };
         }
 
-        let mut buf = String::with_capacity(128);
+        let (mut buf, recycler_id) = acquire_format_buffer();
         self.render_pre_redacted_into(message, &mut buf);
         buf.push('\n');
-        self.writer
-            .enqueue(buf.into_bytes(), message.ts, message.sn, is_report)
+        self.writer.enqueue(
+            buf.into_bytes(),
+            message.ts,
+            message.sn,
+            is_report,
+            recycler_id,
+        )
     }
 
     fn attach_settlement(
