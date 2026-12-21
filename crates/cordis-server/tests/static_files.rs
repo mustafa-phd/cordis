@@ -2778,3 +2778,124 @@ async fn static_70_dotfiles_policy_enforced_after_symlink_realpath() {
     assert_eq!(r_cfg.text().await.unwrap(), "[core]\n");
     env_allow.dispose().await;
 }
+
+#[tokio::test]
+async fn static_71_sidecar_cache_reuses_stats_and_invalidates_on_base_change() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::RwLock as StdRwLock;
+
+    struct CountingSidecarFs {
+        inner: StdRwLock<Arc<MemoryFs>>,
+        br_stats: Arc<AtomicUsize>,
+        gz_stats: Arc<AtomicUsize>,
+    }
+
+    impl FsProvider for CountingSidecarFs {
+        fn capabilities(&self) -> Capabilities {
+            self.inner.read().unwrap().capabilities()
+        }
+        fn supported_ops(&self) -> SupportedOps {
+            self.inner.read().unwrap().supported_ops()
+        }
+        fn stat(&self, url: Url, follow: bool) -> BoxFuture<'_, FsResult<Stats>> {
+            if url.path().ends_with(".br") {
+                self.br_stats.fetch_add(1, Ordering::SeqCst);
+            } else if url.path().ends_with(".gz") {
+                self.gz_stats.fetch_add(1, Ordering::SeqCst);
+            }
+            let fs = Arc::clone(&self.inner.read().unwrap());
+            Box::pin(async move { fs.stat(url, follow).await })
+        }
+        fn realpath(&self, url: Url) -> BoxFuture<'_, FsResult<cordis_fs::RealpathResult>> {
+            let fs = Arc::clone(&self.inner.read().unwrap());
+            Box::pin(async move { fs.realpath(url).await })
+        }
+        fn read(&self, url: Url, options: ReadOptions) -> BoxFuture<'_, FsResult<ReadResult>> {
+            let fs = Arc::clone(&self.inner.read().unwrap());
+            Box::pin(async move { fs.read(url, options).await })
+        }
+    }
+
+    let mut initial = BTreeMap::new();
+    initial.insert("app.js".to_owned(), MemoryTree::text("console.log('v1');"));
+    initial.insert("app.js.gz".to_owned(), MemoryTree::text("GZIP_V1"));
+
+    let br_stats = Arc::new(AtomicUsize::new(0));
+    let gz_stats = Arc::new(AtomicUsize::new(0));
+    let provider = Arc::new(CountingSidecarFs {
+        inner: StdRwLock::new(Arc::new(build_memory_fs(initial))),
+        br_stats: Arc::clone(&br_stats),
+        gz_stats: Arc::clone(&gz_stats),
+    });
+
+    let ctx = Context::new();
+    let fs = Fs::with_base_url("memory:///").unwrap();
+    let provider_dyn: Arc<dyn FsProvider> = provider.clone();
+    let _mount = fs.mount("memory:", provider_dyn).unwrap();
+    let _ = ctx.provide_named("std:fs", Arc::new(fs));
+
+    let server = Server::start(&ctx, ServerConfig::new(0)).await.unwrap();
+    let url = server.public_url();
+    let mut cfg = StaticConfig::new("memory:///site/");
+    cfg.precompressed = true;
+    register(&ctx, cfg).unwrap();
+    let client = Http::register(&ctx, HttpConfig::default()).unwrap();
+
+    let mut req_cfg = RequestConfig::new();
+    req_cfg.config.headers = cordis_http::HeaderPatch::new().set("accept-encoding", "br, gzip");
+
+    // First request probes .br (miss) and .gz (hit) in parallel.
+    let r1 = client
+        .request(&format!("{url}/app.js"), req_cfg.clone())
+        .await
+        .unwrap();
+    assert_eq!(r1.status, 200);
+    assert_eq!(r1.headers.get("content-encoding"), Some("gzip"));
+    assert_eq!(r1.bytes().await.unwrap().as_ref(), b"GZIP_V1");
+    let br_after_1 = br_stats.load(Ordering::SeqCst);
+    let gz_after_1 = gz_stats.load(Ordering::SeqCst);
+    assert!(br_after_1 >= 1 && gz_after_1 >= 1);
+
+    // Second request with identical base mtime/size hits the SidecarCache with zero sidecar stats.
+    let r2 = client
+        .request(&format!("{url}/app.js"), req_cfg.clone())
+        .await
+        .unwrap();
+    assert_eq!(r2.status, 200);
+    assert_eq!(r2.headers.get("content-encoding"), Some("gzip"));
+    assert_eq!(r2.bytes().await.unwrap().as_ref(), b"GZIP_V1");
+    assert_eq!(
+        br_stats.load(Ordering::SeqCst),
+        br_after_1,
+        "cached missing .br should not re-stat"
+    );
+    assert_eq!(
+        gz_stats.load(Ordering::SeqCst),
+        gz_after_1,
+        "cached present .gz should not re-stat"
+    );
+
+    // Mutate the base file size and add a .br sidecar; cache must invalidate and pick up .br.
+    let mut updated = BTreeMap::new();
+    updated.insert(
+        "app.js".to_owned(),
+        MemoryTree::text("console.log('v2-longer-payload');"),
+    );
+    updated.insert("app.js.br".to_owned(), MemoryTree::text("BROTLI_V2"));
+    updated.insert("app.js.gz".to_owned(), MemoryTree::text("GZIP_V2"));
+    *provider.inner.write().unwrap() = Arc::new(build_memory_fs(updated));
+
+    let r3 = client
+        .request(&format!("{url}/app.js"), req_cfg)
+        .await
+        .unwrap();
+    assert_eq!(r3.status, 200);
+    assert_eq!(r3.headers.get("content-encoding"), Some("br"));
+    assert_eq!(r3.bytes().await.unwrap().as_ref(), b"BROTLI_V2");
+    assert!(
+        br_stats.load(Ordering::SeqCst) > br_after_1,
+        "base file size change must invalidate SidecarCache and re-probe .br"
+    );
+
+    let _ = ctx.fiber().dispose().await;
+}

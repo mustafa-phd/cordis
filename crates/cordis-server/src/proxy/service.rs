@@ -1,15 +1,19 @@
 //! Native `cordis-server` and `cordis-http` integration for `cordis-server-proxy`.
 
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use crate::{
-    BoxByteStream, HttpMiddleware, HttpResponseData, HttpRoute, RouteOptions, Server, ServerError,
-    WsAcceptOptions, WsAssembleError, WsMessage, WsMessageAssembler, WsOptionsHandler, WsRoute,
+    BoxByteStream, HttpMiddleware, HttpResponseData, HttpRoute, IncomingBody, RouteOptions, Server,
+    ServerError, WsAcceptOptions, WsAssembleError, WsMessage, WsMessageAssembler, WsOptionsHandler,
+    WsRoute,
 };
 use cordis_core::Context;
 use cordis_http::{
-    merge_headers, Http, HttpConfig, HttpErrorCode, RedirectMode, RequestBody, RequestConfig,
+    merge_headers, Http, HttpConfig, HttpError as ClientHttpError, HttpErrorCode, RedirectMode,
+    RequestBody, RequestConfig,
 };
 use futures_util::StreamExt;
 use ntex::http::header::{HeaderName, HeaderValue, SEC_WEBSOCKET_PROTOCOL};
@@ -91,17 +95,34 @@ pub fn register(ctx: &Context, config: ProxyConfig) -> Result<ProxyHandle, Proxy
             };
 
             let method = req.method().to_owned();
-            let has_body = matches!(method.as_str(), "POST" | "PUT" | "PATCH");
-            let body = if has_body {
-                // Enforce server `bodyLimit` before contacting upstream so 413 propagates cleanly.
-                let bytes = req.bytes().await?;
-                if bytes.is_empty() {
-                    RequestBody::Empty
-                } else {
-                    RequestBody::bytes(bytes)
+            let body_limit_exceeded = Arc::new(AtomicBool::new(false));
+            // Enforce server `bodyLimit` up front on Content-Length and incrementally while
+            // streaming request payloads to upstream for any HTTP method (including DELETE, etc.).
+            let body = match req.take_body().await? {
+                IncomingBody::Empty => RequestBody::Empty,
+                IncomingBody::Buffered(bytes) => RequestBody::bytes(bytes),
+                IncomingBody::Stream(stream) => {
+                    let exceeded = Arc::clone(&body_limit_exceeded);
+                    let mapped = stream.map(move |item| match item {
+                        Ok(chunk) => Ok(chunk),
+                        Err(err) => {
+                            if matches!(err, ServerError::Http(ref http_err) if http_err.status == 413)
+                            {
+                                exceeded.store(true, Ordering::Release);
+                            }
+                            Err(ClientHttpError::new(
+                                err.to_string(),
+                                Some(HttpErrorCode::Aborted),
+                                None,
+                                None,
+                                None,
+                                None,
+                                None,
+                            ))
+                        }
+                    });
+                    RequestBody::stream(mapped)
                 }
-            } else {
-                RequestBody::Empty
             };
 
             let forwarded = req.with_headers(|incoming_headers| {
@@ -118,8 +139,16 @@ pub fn register(ctx: &Context, config: ProxyConfig) -> Result<ProxyHandle, Proxy
             };
 
             let upstream_resp = match http.request(url.as_str(), req_cfg).await {
-                Ok(resp) => resp,
+                Ok(resp) => {
+                    if body_limit_exceeded.load(Ordering::Acquire) {
+                        return Err(crate::HttpError::payload_too_large().into());
+                    }
+                    resp
+                }
                 Err(err) => {
+                    if body_limit_exceeded.load(Ordering::Acquire) {
+                        return Err(crate::HttpError::payload_too_large().into());
+                    }
                     if err.code() == Some(HttpErrorCode::Timeout) {
                         return Ok(Some(
                             HttpResponseData::empty(504).with_status_text("Gateway Timeout"),
@@ -199,8 +228,13 @@ pub fn register(ctx: &Context, config: ProxyConfig) -> Result<ProxyHandle, Proxy
 
             // Connect to the upstream WebSocket on the current ntex worker thread so we know
             // whether the upstream handshake succeeded before calling `accept()`.
-            let (open_tx, open_rx) = oneshot::channel::<Result<UpstreamWsChannels, String>>();
+            let (open_tx, open_rx) =
+                oneshot::channel::<Result<UpstreamWsChannels, UpstreamConnectError>>();
             let target_url_str = ws_url.to_string();
+            let connect_timeout = resolved_http_cfg
+                .timeout
+                .filter(|&ms| ms > 0)
+                .map(Duration::from_millis);
             let header_pairs: Vec<(String, String)> = merged_headers
                 .iter_grouped()
                 .map(|(k, values)| {
@@ -231,7 +265,8 @@ pub fn register(ctx: &Context, config: ProxyConfig) -> Result<ProxyHandle, Proxy
                         ws_cfg = match ws_cfg.set_header(name, val) {
                             Ok(next_cfg) => next_cfg,
                             Err(err) => {
-                                let _ = open_tx.send(Err(err.to_string()));
+                                let _ = open_tx
+                                    .send(Err(UpstreamConnectError::Failed(err.to_string())));
                                 return;
                             }
                         };
@@ -239,10 +274,20 @@ pub fn register(ctx: &Context, config: ProxyConfig) -> Result<ProxyHandle, Proxy
                 }
                 let shared_cfg = SharedCfg::new("CORDIS-PROXY-WS").add(ws_cfg).build();
                 let client = WsClient::new(&target_url_str, shared_cfg);
-                let conn = match client.connect().await {
+                let conn_result = match connect_timeout {
+                    Some(dur) => match tokio::time::timeout(dur, client.connect()).await {
+                        Ok(res) => res.map_err(|err| UpstreamConnectError::Failed(err.to_string())),
+                        Err(_) => Err(UpstreamConnectError::Timeout),
+                    },
+                    None => client
+                        .connect()
+                        .await
+                        .map_err(|err| UpstreamConnectError::Failed(err.to_string())),
+                };
+                let conn = match conn_result {
                     Ok(c) => c.seal(),
                     Err(err) => {
-                        let _ = open_tx.send(Err(err.to_string()));
+                        let _ = open_tx.send(Err(err));
                         return;
                     }
                 };
@@ -256,8 +301,9 @@ pub fn register(ctx: &Context, config: ProxyConfig) -> Result<ProxyHandle, Proxy
 
                 let sink = conn.sink();
                 let rx = conn.receiver();
-                let (out_tx, mut out_rx) = mpsc::unbounded_channel::<UpstreamOutCmd>();
-                let (in_tx, in_rx) = mpsc::unbounded_channel::<UpstreamInEvent>();
+                let (out_tx, mut out_rx) =
+                    mpsc::channel::<UpstreamOutCmd>(WS_RELAY_CHANNEL_CAPACITY);
+                let (in_tx, in_rx) = mpsc::channel::<UpstreamInEvent>(WS_RELAY_CHANNEL_CAPACITY);
 
                 if open_tx
                     .send(Ok(UpstreamWsChannels {
@@ -267,6 +313,12 @@ pub fn register(ctx: &Context, config: ProxyConfig) -> Result<ProxyHandle, Proxy
                     }))
                     .is_err()
                 {
+                    let _ = sink
+                        .send(Message::Close(Some(CloseReason {
+                            code: CloseCode::Normal,
+                            description: None,
+                        })))
+                        .await;
                     return;
                 }
 
@@ -306,19 +358,38 @@ pub fn register(ctx: &Context, config: ProxyConfig) -> Result<ProxyHandle, Proxy
                     }
                 });
 
-                // Reader loop: upstream -> downstream
+                // Reader loop: upstream -> downstream (with bounded backpressure & disconnect exit)
                 let mut assembler = WsMessageAssembler::new(ws_max_payload);
                 let mut closed_signaled = false;
-                while let Some(frame_res) = rx.recv().await {
+                loop {
+                    let frame_res = tokio::select! {
+                        biased;
+                        _ = in_tx.closed() => {
+                            let _ = sink
+                                .send(Message::Close(Some(CloseReason {
+                                    code: CloseCode::Normal,
+                                    description: None,
+                                })))
+                                .await;
+                            closed_signaled = true;
+                            break;
+                        }
+                        next = rx.recv() => match next {
+                            Some(res) => res,
+                            None => break,
+                        },
+                    };
                     match frame_res {
                         Ok(Frame::Text(b)) => match assembler.push_text(&b) {
                             Ok(WsMessage::Text(text)) => {
-                                if in_tx.send(UpstreamInEvent::Text(text)).is_err() {
+                                if in_tx.send(UpstreamInEvent::Text(text)).await.is_err() {
+                                    closed_signaled = true;
                                     break;
                                 }
                             }
                             Ok(WsMessage::Binary(bytes)) => {
-                                if in_tx.send(UpstreamInEvent::Binary(bytes)).is_err() {
+                                if in_tx.send(UpstreamInEvent::Binary(bytes)).await.is_err() {
+                                    closed_signaled = true;
                                     break;
                                 }
                             }
@@ -329,19 +400,21 @@ pub fn register(ctx: &Context, config: ProxyConfig) -> Result<ProxyHandle, Proxy
                                         description: Some("Message too big".to_owned()),
                                     })))
                                     .await;
-                                let _ = in_tx.send(UpstreamInEvent::PayloadTooLarge);
+                                let _ = in_tx.send(UpstreamInEvent::PayloadTooLarge).await;
                                 closed_signaled = true;
                                 break;
                             }
                         },
                         Ok(Frame::Binary(b)) => match assembler.push_binary(&b) {
                             Ok(WsMessage::Binary(bytes)) => {
-                                if in_tx.send(UpstreamInEvent::Binary(bytes)).is_err() {
+                                if in_tx.send(UpstreamInEvent::Binary(bytes)).await.is_err() {
+                                    closed_signaled = true;
                                     break;
                                 }
                             }
                             Ok(WsMessage::Text(text)) => {
-                                if in_tx.send(UpstreamInEvent::Text(text)).is_err() {
+                                if in_tx.send(UpstreamInEvent::Text(text)).await.is_err() {
+                                    closed_signaled = true;
                                     break;
                                 }
                             }
@@ -352,19 +425,21 @@ pub fn register(ctx: &Context, config: ProxyConfig) -> Result<ProxyHandle, Proxy
                                         description: Some("Message too big".to_owned()),
                                     })))
                                     .await;
-                                let _ = in_tx.send(UpstreamInEvent::PayloadTooLarge);
+                                let _ = in_tx.send(UpstreamInEvent::PayloadTooLarge).await;
                                 closed_signaled = true;
                                 break;
                             }
                         },
                         Ok(Frame::Continuation(item)) => match assembler.push_continuation(item) {
                             Ok(Some(WsMessage::Text(text))) => {
-                                if in_tx.send(UpstreamInEvent::Text(text)).is_err() {
+                                if in_tx.send(UpstreamInEvent::Text(text)).await.is_err() {
+                                    closed_signaled = true;
                                     break;
                                 }
                             }
                             Ok(Some(WsMessage::Binary(bytes))) => {
-                                if in_tx.send(UpstreamInEvent::Binary(bytes)).is_err() {
+                                if in_tx.send(UpstreamInEvent::Binary(bytes)).await.is_err() {
+                                    closed_signaled = true;
                                     break;
                                 }
                             }
@@ -376,7 +451,7 @@ pub fn register(ctx: &Context, config: ProxyConfig) -> Result<ProxyHandle, Proxy
                                         description: Some("Message too big".to_owned()),
                                     })))
                                     .await;
-                                let _ = in_tx.send(UpstreamInEvent::PayloadTooLarge);
+                                let _ = in_tx.send(UpstreamInEvent::PayloadTooLarge).await;
                                 closed_signaled = true;
                                 break;
                             }
@@ -392,7 +467,7 @@ pub fn register(ctx: &Context, config: ProxyConfig) -> Result<ProxyHandle, Proxy
                                 Some(r) => (u16::from(r.code), r.description.unwrap_or_default()),
                                 None => (1000, String::new()),
                             };
-                            let _ = in_tx.send(UpstreamInEvent::Close(code, desc));
+                            let _ = in_tx.send(UpstreamInEvent::Close(code, desc)).await;
                             closed_signaled = true;
                             break;
                         }
@@ -403,24 +478,31 @@ pub fn register(ctx: &Context, config: ProxyConfig) -> Result<ProxyHandle, Proxy
                                     description: Some("Message too big".to_owned()),
                                 })))
                                 .await;
-                            let _ = in_tx.send(UpstreamInEvent::PayloadTooLarge);
+                            let _ = in_tx.send(UpstreamInEvent::PayloadTooLarge).await;
                             closed_signaled = true;
                             break;
                         }
                         Err(_) => {
-                            let _ = in_tx.send(UpstreamInEvent::Error);
+                            let _ = in_tx.send(UpstreamInEvent::Error).await;
                             closed_signaled = true;
                             break;
                         }
                     }
                 }
                 if !closed_signaled {
-                    let _ = in_tx.send(UpstreamInEvent::Close(1006, String::new()));
+                    let _ = in_tx
+                        .send(UpstreamInEvent::Close(1006, String::new()))
+                        .await;
                 }
             });
 
             let channels = match open_rx.await {
                 Ok(Ok(ch)) => ch,
+                Ok(Err(UpstreamConnectError::Timeout)) => {
+                    return Ok(Some(
+                        HttpResponseData::empty(504).with_status_text("Gateway Timeout"),
+                    ));
+                }
                 _ => {
                     return Ok(Some(
                         HttpResponseData::empty(502).with_status_text("Bad Gateway"),
@@ -432,21 +514,41 @@ pub fn register(ctx: &Context, config: ProxyConfig) -> Result<ProxyHandle, Proxy
             if let Some(proto) = channels.protocol {
                 accept_options = accept_options.with_protocol(proto);
             }
-            let downstream = accept(accept_options).await?;
-            let out_tx_msg = channels.out_tx.clone();
-            downstream.on_message(move |msg| match msg {
-                WsMessage::Text(t) => {
-                    let _ = out_tx_msg.send(UpstreamOutCmd::Text(t));
+            let downstream = match accept(accept_options).await {
+                Ok(ds) => ds,
+                Err(err) => {
+                    // Tear down the already-open upstream connection cleanly without leaking tasks.
+                    let _ = channels
+                        .out_tx
+                        .try_send(UpstreamOutCmd::Close(1000, String::new()));
+                    drop(channels.out_tx);
+                    drop(channels.in_rx);
+                    return Err(err);
                 }
-                WsMessage::Binary(b) => {
-                    let _ = out_tx_msg.send(UpstreamOutCmd::Binary(b));
+            };
+            let out_tx_msg = channels.out_tx.clone();
+            let ds_for_msg = downstream.clone();
+            downstream.on_message(move |msg| {
+                let cmd = match msg {
+                    WsMessage::Text(t) => UpstreamOutCmd::Text(t),
+                    WsMessage::Binary(b) => UpstreamOutCmd::Binary(b),
+                };
+                if let Err(mpsc::error::TrySendError::Full(_)) = out_tx_msg.try_send(cmd) {
+                    ds_for_msg.close(Some(1013), Some("upstream backpressure".to_owned()));
                 }
             });
 
             let out_tx_close = channels.out_tx;
             downstream.on_close(move |code, reason| {
                 let safe_code = sanitize_ws_close_code(code.unwrap_or(1000));
-                let _ = out_tx_close.send(UpstreamOutCmd::Close(safe_code, reason));
+                if let Err(mpsc::error::TrySendError::Full(cmd)) =
+                    out_tx_close.try_send(UpstreamOutCmd::Close(safe_code, reason))
+                {
+                    let tx = out_tx_close.clone();
+                    ntex::rt::spawn(async move {
+                        let _ = tx.send(cmd).await;
+                    });
+                }
             });
 
             let mut in_rx = channels.in_rx;
@@ -502,6 +604,14 @@ pub fn register(ctx: &Context, config: ProxyConfig) -> Result<ProxyHandle, Proxy
     })
 }
 
+const WS_RELAY_CHANNEL_CAPACITY: usize = 256;
+
+enum UpstreamConnectError {
+    Timeout,
+    #[allow(dead_code)]
+    Failed(String),
+}
+
 enum UpstreamOutCmd {
     Text(String),
     Binary(Vec<u8>),
@@ -517,8 +627,8 @@ enum UpstreamInEvent {
 }
 
 struct UpstreamWsChannels {
-    out_tx: mpsc::UnboundedSender<UpstreamOutCmd>,
-    in_rx: mpsc::UnboundedReceiver<UpstreamInEvent>,
+    out_tx: mpsc::Sender<UpstreamOutCmd>,
+    in_rx: mpsc::Receiver<UpstreamInEvent>,
     protocol: Option<String>,
 }
 

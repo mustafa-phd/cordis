@@ -1,8 +1,10 @@
 //! Native `std:server` + `std:fs` static file middleware implementation.
 
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use cordis_core::Context;
 use cordis_fs::{EntryType, Fs, FsError, FsErrorCode, StatOptions, Stats};
@@ -85,11 +87,118 @@ impl StaticHandle {
     }
 }
 
-type SharedRootFuture = Shared<BoxFuture<'static, Result<Url, FsError>>>;
+type SharedRootFuture = Shared<BoxFuture<'static, Result<Arc<Url>, FsError>>>;
+
+enum CanonicalRootEntry {
+    Ready(Arc<Url>),
+    Pending(SharedRootFuture),
+}
+
+enum CanonicalRootLookup {
+    Ready(Arc<Url>),
+    Pending(SharedRootFuture),
+}
 
 struct CanonicalRootCache {
     next_gen: u64,
-    entry: Option<(u64, SharedRootFuture)>,
+    entry: Option<(u64, CanonicalRootEntry)>,
+}
+
+const MAX_SIDECAR_CACHE_ENTRIES: usize = 4096;
+const SIDECAR_CACHE_TTL: Duration = Duration::from_secs(5);
+
+#[derive(Clone)]
+enum SidecarSlot {
+    Unknown,
+    Missing,
+    Present { canonical: Url, stats: Stats },
+}
+
+#[derive(Clone)]
+struct SidecarCacheEntry {
+    base_mtime_ms: i64,
+    base_size: u64,
+    cached_at: Instant,
+    br: SidecarSlot,
+    gz: SidecarSlot,
+}
+
+impl SidecarCacheEntry {
+    fn is_valid(&self, base_stats: &Stats, now: Instant) -> bool {
+        self.base_mtime_ms == base_stats.mtime_ms
+            && self.base_size == base_stats.size
+            && now.saturating_duration_since(self.cached_at) < SIDECAR_CACHE_TTL
+    }
+
+    fn slot(&self, enc: PrecompressedEncoding) -> &SidecarSlot {
+        match enc {
+            PrecompressedEncoding::Brotli => &self.br,
+            PrecompressedEncoding::Gzip => &self.gz,
+        }
+    }
+
+    fn set_slot(&mut self, enc: PrecompressedEncoding, slot: SidecarSlot) {
+        match enc {
+            PrecompressedEncoding::Brotli => self.br = slot,
+            PrecompressedEncoding::Gzip => self.gz = slot,
+        }
+    }
+}
+
+#[derive(Default)]
+struct SidecarCache {
+    entries: HashMap<String, SidecarCacheEntry>,
+    order: VecDeque<String>,
+}
+
+impl SidecarCache {
+    fn get_valid(&self, key: &str, base_stats: &Stats, now: Instant) -> Option<SidecarCacheEntry> {
+        let entry = self.entries.get(key)?;
+        entry.is_valid(base_stats, now).then(|| entry.clone())
+    }
+
+    fn upsert(
+        &mut self,
+        key: String,
+        base_stats: &Stats,
+        now: Instant,
+        updates: &[(PrecompressedEncoding, SidecarSlot)],
+    ) {
+        if let Some(existing) = self.entries.get_mut(&key) {
+            if !existing.is_valid(base_stats, now) {
+                existing.base_mtime_ms = base_stats.mtime_ms;
+                existing.base_size = base_stats.size;
+                existing.br = SidecarSlot::Unknown;
+                existing.gz = SidecarSlot::Unknown;
+            }
+            existing.cached_at = now;
+            for (enc, slot) in updates {
+                existing.set_slot(*enc, slot.clone());
+            }
+            return;
+        }
+
+        while self.entries.len() >= MAX_SIDECAR_CACHE_ENTRIES {
+            let Some(oldest) = self.order.pop_front() else {
+                self.entries.clear();
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+
+        let mut entry = SidecarCacheEntry {
+            base_mtime_ms: base_stats.mtime_ms,
+            base_size: base_stats.size,
+            cached_at: now,
+            br: SidecarSlot::Unknown,
+            gz: SidecarSlot::Unknown,
+        };
+        for (enc, slot) in updates {
+            entry.set_slot(*enc, slot.clone());
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(key, entry);
+    }
 }
 
 struct StaticState {
@@ -103,7 +212,8 @@ struct StaticState {
     spa_fallback_location: Option<Url>,
     spa_fallback_eligible: bool,
     route_prefix: String,
-    canonical_root_cache: Mutex<CanonicalRootCache>,
+    canonical_root_cache: RwLock<CanonicalRootCache>,
+    sidecar_cache: RwLock<SidecarCache>,
 }
 
 #[derive(Clone)]
@@ -217,7 +327,7 @@ impl StaticState {
 
     fn relative_path(&self, url: &Url, base: Option<&Url>) -> String {
         let base = base.unwrap_or(&self.root);
-        if format!("{}/", url.as_str()) == base.as_str() {
+        if base.as_str().strip_suffix('/') == Some(url.as_str()) {
             return String::new();
         }
         let base_path = base.path();
@@ -229,11 +339,11 @@ impl StaticState {
 
     fn is_within_root(candidate: &Url, base: &Url) -> bool {
         candidate.as_str().starts_with(base.as_str())
-            || format!("{}/", candidate.as_str()) == base.as_str()
+            || base.as_str().strip_suffix('/') == Some(candidate.as_str())
     }
 
     fn invalidate_canonical_root(&self, expected_gen: Option<u64>) {
-        let mut cache = self.canonical_root_cache.lock().unwrap();
+        let mut cache = self.canonical_root_cache.write().unwrap();
         match expected_gen {
             None => cache.entry = None,
             Some(gen_id) => {
@@ -244,10 +354,30 @@ impl StaticState {
         }
     }
 
-    fn get_canonical_root(self: &Arc<Self>) -> (u64, SharedRootFuture) {
-        let mut cache = self.canonical_root_cache.lock().unwrap();
-        if let Some((gen_id, ref fut)) = cache.entry {
-            return (gen_id, fut.clone());
+    fn get_canonical_root(self: &Arc<Self>) -> (u64, CanonicalRootLookup) {
+        {
+            let cache = self.canonical_root_cache.read().unwrap();
+            if let Some((gen_id, ref entry)) = cache.entry {
+                return match entry {
+                    CanonicalRootEntry::Ready(url) => {
+                        (gen_id, CanonicalRootLookup::Ready(Arc::clone(url)))
+                    }
+                    CanonicalRootEntry::Pending(fut) => {
+                        (gen_id, CanonicalRootLookup::Pending(fut.clone()))
+                    }
+                };
+            }
+        }
+        let mut cache = self.canonical_root_cache.write().unwrap();
+        if let Some((gen_id, ref entry)) = cache.entry {
+            return match entry {
+                CanonicalRootEntry::Ready(url) => {
+                    (gen_id, CanonicalRootLookup::Ready(Arc::clone(url)))
+                }
+                CanonicalRootEntry::Pending(fut) => {
+                    (gen_id, CanonicalRootLookup::Pending(fut.clone()))
+                }
+            };
         }
         cache.next_gen += 1;
         let gen_id = cache.next_gen;
@@ -261,7 +391,13 @@ impl StaticState {
                         p.push('/');
                     }
                     canonical.set_path(&p);
-                    Ok(canonical)
+                    let arc_url = Arc::new(canonical);
+                    let mut guard = state.canonical_root_cache.write().unwrap();
+                    if guard.entry.as_ref().is_some_and(|(g, _)| *g == gen_id) {
+                        guard.entry =
+                            Some((gen_id, CanonicalRootEntry::Ready(Arc::clone(&arc_url))));
+                    }
+                    Ok(arc_url)
                 }
                 Err(err) => {
                     state.invalidate_canonical_root(Some(gen_id));
@@ -271,8 +407,8 @@ impl StaticState {
         })
         .boxed()
         .shared();
-        cache.entry = Some((gen_id, fut.clone()));
-        (gen_id, fut)
+        cache.entry = Some((gen_id, CanonicalRootEntry::Pending(fut.clone())));
+        (gen_id, CanonicalRootLookup::Pending(fut))
     }
 
     fn handle_fs_error(&self, error: FsError, expected_gen: Option<u64>) -> FsError {
@@ -305,9 +441,14 @@ impl StaticState {
         url: &Url,
         check_exclude: bool,
     ) -> Result<ResolveOutcome, FsError> {
-        let (gen_id, root_fut) = self.get_canonical_root();
-        let target_fut = self.fs.realpath(url.clone());
-        let (root_res, target_res) = futures_util::future::join(root_fut, target_fut).await;
+        let (gen_id, root_lookup) = self.get_canonical_root();
+        let (root_res, target_res) = match root_lookup {
+            CanonicalRootLookup::Ready(r) => (Ok(r), self.fs.realpath(url.clone()).await),
+            CanonicalRootLookup::Pending(root_fut) => {
+                let target_fut = self.fs.realpath(url.clone());
+                futures_util::future::join(root_fut, target_fut).await
+            }
+        };
 
         let mut canonical_root = match root_res {
             Ok(r) => r,
@@ -337,8 +478,12 @@ impl StaticState {
         if !Self::is_within_root(&canonical, &canonical_root) {
             // Re-verify canonical root once in case root itself is a symlink whose target changed.
             self.invalidate_canonical_root(Some(gen_id));
-            let (next_gen, next_root_fut) = self.get_canonical_root();
-            canonical_root = match next_root_fut.await {
+            let (next_gen, next_root_lookup) = self.get_canonical_root();
+            let next_res = match next_root_lookup {
+                CanonicalRootLookup::Ready(r) => Ok(r),
+                CanonicalRootLookup::Pending(fut) => fut.await,
+            };
+            canonical_root = match next_res {
                 Ok(r) => r,
                 Err(err) => return Err(self.handle_fs_error(err, Some(next_gen))),
             };
@@ -410,24 +555,116 @@ impl StaticState {
         }
     }
 
+    async fn probe_sidecar(
+        self: &Arc<Self>,
+        url: &Url,
+        encoding: PrecompressedEncoding,
+    ) -> SidecarSlot {
+        let Ok(sibling_url) = Url::parse(&format!("{}{}", url.as_str(), encoding.extension()))
+        else {
+            return SidecarSlot::Missing;
+        };
+        let rel = self.relative_path(&sibling_url, None);
+        if self.check_dotfiles(&rel).is_some() || self.exclude.is_match(&rel) {
+            return SidecarSlot::Missing;
+        }
+        // `stat`-first short-circuit: only run full canonicalization & root containment
+        // when the sidecar actually exists as a regular file.
+        let stats = match self
+            .fs
+            .stat(sibling_url.clone(), StatOptions::default())
+            .await
+        {
+            Ok(s) if s.entry_type == EntryType::File => s,
+            _ => return SidecarSlot::Missing,
+        };
+        match self.resolve_target(&sibling_url, true).await {
+            Ok(ResolveOutcome::Target(canonical)) => SidecarSlot::Present { canonical, stats },
+            _ => SidecarSlot::Missing,
+        }
+    }
+
     async fn probe_precompressed(
         self: &Arc<Self>,
         url: &Url,
+        base_stats: &Stats,
         req: &Request,
     ) -> Option<(Url, Stats, PrecompressedEncoding)> {
         let candidates = req.with_headers(|h| {
             h.get_cow("accept-encoding")
                 .map(|header| parse_accept_encoding(&header))
         })?;
-        for encoding in candidates {
-            let Ok(sibling_url) = Url::parse(&format!("{}{}", url.as_str(), encoding.extension()))
-            else {
-                continue;
-            };
-            if let ProbeOutcome::File { canonical, stats } =
-                self.probe_candidate(sibling_url, true).await
+        if candidates.is_empty() {
+            return None;
+        }
+
+        let now = Instant::now();
+        let cached_entry =
+            self.sidecar_cache
+                .read()
+                .unwrap()
+                .get_valid(url.as_str(), base_stats, now);
+
+        let mut to_probe: [Option<PrecompressedEncoding>; 2] = [None, None];
+        let mut probe_len = 0usize;
+        if let Some(ref entry) = cached_entry {
+            for &enc in &candidates {
+                if matches!(entry.slot(enc), SidecarSlot::Unknown) && probe_len < 2 {
+                    to_probe[probe_len] = Some(enc);
+                    probe_len += 1;
+                }
+            }
+            if probe_len == 0 {
+                for &enc in &candidates {
+                    if let SidecarSlot::Present { canonical, stats } = entry.slot(enc) {
+                        return Some((canonical.clone(), stats.clone(), enc));
+                    }
+                }
+                return None;
+            }
+        } else {
+            for &enc in candidates.iter().take(2) {
+                to_probe[probe_len] = Some(enc);
+                probe_len += 1;
+            }
+        }
+
+        let mut probed: Vec<(PrecompressedEncoding, SidecarSlot)> = Vec::with_capacity(probe_len);
+        match (to_probe[0], to_probe[1]) {
+            (Some(e0), Some(e1)) => {
+                let (s0, s1) = futures_util::future::join(
+                    self.probe_sidecar(url, e0),
+                    self.probe_sidecar(url, e1),
+                )
+                .await;
+                probed.push((e0, s0));
+                probed.push((e1, s1));
+            }
+            (Some(e0), None) => {
+                let s0 = self.probe_sidecar(url, e0).await;
+                probed.push((e0, s0));
+            }
+            _ => {}
+        }
+
+        let store_now = Instant::now();
+        self.sidecar_cache.write().unwrap().upsert(
+            url.as_str().to_owned(),
+            base_stats,
+            store_now,
+            &probed,
+        );
+
+        for &enc in &candidates {
+            if let Some((_, SidecarSlot::Present { canonical, stats })) =
+                probed.iter().find(|(e, _)| *e == enc)
             {
-                return Some((canonical, stats, encoding));
+                return Some((canonical.clone(), stats.clone(), enc));
+            }
+            if let Some(ref entry) = cached_entry {
+                if let SidecarSlot::Present { canonical, stats } = entry.slot(enc) {
+                    return Some((canonical.clone(), stats.clone(), enc));
+                }
             }
         }
         None
@@ -457,7 +694,7 @@ impl StaticState {
             && !req.with_headers(|h| h.has("range"));
         let precompressed = if negotiable {
             headers.set("vary", "Accept-Encoding");
-            self.probe_precompressed(url, req).await
+            self.probe_precompressed(url, stats, req).await
         } else {
             None
         };
@@ -1191,10 +1428,11 @@ pub fn register(ctx: &Context, config: StaticConfig) -> Result<StaticHandle, Sta
         spa_fallback_location: None,
         spa_fallback_eligible: false,
         route_prefix,
-        canonical_root_cache: Mutex::new(CanonicalRootCache {
+        canonical_root_cache: RwLock::new(CanonicalRootCache {
             next_gen: 0,
             entry: None,
         }),
+        sidecar_cache: RwLock::new(SidecarCache::default()),
     };
 
     if let Some(spa) = state.config.spa_fallback.clone() {

@@ -24,6 +24,21 @@ pub(crate) fn to_json_vec<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, Str
     serde_json::to_vec(value).map_err(|err| err.to_string())
 }
 
+/// Deserializes `T` directly from JSON UTF-8 bytes without an intermediate `String` copy.
+///
+/// Uses SIMD-accelerated `sonic-rs` on native targets and `serde_json` on `wasm32`,
+/// strictly rejecting invalid UTF-8 byte sequences.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn from_json_slice<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
+    sonic_rs::from_slice(bytes).map_err(|err| err.to_string())
+}
+
+/// Deserializes `T` directly from JSON UTF-8 bytes without an intermediate `String` copy.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn from_json_slice<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
+    serde_json::from_slice(bytes).map_err(|err| err.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;

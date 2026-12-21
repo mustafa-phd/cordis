@@ -2260,3 +2260,70 @@ async fn proxy_34_ws_continuation_frames_max_payload_ping_pong_subprotocol_and_a
     upstream_task.await.unwrap();
     ctx.fiber().dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn proxy_35_streams_delete_body_and_ws_handshake_timeout_504() {
+    // 1. DELETE request with body is forwarded to upstream (not dropped).
+    let env = TestEnv::new().await;
+    env.upstream
+        .delete(
+            &env.upstream_ctx,
+            "/items/42",
+            Arc::new(|req, _, _| {
+                Box::pin(async move {
+                    let body = req.text().await?;
+                    Ok(Some(HttpResponseData::text(200, format!("deleted:{body}"))))
+                })
+            }),
+            RouteOptions::new(),
+        )
+        .unwrap();
+
+    let mut del_cfg = RequestConfig::new();
+    del_cfg.method = Some("DELETE".to_owned());
+    del_cfg.body = RequestBody::text("reason=expired");
+    let del_res = env
+        .client
+        .request(&format!("{}/items/42", env.proxy.public_url()), del_cfg)
+        .await
+        .unwrap();
+    assert_eq!(del_res.status, 200);
+    assert_eq!(del_res.text().await.unwrap(), "deleted:reason=expired");
+    env.dispose().await;
+
+    // 2. WebSocket upstream handshake timeout returns 504 Gateway Timeout.
+    let stall_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stall_port = stall_listener.local_addr().unwrap().port();
+    let stall_task = tokio::spawn(async move {
+        if let Ok((_stream, _)) = stall_listener.accept().await {
+            // Keep the TCP socket open without sending an HTTP 101 response.
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    });
+
+    let ctx = Context::new();
+    let srv = Server::start(&ctx, ServerConfig::new(0)).await.unwrap();
+    let _http = Http::register(
+        &ctx,
+        HttpConfig {
+            timeout: Some(80),
+            ..HttpConfig::default()
+        },
+    )
+    .unwrap();
+    let _h = register(
+        &ctx,
+        ProxyConfig::new(format!("http://127.0.0.1:{stall_port}/")),
+    )
+    .unwrap();
+
+    let (status, body) = raw_upgrade(srv.port(), "/stalled-ws").await;
+    assert_eq!(
+        status, 504,
+        "expected 504 Gateway Timeout on stalled WS handshake"
+    );
+    assert!(body.is_empty());
+
+    stall_task.abort();
+    ctx.fiber().dispose().await.unwrap();
+}

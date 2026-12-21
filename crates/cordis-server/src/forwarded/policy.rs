@@ -1,6 +1,6 @@
 //! Trust-proxy configuration, compiled CIDR policy representation, and handle cache.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
@@ -22,27 +22,16 @@ pub enum TrustProxyConfig {
     Ranges(Vec<String>),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct TrieNode {
-    /// Child node indices (`0` means absent, since node `0` is always the root).
-    children: [u32; 2],
-    /// `true` if a CIDR prefix terminates at this node.
-    terminal: bool,
-}
-
-impl TrieNode {
-    const EMPTY: Self = Self {
-        children: [0, 0],
-        terminal: false,
-    };
-}
-
-/// Compact flat-vector IPv4 (≤32-bit) and IPv6 (≤128-bit) binary prefix trie
-/// providing bounded constant-time CIDR membership checks regardless of CIDR list size.
+/// Prefix-length bucketed IPv4/IPv6 CIDR matcher providing O(distinct prefix lengths)
+/// membership checks with `/0` fast paths and single-normalization lookups.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CidrTrie {
-    v4_nodes: Vec<TrieNode>,
-    v6_nodes: Vec<TrieNode>,
+    v4_any: bool,
+    /// Sorted by `mask` descending: `(mask, set of masked network prefixes)`.
+    v4_buckets: Vec<(u32, HashSet<u32>)>,
+    v6_any: bool,
+    /// Sorted by `mask` descending: `(mask, set of masked network prefixes)`.
+    v6_buckets: Vec<(u128, HashSet<u128>)>,
 }
 
 impl CidrTrie {
@@ -54,123 +43,84 @@ impl CidrTrie {
     /// Returns `true` if neither IPv4 nor IPv6 prefixes have been inserted.
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.v4_nodes.is_empty() && self.v6_nodes.is_empty()
+        !self.v4_any && self.v4_buckets.is_empty() && !self.v6_any && self.v6_buckets.is_empty()
     }
 
-    /// Inserts a compiled [`Cidr`] prefix into the appropriate IPv4 or IPv6 trie.
+    /// Inserts a compiled [`Cidr`] prefix into the appropriate IPv4 or IPv6 prefix bucket.
     pub fn insert(&mut self, cidr: Cidr) {
         match cidr {
             Cidr::V4 { network, mask } => {
-                let prefix_len = mask.count_ones() as u8;
-                Self::insert_v4(&mut self.v4_nodes, network, prefix_len);
+                if self.v4_any {
+                    return;
+                }
+                if mask == 0 {
+                    self.v4_any = true;
+                    self.v4_buckets.clear();
+                    return;
+                }
+                match self.v4_buckets.binary_search_by(|(m, _)| mask.cmp(m)) {
+                    Ok(idx) => {
+                        self.v4_buckets[idx].1.insert(network & mask);
+                    }
+                    Err(idx) => {
+                        let mut set = HashSet::new();
+                        set.insert(network & mask);
+                        self.v4_buckets.insert(idx, (mask, set));
+                    }
+                }
             }
             Cidr::V6 { network, mask } => {
-                let prefix_len = mask.count_ones() as u8;
-                Self::insert_v6(&mut self.v6_nodes, network, prefix_len);
+                if self.v6_any {
+                    return;
+                }
+                if mask == 0 {
+                    self.v6_any = true;
+                    self.v6_buckets.clear();
+                    return;
+                }
+                match self.v6_buckets.binary_search_by(|(m, _)| mask.cmp(m)) {
+                    Ok(idx) => {
+                        self.v6_buckets[idx].1.insert(network & mask);
+                    }
+                    Err(idx) => {
+                        let mut set = HashSet::new();
+                        set.insert(network & mask);
+                        self.v6_buckets.insert(idx, (mask, set));
+                    }
+                }
             }
         }
     }
 
-    fn insert_v4(nodes: &mut Vec<TrieNode>, network: u32, prefix_len: u8) {
-        if nodes.is_empty() {
-            nodes.push(TrieNode::EMPTY);
-        }
-        let mut cur = 0usize;
-        for bit_idx in 0..prefix_len {
-            if nodes[cur].terminal {
-                // A broader prefix already covers this CIDR.
-                return;
-            }
-            let bit = ((network >> (31 - bit_idx)) & 1) as usize;
-            let next = nodes[cur].children[bit];
-            if next == 0 {
-                let new_idx = nodes.len() as u32;
-                nodes.push(TrieNode::EMPTY);
-                nodes[cur].children[bit] = new_idx;
-                cur = new_idx as usize;
-            } else {
-                cur = next as usize;
-            }
-        }
-        nodes[cur].terminal = true;
-    }
-
-    fn insert_v6(nodes: &mut Vec<TrieNode>, network: u128, prefix_len: u8) {
-        if nodes.is_empty() {
-            nodes.push(TrieNode::EMPTY);
-        }
-        let mut cur = 0usize;
-        for bit_idx in 0..prefix_len {
-            if nodes[cur].terminal {
-                return;
-            }
-            let bit = ((network >> (127 - bit_idx)) & 1) as usize;
-            let next = nodes[cur].children[bit];
-            if next == 0 {
-                let new_idx = nodes.len() as u32;
-                nodes.push(TrieNode::EMPTY);
-                nodes[cur].children[bit] = new_idx;
-                cur = new_idx as usize;
-            } else {
-                cur = next as usize;
-            }
-        }
-        nodes[cur].terminal = true;
-    }
-
-    /// Checks whether `ip` (after normalizing IPv4-mapped IPv6 addresses) matches any CIDR in this trie.
+    /// Checks whether `ip` (after normalizing IPv4-mapped IPv6 addresses) matches any CIDR in this matcher.
     #[inline]
     pub fn contains(&self, ip: IpAddr) -> bool {
         match normalize_ip(ip) {
-            IpAddr::V4(v4) => Self::contains_v4(&self.v4_nodes, u32::from(v4)),
-            IpAddr::V6(v6) => Self::contains_v6(&self.v6_nodes, u128::from(v6)),
-        }
-    }
-
-    #[inline]
-    fn contains_v4(nodes: &[TrieNode], addr: u32) -> bool {
-        if nodes.is_empty() {
-            return false;
-        }
-        let mut cur = 0usize;
-        if nodes[cur].terminal {
-            return true;
-        }
-        for bit_idx in 0..32u8 {
-            let bit = ((addr >> (31 - bit_idx)) & 1) as usize;
-            let next = nodes[cur].children[bit] as usize;
-            if next == 0 {
-                return false;
+            IpAddr::V4(v4) => {
+                if self.v4_any {
+                    return true;
+                }
+                if self.v4_buckets.is_empty() {
+                    return false;
+                }
+                let addr = u32::from(v4);
+                self.v4_buckets
+                    .iter()
+                    .any(|(mask, set)| set.contains(&(addr & *mask)))
             }
-            cur = next;
-            if nodes[cur].terminal {
-                return true;
-            }
-        }
-        false
-    }
-
-    #[inline]
-    fn contains_v6(nodes: &[TrieNode], addr: u128) -> bool {
-        if nodes.is_empty() {
-            return false;
-        }
-        let mut cur = 0usize;
-        if nodes[cur].terminal {
-            return true;
-        }
-        for bit_idx in 0..128u8 {
-            let bit = ((addr >> (127 - bit_idx)) & 1) as usize;
-            let next = nodes[cur].children[bit] as usize;
-            if next == 0 {
-                return false;
-            }
-            cur = next;
-            if nodes[cur].terminal {
-                return true;
+            IpAddr::V6(v6) => {
+                if self.v6_any {
+                    return true;
+                }
+                if self.v6_buckets.is_empty() {
+                    return false;
+                }
+                let addr = u128::from(v6);
+                self.v6_buckets
+                    .iter()
+                    .any(|(mask, set)| set.contains(&(addr & *mask)))
             }
         }
-        false
     }
 }
 
@@ -384,5 +334,26 @@ mod tests {
             assert_eq!(forward.contains(ip), expected, "forward mismatch for {ip}");
             assert_eq!(reverse.contains(ip), expected, "reverse mismatch for {ip}");
         }
+    }
+
+    #[test]
+    fn cidr_trie_prefix_buckets_collapse_slash_zero_and_deduplicate() {
+        let mut trie = CidrTrie::new();
+        trie.insert(Cidr::parse("10.0.0.0/8").unwrap());
+        trie.insert(Cidr::parse("10.1.2.0/24").unwrap());
+        trie.insert(Cidr::parse("10.1.2.3/32").unwrap());
+        assert_eq!(trie.v4_buckets.len(), 3);
+
+        // Inserting 0.0.0.0/0 enables the O(1) fast path and clears narrower IPv4 buckets.
+        trie.insert(Cidr::parse("0.0.0.0/0").unwrap());
+        assert!(trie.v4_any);
+        assert!(trie.v4_buckets.is_empty());
+        assert!(trie.contains("198.51.100.7".parse().unwrap()));
+        assert!(trie.contains("::ffff:198.51.100.7".parse().unwrap()));
+        assert!(!trie.contains("2001:db8::1".parse().unwrap()));
+
+        // Subsequent IPv4 inserts remain a no-op under v4_any.
+        trie.insert(Cidr::parse("192.0.2.0/24").unwrap());
+        assert!(trie.v4_buckets.is_empty());
     }
 }
