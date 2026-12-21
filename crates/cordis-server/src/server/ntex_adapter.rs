@@ -1,9 +1,11 @@
 use std::future::Future;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use futures_util::FutureExt;
 use futures_util::stream::StreamExt;
 use ntex::SharedCfg;
 use ntex::http::header::{HeaderName, HeaderValue};
@@ -25,9 +27,9 @@ use crate::error::{HttpError, ServerError};
 use crate::health::encode_health_report;
 use crate::protocol::{HealthReport, HealthStatus};
 
-use super::dispatch::{dispatch_http_request, handle_request_error};
+use super::dispatch::{dispatch_http_request, handle_request_error, panic_payload_message};
 use super::hooks::ResponseHookInfo;
-use super::logging::RequestLogEntry;
+use super::logging::{ErrorLogEntry, RequestLogEntry};
 use super::state::{ActiveRequestGuard, NtexRuntime, ServerState, apply_security_headers};
 use super::upgrade::handle_upgrade;
 
@@ -508,7 +510,21 @@ async fn handle_ntex_request(
             route: res.matched_route(),
         };
         for hook in &hooks.on_response {
-            hook(info.clone()).await;
+            if let Err(panic_payload) = AssertUnwindSafe(async { hook(info.clone()).await })
+                .catch_unwind()
+                .await
+            {
+                state.log_structured_error(&ErrorLogEntry {
+                    req_id: info.req_id.clone(),
+                    method: info.method.clone(),
+                    path: info.path.clone(),
+                    status,
+                    message: format!(
+                        "on_response hook panicked: {}",
+                        panic_payload_message(panic_payload)
+                    ),
+                });
+            }
         }
     }
     resp
