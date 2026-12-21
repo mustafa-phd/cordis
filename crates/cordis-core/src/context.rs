@@ -327,6 +327,7 @@ pub(crate) struct RootState {
     pub(crate) scheduler: Scheduler,
     pub(crate) root_realms: RwLock<HashMap<String, RealmId>>,
     pub(crate) root_realms_typed: RwLock<HashMap<TypeId, RealmId>>,
+    pub(crate) service_epochs: RwLock<HashMap<String, HashMap<RealmId, Arc<AtomicU64>>>>,
     pub(crate) services: Arc<ServiceRegistryInner>,
     pub(crate) components: Arc<ComponentRegistryInner>,
     pub(crate) events: Arc<EventEmitterInner>,
@@ -338,6 +339,32 @@ pub(crate) struct RootState {
 }
 
 impl RootState {
+    #[inline]
+    pub(crate) fn service_epoch_counter(&self, name: &str, realm: RealmId) -> Arc<AtomicU64> {
+        {
+            let epochs = read(&self.service_epochs);
+            if let Some(counter) = epochs.get(name).and_then(|realms| realms.get(&realm)) {
+                return Arc::clone(counter);
+            }
+        }
+        let mut epochs = write(&self.service_epochs);
+        Arc::clone(
+            epochs
+                .entry(name.to_owned())
+                .or_default()
+                .entry(realm)
+                .or_insert_with(|| Arc::new(AtomicU64::new(1))),
+        )
+    }
+
+    #[inline]
+    pub(crate) fn bump_service_epoch(&self, name: &str, realm: RealmId) {
+        let epochs = read(&self.service_epochs);
+        if let Some(counter) = epochs.get(name).and_then(|realms| realms.get(&realm)) {
+            counter.fetch_add(1, Ordering::Release);
+        }
+    }
+
     pub(crate) fn get_or_create_root_realm(&self, name: &str) -> RealmId {
         {
             let realms = read(&self.root_realms);
@@ -530,6 +557,7 @@ impl Context {
             scheduler: Scheduler::new(spawner),
             root_realms: RwLock::new(HashMap::new()),
             root_realms_typed: RwLock::new(HashMap::new()),
+            service_epochs: RwLock::new(HashMap::new()),
             services,
             components: Arc::new(ComponentRegistryInner::new()),
             events: Arc::new(EventEmitterInner::new("ctx")),

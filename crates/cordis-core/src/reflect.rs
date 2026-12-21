@@ -202,16 +202,18 @@ pub(crate) struct LocalAdmission {
 
 /// Per-service epoch-validated cached named admission entry.
 pub(crate) struct NamedCacheEntry {
-    pub(crate) counter: Arc<AtomicU64>,
-    pub(crate) epoch: u64,
+    pub(crate) realm_counter: Arc<AtomicU64>,
+    pub(crate) realm_epoch: u64,
+    pub(crate) self_epoch: u64,
     pub(crate) entry: Option<AdmissionEntry>,
 }
 
 /// Per-service epoch-validated cached typed admission entry, including resolved realm
 /// and value snapshot validated by `ServiceImpl::value_epoch`.
 pub(crate) struct TypedCacheEntry {
-    pub(crate) counter: Arc<AtomicU64>,
-    pub(crate) epoch: u64,
+    pub(crate) realm_counter: Arc<AtomicU64>,
+    pub(crate) realm_epoch: u64,
+    pub(crate) self_epoch: u64,
     pub(crate) realm: Option<RealmId>,
     pub(crate) entry: Option<AdmissionEntry>,
     pub(crate) cached_value: Option<(u64, Arc<dyn Any + Send + Sync>)>,
