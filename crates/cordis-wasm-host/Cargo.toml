@@ -32,7 +32,7 @@ cordis-ssr = { path = "../cordis-ssr", optional = true }
 cordis-template = { path = "../cordis-template", optional = true }
 cordis-timer = { path = "../cordis-timer" }
 futures-util = { workspace = true }
-tokio = { workspace = true, features = ["fs", "net", "rt", "sync"] }
+tokio = { workspace = true, features = ["fs", "io-util", "net", "rt", "sync"] }
 url = { version = "2", features = ["serde"] }
 wasmtime = { workspace = true }
 wasmtime-wasi = "51.0.2"

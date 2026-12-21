@@ -8,6 +8,10 @@ pub const DEFAULT_EVENT_QUEUE_CAPACITY: usize = 256;
 
 /// Default maximum WASM execution stack size in bytes (512 KiB).
 pub const DEFAULT_MAX_WASM_STACK_BYTES: usize = 512 * 1024;
+/// Default maximum `.wasm` module file size in bytes accepted by the loader (32 MiB).
+pub const DEFAULT_MAX_WASM_MODULE_BYTES: usize = 32 * 1024 * 1024;
+/// Default maximum detached `.wasm.sig` signature sidecar size in bytes (64 KiB).
+pub const DEFAULT_MAX_SIGNATURE_BYTES: usize = 64 * 1024;
 /// Default maximum hostcall payload size in bytes (1 MiB).
 pub const DEFAULT_MAX_PAYLOAD_BYTES: usize = 1024 * 1024;
 /// Default maximum active event subscriptions per plugin store.
@@ -55,8 +59,14 @@ pub struct WasmResourceLimits {
     pub max_memory_bytes: usize,
     /// Maximum WASM execution stack bytes configured on the Wasmtime `Engine` (default: 512 KiB).
     pub max_wasm_stack_bytes: usize,
+    /// Maximum `.wasm` module file size in bytes read from disk by [`crate::WasmPluginLoader`]
+    /// (default: 32 MiB).
+    pub max_wasm_module_bytes: usize,
+    /// Maximum detached `.wasm.sig` sidecar size in bytes read from disk by
+    /// [`crate::WasmPluginLoader`] (default: 64 KiB).
+    pub max_signature_bytes: usize,
     /// Maximum byte length accepted by hostcall payloads (`service::call`, `events::emit`,
-    /// `fs::read_file`, `fs::write_file`) (default: 1 MiB).
+    /// `fs::read_file`, `fs::write_file`, `fs::read_dir`) (default: 1 MiB).
     pub max_payload_bytes: usize,
     /// Maximum concurrent event subscriptions per plugin store (default: 256).
     pub max_subscriptions: usize,
@@ -115,6 +125,8 @@ impl Default for WasmResourceLimits {
         Self {
             max_memory_bytes: 16 * 1024 * 1024,
             max_wasm_stack_bytes: DEFAULT_MAX_WASM_STACK_BYTES,
+            max_wasm_module_bytes: DEFAULT_MAX_WASM_MODULE_BYTES,
+            max_signature_bytes: DEFAULT_MAX_SIGNATURE_BYTES,
             max_payload_bytes: DEFAULT_MAX_PAYLOAD_BYTES,
             max_subscriptions: DEFAULT_MAX_SUBSCRIPTIONS,
             max_event_hops: DEFAULT_MAX_EVENT_HOPS,
@@ -158,13 +170,15 @@ impl WasmResourceLimits {
     /// Clamps every per-plugin resource limit in `self` against the host `ceiling` so a
     /// plugin manifest can tighten limits but can never exceed host maximums.
     ///
-    /// Engine-wide allocator settings (`max_wasm_stack_bytes`, `max_cached_components`,
-    /// `enable_pooling_allocator`, `pool_total_*`, `epoch_tick_interval`) are inherited
-    /// directly from `ceiling`.
+    /// Engine-wide and loader-wide settings (`max_wasm_stack_bytes`, `max_wasm_module_bytes`,
+    /// `max_signature_bytes`, `max_cached_components`, `enable_pooling_allocator`, `pool_total_*`,
+    /// `epoch_tick_interval`) are inherited directly from `ceiling`.
     pub fn clamp_to(&self, ceiling: &Self) -> Self {
         Self {
             max_memory_bytes: self.max_memory_bytes.min(ceiling.max_memory_bytes),
             max_wasm_stack_bytes: ceiling.max_wasm_stack_bytes,
+            max_wasm_module_bytes: ceiling.max_wasm_module_bytes,
+            max_signature_bytes: ceiling.max_signature_bytes,
             max_payload_bytes: self.max_payload_bytes.min(ceiling.max_payload_bytes),
             max_subscriptions: self.max_subscriptions.min(ceiling.max_subscriptions),
             max_event_hops: self.max_event_hops.min(ceiling.max_event_hops),

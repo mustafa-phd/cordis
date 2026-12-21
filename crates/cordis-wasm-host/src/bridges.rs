@@ -9,6 +9,7 @@
 mod env;
 mod http;
 mod kv;
+mod kv_snapshot;
 mod logger;
 #[cfg(feature = "package-manager-bridge")]
 mod package_manager;
@@ -30,7 +31,9 @@ pub use http::{
 };
 #[cfg(feature = "http-bridge")]
 pub use http::{http_client_rpc_service, http_client_rpc_service_with_policy};
-pub use kv::{KvStore, KvStoreLimits, kv_rpc_service};
+pub use kv::{
+    DEFAULT_MAX_KV_SNAPSHOT_BYTES, DEFAULT_MAX_KV_STORES, KvStore, KvStoreLimits, kv_rpc_service,
+};
 pub use logger::{logger_rpc_service, logger_rpc_service_with_sink};
 #[cfg(feature = "package-manager-bridge")]
 pub use package_manager::package_manager_rpc_service;
