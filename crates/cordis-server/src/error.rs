@@ -86,6 +86,11 @@ impl HttpError {
         Self::new(400, Some("Invalid query parameters")).with_code("INVALID_QUERY")
     }
 
+    /// Creates a `400 Invalid route parameters` error with code `INVALID_PARAMS`.
+    pub fn invalid_params() -> Self {
+        Self::new(400, Some("Invalid route parameters")).with_code("INVALID_PARAMS")
+    }
+
     /// Creates a `415 Unsupported Media Type` error with code `UNSUPPORTED_MEDIA_TYPE`.
     pub fn unsupported_media_type() -> Self {
         Self::new(415, Some("Unsupported Media Type")).with_code("UNSUPPORTED_MEDIA_TYPE")
@@ -273,5 +278,22 @@ mod tests {
         assert_eq!(parsed["message"], "missing");
         assert!(parsed.get("code").is_none());
         assert!(parsed.get("details").is_none());
+    }
+
+    #[test]
+    fn http_error_invalid_params_matches_contract() {
+        let err = HttpError::invalid_params();
+        assert_eq!(err.status, 400);
+        assert_eq!(err.message, "Invalid route parameters");
+        assert_eq!(err.code.as_deref(), Some("INVALID_PARAMS"));
+        assert!(err.details.is_none());
+        assert!(err.headers.is_empty());
+
+        let bytes = err.to_json_bytes().expect("serialization succeeds");
+        let parsed: crate::http_util::JsonValue =
+            crate::http_util::from_json_slice(&bytes).expect("valid JSON bytes");
+        assert_eq!(parsed["status"], 400);
+        assert_eq!(parsed["message"], "Invalid route parameters");
+        assert_eq!(parsed["code"], "INVALID_PARAMS");
     }
 }
