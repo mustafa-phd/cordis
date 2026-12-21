@@ -7,6 +7,7 @@ use url::Url;
 
 use crate::error::FsError;
 use crate::filter::WatchFilter;
+use crate::intercept::{FsPermissionSet, FsPolicy};
 use crate::write::is_temporary_file;
 
 /// Options controlling a watch on a file or directory.
@@ -102,6 +103,7 @@ struct WatcherState {
 pub struct Watcher {
     url: Url,
     options: WatchOptions,
+    policy: Option<Arc<FsPolicy>>,
     state: RwLock<WatcherState>,
 }
 
@@ -111,6 +113,7 @@ impl Watcher {
         Self {
             url,
             options,
+            policy: None,
             state: RwLock::new(WatcherState {
                 next_id: 1,
                 change_hooks: HashMap::new(),
@@ -125,6 +128,12 @@ impl Watcher {
         }
     }
 
+    /// Attach an optional [`FsPolicy`] to enforce on watched targets and emitted events.
+    pub fn with_policy(mut self, policy: Option<Arc<FsPolicy>>) -> Self {
+        self.policy = policy;
+        self
+    }
+
     /// Resolved URL of the watched location.
     pub fn url(&self) -> &Url {
         &self.url
@@ -133,6 +142,11 @@ impl Watcher {
     /// Options controlling this watch.
     pub fn options(&self) -> &WatchOptions {
         &self.options
+    }
+
+    /// Optional [`FsPolicy`] confining this watch.
+    pub fn policy(&self) -> Option<&Arc<FsPolicy>> {
+        self.policy.as_ref()
     }
 
     /// Attach or replace the provider disposer. If the watcher is already closed, returns
@@ -261,6 +275,11 @@ impl Watcher {
     /// [`WatchEventKind::CreateDir`] and [`WatchEventKind::RemoveDir`] are excluded).
     pub fn emit_event(&self, event: WatchEvent) {
         if self.is_temporary(&event.url) {
+            return;
+        }
+        if let Some(ref policy) = self.policy
+            && !policy.permits(&event.url, FsPermissionSet::WATCH)
+        {
             return;
         }
         let notify_change = event.is_file();
@@ -551,5 +570,49 @@ mod tests {
         assert_eq!(late_called.load(Ordering::Relaxed), 0);
         disposer();
         assert_eq!(late_called.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn emit_event_drops_urls_denied_by_watcher_policy() {
+        use crate::intercept::FsIntercept;
+
+        let root = Url::parse("file:///workspace/allowed/").unwrap();
+        let policy = Arc::new(
+            FsPolicy::compile(FsIntercept::allow(root.as_str(), FsPermissionSet::WATCH)).unwrap(),
+        );
+        let watcher = Arc::new(
+            Watcher::new(root.clone(), WatchOptions::default())
+                .with_policy(Some(Arc::clone(&policy))),
+        );
+        assert!(watcher.policy().is_some());
+
+        let events = Arc::new(Mutex::new(Vec::<WatchEvent>::new()));
+        let changes = Arc::new(Mutex::new(Vec::<Url>::new()));
+        let ev_cb = Arc::clone(&events);
+        let _unsub_ev = watcher.on_event(move |ev| lock(&ev_cb).push(ev));
+        let ch_cb = Arc::clone(&changes);
+        let _unsub_ch = watcher.on_change(move |url| lock(&ch_cb).push(url));
+
+        let allowed_file = Url::parse("file:///workspace/allowed/ok.txt").unwrap();
+        let denied_file = Url::parse("file:///workspace/secret/leak.txt").unwrap();
+
+        watcher.emit_event(WatchEvent {
+            url: denied_file.clone(),
+            kind: WatchEventKind::Create,
+        });
+        watcher.emit_change(denied_file);
+        watcher.emit_event(WatchEvent {
+            url: allowed_file.clone(),
+            kind: WatchEventKind::Create,
+        });
+
+        assert_eq!(
+            lock(&events).as_slice(),
+            &[WatchEvent {
+                url: allowed_file.clone(),
+                kind: WatchEventKind::Create,
+            }]
+        );
+        assert_eq!(lock(&changes).as_slice(), &[allowed_file]);
     }
 }

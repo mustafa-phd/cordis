@@ -3,7 +3,10 @@ use std::path::Path;
 
 use url::Url;
 
-use crate::{CompiledWatchFilter, FsError, FsErrorCode, FsResult, is_temporary_file};
+use crate::{
+    CompiledWatchFilter, FsError, FsErrorCode, FsPermissionSet, FsPolicy, FsResult,
+    is_temporary_file,
+};
 
 use super::super::error::{Operation, classify_io_error};
 
@@ -33,6 +36,27 @@ pub(super) fn path_to_dir_url(path: &Path, fallback: &Url) -> Url {
     Url::from_directory_path(path)
         .or_else(|_| Url::from_file_path(path))
         .unwrap_or_else(|_| fallback.clone())
+}
+
+/// Returns `true` if `policy` permits watching `canonical`, failing closed if `canonical`
+/// cannot be converted to a `file://` URL while a policy is active.
+pub(super) fn policy_permits_path(
+    policy: Option<&FsPolicy>,
+    canonical: &Path,
+    is_dir: bool,
+) -> bool {
+    let Some(policy) = policy else {
+        return true;
+    };
+    let url = if is_dir {
+        Url::from_directory_path(canonical)
+    } else {
+        Url::from_file_path(canonical)
+    };
+    let Ok(url) = url else {
+        return false;
+    };
+    policy.permits(&url, FsPermissionSet::WATCH)
 }
 
 pub(super) fn is_non_regular_special(path: &Path) -> bool {

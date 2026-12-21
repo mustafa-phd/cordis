@@ -186,6 +186,7 @@ pub(super) fn start_watch_with_capacity(
                         reg.dispose();
                         return;
                     }
+                    let policy = w.policy().cloned();
                     drop(w);
                     let mut reg = scan_registry.lock().unwrap_or_else(|e| e.into_inner());
                     let _ = register_dir_tree_with_canonical(
@@ -195,6 +196,7 @@ pub(super) fn start_watch_with_capacity(
                         canonical_root.clone(),
                         None,
                         keep.as_deref(),
+                        policy.as_deref(),
                         &scan_url,
                         false,
                         false,
@@ -277,6 +279,7 @@ pub(super) fn start_watch_with_capacity(
                 canonical_root.clone(),
                 None,
                 keep.as_deref(),
+                watcher.policy().map(Arc::as_ref),
                 watcher.url(),
                 true,
                 false,

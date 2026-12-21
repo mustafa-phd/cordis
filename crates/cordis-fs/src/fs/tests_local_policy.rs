@@ -483,6 +483,127 @@ async fn local_fs_symlink_policy_blocks_all_escape_vectors() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[cfg(all(feature = "local", unix))]
+#[tokio::test]
+async fn local_fs_watch_policy_blocks_preexisting_and_dynamic_symlink_escapes() {
+    use std::os::unix::fs::symlink;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    let unique = format!(
+        "cordis-fs-watch-symlink-policy-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let raw_root = std::env::temp_dir().join(unique);
+    std::fs::create_dir_all(raw_root.join("allowed/sub")).unwrap();
+    std::fs::create_dir_all(raw_root.join("secret")).unwrap();
+    let root = std::fs::canonicalize(&raw_root).unwrap();
+
+    let allowed_dir = root.join("allowed");
+    let internal_sub = allowed_dir.join("sub");
+    let secret_dir = root.join("secret");
+    std::fs::write(secret_dir.join("preexisting_canary.txt"), "top-secret").unwrap();
+    std::fs::write(allowed_dir.join("inner.txt"), "inside-ok").unwrap();
+
+    // Plant pre-existing out-of-policy directory symlink and allowed internal symlinks.
+    symlink(&secret_dir, allowed_dir.join("dir_escape")).unwrap();
+    symlink(&internal_sub, allowed_dir.join("internal_link")).unwrap();
+
+    let allowed_url = Url::from_directory_path(&allowed_dir).unwrap();
+    let fs = Fs::new();
+    let _guard = fs.mount("file:", Arc::new(crate::LocalFs::new())).unwrap();
+
+    let scoped = fs
+        .with_intercept(FsIntercept::allow(
+            allowed_url.as_str(),
+            FsPermissionSet::ALL,
+        ))
+        .unwrap();
+
+    let watcher = scoped
+        .watch(allowed_url.clone(), WatchOptions::default())
+        .expect("watch on allowed dir succeeds");
+
+    let ready = Arc::new(AtomicBool::new(false));
+    let ready_cb = Arc::clone(&ready);
+    let _unsub_ready = watcher.on_ready(move || {
+        ready_cb.store(true, Ordering::SeqCst);
+    });
+
+    let events = Arc::new(Mutex::new(Vec::<crate::WatchEvent>::new()));
+    let events_cb = Arc::clone(&events);
+    let _unsub_ev = watcher.on_event(move |ev| {
+        events_cb.lock().unwrap_or_else(|e| e.into_inner()).push(ev);
+    });
+
+    // Wait for initial scan to finish before mutating the filesystem.
+    for _ in 0..100 {
+        if ready.load(Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(ready.load(Ordering::SeqCst), "watcher should become ready");
+
+    // Trigger out-of-policy activity via pre-existing `dir_escape` and dynamic `dyn_escape`,
+    // plus legitimate in-policy writes (direct file and via allowed internal directory symlink).
+    std::fs::write(secret_dir.join("live_canary.txt"), b"inert-live").unwrap();
+    symlink(&secret_dir, allowed_dir.join("dyn_escape")).unwrap();
+    std::fs::write(allowed_dir.join("in_policy.txt"), b"ok").unwrap();
+    std::fs::write(internal_sub.join("via_internal.txt"), b"ok-internal").unwrap();
+
+    // Wait until both in-policy events have been observed.
+    let mut saw_in_policy = false;
+    let mut saw_internal_link = false;
+    for _ in 0..150 {
+        {
+            let recorded = events.lock().unwrap_or_else(|e| e.into_inner());
+            saw_in_policy = recorded
+                .iter()
+                .any(|ev| ev.url.as_str().ends_with("/in_policy.txt"));
+            saw_internal_link = recorded
+                .iter()
+                .any(|ev| ev.url.as_str().ends_with("/internal_link/via_internal.txt"));
+        }
+        if saw_in_policy && saw_internal_link {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Brief settling window to catch any delayed out-of-policy events if they leaked.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    watcher.dispose();
+
+    let recorded = events.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    assert!(
+        saw_in_policy,
+        "expected watch event for in_policy.txt, got: {recorded:?}"
+    );
+    assert!(
+        saw_internal_link,
+        "expected watch event through allowed internal_link, got: {recorded:?}"
+    );
+    for ev in &recorded {
+        let url_str = ev.url.as_str();
+        assert!(
+            !url_str.contains("live_canary.txt")
+                && !url_str.contains("preexisting_canary.txt")
+                && !url_str.contains("dir_escape")
+                && !url_str.contains("dyn_escape")
+                && !url_str.contains("/secret"),
+            "out-of-policy watch event leaked: {ev:?}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[tokio::test]
 async fn validate_symlink_target_fails_closed_on_symlink_loop_and_permission_denied() {
     struct ErrorRealpathProvider {

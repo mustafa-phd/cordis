@@ -11,13 +11,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant as StdInstant};
 
-use crate::{FsError, FsErrorCode, WatchEvent, WatchEventKind, Watcher};
+use crate::{
+    FsError, FsErrorCode, FsIntercept, FsPermissionSet, FsPolicy, WatchEvent, WatchEventKind,
+    Watcher,
+};
 use notify::{Config, Event, EventKind, RecursiveMode};
 use url::Url;
 
 use super::debounce::{DebounceQueue, run_event_loop};
 use super::error::{
     classify_notify_error, compile_filter, notify_error_to_fs_error, passes_filter,
+    policy_permits_path,
 };
 use super::processor::{EventProcessor, WatchMsg};
 use super::registry::{OsWatcher, WatchRegistry, register_dir_tree, unwatch_dir_tree};
@@ -379,6 +383,7 @@ fn register_dir_tree_propagates_max_files_watch_error_for_subdir_and_fails_fast_
         &root,
         None,
         None,
+        None,
         watcher.url(),
         true,
         false,
@@ -409,6 +414,7 @@ fn register_dir_tree_propagates_max_files_watch_error_for_subdir_and_fails_fast_
         &mut reg_root,
         &root,
         &root,
+        None,
         None,
         None,
         watcher.url(),
@@ -453,6 +459,7 @@ fn register_dir_tree_propagates_permission_denied_for_unreadable_subdir() {
         &mut registry,
         &root,
         &root,
+        None,
         None,
         None,
         watcher.url(),
@@ -645,6 +652,7 @@ fn register_dir_tree_terminates_immediately_on_cyclic_symlinks() {
         &root,
         None,
         None,
+        None,
         watcher.url(),
         true,
         false,
@@ -768,6 +776,166 @@ fn on_error_calling_dispose_during_scan_does_not_deadlock() {
     assert!(watcher.is_closed());
     assert!(stop_flag.load(Ordering::Acquire));
     assert!(lock(&registry).watched_logical_dirs().is_empty());
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn policy_permits_path_fails_closed_on_unconvertible_relative_path() {
+    let policy = FsPolicy::compile(FsIntercept::allow("file:///", FsPermissionSet::ALL)).unwrap();
+    // Relative paths cannot be converted via Url::from_file_path / Url::from_directory_path.
+    assert!(!policy_permits_path(
+        Some(&policy),
+        Path::new("relative/dir"),
+        true
+    ));
+    assert!(!policy_permits_path(
+        Some(&policy),
+        Path::new("relative/file.txt"),
+        false
+    ));
+    // Without an active policy, permits returns true.
+    assert!(policy_permits_path(None, Path::new("relative/dir"), true));
+}
+
+#[cfg(unix)]
+#[test]
+fn register_dir_tree_and_processor_gate_out_of_policy_symlinks_without_registering_refcounts() {
+    use std::os::unix::fs::symlink;
+
+    let root = make_temp_dir("policy-symlink-gate");
+    let allowed = root.join("allowed");
+    let internal_sub = allowed.join("sub");
+    let secret = root.join("secret");
+    std::fs::create_dir_all(&internal_sub).unwrap();
+    std::fs::create_dir_all(&secret).unwrap();
+    std::fs::write(allowed.join("inner.txt"), "ok").unwrap();
+    std::fs::write(internal_sub.join("sub_file.txt"), "ok-sub").unwrap();
+    std::fs::write(secret.join("preexisting_canary.txt"), "secret").unwrap();
+
+    // Pre-existing out-of-policy symlinks and allowed internal symlinks
+    symlink(&secret, allowed.join("dir_escape")).unwrap();
+    symlink(
+        secret.join("preexisting_canary.txt"),
+        allowed.join("file_escape"),
+    )
+    .unwrap();
+    symlink(&internal_sub, allowed.join("internal_dir_link")).unwrap();
+    symlink(
+        allowed.join("inner.txt"),
+        allowed.join("internal_file_link"),
+    )
+    .unwrap();
+
+    let allowed_url = Url::from_directory_path(&allowed).unwrap();
+    let policy = Arc::new(
+        FsPolicy::compile(FsIntercept::allow(
+            allowed_url.as_str(),
+            FsPermissionSet::ALL,
+        ))
+        .unwrap(),
+    );
+    let watcher = Arc::new(
+        Watcher::new(allowed_url.clone(), WatchOptions::default())
+            .with_policy(Some(Arc::clone(&policy))),
+    );
+
+    let (mock, watched, _unwatched, _fail) = MockOsWatcher::new();
+    let mut reg = WatchRegistry::new(Box::new(mock));
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let mut scan_errors = Vec::new();
+
+    let discovered = register_dir_tree(
+        &mut reg,
+        &allowed,
+        &allowed,
+        None,
+        None,
+        Some(&policy),
+        watcher.url(),
+        true,
+        true,
+        &stop_flag,
+        &mut scan_errors,
+    )
+    .unwrap();
+
+    assert!(scan_errors.is_empty());
+    // Out-of-policy canonical target `secret` must NEVER be in canonical_refcounts or OS watches.
+    assert!(!reg.watched_canonical_dirs().contains(&secret));
+    assert!(!lock(&watched).contains(&secret));
+    assert!(
+        !reg.watched_logical_dirs()
+            .contains(&allowed.join("dir_escape"))
+    );
+    // Allowed dirs and internal directory symlink must be registered.
+    assert!(reg.watched_canonical_dirs().contains(&allowed));
+    assert!(reg.watched_canonical_dirs().contains(&internal_sub));
+    assert!(
+        reg.watched_logical_dirs()
+            .contains(&allowed.join("internal_dir_link"))
+    );
+    // Discovered files must include internal files/symlinks and exclude out-of-policy file/dir symlinks.
+    assert!(discovered.contains(&allowed.join("inner.txt")));
+    assert!(discovered.contains(&allowed.join("internal_file_link")));
+    assert!(!discovered.contains(&allowed.join("file_escape")));
+    assert!(
+        !discovered
+            .iter()
+            .any(|p| p.to_string_lossy().contains("preexisting_canary"))
+    );
+
+    // Now test EventProcessor with dynamically created out-of-policy directory and file symlinks.
+    let registry = Arc::new(Mutex::new(reg));
+    let processor = EventProcessor {
+        watcher: Arc::downgrade(&watcher),
+        registry: Arc::clone(&registry),
+        canonical_root: allowed.clone(),
+        target_file: allowed.clone(),
+        is_file: false,
+        keep: None,
+        stop_flag: Arc::clone(&stop_flag),
+    };
+
+    let dyn_escape = allowed.join("dyn_escape");
+    symlink(&secret, &dyn_escape).unwrap();
+    let create_dyn_escape =
+        Event::new(EventKind::Create(CreateKind::Folder)).add_path(dyn_escape.clone());
+    let emitted = processor.process(create_dyn_escape);
+    assert!(
+        emitted.is_empty(),
+        "dynamic out-of-policy directory symlink must emit no events, got: {emitted:?}"
+    );
+    assert!(
+        !lock(&registry).watched_canonical_dirs().contains(&secret),
+        "dynamic out-of-policy symlink target must never enter canonical_refcounts"
+    );
+
+    let dyn_file_escape = allowed.join("dyn_file_escape");
+    symlink(secret.join("preexisting_canary.txt"), &dyn_file_escape).unwrap();
+    let create_dyn_file = Event::new(EventKind::Create(CreateKind::File)).add_path(dyn_file_escape);
+    let emitted_file = processor.process(create_dyn_file);
+    assert!(
+        emitted_file.is_empty(),
+        "dynamic out-of-policy file symlink must emit no events, got: {emitted_file:?}"
+    );
+
+    // Retargeting a previously watched in-policy symlink to an out-of-policy directory must
+    // unwatch the stale registration and emit no events.
+    let retarget_link = allowed.join("internal_dir_link");
+    std::fs::remove_file(&retarget_link).unwrap();
+    symlink(&secret, &retarget_link).unwrap();
+    let modify_retarget =
+        Event::new(EventKind::Modify(ModifyKind::Any)).add_path(retarget_link.clone());
+    let emitted_retarget = processor.process(modify_retarget);
+    assert!(emitted_retarget.is_empty());
+    assert!(
+        !lock(&registry)
+            .watched_logical_dirs()
+            .contains(&retarget_link),
+        "retargeted symlink must be unwatched"
+    );
+    assert!(!lock(&registry).watched_canonical_dirs().contains(&secret));
 
     let _ = std::fs::remove_dir_all(&root);
 }
