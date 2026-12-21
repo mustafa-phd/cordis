@@ -3,9 +3,11 @@
 //! - Canonical hop-by-hop header list & `Connection` header token parsing
 //! - Unified percent-decoding (strict URI component, lenient path, query `+` component)
 //! - RFC 3986 scheme-only prefix validation (`[a-z][a-z0-9+.-]*:`)
+//! - Shared ASCII hexadecimal encoding and strict decoding helpers
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
+use std::fmt;
 
 /// Canonical RFC 9110 hop-by-hop headers stripped across proxy and WebSocket upgrade boundaries.
 pub const HOP_BY_HOP_HEADERS: &[&str] = &[
@@ -126,6 +128,100 @@ pub fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
+/// Error returned by strict ASCII hexadecimal decoding helpers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HexDecodeError {
+    /// Input byte length did not match the expected fixed hex character count.
+    InvalidLength { expected: usize, actual: usize },
+    /// Input had an odd number of ASCII bytes.
+    OddLength { actual: usize },
+    /// Input contained a non-hex byte at the given 0-based byte offset.
+    InvalidByte { offset: usize, byte: u8 },
+}
+
+impl fmt::Display for HexDecodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidLength { expected, actual } => {
+                write!(f, "expected {expected} hex chars, got {actual}")
+            }
+            Self::OddLength { actual } => {
+                write!(f, "expected even number of hex chars, got {actual}")
+            }
+            Self::InvalidByte { offset, .. } => {
+                write!(f, "invalid hex byte at offset {offset}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for HexDecodeError {}
+
+/// Encodes a byte slice as a lowercase hexadecimal string.
+pub fn encode_hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// Strictly decodes an ASCII hexadecimal string of exact length `N * 2` into `[u8; N]`.
+///
+/// Accepts both lowercase (`a`–`f`) and uppercase (`A`–`F`) hex digits.
+pub fn decode_hex_array<const N: usize>(hex: &str) -> Result<[u8; N], HexDecodeError> {
+    let bytes = hex.as_bytes();
+    let expected = N * 2;
+    if bytes.len() != expected {
+        return Err(HexDecodeError::InvalidLength {
+            expected,
+            actual: bytes.len(),
+        });
+    }
+    let mut out = [0u8; N];
+    let (chunks, _) = bytes.as_chunks::<2>();
+    for (i, &[hi_b, lo_b]) in chunks.iter().enumerate() {
+        let hi = hex_nibble(hi_b).ok_or(HexDecodeError::InvalidByte {
+            offset: i * 2,
+            byte: hi_b,
+        })?;
+        let lo = hex_nibble(lo_b).ok_or(HexDecodeError::InvalidByte {
+            offset: i * 2 + 1,
+            byte: lo_b,
+        })?;
+        out[i] = (hi << 4) | lo;
+    }
+    Ok(out)
+}
+
+/// Strictly decodes an even-length ASCII hexadecimal string into raw bytes.
+///
+/// Accepts both lowercase (`a`–`f`) and uppercase (`A`–`F`) hex digits.
+pub fn decode_hex_bytes(hex: &str) -> Result<Vec<u8>, HexDecodeError> {
+    let bytes = hex.as_bytes();
+    if !bytes.len().is_multiple_of(2) {
+        return Err(HexDecodeError::OddLength {
+            actual: bytes.len(),
+        });
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    let (chunks, _) = bytes.as_chunks::<2>();
+    for (i, &[hi_b, lo_b]) in chunks.iter().enumerate() {
+        let hi = hex_nibble(hi_b).ok_or(HexDecodeError::InvalidByte {
+            offset: i * 2,
+            byte: hi_b,
+        })?;
+        let lo = hex_nibble(lo_b).ok_or(HexDecodeError::InvalidByte {
+            offset: i * 2 + 1,
+            byte: lo_b,
+        })?;
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
+}
+
 /// Strictly decodes `%XX` percent-escapes into UTF-8 while preserving `+` literally,
 /// matching JavaScript `decodeURIComponent`.
 ///
@@ -242,5 +338,56 @@ mod tests {
         assert_eq!(decode_percent_lenient("hello%20world"), "hello world");
         assert_eq!(decode_percent_lenient("%C3%28"), "%C3%28");
         assert_eq!(decode_query_component("a+b%20c"), "a b c");
+    }
+
+    #[test]
+    fn hex_codecs_encode_and_decode_strictly() {
+        assert_eq!(encode_hex_lower(&[]), "");
+        assert_eq!(
+            encode_hex_lower(&[0x00, 0x0a, 0xde, 0xad, 0xff]),
+            "000adeadff"
+        );
+
+        assert_eq!(decode_hex_bytes("").unwrap(), Vec::<u8>::new());
+        assert_eq!(
+            decode_hex_bytes("000aDEadFF").unwrap(),
+            vec![0x00, 0x0a, 0xde, 0xad, 0xff]
+        );
+        assert_eq!(
+            decode_hex_bytes("abc"),
+            Err(HexDecodeError::OddLength { actual: 3 })
+        );
+        assert_eq!(
+            decode_hex_bytes("0aZZ"),
+            Err(HexDecodeError::InvalidByte {
+                offset: 2,
+                byte: b'Z'
+            })
+        );
+
+        let digest_bytes = [0xab; 32];
+        let digest_hex = encode_hex_lower(&digest_bytes);
+        assert_eq!(digest_hex.len(), 64);
+        assert_eq!(decode_hex_array::<32>(&digest_hex).unwrap(), digest_bytes);
+        assert_eq!(
+            decode_hex_array::<32>(&digest_hex.to_uppercase()).unwrap(),
+            digest_bytes
+        );
+        assert_eq!(
+            decode_hex_array::<32>("deadbeef"),
+            Err(HexDecodeError::InvalidLength {
+                expected: 64,
+                actual: 8
+            })
+        );
+        let mut bad_hex = digest_hex;
+        bad_hex.replace_range(5..6, "g");
+        assert_eq!(
+            decode_hex_array::<32>(&bad_hex),
+            Err(HexDecodeError::InvalidByte {
+                offset: 5,
+                byte: b'g'
+            })
+        );
     }
 }

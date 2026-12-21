@@ -37,22 +37,12 @@ pub(crate) fn write_escaped_string(s: &str, out: &mut String) {
 }
 
 #[inline]
-fn hex_val(b: u8) -> Option<u16> {
-    match b {
-        b'0'..=b'9' => Some((b - b'0') as u16),
-        b'a'..=b'f' => Some((b - b'a' + 10) as u16),
-        b'A'..=b'F' => Some((b - b'A' + 10) as u16),
-        _ => None,
-    }
-}
-
-#[inline]
 pub(super) fn parse_hex4(bytes: &[u8], pos: usize) -> Option<u16> {
     let slice = bytes.get(pos..pos + 4)?;
-    let a = hex_val(slice[0])?;
-    let b = hex_val(slice[1])?;
-    let c = hex_val(slice[2])?;
-    let d = hex_val(slice[3])?;
+    let a = cordis_core::hex_nibble(slice[0])? as u16;
+    let b = cordis_core::hex_nibble(slice[1])? as u16;
+    let c = cordis_core::hex_nibble(slice[2])? as u16;
+    let d = cordis_core::hex_nibble(slice[3])? as u16;
     Some((a << 12) | (b << 8) | (c << 4) | d)
 }
 

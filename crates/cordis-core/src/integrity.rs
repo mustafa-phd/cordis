@@ -154,47 +154,29 @@ impl Blake3Hash {
 
     /// Encode this digest as a 64-character lowercase hexadecimal string.
     pub fn to_hex(&self) -> String {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        let mut out = String::with_capacity(BLAKE3_HASH_LEN * 2);
-        for &b in &self.0 {
-            out.push(HEX[(b >> 4) as usize] as char);
-            out.push(HEX[(b & 0x0f) as usize] as char);
-        }
-        out
+        crate::http_util::encode_hex_lower(&self.0)
     }
 
     /// Decode a 64-character hexadecimal string into a [`Blake3Hash`].
     pub fn from_hex(hex: &str) -> Result<Self, IntegrityError> {
-        let bytes = hex.as_bytes();
-        if bytes.len() != BLAKE3_HASH_LEN * 2 {
-            return Err(IntegrityError::InvalidHex(format!(
-                "expected {} hex chars, got {}",
-                BLAKE3_HASH_LEN * 2,
-                bytes.len()
-            )));
-        }
-        let mut out = [0u8; BLAKE3_HASH_LEN];
-        let (chunks, _) = bytes.as_chunks::<2>();
-        for (i, chunk) in chunks.iter().enumerate() {
-            let hi = decode_hex_nibble(chunk[0]).ok_or_else(|| {
-                IntegrityError::InvalidHex(format!("invalid hex byte at offset {}", i * 2))
-            })?;
-            let lo = decode_hex_nibble(chunk[1]).ok_or_else(|| {
-                IntegrityError::InvalidHex(format!("invalid hex byte at offset {}", i * 2 + 1))
-            })?;
-            out[i] = (hi << 4) | lo;
-        }
-        Ok(Self(out))
-    }
-}
-
-#[inline]
-fn decode_hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
+        crate::http_util::decode_hex_array::<BLAKE3_HASH_LEN>(hex)
+            .map(Self)
+            .map_err(|err| match err {
+                crate::http_util::HexDecodeError::InvalidLength { expected, actual } => {
+                    IntegrityError::InvalidHex(format!(
+                        "expected {expected} hex chars, got {actual}"
+                    ))
+                }
+                crate::http_util::HexDecodeError::InvalidByte { offset, .. } => {
+                    IntegrityError::InvalidHex(format!("invalid hex byte at offset {offset}"))
+                }
+                crate::http_util::HexDecodeError::OddLength { actual } => {
+                    IntegrityError::InvalidHex(format!(
+                        "expected {} hex chars, got {actual}",
+                        BLAKE3_HASH_LEN * 2
+                    ))
+                }
+            })
     }
 }
 
@@ -432,14 +414,8 @@ pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
 
 /// Computes a lowercase 64-character hexadecimal FIPS 180-4 SHA-256 digest of `data`.
 pub fn sha256_hex(data: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
     let digest = sha256_bytes(data);
-    let mut out = String::with_capacity(64);
-    for byte in digest {
-        out.push(HEX[(byte >> 4) as usize] as char);
-        out.push(HEX[(byte & 0x0f) as usize] as char);
-    }
-    out
+    crate::http_util::encode_hex_lower(&digest)
 }
 
 /// Length in bytes of a FIPS 204 ML-DSA-65 public key.
