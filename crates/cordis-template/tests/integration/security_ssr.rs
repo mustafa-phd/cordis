@@ -1,0 +1,638 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use cordis_ssr::{ErrorMode, FALLBACK, RenderOptions, decode_island_props};
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+use cordis_template::TEMPLATE_SERVICE_NAME;
+use cordis_template::{
+    ComponentLibrary, DEFAULT_MAX_HTML_DEPTH, HostRegistry, PropSchema, RenderContext,
+    TemplateCompiler, TemplateError, TemplateService, TemplateValue, VmErrorKind, VmLimits,
+    parse_template_body, parse_template_body_with_limit, render_to_string, render_via_ssr_stream,
+    render_via_ssr_string,
+};
+use futures_util::StreamExt;
+
+// ===========================================================================
+// Security, Performance, Streaming SSR & Partial Hydration Islands Tests
+// ===========================================================================
+
+#[test]
+fn html_nesting_depth_limit_prevents_stack_overflow_and_respects_custom_limit() {
+    // 1. 2048 nested <div> elements on a constrained stack thread must return Err(Parse)
+    //    without overflowing the stack (256 KiB in release; 1 MiB in unoptimized debug builds
+    //    where each of the 64 allowed frames is ~9 KiB while 2048 unguarded frames need ~18 MiB).
+    let stack_size = if cfg!(debug_assertions) {
+        1024 * 1024
+    } else {
+        256 * 1024
+    };
+    let handle = std::thread::Builder::new()
+        .stack_size(stack_size)
+        .spawn(|| {
+            let depth = 2048;
+            let deep = format!("{}{}", "<div>".repeat(depth), "</div>".repeat(depth));
+            let err = TemplateCompiler::new().compile(&deep).unwrap_err();
+            assert!(
+                matches!(err, TemplateError::Parse { .. }),
+                "expected Parse error, got {err:?}"
+            );
+            let parse_err = parse_template_body(&deep, 0).unwrap_err();
+            assert!(matches!(parse_err, TemplateError::Parse { .. }));
+        })
+        .expect("spawn thread");
+    handle.join().expect("thread must not overflow stack");
+
+    // 2. Custom VmLimits::max_depth is enforced during compilation and parsing
+    let shallow_limits = VmLimits {
+        max_depth: 4,
+        ..VmLimits::default()
+    };
+    let compiler = TemplateCompiler::new().with_limits(shallow_limits);
+    let ok_src = "<div><div><div><div>ok</div></div></div></div>";
+    let compiled = compiler.compile(ok_src).expect("depth 4 succeeds");
+    assert_eq!(
+        render_to_string(&compiled, &HashMap::new(), &RenderContext::new()).unwrap(),
+        ok_src
+    );
+    let too_deep = "<div><div><div><div><div>nope</div></div></div></div></div>";
+    let err = compiler.compile(too_deep).unwrap_err();
+    assert!(matches!(err, TemplateError::Parse { .. }));
+
+    // 3. Direct parse_template_body_with_limit respects explicit limit and default constant
+    assert_eq!(DEFAULT_MAX_HTML_DEPTH, 64);
+    assert!(parse_template_body_with_limit(ok_src, 0, 4).is_ok());
+    assert!(parse_template_body_with_limit(too_deep, 0, 4).is_err());
+
+    // 4. Void tags, self-closing tags, and raw-text <script>/<style> do not leak depth
+    let wide_siblings = format!(
+        "<div>{}{}<script>const a = '<div><div>';</script><style>.x {{ color: red; }}</style></div>",
+        "<br><input type=\"text\">".repeat(100),
+        "<span />".repeat(100),
+    );
+    let compiled_wide = TemplateCompiler::new()
+        .with_limits(VmLimits {
+            max_depth: 4,
+            ..VmLimits::default()
+        })
+        .compile(&wide_siblings)
+        .expect("siblings/void/self-closing/raw-text do not accumulate depth");
+    assert!(
+        render_to_string(&compiled_wide, &HashMap::new(), &RenderContext::new())
+            .unwrap()
+            .contains("<script>const a = '<div><div>';</script>")
+    );
+}
+
+#[test]
+fn vm_deep_allocation_accounting_blocks_exponential_list_map_and_host_amplification() {
+    let limits = VmLimits {
+        max_allocations: 512,
+        ..VmLimits::default()
+    };
+    let compiler = TemplateCompiler::new().with_limits(limits);
+
+    // 1. Nested list doubling (`a = [a, a]`) must trip AllocationLimitExceeded quickly
+    let list_bomb = r#"---
+let a = [1, 2, 3, 4];
+for i in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12] {
+    a = [a, a];
+}
+---
+<p>{a.length}</p>"#;
+    let compiled = compiler.compile(list_bomb).expect("compile list bomb");
+    let ctx = RenderContext::new().with_limits(limits);
+    let err = render_to_string(&compiled, &HashMap::new(), &ctx).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            TemplateError::Vm {
+                kind: VmErrorKind::AllocationLimitExceeded { limit: 512 },
+                ..
+            }
+        ),
+        "expected AllocationLimitExceeded for list doubling, got {err:?}"
+    );
+
+    // 2. Nested map doubling (`m = { a: m, b: m }`) must trip AllocationLimitExceeded
+    let map_bomb = r#"---
+let m = { k: "seed" };
+for i in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10] {
+    m = { a: m, b: m };
+}
+---
+<p>{m.k}</p>"#;
+    let compiled_map = compiler.compile(map_bomb).expect("compile map bomb");
+    let err = render_to_string(&compiled_map, &HashMap::new(), &ctx).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            TemplateError::Vm {
+                kind: VmErrorKind::AllocationLimitExceeded { limit: 512 },
+                ..
+            }
+        ),
+        "expected AllocationLimitExceeded for map doubling, got {err:?}"
+    );
+
+    // 3. Host function returning a large nested structure must trip AllocationLimitExceeded
+    let mut hosts = HostRegistry::new();
+    hosts.register("big_payload", |_args| {
+        let mut outer = Vec::with_capacity(64);
+        for _ in 0..64 {
+            outer.push(TemplateValue::List(vec![TemplateValue::Int(1); 16]));
+        }
+        Ok(TemplateValue::List(outer))
+    });
+    let host_tpl = r#"---
+const x = big_payload();
+---
+<p>{x.length}</p>"#;
+    let compiled_host = compiler.compile(host_tpl).expect("compile host tpl");
+    let host_ctx = RenderContext::new()
+        .with_hosts(Arc::new(hosts))
+        .with_limits(limits);
+    let err = render_to_string(&compiled_host, &HashMap::new(), &host_ctx).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            TemplateError::Vm {
+                kind: VmErrorKind::AllocationLimitExceeded { limit: 512 },
+                ..
+            }
+        ),
+        "expected AllocationLimitExceeded for host nested return, got {err:?}"
+    );
+}
+
+#[test]
+fn line_index_preserves_exact_spans_on_large_template_with_frontmatter() {
+    let mut src = String::from("---\nconst title = props.title;\n---\n<main>\n");
+    for i in 0..250 {
+        src.push_str(&format!(
+            "  <section data-idx=\"{i}\"><p>{{title}}</p></section>\n"
+        ));
+    }
+    // Line 1: ---
+    // Line 2: const title = props.title;
+    // Line 3: ---
+    // Line 4: <main>
+    // Lines 5..=254: 250 sections
+    // Line 255: broken unclosed tag inside {#if}
+    src.push_str("  {#if title}<span>oops{/if}\n</main>");
+
+    let err = TemplateCompiler::new().compile(&src).unwrap_err();
+    let span = err.span().expect("parse error has span");
+    assert_eq!(span.line, 255);
+}
+
+#[test]
+fn service_cow_registries_share_arc_and_isolate_snapshots_across_mutations() {
+    let service = TemplateService::new();
+    let ctx1 = service.render_context();
+    let ctx2 = service.render_context();
+
+    // Concurrent reads share the exact same Arc without cloning the underlying tables
+    assert!(Arc::ptr_eq(&ctx1.components, &ctx2.components));
+    assert!(Arc::ptr_eq(&ctx1.hosts, &ctx2.hosts));
+
+    // Mutating via register_component triggers copy-on-write, leaving earlier snapshots isolated
+    service
+        .register_component(
+            "Badge",
+            "components/Badge.cordis",
+            "<b>{props.label}</b>",
+            PropSchema::new(),
+        )
+        .expect("register badge");
+
+    let ctx3 = service.render_context();
+    assert!(!Arc::ptr_eq(&ctx1.components, &ctx3.components));
+    assert!(ctx1.components.get("Badge").is_none());
+    assert!(ctx3.components.get("Badge").is_some());
+    // Unmodified host registry is still shared
+    assert!(Arc::ptr_eq(&ctx1.hosts, &ctx3.hosts));
+
+    // Mutating via register_host_fn triggers copy-on-write on hosts only
+    service.register_host_fn("ping", |_| Ok(TemplateValue::from("pong")));
+    let ctx4 = service.render_context();
+    assert!(!Arc::ptr_eq(&ctx3.hosts, &ctx4.hosts));
+    assert!(Arc::ptr_eq(&ctx3.components, &ctx4.components));
+    assert!(ctx3.hosts.get("ping").is_none());
+    assert!(ctx4.hosts.get("ping").is_some());
+}
+
+#[tokio::test]
+async fn streaming_ssr_flushes_ready_html_before_pending_slots_and_honors_options() {
+    let compiler = TemplateCompiler::new();
+    let tpl = compiler
+        .compile("<main><header>Ready</header><slot name=\"feed\" /><footer>Tail</footer></main>")
+        .expect("compile streaming tpl");
+
+    // 1. Ready HTML flushes BEFORE the pending async slot resolves
+    let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+    let rx = Arc::new(tokio::sync::Mutex::new(Some(rx)));
+    let rx_clone = Arc::clone(&rx);
+    let ctx = RenderContext::new()
+        .with_options(RenderOptions::default().with_nonce("csp-nonce-123"))
+        .with_async_slot("feed", move || {
+            let rx_inner = Arc::clone(&rx_clone);
+            async move {
+                let receiver = rx_inner.lock().await.take().expect("oneshot receiver");
+                let html = receiver.await.expect("sender sends");
+                Ok(html)
+            }
+        });
+
+    let mut stream = render_via_ssr_stream(&tpl, &HashMap::new(), &ctx).expect("ssr stream");
+    let first_chunk = stream
+        .next()
+        .await
+        .expect("initial shell chunk")
+        .expect("shell ok");
+    assert!(first_chunk.contains("<header>Ready</header>"));
+    assert!(first_chunk.contains("<footer>Tail</footer>"));
+    assert!(!first_chunk.contains("ASYNC-FEED-READY"));
+
+    // Resolve the deferred slot AFTER verifying the first chunk already flushed
+    tx.send("<article>ASYNC-FEED-READY</article>".to_owned())
+        .expect("send deferred html");
+
+    let mut rest = String::new();
+    while let Some(chunk) = stream.next().await {
+        rest.push_str(&chunk.expect("deferred chunk ok"));
+    }
+    assert!(rest.contains("<article>ASYNC-FEED-READY</article>"));
+    assert!(rest.contains("nonce=\"csp-nonce-123\""));
+
+    // 2. ErrorMode::Fallback renders FALLBACK in both stream and string modes
+    let fallback_ctx = RenderContext::new()
+        .with_options(RenderOptions::default().with_error_mode(ErrorMode::Fallback))
+        .with_async_slot("feed", || async {
+            Err(TemplateError::Render("boom".to_owned()))
+        });
+    let mut fb_stream =
+        render_via_ssr_stream(&tpl, &HashMap::new(), &fallback_ctx).expect("fallback stream");
+    let mut fb_stream_out = String::new();
+    while let Some(chunk) = fb_stream.next().await {
+        fb_stream_out.push_str(&chunk.expect("fallback chunk ok"));
+    }
+    assert!(fb_stream_out.contains(FALLBACK));
+
+    let fb_str = render_via_ssr_string(&tpl, &HashMap::new(), &fallback_ctx)
+        .await
+        .expect("fallback string ok");
+    assert!(fb_str.contains(FALLBACK));
+
+    // 3. ErrorMode::Strict propagates error in both stream and string modes
+    let strict_ctx = RenderContext::new()
+        .with_options(RenderOptions::default().with_error_mode(ErrorMode::Strict))
+        .with_async_slot("feed", || async {
+            Err(TemplateError::Render("strict-boom".to_owned()))
+        });
+    let mut strict_stream =
+        render_via_ssr_stream(&tpl, &HashMap::new(), &strict_ctx).expect("strict stream");
+    let mut saw_err = false;
+    while let Some(chunk) = strict_stream.next().await {
+        if chunk.is_err() {
+            saw_err = true;
+            break;
+        }
+    }
+    assert!(saw_err, "strict stream must yield an error");
+
+    let strict_err = render_via_ssr_string(&tpl, &HashMap::new(), &strict_ctx)
+        .await
+        .unwrap_err();
+    assert!(matches!(strict_err, TemplateError::Render(_)));
+}
+
+#[test]
+fn client_directives_emit_shared_cordis_island_with_binary_postcard_props_and_diagnostics() {
+    let compiler = TemplateCompiler::new();
+    let counter = compiler
+        .compile("---\nconst initial = props.initial;\nconst hasClient = props[\"client:load\"];\n---\n<button data-has-client={hasClient}>Count: {initial}</button>")
+        .expect("compile Counter");
+
+    let mut lib = ComponentLibrary::new();
+    lib.register("Counter", Arc::new(counter));
+    let ctx = RenderContext::new().with_components(Arc::new(lib));
+
+    let extract_props = |html: &str| -> HashMap<String, TemplateValue> {
+        let marker = "data-cordis-props=\"";
+        let start = html.find(marker).expect("data-cordis-props present") + marker.len();
+        let end = html[start..].find('"').expect("closing quote") + start;
+        decode_island_props::<HashMap<String, TemplateValue>>(&html[start..end])
+            .expect("decode postcard island props")
+    };
+
+    // 1. client:load
+    let load_tpl = compiler
+        .compile("<Counter initial={42} label=\"Clicks\" client:load />")
+        .expect("compile client:load");
+    let load_html = render_to_string(&load_tpl, &HashMap::new(), &ctx).expect("render client:load");
+    assert!(load_html.starts_with(
+        "<cordis-island data-cordis-island=\"Counter\" data-cordis-client=\"load\" data-cordis-props=\""
+    ));
+    assert!(load_html.contains("<button>Count: 42</button></cordis-island>"));
+    let decoded_props = extract_props(&load_html);
+    assert_eq!(decoded_props.get("initial"), Some(&TemplateValue::Int(42)));
+    assert_eq!(
+        decoded_props.get("label"),
+        Some(&TemplateValue::from("Clicks"))
+    );
+    assert!(!decoded_props.contains_key("client:load"));
+
+    // 2. client:idle
+    let idle_tpl = compiler
+        .compile("<Counter initial={1} client:idle />")
+        .expect("compile client:idle");
+    let idle_html = render_to_string(&idle_tpl, &HashMap::new(), &ctx).expect("render client:idle");
+    assert!(idle_html.contains("data-cordis-client=\"idle\""));
+    assert!(idle_html.contains("<button>Count: 1</button></cordis-island>"));
+
+    // 3. client:visible
+    let vis_tpl = compiler
+        .compile("<Counter initial={2} client:visible />")
+        .expect("compile client:visible");
+    let vis_html =
+        render_to_string(&vis_tpl, &HashMap::new(), &ctx).expect("render client:visible");
+    assert!(vis_html.contains("data-cordis-client=\"visible\""));
+    assert!(vis_html.contains("<button>Count: 2</button></cordis-island>"));
+
+    // 4. client:media
+    let media_tpl = compiler
+        .compile("<Counter initial={3} client:media=\"(max-width: 768px)\" />")
+        .expect("compile client:media");
+    let media_html =
+        render_to_string(&media_tpl, &HashMap::new(), &ctx).expect("render client:media");
+    assert!(media_html.contains("data-cordis-client=\"media\""));
+    assert!(media_html.contains("data-cordis-media=\"(max-width: 768px)\""));
+    assert!(media_html.contains("<button>Count: 3</button></cordis-island>"));
+
+    // 5. client:only (bare and framework-hinted) skips SSR lookup/body even when unregistered
+    let only_bare = compiler
+        .compile("<UnregisteredChart series={props.series} client:only />")
+        .expect("compile client:only bare");
+    let mut props = HashMap::new();
+    props.insert(
+        "series".to_owned(),
+        TemplateValue::List(vec![TemplateValue::Int(10), TemplateValue::Int(20)]),
+    );
+    let only_bare_html =
+        render_to_string(&only_bare, &props, &ctx).expect("render client:only bare");
+    assert!(only_bare_html.contains("data-cordis-island=\"UnregisteredChart\""));
+    assert!(only_bare_html.contains("data-cordis-client=\"only\""));
+    assert!(!only_bare_html.contains("data-cordis-only="));
+    assert!(only_bare_html.ends_with("\"></cordis-island>"));
+    assert_eq!(
+        extract_props(&only_bare_html).get("series"),
+        Some(&TemplateValue::List(vec![
+            TemplateValue::Int(10),
+            TemplateValue::Int(20)
+        ]))
+    );
+
+    let only_hinted = compiler
+        .compile("<UnregisteredChart client:only=\"react\" />")
+        .expect("compile client:only hinted");
+    let only_hinted_html =
+        render_to_string(&only_hinted, &HashMap::new(), &ctx).expect("render client:only hinted");
+    assert!(only_hinted_html.contains("data-cordis-client=\"only\""));
+    assert!(only_hinted_html.contains("data-cordis-only=\"react\""));
+    assert!(only_hinted_html.ends_with("\"></cordis-island>"));
+
+    // 6. Static component without client:* renders unchanged (no <cordis-island>)
+    let static_tpl = compiler
+        .compile("<Counter initial={9} />")
+        .expect("compile static Counter");
+    let static_html =
+        render_to_string(&static_tpl, &HashMap::new(), &ctx).expect("render static Counter");
+    assert_eq!(static_html, "<button>Count: 9</button>");
+    assert!(!static_html.contains("cordis-island"));
+
+    // 7. Compile-time diagnostics with SourceSpan for invalid, duplicate, and bare media directives
+    let unknown_err = compiler.compile("<Counter client:bogus />").unwrap_err();
+    assert!(matches!(unknown_err, TemplateError::Compile { .. }));
+    assert_eq!(unknown_err.span().unwrap().line, 1);
+
+    let dup_err = compiler
+        .compile("\n<Counter client:load client:idle />")
+        .unwrap_err();
+    assert!(matches!(dup_err, TemplateError::Compile { .. }));
+    assert_eq!(dup_err.span().unwrap().line, 2);
+
+    let bare_media_err = compiler.compile("<Counter client:media />").unwrap_err();
+    assert!(matches!(bare_media_err, TemplateError::Compile { .. }));
+    assert_eq!(bare_media_err.span().unwrap().line, 1);
+
+    let empty_media_err = compiler
+        .compile("<Counter client:media=\"   \" />")
+        .unwrap_err();
+    assert!(matches!(empty_media_err, TemplateError::Compile { .. }));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn render_to_ssr_document_invokes_render_head_and_streams_out_of_order_suspense() {
+    use std::time::Duration;
+
+    use cordis_ssr::{PageInfo, RenderHead, h, style};
+    use cordis_template::{render_to_ssr_html_with_head, render_via_ssr_document_stream};
+
+    let compiler = TemplateCompiler::new();
+    let page_tpl = compiler
+        .compile(
+            r#"<main><slot name="slow"><span>Loading slow...</span></slot><slot name="fast"><span>Loading fast...</span></slot></main>"#,
+        )
+        .expect("compile suspense page");
+
+    let mut head = RenderHead::new();
+    head.register_fn(|info| {
+        vec![
+            h("meta")
+                .attr("name", "description")
+                .attr("content", format!("Page at {}", info.path)),
+        ]
+    })
+    .register_fn(|_| vec![style("main{display:block}")]);
+
+    let page_info = PageInfo::new("/dashboard", "Cordis <Dashboard>");
+    let render_ctx = RenderContext::new()
+        .with_async_slot("slow", || async {
+            tokio::time::sleep(Duration::from_millis(45)).await;
+            Ok("<section>SLOW_DATA</section>".to_owned())
+        })
+        .with_async_slot("fast", || async {
+            Ok("<section>FAST_DATA</section>".to_owned())
+        });
+
+    let mut stream = render_via_ssr_document_stream(
+        &page_tpl,
+        &HashMap::new(),
+        &render_ctx,
+        "en",
+        &page_info,
+        &head,
+    )
+    .expect("document stream");
+
+    let mut chunks = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        chunks.push(chunk.expect("ssr chunk"));
+    }
+
+    // Shell + swap runtime + fast boundary + slow boundary = 4 chunks.
+    assert_eq!(chunks.len(), 4, "chunks: {chunks:?}");
+    assert!(chunks[0].starts_with("<!doctype html><html lang=\"en\"><head>"));
+    assert!(chunks[0].contains("<title>Cordis &lt;Dashboard&gt;</title>"));
+    assert!(chunks[0].contains("<meta name=\"description\" content=\"Page at /dashboard\">"));
+    assert!(chunks[0].contains("<style>main{display:block}</style>"));
+    // Template <slot> fallbacks appear immediately in the initial shell chunk.
+    assert!(chunks[0].contains("<span>Loading slow...</span>"));
+    assert!(chunks[0].contains("<span>Loading fast...</span>"));
+    // Fast async slot swaps BEFORE slow async slot (out-of-order Suspense).
+    assert!(chunks[2].contains("<section>FAST_DATA</section>"));
+    assert!(chunks[3].contains("<section>SLOW_DATA</section>"));
+    assert!(chunks[3].ends_with("</body></html>"));
+
+    // Fragment-level RenderHead helper hoists head nodes into an enclosing document.
+    let frag = render_to_ssr_html_with_head(
+        &compiler.compile("<p>Inner</p>").unwrap(),
+        &HashMap::new(),
+        &RenderContext::new(),
+        &page_info,
+        &head,
+    )
+    .expect("fragment with head");
+    let composed = cordis_ssr::document(
+        "en",
+        h("head").child(h("title").text("Shell")),
+        h("body").child(frag),
+    );
+    let rendered = cordis_ssr::render_to_string(composed).await;
+    let meta_pos = rendered
+        .find("<meta name=\"description\" content=\"Page at /dashboard\">")
+        .expect("hoisted meta");
+    let head_close = rendered.find("</head>").expect("</head>");
+    let body_pos = rendered.find("<p>Inner</p>").expect("inner body");
+    assert!(meta_pos < head_close && head_close < body_pos);
+}
+
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+#[tokio::test]
+async fn mount_template_route_serves_html_streams_head_and_unmounts_on_dispose() {
+    use cordis_core::{Component, Context, CoreError, EffectOutput};
+    use cordis_server::{InjectRequest, Server, ServerConfig};
+    use cordis_ssr::{PageInfo, RenderHead, h};
+    use cordis_template::{
+        mount_template_route, mount_template_stream_route, mount_template_stream_route_with_head,
+    };
+
+    let root = Context::new();
+    let server = Server::new_in_memory(&root, ServerConfig::default()).expect("server");
+
+    let templates = Arc::new(TemplateService::new());
+    templates
+        .register_template("pages/hello.astro", "<h1>Hello {props.name}!</h1>")
+        .expect("register hello template");
+    templates
+        .register_template("pages/stream.astro", "<article>Stream {props.id}</article>")
+        .expect("register stream template");
+    let _tpl_disp = root
+        .provide(Arc::clone(&templates))
+        .expect("provide template service");
+
+    let mut head = RenderHead::new();
+    head.register_fn(|info| {
+        vec![
+            h("meta")
+                .attr("name", "x-route")
+                .attr("content", info.path.clone()),
+        ]
+    });
+    let head = Arc::new(head);
+
+    let head_for_plugin = Arc::clone(&head);
+    let route_plugin = Component::new(move |ctx: Context| -> Result<EffectOutput, CoreError> {
+        mount_template_route(&ctx, "/hello/:name", "pages/hello.astro", |req| {
+            let mut props = HashMap::new();
+            let name = req.params().get("name").unwrap_or("world").to_owned();
+            props.insert("name".to_owned(), TemplateValue::String(name));
+            props
+        })
+        .map_err(|e| CoreError::custom(e.to_string()))?;
+
+        mount_template_stream_route(&ctx, "/stream/:id", "pages/stream.astro", |req| {
+            let mut props = HashMap::new();
+            let id = req.params().get("id").unwrap_or("0").to_owned();
+            props.insert("id".to_owned(), TemplateValue::String(id));
+            props
+        })
+        .map_err(|e| CoreError::custom(e.to_string()))?;
+
+        mount_template_stream_route_with_head(
+            &ctx,
+            "/doc/:id",
+            "pages/stream.astro",
+            "en",
+            Arc::clone(&head_for_plugin),
+            |req| {
+                let id = req.params().get("id").unwrap_or("0").to_owned();
+                let mut props = HashMap::new();
+                props.insert("id".to_owned(), TemplateValue::String(id.clone()));
+                (
+                    PageInfo::new(req.path().to_owned(), format!("Doc {id}")),
+                    props,
+                )
+            },
+        )
+        .map_err(|e| CoreError::custom(e.to_string()))?;
+
+        Ok(EffectOutput::None)
+    })
+    .with_name("template-routes-test")
+    .with_inject(["std:server", TEMPLATE_SERVICE_NAME]);
+
+    let fiber = root
+        .use_component(route_plugin)
+        .expect("mount route plugin");
+    fiber.await_active().await.expect("route plugin active");
+
+    // 1. Buffered mount_template_route serves escaped HTML with text/html; charset=utf-8
+    let res = server
+        .inject(InjectRequest::get("/hello/Cordis%3C1%3E"))
+        .await;
+    assert_eq!(res.status(), 200);
+    assert_eq!(
+        res.headers().get("content-type").as_deref(),
+        Some("text/html; charset=utf-8")
+    );
+    assert_eq!(res.text(), "<h1>Hello Cordis&lt;1&gt;!</h1>");
+
+    // 2. Streaming mount_template_stream_route streams compiled template HTML
+    let stream_res = server.inject(InjectRequest::get("/stream/42")).await;
+    assert_eq!(stream_res.status(), 200);
+    assert_eq!(
+        stream_res.headers().get("content-type").as_deref(),
+        Some("text/html; charset=utf-8")
+    );
+    assert_eq!(stream_res.text(), "<article>Stream 42</article>");
+
+    // 3. Document streaming route invokes RenderHead hooks
+    let doc_res = server.inject(InjectRequest::get("/doc/99")).await;
+    assert_eq!(doc_res.status(), 200);
+    let doc_html = doc_res.text();
+    assert!(doc_html.starts_with("<!doctype html><html lang=\"en\"><head>"));
+    assert!(doc_html.contains("<title>Doc 99</title>"));
+    assert!(doc_html.contains("<meta name=\"x-route\" content=\"/doc/99\">"));
+    assert!(doc_html.contains("<article>Stream 99</article>"));
+
+    // 4. Disposing the owning plugin fiber unmounts all template routes automatically
+    fiber.dispose().await.expect("dispose route plugin");
+    let after_dispose = server.inject(InjectRequest::get("/hello/Cordis")).await;
+    assert_eq!(after_dispose.status(), 404);
+    let after_dispose_stream = server.inject(InjectRequest::get("/stream/42")).await;
+    assert_eq!(after_dispose_stream.status(), 404);
+    let after_dispose_doc = server.inject(InjectRequest::get("/doc/99")).await;
+    assert_eq!(after_dispose_doc.status(), 404);
+}
