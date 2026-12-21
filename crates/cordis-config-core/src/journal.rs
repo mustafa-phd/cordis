@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
@@ -172,32 +172,25 @@ pub struct Conflict {
 
 /// The changed keys of `options` relative to `legacy`, excluding `id`.
 pub fn diff_options(legacy: &ConfigValue, options: &ConfigValue) -> Vec<(String, ChangeValue)> {
-    let mut keys = Vec::new();
-    let mut seen = HashSet::new();
-    if let Some(entries) = legacy.as_object() {
-        for (k, _) in entries {
-            if k != "id" && seen.insert(k.as_str()) {
-                keys.push(k.as_str());
-            }
-        }
-    }
-    if let Some(entries) = options.as_object() {
-        for (k, _) in entries {
-            if k != "id" && seen.insert(k.as_str()) {
-                keys.push(k.as_str());
-            }
-        }
-    }
-
     let mut changes = Vec::new();
-    for key in keys {
-        let old_val = legacy.get(key);
-        let new_val = options.get(key);
-        match (old_val, new_val) {
-            (None, None) => {}
-            (Some(a), Some(b)) if deep_equal(a, b) => {}
-            (_, None) => changes.push((key.to_string(), ChangeValue::Delete)),
-            (_, Some(b)) => changes.push((key.to_string(), ChangeValue::Set(b.clone()))),
+    if let Some(legacy_entries) = legacy.as_object_ref() {
+        for (k, old_val) in legacy_entries {
+            if k == "id" {
+                continue;
+            }
+            match options.get(k) {
+                Some(new_val) if deep_equal(old_val, new_val) => {}
+                Some(new_val) => changes.push((k.clone(), ChangeValue::Set(new_val.clone()))),
+                None => changes.push((k.clone(), ChangeValue::Delete)),
+            }
+        }
+    }
+    if let Some(option_entries) = options.as_object_ref() {
+        for (k, new_val) in option_entries {
+            if k == "id" || legacy.has_field(k) {
+                continue;
+            }
+            changes.push((k.clone(), ChangeValue::Set(new_val.clone())));
         }
     }
     changes
@@ -240,11 +233,30 @@ pub fn merge_records(older: Option<JournalRecord>, newer: JournalRecord) -> Opti
             },
         ) => {
             let relocated = newer_parent != ParentTarget::Unchanged;
-            for (k, v) in newer_changes {
-                if let Some((_, existing)) = older_changes.iter_mut().find(|(ek, _)| ek == &k) {
-                    *existing = v;
-                } else {
-                    older_changes.push((k, v));
+            if older_changes.is_empty() {
+                older_changes = newer_changes;
+            } else if older_changes.len() <= 8 && newer_changes.len() <= 8 {
+                for (k, v) in newer_changes {
+                    if let Some((_, existing)) = older_changes.iter_mut().find(|(ek, _)| ek == &k) {
+                        *existing = v;
+                    } else {
+                        older_changes.push((k, v));
+                    }
+                }
+            } else {
+                let mut index: HashMap<String, usize> =
+                    HashMap::with_capacity(older_changes.len() + newer_changes.len());
+                for (pos, (k, _)) in older_changes.iter().enumerate() {
+                    index.entry(k.clone()).or_insert(pos);
+                }
+                for (k, v) in newer_changes {
+                    if let Some(&pos) = index.get(&k) {
+                        older_changes[pos].1 = v;
+                    } else {
+                        let pos = older_changes.len();
+                        index.insert(k.clone(), pos);
+                        older_changes.push((k, v));
+                    }
                 }
             }
             Some(JournalRecord::Upsert {
@@ -767,7 +779,7 @@ where
                         }
                     }
                 } else {
-                    let mut options = ConfigValue::Object(vec![(
+                    let mut options = ConfigValue::object(vec![(
                         "id".to_string(),
                         ConfigValue::String(id.clone()),
                     )]);

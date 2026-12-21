@@ -632,9 +632,8 @@ pub fn http_config_schema(allow_base_url: bool) -> SchemaType {
     builder
         .field(
             "headers",
-            SchemaType::Object {
-                fields: BTreeMap::new(),
-                strict: false,
+            SchemaType::Map {
+                values: Box::new(string_schema()),
             },
             false,
         )
@@ -716,15 +715,7 @@ pub fn validate_raw_config_json(
     }
 
     if let Some(entries) = value.get("headers").and_then(ConfigValue::as_object) {
-        let header_value_schema = SchemaType::String {
-            min_len: None,
-            max_len: None,
-            one_of: None,
-        };
         for (k, val) in entries {
-            header_value_schema
-                .validate_at(val, &format!("$.headers.{k}"))
-                .map_err(schema_error_to_config_error)?;
             if let Some(s) = val.as_str() {
                 cfg.headers.insert(k.clone(), Some(s.to_owned()));
             }
@@ -1693,7 +1684,7 @@ mod tests {
         assert_eq!(built.config.max_redirects, Some(2));
 
         // Valid camelCase ConfigValue parsing
-        let raw_valid = ConfigValue::Object(vec![
+        let raw_valid = ConfigValue::object(vec![
             ("connectTimeout".into(), ConfigValue::Int(1200)),
             ("headersTimeout".into(), ConfigValue::Int(2400)),
             ("bodyTimeout".into(), ConfigValue::Int(0)),
@@ -1701,7 +1692,7 @@ mod tests {
             ("maxRedirects".into(), ConfigValue::Int(0)),
             (
                 "retry".into(),
-                ConfigValue::Object(vec![
+                ConfigValue::object(vec![
                     ("maxRetries".into(), ConfigValue::Int(2)),
                     ("jitter".into(), ConfigValue::Bool(false)),
                 ]),
@@ -1724,35 +1715,35 @@ mod tests {
         let invalid_cases: Vec<(&str, ConfigValue)> = vec![
             (
                 "connectTimeout",
-                ConfigValue::Object(vec![("connectTimeout".into(), ConfigValue::Int(-1))]),
+                ConfigValue::object(vec![("connectTimeout".into(), ConfigValue::Int(-1))]),
             ),
             (
                 "headersTimeout",
-                ConfigValue::Object(vec![("headersTimeout".into(), ConfigValue::Float(12.5))]),
+                ConfigValue::object(vec![("headersTimeout".into(), ConfigValue::Float(12.5))]),
             ),
             (
                 "bodyTimeout",
-                ConfigValue::Object(vec![(
+                ConfigValue::object(vec![(
                     "bodyTimeout".into(),
                     ConfigValue::String("100".into()),
                 )]),
             ),
             (
                 "redirect",
-                ConfigValue::Object(vec![(
+                ConfigValue::object(vec![(
                     "redirect".into(),
                     ConfigValue::String("auto".into()),
                 )]),
             ),
             (
                 "maxRedirects",
-                ConfigValue::Object(vec![("maxRedirects".into(), ConfigValue::Int(-5))]),
+                ConfigValue::object(vec![("maxRedirects".into(), ConfigValue::Int(-5))]),
             ),
             (
                 "retry.jitter",
-                ConfigValue::Object(vec![(
+                ConfigValue::object(vec![(
                     "retry".into(),
-                    ConfigValue::Object(vec![("jitter".into(), ConfigValue::String("yes".into()))]),
+                    ConfigValue::object(vec![("jitter".into(), ConfigValue::String("yes".into()))]),
                 )]),
             ),
         ];
@@ -1761,5 +1752,42 @@ mod tests {
             let err = validate_raw_config_json(&raw, true).unwrap_err();
             assert_eq!(err.field, expected_field, "unexpected error field: {err:?}");
         }
+    }
+
+    #[test]
+    fn http_config_schema_validates_headers_map_declaratively() {
+        let schema = http_config_schema(true);
+
+        // Verify `headers` is declared as a SchemaType::Map of strings
+        let SchemaType::Object { ref fields, .. } = schema else {
+            panic!("expected Object schema for HttpConfig");
+        };
+        assert!(
+            matches!(
+                fields.get("headers").map(|f| &f.schema),
+                Some(SchemaType::Map { .. })
+            ),
+            "expected headers field to use SchemaType::Map"
+        );
+
+        let invalid = ConfigValue::object(vec![(
+            "headers".into(),
+            ConfigValue::object(vec![
+                ("x-valid".into(), ConfigValue::String("ok".into())),
+                ("x-count".into(), ConfigValue::Int(42)),
+                ("x-flag".into(), ConfigValue::Bool(true)),
+            ]),
+        )]);
+
+        let errs = schema.validate_all(&invalid).unwrap_err();
+        assert_eq!(errs.len(), 2);
+        assert_eq!(errs[0].path, "$.headers.x-count");
+        assert_eq!(errs[0].message, "expected string, got number");
+        assert_eq!(errs[1].path, "$.headers.x-flag");
+        assert_eq!(errs[1].message, "expected string, got boolean");
+
+        let cfg_err = validate_raw_config_json(&invalid, true).unwrap_err();
+        assert_eq!(cfg_err.field, "headers.x-count");
+        assert_eq!(cfg_err.message, "expected string, got number");
     }
 }

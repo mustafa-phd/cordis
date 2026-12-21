@@ -1,4 +1,245 @@
+use std::collections::HashMap;
+use std::ops::Deref;
+
 use serde::{Deserialize, Serialize};
+
+/// Entry count threshold above which [`ConfigObject`] builds an internal
+/// `HashMap<String, usize>` index for O(1) lookups.
+const OBJECT_INDEX_THRESHOLD: usize = 8;
+
+/// Insertion-ordered object map backing [`ConfigValue::Object`].
+///
+/// Small objects (up to 8 entries) avoid allocating a `HashMap` index and use
+/// linear scans over the flat `Vec`. Once the entry count exceeds the
+/// threshold, an internal `HashMap<String, usize>` index is maintained so
+/// lookups, updates, removals, and deep equality run in O(1) average time per
+/// key while preserving insertion order.
+#[derive(Debug, Clone, Default)]
+pub struct ConfigObject {
+    entries: Vec<(String, ConfigValue)>,
+    index: Option<HashMap<String, usize>>,
+}
+
+impl ConfigObject {
+    /// Creates an empty [`ConfigObject`].
+    pub fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            index: None,
+        }
+    }
+
+    /// Creates an empty [`ConfigObject`] with pre-allocated entry capacity.
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            entries: Vec::with_capacity(capacity),
+            index: None,
+        }
+    }
+
+    /// Constructs a [`ConfigObject`] from ordered key-value pairs, building
+    /// the hash index automatically if the entry count exceeds the threshold.
+    pub fn from_entries(entries: Vec<(String, ConfigValue)>) -> Self {
+        let mut obj = Self {
+            entries,
+            index: None,
+        };
+        if obj.entries.len() > OBJECT_INDEX_THRESHOLD {
+            obj.rebuild_index();
+        }
+        obj
+    }
+
+    /// Returns the underlying ordered key-value entries as a slice.
+    pub fn as_slice(&self) -> &[(String, ConfigValue)] {
+        &self.entries
+    }
+
+    /// Consumes the object and returns the underlying ordered entries.
+    pub fn into_entries(self) -> Vec<(String, ConfigValue)> {
+        self.entries
+    }
+
+    /// Returns the number of entries in this object.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` if this object has no entries.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Iterates over entries in insertion order.
+    pub fn iter(&self) -> std::slice::Iter<'_, (String, ConfigValue)> {
+        self.entries.iter()
+    }
+
+    fn rebuild_index(&mut self) {
+        let mut map = HashMap::with_capacity(self.entries.len());
+        for (pos, (k, _)) in self.entries.iter().enumerate() {
+            map.entry(k.clone()).or_insert(pos);
+        }
+        self.index = Some(map);
+    }
+
+    /// Looks up a field value by key in O(1) average time when indexed.
+    pub fn get(&self, key: &str) -> Option<&ConfigValue> {
+        if let Some(ref map) = self.index {
+            let &pos = map.get(key)?;
+            self.entries.get(pos).map(|(_, v)| v)
+        } else {
+            self.entries.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+        }
+    }
+
+    /// Looks up a mutable field value by key in O(1) average time when indexed.
+    pub fn get_mut(&mut self, key: &str) -> Option<&mut ConfigValue> {
+        if let Some(ref map) = self.index {
+            let &pos = map.get(key)?;
+            self.entries.get_mut(pos).map(|(_, v)| v)
+        } else {
+            self.entries
+                .iter_mut()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v)
+        }
+    }
+
+    /// Returns `true` if the object contains a field named `key`.
+    pub fn contains_key(&self, key: &str) -> bool {
+        if let Some(ref map) = self.index {
+            map.contains_key(key)
+        } else {
+            self.entries.iter().any(|(k, _)| k == key)
+        }
+    }
+
+    /// Sets `key` to `value`, updating in place if the key already exists or
+    /// appending at the end to preserve insertion order.
+    pub fn insert(&mut self, key: impl Into<String>, value: ConfigValue) {
+        let key = key.into();
+        if let Some(ref mut map) = self.index {
+            if let Some(&pos) = map.get(&key) {
+                self.entries[pos].1 = value;
+            } else {
+                let pos = self.entries.len();
+                map.insert(key.clone(), pos);
+                self.entries.push((key, value));
+            }
+            return;
+        }
+
+        if let Some((_, existing)) = self.entries.iter_mut().find(|(k, _)| k == &key) {
+            *existing = value;
+        } else {
+            self.entries.push((key, value));
+            if self.entries.len() > OBJECT_INDEX_THRESHOLD {
+                self.rebuild_index();
+            }
+        }
+    }
+
+    /// Removes `key` from the object, returning its previous value if present
+    /// and updating stored index offsets above the removed position.
+    pub fn remove(&mut self, key: &str) -> Option<ConfigValue> {
+        if let Some(ref mut map) = self.index {
+            let pos = map.remove(key)?;
+            let removed = self.entries.remove(pos).1;
+            if self.entries.is_empty() {
+                self.index = None;
+            } else {
+                for (idx, (k, _)) in self.entries.iter().enumerate().skip(pos) {
+                    if let Some(slot) = map.get_mut(k) {
+                        if *slot > pos {
+                            *slot = idx;
+                        }
+                    } else {
+                        map.insert(k.clone(), idx);
+                    }
+                }
+            }
+            Some(removed)
+        } else {
+            let pos = self.entries.iter().position(|(k, _)| k == key)?;
+            Some(self.entries.remove(pos).1)
+        }
+    }
+}
+
+impl PartialEq for ConfigObject {
+    fn eq(&self, other: &Self) -> bool {
+        if self.len() != other.len() {
+            return false;
+        }
+        self.entries
+            .iter()
+            .all(|(k, v)| other.get(k).is_some_and(|ov| deep_equal(v, ov)))
+    }
+}
+
+impl Deref for ConfigObject {
+    type Target = [(String, ConfigValue)];
+
+    fn deref(&self) -> &Self::Target {
+        &self.entries
+    }
+}
+
+impl AsRef<[(String, ConfigValue)]> for ConfigObject {
+    fn as_ref(&self) -> &[(String, ConfigValue)] {
+        &self.entries
+    }
+}
+
+impl From<Vec<(String, ConfigValue)>> for ConfigObject {
+    fn from(entries: Vec<(String, ConfigValue)>) -> Self {
+        Self::from_entries(entries)
+    }
+}
+
+impl FromIterator<(String, ConfigValue)> for ConfigObject {
+    fn from_iter<T: IntoIterator<Item = (String, ConfigValue)>>(iter: T) -> Self {
+        Self::from_entries(iter.into_iter().collect())
+    }
+}
+
+impl IntoIterator for ConfigObject {
+    type Item = (String, ConfigValue);
+    type IntoIter = std::vec::IntoIter<(String, ConfigValue)>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.entries.into_iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a ConfigObject {
+    type Item = &'a (String, ConfigValue);
+    type IntoIter = std::slice::Iter<'a, (String, ConfigValue)>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.entries.iter()
+    }
+}
+
+impl Serialize for ConfigObject {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        self.entries.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ConfigObject {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let entries = Vec::<(String, ConfigValue)>::deserialize(deserializer)?;
+        Ok(Self::from_entries(entries))
+    }
+}
 
 /// The component name that identifies a group declaration entry.
 pub const GROUP_NAME: &str = "@cordisjs/group";
@@ -54,7 +295,7 @@ pub enum ConfigValue {
     String(String),
     Array(Vec<ConfigValue>),
     /// Ordered key-value pairs so serialization round-trips preserve key order.
-    Object(Vec<(String, ConfigValue)>),
+    Object(ConfigObject),
     /// YAML `!!js` expression node (`{ __jsExpr: string }`).
     JsExpr(String),
     /// YAML `!!raw` literal wrapper (`{ __rawValue: value }`).
@@ -85,14 +326,26 @@ impl ConfigValue {
         }
     }
 
+    /// Constructs a [`ConfigValue::Object`] from any value convertible into [`ConfigObject`].
+    pub fn object(entries: impl Into<ConfigObject>) -> Self {
+        ConfigValue::Object(entries.into())
+    }
+
     pub fn as_object(&self) -> Option<&[(String, ConfigValue)]> {
+        match self {
+            ConfigValue::Object(entries) => Some(entries.as_slice()),
+            _ => None,
+        }
+    }
+
+    pub fn as_object_ref(&self) -> Option<&ConfigObject> {
         match self {
             ConfigValue::Object(entries) => Some(entries),
             _ => None,
         }
     }
 
-    pub fn as_object_mut(&mut self) -> Option<&mut Vec<(String, ConfigValue)>> {
+    pub fn as_object_mut(&mut self) -> Option<&mut ConfigObject> {
         match self {
             ConfigValue::Object(entries) => Some(entries),
             _ => None,
@@ -121,38 +374,26 @@ impl ConfigValue {
     }
 
     pub fn get(&self, key: &str) -> Option<&ConfigValue> {
-        self.as_object()?
-            .iter()
-            .find(|(k, _)| k == key)
-            .map(|(_, v)| v)
+        self.as_object_ref()?.get(key)
     }
 
     pub fn get_mut(&mut self, key: &str) -> Option<&mut ConfigValue> {
-        self.as_object_mut()?
-            .iter_mut()
-            .find(|(k, _)| k == key)
-            .map(|(_, v)| v)
+        self.as_object_mut()?.get_mut(key)
     }
 
     pub fn set_field(&mut self, key: impl Into<String>, value: ConfigValue) {
-        let key = key.into();
         if let Some(entries) = self.as_object_mut() {
-            if let Some((_, existing)) = entries.iter_mut().find(|(k, _)| k == &key) {
-                *existing = value;
-            } else {
-                entries.push((key, value));
-            }
+            entries.insert(key, value);
         }
     }
 
     pub fn remove_field(&mut self, key: &str) -> Option<ConfigValue> {
-        let entries = self.as_object_mut()?;
-        let pos = entries.iter().position(|(k, _)| k == key)?;
-        Some(entries.remove(pos).1)
+        self.as_object_mut()?.remove(key)
     }
 
     pub fn has_field(&self, key: &str) -> bool {
-        self.get(key).is_some()
+        self.as_object_ref()
+            .is_some_and(|entries| entries.contains_key(key))
     }
 
     /// Returns the `id` field of a spec object if it is a non-empty string.
@@ -216,11 +457,8 @@ pub fn deep_equal(a: &ConfigValue, b: &ConfigValue) -> bool {
             if xs.len() != ys.len() {
                 return false;
             }
-            xs.iter().all(|(k, v)| {
-                ys.iter()
-                    .find(|(yk, _)| yk == k)
-                    .is_some_and(|(_, yv)| deep_equal(v, yv))
-            })
+            xs.iter()
+                .all(|(k, v)| ys.get(k).is_some_and(|yv| deep_equal(v, yv)))
         }
         _ => false,
     }

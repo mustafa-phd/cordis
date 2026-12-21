@@ -138,12 +138,12 @@ mod tests {
 
     #[test]
     fn preserves_object_key_order_with_two_space_indent() {
-        let value = ConfigValue::Object(vec![
+        let value = ConfigValue::object(vec![
             ("zebra".into(), ConfigValue::Int(1)),
             ("alpha".into(), ConfigValue::Bool(true)),
             (
                 "middle".into(),
-                ConfigValue::Object(vec![
+                ConfigValue::object(vec![
                     ("second".into(), ConfigValue::String("two".into())),
                     ("first".into(), ConfigValue::Null),
                 ]),
@@ -174,7 +174,7 @@ mod tests {
             ConfigValue::Float(f64::INFINITY),
             ConfigValue::String("line1\n\t\"quoted\"\\end\x07".into()),
             ConfigValue::Array(vec![]),
-            ConfigValue::Object(vec![]),
+            ConfigValue::object(vec![]),
         ]);
 
         let expected = "\

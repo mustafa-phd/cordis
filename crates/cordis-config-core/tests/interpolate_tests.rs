@@ -11,7 +11,7 @@ fn interpolates_vars_defaults_required_and_literals() {
         ("PORT".into(), "5432".into()),
     ]);
 
-    let config = ConfigValue::Object(vec![
+    let config = ConfigValue::object(vec![
         (
             "dsn".into(),
             ConfigValue::String("postgres://${HOST}:${PORT:-3306}/app".into()),
@@ -38,7 +38,7 @@ fn interpolates_vars_defaults_required_and_literals() {
         ),
         (
             "raw".into(),
-            ConfigValue::RawValue(Box::new(ConfigValue::Object(vec![(
+            ConfigValue::RawValue(Box::new(ConfigValue::object(vec![(
                 "template".into(),
                 ConfigValue::String("${UNTOUCHED} ${MISSING:?never}".into()),
             )]))),
@@ -85,7 +85,7 @@ fn interpolates_vars_defaults_required_and_literals() {
     // RawValue must remain completely untouched.
     assert_eq!(
         resp.value.get("raw"),
-        Some(&ConfigValue::RawValue(Box::new(ConfigValue::Object(vec![
+        Some(&ConfigValue::RawValue(Box::new(ConfigValue::object(vec![
             (
                 "template".into(),
                 ConfigValue::String("${UNTOUCHED} ${MISSING:?never}".into()),
@@ -106,10 +106,10 @@ fn aggregates_missing_and_required_errors_with_config_paths_and_redacts_secrets(
         ("EMPTY_TOKEN".into(), String::new()),
     ]);
 
-    let config = ConfigValue::Object(vec![
+    let config = ConfigValue::object(vec![
         (
             "db".into(),
-            ConfigValue::Object(vec![(
+            ConfigValue::object(vec![(
                 "url".into(),
                 ConfigValue::String("${DATABASE_URL}".into()),
             )]),
@@ -151,7 +151,7 @@ fn aggregates_missing_and_required_errors_with_config_paths_and_redacts_secrets(
 #[test]
 fn interpolate_env_bytes_postcard_round_trip() {
     let req = InterpolateEnvRequest {
-        value: ConfigValue::Object(vec![(
+        value: ConfigValue::object(vec![(
             "url".into(),
             ConfigValue::String("https://${HOST:-example.com}/v1".into()),
         )]),
@@ -215,7 +215,7 @@ fn deeply_nested_unclosed_braces_terminate_in_bounded_time_without_panic() {
         raw.push_str("${A:-");
     }
 
-    let config = ConfigValue::Object(vec![("unclosed".into(), ConfigValue::String(raw.clone()))]);
+    let config = ConfigValue::object(vec![("unclosed".into(), ConfigValue::String(raw.clone()))]);
     let resp = interpolate_env(&config, &BTreeMap::new(), &[]);
     assert!(resp.issues.is_empty());
     assert_eq!(resp.value.get("unclosed"), Some(&ConfigValue::String(raw)));

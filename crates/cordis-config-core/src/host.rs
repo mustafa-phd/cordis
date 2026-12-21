@@ -292,7 +292,7 @@ impl ConfigEngine {
                     child_path.push(PathSegment::Key(k.clone()));
                     out.push((k.clone(), self.interpolate_value(v, &child_path, host)?));
                 }
-                Ok(ConfigValue::Object(out))
+                Ok(ConfigValue::object(out))
             }
             other => Ok(other.clone()),
         }

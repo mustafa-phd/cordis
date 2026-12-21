@@ -15,7 +15,7 @@ fn raw(val: ConfigValue) -> ConfigValue {
 }
 
 fn component(id: &str, value: i64) -> ConfigValue {
-    ConfigValue::Object(vec![
+    ConfigValue::object(vec![
         ("id".into(), ConfigValue::String(id.into())),
         (
             "name".into(),
@@ -23,7 +23,7 @@ fn component(id: &str, value: i64) -> ConfigValue {
         ),
         (
             "config".into(),
-            ConfigValue::Object(vec![
+            ConfigValue::object(vec![
                 ("tag".into(), ConfigValue::String(id.into())),
                 ("value".into(), ConfigValue::Int(value)),
             ]),
@@ -32,7 +32,7 @@ fn component(id: &str, value: i64) -> ConfigValue {
 }
 
 fn group(id: &str, children: Vec<ConfigValue>) -> ConfigValue {
-    ConfigValue::Object(vec![
+    ConfigValue::object(vec![
         ("id".into(), ConfigValue::String(id.into())),
         ("name".into(), ConfigValue::String(GROUP_NAME.into())),
         ("config".into(), raw(ConfigValue::Array(children))),
@@ -68,7 +68,7 @@ fn yaml_core_schema_ignores_yaml_1_1_extensions() {
     );
     assert_eq!(
         cfg.get("<<"),
-        Some(&ConfigValue::Object(vec![(
+        Some(&ConfigValue::object(vec![(
             "merged".into(),
             ConfigValue::Bool(true)
         )]))
@@ -97,13 +97,13 @@ fn yaml_js_and_raw_tags_round_trip() {
         doc.value.get("seq"),
         Some(&raw(ConfigValue::Array(vec![
             ConfigValue::Int(1),
-            ConfigValue::Object(vec![("nested".into(), ConfigValue::Bool(true))]),
+            ConfigValue::object(vec![("nested".into(), ConfigValue::Bool(true))]),
         ])))
     );
     assert_eq!(doc.value.get("seqAlias"), doc.value.get("seq"));
     assert_eq!(
         doc.value.get("map"),
-        Some(&raw(ConfigValue::Object(vec![
+        Some(&raw(ConfigValue::object(vec![
             ("a".into(), ConfigValue::Int(1)),
             (
                 "b".into(),
@@ -117,7 +117,7 @@ fn yaml_js_and_raw_tags_round_trip() {
         Some(&ConfigValue::JsExpr("'#' + 2".into()))
     );
 
-    let dumped = dump_yaml(&ConfigValue::Object(vec![
+    let dumped = dump_yaml(&ConfigValue::object(vec![
         ("seq".into(), doc.value.get("seq").unwrap().clone()),
         ("map".into(), doc.value.get("map").unwrap().clone()),
         ("empty".into(), raw(ConfigValue::Null)),
@@ -349,7 +349,7 @@ fn reconcile_three_way_file_wins_all_conflicts() {
             position: None,
             changes: vec![(
                 "config".into(),
-                ChangeValue::Set(ConfigValue::Object(vec![
+                ChangeValue::Set(ConfigValue::object(vec![
                     ("tag".into(), ConfigValue::String("a".into())),
                     ("value".into(), ConfigValue::Int(3)),
                 ])),
@@ -469,7 +469,7 @@ fn apply_patches_and_route_journal_handle_reindexing_and_ownership() {
             position: Some(0),
             changes: vec![(
                 "config".into(),
-                ChangeValue::Set(ConfigValue::Object(vec![
+                ChangeValue::Set(ConfigValue::object(vec![
                     ("tag".into(), ConfigValue::String("inserted".into())),
                     ("value".into(), ConfigValue::Int(2)),
                 ])),
@@ -512,7 +512,7 @@ fn apply_patches_and_route_journal_handle_reindexing_and_ownership() {
             position: Some(0),
             changes: vec![(
                 "config".into(),
-                ChangeValue::Set(ConfigValue::Object(vec![
+                ChangeValue::Set(ConfigValue::object(vec![
                     ("tag".into(), ConfigValue::String("m".into())),
                     ("value".into(), ConfigValue::Int(9)),
                 ])),
@@ -571,7 +571,7 @@ fn apply_journal_reindexes_group_config_replacement() {
             position: Some(0),
             changes: vec![(
                 "config".into(),
-                ChangeValue::Set(ConfigValue::Object(vec![
+                ChangeValue::Set(ConfigValue::object(vec![
                     ("tag".into(), ConfigValue::String("fresh".into())),
                     ("value".into(), ConfigValue::Int(42)),
                 ])),
@@ -766,7 +766,7 @@ fn mock_non_js_host_runs_end_to_end_without_nodejs() {
     assert_eq!(interpolated.get("port"), Some(&ConfigValue::Int(8080)));
     assert_eq!(
         interpolated.get("literal"),
-        Some(&ConfigValue::Object(vec![(
+        Some(&ConfigValue::object(vec![(
             "keep".into(),
             ConfigValue::JsExpr("port".into())
         )]))
@@ -828,7 +828,7 @@ fn load_and_reconcile_propagates_host_error_without_committing_state_and_allows_
             position: None,
             changes: vec![(
                 "config".into(),
-                ChangeValue::Set(ConfigValue::Object(vec![(
+                ChangeValue::Set(ConfigValue::object(vec![(
                     "port".into(),
                     ConfigValue::Int(9000),
                 )])),
