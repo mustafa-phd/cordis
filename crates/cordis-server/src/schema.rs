@@ -681,12 +681,12 @@ impl CompiledRouteSchema {
         let Some(ref body_schema) = self.body else {
             return Ok(());
         };
-        let mut path = vec!["body".to_owned()];
+        let path = PathNode::root("body");
         crate::http_util::from_json_slice_seed(
             bytes,
             SchemaSeed {
                 schema: body_schema,
-                path: &mut path,
+                path: &path,
                 issues,
             },
         )
@@ -712,8 +712,8 @@ impl CompiledRouteSchema {
     /// any [`ValidationIssue`]s to `issues`.
     pub fn validate_body_value_into(&self, value: &JsonValue, issues: &mut Vec<ValidationIssue>) {
         if let Some(ref body_schema) = self.body {
-            let mut path = vec!["body".to_owned()];
-            validate_json_value(body_schema, value, &mut path, issues);
+            let path = PathNode::root("body");
+            validate_json_value(body_schema, value, &path, issues);
         }
     }
 
@@ -729,6 +729,68 @@ impl CompiledRouteSchema {
                 "request validation failed",
             ))
         }
+    }
+}
+
+/// Stack-allocated borrowed path segment; materialized into `Vec<String>` only when
+/// recording a [`ValidationIssue`] (zero path allocations on valid payloads).
+#[derive(Clone, Copy)]
+enum PathSegment<'a> {
+    Key(&'a str),
+    Index(usize),
+}
+
+/// Linked stack-allocated validation path node.
+#[derive(Clone, Copy)]
+struct PathNode<'a> {
+    parent: Option<&'a PathNode<'a>>,
+    segment: PathSegment<'a>,
+}
+
+impl<'a> PathNode<'a> {
+    #[inline]
+    const fn root(key: &'a str) -> Self {
+        Self {
+            parent: None,
+            segment: PathSegment::Key(key),
+        }
+    }
+
+    #[inline]
+    const fn child_key<'b>(&'b self, key: &'b str) -> PathNode<'b> {
+        PathNode {
+            parent: Some(self),
+            segment: PathSegment::Key(key),
+        }
+    }
+
+    #[inline]
+    const fn child_index<'b>(&'b self, index: usize) -> PathNode<'b> {
+        PathNode {
+            parent: Some(self),
+            segment: PathSegment::Index(index),
+        }
+    }
+
+    #[cold]
+    fn to_vec(self) -> Vec<String> {
+        let mut depth = 0usize;
+        let mut cur = Some(&self);
+        while let Some(node) = cur {
+            depth += 1;
+            cur = node.parent;
+        }
+        let mut out = Vec::with_capacity(depth);
+        let mut cur = Some(&self);
+        while let Some(node) = cur {
+            out.push(match node.segment {
+                PathSegment::Key(s) => s.to_owned(),
+                PathSegment::Index(i) => i.to_string(),
+            });
+            cur = node.parent;
+        }
+        out.reverse();
+        out
     }
 }
 
@@ -784,19 +846,20 @@ fn validate_params_schema(
         return;
     };
 
+    let root = PathNode::root("params");
     for req_key in required {
         if !params.named.contains_key(req_key) {
             issues.push(ValidationIssue::with_path(
                 format!("missing required path parameter '{req_key}'"),
-                vec!["params".to_owned(), req_key.clone()],
+                root.child_key(req_key).to_vec(),
             ));
         }
     }
 
     for (key, prop_schema) in properties {
         if let Some(raw_val) = params.get(key) {
-            let mut path = vec!["params".to_owned(), key.clone()];
-            validate_coerced_scalar(prop_schema, raw_val, &mut path, issues);
+            let path = root.child_key(key);
+            validate_coerced_scalar(prop_schema, raw_val, &path, issues);
         }
     }
 
@@ -805,7 +868,7 @@ fn validate_params_schema(
             if !properties.contains_key(key) {
                 issues.push(ValidationIssue::with_path(
                     format!("unexpected path parameter '{key}'"),
-                    vec!["params".to_owned(), key.clone()],
+                    root.child_key(key).to_vec(),
                 ));
             }
         }
@@ -831,8 +894,7 @@ fn validate_query_schema(
         &mut heap_counts
     };
 
-    let mut path = Vec::with_capacity(3);
-    path.push("query".to_owned());
+    let root = PathNode::root("query");
 
     for (key, val) in query {
         if let Some(&req_idx) = schema.required_index.get(key.as_str()) {
@@ -844,24 +906,21 @@ fn validate_query_schema(
             let prop = &schema.properties[prop_idx];
             match &prop.schema {
                 CompiledSchema::Array { items, .. } => {
-                    path.push(prop.name.clone());
-                    path.push(occurrence.to_string());
-                    validate_coerced_scalar(items, val, &mut path, issues);
-                    path.pop();
-                    path.pop();
+                    let prop_path = root.child_key(&prop.name);
+                    let elem_path = prop_path.child_index(occurrence);
+                    validate_coerced_scalar(items, val, &elem_path, issues);
                 }
                 other => {
                     if occurrence == 0 {
-                        path.push(prop.name.clone());
-                        validate_coerced_scalar(other, val, &mut path, issues);
-                        path.pop();
+                        let prop_path = root.child_key(&prop.name);
+                        validate_coerced_scalar(other, val, &prop_path, issues);
                     }
                 }
             }
         } else if !schema.additional_properties {
             issues.push(ValidationIssue::with_path(
                 format!("unexpected query parameter '{key}'"),
-                vec!["query".to_owned(), key.clone()],
+                root.child_key(key).to_vec(),
             ));
         }
     }
@@ -870,7 +929,7 @@ fn validate_query_schema(
         if !seen_required.is_set(idx) {
             issues.push(ValidationIssue::with_path(
                 format!("missing required query parameter '{req_key}'"),
-                vec!["query".to_owned(), req_key.clone()],
+                root.child_key(req_key).to_vec(),
             ));
         }
     }
@@ -891,7 +950,7 @@ fn validate_query_schema(
             {
                 issues.push(ValidationIssue::with_path(
                     format!("expected at least {min} item(s), got {count}"),
-                    vec!["query".to_owned(), prop.name.clone()],
+                    root.child_key(&prop.name).to_vec(),
                 ));
             }
             if let Some(max) = max_items
@@ -899,7 +958,7 @@ fn validate_query_schema(
             {
                 issues.push(ValidationIssue::with_path(
                     format!("expected at most {max} item(s), got {count}"),
-                    vec!["query".to_owned(), prop.name.clone()],
+                    root.child_key(&prop.name).to_vec(),
                 ));
             }
         }
@@ -911,19 +970,20 @@ fn validate_headers_schema(
     headers: &Headers,
     issues: &mut Vec<ValidationIssue>,
 ) {
+    let root = PathNode::root("headers");
     for (orig_name, lower_name) in &schema.required {
         if !headers.has(lower_name) {
             issues.push(ValidationIssue::with_path(
                 format!("missing required header '{orig_name}'"),
-                vec!["headers".to_owned(), orig_name.clone()],
+                root.child_key(orig_name).to_vec(),
             ));
         }
     }
 
     for (orig_name, lower_name, prop_schema) in &schema.properties {
         if let Some(raw_val) = headers.get_cow(lower_name) {
-            let mut path = vec!["headers".to_owned(), orig_name.clone()];
-            validate_coerced_scalar(prop_schema, raw_val.as_ref(), &mut path, issues);
+            let path = root.child_key(orig_name);
+            validate_coerced_scalar(prop_schema, raw_val.as_ref(), &path, issues);
         }
     }
 }
@@ -933,7 +993,7 @@ fn validate_headers_schema(
 fn validate_coerced_scalar(
     schema: &CompiledSchema,
     raw: &str,
-    path: &mut Vec<String>,
+    path: &PathNode<'_>,
     issues: &mut Vec<ValidationIssue>,
 ) {
     match schema {
@@ -964,7 +1024,7 @@ fn validate_coerced_scalar(
             Ok(val) => validate_int_constraints(val, *minimum, *maximum, path, issues),
             Err(_) => issues.push(ValidationIssue::with_path(
                 format!("expected integer, got '{raw}'"),
-                path.clone(),
+                path.to_vec(),
             )),
         },
         CompiledSchema::Number { minimum, maximum } => match raw.trim().parse::<f64>() {
@@ -973,7 +1033,7 @@ fn validate_coerced_scalar(
             }
             _ => issues.push(ValidationIssue::with_path(
                 format!("expected finite number, got '{raw}'"),
-                path.clone(),
+                path.to_vec(),
             )),
         },
         CompiledSchema::Boolean => {
@@ -985,7 +1045,7 @@ fn validate_coerced_scalar(
             {
                 issues.push(ValidationIssue::with_path(
                     format!("expected boolean, got '{raw}'"),
-                    path.clone(),
+                    path.to_vec(),
                 ));
             }
         }
@@ -1004,7 +1064,7 @@ fn validate_coerced_scalar(
             {
                 issues.push(ValidationIssue::with_path(
                     format!("expected at least {min} item(s), got {}", parts.len()),
-                    path.clone(),
+                    path.to_vec(),
                 ));
             }
             if let Some(max) = max_items
@@ -1012,19 +1072,18 @@ fn validate_coerced_scalar(
             {
                 issues.push(ValidationIssue::with_path(
                     format!("expected at most {max} item(s), got {}", parts.len()),
-                    path.clone(),
+                    path.to_vec(),
                 ));
             }
             for (idx, part) in parts.iter().enumerate() {
-                path.push(idx.to_string());
-                validate_coerced_scalar(items, part, path, issues);
-                path.pop();
+                let elem_path = path.child_index(idx);
+                validate_coerced_scalar(items, part, &elem_path, issues);
             }
         }
         CompiledSchema::Object { .. } => {
             issues.push(ValidationIssue::with_path(
                 "expected scalar value, got object schema",
-                path.clone(),
+                path.to_vec(),
             ));
         }
     }
@@ -1032,7 +1091,7 @@ fn validate_coerced_scalar(
 
 struct SchemaSeed<'a> {
     schema: &'a CompiledSchema,
-    path: &'a mut Vec<String>,
+    path: &'a PathNode<'a>,
     issues: &'a mut Vec<ValidationIssue>,
 }
 
@@ -1075,7 +1134,7 @@ impl<'a> SchemaSeed<'a> {
         };
         self.issues.push(ValidationIssue::with_path(
             format!("expected {expected}, got {got}"),
-            self.path.clone(),
+            self.path.to_vec(),
         ));
     }
 }
@@ -1134,7 +1193,7 @@ impl<'de> Visitor<'de> for SchemaSeed<'_> {
                 } else {
                     self.issues.push(ValidationIssue::with_path(
                         "integer value out of i64 range",
-                        self.path.clone(),
+                        self.path.to_vec(),
                     ));
                 }
             }
@@ -1156,7 +1215,7 @@ impl<'de> Visitor<'de> for SchemaSeed<'_> {
                 } else {
                     self.issues.push(ValidationIssue::with_path(
                         "expected finite number",
-                        self.path.clone(),
+                        self.path.to_vec(),
                     ));
                 }
             }
@@ -1201,13 +1260,12 @@ impl<'de> Visitor<'de> for SchemaSeed<'_> {
             } => {
                 let mut idx = 0usize;
                 loop {
-                    self.path.push(idx.to_string());
+                    let elem_path = self.path.child_index(idx);
                     let next = seq.next_element_seed(SchemaSeed {
                         schema: items,
-                        path: self.path,
+                        path: &elem_path,
                         issues: self.issues,
                     })?;
-                    self.path.pop();
                     if next.is_none() {
                         break;
                     }
@@ -1218,7 +1276,7 @@ impl<'de> Visitor<'de> for SchemaSeed<'_> {
                 {
                     self.issues.push(ValidationIssue::with_path(
                         format!("expected at least {min} item(s), got {idx}"),
-                        self.path.clone(),
+                        self.path.to_vec(),
                     ));
                 }
                 if let Some(max) = max_items
@@ -1226,7 +1284,7 @@ impl<'de> Visitor<'de> for SchemaSeed<'_> {
                 {
                     self.issues.push(ValidationIssue::with_path(
                         format!("expected at most {max} item(s), got {idx}"),
-                        self.path.clone(),
+                        self.path.to_vec(),
                     ));
                 }
             }
@@ -1253,33 +1311,28 @@ impl<'de> Visitor<'de> for SchemaSeed<'_> {
                     if let Some(&req_idx) = required_index.get(key.as_ref()) {
                         seen_required.mark(req_idx);
                     }
-                    if let Some(prop_schema) = properties.get(key.as_ref()) {
-                        self.path.push(key.into_owned());
+                    if let Some((prop_key, prop_schema)) = properties.get_key_value(key.as_ref()) {
+                        let field_path = self.path.child_key(prop_key);
                         map.next_value_seed(SchemaSeed {
                             schema: prop_schema,
-                            path: self.path,
+                            path: &field_path,
                             issues: self.issues,
                         })?;
-                        self.path.pop();
                     } else {
                         let _: IgnoredAny = map.next_value()?;
                         if !additional_properties {
-                            let mut field_path = self.path.clone();
-                            field_path.push(key.as_ref().to_owned());
                             self.issues.push(ValidationIssue::with_path(
                                 format!("unexpected property '{key}'"),
-                                field_path,
+                                self.path.child_key(key.as_ref()).to_vec(),
                             ));
                         }
                     }
                 }
                 for (idx, req_key) in required.iter().enumerate() {
                     if !seen_required.is_set(idx) {
-                        let mut field_path = self.path.clone();
-                        field_path.push(req_key.clone());
                         self.issues.push(ValidationIssue::with_path(
                             format!("missing required property '{req_key}'"),
-                            field_path,
+                            self.path.child_key(req_key).to_vec(),
                         ));
                     }
                 }
@@ -1296,7 +1349,7 @@ impl<'de> Visitor<'de> for SchemaSeed<'_> {
 fn validate_json_value(
     schema: &CompiledSchema,
     value: &JsonValue,
-    path: &mut Vec<String>,
+    path: &PathNode<'_>,
     issues: &mut Vec<ValidationIssue>,
 ) {
     #[cfg(not(target_arch = "wasm32"))]
@@ -1329,7 +1382,7 @@ fn validate_json_value(
             } else {
                 issues.push(ValidationIssue::with_path(
                     format!("expected string, got {}", json_type_name(value)),
-                    path.clone(),
+                    path.to_vec(),
                 ));
             }
         }
@@ -1342,13 +1395,13 @@ fn validate_json_value(
                 } else {
                     issues.push(ValidationIssue::with_path(
                         "integer value out of i64 range",
-                        path.clone(),
+                        path.to_vec(),
                     ));
                 }
             } else {
                 issues.push(ValidationIssue::with_path(
                     format!("expected integer, got {}", json_type_name(value)),
-                    path.clone(),
+                    path.to_vec(),
                 ));
             }
         }
@@ -1359,13 +1412,13 @@ fn validate_json_value(
                 } else {
                     issues.push(ValidationIssue::with_path(
                         "expected finite number",
-                        path.clone(),
+                        path.to_vec(),
                     ));
                 }
             } else {
                 issues.push(ValidationIssue::with_path(
                     format!("expected number, got {}", json_type_name(value)),
-                    path.clone(),
+                    path.to_vec(),
                 ));
             }
         }
@@ -1373,7 +1426,7 @@ fn validate_json_value(
             if !value.is_boolean() {
                 issues.push(ValidationIssue::with_path(
                     format!("expected boolean, got {}", json_type_name(value)),
-                    path.clone(),
+                    path.to_vec(),
                 ));
             }
         }
@@ -1385,7 +1438,7 @@ fn validate_json_value(
             let Some(arr) = value.as_array() else {
                 issues.push(ValidationIssue::with_path(
                     format!("expected array, got {}", json_type_name(value)),
-                    path.clone(),
+                    path.to_vec(),
                 ));
                 return;
             };
@@ -1394,7 +1447,7 @@ fn validate_json_value(
             {
                 issues.push(ValidationIssue::with_path(
                     format!("expected at least {min} item(s), got {}", arr.len()),
-                    path.clone(),
+                    path.to_vec(),
                 ));
             }
             if let Some(max) = max_items
@@ -1402,13 +1455,12 @@ fn validate_json_value(
             {
                 issues.push(ValidationIssue::with_path(
                     format!("expected at most {max} item(s), got {}", arr.len()),
-                    path.clone(),
+                    path.to_vec(),
                 ));
             }
             for (idx, item) in arr.iter().enumerate() {
-                path.push(idx.to_string());
-                validate_json_value(items, item, path, issues);
-                path.pop();
+                let elem_path = path.child_index(idx);
+                validate_json_value(items, item, &elem_path, issues);
             }
         }
         CompiledSchema::Object {
@@ -1420,36 +1472,31 @@ fn validate_json_value(
             let Some(obj) = value.as_object() else {
                 issues.push(ValidationIssue::with_path(
                     format!("expected object, got {}", json_type_name(value)),
-                    path.clone(),
+                    path.to_vec(),
                 ));
                 return;
             };
             for req_key in required {
                 if !obj.contains_key(req_key) {
-                    let mut field_path = path.clone();
-                    field_path.push(req_key.clone());
                     issues.push(ValidationIssue::with_path(
                         format!("missing required property '{req_key}'"),
-                        field_path,
+                        path.child_key(req_key).to_vec(),
                     ));
                 }
             }
             for (key, prop_schema) in properties {
                 if let Some(val) = obj.get(key) {
-                    path.push(key.clone());
-                    validate_json_value(prop_schema, val, path, issues);
-                    path.pop();
+                    let field_path = path.child_key(key);
+                    validate_json_value(prop_schema, val, &field_path, issues);
                 }
             }
             if !additional_properties {
                 for (key, _) in obj.iter() {
                     let key_str: &str = key;
                     if !properties.contains_key(key_str) {
-                        let mut field_path = path.clone();
-                        field_path.push(key_str.to_owned());
                         issues.push(ValidationIssue::with_path(
                             format!("unexpected property '{key_str}'"),
-                            field_path,
+                            path.child_key(key_str).to_vec(),
                         ));
                     }
                 }
@@ -1464,7 +1511,7 @@ fn validate_string_constraints(
     max_length: Option<usize>,
     format: Option<&str>,
     enum_values: Option<&HashSet<String>>,
-    path: &[String],
+    path: &PathNode<'_>,
     issues: &mut Vec<ValidationIssue>,
 ) {
     let char_len = s.chars().count();
@@ -1506,7 +1553,7 @@ fn validate_int_constraints(
     val: i64,
     minimum: Option<i64>,
     maximum: Option<i64>,
-    path: &[String],
+    path: &PathNode<'_>,
     issues: &mut Vec<ValidationIssue>,
 ) {
     if let Some(min) = minimum
@@ -1531,7 +1578,7 @@ fn validate_num_constraints(
     val: f64,
     minimum: Option<f64>,
     maximum: Option<f64>,
-    path: &[String],
+    path: &PathNode<'_>,
     issues: &mut Vec<ValidationIssue>,
 ) {
     if let Some(min) = minimum
@@ -1924,5 +1971,89 @@ mod tests {
         assert!(err.issues.iter().any(|i| i.path == vec!["query", "role"]));
         assert!(err.issues.iter().any(|i| i.path == vec!["query", "rogue"]));
         assert!(err.issues.iter().any(|i| i.path == vec!["query", "tag"]));
+        assert!(
+            err.issues
+                .iter()
+                .any(|i| i.path == vec!["query", "tag", "0"])
+        );
+    }
+
+    #[test]
+    fn lazy_path_stack_preserves_nested_body_and_query_error_paths() {
+        let schema = RouteSchema::new()
+            .with_query(
+                SchemaType::object()
+                    .property("tag", SchemaType::array(SchemaType::integer()))
+                    .with_additional_properties(false),
+            )
+            .with_body(
+                SchemaType::object()
+                    .required_property(
+                        "groups",
+                        SchemaType::array(
+                            SchemaType::object()
+                                .required_property("name", SchemaType::string().with_min_length(3))
+                                .property("scores", SchemaType::array(SchemaType::integer()))
+                                .with_additional_properties(false),
+                        ),
+                    )
+                    .with_additional_properties(false),
+            );
+        let compiled = schema.compile();
+
+        // Repeated query array preserves duplicate key order and reports index 1.
+        let req = Request::new(
+            "POST",
+            "/items?tag=10&tag=bad&tag=20&extra=yes",
+            Headers::new(),
+            None,
+            BodyLimit::default(),
+        );
+        let q_err = compiled.validate_non_body(&req).unwrap_err();
+        assert!(
+            q_err
+                .issues
+                .iter()
+                .any(|i| i.path == vec!["query", "tag", "1"])
+        );
+        assert!(
+            q_err
+                .issues
+                .iter()
+                .any(|i| i.path == vec!["query", "extra"])
+        );
+
+        // Nested body validation errors report exact deep paths for both streaming and value paths.
+        let body_bytes =
+            br#"{"groups":[{"name":"ok","scores":[1,"bad"]},{"name":"ab","extra":true}]}"#;
+        let stream_err = match compiled.validate_body_bytes(body_bytes).unwrap_err() {
+            ServerError::Validation(v) => v,
+            other => panic!("expected validation error, got {other:?}"),
+        };
+        let value: JsonValue = crate::http_util::from_json_slice(body_bytes).unwrap();
+        let val_err = compiled.validate_body_value(&value).unwrap_err();
+
+        for err in [&stream_err, &val_err] {
+            assert!(
+                err.issues
+                    .iter()
+                    .any(|i| i.path == vec!["body", "groups", "0", "name"])
+            );
+            assert!(
+                err.issues
+                    .iter()
+                    .any(|i| i.path == vec!["body", "groups", "0", "scores", "1"])
+            );
+            assert!(
+                err.issues
+                    .iter()
+                    .any(|i| i.path == vec!["body", "groups", "1", "name"])
+            );
+            assert!(
+                err.issues
+                    .iter()
+                    .any(|i| i.path == vec!["body", "groups", "1", "extra"])
+            );
+        }
     }
 }
