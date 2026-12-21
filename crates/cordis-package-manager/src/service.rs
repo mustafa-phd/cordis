@@ -7,11 +7,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use cordis_core::integrity::blake3_hash;
 use tokio::sync::{Mutex, RwLock};
 
 use crate::agent::{Agent, AgentError, AgentInfo, detect_agent};
 use crate::backup::FileBackup;
-use crate::files::{realpath, resolve_path};
+use crate::files::{is_missing, realpath, resolve_path};
 use crate::manifest::{
     ManifestError, ManifestValue, apply_changes, normalize_changes, stringify_manifest,
 };
@@ -21,6 +22,7 @@ use crate::process::{
 };
 use crate::readers::{ReaderError, read_npm_state};
 use crate::state::{InstallState, PackageIndex, StateDiff, diff_state_with_root};
+pub use crate::wire::{LockfileMode, NetworkMode};
 
 /// Default inactivity timeout for package manager install subprocesses (10 minutes).
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
@@ -105,6 +107,37 @@ impl fmt::Debug for PackageManagerConfig {
 #[derive(Debug, Clone, Default)]
 pub struct InstallOptions {
     pub cancel: Option<CancellationToken>,
+    pub lockfile_mode: LockfileMode,
+    pub network_mode: NetworkMode,
+}
+
+impl InstallOptions {
+    /// Create install options with [`LockfileMode::Frozen`] and [`NetworkMode::Online`].
+    pub fn frozen() -> Self {
+        Self {
+            cancel: None,
+            lockfile_mode: LockfileMode::Frozen,
+            network_mode: NetworkMode::Online,
+        }
+    }
+
+    /// Create install options with [`LockfileMode::Mutable`] and [`NetworkMode::Offline`].
+    pub fn offline() -> Self {
+        Self {
+            cancel: None,
+            lockfile_mode: LockfileMode::Mutable,
+            network_mode: NetworkMode::Offline,
+        }
+    }
+
+    /// Create install options with [`LockfileMode::Frozen`] and [`NetworkMode::Offline`].
+    pub fn frozen_offline() -> Self {
+        Self {
+            cancel: None,
+            lockfile_mode: LockfileMode::Frozen,
+            network_mode: NetworkMode::Offline,
+        }
+    }
 }
 
 /// Result of a successful [`PackageManager::install`] call.
@@ -123,6 +156,7 @@ pub enum PackageManagerError {
         root: PathBuf,
         expected: Vec<String>,
     },
+    LockfileModified(PathBuf),
     Cancelled(String),
     Io(std::io::Error),
     Manifest(ManifestError),
@@ -147,6 +181,11 @@ impl fmt::Display for PackageManagerError {
                 "{} has no lockfile, expected {}",
                 root.display(),
                 expected.join(" or ")
+            ),
+            Self::LockfileModified(path) => write!(
+                f,
+                "lockfile {} was modified during frozen install",
+                path.display()
             ),
             Self::Cancelled(reason) => f.write_str(reason),
             Self::Io(err) => err.fmt(f),
@@ -368,6 +407,12 @@ impl PackageManager {
             return Err(PackageManagerError::Cancelled(reason));
         }
 
+        if options.lockfile_mode == LockfileMode::Frozen && !changes.is_empty() {
+            return Err(PackageManagerError::InvalidChanges(
+                "cannot apply dependency changes in frozen lockfile mode".to_string(),
+            ));
+        }
+
         let env = create_env(self.config.env.as_ref());
         let agent = self.resolve_agent(&env).await?;
 
@@ -394,8 +439,13 @@ impl PackageManager {
         }
 
         let manifest_path = resolve_path(&self.root, "package.json");
-        let original = tokio::fs::read_to_string(&manifest_path).await?;
-        let mut manifest = ManifestValue::parse_json(&original)?;
+        let prepared_manifest = if changes.is_empty() {
+            None
+        } else {
+            let original = tokio::fs::read_to_string(&manifest_path).await?;
+            let manifest = ManifestValue::parse_json(&original)?;
+            Some((original, manifest))
+        };
         let before = agent.read_state().await?;
 
         let mut backup_paths = Vec::with_capacity(
@@ -416,9 +466,17 @@ impl PackageManager {
             return Err(PackageManagerError::Cancelled(reason));
         }
 
+        let (install_args, install_env_overrides) = agent
+            .adapter
+            .resolve_install_args(options.lockfile_mode, options.network_mode);
+        let mut install_env = env.clone();
+        for &(key, value) in install_env_overrides {
+            install_env.insert(key.to_string(), value.to_string());
+        }
+
         let run_opts = RunOptions {
             cwd: self.root.clone(),
-            env: env.clone(),
+            env: install_env,
             cancel: options.cancel.clone(),
             timeout: Some(self.config.timeout),
             limit: DEFAULT_OUTPUT_LIMIT,
@@ -426,15 +484,37 @@ impl PackageManager {
         };
 
         let install_attempt: Result<(InstallResult, InstallState), PackageManagerError> = async {
-            apply_changes(&mut manifest, changes);
-            let updated_text = stringify_manifest(&manifest, &original)?;
-            tokio::fs::write(&manifest_path, updated_text).await?;
-            run(
-                &agent.info.executable,
-                agent.adapter.install_args,
-                &run_opts,
-            )
-            .await?;
+            if let Some((original, mut manifest)) = prepared_manifest {
+                apply_changes(&mut manifest, changes);
+                let updated_text = stringify_manifest(&manifest, &original)?;
+                tokio::fs::write(&manifest_path, updated_text).await?;
+            }
+            run(&agent.info.executable, install_args, &run_opts).await?;
+            if options.lockfile_mode == LockfileMode::Frozen {
+                for file in agent.adapter.lockfiles {
+                    let lockfile_path = resolve_path(&self.root, file);
+                    match backup.digest_for(&lockfile_path) {
+                        Some(expected) => match tokio::fs::read(&lockfile_path).await {
+                            Ok(bytes) => {
+                                if blake3_hash(&bytes) != expected {
+                                    return Err(PackageManagerError::LockfileModified(
+                                        lockfile_path,
+                                    ));
+                                }
+                            }
+                            Err(err) if is_missing(&err) => {
+                                return Err(PackageManagerError::LockfileModified(lockfile_path));
+                            }
+                            Err(err) => return Err(err.into()),
+                        },
+                        None => {
+                            if tokio::fs::try_exists(&lockfile_path).await.unwrap_or(false) {
+                                return Err(PackageManagerError::LockfileModified(lockfile_path));
+                            }
+                        }
+                    }
+                }
+            }
             let after =
                 retry_transient_lock(READ_STATE_MAX_RETRIES, READ_STATE_RETRY_BASE_DELAY, || {
                     agent.read_state()
@@ -458,9 +538,15 @@ impl PackageManager {
             }
             Err(install_err) => {
                 *self.cached_index.write().await = None;
+                let (recover_args, recover_env_overrides) =
+                    agent.adapter.resolve_recover_args(options.network_mode);
+                let mut recover_env = env;
+                for &(key, value) in recover_env_overrides {
+                    recover_env.insert(key.to_string(), value.to_string());
+                }
                 let recover_opts = RunOptions {
                     cwd: self.root.clone(),
-                    env,
+                    env: recover_env,
                     cancel: None,
                     timeout: Some(self.config.timeout),
                     limit: DEFAULT_OUTPUT_LIMIT,
@@ -472,13 +558,7 @@ impl PackageManager {
                         recovery_error: err.to_string(),
                     });
                 }
-                if let Err(err) = run(
-                    &agent.info.executable,
-                    agent.adapter.recover_args,
-                    &recover_opts,
-                )
-                .await
-                {
+                if let Err(err) = run(&agent.info.executable, recover_args, &recover_opts).await {
                     return Err(PackageManagerError::RecoveryFailed {
                         install_error: Box::new(install_err),
                         recovery_error: err.to_string(),
@@ -1272,6 +1352,356 @@ mod tests {
         let idx2 = pm.package_index().await.unwrap();
         assert!(!Arc::ptr_eq(&idx1, &idx2));
         assert!(pm.cached_index.read().await.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn frozen_mode_rejects_non_empty_changes_before_touching_files() {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "cordis-pm-frozen-reject-{}-{seq}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let original_pkg = r#"{"name":"demo","packageManager":"npm@10.9.0"}"#;
+        std::fs::write(dir.join("package.json"), original_pkg).unwrap();
+
+        // Empty PATH proves rejection happens before agent detection, lockfile checks, or backups.
+        let mut env = create_env(None);
+        env.insert("PATH".into(), String::new());
+        invalidate_which_cache();
+
+        let pm = PackageManager::new(
+            &dir,
+            PackageManagerConfig {
+                env: Some(env),
+                ..PackageManagerConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let err = pm
+            .install(
+                vec![("alpha".into(), Some("^1.0.0".into()))],
+                InstallOptions::frozen(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, PackageManagerError::InvalidChanges(_)),
+            "expected InvalidChanges, got {err:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("package.json")).unwrap(),
+            original_pkg
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn frozen_mode_skips_rewriting_manifest_and_runs_frozen_install() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "cordis-pm-frozen-empty-{}-{seq}",
+            std::process::id()
+        ));
+        let bin_dir = dir.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        // Deliberately non-canonical formatting to prove package.json is not rewritten.
+        let original_pkg =
+            "{\n\"name\":   \"demo\",\n\"packageManager\":\"npm@10.9.0\",\"dependencies\":{}\n}";
+        let pkg_path = dir.join("package.json");
+        std::fs::write(&pkg_path, original_pkg).unwrap();
+        // Make package.json read-only so any write attempt would fail with PermissionDenied.
+        std::fs::set_permissions(&pkg_path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        std::fs::write(dir.join("package-lock.json"), "{\"lockfileVersion\":3}\n").unwrap();
+
+        let args_log = dir.join("args.log");
+        let mock_npm = bin_dir.join("npm");
+        std::fs::write(
+            &mock_npm,
+            format!(
+                "#!/bin/sh\n\
+                 if [ \"$1\" = \"--version\" ]; then echo '10.9.0'; exit 0; fi\n\
+                 if [ \"$1\" = \"config\" ] && [ \"$2\" = \"get\" ]; then echo 'hoisted'; exit 0; fi\n\
+                 echo \"$*\" >> \"{}\"\n\
+                 exit 0\n",
+                args_log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&mock_npm, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut env = create_env(None);
+        let old_path = env.get("PATH").cloned().unwrap_or_default();
+        env.insert("PATH".into(), format!("{}:{old_path}", bin_dir.display()));
+        invalidate_which_cache();
+
+        let pm = PackageManager::new(
+            &dir,
+            PackageManagerConfig {
+                env: Some(env),
+                ..PackageManagerConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        pm.install(Vec::new(), InstallOptions::frozen())
+            .await
+            .unwrap();
+
+        assert_eq!(std::fs::read_to_string(&pkg_path).unwrap(), original_pkg);
+        assert_eq!(
+            std::fs::read_to_string(&args_log).unwrap().trim(),
+            "ci --no-audit --no-fund"
+        );
+
+        let _ = std::fs::set_permissions(&pkg_path, std::fs::Permissions::from_mode(0o644));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn frozen_mode_detects_lockfile_mutation_via_blake3_and_rolls_back() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "cordis-pm-frozen-mutate-{}-{seq}",
+            std::process::id()
+        ));
+        let bin_dir = dir.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::write(
+            dir.join("package.json"),
+            r#"{"name":"demo","packageManager":"npm@10.9.0"}"#,
+        )
+        .unwrap();
+        let original_lock = "{\"lockfileVersion\":3,\"packages\":{}}\n";
+        std::fs::write(dir.join("package-lock.json"), original_lock).unwrap();
+
+        let args_log = dir.join("args.log");
+        let mock_npm = bin_dir.join("npm");
+        std::fs::write(
+            &mock_npm,
+            format!(
+                "#!/bin/sh\n\
+                 if [ \"$1\" = \"--version\" ]; then echo '10.9.0'; exit 0; fi\n\
+                 if [ \"$1\" = \"config\" ] && [ \"$2\" = \"get\" ]; then echo 'hoisted'; exit 0; fi\n\
+                 echo \"$*\" >> \"{}\"\n\
+                 if [ \"$1\" = \"ci\" ]; then\n\
+                   echo '{{\"lockfileVersion\":3,\"mutated\":true}}' > package-lock.json\n\
+                 fi\n\
+                 exit 0\n",
+                args_log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&mock_npm, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut env = create_env(None);
+        let old_path = env.get("PATH").cloned().unwrap_or_default();
+        env.insert("PATH".into(), format!("{}:{old_path}", bin_dir.display()));
+        invalidate_which_cache();
+
+        let pm = PackageManager::new(
+            &dir,
+            PackageManagerConfig {
+                env: Some(env),
+                ..PackageManagerConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let err = pm
+            .install(Vec::new(), InstallOptions::frozen())
+            .await
+            .unwrap_err();
+        match err {
+            PackageManagerError::LockfileModified(path) => {
+                assert_eq!(
+                    path.file_name().and_then(|s| s.to_str()),
+                    Some("package-lock.json")
+                );
+            }
+            other => panic!("expected LockfileModified, got {other:?}"),
+        }
+
+        // Rollback must have restored the original lockfile and run recovery.
+        assert_eq!(
+            std::fs::read_to_string(dir.join("package-lock.json")).unwrap(),
+            original_lock
+        );
+        let calls: Vec<String> = std::fs::read_to_string(&args_log)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            calls,
+            vec![
+                "ci --no-audit --no-fund",
+                "install --no-audit --no-fund --prefer-offline",
+            ]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn offline_mode_passes_offline_flag_to_install_and_rollback_subprocesses() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "cordis-pm-offline-npm-{}-{seq}",
+            std::process::id()
+        ));
+        let bin_dir = dir.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::write(
+            dir.join("package.json"),
+            r#"{"name":"demo","packageManager":"npm@10.9.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join("package-lock.json"), "{\"lockfileVersion\":3}\n").unwrap();
+
+        let args_log = dir.join("args.log");
+        let mock_npm = bin_dir.join("npm");
+        std::fs::write(
+            &mock_npm,
+            format!(
+                "#!/bin/sh\n\
+                 if [ \"$1\" = \"--version\" ]; then echo '10.9.0'; exit 0; fi\n\
+                 if [ \"$1\" = \"config\" ] && [ \"$2\" = \"get\" ]; then echo 'hoisted'; exit 0; fi\n\
+                 echo \"$*\" >> \"{}\"\n\
+                 if [ \"$1\" = \"ci\" ]; then echo 'offline cache miss' >&2; exit 1; fi\n\
+                 exit 0\n",
+                args_log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&mock_npm, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut env = create_env(None);
+        let old_path = env.get("PATH").cloned().unwrap_or_default();
+        env.insert("PATH".into(), format!("{}:{old_path}", bin_dir.display()));
+        invalidate_which_cache();
+
+        let pm = PackageManager::new(
+            &dir,
+            PackageManagerConfig {
+                env: Some(env),
+                ..PackageManagerConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let err = pm
+            .install(Vec::new(), InstallOptions::frozen_offline())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("offline cache miss"));
+
+        let calls: Vec<String> = std::fs::read_to_string(&args_log)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            calls,
+            vec![
+                "ci --no-audit --no-fund --offline",
+                "install --no-audit --no-fund --offline",
+            ]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn offline_mode_sets_yarn_enable_network_false_for_yarn_berry_install_and_rollback() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "cordis-pm-offline-berry-{}-{seq}",
+            std::process::id()
+        ));
+        let bin_dir = dir.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::write(
+            dir.join("package.json"),
+            r#"{"name":"demo","packageManager":"yarn@4.14.1"}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join("yarn.lock"), "# yarn lockfile\n").unwrap();
+
+        let call_log = dir.join("calls.log");
+        let mock_yarn = bin_dir.join("yarn");
+        std::fs::write(
+            &mock_yarn,
+            format!(
+                "#!/bin/sh\n\
+                 if [ \"$1\" = \"--version\" ]; then echo '4.14.1'; exit 0; fi\n\
+                 if [ \"$1\" = \"config\" ] && [ \"$2\" = \"get\" ] && [ \"$3\" = \"nodeLinker\" ]; then echo 'node-modules'; exit 0; fi\n\
+                 if [ \"$1\" = \"config\" ] && [ \"$2\" = \"get\" ] && [ \"$3\" = \"installStatePath\" ]; then echo '.yarn/install-state.gz'; exit 0; fi\n\
+                 echo \"args=$* env=$YARN_ENABLE_NETWORK\" >> \"{}\"\n\
+                 if [ \"$2\" = \"--no-immutable\" ]; then echo 'berry offline fail' >&2; exit 1; fi\n\
+                 exit 0\n",
+                call_log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&mock_yarn, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut env = create_env(None);
+        let old_path = env.get("PATH").cloned().unwrap_or_default();
+        env.insert("PATH".into(), format!("{}:{old_path}", bin_dir.display()));
+        invalidate_which_cache();
+
+        let pm = PackageManager::new(
+            &dir,
+            PackageManagerConfig {
+                env: Some(env),
+                ..PackageManagerConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let err = pm
+            .install(
+                vec![("alpha".into(), Some("^1.0.0".into()))],
+                InstallOptions::offline(),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("berry offline fail"));
+
+        let calls: Vec<String> = std::fs::read_to_string(&call_log)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            calls,
+            vec![
+                "args=install --no-immutable env=false",
+                "args=install --immutable env=false",
+            ]
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

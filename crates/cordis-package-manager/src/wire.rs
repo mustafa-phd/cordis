@@ -10,6 +10,103 @@ use crate::pnpm_path::{ParsedDepPath, parse_dep_path};
 use crate::state::{PackageState, RawPackageChange, RawStateDiff, name_of_str, split_name};
 use crate::yarn_classic::parse_lock_versions_pairs;
 
+/// Controls whether package installation is allowed to mutate lockfiles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum LockfileMode {
+    /// Allow the package manager to update lockfiles when resolving changes (default).
+    #[default]
+    Mutable,
+    /// Require lockfiles to remain unchanged and fail if out of sync with `package.json`.
+    Frozen,
+}
+
+impl LockfileMode {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) const fn index(self) -> usize {
+        match self {
+            Self::Mutable => 0,
+            Self::Frozen => 1,
+        }
+    }
+}
+
+/// Controls network usage during package installation and recovery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum NetworkMode {
+    /// Allow normal network access (default).
+    #[default]
+    Online,
+    /// Prefer cached/local packages when available, falling back to network if needed.
+    PreferOffline,
+    /// Prohibit network requests and install strictly from the local cache/store.
+    Offline,
+}
+
+impl NetworkMode {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) const fn index(self) -> usize {
+        match self {
+            Self::Online => 0,
+            Self::PreferOffline => 1,
+            Self::Offline => 2,
+        }
+    }
+}
+
+/// Positional wire representation of `InstallOptions` compatible with binary `postcard`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct WireInstallOptions {
+    pub lockfile_mode: LockfileMode,
+    pub network_mode: NetworkMode,
+}
+
+impl WireInstallOptions {
+    /// Create wire install options with [`LockfileMode::Frozen`] and [`NetworkMode::Online`].
+    pub const fn frozen() -> Self {
+        Self {
+            lockfile_mode: LockfileMode::Frozen,
+            network_mode: NetworkMode::Online,
+        }
+    }
+
+    /// Create wire install options with [`LockfileMode::Mutable`] and [`NetworkMode::Offline`].
+    pub const fn offline() -> Self {
+        Self {
+            lockfile_mode: LockfileMode::Mutable,
+            network_mode: NetworkMode::Offline,
+        }
+    }
+
+    /// Create wire install options with [`LockfileMode::Frozen`] and [`NetworkMode::Offline`].
+    pub const fn frozen_offline() -> Self {
+        Self {
+            lockfile_mode: LockfileMode::Frozen,
+            network_mode: NetworkMode::Offline,
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl From<&crate::service::InstallOptions> for WireInstallOptions {
+    fn from(value: &crate::service::InstallOptions) -> Self {
+        Self {
+            lockfile_mode: value.lockfile_mode,
+            network_mode: value.network_mode,
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl From<WireInstallOptions> for crate::service::InstallOptions {
+    fn from(value: WireInstallOptions) -> Self {
+        Self {
+            cancel: None,
+            lockfile_mode: value.lockfile_mode,
+            network_mode: value.network_mode,
+        }
+    }
+}
+
 /// Positional wire representation of [`ParsedDepPath`] compatible with binary `postcard`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireParsedDepPath {
@@ -527,5 +624,54 @@ mod tests {
         assert!(diff_state_bytes(&with_trailing(&diff_req)).is_err());
 
         assert!(parse_lock_versions_bytes(&with_trailing("")).is_err());
+    }
+
+    #[test]
+    fn postcard_roundtrips_lockfile_network_modes_and_wire_install_options() {
+        for mode in [LockfileMode::Mutable, LockfileMode::Frozen] {
+            let encoded = postcard::to_allocvec(&mode).unwrap();
+            let decoded: LockfileMode = decode_exact(&encoded).unwrap();
+            assert_eq!(decoded, mode);
+        }
+
+        for mode in [
+            NetworkMode::Online,
+            NetworkMode::PreferOffline,
+            NetworkMode::Offline,
+        ] {
+            let encoded = postcard::to_allocvec(&mode).unwrap();
+            let decoded: NetworkMode = decode_exact(&encoded).unwrap();
+            assert_eq!(decoded, mode);
+        }
+
+        let cases = [
+            WireInstallOptions::default(),
+            WireInstallOptions::frozen(),
+            WireInstallOptions::offline(),
+            WireInstallOptions::frozen_offline(),
+            WireInstallOptions {
+                lockfile_mode: LockfileMode::Mutable,
+                network_mode: NetworkMode::PreferOffline,
+            },
+            WireInstallOptions {
+                lockfile_mode: LockfileMode::Frozen,
+                network_mode: NetworkMode::PreferOffline,
+            },
+        ];
+        for opts in cases {
+            let encoded = postcard::to_allocvec(&opts).unwrap();
+            let decoded: WireInstallOptions = decode_exact(&encoded).unwrap();
+            assert_eq!(decoded, opts);
+        }
+
+        assert_eq!(LockfileMode::default(), LockfileMode::Mutable);
+        assert_eq!(NetworkMode::default(), NetworkMode::Online);
+        assert_eq!(
+            WireInstallOptions::default(),
+            WireInstallOptions {
+                lockfile_mode: LockfileMode::Mutable,
+                network_mode: NetworkMode::Online,
+            }
+        );
     }
 }
