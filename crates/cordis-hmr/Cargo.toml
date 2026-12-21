@@ -14,6 +14,7 @@ ntex = ["dep:ntex"]
 [dependencies]
 cordis-core = { path = "../cordis-core" }
 cordis-fs = { path = "../cordis-fs" }
+cordis-server = { path = "../cordis-server", default-features = false }
 cordis-wasm-host = { path = "../cordis-wasm-host", default-features = false }
 serde = { workspace = true }
 

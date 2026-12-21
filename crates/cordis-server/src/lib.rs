@@ -24,6 +24,7 @@ pub mod openapi;
 pub mod protocol;
 pub mod route;
 pub mod schema;
+pub mod sse;
 pub mod wasm;
 
 #[cfg(feature = "acl")]
@@ -102,6 +103,11 @@ pub use route::{
     decode_uri_component, is_encoded,
 };
 pub use schema::{CompiledRouteSchema, ResponseSchema, RouteSchema, SchemaType};
+#[cfg(not(target_arch = "wasm32"))]
+pub use sse::SseStream;
+pub use sse::{
+    DEFAULT_SSE_KEEP_ALIVE_INTERVAL, SSE_CONTENT_TYPE, SseError, SseEvent, SseKeepAlive,
+};
 pub use wasm::{
     WasmPluginHandler, decode_response_envelope, encode_request_envelope, wrap_async_wasm_handler,
     wrap_wasm_handler,
