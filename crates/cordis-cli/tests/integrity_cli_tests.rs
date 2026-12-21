@@ -170,12 +170,14 @@ mod native {
 
     use cordis_cli::{
         CheckStatus, KeygenOptions, NativeRuntime, SignWasmOptions, VerifyWasmOptions,
-        WorkerConfig, format_doctor_report, run_doctor_with_options, run_keygen, run_sign_wasm,
-        run_verify_wasm,
+        WorkerConfig, format_doctor_report, format_sign_wasm_output, load_public_key,
+        load_secret_key, run_doctor_with_options, run_keygen, run_sign_wasm, run_verify_wasm,
     };
     use cordis_core::integrity::{IntegrityLedger, blake3_hash};
     use cordis_logger::LoggerService;
-    use cordis_wasm_host::WasmSignatureEnvelope;
+    use cordis_wasm_host::{
+        WasmPluginLoader, WasmPluginManifest, WasmSignatureEnvelope, WasmTrustStore,
+    };
     use serde::{Deserialize, Serialize};
 
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -341,13 +343,9 @@ mod native {
 
         // Verify fails when envelope has plugin_name = None and --plugin-name is required.
         let unnamed_sig = dir.join("unnamed.wasm.sig");
-        run_sign_wasm(&SignWasmOptions {
-            wasm_path: wasm_path.to_string_lossy().into_owned(),
-            secret_key_path: sk_path.to_string_lossy().into_owned(),
-            out_path: Some(unnamed_sig.to_string_lossy().into_owned()),
-            plugin_name: None,
-        })
-        .unwrap();
+        let secret_key = load_secret_key(&sk_path).unwrap();
+        let unnamed_env = WasmSignatureEnvelope::sign(&secret_key, &wasm_bytes, None).unwrap();
+        std::fs::write(&unnamed_sig, unnamed_env.to_postcard().unwrap()).unwrap();
         let missing_name_err = run_verify_wasm(&VerifyWasmOptions {
             wasm_path: wasm_path.to_string_lossy().into_owned(),
             sig_path: Some(unnamed_sig.to_string_lossy().into_owned()),
@@ -689,12 +687,13 @@ mod native {
         );
 
         // 2. Signed with plugin_name = None -> doctor also fails with re-sign hint.
-        run_sign_wasm(&SignWasmOptions {
-            wasm_path: wasm_path.to_string_lossy().into_owned(),
-            secret_key_path: sk_path.to_string_lossy().into_owned(),
-            out_path: None,
-            plugin_name: None,
-        })
+        let secret_key = load_secret_key(&sk_path).unwrap();
+        let wasm_bytes = std::fs::read(&wasm_path).unwrap();
+        let unbound_env = WasmSignatureEnvelope::sign(&secret_key, &wasm_bytes, None).unwrap();
+        std::fs::write(
+            WasmSignatureEnvelope::sidecar_path_for(&wasm_path),
+            unbound_env.to_postcard().unwrap(),
+        )
         .unwrap();
         let missing_name_report = run_doctor_with_options(
             &cfg_path,
@@ -735,6 +734,88 @@ mod native {
             "expected doctor to pass with directory trust store and matching plugin_name:\n{}",
             format_doctor_report(&ok_report)
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sign_wasm_resolves_default_plugin_name_and_integrates_with_doctor_and_strict_loader() {
+        let dir = temp_dir("sign-default-name");
+        let sk_path = dir.join("rel.sk");
+        let pk_path = dir.join("rel.pk");
+        let wasm_path = dir.join("alpha.wasm");
+        let cfg_path = dir.join("cordis.yml");
+        let manifest_path = dir.join("alpha.wasm.postcard");
+
+        run_keygen(&KeygenOptions {
+            out_secret: sk_path.to_string_lossy().into_owned(),
+            out_public: pk_path.to_string_lossy().into_owned(),
+            force: false,
+        })
+        .unwrap();
+        std::fs::write(&wasm_path, compile_rev_wasm(9)).unwrap();
+        std::fs::write(&cfg_path, "- id: alpha\n  name: ./alpha.wasm\n").unwrap();
+
+        let mut trust_store = WasmTrustStore::new();
+        trust_store.insert(load_public_key(&pk_path).unwrap());
+        let strict_loader = WasmPluginLoader::with_defaults()
+            .unwrap()
+            .with_trust_store(trust_store);
+
+        let sign = |plugin_name: Option<&str>| {
+            run_sign_wasm(&SignWasmOptions {
+                wasm_path: wasm_path.to_string_lossy().into_owned(),
+                secret_key_path: sk_path.to_string_lossy().into_owned(),
+                out_path: None,
+                plugin_name: plugin_name.map(ToString::to_string),
+            })
+        };
+        let pk_list = [pk_path.to_string_lossy().into_owned()];
+        let run_doc = || {
+            run_doctor_with_options(&cfg_path, &BTreeMap::new(), &[], &dir, false, &pk_list, &[])
+        };
+
+        // 1. No sidecar manifest and plugin_name: None -> binds file_stem() ("alpha").
+        let stem_out = sign(None).expect("default file_stem signing succeeds");
+        assert_eq!(stem_out.plugin_name, "alpha");
+        assert!(format_sign_wasm_output(&stem_out).contains("Plugin Name     : alpha"));
+        strict_loader
+            .compile_file(&wasm_path)
+            .expect("strict loader accepts default file_stem signature");
+        let doc_stem = run_doc();
+        assert!(
+            !doc_stem.has_failures(),
+            "{}",
+            format_doctor_report(&doc_stem)
+        );
+
+        // 2. Adjacent sidecar manifest with non-empty name -> preferred over file_stem().
+        let manifest = WasmPluginManifest::new("logical-alpha");
+        std::fs::write(&manifest_path, postcard::to_allocvec(&manifest).unwrap()).unwrap();
+        let manifest_out = sign(None).expect("sidecar manifest name signing succeeds");
+        assert_eq!(manifest_out.plugin_name, "logical-alpha");
+        strict_loader
+            .compile_file_with_manifest(&wasm_path, &manifest)
+            .expect("strict loader accepts sidecar manifest name signature");
+        let doc_manifest = run_doc();
+        assert!(
+            !doc_manifest.has_failures(),
+            "{}",
+            format_doctor_report(&doc_manifest)
+        );
+
+        // 3. Explicit --plugin-name overrides sidecar manifest and file_stem().
+        let override_out = sign(Some("explicit-override")).expect("explicit override succeeds");
+        assert_eq!(override_out.plugin_name, "explicit-override");
+
+        // 4. Malformed sidecar manifest falls back cleanly to file_stem().
+        std::fs::write(&manifest_path, b"not-a-valid-postcard-manifest").unwrap();
+        let fallback_out = sign(None).expect("malformed sidecar falls back to file_stem");
+        assert_eq!(fallback_out.plugin_name, "alpha");
+
+        // 5. Explicit blank/whitespace-only plugin_name returns a clear error.
+        let blank_err = sign(Some("   ")).unwrap_err();
+        assert!(blank_err.contains("empty or whitespace-only"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

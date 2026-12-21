@@ -68,7 +68,9 @@ async fn strict_hmr_verifies_ml_dsa_65_signature_records_blake3_ledger_and_rolls
     })
     .unwrap();
     let v1_bytes = build_static_plugin_wasm(&v1_payload, &v1_payload);
-    let v1_env = WasmSignatureEnvelope::sign(kp.secret_key(), &v1_bytes, None).unwrap();
+    let v1_env =
+        WasmSignatureEnvelope::sign(kp.secret_key(), &v1_bytes, Some("signed_hmr".to_owned()))
+            .unwrap();
     std::fs::write(&wasm_path, &v1_bytes).unwrap();
     std::fs::write(&sig_path, v1_env.to_postcard().unwrap()).unwrap();
 
@@ -133,8 +135,22 @@ async fn strict_hmr_verifies_ml_dsa_65_signature_records_blake3_ledger_and_rolls
         .unwrap();
     assert_eq!(still_v1.version, "v1-signed");
 
+    // 1b. Write a validly signed v2 envelope with plugin_name = None -> strict HMR MUST reject it,
+    //     keeping v1 active and leaving the HMR ledger untouched.
+    let v2_unbound_env = WasmSignatureEnvelope::sign(kp.secret_key(), &v2_bytes, None).unwrap();
+    std::fs::write(&sig_path, v2_unbound_env.to_postcard().unwrap()).unwrap();
+    let unbound_ev = hmr.reload_path(&canonical).await;
+    assert!(
+        matches!(unbound_ev, ReloadEvent::Failed { .. }),
+        "expected Failed reload on unbound plugin_name=None signature under Strict policy, got: {unbound_ev:?}"
+    );
+    assert_eq!(hmr.status().ledger_len, 0);
+    assert_eq!(hmr.ledger_head(), Blake3Hash::ZERO);
+
     // 2. Write valid ML-DSA-65 signature for v2 -> reload succeeds and appends to BLAKE3 ledger.
-    let v2_env = WasmSignatureEnvelope::sign(kp.secret_key(), &v2_bytes, None).unwrap();
+    let v2_env =
+        WasmSignatureEnvelope::sign(kp.secret_key(), &v2_bytes, Some("signed_hmr".to_owned()))
+            .unwrap();
     std::fs::write(&sig_path, v2_env.to_postcard().unwrap()).unwrap();
 
     let ok_ev = hmr.reload_path(&canonical).await;
@@ -319,7 +335,12 @@ async fn strict_debounced_reload_skips_unchanged_without_sig_or_compile_and_enfo
     .unwrap();
     let v1_bytes = build_static_plugin_wasm(&v1_payload, &v1_payload);
     let v1_digest = blake3_hash(&v1_bytes);
-    let v1_env = WasmSignatureEnvelope::sign(kp.secret_key(), &v1_bytes, None).unwrap();
+    let v1_env = WasmSignatureEnvelope::sign(
+        kp.secret_key(),
+        &v1_bytes,
+        Some("precheck_debounced".to_owned()),
+    )
+    .unwrap();
     std::fs::write(&wasm_path, &v1_bytes).unwrap();
     std::fs::write(&sig_path, v1_env.to_postcard().unwrap()).unwrap();
 
@@ -450,7 +471,12 @@ async fn strict_debounced_reload_skips_unchanged_without_sig_or_compile_and_enfo
     assert_eq!(still_v1.version, "v1-precheck");
 
     // 4. Write valid ML-DSA-65 signature for v2 -> debounced reload succeeds and activates v2.
-    let v2_env = WasmSignatureEnvelope::sign(kp.secret_key(), &v2_bytes, None).unwrap();
+    let v2_env = WasmSignatureEnvelope::sign(
+        kp.secret_key(),
+        &v2_bytes,
+        Some("precheck_debounced".to_owned()),
+    )
+    .unwrap();
     std::fs::write(&sig_path, v2_env.to_postcard().unwrap()).unwrap();
 
     let ok_ev = tokio::time::timeout(Duration::from_secs(5), events.recv())

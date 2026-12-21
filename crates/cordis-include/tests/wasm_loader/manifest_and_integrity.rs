@@ -336,7 +336,9 @@ async fn include_ledger_records_reconcile_write_and_rejects_tampered_journal_pos
 #[tokio::test]
 async fn declarative_wasm_plugin_verifies_ml_dsa_65_signature_and_blake3_pin_and_records_ledger() {
     use cordis_core::integrity::{MlDsa65Keypair, blake3_hash};
-    use cordis_wasm_host::{WasmSignatureEnvelope, WasmTrustStore};
+    use cordis_wasm_host::{
+        WasmHostError, WasmPluginManifest, WasmSignatureEnvelope, WasmTrustStore,
+    };
 
     let temp = TempDir::new("wasm-signed-decl");
     let wasm_bytes = build_config_echo_plugin_wasm();
@@ -346,11 +348,34 @@ async fn declarative_wasm_plugin_verifies_ml_dsa_65_signature_and_blake3_pin_and
     std::fs::write(&wasm_path, &wasm_bytes).unwrap();
 
     let kp = MlDsa65Keypair::generate().unwrap();
-    let envelope = WasmSignatureEnvelope::sign(kp.secret_key(), &wasm_bytes, None).unwrap();
-    std::fs::write(&sig_path, envelope.to_postcard().unwrap()).unwrap();
-
     let mut trust_store = WasmTrustStore::new();
     let expected_key_id = trust_store.insert(kp.public_key().clone());
+
+    // Strict loader must reject a signature envelope with plugin_name = None.
+    let unbound_envelope = WasmSignatureEnvelope::sign(kp.secret_key(), &wasm_bytes, None).unwrap();
+    std::fs::write(&sig_path, unbound_envelope.to_postcard().unwrap()).unwrap();
+    let strict_loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_store(trust_store);
+    let unbound_err = strict_loader
+        .compile_file_with_manifest(&wasm_path, &WasmPluginManifest::new("signed-decl"))
+        .err()
+        .expect("strict loader must reject unbound plugin_name = None envelope");
+    assert!(
+        matches!(
+            unbound_err,
+            WasmHostError::PluginNameMismatch {
+                ref expected,
+                actual: None,
+            } if expected == "signed-decl"
+        ),
+        "expected PluginNameMismatch {{ actual: None }} for unbound envelope, got: {unbound_err:?}"
+    );
+
+    let envelope =
+        WasmSignatureEnvelope::sign(kp.secret_key(), &wasm_bytes, Some("signed-decl".to_owned()))
+            .unwrap();
+    std::fs::write(&sig_path, envelope.to_postcard().unwrap()).unwrap();
 
     let yaml = format!(
         r#"- id: signed-decl
@@ -372,9 +397,6 @@ async fn declarative_wasm_plugin_verifies_ml_dsa_65_signature_and_blake3_pin_and
     std::mem::forget(guard);
 
     // Strict loader (default policy) with trusted key accepts the signed & BLAKE3-pinned plugin.
-    let strict_loader = WasmPluginLoader::with_defaults()
-        .unwrap()
-        .with_trust_store(trust_store);
     let include = Include::start_with_wasm_loader(
         Context::new(),
         fs,
