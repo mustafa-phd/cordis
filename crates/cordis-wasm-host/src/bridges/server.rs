@@ -56,6 +56,9 @@ struct DeferredMountTarget {
     slot: crate::loader::WasmPluginHandleSlot,
 }
 
+#[cfg(all(test, feature = "ntex"))]
+type BeforeMountHook = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
+
 #[derive(Default)]
 struct RouteRegistryInner {
     by_id: HashMap<u64, RegisteredWasmRoute>,
@@ -70,6 +73,8 @@ struct RouteRegistryInner {
     mount_targets: HashMap<u64, DeferredMountTarget>,
     #[cfg(feature = "ntex")]
     mounted: HashMap<u64, Arc<cordis_server::HttpRoute>>,
+    #[cfg(all(test, feature = "ntex"))]
+    before_mount_hook: Option<BeforeMountHook>,
 }
 
 impl RouteRegistryInner {
@@ -209,16 +214,29 @@ impl ServerRouteRegistry {
             live_route.dispose();
         }
 
-        let mut newly_mounted_ids: Vec<u64> = Vec::with_capacity(pending.len());
         for (route_id, method, path, event_name, ctx, slot) in pending {
-            match bridge.register_route_from_slot(
+            #[cfg(test)]
+            let mount_result = match self.run_before_mount_hook() {
+                Ok(()) => bridge.register_route_from_slot(
+                    &ctx,
+                    &method,
+                    path.as_str(),
+                    event_name.as_str(),
+                    slot,
+                    route_options.clone(),
+                ),
+                Err(err) => Err(cordis_server::ServerError::internal(err)),
+            };
+            #[cfg(not(test))]
+            let mount_result = bridge.register_route_from_slot(
                 &ctx,
                 &method,
                 path.as_str(),
                 event_name.as_str(),
                 slot,
                 route_options.clone(),
-            ) {
+            );
+            match mount_result {
                 Ok(live_route) => {
                     let disposed_early = {
                         let mut guard = self.inner.write().unwrap_or_else(|p| p.into_inner());
@@ -229,7 +247,6 @@ impl ServerRouteRegistry {
                                 .is_some_and(|(id, _)| *id == bridge_id)
                         {
                             guard.mounted.insert(route_id, live_route);
-                            newly_mounted_ids.push(route_id);
                             None
                         } else {
                             Some(live_route)
@@ -250,10 +267,7 @@ impl ServerRouteRegistry {
                             guard.http_bridge = None;
                             guard.mounted.drain().map(|(_, r)| r).collect::<Vec<_>>()
                         } else {
-                            newly_mounted_ids
-                                .into_iter()
-                                .filter_map(|id| guard.mounted.remove(&id))
-                                .collect::<Vec<_>>()
+                            Vec::new()
                         }
                     };
                     for live_route in rollback_routes {
@@ -326,6 +340,28 @@ impl ServerRouteRegistry {
             .unwrap_or_else(|p| p.into_inner())
             .mounted
             .len()
+    }
+
+    #[cfg(all(test, feature = "ntex"))]
+    fn set_before_mount_hook(&self, hook: Option<BeforeMountHook>) {
+        self.inner
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .before_mount_hook = hook;
+    }
+
+    #[cfg(all(test, feature = "ntex"))]
+    fn run_before_mount_hook(&self) -> Result<(), String> {
+        let hook = self
+            .inner
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .before_mount_hook
+            .clone();
+        if let Some(hook) = hook {
+            hook()?;
+        }
+        Ok(())
     }
 
     fn ensure_owner_teardown(&self, caller: &WasmRpcCallerContext) -> Result<(), String> {
@@ -544,14 +580,28 @@ impl ServerRouteRegistry {
         if let Some((bridge_id, ref bridge)) = active_bridge
             && let (Some(ctx), Some(slot)) = (caller.ctx(), caller.plugin_handle())
         {
-            match bridge.register_route_from_slot(
+            #[cfg(test)]
+            let mount_result = match self.run_before_mount_hook() {
+                Ok(()) => bridge.register_route_from_slot(
+                    ctx,
+                    &method,
+                    path.as_str(),
+                    event_name.as_str(),
+                    slot.clone(),
+                    route_options,
+                ),
+                Err(err) => Err(cordis_server::ServerError::internal(err)),
+            };
+            #[cfg(not(test))]
+            let mount_result = bridge.register_route_from_slot(
                 ctx,
                 &method,
                 path.as_str(),
                 event_name.as_str(),
                 slot.clone(),
                 route_options,
-            ) {
+            );
+            match mount_result {
                 Ok(live_route) => {
                     let disposed_early = {
                         let mut guard = self.inner.write().unwrap_or_else(|p| p.into_inner());
@@ -572,23 +622,30 @@ impl ServerRouteRegistry {
                     }
                 }
                 Err(err) => {
-                    let mut guard = self.inner.write().unwrap_or_else(|p| p.into_inner());
-                    guard.mount_targets.remove(&route_id);
-                    if let Some(route) = guard.by_id.remove(&route_id) {
-                        if guard.get_route_id(&route.method, &route.path) == Some(route_id) {
-                            guard.remove_key(&route.method, &route.path);
-                        }
-                        if let Some(oid) = route.owner_id {
-                            let empty = if let Some(set) = guard.by_owner.get_mut(&oid) {
-                                set.remove(&route_id);
-                                set.is_empty()
-                            } else {
-                                false
-                            };
-                            if empty {
-                                guard.by_owner.remove(&oid);
+                    let orphaned_mounted = {
+                        let mut guard = self.inner.write().unwrap_or_else(|p| p.into_inner());
+                        guard.mount_targets.remove(&route_id);
+                        let mounted = guard.mounted.remove(&route_id);
+                        if let Some(route) = guard.by_id.remove(&route_id) {
+                            if guard.get_route_id(&route.method, &route.path) == Some(route_id) {
+                                guard.remove_key(&route.method, &route.path);
+                            }
+                            if let Some(oid) = route.owner_id {
+                                let empty = if let Some(set) = guard.by_owner.get_mut(&oid) {
+                                    set.remove(&route_id);
+                                    set.is_empty()
+                                } else {
+                                    false
+                                };
+                                if empty {
+                                    guard.by_owner.remove(&oid);
+                                }
                             }
                         }
+                        mounted
+                    };
+                    if let Some(live_route) = orphaned_mounted {
+                        live_route.dispose();
                     }
                     return Err(format!("failed to mount live HTTP route: {err}"));
                 }
@@ -841,5 +898,150 @@ mod tests {
                 .by_key
                 .is_empty()
         );
+    }
+}
+
+#[cfg(all(test, feature = "ntex"))]
+mod ntex_rollback_tests {
+    use super::*;
+    use crate::http::WasmHttpBridge;
+    use crate::limits::WasmResourceLimits;
+    use crate::loader::WasmPluginHandleSlot;
+    use cordis_core::Context;
+    use cordis_server::{Server, ServerConfig};
+    use std::sync::atomic::AtomicUsize;
+
+    fn plugin_caller(owner_id: u64, ctx: &Context) -> WasmRpcCallerContext {
+        WasmRpcCallerContext::for_plugin(
+            owner_id,
+            Arc::new(HashSet::new()),
+            &WasmResourceLimits::default(),
+        )
+        .with_context(ctx.clone())
+        .with_plugin_handle(WasmPluginHandleSlot::new())
+    }
+
+    #[test]
+    fn failing_superseded_attach_preserves_newer_bridge_routes() {
+        let registry = ServerRouteRegistry::new();
+        let plugin_ctx = Context::new();
+        let caller = plugin_caller(1, &plugin_ctx);
+        registry
+            .register_for_caller(&caller, "GET", "/api/a", "ev.a")
+            .expect("register /api/a");
+        registry
+            .register_for_caller(&caller, "GET", "/api/b", "ev.b")
+            .expect("register /api/b");
+
+        let server_ctx1 = Context::new();
+        let server1 =
+            Server::new_in_memory(&server_ctx1, ServerConfig::default()).expect("server1");
+        let bridge1 = WasmHttpBridge::new(server1.clone());
+
+        let server_ctx2 = Context::new();
+        let server2 =
+            Server::new_in_memory(&server_ctx2, ServerConfig::default()).expect("server2");
+        let bridge2 = WasmHttpBridge::new(server2.clone());
+
+        // Step 0: bridge1 mounts its first route; Step 1: bridge2 supersedes bridge1 and
+        // mounts both routes, then bridge1's second mount fails.
+        let step = Arc::new(AtomicUsize::new(0));
+        let hook_registry = registry.clone();
+        let hook_bridge2 = bridge2.clone();
+        registry.set_before_mount_hook(Some(Arc::new(move || {
+            match step.fetch_add(1, Ordering::AcqRel) {
+                0 => Ok(()),
+                1 => {
+                    hook_registry
+                        .attach_http_bridge(hook_bridge2.clone())
+                        .expect("newer bridge2 attach must succeed");
+                    Err("injected stale bridge mount failure".to_owned())
+                }
+                _ => Ok(()),
+            }
+        })));
+
+        let err = registry
+            .attach_http_bridge(bridge1)
+            .expect_err("superseded bridge1 attach should fail");
+        assert!(err.contains("injected stale bridge mount failure"));
+        registry.set_before_mount_hook(None);
+
+        // Newer bridge2 and both of its mounted routes must remain intact.
+        assert!(registry.has_http_bridge());
+        assert_eq!(registry.mounted_len(), 2);
+        assert_eq!(server2.http_routes().len(), 2);
+        assert!(server1.http_routes().is_empty());
+
+        // Normal non-superseded single-bridge rollback still drains mounted routes and
+        // clears http_bridge.
+        let server_ctx3 = Context::new();
+        let server3 =
+            Server::new_in_memory(&server_ctx3, ServerConfig::default()).expect("server3");
+        let bridge3 = WasmHttpBridge::new(server3.clone());
+        let single_step = Arc::new(AtomicUsize::new(0));
+        registry.set_before_mount_hook(Some(Arc::new(move || {
+            if single_step.fetch_add(1, Ordering::AcqRel) == 0 {
+                Ok(())
+            } else {
+                Err("injected single bridge failure".to_owned())
+            }
+        })));
+
+        assert!(registry.attach_http_bridge(bridge3).is_err());
+        registry.set_before_mount_hook(None);
+        assert!(!registry.has_http_bridge());
+        assert_eq!(registry.mounted_len(), 0);
+        assert!(server3.http_routes().is_empty());
+        assert!(server2.http_routes().is_empty());
+    }
+
+    #[test]
+    fn failing_register_for_caller_disposes_concurrently_mounted_route() {
+        let server_ctx1 = Context::new();
+        let server1 =
+            Server::new_in_memory(&server_ctx1, ServerConfig::default()).expect("server1");
+        let bridge1 = WasmHttpBridge::new(server1.clone());
+
+        let server_ctx2 = Context::new();
+        let server2 =
+            Server::new_in_memory(&server_ctx2, ServerConfig::default()).expect("server2");
+        let bridge2 = WasmHttpBridge::new(server2.clone());
+
+        let registry = ServerRouteRegistry::with_http_bridge(bridge1);
+        let plugin_ctx = Context::new();
+        let caller = plugin_caller(7, &plugin_ctx);
+
+        // While register_for_caller is about to mount on bridge1, a concurrent
+        // attach_http_bridge(bridge2) mounts the newly inserted route onto server2.
+        let triggered = Arc::new(AtomicUsize::new(0));
+        let hook_registry = registry.clone();
+        let hook_bridge2 = bridge2.clone();
+        let hook_server2 = server2.clone();
+        registry.set_before_mount_hook(Some(Arc::new(move || {
+            if triggered.swap(1, Ordering::AcqRel) == 0 {
+                hook_registry
+                    .attach_http_bridge(hook_bridge2.clone())
+                    .expect("concurrent bridge2 attach must succeed");
+                assert_eq!(hook_registry.mounted_len(), 1);
+                assert_eq!(hook_server2.http_routes().len(), 1);
+                Err("injected register mount failure".to_owned())
+            } else {
+                Ok(())
+            }
+        })));
+
+        let err = registry
+            .register_for_caller(&caller, "GET", "/api/race", "ev.race")
+            .expect_err("register_for_caller should fail on mount error");
+        assert!(err.contains("injected register mount failure"));
+        registry.set_before_mount_hook(None);
+
+        // Failed registration must remove and dispose the concurrently mounted route.
+        assert!(registry.is_empty());
+        assert_eq!(registry.mounted_len(), 0);
+        assert!(server2.http_routes().is_empty());
+        assert!(server1.http_routes().is_empty());
+        assert!(registry.has_http_bridge());
     }
 }
