@@ -38,6 +38,7 @@ mod native_async_overlap_pause_tests {
     use tokio::sync::Notify;
 
     async fn advance_and_settle(ms: u64) {
+        tokio::task::yield_now().await;
         tokio::time::advance(Duration::from_millis(ms)).await;
         for _ in 0..4 {
             tokio::task::yield_now().await;
@@ -415,5 +416,63 @@ mod native_async_overlap_pause_tests {
 
         advance_and_settle(1000).await;
         assert_eq!(new_hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cron_immediate_advance_before_first_poll_fires_deterministically() {
+        let scope = CancellationScope::new();
+        let timer = TimerService::new(scope);
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let h = Arc::clone(&hits);
+        let sched = CronSchedule::parse("* * * * * *").unwrap();
+        let handle = timer.cron_cb(&sched, move || {
+            h.fetch_add(1, Ordering::SeqCst);
+        });
+
+        // Intentionally advance paused time BEFORE yielding so the spawned cron task is first
+        // polled after the 1000ms virtual jump.
+        tokio::time::advance(Duration::from_millis(1000)).await;
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Subsequent 1000ms ticks must fire exactly once per second.
+        for expected in 2..=5 {
+            advance_and_settle(1000).await;
+            assert_eq!(hits.load(Ordering::SeqCst), expected);
+        }
+
+        handle.dispose();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cron_repeated_paused_ticks_ignore_sub_second_wall_clock_ticks() {
+        let scope = CancellationScope::new();
+        let timer = TimerService::new(scope);
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let h = Arc::clone(&hits);
+        let sched = CronSchedule::parse("* * * * * *").unwrap();
+        let handle = timer.cron_cb(&sched, move || {
+            h.fetch_add(1, Ordering::SeqCst);
+        });
+
+        // Allow real OS wall clock to tick by a sub-second amount while Tokio paused time stays
+        // at 0ms: this must not shift anchor_instant or trigger early firing.
+        std::thread::sleep(Duration::from_millis(25));
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        for expected in 1..=5 {
+            std::thread::sleep(Duration::from_millis(10));
+            advance_and_settle(1000).await;
+            assert_eq!(hits.load(Ordering::SeqCst), expected);
+        }
+
+        handle.dispose();
     }
 }
