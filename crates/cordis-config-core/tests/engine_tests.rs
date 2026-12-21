@@ -1669,6 +1669,7 @@ fn yaml_block_scalars_and_anchors_aliases_seek_and_cycle_guard() {
                     range: Utf16Range { start: 5, end: 18 },
                 },
             )],
+            key_index: Default::default(),
             raw: false,
             anchor: None,
             range: Utf16Range { start: 0, end: 18 },

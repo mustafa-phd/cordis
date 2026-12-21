@@ -349,16 +349,7 @@ impl<'de> Deserialize<'de> for Journal {
         D: serde::Deserializer<'de>,
     {
         let wire = JournalWire::deserialize(deserializer)?;
-        verify_journal_entries(
-            wire.entries.iter().map(|(k, v)| (k.as_str(), v)),
-            &wire.ledger,
-        )
-        .map_err(|err| {
-            serde::de::Error::custom(format!(
-                "journal integrity ledger verification failed: {err}"
-            ))
-        })?;
-        Self::from_parts(wire.entries, wire.ledger).map_err(|err| {
+        Self::verify_and_build_journal(wire.entries, wire.ledger).map_err(|err| {
             serde::de::Error::custom(format!(
                 "journal integrity ledger verification failed: {err}"
             ))
@@ -371,6 +362,80 @@ impl Journal {
         Self::default()
     }
 
+    fn verify_and_build_journal(
+        entries: Vec<(String, JournalRecord)>,
+        ledger: IntegrityLedger,
+    ) -> Result<Self, IntegrityError> {
+        ledger.verify()?;
+        let mut slots = Vec::with_capacity(entries.len());
+        let mut head = None;
+        let mut tail = None;
+        let mut len = 0usize;
+        let mut index = HashMap::with_capacity(entries.len());
+        let mut acc = LtHash16::default();
+        let mut duplicate = false;
+
+        for (id, record) in entries {
+            let digest = hash_journal_entry(&id, &record)?;
+            acc.add(&digest);
+            let idx = slots.len();
+            let prev = tail;
+            slots.push(JournalSlot {
+                entry: Some((id.clone(), record)),
+                digest,
+                prev,
+                next: None,
+            });
+            if let Some(prev_idx) = prev {
+                slots[prev_idx].next = Some(idx);
+            } else {
+                head = Some(idx);
+            }
+            tail = Some(idx);
+            if index.insert(id, idx).is_some() {
+                duplicate = true;
+            }
+            len += 1;
+        }
+
+        match ledger.head_entry() {
+            None => {
+                if acc.count > 0 {
+                    return Err(IntegrityError::Serialization(
+                        "non-empty journal has empty integrity ledger".to_string(),
+                    ));
+                }
+            }
+            Some(head_entry) => {
+                let actual = acc.state_hash();
+                if duplicate || actual != head_entry.payload_hash {
+                    let reported = if actual == head_entry.payload_hash {
+                        Blake3Hash::ZERO
+                    } else {
+                        actual
+                    };
+                    return Err(IntegrityError::DigestMismatch {
+                        label: "journal entries".to_string(),
+                        expected: head_entry.payload_hash,
+                        actual: reported,
+                    });
+                }
+            }
+        }
+
+        Ok(Self {
+            slots,
+            head,
+            tail,
+            free_head: None,
+            len,
+            index,
+            acc,
+            ledger,
+        })
+    }
+
+    #[cfg(test)]
     fn from_parts(
         entries: Vec<(String, JournalRecord)>,
         ledger: IntegrityLedger,
@@ -492,11 +557,7 @@ impl Journal {
                 "unexpected trailing bytes after journal".to_string(),
             ));
         }
-        verify_journal_entries(
-            wire.entries.iter().map(|(k, v)| (k.as_str(), v)),
-            &wire.ledger,
-        )?;
-        Self::from_parts(wire.entries, wire.ledger)
+        Self::verify_and_build_journal(wire.entries, wire.ledger)
     }
 
     pub fn get(&self, id: &str) -> Option<&JournalRecord> {
@@ -1861,5 +1922,95 @@ mod tests {
         assert_eq!(journal.len(), 2_500);
         assert_eq!(journal.ledger().len(), 10_000);
         journal.verify_ledger().unwrap();
+    }
+
+    #[test]
+    fn single_pass_deserialization_rejects_broken_ledger_duplicates_empty_ledger_and_supports_mutations()
+     {
+        #[derive(Serialize)]
+        struct RawJournalWire {
+            entries: Vec<(String, JournalRecord)>,
+            ledger: IntegrityLedger,
+        }
+
+        // 1. Fail-fast on broken ledger hash chain (even with mismatched entries) for both
+        // from_postcard and Deserialize.
+        let mut base = Journal::new();
+        base.set("a", sample_upsert(1));
+        base.set("b", sample_upsert(2));
+        let mut broken_entries = base.ledger().entries().to_vec();
+        broken_entries[1] = LedgerEntry {
+            prev_hash: Blake3Hash::ZERO,
+            ..broken_entries[1].clone()
+        };
+        let broken_ledger = IntegrityLedger::from_entries_unverified(broken_entries);
+        let broken_wire = RawJournalWire {
+            entries: vec![("wrong".to_string(), sample_upsert(999))],
+            ledger: broken_ledger,
+        };
+        let broken_bytes = postcard::to_allocvec(&broken_wire).unwrap();
+        assert!(matches!(
+            Journal::from_postcard(&broken_bytes),
+            Err(IntegrityError::BrokenLink { index: 1, .. })
+        ));
+        assert!(postcard::from_bytes::<Journal>(&broken_bytes).is_err());
+
+        // 2. Duplicate entry IDs rejected with DigestMismatch even when LtHash16 matches head.payload_hash.
+        let dup_entries = vec![
+            ("dup".to_string(), sample_upsert(10)),
+            ("dup".to_string(), sample_upsert(20)),
+        ];
+        let mut dup_acc = LtHash16::default();
+        for (id, rec) in &dup_entries {
+            dup_acc.add(&hash_journal_entry(id, rec).unwrap());
+        }
+        let mut colliding_ledger = IntegrityLedger::new();
+        colliding_ledger.append("journal.set", dup_acc.state_hash());
+        let expected_hash = colliding_ledger.head_entry().unwrap().payload_hash;
+        let dup_wire = RawJournalWire {
+            entries: dup_entries,
+            ledger: colliding_ledger,
+        };
+        let dup_bytes = postcard::to_allocvec(&dup_wire).unwrap();
+        match Journal::from_postcard(&dup_bytes) {
+            Err(IntegrityError::DigestMismatch {
+                label,
+                expected,
+                actual,
+            }) => {
+                assert_eq!(label, "journal entries");
+                assert_eq!(expected, expected_hash);
+                assert_eq!(actual, Blake3Hash::ZERO);
+            }
+            other => panic!("expected DigestMismatch with ZERO fallback, got {other:?}"),
+        }
+        assert!(postcard::from_bytes::<Journal>(&dup_bytes).is_err());
+
+        // 3. Non-empty entries with an empty ledger rejected by both deserializers.
+        let empty_ledger_wire = RawJournalWire {
+            entries: vec![("orphan".to_string(), sample_upsert(1))],
+            ledger: IntegrityLedger::new(),
+        };
+        let empty_ledger_bytes = postcard::to_allocvec(&empty_ledger_wire).unwrap();
+        assert!(matches!(
+            Journal::from_postcard(&empty_ledger_bytes),
+            Err(IntegrityError::Serialization(_))
+        ));
+        assert!(postcard::from_bytes::<Journal>(&empty_ledger_bytes).is_err());
+
+        // 4. Valid round-trip via both from_postcard and Deserialize followed by set/delete mutations.
+        let valid_bytes = base.to_postcard().unwrap();
+        for mut restored in [
+            Journal::from_postcard(&valid_bytes).unwrap(),
+            postcard::from_bytes::<Journal>(&valid_bytes).unwrap(),
+        ] {
+            assert_eq!(restored, base);
+            restored.verify_ledger().unwrap();
+            restored.set("a", sample_upsert(100));
+            restored.set("c", sample_upsert(3));
+            assert!(restored.delete("b"));
+            assert_eq!(restored.len(), 2);
+            restored.verify_ledger().unwrap();
+        }
     }
 }
