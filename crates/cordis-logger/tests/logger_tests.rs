@@ -7,11 +7,12 @@ use cordis_logger::{
     ConsoleExporter, DEFAULT_REDACT_MAX_DEPTH, DEFAULT_SHOW_TIME, EncodedRecord, ExportOutcome,
     Exporter, ExporterConfig, ExporterMeta, LabelAlign, LabelStyle, LogError, LogLevelFilter,
     LogValue, Logger, LoggerLevel, LoggerService, LoggerType, Message, OutputFormat, RedactConfig,
-    SanitizeOptions, detect_color_depth_from, encode_message_postcard, expand_error,
-    format_duration_ms, format_timestamp_template, hyphenate, parse_log_level,
-    parse_log_level_filter, redact_message, redact_message_postcard, redact_value,
-    redact_value_postcard, resolve_env_log_filter_from, resolve_env_log_level_from,
-    sanitize_for_json,
+    SanitizeOptions, TraceContext, current_trace_context, detect_color_depth_from,
+    detect_stream_color_depths_from, encode_message_postcard, expand_error, format_duration_ms,
+    format_timestamp_template, hyphenate, parse_log_level, parse_log_level_filter, redact_message,
+    redact_message_postcard, redact_value, redact_value_postcard, resolve_env_log_filter_from,
+    resolve_env_log_level_from, sanitize_for_json, scope_trace_context, spawn_with_trace_context,
+    with_sync_trace_context,
 };
 
 struct CaptureExporter {
@@ -127,6 +128,9 @@ fn format_printf_circular_bigint_truncation_and_custom_formatters() {
             args,
             fiber: None,
             bindings: BTreeMap::new(),
+            trace_id: None,
+            span_id: None,
+            trace_flags: None,
         };
         Logger::format(&cfg, &msg)
     };
@@ -157,6 +161,9 @@ fn format_printf_circular_bigint_truncation_and_custom_formatters() {
         args: vec!["secret=%x".into(), "value".into()],
         fiber: None,
         bindings: BTreeMap::new(),
+        trace_id: None,
+        span_id: None,
+        trace_flags: None,
     };
     assert_eq!(Logger::format(&broken_cfg, &msg1), "secret=[unformattable]");
 
@@ -171,6 +178,9 @@ fn format_printf_circular_bigint_truncation_and_custom_formatters() {
         args: vec!["secret".into(), LogValue::Object(map)],
         fiber: None,
         bindings: BTreeMap::new(),
+        trace_id: None,
+        span_id: None,
+        trace_flags: None,
     };
     assert_eq!(Logger::format(&broken_cfg, &msg2), "secret [unformattable]");
 
@@ -185,6 +195,9 @@ fn format_printf_circular_bigint_truncation_and_custom_formatters() {
         args: vec!["1234567\r\nabc".into()],
         fiber: None,
         bindings: BTreeMap::new(),
+        trace_id: None,
+        span_id: None,
+        trace_flags: None,
     };
     assert_eq!(Logger::format(&short_cfg, &msg3), "12345...\nabc");
 }
@@ -391,6 +404,9 @@ fn hyphenate_and_postcard_round_trip() {
         args: vec!["hello".into(), 123i64.into()],
         fiber: Some("root".into()),
         bindings: BTreeMap::new(),
+        trace_id: None,
+        span_id: None,
+        trace_flags: None,
     };
     let bytes = msg.to_postcard().unwrap();
     let decoded = Message::from_postcard(&bytes).unwrap();
@@ -994,6 +1010,9 @@ fn console_exporter_renders_label_style_show_time_show_diff_and_multiline_indent
         args: vec!["line1\nline2".into()],
         fiber: None,
         bindings: BTreeMap::new(),
+        trace_id: None,
+        span_id: None,
+        trace_flags: None,
     };
     let rendered = exporter.render(&msg);
     // indent = 3 ("[I]") + 2 (margin) + 20 ("2023-11-14 22:13:20 ") = 25 spaces
@@ -1025,6 +1044,9 @@ fn console_exporter_renders_label_style_show_time_show_diff_and_multiline_indent
         args: vec!["first\nsecond".into()],
         fiber: None,
         bindings: BTreeMap::new(),
+        trace_id: None,
+        span_id: None,
+        trace_flags: None,
     };
     // indent = 3 + 1 + 6 + 1 = 11 spaces
     let right_indent = " ".repeat(11);
@@ -1081,6 +1103,9 @@ fn console_exporter_swallows_broken_pipe_epipe_gracefully() {
         args: vec!["hello".into()],
         fiber: None,
         bindings: BTreeMap::new(),
+        trace_id: None,
+        span_id: None,
+        trace_flags: None,
     };
     assert_eq!(exporter.export(&msg), ExportOutcome::Delivered);
 
@@ -1236,6 +1261,9 @@ fn console_exporter_single_pass_redaction_and_pre_redacted_dispatch() {
         args: vec!["payload %o".into(), LogValue::Object(secret_obj.clone())],
         fiber: None,
         bindings: BTreeMap::from([("token".to_string(), LogValue::from("binding-secret"))]),
+        trace_id: None,
+        span_id: None,
+        trace_flags: None,
     };
 
     // Direct render() and export() apply pre-compiled redaction once.
@@ -1449,6 +1477,9 @@ fn redacts_tagged_non_plain_objects_across_json_postcard_format_and_buffer() {
                 ],
             ),
         )]),
+        trace_id: None,
+        span_id: None,
+        trace_flags: None,
     };
     let postcard_bytes =
         encode_message_postcard(&msg, &SanitizeOptions::new().with_redact(redact.clone())).unwrap();
@@ -1685,6 +1716,9 @@ fn redacts_error_chains_and_own_properties_without_mutating_inputs() {
         args: vec![redacted],
         fiber: None,
         bindings: BTreeMap::new(),
+        trace_id: None,
+        span_id: None,
+        trace_flags: None,
     };
     let pc = encode_message_postcard(&err_msg, &SanitizeOptions::new()).unwrap();
     assert!(!String::from_utf8_lossy(&pc).contains("CANARY_CAUSE_TOKEN"));
@@ -1767,6 +1801,9 @@ fn leaves_atomic_values_intact_and_handles_cycles_and_depth_limits_safely() {
         args: vec![deep],
         fiber: None,
         bindings: BTreeMap::new(),
+        trace_id: None,
+        span_id: None,
+        trace_flags: None,
     };
     let deep_bytes =
         encode_message_postcard(&deep_msg, &SanitizeOptions::new().with_max_depth(2)).unwrap();
@@ -1838,6 +1875,9 @@ fn postcard_redaction_helpers_round_trip_tagged_objects_and_messages() {
         args: vec!["event".into(), value],
         fiber: Some("f1".to_string()),
         bindings: BTreeMap::new(),
+        trace_id: None,
+        span_id: None,
+        trace_flags: None,
     };
     let msg_bytes = msg.to_postcard().unwrap();
     let redacted_msg_bytes = redact_message_postcard(&msg_bytes, &config_bytes).unwrap();
@@ -1895,6 +1935,9 @@ fn console_exporter_backpressure_never_blocks_and_counts_drops() {
         args: vec![format!("msg-{sn}").into()],
         fiber: None,
         bindings: BTreeMap::new(),
+        trace_id: None,
+        span_id: None,
+        trace_flags: None,
     };
 
     // Trigger first write and wait until the worker thread is blocked inside BlockingWriter.
@@ -1910,8 +1953,20 @@ fn console_exporter_backpressure_never_blocks_and_counts_drops() {
 
     // Flood well past the channel capacity (4) while the worker is blocked.
     let flood_start = Instant::now();
+    let mut failed_count = 0u64;
     for sn in 2..=64 {
-        assert_eq!(exporter.export(&mk_msg(sn)), ExportOutcome::Delivered);
+        match exporter.export(&mk_msg(sn)) {
+            ExportOutcome::Delivered => {}
+            ExportOutcome::Failed(err) => {
+                assert!(
+                    err.message.contains("backpressure"),
+                    "expected backpressure error, got: {}",
+                    err.message
+                );
+                failed_count += 1;
+            }
+            other => panic!("unexpected export outcome under backpressure: {other:?}"),
+        }
     }
     assert!(
         flood_start.elapsed() < Duration::from_secs(1),
@@ -1922,6 +1977,7 @@ fn console_exporter_backpressure_never_blocks_and_counts_drops() {
         dropped > 0,
         "expected dropped_count() > 0 under backpressure, got 0"
     );
+    assert_eq!(failed_count, dropped);
 
     // Release the gate, flush, and verify accepted records were delivered cleanly.
     {
@@ -1953,6 +2009,9 @@ fn console_exporter_flushes_buffered_records_on_drop() {
                 args: vec![format!("direct-{sn}").into()],
                 fiber: None,
                 bindings: BTreeMap::new(),
+                trace_id: None,
+                span_id: None,
+                trace_flags: None,
             };
             assert_eq!(exporter.export(&msg), ExportOutcome::Delivered);
         }
@@ -2124,6 +2183,9 @@ fn single_pass_formatter_preserves_exact_parity_across_edge_cases() {
         args,
         fiber: None,
         bindings,
+        trace_id: None,
+        span_id: None,
+        trace_flags: None,
     };
 
     // 1. \r\n normalization across chunk boundaries, standalone \r, and \r\r\n.
@@ -2253,6 +2315,9 @@ fn ansi_aware_streaming_truncation_colors_osc8_split_writes_and_edge_cases() {
         args,
         fiber: None,
         bindings: BTreeMap::new(),
+        trace_id: None,
+        span_id: None,
+        trace_flags: None,
     };
 
     // 1. %C colored output: exact visible length does not truncate; overflow closes SGR before "...".
@@ -2670,4 +2735,671 @@ fn child_logger_level_overrides_without_mutating_parent() {
             "[I] api cloned-info\n",
         )
     );
+}
+
+#[test]
+fn console_exporter_per_stream_colors_across_all_four_tty_combinations() {
+    let env_256 = |k: &str| (k == "TERM").then(|| "xterm-256color".to_string());
+
+    for (stdout_tty, stderr_tty) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (stdout_depth, stderr_depth) =
+            detect_stream_color_depths_from(stdout_tty, stderr_tty, env_256);
+        assert_eq!(stdout_depth > 0, stdout_tty);
+        assert_eq!(stderr_depth > 0, stderr_tty);
+
+        let out_writer = SharedWriter::default();
+        let err_writer = SharedWriter::default();
+        let exporter = ConsoleExporter::with_writers(
+            ExporterConfig::new().with_default_level(LoggerLevel::Debug.as_u8()),
+            out_writer.clone(),
+            err_writer.clone(),
+        )
+        .with_stream_colors(
+            (stdout_depth > 0).then_some(stdout_depth),
+            (stderr_depth > 0).then_some(stderr_depth),
+        );
+
+        let service = LoggerService::with_clock(Arc::new(|| 1_700_000_001_000));
+        let console_id = service.console_exporter_id().unwrap();
+        assert!(service.remove_exporter(console_id));
+        service.register_exporter(Arc::new(exporter));
+
+        let logger = service.logger("app");
+        logger.info(vec!["out-info".into()]);
+        logger.debug(vec!["out-debug".into()]);
+        logger.warn(vec!["err-warn".into()]);
+        logger.error(vec!["err-error".into()]);
+        service.flush();
+
+        let stdout_text = out_writer.take_string();
+        let stderr_text = err_writer.take_string();
+
+        assert!(stdout_text.contains("out-info"));
+        assert!(stdout_text.contains("out-debug"));
+        assert!(stderr_text.contains("err-warn"));
+        assert!(stderr_text.contains("err-error"));
+
+        assert_eq!(
+            stdout_text.contains("\x1b["),
+            stdout_tty,
+            "stdout ANSI mismatch for ({stdout_tty}, {stderr_tty}): {stdout_text:?}"
+        );
+        assert_eq!(
+            stderr_text.contains("\x1b["),
+            stderr_tty,
+            "stderr ANSI mismatch for ({stdout_tty}, {stderr_tty}): {stderr_text:?}"
+        );
+    }
+
+    // Explicit ExporterConfig::with_colors applies to both streams when with_stream_colors is unused.
+    let out_writer = SharedWriter::default();
+    let err_writer = SharedWriter::default();
+    let exporter = ConsoleExporter::with_writers(
+        ExporterConfig::new().with_colors(Some(2)),
+        out_writer.clone(),
+        err_writer.clone(),
+    );
+    let service = LoggerService::with_clock(Arc::new(|| 1_700_000_001_000));
+    let console_id = service.console_exporter_id().unwrap();
+    assert!(service.remove_exporter(console_id));
+    service.register_exporter(Arc::new(exporter));
+    let logger = service.logger("cfg");
+    logger.info(vec!["colored-out".into()]);
+    logger.error(vec!["colored-err".into()]);
+    service.flush();
+    assert!(out_writer.take_string().contains("\x1b["));
+    assert!(err_writer.take_string().contains("\x1b["));
+}
+
+#[test]
+fn console_exporter_single_sink_flush_failure_does_not_double_flush_or_advance_success() {
+    use std::sync::Condvar;
+    use std::time::{Duration, Instant};
+
+    struct FailOnceSingleFlushWriter {
+        write_entered: Arc<AtomicBool>,
+        gate: Arc<(Mutex<bool>, Condvar)>,
+        flush_calls: Arc<AtomicUsize>,
+        failed_once: bool,
+    }
+
+    impl Write for FailOnceSingleFlushWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.write_entered.store(true, Ordering::Release);
+            let (lock, cvar) = &*self.gate;
+            let mut open = lock.lock().unwrap();
+            while !*open {
+                open = cvar.wait(open).unwrap();
+            }
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.flush_calls.fetch_add(1, Ordering::AcqRel);
+            if !self.failed_once {
+                self.failed_once = true;
+                return Err(io::Error::other("single sink flush failed"));
+            }
+            Ok(())
+        }
+    }
+
+    let write_entered = Arc::new(AtomicBool::new(false));
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let flush_calls = Arc::new(AtomicUsize::new(0));
+
+    let service = LoggerService::with_clock(Arc::new(|| 1_700_000_002_000));
+    let console_id = service.console_exporter_id().unwrap();
+    assert!(service.remove_exporter(console_id));
+
+    let exporter = Arc::new(ConsoleExporter::with_writer(
+        ExporterConfig::new(),
+        FailOnceSingleFlushWriter {
+            write_entered: Arc::clone(&write_entered),
+            gate: Arc::clone(&gate),
+            flush_calls: Arc::clone(&flush_calls),
+            failed_once: false,
+        },
+    ));
+    service.register_exporter(exporter.clone());
+
+    let logger = service.logger("single");
+    // Queue an info (Stdout) and an error (Stderr) record so both land in the same batch.
+    // The first record triggers BufWriter buffering (small write does not flush yet), so we
+    // emit a >8KiB payload for the first write to hit write() and block on the gate, then
+    // queue the second write while blocked.
+    let big = "x".repeat(9 * 1024);
+    logger.info(vec![big.into()]);
+    let wait_start = Instant::now();
+    while !write_entered.load(Ordering::Acquire) {
+        assert!(
+            wait_start.elapsed() < Duration::from_secs(2),
+            "worker did not enter write in time"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    logger.error(vec!["err-in-same-batch".into()]);
+
+    {
+        let (lock, cvar) = &*gate;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+    }
+    service.flush();
+
+    // Wait briefly for the asynchronous report_error callback to settle into the buffer.
+    let reports: Vec<Message> = service
+        .buffer_snapshot()
+        .into_iter()
+        .filter(|m| m.name == "logger" && m.kind == LoggerType::Error)
+        .collect();
+    assert_eq!(
+        reports.len(),
+        1,
+        "expected single sink flush failure to be reported, got {reports:?}"
+    );
+    assert!(format!("{:?}", reports[0].args).contains("single sink flush failed"));
+
+    // Only one flush for the batch (plus possibly one from explicit service.flush() which had
+    // no extra writes, never two flushes per batch). In particular, flush_calls <= 2 and the
+    // second flush was not a duplicate stderr flush in the same batch.
+    assert!(
+        flush_calls.load(Ordering::Acquire) <= 2,
+        "unexpected duplicate flushes: {}",
+        flush_calls.load(Ordering::Acquire)
+    );
+}
+
+#[test]
+fn console_exporter_split_sink_settles_earlier_stderr_failure_before_newer_stdout_success() {
+    use std::sync::Condvar;
+    use std::time::{Duration, Instant};
+
+    struct GatedFailStderr {
+        fail_writes: Arc<AtomicBool>,
+        block_next: Arc<AtomicBool>,
+        entered: Arc<AtomicBool>,
+        gate: Arc<(Mutex<bool>, Condvar)>,
+    }
+
+    impl Write for GatedFailStderr {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.block_next.swap(false, Ordering::AcqRel) {
+                self.entered.store(true, Ordering::Release);
+                let (lock, cvar) = &*self.gate;
+                let mut open = lock.lock().unwrap();
+                while !*open {
+                    open = cvar.wait(open).unwrap();
+                }
+            }
+            if self.fail_writes.load(Ordering::Acquire) {
+                Err(io::Error::other("stderr io failure"))
+            } else {
+                Ok(buf.len())
+            }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            if self.fail_writes.load(Ordering::Acquire) {
+                Err(io::Error::other("stderr io failure"))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    let fail_writes = Arc::new(AtomicBool::new(true));
+    let block_next = Arc::new(AtomicBool::new(false));
+    let entered = Arc::new(AtomicBool::new(false));
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let stdout_writer = SharedWriter::default();
+
+    let service = LoggerService::with_clock(Arc::new(|| 1_700_000_003_000));
+    let console_id = service.console_exporter_id().unwrap();
+    assert!(service.remove_exporter(console_id));
+
+    let exporter = Arc::new(ConsoleExporter::with_writers(
+        ExporterConfig::new(),
+        stdout_writer.clone(),
+        GatedFailStderr {
+            fail_writes: Arc::clone(&fail_writes),
+            block_next: Arc::clone(&block_next),
+            entered: Arc::clone(&entered),
+            gate: Arc::clone(&gate),
+        },
+    ));
+    service.register_exporter(exporter.clone());
+    let logger = service.logger("split");
+
+    // Step 1: First outage on stderr (sn=1) -> reported = Some(1).
+    logger.error(vec!["first-outage".into()]);
+    service.flush();
+    // Step 2: Recovery on stdout (sn=2) -> success = 2 (so reported=1 < success=2).
+    logger.info(vec!["recovery-ok".into()]);
+    service.flush();
+
+    let reports_before = service
+        .buffer_snapshot()
+        .into_iter()
+        .filter(|m| m.name == "logger" && m.kind == LoggerType::Error)
+        .count();
+    assert_eq!(reports_before, 1);
+
+    // Step 3: Queue a >8KiB stderr record (sn=3, fails) that blocks on the gate so that a
+    // newer stdout record (sn=4, succeeds) is drained into the EXACT SAME worker batch.
+    block_next.store(true, Ordering::Release);
+    let big_err = "e".repeat(9 * 1024);
+    logger.error(vec![big_err.into()]);
+
+    let wait_start = Instant::now();
+    while !entered.load(Ordering::Acquire) {
+        assert!(
+            wait_start.elapsed() < Duration::from_secs(2),
+            "worker did not enter stderr write in time"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    // Queue newer stdout record (sn=4) while worker is inside sn=3's batch.
+    logger.info(vec!["newer-stdout-ok".into()]);
+
+    // Release gate and flush.
+    {
+        let (lock, cvar) = &*gate;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+    }
+    service.flush();
+
+    // If on_resolve(4) ran before on_reject(3), entry.success would become 4 and reject_entry(3)
+    // would suppress the error because !(1 < 4 && 4 < 3). With ascending sequence settlement,
+    // on_reject(3) runs first while entry.success is still 2, so the second outage IS reported!
+    let reports_after = service
+        .buffer_snapshot()
+        .into_iter()
+        .filter(|m| m.name == "logger" && m.kind == LoggerType::Error)
+        .count();
+    assert_eq!(
+        reports_after, 2,
+        "expected earlier stderr failure (sn=3) to be reported before newer stdout success (sn=4)"
+    );
+    assert!(stdout_writer.take_string().contains("newer-stdout-ok"));
+}
+
+#[test]
+fn console_exporter_backpressure_reports_failure_once_via_logger_service() {
+    use std::sync::Condvar;
+    use std::time::{Duration, Instant};
+
+    struct BlockingWriter {
+        entered: Arc<AtomicBool>,
+        gate: Arc<(Mutex<bool>, Condvar)>,
+    }
+
+    impl Write for BlockingWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.entered.store(true, Ordering::Release);
+            let (lock, cvar) = &*self.gate;
+            let mut open = lock.lock().unwrap();
+            while !*open {
+                open = cvar.wait(open).unwrap();
+            }
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let entered = Arc::new(AtomicBool::new(false));
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+
+    let service = LoggerService::with_clock(Arc::new(|| 1_700_000_004_000));
+    let console_id = service.console_exporter_id().unwrap();
+    assert!(service.remove_exporter(console_id));
+
+    let exporter = Arc::new(ConsoleExporter::with_writer_capacity(
+        ExporterConfig::new(),
+        BlockingWriter {
+            entered: Arc::clone(&entered),
+            gate: Arc::clone(&gate),
+        },
+        2,
+    ));
+    service.register_exporter(exporter.clone());
+
+    let logger = service.logger("bp-svc");
+    let big = "b".repeat(9 * 1024);
+    logger.info(vec![big.into()]);
+    let wait_start = Instant::now();
+    while !entered.load(Ordering::Acquire) {
+        assert!(
+            wait_start.elapsed() < Duration::from_secs(2),
+            "worker did not enter blocking writer"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    let start = Instant::now();
+    for i in 0..32 {
+        logger.info(vec![format!("flood-{i}").into()]);
+    }
+    assert!(start.elapsed() < Duration::from_secs(1));
+    assert!(exporter.dropped_count() > 0);
+
+    {
+        let (lock, cvar) = &*gate;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+    }
+    service.flush();
+
+    let reports: Vec<Message> = service
+        .buffer_snapshot()
+        .into_iter()
+        .filter(|m| m.name == "logger" && m.kind == LoggerType::Error)
+        .collect();
+    assert_eq!(
+        reports.len(),
+        1,
+        "expected backpressure outage to be reported once, got {reports:?}"
+    );
+    assert!(format!("{:?}", reports[0].args).contains("backpressure"));
+}
+
+#[test]
+fn trace_context_parse_traceparent_validation_and_round_trip() {
+    let valid = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    let ctx = TraceContext::parse_traceparent(valid).expect("valid traceparent");
+    assert_eq!(ctx.trace_id_hex(), "4bf92f3577b34da6a3ce929d0e0e4736");
+    assert_eq!(ctx.span_id_hex(), "00f067aa0ba902b7");
+    assert_eq!(ctx.trace_flags, 0x01);
+    assert_eq!(ctx.trace_flags_hex(), "01");
+    assert!(ctx.is_sampled());
+    assert_eq!(ctx.to_traceparent(), valid);
+
+    let unsampled = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00";
+    let ctx0 = TraceContext::parse_traceparent(unsampled).expect("unsampled traceparent");
+    assert!(!ctx0.is_sampled());
+    assert_eq!(ctx0.to_traceparent(), unsampled);
+
+    // Future version (non-ff) of 55 bytes is accepted.
+    let v01 = "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    assert!(TraceContext::parse_traceparent(v01).is_some());
+
+    // Rejections:
+    // Wrong lengths
+    assert!(TraceContext::parse_traceparent("").is_none());
+    assert!(
+        TraceContext::parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-0")
+            .is_none()
+    );
+    assert!(
+        TraceContext::parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-010")
+            .is_none()
+    );
+    // Invalid separators
+    assert!(
+        TraceContext::parse_traceparent("00_4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+            .is_none()
+    );
+    assert!(
+        TraceContext::parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736/00f067aa0ba902b7-01")
+            .is_none()
+    );
+    assert!(
+        TraceContext::parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7:01")
+            .is_none()
+    );
+    // Uppercase hex (non-lowercase)
+    assert!(
+        TraceContext::parse_traceparent("00-4BF92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+            .is_none()
+    );
+    assert!(
+        TraceContext::parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00F067aa0ba902b7-01")
+            .is_none()
+    );
+    assert!(
+        TraceContext::parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-0A")
+            .is_none()
+    );
+    // Invalid hex character
+    assert!(
+        TraceContext::parse_traceparent("00-4gf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+            .is_none()
+    );
+    // All-zero trace_id
+    assert!(
+        TraceContext::parse_traceparent("00-00000000000000000000000000000000-00f067aa0ba902b7-01")
+            .is_none()
+    );
+    // All-zero span_id
+    assert!(
+        TraceContext::parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01")
+            .is_none()
+    );
+    // Forbidden version ff
+    assert!(
+        TraceContext::parse_traceparent("ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn async_scope_trace_context_attaches_fields_in_message_json_pretty_and_postcard() {
+    let ctx =
+        TraceContext::parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+            .unwrap();
+    let inner_ctx =
+        TraceContext::parse_traceparent("00-11111111111111111111111111111111-2222222222222222-00")
+            .unwrap();
+
+    let service = LoggerService::with_clock(Arc::new(|| 1_700_000_005_000));
+    let console_id = service.console_exporter_id().unwrap();
+    assert!(service.remove_exporter(console_id));
+
+    let json_writer = SharedWriter::default();
+    let pretty_writer = SharedWriter::default();
+    service.register_exporter(Arc::new(ConsoleExporter::with_writer(
+        ExporterConfig::new().with_format(OutputFormat::Json),
+        json_writer.clone(),
+    )));
+    service.register_exporter(Arc::new(ConsoleExporter::with_writer(
+        ExporterConfig::new().with_format(OutputFormat::Pretty),
+        pretty_writer.clone(),
+    )));
+
+    let logger = service.logger("http");
+
+    // Outside scope: no trace context attached.
+    assert_eq!(current_trace_context(), None);
+    logger.info(vec!["outside".into()]);
+
+    // Inside async scope: trace fields attached automatically across await points.
+    scope_trace_context(ctx, async {
+        assert_eq!(current_trace_context(), Some(ctx));
+        tokio::task::yield_now().await;
+        logger.info(vec!["inside-async".into()]);
+
+        // Sync override inside async scope restores outer async context on exit.
+        with_sync_trace_context(inner_ctx, || {
+            assert_eq!(current_trace_context(), Some(inner_ctx));
+            logger.info(vec!["inside-sync-override".into()]);
+        });
+        assert_eq!(current_trace_context(), Some(ctx));
+    })
+    .await;
+
+    // Spawned task with trace context.
+    let spawned_logger = logger.clone();
+    spawn_with_trace_context(ctx, async move {
+        spawned_logger.info(vec!["from-spawned-task".into()]);
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(current_trace_context(), None);
+    service.flush();
+
+    let buf = service.buffer_snapshot();
+    assert_eq!(buf.len(), 4);
+
+    // 0: outside
+    assert_eq!(buf[0].trace_id, None);
+    assert_eq!(buf[0].span_id, None);
+    assert_eq!(buf[0].trace_flags, None);
+
+    // 1: inside-async
+    assert_eq!(
+        buf[1].trace_id.as_deref(),
+        Some("4bf92f3577b34da6a3ce929d0e0e4736")
+    );
+    assert_eq!(buf[1].span_id.as_deref(), Some("00f067aa0ba902b7"));
+    assert_eq!(buf[1].trace_flags, Some(1));
+
+    // 2: inside-sync-override
+    assert_eq!(
+        buf[2].trace_id.as_deref(),
+        Some("11111111111111111111111111111111")
+    );
+    assert_eq!(buf[2].span_id.as_deref(), Some("2222222222222222"));
+    assert_eq!(buf[2].trace_flags, Some(0));
+
+    // 3: from-spawned-task
+    assert_eq!(
+        buf[3].trace_id.as_deref(),
+        Some("4bf92f3577b34da6a3ce929d0e0e4736")
+    );
+    assert_eq!(buf[3].span_id.as_deref(), Some("00f067aa0ba902b7"));
+    assert_eq!(buf[3].trace_flags, Some(1));
+
+    // Verify JSON output omits trace fields when None and includes them when Some.
+    let json_text = json_writer.take_string();
+    let json_lines: Vec<serde_json::Value> = json_text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(json_lines.len(), 4);
+    assert!(json_lines[0].get("trace_id").is_none());
+    assert!(json_lines[0].get("span_id").is_none());
+    assert!(json_lines[0].get("trace_flags").is_none());
+    assert_eq!(
+        json_lines[1]["trace_id"],
+        "4bf92f3577b34da6a3ce929d0e0e4736"
+    );
+    assert_eq!(json_lines[1]["span_id"], "00f067aa0ba902b7");
+    assert_eq!(json_lines[1]["trace_flags"], 1);
+
+    // Verify pretty output omits trace fields when None and includes them when Some.
+    let pretty_text = pretty_writer.take_string();
+    let pretty_lines: Vec<&str> = pretty_text.lines().collect();
+    assert_eq!(pretty_lines[0], "[I] http outside");
+    assert_eq!(
+        pretty_lines[1],
+        "[I] http inside-async trace_id=4bf92f3577b34da6a3ce929d0e0e4736 span_id=00f067aa0ba902b7 trace_flags=01"
+    );
+
+    // Verify postcard round-trip preserves trace fields.
+    let encoded = buf[1].to_postcard().unwrap();
+    let decoded = Message::from_postcard(&encoded).unwrap();
+    assert_eq!(decoded, buf[1]);
+}
+
+#[test]
+fn logger_with_trace_context_explicit_attachment_inheritance_and_override() {
+    let ambient =
+        TraceContext::parse_traceparent("00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-00")
+            .unwrap();
+    let explicit =
+        TraceContext::parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+            .unwrap();
+
+    let service = LoggerService::with_clock(Arc::new(|| 1_700_000_006_000));
+    let console_id = service.console_exporter_id().unwrap();
+    assert!(service.remove_exporter(console_id));
+
+    let parent = service.logger("svc");
+    let bound = parent.with_trace_context(explicit);
+    let child = bound.child([("req", LogValue::from("r1"))]);
+    let cleared = bound.without_trace_context();
+
+    // Parent was not mutated.
+    assert_eq!(parent.trace_context, None);
+    assert_eq!(bound.trace_context, Some(explicit));
+    assert_eq!(child.trace_context, Some(explicit));
+    assert_eq!(cleared.trace_context, None);
+
+    // Explicit trace context works without any ambient scope.
+    bound.info(vec!["explicit-only".into()]);
+    child.info(vec!["child-inherits".into()]);
+
+    // Explicit trace context overrides ambient scope; cleared logger falls back to ambient.
+    with_sync_trace_context(ambient, || {
+        bound.info(vec!["explicit-wins".into()]);
+        cleared.info(vec!["falls-back-to-ambient".into()]);
+    });
+
+    let buf = service.buffer_snapshot();
+    assert_eq!(buf.len(), 4);
+    for msg in &buf[0..3] {
+        assert_eq!(
+            msg.trace_id.as_deref(),
+            Some("4bf92f3577b34da6a3ce929d0e0e4736")
+        );
+        assert_eq!(msg.span_id.as_deref(), Some("00f067aa0ba902b7"));
+        assert_eq!(msg.trace_flags, Some(1));
+    }
+    assert_eq!(
+        buf[3].trace_id.as_deref(),
+        Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    );
+    assert_eq!(buf[3].span_id.as_deref(), Some("bbbbbbbbbbbbbbbb"));
+    assert_eq!(buf[3].trace_flags, Some(0));
+}
+
+#[test]
+fn message_serialization_backwards_compatible_for_json_and_legacy_postcard() {
+    #[derive(serde::Serialize)]
+    struct LegacyMessage {
+        sn: u64,
+        ts: u64,
+        name: String,
+        #[serde(rename = "type")]
+        kind: LoggerType,
+        level: u8,
+        args: Vec<LogValue>,
+        fiber: Option<String>,
+        bindings: BTreeMap<String, LogValue>,
+    }
+
+    let legacy = LegacyMessage {
+        sn: 7,
+        ts: 1_700_000_007_000,
+        name: "legacy".to_string(),
+        kind: LoggerType::Info,
+        level: LoggerLevel::Info.as_u8(),
+        args: vec!["compat".into()],
+        fiber: Some("root".to_string()),
+        bindings: BTreeMap::new(),
+    };
+
+    // Legacy 8-field postcard payload decodes cleanly via Message::from_postcard.
+    let legacy_bytes = postcard::to_allocvec(&legacy).unwrap();
+    let decoded = Message::from_postcard(&legacy_bytes).unwrap();
+    assert_eq!(decoded.sn, 7);
+    assert_eq!(decoded.name, "legacy");
+    assert_eq!(decoded.trace_id, None);
+    assert_eq!(decoded.span_id, None);
+    assert_eq!(decoded.trace_flags, None);
+
+    // JSON serialization omits trace fields when None, and legacy JSON deserializes cleanly.
+    let json_val = serde_json::to_value(&decoded).unwrap();
+    assert!(json_val.get("trace_id").is_none());
+    assert!(json_val.get("span_id").is_none());
+    assert!(json_val.get("trace_flags").is_none());
+
+    let legacy_json = serde_json::to_string(&legacy).unwrap();
+    let from_legacy_json: Message = serde_json::from_str(&legacy_json).unwrap();
+    assert_eq!(from_legacy_json, decoded);
 }
