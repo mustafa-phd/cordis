@@ -449,3 +449,97 @@ pub(crate) fn build_live_server_route_wasm(
     );
     wat::parse_str(&wat).expect("valid live server route component WAT")
 }
+
+/// Builds a WASM component whose `init` succeeds immediately and whose `on-event` forwards
+/// its `payload` bytes to `service.call(service_name, method, payload)`.
+pub(crate) fn build_on_event_rpc_calling_wasm(service: &str, method: &str) -> Vec<u8> {
+    let svc_hex = escape_wat_bytes(service.as_bytes());
+    let meth_hex = escape_wat_bytes(method.as_bytes());
+    let svc_len = service.len();
+    let meth_len = method.len();
+
+    let wat = format!(
+        r#"
+(component
+  (import "cordis:plugin/service@0.1.0" (instance $svc
+    (export "call" (func (param "service-name" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string)))))
+    (export "has-service" (func (param "service-name" string) (result bool)))
+  ))
+
+  (core module $mem_mod
+    (memory (export "memory") 2)
+    (global $bump (mut i32) (i32.const 4096))
+    (func (export "realloc") (param $old_ptr i32) (param $old_size i32) (param $align i32) (param $new_size i32) (result i32)
+      (local $ptr i32)
+      (local $mask i32)
+      (local.set $mask (i32.sub (local.get $align) (i32.const 1)))
+      (local.set $ptr (i32.and (i32.add (global.get $bump) (local.get $mask)) (i32.xor (local.get $mask) (i32.const -1))))
+      (global.set $bump (i32.add (local.get $ptr) (local.get $new_size)))
+      (local.get $ptr)
+    )
+  )
+  (core instance $mem_inst (instantiate $mem_mod))
+  (alias core export $mem_inst "memory" (core memory $memory))
+  (alias core export $mem_inst "realloc" (core func $realloc))
+
+  (alias export $svc "call" (func $svc_call))
+  (core func $core_svc_call (canon lower (func $svc_call) (memory $memory) (realloc $realloc)))
+
+  (core module $impl_mod
+    (import "env" "memory" (memory 2))
+    (import "env" "svc_call" (func $svc_call (param i32 i32 i32 i32 i32 i32 i32)))
+
+    (data (i32.const 64) "{svc_hex}")
+    (data (i32.const 192) "{meth_hex}")
+
+    (func (export "init") (param $cfg_ptr i32) (param $cfg_len i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.store (i32.const 260) (i32.const 0))
+      (i32.store (i32.const 264) (i32.const 0))
+      (i32.const 256)
+    )
+
+    (func (export "on-event") (param $ev_ptr i32) (param $ev_len i32) (param $payload_ptr i32) (param $payload_len i32) (result i32)
+      (call $svc_call
+        (i32.const 64) (i32.const {svc_len})
+        (i32.const 192) (i32.const {meth_len})
+        (local.get $payload_ptr) (local.get $payload_len)
+        (i32.const 256)
+      )
+      (i32.const 256)
+    )
+
+    (func (export "dispose") (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.const 256)
+    )
+  )
+
+  (core instance $impl_inst (instantiate $impl_mod
+    (with "env" (instance
+      (export "memory" (memory $memory))
+      (export "svc_call" (func $core_svc_call))
+    ))
+  ))
+
+  (func $lifted_init (param "config" (list u8)) (result (result (list u8) (error string)))
+    (canon lift (core func $impl_inst "init") (memory $memory) (realloc $realloc))
+  )
+  (func $lifted_on_event (param "event-name" string) (param "payload" (list u8)) (result (result (list u8) (error string)))
+    (canon lift (core func $impl_inst "on-event") (memory $memory) (realloc $realloc))
+  )
+  (func $lifted_dispose (result (result (error string)))
+    (canon lift (core func $impl_inst "dispose") (memory $memory) (realloc $realloc))
+  )
+
+  (instance $lifecycle_inst
+    (export "init" (func $lifted_init))
+    (export "on-event" (func $lifted_on_event))
+    (export "dispose" (func $lifted_dispose))
+  )
+  (export "cordis:plugin/lifecycle@0.1.0" (instance $lifecycle_inst))
+)
+"#
+    );
+    wat::parse_str(&wat).expect("valid on-event RPC-calling component WAT")
+}

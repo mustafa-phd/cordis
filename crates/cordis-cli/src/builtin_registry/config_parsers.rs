@@ -1,5 +1,4 @@
 use cordis_config_core::ConfigValue;
-#[cfg(any(feature = "server", feature = "http"))]
 use cordis_core::CoreError;
 
 pub(super) fn unwrap_decl_config(decl: &ConfigValue) -> Option<&ConfigValue> {
@@ -64,7 +63,6 @@ pub(super) fn cfg_string_list(cfg: &ConfigValue, keys: &[&str]) -> Option<Vec<St
     None
 }
 
-#[cfg(any(feature = "server", feature = "http"))]
 pub(super) fn unwrap_raw_value(value: &ConfigValue) -> &ConfigValue {
     match value {
         ConfigValue::RawValue(inner) => inner.as_ref(),
@@ -100,7 +98,6 @@ pub(super) fn parse_u16_strict(value: &ConfigValue, field: &str) -> Result<u16, 
     u16::try_from(raw).map_err(|_| CoreError::custom(format!("{field}: expected u16 (0..=65535)")))
 }
 
-#[cfg(any(feature = "server", feature = "http"))]
 pub(super) fn parse_bool_strict(value: &ConfigValue, field: &str) -> Result<bool, CoreError> {
     match unwrap_raw_value(value) {
         ConfigValue::Bool(b) => Ok(*b),
@@ -110,7 +107,6 @@ pub(super) fn parse_bool_strict(value: &ConfigValue, field: &str) -> Result<bool
     }
 }
 
-#[cfg(any(feature = "server", feature = "http"))]
 pub(super) fn parse_string_strict(value: &ConfigValue, field: &str) -> Result<String, CoreError> {
     match unwrap_raw_value(value) {
         ConfigValue::String(s) => Ok(s.clone()),

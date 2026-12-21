@@ -50,12 +50,24 @@ fn with_upper_ascii_method<R>(method: &str, f: impl FnOnce(&str) -> R) -> R {
     }
 }
 
+#[cfg(feature = "ntex")]
+struct DeferredMountTarget {
+    ctx: cordis_core::Context,
+    slot: crate::loader::WasmPluginHandleSlot,
+}
+
 #[derive(Default)]
 struct RouteRegistryInner {
     by_id: HashMap<u64, RegisteredWasmRoute>,
     by_key: HashMap<String, HashMap<String, u64>>,
     by_owner: HashMap<u64, HashSet<u64>>,
     hooked_owners: HashSet<u64>,
+    #[cfg(feature = "ntex")]
+    http_bridge: Option<(u64, crate::http::WasmHttpBridge)>,
+    #[cfg(feature = "ntex")]
+    default_route_options: cordis_server::RouteOptions,
+    #[cfg(feature = "ntex")]
+    mount_targets: HashMap<u64, DeferredMountTarget>,
     #[cfg(feature = "ntex")]
     mounted: HashMap<u64, Arc<cordis_server::HttpRoute>>,
 }
@@ -97,10 +109,6 @@ pub struct ServerRouteRegistry {
     max_routes_per_plugin: Option<usize>,
     max_global_routes: usize,
     inner: Arc<RwLock<RouteRegistryInner>>,
-    #[cfg(feature = "ntex")]
-    http_bridge: Option<crate::http::WasmHttpBridge>,
-    #[cfg(feature = "ntex")]
-    default_route_options: cordis_server::RouteOptions,
 }
 
 impl Default for ServerRouteRegistry {
@@ -117,10 +125,6 @@ impl ServerRouteRegistry {
             max_routes_per_plugin: None,
             max_global_routes: DEFAULT_MAX_GLOBAL_ROUTES,
             inner: Arc::new(RwLock::new(RouteRegistryInner::default())),
-            #[cfg(feature = "ntex")]
-            http_bridge: None,
-            #[cfg(feature = "ntex")]
-            default_route_options: cordis_server::RouteOptions::default(),
         }
     }
 
@@ -131,10 +135,6 @@ impl ServerRouteRegistry {
             max_routes_per_plugin: Some(max_routes_per_plugin),
             max_global_routes,
             inner: Arc::new(RwLock::new(RouteRegistryInner::default())),
-            #[cfg(feature = "ntex")]
-            http_bridge: None,
-            #[cfg(feature = "ntex")]
-            default_route_options: cordis_server::RouteOptions::default(),
         }
     }
 
@@ -144,14 +144,9 @@ impl ServerRouteRegistry {
     /// `cordis-server::Server` with full path parameter, ACL, body-limit, and fiber-teardown support.
     #[cfg(feature = "ntex")]
     pub fn with_http_bridge(bridge: crate::http::WasmHttpBridge) -> Self {
-        Self {
-            next_id: Arc::new(AtomicU64::new(1)),
-            max_routes_per_plugin: None,
-            max_global_routes: DEFAULT_MAX_GLOBAL_ROUTES,
-            inner: Arc::new(RwLock::new(RouteRegistryInner::default())),
-            http_bridge: Some(bridge),
-            default_route_options: cordis_server::RouteOptions::default(),
-        }
+        let registry = Self::new();
+        let _ = registry.attach_http_bridge(bridge);
+        registry
     }
 
     /// Creates a [`ServerRouteRegistry`] connected to a live [`crate::http::WasmHttpBridge`]
@@ -162,22 +157,175 @@ impl ServerRouteRegistry {
         max_routes_per_plugin: usize,
         max_global_routes: usize,
     ) -> Self {
-        Self {
-            next_id: Arc::new(AtomicU64::new(1)),
-            max_routes_per_plugin: Some(max_routes_per_plugin),
-            max_global_routes,
-            inner: Arc::new(RwLock::new(RouteRegistryInner::default())),
-            http_bridge: Some(bridge),
-            default_route_options: cordis_server::RouteOptions::default(),
-        }
+        let registry = Self::with_limits(max_routes_per_plugin, max_global_routes);
+        let _ = registry.attach_http_bridge(bridge);
+        registry
     }
 
     /// Sets default [`cordis_server::RouteOptions`] (e.g. `body_limit`) applied to every
     /// live route mounted through this registry's [`crate::http::WasmHttpBridge`].
     #[cfg(feature = "ntex")]
-    pub fn with_default_route_options(mut self, options: cordis_server::RouteOptions) -> Self {
-        self.default_route_options = options;
+    pub fn with_default_route_options(self, options: cordis_server::RouteOptions) -> Self {
+        self.inner
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .default_route_options = options;
         self
+    }
+
+    /// Attaches a live [`crate::http::WasmHttpBridge`] to this registry and mounts all
+    /// already-registered plugin routes onto it in O(1) per route.
+    ///
+    /// If another bridge was previously attached, its mounted routes are cleanly disposed
+    /// before mounting onto `bridge`. Returns a monotonic attachment token that can be
+    /// passed to [`Self::detach_http_bridge_if`] on fiber teardown so overlapping reloads
+    /// cannot accidentally detach a newer bridge.
+    #[cfg(feature = "ntex")]
+    pub fn attach_http_bridge(&self, bridge: crate::http::WasmHttpBridge) -> Result<u64, String> {
+        let bridge_id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (old_mounted, pending, route_options) = {
+            let mut guard = self.inner.write().unwrap_or_else(|p| p.into_inner());
+            guard.http_bridge = Some((bridge_id, bridge.clone()));
+            let old_mounted: Vec<Arc<cordis_server::HttpRoute>> =
+                guard.mounted.drain().map(|(_, r)| r).collect();
+            let options = guard.default_route_options.clone();
+            let mut pending = Vec::with_capacity(guard.mount_targets.len());
+            for (&route_id, target) in &guard.mount_targets {
+                if let Some(route) = guard.by_id.get(&route_id) {
+                    pending.push((
+                        route_id,
+                        route.method.clone(),
+                        route.path.clone(),
+                        route.event_name.clone(),
+                        target.ctx.clone(),
+                        target.slot.clone(),
+                    ));
+                }
+            }
+            (old_mounted, pending, options)
+        };
+
+        for live_route in old_mounted {
+            live_route.dispose();
+        }
+
+        let mut newly_mounted_ids: Vec<u64> = Vec::with_capacity(pending.len());
+        for (route_id, method, path, event_name, ctx, slot) in pending {
+            match bridge.register_route_from_slot(
+                &ctx,
+                &method,
+                path.as_str(),
+                event_name.as_str(),
+                slot,
+                route_options.clone(),
+            ) {
+                Ok(live_route) => {
+                    let disposed_early = {
+                        let mut guard = self.inner.write().unwrap_or_else(|p| p.into_inner());
+                        if guard.by_id.contains_key(&route_id)
+                            && guard
+                                .http_bridge
+                                .as_ref()
+                                .is_some_and(|(id, _)| *id == bridge_id)
+                        {
+                            guard.mounted.insert(route_id, live_route);
+                            newly_mounted_ids.push(route_id);
+                            None
+                        } else {
+                            Some(live_route)
+                        }
+                    };
+                    if let Some(live_route) = disposed_early {
+                        live_route.dispose();
+                    }
+                }
+                Err(err) => {
+                    let rollback_routes = {
+                        let mut guard = self.inner.write().unwrap_or_else(|p| p.into_inner());
+                        if guard
+                            .http_bridge
+                            .as_ref()
+                            .is_some_and(|(id, _)| *id == bridge_id)
+                        {
+                            guard.http_bridge = None;
+                            guard.mounted.drain().map(|(_, r)| r).collect::<Vec<_>>()
+                        } else {
+                            newly_mounted_ids
+                                .into_iter()
+                                .filter_map(|id| guard.mounted.remove(&id))
+                                .collect::<Vec<_>>()
+                        }
+                    };
+                    for live_route in rollback_routes {
+                        live_route.dispose();
+                    }
+                    return Err(format!(
+                        "failed to mount live HTTP route \"{method} {path}\": {err}"
+                    ));
+                }
+            }
+        }
+
+        Ok(bridge_id)
+    }
+
+    /// Detaches any currently attached [`crate::http::WasmHttpBridge`] and unmounts all
+    /// live routes while keeping plugin route registrations intact for future re-attachment.
+    #[cfg(feature = "ntex")]
+    pub fn detach_http_bridge(&self) -> usize {
+        let mounted_routes: Vec<Arc<cordis_server::HttpRoute>> = {
+            let mut guard = self.inner.write().unwrap_or_else(|p| p.into_inner());
+            guard.http_bridge = None;
+            guard.mounted.drain().map(|(_, r)| r).collect()
+        };
+        let count = mounted_routes.len();
+        for live_route in mounted_routes {
+            live_route.dispose();
+        }
+        count
+    }
+
+    /// Detaches the attached [`crate::http::WasmHttpBridge`] only if its attachment token
+    /// matches `bridge_id`, unmounting its live routes in O(1) per route.
+    #[cfg(feature = "ntex")]
+    pub fn detach_http_bridge_if(&self, bridge_id: u64) -> usize {
+        let mounted_routes: Vec<Arc<cordis_server::HttpRoute>> = {
+            let mut guard = self.inner.write().unwrap_or_else(|p| p.into_inner());
+            if !guard
+                .http_bridge
+                .as_ref()
+                .is_some_and(|(id, _)| *id == bridge_id)
+            {
+                return 0;
+            }
+            guard.http_bridge = None;
+            guard.mounted.drain().map(|(_, r)| r).collect()
+        };
+        let count = mounted_routes.len();
+        for live_route in mounted_routes {
+            live_route.dispose();
+        }
+        count
+    }
+
+    /// Returns `true` if a live [`crate::http::WasmHttpBridge`] is currently attached.
+    #[cfg(feature = "ntex")]
+    pub fn has_http_bridge(&self) -> bool {
+        self.inner
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .http_bridge
+            .is_some()
+    }
+
+    /// Returns the number of routes currently mounted onto an attached live server.
+    #[cfg(feature = "ntex")]
+    pub fn mounted_len(&self) -> usize {
+        self.inner
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .mounted
+            .len()
     }
 
     fn ensure_owner_teardown(&self, caller: &WasmRpcCallerContext) -> Result<(), String> {
@@ -241,6 +389,7 @@ impl ServerRouteRegistry {
             {
                 #[cfg(feature = "ntex")]
                 {
+                    guard.mount_targets.remove(&prev_id);
                     prev_mounted = guard.mounted.remove(&prev_id);
                 }
                 if let Some(prev) = guard.by_id.remove(&prev_id)
@@ -289,6 +438,10 @@ impl ServerRouteRegistry {
 
         #[cfg(feature = "ntex")]
         let replaced_mounted: Option<Arc<cordis_server::HttpRoute>>;
+        #[cfg(feature = "ntex")]
+        let active_bridge: Option<(u64, crate::http::WasmHttpBridge)>;
+        #[cfg(feature = "ntex")]
+        let route_options: cordis_server::RouteOptions;
         let route_id = {
             let mut guard = self.inner.write().unwrap_or_else(|p| p.into_inner());
 
@@ -334,6 +487,7 @@ impl ServerRouteRegistry {
             if let Some(prev_id) = replacing_id {
                 #[cfg(feature = "ntex")]
                 {
+                    guard.mount_targets.remove(&prev_id);
                     prev_mounted = guard.mounted.remove(&prev_id);
                 }
                 if let Some(prev) = guard.by_id.remove(&prev_id)
@@ -365,7 +519,18 @@ impl ServerRouteRegistry {
             }
             #[cfg(feature = "ntex")]
             {
+                if let (Some(ctx), Some(slot)) = (caller.ctx(), caller.plugin_handle()) {
+                    guard.mount_targets.insert(
+                        route_id,
+                        DeferredMountTarget {
+                            ctx: ctx.clone(),
+                            slot: slot.clone(),
+                        },
+                    );
+                }
                 replaced_mounted = prev_mounted;
+                active_bridge = guard.http_bridge.clone();
+                route_options = guard.default_route_options.clone();
             }
             route_id
         };
@@ -376,7 +541,7 @@ impl ServerRouteRegistry {
         }
 
         #[cfg(feature = "ntex")]
-        if let Some(ref bridge) = self.http_bridge
+        if let Some((bridge_id, ref bridge)) = active_bridge
             && let (Some(ctx), Some(slot)) = (caller.ctx(), caller.plugin_handle())
         {
             match bridge.register_route_from_slot(
@@ -385,12 +550,17 @@ impl ServerRouteRegistry {
                 path.as_str(),
                 event_name.as_str(),
                 slot.clone(),
-                self.default_route_options.clone(),
+                route_options,
             ) {
                 Ok(live_route) => {
                     let disposed_early = {
                         let mut guard = self.inner.write().unwrap_or_else(|p| p.into_inner());
-                        if guard.by_id.contains_key(&route_id) {
+                        if guard.by_id.contains_key(&route_id)
+                            && guard
+                                .http_bridge
+                                .as_ref()
+                                .is_some_and(|(id, _)| *id == bridge_id)
+                        {
                             guard.mounted.insert(route_id, live_route);
                             None
                         } else {
@@ -403,6 +573,7 @@ impl ServerRouteRegistry {
                 }
                 Err(err) => {
                     let mut guard = self.inner.write().unwrap_or_else(|p| p.into_inner());
+                    guard.mount_targets.remove(&route_id);
                     if let Some(route) = guard.by_id.remove(&route_id) {
                         if guard.get_route_id(&route.method, &route.path) == Some(route_id) {
                             guard.remove_key(&route.method, &route.path);
@@ -456,6 +627,7 @@ impl ServerRouteRegistry {
             guard.remove_key(&route.method, &route.path);
             #[cfg(feature = "ntex")]
             {
+                guard.mount_targets.remove(&route_id);
                 mounted_route = guard.mounted.remove(&route_id);
             }
             if let Some(oid) = route.owner_id {
@@ -495,8 +667,11 @@ impl ServerRouteRegistry {
                     removed += 1;
                 }
                 #[cfg(feature = "ntex")]
-                if let Some(live_route) = guard.mounted.remove(&route_id) {
-                    mounted_routes.push(live_route);
+                {
+                    guard.mount_targets.remove(&route_id);
+                    if let Some(live_route) = guard.mounted.remove(&route_id) {
+                        mounted_routes.push(live_route);
+                    }
                 }
             }
             removed

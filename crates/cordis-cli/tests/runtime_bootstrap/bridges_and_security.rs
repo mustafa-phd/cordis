@@ -718,3 +718,387 @@ async fn wasm_http_bridge_blocks_file_scheme_and_metadata_ssrf() {
         "expected link-local SSRF denial for 169.254.169.254, got: {meta_err}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_runtime_provisions_root_fs_and_logger_and_enforces_fs_intercept() {
+    use cordis_core::Service;
+    use cordis_fs::{Fs, FsIntercept, FsPermissionSet, PathInput, WriteOptions};
+    use cordis_logger::Logger;
+
+    let ws = TempWorkspace::new("root-fs-and-intercept");
+    let sandbox_dir = ws.path().join("sandbox");
+    std::fs::create_dir_all(&sandbox_dir).unwrap();
+    std::fs::write(sandbox_dir.join("hello.txt"), "hello-from-sandbox").unwrap();
+    std::fs::write(ws.path().join("secret.txt"), "top-secret").unwrap();
+
+    let sandbox_url = url::Url::from_directory_path(&sandbox_dir).unwrap();
+    std::fs::write(
+        ws.path().join("cordis.yml"),
+        format!(
+            concat!(
+                "- id: fs-service\n",
+                "  name: \"@cordisjs/fs\"\n",
+                "  config:\n",
+                "    root: ./sandbox\n",
+                "    readonly: true\n",
+                "  intercept:\n",
+                "    std:fs:\n",
+                "      root: \"{sandbox_url}\"\n",
+                "      permissions: [read]\n",
+            ),
+            sandbox_url = sandbox_url.as_str()
+        ),
+    )
+    .unwrap();
+
+    let logger_svc = LoggerService::new();
+    let logger = logger_svc.logger("root-fs-test");
+
+    let cfg = WorkerConfig {
+        base_url: Some(ws.path().to_string_lossy().into_owned()),
+        path: "./cordis.yml".to_owned(),
+        ..WorkerConfig::default()
+    };
+
+    let runtime = NativeRuntime::boot(&cfg, &logger)
+        .await
+        .expect("NativeRuntime must boot with @cordisjs/fs and intercept.std:fs");
+
+    // 1. Root Context must provide both std:fs (with LocalFs mounted) and std:logger.
+    assert!(
+        runtime.ctx().get_named::<Logger>("std:logger").is_some(),
+        "root Context must provide std:logger"
+    );
+    let root_scoped_fs = runtime
+        .ctx()
+        .get_service::<Fs>()
+        .expect("root Context must provide std:fs");
+    let root_fs = Fs::from_scoped(&root_scoped_fs).unwrap();
+    assert_eq!(
+        root_fs
+            .file(PathInput::from("sandbox/hello.txt"))
+            .unwrap()
+            .text(None)
+            .await
+            .unwrap(),
+        "hello-from-sandbox"
+    );
+
+    // 2. Declarative @cordisjs/fs fiber must be Active and enforce FsIntercept rules.
+    let children = runtime.include().children();
+    assert_eq!(children.len(), 1);
+    let (_, fs_fiber) = &children[0];
+    assert_eq!(fs_fiber.state(), FiberState::Active);
+
+    let restricted_ctx = runtime.ctx().intercept_named(
+        Fs::NAME,
+        FsIntercept::allow(sandbox_url.as_str(), FsPermissionSet::READ),
+    );
+    let restricted_scoped = restricted_ctx
+        .get_service::<Fs>()
+        .expect("intercepted Context must resolve root std:fs");
+    let restricted_fs = Fs::from_scoped(&restricted_scoped).unwrap();
+
+    assert_eq!(
+        restricted_fs
+            .file(PathInput::from(
+                sandbox_url.join("hello.txt").unwrap().as_str()
+            ))
+            .unwrap()
+            .text(None)
+            .await
+            .expect("read inside intercept scope must succeed"),
+        "hello-from-sandbox"
+    );
+    assert!(
+        restricted_fs
+            .file(PathInput::from(
+                url::Url::from_file_path(ws.path().join("secret.txt"))
+                    .unwrap()
+                    .as_str()
+            ))
+            .unwrap()
+            .text(None)
+            .await
+            .is_err(),
+        "read outside intercept scope must be denied"
+    );
+    assert!(
+        restricted_fs
+            .file(PathInput::from(
+                sandbox_url.join("denied.txt").unwrap().as_str()
+            ))
+            .unwrap()
+            .write("nope", WriteOptions::default())
+            .await
+            .is_err(),
+        "write under read-only intercept must be denied"
+    );
+
+    runtime.shutdown(None).await;
+}
+
+#[cfg(all(feature = "server", feature = "http"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preloaded_wasm_server_route_mounts_after_declarative_server_starts_and_unmounts_on_dispose()
+ {
+    let ws = TempWorkspace::new("late-bind-server");
+    let wasm_path = ws.path().join("preloaded_route.wasm");
+    std::fs::write(
+        &wasm_path,
+        build_live_server_route_wasm("/api/preloaded", "route:preloaded", "hello-late-server"),
+    )
+    .unwrap();
+
+    std::fs::write(
+        ws.path().join("cordis.yml"),
+        concat!(
+            "- id: server\n",
+            "  name: \"@cordisjs/server\"\n",
+            "  config:\n",
+            "    host: 127.0.0.1\n",
+            "    port: 0\n",
+        ),
+    )
+    .unwrap();
+
+    let logger_svc = LoggerService::new();
+    let logger = logger_svc.logger("late-server-test");
+
+    let cfg = WorkerConfig {
+        base_url: Some(ws.path().to_string_lossy().into_owned()),
+        path: "./cordis.yml".to_owned(),
+        wasm_plugins: vec!["./preloaded_route.wasm".to_owned()],
+        wasm_inject: vec!["server".to_owned()],
+        allow_unsigned_wasm: true,
+        ..WorkerConfig::default()
+    };
+
+    let runtime = NativeRuntime::boot(&cfg, &logger)
+        .await
+        .expect("preloaded --wasm-inject server + declarative @cordisjs/server must boot");
+
+    let server = runtime
+        .ctx()
+        .get_service::<cordis_server::Server>()
+        .expect("declarative @cordisjs/server must provide Server");
+    let base_url = server.public_url();
+
+    let http_ctx = cordis_core::Context::new();
+    let http = cordis_http::Http::register(&http_ctx, cordis_http::HttpConfig::default()).unwrap();
+    let resp = http
+        .request(
+            &format!("{base_url}/api/preloaded"),
+            cordis_http::RequestConfig::default(),
+        )
+        .await
+        .expect("GET /api/preloaded through live ntex server");
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.text().await.unwrap(), "hello-late-server");
+
+    // Reload config to replace @cordisjs/server -> old route unmounts, new server mounts it cleanly.
+    std::fs::write(
+        ws.path().join("cordis.yml"),
+        concat!(
+            "- id: server-v2\n",
+            "  name: \"@cordisjs/server\"\n",
+            "  config:\n",
+            "    host: 127.0.0.1\n",
+            "    port: 0\n",
+        ),
+    )
+    .unwrap();
+    runtime.include().refresh().await.unwrap();
+    runtime.include().settle().await.unwrap();
+
+    let server_v2 = runtime
+        .ctx()
+        .get_service::<cordis_server::Server>()
+        .expect("reloaded @cordisjs/server must provide Server");
+    let base_url_v2 = server_v2.public_url();
+    let resp_v2 = http
+        .request(
+            &format!("{base_url_v2}/api/preloaded"),
+            cordis_http::RequestConfig::default(),
+        )
+        .await
+        .expect("GET /api/preloaded after @cordisjs/server reload");
+    assert_eq!(resp_v2.status, 200);
+    assert_eq!(resp_v2.text().await.unwrap(), "hello-late-server");
+
+    http_ctx.fiber().dispose().await.unwrap();
+    runtime.shutdown(None).await;
+}
+
+#[cfg(all(feature = "server", feature = "http"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preloaded_wasm_http_uses_declarative_http_client_and_honors_allow_loopback() {
+    use crate::harness::build_on_event_rpc_calling_wasm;
+    use cordis_wasm_host::{HttpRpcRequest, HttpRpcResponse, decode_postcard};
+
+    // 1. Start a local loopback target server that echoes the `x-declarative-client` header.
+    let target_ctx = cordis_core::Context::new();
+    let target_server = cordis_server::Server::start(
+        &target_ctx,
+        cordis_server::ServerConfig {
+            host: "127.0.0.1".to_owned(),
+            port: 0,
+            ..cordis_server::ServerConfig::default()
+        },
+    )
+    .await
+    .expect("start loopback echo server");
+    target_server
+        .get(
+            &target_ctx,
+            "/echo-header",
+            std::sync::Arc::new(|req, _res, _next| {
+                Box::pin(async move {
+                    let hdr = req
+                        .headers()
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("x-declarative-client"))
+                        .map(|(_, v)| v.to_owned())
+                        .unwrap_or_else(|| "missing".to_owned());
+                    Ok(Some(cordis_server::HttpResponseData::text(200, hdr)))
+                })
+            }),
+            cordis_server::RouteOptions::default(),
+        )
+        .unwrap();
+    let target_base_url = target_server.public_url();
+    let target_url = format!("{target_base_url}/echo-header");
+    let loopback_host = target_base_url.trim_start_matches("http://").to_owned();
+
+    let ws = TempWorkspace::new("late-bind-http");
+    let wasm_path = ws.path().join("http_caller.wasm");
+    std::fs::write(
+        &wasm_path,
+        build_on_event_rpc_calling_wasm(cordis_wasm_host::SERVICE_HTTP, "request"),
+    )
+    .unwrap();
+    let manifest = cordis_wasm_host::WasmPluginManifest::new("http-caller")
+        .with_inject(vec!["http".to_owned()])
+        .with_allowed_outbound_hosts(vec![loopback_host]);
+    std::fs::write(
+        ws.path().join("http_caller.manifest.json"),
+        serde_json::to_string(&manifest).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        ws.path().join("cordis.yml"),
+        concat!(
+            "- id: http\n",
+            "  name: \"@cordisjs/http\"\n",
+            "  config:\n",
+            "    headers:\n",
+            "      x-declarative-client: from-config-v1\n",
+        ),
+    )
+    .unwrap();
+
+    let logger_svc = LoggerService::new();
+    let logger = logger_svc.logger("late-http-test");
+
+    let req_bytes = encode_postcard(&HttpRpcRequest {
+        method: "GET".to_owned(),
+        url: target_url.clone(),
+        headers: Vec::new(),
+        body: Vec::new(),
+        timeout_ms: Some(5000),
+    })
+    .unwrap();
+
+    // 2. With allow_loopback_http = false (default), declarative @cordisjs/http must still deny loopback.
+    let denied_cfg = WorkerConfig {
+        base_url: Some(ws.path().to_string_lossy().into_owned()),
+        path: "./cordis.yml".to_owned(),
+        wasm_plugins: vec!["./http_caller.wasm".to_owned()],
+        wasm_manifests: vec!["./http_caller.manifest.json".to_owned()],
+        wasm_inject: vec!["http".to_owned()],
+        allow_unsigned_wasm: true,
+        allow_loopback_http: false,
+        ..WorkerConfig::default()
+    };
+    let denied_rt = NativeRuntime::boot(&denied_cfg, &logger)
+        .await
+        .expect("boot with allow_loopback_http=false");
+    let denied_handle = denied_rt.preloaded_plugins()[0]
+        .observer
+        .latest_handle()
+        .unwrap();
+    let denied_err = denied_handle
+        .call_event("fetch", req_bytes.clone())
+        .await
+        .expect_err("loopback must be denied when allow_loopback_http=false");
+    assert!(
+        denied_err.to_string().contains("loopback")
+            && denied_err.to_string().contains("ssrf protection denied"),
+        "expected loopback SSRF denial, got: {denied_err}"
+    );
+    denied_rt.shutdown(None).await;
+
+    // 3. With allow_loopback_http = true, preloaded --wasm-inject http must transparently use
+    //    declarative @cordisjs/http's configured default headers, and pick up reloaded config.
+    let allowed_cfg = WorkerConfig {
+        base_url: Some(ws.path().to_string_lossy().into_owned()),
+        path: "./cordis.yml".to_owned(),
+        wasm_plugins: vec!["./http_caller.wasm".to_owned()],
+        wasm_manifests: vec!["./http_caller.manifest.json".to_owned()],
+        wasm_inject: vec!["http".to_owned()],
+        allow_unsigned_wasm: true,
+        allow_loopback_http: true,
+        ..WorkerConfig::default()
+    };
+    let rt = NativeRuntime::boot(&allowed_cfg, &logger)
+        .await
+        .expect("boot with allow_loopback_http=true");
+    let handle = rt.preloaded_plugins()[0].observer.latest_handle().unwrap();
+
+    let resp_v1_bytes = handle
+        .call_event("fetch", req_bytes.clone())
+        .await
+        .expect("request via declarative @cordisjs/http v1");
+    let resp_v1: HttpRpcResponse = decode_postcard(&resp_v1_bytes).unwrap();
+    assert_eq!(resp_v1.status, 200);
+    assert_eq!(String::from_utf8(resp_v1.body).unwrap(), "from-config-v1");
+
+    // Reload @cordisjs/http with updated headers -> preloaded plugin sees v2 without restarting!
+    std::fs::write(
+        ws.path().join("cordis.yml"),
+        concat!(
+            "- id: http\n",
+            "  name: \"@cordisjs/http\"\n",
+            "  config:\n",
+            "    headers:\n",
+            "      x-declarative-client: from-config-v2\n",
+        ),
+    )
+    .unwrap();
+    rt.include().refresh().await.unwrap();
+    rt.include().settle().await.unwrap();
+
+    let resp_v2_bytes = handle
+        .call_event("fetch", req_bytes.clone())
+        .await
+        .expect("request via reloaded @cordisjs/http v2");
+    let resp_v2: HttpRpcResponse = decode_postcard(&resp_v2_bytes).unwrap();
+    assert_eq!(resp_v2.status, 200);
+    assert_eq!(String::from_utf8(resp_v2.body).unwrap(), "from-config-v2");
+
+    // Remove @cordisjs/http -> late-binding bridge cleanly restores fallback client (no custom header).
+    std::fs::write(ws.path().join("cordis.yml"), "[]\n").unwrap();
+    rt.include().refresh().await.unwrap();
+    rt.include().settle().await.unwrap();
+
+    let resp_fallback_bytes = handle
+        .call_event("fetch", req_bytes)
+        .await
+        .expect("request after @cordisjs/http dispose falls back cleanly");
+    let resp_fallback: HttpRpcResponse = decode_postcard(&resp_fallback_bytes).unwrap();
+    assert_eq!(resp_fallback.status, 200);
+    assert_eq!(String::from_utf8(resp_fallback.body).unwrap(), "missing");
+
+    rt.shutdown(None).await;
+    target_ctx.fiber().dispose().await.unwrap();
+}
