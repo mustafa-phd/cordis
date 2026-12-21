@@ -6,6 +6,7 @@ use crate::fs::Fs;
 use crate::path::{PathInput, assert_location, is_hierarchical, percent_decode_segment};
 use crate::provider::{ByteStream, collect_stream};
 use crate::slice::{SliceRange, append_slice};
+use crate::walk::{GlobOptions, WalkOptions, WalkStream};
 
 /// Input data accepted by [`FileRef::write`].
 pub enum WriteSource {
@@ -159,6 +160,25 @@ impl FileRef {
         }
         self.fs.write_source(&self.url, data.into(), options).await
     }
+
+    /// Append data to the end of the file, creating it if it does not exist.
+    ///
+    /// Appending to a sliced [`FileRef`] fails with [`FsErrorCode::InvalidPath`].
+    pub async fn append(
+        &self,
+        data: impl Into<WriteSource>,
+        mut options: WriteOptions,
+    ) -> FsResult<WriteResult> {
+        if self.slices.is_some() {
+            return Err(FsError::new(
+                FsErrorCode::InvalidPath,
+                Some(self.url.clone()),
+                format!("cannot append to a slice of {}", self.url),
+            ));
+        }
+        options.append = true;
+        self.fs.write_source(&self.url, data.into(), options).await
+    }
 }
 
 /// A reference to a directory. Its URL always ends with `/`.
@@ -211,6 +231,16 @@ impl DirRef {
     /// List the entries of this directory.
     pub async fn list(&self) -> FsResult<Vec<DirEntryRef>> {
         self.fs.list_dir(&self.url).await
+    }
+
+    /// Lazily stream nested entries below this directory.
+    pub fn walk(&self, options: WalkOptions) -> FsResult<WalkStream> {
+        self.fs.walk_dir(self.url.clone(), options)
+    }
+
+    /// Lazily stream entries matching glob patterns below this directory.
+    pub fn glob(&self, options: GlobOptions) -> FsResult<WalkStream> {
+        self.fs.glob_dir(self.url.clone(), options)
     }
 }
 

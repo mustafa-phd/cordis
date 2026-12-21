@@ -675,6 +675,7 @@ impl MemoryFs {
             read: true,
             write: true,
         },
+        append: true,
     };
 
     /// Create an empty [`MemoryFs`] with full capabilities and the system clock.
@@ -880,8 +881,8 @@ impl FsProvider for MemoryFs {
                     options.if_match.as_deref(),
                     now,
                 )?;
-                let file = state.create_file(Arc::new(content), now);
-                let version = file.version.clone();
+                state.revision += 1;
+                let version = state.revision.to_string();
                 let (parent, name) =
                     state
                         .lookup_parent_mut(&location, false, now)?
@@ -892,7 +893,20 @@ impl FsProvider for MemoryFs {
                                 format!("is a directory: {url}"),
                             )
                         })?;
-                place(parent, name, Entry::File(file), now);
+                if options.append
+                    && let Some(Entry::File(existing)) = parent.children.get_mut(&name)
+                {
+                    Arc::make_mut(&mut existing.content).extend_from_slice(&content);
+                    existing.mtime_ms = now;
+                    existing.version = version.clone();
+                } else {
+                    let file = FileNode {
+                        content: Arc::new(content),
+                        mtime_ms: now,
+                        version: version.clone(),
+                    };
+                    place(parent, name, Entry::File(file), now);
+                }
                 let notes = state.collect_notifications(&location.root, &location.names, false);
                 (version, notes)
             };

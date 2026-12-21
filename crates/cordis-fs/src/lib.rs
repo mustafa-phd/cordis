@@ -21,6 +21,7 @@ pub mod provider;
 pub mod ref_;
 pub mod slice;
 pub mod version;
+pub mod walk;
 pub mod watcher;
 pub mod write;
 
@@ -49,6 +50,7 @@ pub use provider::{
 pub use ref_::{DirEntryRef, DirRef, EntryRef, FileRef, WriteSource};
 pub use slice::{SliceRange, append_slice, resolve_slices, slice_stream};
 pub use version::match_version;
+pub use walk::{GlobOptions, WalkEntry, WalkOptions, WalkStream};
 pub use watcher::{
     ChangeListener, ErrorListener, EventListener, ReadyListener, WatchDisposer, WatchEvent,
     WatchEventKind, WatchOptions, Watcher,
@@ -176,5 +178,42 @@ mod tests {
         let encoded_err = postcard::to_allocvec(&err).unwrap();
         let decoded_err: FsError = postcard::from_bytes(&encoded_err).unwrap();
         assert_eq!(decoded_err, err);
+
+        let write_opts = WriteOptions {
+            append: true,
+            ..WriteOptions::default()
+        };
+        let decoded_wo: WriteOptions =
+            postcard::from_bytes(&postcard::to_allocvec(&write_opts).unwrap()).unwrap();
+        assert_eq!(decoded_wo, write_opts);
+
+        let caps = Capabilities {
+            append: true,
+            ..Capabilities::default()
+        };
+        let decoded_caps: Capabilities =
+            postcard::from_bytes(&postcard::to_allocvec(&caps).unwrap()).unwrap();
+        assert_eq!(decoded_caps, caps);
+
+        let walk_opts = WalkOptions::default();
+        let decoded_walk: WalkOptions =
+            postcard::from_bytes(&postcard::to_allocvec(&walk_opts).unwrap()).unwrap();
+        assert_eq!(decoded_walk, walk_opts);
+
+        let glob_opts = GlobOptions::pattern("src/**/*.rs").with_exclude(["**/target/**"]);
+        let decoded_glob: GlobOptions =
+            postcard::from_bytes(&postcard::to_allocvec(&glob_opts).unwrap()).unwrap();
+        assert_eq!(decoded_glob, glob_opts);
+
+        let walk_entry = WalkEntry {
+            url: Url::parse("memory:///src/lib.rs").unwrap(),
+            relative_path: "src/lib.rs".to_owned(),
+            name: "lib.rs".to_owned(),
+            entry_type: EntryType::File,
+            depth: 2,
+        };
+        let decoded_entry: WalkEntry =
+            postcard::from_bytes(&postcard::to_allocvec(&walk_entry).unwrap()).unwrap();
+        assert_eq!(decoded_entry, walk_entry);
     }
 }

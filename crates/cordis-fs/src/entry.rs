@@ -32,7 +32,7 @@ pub struct RemoveOptions {
     pub force: bool,
 }
 
-/// Options for [`crate::FileRef::write`].
+/// Options for [`crate::FileRef::write`] and [`crate::FileRef::append`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WriteOptions {
     /// An existing file fails with `AlreadyExists`, checked when the file is created.
@@ -43,6 +43,9 @@ pub struct WriteOptions {
     pub atomic: bool,
     /// Expected version of the file to be replaced; fails with `VersionMismatch` otherwise.
     pub if_match: Option<String>,
+    /// Appends to an existing file instead of truncating, creating the file if missing.
+    #[serde(default)]
+    pub append: bool,
 }
 
 /// Provider-facing options for `FsProvider::write`.
@@ -52,6 +55,8 @@ pub struct TransferOptions {
     pub atomic: bool,
     pub mode: Option<u32>,
     pub if_match: Option<String>,
+    #[serde(default)]
+    pub append: bool,
 }
 
 /// The result of a write operation.

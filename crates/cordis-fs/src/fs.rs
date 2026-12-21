@@ -20,6 +20,7 @@ use crate::provider::{
 use crate::ref_::{DirEntryRef, DirRef, EntryRef, FileRef, WriteSource};
 use crate::slice::{SliceRange, resolve_slices, slice_stream};
 use crate::version::match_version;
+use crate::walk::{GlobOptions, WalkOptions, WalkStream, start_glob, start_walk};
 use crate::watcher::{WatchOptions, Watcher};
 use crate::write::{Attempts, create_temporary, file_target, reserve_file};
 
@@ -106,7 +107,7 @@ fn preserve_trailing_slash(mut canonical: Url, original: &Url) -> Url {
 /// Resolve `url` canonically through `provider.realpath`, falling back to the deepest
 /// existing ancestor (and following dangling symlinks via `readlink` when supported)
 /// so missing paths and dangling symlinks cannot bypass `FsPolicy`.
-async fn canonicalize_for_policy(provider: &dyn FsProvider, url: &Url) -> FsResult<Url> {
+pub(crate) async fn canonicalize_for_policy(provider: &dyn FsProvider, url: &Url) -> FsResult<Url> {
     let ops = provider.supported_ops();
     if !ops.realpath {
         return Ok(url.clone());
@@ -463,7 +464,7 @@ async fn primed(mut source: ByteStream) -> FsResult<ByteStream> {
 }
 
 #[derive(Clone, Copy)]
-enum FsOp {
+pub(crate) enum FsOp {
     Read,
     Write,
     Access,
@@ -512,14 +513,14 @@ impl FsOp {
 }
 
 #[derive(Clone)]
-struct Mount {
-    id: u64,
-    prefix: String,
-    provider: Arc<dyn FsProvider>,
+pub(crate) struct Mount {
+    pub(crate) id: u64,
+    pub(crate) prefix: String,
+    pub(crate) provider: Arc<dyn FsProvider>,
 }
 
 impl Mount {
-    fn require_op(&self, op: FsOp, url: &Url) -> FsResult<()> {
+    pub(crate) fn require_op(&self, op: FsOp, url: &Url) -> FsResult<()> {
         if op.is_supported(self.provider.supported_ops()) {
             return Ok(());
         }
@@ -857,7 +858,12 @@ impl Fs {
     }
 
     #[inline]
-    fn check_policy(&self, url: &Url, required: FsPermissionSet, op: &str) -> FsResult<()> {
+    pub(crate) fn check_policy(
+        &self,
+        url: &Url,
+        required: FsPermissionSet,
+        op: &str,
+    ) -> FsResult<()> {
         let Some(ref policy) = self.policy else {
             return Ok(());
         };
@@ -874,7 +880,7 @@ impl Fs {
     ///
     /// Returns `Ok(url.clone())` immediately with zero extra provider calls when `self.policy`
     /// is `None` or the provider does not support `realpath`.
-    async fn resolve_policy_url(
+    pub(crate) async fn resolve_policy_url(
         &self,
         mount: &Mount,
         url: &Url,
@@ -980,12 +986,12 @@ impl Fs {
         self.reroute_watchers();
     }
 
-    fn match_mount(&self, url: &Url) -> Option<Mount> {
+    pub(crate) fn match_mount(&self, url: &Url) -> Option<Mount> {
         let state = self.inner.state.read().unwrap_or_else(|e| e.into_inner());
         state.mounts.match_url(url)
     }
 
-    fn route(&self, url: &Url) -> FsResult<Mount> {
+    pub(crate) fn route(&self, url: &Url) -> FsResult<Mount> {
         self.match_mount(url).ok_or_else(|| {
             FsError::new(
                 FsErrorCode::NoProvider,
@@ -1067,6 +1073,36 @@ impl Fs {
     pub fn dir(&self, path: impl Into<PathInput>) -> FsResult<DirRef> {
         let url = self.resolve(path)?;
         DirRef::new(self.clone(), url)
+    }
+
+    /// Append data to the end of a file, creating it if it does not exist.
+    pub async fn append_file(
+        &self,
+        path: impl Into<PathInput>,
+        data: impl Into<WriteSource>,
+        options: WriteOptions,
+    ) -> FsResult<WriteResult> {
+        self.file(path)?.append(data, options).await
+    }
+
+    /// Lazily stream nested entries below `path`.
+    pub fn walk(&self, path: impl Into<PathInput>, options: WalkOptions) -> FsResult<WalkStream> {
+        let dir = self.dir(path)?;
+        self.walk_dir(dir.url, options)
+    }
+
+    /// Lazily stream entries matching glob patterns below `path`.
+    pub fn glob(&self, path: impl Into<PathInput>, options: GlobOptions) -> FsResult<WalkStream> {
+        let dir = self.dir(path)?;
+        self.glob_dir(dir.url, options)
+    }
+
+    pub(crate) fn walk_dir(&self, root_url: Url, options: WalkOptions) -> FsResult<WalkStream> {
+        start_walk(self, root_url, options)
+    }
+
+    pub(crate) fn glob_dir(&self, root_url: Url, options: GlobOptions) -> FsResult<WalkStream> {
+        start_glob(self, root_url, options)
     }
 
     /// Internal read pipeline implementing range resolution, stream slicing, and conditional read fallbacks.
@@ -1208,6 +1244,13 @@ impl Fs {
                 "cannot combine `exclusive` with `ifMatch`",
             ));
         }
+        if options.atomic && options.append {
+            return Err(FsError::new(
+                FsErrorCode::InvalidPath,
+                Some(url.clone()),
+                "cannot combine `atomic` with `append`",
+            ));
+        }
         let mount = self.route(url)?;
         mount.require_op(FsOp::Write, url)?;
 
@@ -1297,6 +1340,17 @@ impl Fs {
         let caps = provider.capabilities();
         let ops = provider.supported_ops();
 
+        if options.append && !caps.append {
+            return Err(FsError::new(
+                FsErrorCode::NotSupported,
+                Some(url.clone()),
+                format!(
+                    "the provider mounted at {} does not support appending to a file",
+                    mount.prefix
+                ),
+            ));
+        }
+
         if options.exclusive && !caps.exclusive {
             return Err(FsError::new(
                 FsErrorCode::NotSupported,
@@ -1362,6 +1416,7 @@ impl Fs {
             } else {
                 None
             },
+            append: options.append,
         };
 
         let canonical_url = self
@@ -1457,6 +1512,7 @@ impl Fs {
                         atomic: false,
                         mode: final_mode,
                         if_match: None,
+                        append: false,
                     };
                     let fut = transfer(mount.clone(), candidate, opts);
                     async move {
@@ -1781,6 +1837,7 @@ impl Fs {
             atomic: options.atomic,
             mode: stats.as_ref().and_then(|s| s.mode),
             if_match: None,
+            append: false,
         };
 
         let fs = self.clone();
@@ -4395,5 +4452,294 @@ mod tests {
                 .expect("restricted watch must fail closed when resolve_watch_url returns None");
             assert_eq!(denied.code, FsErrorCode::InterceptDenied);
         }
+    }
+
+    #[cfg(all(feature = "local", unix))]
+    #[tokio::test]
+    async fn append_file_fails_closed_on_symlink_outside_policy() {
+        use std::os::unix::fs::symlink;
+
+        let unique = format!(
+            "cordis-fs-append-policy-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let raw_root = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(raw_root.join("allowed")).unwrap();
+        std::fs::create_dir_all(raw_root.join("secret")).unwrap();
+        let root = std::fs::canonicalize(&raw_root).unwrap();
+        let allowed_dir = root.join("allowed");
+        let secret_file = root.join("secret/marker.txt");
+        std::fs::write(&secret_file, "secret").unwrap();
+        symlink("../secret/marker.txt", allowed_dir.join("escape.txt")).unwrap();
+
+        let fs = Fs::new();
+        let _guard = fs.mount("file:", Arc::new(crate::LocalFs::new())).unwrap();
+        let allowed_url = Url::from_directory_path(&allowed_dir).unwrap();
+        let scoped = fs
+            .with_intercept(FsIntercept::allow(
+                allowed_url.as_str(),
+                FsPermissionSet::ALL,
+            ))
+            .unwrap();
+
+        let escape_url = Url::from_file_path(allowed_dir.join("escape.txt")).unwrap();
+        let err = scoped
+            .append_file(escape_url, "pwned", WriteOptions::default())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, FsErrorCode::InterceptDenied);
+        assert_eq!(std::fs::read_to_string(&secret_file).unwrap(), "secret");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn append_file_rejects_provider_without_append_capability() {
+        struct NoAppendProvider;
+
+        impl FsProvider for NoAppendProvider {
+            fn capabilities(&self) -> crate::provider::Capabilities {
+                crate::provider::Capabilities::default()
+            }
+
+            fn supported_ops(&self) -> SupportedOps {
+                SupportedOps {
+                    write: true,
+                    ..SupportedOps::default()
+                }
+            }
+
+            fn write(
+                &self,
+                _url: Url,
+                _body: ByteStream,
+                _options: TransferOptions,
+            ) -> BoxFuture<'_, FsResult<WriteResult>> {
+                Box::pin(async { Ok(WriteResult::default()) })
+            }
+        }
+
+        let fs = Fs::new();
+        let _guard = fs.mount("noappend:", Arc::new(NoAppendProvider)).unwrap();
+        let err = fs
+            .append_file("noappend:///a.txt", "data", WriteOptions::default())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, FsErrorCode::NotSupported);
+    }
+
+    #[cfg(feature = "memory")]
+    #[tokio::test]
+    async fn glob_rejects_invalid_and_over_budget_patterns() {
+        let fs = Fs::new();
+        let _guard = fs
+            .mount("memory:", Arc::new(crate::MemoryFs::new()))
+            .unwrap();
+
+        for bad in [
+            "/abs/*.rs".to_owned(),
+            "../escape/*.rs".to_owned(),
+            "".to_owned(),
+            "a".repeat(crate::glob::MAX_PATTERN_BYTES + 1),
+            format!("{}a{}", "{".repeat(20), "}".repeat(20)),
+        ] {
+            let err = fs
+                .glob("memory:///ws/", GlobOptions::pattern(bad))
+                .err()
+                .expect("expected InvalidPath");
+            assert_eq!(err.code, FsErrorCode::InvalidPath);
+        }
+    }
+
+    #[cfg(feature = "memory")]
+    #[tokio::test]
+    async fn walk_and_glob_lazy_drop_and_prefix_pruning_limit_readdir_calls() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingMemoryProvider {
+            inner: crate::MemoryFs,
+            readdir_urls: Mutex<Vec<String>>,
+            readdir_count: AtomicUsize,
+        }
+
+        impl FsProvider for CountingMemoryProvider {
+            fn capabilities(&self) -> crate::provider::Capabilities {
+                self.inner.capabilities()
+            }
+
+            fn supported_ops(&self) -> SupportedOps {
+                self.inner.supported_ops()
+            }
+
+            fn write(
+                &self,
+                url: Url,
+                body: ByteStream,
+                options: TransferOptions,
+            ) -> BoxFuture<'_, FsResult<WriteResult>> {
+                self.inner.write(url, body, options)
+            }
+
+            fn mkdir(&self, url: Url, recursive: bool) -> BoxFuture<'_, FsResult<()>> {
+                self.inner.mkdir(url, recursive)
+            }
+
+            fn stat(&self, url: Url, follow: bool) -> BoxFuture<'_, FsResult<Stats>> {
+                self.inner.stat(url, follow)
+            }
+
+            fn readdir(&self, url: Url) -> BoxFuture<'_, FsResult<crate::DirEntryStream>> {
+                self.readdir_count.fetch_add(1, Ordering::SeqCst);
+                self.readdir_urls
+                    .lock()
+                    .unwrap()
+                    .push(url.path().to_owned());
+                self.inner.readdir(url)
+            }
+        }
+
+        let provider = Arc::new(CountingMemoryProvider {
+            inner: crate::MemoryFs::new(),
+            readdir_urls: Mutex::new(Vec::new()),
+            readdir_count: AtomicUsize::new(0),
+        });
+        let fs = Fs::new();
+        let _guard = fs
+            .mount("memory:", Arc::clone(&provider) as Arc<dyn FsProvider>)
+            .unwrap();
+
+        for path in [
+            "memory:///ws/src/a.rs",
+            "memory:///ws/src/sub/b.rs",
+            "memory:///ws/src/target/out.rs",
+            "memory:///ws/lib/c.rs",
+            "memory:///ws/other/d/e/f.rs",
+        ] {
+            let url = Url::parse(path).unwrap();
+            if let Some((parent, _, _)) = split_parent_leaf(&url) {
+                fs.mkdir(parent, MkdirOptions { recursive: true })
+                    .await
+                    .unwrap();
+            }
+            fs.file(url)
+                .unwrap()
+                .write("x", WriteOptions::default())
+                .await
+                .unwrap();
+        }
+
+        // 1. Prefix pruning + exclude pruning: never lists /ws/, /ws/lib/, /ws/other/, or /ws/src/target/.
+        let matched: Vec<String> = fs
+            .glob(
+                "memory:///ws/",
+                GlobOptions::pattern("src/**/*.rs").with_exclude(["**/target/**"]),
+            )
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .map(|r| r.unwrap().relative_path)
+            .collect();
+        assert_eq!(matched.len(), 2);
+        let listed = provider.readdir_urls.lock().unwrap().clone();
+        assert!(!listed.iter().any(|p| p == "/ws/"));
+        assert!(!listed.iter().any(|p| p.contains("/lib/")));
+        assert!(!listed.iter().any(|p| p.contains("/other/")));
+        assert!(!listed.iter().any(|p| p.contains("/target/")));
+
+        // 2. Dropping WalkStream after 1 item stops further readdir calls immediately.
+        provider.readdir_count.store(0, Ordering::SeqCst);
+        {
+            let mut stream = fs.walk("memory:///ws/", WalkOptions::default()).unwrap();
+            let first = stream.next().await.expect("first item").unwrap();
+            assert_eq!(first.depth, 1);
+            // Drop stream here before descending into subdirectories.
+        }
+        assert_eq!(
+            provider.readdir_count.load(Ordering::SeqCst),
+            1,
+            "dropping WalkStream after first root item must not readdir subdirectories"
+        );
+    }
+
+    #[cfg(all(feature = "local", unix))]
+    #[tokio::test]
+    async fn walk_fails_closed_on_policy_denied_and_cross_mount_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let unique = format!(
+            "cordis-fs-walk-policy-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let raw_root = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(raw_root.join("allowed")).unwrap();
+        std::fs::create_dir_all(raw_root.join("secret")).unwrap();
+        let root = std::fs::canonicalize(&raw_root).unwrap();
+        let allowed_dir = root.join("allowed");
+        let secret_dir = root.join("secret");
+        std::fs::write(secret_dir.join("data.txt"), "secret").unwrap();
+        symlink("../secret", allowed_dir.join("escape_dir")).unwrap();
+
+        let allowed_url = Url::from_directory_path(&allowed_dir).unwrap();
+
+        // 1. Policy-denied symlink target fails closed with InterceptDenied when follow_symlinks=true.
+        let fs = Fs::new();
+        let _guard = fs.mount("file:", Arc::new(crate::LocalFs::new())).unwrap();
+        let scoped = fs
+            .with_intercept(FsIntercept::allow(
+                allowed_url.as_str(),
+                FsPermissionSet::ALL,
+            ))
+            .unwrap();
+        let items: Vec<_> = scoped
+            .walk(
+                allowed_url.clone(),
+                WalkOptions {
+                    follow_symlinks: true,
+                    ..WalkOptions::default()
+                },
+            )
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await;
+        assert!(
+            items
+                .iter()
+                .any(|r| matches!(r, Err(e) if e.code == FsErrorCode::InterceptDenied)),
+            "expected InterceptDenied on policy-escaping symlink, got {items:?}"
+        );
+
+        // 2. Cross-mount symlink target fails closed with InvalidPath when follow_symlinks=true.
+        let fs2 = Fs::new();
+        let _guard2 = fs2
+            .mount(allowed_url.as_str(), Arc::new(crate::LocalFs::new()))
+            .unwrap();
+        let items2: Vec<_> = fs2
+            .walk(
+                allowed_url.clone(),
+                WalkOptions {
+                    follow_symlinks: true,
+                    ..WalkOptions::default()
+                },
+            )
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await;
+        assert!(
+            items2
+                .iter()
+                .any(|r| matches!(r, Err(e) if e.code == FsErrorCode::InvalidPath)),
+            "expected InvalidPath on cross-mount symlink, got {items2:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

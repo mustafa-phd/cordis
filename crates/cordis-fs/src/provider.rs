@@ -97,6 +97,9 @@ pub struct Capabilities {
     pub exclusive: bool,
     /// Conditional version checking capabilities.
     pub conditional: ConditionalCapabilities,
+    /// `write()` appends to an existing file when `append: true` without truncating.
+    #[serde(default)]
+    pub append: bool,
 }
 
 /// Optional operations supported by an [`FsProvider`].
