@@ -505,7 +505,9 @@ mod tests {
             let sig_path = WasmSignatureEnvelope::sidecar_path_for(&path);
             let bytes = minimal_component_wasm((idx as u8) + 1);
             let digest = blake3_hash(&bytes);
-            let env = WasmSignatureEnvelope::sign(kp.secret_key(), &bytes, None).unwrap();
+            let env =
+                WasmSignatureEnvelope::sign(kp.secret_key(), &bytes, Some((*name).to_owned()))
+                    .unwrap();
             std::fs::write(&path, &bytes).unwrap();
             std::fs::write(&sig_path, env.to_postcard().unwrap()).unwrap();
 
@@ -543,7 +545,9 @@ mod tests {
 
         // Modify `beta` with a valid v2 signature.
         let beta_v2 = minimal_component_wasm(42);
-        let beta_v2_env = WasmSignatureEnvelope::sign(kp.secret_key(), &beta_v2, None).unwrap();
+        let beta_v2_env =
+            WasmSignatureEnvelope::sign(kp.secret_key(), &beta_v2, Some("beta".to_owned()))
+                .unwrap();
         std::fs::write(&paths[1], &beta_v2).unwrap();
         std::fs::write(
             WasmSignatureEnvelope::sidecar_path_for(&paths[1]),

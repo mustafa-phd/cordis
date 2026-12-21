@@ -36,6 +36,7 @@ pub struct SignWasmOutput {
     pub signature_path: PathBuf,
     pub digest: Blake3Hash,
     pub signer_key_id: Blake3Hash,
+    pub plugin_name: String,
 }
 
 /// Result returned by [`run_verify_wasm`].
@@ -225,12 +226,58 @@ fn write_secret_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     }
 }
 
+/// Resolves the logical plugin name to bind in a `.wasm.sig` envelope in O(1) time.
+///
+/// Resolution order:
+/// 1. Explicit `--plugin-name` (must be non-empty after trimming).
+/// 2. Non-empty `manifest.name` from an adjacent `.wasm.postcard` or `<stem>.manifest.postcard`
+///    sidecar manifest (malformed or unreadable manifests fall back cleanly).
+/// 3. Non-empty UTF-8 `wasm_path.file_stem()`.
+fn resolve_sign_plugin_name(
+    wasm_path: &Path,
+    explicit_name: Option<&str>,
+) -> Result<String, String> {
+    if let Some(raw) = explicit_name {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(
+                "plugin name cannot be empty or whitespace-only (omit --plugin-name to use the sidecar manifest name or .wasm file stem)"
+                    .to_string(),
+            );
+        }
+        return Ok(trimmed.to_string());
+    }
+
+    if let Some(manifest_name) = crate::config::find_wasm_sidecar_manifest(wasm_path)
+        .and_then(|manifest_path| crate::config::load_wasm_manifest_file(&manifest_path).ok())
+        .map(|manifest| manifest.name.trim().to_string())
+        .filter(|name| !name.is_empty())
+    {
+        return Ok(manifest_name);
+    }
+
+    wasm_path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .map(str::trim)
+        .filter(|stem| !stem.is_empty())
+        .map(ToString::to_string)
+        .ok_or_else(|| {
+            format!(
+                "cannot infer default plugin name from {} (pass --plugin-name <name> explicitly)",
+                wasm_path.display()
+            )
+        })
+}
+
 /// Signs a `.wasm` plugin artifact with an ML-DSA-65 secret key and writes a detached
 /// `postcard`-encoded [`WasmSignatureEnvelope`] sidecar (`.wasm.sig`).
 pub fn run_sign_wasm(options: &SignWasmOptions) -> Result<SignWasmOutput, String> {
     validate_wasm_plugin_path(&options.wasm_path).map_err(|err| err.to_string())?;
 
     let wasm_path = PathBuf::from(&options.wasm_path);
+    let resolved_plugin_name =
+        resolve_sign_plugin_name(&wasm_path, options.plugin_name.as_deref())?;
     let wasm_bytes = std::fs::read(&wasm_path).map_err(|err| {
         format!(
             "failed to read wasm artifact {}: {err}",
@@ -240,7 +287,7 @@ pub fn run_sign_wasm(options: &SignWasmOptions) -> Result<SignWasmOutput, String
 
     let secret_key = load_secret_key(Path::new(&options.secret_key_path))?;
     let envelope =
-        WasmSignatureEnvelope::sign(&secret_key, &wasm_bytes, options.plugin_name.clone())
+        WasmSignatureEnvelope::sign(&secret_key, &wasm_bytes, Some(resolved_plugin_name.clone()))
             .map_err(|err| format!("failed to sign {}: {err}", wasm_path.display()))?;
     let sig_bytes = envelope
         .to_postcard()
@@ -269,6 +316,7 @@ pub fn run_sign_wasm(options: &SignWasmOptions) -> Result<SignWasmOutput, String
         signature_path,
         digest: envelope.artifact_digest,
         signer_key_id: envelope.key_id,
+        plugin_name: resolved_plugin_name,
     })
 }
 
@@ -342,11 +390,13 @@ pub fn format_sign_wasm_output(out: &SignWasmOutput) -> String {
          WASM Path       : {}\n\
          Signature Path  : {}\n\
          BLAKE3 Digest   : {}\n\
-         Signer Key ID   : {}",
+         Signer Key ID   : {}\n\
+         Plugin Name     : {}",
         out.wasm_path.display(),
         out.signature_path.display(),
         out.digest.to_hex(),
         out.signer_key_id.to_hex(),
+        out.plugin_name,
     )
 }
 

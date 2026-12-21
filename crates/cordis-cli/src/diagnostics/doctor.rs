@@ -479,7 +479,7 @@ fn verify_wasm_plugin_file(
                     sig_path.display()
                 ),
                 fix: Some(format!(
-                    "Sign with `cordis sign-wasm {} --key <secret-key.sk>` before production deployment.",
+                    "Sign with `cordis sign-wasm {} --key <secret-key.sk>` before production deployment (binds the sidecar manifest name or .wasm file stem by default; pass `--plugin-name <name>` for a custom logical name).",
                     resolved.display()
                 )),
             };
@@ -494,7 +494,7 @@ fn verify_wasm_plugin_file(
                 sig_path.display()
             ),
             fix: Some(format!(
-                "Sign with `cordis sign-wasm {} --key <secret-key.sk>` or pass `--allow-unsigned-wasm` for local dev.",
+                "Sign with `cordis sign-wasm {} --key <secret-key.sk>` (binds the sidecar manifest name or .wasm file stem by default; pass `--plugin-name <name>` for a custom logical name) or pass `--allow-unsigned-wasm` for local dev.",
                 resolved.display()
             )),
         };
@@ -529,7 +529,7 @@ fn verify_wasm_plugin_file(
                     sig_path.display()
                 ),
                 fix: Some(format!(
-                    "Re-sign {} with `cordis sign-wasm {} --key <secret-key.sk>`.",
+                    "Re-sign {} with `cordis sign-wasm {} --key <secret-key.sk>` (binds the sidecar manifest name or .wasm file stem by default; pass `--plugin-name <name>` for a custom logical name).",
                     resolved.display(),
                     resolved.display()
                 )),

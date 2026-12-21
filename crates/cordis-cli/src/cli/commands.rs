@@ -413,7 +413,7 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
     sign_wasm_cmd
         .option(
             "--name, --plugin-name [name:string]",
-            "Optional logical plugin name embedded in the signature envelope",
+            "Logical plugin name embedded in the signature envelope (defaults to sidecar manifest name or .wasm file stem)",
             OptionConfig::default(),
         )
         .expect("--name option should register");
