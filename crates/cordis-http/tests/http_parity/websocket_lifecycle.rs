@@ -398,3 +398,366 @@ async fn websocket_reassembles_continuation_frames_and_tears_down_cleanly_on_sil
     silent_server.abort();
     ctx.fiber().dispose().await.unwrap();
 }
+
+async fn spawn_delayed_socks5_proxy(
+    upstream: std::net::SocketAddr,
+    delay_ms: Arc<std::sync::atomic::AtomicU64>,
+) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut client, _)) = listener.accept().await else {
+                break;
+            };
+            let delay_ms = Arc::clone(&delay_ms);
+            tokio::spawn(async move {
+                let mut header = [0u8; 2];
+                if client.read_exact(&mut header).await.is_err() || header[0] != 0x05 {
+                    return;
+                }
+                let mut methods = vec![0u8; header[1] as usize];
+                if client.read_exact(&mut methods).await.is_err() {
+                    return;
+                }
+                if client.write_all(&[0x05, 0x00]).await.is_err() {
+                    return;
+                }
+
+                let mut req_head = [0u8; 4];
+                if client.read_exact(&mut req_head).await.is_err() || req_head[0] != 0x05 {
+                    return;
+                }
+                match req_head[3] {
+                    0x01 => {
+                        let mut rest = [0u8; 6];
+                        if client.read_exact(&mut rest).await.is_err() {
+                            return;
+                        }
+                    }
+                    0x03 => {
+                        let mut len = [0u8; 1];
+                        if client.read_exact(&mut len).await.is_err() {
+                            return;
+                        }
+                        let mut rest = vec![0u8; len[0] as usize + 2];
+                        if client.read_exact(&mut rest).await.is_err() {
+                            return;
+                        }
+                    }
+                    0x04 => {
+                        let mut rest = [0u8; 18];
+                        if client.read_exact(&mut rest).await.is_err() {
+                            return;
+                        }
+                    }
+                    _ => return,
+                }
+
+                let wait = delay_ms.load(std::sync::atomic::Ordering::SeqCst);
+                if wait > 0 {
+                    tokio::time::sleep(Duration::from_millis(wait)).await;
+                }
+
+                let Ok(mut target) = tokio::net::TcpStream::connect(upstream).await else {
+                    return;
+                };
+                if client
+                    .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut target).await;
+            });
+        }
+    });
+    (addr, handle)
+}
+
+#[tokio::test]
+async fn open_websocket_short_timeout_does_not_affect_concurrent_dial_to_same_host_port() {
+    use cordis_http::{
+        FetchInit, HttpHeaders, HttpTransport, NtexHttpTransport, ProxyDescriptor, RedirectMode,
+        RequestBody, SocksDnsMode, SocksProxyDescriptor, SocksVersion, WebSocketInit,
+    };
+
+    // Dual-purpose upstream server on one host:port: upgrades WS requests and replies 200 OK to HTTP.
+    let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream.local_addr().unwrap();
+    let upstream_task = tokio::spawn(async move {
+        fn sha1_digest(data: &[u8]) -> [u8; 20] {
+            let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
+            let bit_len = (data.len() as u64) * 8;
+            let mut msg = data.to_vec();
+            msg.push(0x80);
+            while (msg.len() % 64) != 56 {
+                msg.push(0);
+            }
+            msg.extend_from_slice(&bit_len.to_be_bytes());
+            for chunk in msg.as_chunks::<64>().0 {
+                let mut w = [0u32; 80];
+                for i in 0..16 {
+                    w[i] = u32::from_be_bytes([
+                        chunk[4 * i],
+                        chunk[4 * i + 1],
+                        chunk[4 * i + 2],
+                        chunk[4 * i + 3],
+                    ]);
+                }
+                for i in 16..80 {
+                    w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+                }
+                let (mut a, mut b, mut c, mut d, mut e) = (h[0], h[1], h[2], h[3], h[4]);
+                for (i, &word) in w.iter().enumerate() {
+                    let (f, k) = match i {
+                        0..=19 => ((b & c) | ((!b) & d), 0x5A827999u32),
+                        20..=39 => (b ^ c ^ d, 0x6ED9EBA1u32),
+                        40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDCu32),
+                        _ => (b ^ c ^ d, 0xCA62C1D6u32),
+                    };
+                    let temp = a
+                        .rotate_left(5)
+                        .wrapping_add(f)
+                        .wrapping_add(e)
+                        .wrapping_add(k)
+                        .wrapping_add(word);
+                    e = d;
+                    d = c;
+                    c = b.rotate_left(30);
+                    b = a;
+                    a = temp;
+                }
+                h[0] = h[0].wrapping_add(a);
+                h[1] = h[1].wrapping_add(b);
+                h[2] = h[2].wrapping_add(c);
+                h[3] = h[3].wrapping_add(d);
+                h[4] = h[4].wrapping_add(e);
+            }
+            let mut out = [0u8; 20];
+            for (i, word) in h.iter().enumerate() {
+                out[4 * i..4 * i + 4].copy_from_slice(&word.to_be_bytes());
+            }
+            out
+        }
+        loop {
+            let Ok((mut sock, _)) = upstream.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 2048];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let Ok(n) = sock.read(&mut tmp).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                let req = String::from_utf8_lossy(&buf);
+                let ws_key = req.lines().find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("sec-websocket-key")
+                        .then(|| v.trim().to_owned())
+                });
+                if let Some(key) = ws_key {
+                    let accept_src = format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+                    let accept = encode_base64(&sha1_digest(accept_src.as_bytes()));
+                    let resp = format!(
+                        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                    );
+                    if sock.write_all(resp.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    let _ = sock.flush().await;
+                    let mut drain = [0u8; 256];
+                    while let Ok(n) = sock.read(&mut drain).await {
+                        if n == 0 {
+                            break;
+                        }
+                    }
+                } else {
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
+                        .await;
+                    let _ = sock.shutdown().await;
+                }
+            });
+        }
+    });
+
+    let proxy_delay_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let (proxy_addr, proxy_task) =
+        spawn_delayed_socks5_proxy(upstream_addr, Arc::clone(&proxy_delay_ms)).await;
+    let proxy = ProxyDescriptor::Socks(SocksProxyDescriptor {
+        version: SocksVersion::V5,
+        host: proxy_addr.ip().to_string(),
+        port: proxy_addr.port(),
+        dns: SocksDnsMode::Remote,
+        username: None,
+        password: None,
+        timeout: None,
+    });
+
+    // Single worker forces all requests onto the same worker thread.
+    let transport = NtexHttpTransport::with_workers(1);
+
+    // 1. Open WebSocket #1 with a short connect timeout (120ms) and keep it open.
+    let ws1 = transport
+        .open_websocket(
+            url::Url::parse(&format!("ws://127.0.0.1:{}/ws1", upstream_addr.port())).unwrap(),
+            WebSocketInit {
+                timeout: Some(120),
+                proxy: Some(proxy.clone()),
+                ..WebSocketInit::default()
+            },
+            None,
+        )
+        .unwrap();
+    ws1.ready().await.expect("ws1 handshake must succeed");
+
+    // 2. Introduce a 280ms proxy handshake delay (> ws1's 120ms, < 2000ms).
+    proxy_delay_ms.store(280, std::sync::atomic::Ordering::SeqCst);
+
+    // 3. Concurrent HTTP fetch to the SAME host:port with 2000ms connect_timeout must succeed.
+    let resp = transport
+        .fetch(
+            url::Url::parse(&format!("http://127.0.0.1:{}/probe", upstream_addr.port())).unwrap(),
+            FetchInit {
+                method: "GET".to_owned(),
+                headers: HttpHeaders::new(),
+                body: RequestBody::Empty,
+                keep_alive: Some(false),
+                redirect: RedirectMode::Manual,
+                max_redirects: None,
+                connect_timeout: Some(2_000),
+                headers_timeout: Some(2_000),
+                body_timeout: None,
+                signal: None,
+                proxy: Some(proxy.clone()),
+                pinned_addrs: None,
+                block_private_ips: false,
+                allow_loopback: false,
+            },
+            None,
+        )
+        .await
+        .expect("concurrent HTTP fetch must not inherit open WebSocket's short timeout");
+    assert_eq!(resp.text().await.unwrap(), "ok");
+
+    // 4. Concurrent WebSocket #2 to the SAME host:port with 2000ms timeout must also succeed.
+    let ws2 = transport
+        .open_websocket(
+            url::Url::parse(&format!("ws://127.0.0.1:{}/ws2", upstream_addr.port())).unwrap(),
+            WebSocketInit {
+                timeout: Some(2_000),
+                proxy: Some(proxy),
+                ..WebSocketInit::default()
+            },
+            None,
+        )
+        .unwrap();
+    ws2.ready()
+        .await
+        .expect("concurrent WebSocket must not inherit open WebSocket's short timeout");
+
+    assert!(!ws1.is_closed());
+    ws1.close(1000, "done");
+    ws2.close(1000, "done");
+    transport.close_async().await;
+    proxy_task.abort();
+    upstream_task.abort();
+}
+
+#[tokio::test]
+async fn overlapping_http_fetches_enforce_independent_connect_timeouts() {
+    use cordis_http::{
+        FetchInit, HttpErrorCode, HttpHeaders, HttpTransport, NtexHttpTransport, ProxyDescriptor,
+        RedirectMode, RequestBody, SocksDnsMode, SocksProxyDescriptor, SocksVersion,
+    };
+
+    let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream.local_addr().unwrap();
+    let upstream_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = upstream.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+
+    let proxy_delay_ms = Arc::new(std::sync::atomic::AtomicU64::new(280));
+    let (proxy_addr, proxy_task) =
+        spawn_delayed_socks5_proxy(upstream_addr, Arc::clone(&proxy_delay_ms)).await;
+    let proxy = ProxyDescriptor::Socks(SocksProxyDescriptor {
+        version: SocksVersion::V5,
+        host: proxy_addr.ip().to_string(),
+        port: proxy_addr.port(),
+        dns: SocksDnsMode::Remote,
+        username: None,
+        password: None,
+        timeout: None,
+    });
+
+    let transport = NtexHttpTransport::with_workers(1);
+    let url = url::Url::parse(&format!("http://127.0.0.1:{}/item", upstream_addr.port())).unwrap();
+    let mk_init = |connect_timeout: u64| FetchInit {
+        method: "GET".to_owned(),
+        headers: HttpHeaders::new(),
+        body: RequestBody::Empty,
+        keep_alive: Some(false),
+        redirect: RedirectMode::Manual,
+        max_redirects: None,
+        connect_timeout: Some(connect_timeout),
+        headers_timeout: Some(2_000),
+        body_timeout: None,
+        signal: None,
+        proxy: Some(proxy.clone()),
+        pinned_addrs: None,
+        block_private_ips: false,
+        allow_loopback: false,
+    };
+
+    // Wave 1: short (100ms) and long (2000ms) launched together to the exact same host:port.
+    let (short_res, long_res) = tokio::join!(
+        transport.fetch(url.clone(), mk_init(100), None),
+        transport.fetch(url.clone(), mk_init(2_000), None),
+    );
+    let short_err = short_res.expect_err("100ms fetch must time out against 280ms proxy");
+    assert_eq!(short_err.code(), Some(HttpErrorCode::Timeout));
+    let long_resp = long_res.expect("2000ms fetch must succeed despite concurrent 100ms fetch");
+    assert_eq!(long_resp.text().await.unwrap(), "ok");
+
+    // Wave 2: long (2000ms) launched slightly BEFORE short (100ms); short must NOT inherit 2000ms.
+    let long_fut = transport.fetch(url.clone(), mk_init(2_000), None);
+    let delayed_short_fut = async {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        transport.fetch(url.clone(), mk_init(100), None).await
+    };
+    let (long_res2, short_res2) = tokio::join!(long_fut, delayed_short_fut);
+    let short_err2 =
+        short_res2.expect_err("100ms fetch must time out even when started after 2000ms fetch");
+    assert_eq!(short_err2.code(), Some(HttpErrorCode::Timeout));
+    let long_resp2 = long_res2.expect("2000ms fetch must succeed");
+    assert_eq!(long_resp2.text().await.unwrap(), "ok");
+
+    transport.close_async().await;
+    proxy_task.abort();
+    upstream_task.abort();
+}

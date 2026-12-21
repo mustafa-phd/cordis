@@ -15,5 +15,5 @@ use handshake::{socks4_reply_reason, socks5_reply_reason};
 use http_connect::ParsedHttpProxy;
 pub(crate) use http_connect::parse_http_proxy_url;
 pub use http_connect::{negotiate_http_connect, open_http_connect_stream};
-pub(crate) use service::{ConnectTimeoutRegistry, DEFAULT_PROXY_HANDSHAKE_TIMEOUT_MS};
+pub(crate) use service::DEFAULT_PROXY_HANDSHAKE_TIMEOUT_MS;
 pub use service::{ProxyConnector, ProxyConnectorKind};

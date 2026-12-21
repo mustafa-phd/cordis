@@ -25,18 +25,17 @@ use crate::config::{
 };
 use crate::error::HttpError;
 use crate::events::{AbortSignal, FetchInit};
-use crate::proxy_pool::LruProxyPool;
-use crate::socks::ConnectTimeoutRegistry;
+use crate::proxy_pool::{LruProxyPool, ProxyKey};
 use crate::ssrf::{SsrfDnsCache, is_blocked_ip};
 
 use super::connector::{
     CachedProxyClient, DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_HEADERS_TIMEOUT_MS, DirectConnector,
-    INLINE_BUFFER_MAX_BYTES, PinnedAddrRegistry, SSRF_BLOCKED_PREFIX, build_cached_proxy_client,
+    INLINE_BUFFER_MAX_BYTES, PinnedTarget, SSRF_BLOCKED_PREFIX, build_cached_proxy_client,
     build_proxy_connector, build_shared_client_cfg, is_event_stream_headers, millis_from_u64,
     validate_request_headers,
 };
 use super::forward_proxy::{HttpForwardProxyConn, execute_http_forward_proxy};
-use super::worker::{CachedPinnedClient, LruPinnedClientPool, PinnedClientKey};
+use super::worker::{CachedPinnedClient, LruClientCache, PinnedClientKey, TimeoutClientKey};
 
 const DEFAULT_MAX_REDIRECTS: usize = 20;
 
@@ -46,8 +45,8 @@ pub(super) async fn execute_fetch(
     guarded_client: &Client,
     pool: &Rc<RefCell<LruProxyPool<CachedProxyClient>>>,
     guarded_pool: &Rc<RefCell<LruProxyPool<CachedProxyClient>>>,
-    pinned_pool: &Rc<RefCell<LruPinnedClientPool<CachedPinnedClient>>>,
-    connect_timeouts: &ConnectTimeoutRegistry,
+    pinned_pool: &Rc<RefCell<LruClientCache<PinnedClientKey, CachedPinnedClient>>>,
+    timeout_client_pool: &Rc<RefCell<LruClientCache<TimeoutClientKey, Client>>>,
     http_tls: &Arc<RustlsClientConfig>,
     dns_cache: &SsrfDnsCache,
     mut url: Url,
@@ -64,7 +63,7 @@ pub(super) async fn execute_fetch(
             pool,
             guarded_pool,
             pinned_pool,
-            connect_timeouts,
+            timeout_client_pool,
             http_tls,
             dns_cache,
             &url,
@@ -253,8 +252,8 @@ async fn execute_fetch_once(
     guarded_client: &Client,
     pool: &Rc<RefCell<LruProxyPool<CachedProxyClient>>>,
     guarded_pool: &Rc<RefCell<LruProxyPool<CachedProxyClient>>>,
-    pinned_pool: &Rc<RefCell<LruPinnedClientPool<CachedPinnedClient>>>,
-    connect_timeouts: &ConnectTimeoutRegistry,
+    pinned_pool: &Rc<RefCell<LruClientCache<PinnedClientKey, CachedPinnedClient>>>,
+    timeout_client_pool: &Rc<RefCell<LruClientCache<TimeoutClientKey, Client>>>,
     http_tls: &Arc<RustlsClientConfig>,
     dns_cache: &SsrfDnsCache,
     url: &Url,
@@ -296,7 +295,6 @@ async fn execute_fetch_once(
                     || {
                         build_cached_proxy_client(
                             proxy_desc,
-                            connect_timeouts,
                             http_tls,
                             init.block_private_ips,
                             init.block_private_ips.then_some(dns_cache),
@@ -309,21 +307,20 @@ async fn execute_fetch_once(
         return execute_http_forward_proxy(&fwd, dns_cache, url, init, use_idle_pool).await;
     }
 
-    let mut _pinned_addr_guard = None;
     let mut _pooled_pinned_client = None;
     let mut used_pooled_pinned_client = false;
     let client = if let Some(ref proxy) = init.proxy {
         if let Some(ref addrs) = init.pinned_addrs {
-            // Dedicated per-request PinnedAddrRegistry and non-shared Client so pinned
+            // Dedicated non-shared Client with immutable PinnedTarget so pinned
             // proxied tunnels never share keep-alive sockets with unpinned or unguarded pools.
-            let pinned_registry = PinnedAddrRegistry::new();
-            if let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default()) {
-                _pinned_addr_guard = Some(pinned_registry.register(host, port, addrs.clone()));
-            }
+            let pinned_target = match (url.host_str(), url.port_or_known_default()) {
+                (Some(host), Some(port)) => Some(PinnedTarget::new(host, port, addrs.clone())),
+                _ => None,
+            };
             let connector = build_proxy_connector(
                 proxy,
-                connect_timeouts,
-                Some(pinned_registry),
+                init.connect_timeout,
+                pinned_target,
                 init.block_private_ips,
                 init.allow_loopback,
                 Some(dns_cache),
@@ -335,14 +332,53 @@ async fn execute_fetch_once(
         } else if init.block_private_ips && init.allow_loopback {
             // Isolate unpinned allow-loopback proxied requests from `guarded_pool` and `pool`
             // so strict `allow_loopback: false` callers never share loopback sockets.
-            let connector =
-                build_proxy_connector(proxy, connect_timeouts, None, true, true, Some(dns_cache))?;
+            let connector = build_proxy_connector(
+                proxy,
+                init.connect_timeout,
+                None,
+                true,
+                true,
+                Some(dns_cache),
+            )?;
             Client::builder()
                 .connector(connector.clone())
                 .tls_connector(RustlsTlsConnector::from(Arc::clone(http_tls)).connector(connector))
                 .build(build_shared_client_cfg(
                     "CORDIS-HTTP-PROXY-GUARDED-LOOPBACK",
                 ))
+        } else if let Some(timeout_ms) = init.connect_timeout {
+            let key = TimeoutClientKey::proxied(
+                init.block_private_ips,
+                ProxyKey::from_descriptor(proxy, scope),
+                timeout_ms,
+            );
+            let mut p = timeout_client_pool.borrow_mut();
+            p.get_or_insert_with(
+                key,
+                |_| {
+                    let connector = build_proxy_connector(
+                        proxy,
+                        Some(timeout_ms),
+                        None,
+                        init.block_private_ips,
+                        false,
+                        init.block_private_ips.then_some(dns_cache),
+                    )?;
+                    Ok::<Client, HttpError>(
+                        Client::builder()
+                            .connector(connector.clone())
+                            .tls_connector(
+                                RustlsTlsConnector::from(Arc::clone(http_tls)).connector(connector),
+                            )
+                            .build(build_shared_client_cfg(if init.block_private_ips {
+                                "CORDIS-HTTP-PROXY-GUARDED-TIMEOUT"
+                            } else {
+                                "CORDIS-HTTP-PROXY-TIMEOUT"
+                            })),
+                    )
+                },
+                drop,
+            )?
         } else {
             let target_pool = if init.block_private_ips {
                 guarded_pool
@@ -356,7 +392,6 @@ async fn execute_fetch_once(
                 || {
                     build_cached_proxy_client(
                         proxy,
-                        connect_timeouts,
                         http_tls,
                         init.block_private_ips,
                         init.block_private_ips.then_some(dns_cache),
@@ -399,6 +434,7 @@ async fn execute_fetch_once(
             addrs,
             init.block_private_ips,
             init.allow_loopback,
+            init.connect_timeout,
         );
         let entry = {
             let mut p = pinned_pool.borrow_mut();
@@ -406,15 +442,13 @@ async fn execute_fetch_once(
             p.get_or_insert_with(
                 key,
                 |canonical_key| {
-                    let pinned_registry = PinnedAddrRegistry::new();
-                    let guard = pinned_registry.register(
-                        canonical_key.host(),
-                        canonical_key.port(),
-                        canonical_key.addrs().to_vec(),
-                    );
                     let connector = DirectConnector {
-                        connect_timeouts: connect_timeouts.clone(),
-                        pinned_addrs: pinned_registry,
+                        connect_timeout_ms: canonical_key.connect_timeout_ms(),
+                        pinned_target: Some(PinnedTarget::new(
+                            canonical_key.host(),
+                            canonical_key.port(),
+                            canonical_key.addrs().to_vec(),
+                        )),
                         block_private_ips: init.block_private_ips,
                         allow_loopback: init.allow_loopback,
                         dns_cache: Some(dns_cache.clone()),
@@ -425,7 +459,7 @@ async fn execute_fetch_once(
                             RustlsTlsConnector::from(Arc::clone(http_tls)).connector(connector),
                         )
                         .build(build_shared_client_cfg("CORDIS-HTTP-PINNED"));
-                    Ok::<CachedPinnedClient, HttpError>(CachedPinnedClient::new(client, guard))
+                    Ok::<CachedPinnedClient, HttpError>(CachedPinnedClient::new(client))
                 },
                 |evicted| evicted.close(),
             )?
@@ -436,8 +470,8 @@ async fn execute_fetch_once(
     } else if init.block_private_ips && init.allow_loopback {
         // Isolate unpinned allow-loopback direct requests from `guarded_client` and `default_client`.
         let connector = DirectConnector {
-            connect_timeouts: connect_timeouts.clone(),
-            pinned_addrs: PinnedAddrRegistry::new(),
+            connect_timeout_ms: init.connect_timeout,
+            pinned_target: None,
             block_private_ips: true,
             allow_loopback: true,
             dns_cache: Some(dns_cache.clone()),
@@ -446,6 +480,34 @@ async fn execute_fetch_once(
             .connector(connector.clone())
             .tls_connector(RustlsTlsConnector::from(Arc::clone(http_tls)).connector(connector))
             .build(build_shared_client_cfg("CORDIS-HTTP-GUARDED-LOOPBACK"))
+    } else if let Some(timeout_ms) = init.connect_timeout {
+        let key = TimeoutClientKey::direct(init.block_private_ips, timeout_ms);
+        let mut p = timeout_client_pool.borrow_mut();
+        p.get_or_insert_with(
+            key,
+            |_| {
+                let connector = DirectConnector {
+                    connect_timeout_ms: Some(timeout_ms),
+                    pinned_target: None,
+                    block_private_ips: init.block_private_ips,
+                    allow_loopback: false,
+                    dns_cache: init.block_private_ips.then(|| dns_cache.clone()),
+                };
+                Ok::<Client, HttpError>(
+                    Client::builder()
+                        .connector(connector.clone())
+                        .tls_connector(
+                            RustlsTlsConnector::from(Arc::clone(http_tls)).connector(connector),
+                        )
+                        .build(build_shared_client_cfg(if init.block_private_ips {
+                            "CORDIS-HTTP-GUARDED-TIMEOUT"
+                        } else {
+                            "CORDIS-HTTP-TIMEOUT"
+                        })),
+                )
+            },
+            drop,
+        )?
     } else if init.block_private_ips {
         guarded_client.clone()
     } else {
@@ -486,11 +548,6 @@ async fn execute_fetch_once(
         _ => DEFAULT_CONNECT_TIMEOUT_MS,
     };
     let effective_connect_timeout_ms = init.connect_timeout.unwrap_or(default_connect_ms);
-    let _connect_timeout_guard = init.connect_timeout.and_then(|ms| {
-        let host = url.host_str()?;
-        let port = url.port_or_known_default()?;
-        Some(connect_timeouts.register(host, port, ms))
-    });
 
     let url_for_body = sanitize_parsed_url(url);
     let body_timeout_ms = init.body_timeout.filter(|&ms| ms > 0);

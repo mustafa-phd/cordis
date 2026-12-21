@@ -77,18 +77,73 @@ fn domain_matches(req_host: &str, attr_domain: &str) -> bool {
         && req_host.as_bytes()[req_host.len() - attr_domain.len() - 1] == b'.'
 }
 
-fn is_valid_cookie_name(name: &str) -> bool {
+pub(super) fn is_valid_cookie_name(name: &str) -> bool {
     !name.is_empty()
         && name
             .bytes()
             .all(|b| b > 0x20 && b < 0x7f && !matches!(b, b';' | b'=' | b','))
 }
 
-fn is_valid_cookie_value(value: &str) -> bool {
+pub(super) fn is_valid_cookie_value(value: &str) -> bool {
     value
         .bytes()
         .all(|b| (0x20..0x7f).contains(&b) || b >= 0x80)
         && !value.bytes().any(|b| matches!(b, b';' | b'\r' | b'\n'))
+}
+
+pub(super) fn is_valid_cookie_path(path: &str) -> bool {
+    path.starts_with('/') && !path.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
+#[inline]
+fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+    s.len() >= prefix.len() && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+}
+
+/// Validates RFC 6265bis §4.1.3 `__Secure-` and `__Host-` cookie name prefix invariants.
+pub(super) fn has_valid_cookie_prefix(
+    name: &str,
+    is_secure_origin: bool,
+    secure: bool,
+    host_only: bool,
+    path: &str,
+) -> bool {
+    if starts_with_ignore_ascii_case(name, "__secure-") {
+        return is_secure_origin && secure;
+    }
+    if starts_with_ignore_ascii_case(name, "__host-") {
+        return is_secure_origin && secure && host_only && path == "/";
+    }
+    true
+}
+
+/// Validates and normalizes a persisted cookie domain from a `postcard` snapshot.
+pub(super) fn normalize_snapshot_domain(raw: &str, host_only: bool) -> Option<String> {
+    let trimmed = raw.strip_prefix('.').unwrap_or(raw);
+    let trimmed = trimmed.strip_suffix('.').unwrap_or(trimmed);
+    if trimmed.is_empty()
+        || trimmed.starts_with('.')
+        || trimmed.ends_with('.')
+        || trimmed.contains("..")
+    {
+        return None;
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b':' | b'[' | b']'))
+    {
+        return None;
+    }
+    let normalized = trimmed.to_ascii_lowercase();
+    if (normalized.contains(':') || normalized.contains('[') || normalized.contains(']'))
+        && !is_ip_literal(&normalized)
+    {
+        return None;
+    }
+    if !host_only && (is_ip_literal(&normalized) || !normalized.contains('.')) {
+        return None;
+    }
+    Some(normalized)
 }
 
 fn trim_ows(s: &str) -> &str {
@@ -133,12 +188,25 @@ fn system_time_to_unix_secs(st: std::time::SystemTime) -> Option<i64> {
     }
 }
 
-/// Zero-regex byte-level RFC 6265 `Set-Cookie` header parser.
+/// Zero-regex byte-level RFC 6265bis `Set-Cookie` header parser (assumes a secure origin
+/// for standalone callers; use [`MemoryCookieJar::store_response_cookies_at`] for scheme-aware
+/// origin enforcement).
 pub fn parse_set_cookie(
     header: &str,
     req_host: &str,
     req_path: &str,
     now_unix_secs: i64,
+) -> Option<StoredCookie> {
+    parse_set_cookie_for_origin(header, req_host, req_path, now_unix_secs, true)
+}
+
+/// Zero-regex byte-level RFC 6265bis `Set-Cookie` header parser with explicit origin security.
+pub(super) fn parse_set_cookie_for_origin(
+    header: &str,
+    req_host: &str,
+    req_path: &str,
+    now_unix_secs: i64,
+    is_secure_origin: bool,
 ) -> Option<StoredCookie> {
     let mut segments = header.split(';');
     let name_value = segments.next()?;
@@ -183,7 +251,7 @@ pub fn parse_set_cookie(
                 domain_attr = Some(stripped.to_ascii_lowercase());
             }
         } else if attr_name.eq_ignore_ascii_case("path") {
-            if attr_val.starts_with('/') && !attr_val.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            if is_valid_cookie_path(attr_val) {
                 path_attr = Some(attr_val.to_owned());
             }
         } else if attr_name.eq_ignore_ascii_case("secure") {
@@ -215,7 +283,17 @@ pub fn parse_set_cookie(
         None => (req_host.to_owned(), true),
     };
 
+    // RFC 6265bis §5.6 & §5.7: non-secure origins cannot set `Secure` cookies.
+    if secure && !is_secure_origin {
+        return None;
+    }
+
     let path = path_attr.unwrap_or_else(|| default_cookie_path(req_path));
+
+    // RFC 6265bis §4.1.3: enforce `__Secure-` and `__Host-` prefix invariants.
+    if !has_valid_cookie_prefix(name, is_secure_origin, secure, host_only, &path) {
+        return None;
+    }
 
     // RFC 6265 §5.3: Max-Age takes precedence over Expires.
     let expires_at_unix_secs = match max_age {

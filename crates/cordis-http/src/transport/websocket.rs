@@ -25,11 +25,10 @@ use crate::config::HttpProxyScope;
 use crate::error::HttpError;
 use crate::events::{WebSocketInit, WsMessage, WsOpenInfo};
 use crate::proxy_pool::LruProxyPool;
-use crate::socks::ConnectTimeoutRegistry;
 use crate::ssrf::SsrfDnsCache;
 
 use super::connector::{
-    CachedProxyClient, DEFAULT_CONNECT_TIMEOUT_MS, DirectConnector, PinnedAddrRegistry,
+    CachedProxyClient, DEFAULT_CONNECT_TIMEOUT_MS, DirectConnector, PinnedTarget,
     SSRF_BLOCKED_PREFIX, build_cached_proxy_client, build_proxy_connector, millis_from_u64,
     validate_request_headers,
 };
@@ -42,7 +41,6 @@ const MAX_WS_CONTINUATION_BYTES: usize = 16 * 1024 * 1024;
 pub(super) async fn execute_websocket(
     pool: &Rc<RefCell<LruProxyPool<CachedProxyClient>>>,
     guarded_pool: &Rc<RefCell<LruProxyPool<CachedProxyClient>>>,
-    connect_timeouts: &ConnectTimeoutRegistry,
     http_tls: &Arc<RustlsClientConfig>,
     ws_tls: &Arc<RustlsClientConfig>,
     dns_cache: &SsrfDnsCache,
@@ -77,8 +75,9 @@ pub(super) async fn execute_websocket(
         .set_max_message_size(effective_max_payload)
         .set_close_timeout(millis_from_u64(WS_CLOSE_HANDSHAKE_TIMEOUT_MS));
     if init.timeout.is_some() {
-        // Let `tokio::time::timeout` (and `connect_timeouts` for proxy handshakes)
-        // be the single authoritative timeout when caller specifies `init.timeout`.
+        // Let `tokio::time::timeout` (and the connector's immutable `connect_timeout_ms`
+        // for proxy handshakes) be the single authoritative timeout when caller specifies
+        // `init.timeout`.
         ws_cfg = ws_cfg.set_handshake_timeout(Millis::ZERO);
     }
     for (k, values) in init.headers.iter_grouped() {
@@ -135,11 +134,6 @@ pub(super) async fn execute_websocket(
 
     let shared_cfg = SharedCfg::new("CORDIS-WS").add(ws_cfg).build();
     let ws_timeout_ms = init.timeout.filter(|&ms| ms > 0);
-    let _connect_timeout_guard = init.timeout.and_then(|ms| {
-        let host = url.host_str()?;
-        let port = url.port_or_known_default()?;
-        Some(connect_timeouts.register(host, port, ms))
-    });
 
     let map_ws_err = |e: NtexError<ntex::ws::error::WsClientError>| -> HttpError {
         let ssrf_io = match &*e {
@@ -191,16 +185,15 @@ pub(super) async fn execute_websocket(
 
     let is_tls = matches!(url.scheme(), "wss" | "https");
     let connect_result = if let Some(ref proxy) = init.proxy {
-        let mut _pinned_addr_guard = None;
         let connector_res = if let Some(ref addrs) = init.pinned_addrs {
-            let pinned_registry = PinnedAddrRegistry::new();
-            if let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default()) {
-                _pinned_addr_guard = Some(pinned_registry.register(host, port, addrs.clone()));
-            }
+            let pinned_target = match (url.host_str(), url.port_or_known_default()) {
+                (Some(host), Some(port)) => Some(PinnedTarget::new(host, port, addrs.clone())),
+                _ => None,
+            };
             build_proxy_connector(
                 proxy,
-                connect_timeouts,
-                Some(pinned_registry),
+                init.timeout,
+                pinned_target,
                 init.block_private_ips,
                 false,
                 Some(dns_cache),
@@ -218,7 +211,6 @@ pub(super) async fn execute_websocket(
                 || {
                     build_cached_proxy_client(
                         proxy,
-                        connect_timeouts,
                         http_tls,
                         init.block_private_ips,
                         init.block_private_ips.then_some(dns_cache),
@@ -226,7 +218,12 @@ pub(super) async fn execute_websocket(
                 },
                 |evicted| evicted.close(),
             )
-            .map(|entry| entry.connector.clone())
+            .map(|entry| {
+                entry
+                    .connector
+                    .clone()
+                    .with_connect_timeout_ms(init.timeout)
+            })
         };
         match connector_res {
             Ok(connector) => {
@@ -263,15 +260,14 @@ pub(super) async fn execute_websocket(
             Err(err) => Err(err),
         }
     } else {
-        let pinned_registry = PinnedAddrRegistry::new();
-        let _pinned_addr_guard = init.pinned_addrs.as_ref().and_then(|addrs| {
+        let pinned_target = init.pinned_addrs.as_ref().and_then(|addrs| {
             let host = url.host_str()?;
             let port = url.port_or_known_default()?;
-            Some(pinned_registry.register(host, port, addrs.clone()))
+            Some(PinnedTarget::new(host, port, addrs.clone()))
         });
         let direct = DirectConnector {
-            connect_timeouts: connect_timeouts.clone(),
-            pinned_addrs: pinned_registry,
+            connect_timeout_ms: init.timeout,
+            pinned_target,
             block_private_ips: init.block_private_ips,
             allow_loopback: false,
             dns_cache: Some(dns_cache.clone()),

@@ -1,11 +1,7 @@
-use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use cordis_core::lock::lock;
 use ntex::connect::{Connect, ConnectError};
 use ntex::io::{Base, Io};
 use ntex::service::{Ctx, Service};
@@ -15,7 +11,7 @@ use tokio::net::TcpStream;
 
 use crate::config::{SocksProxyDescriptor, SocksVersion};
 use crate::ssrf::{SSRF_BLOCKED_PREFIX, SsrfDnsCache, is_blocked_ip};
-use crate::transport::PinnedAddrRegistry;
+use crate::transport::PinnedTarget;
 
 use super::handshake::{
     negotiate_socks4, negotiate_socks5, open_socks_stream, validate_socks4_inputs,
@@ -26,65 +22,6 @@ use super::http_connect::{
 };
 
 pub(crate) const DEFAULT_PROXY_HANDSHAKE_TIMEOUT_MS: u64 = 10_000;
-
-type ConnectTimeoutKey = (String, u16);
-type ConnectTimeoutEntry = (u64, u64);
-type ConnectTimeoutMap = HashMap<ConnectTimeoutKey, VecDeque<ConnectTimeoutEntry>>;
-
-/// Shared O(1) registry of active per-request connect timeout overrides keyed by `(host, port)`.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct ConnectTimeoutRegistry {
-    inner: Arc<Mutex<ConnectTimeoutMap>>,
-    next_id: Arc<AtomicU64>,
-}
-
-/// RAII guard that removes a registered per-request connect timeout override on drop.
-pub(crate) struct ConnectTimeoutGuard {
-    registry: ConnectTimeoutRegistry,
-    key: ConnectTimeoutKey,
-    id: u64,
-}
-
-impl Drop for ConnectTimeoutGuard {
-    fn drop(&mut self) {
-        let mut map = lock(&self.registry.inner);
-        if let Some(queue) = map.get_mut(&self.key) {
-            if let Some(pos) = queue.iter().position(|(id, _)| *id == self.id) {
-                queue.remove(pos);
-            }
-            if queue.is_empty() {
-                map.remove(&self.key);
-            }
-        }
-    }
-}
-
-impl ConnectTimeoutRegistry {
-    pub(crate) fn new() -> Self {
-        Self::default()
-    }
-
-    pub(crate) fn register(&self, host: &str, port: u16, timeout_ms: u64) -> ConnectTimeoutGuard {
-        let key = (strip_ipv6_brackets(host).to_ascii_lowercase(), port);
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        lock(&self.inner)
-            .entry(key.clone())
-            .or_default()
-            .push_back((id, timeout_ms));
-        ConnectTimeoutGuard {
-            registry: self.clone(),
-            key,
-            id,
-        }
-    }
-
-    pub(crate) fn lookup(&self, host: &str, port: u16) -> Option<u64> {
-        let key = (strip_ipv6_brackets(host).to_ascii_lowercase(), port);
-        lock(&self.inner)
-            .get(&key)
-            .and_then(|q| q.front().map(|(_, ms)| *ms))
-    }
-}
 
 /// Target proxy protocol for [`ProxyConnector`].
 #[derive(Debug, Clone)]
@@ -106,8 +43,8 @@ pub enum ProxyConnectorKind {
 #[derive(Debug, Clone)]
 pub struct ProxyConnector {
     kind: ProxyConnectorKind,
-    connect_timeouts: Option<ConnectTimeoutRegistry>,
-    pinned_addrs: Option<PinnedAddrRegistry>,
+    connect_timeout_ms: Option<u64>,
+    pinned_target: Option<PinnedTarget>,
     block_private_ips: bool,
     allow_loopback: bool,
     dns_cache: Option<SsrfDnsCache>,
@@ -124,8 +61,8 @@ impl ProxyConnector {
                 proxy_auth: parsed.auth,
                 timeout_ms: DEFAULT_PROXY_HANDSHAKE_TIMEOUT_MS,
             },
-            connect_timeouts: None,
-            pinned_addrs: None,
+            connect_timeout_ms: None,
+            pinned_target: None,
             block_private_ips: false,
             allow_loopback: false,
             dns_cache: None,
@@ -136,23 +73,23 @@ impl ProxyConnector {
     pub fn socks(descriptor: SocksProxyDescriptor) -> Self {
         Self {
             kind: ProxyConnectorKind::Socks(descriptor),
-            connect_timeouts: None,
-            pinned_addrs: None,
+            connect_timeout_ms: None,
+            pinned_target: None,
             block_private_ips: false,
             allow_loopback: false,
             dns_cache: None,
         }
     }
 
-    /// Attaches a shared per-request connect timeout override registry to this connector.
-    pub(crate) fn with_connect_timeouts(mut self, registry: ConnectTimeoutRegistry) -> Self {
-        self.connect_timeouts = Some(registry);
+    /// Attaches an immutable per-connector connect timeout override (`Some(0)` disables timeout).
+    pub(crate) fn with_connect_timeout_ms(mut self, timeout_ms: Option<u64>) -> Self {
+        self.connect_timeout_ms = timeout_ms;
         self
     }
 
-    /// Attaches a per-request pinned address registry to this connector.
-    pub(crate) fn with_pinned_addrs(mut self, registry: PinnedAddrRegistry) -> Self {
-        self.pinned_addrs = Some(registry);
+    /// Attaches an immutable pinned socket address target to this connector.
+    pub(crate) fn with_pinned_target(mut self, target: PinnedTarget) -> Self {
+        self.pinned_target = Some(target);
         self
     }
 
@@ -208,9 +145,10 @@ impl ProxyConnector {
         dest_port: u16,
     ) -> Result<Vec<(String, u16)>, io::Error> {
         let pinned = self
-            .pinned_addrs
+            .pinned_target
             .as_ref()
-            .and_then(|reg| reg.lookup(dest_host, dest_port));
+            .filter(|target| target.matches(dest_host, dest_port))
+            .map(PinnedTarget::addrs);
 
         match pinned {
             Some(addrs) => {
@@ -230,7 +168,7 @@ impl ProxyConnector {
                         format!("{SSRF_BLOCKED_PREFIX} blocked IP address"),
                     ));
                 }
-                self.select_validated_targets(&addrs)
+                self.select_validated_targets(addrs)
             }
             None if self.block_private_ips => {
                 let clean_host = strip_ipv6_brackets(dest_host);
@@ -395,13 +333,9 @@ impl Service<SharedCfg, Connect<ntex::url::Url>> for ProxyConnector {
     ) -> Result<Self::Res, Self::Error> {
         let host = req.host().to_owned();
         let port = req.port();
-        let timeout_override = self
-            .connect_timeouts
-            .as_ref()
-            .and_then(|reg| reg.lookup(&host, port));
 
         let stream = self
-            .connect_tcp_with_timeout(&host, port, timeout_override)
+            .connect_tcp_with_timeout(&host, port, self.connect_timeout_ms)
             .await
             .map_err(|e| NtexError::from(ConnectError::Io(e)))?;
 

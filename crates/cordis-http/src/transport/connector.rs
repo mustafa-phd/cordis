@@ -1,13 +1,9 @@
-use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::SocketAddr;
 use std::rc::Rc;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
-
-use cordis_core::lock::lock;
 
 use ntex::client::{Client, ClientConfig};
 use ntex::connect::rustls::TlsConnector as RustlsTlsConnector;
@@ -22,7 +18,7 @@ use tokio::net::TcpStream;
 
 use crate::config::{HttpHeaders, ProxyDescriptor};
 use crate::error::HttpError;
-use crate::socks::{ConnectTimeoutRegistry, DEFAULT_PROXY_HANDSHAKE_TIMEOUT_MS, ProxyConnector};
+use crate::socks::{DEFAULT_PROXY_HANDSHAKE_TIMEOUT_MS, ProxyConnector};
 pub(super) use crate::ssrf::SSRF_BLOCKED_PREFIX;
 use crate::ssrf::{SsrfDnsCache, is_blocked_ip};
 use crate::wire::{is_valid_http_field_value, is_valid_http_host, is_valid_http_token};
@@ -80,84 +76,48 @@ pub(super) fn is_event_stream_headers(headers: &HttpHeaders) -> bool {
     })
 }
 
-type PinnedAddrKey = (String, u16);
-type PinnedAddrEntry = (u64, Vec<SocketAddr>);
-type PinnedAddrMap = HashMap<PinnedAddrKey, VecDeque<PinnedAddrEntry>>;
-
-fn normalize_registry_host(host: &str) -> String {
+#[inline]
+fn strip_ipv6_brackets(host: &str) -> &str {
     host.strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(host)
-        .to_ascii_lowercase()
 }
 
-/// Shared O(1) registry of active per-request pinned socket addresses keyed by `(host, port)`.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct PinnedAddrRegistry {
-    inner: Arc<Mutex<PinnedAddrMap>>,
-    next_id: Arc<AtomicU64>,
+/// Immutable per-connector pinned socket address target for O(1), lock-free dialing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PinnedTarget {
+    host: String,
+    port: u16,
+    addrs: Arc<[SocketAddr]>,
 }
 
-/// RAII guard that removes a registered per-request pinned address entry on drop.
-pub(crate) struct PinnedAddrGuard {
-    registry: PinnedAddrRegistry,
-    key: PinnedAddrKey,
-    id: u64,
-}
-
-impl Drop for PinnedAddrGuard {
-    fn drop(&mut self) {
-        let mut map = lock(&self.registry.inner);
-        if let Some(queue) = map.get_mut(&self.key) {
-            if let Some(pos) = queue.iter().position(|(id, _)| *id == self.id) {
-                queue.remove(pos);
-            }
-            if queue.is_empty() {
-                map.remove(&self.key);
-            }
-        }
-    }
-}
-
-impl PinnedAddrRegistry {
-    pub(crate) fn new() -> Self {
-        Self::default()
-    }
-
-    pub(crate) fn register(
-        &self,
-        host: &str,
-        port: u16,
-        addrs: Vec<SocketAddr>,
-    ) -> PinnedAddrGuard {
-        let key = (normalize_registry_host(host), port);
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        lock(&self.inner)
-            .entry(key.clone())
-            .or_default()
-            .push_back((id, addrs));
-        PinnedAddrGuard {
-            registry: self.clone(),
-            key,
-            id,
+impl PinnedTarget {
+    pub(crate) fn new(host: &str, port: u16, addrs: impl Into<Arc<[SocketAddr]>>) -> Self {
+        Self {
+            host: strip_ipv6_brackets(host).to_ascii_lowercase(),
+            port,
+            addrs: addrs.into(),
         }
     }
 
-    pub(crate) fn lookup(&self, host: &str, port: u16) -> Option<Vec<SocketAddr>> {
-        let key = (normalize_registry_host(host), port);
-        lock(&self.inner)
-            .get(&key)
-            .and_then(|q| q.front().map(|(_, addrs)| addrs.clone()))
+    #[inline]
+    pub(crate) fn matches(&self, host: &str, port: u16) -> bool {
+        self.port == port && strip_ipv6_brackets(host).eq_ignore_ascii_case(&self.host)
+    }
+
+    #[inline]
+    pub(crate) fn addrs(&self) -> &[SocketAddr] {
+        &self.addrs
     }
 }
 
-/// Direct TCP connector for `ntex::client::Client` that enforces per-request
-/// `connect_timeout` overrides, optional pinned `SocketAddr` dialing without
+/// Direct TCP connector for `ntex::client::Client` that enforces immutable
+/// `connect_timeout_ms` overrides, optional pinned `SocketAddr` dialing without
 /// a second DNS lookup, and optional fail-closed SSRF IP filtering.
 #[derive(Clone)]
 pub(super) struct DirectConnector {
-    pub(super) connect_timeouts: ConnectTimeoutRegistry,
-    pub(super) pinned_addrs: PinnedAddrRegistry,
+    pub(super) connect_timeout_ms: Option<u64>,
+    pub(super) pinned_target: Option<PinnedTarget>,
     pub(super) block_private_ips: bool,
     pub(super) allow_loopback: bool,
     pub(super) dns_cache: Option<SsrfDnsCache>,
@@ -195,15 +155,15 @@ impl Service<SharedCfg, Connect<ntex::url::Url>> for DirectConnector {
     ) -> Result<Self::Res, Self::Error> {
         let host = req.host().to_owned();
         let port = req.port();
-        let clean_host = host
-            .strip_prefix('[')
-            .and_then(|s| s.strip_suffix(']'))
-            .unwrap_or(&host);
+        let clean_host = strip_ipv6_brackets(&host);
         let timeout_ms = self
-            .connect_timeouts
-            .lookup(&host, port)
+            .connect_timeout_ms
             .unwrap_or(DEFAULT_CONNECT_TIMEOUT_MS);
-        let pinned = self.pinned_addrs.lookup(&host, port);
+        let pinned = self
+            .pinned_target
+            .as_ref()
+            .filter(|target| target.matches(&host, port))
+            .map(PinnedTarget::addrs);
 
         let stream = match pinned {
             Some(addrs) => {
@@ -223,7 +183,7 @@ impl Service<SharedCfg, Connect<ntex::url::Url>> for DirectConnector {
                         format!("{SSRF_BLOCKED_PREFIX} blocked IP address"),
                     ))));
                 }
-                connect_socket_addrs(addrs.as_slice(), timeout_ms).await?
+                connect_socket_addrs(addrs, timeout_ms).await?
             }
             None if self.block_private_ips => {
                 let cache = self.dns_cache.clone().unwrap_or_default();
@@ -286,8 +246,8 @@ impl CachedProxyClient {
 
 pub(super) fn build_proxy_connector(
     proxy: &ProxyDescriptor,
-    connect_timeouts: &ConnectTimeoutRegistry,
-    pinned_addrs: Option<PinnedAddrRegistry>,
+    connect_timeout_ms: Option<u64>,
+    pinned_target: Option<PinnedTarget>,
     block_private_ips: bool,
     allow_loopback: bool,
     dns_cache: Option<&SsrfDnsCache>,
@@ -297,9 +257,9 @@ pub(super) fn build_proxy_connector(
             .map_err(|e| {
                 HttpError::config_error(format!("invalid HTTP proxy descriptor: {e}")).with_cause(e)
             })?
-            .with_connect_timeouts(connect_timeouts.clone()),
+            .with_connect_timeout_ms(connect_timeout_ms),
         ProxyDescriptor::Socks(socks) => {
-            ProxyConnector::socks(socks.clone()).with_connect_timeouts(connect_timeouts.clone())
+            ProxyConnector::socks(socks.clone()).with_connect_timeout_ms(connect_timeout_ms)
         }
         ProxyDescriptor::Custom { kind, .. } => {
             return Err(HttpError::config_error(format!(
@@ -307,8 +267,8 @@ pub(super) fn build_proxy_connector(
             )));
         }
     };
-    if let Some(pinned) = pinned_addrs {
-        connector = connector.with_pinned_addrs(pinned);
+    if let Some(pinned) = pinned_target {
+        connector = connector.with_pinned_target(pinned);
     }
     if block_private_ips {
         connector = connector.with_block_private_ips(true);
@@ -324,19 +284,11 @@ pub(super) fn build_proxy_connector(
 
 pub(super) fn build_cached_proxy_client(
     proxy: &ProxyDescriptor,
-    connect_timeouts: &ConnectTimeoutRegistry,
     http_tls: &Arc<RustlsClientConfig>,
     block_private_ips: bool,
     dns_cache: Option<&SsrfDnsCache>,
 ) -> Result<CachedProxyClient, HttpError> {
-    let connector = build_proxy_connector(
-        proxy,
-        connect_timeouts,
-        None,
-        block_private_ips,
-        false,
-        dns_cache,
-    )?;
+    let connector = build_proxy_connector(proxy, None, None, block_private_ips, false, dns_cache)?;
     match proxy {
         ProxyDescriptor::Http { url } => {
             let http_forward = HttpForwardProxyConn::new(url).map_err(|e| {
@@ -385,6 +337,10 @@ pub(super) fn build_cached_proxy_client(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
+    use cordis_core::lock::lock;
+
     use super::*;
     use crate::body::RequestBody;
     use crate::config::{HttpHeaders, RedirectMode};
@@ -395,35 +351,22 @@ mod tests {
     use url::Url;
 
     #[test]
-    fn pinned_addr_registry_raii_cleanup_and_normalization() {
-        let registry = PinnedAddrRegistry::new();
+    fn pinned_target_matching_and_normalization() {
         let addr1: SocketAddr = "127.0.0.1:8080".parse().unwrap();
-        let addr2: SocketAddr = "127.0.0.1:9090".parse().unwrap();
+        let target = PinnedTarget::new("Example.COM", 443, vec![addr1]);
 
-        assert!(registry.lookup("Example.COM", 443).is_none());
+        assert!(target.matches("example.com", 443));
+        assert!(target.matches("EXAMPLE.COM", 443));
+        assert!(!target.matches("example.com", 80));
+        assert!(!target.matches("other.com", 443));
+        assert_eq!(target.addrs(), &[addr1]);
 
-        let g1 = registry.register("Example.COM", 443, vec![addr1]);
-        assert_eq!(registry.lookup("example.com", 443), Some(vec![addr1]));
-        assert_eq!(registry.lookup("EXAMPLE.COM", 443), Some(vec![addr1]));
-        assert!(registry.lookup("example.com", 80).is_none());
-
-        let g2 = registry.register("example.com", 443, vec![addr2]);
-        // FIFO ordering: first active guard wins until dropped.
-        assert_eq!(registry.lookup("example.com", 443), Some(vec![addr1]));
-
-        drop(g1);
-        assert_eq!(registry.lookup("example.com", 443), Some(vec![addr2]));
-
-        drop(g2);
-        assert!(registry.lookup("example.com", 443).is_none());
-
-        // IPv6 bracket normalization
         let v6_addr: SocketAddr = "[::1]:8443".parse().unwrap();
-        let g3 = registry.register("[::1]", 8443, vec![v6_addr]);
-        assert_eq!(registry.lookup("::1", 8443), Some(vec![v6_addr]));
-        assert_eq!(registry.lookup("[::1]", 8443), Some(vec![v6_addr]));
-        drop(g3);
-        assert!(registry.lookup("::1", 8443).is_none());
+        let v6_target = PinnedTarget::new("[::1]", 8443, vec![v6_addr]);
+        assert!(v6_target.matches("::1", 8443));
+        assert!(v6_target.matches("[::1]", 8443));
+        assert!(!v6_target.matches("::1", 443));
+        assert_eq!(v6_target.addrs(), &[v6_addr]);
     }
 
     async fn spawn_echo_host_server(
