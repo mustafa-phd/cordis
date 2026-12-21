@@ -2523,7 +2523,9 @@ async fn static_67_precompressed_range_bypass_and_encoding_distinct_etags() {
     assert_eq!(r_range.text().await.unwrap(), "2345");
 
     // 2. Encoding-distinct ETags for uncompressed, br, and gzip
-    let r_raw = env.req("GET", "/data.txt", &[]).await;
+    let r_raw = env
+        .req("GET", "/data.txt", &[("accept-encoding", "identity")])
+        .await;
     let r_br = env
         .req("GET", "/data.txt", &[("accept-encoding", "br")])
         .await;
