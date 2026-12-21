@@ -452,3 +452,276 @@ async fn timeout_dropped_futures_leave_scope_healthy() {
     scope.dispose();
     assert_eq!(disposed.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test(start_paused = true)]
+async fn debounce_rapid_burst_fires_only_final_args_once() {
+    let scope = CancellationScope::new();
+    let timer = TimerService::new(scope);
+
+    let seen = Arc::new(Mutex::new(Vec::<usize>::new()));
+    let s = Arc::clone(&seen);
+    let debounced = timer.debounce(Duration::from_millis(100), move |v| {
+        s.lock().unwrap().push(v);
+    });
+
+    for i in 0..10_000 {
+        debounced.call(i);
+    }
+
+    advance(99).await;
+    assert!(seen.lock().unwrap().is_empty());
+
+    advance(1).await;
+    assert_eq!(*seen.lock().unwrap(), vec![9_999]);
+
+    advance(500).await;
+    assert_eq!(*seen.lock().unwrap(), vec![9_999]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn throttle_rapid_trailing_burst_fires_leading_and_final_trailing_once() {
+    let scope = CancellationScope::new();
+    let timer = TimerService::new(scope);
+
+    let seen = Arc::new(Mutex::new(Vec::<usize>::new()));
+    let s = Arc::clone(&seen);
+    let throttled = timer.throttle(Duration::from_millis(100), false, move |v| {
+        s.lock().unwrap().push(v);
+    });
+
+    // First call executes immediately; subsequent burst updates trailing args.
+    for i in 0..=10_000 {
+        throttled.call(i);
+    }
+    assert_eq!(*seen.lock().unwrap(), vec![0]);
+
+    advance(99).await;
+    assert_eq!(*seen.lock().unwrap(), vec![0]);
+
+    advance(1).await;
+    assert_eq!(*seen.lock().unwrap(), vec![0, 10_000]);
+
+    advance(500).await;
+    assert_eq!(*seen.lock().unwrap(), vec![0, 10_000]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn debounce_paused_clock_resets_across_multiple_cycles() {
+    let scope = CancellationScope::new();
+    let timer = TimerService::new(scope);
+
+    let seen = Arc::new(Mutex::new(Vec::<usize>::new()));
+    let s = Arc::clone(&seen);
+    let debounced = timer.debounce(Duration::from_millis(100), move |v| {
+        s.lock().unwrap().push(v);
+    });
+
+    // Cycle 1: repeated resets push the deadline forward each time.
+    debounced.call(1);
+    advance(60).await;
+    debounced.call(2);
+    advance(60).await;
+    assert!(seen.lock().unwrap().is_empty());
+    debounced.call(3);
+    advance(99).await;
+    assert!(seen.lock().unwrap().is_empty());
+    advance(1).await;
+    assert_eq!(*seen.lock().unwrap(), vec![3]);
+
+    // Worker goes idle, then handles Cycle 2 cleanly with fresh deadline resets.
+    advance(500).await;
+    debounced.call(10);
+    advance(50).await;
+    debounced.call(20);
+    advance(99).await;
+    assert_eq!(*seen.lock().unwrap(), vec![3]);
+    advance(1).await;
+    assert_eq!(*seen.lock().unwrap(), vec![3, 20]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn reentrant_call_dispose_and_arg_drop_do_not_deadlock() {
+    let scope = CancellationScope::new();
+    let timer = TimerService::new(scope);
+
+    // 1. Re-entrant `call` and `dispose` inside a debounce callback.
+    let seen = Arc::new(Mutex::new(Vec::<usize>::new()));
+    let holder: Arc<Mutex<Option<Scheduled<usize>>>> = Arc::new(Mutex::new(None));
+    let s = Arc::clone(&seen);
+    let h = Arc::clone(&holder);
+    let debounced = timer.debounce(Duration::from_millis(50), move |v| {
+        s.lock().unwrap().push(v);
+        if let Some(sched) = h.lock().unwrap().as_ref().cloned() {
+            if v == 1 {
+                sched.call(2);
+            } else if v == 2 {
+                sched.dispose();
+                sched.call(3);
+            }
+        }
+    });
+    *holder.lock().unwrap() = Some(debounced.clone());
+
+    debounced.call(1);
+    advance(50).await;
+    assert_eq!(*seen.lock().unwrap(), vec![1]);
+    advance(50).await;
+    assert_eq!(*seen.lock().unwrap(), vec![1, 2]);
+    advance(200).await;
+    assert_eq!(*seen.lock().unwrap(), vec![1, 2]);
+
+    // 2. Replaced `pending_args` with a re-entrant Drop implementation must not deadlock.
+    struct ReentrantDropArg {
+        value: usize,
+        on_drop: Option<Box<dyn FnOnce() + Send>>,
+    }
+
+    impl Drop for ReentrantDropArg {
+        fn drop(&mut self) {
+            if let Some(f) = self.on_drop.take() {
+                f();
+            }
+        }
+    }
+
+    let drop_ran = Arc::new(AtomicUsize::new(0));
+    let drop_seen = Arc::new(Mutex::new(Vec::<usize>::new()));
+    let ds = Arc::clone(&drop_seen);
+    let drop_debounced = timer.debounce(Duration::from_millis(50), move |arg: ReentrantDropArg| {
+        ds.lock().unwrap().push(arg.value);
+    });
+
+    let dd_clone = drop_debounced.clone();
+    let dr = Arc::clone(&drop_ran);
+    drop_debounced.call(ReentrantDropArg {
+        value: 1,
+        on_drop: Some(Box::new(move || {
+            dr.fetch_add(1, Ordering::SeqCst);
+            // Re-entrantly call the same Scheduled handle from inside Drop of replaced arg.
+            dd_clone.call(ReentrantDropArg {
+                value: 3,
+                on_drop: None,
+            });
+        })),
+    });
+
+    // Replacing arg 1 drops it outside the mutex, triggering the re-entrant call(3).
+    drop_debounced.call(ReentrantDropArg {
+        value: 2,
+        on_drop: None,
+    });
+    assert_eq!(drop_ran.load(Ordering::SeqCst), 1);
+
+    advance(50).await;
+    assert_eq!(*drop_seen.lock().unwrap(), vec![3]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancellation_scope_lifo_order_with_repeated_remove_disposer() {
+    let scope = CancellationScope::new();
+    let order = Arc::new(Mutex::new(Vec::<usize>::new()));
+    let mut ids = Vec::new();
+
+    for i in 0..20 {
+        let ord = Arc::clone(&order);
+        ids.push(
+            scope
+                .on_dispose(move || {
+                    ord.lock().unwrap().push(i);
+                })
+                .unwrap(),
+        );
+    }
+
+    // Remove all even-numbered disposers, plus repeat removals to confirm idempotency.
+    for i in (0..20).step_by(2) {
+        scope.remove_disposer(ids[i]);
+        scope.remove_disposer(ids[i]);
+    }
+
+    // Register more disposers after removals to exercise slab slot reuse.
+    for i in 20..25 {
+        let ord = Arc::clone(&order);
+        scope.on_dispose(move || {
+            ord.lock().unwrap().push(i);
+        });
+    }
+
+    // Re-removing old IDs must not affect newly registered disposers.
+    for i in (0..20).step_by(2) {
+        scope.remove_disposer(ids[i]);
+    }
+
+    assert!(!scope.is_disposed());
+    scope.dispose();
+    assert!(scope.is_disposed());
+
+    let expected: Vec<usize> = (20..25)
+        .rev()
+        .chain((0..20).filter(|i| i % 2 == 1).rev())
+        .collect();
+    assert_eq!(*order.lock().unwrap(), expected);
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancellation_scope_isolates_panics_in_dispose_and_on_dispose() {
+    let scope = CancellationScope::new();
+    let timer = TimerService::new(scope.clone());
+
+    let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+    let sibling_timer_fired = Arc::new(AtomicUsize::new(0));
+
+    // Register a sibling timeout before a panicking disposer.
+    let stf = Arc::clone(&sibling_timer_fired);
+    let _timeout_handle = timer.timeout_cb(Duration::from_millis(50), move || {
+        stf.fetch_add(1, Ordering::SeqCst);
+    });
+
+    let o1 = Arc::clone(&order);
+    scope.on_dispose(move || {
+        o1.lock().unwrap().push("first");
+    });
+
+    scope.on_dispose(|| {
+        panic!("simulated disposer panic #1");
+    });
+
+    // Register a sibling debounce between two panicking disposers.
+    let stf2 = Arc::clone(&sibling_timer_fired);
+    let debounced = timer.debounce(Duration::from_millis(50), move |()| {
+        stf2.fetch_add(1, Ordering::SeqCst);
+    });
+    debounced.call(());
+
+    let o2 = Arc::clone(&order);
+    scope.on_dispose(move || {
+        o2.lock().unwrap().push("middle");
+    });
+
+    scope.on_dispose(|| {
+        panic!("simulated disposer panic #2");
+    });
+
+    let o3 = Arc::clone(&order);
+    scope.on_dispose(move || {
+        o3.lock().unwrap().push("last");
+    });
+
+    // dispose() must not unwind, and all non-panicking callbacks & sibling timers must run/cancel.
+    scope.dispose();
+    assert!(scope.is_disposed());
+    assert_eq!(*order.lock().unwrap(), vec!["last", "middle", "first"]);
+
+    advance(200).await;
+    assert_eq!(
+        sibling_timer_fired.load(Ordering::SeqCst),
+        0,
+        "sibling timers must still be cancelled even when another disposer panics"
+    );
+
+    // Calling on_dispose on an already-disposed scope must also isolate panics and return None.
+    let id = scope.on_dispose(|| {
+        panic!("simulated immediate on_dispose panic");
+    });
+    assert_eq!(id, None);
+}
