@@ -176,16 +176,24 @@ pub type ServerRequest = HttpRequestEnvelope;
 /// Backwards-compatible alias for [`HttpResponseEnvelope`].
 pub type ServerResponse = HttpResponseEnvelope;
 
+#[cfg(feature = "runtime")]
+#[derive(Serialize)]
+struct RegisterRouteRequestRef<'a> {
+    method: &'a str,
+    path: &'a str,
+    event_name: &'a str,
+}
+
 /// Registers an HTTP route on the host `server` service.
 #[cfg(feature = "runtime")]
 pub fn register_route(method: &str, path: &str, event_name: &str) -> Result<u64, GuestError> {
     let resp: RegisterRouteResponse = call_service(
         SERVICE_SERVER,
         "register_route",
-        &RegisterRouteRequest {
-            method: method.to_string(),
-            path: path.to_string(),
-            event_name: event_name.to_string(),
+        &RegisterRouteRequestRef {
+            method,
+            path,
+            event_name,
         },
     )?;
     Ok(resp.route_id)
@@ -200,4 +208,28 @@ pub fn unregister_route(route_id: u64) -> Result<bool, GuestError> {
         &UnregisterRouteRequest { route_id },
     )?;
     Ok(resp.removed)
+}
+
+#[cfg(all(test, feature = "runtime"))]
+mod tests {
+    use super::*;
+    use crate::codec::encode;
+
+    #[test]
+    fn borrowed_server_requests_match_owned_postcard_bytes() {
+        assert_eq!(
+            encode(&RegisterRouteRequest {
+                method: "POST".to_string(),
+                path: "/api/v1/items".to_string(),
+                event_name: "route:items:create".to_string(),
+            })
+            .unwrap(),
+            encode(&RegisterRouteRequestRef {
+                method: "POST",
+                path: "/api/v1/items",
+                event_name: "route:items:create",
+            })
+            .unwrap(),
+        );
+    }
 }

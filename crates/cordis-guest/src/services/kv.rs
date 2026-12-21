@@ -1,8 +1,6 @@
 //! Typed `postcard` client for the isolated `kv` host service.
 
 use alloc::string::String;
-#[cfg(feature = "runtime")]
-use alloc::string::ToString;
 use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
 
@@ -86,17 +84,45 @@ pub struct KvListKeysResponse {
     pub keys: Vec<String>,
 }
 
+#[cfg(feature = "runtime")]
+#[derive(Serialize)]
+struct KvGetRequestRef<'a> {
+    store: &'a str,
+    key: &'a str,
+}
+
+#[cfg(feature = "runtime")]
+#[derive(Serialize)]
+struct KvSetRequestRef<'a> {
+    store: &'a str,
+    key: &'a str,
+    value: &'a [u8],
+}
+
+#[cfg(feature = "runtime")]
+#[derive(Serialize)]
+struct KvDeleteRequestRef<'a> {
+    store: &'a str,
+    key: &'a str,
+}
+
+#[cfg(feature = "runtime")]
+#[derive(Serialize)]
+struct KvExistsRequestRef<'a> {
+    store: &'a str,
+    key: &'a str,
+}
+
+#[cfg(feature = "runtime")]
+#[derive(Serialize)]
+struct KvListKeysRequestRef<'a> {
+    store: &'a str,
+}
+
 /// Reads raw bytes for `key` from `store`.
 #[cfg(feature = "runtime")]
 pub fn get(store: &str, key: &str) -> Result<Option<Vec<u8>>, GuestError> {
-    let resp: KvGetResponse = call_service(
-        SERVICE_KV,
-        "get",
-        &KvGetRequest {
-            store: store.to_string(),
-            key: key.to_string(),
-        },
-    )?;
+    let resp: KvGetResponse = call_service(SERVICE_KV, "get", &KvGetRequestRef { store, key })?;
     Ok(resp.value)
 }
 
@@ -118,10 +144,10 @@ pub fn set(store: &str, key: &str, value: Vec<u8>) -> Result<(), GuestError> {
     call_service(
         SERVICE_KV,
         "set",
-        &KvSetRequest {
-            store: store.to_string(),
-            key: key.to_string(),
-            value,
+        &KvSetRequestRef {
+            store,
+            key,
+            value: &value,
         },
     )
 }
@@ -140,40 +166,111 @@ pub fn set_typed<T: Serialize + ?Sized>(
 /// Deletes `key` from `store`, returning `true` if it existed.
 #[cfg(feature = "runtime")]
 pub fn delete(store: &str, key: &str) -> Result<bool, GuestError> {
-    let resp: KvDeleteResponse = call_service(
-        SERVICE_KV,
-        "delete",
-        &KvDeleteRequest {
-            store: store.to_string(),
-            key: key.to_string(),
-        },
-    )?;
+    let resp: KvDeleteResponse =
+        call_service(SERVICE_KV, "delete", &KvDeleteRequestRef { store, key })?;
     Ok(resp.deleted)
 }
 
 /// Returns `true` if `key` exists in `store`.
 #[cfg(feature = "runtime")]
 pub fn exists(store: &str, key: &str) -> Result<bool, GuestError> {
-    let resp: KvExistsResponse = call_service(
-        SERVICE_KV,
-        "exists",
-        &KvExistsRequest {
-            store: store.to_string(),
-            key: key.to_string(),
-        },
-    )?;
+    let resp: KvExistsResponse =
+        call_service(SERVICE_KV, "exists", &KvExistsRequestRef { store, key })?;
     Ok(resp.exists)
 }
 
 /// Lists all keys currently stored in `store`.
 #[cfg(feature = "runtime")]
 pub fn list_keys(store: &str) -> Result<Vec<String>, GuestError> {
-    let resp: KvListKeysResponse = call_service(
-        SERVICE_KV,
-        "list_keys",
-        &KvListKeysRequest {
-            store: store.to_string(),
-        },
-    )?;
+    let resp: KvListKeysResponse =
+        call_service(SERVICE_KV, "list_keys", &KvListKeysRequestRef { store })?;
     Ok(resp.keys)
+}
+
+#[cfg(all(test, feature = "runtime"))]
+mod tests {
+    use super::*;
+    use crate::codec::encode;
+    use alloc::string::ToString;
+    use alloc::vec;
+
+    #[test]
+    fn borrowed_kv_requests_match_owned_postcard_bytes() {
+        assert_eq!(
+            encode(&KvGetRequest {
+                store: "default".to_string(),
+                key: "session:42".to_string(),
+            })
+            .unwrap(),
+            encode(&KvGetRequestRef {
+                store: "default",
+                key: "session:42",
+            })
+            .unwrap(),
+        );
+
+        assert_eq!(
+            encode(&KvSetRequest {
+                store: "cache".to_string(),
+                key: "item:1".to_string(),
+                value: vec![1, 2, 3, 255],
+            })
+            .unwrap(),
+            encode(&KvSetRequestRef {
+                store: "cache",
+                key: "item:1",
+                value: &[1, 2, 3, 255],
+            })
+            .unwrap(),
+        );
+
+        assert_eq!(
+            encode(&KvSetRequest {
+                store: "cache".to_string(),
+                key: "empty".to_string(),
+                value: Vec::new(),
+            })
+            .unwrap(),
+            encode(&KvSetRequestRef {
+                store: "cache",
+                key: "empty",
+                value: &[],
+            })
+            .unwrap(),
+        );
+
+        assert_eq!(
+            encode(&KvDeleteRequest {
+                store: "default".to_string(),
+                key: "stale".to_string(),
+            })
+            .unwrap(),
+            encode(&KvDeleteRequestRef {
+                store: "default",
+                key: "stale",
+            })
+            .unwrap(),
+        );
+
+        assert_eq!(
+            encode(&KvExistsRequest {
+                store: "default".to_string(),
+                key: "probe".to_string(),
+            })
+            .unwrap(),
+            encode(&KvExistsRequestRef {
+                store: "default",
+                key: "probe",
+            })
+            .unwrap(),
+        );
+
+        assert_eq!(
+            encode(&KvListKeysRequest {
+                store: "sessions".to_string(),
+            })
+            .unwrap(),
+            encode(&KvListKeysRequestRef { store: "sessions" }).unwrap(),
+        );
+    }
 }
