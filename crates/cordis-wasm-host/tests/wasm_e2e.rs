@@ -454,14 +454,14 @@ async fn e2e_wasm32_wasip2_builtin_http_ssr_and_package_manager_bridges() {
         &handle
             .call_event(
                 "cmd:http_get",
-                encode_postcard(&"https://example.test/hello".to_owned()).unwrap(),
+                encode_postcard(&"https://93.184.216.34/hello".to_owned()).unwrap(),
             )
             .await
             .unwrap(),
     )
     .unwrap();
     assert_eq!(http_resp.status, 200);
-    assert_eq!(http_resp.body, b"fetched:https://example.test/hello");
+    assert_eq!(http_resp.body, b"fetched:https://93.184.216.34/hello");
     assert!(
         http_resp
             .headers
@@ -472,7 +472,7 @@ async fn e2e_wasm32_wasip2_builtin_http_ssr_and_package_manager_bridges() {
     let too_big_err = handle
         .call_event(
             "cmd:http_get",
-            encode_postcard(&"https://example.test/oversized".to_owned()).unwrap(),
+            encode_postcard(&"https://93.184.216.34/oversized".to_owned()).unwrap(),
         )
         .await
         .expect_err("oversized HTTP response must be rejected");
