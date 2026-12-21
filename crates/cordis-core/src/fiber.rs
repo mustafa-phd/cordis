@@ -2005,6 +2005,7 @@ impl Fiber {
             self.inner.root.services.track(self, &name);
             self.stage(&name);
         }
+        self.rebuild_local_admission();
     }
 
     fn set_inject_internal(&self, inject: Inject) {
@@ -2920,9 +2921,6 @@ impl Fiber {
                 fiber_for_setup.emit_fiber_event();
                 fiber_for_setup.validate_config();
                 fiber_for_setup.advance_inactive();
-                if read(&fiber_for_setup.inner.data).committed.is_none() {
-                    fiber_for_setup.rebuild_local_admission();
-                }
 
                 let fiber_for_dispose = fiber_for_setup.clone();
                 Ok(EffectOutput::async_disposer(move || {
@@ -3464,7 +3462,7 @@ mod tests {
     use super::*;
     use crate::component::Component;
     use crate::context::Context;
-    use crate::error::{CoreError, FiberErrorCode};
+    use crate::error::{AccessErrorKind, CoreError, FiberErrorCode};
     use crate::lock::{lock, read, write};
     use std::future::Future;
     use std::pin::Pin;
@@ -3905,11 +3903,12 @@ mod tests {
         let fiber = root.use_component(comp).unwrap();
 
         // Registering the child acquires dep_graph write lock exactly once (no duplicate update_fiber_injects)
-        // and rebuilds local_admission exactly once.
+        // and rebuilds local_admission twice on the satisfied-inject path (once before lifecycle events in
+        // init_inject_internal, and once on commit in try_commit).
         assert_eq!(root.inner.root.components.dep_graph_write_count(), 1);
         assert_eq!(
             fiber.inner.local_admission_rebuilds.load(Ordering::Relaxed),
-            1
+            2
         );
 
         // Transitioning Loading -> Active does not acquire dep_graph write lock, yet snapshot sees Active.
@@ -3960,5 +3959,173 @@ mod tests {
 
         pending_fiber.dispose().await.unwrap();
         assert_eq!(root.inner.root.components.dep_graph_write_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn fiber_lifecycle_listener_does_not_observe_uncommitted_injected_dependency() {
+        struct InjectedSvc(u32);
+        impl Service for InjectedSvc {
+            const NAME: &'static str = "injected_svc";
+            type Metadata = ();
+        }
+
+        let root = Context::new();
+        root.provide_named("dep_a", Arc::new(42u32)).unwrap();
+        root.provide(Arc::new(InjectedSvc(7))).unwrap();
+
+        let observed = Arc::new(Mutex::new(Vec::<(
+            FiberState,
+            Result<u32, AccessErrorKind>,
+            Result<u32, AccessErrorKind>,
+        )>::new()));
+        let observed_clone = Arc::clone(&observed);
+        let _sub = root
+            .components()
+            .on_fiber(move |fiber| {
+                let ctx = fiber.ctx();
+                let named = ctx
+                    .service_named::<u32>("dep_a")
+                    .map(|v| *v)
+                    .map_err(|e| e.kind);
+                let typed = ctx
+                    .service::<InjectedSvc>()
+                    .map(|v| v.0)
+                    .map_err(|e| e.kind);
+                lock(&observed_clone).push((fiber.state(), named, typed));
+                Ok(())
+            })
+            .unwrap();
+
+        // Even when all injected dependencies are already provided on the parent, the synchronous
+        // FiberLifecycleEvent runs before advance_inactive/try_commit and must not leak them.
+        let satisfied_comp = Component::new(|_ctx| Ok(EffectOutput::None))
+            .with_name("satisfied-inject-child")
+            .with_inject(["dep_a", InjectedSvc::NAME]);
+        let satisfied_fiber = root.use_component(satisfied_comp).unwrap();
+
+        assert_eq!(
+            *lock(&observed),
+            vec![(
+                FiberState::Pending,
+                Err(AccessErrorKind::InactiveContext),
+                Err(AccessErrorKind::InactiveContext),
+            )]
+        );
+
+        satisfied_fiber.await_active().await.unwrap();
+        assert_eq!(
+            satisfied_fiber
+                .ctx()
+                .service_named::<u32>("dep_a")
+                .map(|v| *v),
+            Ok(42)
+        );
+        assert_eq!(
+            satisfied_fiber.ctx().service::<InjectedSvc>().map(|v| v.0),
+            Ok(7)
+        );
+
+        // When another dependency is missing, the child stays pending and never leaks dep_a.
+        lock(&observed).clear();
+        let pending_comp = Component::new(|_ctx| Ok(EffectOutput::None))
+            .with_name("pending-inject-child")
+            .with_inject(["dep_a", "missing_dep"]);
+        let pending_fiber = root.use_component(pending_comp).unwrap();
+
+        assert_eq!(
+            *lock(&observed),
+            vec![(
+                FiberState::Pending,
+                Err(AccessErrorKind::InactiveContext),
+                Ok(7),
+            )]
+        );
+        assert_eq!(
+            pending_fiber
+                .ctx()
+                .service_named::<u32>("dep_a")
+                .map(|v| *v)
+                .map_err(|e| e.kind),
+            Err(AccessErrorKind::InactiveContext)
+        );
+
+        pending_fiber.dispose().await.unwrap();
+        satisfied_fiber.dispose().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fiber_lifecycle_listener_does_not_observe_isolated_parent_service() {
+        struct IsolatedSvc;
+        impl Service for IsolatedSvc {
+            const NAME: &'static str = "isolated_svc";
+            type Metadata = ();
+        }
+
+        let root = Context::new();
+        root.provide_named("iso_named", Arc::new(99u32)).unwrap();
+        root.provide(Arc::new(IsolatedSvc)).unwrap();
+
+        let observed = Arc::new(Mutex::new(Vec::<(
+            FiberState,
+            Result<u32, AccessErrorKind>,
+            Result<(), AccessErrorKind>,
+            bool,
+            bool,
+        )>::new()));
+        let observed_clone = Arc::clone(&observed);
+        let _sub = root
+            .components()
+            .on_fiber(move |fiber| {
+                let ctx = fiber.ctx();
+                let named = ctx
+                    .service_named::<u32>("iso_named")
+                    .map(|v| *v)
+                    .map_err(|e| e.kind);
+                let typed = ctx.service::<IsolatedSvc>().map(|_| ()).map_err(|e| e.kind);
+                let get_named = ctx.get_named::<u32>("iso_named").is_some();
+                let get_typed = ctx.get_service::<IsolatedSvc>().is_some();
+                lock(&observed_clone).push((fiber.state(), named, typed, get_named, get_typed));
+                Ok(())
+            })
+            .unwrap();
+
+        let isolated = root
+            .isolate_named("iso_named", None)
+            .isolate::<IsolatedSvc>(None);
+        let comp = Component::new(|_ctx| Ok(EffectOutput::None)).with_name("isolated-child");
+        let fiber = isolated.use_component(comp).unwrap();
+
+        assert_eq!(
+            *lock(&observed),
+            vec![(
+                FiberState::Pending,
+                Err(AccessErrorKind::NotInjected),
+                Err(AccessErrorKind::NotInjected),
+                false,
+                false,
+            )]
+        );
+
+        fiber.await_active().await.unwrap();
+        assert_eq!(
+            fiber
+                .ctx()
+                .service_named::<u32>("iso_named")
+                .map(|v| *v)
+                .map_err(|e| e.kind),
+            Err(AccessErrorKind::NotInjected)
+        );
+        assert_eq!(
+            fiber
+                .ctx()
+                .service::<IsolatedSvc>()
+                .map(|_| ())
+                .map_err(|e| e.kind),
+            Err(AccessErrorKind::NotInjected)
+        );
+        assert!(fiber.ctx().get_named::<u32>("iso_named").is_none());
+        assert!(fiber.ctx().get_service::<IsolatedSvc>().is_none());
+
+        fiber.dispose().await.unwrap();
     }
 }
