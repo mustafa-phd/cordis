@@ -221,19 +221,20 @@ async fn unregister_disposes_per_file_watcher_in_o1_time() {
         )
         .unwrap();
     assert_eq!(hmr.watched_file_count(), 2);
+    assert!(
+        Arc::ptr_eq(&watcher_a, &watcher_b),
+        "files in the same parent directory must share one directory Watcher"
+    );
     assert!(!watcher_a.is_closed());
     assert!(!watcher_b.is_closed());
 
-    // Unregistering path_a must dispose its per-file watcher immediately in O(1) time.
+    // Unregistering path_a removes it from the shared directory watcher in O(1) time
+    // while keeping the shared watcher open for path_b.
     assert!(hmr.unregister(&canonical_a));
     assert_eq!(hmr.watched_file_count(), 1);
     assert!(
-        watcher_a.is_closed(),
-        "unregister must close the removed plugin's file watcher"
-    );
-    assert!(
         !watcher_b.is_closed(),
-        "unregister must not close unrelated file watchers"
+        "unregister must keep shared directory watcher open while other files remain watched"
     );
 
     tokio::time::sleep(Duration::from_millis(80)).await;
@@ -264,9 +265,162 @@ async fn unregister_disposes_per_file_watcher_in_o1_time() {
         other => panic!("expected ReloadEvent::Reloaded for beta, got: {other:?}"),
     }
 
+    // Unregistering the last file in the directory disposes the shared watcher immediately.
+    assert!(hmr.unregister(&canonical_b));
+    assert_eq!(hmr.watched_file_count(), 0);
+    assert!(
+        watcher_b.is_closed(),
+        "unregistering the last file in a directory must dispose the shared Watcher"
+    );
+
     hmr.dispose();
     fiber_a.dispose().await.unwrap();
     fiber_b.dispose().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shared_dir_watcher_reloads_only_edited_plugin_or_sidecar() {
+    let temp = TempDir::new("shared-dir-sidecar");
+    let path_a = temp.path().join("one.wasm");
+    let path_b = temp.path().join("two.wasm");
+    let path_c = temp.path().join("three.wasm");
+
+    let v1_payload = encode_postcard(&PluginVersion {
+        version: "v1".to_owned(),
+        build: 1,
+    })
+    .unwrap();
+    let v1_wasm = build_static_plugin_wasm(&v1_payload, &v1_payload);
+    std::fs::write(&path_a, &v1_wasm).unwrap();
+    std::fs::write(&path_b, &v1_wasm).unwrap();
+    std::fs::write(&path_c, &v1_wasm).unwrap();
+
+    let ctx = Context::new();
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+
+    let mut fibers = Vec::new();
+    let hmr = WasmHmr::new(
+        ctx.clone(),
+        loader.clone(),
+        HmrConfig {
+            debounce: Duration::from_millis(50),
+            ..HmrConfig::default()
+        },
+    );
+
+    let mut canonicals = Vec::new();
+    for (name, path) in [("one", &path_a), ("two", &path_b), ("three", &path_c)] {
+        let obs = WasmPluginObserver::new();
+        let comp = loader
+            .into_component_with_manifest(
+                loader.compile_file(path).unwrap(),
+                &WasmPluginManifest::new(name),
+                Some(obs.clone()),
+            )
+            .unwrap();
+        let fiber = ctx
+            .components()
+            .use_component_with(
+                comp.clone(),
+                Arc::new(WasmPluginConfig::empty()),
+                FiberOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+        fibers.push(fiber);
+        let canonical = hmr
+            .register(path, comp, WasmPluginManifest::new(name), Some(obs))
+            .unwrap();
+        canonicals.push(canonical);
+    }
+
+    let mut events = hmr.subscribe();
+    let fs = setup_local_fs();
+    let w0 = hmr
+        .watch_file(
+            &fs,
+            PathInput::from(Url::from_file_path(&canonicals[0]).unwrap()),
+        )
+        .unwrap();
+    let w1 = hmr
+        .watch_file(
+            &fs,
+            PathInput::from(Url::from_file_path(&canonicals[1]).unwrap()),
+        )
+        .unwrap();
+    let w2 = hmr
+        .watch_file(
+            &fs,
+            PathInput::from(Url::from_file_path(&canonicals[2]).unwrap()),
+        )
+        .unwrap();
+    assert!(Arc::ptr_eq(&w0, &w1));
+    assert!(Arc::ptr_eq(&w0, &w2));
+    assert_eq!(hmr.watched_file_count(), 3);
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Editing only `two.wasm` must reload only `two.wasm`.
+    let v2_payload = encode_postcard(&PluginVersion {
+        version: "v2-two".to_owned(),
+        build: 2,
+    })
+    .unwrap();
+    let v2_wasm = build_static_plugin_wasm(&v2_payload, &v2_payload);
+    std::fs::write(&path_b, &v2_wasm).unwrap();
+
+    let ev = tokio::time::timeout(Duration::from_secs(5), events.recv())
+        .await
+        .expect("timed out waiting for two.wasm reload")
+        .expect("channel closed")
+        .event;
+    match ev {
+        ReloadEvent::Reloaded {
+            path, plugin_name, ..
+        } => {
+            assert_eq!(PathBuf::from(path), canonicals[1]);
+            assert_eq!(plugin_name, "two");
+        }
+        other => panic!("expected ReloadEvent::Reloaded for two.wasm, got: {other:?}"),
+    }
+    let extra = tokio::time::timeout(Duration::from_millis(150), events.recv()).await;
+    assert!(
+        extra.is_err(),
+        "editing one file must not trigger reloads for sibling plugins, got: {extra:?}"
+    );
+
+    // Editing `three.wasm.sig` sidecar must route to and reload only `three.wasm`.
+    let sig_c = cordis_wasm_host::WasmSignatureEnvelope::sidecar_path_for(&canonicals[2]);
+    std::fs::write(&sig_c, b"sidecar-touch").unwrap();
+    let sidecar_ev = tokio::time::timeout(Duration::from_secs(5), events.recv())
+        .await
+        .expect("timed out waiting for sidecar reload")
+        .expect("channel closed")
+        .event;
+    match sidecar_ev {
+        ReloadEvent::Reloaded {
+            path,
+            plugin_name,
+            replaced_fibers,
+        } => {
+            assert_eq!(PathBuf::from(path), canonicals[2]);
+            assert_eq!(plugin_name, "three");
+            assert_eq!(replaced_fibers, 1);
+        }
+        other => panic!("expected ReloadEvent::Reloaded for three.wasm sidecar, got: {other:?}"),
+    }
+    let extra_sidecar = tokio::time::timeout(Duration::from_millis(150), events.recv()).await;
+    assert!(
+        extra_sidecar.is_err(),
+        "editing one sidecar must not trigger reloads for sibling plugins, got: {extra_sidecar:?}"
+    );
+
+    hmr.dispose();
+    for fiber in fibers {
+        fiber.dispose().await.unwrap();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

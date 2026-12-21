@@ -1,5 +1,7 @@
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use cordis_fs::{Fs, PathInput, WatchFilter, WatchOptions, Watcher};
 use cordis_wasm_host::WasmSignatureEnvelope;
@@ -8,7 +10,10 @@ use tokio::sync::mpsc;
 use crate::protocol::{HmrError, ReloadEvent};
 
 use super::debounce::run_debounce_loop;
-use super::types::{WasmHmr, WatchBinding, canonicalize_best_effort};
+use super::types::{
+    DirWatchEntry, SharedDebounce, SharedFileWatches, WasmHmr, WatchBinding,
+    canonicalize_best_effort,
+};
 
 impl WasmHmr {
     /// Watches a directory via [`cordis_fs::Fs::watch`] using [`WatchFilter::Patterns`]
@@ -31,14 +36,15 @@ impl WasmHmr {
         Ok(watcher)
     }
 
-    /// Watches a single `.wasm` file via [`cordis_fs::Fs::watch`] and spawns a debounced reload task.
+    /// Watches a single `.wasm` file via [`cordis_fs::Fs::watch`].
     ///
-    /// For local `file://` targets, watches the parent directory filtered to the target file name
-    /// and its `.wasm.sig` sidecar so atomic file renames trigger reloads reliably. Virtual URLs
-    /// (such as `mem://`) preserve direct `Fs::watch` behavior.
+    /// For local `file://` targets, shares one parent directory watcher per canonical parent
+    /// directory, dispatches `<name>.wasm` and `<name>.wasm.sig` filenames in O(1) time via a
+    /// `HashMap`, and routes matched changes into one shared debounce loop on [`WasmHmr`].
+    /// Virtual URLs (such as `mem://`) preserve direct `Fs::watch` behavior.
     ///
-    /// Tracked in an O(1) `HashMap` keyed by canonical path so [`WasmHmr::unregister`] disposes
-    /// the watcher and aborts its debounce task without leaking handles.
+    /// Calling [`WasmHmr::unregister`] removes the file and its `.wasm.sig` sidecar in O(1) time
+    /// and disposes the shared directory watcher when the last file in that directory leaves.
     pub fn watch_file(
         &self,
         fs: &Fs,
@@ -52,54 +58,139 @@ impl WasmHmr {
             && let Ok(raw_path) = url.to_file_path()
         {
             let canonical = canonicalize_best_effort(&raw_path);
+            let parent_dir = canonical_parent_dir(&canonical);
+            let (wasm_name, sig_name) = watched_file_names(&canonical);
+
+            // Fast path: reuse existing shared watcher for this canonical parent directory.
+            {
+                let mut stale_dir: Option<DirWatchEntry> = None;
+                let existing_watcher = {
+                    let mut shared = self
+                        .inner
+                        .shared_file_watches
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if let Some(entry) = shared.dirs.get_mut(&parent_dir) {
+                        insert_entry_names(
+                            entry,
+                            &canonical,
+                            wasm_name.as_ref(),
+                            sig_name.as_ref(),
+                        );
+                        let watcher = Arc::clone(&entry.watcher);
+                        if let Some(old_parent) = shared
+                            .file_parents
+                            .insert(canonical.clone(), parent_dir.clone())
+                            && old_parent != parent_dir
+                        {
+                            stale_dir = remove_from_dir_entry(&mut shared, &old_parent, &canonical);
+                        }
+                        Some(watcher)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(mut old_dir) = stale_dir {
+                    old_dir.dispose();
+                }
+                if let Some(watcher) = existing_watcher {
+                    let _ = self.ensure_shared_debounce();
+                    return Ok(watcher);
+                }
+            }
+
+            // Slow path: invoke `fs.watch` WITHOUT holding `shared_file_watches` lock.
+            let tx = self.ensure_shared_debounce();
             let mut parent_url = url.clone();
             if let Ok(mut segments) = parent_url.path_segments_mut() {
                 segments.pop();
             }
             let watcher = fs.watch(PathInput::from(parent_url), WatchOptions::default())?;
-            let (tx, rx) = mpsc::unbounded_channel::<PathBuf>();
-            let watched_path = canonical.clone();
-            let watched_sig_path = WasmSignatureEnvelope::sidecar_path_for(&canonical);
-            let watched_name = canonical.file_name().map(std::ffi::OsStr::to_os_string);
-            let watched_sig_name = watched_sig_path
-                .file_name()
-                .map(std::ffi::OsStr::to_os_string);
 
+            let watched_names = Arc::new(Mutex::new(HashMap::with_capacity(2)));
+            {
+                let mut names = watched_names.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(ref name) = wasm_name {
+                    names.insert(name.clone(), canonical.clone());
+                }
+                if let Some(ref name) = sig_name {
+                    names.insert(name.clone(), canonical.clone());
+                }
+            }
+
+            let names_for_cb = Arc::clone(&watched_names);
             let unsub = watcher.on_change(move |changed_url| {
-                let matches = changed_url.to_file_path().ok().is_some_and(|changed| {
-                    changed == watched_path
-                        || changed == watched_sig_path
-                        || (watched_name.is_some()
-                            && changed.file_name() == watched_name.as_deref())
-                        || (watched_sig_name.is_some()
-                            && changed.file_name() == watched_sig_name.as_deref())
-                });
-                if matches {
-                    let _ = tx.send(watched_path.clone());
+                let Some(file_name) = changed_url
+                    .to_file_path()
+                    .ok()
+                    .and_then(|p| p.file_name().map(OsStr::to_os_string))
+                else {
+                    return;
+                };
+                let names = names_for_cb.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(target_canonical) = names.get(&file_name) {
+                    let _ = tx.send(target_canonical.clone());
                 }
             });
 
-            let weak_for_loop = Arc::downgrade(&self.inner);
-            let debounce = self.inner.config.debounce;
-            let task = tokio::spawn(async move {
-                run_debounce_loop(weak_for_loop, rx, debounce).await;
-            });
-
-            let binding = WatchBinding {
-                watcher: Arc::clone(&watcher),
-                unsub: Some(unsub),
-                task,
+            // Re-acquire lock and double-check in case another thread raced on the same directory.
+            let mut redundant_dir: Option<DirWatchEntry> = None;
+            let mut stale_dir: Option<DirWatchEntry> = None;
+            let result_watcher = {
+                let mut shared = self
+                    .inner
+                    .shared_file_watches
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(existing) = shared.dirs.get_mut(&parent_dir) {
+                    insert_entry_names(existing, &canonical, wasm_name.as_ref(), sig_name.as_ref());
+                    let existing_watcher = Arc::clone(&existing.watcher);
+                    if let Some(old_parent) = shared
+                        .file_parents
+                        .insert(canonical.clone(), parent_dir.clone())
+                        && old_parent != parent_dir
+                    {
+                        stale_dir = remove_from_dir_entry(&mut shared, &old_parent, &canonical);
+                    }
+                    redundant_dir = Some(DirWatchEntry {
+                        watcher,
+                        unsub: Some(unsub),
+                        watched_names,
+                        watched_plugins: HashSet::new(),
+                    });
+                    existing_watcher
+                } else {
+                    let mut watched_plugins = HashSet::with_capacity(1);
+                    watched_plugins.insert(canonical.clone());
+                    let returned = Arc::clone(&watcher);
+                    shared.dirs.insert(
+                        parent_dir.clone(),
+                        DirWatchEntry {
+                            watcher,
+                            unsub: Some(unsub),
+                            watched_names,
+                            watched_plugins,
+                        },
+                    );
+                    if let Some(old_parent) = shared
+                        .file_parents
+                        .insert(canonical.clone(), parent_dir.clone())
+                        && old_parent != parent_dir
+                    {
+                        stale_dir = remove_from_dir_entry(&mut shared, &old_parent, &canonical);
+                    }
+                    returned
+                }
             };
-            let mut prev = self
-                .inner
-                .file_watches
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(canonical, binding);
-            if let Some(ref mut old) = prev {
-                old.dispose();
+
+            // Dispose outside all locks to prevent lock inversion.
+            if let Some(mut dup) = redundant_dir {
+                dup.dispose();
             }
-            return Ok(watcher);
+            if let Some(mut old_dir) = stale_dir {
+                old_dir.dispose();
+            }
+            return Ok(result_watcher);
         }
 
         let (watcher, binding) = self.build_watch_binding(fs, input, WatchOptions::default())?;
@@ -118,6 +209,61 @@ impl WasmHmr {
             old.dispose();
         }
         Ok(watcher)
+    }
+
+    pub(super) fn unwatch_local_file(&self, path: &Path, canonical_key: Option<&Path>) -> bool {
+        let (removed, disposed_dir) = {
+            let mut shared = self
+                .inner
+                .shared_file_watches
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let removed_entry = if let Some(parent_dir) = shared.file_parents.remove(path) {
+                Some((path.to_path_buf(), parent_dir))
+            } else if let Some(canon) = canonical_key {
+                shared
+                    .file_parents
+                    .remove(canon)
+                    .map(|parent_dir| (canon.to_path_buf(), parent_dir))
+            } else {
+                None
+            };
+
+            if let Some((watched_path, parent_dir)) = removed_entry {
+                let empty_dir = remove_from_dir_entry(&mut shared, &parent_dir, &watched_path);
+                (true, empty_dir)
+            } else {
+                (false, None)
+            }
+        };
+
+        // Dispose outside `shared_file_watches` lock to prevent lock inversion.
+        if let Some(mut entry) = disposed_dir {
+            entry.dispose();
+        }
+        removed
+    }
+
+    fn ensure_shared_debounce(&self) -> mpsc::UnboundedSender<PathBuf> {
+        let mut slot = self
+            .inner
+            .shared_debounce
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(ref existing) = *slot
+            && !existing.task.is_finished()
+        {
+            return existing.tx.clone();
+        }
+        let (tx, rx) = mpsc::unbounded_channel::<PathBuf>();
+        let weak_for_loop = Arc::downgrade(&self.inner);
+        let debounce = self.inner.config.debounce;
+        let task = tokio::spawn(async move {
+            run_debounce_loop(weak_for_loop, rx, debounce).await;
+        });
+        let sender = tx.clone();
+        *slot = Some(SharedDebounce { tx, task });
+        sender
     }
 
     fn build_watch_binding(
@@ -161,23 +307,249 @@ impl WasmHmr {
 
     /// Disposes all active filesystem watchers and aborts background debounce tasks.
     pub fn dispose(&self) {
-        let mut dir_watches = self
-            .inner
-            .dir_watches
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        for binding in dir_watches.iter_mut() {
+        let dir_watches: Vec<WatchBinding> = {
+            let mut guard = self
+                .inner
+                .dir_watches
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        for mut binding in dir_watches {
             binding.dispose();
         }
-        dir_watches.clear();
 
-        let mut file_watches = self
+        let shared_dirs: Vec<DirWatchEntry> = {
+            let mut guard = self
+                .inner
+                .shared_file_watches
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.file_parents.clear();
+            guard.dirs.drain().map(|(_, entry)| entry).collect()
+        };
+        for mut entry in shared_dirs {
+            entry.dispose();
+        }
+
+        let debounce = self
             .inner
-            .file_watches
+            .shared_debounce
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        for (_, mut binding) in file_watches.drain() {
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(d) = debounce {
+            d.task.abort();
+        }
+
+        let file_watches: Vec<WatchBinding> = {
+            let mut guard = self
+                .inner
+                .file_watches
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.drain().map(|(_, binding)| binding).collect()
+        };
+        for mut binding in file_watches {
             binding.dispose();
         }
+    }
+}
+
+fn canonical_parent_dir(canonical_file: &Path) -> PathBuf {
+    let parent = canonical_file
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    canonicalize_best_effort(parent)
+}
+
+fn watched_file_names(canonical_file: &Path) -> (Option<OsString>, Option<OsString>) {
+    let wasm_name = canonical_file.file_name().map(OsStr::to_os_string);
+    let sig_name = WasmSignatureEnvelope::sidecar_path_for(canonical_file)
+        .file_name()
+        .map(OsStr::to_os_string);
+    (wasm_name, sig_name)
+}
+
+fn insert_entry_names(
+    entry: &mut DirWatchEntry,
+    canonical: &Path,
+    wasm_name: Option<&OsString>,
+    sig_name: Option<&OsString>,
+) {
+    let mut names = entry
+        .watched_names
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(name) = wasm_name {
+        names.insert(name.clone(), canonical.to_path_buf());
+    }
+    if let Some(name) = sig_name {
+        names.insert(name.clone(), canonical.to_path_buf());
+    }
+    entry.watched_plugins.insert(canonical.to_path_buf());
+}
+
+fn remove_from_dir_entry(
+    shared: &mut SharedFileWatches,
+    parent_dir: &Path,
+    canonical_file: &Path,
+) -> Option<DirWatchEntry> {
+    let (wasm_name, sig_name) = watched_file_names(canonical_file);
+    let should_remove = if let Some(entry) = shared.dirs.get_mut(parent_dir) {
+        entry.watched_plugins.remove(canonical_file);
+        let mut names = entry
+            .watched_names
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(ref name) = wasm_name
+            && names.get(name).is_some_and(|p| p == canonical_file)
+        {
+            names.remove(name);
+        }
+        if let Some(ref name) = sig_name
+            && names.get(name).is_some_and(|p| p == canonical_file)
+        {
+            names.remove(name);
+        }
+        entry.watched_plugins.is_empty()
+    } else {
+        false
+    };
+
+    if should_remove {
+        shared.dirs.remove(parent_dir)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use cordis_core::Context;
+    use cordis_fs::{Capabilities, Fs, FsProvider, FsResult, SupportedOps, WatchDisposer, Watcher};
+    use cordis_wasm_host::{WasmPluginLoader, WasmTrustPolicy};
+    use url::Url;
+
+    use super::*;
+
+    struct CountingFileFs {
+        watch_calls: AtomicUsize,
+        dispose_calls: Arc<AtomicUsize>,
+    }
+
+    impl CountingFileFs {
+        fn new() -> Self {
+            Self {
+                watch_calls: AtomicUsize::new(0),
+                dispose_calls: Arc::new(AtomicUsize::new(0)),
+            }
+        }
+    }
+
+    impl FsProvider for CountingFileFs {
+        fn capabilities(&self) -> Capabilities {
+            Capabilities::default()
+        }
+
+        fn supported_ops(&self) -> SupportedOps {
+            SupportedOps {
+                watch: true,
+                ..SupportedOps::default()
+            }
+        }
+
+        fn watch(&self, watcher: Arc<Watcher>) -> FsResult<WatchDisposer> {
+            self.watch_calls.fetch_add(1, Ordering::SeqCst);
+            watcher.emit_ready();
+            let disposed = Arc::clone(&self.dispose_calls);
+            Ok(Box::new(move || {
+                disposed.fetch_add(1, Ordering::SeqCst);
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_dir_watcher_map_reuses_one_watcher_and_one_debounce_task() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("cordis-hmr-unit-shared-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let ctx = Context::new();
+        let loader = WasmPluginLoader::with_defaults()
+            .unwrap()
+            .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+        let hmr = WasmHmr::with_defaults(ctx, loader);
+
+        let provider = Arc::new(CountingFileFs::new());
+        let fs = Fs::new();
+        let guard = fs.mount("file:", Arc::clone(&provider) as Arc<dyn FsProvider>);
+        std::mem::forget(guard);
+
+        let mut paths = Vec::with_capacity(50);
+        let mut first_watcher: Option<Arc<Watcher>> = None;
+        for i in 0..50 {
+            let p = temp_dir.join(format!("mod_{i}.wasm"));
+            std::fs::write(&p, b"").unwrap();
+            let url = Url::from_file_path(&p).unwrap();
+            let w = hmr.watch_file(&fs, PathInput::from(url)).unwrap();
+            if let Some(ref first) = first_watcher {
+                assert!(
+                    Arc::ptr_eq(first, &w),
+                    "all 50 files in the same directory must share one Arc<Watcher>"
+                );
+            } else {
+                first_watcher = Some(w);
+            }
+            paths.push(canonicalize_best_effort(&p));
+        }
+
+        assert_eq!(provider.watch_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(hmr.watched_file_count(), 50);
+        {
+            let shared = hmr
+                .inner
+                .shared_file_watches
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert_eq!(shared.dirs.len(), 1);
+            assert_eq!(shared.file_parents.len(), 50);
+        }
+        assert!(
+            hmr.inner
+                .shared_debounce
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some()
+        );
+
+        // Unregister first 49 files: shared watcher remains open.
+        for p in &paths[..49] {
+            assert!(hmr.unregister(p));
+        }
+        assert_eq!(hmr.watched_file_count(), 1);
+        assert!(!first_watcher.as_ref().unwrap().is_closed());
+
+        // Unregister final file: shared watcher is disposed and directory entry removed.
+        assert!(hmr.unregister(&paths[49]));
+        assert_eq!(hmr.watched_file_count(), 0);
+        assert!(first_watcher.as_ref().unwrap().is_closed());
+        {
+            let shared = hmr
+                .inner
+                .shared_file_watches
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert!(shared.dirs.is_empty());
+            assert!(shared.file_parents.is_empty());
+        }
+
+        assert_eq!(provider.dispose_calls.load(Ordering::SeqCst), 1);
+        hmr.dispose();
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

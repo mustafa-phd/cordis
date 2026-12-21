@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
@@ -7,12 +8,12 @@ use cordis_core::integrity::{Blake3Hash, IntegrityLedger};
 use cordis_core::{Component, Context, Inject};
 use cordis_fs::Watcher;
 use cordis_wasm_host::{WasmPluginLoader, WasmPluginManifest, WasmPluginObserver};
-use tokio::sync::{Mutex as AsyncMutex, broadcast};
+use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc};
 use tokio::task::JoinHandle;
 
 use crate::protocol::{HmrConfig, HmrEventEnvelope};
 
-use super::events::EventReplayState;
+use super::events::{EventReplayState, SharedHmrEvent};
 
 /// A registered `.wasm` plugin entry managed by [`WasmHmr`].
 #[derive(Clone)]
@@ -47,6 +48,42 @@ impl WatchBinding {
     }
 }
 
+pub(super) struct DirWatchEntry {
+    pub(super) watcher: Arc<Watcher>,
+    pub(super) unsub: Option<Box<dyn FnOnce() + Send>>,
+    /// Maps watched filenames (`<name>.wasm` and `<name>.wasm.sig`) in this canonical
+    /// directory to their canonical `.wasm` path in O(1).
+    pub(super) watched_names: Arc<Mutex<HashMap<OsString, PathBuf>>>,
+    /// Distinct canonical `.wasm` paths currently watched in this directory.
+    pub(super) watched_plugins: HashSet<PathBuf>,
+}
+
+impl DirWatchEntry {
+    pub(super) fn dispose(&mut self) {
+        if let Some(unsub) = self.unsub.take() {
+            unsub();
+        }
+        self.watcher.dispose();
+        let mut names = self.watched_names.lock().unwrap_or_else(|e| e.into_inner());
+        names.clear();
+        self.watched_plugins.clear();
+    }
+}
+
+#[derive(Default)]
+pub(super) struct SharedFileWatches {
+    /// Shared parent directory watchers keyed by canonical parent directory path.
+    pub(super) dirs: HashMap<PathBuf, DirWatchEntry>,
+    /// Maps each watched canonical local `.wasm` file path to its canonical parent directory
+    /// key in `dirs` for O(1) `unregister` and exact `watched_file_count`.
+    pub(super) file_parents: HashMap<PathBuf, PathBuf>,
+}
+
+pub(super) struct SharedDebounce {
+    pub(super) tx: mpsc::UnboundedSender<PathBuf>,
+    pub(super) task: JoinHandle<()>,
+}
+
 pub(super) struct WasmHmrInner {
     pub(super) ctx: Context,
     pub(super) loader: WasmPluginLoader,
@@ -54,25 +91,55 @@ pub(super) struct WasmHmrInner {
     pub(super) plugins: Mutex<HashMap<PathBuf, WatchedPlugin>>,
     pub(super) reload_lock: AsyncMutex<()>,
     pub(super) events_tx: broadcast::Sender<HmrEventEnvelope>,
+    pub(super) shared_events_tx: broadcast::Sender<Arc<SharedHmrEvent>>,
     pub(super) event_state: Mutex<EventReplayState>,
     pub(super) reloaded_count: AtomicU64,
     pub(super) failed_count: AtomicU64,
     pub(super) skipped_count: AtomicU64,
     pub(super) dir_watches: Mutex<Vec<WatchBinding>>,
+    pub(super) shared_file_watches: Mutex<SharedFileWatches>,
+    pub(super) shared_debounce: Mutex<Option<SharedDebounce>>,
+    /// Per-file bindings for non-`file://` virtual watch URLs (such as `mem://`).
     pub(super) file_watches: Mutex<HashMap<PathBuf, WatchBinding>>,
     pub(super) ledger: Mutex<IntegrityLedger>,
 }
 
 impl Drop for WasmHmrInner {
     fn drop(&mut self) {
-        let mut dir_watches = self.dir_watches.lock().unwrap_or_else(|e| e.into_inner());
-        for binding in dir_watches.iter_mut() {
+        let dir_watches: Vec<WatchBinding> = {
+            let mut guard = self.dir_watches.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        for mut binding in dir_watches {
             binding.dispose();
         }
-        dir_watches.clear();
 
-        let mut file_watches = self.file_watches.lock().unwrap_or_else(|e| e.into_inner());
-        for (_, mut binding) in file_watches.drain() {
+        let shared_dirs: Vec<DirWatchEntry> = {
+            let mut guard = self
+                .shared_file_watches
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.file_parents.clear();
+            guard.dirs.drain().map(|(_, entry)| entry).collect()
+        };
+        for mut entry in shared_dirs {
+            entry.dispose();
+        }
+
+        let debounce = self
+            .shared_debounce
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(d) = debounce {
+            d.task.abort();
+        }
+
+        let file_watches: Vec<WatchBinding> = {
+            let mut guard = self.file_watches.lock().unwrap_or_else(|e| e.into_inner());
+            guard.drain().map(|(_, binding)| binding).collect()
+        };
+        for mut binding in file_watches {
             binding.dispose();
         }
     }
@@ -96,6 +163,7 @@ impl WasmHmr {
         let cap = config.event_channel_capacity.max(1);
         let replay_cap = config.replay_buffer_capacity;
         let (events_tx, _) = broadcast::channel(cap);
+        let (shared_events_tx, _) = broadcast::channel(cap);
         Self {
             inner: Arc::new(WasmHmrInner {
                 ctx,
@@ -104,11 +172,14 @@ impl WasmHmr {
                 plugins: Mutex::new(HashMap::new()),
                 reload_lock: AsyncMutex::new(()),
                 events_tx,
+                shared_events_tx,
                 event_state: Mutex::new(EventReplayState::new(replay_cap)),
                 reloaded_count: AtomicU64::new(0),
                 failed_count: AtomicU64::new(0),
                 skipped_count: AtomicU64::new(0),
                 dir_watches: Mutex::new(Vec::new()),
+                shared_file_watches: Mutex::new(SharedFileWatches::default()),
+                shared_debounce: Mutex::new(None),
                 file_watches: Mutex::new(HashMap::new()),
                 ledger: Mutex::new(IntegrityLedger::new()),
             }),

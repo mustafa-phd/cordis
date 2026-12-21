@@ -130,6 +130,8 @@ impl WasmHmr {
             }
         };
 
+        let removed_local = self.unwatch_local_file(path, canonical_key.as_deref());
+
         let mut binding = {
             let mut file_watches = self
                 .inner
@@ -146,7 +148,7 @@ impl WasmHmr {
             b.dispose();
         }
 
-        removed_plugin || binding.is_some()
+        removed_plugin || removed_local || binding.is_some()
     }
 
     /// Returns the sorted canonical paths of all currently registered `.wasm` plugins.
@@ -179,11 +181,20 @@ impl WasmHmr {
 
     /// Returns the number of active single-file watchers tracked by this [`WasmHmr`] instance.
     pub fn watched_file_count(&self) -> usize {
-        self.inner
+        let local_count = self
+            .inner
+            .shared_file_watches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .file_parents
+            .len();
+        let virtual_count = self
+            .inner
             .file_watches
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .len()
+            .len();
+        local_count + virtual_count
     }
 
     /// Returns the currently active [`Component`] for `path`, if registered.
