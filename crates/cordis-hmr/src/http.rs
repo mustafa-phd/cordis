@@ -27,7 +27,8 @@ use client_js::HMR_CLIENT_JS;
 use guard::{
     format_hmr_session_cookie, generate_ephemeral_token, has_valid_bearer_token,
     has_valid_loopback_host, has_valid_origin, has_valid_postcard_content_type,
-    has_valid_sec_fetch_site, has_valid_session_cookie,
+    has_valid_read_sec_fetch_site, has_valid_referer, has_valid_sec_fetch_site,
+    has_valid_session_cookie, validated_loopback_origin,
 };
 
 /// Route path for triggering manual or supervisor-driven `.wasm` hot reloads.
@@ -62,12 +63,16 @@ enum EventWireFormat {
 ///
 /// Every request is guarded before route dispatch:
 /// - `Host` must be a loopback authority (`127.0.0.1`, `localhost`, or `[::1]`, with optional port).
-/// - `Sec-Fetch-Site` (when present) must be `same-origin` or `none`.
-/// - `Origin` (when present) must be an `http`/`https` loopback origin.
+/// - `Sec-Fetch-Site` (when present) must be `same-origin` or `none`, except `GET /hmr/client.js`
+///   and `GET /hmr/events` which also permit `same-site` when `Origin` or `Referer` confirms a
+///   validated loopback origin.
+/// - `Origin` and `Referer` (when present) must be `http`/`https` loopback origins.
 /// - `GET /hmr/client.js` serves the browser HMR client and issues a `SameSite=Strict`,
 ///   `HttpOnly`, `Path=/hmr/events` session cookie containing the ephemeral HMR token.
 /// - `GET /hmr/events` with `Accept: text/event-stream` accepts either `Authorization: Bearer`
-///   or the `SameSite=Strict` session cookie (verified in constant time via BLAKE3).
+///   or the `SameSite=Strict` session cookie (verified in constant time via BLAKE3), and echoes
+///   `Access-Control-Allow-Origin`, `Access-Control-Allow-Credentials: true`, and `Vary: Origin`
+///   when a validated loopback `Origin` header is present.
 /// - `POST /hmr/reload`, `GET /hmr/status`, and non-SSE `GET /hmr/events` strictly require
 ///   `Authorization: Bearer <token>` (cookie-only requests are rejected with HTTP 401).
 /// - `POST /hmr/reload` unconditionally requires `Content-Type: application/x-postcard`.
@@ -310,10 +315,15 @@ impl HmrHttpControl {
             EventWireFormat::Postcard => POSTCARD_CONTENT_TYPE,
         };
 
-        web::HttpResponse::Ok()
-            .set_header("content-type", content_type)
-            .set_header("cache-control", "no-cache")
-            .streaming(Box::pin(body_stream))
+        let mut resp = web::HttpResponse::Ok();
+        resp.set_header("content-type", content_type)
+            .set_header("cache-control", "no-cache");
+        if let Some(origin) = validated_loopback_origin(req) {
+            resp.set_header("access-control-allow-origin", origin)
+                .set_header("access-control-allow-credentials", "true")
+                .set_header("vary", "Origin");
+        }
+        resp.streaming(Box::pin(body_stream))
     }
 
     /// Mounts `/hmr/client.js` (`GET`), `/hmr/reload` (`POST`), `/hmr/status` (`GET`),
@@ -378,7 +388,15 @@ fn validate_loopback_guard(req: &web::HttpRequest) -> Result<(), web::HttpRespon
         ));
     }
 
-    if !has_valid_sec_fetch_site(req) || !has_valid_origin(req) {
+    let allow_loopback_same_site =
+        req.method() == "GET" && matches!(req.path(), HMR_CLIENT_ROUTE | HMR_EVENTS_ROUTE);
+    let valid_fetch_site = if allow_loopback_same_site {
+        has_valid_read_sec_fetch_site(req)
+    } else {
+        has_valid_sec_fetch_site(req)
+    };
+
+    if !valid_fetch_site || !has_valid_origin(req) || !has_valid_referer(req) {
         return Err(postcard_response(
             StatusCode::FORBIDDEN,
             &HmrErrorEnvelope::new(

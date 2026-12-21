@@ -16,6 +16,7 @@ use super::{HMR_EVENTS_ROUTE, HMR_SESSION_COOKIE_NAME};
 /// Upper bounds for O(1) bounded-memory HTTP header validation.
 const MAX_HOST_HEADER_BYTES: usize = 128;
 const MAX_ORIGIN_HEADER_BYTES: usize = 128;
+const MAX_REFERER_HEADER_BYTES: usize = 2048;
 const MAX_SEC_FETCH_SITE_BYTES: usize = 32;
 const MAX_AUTHORIZATION_HEADER_BYTES: usize = 4096;
 const MAX_CONTENT_TYPE_HEADER_BYTES: usize = 256;
@@ -217,6 +218,41 @@ pub(super) fn has_valid_sec_fetch_site(req: &web::HttpRequest) -> bool {
     true
 }
 
+/// Validates `Sec-Fetch-Site` for read-only HMR client/SSE endpoints (`GET /hmr/client.js`,
+/// `GET /hmr/events`). Permits `same-origin` and `none` unconditionally, and permits `same-site`
+/// only when at least one `Origin` or `Referer` header confirms a validated loopback origin.
+pub(super) fn has_valid_read_sec_fetch_site(req: &web::HttpRequest) -> bool {
+    let mut saw_same_site = false;
+    for value in req.headers().get_all("sec-fetch-site") {
+        if value.as_bytes().len() > MAX_SEC_FETCH_SITE_BYTES {
+            return false;
+        }
+        let Ok(raw) = value.to_str() else {
+            return false;
+        };
+        let trimmed = raw.trim();
+        if is_allowed_sec_fetch_site(trimmed) {
+            continue;
+        }
+        if trimmed.eq_ignore_ascii_case("same-site") {
+            saw_same_site = true;
+            continue;
+        }
+        return false;
+    }
+    if saw_same_site {
+        has_confirmed_loopback_origin_or_referer(req)
+    } else {
+        true
+    }
+}
+
+fn has_confirmed_loopback_origin_or_referer(req: &web::HttpRequest) -> bool {
+    let has_origin = req.headers().contains_key("origin");
+    let has_referer = req.headers().contains_key("referer");
+    (has_origin || has_referer) && has_valid_origin(req) && has_valid_referer(req)
+}
+
 pub(super) fn has_valid_origin(req: &web::HttpRequest) -> bool {
     for value in req.headers().get_all("origin") {
         if value.as_bytes().len() > MAX_ORIGIN_HEADER_BYTES {
@@ -230,6 +266,33 @@ pub(super) fn has_valid_origin(req: &web::HttpRequest) -> bool {
         }
     }
     true
+}
+
+pub(super) fn has_valid_referer(req: &web::HttpRequest) -> bool {
+    for value in req.headers().get_all("referer") {
+        if value.as_bytes().len() > MAX_REFERER_HEADER_BYTES {
+            return false;
+        }
+        let Ok(raw) = value.to_str() else {
+            return false;
+        };
+        if !is_valid_loopback_referer(raw.trim()) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Returns the trimmed loopback `Origin` header value when a single valid loopback `Origin`
+/// header is present (used to echo `Access-Control-Allow-Origin` on credentialed SSE responses).
+pub(super) fn validated_loopback_origin(req: &web::HttpRequest) -> Option<&str> {
+    let raw = single_header_str(req, "origin", MAX_ORIGIN_HEADER_BYTES)?;
+    let trimmed = raw.trim();
+    if is_valid_loopback_origin(trimmed) {
+        Some(trimmed)
+    } else {
+        None
+    }
 }
 
 pub(super) fn has_valid_postcard_content_type(req: &web::HttpRequest) -> bool {
@@ -256,6 +319,22 @@ fn is_valid_loopback_origin(origin: &str) -> bool {
         return false;
     };
     is_loopback_authority(authority)
+}
+
+fn is_valid_loopback_referer(referer: &str) -> bool {
+    let rest = if let Some(rest) = strip_ascii_prefix_ignore_case(referer, "http://") {
+        rest
+    } else if let Some(rest) = strip_ascii_prefix_ignore_case(referer, "https://") {
+        rest
+    } else {
+        return false;
+    };
+    let scan_limit = rest.len().min(MAX_HOST_HEADER_BYTES + 1);
+    let authority_end = rest.as_bytes()[..scan_limit]
+        .iter()
+        .position(|&b| matches!(b, b'/' | b'?' | b'#'))
+        .unwrap_or(rest.len());
+    is_loopback_authority(&rest[..authority_end])
 }
 
 /// Validates a loopback `host[:port]` authority (`127.0.0.1`, `localhost`, or `[::1]`) in O(1)
@@ -403,6 +482,41 @@ mod tests {
             assert!(
                 !is_valid_loopback_origin(invalid),
                 "expected untrusted origin to be rejected: {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn loopback_referer_validation_accepts_only_http_https_loopback_urls() {
+        for valid in [
+            "http://127.0.0.1",
+            "http://127.0.0.1:3000/",
+            "http://127.0.0.1:3000/app/index.html?dev=1#top",
+            "https://localhost:5173/dashboard",
+            "HTTP://LOCALHOST/page",
+            "http://[::1]:3000/",
+            "https://[::1]/app?foo=bar",
+        ] {
+            assert!(
+                is_valid_loopback_referer(valid),
+                "expected loopback referer to be accepted: {valid}"
+            );
+        }
+
+        for invalid in [
+            "",
+            "https://evil.example/",
+            "http://localhost.evil.example/app",
+            "http://127.0.0.1.evil.example/",
+            "http://user@127.0.0.1:3000/",
+            "http://127.0.0.1:3000@evil.example/",
+            "http://127.0.0.1:3000\\evil.example/",
+            "file:///tmp/index.html",
+            "javascript://localhost/x",
+        ] {
+            assert!(
+                !is_valid_loopback_referer(invalid),
+                "expected untrusted referer to be rejected: {invalid}"
             );
         }
     }

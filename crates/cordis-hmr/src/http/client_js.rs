@@ -24,7 +24,27 @@ pub(super) const HMR_CLIENT_JS: &str = r#"(function () {
   window.__CORDIS_HMR_CLIENT__ = true;
 
   var OVERLAY_TAG = "cordis-error-overlay";
-  var EVENTS_URL = "/hmr/events";
+
+  function resolveEventsUrl() {
+    var scriptSrc =
+      document.currentScript && typeof document.currentScript.src === "string"
+        ? document.currentScript.src
+        : "";
+    if (!scriptSrc || typeof URL === "undefined") {
+      return "/hmr/events";
+    }
+    try {
+      var resolved = new URL("/hmr/events", scriptSrc);
+      if (typeof window.location !== "undefined" && resolved.origin === window.location.origin) {
+        return "/hmr/events";
+      }
+      return resolved.toString();
+    } catch (_err) {
+      return "/hmr/events";
+    }
+  }
+
+  var EVENTS_URL = resolveEventsUrl();
 
   var OVERLAY_CSS = [
     ":host {",
@@ -319,7 +339,7 @@ pub(super) const HMR_CLIENT_JS: &str = r#"(function () {
     return;
   }
 
-  var source = new EventSource(EVENTS_URL);
+  var source = new EventSource(EVENTS_URL, { withCredentials: true });
 
   source.addEventListener("failed", function (ev) {
     var payload = parsePayload(ev.data);
@@ -358,6 +378,9 @@ mod tests {
         assert!(HMR_CLIENT_JS.contains("cordis-error-overlay"));
         assert!(HMR_CLIENT_JS.contains("attachShadow"));
         assert!(HMR_CLIENT_JS.contains("EventSource"));
+        assert!(HMR_CLIENT_JS.contains("document.currentScript"));
+        assert!(HMR_CLIENT_JS.contains("new URL(\"/hmr/events\", scriptSrc)"));
+        assert!(HMR_CLIENT_JS.contains("withCredentials: true"));
         assert!(HMR_CLIENT_JS.contains("/hmr/events"));
         assert!(HMR_CLIENT_JS.contains("window.location.reload()"));
         assert!(HMR_CLIENT_JS.contains("Escape"));
