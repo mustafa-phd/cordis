@@ -12,16 +12,20 @@ use crate::config::HttpHeaders;
 use crate::error::HttpError;
 use crate::events::AbortSignal;
 use crate::wire::{
-    MAX_HTTP1_HEADER_BYTES, MAX_HTTP1_HEADERS, MAX_HTTP1_LINE_BYTES, read_line_bounded,
+    MAX_HTTP1_HEADER_BYTES, MAX_HTTP1_HEADERS, MAX_HTTP1_LINE_BYTES, is_valid_http_token,
+    read_line_bounded,
 };
 
 /// Maximum number of hex digits allowed in an HTTP/1.1 chunk-size line.
 const MAX_HTTP1_CHUNK_HEX_DIGITS: usize = 16;
+/// Maximum number of `1xx` interim response heads skipped before the final response.
+const MAX_HTTP1_INTERIM_RESPONSES: usize = 8;
 /// Maximum bytes read per streaming HTTP/1.1 body chunk (16 KiB).
 const HTTP1_READ_CHUNK_BYTES: usize = 16 * 1024;
 /// Reusable `BytesMut` slab capacity (64 KiB) for zero-copy `split().freeze()` body reads.
 const HTTP1_READ_BUF_CAPACITY: usize = 64 * 1024;
 
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub(super) enum Http1BodyFraming {
     Empty,
     Chunked,
@@ -50,34 +54,110 @@ pub(super) async fn read_http1_response_head(
     req_conn_close: bool,
 ) -> Result<Http1ResponseHead, io::Error> {
     let mut reader = BufReader::new(tcp);
-    let Some(status_line) = read_line_bounded(&mut reader, MAX_HTTP1_LINE_BYTES).await? else {
-        return Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "proxy closed connection before response",
-        ));
-    };
-
-    let trimmed = status_line.trim_end_matches(&['\r', '\n'][..]);
-    let mut parts = trimmed.splitn(3, ' ');
-    let version = parts.next().unwrap_or("");
-    if !version.starts_with("HTTP/") {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid HTTP status line",
-        ));
-    }
-    let status: u16 = parts
-        .next()
-        .and_then(|s| s.parse().ok())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid HTTP status line"))?;
-    let status_text = parts.next().unwrap_or("").to_owned();
-
-    let mut headers = HttpHeaders::new();
     let mut header_count = 0usize;
     let mut total_header_bytes = 0usize;
+    let mut interim_count = 0usize;
+
+    let (is_http11, status, status_text) = loop {
+        let Some(status_line) = read_line_bounded(&mut reader, MAX_HTTP1_LINE_BYTES).await? else {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "proxy closed connection before response",
+            ));
+        };
+
+        let trimmed = status_line.trim_end_matches(&['\r', '\n'][..]);
+        let mut parts = trimmed.splitn(3, ' ');
+        let version = parts.next().unwrap_or("");
+        if version != "HTTP/1.1" && version != "HTTP/1.0" {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid HTTP version in status line",
+            ));
+        }
+        let status_str = parts.next().unwrap_or("");
+        if status_str.len() != 3 || !status_str.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid HTTP status code",
+            ));
+        }
+        let status: u16 = status_str
+            .parse()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid HTTP status code"))?;
+        if !(100..=599).contains(&status) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid HTTP status code",
+            ));
+        }
+
+        if status == 101 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected 101 Switching Protocols response",
+            ));
+        }
+
+        if (100..=199).contains(&status) {
+            interim_count += 1;
+            if interim_count > MAX_HTTP1_INTERIM_RESPONSES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "HTTP/1.1 response exceeds maximum interim response count",
+                ));
+            }
+            loop {
+                let Some(line) = read_line_bounded(&mut reader, MAX_HTTP1_LINE_BYTES).await? else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "proxy closed connection before end of interim headers",
+                    ));
+                };
+                total_header_bytes = total_header_bytes.saturating_add(line.len());
+                if total_header_bytes > MAX_HTTP1_HEADER_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "HTTP/1.1 response headers exceed maximum size",
+                    ));
+                }
+                if line == "\r\n" || line == "\n" {
+                    break;
+                }
+                header_count += 1;
+                if header_count > MAX_HTTP1_HEADERS {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "HTTP/1.1 response exceeds maximum header count",
+                    ));
+                }
+                let trimmed_line = line.trim_end_matches(&['\r', '\n'][..]);
+                let Some((k, _)) = trimmed_line.split_once(':') else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "malformed HTTP/1.1 response header",
+                    ));
+                };
+                if !is_valid_http_token(k) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid HTTP/1.1 response header name",
+                    ));
+                }
+            }
+            continue;
+        }
+
+        let is_http11 = version == "HTTP/1.1";
+        let status_text = parts.next().unwrap_or("").to_owned();
+        break (is_http11, status, status_text);
+    };
+
+    let mut headers = HttpHeaders::new();
     let mut content_length: Option<usize> = None;
-    let mut is_chunked = false;
     let mut has_transfer_encoding = false;
+    let mut saw_chunked = false;
+    let mut last_te_is_chunked = false;
 
     loop {
         let Some(line) = read_line_bounded(&mut reader, MAX_HTTP1_LINE_BYTES).await? else {
@@ -104,13 +184,18 @@ pub(super) async fn read_http1_response_head(
             ));
         }
         let trimmed_line = line.trim_end_matches(&['\r', '\n'][..]);
-        let Some((raw_k, raw_v)) = trimmed_line.split_once(':') else {
+        let Some((k, raw_v)) = trimmed_line.split_once(':') else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "malformed HTTP/1.1 response header",
             ));
         };
-        let k = raw_k.trim();
+        if !is_valid_http_token(k) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid HTTP/1.1 response header name",
+            ));
+        }
         let v = raw_v.trim();
         if k.eq_ignore_ascii_case("content-length") {
             for part in v.split(',') {
@@ -140,11 +225,35 @@ pub(super) async fn read_http1_response_head(
             }
         } else if k.eq_ignore_ascii_case("transfer-encoding") {
             has_transfer_encoding = true;
-            if v.to_ascii_lowercase().contains("chunked") {
-                is_chunked = true;
+            for part in v.split(',') {
+                let coding = part.trim_matches([' ', '\t']);
+                if !is_valid_http_token(coding) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid Transfer-Encoding header",
+                    ));
+                }
+                let is_chunked = coding.eq_ignore_ascii_case("chunked");
+                if is_chunked {
+                    if saw_chunked {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "duplicate chunked Transfer-Encoding",
+                        ));
+                    }
+                    saw_chunked = true;
+                }
+                last_te_is_chunked = is_chunked;
             }
         }
         headers.append(k, v);
+    }
+
+    if has_transfer_encoding && content_length.is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "conflicting Transfer-Encoding and Content-Length headers",
+        ));
     }
 
     let resp_conn_close = headers.get_all("connection").iter().any(|v| {
@@ -154,8 +263,12 @@ pub(super) async fn read_http1_response_head(
 
     let framing = if method.eq_ignore_ascii_case("HEAD") || status == 204 || status == 304 {
         Http1BodyFraming::Empty
-    } else if is_chunked {
-        Http1BodyFraming::Chunked
+    } else if has_transfer_encoding {
+        if last_te_is_chunked {
+            Http1BodyFraming::Chunked
+        } else {
+            Http1BodyFraming::CloseDelimited
+        }
     } else if let Some(len) = content_length {
         if len == 0 {
             Http1BodyFraming::Empty
@@ -168,8 +281,7 @@ pub(super) async fn read_http1_response_head(
 
     let keep_alive = !req_conn_close
         && !resp_conn_close
-        && version != "HTTP/1.0"
-        && !(has_transfer_encoding && content_length.is_some())
+        && is_http11
         && !matches!(framing, Http1BodyFraming::CloseDelimited);
 
     Ok(Http1ResponseHead {
@@ -558,5 +670,223 @@ mod tests {
             out.extend_from_slice(&item.unwrap());
         }
         assert_eq!(out, close_body);
+    }
+
+    async fn parse_head(
+        wire: &[u8],
+        method: &str,
+        req_conn_close: bool,
+    ) -> io::Result<Http1ResponseHead> {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let payload = wire.to_vec();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = sock.write_all(&payload).await;
+            let _ = sock.shutdown().await;
+        });
+
+        let client = TcpStream::connect(addr).await?;
+        let res = read_http1_response_head(client, method, req_conn_close).await;
+        let _ = server.await;
+        res
+    }
+
+    #[tokio::test]
+    async fn response_head_validates_transfer_encoding_tokens_and_precedence() {
+        // Substring "xchunked" is a valid non-chunked token -> CloseDelimited, never Chunked.
+        let head = parse_head(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: xchunked\r\n\r\nbody",
+            "GET",
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(head.framing, Http1BodyFraming::CloseDelimited);
+        assert!(!head.keep_alive);
+
+        // Non-final "chunked" -> CloseDelimited, never Chunked.
+        let head = parse_head(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, gzip\r\n\r\nbody",
+            "GET",
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(head.framing, Http1BodyFraming::CloseDelimited);
+        assert!(!head.keep_alive);
+
+        // Final "chunked" across comma-separated list or multiple headers -> Chunked + keep-alive.
+        let head = parse_head(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, CHUNKED\r\n\r\n0\r\n\r\n",
+            "GET",
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(head.framing, Http1BodyFraming::Chunked);
+        assert!(head.keep_alive);
+
+        let head = parse_head(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: deflate\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            "GET",
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(head.framing, Http1BodyFraming::Chunked);
+        assert!(head.keep_alive);
+
+        // Duplicate "chunked" (single or split headers) -> InvalidData.
+        for wire in [
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, chunked\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: CHUNKED\r\n\r\n"
+                [..],
+        ] {
+            let err = parse_head(wire, "GET", false).await.err().unwrap();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
+
+        // Empty or non-token Transfer-Encoding entries -> InvalidData.
+        for wire in [
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: \r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, , chunked\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked,\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip;q=1, chunked\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: bad/coding\r\n\r\n"[..],
+        ] {
+            let err = parse_head(wire, "GET", false).await.err().unwrap();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
+
+        // Both Transfer-Encoding and Content-Length -> InvalidData (chunked or non-chunked TE).
+        for wire in [
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\nContent-Length: 5\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: xchunked\r\n\r\n"[..],
+        ] {
+            let err = parse_head(wire, "GET", false).await.err().unwrap();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
+    }
+
+    #[tokio::test]
+    async fn response_head_rejects_invalid_header_names_and_whitespace_before_colon() {
+        for wire in [
+            &b"HTTP/1.1 200 OK\r\nContent-Length : 0\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nContent-Length\t: 0\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\n X-Leading-Space: 1\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\n\tX-Obs-Fold: 1\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\n: empty-name\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nBad/Header: 1\r\n\r\n"[..],
+            &b"HTTP/1.1 103 Early Hints\r\nLink : </a.css>; rel=preload\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"[..],
+        ] {
+            let err = parse_head(wire, "GET", false).await.err().unwrap();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
+    }
+
+    #[tokio::test]
+    async fn response_head_skips_1xx_interim_responses_and_enforces_bounds() {
+        // 100 Continue + 103 Early Hints followed by 200 OK with Content-Length.
+        let wire = b"HTTP/1.1 100 Continue\r\n\r\n\
+                     HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\n\
+                     HTTP/1.1 200 OK\r\nContent-Length: 5\r\nX-Final: yes\r\n\r\nhello";
+        let head = parse_head(wire, "GET", false).await.unwrap();
+        assert_eq!(head.status, 200);
+        assert_eq!(head.status_text, "OK");
+        assert_eq!(head.framing, Http1BodyFraming::ContentLength(5));
+        assert!(head.keep_alive);
+        assert_eq!(head.headers.get("x-final"), Some("yes"));
+        assert_eq!(head.headers.get("link"), None);
+
+        // Exactly MAX_HTTP1_INTERIM_RESPONSES (8) interim heads are accepted.
+        let mut eight_interims = Vec::new();
+        for _ in 0..MAX_HTTP1_INTERIM_RESPONSES {
+            eight_interims.extend_from_slice(b"HTTP/1.1 100 Continue\r\n\r\n");
+        }
+        eight_interims
+            .extend_from_slice(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n");
+        let head = parse_head(&eight_interims, "GET", false).await.unwrap();
+        assert_eq!(head.status, 200);
+        assert_eq!(head.framing, Http1BodyFraming::Chunked);
+        assert!(head.keep_alive);
+
+        // 9th interim head is rejected with InvalidData.
+        let mut nine_interims = Vec::new();
+        for _ in 0..=MAX_HTTP1_INTERIM_RESPONSES {
+            nine_interims.extend_from_slice(b"HTTP/1.1 100 Continue\r\n\r\n");
+        }
+        nine_interims.extend_from_slice(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        let err = parse_head(&nine_interims, "GET", false)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // 101 Switching Protocols is rejected with InvalidData.
+        let err = parse_head(
+            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n",
+            "GET",
+            false,
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // Combined header count budget applies across interim and final blocks.
+        let mut over_budget = Vec::new();
+        over_budget.extend_from_slice(b"HTTP/1.1 103 Early Hints\r\n");
+        for i in 0..MAX_HTTP1_HEADERS {
+            over_budget.extend_from_slice(format!("X-H-{i}: 1\r\n").as_bytes());
+        }
+        over_budget.extend_from_slice(b"\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        let err = parse_head(&over_budget, "GET", false).await.err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn response_head_validates_status_line_and_keep_alive_rules() {
+        // HTTP/1.0 is accepted but sets keep_alive = false.
+        let head = parse_head(
+            b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok",
+            "GET",
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(head.status, 200);
+        assert_eq!(head.framing, Http1BodyFraming::ContentLength(2));
+        assert!(!head.keep_alive);
+
+        // Connection: close sets keep_alive = false.
+        let head = parse_head(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+            "GET",
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(head.framing, Http1BodyFraming::ContentLength(2));
+        assert!(!head.keep_alive);
+
+        // Invalid versions and non-3-digit / out-of-range status codes -> InvalidData.
+        for wire in [
+            &b"HTTP/2 200 OK\r\nContent-Length: 0\r\n\r\n"[..],
+            &b"HTTP/1.2 200 OK\r\nContent-Length: 0\r\n\r\n"[..],
+            &b"HTTP/0.9 200 OK\r\nContent-Length: 0\r\n\r\n"[..],
+            &b"HTTP/1.1 99 Low\r\nContent-Length: 0\r\n\r\n"[..],
+            &b"HTTP/1.1 600 High\r\nContent-Length: 0\r\n\r\n"[..],
+            &b"HTTP/1.1 0200 Padded\r\nContent-Length: 0\r\n\r\n"[..],
+            &b"HTTP/1.1 +200 Signed\r\nContent-Length: 0\r\n\r\n"[..],
+            &b"HTTP/1.1 abc Bad\r\nContent-Length: 0\r\n\r\n"[..],
+        ] {
+            let err = parse_head(wire, "GET", false).await.err().unwrap();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
     }
 }
