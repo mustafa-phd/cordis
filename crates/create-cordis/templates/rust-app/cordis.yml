@@ -1,0 +1,8 @@
+# Cordis configuration for {{project_name}}
+# Validate with `cordis check`, diagnose with `cordis doctor`, and run with `cordis run`.
+# Add WebAssembly Component Model plugins (.wasm) as entries in this list:
+# - id: my-plugin
+#   name: ./target/wasm32-wasip2/release/my_plugin.wasm
+#   config:
+#     greeting: Hello
+[]

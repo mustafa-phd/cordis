@@ -1,0 +1,11 @@
+# Cordis configuration for {{project_name}} (cordis:plugin@0.1.0, C / WASI Preview 2)
+# Build, sign with ML-DSA-65, and run under strict trust verification:
+#   make
+#   cordis keygen
+#   cordis sign-wasm ./build/{{crate_name}}.wasm --key ./cordis.ml-dsa-65.sk
+#   cordis verify-wasm ./build/{{crate_name}}.wasm --trust-key ./cordis.ml-dsa-65.pk
+#   cordis run --trust-key ./cordis.ml-dsa-65.pk
+- id: {{project_name}}
+  name: ./build/{{crate_name}}.wasm
+  config:
+    greeting: Hello
