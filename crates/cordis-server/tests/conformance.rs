@@ -399,26 +399,71 @@ async fn lifecycle_start_and_listen_returns_404() {
     ctx.fiber().dispose().await.unwrap();
 }
 
+fn bind_adjacent_ephemeral_ports() -> (std::net::TcpListener, std::net::TcpListener, u16) {
+    for _ in 0..64 {
+        let first =
+            std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind first ephemeral port");
+        let port1 = first.local_addr().unwrap().port();
+        if port1 == u16::MAX {
+            continue;
+        }
+        if let Ok(second) = std::net::TcpListener::bind(("127.0.0.1", port1 + 1)) {
+            return (first, second, port1);
+        }
+    }
+    panic!("failed to bind two adjacent ephemeral ports after 64 attempts");
+}
+
 #[tokio::test]
 async fn lifecycle_fallback_to_next_port_if_in_use() {
-    let (ctx1, server1) = setup(ServerConfig {
-        port: 34010,
-        max_port: Some(34020),
-        ..ServerConfig::default()
-    })
-    .await;
+    let (ctx1, server1) = setup_default().await;
     let port1 = server1.port();
+    let max_port = port1.saturating_add(64);
 
     let (ctx2, server2) = setup(ServerConfig {
-        port: 34010,
-        max_port: Some(34020),
+        port: port1,
+        max_port: Some(max_port),
         ..ServerConfig::default()
     })
     .await;
-    assert_eq!(server2.port(), port1 + 1);
+    assert!(
+        server2.port() > port1 && server2.port() <= max_port,
+        "expected fallback port in ({port1}, {max_port}], got {}",
+        server2.port()
+    );
 
     ctx2.fiber().dispose().await.unwrap();
     ctx1.fiber().dispose().await.unwrap();
+}
+
+#[test]
+fn lifecycle_bind_port_range_with_sequential_fallback() {
+    let mut attempted = Vec::new();
+    let bound = bind_port_range_with("127.0.0.1", 40000, Some(40005), |_host, port| {
+        attempted.push(port);
+        match port {
+            40000 => Err(io::Error::new(io::ErrorKind::AddrInUse, "in use")),
+            40001 => Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied")),
+            40002 => Ok(port),
+            _ => unreachable!("should stop once 40002 succeeds"),
+        }
+    })
+    .expect("should fall back sequentially to 40002");
+    assert_eq!(bound, 40002);
+    assert_eq!(attempted, vec![40000, 40001, 40002]);
+
+    // Non-retryable error stops immediately without advancing to port + 1.
+    let mut non_retry_attempted = Vec::new();
+    let err = bind_port_range_with::<(), _>("127.0.0.1", 41000, Some(41005), |_host, port| {
+        non_retry_attempted.push(port);
+        Err(io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            "not available",
+        ))
+    })
+    .expect_err("non-retryable bind error should fail immediately");
+    assert_eq!(non_retry_attempted, vec![41000]);
+    assert_eq!(err.code(), "EADDRNOTAVAIL");
 }
 
 #[tokio::test]
@@ -442,20 +487,7 @@ async fn lifecycle_single_port_in_use_error_details() {
 
 #[tokio::test]
 async fn lifecycle_port_range_exhausted_error_details() {
-    let (ctx1, server1) = setup(ServerConfig {
-        port: 34030,
-        max_port: Some(34040),
-        ..ServerConfig::default()
-    })
-    .await;
-    let port1 = server1.port();
-
-    let (ctx2, _server2) = setup(ServerConfig {
-        port: port1 + 1,
-        max_port: Some(port1 + 1),
-        ..ServerConfig::default()
-    })
-    .await;
+    let (_listener1, _listener2, port1) = bind_adjacent_ephemeral_ports();
 
     let ctx3 = Context::new();
     let err = Server::start(
@@ -475,8 +507,6 @@ async fn lifecycle_port_range_exhausted_error_details() {
     assert!(msg.contains("EADDRINUSE"), "msg={msg}");
 
     ctx3.fiber().dispose().await.unwrap();
-    ctx2.fiber().dispose().await.unwrap();
-    ctx1.fiber().dispose().await.unwrap();
 }
 
 #[tokio::test]
@@ -841,7 +871,7 @@ async fn status_codes_404_405_options_and_custom_statuses() {
 
     let r = http_request(p, "POST", "/only-get", &[], None).await;
     assert_eq!(r.status, 405);
-    assert_eq!(r.header("allow").as_deref(), Some("GET"));
+    assert_eq!(r.header("allow").as_deref(), Some("GET, HEAD"));
 
     let r = http_request(p, "OPTIONS", "/any-pass", &[], None).await;
     assert_eq!(r.status, 204);
@@ -849,7 +879,7 @@ async fn status_codes_404_405_options_and_custom_statuses() {
 
     let r = http_request(p, "OPTIONS", "/resource", &[], None).await;
     assert_eq!(r.status, 204);
-    assert_eq!(r.header("allow").as_deref(), Some("GET, POST"));
+    assert_eq!(r.header("allow").as_deref(), Some("GET, HEAD, POST"));
 
     let r = http_request(p, "GET", "/created", &[], None).await;
     assert_eq!(r.status, 201);
@@ -3445,11 +3475,11 @@ async fn route_index_500_routes_registration_order_allow_and_snapshot_swap() {
     // 405 & OPTIONS 204 Allow accuracy from single candidate pass.
     let r = http_request(p, "POST", "/bench/static-399", &[], None).await;
     assert_eq!(r.status, 405);
-    assert_eq!(r.header("allow").as_deref(), Some("GET"));
+    assert_eq!(r.header("allow").as_deref(), Some("GET, HEAD"));
 
     let r = http_request(p, "OPTIONS", "/bench/radix-99/probe", &[], None).await;
     assert_eq!(r.status, 204);
-    assert_eq!(r.header("allow").as_deref(), Some("GET"));
+    assert_eq!(r.header("allow").as_deref(), Some("GET, HEAD"));
 
     // 2. Registration-order preservation across wildcard (radix), complex, param (radix), and static routes.
     let order = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -3575,12 +3605,12 @@ async fn route_index_500_routes_registration_order_allow_and_snapshot_swap() {
         )
         .unwrap();
 
-    // GET passes through via next() without claiming -> 405 with Allow: GET, POST
+    // GET passes through via next() without claiming -> 405 with Allow: GET, HEAD, POST
     // and each of the 2 routes is checked at most once (not re-checked in 405 pass).
     check_calls.store(0, Ordering::SeqCst);
     let r = http_request(p, "GET", "/guarded", &[], None).await;
     assert_eq!(r.status, 405);
-    assert_eq!(r.header("allow").as_deref(), Some("GET, POST"));
+    assert_eq!(r.header("allow").as_deref(), Some("GET, HEAD, POST"));
     assert_eq!(check_calls.load(Ordering::SeqCst), 2);
 
     // Blocked by server/route-check -> 404.
@@ -6144,6 +6174,217 @@ async fn server_health_probes_disabled_allows_user_defined_healthz() {
     let resp = http_request(server.port(), "GET", "/healthz", &[], None).await;
     assert_eq!(resp.status, 200);
     assert_eq!(resp.text(), "custom-healthz");
+
+    ctx.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn head_fallback_to_get_explicit_head_precedence_and_allow_headers() {
+    let (ctx, server) = setup_default().await;
+
+    // 1. GET-only route: HEAD falls back to GET, strips body, preserves Content-Length.
+    server
+        .get(
+            &ctx,
+            "/get-only",
+            Arc::new(|_req, res, _next| {
+                Box::pin(async move {
+                    res.set_header("x-source", "get-handler");
+                    res.text("hello-head-fallback");
+                    Ok(None)
+                })
+            }),
+            RouteOptions::default(),
+        )
+        .unwrap();
+
+    // 2. GET registered BEFORE explicit HEAD on same path: explicit HEAD takes precedence.
+    server
+        .get(
+            &ctx,
+            "/both",
+            Arc::new(|_req, res, _next| {
+                Box::pin(async move {
+                    res.set_header("x-source", "get");
+                    res.text("from-get");
+                    Ok(None)
+                })
+            }),
+            RouteOptions::default(),
+        )
+        .unwrap();
+    server
+        .head(
+            &ctx,
+            "/both",
+            Arc::new(|_req, res, _next| {
+                Box::pin(async move {
+                    res.set_header("x-source", "explicit-head");
+                    res.set_header("content-length", "42");
+                    res.set_status(200);
+                    Ok(None)
+                })
+            }),
+            RouteOptions::default(),
+        )
+        .unwrap();
+
+    // 3. POST-only route: HEAD must NOT fall back and must return 405 with Allow: POST.
+    server
+        .post(
+            &ctx,
+            "/post-only",
+            Arc::new(|_req, res, _next| {
+                Box::pin(async move {
+                    res.text("posted");
+                    Ok(None)
+                })
+            }),
+            RouteOptions::default(),
+        )
+        .unwrap();
+
+    let p = server.port();
+
+    // `has_route` and `match_http_route` parity for HEAD.
+    assert!(server.has_route("HEAD", "/get-only"));
+    assert!(server.has_route("HEAD", "/both"));
+    assert!(!server.has_route("HEAD", "/post-only"));
+
+    let req_get_only = Request::new(
+        "HEAD",
+        "/get-only",
+        Headers::new(),
+        None,
+        BodyLimit::default(),
+    );
+    let matched_get_only = server
+        .match_http_route(&req_get_only, "HEAD")
+        .expect("HEAD should match GET route via fallback");
+    assert_eq!(
+        matched_get_only.kind,
+        cordis_server::RouteKind::Http {
+            method: "get".to_owned()
+        }
+    );
+
+    let req_both = Request::new("HEAD", "/both", Headers::new(), None, BodyLimit::default());
+    let matched_both = server
+        .match_http_route(&req_both, "HEAD")
+        .expect("HEAD should match explicit HEAD route");
+    assert_eq!(
+        matched_both.kind,
+        cordis_server::RouteKind::Http {
+            method: "head".to_owned()
+        }
+    );
+
+    // HEAD /get-only falls back to GET, strips body, preserves Content-Length.
+    let head_fallback = http_request(p, "HEAD", "/get-only", &[], None).await;
+    assert_eq!(head_fallback.status, 200);
+    assert_eq!(
+        head_fallback.header("x-source").as_deref(),
+        Some("get-handler")
+    );
+    assert_eq!(
+        head_fallback.header("content-length").as_deref(),
+        Some("19")
+    );
+    assert!(
+        head_fallback.body.is_empty(),
+        "HEAD response must have empty body"
+    );
+
+    // HEAD /both hits explicit HEAD even though GET was registered earlier.
+    let head_explicit = http_request(p, "HEAD", "/both", &[], None).await;
+    assert_eq!(head_explicit.status, 200);
+    assert_eq!(
+        head_explicit.header("x-source").as_deref(),
+        Some("explicit-head")
+    );
+    assert_eq!(
+        head_explicit.header("content-length").as_deref(),
+        Some("42")
+    );
+    assert!(head_explicit.body.is_empty());
+
+    // 405 and OPTIONS Allow include HEAD when GET is present, without duplicating HEAD.
+    let mna_get_only = http_request(p, "DELETE", "/get-only", &[], None).await;
+    assert_eq!(mna_get_only.status, 405);
+    assert_eq!(mna_get_only.header("allow").as_deref(), Some("GET, HEAD"));
+
+    let opt_both = http_request(p, "OPTIONS", "/both", &[], None).await;
+    assert_eq!(opt_both.status, 204);
+    assert_eq!(opt_both.header("allow").as_deref(), Some("GET, HEAD"));
+
+    let head_post_only = http_request(p, "HEAD", "/post-only", &[], None).await;
+    assert_eq!(head_post_only.status, 405);
+    assert_eq!(head_post_only.header("allow").as_deref(), Some("POST"));
+
+    ctx.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn response_apply_overrides_non_set_cookie_and_preserves_set_cookie() {
+    let (ctx, server) = setup_default().await;
+
+    server
+        .use_middleware(&ctx, |_req, res, next| {
+            Box::pin(async move {
+                res.set_header("content-type", "text/plain");
+                res.set_header("x-custom", "from-middleware");
+                res.set_header("x-keep", "kept");
+                res.append_header("set-cookie", "mw=1; Path=/");
+                next().await??;
+                Ok(())
+            })
+        })
+        .unwrap();
+
+    server
+        .get(
+            &ctx,
+            "/merge",
+            Arc::new(|_req, _res, _next| {
+                Box::pin(async move {
+                    let mut data = HttpResponseData::json(200, &serde_json::json!({"ok": true}))?;
+                    data.headers.append("x-custom", "handler-a");
+                    data.headers.append("x-custom", "handler-b");
+                    data.headers.append("set-cookie", "h1=a; HttpOnly");
+                    data.headers.append("set-cookie", "h2=b; Secure");
+                    Ok(Some(data))
+                })
+            }),
+            RouteOptions::default(),
+        )
+        .unwrap();
+
+    let r = http_request(server.port(), "GET", "/merge", &[], None).await;
+    assert_eq!(r.status, 200);
+    assert_eq!(
+        r.header("content-type").as_deref(),
+        Some("application/json")
+    );
+    assert_eq!(r.header("x-keep").as_deref(), Some("kept"));
+
+    let custom_vals: Vec<&str> = r
+        .headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("x-custom"))
+        .map(|(_, v)| v.as_str())
+        .collect();
+    assert_eq!(custom_vals, vec!["handler-a", "handler-b"]);
+
+    let cookies: Vec<&str> = r
+        .headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
+        .map(|(_, v)| v.as_str())
+        .collect();
+    assert_eq!(
+        cookies,
+        vec!["mw=1; Path=/", "h1=a; HttpOnly", "h2=b; Secure"]
+    );
 
     ctx.fiber().dispose().await.unwrap();
 }

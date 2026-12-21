@@ -460,6 +460,7 @@ impl ServerState {
             max_payload: self.config.max_payload,
             heartbeat_interval_ms: self.config.heartbeat_interval_ms,
             heartbeat_timeout_ms: self.config.heartbeat_timeout_ms,
+            ..WsConfig::default()
         }
     }
 
@@ -753,6 +754,7 @@ impl Server {
                         Arc::clone(&state),
                         Arc::clone(&dispatch),
                         0,
+                        false,
                         payload.req.clone(),
                         payload.res.clone(),
                         next,
@@ -795,8 +797,12 @@ impl Server {
                                 break;
                             }
                             let upper = m.to_ascii_uppercase();
+                            let is_get = upper == "GET";
                             if seen.insert(upper.clone()) {
                                 methods.push(upper);
+                            }
+                            if is_get && seen.insert("HEAD".to_owned()) {
+                                methods.push("HEAD".to_owned());
                             }
                         }
                     } else {
@@ -816,8 +822,12 @@ impl Server {
                                 break;
                             }
                             let upper = m.to_ascii_uppercase();
+                            let is_get = upper == "GET";
                             if seen.insert(upper.clone()) {
                                 methods.push(upper);
+                            }
+                            if is_get && seen.insert("HEAD".to_owned()) {
+                                methods.push("HEAD".to_owned());
                             }
                         }
                     }
@@ -1267,9 +1277,13 @@ impl Server {
 
     /// Finds the first registered HTTP route matching `method` (or `"all"`) and `req`,
     /// returning its [`RouteDescriptor`] without cloning [`RouteOptions`].
+    ///
+    /// For `HEAD` requests, explicit `HEAD` and `ALL` routes take precedence over `GET` routes;
+    /// if no explicit `HEAD`/`ALL` route matches, falls back to matching `GET` routes.
     pub fn match_http_route(&self, req: &Request, method: &str) -> Option<Arc<RouteDescriptor>> {
         let snapshot = self.state.http_snapshot();
-        for candidate in snapshot.match_path(req.path()) {
+        let candidates = snapshot.match_path(req.path());
+        for candidate in &candidates {
             let route_method = candidate.route.method();
             if route_method != "all" && !method.eq_ignore_ascii_case(route_method) {
                 continue;
@@ -1279,6 +1293,20 @@ impl Server {
                 .check_route_params(req, &candidate.params, &candidate.route.descriptor)
             {
                 return Some(Arc::clone(&candidate.route.descriptor));
+            }
+        }
+        if method.eq_ignore_ascii_case("HEAD") {
+            for candidate in &candidates {
+                if candidate.route.method() != "get" {
+                    continue;
+                }
+                if self.state.check_route_params(
+                    req,
+                    &candidate.params,
+                    &candidate.route.descriptor,
+                ) {
+                    return Some(Arc::clone(&candidate.route.descriptor));
+                }
             }
         }
         None
@@ -1322,15 +1350,19 @@ impl Server {
         all
     }
 
-    /// Returns `true` if any active HTTP route matches `method` (case-insensitively, or `"all"`)
-    /// and `path` (stripping any `?query` or `#fragment`), using O(1)/O(segments) `RouteIndex`
-    /// lookups without triggering `server/route-check` events.
+    /// Returns `true` if any active HTTP route matches `method` (case-insensitively, or `"all"`;
+    /// `HEAD` also falls back to `"get"`) and `path` (stripping any `?query` or `#fragment`),
+    /// using O(1)/O(segments) `RouteIndex` lookups without triggering `server/route-check` events.
     pub fn has_route(&self, method: &str, path: &str) -> bool {
         let pathname = strip_query_and_fragment(path);
+        let is_head = method.eq_ignore_ascii_case("HEAD");
         let snapshot = self.state.http_snapshot();
         for candidate in snapshot.match_path(pathname) {
             let route_method = candidate.route.method();
-            if route_method == "all" || method.eq_ignore_ascii_case(route_method) {
+            if route_method == "all"
+                || method.eq_ignore_ascii_case(route_method)
+                || (is_head && route_method == "get")
+            {
                 return true;
             }
         }
@@ -1591,6 +1623,7 @@ fn run_http_routes(
     state: Arc<ServerState>,
     dispatch: Arc<HttpDispatchCandidates>,
     index: usize,
+    head_fallback: bool,
     req: Request,
     res: Response,
     outer_next: RequestCascadeNext,
@@ -1600,11 +1633,22 @@ fn run_http_routes(
             let candidate = &dispatch.candidates[i];
             let route = Arc::clone(&candidate.route);
             let method = route.method();
-            if method != "all" && !req.method().eq_ignore_ascii_case(method) {
+            let method_matches = if head_fallback {
+                method == "get"
+            } else {
+                method == "all" || req.method().eq_ignore_ascii_case(method)
+            };
+            if !method_matches {
                 continue;
             }
-            let accepted = state.check_route_params(&req, &candidate.params, &route.descriptor);
-            dispatch.checked.record(i, accepted);
+            let accepted = match dispatch.checked.get(i) {
+                Some(cached) => cached,
+                None => {
+                    let ok = state.check_route_params(&req, &candidate.params, &route.descriptor);
+                    dispatch.checked.record(i, ok);
+                    ok
+                }
+            };
             if !accepted {
                 continue;
             }
@@ -1624,6 +1668,7 @@ fn run_http_routes(
                     Arc::clone(&next_state),
                     Arc::clone(&next_dispatch),
                     i + 1,
+                    head_fallback,
                     next_req.clone(),
                     next_res.clone(),
                     Arc::clone(&next_outer),
@@ -1649,6 +1694,10 @@ fn run_http_routes(
                 .await
                 .map_err(ServerError::from)?;
             return result;
+        }
+
+        if !head_fallback && req.method().eq_ignore_ascii_case("HEAD") {
+            return run_http_routes(state, dispatch, 0, true, req, res, outer_next).await;
         }
 
         let inner_res = outer_next().await.map_err(ServerError::from)?;

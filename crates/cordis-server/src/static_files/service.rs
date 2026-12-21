@@ -199,6 +199,10 @@ impl SidecarCache {
         self.order.push_back(key.clone());
         self.entries.insert(key, entry);
     }
+
+    fn invalidate(&mut self, key: &str) {
+        self.entries.remove(key);
+    }
 }
 
 struct StaticState {
@@ -230,7 +234,7 @@ enum ResolveOutcome {
     Denied,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 struct ReadOptions {
     disposition: Option<Disposition>,
     head: bool,
@@ -679,6 +683,60 @@ impl StaticState {
         options: ReadOptions,
         override_status: Option<(u16, &'static str)>,
     ) -> Result<(), FsError> {
+        const MAX_VERSION_MISMATCH_RETRIES: usize = 1;
+
+        match self
+            .serve_file_once(url, stats, req, res, options, override_status)
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(err) if err.code == FsErrorCode::VersionMismatch => {
+                let mut last_err = err;
+                for _ in 0..MAX_VERSION_MISMATCH_RETRIES {
+                    self.sidecar_cache.write().unwrap().invalidate(url.as_str());
+                    let fresh_stats = match self.fs.stat(url.clone(), StatOptions::default()).await
+                    {
+                        Ok(s) => s,
+                        Err(stat_err) => return Err(self.handle_fs_error(stat_err, None)),
+                    };
+                    if fresh_stats.entry_type != EntryType::File {
+                        let code = if fresh_stats.entry_type == EntryType::Directory {
+                            FsErrorCode::IsADirectory
+                        } else {
+                            FsErrorCode::InvalidPath
+                        };
+                        return Err(FsError::new(
+                            code,
+                            Some(url.clone()),
+                            format!("not a regular file: {}", url.as_str()),
+                        ));
+                    }
+                    match self
+                        .serve_file_once(url, &fresh_stats, req, res, options, override_status)
+                        .await
+                    {
+                        Ok(()) => return Ok(()),
+                        Err(retry_err) if retry_err.code == FsErrorCode::VersionMismatch => {
+                            last_err = retry_err;
+                        }
+                        Err(retry_err) => return Err(self.handle_fs_error(retry_err, None)),
+                    }
+                }
+                Err(self.handle_fs_error(last_err, None))
+            }
+            Err(err) => Err(self.handle_fs_error(err, None)),
+        }
+    }
+
+    async fn serve_file_once(
+        self: &Arc<Self>,
+        url: &Url,
+        stats: &Stats,
+        req: &Request,
+        res: &Response,
+        options: ReadOptions,
+        override_status: Option<(u16, &'static str)>,
+    ) -> Result<(), FsError> {
         let mut headers = Headers::new();
 
         let raw_name = url.path().rsplit('/').next().unwrap_or("");
@@ -798,34 +856,45 @@ impl StaticState {
             }
         });
 
-        let base_file = self
-            .fs
-            .file(serve_url.clone())
-            .map_err(|err| self.handle_fs_error(err, None))?;
+        let base_file = self.fs.file(serve_url.clone())?;
         let file_ref = match byte_range {
             Some((start, end)) => base_file.slice(Some(start as i64), Some((end + 1) as i64)),
             None => base_file,
         };
+        let if_match = serve_stats.version.clone();
 
         let resolved_mime =
             known_mime.or_else(|| content_encoding.map(|_| "application/octet-stream"));
 
         if let Some(mime) = resolved_mime {
             headers.set("content-type", mime);
-            apply_headers(res, &headers);
-            res.set_status(status);
-            res.set_status_text(status_text);
             if options.head {
+                apply_headers(res, &headers);
+                res.set_status(status);
+                res.set_status_text(status_text);
                 res.set_body_stream(Box::pin(stream::empty()));
                 return Ok(());
             }
-            let fs_stream = file_ref
-                .stream(None)
-                .map_err(|err| self.handle_fs_error(err, None))?;
-            let box_stream: BoxByteStream = Box::pin(fs_stream.map(|item| {
-                item.map(crate::Bytes::from)
-                    .map_err(|e| ServerError::internal(e.to_string()))
-            }));
+            let mut fs_stream = file_ref.stream(if_match)?;
+            let first_chunk = match fs_stream.next().await {
+                Some(Ok(chunk)) => Some(chunk),
+                Some(Err(err)) => return Err(err),
+                None => None,
+            };
+            apply_headers(res, &headers);
+            res.set_status(status);
+            res.set_status_text(status_text);
+            let box_stream: BoxByteStream = match first_chunk {
+                Some(chunk) => {
+                    let head_stream = stream::once(async move { Ok(crate::Bytes::from(chunk)) });
+                    let tail_stream = fs_stream.map(|item| {
+                        item.map(crate::Bytes::from)
+                            .map_err(|e| ServerError::internal(e.to_string()))
+                    });
+                    Box::pin(head_stream.chain(tail_stream))
+                }
+                None => Box::pin(stream::empty()),
+            };
             res.set_body_stream(box_stream);
             return Ok(());
         }
@@ -839,12 +908,10 @@ impl StaticState {
             return Ok(());
         }
 
-        let mut fs_stream = file_ref
-            .stream(None)
-            .map_err(|err| self.handle_fs_error(err, None))?;
+        let mut fs_stream = file_ref.stream(if_match)?;
         let first_chunk = match fs_stream.next().await {
             Some(Ok(chunk)) => Some(chunk),
-            Some(Err(err)) => return Err(self.handle_fs_error(err, None)),
+            Some(Err(err)) => return Err(err),
             None => None,
         };
 
@@ -856,7 +923,7 @@ impl StaticState {
         if !options.head {
             if let Some(err) = probe.as_mut().and_then(|p| p.error.take()) {
                 drop(fs_stream);
-                return Err(self.handle_fs_error(err, None));
+                return Err(err);
             }
         }
 

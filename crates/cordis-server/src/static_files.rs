@@ -200,7 +200,12 @@ mod tests {
             ParsedRange::Range { start: 12, end: 15 }
         );
         assert_eq!(parse_range("bytes=16-20", 16), ParsedRange::Unsatisfiable);
+        assert_eq!(parse_range("bytes=10-5", 16), ParsedRange::Unsatisfiable);
+        assert_eq!(parse_range("bytes=-0", 16), ParsedRange::Unsatisfiable);
         assert_eq!(parse_range("bytes=0-2, 4-6", 16), ParsedRange::Ignore);
         assert_eq!(parse_range("items=0-2", 16), ParsedRange::Ignore);
+        assert_eq!(parse_range("bytes=-", 16), ParsedRange::Ignore);
+        assert_eq!(parse_range("bytes=abc-def", 16), ParsedRange::Ignore);
+        assert_eq!(parse_range("bytes=123", 16), ParsedRange::Ignore);
     }
 }

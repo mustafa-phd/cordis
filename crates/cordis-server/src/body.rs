@@ -1268,8 +1268,24 @@ impl Response {
         let mut guard = self.inner.lock().unwrap();
         guard.status = data.status;
         guard.status_text = data.status_text;
-        for (k, v) in data.headers.iter() {
-            guard.headers.append(k, v);
+        for (k, vals) in data.headers.entries {
+            if k == "set-cookie" {
+                match guard.headers.entries.get_mut("set-cookie") {
+                    Some(existing) => match vals {
+                        HeaderValues::One(v) => existing.push(v),
+                        HeaderValues::Many(vs) => {
+                            for v in vs {
+                                existing.push(v);
+                            }
+                        }
+                    },
+                    None => {
+                        guard.headers.entries.insert(k, vals);
+                    }
+                }
+            } else {
+                guard.headers.entries.insert(k, vals);
+            }
         }
         guard.body = if data.body.is_empty() {
             ResponseBody::Empty
@@ -1570,5 +1586,43 @@ mod tests {
         }
         // Subsequent polls terminate cleanly after dropping inner stream.
         assert!(limited.next().await.is_none());
+    }
+
+    #[test]
+    fn response_apply_replaces_non_set_cookie_and_appends_set_cookie() {
+        let res = Response::new();
+        res.set_header("Content-Type", "text/plain");
+        res.set_header("X-Override", "from-middleware");
+        res.set_header("X-Untouched", "keep-me");
+        res.append_header("Set-Cookie", "mw=1; Path=/");
+
+        let mut data = HttpResponseData::text(201, "created");
+        data.headers.set("Content-Type", "application/json");
+        data.headers.append("X-Override", "first-from-handler");
+        data.headers.append("X-Override", "second-from-handler");
+        data.headers.append("Set-Cookie", "h1=a; HttpOnly");
+        data.headers.append("Set-Cookie", "h2=b; Secure");
+
+        res.apply(data);
+
+        assert_eq!(res.status(), 201);
+        let headers = res.headers();
+        assert_eq!(
+            headers.get("content-type").as_deref(),
+            Some("application/json")
+        );
+        assert_eq!(
+            headers.get("x-override").as_deref(),
+            Some("first-from-handler, second-from-handler")
+        );
+        assert_eq!(headers.get("x-untouched").as_deref(), Some("keep-me"));
+        assert_eq!(
+            headers.get_set_cookie(),
+            vec![
+                "mw=1; Path=/".to_owned(),
+                "h1=a; HttpOnly".to_owned(),
+                "h2=b; Secure".to_owned(),
+            ]
+        );
     }
 }

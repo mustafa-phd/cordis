@@ -40,6 +40,9 @@ const RESERVED_WS_HANDSHAKE_HEADERS: &[&str] = &[
     "sec-websocket-version",
 ];
 
+/// Default bounded outbound data queue capacity per WebSocket connection.
+pub const DEFAULT_WS_SEND_QUEUE_CAPACITY: usize = 256;
+
 /// Runtime configuration for accepted WebSocket connections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WsConfig {
@@ -52,6 +55,9 @@ pub struct WsConfig {
     /// Optional maximum time in milliseconds to wait for a pong before calling `terminate()`.
     /// Defaults to `heartbeat_interval_ms` when `None`.
     pub heartbeat_timeout_ms: Option<u64>,
+    /// Bounded outbound data queue capacity per connection (`0` clamps to `1`).
+    /// Defaults to [`DEFAULT_WS_SEND_QUEUE_CAPACITY`] (`256`).
+    pub send_queue_capacity: usize,
 }
 
 impl Default for WsConfig {
@@ -60,8 +66,18 @@ impl Default for WsConfig {
             max_payload: DEFAULT_WS_MAX_PAYLOAD,
             heartbeat_interval_ms: None,
             heartbeat_timeout_ms: None,
+            send_queue_capacity: DEFAULT_WS_SEND_QUEUE_CAPACITY,
         }
     }
+}
+
+/// Error returned by [`ServerWebSocket::try_send_text`] and [`ServerWebSocket::try_send_binary`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WsSendError {
+    /// The WebSocket is not open (closing or closed).
+    Closed,
+    /// The bounded outbound data queue is full; an error was emitted and the slow peer was terminated.
+    QueueFull,
 }
 
 /// WebSocket connection lifecycle state matching WHATWG `WebSocket.readyState`.
@@ -92,9 +108,13 @@ pub enum WsMessage {
     Binary(Vec<u8>),
 }
 
-enum WsCommand {
+enum WsDataCommand {
     Text(String),
     Binary(Vec<u8>),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum WsControlCommand {
     Ping,
     Close(Option<u16>, Option<String>),
     Terminate,
@@ -116,7 +136,8 @@ struct WsInner {
     pong_received: AtomicBool,
     pong_notify: Notify,
     closed_notify: Notify,
-    cmd_tx: mpsc::UnboundedSender<WsCommand>,
+    data_tx: mpsc::Sender<WsDataCommand>,
+    ctrl_tx: mpsc::UnboundedSender<WsControlCommand>,
     message_listeners: Mutex<Vec<MessageListener>>,
     close_state: Mutex<CloseState>,
     error_listeners: Mutex<Vec<ErrorListener>>,
@@ -182,18 +203,46 @@ impl ServerWebSocket {
         WsReadyState::from_u8(self.inner.ready_state.load(Ordering::SeqCst))
     }
 
-    /// Sends a UTF-8 text frame.
-    pub fn send_text(&self, text: impl Into<String>) {
-        if self.ready_state() == WsReadyState::Open {
-            let _ = self.inner.cmd_tx.send(WsCommand::Text(text.into()));
+    fn try_send_data(&self, cmd: WsDataCommand) -> Result<(), WsSendError> {
+        if self.ready_state() != WsReadyState::Open {
+            return Err(WsSendError::Closed);
+        }
+        match self.inner.data_tx.try_send(cmd) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.inner
+                    .emit_error("WebSocket send queue overflow (slow consumer)".to_owned());
+                self.terminate();
+                Err(WsSendError::QueueFull)
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(WsSendError::Closed),
         }
     }
 
-    /// Sends a binary frame.
+    /// Attempts to enqueue a UTF-8 text frame onto the bounded outbound data queue.
+    ///
+    /// On queue overflow, emits an error event, terminates the stalled peer via the
+    /// priority control path, and returns [`WsSendError::QueueFull`].
+    pub fn try_send_text(&self, text: impl Into<String>) -> Result<(), WsSendError> {
+        self.try_send_data(WsDataCommand::Text(text.into()))
+    }
+
+    /// Attempts to enqueue a binary frame onto the bounded outbound data queue.
+    ///
+    /// On queue overflow, emits an error event, terminates the stalled peer via the
+    /// priority control path, and returns [`WsSendError::QueueFull`].
+    pub fn try_send_binary(&self, data: impl Into<Vec<u8>>) -> Result<(), WsSendError> {
+        self.try_send_data(WsDataCommand::Binary(data.into()))
+    }
+
+    /// Sends a UTF-8 text frame (non-blocking; disconnects slow peers on queue overflow).
+    pub fn send_text(&self, text: impl Into<String>) {
+        let _ = self.try_send_text(text);
+    }
+
+    /// Sends a binary frame (non-blocking; disconnects slow peers on queue overflow).
     pub fn send_binary(&self, data: impl Into<Vec<u8>>) {
-        if self.ready_state() == WsReadyState::Open {
-            let _ = self.inner.cmd_tx.send(WsCommand::Binary(data.into()));
-        }
+        let _ = self.try_send_binary(data);
     }
 
     /// Sends a WebSocket message (text or binary).
@@ -206,28 +255,37 @@ impl ServerWebSocket {
 
     /// Initiates a WebSocket close handshake with optional RFC 6455 close `code` and `reason`.
     pub fn close(&self, code: Option<u16>, reason: Option<String>) {
-        let prev = self.inner.ready_state.load(Ordering::SeqCst);
-        if prev == WsReadyState::Closed as u8 || prev == WsReadyState::Closing as u8 {
+        if self
+            .inner
+            .ready_state
+            .compare_exchange(
+                WsReadyState::Open as u8,
+                WsReadyState::Closing as u8,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_err()
+        {
             return;
         }
-        self.inner
-            .ready_state
-            .store(WsReadyState::Closing as u8, Ordering::SeqCst);
         self.inner.closed_notify.notify_waiters();
-        let _ = self.inner.cmd_tx.send(WsCommand::Close(code, reason));
+        let _ = self
+            .inner
+            .ctrl_tx
+            .send(WsControlCommand::Close(code, reason));
     }
 
     /// Abruptly terminates the underlying WebSocket transport without waiting for a close handshake.
     pub fn terminate(&self) {
-        let prev = self.inner.ready_state.load(Ordering::SeqCst);
+        let prev = self
+            .inner
+            .ready_state
+            .swap(WsReadyState::Closed as u8, Ordering::SeqCst);
         if prev == WsReadyState::Closed as u8 {
             return;
         }
-        self.inner
-            .ready_state
-            .store(WsReadyState::Closed as u8, Ordering::SeqCst);
         self.inner.closed_notify.notify_waiters();
-        let _ = self.inner.cmd_tx.send(WsCommand::Terminate);
+        let _ = self.inner.ctrl_tx.send(WsControlCommand::Terminate);
     }
 
     /// Registers a listener invoked for each incoming WebSocket message.
@@ -277,7 +335,19 @@ impl ServerWebSocket {
 
     #[cfg(test)]
     pub(crate) fn new_for_test() -> Self {
-        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        Self::new_for_test_with_channels(DEFAULT_WS_SEND_QUEUE_CAPACITY).0
+    }
+
+    #[cfg(test)]
+    fn new_for_test_with_channels(
+        capacity: usize,
+    ) -> (
+        Self,
+        mpsc::Receiver<WsDataCommand>,
+        mpsc::UnboundedReceiver<WsControlCommand>,
+    ) {
+        let (data_tx, data_rx) = mpsc::channel(capacity.max(1));
+        let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
         let inner = Arc::new(WsInner {
             id: NEXT_WS_ID.fetch_add(1, Ordering::Relaxed),
             protocol: None,
@@ -285,7 +355,8 @@ impl ServerWebSocket {
             pong_received: AtomicBool::new(false),
             pong_notify: Notify::new(),
             closed_notify: Notify::new(),
-            cmd_tx,
+            data_tx,
+            ctrl_tx,
             message_listeners: Mutex::new(Vec::new()),
             close_state: Mutex::new(CloseState {
                 closed: None,
@@ -293,7 +364,7 @@ impl ServerWebSocket {
             }),
             error_listeners: Mutex::new(Vec::new()),
         });
-        Self { inner }
+        (Self { inner }, data_rx, ctrl_rx)
     }
 }
 
@@ -671,42 +742,54 @@ impl Service<WsConnState, DispatchItem<WsCodec>> for WsFrameService {
 }
 
 fn spawn_writer_task(
-    mut cmd_rx: mpsc::UnboundedReceiver<WsCommand>,
+    mut ctrl_rx: mpsc::UnboundedReceiver<WsControlCommand>,
+    mut data_rx: mpsc::Receiver<WsDataCommand>,
     io: IoRef,
     codec: WsCodec,
     inner: Arc<WsInner>,
 ) {
     ntex::rt::spawn(async move {
-        while let Some(cmd) = cmd_rx.recv().await {
-            match cmd {
-                WsCommand::Text(text) => {
-                    let _ = io.encode(Message::Text(text.into()), &codec);
-                }
-                WsCommand::Binary(data) => {
-                    let _ = io.encode(Message::Binary(NtexBytes::from(data)), &codec);
-                }
-                WsCommand::Ping => {
-                    if !codec.is_closed() {
-                        let _ = io.encode(Message::Ping(NtexBytes::new()), &codec);
+        loop {
+            tokio::select! {
+                biased;
+                ctrl = ctrl_rx.recv() => {
+                    match ctrl {
+                        Some(WsControlCommand::Ping) => {
+                            if !codec.is_closed() {
+                                let _ = io.encode(Message::Ping(NtexBytes::new()), &codec);
+                            }
+                        }
+                        Some(WsControlCommand::Close(code, reason)) => {
+                            let desc = reason.clone().unwrap_or_default();
+                            let wire_reason = code.map(|c| CloseReason {
+                                code: CloseCode::from(c),
+                                description: reason,
+                            });
+                            if !codec.is_closed() {
+                                let _ = io.encode(Message::Close(wire_reason), &codec);
+                            }
+                            io.close();
+                            inner.emit_close(code, desc);
+                            break;
+                        }
+                        Some(WsControlCommand::Terminate) => {
+                            io.terminate();
+                            inner.emit_close(None, String::new());
+                            break;
+                        }
+                        None => break,
                     }
                 }
-                WsCommand::Close(code, reason) => {
-                    let desc = reason.clone().unwrap_or_default();
-                    let wire_reason = code.map(|c| CloseReason {
-                        code: CloseCode::from(c),
-                        description: reason,
-                    });
-                    if !codec.is_closed() {
-                        let _ = io.encode(Message::Close(wire_reason), &codec);
+                data = data_rx.recv() => {
+                    match data {
+                        Some(WsDataCommand::Text(text)) => {
+                            let _ = io.encode(Message::Text(text.into()), &codec);
+                        }
+                        Some(WsDataCommand::Binary(data)) => {
+                            let _ = io.encode(Message::Binary(NtexBytes::from(data)), &codec);
+                        }
+                        None => break,
                     }
-                    io.close();
-                    inner.emit_close(code, desc);
-                    break;
-                }
-                WsCommand::Terminate => {
-                    io.terminate();
-                    inner.emit_close(None, String::new());
-                    break;
                 }
             }
         }
@@ -767,7 +850,7 @@ fn spawn_heartbeat_task(
                 break;
             }
             inner.pong_received.store(false, Ordering::SeqCst);
-            if inner.cmd_tx.send(WsCommand::Ping).is_err() {
+            if inner.ctrl_tx.send(WsControlCommand::Ping).is_err() {
                 break;
             }
 
@@ -890,7 +973,9 @@ pub(crate) async fn accept_ntex_websocket_with_shutdown(
         .max_message_size(effective_max);
     let io_ref = io.get_ref();
 
-    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<WsCommand>();
+    let queue_capacity = config.send_queue_capacity.max(1);
+    let (data_tx, data_rx) = mpsc::channel::<WsDataCommand>(queue_capacity);
+    let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel::<WsControlCommand>();
     let (ready_tx, ready_rx) = oneshot::channel::<Result<ServerWebSocket, ServerError>>();
 
     let inner = Arc::new(WsInner {
@@ -900,7 +985,8 @@ pub(crate) async fn accept_ntex_websocket_with_shutdown(
         pong_received: AtomicBool::new(true),
         pong_notify: Notify::new(),
         closed_notify: Notify::new(),
-        cmd_tx,
+        data_tx,
+        ctrl_tx,
         message_listeners: Mutex::new(Vec::new()),
         close_state: Mutex::new(CloseState {
             closed: None,
@@ -909,7 +995,13 @@ pub(crate) async fn accept_ntex_websocket_with_shutdown(
         error_listeners: Mutex::new(Vec::new()),
     });
 
-    spawn_writer_task(cmd_rx, io_ref.clone(), ws_codec.clone(), Arc::clone(&inner));
+    spawn_writer_task(
+        ctrl_rx,
+        data_rx,
+        io_ref.clone(),
+        ws_codec.clone(),
+        Arc::clone(&inner),
+    );
 
     let ws_handle = ServerWebSocket {
         inner: Arc::clone(&inner),
@@ -948,4 +1040,82 @@ pub(crate) async fn accept_ntex_websocket_with_shutdown(
     ready_rx
         .await
         .map_err(|_| ServerError::internal("websocket handshake failed"))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ws_bounded_queue_overflow_emits_error_and_terminates_slow_peer() {
+        let (ws, mut data_rx, mut ctrl_rx) = ServerWebSocket::new_for_test_with_channels(3);
+        let errors = Arc::new(Mutex::new(Vec::<String>::new()));
+        let errors_cb = Arc::clone(&errors);
+        ws.on_error(move |msg| {
+            errors_cb.lock().unwrap().push(msg);
+        });
+
+        // Fill the bounded data queue up to capacity without draining it (simulating a slow peer).
+        assert_eq!(ws.try_send_text("m1"), Ok(()));
+        assert_eq!(ws.try_send_binary(vec![1, 2]), Ok(()));
+        assert_eq!(ws.try_send_text("m3"), Ok(()));
+        assert_eq!(ws.ready_state(), WsReadyState::Open);
+        assert!(ctrl_rx.try_recv().is_err());
+
+        // The 4th send overflows the bounded queue: emits an error, terminates via control path,
+        // and returns QueueFull without growing memory beyond capacity.
+        assert_eq!(ws.try_send_text("m4"), Err(WsSendError::QueueFull));
+        assert_eq!(ws.ready_state(), WsReadyState::Closed);
+        assert_eq!(errors.lock().unwrap().len(), 1);
+        assert!(errors.lock().unwrap()[0].contains("overflow"));
+        assert_eq!(ctrl_rx.try_recv().ok(), Some(WsControlCommand::Terminate));
+
+        // Subsequent sends fail fast as Closed without emitting duplicate errors or enqueueing data.
+        assert_eq!(ws.try_send_text("m5"), Err(WsSendError::Closed));
+        assert_eq!(ws.try_send_binary(vec![9]), Err(WsSendError::Closed));
+        assert_eq!(errors.lock().unwrap().len(), 1);
+
+        // Exactly 3 data messages were buffered (strictly bounded).
+        let mut drained = 0;
+        while data_rx.try_recv().is_ok() {
+            drained += 1;
+        }
+        assert_eq!(drained, 3);
+    }
+
+    #[test]
+    fn ws_control_path_close_and_ping_do_not_block_when_data_queue_is_full() {
+        let (ws, _data_rx, mut ctrl_rx) = ServerWebSocket::new_for_test_with_channels(2);
+
+        // Fill data queue completely.
+        assert_eq!(ws.try_send_text("d1"), Ok(()));
+        assert_eq!(ws.try_send_text("d2"), Ok(()));
+
+        // Heartbeat Ping and Close use the dedicated control path and succeed immediately
+        // even though data_tx has 0 remaining capacity.
+        assert!(ws.inner.ctrl_tx.send(WsControlCommand::Ping).is_ok());
+        ws.close(Some(1000), Some("normal".to_owned()));
+        assert_eq!(ws.ready_state(), WsReadyState::Closing);
+
+        assert_eq!(ctrl_rx.try_recv().ok(), Some(WsControlCommand::Ping));
+        assert_eq!(
+            ctrl_rx.try_recv().ok(),
+            Some(WsControlCommand::Close(
+                Some(1000),
+                Some("normal".to_owned())
+            ))
+        );
+
+        // Terminate can still escalate from Closing to Closed immediately via control path.
+        ws.terminate();
+        assert_eq!(ws.ready_state(), WsReadyState::Closed);
+        assert_eq!(ctrl_rx.try_recv().ok(), Some(WsControlCommand::Terminate));
+    }
+
+    #[test]
+    fn ws_config_default_send_queue_capacity() {
+        let cfg = WsConfig::default();
+        assert_eq!(cfg.send_queue_capacity, DEFAULT_WS_SEND_QUEUE_CAPACITY);
+        assert_eq!(cfg.send_queue_capacity, 256);
+    }
 }
