@@ -208,9 +208,9 @@ fn match_etag_list(header: &str, target_opaque: &str) -> bool {
 pub enum ParsedRange {
     /// Satisfiable inclusive byte range `[start, end]`.
     Range { start: u64, end: u64 },
-    /// Syntactically or numerically unsatisfiable `bytes=` range -> respond `416`.
+    /// Syntactically valid but unsatisfiable `bytes=` range -> respond `416`.
     Unsatisfiable,
-    /// Multi-range or non-`bytes` range unit -> ignore and serve `200 OK`.
+    /// Multi-range, non-`bytes` range unit, or syntactically malformed range -> ignore and serve `200 OK`.
     Ignore,
 }
 
@@ -225,13 +225,13 @@ pub fn parse_range(header: &str, size: u64) -> ParsedRange {
         return ParsedRange::Ignore;
     }
     let Some((start_str, end_str)) = spec.split_once('-') else {
-        return ParsedRange::Unsatisfiable;
+        return ParsedRange::Ignore;
     };
     if (start_str.is_empty() && end_str.is_empty())
         || !start_str.bytes().all(|b| b.is_ascii_digit())
         || !end_str.bytes().all(|b| b.is_ascii_digit())
     {
-        return ParsedRange::Unsatisfiable;
+        return ParsedRange::Ignore;
     }
     if size == 0 {
         return ParsedRange::Unsatisfiable;

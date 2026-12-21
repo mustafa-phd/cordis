@@ -1489,18 +1489,18 @@ async fn static_51_416_range_not_satisfiable_zero_reads() {
     });
     let env = TestEnv::with_provider(StaticConfig::new("memory:///site/"), provider, None).await;
 
-    for range in [
-        "bytes=16-20",
-        "bytes=10-5",
-        "bytes=-0",
-        "bytes=-",
-        "bytes=abc-def",
-    ] {
+    for range in ["bytes=16-20", "bytes=10-5", "bytes=-0"] {
         reads.store(0, Ordering::SeqCst);
         let res = env.req("GET", "/data.txt", &[("range", range)]).await;
-        assert_eq!(res.status, 416);
+        assert_eq!(res.status, 416, "range={range}");
         assert_eq!(res.headers.get("content-range"), Some("bytes */16"));
         assert_eq!(reads.load(Ordering::SeqCst), 0);
+    }
+
+    for malformed in ["bytes=-", "bytes=abc-def", "bytes=123"] {
+        let res = env.req("GET", "/data.txt", &[("range", malformed)]).await;
+        assert_eq!(res.status, 200, "malformed range={malformed}");
+        assert_eq!(res.text().await.unwrap(), "0123456789abcdef");
     }
 
     reads.store(0, Ordering::SeqCst);
@@ -2898,4 +2898,127 @@ async fn static_71_sidecar_cache_reuses_stats_and_invalidates_on_base_change() {
     );
 
     let _ = ctx.fiber().dispose().await;
+}
+
+#[tokio::test]
+async fn static_version_mismatch_retries_once_for_known_and_probed_mime() {
+    struct VersionFlipFs {
+        inner: std::sync::RwLock<MemoryFs>,
+        remaining_flips: AtomicUsize,
+        updated_files: Mutex<Option<BTreeMap<String, MemoryTree>>>,
+        observed_if_match: Mutex<Vec<Option<String>>>,
+    }
+
+    impl FsProvider for VersionFlipFs {
+        fn capabilities(&self) -> Capabilities {
+            self.inner.read().unwrap().capabilities()
+        }
+        fn supported_ops(&self) -> SupportedOps {
+            self.inner.read().unwrap().supported_ops()
+        }
+        fn stat(&self, url: Url, follow: bool) -> BoxFuture<'_, FsResult<Stats>> {
+            let guard = self.inner.read().unwrap();
+            let fut = guard.stat(url, follow);
+            let res = futures_util::FutureExt::now_or_never(fut).expect("memory stat is immediate");
+            Box::pin(async move { res })
+        }
+        fn realpath(&self, url: Url) -> BoxFuture<'_, FsResult<RealpathResult>> {
+            let guard = self.inner.read().unwrap();
+            let fut = guard.realpath(url);
+            let res =
+                futures_util::FutureExt::now_or_never(fut).expect("memory realpath is immediate");
+            Box::pin(async move { res })
+        }
+        fn read(&self, url: Url, options: ReadOptions) -> BoxFuture<'_, FsResult<ReadResult>> {
+            self.observed_if_match
+                .lock()
+                .unwrap()
+                .push(options.if_match.clone());
+            let prev = self.remaining_flips.load(Ordering::SeqCst);
+            if prev > 0
+                && self
+                    .remaining_flips
+                    .compare_exchange(prev, prev - 1, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+            {
+                if let Some(next_files) = self.updated_files.lock().unwrap().take() {
+                    *self.inner.write().unwrap() = build_memory_fs(next_files);
+                }
+                return Box::pin(async move {
+                    Err(FsError::new(
+                        FsErrorCode::VersionMismatch,
+                        Some(url),
+                        "simulated concurrent write between stat and stream",
+                    ))
+                });
+            }
+            let guard = self.inner.read().unwrap();
+            let fut = guard.read(url, options);
+            let res = futures_util::FutureExt::now_or_never(fut).expect("memory read is immediate");
+            Box::pin(async move { res })
+        }
+    }
+
+    // 1. Known-MIME file (.txt) changes between stat and stream -> catches VersionMismatch before
+    //    sending headers, re-stats, and serves fresh v2 body with updated Content-Length.
+    let mut v1 = BTreeMap::new();
+    v1.insert("note.txt".to_owned(), MemoryTree::text("v1"));
+    v1.insert("blob".to_owned(), MemoryTree::bytes(b"plain-v1".to_vec()));
+
+    let mut v2 = BTreeMap::new();
+    v2.insert(
+        "note.txt".to_owned(),
+        MemoryTree::text("v2-updated-content"),
+    );
+    v2.insert("blob".to_owned(), MemoryTree::bytes(PNG_1X1.to_vec()));
+
+    let provider = Arc::new(VersionFlipFs {
+        inner: std::sync::RwLock::new(build_memory_fs(v1)),
+        remaining_flips: AtomicUsize::new(1),
+        updated_files: Mutex::new(Some(v2.clone())),
+        observed_if_match: Mutex::new(Vec::new()),
+    });
+    let env = TestEnv::with_provider(
+        StaticConfig::new("memory:///site/"),
+        Arc::clone(&provider) as Arc<dyn FsProvider>,
+        None,
+    )
+    .await;
+
+    let res = env.get("/note.txt").await;
+    assert_eq!(res.status, 200);
+    assert_eq!(
+        res.headers.get("content-type"),
+        Some("text/plain; charset=utf-8")
+    );
+    assert_eq!(res.headers.get("content-length"), Some("18"));
+    assert_eq!(res.text().await.unwrap(), "v2-updated-content");
+    {
+        let seen = provider.observed_if_match.lock().unwrap();
+        assert_eq!(seen.len(), 2, "expected initial read + 1 retry");
+        assert!(seen[0].is_some(), "expected if_match version on first read");
+        assert!(seen[1].is_some(), "expected if_match version on retry read");
+    }
+
+    // 2. Probed-MIME file (no extension) changes between stat and stream -> retries and sniffs PNG.
+    provider.observed_if_match.lock().unwrap().clear();
+    provider.remaining_flips.store(1, Ordering::SeqCst);
+    let blob_res = env.get("/blob").await;
+    assert_eq!(blob_res.status, 200);
+    assert_eq!(blob_res.headers.get("content-type"), Some("image/png"));
+    assert_eq!(blob_res.bytes().await.unwrap().as_ref(), PNG_1X1);
+    assert_eq!(provider.observed_if_match.lock().unwrap().len(), 2);
+
+    // 3. Persistent VersionMismatch beyond bounded retry (1 retry) returns 500 cleanly.
+    provider.observed_if_match.lock().unwrap().clear();
+    provider.remaining_flips.store(5, Ordering::SeqCst);
+    let fail_res = env.get("/note.txt").await;
+    assert_eq!(fail_res.status, 500);
+    assert_eq!(
+        provider.observed_if_match.lock().unwrap().len(),
+        2,
+        "must stop after 1 bounded retry"
+    );
+
+    env.dispose().await;
 }

@@ -352,7 +352,7 @@ async fn cordis_cors_per_route_overrides_and_intercepts() {
         .contains_key("access-control-allow-origin"));
     assert_eq!(
         no_cors_pre.headers.get("allow").map(String::as_str),
-        Some("GET")
+        Some("GET, HEAD")
     );
 
     // Custom wildcard override
