@@ -20,7 +20,8 @@ use url::Url;
 
 use crate::body::{BodyChunk, HttpResponse, parse_content_length_header};
 use crate::config::{
-    HttpHeaders, HttpProxyScope, ProxyDescriptor, sanitize_parsed_url, sanitize_url,
+    HttpHeaders, HttpProxyScope, ProxyDescriptor, redirect_changes_host_or_port,
+    sanitize_parsed_url, sanitize_url,
 };
 use crate::error::HttpError;
 use crate::events::{AbortSignal, FetchInit};
@@ -127,9 +128,7 @@ pub(super) async fn execute_fetch(
                     init.headers.remove("cookie");
                     init.headers.remove("proxy-authorization");
                 }
-                if next_url.host_str() != url.host_str()
-                    || next_url.port_or_known_default() != url.port_or_known_default()
-                {
+                if redirect_changes_host_or_port(&url, &next_url) {
                     init.pinned_addrs = None;
                 }
                 if response.status == 303

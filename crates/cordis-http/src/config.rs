@@ -20,6 +20,7 @@ pub use types::{
     DEFAULT_MAX_SSE_EVENT_BYTES, HttpConfig, HttpIntercept, RedirectMode, RetryConfig,
     from_postcard_bytes, to_postcard_bytes,
 };
+pub(crate) use url_proxy::redirect_changes_host_or_port;
 pub use url_proxy::{
     CompiledNoProxy, CompiledNoProxyRule, bypass_proxy, compile_no_proxy, default_port,
     normalize_method, resolve_url, sanitize_parsed_url, sanitize_text, sanitize_url,

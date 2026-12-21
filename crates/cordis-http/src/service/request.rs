@@ -8,7 +8,8 @@ use url::Url;
 use crate::body::{DecodedValue, HttpRequestMeta, HttpResponse, RequestBody};
 use crate::config::{
     HttpHeaders, HttpProxyScope, ProxyDescriptor, RedirectMode, RequestConfig, ResponseType,
-    apply_header_patch, normalize_method, resolve_url, sanitize_parsed_url, sanitize_url,
+    apply_header_patch, normalize_method, redirect_changes_host_or_port, resolve_url,
+    sanitize_parsed_url, sanitize_url,
 };
 use crate::error::{HttpError, HttpErrorCode};
 use crate::events::{AbortSignal, FetchInit, HttpFetchEvent, HttpFetchPayload};
@@ -266,9 +267,7 @@ impl Http {
                             init_mut.headers.remove("proxy-authorization");
                             explicit_cookie_on_origin = false;
                         }
-                        if next_url.host_str() != cur_url.host_str()
-                            || next_url.port_or_known_default() != cur_url.port_or_known_default()
-                        {
+                        if redirect_changes_host_or_port(&cur_url, &next_url) {
                             init_mut.pinned_addrs = None;
                         }
                         if !explicit_cookie_on_origin && let Some(ref store) = config.cookie_store {
@@ -509,10 +508,7 @@ impl Http {
                                     init_mut.headers.remove("proxy-authorization");
                                     explicit_cookie_on_origin = false;
                                 }
-                                if next_url.host_str() != cur_url.host_str()
-                                    || next_url.port_or_known_default()
-                                        != cur_url.port_or_known_default()
-                                {
+                                if redirect_changes_host_or_port(&cur_url, &next_url) {
                                     init_mut.pinned_addrs = None;
                                 }
                                 if !explicit_cookie_on_origin

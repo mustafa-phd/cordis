@@ -632,3 +632,123 @@ async fn configurable_redirect_mode_and_max_redirects_including_zero() {
 
     server.abort();
 }
+
+#[tokio::test]
+async fn cascade_redirect_clears_pinned_addrs_on_port_change_and_keeps_on_same_host_port() {
+    use std::net::SocketAddr;
+
+    let target_hits = Arc::new(AtomicUsize::new(0));
+    let target_hits_clone = Arc::clone(&target_hits);
+    let (target_base, target_server) = spawn_http_server(move |_, path, _, _| {
+        let hits = Arc::clone(&target_hits_clone);
+        async move {
+            hits.fetch_add(1, Ordering::SeqCst);
+            if path == "/target" {
+                return (
+                    200,
+                    vec![("Content-Type".into(), "text/plain".into())],
+                    b"from-target".to_vec(),
+                );
+            }
+            (404, vec![], b"target-not-found".to_vec())
+        }
+    })
+    .await;
+
+    let origin_final_hits = Arc::new(AtomicUsize::new(0));
+    let origin_final_hits_clone = Arc::clone(&origin_final_hits);
+    let target_redirect_url = format!("{target_base}/target");
+    let (origin_base, origin_server) = spawn_http_server(move |_, path, _, _| {
+        let final_hits = Arc::clone(&origin_final_hits_clone);
+        let redirect_url = target_redirect_url.clone();
+        async move {
+            match path.as_str() {
+                "/to-target" => (302, vec![("Location".into(), redirect_url)], Vec::new()),
+                "/same-origin" => (302, vec![("Location".into(), "/final".into())], Vec::new()),
+                "/final" => {
+                    final_hits.fetch_add(1, Ordering::SeqCst);
+                    (
+                        200,
+                        vec![("Content-Type".into(), "text/plain".into())],
+                        b"from-origin-final".to_vec(),
+                    )
+                }
+                // If pinned_addrs is NOT cleared on the cross-port redirect, the second hop
+                // would erroneously dial origin_server instead of target_server.
+                "/target" => (
+                    200,
+                    vec![("Content-Type".into(), "text/plain".into())],
+                    b"stale-origin-target".to_vec(),
+                ),
+                _ => (404, vec![], b"origin-not-found".to_vec()),
+            }
+        }
+    })
+    .await;
+
+    let origin_addr: SocketAddr = origin_base
+        .strip_prefix("http://")
+        .expect("origin_base has http:// prefix")
+        .parse()
+        .expect("origin_base has valid SocketAddr");
+
+    let ctx = Context::new();
+    let http = Http::register(&ctx, HttpConfig::default()).unwrap();
+
+    // Register a passthrough `HttpFetchEvent` cascade listener so requests take the
+    // `http/fetch` cascade redirect loop rather than the direct-bypass fast path.
+    let cascade_hits = Arc::new(AtomicUsize::new(0));
+    let cascade_hits_clone = Arc::clone(&cascade_hits);
+    let _hook = ctx
+        .events()
+        .on_cascade_async::<HttpFetchEvent, _>(
+            move |_payload, next| {
+                let hits = Arc::clone(&cascade_hits_clone);
+                Box::pin(async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    next().await
+                })
+            },
+            cordis_core::EventOptions::default(),
+        )
+        .unwrap();
+
+    // 1. Cross-port redirect from a pinned request clears `pinned_addrs` and reaches target_server.
+    let cross_port_resp = http
+        .request(
+            &format!("{origin_base}/to-target"),
+            RequestConfig::new().pinned_addrs(vec![origin_addr]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cross_port_resp.status, 200);
+    assert_eq!(cross_port_resp.url, format!("{target_base}/target"));
+    assert_eq!(cross_port_resp.text().await.unwrap(), "from-target");
+    assert_eq!(target_hits.load(Ordering::SeqCst), 1);
+
+    // 2. Same-host, same-port redirect keeps `pinned_addrs` active (unresolvable hostname
+    //    `pinned-origin.invalid` succeeds on both hop 0 and hop 1 only while pinned).
+    let same_origin_url = format!(
+        "http://pinned-origin.invalid:{}/same-origin",
+        origin_addr.port()
+    );
+    let same_port_resp = http
+        .request(
+            &same_origin_url,
+            RequestConfig::new().pinned_addrs(vec![origin_addr]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(same_port_resp.status, 200);
+    assert_eq!(
+        same_port_resp.url,
+        format!("http://pinned-origin.invalid:{}/final", origin_addr.port())
+    );
+    assert_eq!(same_port_resp.text().await.unwrap(), "from-origin-final");
+    assert_eq!(origin_final_hits.load(Ordering::SeqCst), 1);
+
+    assert_eq!(cascade_hits.load(Ordering::SeqCst), 2);
+
+    origin_server.abort();
+    target_server.abort();
+}

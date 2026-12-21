@@ -160,6 +160,13 @@ pub fn default_port(scheme: &str) -> Option<u16> {
     }
 }
 
+/// Returns `true` if a redirect target changes host or resolved port relative to `current`.
+#[inline]
+pub(crate) fn redirect_changes_host_or_port(current: &Url, next: &Url) -> bool {
+    next.host_str() != current.host_str()
+        || next.port_or_known_default() != current.port_or_known_default()
+}
+
 /// Compiled `noProxy` rule.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompiledNoProxyRule {

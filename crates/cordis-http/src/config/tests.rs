@@ -451,3 +451,44 @@ fn http_headers_case_insensitive_o1_lookups_long_keys_and_deterministic_serde() 
     );
     assert!(!h1.contains(&long_name));
 }
+
+#[test]
+fn redirect_changes_host_or_port_detects_host_port_and_scheme_changes() {
+    let parse = |s: &str| Url::parse(s).unwrap();
+
+    // Same host and port (including explicit vs implicit default port)
+    assert!(!redirect_changes_host_or_port(
+        &parse("http://example.com/a"),
+        &parse("http://example.com/b?x=1"),
+    ));
+    assert!(!redirect_changes_host_or_port(
+        &parse("http://example.com:80/a"),
+        &parse("http://example.com/b"),
+    ));
+    assert!(!redirect_changes_host_or_port(
+        &parse("https://example.com:443/a"),
+        &parse("https://EXAMPLE.COM/b"),
+    ));
+    assert!(!redirect_changes_host_or_port(
+        &parse("http://127.0.0.1:8080/a"),
+        &parse("http://127.0.0.1:8080/b"),
+    ));
+
+    // Port change on same host
+    assert!(redirect_changes_host_or_port(
+        &parse("http://127.0.0.1:8080/a"),
+        &parse("http://127.0.0.1:9090/a"),
+    ));
+
+    // Host change on same port
+    assert!(redirect_changes_host_or_port(
+        &parse("http://a.example.com:8080/a"),
+        &parse("http://b.example.com:8080/a"),
+    ));
+
+    // Scheme change on default ports (80 vs 443)
+    assert!(redirect_changes_host_or_port(
+        &parse("http://example.com/a"),
+        &parse("https://example.com/a"),
+    ));
+}
