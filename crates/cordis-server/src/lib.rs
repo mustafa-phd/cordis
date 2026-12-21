@@ -19,6 +19,7 @@ pub mod error;
 pub mod events;
 pub mod health;
 pub mod http_util;
+pub mod multipart;
 pub mod openapi;
 pub mod protocol;
 pub mod route;
@@ -61,8 +62,8 @@ pub use accept::{
 #[cfg(not(target_arch = "wasm32"))]
 pub use body::{BodyChunk, BoxChunkStream};
 pub use body::{
-    BoxByteStream, FinalizedBody, FormData, FormEntry, Headers, HttpResponseData, IncomingBody,
-    Request, Response, TeeBodyStream, encode_form_data, parse_form_data,
+    BoxByteStream, FinalizedBody, Headers, HttpResponseData, IncomingBody, Request, Response,
+    TeeBodyStream,
 };
 pub use cookie::{
     CookieError, CookieOptions, CookieSigner, SameSite, format_clear_cookie, format_set_cookie,
@@ -76,6 +77,12 @@ pub use events::{
 };
 pub use health::{HealthIndicatorFn, HealthRegistry, encode_health_report, wants_postcard};
 pub use http_util::JsonValue;
+pub use multipart::{
+    DEFAULT_MULTIPART_MAX_FILE_BYTES, DEFAULT_MULTIPART_MAX_FILE_PARTS,
+    DEFAULT_MULTIPART_MAX_HEADER_BYTES, DEFAULT_MULTIPART_MAX_PARTS,
+    DEFAULT_MULTIPART_MAX_TEXT_FIELD_BYTES, DEFAULT_MULTIPART_MAX_TEXT_FIELDS, FormData, FormEntry,
+    Multipart, MultipartField, MultipartLimits, encode_form_data, parse_form_data,
+};
 pub use openapi::{OpenApiInfo, build_openapi_document_bytes, translate_route_pattern};
 pub use protocol::{
     BodyLimit, CompressionConfig, CompressionEncoding, CompressionOptions, DEFAULT_BODY_LIMIT,
