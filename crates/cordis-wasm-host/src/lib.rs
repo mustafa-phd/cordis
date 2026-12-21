@@ -30,36 +30,40 @@ pub mod signature;
 pub use abi::{
     AgentInfoResponse, CancelTimerRequest, CancelTimerResponse, EnvGetRequest, EnvGetResponse,
     EnvListResponse, FsWatchEvent, FsWatchEventKind, GetPackageRequest, GetPackageResponse,
-    HttpRequestEnvelope, HttpResponseEnvelope, HttpRpcRequest, HttpRpcResponse,
-    ListPackagesResponse, LogRpcLevel, LogRpcRequest, POSTCARD_CONTENT_TYPE, PackageInfo,
-    RegisterHeadHookRequest, RegisterHeadHookResponse, RegisterRouteRequest, RegisterRouteResponse,
-    RenderFragmentRequest, RenderFragmentResponse, ResolvePackageRequest, ResolvePackageResponse,
-    SERVICE_ENV, SERVICE_HTTP, SERVICE_LOGGER, SERVICE_PACKAGE_MANAGER, SERVICE_SERVER,
-    SERVICE_SSR, SERVICE_TIMER, ScheduleTimerRequest, ScheduleTimerResponse, SsrFragmentBody,
+    HttpRequestEnvelope, HttpResponseEnvelope, HttpRpcRequest, HttpRpcResponse, KvDeleteRequest,
+    KvDeleteResponse, KvExistsRequest, KvExistsResponse, KvGetRequest, KvGetResponse,
+    KvListKeysRequest, KvListKeysResponse, KvSetRequest, ListPackagesResponse, LogRpcLevel,
+    LogRpcRequest, POSTCARD_CONTENT_TYPE, PackageInfo, RegisterHeadHookRequest,
+    RegisterHeadHookResponse, RegisterRouteRequest, RegisterRouteResponse, RenderFragmentRequest,
+    RenderFragmentResponse, ResolvePackageRequest, ResolvePackageResponse, SERVICE_ENV,
+    SERVICE_HTTP, SERVICE_KV, SERVICE_LOGGER, SERVICE_PACKAGE_MANAGER, SERVICE_SERVER, SERVICE_SSR,
+    SERVICE_TIMER, SERVICE_VARIABLES, ScheduleTimerRequest, ScheduleTimerResponse, SsrFragmentBody,
     SsrFragmentRequest, SsrFragmentResponse, SsrHeadElement, UnregisterHeadHookRequest,
-    UnregisterHeadHookResponse, UnregisterRouteRequest, UnregisterRouteResponse, WasmEventEnvelope,
+    UnregisterHeadHookResponse, UnregisterRouteRequest, UnregisterRouteResponse,
+    VariableGetRequest, VariableGetResponse, VariableListKeysResponse, WasmEventEnvelope,
     WasmPluginConfig, decode_postcard, encode_postcard,
 };
-#[cfg(all(not(target_arch = "wasm32"), feature = "http-bridge"))]
-pub use bridges::http_client_rpc_service;
 #[cfg(all(not(target_arch = "wasm32"), feature = "package-manager-bridge"))]
 pub use bridges::package_manager_rpc_service;
 #[cfg(all(not(target_arch = "wasm32"), feature = "ntex"))]
 pub use bridges::server_rpc_service_with_bridge;
 #[cfg(not(target_arch = "wasm32"))]
 pub use bridges::{
-    HttpRpcExecutor, RegisteredWasmRoute, ServerRouteRegistry, env_rpc_service,
-    env_rpc_service_from_map, env_rpc_service_process, http_rpc_service, logger_rpc_service,
-    logger_rpc_service_with_sink, server_rpc_service, timer_rpc_service,
-    timer_rpc_service_with_global_limit,
+    DEFAULT_MAX_HTTP_REDIRECTS, HttpRpcExecutor, KvStore, KvStoreLimits, RegisteredWasmRoute,
+    ServerRouteRegistry, VariablesProvider, VariablesStore, WasmHttpPolicy, env_rpc_service,
+    env_rpc_service_from_map, env_rpc_service_process, http_rpc_service, kv_rpc_service,
+    logger_rpc_service, logger_rpc_service_with_sink, server_rpc_service, timer_rpc_service,
+    timer_rpc_service_with_global_limit, variables_rpc_service,
 };
 #[cfg(all(not(target_arch = "wasm32"), feature = "ssr-bridge"))]
 pub use bridges::{RegisteredHeadHook, SsrBridge, SsrFragmentRenderer, ssr_rpc_service};
+#[cfg(all(not(target_arch = "wasm32"), feature = "http-bridge"))]
+pub use bridges::{http_client_rpc_service, http_client_rpc_service_with_policy};
 pub use error::{WasmErrorContext, WasmHostError, WasmLifecycleStage, WasmTrapKind};
 #[cfg(not(target_arch = "wasm32"))]
 pub use host::{
-    WasmEvent, WasmFsScope, WasmRpcCallerContext, WasmRpcContextHandler, WasmRpcHandler,
-    WasmRpcService, WasmStoreState,
+    OutboundHostMatcher, WasmEvent, WasmFsScope, WasmRpcCallerContext, WasmRpcContextHandler,
+    WasmRpcHandler, WasmRpcService, WasmStoreState, format_capability_denial,
 };
 #[cfg(all(not(target_arch = "wasm32"), feature = "ntex"))]
 pub use http::{
@@ -70,7 +74,8 @@ pub use http::{
 pub use limits::{
     DEFAULT_EPOCH_DEADLINE, DEFAULT_EPOCH_TICK_INTERVAL, DEFAULT_EVENT_QUEUE_CAPACITY,
     DEFAULT_MAX_ACTIVE_TIMERS, DEFAULT_MAX_CACHED_COMPONENTS, DEFAULT_MAX_CONCURRENT_INSTANCES,
-    DEFAULT_MAX_GLOBAL_ACTIVE_TIMERS, DEFAULT_MAX_GLOBAL_ROUTES, DEFAULT_MAX_ROUTES_PER_PLUGIN,
+    DEFAULT_MAX_GLOBAL_ACTIVE_TIMERS, DEFAULT_MAX_GLOBAL_HEAD_HOOKS, DEFAULT_MAX_GLOBAL_ROUTES,
+    DEFAULT_MAX_HEAD_HOOKS_PER_PLUGIN, DEFAULT_MAX_ROUTES_PER_PLUGIN,
     DEFAULT_MIN_TIMER_INTERVAL_MS, DEFAULT_POOL_TOTAL_COMPONENT_INSTANCES,
     DEFAULT_POOL_TOTAL_MEMORIES, DEFAULT_POOL_TOTAL_TABLES, StoreDropTracker, WasmResourceLimits,
 };

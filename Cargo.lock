@@ -465,6 +465,7 @@ name = "cordis-fs"
 version = "0.1.0"
 dependencies = [
  "cordis-core",
+ "cordis-fs",
  "cordis-guest",
  "futures-util",
  "libc",
@@ -595,7 +596,6 @@ dependencies = [
  "postcard",
  "rcgen",
  "rustls",
- "rustls-pemfile",
  "serde",
  "serde_json",
  "sonic-rs",

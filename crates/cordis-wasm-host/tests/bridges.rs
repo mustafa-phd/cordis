@@ -1491,3 +1491,104 @@ async fn timer_bridge_enforces_quotas_min_interval_ownership_and_fiber_teardown(
     fiber_b.dispose().await.unwrap();
     scope.dispose();
 }
+
+#[cfg(feature = "package-manager-bridge")]
+#[tokio::test]
+async fn package_manager_bridge_uses_cached_package_index_for_get_list_and_resolve() {
+    use cordis_package_manager::{PackageManager, PackageManagerConfig};
+    use cordis_wasm_host::{
+        GetPackageRequest, GetPackageResponse, ListPackagesResponse, ResolvePackageRequest,
+        ResolvePackageResponse, package_manager_rpc_service,
+    };
+
+    let tmp =
+        std::env::temp_dir().join(format!("cordis-wasm-pm-index-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let pkg_dir = tmp.join("node_modules").join("demo-lib");
+    std::fs::create_dir_all(&pkg_dir).unwrap();
+    std::fs::write(
+        tmp.join("package.json"),
+        r#"{"name":"root-app","version":"1.0.0","dependencies":{"demo-lib":"^1.2.3"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        pkg_dir.join("package.json"),
+        r#"{"name":"demo-lib","version":"1.2.3"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.join("node_modules/.package-lock.json"),
+        r#"{"lockfileVersion":3,"packages":{"node_modules/demo-lib":{"version":"1.2.3"}}}"#,
+    )
+    .unwrap();
+
+    let pm = Arc::new(
+        PackageManager::new(&tmp, PackageManagerConfig::default())
+            .await
+            .unwrap(),
+    );
+    let svc = package_manager_rpc_service(pm);
+
+    // 1. `list` returns packages from cached `PackageIndex`
+    let list_bytes = svc
+        .call("list", encode_postcard(&()).unwrap())
+        .await
+        .unwrap();
+    let list: ListPackagesResponse = decode_postcard(&list_bytes).unwrap();
+    assert!(
+        list.packages
+            .iter()
+            .any(|p| p.name == "demo-lib" && p.version.as_deref() == Some("1.2.3")),
+        "expected demo-lib in list, got: {:?}",
+        list.packages
+    );
+
+    // 2. `get` performs O(1) lookup by name
+    let get_bytes = svc
+        .call(
+            "get",
+            encode_postcard(&GetPackageRequest {
+                name: "demo-lib".to_owned(),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let got: GetPackageResponse = decode_postcard(&get_bytes).unwrap();
+    let pkg = got.package.expect("demo-lib must be found");
+    assert_eq!(pkg.name, "demo-lib");
+    assert_eq!(pkg.version.as_deref(), Some("1.2.3"));
+
+    // 3. `resolve` resolves via `PackageIndex` and rejects parent traversal
+    let res_bytes = svc
+        .call(
+            "resolve",
+            encode_postcard(&ResolvePackageRequest {
+                specifier: "demo-lib".to_owned(),
+                from_dir: None,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let resolved: ResolvePackageResponse = decode_postcard(&res_bytes).unwrap();
+    assert!(resolved.resolved_path.is_some());
+
+    let traversal_err = svc
+        .call(
+            "resolve",
+            encode_postcard(&ResolvePackageRequest {
+                specifier: "../escape".to_owned(),
+                from_dir: None,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        traversal_err.contains("parent traversal"),
+        "expected traversal rejection, got: {traversal_err}"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

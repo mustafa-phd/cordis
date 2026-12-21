@@ -149,6 +149,8 @@ pub struct WasmManifestLimits {
     #[serde(default)]
     pub max_routes_per_plugin: Option<usize>,
     #[serde(default)]
+    pub max_head_hooks_per_plugin: Option<usize>,
+    #[serde(default)]
     pub max_active_timers: Option<usize>,
     #[serde(default)]
     pub min_timer_interval_ms: Option<u64>,
@@ -183,6 +185,11 @@ impl WasmManifestLimits {
         if self.max_payload_bytes == Some(0) {
             return Err(WasmHostError::InvalidManifest(
                 "limits.max_payload_bytes must be greater than 0".to_owned(),
+            ));
+        }
+        if self.max_head_hooks_per_plugin == Some(0) {
+            return Err(WasmHostError::InvalidManifest(
+                "limits.max_head_hooks_per_plugin must be greater than 0".to_owned(),
             ));
         }
         if self.event_queue_capacity == Some(0) {
@@ -284,6 +291,22 @@ pub struct WasmPluginManifest {
     /// Deny-by-default when empty (O(1) exact lookup, zero regex).
     #[serde(default)]
     pub allowed_events: HashSet<String>,
+    /// Permitted outbound HTTP host patterns (e.g. `"https://api.example.com"`, `"*.example.com:443"`).
+    /// Deny-by-default when empty (compiled to O(1) exact `HashSet` + zero-regex reverse-label suffix trie).
+    #[serde(default)]
+    pub allowed_outbound_hosts: HashSet<String>,
+    /// Permitted environment variable names for `SERVICE_ENV` (intersected with host allowlist).
+    /// Deny-by-default when empty (O(1) exact lookup).
+    #[serde(default)]
+    pub allowed_env: HashSet<String>,
+    /// Permitted KV store names for `SERVICE_KV`.
+    /// Deny-by-default when empty (O(1) exact lookup).
+    #[serde(default)]
+    pub allowed_kv_stores: HashSet<String>,
+    /// Permitted runtime variable keys for `SERVICE_VARIABLES`.
+    /// Deny-by-default when empty (O(1) exact lookup).
+    #[serde(default)]
+    pub allowed_variables: HashSet<String>,
     /// Optional relative filesystem root confined inside the loader's workspace `WasmFsScope`.
     #[serde(default)]
     pub fs_root: Option<String>,
@@ -332,6 +355,49 @@ impl WasmPluginManifest {
     {
         self.allowed_events
             .extend(topics.into_iter().map(Into::into));
+        self
+    }
+
+    /// Grants outbound HTTP host patterns in `allowed_outbound_hosts`.
+    pub fn with_allowed_outbound_hosts<I, S>(mut self, hosts: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.allowed_outbound_hosts
+            .extend(hosts.into_iter().map(Into::into));
+        self
+    }
+
+    /// Grants environment variable keys in `allowed_env`.
+    pub fn with_allowed_env<I, S>(mut self, keys: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.allowed_env.extend(keys.into_iter().map(Into::into));
+        self
+    }
+
+    /// Grants KV store names in `allowed_kv_stores`.
+    pub fn with_allowed_kv_stores<I, S>(mut self, stores: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.allowed_kv_stores
+            .extend(stores.into_iter().map(Into::into));
+        self
+    }
+
+    /// Grants scoped runtime variable keys in `allowed_variables`.
+    pub fn with_allowed_variables<I, S>(mut self, keys: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.allowed_variables
+            .extend(keys.into_iter().map(Into::into));
         self
     }
 
@@ -389,6 +455,34 @@ impl WasmPluginManifest {
             if topic.trim().is_empty() {
                 return Err(WasmHostError::InvalidManifest(
                     "manifest allowed_events topic cannot be empty".to_owned(),
+                ));
+            }
+        }
+        for host in &self.allowed_outbound_hosts {
+            if host.trim().is_empty() {
+                return Err(WasmHostError::InvalidManifest(
+                    "manifest allowed_outbound_hosts entry cannot be empty".to_owned(),
+                ));
+            }
+        }
+        for key in &self.allowed_env {
+            if key.trim().is_empty() {
+                return Err(WasmHostError::InvalidManifest(
+                    "manifest allowed_env key cannot be empty".to_owned(),
+                ));
+            }
+        }
+        for store in &self.allowed_kv_stores {
+            if store.trim().is_empty() {
+                return Err(WasmHostError::InvalidManifest(
+                    "manifest allowed_kv_stores name cannot be empty".to_owned(),
+                ));
+            }
+        }
+        for key in &self.allowed_variables {
+            if key.trim().is_empty() {
+                return Err(WasmHostError::InvalidManifest(
+                    "manifest allowed_variables key cannot be empty".to_owned(),
                 ));
             }
         }

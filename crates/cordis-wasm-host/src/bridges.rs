@@ -13,10 +13,13 @@ use crate::abi::{
 };
 use crate::abi::{
     CancelTimerRequest, CancelTimerResponse, EnvGetRequest, EnvGetResponse, EnvListResponse,
-    HttpRequestEnvelope, HttpResponseEnvelope, HttpRpcRequest, HttpRpcResponse, LogRpcLevel,
-    LogRpcRequest, RegisterRouteRequest, RegisterRouteResponse, SERVICE_ENV, SERVICE_HTTP,
-    SERVICE_LOGGER, SERVICE_SERVER, SERVICE_TIMER, ScheduleTimerRequest, ScheduleTimerResponse,
-    UnregisterRouteRequest, UnregisterRouteResponse, WasmEventEnvelope, decode_postcard,
+    HttpRequestEnvelope, HttpResponseEnvelope, HttpRpcRequest, HttpRpcResponse, KvDeleteRequest,
+    KvDeleteResponse, KvExistsRequest, KvExistsResponse, KvGetRequest, KvGetResponse,
+    KvListKeysRequest, KvListKeysResponse, KvSetRequest, LogRpcLevel, LogRpcRequest,
+    RegisterRouteRequest, RegisterRouteResponse, SERVICE_ENV, SERVICE_HTTP, SERVICE_KV,
+    SERVICE_LOGGER, SERVICE_SERVER, SERVICE_TIMER, SERVICE_VARIABLES, ScheduleTimerRequest,
+    ScheduleTimerResponse, UnregisterRouteRequest, UnregisterRouteResponse, VariableGetRequest,
+    VariableGetResponse, VariableListKeysResponse, WasmEventEnvelope, decode_postcard,
     encode_postcard,
 };
 #[cfg(feature = "ssr-bridge")]
@@ -26,7 +29,11 @@ use crate::abi::{
     UnregisterHeadHookRequest, UnregisterHeadHookResponse,
 };
 use crate::error::{WasmErrorContext, WasmHostError, WasmLifecycleStage};
-use crate::host::{WasmEvent, WasmRpcCallerContext, WasmRpcService};
+use crate::host::{
+    OutboundHostMatcher, WasmEvent, WasmRpcCallerContext, WasmRpcService, format_capability_denial,
+};
+#[cfg(feature = "ssr-bridge")]
+use crate::limits::DEFAULT_MAX_GLOBAL_HEAD_HOOKS;
 use crate::limits::{DEFAULT_MAX_GLOBAL_ACTIVE_TIMERS, DEFAULT_MAX_GLOBAL_ROUTES};
 use crate::loader::WasmPluginHandle;
 #[cfg(feature = "ssr-bridge")]
@@ -34,13 +41,14 @@ use crate::loader::WasmPluginHandleSlot;
 use cordis_core::{Context, EffectOutput};
 use cordis_logger::{LogValue, LoggerLevel, LoggerService, LoggerType};
 use cordis_timer::{CancellationScope, TimerHandle, TimerService};
-#[cfg(feature = "http-bridge")]
 use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
+use url::{Host, Url};
 
 type MethodFn =
     Arc<dyn Fn(Vec<u8>) -> BoxFuture<'static, Result<Vec<u8>, String>> + Send + Sync + 'static>;
@@ -127,7 +135,254 @@ where
     build_routed_service(SERVICE_HTTP, routes)
 }
 
-/// Creates a pre-wired `http` [`WasmRpcService`] bridge backed directly by [`cordis_http::Http`].
+/// Default maximum HTTP redirect hops permitted by [`WasmHttpPolicy`].
+pub const DEFAULT_MAX_HTTP_REDIRECTS: usize = 5;
+
+/// Outbound HTTP SSRF protection and host allowlist policy enforced by
+/// [`http_client_rpc_service`] and [`http_client_rpc_service_with_policy`].
+///
+/// By default:
+/// - Only `http` and `https` schemes are permitted.
+/// - Loopback (`127.0.0.0/8`, `::1`, `localhost`), RFC 1918 private networks, link-local
+///   (`169.254.0.0/16`, `fe80::/10`), CGNAT (`100.64.0.0/10`), multicast, unspecified,
+///   and IPv4-mapped IPv6 (`::ffff:a.b.c.d`) addresses are rejected.
+/// - Redirects are handled manually and re-validated on every hop up to `max_redirects` (5).
+#[derive(Debug, Clone)]
+pub struct WasmHttpPolicy {
+    /// Whether RFC 1918 private, link-local, CGNAT, and unique-local IPv6 targets are allowed.
+    pub allow_private_ips: bool,
+    /// Whether loopback (`127.0.0.0/8`, `::1`, `localhost`) targets are allowed.
+    pub allow_loopback: bool,
+    /// Lowercase URL schemes permitted for outbound requests (default: `http`, `https`).
+    pub allowed_schemes: HashSet<String>,
+    /// Maximum number of HTTP redirect hops followed per request (default: 5).
+    pub max_redirects: usize,
+    /// Optional host-level [`OutboundHostMatcher`] intersected with each plugin's manifest
+    /// `allowed_outbound_hosts`.
+    pub allowed_hosts: Option<OutboundHostMatcher>,
+}
+
+impl Default for WasmHttpPolicy {
+    fn default() -> Self {
+        let mut allowed_schemes = HashSet::with_capacity(2);
+        allowed_schemes.insert("http".to_owned());
+        allowed_schemes.insert("https".to_owned());
+        Self {
+            allow_private_ips: false,
+            allow_loopback: false,
+            allowed_schemes,
+            max_redirects: DEFAULT_MAX_HTTP_REDIRECTS,
+            allowed_hosts: None,
+        }
+    }
+}
+
+impl WasmHttpPolicy {
+    /// Creates a [`WasmHttpPolicy`] with secure SSRF defaults.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets whether private/link-local/CGNAT IPs are allowed.
+    pub fn with_allow_private_ips(mut self, allow: bool) -> Self {
+        self.allow_private_ips = allow;
+        self
+    }
+
+    /// Sets whether loopback targets (`127.0.0.0/8`, `::1`, `localhost`) are allowed.
+    pub fn with_allow_loopback(mut self, allow: bool) -> Self {
+        self.allow_loopback = allow;
+        self
+    }
+
+    /// Replaces the set of permitted URL schemes (normalized to lowercase).
+    pub fn with_allowed_schemes<I, S>(mut self, schemes: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.allowed_schemes = schemes
+            .into_iter()
+            .map(|s| s.into().to_ascii_lowercase())
+            .collect();
+        self
+    }
+
+    /// Sets the maximum number of HTTP redirect hops permitted per request.
+    pub fn with_max_redirects(mut self, max_redirects: usize) -> Self {
+        self.max_redirects = max_redirects;
+        self
+    }
+
+    /// Attaches a host-level [`OutboundHostMatcher`] intersected with per-plugin allowlists.
+    pub fn with_allowed_hosts(mut self, matcher: OutboundHostMatcher) -> Self {
+        self.allowed_hosts = Some(matcher);
+        self
+    }
+
+    /// Checks whether `ip` is permitted by this policy, returning `Err(reason)` if blocked.
+    pub fn check_ip(&self, ip: IpAddr) -> Result<(), String> {
+        if let Some(kind) = classify_forbidden_ip(ip, self) {
+            return Err(format!(
+                "ssrf protection denied outbound request to {kind} IP address {ip}"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Parses and validates `raw_url` against scheme rules, host-level & per-plugin manifest
+    /// `allowed_outbound_hosts`, and resolved IP SSRF checks (zero regex).
+    pub async fn validate_url(
+        &self,
+        raw_url: &str,
+        caller: &WasmRpcCallerContext,
+    ) -> Result<Url, String> {
+        let trimmed = raw_url.trim();
+        if trimmed.is_empty() {
+            return Err("http request url must be non-empty".to_owned());
+        }
+        let parsed = Url::parse(trimmed)
+            .map_err(|err| format!("invalid outbound http url \"{trimmed}\": {err}"))?;
+
+        let scheme = parsed.scheme();
+        if !self.allowed_schemes.contains(scheme) {
+            return Err(format!(
+                "ssrf protection denied outbound request with forbidden scheme \"{scheme}\""
+            ));
+        }
+
+        let Some(host) = parsed.host() else {
+            return Err(format!(
+                "invalid outbound http url \"{trimmed}\": missing host"
+            ));
+        };
+
+        if let Some(ref host_matcher) = self.allowed_hosts
+            && !host_matcher.is_allowed(&parsed)
+        {
+            let target = parsed.host_str().unwrap_or(trimmed);
+            return Err(format_capability_denial(
+                caller.plugin_name(),
+                "outbound host",
+                target,
+                "allowed_outbound_hosts",
+            ));
+        }
+        caller.check_outbound_host(&parsed)?;
+
+        match host {
+            Host::Ipv4(ipv4) => {
+                self.check_ip(IpAddr::V4(ipv4))?;
+            }
+            Host::Ipv6(ipv6) => {
+                self.check_ip(IpAddr::V6(ipv6))?;
+            }
+            Host::Domain(domain) => {
+                let lower = domain.to_ascii_lowercase();
+                if !self.allow_loopback && (lower == "localhost" || lower.ends_with(".localhost")) {
+                    return Err(format!(
+                        "ssrf protection denied outbound request to loopback host \"{domain}\""
+                    ));
+                }
+                let port = parsed.port_or_known_default().unwrap_or(80);
+                let addrs = tokio::net::lookup_host((domain, port))
+                    .await
+                    .map_err(|err| {
+                        format!("failed to resolve outbound host \"{domain}\": {err}")
+                    })?;
+                let mut resolved_any = false;
+                for addr in addrs {
+                    resolved_any = true;
+                    self.check_ip(addr.ip())?;
+                }
+                if !resolved_any {
+                    return Err(format!(
+                        "failed to resolve outbound host \"{domain}\": no addresses returned"
+                    ));
+                }
+            }
+        }
+
+        Ok(parsed)
+    }
+}
+
+fn classify_forbidden_ipv4(ip: Ipv4Addr, policy: &WasmHttpPolicy) -> Option<&'static str> {
+    let octets = ip.octets();
+    if ip.is_unspecified() || octets[0] == 0 {
+        return Some("unspecified");
+    }
+    if ip.is_loopback() {
+        return (!policy.allow_loopback).then_some("loopback");
+    }
+    if ip.is_link_local() {
+        return (!policy.allow_private_ips).then_some("link-local");
+    }
+    if ip.is_private() {
+        return (!policy.allow_private_ips).then_some("private");
+    }
+    // RFC 6598 Carrier-Grade NAT: 100.64.0.0/10
+    if octets[0] == 100 && (octets[1] & 0b1100_0000) == 64 {
+        return (!policy.allow_private_ips).then_some("cgnat");
+    }
+    if ip.is_multicast() {
+        return Some("multicast");
+    }
+    if ip.is_broadcast() {
+        return Some("broadcast");
+    }
+    // RFC 2544 benchmarking (198.18.0.0/15) and reserved (240.0.0.0/4)
+    if (octets[0] == 198 && (octets[1] & 0b1111_1110) == 18) || octets[0] >= 240 {
+        return (!policy.allow_private_ips).then_some("reserved");
+    }
+    None
+}
+
+fn classify_forbidden_ipv6(ip: Ipv6Addr, policy: &WasmHttpPolicy) -> Option<&'static str> {
+    if let Some(mapped_v4) = ip.to_ipv4_mapped() {
+        return classify_forbidden_ipv4(mapped_v4, policy);
+    }
+    if ip.is_unspecified() {
+        return Some("unspecified");
+    }
+    if ip.is_loopback() {
+        return (!policy.allow_loopback).then_some("loopback");
+    }
+    if ip.is_multicast() {
+        return Some("multicast");
+    }
+    let segs = ip.segments();
+    // IPv4-compatible IPv6 (::a.b.c.d)
+    if segs[0] == 0 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0 && segs[4] == 0 && segs[5] == 0
+    {
+        let v4 = Ipv4Addr::new(
+            (segs[6] >> 8) as u8,
+            segs[6] as u8,
+            (segs[7] >> 8) as u8,
+            segs[7] as u8,
+        );
+        return classify_forbidden_ipv4(v4, policy);
+    }
+    // RFC 4193 Unique Local Addresses: fc00::/7
+    if (segs[0] & 0xfe00) == 0xfc00 {
+        return (!policy.allow_private_ips).then_some("private");
+    }
+    // Link-local unicast: fe80::/10
+    if (segs[0] & 0xffc0) == 0xfe80 {
+        return (!policy.allow_private_ips).then_some("link-local");
+    }
+    None
+}
+
+fn classify_forbidden_ip(ip: IpAddr, policy: &WasmHttpPolicy) -> Option<&'static str> {
+    match ip {
+        IpAddr::V4(v4) => classify_forbidden_ipv4(v4, policy),
+        IpAddr::V6(v6) => classify_forbidden_ipv6(v6, policy),
+    }
+}
+
+/// Creates a pre-wired `http` [`WasmRpcService`] bridge backed directly by [`cordis_http::Http`]
+/// using [`WasmHttpPolicy::default()`] for SSRF protection and manifest host allowlists.
 ///
 /// Enforces the calling plugin's `max_payload_bytes` limit while streaming the response body
 /// so an oversized upstream response cannot exhaust host memory.
@@ -136,11 +391,29 @@ where
 /// - `"request"`: [`HttpRpcRequest`] -> [`HttpRpcResponse`]
 #[cfg(feature = "http-bridge")]
 pub fn http_client_rpc_service(http: Arc<cordis_http::Http>) -> WasmRpcService {
+    http_client_rpc_service_with_policy(http, WasmHttpPolicy::default())
+}
+
+/// Creates a pre-wired `http` [`WasmRpcService`] bridge backed directly by [`cordis_http::Http`]
+/// enforcing an explicit [`WasmHttpPolicy`] (SSRF IP/scheme checks, per-hop redirect
+/// re-validation with [`cordis_http::RedirectMode::Manual`], and per-plugin manifest
+/// `allowed_outbound_hosts`).
+///
+/// Supported methods:
+/// - `"request"`: [`HttpRpcRequest`] -> [`HttpRpcResponse`]
+#[cfg(feature = "http-bridge")]
+pub fn http_client_rpc_service_with_policy(
+    http: Arc<cordis_http::Http>,
+    policy: WasmHttpPolicy,
+) -> WasmRpcService {
+    let policy = Arc::new(policy);
     let mut routes: HashMap<&'static str, ContextMethodFn> = HashMap::with_capacity(1);
     routes.insert(
         "request",
         Arc::new(move |caller, payload| {
             let http = Arc::clone(&http);
+            let policy = Arc::clone(&policy);
+            let caller = caller.clone();
             let max_payload_bytes = caller.max_payload_bytes();
             Box::pin(async move {
                 let req: HttpRpcRequest =
@@ -148,50 +421,108 @@ pub fn http_client_rpc_service(http: Arc<cordis_http::Http>) -> WasmRpcService {
                 if req.url.trim().is_empty() {
                     return Err("http request url must be non-empty".to_owned());
                 }
-                let mut cfg = cordis_http::RequestConfig::new();
-                if !req.method.trim().is_empty() {
-                    cfg.method = Some(req.method.to_ascii_uppercase());
-                }
-                for (name, value) in req.headers {
-                    cfg.config.headers.push_append(name, value);
-                }
-                if let Some(timeout_ms) = req.timeout_ms {
-                    cfg.config.timeout = Some(timeout_ms);
-                }
-                if !req.body.is_empty() {
-                    cfg.body = cordis_http::RequestBody::bytes(req.body);
-                }
 
-                let response = http
-                    .request(&req.url, cfg)
-                    .await
-                    .map_err(|err| err.to_string())?;
-                let status = response.status;
-                let headers: Vec<(String, String)> = response
-                    .headers
-                    .iter()
-                    .map(|(k, v)| (k.to_owned(), v.to_owned()))
-                    .collect();
-
-                let mut body = Vec::new();
-                let mut stream = response.stream();
-                while let Some(chunk) = stream.next().await {
-                    let bytes = chunk.map_err(|err| err.to_string())?;
-                    if body.len().saturating_add(bytes.len()) > max_payload_bytes {
-                        response.body.cancel();
-                        return Err(format!(
-                            "http response body exceeds max_payload_bytes ({max_payload_bytes})"
-                        ));
-                    }
-                    body.extend_from_slice(&bytes);
-                }
-
-                let rpc_resp = HttpRpcResponse {
-                    status,
-                    headers,
-                    body,
+                let mut current_url = req.url;
+                let mut current_method = if req.method.trim().is_empty() {
+                    "GET".to_owned()
+                } else {
+                    req.method.to_ascii_uppercase()
                 };
-                encode_postcard(&rpc_resp).map_err(|err| err.to_string())
+                let mut current_headers = req.headers;
+                let mut current_body = req.body;
+                let timeout_ms = req.timeout_ms;
+
+                for hop in 0..=policy.max_redirects {
+                    let validated_url = policy.validate_url(&current_url, &caller).await?;
+
+                    let mut cfg = cordis_http::RequestConfig::new();
+                    cfg.method = Some(current_method.clone());
+                    cfg.redirect = cordis_http::RedirectMode::Manual;
+                    for (name, value) in &current_headers {
+                        cfg.config.headers.push_append(name.clone(), value.clone());
+                    }
+                    if let Some(ms) = timeout_ms {
+                        cfg.config.timeout = Some(ms);
+                    }
+                    if !current_body.is_empty() {
+                        cfg.body = cordis_http::RequestBody::bytes(current_body.clone());
+                    }
+
+                    let response = http
+                        .request(validated_url.as_str(), cfg)
+                        .await
+                        .map_err(|err| err.to_string())?;
+                    let status = response.status;
+
+                    let location = if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                        response
+                            .headers
+                            .iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case("location"))
+                            .map(|(_, v)| v.to_owned())
+                    } else {
+                        None
+                    };
+
+                    if let Some(loc) = location {
+                        response.body.cancel();
+                        if hop >= policy.max_redirects {
+                            return Err(format!(
+                                "http redirect limit exceeded: max {} redirects allowed",
+                                policy.max_redirects
+                            ));
+                        }
+                        let next_url = validated_url
+                            .join(&loc)
+                            .map_err(|err| format!("invalid redirect location \"{loc}\": {err}"))?;
+                        // Strip sensitive credentials if redirecting cross-origin.
+                        if next_url.origin() != validated_url.origin() {
+                            current_headers.retain(|(k, _)| {
+                                !k.eq_ignore_ascii_case("authorization")
+                                    && !k.eq_ignore_ascii_case("cookie")
+                            });
+                        }
+                        if status == 303
+                            || ((status == 301 || status == 302) && current_method == "POST")
+                        {
+                            current_method = "GET".to_owned();
+                            current_body.clear();
+                        }
+                        current_url = next_url.into();
+                        continue;
+                    }
+
+                    let headers: Vec<(String, String)> = response
+                        .headers
+                        .iter()
+                        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                        .collect();
+
+                    let mut body = Vec::new();
+                    let mut stream = response.stream();
+                    while let Some(chunk) = stream.next().await {
+                        let bytes = chunk.map_err(|err| err.to_string())?;
+                        if body.len().saturating_add(bytes.len()) > max_payload_bytes {
+                            response.body.cancel();
+                            return Err(format!(
+                                "http response body exceeds max_payload_bytes ({max_payload_bytes})"
+                            ));
+                        }
+                        body.extend_from_slice(&bytes);
+                    }
+
+                    let rpc_resp = HttpRpcResponse {
+                        status,
+                        headers,
+                        body,
+                    };
+                    return encode_postcard(&rpc_resp).map_err(|err| err.to_string());
+                }
+
+                Err(format!(
+                    "http redirect limit exceeded: max {} redirects allowed",
+                    policy.max_redirects
+                ))
             })
         }),
     );
@@ -559,10 +890,12 @@ where
     build_routed_service(SERVICE_LOGGER, routes)
 }
 
-/// Creates a read-only `env` [`WasmRpcService`] bridge guarded by an explicit O(1) key allowlist.
+/// Creates a read-only `env` [`WasmRpcService`] bridge guarded by an explicit O(1) key allowlist
+/// intersected with each calling plugin's manifest `allowed_env` grant.
 ///
-/// Any request for a key absent from `allowlist` is rejected with a `"capability denied"` error
-/// so sandboxed WASM plugins can never read arbitrary host secrets.
+/// Any request for a key absent from either the host `allowlist` or the calling plugin's
+/// `manifest.allowed_env` is rejected with a structured `"capability denied"` error so
+/// sandboxed WASM plugins can never read arbitrary host secrets.
 ///
 /// Supported methods:
 /// - `"get"`: [`EnvGetRequest`] -> [`EnvGetResponse`]
@@ -576,23 +909,27 @@ where
     let allowed: Arc<HashSet<String>> = Arc::new(allowlist.into_iter().map(Into::into).collect());
     let lookup = Arc::new(lookup);
 
-    let mut routes: HashMap<&'static str, MethodFn> = HashMap::with_capacity(2);
+    let mut routes: HashMap<&'static str, ContextMethodFn> = HashMap::with_capacity(2);
 
     {
         let allowed = Arc::clone(&allowed);
         let lookup = Arc::clone(&lookup);
         routes.insert(
             "get",
-            Arc::new(move |payload| {
+            Arc::new(move |caller, payload| {
                 let allowed = Arc::clone(&allowed);
                 let lookup = Arc::clone(&lookup);
+                let caller = caller.clone();
                 Box::pin(async move {
                     let req: EnvGetRequest =
                         decode_postcard(&payload).map_err(|err| err.to_string())?;
+                    caller.check_env_key(&req.key)?;
                     if !allowed.contains(&req.key) {
-                        return Err(format!(
-                            "capability denied: env key \"{}\" is not allowlisted",
-                            req.key
+                        return Err(format_capability_denial(
+                            caller.plugin_name(),
+                            "env key",
+                            &req.key,
+                            "allowed_env",
                         ));
                     }
                     let value = lookup(&req.key);
@@ -606,11 +943,16 @@ where
         let allowed = Arc::clone(&allowed);
         routes.insert(
             "list",
-            Arc::new(move |payload| {
+            Arc::new(move |caller, payload| {
                 let allowed = Arc::clone(&allowed);
+                let caller = caller.clone();
                 Box::pin(async move {
                     decode_postcard::<()>(&payload).map_err(|err| err.to_string())?;
-                    let mut keys: Vec<String> = allowed.iter().cloned().collect();
+                    let mut keys: Vec<String> = allowed
+                        .iter()
+                        .filter(|key| caller.is_env_key_allowed(key))
+                        .cloned()
+                        .collect();
                     keys.sort();
                     encode_postcard(&EnvListResponse { keys }).map_err(|err| err.to_string())
                 })
@@ -618,7 +960,7 @@ where
         );
     }
 
-    build_routed_service(SERVICE_ENV, routes)
+    build_context_routed_service(SERVICE_ENV, routes)
 }
 
 /// Creates a read-only `env` [`WasmRpcService`] bridge backed by an explicit in-memory map
@@ -1293,6 +1635,8 @@ struct SsrHooksInner {
 #[derive(Clone)]
 pub struct SsrBridge {
     next_id: Arc<AtomicU64>,
+    max_head_hooks_per_plugin: Option<usize>,
+    max_global_head_hooks: usize,
     renderers: Arc<RwLock<HashMap<String, SsrFragmentRenderer>>>,
     default_renderer: Arc<RwLock<Option<SsrFragmentRenderer>>>,
     hooks: Arc<RwLock<SsrHooksInner>>,
@@ -1307,10 +1651,24 @@ impl Default for SsrBridge {
 
 #[cfg(feature = "ssr-bridge")]
 impl SsrBridge {
-    /// Creates an empty [`SsrBridge`].
+    /// Creates an empty [`SsrBridge`] with default `<head>` hook quotas.
     pub fn new() -> Self {
         Self {
             next_id: Arc::new(AtomicU64::new(1)),
+            max_head_hooks_per_plugin: None,
+            max_global_head_hooks: DEFAULT_MAX_GLOBAL_HEAD_HOOKS,
+            renderers: Arc::new(RwLock::new(HashMap::new())),
+            default_renderer: Arc::new(RwLock::new(None)),
+            hooks: Arc::new(RwLock::new(SsrHooksInner::default())),
+        }
+    }
+
+    /// Creates an empty [`SsrBridge`] with explicit per-plugin and global `<head>` hook caps.
+    pub fn with_limits(max_head_hooks_per_plugin: usize, max_global_head_hooks: usize) -> Self {
+        Self {
+            next_id: Arc::new(AtomicU64::new(1)),
+            max_head_hooks_per_plugin: Some(max_head_hooks_per_plugin),
+            max_global_head_hooks,
             renderers: Arc::new(RwLock::new(HashMap::new())),
             default_renderer: Arc::new(RwLock::new(None)),
             hooks: Arc::new(RwLock::new(SsrHooksInner::default())),
@@ -1410,6 +1768,16 @@ impl SsrBridge {
             .len()
     }
 
+    /// Returns the number of `<head>` hooks currently owned by `owner_id` in O(1) time.
+    pub fn owner_hook_count(&self, owner_id: u64) -> usize {
+        self.hooks
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .by_owner
+            .get(&owner_id)
+            .map_or(0, HashSet::len)
+    }
+
     /// Invokes all registered guest `<head>` hooks in priority order for `page` and
     /// collects their escaped [`cordis_ssr::HeadElement`] contributions.
     pub async fn collect_head_elements(
@@ -1496,9 +1864,28 @@ impl SsrBridge {
             return Err("ssr head hook event_name must be non-empty".to_owned());
         }
         self.ensure_owner_teardown(caller)?;
-        let hook_id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let owner_id = caller.owner_id();
         let mut guard = self.hooks.write().unwrap_or_else(|p| p.into_inner());
+        if guard.by_id.len() >= self.max_global_head_hooks {
+            return Err(format!(
+                "ssr head hook limit exceeded: global max {} head hooks reached",
+                self.max_global_head_hooks
+            ));
+        }
+        if let Some(oid) = owner_id {
+            let effective_cap = self
+                .max_head_hooks_per_plugin
+                .map_or(caller.max_head_hooks_per_plugin(), |cap| {
+                    cap.min(caller.max_head_hooks_per_plugin())
+                });
+            let owned = guard.by_owner.get(&oid).map_or(0, HashSet::len);
+            if owned >= effective_cap {
+                return Err(format!(
+                    "ssr head hook limit exceeded: max {effective_cap} head hooks allowed per plugin"
+                ));
+            }
+        }
+        let hook_id = self.next_id.fetch_add(1, Ordering::Relaxed);
         guard.by_id.insert(
             hook_id,
             RegisteredHeadHook {
@@ -1646,45 +2033,18 @@ pub fn ssr_rpc_service(bridge: SsrBridge) -> WasmRpcService {
 }
 
 #[cfg(feature = "package-manager-bridge")]
-async fn read_workspace_packages(
-    pm: &cordis_package_manager::PackageManager,
-) -> Result<Vec<PackageInfo>, String> {
-    let env = cordis_package_manager::create_env(None);
-    let state =
-        match cordis_package_manager::detect_agent(pm.root(), &env, Some(Duration::from_secs(5)))
-            .await
-        {
-            Ok(agent) => match agent.read_state().await {
-                Ok(state) => state,
-                Err(_) => cordis_package_manager::read_npm_state(pm.root())
-                    .await
-                    .unwrap_or_default(),
-            },
-            Err(_) => cordis_package_manager::read_npm_state(pm.root())
-                .await
-                .unwrap_or_default(),
-        };
-
-    let mut packages: Vec<PackageInfo> = state
-        .into_values()
-        .map(|pkg| PackageInfo {
-            name: pkg.name,
-            version: pkg.version,
-            resolution: pkg.resolution,
-            local: pkg.local,
-            realpath: pkg.realpath,
-        })
-        .collect();
-    packages.sort_by(|a, b| {
-        a.name
-            .cmp(&b.name)
-            .then_with(|| a.realpath.cmp(&b.realpath))
-    });
-    Ok(packages)
+fn package_state_to_info(pkg: &cordis_package_manager::state::PackageState) -> PackageInfo {
+    PackageInfo {
+        name: pkg.name.clone(),
+        version: pkg.version.clone(),
+        resolution: pkg.resolution.clone(),
+        local: pkg.local,
+        realpath: pkg.realpath.clone(),
+    }
 }
 
 /// Creates a read-only `package_manager` [`WasmRpcService`] bridge backed directly by
-/// [`cordis_package_manager::PackageManager`].
+/// [`cordis_package_manager::PackageManager`] and its cached O(1) [`cordis_package_manager::PackageIndex`].
 ///
 /// Supported methods:
 /// - `"get"`: [`GetPackageRequest`] -> [`GetPackageResponse`]
@@ -1706,8 +2066,8 @@ pub fn package_manager_rpc_service(
                 Box::pin(async move {
                     let req: GetPackageRequest =
                         decode_postcard(&payload).map_err(|err| err.to_string())?;
-                    let packages = read_workspace_packages(&pm).await?;
-                    let package = packages.into_iter().find(|pkg| pkg.name == req.name);
+                    let index = pm.package_index().await.map_err(|err| err.to_string())?;
+                    let package = index.get_by_name(&req.name).map(package_state_to_info);
                     encode_postcard(&GetPackageResponse { package }).map_err(|err| err.to_string())
                 })
             }),
@@ -1722,7 +2082,9 @@ pub fn package_manager_rpc_service(
                 let pm = Arc::clone(&pm);
                 Box::pin(async move {
                     decode_postcard::<()>(&payload).map_err(|err| err.to_string())?;
-                    let packages = read_workspace_packages(&pm).await?;
+                    let index = pm.package_index().await.map_err(|err| err.to_string())?;
+                    let packages: Vec<PackageInfo> =
+                        index.packages().iter().map(package_state_to_info).collect();
                     encode_postcard(&ListPackagesResponse { packages })
                         .map_err(|err| err.to_string())
                 })
@@ -1747,10 +2109,10 @@ pub fn package_manager_rpc_service(
                             "package specifier must not contain parent traversal".to_owned()
                         );
                     }
-                    let packages = read_workspace_packages(&pm).await?;
-                    if let Some(pkg) = packages.into_iter().find(|p| p.name == req.specifier) {
+                    let index = pm.package_index().await.map_err(|err| err.to_string())?;
+                    if let Some(pkg) = index.get_by_name(&req.specifier) {
                         return encode_postcard(&ResolvePackageResponse {
-                            resolved_path: Some(pkg.realpath),
+                            resolved_path: Some(pkg.realpath.clone()),
                         })
                         .map_err(|err| err.to_string());
                     }
@@ -1810,6 +2172,535 @@ pub fn package_manager_rpc_service(
     build_routed_service(SERVICE_PACKAGE_MANAGER, routes)
 }
 
+/// Resource quotas enforced per named KV store by [`KvStore`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KvStoreLimits {
+    /// Maximum number of keys allowed per named store (default: 10,000).
+    pub max_entries_per_store: usize,
+    /// Maximum UTF-8 byte length of a single key (default: 1 KiB).
+    pub max_key_bytes: usize,
+    /// Maximum byte length of a single value (default: 1 MiB).
+    pub max_value_bytes: usize,
+    /// Maximum aggregate key + value bytes per named store (default: 16 MiB).
+    pub max_total_bytes_per_store: usize,
+}
+
+impl Default for KvStoreLimits {
+    fn default() -> Self {
+        Self {
+            max_entries_per_store: 10_000,
+            max_key_bytes: 1024,
+            max_value_bytes: 1024 * 1024,
+            max_total_bytes_per_store: 16 * 1024 * 1024,
+        }
+    }
+}
+
+#[derive(Default)]
+struct KvBucket {
+    entries: HashMap<String, Vec<u8>>,
+    total_bytes: usize,
+}
+
+/// Thread-safe, O(1) bounded in-memory key-value store with named store isolation and
+/// optional binary `postcard` snapshot persistence via `cordis-fs`.
+#[derive(Clone)]
+pub struct KvStore {
+    limits: KvStoreLimits,
+    buckets: Arc<RwLock<HashMap<String, KvBucket>>>,
+}
+
+impl Default for KvStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl KvStore {
+    /// Creates an empty [`KvStore`] with [`KvStoreLimits::default()`].
+    pub fn new() -> Self {
+        Self::with_limits(KvStoreLimits::default())
+    }
+
+    /// Creates an empty [`KvStore`] with explicit [`KvStoreLimits`].
+    pub fn with_limits(limits: KvStoreLimits) -> Self {
+        Self {
+            limits,
+            buckets: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+
+    /// Returns the active [`KvStoreLimits`].
+    pub fn limits(&self) -> &KvStoreLimits {
+        &self.limits
+    }
+
+    /// Gets a value by `(store, key)` in O(1) time.
+    pub fn get(&self, store: &str, key: &str) -> Option<Vec<u8>> {
+        self.buckets
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(store)
+            .and_then(|bucket| bucket.entries.get(key))
+            .cloned()
+    }
+
+    /// Inserts or updates `(store, key) -> value` in O(1) time while enforcing quotas.
+    pub fn set(&self, store: &str, key: String, value: Vec<u8>) -> Result<(), String> {
+        if store.trim().is_empty() {
+            return Err("kv store name must be non-empty".to_owned());
+        }
+        if key.is_empty() {
+            return Err("kv key must be non-empty".to_owned());
+        }
+        if key.len() > self.limits.max_key_bytes {
+            return Err(format!(
+                "kv key length ({} bytes) exceeds max_key_bytes ({})",
+                key.len(),
+                self.limits.max_key_bytes
+            ));
+        }
+        if value.len() > self.limits.max_value_bytes {
+            return Err(format!(
+                "kv value length ({} bytes) exceeds max_value_bytes ({})",
+                value.len(),
+                self.limits.max_value_bytes
+            ));
+        }
+
+        let mut guard = self.buckets.write().unwrap_or_else(|p| p.into_inner());
+        let bucket = guard.entry(store.to_owned()).or_default();
+
+        let new_entry_bytes = key.len().saturating_add(value.len());
+        if let Some(existing) = bucket.entries.get(&key) {
+            let old_entry_bytes = key.len().saturating_add(existing.len());
+            let projected_bytes = bucket
+                .total_bytes
+                .saturating_sub(old_entry_bytes)
+                .saturating_add(new_entry_bytes);
+            if projected_bytes > self.limits.max_total_bytes_per_store {
+                return Err(format!(
+                    "kv store \"{store}\" byte quota exceeded: max {} bytes allowed",
+                    self.limits.max_total_bytes_per_store
+                ));
+            }
+            bucket.total_bytes = projected_bytes;
+            bucket.entries.insert(key, value);
+        } else {
+            if bucket.entries.len() >= self.limits.max_entries_per_store {
+                return Err(format!(
+                    "kv store \"{store}\" entry quota exceeded: max {} entries allowed",
+                    self.limits.max_entries_per_store
+                ));
+            }
+            let projected_bytes = bucket.total_bytes.saturating_add(new_entry_bytes);
+            if projected_bytes > self.limits.max_total_bytes_per_store {
+                return Err(format!(
+                    "kv store \"{store}\" byte quota exceeded: max {} bytes allowed",
+                    self.limits.max_total_bytes_per_store
+                ));
+            }
+            bucket.total_bytes = projected_bytes;
+            bucket.entries.insert(key, value);
+        }
+        Ok(())
+    }
+
+    /// Deletes `(store, key)` in O(1) time and returns `true` if it existed.
+    pub fn delete(&self, store: &str, key: &str) -> bool {
+        let mut guard = self.buckets.write().unwrap_or_else(|p| p.into_inner());
+        let (removed, empty) = if let Some(bucket) = guard.get_mut(store) {
+            if let Some(old_val) = bucket.entries.remove(key) {
+                let entry_bytes = key.len().saturating_add(old_val.len());
+                bucket.total_bytes = bucket.total_bytes.saturating_sub(entry_bytes);
+                (true, bucket.entries.is_empty())
+            } else {
+                (false, false)
+            }
+        } else {
+            (false, false)
+        };
+        if empty {
+            guard.remove(store);
+        }
+        removed
+    }
+
+    /// Returns `true` if `(store, key)` exists in O(1) time.
+    pub fn exists(&self, store: &str, key: &str) -> bool {
+        self.buckets
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(store)
+            .is_some_and(|bucket| bucket.entries.contains_key(key))
+    }
+
+    /// Lists keys in `store` (optionally filtered by `prefix`) in deterministic sorted order.
+    pub fn list_keys(&self, store: &str, prefix: Option<&str>) -> Vec<String> {
+        let guard = self.buckets.read().unwrap_or_else(|p| p.into_inner());
+        let Some(bucket) = guard.get(store) else {
+            return Vec::new();
+        };
+        let mut keys: Vec<String> = match prefix {
+            Some(pfx) if !pfx.is_empty() => bucket
+                .entries
+                .keys()
+                .filter(|k| k.starts_with(pfx))
+                .cloned()
+                .collect(),
+            _ => bucket.entries.keys().cloned().collect(),
+        };
+        keys.sort();
+        keys
+    }
+
+    /// Persists all KV buckets as a binary `postcard` snapshot to `url` via `cordis-fs`.
+    pub async fn save_snapshot(&self, fs: &cordis_fs::Fs, url: &Url) -> Result<(), String> {
+        let snapshot: BTreeMap<String, BTreeMap<String, Vec<u8>>> = {
+            let guard = self.buckets.read().unwrap_or_else(|p| p.into_inner());
+            guard
+                .iter()
+                .map(|(store_name, bucket)| {
+                    let entries = bucket
+                        .entries
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect();
+                    (store_name.clone(), entries)
+                })
+                .collect()
+        };
+        let bytes = encode_postcard(&snapshot).map_err(|err| err.to_string())?;
+        let file = fs
+            .file(url.clone())
+            .map_err(|err| format!("failed to open kv snapshot at {url}: {err}"))?;
+        file.write(
+            cordis_fs::WriteSource::Bytes(bytes),
+            cordis_fs::WriteOptions::default(),
+        )
+        .await
+        .map(|_| ())
+        .map_err(|err| format!("failed to persist kv snapshot to {url}: {err}"))
+    }
+
+    /// Loads KV buckets from a binary `postcard` snapshot at `url` via `cordis-fs`,
+    /// validating every entry against this store's [`KvStoreLimits`].
+    pub async fn load_snapshot(&self, fs: &cordis_fs::Fs, url: &Url) -> Result<(), String> {
+        let file = fs
+            .file(url.clone())
+            .map_err(|err| format!("failed to open kv snapshot at {url}: {err}"))?;
+        let mut stream = file
+            .stream(None)
+            .map_err(|err| format!("failed to stream kv snapshot from {url}: {err}"))?;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let chunk =
+                chunk.map_err(|err| format!("failed to read kv snapshot from {url}: {err}"))?;
+            bytes.extend_from_slice(&chunk);
+        }
+        let snapshot: BTreeMap<String, BTreeMap<String, Vec<u8>>> =
+            decode_postcard(&bytes).map_err(|err| err.to_string())?;
+
+        let mut loaded: HashMap<String, KvBucket> = HashMap::with_capacity(snapshot.len());
+        for (store_name, entries) in snapshot {
+            if entries.len() > self.limits.max_entries_per_store {
+                return Err(format!(
+                    "kv snapshot store \"{store_name}\" exceeds max_entries_per_store ({})",
+                    self.limits.max_entries_per_store
+                ));
+            }
+            let mut bucket = KvBucket::default();
+            for (k, v) in entries {
+                if k.len() > self.limits.max_key_bytes || v.len() > self.limits.max_value_bytes {
+                    return Err(format!(
+                        "kv snapshot entry \"{k}\" in store \"{store_name}\" exceeds key/value limits"
+                    ));
+                }
+                bucket.total_bytes = bucket
+                    .total_bytes
+                    .saturating_add(k.len())
+                    .saturating_add(v.len());
+                if bucket.total_bytes > self.limits.max_total_bytes_per_store {
+                    return Err(format!(
+                        "kv snapshot store \"{store_name}\" exceeds max_total_bytes_per_store ({})",
+                        self.limits.max_total_bytes_per_store
+                    ));
+                }
+                bucket.entries.insert(k, v);
+            }
+            if !bucket.entries.is_empty() {
+                loaded.insert(store_name, bucket);
+            }
+        }
+
+        *self.buckets.write().unwrap_or_else(|p| p.into_inner()) = loaded;
+        Ok(())
+    }
+}
+
+/// Creates a capability-scoped `kv` [`WasmRpcService`] bridge backed by [`KvStore`].
+///
+/// Enforces each calling plugin's manifest `allowed_kv_stores` grant (deny-by-default)
+/// on every operation.
+///
+/// Supported methods:
+/// - `"get"`: [`KvGetRequest`] -> [`KvGetResponse`]
+/// - `"set"`: [`KvSetRequest`] -> `()`
+/// - `"delete"`: [`KvDeleteRequest`] -> [`KvDeleteResponse`]
+/// - `"exists"`: [`KvExistsRequest`] -> [`KvExistsResponse`]
+/// - `"list_keys"`: [`KvListKeysRequest`] -> [`KvListKeysResponse`]
+pub fn kv_rpc_service(store: KvStore) -> WasmRpcService {
+    let mut routes: HashMap<&'static str, ContextMethodFn> = HashMap::with_capacity(5);
+
+    {
+        let store = store.clone();
+        routes.insert(
+            "get",
+            Arc::new(move |caller, payload| {
+                let store = store.clone();
+                let caller = caller.clone();
+                Box::pin(async move {
+                    let req: KvGetRequest =
+                        decode_postcard(&payload).map_err(|err| err.to_string())?;
+                    caller.check_kv_store(&req.store)?;
+                    let value = store.get(&req.store, &req.key);
+                    encode_postcard(&KvGetResponse { value }).map_err(|err| err.to_string())
+                })
+            }),
+        );
+    }
+
+    {
+        let store = store.clone();
+        routes.insert(
+            "set",
+            Arc::new(move |caller, payload| {
+                let store = store.clone();
+                let caller = caller.clone();
+                Box::pin(async move {
+                    let req: KvSetRequest =
+                        decode_postcard(&payload).map_err(|err| err.to_string())?;
+                    caller.check_kv_store(&req.store)?;
+                    store.set(&req.store, req.key, req.value)?;
+                    encode_postcard(&()).map_err(|err| err.to_string())
+                })
+            }),
+        );
+    }
+
+    {
+        let store = store.clone();
+        routes.insert(
+            "delete",
+            Arc::new(move |caller, payload| {
+                let store = store.clone();
+                let caller = caller.clone();
+                Box::pin(async move {
+                    let req: KvDeleteRequest =
+                        decode_postcard(&payload).map_err(|err| err.to_string())?;
+                    caller.check_kv_store(&req.store)?;
+                    let deleted = store.delete(&req.store, &req.key);
+                    encode_postcard(&KvDeleteResponse { deleted }).map_err(|err| err.to_string())
+                })
+            }),
+        );
+    }
+
+    {
+        let store = store.clone();
+        routes.insert(
+            "exists",
+            Arc::new(move |caller, payload| {
+                let store = store.clone();
+                let caller = caller.clone();
+                Box::pin(async move {
+                    let req: KvExistsRequest =
+                        decode_postcard(&payload).map_err(|err| err.to_string())?;
+                    caller.check_kv_store(&req.store)?;
+                    let exists = store.exists(&req.store, &req.key);
+                    encode_postcard(&KvExistsResponse { exists }).map_err(|err| err.to_string())
+                })
+            }),
+        );
+    }
+
+    routes.insert(
+        "list_keys",
+        Arc::new(move |caller, payload| {
+            let store = store.clone();
+            let caller = caller.clone();
+            Box::pin(async move {
+                let req: KvListKeysRequest =
+                    decode_postcard(&payload).map_err(|err| err.to_string())?;
+                caller.check_kv_store(&req.store)?;
+                let keys = store.list_keys(&req.store, None);
+                encode_postcard(&KvListKeysResponse { keys }).map_err(|err| err.to_string())
+            })
+        }),
+    );
+
+    build_context_routed_service(SERVICE_KV, routes)
+}
+
+/// Optional dynamic variable provider callback invoked by [`VariablesStore`] when a key
+/// is not found in static global or per-plugin maps.
+pub type VariablesProvider =
+    Arc<dyn Fn(Option<&str>, &str) -> Option<String> + Send + Sync + 'static>;
+
+#[derive(Default)]
+struct VariablesStoreInner {
+    global: HashMap<String, String>,
+    per_plugin: HashMap<String, HashMap<String, String>>,
+    provider: Option<VariablesProvider>,
+}
+
+/// Thread-safe, O(1) runtime configuration and secrets variable store supporting global
+/// variables, per-plugin overrides, and an optional dynamic provider callback.
+#[derive(Clone, Default)]
+pub struct VariablesStore {
+    inner: Arc<RwLock<VariablesStoreInner>>,
+}
+
+impl VariablesStore {
+    /// Creates an empty [`VariablesStore`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets a global variable value in O(1) time.
+    pub fn set(&self, key: impl Into<String>, value: impl Into<String>) {
+        self.inner
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .global
+            .insert(key.into(), value.into());
+    }
+
+    /// Builder-style helper to set a global variable value.
+    pub fn with_var(self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.set(key, value);
+        self
+    }
+
+    /// Sets a per-plugin variable override in O(1) time.
+    pub fn set_for_plugin(
+        &self,
+        plugin_name: impl Into<String>,
+        key: impl Into<String>,
+        value: impl Into<String>,
+    ) {
+        self.inner
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .per_plugin
+            .entry(plugin_name.into())
+            .or_default()
+            .insert(key.into(), value.into());
+    }
+
+    /// Builder-style helper to set a per-plugin variable override.
+    pub fn with_plugin_var(
+        self,
+        plugin_name: impl Into<String>,
+        key: impl Into<String>,
+        value: impl Into<String>,
+    ) -> Self {
+        self.set_for_plugin(plugin_name, key, value);
+        self
+    }
+
+    /// Attaches a fallback dynamic variable provider callback.
+    pub fn with_provider<F>(self, provider: F) -> Self
+    where
+        F: Fn(Option<&str>, &str) -> Option<String> + Send + Sync + 'static,
+    {
+        self.inner
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .provider = Some(Arc::new(provider));
+        self
+    }
+
+    /// Resolves `key` for `plugin_name` in O(1) time (per-plugin override -> global -> provider).
+    pub fn get(&self, plugin_name: Option<&str>, key: &str) -> Option<String> {
+        let provider = {
+            let guard = self.inner.read().unwrap_or_else(|p| p.into_inner());
+            if let Some(plugin) = plugin_name
+                && let Some(val) = guard.per_plugin.get(plugin).and_then(|m| m.get(key))
+            {
+                return Some(val.clone());
+            }
+            if let Some(val) = guard.global.get(key) {
+                return Some(val.clone());
+            }
+            guard.provider.clone()
+        };
+        provider.and_then(|cb| cb(plugin_name, key))
+    }
+
+    /// Returns all statically defined variable keys visible to `plugin_name` in sorted order.
+    pub fn keys_for_plugin(&self, plugin_name: Option<&str>) -> Vec<String> {
+        let guard = self.inner.read().unwrap_or_else(|p| p.into_inner());
+        let mut keys: HashSet<String> = guard.global.keys().cloned().collect();
+        if let Some(plugin) = plugin_name
+            && let Some(scoped) = guard.per_plugin.get(plugin)
+        {
+            keys.extend(scoped.keys().cloned());
+        }
+        let mut sorted: Vec<String> = keys.into_iter().collect();
+        sorted.sort();
+        sorted
+    }
+}
+
+/// Creates a capability-scoped `variables` [`WasmRpcService`] bridge backed by [`VariablesStore`].
+///
+/// Enforces each calling plugin's manifest `allowed_variables` grant (deny-by-default).
+///
+/// Supported methods:
+/// - `"get"`: [`VariableGetRequest`] -> [`VariableGetResponse`]
+/// - `"list_keys"`: `()` -> [`VariableListKeysResponse`]
+pub fn variables_rpc_service(store: VariablesStore) -> WasmRpcService {
+    let mut routes: HashMap<&'static str, ContextMethodFn> = HashMap::with_capacity(2);
+
+    {
+        let store = store.clone();
+        routes.insert(
+            "get",
+            Arc::new(move |caller, payload| {
+                let store = store.clone();
+                let caller = caller.clone();
+                Box::pin(async move {
+                    let req: VariableGetRequest =
+                        decode_postcard(&payload).map_err(|err| err.to_string())?;
+                    caller.check_variable(&req.key)?;
+                    let value = store.get(caller.plugin_name(), &req.key);
+                    encode_postcard(&VariableGetResponse { value }).map_err(|err| err.to_string())
+                })
+            }),
+        );
+    }
+
+    routes.insert(
+        "list_keys",
+        Arc::new(move |caller, payload| {
+            let store = store.clone();
+            let caller = caller.clone();
+            Box::pin(async move {
+                decode_postcard::<()>(&payload).map_err(|err| err.to_string())?;
+                let keys: Vec<String> = store
+                    .keys_for_plugin(caller.plugin_name())
+                    .into_iter()
+                    .filter(|key| caller.is_variable_allowed(key))
+                    .collect();
+                encode_postcard(&VariableListKeysResponse { keys }).map_err(|err| err.to_string())
+            })
+        }),
+    );
+
+    build_context_routed_service(SERVICE_VARIABLES, routes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1867,5 +2758,543 @@ mod tests {
                 .by_key
                 .is_empty()
         );
+    }
+
+    #[cfg(feature = "ssr-bridge")]
+    #[tokio::test]
+    async fn ssr_bridge_enforces_per_plugin_and_global_head_hook_quotas() {
+        use crate::limits::WasmResourceLimits;
+
+        let bridge = SsrBridge::with_limits(2, 3);
+        let svc = ssr_rpc_service(bridge.clone());
+
+        let limits = WasmResourceLimits::default();
+        let p1 = WasmRpcCallerContext::for_plugin(10, Arc::new(HashSet::new()), &limits)
+            .with_plugin_name("plugin-1");
+        let p2 = WasmRpcCallerContext::for_plugin(20, Arc::new(HashSet::new()), &limits)
+            .with_plugin_name("plugin-2");
+
+        let reg = |caller: &WasmRpcCallerContext, ev: &str| {
+            let svc = svc.clone();
+            let caller = caller.clone();
+            let req = encode_postcard(&RegisterHeadHookRequest {
+                event_name: ev.to_owned(),
+                priority: 0,
+            })
+            .unwrap();
+            async move {
+                svc.call_with_context(&caller, "register_head_hook", req)
+                    .await
+                    .map(|b| {
+                        decode_postcard::<RegisterHeadHookResponse>(&b)
+                            .unwrap()
+                            .hook_id
+                    })
+            }
+        };
+
+        let h1 = reg(&p1, "head:1").await.unwrap();
+        let _h2 = reg(&p1, "head:2").await.unwrap();
+        assert_eq!(bridge.owner_hook_count(10), 2);
+
+        // Per-plugin cap (2) rejects 3rd hook for plugin-1.
+        let err = reg(&p1, "head:3").await.unwrap_err();
+        assert!(err.contains("max 2 head hooks allowed per plugin"), "{err}");
+
+        // Plugin-2 can register 1 hook (bringing global total to 3).
+        let _h3 = reg(&p2, "head:p2:1").await.unwrap();
+        assert_eq!(bridge.hook_count(), 3);
+
+        // Global cap (3) rejects plugin-2's 2nd hook.
+        let err = reg(&p2, "head:p2:2").await.unwrap_err();
+        assert!(err.contains("global max 3 head hooks reached"), "{err}");
+
+        // Unregistering frees slot for plugin-1.
+        let unreg_req = encode_postcard(&UnregisterHeadHookRequest { hook_id: h1 }).unwrap();
+        let unreg_res = svc
+            .call_with_context(&p1, "unregister_head_hook", unreg_req)
+            .await
+            .unwrap();
+        assert!(
+            decode_postcard::<UnregisterHeadHookResponse>(&unreg_res)
+                .unwrap()
+                .removed
+        );
+        assert_eq!(bridge.owner_hook_count(10), 1);
+        assert!(reg(&p1, "head:4").await.is_ok());
+
+        // Owner teardown reclaims all hooks for plugin-1.
+        assert_eq!(bridge.unregister_owner(10), 2);
+        assert_eq!(bridge.owner_hook_count(10), 0);
+        assert_eq!(bridge.hook_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn wasm_http_policy_blocks_ssrf_ips_schemes_and_enforces_manifest_allowlist() {
+        use crate::limits::WasmResourceLimits;
+
+        let policy = WasmHttpPolicy::default();
+        let host_caller = WasmRpcCallerContext::host();
+
+        // Blocked schemes
+        for bad in [
+            "file:///etc/passwd",
+            "ftp://example.com/file",
+            "gopher://127.0.0.1:70/",
+            "javascript:alert(1)",
+        ] {
+            let err = policy.validate_url(bad, &host_caller).await.unwrap_err();
+            assert!(err.contains("forbidden scheme"), "{bad} -> {err}");
+        }
+
+        // Blocked IP literals (loopback, private, link-local metadata, CGNAT, multicast, unspecified, IPv4-mapped IPv6)
+        for bad_ip in [
+            "http://127.0.0.1/admin",
+            "http://[::1]/admin",
+            "http://localhost/admin",
+            "http://sub.localhost/admin",
+            "http://10.0.0.1/internal",
+            "http://172.16.0.1/internal",
+            "http://192.168.1.1/router",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://100.64.0.1/cgnat",
+            "http://224.0.0.1/mcast",
+            "http://0.0.0.0/",
+            "http://[::ffff:127.0.0.1]/mapped-loopback",
+            "http://[::ffff:169.254.169.254]/mapped-meta",
+            "http://[fc00::1]/ula",
+            "http://[fe80::1]/link-local",
+        ] {
+            let err = policy.validate_url(bad_ip, &host_caller).await.unwrap_err();
+            assert!(err.contains("ssrf protection denied"), "{bad_ip} -> {err}");
+        }
+
+        // Public IP literal allowed for host caller
+        assert!(
+            policy
+                .validate_url("https://93.184.216.34/hello", &host_caller)
+                .await
+                .is_ok()
+        );
+
+        // Plugin manifest `allowed_outbound_hosts` enforcement
+        let matcher = Arc::new(OutboundHostMatcher::compile(["93.184.216.34"]).unwrap());
+        let plugin_caller = WasmRpcCallerContext::for_plugin(
+            7,
+            Arc::new(HashSet::new()),
+            &WasmResourceLimits::default(),
+        )
+        .with_plugin_name("fetcher-plugin")
+        .with_allowed_outbound_hosts(matcher);
+
+        assert!(
+            policy
+                .validate_url("https://93.184.216.34/ok", &plugin_caller)
+                .await
+                .is_ok()
+        );
+        let denied = policy
+            .validate_url("https://1.1.1.1/denied", &plugin_caller)
+            .await
+            .unwrap_err();
+        assert!(denied.contains("capability denied"), "{denied}");
+        assert!(denied.contains("fetcher-plugin"), "{denied}");
+        assert!(denied.contains("allowed_outbound_hosts"), "{denied}");
+    }
+
+    #[cfg(feature = "http-bridge")]
+    #[tokio::test]
+    async fn http_client_rpc_service_revalidates_redirects_and_enforces_max_redirects() {
+        use cordis_http::{
+            ClientWebSocket, FetchInit, Http, HttpConfig, HttpError, HttpProxyScope, HttpResponse,
+            HttpTransport, WebSocketInit,
+        };
+        use futures_util::future::BoxFuture;
+
+        struct RedirectTestTransport;
+
+        impl HttpTransport for RedirectTestTransport {
+            fn fetch(
+                &self,
+                url: Url,
+                _init: FetchInit,
+                _proxy_scope: Option<HttpProxyScope>,
+            ) -> BoxFuture<'static, Result<HttpResponse, HttpError>> {
+                Box::pin(async move {
+                    let mut resp = HttpResponse::empty(302, "Found");
+                    resp.url = url.to_string();
+                    if url.path().ends_with("/to-meta") {
+                        resp.headers
+                            .set("location", "http://169.254.169.254/latest/meta-data/");
+                    } else if url.path().ends_with("/loop") {
+                        resp.headers.set("location", "http://93.184.216.34/loop");
+                    } else {
+                        resp = HttpResponse::new(200, "OK", "ok");
+                        resp.url = url.to_string();
+                    }
+                    Ok(resp)
+                })
+            }
+
+            fn websocket(
+                &self,
+                _url: Url,
+                _init: WebSocketInit,
+                _proxy_scope: Option<HttpProxyScope>,
+            ) -> Result<ClientWebSocket, HttpError> {
+                Err(HttpError::config_error("websocket unused in test"))
+            }
+        }
+
+        let ctx = Context::new();
+        let fs = Arc::new(cordis_fs::Fs::new());
+        let http = Http::register_with(
+            &ctx,
+            HttpConfig::default(),
+            fs,
+            Arc::new(RedirectTestTransport),
+        )
+        .unwrap();
+
+        let svc = http_client_rpc_service_with_policy(
+            Arc::new(http),
+            WasmHttpPolicy::default().with_max_redirects(2),
+        );
+
+        // Redirect to private/link-local IP must be blocked on hop 1.
+        let meta_req = encode_postcard(&HttpRpcRequest {
+            method: "GET".to_owned(),
+            url: "http://93.184.216.34/to-meta".to_owned(),
+            headers: Vec::new(),
+            body: Vec::new(),
+            timeout_ms: None,
+        })
+        .unwrap();
+        let err = svc.call("request", meta_req).await.unwrap_err();
+        assert!(err.contains("ssrf protection denied"), "{err}");
+
+        // Infinite redirect loop must terminate at max_redirects (2).
+        let loop_req = encode_postcard(&HttpRpcRequest {
+            method: "GET".to_owned(),
+            url: "http://93.184.216.34/loop".to_owned(),
+            headers: Vec::new(),
+            body: Vec::new(),
+            timeout_ms: None,
+        })
+        .unwrap();
+        let err = svc.call("request", loop_req).await.unwrap_err();
+        assert!(err.contains("redirect limit exceeded"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn env_rpc_service_intersects_host_and_manifest_allowlists() {
+        use crate::limits::WasmResourceLimits;
+
+        let mut values = HashMap::new();
+        values.insert("PUBLIC_A".to_owned(), "va".to_owned());
+        values.insert("PUBLIC_B".to_owned(), "vb".to_owned());
+        values.insert("SECRET_C".to_owned(), "vc".to_owned());
+
+        // Host allows PUBLIC_A and PUBLIC_B, NOT SECRET_C.
+        let svc = env_rpc_service_from_map(["PUBLIC_A", "PUBLIC_B"], values);
+
+        // Plugin manifest allows PUBLIC_A and SECRET_C -> intersection is {PUBLIC_A}.
+        let mut plugin_env = HashSet::new();
+        plugin_env.insert("PUBLIC_A".to_owned());
+        plugin_env.insert("SECRET_C".to_owned());
+        let caller = WasmRpcCallerContext::for_plugin(
+            1,
+            Arc::new(HashSet::new()),
+            &WasmResourceLimits::default(),
+        )
+        .with_plugin_name("env-plugin")
+        .with_allowed_env(Arc::new(plugin_env));
+
+        // PUBLIC_A allowed
+        let res = svc
+            .call_with_context(
+                &caller,
+                "get",
+                encode_postcard(&EnvGetRequest {
+                    key: "PUBLIC_A".to_owned(),
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            decode_postcard::<EnvGetResponse>(&res).unwrap().value,
+            Some("va".to_owned())
+        );
+
+        // PUBLIC_B denied by plugin manifest
+        let err_b = svc
+            .call_with_context(
+                &caller,
+                "get",
+                encode_postcard(&EnvGetRequest {
+                    key: "PUBLIC_B".to_owned(),
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err_b.contains("env-plugin") && err_b.contains("allowed_env"),
+            "{err_b}"
+        );
+
+        // SECRET_C denied by host allowlist
+        let err_c = svc
+            .call_with_context(
+                &caller,
+                "get",
+                encode_postcard(&EnvGetRequest {
+                    key: "SECRET_C".to_owned(),
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err_c.contains("env-plugin") && err_c.contains("allowed_env"),
+            "{err_c}"
+        );
+
+        // list returns only intersection: ["PUBLIC_A"]
+        let list_res = svc
+            .call_with_context(&caller, "list", encode_postcard(&()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            decode_postcard::<EnvListResponse>(&list_res).unwrap().keys,
+            vec!["PUBLIC_A".to_owned()]
+        );
+    }
+
+    #[tokio::test]
+    async fn kv_rpc_service_enforces_allowlist_quotas_isolation_and_snapshot_persistence() {
+        use crate::limits::WasmResourceLimits;
+
+        let kv = KvStore::with_limits(KvStoreLimits {
+            max_entries_per_store: 2,
+            max_key_bytes: 16,
+            max_value_bytes: 32,
+            max_total_bytes_per_store: 40,
+        });
+        let svc = kv_rpc_service(kv.clone());
+
+        let mut stores = HashSet::new();
+        stores.insert("default".to_owned());
+        let caller = WasmRpcCallerContext::for_plugin(
+            1,
+            Arc::new(HashSet::new()),
+            &WasmResourceLimits::default(),
+        )
+        .with_plugin_name("kv-plugin")
+        .with_allowed_kv_stores(Arc::new(stores));
+
+        // Denied store rejected with structured message
+        let err = svc
+            .call_with_context(
+                &caller,
+                "get",
+                encode_postcard(&KvGetRequest {
+                    store: "forbidden".to_owned(),
+                    key: "k1".to_owned(),
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("kv-plugin") && err.contains("allowed_kv_stores"),
+            "{err}"
+        );
+
+        // Set / Get / Exists / ListKeys / Delete on allowed store
+        svc.call_with_context(
+            &caller,
+            "set",
+            encode_postcard(&KvSetRequest {
+                store: "default".to_owned(),
+                key: "k1".to_owned(),
+                value: b"hello".to_vec(),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+
+        let got = decode_postcard::<KvGetResponse>(
+            &svc.call_with_context(
+                &caller,
+                "get",
+                encode_postcard(&KvGetRequest {
+                    store: "default".to_owned(),
+                    key: "k1".to_owned(),
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(got.value, Some(b"hello".to_vec()));
+
+        let exists = decode_postcard::<KvExistsResponse>(
+            &svc.call_with_context(
+                &caller,
+                "exists",
+                encode_postcard(&KvExistsRequest {
+                    store: "default".to_owned(),
+                    key: "k1".to_owned(),
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(exists.exists);
+
+        // Second entry succeeds; third hits entry quota (max 2)
+        kv.set("default", "k2".to_owned(), b"world".to_vec())
+            .unwrap();
+        let quota_err = kv
+            .set("default", "k3".to_owned(), b"!".to_vec())
+            .unwrap_err();
+        assert!(quota_err.contains("entry quota exceeded"), "{quota_err}");
+
+        // Snapshot round-trip via cordis-fs MemoryFs (binary postcard)
+        let fs = cordis_fs::Fs::new();
+        let _mount = fs
+            .mount("memory:///", Arc::new(cordis_fs::MemoryFs::new()))
+            .unwrap();
+        let snap_url = Url::parse("memory:///kv-snapshot.bin").unwrap();
+        kv.save_snapshot(&fs, &snap_url).await.unwrap();
+
+        let restored = KvStore::with_limits(kv.limits().clone());
+        restored.load_snapshot(&fs, &snap_url).await.unwrap();
+        assert_eq!(restored.get("default", "k1"), Some(b"hello".to_vec()));
+        assert_eq!(restored.get("default", "k2"), Some(b"world".to_vec()));
+
+        let keys = decode_postcard::<KvListKeysResponse>(
+            &svc.call_with_context(
+                &caller,
+                "list_keys",
+                encode_postcard(&KvListKeysRequest {
+                    store: "default".to_owned(),
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(keys.keys, vec!["k1".to_owned(), "k2".to_owned()]);
+
+        let del = decode_postcard::<KvDeleteResponse>(
+            &svc.call_with_context(
+                &caller,
+                "delete",
+                encode_postcard(&KvDeleteRequest {
+                    store: "default".to_owned(),
+                    key: "k1".to_owned(),
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(del.deleted);
+    }
+
+    #[tokio::test]
+    async fn variables_rpc_service_enforces_allowlist_overrides_and_provider() {
+        use crate::limits::WasmResourceLimits;
+
+        let vars = VariablesStore::new()
+            .with_var("API_URL", "https://global.example.com")
+            .with_var("SECRET_TOKEN", "s3cr3t")
+            .with_plugin_var("vars-plugin", "API_URL", "https://scoped.example.com")
+            .with_provider(|plugin, key| {
+                if key == "DYNAMIC" {
+                    Some(format!("dyn:{}", plugin.unwrap_or("host")))
+                } else {
+                    None
+                }
+            });
+        let svc = variables_rpc_service(vars);
+
+        let mut allowed = HashSet::new();
+        allowed.insert("API_URL".to_owned());
+        allowed.insert("DYNAMIC".to_owned());
+        let caller = WasmRpcCallerContext::for_plugin(
+            1,
+            Arc::new(HashSet::new()),
+            &WasmResourceLimits::default(),
+        )
+        .with_plugin_name("vars-plugin")
+        .with_allowed_variables(Arc::new(allowed));
+
+        // Per-plugin override takes precedence over global
+        let got = decode_postcard::<VariableGetResponse>(
+            &svc.call_with_context(
+                &caller,
+                "get",
+                encode_postcard(&VariableGetRequest {
+                    key: "API_URL".to_owned(),
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(got.value, Some("https://scoped.example.com".to_owned()));
+
+        // Dynamic provider fallback works
+        let dyn_got = decode_postcard::<VariableGetResponse>(
+            &svc.call_with_context(
+                &caller,
+                "get",
+                encode_postcard(&VariableGetRequest {
+                    key: "DYNAMIC".to_owned(),
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(dyn_got.value, Some("dyn:vars-plugin".to_owned()));
+
+        // Denied variable rejected with structured message
+        let err = svc
+            .call_with_context(
+                &caller,
+                "get",
+                encode_postcard(&VariableGetRequest {
+                    key: "SECRET_TOKEN".to_owned(),
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("vars-plugin") && err.contains("allowed_variables"),
+            "{err}"
+        );
+
+        // list_keys returns only allowlisted static keys
+        let list = decode_postcard::<VariableListKeysResponse>(
+            &svc.call_with_context(&caller, "list_keys", encode_postcard(&()).unwrap())
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(list.keys, vec!["API_URL".to_owned()]);
     }
 }

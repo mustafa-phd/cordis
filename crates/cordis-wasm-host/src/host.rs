@@ -2,18 +2,16 @@ use crate::abi::{FsWatchEvent, FsWatchEventKind, WasmEventEnvelope, encode_postc
 use crate::error::WasmHostError;
 use crate::limits::{StoreDropGuard, StoreDropTracker, WasmResourceLimits};
 use crate::loader::{WasmPluginHandleSlot, WasmPluginObserver};
-use cordis_core::{
-    Context, CoreError, Disposable, EffectOutput, EventKey, EventOptions, Inject, SyncMode,
-};
+use cordis_core::{Context, CoreError, Disposable, EventKey, EventOptions, Inject, SyncMode};
 use cordis_fs::{
-    DirEntry, Fs, MkdirOptions, RemoveOptions, StatOptions, WatchEventKind, WatchOptions,
+    DirEntry, Fs, MkdirOptions, RemoveOptions, StatOptions, WatchEventKind, WatchOptions, Watcher,
     WriteOptions, WriteSource, assert_location, resolve_path,
 };
 use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{OnceCell, mpsc};
 use url::Url;
@@ -45,9 +43,261 @@ pub(crate) struct SharedWasmEvent {
     pub(crate) hops: u8,
 }
 
-static NEXT_STORE_ID: AtomicU64 = AtomicU64::new(1);
 static ROUTER_INIT_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 const WASM_EVENT_ROUTER_SERVICE: &str = "__cordis_wasm_host::event_router";
+
+/// Formats a consistent, actionable capability denial message naming the plugin,
+/// denied target, and exact manifest field to update (`inject`, `allowed_events`,
+/// `fs_root`, `allowed_outbound_hosts`, `allowed_env`, `allowed_kv_stores`,
+/// `allowed_variables`).
+pub fn format_capability_denial(
+    plugin_name: Option<&str>,
+    target_kind: &str,
+    target: &str,
+    manifest_field: &str,
+) -> String {
+    match plugin_name.filter(|s| !s.trim().is_empty()) {
+        Some(name) => format!(
+            "capability denied for plugin \"{name}\": {target_kind} \"{target}\" is not permitted (add to manifest `{manifest_field}`)"
+        ),
+        None => format!(
+            "capability denied: {target_kind} \"{target}\" is not permitted (add to manifest `{manifest_field}`)"
+        ),
+    }
+}
+
+type SchemePortRule = (Option<String>, Option<u16>);
+
+#[derive(Debug, Default, Clone)]
+struct SuffixTrieNode {
+    children: HashMap<String, SuffixTrieNode>,
+    rules: Vec<SchemePortRule>,
+}
+
+/// Zero-regex, O(1) exact + O(label count) reverse-label suffix-trie matcher compiled
+/// from a plugin manifest's `allowed_outbound_hosts` declarations.
+#[derive(Debug, Default, Clone)]
+pub struct OutboundHostMatcher {
+    exact: HashMap<String, Vec<SchemePortRule>>,
+    wildcard_root: SuffixTrieNode,
+    rule_count: usize,
+}
+
+impl OutboundHostMatcher {
+    /// Creates an empty deny-all [`OutboundHostMatcher`].
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    /// Compiles a set of manifest `allowed_outbound_hosts` entries into an O(1) exact
+    /// lookup table and a zero-regex reverse-label suffix trie.
+    ///
+    /// Supported pattern forms:
+    /// - `"https://api.example.com"` (scheme `https`, host `api.example.com`, default port `443`)
+    /// - `"https://api.example.com:8443"` (scheme `https`, host `api.example.com`, port `8443`)
+    /// - `"api.example.com"` (any HTTP(S) scheme, any port)
+    /// - `"api.example.com:8080"` (any HTTP(S) scheme, port `8080`)
+    /// - `"*.example.com"`, `"https://*.example.com"`, `"https://*.example.com:8443"`
+    pub fn compile<'a, I>(patterns: I) -> Result<Self, WasmHostError>
+    where
+        I: IntoIterator<Item = &'a str>,
+    {
+        let mut matcher = Self::default();
+        for raw in patterns {
+            matcher.insert_pattern(raw)?;
+        }
+        Ok(matcher)
+    }
+
+    fn insert_pattern(&mut self, raw: &str) -> Result<(), WasmHostError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_whitespace()) {
+            return Err(WasmHostError::InvalidManifest(format!(
+                "invalid allowed_outbound_hosts pattern {raw:?}: must be non-empty without whitespace"
+            )));
+        }
+
+        let (scheme, rest) = if let Some((s, after)) = trimmed.split_once("://") {
+            let lower = s.to_ascii_lowercase();
+            if lower != "http" && lower != "https" {
+                return Err(WasmHostError::InvalidManifest(format!(
+                    "invalid allowed_outbound_hosts pattern {raw:?}: unsupported scheme {s:?}"
+                )));
+            }
+            (Some(lower), after)
+        } else {
+            (None, trimmed)
+        };
+
+        // Strip optional trailing slash if no path is present; reject non-root paths.
+        let authority = rest.strip_suffix('/').unwrap_or(rest);
+        if authority.contains('/') || authority.contains('?') || authority.contains('#') {
+            return Err(WasmHostError::InvalidManifest(format!(
+                "invalid allowed_outbound_hosts pattern {raw:?}: must contain only scheme, host, and optional port"
+            )));
+        }
+        if authority.contains('@') {
+            return Err(WasmHostError::InvalidManifest(format!(
+                "invalid allowed_outbound_hosts pattern {raw:?}: userinfo is not allowed"
+            )));
+        }
+
+        let (host_part, explicit_port) = split_host_and_port(authority, raw)?;
+        let port = match (explicit_port, scheme.as_deref()) {
+            (Some(p), _) => Some(p),
+            (None, Some("http")) => Some(80),
+            (None, Some("https")) => Some(443),
+            (None, _) => None,
+        };
+
+        let host_lower = host_part.trim_end_matches('.').to_ascii_lowercase();
+        if host_lower.is_empty() {
+            return Err(WasmHostError::InvalidManifest(format!(
+                "invalid allowed_outbound_hosts pattern {raw:?}: host cannot be empty"
+            )));
+        }
+
+        if let Some(suffix) = host_lower.strip_prefix("*.") {
+            if suffix.is_empty() || suffix.contains('*') {
+                return Err(WasmHostError::InvalidManifest(format!(
+                    "invalid allowed_outbound_hosts wildcard pattern {raw:?}"
+                )));
+            }
+            let labels: Vec<&str> = suffix.split('.').collect();
+            if labels.iter().any(|l| l.is_empty()) {
+                return Err(WasmHostError::InvalidManifest(format!(
+                    "invalid allowed_outbound_hosts wildcard pattern {raw:?}: empty DNS label"
+                )));
+            }
+            let mut node = &mut self.wildcard_root;
+            for label in labels.into_iter().rev() {
+                node = node.children.entry(label.to_owned()).or_default();
+            }
+            node.rules.push((scheme, port));
+        } else {
+            if host_lower.contains('*') {
+                return Err(WasmHostError::InvalidManifest(format!(
+                    "invalid allowed_outbound_hosts pattern {raw:?}: wildcard only allowed as leading '*.'"
+                )));
+            }
+            self.exact
+                .entry(host_lower)
+                .or_default()
+                .push((scheme, port));
+        }
+        self.rule_count += 1;
+        Ok(())
+    }
+
+    /// Returns `true` if no outbound hosts are permitted.
+    pub fn is_empty(&self) -> bool {
+        self.rule_count == 0
+    }
+
+    /// Returns `true` if `url` matches an exact or wildcard outbound host rule.
+    pub fn is_allowed(&self, url: &Url) -> bool {
+        if self.rule_count == 0 {
+            return false;
+        }
+        let scheme = url.scheme();
+        let Some(raw_host) = url.host_str() else {
+            return false;
+        };
+        let host = raw_host.trim_end_matches('.').to_ascii_lowercase();
+        let port = url.port_or_known_default();
+
+        if let Some(rules) = self.exact.get(&host)
+            && rules
+                .iter()
+                .any(|(rs, rp)| rule_matches(rs.as_deref(), *rp, scheme, port))
+        {
+            return true;
+        }
+
+        if self.wildcard_root.children.is_empty() {
+            return false;
+        }
+
+        // Reverse-label suffix trie walk: a wildcard `*.example.com` matches at least one
+        // subdomain label (so we only check `node.rules` when at least one label remains).
+        let labels: Vec<&str> = host.split('.').collect();
+        if labels.len() < 2 {
+            return false;
+        }
+        let mut node = &self.wildcard_root;
+        // Stop before the leftmost label so there is always at least 1 subdomain label.
+        for label in labels[1..].iter().rev() {
+            let Some(next) = node.children.get(*label) else {
+                break;
+            };
+            node = next;
+            if node
+                .rules
+                .iter()
+                .any(|(rs, rp)| rule_matches(rs.as_deref(), *rp, scheme, port))
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn rule_matches(
+    rule_scheme: Option<&str>,
+    rule_port: Option<u16>,
+    scheme: &str,
+    port: Option<u16>,
+) -> bool {
+    if let Some(rs) = rule_scheme
+        && rs != scheme
+    {
+        return false;
+    }
+    if let Some(rp) = rule_port
+        && Some(rp) != port
+    {
+        return false;
+    }
+    true
+}
+
+fn split_host_and_port<'a>(
+    authority: &'a str,
+    raw: &str,
+) -> Result<(&'a str, Option<u16>), WasmHostError> {
+    if let Some(after_bracket) = authority.strip_prefix('[') {
+        let Some((ipv6, rest)) = after_bracket.split_once(']') else {
+            return Err(WasmHostError::InvalidManifest(format!(
+                "invalid IPv6 host in allowed_outbound_hosts pattern {raw:?}"
+            )));
+        };
+        if rest.is_empty() {
+            return Ok((&authority[..ipv6.len() + 2], None));
+        }
+        let Some(port_str) = rest.strip_prefix(':') else {
+            return Err(WasmHostError::InvalidManifest(format!(
+                "invalid port syntax in allowed_outbound_hosts pattern {raw:?}"
+            )));
+        };
+        let port = port_str.parse::<u16>().map_err(|_| {
+            WasmHostError::InvalidManifest(format!(
+                "invalid port {port_str:?} in allowed_outbound_hosts pattern {raw:?}"
+            ))
+        })?;
+        return Ok((&authority[..ipv6.len() + 2], Some(port)));
+    }
+    if let Some((host, port_str)) = authority.rsplit_once(':') {
+        let port = port_str.parse::<u16>().map_err(|_| {
+            WasmHostError::InvalidManifest(format!(
+                "invalid port {port_str:?} in allowed_outbound_hosts pattern {raw:?}"
+            ))
+        })?;
+        Ok((host, Some(port)))
+    } else {
+        Ok((authority, None))
+    }
+}
 
 thread_local! {
     static ACTIVE_WASM_EMIT_HOPS: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
@@ -195,7 +445,7 @@ impl WasmEventRouter {
     fn subscribe(
         self: &Arc<Self>,
         root: &Context,
-        store_id: u64,
+        fiber_id: u64,
         topic: &str,
         event_tx: mpsc::Sender<SharedWasmEvent>,
         observer: Option<WasmPluginObserver>,
@@ -207,13 +457,13 @@ impl WasmEventRouter {
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let bucket = topics.entry(topic.to_owned()).or_default();
-            match bucket.subscribers.get_mut(&store_id) {
+            match bucket.subscribers.get_mut(&fiber_id) {
                 Some(existing) => {
                     existing.ref_count += 1;
                 }
                 None => {
                     bucket.subscribers.insert(
-                        store_id,
+                        fiber_id,
                         TopicSubscriber {
                             ref_count: 1,
                             event_tx,
@@ -265,21 +515,21 @@ impl WasmEventRouter {
         Ok(())
     }
 
-    fn unsubscribe(&self, store_id: u64, topic: &str) {
+    fn unsubscribe(&self, fiber_id: u64, topic: &str) {
         let (detach_raw, detach_shared) = {
             let mut topics = self
                 .topics
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let remove_bucket = if let Some(bucket) = topics.get_mut(topic) {
-                let remove_sub = if let Some(sub) = bucket.subscribers.get_mut(&store_id) {
+                let remove_sub = if let Some(sub) = bucket.subscribers.get_mut(&fiber_id) {
                     sub.ref_count = sub.ref_count.saturating_sub(1);
                     sub.ref_count == 0
                 } else {
                     false
                 };
                 if remove_sub {
-                    bucket.subscribers.remove(&store_id);
+                    bucket.subscribers.remove(&fiber_id);
                 }
                 bucket.subscribers.is_empty()
             } else {
@@ -343,6 +593,305 @@ impl Drop for WasmEventRouter {
     }
 }
 
+struct FiberSubscriptionEntry {
+    topic: String,
+    router: Arc<WasmEventRouter>,
+    seen_slots: HashSet<u64>,
+}
+
+struct FiberWatchEntry {
+    key: (String, String),
+    watcher: Arc<Watcher>,
+    seen_slots: HashSet<u64>,
+}
+
+#[derive(Default)]
+struct PluginResourceRegistryInner {
+    subs_by_id: HashMap<u64, FiberSubscriptionEntry>,
+    subs_by_topic: HashMap<String, u64>,
+    watches_by_id: HashMap<u64, FiberWatchEntry>,
+    watches_by_key: HashMap<(String, String), u64>,
+}
+
+/// Fiber-scoped registry of event subscriptions and filesystem watches shared across
+/// all pooled [`WasmStoreState`] slots of a plugin fiber.
+///
+/// Survives single-slot traps and recycles, deduplicates repeated `events.subscribe` and
+/// `fs.watch` calls across pool slots in O(1) time, allows O(1) `unsubscribe` / `unwatch`
+/// from any slot, and drains all resources deterministically on fiber disposal.
+pub(crate) struct PluginResourceRegistry {
+    fiber_id: u64,
+    max_subscriptions: usize,
+    next_slot_id: AtomicU64,
+    next_sub_id: AtomicU64,
+    next_watch_id: AtomicU64,
+    inner: Mutex<PluginResourceRegistryInner>,
+}
+
+impl PluginResourceRegistry {
+    pub(crate) fn new(fiber_id: u64, max_subscriptions: usize) -> Arc<Self> {
+        Arc::new(Self {
+            fiber_id,
+            max_subscriptions,
+            next_slot_id: AtomicU64::new(1),
+            next_sub_id: AtomicU64::new(1),
+            next_watch_id: AtomicU64::new(1),
+            inner: Mutex::new(PluginResourceRegistryInner::default()),
+        })
+    }
+
+    pub(crate) fn alloc_slot_id(&self) -> u64 {
+        self.next_slot_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub(crate) fn subscribe(
+        &self,
+        slot_id: u64,
+        root: &Context,
+        topic: String,
+        event_tx: mpsc::Sender<SharedWasmEvent>,
+        observer: Option<WasmPluginObserver>,
+    ) -> Result<u64, String> {
+        {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(&existing_id) = guard.subs_by_topic.get(&topic)
+                && let Some(entry) = guard.subs_by_id.get_mut(&existing_id)
+                && entry.seen_slots.insert(slot_id)
+            {
+                return Ok(existing_id);
+            }
+            if guard.subs_by_id.len() >= self.max_subscriptions {
+                return Err(format!(
+                    "subscription limit exceeded: max {} subscriptions allowed",
+                    self.max_subscriptions
+                ));
+            }
+        }
+
+        let router = WasmEventRouter::for_context(root)?;
+        router.subscribe(root, self.fiber_id, &topic, event_tx, observer)?;
+
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(&existing_id) = guard.subs_by_topic.get(&topic)
+            && let Some(entry) = guard.subs_by_id.get_mut(&existing_id)
+            && entry.seen_slots.insert(slot_id)
+        {
+            drop(guard);
+            router.unsubscribe(self.fiber_id, &topic);
+            return Ok(existing_id);
+        }
+        if guard.subs_by_id.len() >= self.max_subscriptions {
+            drop(guard);
+            router.unsubscribe(self.fiber_id, &topic);
+            return Err(format!(
+                "subscription limit exceeded: max {} subscriptions allowed",
+                self.max_subscriptions
+            ));
+        }
+
+        let id = self.next_sub_id.fetch_add(1, Ordering::Relaxed);
+        guard.subs_by_topic.entry(topic.clone()).or_insert(id);
+        let mut seen_slots = HashSet::with_capacity(1);
+        seen_slots.insert(slot_id);
+        guard.subs_by_id.insert(
+            id,
+            FiberSubscriptionEntry {
+                topic,
+                router,
+                seen_slots,
+            },
+        );
+        Ok(id)
+    }
+
+    pub(crate) fn unsubscribe(&self, subscription_id: u64) -> Result<(), String> {
+        let entry = {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(entry) = guard.subs_by_id.remove(&subscription_id) else {
+                return Err(format!("unknown subscription id {subscription_id}"));
+            };
+            if guard.subs_by_topic.get(&entry.topic) == Some(&subscription_id) {
+                guard.subs_by_topic.remove(&entry.topic);
+            }
+            entry
+        };
+        entry.router.unsubscribe(self.fiber_id, &entry.topic);
+        Ok(())
+    }
+
+    pub(crate) async fn watch(
+        &self,
+        slot_id: u64,
+        ctx: &Context,
+        scope: &WasmFsScope,
+        virtual_path: &str,
+        event_name: String,
+        max_payload_bytes: usize,
+    ) -> Result<u64, String> {
+        let url = scope.resolve_canonical(virtual_path).await?;
+        let canonical_root = scope.canonical_root_url().await?.clone();
+        let key = (url.as_str().to_owned(), event_name.clone());
+
+        {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(&existing_id) = guard.watches_by_key.get(&key)
+                && let Some(entry) = guard.watches_by_id.get_mut(&existing_id)
+                && entry.seen_slots.insert(slot_id)
+            {
+                return Ok(existing_id);
+            }
+            if guard.watches_by_id.len() >= self.max_subscriptions {
+                return Err(format!(
+                    "watch limit exceeded: max {} active watches allowed",
+                    self.max_subscriptions
+                ));
+            }
+        }
+
+        let watcher = scope
+            .fs()
+            .watch(url, WatchOptions::default())
+            .map_err(|err| err.to_string())?;
+
+        let ctx_for_emit = ctx.clone();
+        let event_name_for_emit = event_name;
+        let _unsub = watcher.on_event(move |event| {
+            let rel_path = WasmFsScope::to_virtual_path(&canonical_root, &event.url);
+            let kind = match event.kind {
+                WatchEventKind::Create => FsWatchEventKind::Create,
+                WatchEventKind::Modify => FsWatchEventKind::Modify,
+                WatchEventKind::Remove => FsWatchEventKind::Remove,
+                WatchEventKind::Any => FsWatchEventKind::Any,
+                WatchEventKind::CreateDir => FsWatchEventKind::CreateDir,
+                WatchEventKind::RemoveDir => FsWatchEventKind::RemoveDir,
+            };
+            let wire_event = FsWatchEvent {
+                path: rel_path,
+                kind,
+            };
+            if let Ok(payload) = encode_postcard(&wire_event)
+                && payload.len() <= max_payload_bytes
+            {
+                let envelope = WasmEventEnvelope {
+                    event_name: event_name_for_emit.clone(),
+                    payload,
+                    hops: 1,
+                };
+                let _ = ctx_for_emit.events().emit::<WasmEvent>(&envelope);
+            }
+        });
+
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(&existing_id) = guard.watches_by_key.get(&key)
+            && let Some(entry) = guard.watches_by_id.get_mut(&existing_id)
+            && entry.seen_slots.insert(slot_id)
+        {
+            drop(guard);
+            watcher.dispose();
+            return Ok(existing_id);
+        }
+        if guard.watches_by_id.len() >= self.max_subscriptions {
+            drop(guard);
+            watcher.dispose();
+            return Err(format!(
+                "watch limit exceeded: max {} active watches allowed",
+                self.max_subscriptions
+            ));
+        }
+
+        let watch_id = self.next_watch_id.fetch_add(1, Ordering::Relaxed);
+        guard.watches_by_key.entry(key.clone()).or_insert(watch_id);
+        let mut seen_slots = HashSet::with_capacity(1);
+        seen_slots.insert(slot_id);
+        guard.watches_by_id.insert(
+            watch_id,
+            FiberWatchEntry {
+                key,
+                watcher,
+                seen_slots,
+            },
+        );
+        Ok(watch_id)
+    }
+
+    pub(crate) fn unwatch(&self, watch_id: u64) -> Result<(), String> {
+        let entry = {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(entry) = guard.watches_by_id.remove(&watch_id) else {
+                return Err(format!("unknown watch id {watch_id}"));
+            };
+            if guard.watches_by_key.get(&entry.key) == Some(&watch_id) {
+                guard.watches_by_key.remove(&entry.key);
+            }
+            entry
+        };
+        entry.watcher.dispose();
+        Ok(())
+    }
+
+    pub(crate) fn drain_all(&self) {
+        let (subs, watches): (Vec<FiberSubscriptionEntry>, Vec<FiberWatchEntry>) = {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.subs_by_topic.clear();
+            guard.watches_by_key.clear();
+            let subs = guard.subs_by_id.drain().map(|(_, v)| v).collect();
+            let watches = guard.watches_by_id.drain().map(|(_, v)| v).collect();
+            (subs, watches)
+        };
+        for sub in subs {
+            sub.router.unsubscribe(self.fiber_id, &sub.topic);
+        }
+        for watch in watches {
+            watch.watcher.dispose();
+        }
+    }
+
+    #[cfg(test)]
+    fn subscription_count(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .subs_by_id
+            .len()
+    }
+
+    #[cfg(test)]
+    fn watch_count(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .watches_by_id
+            .len()
+    }
+}
+
+impl Drop for PluginResourceRegistry {
+    fn drop(&mut self) {
+        self.drain_all();
+    }
+}
+
 /// Async handler callback for a binary RPC host service exposed to WASM plugins.
 ///
 /// Both input `payload` and output `Vec<u8>` are `postcard`-encoded binary buffers.
@@ -366,13 +915,19 @@ pub type WasmRpcContextHandler = Arc<
 #[derive(Clone)]
 pub struct WasmRpcCallerContext {
     owner_id: Option<u64>,
+    plugin_name: Option<Arc<str>>,
     ctx: Option<Context>,
     plugin_handle: Option<WasmPluginHandleSlot>,
     allowed_events: Option<Arc<HashSet<String>>>,
+    allowed_outbound_hosts: Option<Arc<OutboundHostMatcher>>,
+    allowed_env: Option<Arc<HashSet<String>>>,
+    allowed_kv_stores: Option<Arc<HashSet<String>>>,
+    allowed_variables: Option<Arc<HashSet<String>>>,
     max_payload_bytes: usize,
     active_event_hops: u8,
     max_event_hops: u8,
     max_routes_per_plugin: usize,
+    max_head_hooks_per_plugin: usize,
     max_active_timers: usize,
     min_timer_interval_ms: u64,
 }
@@ -382,13 +937,19 @@ impl WasmRpcCallerContext {
     pub fn host() -> Self {
         Self {
             owner_id: None,
+            plugin_name: None,
             ctx: None,
             plugin_handle: None,
             allowed_events: None,
+            allowed_outbound_hosts: None,
+            allowed_env: None,
+            allowed_kv_stores: None,
+            allowed_variables: None,
             max_payload_bytes: crate::limits::DEFAULT_MAX_PAYLOAD_BYTES,
             active_event_hops: 0,
             max_event_hops: crate::limits::DEFAULT_MAX_EVENT_HOPS,
             max_routes_per_plugin: crate::limits::DEFAULT_MAX_ROUTES_PER_PLUGIN,
+            max_head_hooks_per_plugin: crate::limits::DEFAULT_MAX_HEAD_HOOKS_PER_PLUGIN,
             max_active_timers: crate::limits::DEFAULT_MAX_ACTIVE_TIMERS,
             min_timer_interval_ms: crate::limits::DEFAULT_MIN_TIMER_INTERVAL_MS,
         }
@@ -403,16 +964,52 @@ impl WasmRpcCallerContext {
     ) -> Self {
         Self {
             owner_id: Some(owner_id),
+            plugin_name: None,
             ctx: None,
             plugin_handle: None,
             allowed_events: Some(allowed_events),
+            allowed_outbound_hosts: None,
+            allowed_env: None,
+            allowed_kv_stores: Some(Arc::new(HashSet::new())),
+            allowed_variables: Some(Arc::new(HashSet::new())),
             max_payload_bytes: limits.max_payload_bytes,
             active_event_hops: 0,
             max_event_hops: limits.max_event_hops,
             max_routes_per_plugin: limits.max_routes_per_plugin,
+            max_head_hooks_per_plugin: limits.max_head_hooks_per_plugin,
             max_active_timers: limits.max_active_timers,
             min_timer_interval_ms: limits.min_timer_interval_ms,
         }
+    }
+
+    /// Attaches the logical plugin name used in structured capability denial messages.
+    pub fn with_plugin_name(mut self, name: impl Into<Arc<str>>) -> Self {
+        self.plugin_name = Some(name.into());
+        self
+    }
+
+    /// Attaches a compiled per-plugin [`OutboundHostMatcher`].
+    pub fn with_allowed_outbound_hosts(mut self, matcher: Arc<OutboundHostMatcher>) -> Self {
+        self.allowed_outbound_hosts = Some(matcher);
+        self
+    }
+
+    /// Attaches a per-plugin `allowed_env` key set (intersected with host allowlist).
+    pub fn with_allowed_env(mut self, keys: Arc<HashSet<String>>) -> Self {
+        self.allowed_env = Some(keys);
+        self
+    }
+
+    /// Attaches a per-plugin `allowed_kv_stores` set.
+    pub fn with_allowed_kv_stores(mut self, stores: Arc<HashSet<String>>) -> Self {
+        self.allowed_kv_stores = Some(stores);
+        self
+    }
+
+    /// Attaches a per-plugin `allowed_variables` key set.
+    pub fn with_allowed_variables(mut self, keys: Arc<HashSet<String>>) -> Self {
+        self.allowed_variables = Some(keys);
+        self
     }
 
     /// Attaches the owning plugin fiber [`Context`] for registering fiber-scoped teardown effects.
@@ -436,6 +1033,11 @@ impl WasmRpcCallerContext {
     /// Returns the owning plugin fiber ID, or `None` for trusted direct host calls.
     pub fn owner_id(&self) -> Option<u64> {
         self.owner_id
+    }
+
+    /// Returns the logical plugin name, if known.
+    pub fn plugin_name(&self) -> Option<&str> {
+        self.plugin_name.as_deref()
     }
 
     /// Returns `true` if this call originates directly from trusted host code.
@@ -473,6 +1075,11 @@ impl WasmRpcCallerContext {
         self.max_routes_per_plugin
     }
 
+    /// Returns the maximum concurrent SSR `<head>` hooks permitted for this plugin.
+    pub fn max_head_hooks_per_plugin(&self) -> usize {
+        self.max_head_hooks_per_plugin
+    }
+
     /// Returns the maximum concurrent active timers permitted for this plugin.
     pub fn max_active_timers(&self) -> usize {
         self.max_active_timers
@@ -489,11 +1096,97 @@ impl WasmRpcCallerContext {
         if let Some(allowed) = &self.allowed_events
             && !allowed.contains(event_name)
         {
-            return Err(format!(
-                "capability denied: event \"{event_name}\" is not permitted"
+            return Err(format_capability_denial(
+                self.plugin_name(),
+                "event",
+                event_name,
+                "allowed_events",
             ));
         }
         Ok(())
+    }
+
+    /// Checks whether the caller is permitted to send an outbound HTTP request to `url`.
+    pub fn check_outbound_host(&self, url: &Url) -> Result<(), String> {
+        if let Some(matcher) = &self.allowed_outbound_hosts
+            && !matcher.is_allowed(url)
+        {
+            let target = match (url.host_str(), url.port_or_known_default()) {
+                (Some(h), Some(p)) => format!("{}://{h}:{p}", url.scheme()),
+                (Some(h), None) => format!("{}://{h}", url.scheme()),
+                _ => url.as_str().to_owned(),
+            };
+            return Err(format_capability_denial(
+                self.plugin_name(),
+                "outbound host",
+                &target,
+                "allowed_outbound_hosts",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Returns `true` if `key` is allowed by this caller's per-plugin `allowed_env` set
+    /// (or if no per-plugin `allowed_env` restriction is attached).
+    pub fn is_env_key_allowed(&self, key: &str) -> bool {
+        match &self.allowed_env {
+            Some(allowed) => allowed.contains(key),
+            None => true,
+        }
+    }
+
+    /// Checks whether the caller is permitted to read environment variable `key`.
+    pub fn check_env_key(&self, key: &str) -> Result<(), String> {
+        if !self.is_env_key_allowed(key) {
+            return Err(format_capability_denial(
+                self.plugin_name(),
+                "env key",
+                key,
+                "allowed_env",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Checks whether the caller is permitted to access KV store `store_name`.
+    pub fn check_kv_store(&self, store_name: &str) -> Result<(), String> {
+        if let Some(allowed) = &self.allowed_kv_stores
+            && !allowed.contains(store_name)
+        {
+            return Err(format_capability_denial(
+                self.plugin_name(),
+                "kv store",
+                store_name,
+                "allowed_kv_stores",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Returns `true` if `key` is permitted by this caller's `allowed_variables` set.
+    pub fn is_variable_allowed(&self, key: &str) -> bool {
+        match &self.allowed_variables {
+            Some(allowed) => allowed.contains(key),
+            None => true,
+        }
+    }
+
+    /// Checks whether the caller is permitted to read scoped runtime variable `key`.
+    pub fn check_variable(&self, key: &str) -> Result<(), String> {
+        if !self.is_variable_allowed(key) {
+            return Err(format_capability_denial(
+                self.plugin_name(),
+                "variable",
+                key,
+                "allowed_variables",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Returns this caller's per-plugin `allowed_variables` set, if attached.
+    pub fn allowed_variables(&self) -> Option<&HashSet<String>> {
+        self.allowed_variables.as_deref()
     }
 
     /// Computes the next event hop count (`active_event_hops + 1`) and rejects if it exceeds
@@ -789,25 +1482,27 @@ pub struct WasmStoreState {
     pub(crate) limits: StoreLimits,
     wasi_ctx: wasmtime_wasi::WasiCtx,
     wasi_table: wasmtime_wasi::ResourceTable,
-    store_id: u64,
+    plugin_name: Arc<str>,
     ctx: Context,
     inject: Inject,
     fs_scope: Option<WasmFsScope>,
     allowed_events: Arc<HashSet<String>>,
+    allowed_outbound_hosts: Option<Arc<OutboundHostMatcher>>,
+    allowed_env: Option<Arc<HashSet<String>>>,
+    allowed_kv_stores: Option<Arc<HashSet<String>>>,
+    allowed_variables: Option<Arc<HashSet<String>>>,
     max_payload_bytes: usize,
-    max_subscriptions: usize,
     max_event_hops: u8,
     active_event_hops: u8,
     max_routes_per_plugin: usize,
+    max_head_hooks_per_plugin: usize,
     max_active_timers: usize,
     min_timer_interval_ms: u64,
     event_tx: mpsc::Sender<SharedWasmEvent>,
     observer: Option<WasmPluginObserver>,
     handle_slot: Option<WasmPluginHandleSlot>,
-    next_sub_id: AtomicU64,
-    subscriptions: Mutex<HashMap<u64, Disposable>>,
-    next_watch_id: AtomicU64,
-    watches: Mutex<HashMap<u64, Disposable>>,
+    slot_id: u64,
+    resources: Arc<PluginResourceRegistry>,
     _drop_guard: Option<StoreDropGuard>,
 }
 
@@ -824,57 +1519,54 @@ impl WasmStoreState {
     /// Creates a new [`WasmStoreState`] bound to a plugin's `Context` and `Inject`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
+        plugin_name: Arc<str>,
         ctx: Context,
         inject: Inject,
         limits: &WasmResourceLimits,
         fs_scope: Option<WasmFsScope>,
         allowed_events: Arc<HashSet<String>>,
+        allowed_outbound_hosts: Option<Arc<OutboundHostMatcher>>,
+        allowed_env: Option<Arc<HashSet<String>>>,
+        allowed_kv_stores: Option<Arc<HashSet<String>>>,
+        allowed_variables: Option<Arc<HashSet<String>>>,
         event_tx: mpsc::Sender<SharedWasmEvent>,
         observer: Option<WasmPluginObserver>,
         handle_slot: Option<WasmPluginHandleSlot>,
+        resources: Arc<PluginResourceRegistry>,
         drop_tracker: Option<&Arc<StoreDropTracker>>,
     ) -> Self {
+        let slot_id = resources.alloc_slot_id();
         Self {
             limits: limits.build_store_limits(),
             wasi_ctx: wasmtime_wasi::WasiCtxBuilder::new().build(),
             wasi_table: wasmtime_wasi::ResourceTable::new(),
-            store_id: NEXT_STORE_ID.fetch_add(1, Ordering::Relaxed),
+            plugin_name,
             ctx,
             inject,
             fs_scope,
             allowed_events,
+            allowed_outbound_hosts,
+            allowed_env,
+            allowed_kv_stores,
+            allowed_variables,
             max_payload_bytes: limits.max_payload_bytes,
-            max_subscriptions: limits.max_subscriptions,
             max_event_hops: limits.max_event_hops,
             active_event_hops: 0,
             max_routes_per_plugin: limits.max_routes_per_plugin,
+            max_head_hooks_per_plugin: limits.max_head_hooks_per_plugin,
             max_active_timers: limits.max_active_timers,
             min_timer_interval_ms: limits.min_timer_interval_ms,
             event_tx,
             observer,
             handle_slot,
-            next_sub_id: AtomicU64::new(1),
-            subscriptions: Mutex::new(HashMap::new()),
-            next_watch_id: AtomicU64::new(1),
-            watches: Mutex::new(HashMap::new()),
+            slot_id,
+            resources,
             _drop_guard: drop_tracker.map(StoreDropTracker::guard),
         }
     }
 
     pub(crate) fn set_active_event_hops(&mut self, hops: u8) {
         self.active_event_hops = hops;
-    }
-
-    fn lock_subscriptions(&self) -> MutexGuard<'_, HashMap<u64, Disposable>> {
-        self.subscriptions
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    fn lock_watches(&self) -> MutexGuard<'_, HashMap<u64, Disposable>> {
-        self.watches
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn check_payload_size(&self, len: usize) -> Result<(), String> {
@@ -889,23 +1581,43 @@ impl WasmStoreState {
 
     fn check_event_capability(&self, event_name: &str) -> Result<(), String> {
         if !self.allowed_events.contains(event_name) {
-            return Err(format!(
-                "capability denied: event \"{event_name}\" is not permitted"
+            return Err(format_capability_denial(
+                Some(self.plugin_name.as_ref()),
+                "event",
+                event_name,
+                "allowed_events",
             ));
         }
         Ok(())
     }
 
+    fn require_fs_scope(&self, target_path: &str) -> Result<&WasmFsScope, String> {
+        self.fs_scope.as_ref().ok_or_else(|| {
+            format_capability_denial(
+                Some(self.plugin_name.as_ref()),
+                "filesystem path",
+                target_path,
+                "fs_root",
+            )
+        })
+    }
+
     fn rpc_caller_context(&self) -> WasmRpcCallerContext {
         WasmRpcCallerContext {
             owner_id: Some(self.ctx.fiber().id()),
+            plugin_name: Some(Arc::clone(&self.plugin_name)),
             ctx: Some(self.ctx.clone()),
             plugin_handle: self.handle_slot.clone(),
             allowed_events: Some(Arc::clone(&self.allowed_events)),
+            allowed_outbound_hosts: self.allowed_outbound_hosts.clone(),
+            allowed_env: self.allowed_env.clone(),
+            allowed_kv_stores: self.allowed_kv_stores.clone(),
+            allowed_variables: self.allowed_variables.clone(),
             max_payload_bytes: self.max_payload_bytes,
             active_event_hops: self.active_event_hops,
             max_event_hops: self.max_event_hops,
             max_routes_per_plugin: self.max_routes_per_plugin,
+            max_head_hooks_per_plugin: self.max_head_hooks_per_plugin,
             max_active_timers: self.max_active_timers,
             min_timer_interval_ms: self.min_timer_interval_ms,
         }
@@ -930,8 +1642,11 @@ impl cordis::plugin::service::Host for WasmStoreState {
         payload: Vec<u8>,
     ) -> Result<Vec<u8>, String> {
         if !self.inject.contains(&service_name) {
-            return Err(format!(
-                "capability denied: service \"{service_name}\" is not declared in Inject"
+            return Err(format_capability_denial(
+                Some(self.plugin_name.as_ref()),
+                "service",
+                &service_name,
+                "inject",
             ));
         }
         self.check_payload_size(payload.len())?;
@@ -980,90 +1695,24 @@ impl cordis::plugin::events::Host for WasmStoreState {
 
     async fn subscribe(&mut self, event_name: String) -> Result<u64, String> {
         self.check_event_capability(&event_name)?;
-        if self.lock_subscriptions().len() >= self.max_subscriptions {
-            return Err(format!(
-                "subscription limit exceeded: max {} subscriptions allowed",
-                self.max_subscriptions
-            ));
-        }
         let root = self.ctx.root();
-        let router = WasmEventRouter::for_context(&root)?;
-        let id = self.next_sub_id.fetch_add(1, Ordering::Relaxed);
-        let store_id = self.store_id;
-        router.subscribe(
+        self.resources.subscribe(
+            self.slot_id,
             &root,
-            store_id,
-            &event_name,
+            event_name,
             self.event_tx.clone(),
             self.observer.clone(),
-        )?;
-
-        let topic = event_name;
-        let removed = Arc::new(AtomicBool::new(false));
-        let router_for_dispose = Arc::clone(&router);
-        let topic_for_dispose = topic.clone();
-        let removed_for_dispose = Arc::clone(&removed);
-        let disposable = match self.ctx.effect(
-            move || {
-                let router_for_dispose = Arc::clone(&router_for_dispose);
-                let topic_for_dispose = topic_for_dispose.clone();
-                let removed_for_dispose = Arc::clone(&removed_for_dispose);
-                Ok(EffectOutput::sync(move || {
-                    if !removed_for_dispose.swap(true, Ordering::AcqRel) {
-                        router_for_dispose.unsubscribe(store_id, &topic_for_dispose);
-                    }
-                    Ok(())
-                }))
-            },
-            Some("wasm:event:subscribe"),
-        ) {
-            Ok(disposable) => disposable,
-            Err(err) => {
-                if !removed.swap(true, Ordering::AcqRel) {
-                    router.unsubscribe(store_id, &topic);
-                }
-                return Err(err.to_string());
-            }
-        };
-
-        self.lock_subscriptions().insert(id, disposable);
-        Ok(id)
+        )
     }
 
     async fn unsubscribe(&mut self, subscription_id: u64) -> Result<(), String> {
-        let entry = self.lock_subscriptions().remove(&subscription_id);
-        match entry {
-            Some(disposable) => disposable.dispose_sync().map_err(|err| err.to_string()),
-            None => Err(format!("unknown subscription id {subscription_id}")),
-        }
-    }
-}
-
-impl Drop for WasmStoreState {
-    fn drop(&mut self) {
-        let disposables: Vec<Disposable> = {
-            let mut subs = self.lock_subscriptions();
-            subs.drain().map(|(_, d)| d).collect()
-        };
-        for disposable in disposables {
-            let _ = disposable.dispose_sync();
-        }
-        let watch_disposables: Vec<Disposable> = {
-            let mut watches = self.lock_watches();
-            watches.drain().map(|(_, d)| d).collect()
-        };
-        for disposable in watch_disposables {
-            let _ = disposable.dispose_sync();
-        }
+        self.resources.unsubscribe(subscription_id)
     }
 }
 
 impl cordis::plugin::fs::Host for WasmStoreState {
     async fn read_file(&mut self, virtual_path: String) -> Result<Vec<u8>, String> {
-        let scope = self
-            .fs_scope
-            .as_ref()
-            .ok_or_else(|| "capability denied: virtual filesystem not granted".to_owned())?;
+        let scope = self.require_fs_scope(&virtual_path)?;
         let url = scope.resolve_canonical(&virtual_path).await?;
         let stats = scope
             .fs()
@@ -1096,10 +1745,7 @@ impl cordis::plugin::fs::Host for WasmStoreState {
     }
 
     async fn write_file(&mut self, virtual_path: String, data: Vec<u8>) -> Result<(), String> {
-        let scope = self
-            .fs_scope
-            .as_ref()
-            .ok_or_else(|| "capability denied: virtual filesystem not granted".to_owned())?;
+        let scope = self.require_fs_scope(&virtual_path)?;
         self.check_payload_size(data.len())?;
         let url = scope.resolve_canonical(&virtual_path).await?;
         let file = scope.fs().file(url).map_err(|err| err.to_string())?;
@@ -1110,10 +1756,7 @@ impl cordis::plugin::fs::Host for WasmStoreState {
     }
 
     async fn stat(&mut self, virtual_path: String) -> Result<Vec<u8>, String> {
-        let scope = self
-            .fs_scope
-            .as_ref()
-            .ok_or_else(|| "capability denied: virtual filesystem not granted".to_owned())?;
+        let scope = self.require_fs_scope(&virtual_path)?;
         let url = scope.resolve_canonical(&virtual_path).await?;
         let stats = scope
             .fs()
@@ -1124,10 +1767,7 @@ impl cordis::plugin::fs::Host for WasmStoreState {
     }
 
     async fn read_dir(&mut self, virtual_path: String) -> Result<Vec<u8>, String> {
-        let scope = self
-            .fs_scope
-            .as_ref()
-            .ok_or_else(|| "capability denied: virtual filesystem not granted".to_owned())?;
+        let scope = self.require_fs_scope(&virtual_path)?;
         let url = scope.resolve_canonical(&virtual_path).await?;
         let entries = scope
             .fs()
@@ -1145,10 +1785,7 @@ impl cordis::plugin::fs::Host for WasmStoreState {
     }
 
     async fn mkdir(&mut self, virtual_path: String, recursive: bool) -> Result<(), String> {
-        let scope = self
-            .fs_scope
-            .as_ref()
-            .ok_or_else(|| "capability denied: virtual filesystem not granted".to_owned())?;
+        let scope = self.require_fs_scope(&virtual_path)?;
         let url = scope.resolve_canonical(&virtual_path).await?;
         scope
             .fs()
@@ -1163,10 +1800,7 @@ impl cordis::plugin::fs::Host for WasmStoreState {
         recursive: bool,
         force: bool,
     ) -> Result<(), String> {
-        let scope = self
-            .fs_scope
-            .as_ref()
-            .ok_or_else(|| "capability denied: virtual filesystem not granted".to_owned())?;
+        let scope = self.require_fs_scope(&virtual_path)?;
         let url = scope.resolve_canonical(&virtual_path).await?;
         if scope.is_canonical_root(&url).await? {
             return Err("access denied: cannot remove sandbox root".to_owned());
@@ -1179,10 +1813,7 @@ impl cordis::plugin::fs::Host for WasmStoreState {
     }
 
     async fn rename(&mut self, from_path: String, to_path: String) -> Result<(), String> {
-        let scope = self
-            .fs_scope
-            .as_ref()
-            .ok_or_else(|| "capability denied: virtual filesystem not granted".to_owned())?;
+        let scope = self.require_fs_scope(&from_path)?;
         let from_url = scope.resolve_canonical(&from_path).await?;
         if scope.is_canonical_root(&from_url).await? {
             return Err("access denied: cannot rename sandbox root".to_owned());
@@ -1199,90 +1830,22 @@ impl cordis::plugin::fs::Host for WasmStoreState {
     }
 
     async fn watch(&mut self, virtual_path: String, event_name: String) -> Result<u64, String> {
-        let scope = self
-            .fs_scope
-            .as_ref()
-            .ok_or_else(|| "capability denied: virtual filesystem not granted".to_owned())?;
+        let scope = self.require_fs_scope(&virtual_path)?.clone();
         self.check_event_capability(&event_name)?;
-        if self.lock_watches().len() >= self.max_subscriptions {
-            return Err(format!(
-                "watch limit exceeded: max {} active watches allowed",
-                self.max_subscriptions
-            ));
-        }
-
-        let url = scope.resolve_canonical(&virtual_path).await?;
-        let canonical_root = scope.canonical_root_url().await?.clone();
-        let watcher = scope
-            .fs()
-            .watch(url, WatchOptions::default())
-            .map_err(|err| err.to_string())?;
-
-        let ctx_for_emit = self.ctx.clone();
-        let event_name_for_emit = event_name;
-        let max_payload_bytes = self.max_payload_bytes;
-        let _unsub = watcher.on_event(move |event| {
-            let rel_path = WasmFsScope::to_virtual_path(&canonical_root, &event.url);
-            let kind = match event.kind {
-                WatchEventKind::Create => FsWatchEventKind::Create,
-                WatchEventKind::Modify => FsWatchEventKind::Modify,
-                WatchEventKind::Remove => FsWatchEventKind::Remove,
-                WatchEventKind::Any => FsWatchEventKind::Any,
-                WatchEventKind::CreateDir => FsWatchEventKind::CreateDir,
-                WatchEventKind::RemoveDir => FsWatchEventKind::RemoveDir,
-            };
-            let wire_event = FsWatchEvent {
-                path: rel_path,
-                kind,
-            };
-            if let Ok(payload) = encode_postcard(&wire_event)
-                && payload.len() <= max_payload_bytes
-            {
-                let envelope = WasmEventEnvelope {
-                    event_name: event_name_for_emit.clone(),
-                    payload,
-                    hops: 1,
-                };
-                let _ = ctx_for_emit.events().emit::<WasmEvent>(&envelope);
-            }
-        });
-
-        let watch_id = self.next_watch_id.fetch_add(1, Ordering::Relaxed);
-        let disposed = Arc::new(AtomicBool::new(false));
-        let watcher_for_dispose = Arc::clone(&watcher);
-        let disposed_for_effect = Arc::clone(&disposed);
-        let disposable = match self.ctx.effect(
-            move || {
-                let watcher_for_dispose = Arc::clone(&watcher_for_dispose);
-                let disposed_for_effect = Arc::clone(&disposed_for_effect);
-                Ok(EffectOutput::sync(move || {
-                    if !disposed_for_effect.swap(true, Ordering::AcqRel) {
-                        watcher_for_dispose.dispose();
-                    }
-                    Ok(())
-                }))
-            },
-            Some("wasm:fs:watch"),
-        ) {
-            Ok(disposable) => disposable,
-            Err(err) => {
-                if !disposed.swap(true, Ordering::AcqRel) {
-                    watcher.dispose();
-                }
-                return Err(err.to_string());
-            }
-        };
-
-        self.lock_watches().insert(watch_id, disposable);
-        Ok(watch_id)
+        self.resources
+            .watch(
+                self.slot_id,
+                &self.ctx,
+                &scope,
+                &virtual_path,
+                event_name,
+                self.max_payload_bytes,
+            )
+            .await
     }
 
     async fn unwatch(&mut self, watch_id: u64) -> Result<(), String> {
-        let entry = self.lock_watches().remove(&watch_id);
-        match entry {
-            Some(disposable) => disposable.dispose_sync().map_err(|err| err.to_string()),
-            None => Err(format!("unknown watch id {watch_id}")),
-        }
+        self.resources.unwatch(watch_id)
     }
 }
 
@@ -1290,6 +1853,7 @@ impl cordis::plugin::fs::Host for WasmStoreState {
 mod tests {
     use super::*;
     use cordis_fs::{FsError, FsErrorCode, FsProvider, FsResult, RealpathResult, SupportedOps};
+    use std::sync::atomic::AtomicBool;
     use std::sync::atomic::AtomicUsize;
 
     struct CountingRealpathFs {
@@ -1424,5 +1988,120 @@ mod tests {
             0,
             "dropping router must dispose the shared wasm:event listener"
         );
+    }
+
+    #[test]
+    fn outbound_host_matcher_exact_wildcard_port_and_scheme_rules() {
+        let matcher = OutboundHostMatcher::compile([
+            "api.example.com",
+            "https://secure.example.org:8443",
+            "*.cdn.example.net",
+            "192.0.2.10:8080",
+        ])
+        .expect("valid patterns compile");
+
+        assert!(matcher.is_allowed(&Url::parse("https://api.example.com/v1").unwrap()));
+        assert!(matcher.is_allowed(&Url::parse("http://API.EXAMPLE.COM/v1").unwrap()));
+        assert!(!matcher.is_allowed(&Url::parse("https://other.example.com/v1").unwrap()));
+
+        // Scheme + explicit port rule
+        assert!(matcher.is_allowed(&Url::parse("https://secure.example.org:8443/data").unwrap()));
+        assert!(!matcher.is_allowed(&Url::parse("http://secure.example.org:8443/data").unwrap()));
+        assert!(!matcher.is_allowed(&Url::parse("https://secure.example.org:9000/data").unwrap()));
+
+        // Reverse-label suffix trie wildcard
+        assert!(matcher.is_allowed(&Url::parse("https://img.cdn.example.net/a.png").unwrap()));
+        assert!(matcher.is_allowed(&Url::parse("https://a.b.cdn.example.net/a.png").unwrap()));
+        assert!(!matcher.is_allowed(&Url::parse("https://cdn.example.net/a.png").unwrap()));
+        assert!(!matcher.is_allowed(&Url::parse("https://evil-cdn.example.net/a.png").unwrap()));
+
+        // Exact IP:port
+        assert!(matcher.is_allowed(&Url::parse("http://192.0.2.10:8080/ping").unwrap()));
+        assert!(!matcher.is_allowed(&Url::parse("http://192.0.2.10:8081/ping").unwrap()));
+
+        // Empty matcher denies everything
+        let empty = OutboundHostMatcher::empty();
+        assert!(empty.is_empty());
+        assert!(!empty.is_allowed(&Url::parse("https://api.example.com").unwrap()));
+
+        // Invalid patterns rejected
+        assert!(OutboundHostMatcher::compile(["*"]).is_err());
+        assert!(OutboundHostMatcher::compile(["*."]).is_err());
+        assert!(OutboundHostMatcher::compile(["   "]).is_err());
+    }
+
+    #[tokio::test]
+    async fn plugin_resource_registry_deduplicates_across_slots_and_drains() {
+        let ctx = Context::new();
+        let registry = PluginResourceRegistry::new(ctx.fiber().id(), 2);
+        let slot1 = registry.alloc_slot_id();
+        let slot2 = registry.alloc_slot_id();
+        let (tx, _rx) = mpsc::channel(4);
+
+        // Slot 1 subscribes to "topic:x".
+        let id1 = registry
+            .subscribe(slot1, &ctx, "topic:x".to_owned(), tx.clone(), None)
+            .unwrap();
+        assert_eq!(registry.subscription_count(), 1);
+
+        // Slot 2 subscribing to the same topic deduplicates in O(1) without inflating cap.
+        let id2 = registry
+            .subscribe(slot2, &ctx, "topic:x".to_owned(), tx.clone(), None)
+            .unwrap();
+        assert_eq!(id1, id2);
+        assert_eq!(registry.subscription_count(), 1);
+
+        // Cross-slot unsubscribe removes it cleanly in O(1).
+        registry.unsubscribe(id2).unwrap();
+        assert_eq!(registry.subscription_count(), 0);
+
+        // Watch dedup + drain_all
+        let fs = Fs::new();
+        let _mount = fs
+            .mount("memory:///", Arc::new(cordis_fs::MemoryFs::new()))
+            .unwrap();
+        let scope = WasmFsScope::new(fs, Url::parse("memory:///").unwrap()).unwrap();
+        let w1 = registry
+            .watch(
+                slot1,
+                &ctx,
+                &scope,
+                "watched",
+                "fs:changed".to_owned(),
+                1024,
+            )
+            .await
+            .unwrap();
+        let w2 = registry
+            .watch(
+                slot2,
+                &ctx,
+                &scope,
+                "watched",
+                "fs:changed".to_owned(),
+                1024,
+            )
+            .await
+            .unwrap();
+        assert_eq!(w1, w2);
+        assert_eq!(registry.watch_count(), 1);
+
+        registry.drain_all();
+        assert_eq!(registry.subscription_count(), 0);
+        assert_eq!(registry.watch_count(), 0);
+    }
+
+    #[test]
+    fn format_capability_denial_includes_plugin_target_and_manifest_field() {
+        let msg = format_capability_denial(
+            Some("demo-plugin"),
+            "outbound host",
+            "evil.example.com",
+            "allowed_outbound_hosts",
+        );
+        assert!(msg.contains("capability denied"));
+        assert!(msg.contains("demo-plugin"));
+        assert!(msg.contains("evil.example.com"));
+        assert!(msg.contains("allowed_outbound_hosts"));
     }
 }

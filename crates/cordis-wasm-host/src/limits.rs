@@ -18,6 +18,10 @@ pub const DEFAULT_MAX_EVENT_HOPS: u8 = 8;
 pub const DEFAULT_MAX_ROUTES_PER_PLUGIN: usize = 64;
 /// Default global maximum HTTP routes across all plugins in a [`crate::ServerRouteRegistry`].
 pub const DEFAULT_MAX_GLOBAL_ROUTES: usize = 1024;
+/// Default maximum SSR `<head>` hooks a single WASM plugin may register concurrently.
+pub const DEFAULT_MAX_HEAD_HOOKS_PER_PLUGIN: usize = 64;
+/// Default global maximum SSR `<head>` hooks across all plugins in an [`crate::SsrBridge`].
+pub const DEFAULT_MAX_GLOBAL_HEAD_HOOKS: usize = 1024;
 /// Default maximum active timers a single WASM plugin may hold concurrently.
 pub const DEFAULT_MAX_ACTIVE_TIMERS: usize = 64;
 /// Default global maximum active timers across all plugins in a `timer` RPC bridge.
@@ -58,6 +62,8 @@ pub struct WasmResourceLimits {
     pub max_event_hops: u8,
     /// Maximum concurrent HTTP routes a single plugin may register via the `server` RPC bridge (default: 64).
     pub max_routes_per_plugin: usize,
+    /// Maximum concurrent SSR `<head>` hooks a single plugin may register via the `ssr` RPC bridge (default: 64).
+    pub max_head_hooks_per_plugin: usize,
     /// Maximum concurrent active timers a single plugin may hold via the `timer` RPC bridge (default: 64).
     pub max_active_timers: usize,
     /// Minimum repeating timer interval in milliseconds permitted via the `timer` RPC bridge (default: 10).
@@ -106,6 +112,7 @@ impl Default for WasmResourceLimits {
             max_subscriptions: DEFAULT_MAX_SUBSCRIPTIONS,
             max_event_hops: DEFAULT_MAX_EVENT_HOPS,
             max_routes_per_plugin: DEFAULT_MAX_ROUTES_PER_PLUGIN,
+            max_head_hooks_per_plugin: DEFAULT_MAX_HEAD_HOOKS_PER_PLUGIN,
             max_active_timers: DEFAULT_MAX_ACTIVE_TIMERS,
             min_timer_interval_ms: DEFAULT_MIN_TIMER_INTERVAL_MS,
             event_queue_capacity: DEFAULT_EVENT_QUEUE_CAPACITY,
@@ -156,6 +163,9 @@ impl WasmResourceLimits {
             max_routes_per_plugin: self
                 .max_routes_per_plugin
                 .min(ceiling.max_routes_per_plugin),
+            max_head_hooks_per_plugin: self
+                .max_head_hooks_per_plugin
+                .min(ceiling.max_head_hooks_per_plugin),
             max_active_timers: self.max_active_timers.min(ceiling.max_active_timers),
             min_timer_interval_ms: self
                 .min_timer_interval_ms
@@ -202,6 +212,9 @@ impl WasmResourceLimits {
         }
         if let Some(v) = overrides.max_routes_per_plugin {
             merged.max_routes_per_plugin = v;
+        }
+        if let Some(v) = overrides.max_head_hooks_per_plugin {
+            merged.max_head_hooks_per_plugin = v;
         }
         if let Some(v) = overrides.max_active_timers {
             merged.max_active_timers = v;
