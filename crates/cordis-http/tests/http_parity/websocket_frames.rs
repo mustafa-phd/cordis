@@ -451,3 +451,77 @@ async fn ws_auto_replies_single_pong_and_echoes_peer_close_without_double_echo()
 
     ctx.fiber().dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn ws_immediate_close_after_ready_completes_handshake_reliably() {
+    struct CloseEchoService;
+
+    impl ntex::service::Service<ntex::web::ws::WsSink, ntex::ws::Frame> for CloseEchoService {
+        type Res = Option<ntex::ws::Message>;
+        type Error = std::io::Error;
+
+        async fn call(
+            &self,
+            frame: ntex::ws::Frame,
+            _ctx: ntex::service::Ctx<'_, Self, ntex::web::ws::WsSink>,
+        ) -> Result<Self::Res, Self::Error> {
+            match frame {
+                ntex::ws::Frame::Close(reason) => Ok(Some(ntex::ws::Message::Close(reason))),
+                _ => Ok(None),
+            }
+        }
+    }
+
+    let (addr_tx, addr_rx) = tokio::sync::oneshot::channel::<u16>();
+    std::thread::spawn(move || {
+        let sys = ntex::rt::System::new("test-ws-close-race-srv", ntex::rt::DefaultRuntime);
+        sys.block_on(async move {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let _ = addr_tx.send(port);
+
+            let server = ntex::web::HttpServer::new(async move |_| {
+                ntex::web::App::new().route(
+                    "/close-echo",
+                    ntex::web::get().to(|req: ntex::web::HttpRequest| async move {
+                        ntex::web::ws::start(&req, None, CloseEchoService)
+                            .await
+                            .map_err(ntex::web::error::ErrorBadRequest)
+                    }),
+                )
+            })
+            .listen(listener, ntex::SharedCfg::default())
+            .unwrap()
+            .workers(1)
+            .run();
+            let _ = server.await;
+        });
+    });
+
+    let port = addr_rx.await.unwrap();
+    let ctx = Context::new();
+    let http = Http::register(&ctx, HttpConfig::default()).unwrap();
+
+    for i in 0..25 {
+        let reason = format!("bye-{i}");
+        let ws = http
+            .ws(&format!("ws://127.0.0.1:{port}/close-echo"), None)
+            .unwrap();
+        ws.ready().await.unwrap();
+        ws.close(1000, &reason);
+
+        let echoed = tokio::time::timeout(Duration::from_secs(3), ws.recv())
+            .await
+            .unwrap_or_else(|_| panic!("iteration {i}: timed out waiting for echoed Close"))
+            .unwrap_or_else(|| panic!("iteration {i}: stream closed before echoed Close"))
+            .unwrap_or_else(|e| panic!("iteration {i}: recv error: {e:?}"));
+        assert_eq!(
+            echoed,
+            WsMessage::Close { code: 1000, reason },
+            "iteration {i}: unexpected close message"
+        );
+        assert!(ws.is_closed());
+    }
+
+    ctx.fiber().dispose().await.unwrap();
+}

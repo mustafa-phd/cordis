@@ -318,10 +318,6 @@ pub(super) async fn execute_websocket(
         .get(SEC_WEBSOCKET_PROTOCOL)
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
-    state.set_ready(Ok(WsOpenInfo {
-        protocol: negotiated_protocol,
-    }));
-
     let sink: WsSink = conn.sink();
     let rx = conn.receiver();
 
@@ -339,11 +335,17 @@ pub(super) async fn execute_websocket(
                 .await;
         }
         sink.io().close();
+        state.set_ready(Err(HttpError::config_error(
+            "WebSocket closed before handshake",
+        )));
         return;
     }
     if in_tx.is_closed() {
         sink.io().close();
         state.closed.store(true, Ordering::SeqCst);
+        state.set_ready(Err(HttpError::config_error(
+            "WebSocket dropped before handshake",
+        )));
         return;
     }
 
@@ -414,6 +416,13 @@ pub(super) async fn execute_websocket(
     let mut close_rx = Some(close_rx);
     let mut close_deadline: Option<Pin<Box<tokio::time::Sleep>>> = None;
     let mut reassembler = WsContinuationReassembler::new(effective_max_payload);
+
+    // Signal ready only after pre-handshake close guards and writer setup complete,
+    // with no `.await` before entering the reader loop, so immediate post-ready
+    // `close()` calls always go through the normal close handshake.
+    state.set_ready(Ok(WsOpenInfo {
+        protocol: negotiated_protocol,
+    }));
 
     loop {
         let next_item = if let Some(deadline) = close_deadline.as_mut() {
