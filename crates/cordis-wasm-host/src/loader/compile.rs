@@ -12,7 +12,7 @@ use crate::host::PluginPre;
 use crate::manifest::WasmPluginManifest;
 use crate::signature::{WasmSignatureEnvelope, WasmTrustPolicy};
 use cordis_core::{Blake3Hash, blake3_hash};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::atomic::Ordering;
@@ -446,29 +446,101 @@ impl WasmPluginLoader {
         Ok(extract_manifest_signer_key_id(manifest))
     }
 
+    fn resolve_confined_file_path(&self, path: &Path) -> Result<PathBuf, WasmHostError> {
+        validate_wasm_file_path(path)?;
+        let Some(ref root) = self.module_root else {
+            return Ok(path.to_path_buf());
+        };
+        let canonical_root = std::fs::canonicalize(root).map_err(|err| {
+            WasmHostError::CapabilityDenied(format!(
+                "failed to canonicalize wasm module root {}: {err}",
+                root.display()
+            ))
+        })?;
+        let candidate = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            canonical_root.join(path)
+        };
+        let canonical_target = std::fs::canonicalize(&candidate).map_err(|err| {
+            WasmHostError::CapabilityDenied(format!(
+                "failed to canonicalize wasm module path {} within module root {}: {err}",
+                path.display(),
+                canonical_root.display()
+            ))
+        })?;
+        if !canonical_target.starts_with(&canonical_root) || canonical_target == canonical_root {
+            return Err(WasmHostError::CapabilityDenied(format!(
+                "wasm module path {} resolves to {} which escapes configured module root {}",
+                path.display(),
+                canonical_target.display(),
+                canonical_root.display()
+            )));
+        }
+        validate_wasm_file_path(&canonical_target)?;
+        Ok(canonical_target)
+    }
+
+    async fn resolve_confined_file_path_async(
+        &self,
+        path: &Path,
+    ) -> Result<PathBuf, WasmHostError> {
+        validate_wasm_file_path(path)?;
+        let Some(ref root) = self.module_root else {
+            return Ok(path.to_path_buf());
+        };
+        let canonical_root = tokio::fs::canonicalize(root).await.map_err(|err| {
+            WasmHostError::CapabilityDenied(format!(
+                "failed to canonicalize wasm module root {}: {err}",
+                root.display()
+            ))
+        })?;
+        let candidate = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            canonical_root.join(path)
+        };
+        let canonical_target = tokio::fs::canonicalize(&candidate).await.map_err(|err| {
+            WasmHostError::CapabilityDenied(format!(
+                "failed to canonicalize wasm module path {} within module root {}: {err}",
+                path.display(),
+                canonical_root.display()
+            ))
+        })?;
+        if !canonical_target.starts_with(&canonical_root) || canonical_target == canonical_root {
+            return Err(WasmHostError::CapabilityDenied(format!(
+                "wasm module path {} resolves to {} which escapes configured module root {}",
+                path.display(),
+                canonical_target.display(),
+                canonical_root.display()
+            )));
+        }
+        validate_wasm_file_path(&canonical_target)?;
+        Ok(canonical_target)
+    }
+
     /// Reads, verifies (under [`WasmTrustPolicy::Strict`]), and compiles a `.wasm` plugin
     /// artifact from disk.
     ///
-    /// Rejects native addons (`.node`, `.so`, `.dylib`, `.dll`), non-`.wasm` files, and
-    /// missing/invalid/untrusted `.wasm.sig` detached ML-DSA-65 signatures before Wasmtime
-    /// touches the bytes.
+    /// Rejects native addons (`.node`, `.so`, `.dylib`, `.dll`), non-`.wasm` files, paths
+    /// escaping any configured [`WasmPluginLoader::module_root`], and missing/invalid/untrusted
+    /// `.wasm.sig` detached ML-DSA-65 signatures before Wasmtime touches the bytes.
     pub fn compile_file(
         &self,
         path: impl AsRef<Path>,
     ) -> Result<CompiledWasmPlugin, WasmHostError> {
-        let path = path.as_ref();
-        validate_wasm_file_path(path)?;
+        let path = self.resolve_confined_file_path(path.as_ref())?;
 
-        let bytes = std::fs::read(path).map_err(|source| WasmHostError::Io {
-            path: path.to_path_buf(),
+        let bytes = std::fs::read(&path).map_err(|source| WasmHostError::Io {
+            path: path.clone(),
             source,
         })?;
-        validate_wasm_magic(path, &bytes)?;
+        validate_wasm_magic(&path, &bytes)?;
 
-        let name = default_plugin_name_from_path(path);
+        let name = default_plugin_name_from_path(&path);
 
         if self.trust_policy == WasmTrustPolicy::Strict {
-            let envelope = self.load_sidecar_envelope(path, &name, &bytes, None)?;
+            let envelope = self.load_sidecar_envelope(&path, &name, &bytes, None)?;
             return self.compile_signed_bytes(name, &bytes, &envelope);
         }
 
@@ -482,22 +554,21 @@ impl WasmPluginLoader {
         &self,
         path: impl AsRef<Path>,
     ) -> Result<CompiledWasmPlugin, WasmHostError> {
-        let path = path.as_ref();
-        validate_wasm_file_path(path)?;
+        let path = self.resolve_confined_file_path_async(path.as_ref()).await?;
 
-        let bytes = tokio::fs::read(path)
+        let bytes = tokio::fs::read(&path)
             .await
             .map_err(|source| WasmHostError::Io {
-                path: path.to_path_buf(),
+                path: path.clone(),
                 source,
             })?;
-        validate_wasm_magic(path, &bytes)?;
+        validate_wasm_magic(&path, &bytes)?;
 
-        let name = default_plugin_name_from_path(path);
+        let name = default_plugin_name_from_path(&path);
 
         if self.trust_policy == WasmTrustPolicy::Strict {
             let (bytes, envelope) = self
-                .load_sidecar_envelope_async(path, &name, bytes, None)
+                .load_sidecar_envelope_async(&path, &name, bytes, None)
                 .await?;
             return self.compile_signed_bytes_async(name, bytes, envelope).await;
         }
@@ -546,20 +617,19 @@ impl WasmPluginLoader {
         path: impl AsRef<Path>,
         manifest: &WasmPluginManifest,
     ) -> Result<CompiledWasmPlugin, WasmHostError> {
-        let path = path.as_ref();
-        validate_wasm_file_path(path)?;
+        let path = self.resolve_confined_file_path(path.as_ref())?;
 
-        let bytes = std::fs::read(path).map_err(|source| WasmHostError::Io {
-            path: path.to_path_buf(),
+        let bytes = std::fs::read(&path).map_err(|source| WasmHostError::Io {
+            path: path.clone(),
             source,
         })?;
-        validate_wasm_magic(path, &bytes)?;
+        validate_wasm_magic(&path, &bytes)?;
 
         let digest = self.verify_manifest_integrity_sync(manifest, &bytes)?;
-        let name = resolve_manifest_plugin_name(manifest, Some(path));
+        let name = resolve_manifest_plugin_name(manifest, Some(&path));
 
         if self.trust_policy == WasmTrustPolicy::Strict && manifest.signature.is_none() {
-            let envelope = self.load_sidecar_envelope(path, &name, &bytes, Some(digest))?;
+            let envelope = self.load_sidecar_envelope(&path, &name, &bytes, Some(digest))?;
             return self.compile_signed_bytes_with_digest(name, &bytes, digest, &envelope);
         }
 
@@ -575,25 +645,24 @@ impl WasmPluginLoader {
         path: impl AsRef<Path>,
         manifest: &WasmPluginManifest,
     ) -> Result<CompiledWasmPlugin, WasmHostError> {
-        let path = path.as_ref();
-        validate_wasm_file_path(path)?;
+        let path = self.resolve_confined_file_path_async(path.as_ref()).await?;
 
-        let bytes = tokio::fs::read(path)
+        let bytes = tokio::fs::read(&path)
             .await
             .map_err(|source| WasmHostError::Io {
-                path: path.to_path_buf(),
+                path: path.clone(),
                 source,
             })?;
-        validate_wasm_magic(path, &bytes)?;
+        validate_wasm_magic(&path, &bytes)?;
 
-        let name = resolve_manifest_plugin_name(manifest, Some(path));
+        let name = resolve_manifest_plugin_name(manifest, Some(&path));
         let (bytes, digest) = self
             .verify_manifest_integrity_async(&name, manifest, bytes)
             .await?;
 
         if self.trust_policy == WasmTrustPolicy::Strict && manifest.signature.is_none() {
             let (bytes, envelope) = self
-                .load_sidecar_envelope_async(path, &name, bytes, Some(digest))
+                .load_sidecar_envelope_async(&path, &name, bytes, Some(digest))
                 .await?;
             return self
                 .compile_signed_bytes_with_digest_async(name, bytes, digest, envelope)

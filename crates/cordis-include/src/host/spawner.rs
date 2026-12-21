@@ -1,7 +1,7 @@
 use std::any::Any;
 use std::collections::{BTreeMap, HashMap, HashSet};
 #[cfg(not(target_arch = "wasm32"))]
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use cordis_config_core::{ConfigValue, GROUP_NAME};
@@ -12,8 +12,6 @@ use cordis_core::{
 use cordis_group::{CommitHook, Group, GroupCommitCallback, SpecSpawner};
 #[cfg(not(target_arch = "wasm32"))]
 use cordis_wasm_host::{WasmPluginConfig, WasmPluginLoader, WasmPluginObserver};
-#[cfg(not(target_arch = "wasm32"))]
-use url::Url;
 
 use super::decl::{
     SpecIsolateState, apply_decl_intercepts, merge_component_inject, parse_decl_inject,
@@ -26,6 +24,8 @@ use super::types::{
     ActiveIsolateMap, ComponentMap, GlobalRealmMap, SPEC_INNER_FIBER_META_KEY, SpecInnerSlot,
     decl_name, extract_group_items, is_decl_disabled, is_native_dynamic_library, unwrap_raw,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use super::wasm_path::{resolve_confined_wasm_path, resolve_confined_wasm_path_async};
 #[cfg(not(target_arch = "wasm32"))]
 use super::wasm_table::{ActiveWasmPlugin, WasmPluginTable};
 
@@ -44,33 +44,23 @@ impl WasmSpawnerState {
         if let Some(loader) = guard.as_ref() {
             return Ok(loader.clone());
         }
-        let loader = WasmPluginLoader::with_defaults()
+        let mut loader = WasmPluginLoader::with_defaults()
             .map_err(|err| CoreError::custom(format!("WASM_LOADER_INIT_FAILED: {err}")))?;
+        if let Some(ref base_dir) = self.base_dir {
+            loader = loader.with_module_root(base_dir.clone());
+        }
         *guard = Some(loader.clone());
         Ok(loader)
     }
 
     fn resolve_wasm_path(&self, specifier: &str) -> Result<PathBuf, CoreError> {
-        let without_frag = specifier.split('#').next().unwrap_or(specifier);
-        let clean = without_frag.split('?').next().unwrap_or(without_frag);
-        if clean.starts_with("file://") {
-            let parsed = Url::parse(clean).map_err(|err| {
-                CoreError::custom(format!("INVALID_WASM_URL: `{specifier}`: {err}"))
-            })?;
-            return parsed.to_file_path().map_err(|()| {
-                CoreError::custom(format!(
-                    "INVALID_WASM_URL: `{specifier}` is not a valid local file path"
-                ))
-            });
-        }
-        let path = Path::new(clean);
-        if path.is_absolute() {
-            Ok(path.to_path_buf())
-        } else if let Some(ref base) = self.base_dir {
-            Ok(base.join(path))
-        } else {
-            Ok(path.to_path_buf())
-        }
+        resolve_confined_wasm_path(specifier, self.base_dir.as_deref()).map_err(|err| {
+            if err.starts_with("INVALID_WASM_URL:") {
+                CoreError::custom(err)
+            } else {
+                CoreError::custom(format!("WASM_PATH_OUTSIDE_BASE_DIR: {err}"))
+            }
+        })
     }
 }
 
@@ -153,6 +143,12 @@ pub(crate) fn build_spec_spawner_with_wasm_and_isolates(
     global_realms: GlobalRealmMap,
     on_commit: Option<GroupCommitCallback>,
 ) -> SpecSpawner {
+    let wasm_loader = match (wasm_loader, base_dir.as_ref()) {
+        (Some(loader), Some(dir)) if loader.module_root().is_none() => {
+            Some(loader.with_module_root(dir.clone()))
+        }
+        (loader, _) => loader,
+    };
     let wasm = WasmSpawnerState {
         loader: Arc::new(Mutex::new(wasm_loader)),
         plugins: wasm_plugins,
@@ -403,10 +399,12 @@ fn spawn_inner_fiber(
 
         let inject = initial_manifest.to_inject();
         let plugins_table = env.wasm.plugins.clone();
+        let base_dir = env.wasm.base_dir.clone();
         let specifier = name.clone();
 
         let wrapper = Component::from_executor(Arc::new(move |ctx, raw_config| {
             let resolved_path = resolved_path.clone();
+            let base_dir = base_dir.clone();
             let loader = loader.clone();
             let plugins_table = plugins_table.clone();
             let specifier = specifier.clone();
@@ -425,10 +423,20 @@ fn spawn_inner_fiber(
                     validate_decl_wasm_config(&specifier, current_decl.get("config"), schema)?;
                 }
 
+                let compile_path = if base_dir.is_some() {
+                    resolve_confined_wasm_path_async(&specifier, base_dir.as_deref())
+                        .await
+                        .map_err(|err| {
+                            CoreError::custom(format!("WASM_PATH_OUTSIDE_BASE_DIR: {err}"))
+                        })?
+                } else {
+                    resolved_path.clone()
+                };
+
                 // Verify integrity pins and compile asynchronously via `tokio::fs` + `spawn_blocking`
                 // so we never block the async executor thread.
                 let compiled = loader
-                    .compile_file_with_manifest_async(&resolved_path, &manifest)
+                    .compile_file_with_manifest_async(&compile_path, &manifest)
                     .await
                     .map_err(|err| CoreError::custom(format!("WASM_COMPILE_FAILED: {err}")))?;
                 let digest = compiled.digest();
@@ -448,9 +456,13 @@ fn spawn_inner_fiber(
                 let inner_component = loader
                     .into_component_with_manifest(compiled, &manifest, Some(observer.clone()))
                     .map_err(|err| CoreError::custom(format!("INVALID_WASM_MANIFEST: {err}")))?;
-                let canonical_path = tokio::fs::canonicalize(&resolved_path)
-                    .await
-                    .unwrap_or_else(|_| resolved_path.clone());
+                let canonical_path = if base_dir.is_some() {
+                    compile_path
+                } else {
+                    tokio::fs::canonicalize(&compile_path)
+                        .await
+                        .unwrap_or(compile_path)
+                };
 
                 let outer_fiber_id = ctx.fiber().id();
                 let child_fiber = ctx.use_component_with(
