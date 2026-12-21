@@ -1011,30 +1011,72 @@ impl FsProvider for LocalFs {
             let trailing_sep = resolved.trailing_sep;
             let fast_url = url.clone();
             tokio::task::spawn_blocking(move || -> FsResult<ResolveAndStatResult> {
-                let canon = match std::fs::canonicalize(&fast_path) {
-                    Ok(canon) => canon,
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                        let err_url =
-                            resolve_missing_canonical_url(&fast_path, trailing_sep, &fast_url)
-                                .unwrap_or(fast_url);
-                        return Err(to_fs_error(err, &err_url, Operation::Stat));
+                let follow_leaf = follow || trailing_sep;
+                if follow_leaf {
+                    let canon = match std::fs::canonicalize(&fast_path) {
+                        Ok(canon) => canon,
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                            let err_url =
+                                resolve_missing_canonical_url(&fast_path, trailing_sep, &fast_url)
+                                    .unwrap_or(fast_url);
+                            return Err(to_fs_error(err, &err_url, Operation::Stat));
+                        }
+                        Err(err) => return Err(to_fs_error(err, &fast_url, Operation::Stat)),
+                    };
+                    let meta = std::fs::metadata(&canon)
+                        .map_err(|err| to_fs_error(err, &fast_url, Operation::Stat))?;
+                    if trailing_sep && !meta.is_dir() {
+                        return Err(FsError::new(
+                            FsErrorCode::NotADirectory,
+                            Some(fast_url.clone()),
+                            format!("expected a directory at {fast_url}"),
+                        ));
                     }
-                    Err(err) => return Err(to_fs_error(err, &fast_url, Operation::Stat)),
-                };
-                let meta = if follow || trailing_sep {
-                    std::fs::metadata(&canon)
+                    let result_url = decode_path_to_url(&canon, false, &fast_url)?;
+                    return Ok(ResolveAndStatResult {
+                        url: result_url,
+                        stats: to_stats(&meta),
+                    });
+                }
+
+                let entry = to_entry(&fast_path);
+                let (resolved_path, meta) = if let (Some(parent), Some(file_name)) =
+                    (entry.parent(), entry.file_name())
+                {
+                    let canon_parent = match std::fs::canonicalize(parent) {
+                        Ok(canon) => canon,
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                            let err_url = resolve_missing_canonical_url(parent, false, &fast_url)
+                                .and_then(|parent_url| {
+                                    let leaf = decode_os_str(file_name, &fast_url).ok()?;
+                                    let mut parent_path = parent_url.to_file_path().ok()?;
+                                    parent_path.push(leaf);
+                                    decode_path_to_url(&parent_path, false, &fast_url).ok()
+                                })
+                                .unwrap_or(fast_url);
+                            return Err(to_fs_error(err, &err_url, Operation::Stat));
+                        }
+                        Err(err) => return Err(to_fs_error(err, &fast_url, Operation::Stat)),
+                    };
+                    let joined = canon_parent.join(file_name);
+                    let meta = match std::fs::symlink_metadata(&joined) {
+                        Ok(meta) => meta,
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                            let err_url =
+                                decode_path_to_url(&joined, false, &fast_url).unwrap_or(fast_url);
+                            return Err(to_fs_error(err, &err_url, Operation::Stat));
+                        }
+                        Err(err) => return Err(to_fs_error(err, &fast_url, Operation::Stat)),
+                    };
+                    (joined, meta)
                 } else {
-                    std::fs::symlink_metadata(&canon)
-                }
-                .map_err(|err| to_fs_error(err, &fast_url, Operation::Stat))?;
-                if trailing_sep && !meta.is_dir() {
-                    return Err(FsError::new(
-                        FsErrorCode::NotADirectory,
-                        Some(fast_url.clone()),
-                        format!("expected a directory at {fast_url}"),
-                    ));
-                }
-                let result_url = decode_path_to_url(&canon, false, &fast_url)?;
+                    let canon = std::fs::canonicalize(&fast_path)
+                        .map_err(|err| to_fs_error(err, &fast_url, Operation::Stat))?;
+                    let meta = std::fs::symlink_metadata(&canon)
+                        .map_err(|err| to_fs_error(err, &fast_url, Operation::Stat))?;
+                    (canon, meta)
+                };
+                let result_url = decode_path_to_url(&resolved_path, false, &fast_url)?;
                 Ok(ResolveAndStatResult {
                     url: result_url,
                     stats: to_stats(&meta),
@@ -1321,27 +1363,96 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::symlink;
+            let canon_dir = std::fs::canonicalize(&dir.0).unwrap();
+            let canon_sub = std::fs::canonicalize(&sub_dir).unwrap();
+
             let link_path = dir.0.join("alias.txt");
             symlink("sub/hello.txt", &link_path).unwrap();
             let link_url = Url::from_file_path(&link_path).unwrap();
-            let link_res = fs.resolve_and_stat(link_url, true).await.unwrap();
+            let link_res = fs.resolve_and_stat(link_url.clone(), true).await.unwrap();
             assert_eq!(
                 link_res.url.to_file_path().unwrap(),
                 std::fs::canonicalize(&file_path).unwrap()
             );
             assert_eq!(link_res.stats.size, 11);
 
+            // follow: false on symlink to file returns EntryType::Symlink at canonical parent + leaf
+            let link_nofollow = fs.resolve_and_stat(link_url.clone(), false).await.unwrap();
+            assert_eq!(
+                link_nofollow.url.to_file_path().unwrap(),
+                canon_dir.join("alias.txt")
+            );
+            assert_eq!(link_nofollow.stats.entry_type, crate::EntryType::Symlink);
+
+            // Trailing slash on symlink to file fails with NotADirectory even when follow is false
+            let link_with_slash = Url::parse(&format!("{link_url}/")).unwrap();
+            let err = fs
+                .resolve_and_stat(link_with_slash, false)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, FsErrorCode::NotADirectory);
+
             let dir_link = dir.0.join("sub-link");
             symlink("sub", &dir_link).unwrap();
+            let dir_link_url = Url::from_file_path(&dir_link).unwrap();
+            // follow: false on symlink to directory returns EntryType::Symlink
+            let dir_link_nofollow = fs.resolve_and_stat(dir_link_url, false).await.unwrap();
+            assert_eq!(
+                dir_link_nofollow.url.to_file_path().unwrap(),
+                canon_dir.join("sub-link")
+            );
+            assert_eq!(
+                dir_link_nofollow.stats.entry_type,
+                crate::EntryType::Symlink
+            );
+
+            // follow: false on dangling symlink returns EntryType::Symlink without reading target
+            let dangling_link = dir.0.join("dangling.txt");
+            symlink("sub/does-not-exist.txt", &dangling_link).unwrap();
+            let dangling_url = Url::from_file_path(&dangling_link).unwrap();
+            let dangling_nofollow = fs.resolve_and_stat(dangling_url, false).await.unwrap();
+            assert_eq!(
+                dangling_nofollow.url.to_file_path().unwrap(),
+                canon_dir.join("dangling.txt")
+            );
+            assert_eq!(
+                dangling_nofollow.stats.entry_type,
+                crate::EntryType::Symlink
+            );
+
+            // follow: false on symlink under a symlinked parent canonicalizes only the parent
+            let nested_link = sub_dir.join("nested-link");
+            symlink("hello.txt", &nested_link).unwrap();
+            let nested_via_dir_link = Url::from_file_path(dir_link.join("nested-link")).unwrap();
+            let nested_res = fs
+                .resolve_and_stat(nested_via_dir_link, false)
+                .await
+                .unwrap();
+            assert_eq!(
+                nested_res.url.to_file_path().unwrap(),
+                canon_sub.join("nested-link")
+            );
+            assert_eq!(nested_res.stats.entry_type, crate::EntryType::Symlink);
+
             let missing_in_link = Url::from_file_path(dir_link.join("nope.txt")).unwrap();
             let err = fs
-                .resolve_and_stat(missing_in_link, true)
+                .resolve_and_stat(missing_in_link.clone(), true)
                 .await
                 .unwrap_err();
             assert_eq!(err.code, FsErrorCode::NotFound);
             assert_eq!(
                 err.url.unwrap().to_file_path().unwrap(),
-                std::fs::canonicalize(&sub_dir).unwrap().join("nope.txt")
+                canon_sub.join("nope.txt")
+            );
+
+            // follow: false on missing entry under missing parent resolves missing parent only
+            let missing_deep =
+                Url::from_file_path(dir_link.join("missing_parent").join("leaf.txt")).unwrap();
+            let err = fs.resolve_and_stat(missing_deep, false).await.unwrap_err();
+            assert_eq!(err.code, FsErrorCode::NotFound);
+            assert_eq!(
+                err.url.unwrap().to_file_path().unwrap(),
+                canon_sub.join("missing_parent").join("leaf.txt")
             );
         }
     }
