@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 use std::future::Future;
 
 use futures_util::{StreamExt, stream};
@@ -18,6 +19,8 @@ use crate::version::match_version;
 use super::mount::FsOp;
 use super::policy::{canonicalize_for_policy, is_root_path};
 use super::service::Fs;
+
+const MKDTEMP_MAX_ATTEMPTS: usize = 16;
 
 pub(super) fn has_versioned_stat(provider: &dyn FsProvider) -> bool {
     provider.capabilities().conditional.stat && provider.supported_ops().stat
@@ -47,6 +50,44 @@ fn file_size(stats: &Stats) -> Option<u64> {
 }
 
 impl Fs {
+    /// Read a file as raw bytes.
+    pub async fn read_bytes(
+        &self,
+        path: impl Into<PathInput>,
+        if_match: Option<String>,
+    ) -> FsResult<Vec<u8>> {
+        self.file(path)?.bytes(if_match).await
+    }
+
+    /// Read a file as UTF-8 text (stripping a leading UTF-8 BOM if present).
+    pub async fn read_text(
+        &self,
+        path: impl Into<PathInput>,
+        if_match: Option<String>,
+    ) -> FsResult<String> {
+        self.file(path)?.text(if_match).await
+    }
+
+    /// Replace or create the content of a file.
+    pub async fn write_file(
+        &self,
+        path: impl Into<PathInput>,
+        data: impl Into<WriteSource>,
+        options: WriteOptions,
+    ) -> FsResult<WriteResult> {
+        self.file(path)?.write(data, options).await
+    }
+
+    /// Replace or create a file with UTF-8 text content.
+    pub async fn write_text(
+        &self,
+        path: impl Into<PathInput>,
+        text: impl Into<String>,
+        options: WriteOptions,
+    ) -> FsResult<WriteResult> {
+        self.file(path)?.write(text.into(), options).await
+    }
+
     /// Append data to the end of a file, creating it if it does not exist.
     pub async fn append_file(
         &self,
@@ -356,6 +397,48 @@ impl Fs {
             .resolve_policy_url(&mount, &url, FsPermissionSet::WRITE, "mkdir", true)
             .await?;
         mount.provider.mkdir(canonical, options.recursive).await
+    }
+
+    /// Create a unique temporary directory with a random 12-hex-digit suffix appended to `prefix`.
+    ///
+    /// Both trailing-slash directory prefixes (e.g. `tmp/`) and name prefixes (e.g. `tmp/app-`)
+    /// are supported. Retries up to 16 times on [`FsErrorCode::AlreadyExists`] collisions and
+    /// stops immediately on other errors.
+    pub async fn mkdtemp(&self, prefix: impl Into<PathInput>) -> FsResult<Url> {
+        let base = self.resolve(prefix)?;
+        if !is_hierarchical(&base) {
+            return Err(FsError::new(
+                FsErrorCode::InvalidPath,
+                Some(base.clone()),
+                format!("expected a location with a hierarchical path, got {base}"),
+            ));
+        }
+
+        let base_path = base.path();
+        let mut path_buf = String::with_capacity(base_path.len() + 13);
+        for attempt in 0..MKDTEMP_MAX_ATTEMPTS {
+            path_buf.clear();
+            path_buf.push_str(base_path);
+            if path_buf.is_empty() {
+                path_buf.push('/');
+            }
+            let _ = write!(&mut path_buf, "{:012x}", crate::write::random_u48());
+
+            let mut candidate = base.clone();
+            candidate.set_path(&path_buf);
+
+            match self
+                .mkdir(candidate.clone(), MkdirOptions { recursive: false })
+                .await
+            {
+                Ok(()) => return Ok(candidate),
+                Err(err)
+                    if err.code == FsErrorCode::AlreadyExists
+                        && attempt + 1 < MKDTEMP_MAX_ATTEMPTS => {}
+                Err(err) => return Err(err),
+            }
+        }
+        unreachable!("mkdtemp loop always returns on success or final error")
     }
 
     /// Create a symbolic link at `path` storing `target` as given.
