@@ -12,11 +12,24 @@ use flate2::read::GzDecoder;
 pub const MIN_V8_VERSION: u32 = 13;
 /// Maximum supported V8 serialization format version.
 pub const MAX_V8_VERSION: u32 = 15;
+/// Maximum allowed decompressed V8 payload size in bytes (64 MiB).
+pub const MAX_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum allowed container nesting depth during V8 decoding.
+pub const MAX_NESTING_DEPTH: usize = 128;
+/// Maximum allowed array length or sparse array index during V8 decoding.
+pub const MAX_ARRAY_LEN: usize = 1_000_000;
+/// Maximum allowed total objects recorded in the V8 object reference table.
+pub const MAX_TOTAL_OBJECTS: usize = 1_000_000;
+/// Maximum `V8Value::Undefined` gap materialized for a single sparse array index jump.
+const MAX_SPARSE_ARRAY_GAP: usize = 1024;
 
 /// Error returned when decompressing or decoding a V8 serialized install-state file.
 #[derive(Debug)]
 pub enum V8DecodeError {
     Gzip(std::io::Error),
+    PayloadTooLarge,
+    NestingTooDeep,
+    AllocationLimitExceeded,
     MissingVersionHeader,
     UnsupportedVersion(u32),
     UnexpectedEof,
@@ -32,6 +45,15 @@ impl fmt::Display for V8DecodeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Gzip(err) => write!(f, "failed to gunzip V8 payload: {err}"),
+            Self::PayloadTooLarge => write!(
+                f,
+                "V8 payload exceeds maximum allowed size ({MAX_DECOMPRESSED_BYTES} bytes)"
+            ),
+            Self::NestingTooDeep => write!(
+                f,
+                "V8 payload exceeds maximum nesting depth ({MAX_NESTING_DEPTH})"
+            ),
+            Self::AllocationLimitExceeded => write!(f, "V8 payload exceeds allocation limit"),
             Self::MissingVersionHeader => {
                 write!(f, "missing V8 serialization version header (0xFF)")
             }
@@ -150,21 +172,28 @@ impl V8Document {
 
 /// Decompress a gzipped V8 payload and decode it into a [`V8Document`].
 pub fn decode_gzip_v8(gzip_bytes: &[u8]) -> Result<V8Document, V8DecodeError> {
-    let mut decoder = GzDecoder::new(gzip_bytes);
+    let decoder = GzDecoder::new(gzip_bytes);
+    let mut limited = decoder.take((MAX_DECOMPRESSED_BYTES + 1) as u64);
     let mut raw = Vec::new();
-    decoder.read_to_end(&mut raw).map_err(V8DecodeError::Gzip)?;
+    limited.read_to_end(&mut raw).map_err(V8DecodeError::Gzip)?;
+    if raw.len() > MAX_DECOMPRESSED_BYTES {
+        return Err(V8DecodeError::PayloadTooLarge);
+    }
     decode_v8(&raw)
 }
 
 /// Decode a raw V8 structured-clone buffer (as produced by Node.js `v8.serialize()`).
 pub fn decode_v8(bytes: &[u8]) -> Result<V8Document, V8DecodeError> {
+    if bytes.len() > MAX_DECOMPRESSED_BYTES {
+        return Err(V8DecodeError::PayloadTooLarge);
+    }
     let mut reader = V8Reader {
         bytes,
         pos: 0,
         objects: Vec::new(),
     };
     reader.read_header()?;
-    let root = reader.read_value()?;
+    let root = reader.read_value(0)?;
     Ok(V8Document {
         root,
         objects: reader.objects,
@@ -274,13 +303,16 @@ impl<'a> V8Reader<'a> {
         Ok(())
     }
 
-    fn reserve_object(&mut self) -> usize {
+    fn reserve_object(&mut self) -> Result<usize, V8DecodeError> {
+        if self.objects.len() >= MAX_TOTAL_OBJECTS {
+            return Err(V8DecodeError::AllocationLimitExceeded);
+        }
         let id = self.objects.len();
         self.objects.push(V8Value::Undefined);
-        id
+        Ok(id)
     }
 
-    fn read_value(&mut self) -> Result<V8Value, V8DecodeError> {
+    fn read_value(&mut self, depth: usize) -> Result<V8Value, V8DecodeError> {
         let tag = self.read_tag()?;
         match tag {
             b'_' | b'-' => Ok(V8Value::Undefined), // kUndefined | kTheHole
@@ -332,7 +364,11 @@ impl<'a> V8Reader<'a> {
             }
             b'o' => {
                 // kBeginJSObject ... kEndJSObject ('{') + num_properties
-                let id = self.reserve_object();
+                if depth >= MAX_NESTING_DEPTH {
+                    return Err(V8DecodeError::NestingTooDeep);
+                }
+                let next_depth = depth + 1;
+                let id = self.reserve_object()?;
                 let mut entries = Vec::new();
                 loop {
                     if self.peek_tag()? == b'{' {
@@ -340,9 +376,9 @@ impl<'a> V8Reader<'a> {
                         let _num_props = self.read_varint_u32()?;
                         break;
                     }
-                    let key_val = self.read_value()?;
+                    let key_val = self.read_value(next_depth)?;
                     let key = self.value_to_key(key_val);
-                    let val = self.read_value()?;
+                    let val = self.read_value(next_depth)?;
                     entries.push((key, val));
                 }
                 self.objects[id] = V8Value::Object(entries);
@@ -350,7 +386,11 @@ impl<'a> V8Reader<'a> {
             }
             b';' => {
                 // kBeginJSMap ... kEndJSMap (':') + num_entries (2 * pair count)
-                let id = self.reserve_object();
+                if depth >= MAX_NESTING_DEPTH {
+                    return Err(V8DecodeError::NestingTooDeep);
+                }
+                let next_depth = depth + 1;
+                let id = self.reserve_object()?;
                 let mut entries = Vec::new();
                 loop {
                     if self.peek_tag()? == b':' {
@@ -358,8 +398,8 @@ impl<'a> V8Reader<'a> {
                         let _num_items = self.read_varint_u32()?;
                         break;
                     }
-                    let key = self.read_value()?;
-                    let val = self.read_value()?;
+                    let key = self.read_value(next_depth)?;
+                    let val = self.read_value(next_depth)?;
                     entries.push((key, val));
                 }
                 self.objects[id] = V8Value::Map(entries);
@@ -367,7 +407,11 @@ impl<'a> V8Reader<'a> {
             }
             b'\'' => {
                 // kBeginJSSet ... kEndJSSet (',') + num_entries
-                let id = self.reserve_object();
+                if depth >= MAX_NESTING_DEPTH {
+                    return Err(V8DecodeError::NestingTooDeep);
+                }
+                let next_depth = depth + 1;
+                let id = self.reserve_object()?;
                 let mut items = Vec::new();
                 loop {
                     if self.peek_tag()? == b',' {
@@ -375,18 +419,25 @@ impl<'a> V8Reader<'a> {
                         let _num_items = self.read_varint_u32()?;
                         break;
                     }
-                    items.push(self.read_value()?);
+                    items.push(self.read_value(next_depth)?);
                 }
                 self.objects[id] = V8Value::Set(items);
                 Ok(V8Value::Ref(id))
             }
             b'A' => {
                 // kBeginDenseJSArray + length ... elements ... extra props ... kEndDenseJSArray ('$') + num_props + length
-                let id = self.reserve_object();
+                if depth >= MAX_NESTING_DEPTH {
+                    return Err(V8DecodeError::NestingTooDeep);
+                }
+                let next_depth = depth + 1;
+                let id = self.reserve_object()?;
                 let len = self.read_varint_u32()? as usize;
-                let mut items = Vec::with_capacity(len);
+                if len > MAX_ARRAY_LEN || len > self.bytes.len().saturating_sub(self.pos) {
+                    return Err(V8DecodeError::AllocationLimitExceeded);
+                }
+                let mut items = Vec::with_capacity(len.min(1024));
                 for _ in 0..len {
-                    items.push(self.read_value()?);
+                    items.push(self.read_value(next_depth)?);
                 }
                 loop {
                     if self.peek_tag()? == b'$' {
@@ -395,16 +446,23 @@ impl<'a> V8Reader<'a> {
                         let _end_len = self.read_varint_u32()?;
                         break;
                     }
-                    let _k = self.read_value()?;
-                    let _v = self.read_value()?;
+                    let _k = self.read_value(next_depth)?;
+                    let _v = self.read_value(next_depth)?;
                 }
                 self.objects[id] = V8Value::Array(items);
                 Ok(V8Value::Ref(id))
             }
             b'a' => {
                 // kBeginSparseJSArray + length ... key/val ... kEndSparseJSArray ('@') + num_props + length
-                let id = self.reserve_object();
+                if depth >= MAX_NESTING_DEPTH {
+                    return Err(V8DecodeError::NestingTooDeep);
+                }
+                let next_depth = depth + 1;
+                let id = self.reserve_object()?;
                 let len = self.read_varint_u32()? as usize;
+                if len > MAX_ARRAY_LEN {
+                    return Err(V8DecodeError::AllocationLimitExceeded);
+                }
                 let mut items = vec![V8Value::Undefined; len.min(1024)];
                 loop {
                     if self.peek_tag()? == b'@' {
@@ -413,14 +471,20 @@ impl<'a> V8Reader<'a> {
                         let _end_len = self.read_varint_u32()?;
                         break;
                     }
-                    let key = self.read_value()?;
-                    let val = self.read_value()?;
+                    let key = self.read_value(next_depth)?;
+                    let val = self.read_value(next_depth)?;
                     if let V8Value::Int(i) = key {
                         if let Ok(idx) = usize::try_from(i) {
-                            if idx >= items.len() && idx < len {
-                                items.resize(idx + 1, V8Value::Undefined);
+                            if idx >= MAX_ARRAY_LEN {
+                                return Err(V8DecodeError::AllocationLimitExceeded);
                             }
-                            if idx < items.len() {
+                            if idx < len {
+                                if idx >= items.len() {
+                                    if idx - items.len() >= MAX_SPARSE_ARRAY_GAP {
+                                        return Err(V8DecodeError::AllocationLimitExceeded);
+                                    }
+                                    items.resize(idx + 1, V8Value::Undefined);
+                                }
                                 items[idx] = val;
                             }
                         }
@@ -431,14 +495,14 @@ impl<'a> V8Reader<'a> {
             }
             b'D' => {
                 // kDate: 8-byte double millis
-                let id = self.reserve_object();
+                let id = self.reserve_object()?;
                 let ms = self.read_f64()?;
                 self.objects[id] = V8Value::Double(ms);
                 Ok(V8Value::Ref(id))
             }
             b'B' => {
                 // kArrayBuffer: varint byte_length + raw bytes
-                let id = self.reserve_object();
+                let id = self.reserve_object()?;
                 let len = self.read_varint_u32()? as usize;
                 let data = self.read_bytes(len)?.to_vec();
                 self.objects[id] = V8Value::Bytes(data);
@@ -446,7 +510,7 @@ impl<'a> V8Reader<'a> {
             }
             b'V' => {
                 // kArrayBufferView: view tag + byte_offset + byte_length (+ optional flags in v14+)
-                let id = self.reserve_object();
+                let id = self.reserve_object()?;
                 let _view_tag = self.read_u8()?;
                 let _offset = self.read_varint_u32()?;
                 let _len = self.read_varint_u32()?;
@@ -541,5 +605,51 @@ mod tests {
         let map_val = doc.get_field(&doc.root, "map").unwrap();
         let ref_set = doc.get_map_str(map_val, "k").unwrap();
         assert_eq!(doc.as_set(ref_set).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn rejects_dense_array_allocation_bomb() {
+        let dense = [0xFF, 0x0F, b'A', 0xFF, 0xFF, 0xFF, 0xFF, 0x0F];
+        let err = decode_v8(&dense).unwrap_err();
+        assert!(matches!(err, V8DecodeError::AllocationLimitExceeded));
+    }
+
+    #[test]
+    fn rejects_sparse_array_resize_bomb() {
+        let sparse = [
+            0xFF, 0x0F, b'a', 0xFF, 0xFF, 0xFF, 0xFF, 0x0F, b'I', 0xFE, 0xFF, 0xFF, 0xFF, 0x0F,
+            b'0', b'@',
+        ];
+        let err = decode_v8(&sparse).unwrap_err();
+        assert!(matches!(err, V8DecodeError::AllocationLimitExceeded));
+
+        // Sparse array with len <= MAX_ARRAY_LEN but a huge single index jump must also be rejected.
+        // len = 500_000 (varint: 0xA0, 0xC2, 0x1E), key = Int(400_000) -> zigzag 800_000 (varint: 0x80, 0xEA, 0x30)
+        let sparse_gap = [
+            0xFF, 0x0F, b'a', 0xA0, 0xC2, 0x1E, b'I', 0x80, 0xEA, 0x30, b'0', b'@', 0, 0,
+        ];
+        let err = decode_v8(&sparse_gap).unwrap_err();
+        assert!(matches!(err, V8DecodeError::AllocationLimitExceeded));
+    }
+
+    #[test]
+    fn rejects_deep_object_nesting_stack_overflow() {
+        let mut deep = vec![0xFF, 0x0F];
+        deep.resize(50_002, b'o');
+        let err = decode_v8(&deep).unwrap_err();
+        assert!(matches!(err, V8DecodeError::NestingTooDeep));
+    }
+
+    #[test]
+    fn rejects_oversized_gzip_stream() {
+        let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
+        let chunk = vec![0u8; 1024 * 1024];
+        for _ in 0..65 {
+            gz.write_all(&chunk).unwrap();
+        }
+        let compressed = gz.finish().unwrap();
+
+        let err = decode_gzip_v8(&compressed).unwrap_err();
+        assert!(matches!(err, V8DecodeError::PayloadTooLarge));
     }
 }
