@@ -366,6 +366,7 @@ name = "cordis-core"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "cordis-guest",
  "fips204",
  "futures-util",
  "postcard",
@@ -414,11 +415,14 @@ name = "cordis-http"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "brotli",
  "bytes",
  "cordis-config-core",
  "cordis-core",
  "cordis-fs",
+ "flate2",
  "futures-util",
+ "getrandom 0.4.4",
  "httpdate",
  "ntex",
  "percent-encoding",
@@ -437,6 +441,7 @@ dependencies = [
 name = "cordis-server"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "brotli",
  "bytes",
  "cordis-core",
@@ -451,7 +456,6 @@ dependencies = [
  "percent-encoding",
  "postcard",
  "rustls",
- "rustls-pemfile",
  "serde",
  "serde_json",
  "sonic-rs",
@@ -467,6 +471,8 @@ dependencies = [
  "futures-util",
  "postcard",
  "serde",
+ "serde_json",
+ "sonic-rs",
  "tokio",
 ]
 
