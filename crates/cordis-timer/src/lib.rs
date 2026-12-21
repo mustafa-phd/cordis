@@ -7,11 +7,14 @@
 //! - [`CronSchedule`] zero-dependency bitmask cron parser and O(1) UTC next-run calculator
 //! - [`TimerService`] on native targets (`tokio::time`) providing:
 //!   - `timeout` (future) and `timeout_cb` (callback + handle)
-//!   - `interval` (concurrent async stream) and `interval_cb` (callback + handle)
-//!   - `cron_cb` (calendar UTC cron callback + handle)
-//!   - O(1) named timer registry (`named_cron_cb`, `named_cron_expr_cb`, `named_interval_cb`,
-//!     `named_timeout_cb`, `has_named_timer`, `get_named_timer`, `next_run_utc_ms`,
-//!     `cancel_named_timer`, `list_named_timers`, `named_timer_count`)
+//!   - `interval` (concurrent async stream), `interval_cb` (callback + handle),
+//!     and `interval_async` (async handler with [`OverlapPolicy`])
+//!   - `cron_cb` (calendar UTC cron callback + handle) and `cron_async` (async handler)
+//!   - O(1) named timer registry (`named_cron_cb`, `named_cron_expr_cb`, `named_cron_async`,
+//!     `named_cron_expr_async`, `named_interval_cb`, `named_interval_async`, `named_timeout_cb`,
+//!     `has_named_timer`, `get_named_timer`, `next_run_utc_ms`, `pause_named_timer`,
+//!     `resume_named_timer`, `is_named_timer_paused`, `cancel_named_timer`, `list_named_timers`,
+//!     `named_timer_count`)
 //!   - `throttle` (monotonic clock, optional `no_trailing`, re-entrant safe)
 //!   - `debounce` (re-entrant safe)
 //! - Core configuration, cron, error, metadata, and scope types compile cleanly on `wasm32-unknown-unknown`.
@@ -45,7 +48,8 @@ mod tests;
 
 pub use scope::CancellationScope;
 pub use types::{
-    ConflictPolicy, NamedTimerError, NamedTimerInfo, NamedTimerKind, TimerConfig, TimerError,
+    ConflictPolicy, NamedTimerError, NamedTimerInfo, NamedTimerKind, OverlapPolicy, TimerConfig,
+    TimerError,
 };
 
 #[cfg(not(target_arch = "wasm32"))]

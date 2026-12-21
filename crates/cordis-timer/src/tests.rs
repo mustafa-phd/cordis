@@ -463,4 +463,107 @@ mod native_tests {
         assert_eq!(scope.disposer_count(), 0);
         assert_eq!(timer.named_timer_count(), 0);
     }
+
+    #[tokio::test]
+    async fn in_flight_guard_releases_on_completion_panic_and_task_abort() {
+        use std::sync::atomic::AtomicBool;
+
+        use crate::service::InFlightGuard;
+
+        let flag = Arc::new(AtomicBool::new(false));
+
+        // 1. Normal acquire & drop
+        {
+            let guard = InFlightGuard::try_acquire(&flag).expect("first acquire should succeed");
+            assert!(flag.load(Ordering::Acquire));
+            assert!(
+                InFlightGuard::try_acquire(&flag).is_none(),
+                "second acquire while active must fail"
+            );
+            drop(guard);
+        }
+        assert!(!flag.load(Ordering::Acquire));
+
+        // 2. Release on panic unwind
+        let flag_panic = Arc::clone(&flag);
+        let res = tokio::spawn(async move {
+            let _guard = InFlightGuard::try_acquire(&flag_panic).unwrap();
+            panic!("simulated async job panic");
+        })
+        .await;
+        assert!(res.is_err());
+        assert!(
+            !flag.load(Ordering::Acquire),
+            "guard must release flag after panic"
+        );
+
+        // 3. Release on task abort
+        let started = Arc::new(Notify::new());
+        let started_task = Arc::clone(&started);
+        let flag_abort = Arc::clone(&flag);
+        let handle = tokio::spawn(async move {
+            let _guard = InFlightGuard::try_acquire(&flag_abort).unwrap();
+            started_task.notify_one();
+            std::future::pending::<()>().await;
+        });
+        started.notified().await;
+        assert!(flag.load(Ordering::Acquire));
+        handle.abort();
+        let _ = handle.await;
+        assert!(
+            !flag.load(Ordering::Acquire),
+            "guard must release flag after task abort"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn async_timers_leave_zero_leaked_disposers_on_handle_and_scope_dispose() {
+        use crate::{CronSchedule, OverlapPolicy};
+
+        let scope = CancellationScope::new();
+        let timer = TimerService::new(scope.clone());
+
+        let h1 = timer.interval_async(Duration::from_millis(50), OverlapPolicy::Skip, || async {});
+        let sched = CronSchedule::parse("* * * * * *").unwrap();
+        let h2 = timer.cron_async(&sched, OverlapPolicy::Allow, || async {});
+        let h3 = timer
+            .named_interval_async(
+                "async-int",
+                Duration::from_millis(50),
+                ConflictPolicy::Reject,
+                OverlapPolicy::Skip,
+                || async {},
+            )
+            .unwrap();
+        let h4 = timer
+            .named_cron_expr_async(
+                "async-cron",
+                "* * * * * *",
+                ConflictPolicy::Reject,
+                OverlapPolicy::Skip,
+                || async {},
+            )
+            .unwrap();
+
+        assert_eq!(scope.disposer_count(), 4);
+        assert_eq!(timer.named_timer_count(), 2);
+
+        h1.dispose();
+        h3.dispose();
+        assert_eq!(scope.disposer_count(), 2);
+        assert_eq!(timer.named_timer_count(), 1);
+
+        // Idempotent re-dispose does nothing.
+        h1.dispose();
+        h3.dispose();
+        assert_eq!(scope.disposer_count(), 2);
+
+        // Scope disposal cleans up remaining async timers (h2, h4) and registry.
+        scope.dispose();
+        assert_eq!(scope.disposer_count(), 0);
+        assert_eq!(timer.named_timer_count(), 0);
+        h2.dispose();
+        h4.dispose();
+        assert_eq!(scope.disposer_count(), 0);
+    }
 }

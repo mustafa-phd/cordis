@@ -52,6 +52,26 @@ pub enum ConflictPolicy {
     Replace,
 }
 
+/// Policy controlling how async timers handle a new tick while a previous execution is still active.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OverlapPolicy {
+    /// Spawn each tick's future concurrently with any in-flight executions.
+    #[default]
+    Allow,
+    /// Skip ticks in O(1) time while a previous execution is still running.
+    Skip,
+}
+
+impl OverlapPolicy {
+    pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
+        postcard::to_allocvec(self)
+    }
+
+    pub fn from_postcard(bytes: &[u8]) -> Result<Self, postcard::Error> {
+        postcard::from_bytes(bytes)
+    }
+}
+
 /// Classification and configuration metadata for a registered named timer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NamedTimerKind {
@@ -73,6 +93,8 @@ pub struct NamedTimerInfo {
     pub kind: NamedTimerKind,
     /// Next scheduled UTC execution time as Unix epoch milliseconds, if upcoming.
     pub next_run_utc_ms: Option<i64>,
+    /// Whether this named timer is currently paused.
+    pub paused: bool,
 }
 
 impl NamedTimerInfo {

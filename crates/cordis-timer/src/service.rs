@@ -1,6 +1,6 @@
 use std::future::{Future, poll_fn};
 use std::pin::pin;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::{Duration, SystemTime};
@@ -14,7 +14,7 @@ use crate::lock::lock;
 use crate::registry::NamedTimerRegistry;
 use crate::scheduled::Scheduled;
 use crate::scope::DisposeCallback;
-use crate::{CancellationScope, TimerError};
+use crate::{CancellationScope, OverlapPolicy, TimerError};
 
 pub(crate) const NO_NEXT_RUN: i64 = i64::MIN;
 
@@ -22,11 +22,69 @@ pub(crate) fn current_utc_ms() -> i64 {
     system_time_to_unix_millis(SystemTime::now()).unwrap_or(0)
 }
 
+/// RAII guard that releases an `AtomicBool` in-flight flag on normal completion, panic, or abort.
+pub(crate) struct InFlightGuard {
+    in_flight: Arc<AtomicBool>,
+}
+
+impl InFlightGuard {
+    #[inline]
+    pub(crate) fn try_acquire(in_flight: &Arc<AtomicBool>) -> Option<Self> {
+        in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self {
+                in_flight: Arc::clone(in_flight),
+            })
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.in_flight.store(false, Ordering::Release);
+    }
+}
+
+/// Wraps an async callback into an O(1) synchronous dispatcher that spawns each execution on
+/// `tokio`, enforcing [`OverlapPolicy::Skip`] with an atomic RAII drop guard.
+pub(crate) fn make_async_dispatcher<F, Fut>(
+    callback: F,
+    overlap: OverlapPolicy,
+) -> impl Fn() + Send + Sync + 'static
+where
+    F: Fn() -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    let cb = Arc::new(callback);
+    let in_flight = match overlap {
+        OverlapPolicy::Allow => None,
+        OverlapPolicy::Skip => Some(Arc::new(AtomicBool::new(false))),
+    };
+    move || {
+        if let Some(ref flag) = in_flight {
+            let Some(guard) = InFlightGuard::try_acquire(flag) else {
+                return;
+            };
+            let cb = Arc::clone(&cb);
+            tokio::spawn(async move {
+                let _guard = guard;
+                cb().await;
+            });
+        } else {
+            let cb = Arc::clone(&cb);
+            tokio::spawn(async move {
+                cb().await;
+            });
+        }
+    }
+}
+
 pub(crate) fn spawn_cron_task<F>(
     scope: CancellationScope,
     schedule: CronSchedule,
     start_utc_ms: i64,
     next_run_atom: Option<Arc<AtomicI64>>,
+    paused: Arc<AtomicBool>,
     callback: F,
 ) -> AbortHandle
 where
@@ -80,11 +138,15 @@ where
                     if let Some(ref atom) = next_run_atom {
                         atom.store(NO_NEXT_RUN, Ordering::Release);
                     }
-                    cb();
+                    if !paused.load(Ordering::Acquire) {
+                        cb();
+                    }
                     break;
                 }
             }
-            cb();
+            if !paused.load(Ordering::Acquire) {
+                cb();
+            }
         }
     });
     join.abort_handle()
@@ -98,16 +160,22 @@ pub(crate) fn normalize_interval_delay(delay: Duration) -> Duration {
     }
 }
 
-/// Disposer handle returned by callback-based timers (`timeout_cb`, `interval_cb`).
+/// Control and disposer handle returned by callback-based and async timers.
 #[derive(Clone)]
 pub struct TimerHandle {
     dispose_fn: Arc<Mutex<Option<DisposeCallback>>>,
+    paused: Arc<AtomicBool>,
 }
 
 impl TimerHandle {
     pub(crate) fn new<F: FnOnce() + Send + 'static>(f: F) -> Self {
+        Self::with_pause(Arc::new(AtomicBool::new(false)), f)
+    }
+
+    pub(crate) fn with_pause<F: FnOnce() + Send + 'static>(paused: Arc<AtomicBool>, f: F) -> Self {
         Self {
             dispose_fn: Arc::new(Mutex::new(Some(Box::new(f)))),
+            paused,
         }
     }
 
@@ -116,6 +184,24 @@ impl TimerHandle {
         if let Some(f) = lock(&self.dispose_fn).take() {
             f();
         }
+    }
+
+    /// Temporarily suppresses timer firing in O(1) time without disposing the timer.
+    #[inline]
+    pub fn pause(&self) {
+        self.paused.store(true, Ordering::Release);
+    }
+
+    /// Resumes timer firing on subsequent ticks in O(1) time.
+    #[inline]
+    pub fn resume(&self) {
+        self.paused.store(false, Ordering::Release);
+    }
+
+    /// Returns `true` if this timer is currently paused.
+    #[inline]
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Acquire)
     }
 }
 
@@ -155,6 +241,8 @@ impl TimerService {
         let cb = Arc::new(Mutex::new(Some(callback)));
         let scope = self.scope.clone();
         let cb_task = Arc::clone(&cb);
+        let paused = Arc::new(AtomicBool::new(false));
+        let paused_task = Arc::clone(&paused);
         let disposer_state = Arc::new(Mutex::new(TimeoutDisposerState {
             completed: false,
             disposer_id: None,
@@ -172,7 +260,7 @@ impl TimerService {
             if let Some(id) = id {
                 scope.remove_disposer(id);
             }
-            if scope.is_disposed() {
+            if scope.is_disposed() || paused_task.load(Ordering::Acquire) {
                 return;
             }
             if let Some(f) = lock(&cb_task).take() {
@@ -204,7 +292,7 @@ impl TimerService {
 
         let scope_handle = self.scope.clone();
         let disposer_state_handle = Arc::clone(&disposer_state);
-        TimerHandle::new(move || {
+        TimerHandle::with_pause(paused, move || {
             abort.abort();
             lock(&cb).take();
             let id = {
@@ -262,6 +350,8 @@ impl TimerService {
 
         let cb = Arc::new(callback);
         let scope = self.scope.clone();
+        let paused = Arc::new(AtomicBool::new(false));
+        let paused_task = Arc::clone(&paused);
         let delay = normalize_interval_delay(delay);
         let start = Instant::now() + delay;
         let join = tokio::spawn(async move {
@@ -271,7 +361,9 @@ impl TimerService {
                 if scope.is_disposed() {
                     break;
                 }
-                cb();
+                if !paused_task.load(Ordering::Acquire) {
+                    cb();
+                }
             }
         });
 
@@ -282,12 +374,28 @@ impl TimerService {
         });
 
         let scope_handle = self.scope.clone();
-        TimerHandle::new(move || {
+        TimerHandle::with_pause(paused, move || {
             abort.abort();
             if let Some(id) = disposer_id {
                 scope_handle.remove_disposer(id);
             }
         })
+    }
+
+    /// Spawn an async `callback` repeatedly every `delay` on `tokio` without stalling the
+    /// scheduler loop, honoring `overlap` and returning a [`TimerHandle`] with pause/resume
+    /// and disposal controls.
+    pub fn interval_async<F, Fut>(
+        &self,
+        delay: Duration,
+        overlap: OverlapPolicy,
+        callback: F,
+    ) -> TimerHandle
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        self.interval_cb(delay, make_async_dispatcher(callback, overlap))
     }
 
     /// Yield every `delay` as an async [`IntervalStream`], supporting concurrent reads,
@@ -326,11 +434,13 @@ impl TimerService {
         }
 
         let start_utc_ms = current_utc_ms();
+        let paused = Arc::new(AtomicBool::new(false));
         let abort = spawn_cron_task(
             self.scope.clone(),
             schedule.clone(),
             start_utc_ms,
             None,
+            Arc::clone(&paused),
             callback,
         );
         let abort_scope = abort.clone();
@@ -339,11 +449,26 @@ impl TimerService {
         });
 
         let scope_handle = self.scope.clone();
-        TimerHandle::new(move || {
+        TimerHandle::with_pause(paused, move || {
             abort.abort();
             if let Some(id) = disposer_id {
                 scope_handle.remove_disposer(id);
             }
         })
+    }
+
+    /// Spawn an async `callback` repeatedly according to a [`CronSchedule`] on `tokio` without
+    /// stalling the scheduler loop, honoring `overlap` and returning a [`TimerHandle`].
+    pub fn cron_async<F, Fut>(
+        &self,
+        schedule: &CronSchedule,
+        overlap: OverlapPolicy,
+        callback: F,
+    ) -> TimerHandle
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        self.cron_cb(schedule, make_async_dispatcher(callback, overlap))
     }
 }
