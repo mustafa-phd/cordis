@@ -4,8 +4,9 @@ use std::sync::{Arc, LazyLock};
 
 use cordis_fs::{GlobMatcher, WatchFilter};
 
-use super::toolchain::{preset_watch_extensions, preset_watch_filenames};
-use super::types::{BuildError, ResolvedPluginBuild};
+use super::types::{
+    BuildError, ResolvedPluginBuild, preset_watch_extensions, preset_watch_filenames,
+};
 use crate::config::PluginToolchain;
 
 /// Default language build cache and VCS directory names excluded in O(1) via `HashSet`.
@@ -23,19 +24,42 @@ pub const DEFAULT_IGNORED_WATCH_DIRS: &[&str] = &[
 static DEFAULT_IGNORED_DIR_SET: LazyLock<HashSet<&'static str>> =
     LazyLock::new(|| DEFAULT_IGNORED_WATCH_DIRS.iter().copied().collect());
 
-static RUST_PRESET_EXT_SET: LazyLock<HashSet<String>> = LazyLock::new(|| {
-    preset_watch_extensions(PluginToolchain::Rust)
-        .iter()
-        .map(|s| (*s).to_string())
-        .collect()
+static PRESET_WATCH_SETS: LazyLock<[(HashSet<String>, HashSet<String>); 7]> = LazyLock::new(|| {
+    [
+        PluginToolchain::Rust,
+        PluginToolchain::C,
+        PluginToolchain::Cpp,
+        PluginToolchain::Go,
+        PluginToolchain::Python,
+        PluginToolchain::Js,
+        PluginToolchain::Ts,
+    ]
+    .map(|tc| {
+        (
+            preset_watch_extensions(tc)
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            preset_watch_filenames(tc)
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+        )
+    })
 });
 
-static RUST_PRESET_FILE_SET: LazyLock<HashSet<String>> = LazyLock::new(|| {
-    preset_watch_filenames(PluginToolchain::Rust)
-        .iter()
-        .map(|s| (*s).to_string())
-        .collect()
-});
+fn preset_watch_sets(toolchain: PluginToolchain) -> &'static (HashSet<String>, HashSet<String>) {
+    let idx = match toolchain {
+        PluginToolchain::Auto | PluginToolchain::Rust => 0,
+        PluginToolchain::C => 1,
+        PluginToolchain::Cpp => 2,
+        PluginToolchain::Go => 3,
+        PluginToolchain::Python => 4,
+        PluginToolchain::Js => 5,
+        PluginToolchain::Ts => 6,
+    };
+    &PRESET_WATCH_SETS[idx]
+}
 
 /// Normalizes a configured watch extension by trimming whitespace, stripping leading `.`,
 /// and lowercasing ASCII characters (e.g. `".WIT"` -> `Some("wit")`).
@@ -197,7 +221,7 @@ pub fn matches_source_watch_path(
     )
 }
 
-/// Pure zero-regex predicate evaluating O(1) `HashSet` watch rules for a specific [`PluginToolchain`].
+/// Pure zero-regex, zero-allocation predicate evaluating O(1) `HashSet` watch rules for a specific [`PluginToolchain`].
 pub fn matches_source_watch_path_for_toolchain(
     rel: &str,
     is_dir: bool,
@@ -207,22 +231,15 @@ pub fn matches_source_watch_path_for_toolchain(
     extra_ignore_dirs: &HashSet<String>,
     watch_extensions: &HashSet<String>,
 ) -> bool {
-    let preset_exts: HashSet<String> = preset_watch_extensions(toolchain)
-        .iter()
-        .map(|s| (*s).to_string())
-        .collect();
-    let preset_files: HashSet<String> = preset_watch_filenames(toolchain)
-        .iter()
-        .map(|s| (*s).to_string())
-        .collect();
+    let (preset_exts, preset_files) = preset_watch_sets(toolchain);
     matches_source_watch_path_inner(
         rel,
         is_dir,
         extra_watch_rel_paths,
         ignore_matcher,
         extra_ignore_dirs,
-        &preset_exts,
-        &preset_files,
+        preset_exts,
+        preset_files,
         watch_extensions,
     )
 }
@@ -242,14 +259,15 @@ pub fn matches_source_watch_path_with_filters(
     watch_extensions: &HashSet<String>,
 ) -> bool {
     let empty_ignore_dirs = HashSet::new();
+    let (preset_exts, preset_files) = preset_watch_sets(PluginToolchain::Rust);
     matches_source_watch_path_inner(
         rel,
         is_dir,
         extra_watch_rel_paths,
         ignore_matcher,
         &empty_ignore_dirs,
-        &RUST_PRESET_EXT_SET,
-        &RUST_PRESET_FILE_SET,
+        preset_exts,
+        preset_files,
         watch_extensions,
     )
 }

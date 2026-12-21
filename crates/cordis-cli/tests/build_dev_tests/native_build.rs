@@ -1,12 +1,19 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use cordis_cli::{
-    BuildError, BuildRunOptions, PluginBuildConfig, SourceWatchIndex, atomic_write_wasm,
-    build_all_plugins, matches_source_watch_path, resolve_plugin_builds, source_watch_filter,
+    BuildError, BuildOptions, BuildRunOptions, CORDIS_PLUGIN_WIT, DEFAULT_IGNORED_WATCH_DIRS,
+    EnvLoadOptions, KeygenOptions, NativeRuntime, PluginBuildConfig, PluginToolchain,
+    SourceWatchIndex, VerifyWasmOptions, WorkerConfig, atomic_write_wasm, build_all_plugins,
+    build_single_plugin, detect_plugin_toolchain, find_wasm_sidecar_manifest,
+    format_manifest_inspect_output, load_wasm_manifest_file, matches_source_watch_path,
+    matches_source_watch_path_for_toolchain, resolve_plugin_builds, run_build, run_keygen,
+    run_manifest_compile, run_manifest_inspect, run_manifest_validate, run_verify_wasm, run_wit,
+    source_watch_filter,
 };
 use cordis_fs::CompiledWatchFilter;
+use cordis_logger::LoggerService;
 use cordis_wasm_host::encode_postcard;
 use serde::{Deserialize, Serialize};
 
@@ -356,4 +363,415 @@ async fn build_all_plugins_compiles_in_parallel_and_reports_diagnostics_on_failu
         std::fs::read(tmp.path().join("dist/a.wasm")).unwrap(),
         wasm_a
     );
+}
+
+fn minimal_build_cfg(
+    id: &str,
+    source: &str,
+    output: &str,
+    toolchain: Option<PluginToolchain>,
+) -> PluginBuildConfig {
+    PluginBuildConfig {
+        id: Some(id.to_string()),
+        source: source.to_string(),
+        toolchain,
+        sign_key: None,
+        watch: Vec::new(),
+        watch_ignore: Vec::new(),
+        ignore_dirs: Vec::new(),
+        watch_extensions: Vec::new(),
+        build: Vec::new(),
+        output: output.to_string(),
+        artifact: None,
+    }
+}
+
+#[tokio::test]
+async fn polyglot_auto_detection_preset_argv_missing_binary_and_o1_watch_sets() {
+    type Fixture = (
+        &'static str,
+        &'static [(&'static str, &'static str)],
+        PluginToolchain,
+        &'static str,
+    );
+    let tmp = TempDir::new("polyglot-all");
+    let fixtures: &[Fixture] = &[
+        (
+            "rust-p",
+            &[("Cargo.toml", "[package]\nname=\"r\"\n")],
+            PluginToolchain::Rust,
+            "cargo",
+        ),
+        (
+            "go-p",
+            &[("go.mod", "module example.com/p\n")],
+            PluginToolchain::Go,
+            "tinygo",
+        ),
+        (
+            "py-p",
+            &[("pyproject.toml", ""), ("plugin.py", "pass\n")],
+            PluginToolchain::Python,
+            "componentize-py",
+        ),
+        (
+            "py-r",
+            &[("requirements.txt", "componentize-py\n")],
+            PluginToolchain::Python,
+            "componentize-py",
+        ),
+        (
+            "js-p",
+            &[("package.json", "{}"), ("index.js", "export {}")],
+            PluginToolchain::Js,
+            "jco",
+        ),
+        (
+            "ts-p",
+            &[
+                ("package.json", "{}"),
+                ("tsconfig.json", "{}"),
+                ("src/index.ts", "export {}"),
+            ],
+            PluginToolchain::Ts,
+            "jco",
+        ),
+        (
+            "c-p",
+            &[("plugin.c", "int main(void){return 0;}\n")],
+            PluginToolchain::C,
+            "clang",
+        ),
+        (
+            "cpp-p",
+            &[
+                ("CMakeLists.txt", "project(p)\n"),
+                ("plugin.cpp", "int main(){return 0;}\n"),
+            ],
+            PluginToolchain::Cpp,
+            "clang++",
+        ),
+    ];
+    let mut configs = Vec::new();
+    for (dir_name, files, expected_tc, _) in fixtures {
+        let dir = tmp.path().join(dir_name);
+        for (rel, body) in *files {
+            let p = dir.join(rel);
+            if let Some(parent) = p.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(p, body).unwrap();
+        }
+        assert_eq!(detect_plugin_toolchain(&dir), Some(*expected_tc));
+        configs.push(minimal_build_cfg(
+            dir_name,
+            &format!("./{dir_name}"),
+            &format!("./dist/{dir_name}.wasm"),
+            None,
+        ));
+    }
+
+    let specs = resolve_plugin_builds(
+        &configs,
+        tmp.path(),
+        &BuildRunOptions {
+            release: true,
+            ..BuildRunOptions::default()
+        },
+    )
+    .expect("resolve polyglot specs");
+    for (spec, (_, _, expected_tc, expected_bin)) in specs.iter().zip(fixtures.iter()) {
+        assert_eq!(spec.toolchain, *expected_tc);
+        assert_eq!(spec.command_argv[0], *expected_bin);
+        assert!(!matches!(
+            spec.command_argv[0].as_str(),
+            "sh" | "/bin/sh" | "cmd"
+        ));
+    }
+    assert!(matches!(
+        resolve_plugin_builds(
+            &[minimal_build_cfg("bad", "./go-p", "./dist/go.so", None)],
+            tmp.path(),
+            &BuildRunOptions::default(),
+        ),
+        Err(BuildError::Policy(_))
+    ));
+
+    // Actionable error on missing binary
+    let mut missing_cfg = minimal_build_cfg(
+        "missing-go",
+        "./go-p",
+        "./dist/m.wasm",
+        Some(PluginToolchain::Go),
+    );
+    missing_cfg.build = vec!["__cordis_missing_tinygo__".into()];
+    let missing_spec =
+        resolve_plugin_builds(&[missing_cfg], tmp.path(), &BuildRunOptions::default()).unwrap();
+    match build_single_plugin(&missing_spec[0]).await.unwrap_err() {
+        BuildError::Spawn { message, .. } => {
+            assert!(
+                message.contains("toolchain `go`") && message.contains("TinyGo"),
+                "{message}"
+            );
+        }
+        other => panic!("expected BuildError::Spawn, got {other:?}"),
+    }
+
+    // O(1) watch sets: default caches, .wasm/.wasm.sig, custom ignore_dirs, and per-preset extensions + .wit
+    let empty = HashSet::new();
+    let sig_ext: HashSet<String> = ["sig".into()].into_iter().collect();
+    let custom_ignore: HashSet<String> = ["vendor".into()].into_iter().collect();
+    for dir in DEFAULT_IGNORED_WATCH_DIRS {
+        assert!(!matches_source_watch_path(
+            &format!("{dir}/src/lib.rs"),
+            false,
+            &empty
+        ));
+        assert!(!matches_source_watch_path_for_toolchain(
+            &format!("nested/{dir}/main.go"),
+            false,
+            PluginToolchain::Go,
+            &empty,
+            None,
+            &empty,
+            &empty
+        ));
+    }
+    for out in ["out/p.wasm", "out/p.wasm.sig", "out/p.WASM.SIG"] {
+        assert!(!matches_source_watch_path_for_toolchain(
+            out,
+            false,
+            PluginToolchain::Rust,
+            &empty,
+            None,
+            &empty,
+            &sig_ext
+        ));
+    }
+    assert!(!matches_source_watch_path_for_toolchain(
+        "vendor/mod.go",
+        false,
+        PluginToolchain::Go,
+        &empty,
+        None,
+        &custom_ignore,
+        &empty
+    ));
+
+    for (tc, yes, no) in [
+        (
+            PluginToolchain::Rust,
+            &["src/lib.rs", "Cargo.toml", "a.wit"][..],
+            &["main.go", "app.py"][..],
+        ),
+        (
+            PluginToolchain::Go,
+            &["main.go", "go.mod", "go.sum", "a.wit"],
+            &["lib.rs", "app.py"],
+        ),
+        (
+            PluginToolchain::Python,
+            &[
+                "app.py",
+                "a.pyi",
+                "pyproject.toml",
+                "requirements.txt",
+                "a.wit",
+            ],
+            &["lib.rs", "main.go"],
+        ),
+        (
+            PluginToolchain::Js,
+            &["index.js", "a.mjs", "b.cjs", "package.json", "a.wit"],
+            &["index.ts", "lib.rs"],
+        ),
+        (
+            PluginToolchain::Ts,
+            &[
+                "index.ts",
+                "a.mts",
+                "b.cts",
+                "a.js",
+                "tsconfig.json",
+                "package.json",
+                "a.wit",
+            ],
+            &["lib.rs", "main.go"],
+        ),
+        (
+            PluginToolchain::C,
+            &["p.c", "a.h", "CMakeLists.txt", "Makefile", "a.wit"],
+            &["p.cpp", "lib.rs"],
+        ),
+        (
+            PluginToolchain::Cpp,
+            &["p.cpp", "a.cc", "b.cxx", "a.hpp", "CMakeLists.txt", "a.wit"],
+            &["lib.rs", "main.go"],
+        ),
+    ] {
+        for p in yes {
+            assert!(
+                matches_source_watch_path_for_toolchain(p, false, tc, &empty, None, &empty, &empty),
+                "{tc}: {p}"
+            );
+        }
+        for p in no {
+            assert!(
+                !matches_source_watch_path_for_toolchain(
+                    p, false, tc, &empty, None, &empty, &empty
+                ),
+                "{tc}: {p}"
+            );
+        }
+    }
+    let idx = SourceWatchIndex::from_specs(&specs);
+    assert!(
+        idx.preset_extensions_for(&specs[1].source_dir)
+            .unwrap()
+            .contains("go")
+    );
+}
+
+#[tokio::test]
+async fn polyglot_signing_strict_boot_wit_and_manifest_roundtrip() {
+    let tmp = TempDir::new("polyglot-sign-tool");
+    let sk_path = tmp.path().join("dev.sk");
+    let pk_path = tmp.path().join("dev.pk");
+    run_keygen(&KeygenOptions {
+        out_secret: sk_path.to_string_lossy().into_owned(),
+        out_public: pk_path.to_string_lossy().into_owned(),
+        force: true,
+    })
+    .unwrap();
+
+    let plug_dir = tmp.path().join("plug");
+    std::fs::create_dir_all(&plug_dir).unwrap();
+    let wasm_bytes =
+        build_static_component_wasm(&encode_postcard(&RevPayload { rev: 42 }).unwrap());
+    std::fs::write(plug_dir.join("prebuilt.wasm"), &wasm_bytes).unwrap();
+
+    // 1. Per-plugin sign_key + verify-wasm
+    let mut per_cfg = minimal_build_cfg(
+        "signed-go",
+        "./plug",
+        "./dist/per.wasm",
+        Some(PluginToolchain::Go),
+    );
+    per_cfg.sign_key = Some("./dev.sk".into());
+    per_cfg.build = vec!["cp".into(), "prebuilt.wasm".into(), "staged.wasm".into()];
+    per_cfg.artifact = Some("./staged.wasm".into());
+    let specs = resolve_plugin_builds(&[per_cfg], tmp.path(), &BuildRunOptions::default()).unwrap();
+    assert!(build_all_plugins(&specs, Some(1)).await.is_ok());
+    let verified = run_verify_wasm(&VerifyWasmOptions {
+        wasm_path: tmp
+            .path()
+            .join("dist/per.wasm")
+            .to_string_lossy()
+            .into_owned(),
+        sig_path: None,
+        trust_keys: vec![pk_path.to_string_lossy().into_owned()],
+        plugin_name: Some("signed-go".into()),
+    })
+    .expect("signature must verify");
+    assert_eq!(verified.plugin_name.as_deref(), Some("signed-go"));
+
+    // 2. CLI `--sign-key` via `run_build` + strict `NativeRuntime::boot`
+    let cfg_path = tmp.path().join("cordis.yml");
+    std::fs::write(
+        &cfg_path,
+        "- id: cli-signed\n  source: ./plug\n  build: [cp, prebuilt.wasm, staged.wasm]\n  artifact: ./staged.wasm\n  output: ./dist/cli-signed.wasm\n",
+    )
+    .unwrap();
+    assert_eq!(
+        run_build(
+            &BuildOptions {
+                path: cfg_path.to_string_lossy().into_owned(),
+                release: false,
+                target: "wasm32-wasip2".into(),
+                jobs: Some(1),
+                sign_key: Some(sk_path.to_string_lossy().into_owned()),
+                env: EnvLoadOptions::default(),
+            },
+            &BTreeMap::new(),
+        )
+        .await
+        .unwrap(),
+        0
+    );
+    let runtime_cfg = tmp.path().join("runtime.yml");
+    std::fs::write(&runtime_cfg, "[]\n").unwrap();
+    let logger_svc = LoggerService::new();
+    let rt = NativeRuntime::boot_with_options(
+        &WorkerConfig {
+            path: runtime_cfg.to_string_lossy().into_owned(),
+            wasm_plugins: vec![
+                tmp.path()
+                    .join("dist/cli-signed.wasm")
+                    .to_string_lossy()
+                    .into_owned(),
+            ],
+            trust_keys: vec![pk_path.to_string_lossy().into_owned()],
+            allow_unsigned_wasm: false,
+            ..WorkerConfig::default()
+        },
+        &logger_svc.logger("strict-boot"),
+        Some(&BTreeMap::new()),
+        &[],
+    )
+    .await
+    .expect("signed plugin boots under Strict trust policy");
+    rt.shutdown(None).await;
+
+    // 3. `cordis wit` exact match
+    let expected_wit = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../cordis-wasm-host/wit/cordis-plugin.wit"),
+    )
+    .unwrap();
+    assert_eq!(CORDIS_PLUGIN_WIT, expected_wit);
+    let wit_out = tmp.path().join("nested/cordis-plugin.wit");
+    let wit_res = run_wit(Some(&wit_out.to_string_lossy())).unwrap();
+    assert_eq!(wit_res.bytes_written, expected_wit.len());
+    assert_eq!(std::fs::read_to_string(&wit_out).unwrap(), expected_wit);
+
+    // 4. `cordis manifest compile|inspect|validate` + sidecar discovery
+    let demo_wasm = tmp.path().join("demo.wasm");
+    std::fs::write(&demo_wasm, b"\0asm\x01\x00\x00\x00").unwrap();
+    let json_in = tmp.path().join("demo.manifest.json");
+    std::fs::write(
+        &json_in,
+        r#"{"name":"demo-poly","inject":["logger","http"],"allowed_events":["app:ready"],"fs_root":"data"}"#,
+    )
+    .unwrap();
+    let postcard_out = tmp.path().join("demo.wasm.postcard");
+    let compiled = run_manifest_compile(
+        &json_in.to_string_lossy(),
+        Some(&postcard_out.to_string_lossy()),
+    )
+    .unwrap();
+    assert_eq!(compiled.plugin_name, "demo-poly");
+    assert_eq!(
+        find_wasm_sidecar_manifest(&demo_wasm).as_deref(),
+        Some(postcard_out.as_path())
+    );
+    let loaded = load_wasm_manifest_file(&postcard_out).unwrap();
+    assert_eq!(loaded.name, "demo-poly");
+    assert_eq!(loaded.fs_root.as_deref(), Some("data"));
+
+    let inspected = run_manifest_inspect(&postcard_out.to_string_lossy()).unwrap();
+    assert!(
+        format_manifest_inspect_output(&inspected, false)
+            .unwrap()
+            .contains("http, logger")
+    );
+    assert!(
+        format_manifest_inspect_output(&inspected, true)
+            .unwrap()
+            .contains("\"demo-poly\"")
+    );
+    let validated = run_manifest_validate(&postcard_out.to_string_lossy()).unwrap();
+    assert!(validated.valid && validated.inject_count == 2);
+
+    let bad_json = tmp.path().join("bad.json");
+    std::fs::write(&bad_json, r#"{"name":"bad","inject":[""]}"#).unwrap();
+    assert!(run_manifest_compile(&bad_json.to_string_lossy(), None).is_err());
 }

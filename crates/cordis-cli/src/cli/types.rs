@@ -266,30 +266,12 @@ pub struct WitOptions {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ManifestAction {
     /// Compile a JSON manifest (parsed with `sonic-rs`) into a validated binary `.postcard` sidecar.
-    Compile(ManifestCompileOptions),
+    Compile {
+        input_path: String,
+        out_path: Option<String>,
+    },
     /// Inspect an existing `.postcard` (or explicit `.json`) plugin manifest.
-    Inspect(ManifestInspectOptions),
+    Inspect { path: String, json: bool },
     /// Validate an existing `.postcard` (or explicit `.json`) plugin manifest.
-    Validate(ManifestValidateOptions),
-}
-
-/// Resolved options for `cordis manifest compile <input>`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ManifestCompileOptions {
-    pub input_path: String,
-    pub out_path: Option<String>,
-}
-
-/// Resolved options for `cordis manifest inspect <path>`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ManifestInspectOptions {
-    pub path: String,
-    pub json: bool,
-}
-
-/// Resolved options for `cordis manifest validate <path>`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ManifestValidateOptions {
-    pub path: String,
-    pub json: bool,
+    Validate { path: String, json: bool },
 }

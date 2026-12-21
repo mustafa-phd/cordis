@@ -9,11 +9,10 @@ use cordis_wasm_host::WasmSignatureEnvelope;
 use futures_util::stream::{self, StreamExt};
 use tokio::process::Command;
 
-use super::toolchain::missing_toolchain_hint;
 use super::types::{
     BuildError, BuildRunOptions, BuildSummary, PluginBuildOutcome, PluginBuildSuccess,
     ResolvedPluginBuild, canonicalize_best_effort, default_build_concurrency,
-    load_plugin_builds_from_file, next_cordis_tmp_name,
+    load_plugin_builds_from_file, missing_toolchain_hint, next_cordis_tmp_name,
 };
 use crate::cli::BuildOptions;
 use crate::config::validate_wasm_plugin_path;
@@ -134,6 +133,16 @@ pub async fn build_single_plugin_with_signing(
         )));
     }
 
+    let loaded_plugin_key = if signing_key.is_none() {
+        match spec.sign_key_path.as_deref() {
+            Some(key_path) => Some(load_secret_key(key_path).map_err(BuildError::Config)?),
+            None => None,
+        }
+    } else {
+        None
+    };
+    let effective_key = signing_key.or(loaded_plugin_key.as_ref());
+
     let started = Instant::now();
     let mut cmd = Command::new(program);
     cmd.args(&spec.command_argv[1..])
@@ -164,16 +173,6 @@ pub async fn build_single_plugin_with_signing(
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
         });
     }
-
-    let loaded_plugin_key = if signing_key.is_none() {
-        match spec.sign_key_path.as_deref() {
-            Some(key_path) => Some(load_secret_key(key_path).map_err(BuildError::Config)?),
-            None => None,
-        }
-    } else {
-        None
-    };
-    let effective_key = signing_key.or(loaded_plugin_key.as_ref());
 
     let bytes_written = finalize_wasm_artifact(spec, effective_key).await?;
 

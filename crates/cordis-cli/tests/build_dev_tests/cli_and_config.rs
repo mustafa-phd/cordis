@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 
 use cordis_cli::{
     CliAction, CliError, DEFAULT_DEV_DEBOUNCE_MS, DEFAULT_DEV_HMR_PORT, DEFAULT_WASM_BUILD_TARGET,
-    PluginBuildConfig, Shell, WorkerConfig, check_yaml_content, extract_plugin_builds, parse_args,
-    render_completions,
+    ManifestAction, PluginBuildConfig, PluginToolchain, Shell, WitOptions, WorkerConfig,
+    check_yaml_content, extract_plugin_builds, parse_args, render_completions,
 };
 use cordis_config_core::parse_yaml;
 
@@ -376,5 +376,127 @@ fn cli_parses_repeatable_watch_ignore_and_watch_ext_flags_and_completions() {
             script.contains("watch-ext"),
             "{shell} completions should include `--watch-ext`"
         );
+    }
+}
+
+#[test]
+fn polyglot_yaml_wit_manifest_cli_and_help_text() {
+    let yaml = r#"
+- id: legacy
+  source: ./crates/legacy
+  output: ./dist/legacy.wasm
+- id: go-plug
+  source: ./plugins/go
+  output: ./dist/go.wasm
+  toolchain: go
+  sign_key: ./keys/dev.sk
+  ignore_dirs: [vendor, .cache]
+  watch_extensions: [.tmpl]
+- id: ts-camel
+  source: ./plugins/ts
+  output: ./dist/ts.wasm
+  toolchain: ts
+  signKey: ./keys/ts.sk
+  ignoreDirs: [.turbo]
+"#;
+    let builds = extract_plugin_builds(&parse_yaml(yaml).value).expect("valid polyglot YAML");
+    assert_eq!(builds.len(), 3);
+    assert_eq!(builds[0].toolchain, None);
+    assert_eq!(builds[1].toolchain, Some(PluginToolchain::Go));
+    assert_eq!(builds[1].sign_key.as_deref(), Some("./keys/dev.sk"));
+    assert_eq!(builds[1].ignore_dirs, vec!["vendor", ".cache"]);
+    assert_eq!(builds[2].toolchain, Some(PluginToolchain::Ts));
+    assert_eq!(builds[2].sign_key.as_deref(), Some("./keys/ts.sk"));
+    assert_eq!(builds[2].ignore_dirs, vec![".turbo"]);
+    assert!(
+        extract_plugin_builds(
+            &parse_yaml("- source: ./x\n  output: ./x.wasm\n  toolchain: cobol\n").value
+        )
+        .is_err()
+    );
+
+    assert_eq!(
+        parse_args(&args(&["wit"]), WorkerConfig::default(), false).unwrap(),
+        CliAction::Wit(WitOptions { out_path: None })
+    );
+    assert_eq!(
+        parse_args(
+            &args(&["wit", "export", "-o", "./out.wit"]),
+            WorkerConfig::default(),
+            false
+        )
+        .unwrap(),
+        CliAction::Wit(WitOptions {
+            out_path: Some("./out.wit".into())
+        })
+    );
+    assert_eq!(
+        parse_args(
+            &args(&["manifest", "compile", "./m.json", "-o", "./p.wasm.postcard"]),
+            WorkerConfig::default(),
+            false,
+        )
+        .unwrap(),
+        CliAction::Manifest(ManifestAction::Compile {
+            input_path: "./m.json".into(),
+            out_path: Some("./p.wasm.postcard".into()),
+        })
+    );
+    assert_eq!(
+        parse_args(
+            &args(&["manifest", "build", "./m.json"]),
+            WorkerConfig::default(),
+            false
+        )
+        .unwrap(),
+        CliAction::Manifest(ManifestAction::Compile {
+            input_path: "./m.json".into(),
+            out_path: None,
+        })
+    );
+    assert_eq!(
+        parse_args(
+            &args(&["manifest", "inspect", "./p.wasm.postcard", "--json"]),
+            WorkerConfig::default(),
+            false,
+        )
+        .unwrap(),
+        CliAction::Manifest(ManifestAction::Inspect {
+            path: "./p.wasm.postcard".into(),
+            json: true,
+        })
+    );
+    assert_eq!(
+        parse_args(
+            &args(&["manifest", "validate", "./p.wasm.postcard"]),
+            WorkerConfig::default(),
+            false,
+        )
+        .unwrap(),
+        CliAction::Manifest(ManifestAction::Validate {
+            path: "./p.wasm.postcard".into(),
+            json: false,
+        })
+    );
+    assert!(matches!(
+        parse_args(&args(&["manifest"]), WorkerConfig::default(), false),
+        Err(CliError::Runtime(_))
+    ));
+
+    let CliAction::Output(build_help) =
+        parse_args(&args(&["help", "build"]), WorkerConfig::default(), false).unwrap()
+    else {
+        panic!("expected help output");
+    };
+    assert!(build_help.contains("polyglot") && build_help.contains("presets that accept a target"));
+    let CliAction::Output(dev_help) =
+        parse_args(&args(&["help", "dev"]), WorkerConfig::default(), false).unwrap()
+    else {
+        panic!("expected help output");
+    };
+    assert!(dev_help.contains("polyglot"));
+    for shell in [Shell::Bash, Shell::Zsh, Shell::Fish] {
+        let script = render_completions(shell);
+        assert!(script.contains("wit") && script.contains("manifest"));
     }
 }

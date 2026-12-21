@@ -789,6 +789,27 @@ pub fn validate_wasm_plugin_path(path: &str) -> Result<(), PluginPolicyError> {
 /// (e.g., `plugin.wasm` -> `plugin.wasm.postcard` or `plugin.manifest.postcard`).
 pub const WASM_MANIFEST_SIDECAR_EXT: &str = "postcard";
 
+/// Exact contents of `crates/cordis-wasm-host/wit/cordis-plugin.wit` embedded read-only at compile time.
+pub const CORDIS_PLUGIN_WIT: &str = include_str!("../../cordis-wasm-host/wit/cordis-plugin.wit");
+
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_MANIFEST_FILE_BYTES: u64 = 1024 * 1024;
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_bounded_manifest_bytes(path: &std::path::Path) -> Result<Vec<u8>, String> {
+    let meta = std::fs::metadata(path)
+        .map_err(|err| format!("failed to read wasm manifest {}: {err}", path.display()))?;
+    if meta.len() > MAX_MANIFEST_FILE_BYTES {
+        return Err(format!(
+            "wasm manifest {} exceeds maximum allowed size of {} bytes",
+            path.display(),
+            MAX_MANIFEST_FILE_BYTES
+        ));
+    }
+    std::fs::read(path)
+        .map_err(|err| format!("failed to read wasm manifest {}: {err}", path.display()))
+}
+
 /// Discovers an adjacent binary `postcard` sidecar manifest for a `.wasm` plugin path.
 ///
 /// Checks `<path>.postcard` (e.g. `foo.wasm.postcard`) first, then `<stem>.manifest.postcard`
@@ -817,8 +838,7 @@ pub fn find_wasm_sidecar_manifest(wasm_path: &std::path::Path) -> Option<std::pa
 pub fn load_wasm_manifest_file(
     path: &std::path::Path,
 ) -> Result<cordis_wasm_host::WasmPluginManifest, String> {
-    let bytes = std::fs::read(path)
-        .map_err(|err| format!("failed to read wasm manifest {}: {err}", path.display()))?;
+    let bytes = read_bounded_manifest_bytes(path)?;
     let is_json = path
         .extension()
         .and_then(|ext| ext.to_str())
@@ -842,4 +862,214 @@ pub fn load_wasm_manifest_file(
         .validate()
         .map_err(|err| format!("invalid wasm manifest {}: {err}", path.display()))?;
     Ok(manifest)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WitExportOutput {
+    pub out_path: Option<std::path::PathBuf>,
+    pub bytes_written: usize,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManifestCompileOutput {
+    pub input_path: std::path::PathBuf,
+    pub output_path: std::path::PathBuf,
+    pub plugin_name: String,
+    pub bytes_written: usize,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManifestInspectOutput {
+    pub path: std::path::PathBuf,
+    pub manifest: cordis_wasm_host::WasmPluginManifest,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ManifestValidateOutput {
+    pub path: String,
+    pub valid: bool,
+    pub name: String,
+    pub inject_count: usize,
+    pub allowed_events_count: usize,
+    pub allowed_outbound_hosts_count: usize,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn write_file_atomic(path: &std::path::Path, bytes: &[u8], label: &str) -> Result<(), String> {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(dir) = parent {
+        std::fs::create_dir_all(dir)
+            .map_err(|err| format!("failed to create output directory {}: {err}", dir.display()))?;
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("output");
+    let tmp = path.with_file_name(format!(".{file_name}.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, bytes)
+        .map_err(|err| format!("failed to write {label} {}: {err}", tmp.display()))?;
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("failed to write {label} {}: {err}", path.display()));
+    }
+    Ok(())
+}
+
+/// Exports the embedded `cordis-plugin.wit` contract either to `out_path` or stdout.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn run_wit(out_path: Option<&str>) -> Result<WitExportOutput, String> {
+    let out_path = match out_path {
+        Some(raw) => {
+            let path = std::path::PathBuf::from(raw);
+            write_file_atomic(&path, CORDIS_PLUGIN_WIT.as_bytes(), "WIT contract")?;
+            Some(path)
+        }
+        None => None,
+    };
+    Ok(WitExportOutput {
+        out_path,
+        bytes_written: CORDIS_PLUGIN_WIT.len(),
+    })
+}
+
+/// Resolves the default `.postcard` output path for `cordis manifest compile <input>`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn default_manifest_output_path(input_path: &std::path::Path) -> std::path::PathBuf {
+    if input_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+    {
+        input_path.with_extension(WASM_MANIFEST_SIDECAR_EXT)
+    } else {
+        let mut appended = input_path.as_os_str().to_os_string();
+        appended.push(".");
+        appended.push(WASM_MANIFEST_SIDECAR_EXT);
+        std::path::PathBuf::from(appended)
+    }
+}
+
+/// Parses a JSON manifest via `sonic-rs`, validates it, and atomically writes a binary `.postcard` sidecar.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn run_manifest_compile(
+    input_path: &str,
+    out_path: Option<&str>,
+) -> Result<ManifestCompileOutput, String> {
+    let input = std::path::PathBuf::from(input_path);
+    let raw = read_bounded_manifest_bytes(&input)?;
+    let manifest: cordis_wasm_host::WasmPluginManifest = sonic_rs::from_slice(&raw)
+        .map_err(|err| format!("failed to parse JSON manifest {}: {err}", input.display()))?;
+    manifest
+        .validate()
+        .map_err(|err| format!("invalid manifest {}: {err}", input.display()))?;
+    let encoded = cordis_wasm_host::encode_postcard(&manifest).map_err(|err| {
+        format!(
+            "failed to encode postcard manifest {}: {err}",
+            input.display()
+        )
+    })?;
+    let output = out_path
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| default_manifest_output_path(&input));
+    write_file_atomic(&output, &encoded, "postcard manifest")?;
+    Ok(ManifestCompileOutput {
+        input_path: input,
+        output_path: output,
+        plugin_name: manifest.name,
+        bytes_written: encoded.len(),
+    })
+}
+
+/// Loads and validates an existing `.postcard` (or explicit `.json`) plugin manifest for inspection.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn run_manifest_inspect(path: &str) -> Result<ManifestInspectOutput, String> {
+    let path = std::path::PathBuf::from(path);
+    let manifest = load_wasm_manifest_file(&path)?;
+    Ok(ManifestInspectOutput { path, manifest })
+}
+
+/// Loads and validates an existing `.postcard` (or explicit `.json`) plugin manifest.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn run_manifest_validate(path: &str) -> Result<ManifestValidateOutput, String> {
+    let path_buf = std::path::PathBuf::from(path);
+    let manifest = load_wasm_manifest_file(&path_buf)?;
+    Ok(ManifestValidateOutput {
+        path: path_buf.display().to_string(),
+        valid: true,
+        name: manifest.name,
+        inject_count: manifest.inject.len(),
+        allowed_events_count: manifest.allowed_events.len(),
+        allowed_outbound_hosts_count: manifest.allowed_outbound_hosts.len(),
+    })
+}
+
+/// Formats [`ManifestInspectOutput`] as pretty JSON (via `sonic-rs`) or deterministic human text.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn format_manifest_inspect_output(
+    out: &ManifestInspectOutput,
+    json: bool,
+) -> Result<String, String> {
+    if json {
+        return sonic_rs::to_string_pretty(&out.manifest)
+            .map_err(|err| format!("failed to serialize manifest as JSON: {err}"));
+    }
+    let m = &out.manifest;
+    let label = if m.name.is_empty() {
+        "<unnamed>"
+    } else {
+        &m.name
+    };
+    let mut lines = vec![
+        format!("Manifest: {}", out.path.display()),
+        format!("  name: {label}"),
+    ];
+    for (key, set) in [
+        ("inject", &m.inject),
+        ("allowed_events", &m.allowed_events),
+        ("allowed_outbound_hosts", &m.allowed_outbound_hosts),
+        ("allowed_env", &m.allowed_env),
+        ("allowed_kv_stores", &m.allowed_kv_stores),
+        ("allowed_variables", &m.allowed_variables),
+    ] {
+        let rendered = if set.is_empty() {
+            "(none)".to_string()
+        } else {
+            let mut items: Vec<&str> = set.iter().map(String::as_str).collect();
+            items.sort_unstable();
+            items.join(", ")
+        };
+        lines.push(format!("  {key}: {rendered}"));
+    }
+    if let Some(ref v) = m.fs_root {
+        lines.push(format!("  fs_root: {v}"));
+    }
+    if let Some(ref v) = m.expected_sha256 {
+        lines.push(format!("  expected_sha256: {v}"));
+    }
+    if let Some(ref v) = m.expected_blake3 {
+        lines.push(format!("  expected_blake3: {v}"));
+    }
+    if let Some(ref v) = m.limits {
+        lines.push(format!("  limits: {v:?}"));
+    }
+    if let Some(ref s) = m.config_schema {
+        lines.push(format!(
+            "  config_schema: strict={}, fields={}",
+            s.strict,
+            s.fields.len()
+        ));
+    }
+    if let Some(ref sig) = m.signature {
+        lines.push(format!(
+            "  signature: algorithm={}, pk={} bytes, sig={} bytes",
+            sig.algorithm,
+            sig.public_key.len(),
+            sig.signature.len()
+        ));
+    }
+    Ok(lines.join("\n"))
 }

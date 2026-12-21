@@ -14,8 +14,7 @@ use super::options::{
 };
 use super::types::{
     BuildOptions, CORDIS_VERSION, CheckOptions, CliAction, ConfigFormat, ConfigOptions, DevOptions,
-    DoctorOptions, InfoOptions, KeygenOptions, ManifestAction, ManifestCompileOptions,
-    ManifestInspectOptions, ManifestValidateOptions, RunOptions, SignLedgerOptions,
+    DoctorOptions, InfoOptions, KeygenOptions, ManifestAction, RunOptions, SignLedgerOptions,
     SignWasmOptions, VerifyWasmOptions, WitOptions,
 };
 use crate::config::{DEFAULT_DEV_DEBOUNCE_MS, DEFAULT_DEV_HMR_PORT, WorkerConfig};
@@ -579,6 +578,22 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
         Ok(None)
     });
 
+    let parse_out_opt = |argv: &crate::Argv| -> Result<Option<String>, String> {
+        match argv.options.get("out") {
+            None => Ok(None),
+            Some(Value::String(s)) if !s.trim().is_empty() => Ok(Some(s.trim().to_string())),
+            Some(_) => Err("--out requires a non-empty file path".to_string()),
+        }
+    };
+    let parse_first_arg = |argv: &crate::Argv, msg: &str| -> Result<String, String> {
+        argv.args
+            .first()
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(ToString::to_string)
+            .ok_or_else(|| msg.to_string())
+    };
+
     // `cordis wit [--out <path>]` (and `cordis wit export [--out <path>]`)
     let wit_cmd = cli
         .command(
@@ -597,12 +612,9 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
     wit_cmd.alias("wit.export", CommandAlias::default());
     let wit_slot = Arc::clone(&pending_action);
     wit_cmd.action(move |argv| {
-        let out_path = match argv.options.get("out") {
-            None => None,
-            Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
-            Some(_) => return Err("--out requires a non-empty file path".to_string()),
-        };
-        *lock(&wit_slot) = Some(CliAction::Wit(WitOptions { out_path }));
+        *lock(&wit_slot) = Some(CliAction::Wit(WitOptions {
+            out_path: parse_out_opt(argv)?,
+        }));
         Ok(None)
     });
 
@@ -638,24 +650,15 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
         .expect("--out option should register");
     let manifest_compile_slot = Arc::clone(&pending_action);
     manifest_compile_cmd.action(move |argv| {
-        let input_path = argv
-            .args
-            .first()
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .map(ToString::to_string)
-            .ok_or_else(|| "manifest compile requires an <input> JSON manifest path".to_string())?;
-        let out_path = match argv.options.get("out") {
-            None => None,
-            Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
-            Some(_) => return Err("--out requires a non-empty output file path".to_string()),
-        };
-        *lock(&manifest_compile_slot) = Some(CliAction::Manifest(ManifestAction::Compile(
-            ManifestCompileOptions {
-                input_path,
-                out_path,
-            },
-        )));
+        let input_path = parse_first_arg(
+            argv,
+            "manifest compile requires an <input> JSON manifest path",
+        )?;
+        let out_path = parse_out_opt(argv)?;
+        *lock(&manifest_compile_slot) = Some(CliAction::Manifest(ManifestAction::Compile {
+            input_path,
+            out_path,
+        }));
         Ok(None)
     });
 
@@ -669,17 +672,11 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
     register_json_option(&manifest_inspect_cmd);
     let manifest_inspect_slot = Arc::clone(&pending_action);
     manifest_inspect_cmd.action(move |argv| {
-        let path = argv
-            .args
-            .first()
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .map(ToString::to_string)
-            .ok_or_else(|| "manifest inspect requires a <path> manifest file".to_string())?;
-        let json = extract_json_option(argv);
-        *lock(&manifest_inspect_slot) = Some(CliAction::Manifest(ManifestAction::Inspect(
-            ManifestInspectOptions { path, json },
-        )));
+        let path = parse_first_arg(argv, "manifest inspect requires a <path> manifest file")?;
+        *lock(&manifest_inspect_slot) = Some(CliAction::Manifest(ManifestAction::Inspect {
+            path,
+            json: extract_json_option(argv),
+        }));
         Ok(None)
     });
 
@@ -693,17 +690,11 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
     register_json_option(&manifest_validate_cmd);
     let manifest_validate_slot = Arc::clone(&pending_action);
     manifest_validate_cmd.action(move |argv| {
-        let path = argv
-            .args
-            .first()
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .map(ToString::to_string)
-            .ok_or_else(|| "manifest validate requires a <path> manifest file".to_string())?;
-        let json = extract_json_option(argv);
-        *lock(&manifest_validate_slot) = Some(CliAction::Manifest(ManifestAction::Validate(
-            ManifestValidateOptions { path, json },
-        )));
+        let path = parse_first_arg(argv, "manifest validate requires a <path> manifest file")?;
+        *lock(&manifest_validate_slot) = Some(CliAction::Manifest(ManifestAction::Validate {
+            path,
+            json: extract_json_option(argv),
+        }));
         Ok(None)
     });
 

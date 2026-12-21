@@ -37,8 +37,6 @@ mod runtime;
 pub mod suggest;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub mod supervisor;
-#[cfg(feature = "runtime")]
-pub mod tooling_cli;
 pub mod types;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub mod worker;
@@ -66,10 +64,9 @@ pub use builder::{DevHmrServer, dev_build_event_to_reload_event};
 #[cfg(feature = "runtime")]
 pub use cli::{
     BuildOptions, CORDIS_VERSION, CheckOptions, CliAction, ConfigFormat, ConfigOptions, DevOptions,
-    DoctorOptions, GraphFormat, InfoOptions, KeygenOptions, ManifestAction, ManifestCompileOptions,
-    ManifestInspectOptions, ManifestValidateOptions, RunOptions, ScaffoldActionOptions,
-    SignLedgerOptions, SignWasmOptions, VerifyWasmOptions, WitOptions, build_cli, parse_args,
-    parse_input, render_completions,
+    DoctorOptions, GraphFormat, InfoOptions, KeygenOptions, ManifestAction, RunOptions,
+    ScaffoldActionOptions, SignLedgerOptions, SignWasmOptions, VerifyWasmOptions, WitOptions,
+    build_cli, parse_args, parse_input, render_completions,
 };
 pub use command::{
     ActionFn, Argv, Command, CommandAlias, CommandConfig, DefinitionError, OptionConfig, OptionDef,
@@ -78,13 +75,18 @@ pub use command::{
 pub use completions::{SUPPORTED_SHELLS, Shell, generate_completions};
 #[cfg(feature = "runtime")]
 pub use config::{
-    DEFAULT_CONFIG_PATH, DEFAULT_DEV_DEBOUNCE_MS, DEFAULT_DEV_HMR_PORT, DEFAULT_WASM_BUILD_TARGET,
-    DaemonConfig, EXIT_CODE_FATAL, EXIT_CODE_RELOAD, EnvLoadOptions, PluginBuildConfig,
-    PluginBuildConfigError, PluginPolicyError, PluginToolchain, SignalKind,
+    CORDIS_PLUGIN_WIT, DEFAULT_CONFIG_PATH, DEFAULT_DEV_DEBOUNCE_MS, DEFAULT_DEV_HMR_PORT,
+    DEFAULT_WASM_BUILD_TARGET, DaemonConfig, EXIT_CODE_FATAL, EXIT_CODE_RELOAD, EnvLoadOptions,
+    PluginBuildConfig, PluginBuildConfigError, PluginPolicyError, PluginToolchain, SignalKind,
     WASM_MANIFEST_SIDECAR_EXT, WorkerConfig, extract_plugin_builds, validate_wasm_plugin_path,
 };
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-pub use config::{find_wasm_sidecar_manifest, load_wasm_manifest_file};
+pub use config::{
+    ManifestCompileOutput, ManifestInspectOutput, ManifestValidateOutput, WitExportOutput,
+    default_manifest_output_path, find_wasm_sidecar_manifest, format_manifest_inspect_output,
+    load_wasm_manifest_file, run_manifest_compile, run_manifest_inspect, run_manifest_validate,
+    run_wit,
+};
 #[cfg(feature = "runtime")]
 pub use diagnostics::{
     CheckDiagnostic, CheckDiagnosticKind, CheckReport, CheckStatus, ConfigEnvOrigin,
@@ -133,15 +135,6 @@ pub use policy::{ExitDecision, SupervisorPolicy, WorkerExitStatus};
 pub use suggest::{edit_distance, find_closest_match};
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub use supervisor::{Supervisor, SupervisorOutcome, WORKER_IPC_FLAG, WorkerLaunchSpec};
-#[cfg(feature = "runtime")]
-pub use tooling_cli::CORDIS_PLUGIN_WIT;
-#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-pub use tooling_cli::{
-    ManifestCompileOutput, ManifestInspectOutput, ManifestValidateOutput, WitExportOutput,
-    default_manifest_output_path, format_manifest_compile_output, format_manifest_inspect_output,
-    format_manifest_validate_output, run_manifest_compile, run_manifest_inspect,
-    run_manifest_validate, run_wit,
-};
 pub use types::{CliSyntaxError, ParamType, TypeParser, Value, builtin_types, parse_js_number};
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub use worker::{

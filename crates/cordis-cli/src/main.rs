@@ -32,13 +32,12 @@ fn main() {
         Supervisor, WORKER_IPC_FLAG, WorkerConfig, WorkerLaunchSpec, build_cli,
         build_dependency_graph_for_config, collect_info, extra_env_pairs, format_check_report,
         format_dependency_graph, format_doctor_report, format_error, format_info,
-        format_keygen_output, format_manifest_compile_output, format_manifest_inspect_output,
-        format_manifest_validate_output, format_sign_ledger_output, format_sign_wasm_output,
-        format_startup_error, format_verify_wasm_output, load_cli_env_for_config, parse_args,
-        render_completions, report_env_parse_warnings, run_build, run_check, run_config, run_dev,
-        run_doctor, run_in_process_with_env, run_keygen, run_manifest_compile,
-        run_manifest_inspect, run_manifest_validate, run_sign_ledger, run_sign_wasm,
-        run_supervised_worker_default, run_verify_wasm, run_wit,
+        format_keygen_output, format_manifest_inspect_output, format_sign_ledger_output,
+        format_sign_wasm_output, format_startup_error, format_verify_wasm_output,
+        load_cli_env_for_config, parse_args, render_completions, report_env_parse_warnings,
+        run_build, run_check, run_config, run_dev, run_doctor, run_in_process_with_env, run_keygen,
+        run_manifest_compile, run_manifest_inspect, run_manifest_validate, run_sign_ledger,
+        run_sign_wasm, run_supervised_worker_default, run_verify_wasm, run_wit,
     };
 
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -239,7 +238,7 @@ fn main() {
                 std::process::exit(1);
             }
         },
-        Ok(CliAction::Wit(options)) => match run_wit(&options) {
+        Ok(CliAction::Wit(options)) => match run_wit(options.out_path.as_deref()) {
             Ok(out) => {
                 if let Some(out_path) = out.out_path {
                     println!(
@@ -257,15 +256,30 @@ fn main() {
             }
         },
         Ok(CliAction::Manifest(action)) => match action {
-            ManifestAction::Compile(options) => match run_manifest_compile(&options) {
-                Ok(out) => println!("{}", format_manifest_compile_output(&out)),
+            ManifestAction::Compile {
+                input_path,
+                out_path,
+            } => match run_manifest_compile(&input_path, out_path.as_deref()) {
+                Ok(out) => {
+                    let label = if out.plugin_name.is_empty() {
+                        "<unnamed>"
+                    } else {
+                        &out.plugin_name
+                    };
+                    println!(
+                        "Compiled manifest ({label}): {} -> {} ({} bytes)",
+                        out.input_path.display(),
+                        out.output_path.display(),
+                        out.bytes_written
+                    );
+                }
                 Err(err) => {
                     eprintln!("cordis manifest compile error: {err}");
                     std::process::exit(1);
                 }
             },
-            ManifestAction::Inspect(options) => match run_manifest_inspect(&options) {
-                Ok(out) => match format_manifest_inspect_output(&out, options.json) {
+            ManifestAction::Inspect { path, json } => match run_manifest_inspect(&path) {
+                Ok(out) => match format_manifest_inspect_output(&out, json) {
                     Ok(rendered) => println!("{rendered}"),
                     Err(err) => {
                         eprintln!("cordis manifest inspect error: {err}");
@@ -277,12 +291,23 @@ fn main() {
                     std::process::exit(1);
                 }
             },
-            ManifestAction::Validate(options) => match run_manifest_validate(&options) {
+            ManifestAction::Validate { path, json } => match run_manifest_validate(&path) {
                 Ok(out) => {
-                    if options.json {
+                    if json {
                         print_report_json_or_exit("manifest validate", &out);
                     } else {
-                        println!("{}", format_manifest_validate_output(&out));
+                        let label = if out.name.is_empty() {
+                            "<unnamed>"
+                        } else {
+                            &out.name
+                        };
+                        println!(
+                            "Manifest valid ({label}): {} (inject={}, events={}, outbound_hosts={})",
+                            out.path,
+                            out.inject_count,
+                            out.allowed_events_count,
+                            out.allowed_outbound_hosts_count
+                        );
                     }
                 }
                 Err(err) => {

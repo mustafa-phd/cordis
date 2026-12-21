@@ -6,7 +6,6 @@ use std::time::Duration;
 
 use cordis_config_core::{interpolate_env, parse_yaml};
 
-use super::toolchain::{preset_build_command, resolve_plugin_toolchain};
 use super::watch::normalize_watch_extension;
 use crate::config::{
     DEFAULT_WASM_BUILD_TARGET, PluginBuildConfig, PluginBuildConfigError, PluginPolicyError,
@@ -317,21 +316,21 @@ pub fn resolve_plugin_builds(
                     .map(|raw| resolve_relative_path(base_dir, Path::new(raw.trim())))
             });
 
-        let (command_argv, uses_default_cargo, preset_artifact) = if cfg.build.is_empty() {
-            let (argv, preset_art) = preset_build_command(
+        let (command_argv, uses_default_cargo) = if cfg.build.is_empty() {
+            let argv = preset_build_command(
                 toolchain,
                 &source_dir,
                 &output_path,
                 &options.target,
                 options.release,
             );
-            let is_cargo = matches!(toolchain, PluginToolchain::Rust | PluginToolchain::Auto);
-            (argv, is_cargo, preset_art)
+            (
+                argv,
+                matches!(toolchain, PluginToolchain::Rust | PluginToolchain::Auto),
+            )
         } else {
-            (cfg.build.clone(), false, None)
+            (cfg.build.clone(), false)
         };
-
-        let artifact_path = artifact_path.or(preset_artifact);
 
         resolved.push(ResolvedPluginBuild {
             id,
@@ -443,4 +442,307 @@ pub(super) fn next_cordis_tmp_name() -> String {
     let mixed = (pid << 20) ^ seq.wrapping_mul(0x9e37_79b9_7f4a_7c15);
     let hex12 = mixed & 0xffff_ffff_ffff;
     format!(".cordis-{hex12:012x}.tmp")
+}
+
+/// Deterministically probes `source_dir` for marker files in fixed priority order (zero regex).
+pub fn detect_plugin_toolchain(source_dir: &Path) -> Option<PluginToolchain> {
+    if source_dir.join("Cargo.toml").is_file() {
+        return Some(PluginToolchain::Rust);
+    }
+    if source_dir.join("go.mod").is_file() {
+        return Some(PluginToolchain::Go);
+    }
+    if source_dir.join("pyproject.toml").is_file() || source_dir.join("requirements.txt").is_file()
+    {
+        return Some(PluginToolchain::Python);
+    }
+    if source_dir.join("tsconfig.json").is_file() {
+        return Some(PluginToolchain::Ts);
+    }
+    if source_dir.join("package.json").is_file() {
+        return Some(PluginToolchain::Js);
+    }
+    if find_first_with_exts(source_dir, &["cpp", "cc", "cxx"]).is_some() {
+        return Some(PluginToolchain::Cpp);
+    }
+    if find_first_with_exts(source_dir, &["c"]).is_some()
+        || source_dir.join("CMakeLists.txt").is_file()
+        || source_dir.join("Makefile").is_file()
+    {
+        return Some(PluginToolchain::C);
+    }
+    None
+}
+
+/// Resolves the active [`PluginToolchain`], falling back to [`PluginToolchain::Rust`] when
+/// `Auto`/omitted and no marker file is found.
+pub fn resolve_plugin_toolchain(
+    configured: Option<PluginToolchain>,
+    source_dir: &Path,
+) -> PluginToolchain {
+    match configured {
+        Some(PluginToolchain::Auto) | None => {
+            detect_plugin_toolchain(source_dir).unwrap_or(PluginToolchain::Rust)
+        }
+        Some(explicit) => explicit,
+    }
+}
+
+/// Synthesizes a direct `tokio::process::Command` argv vector (never a shell) for `toolchain`.
+pub fn preset_build_command(
+    toolchain: PluginToolchain,
+    source_dir: &Path,
+    output_path: &Path,
+    target: &str,
+    release: bool,
+) -> Vec<String> {
+    let out = output_path.to_string_lossy().into_owned();
+    match toolchain {
+        PluginToolchain::Auto | PluginToolchain::Rust => {
+            let mut argv = vec![
+                "cargo".into(),
+                "build".into(),
+                "--target".into(),
+                target.into(),
+            ];
+            if release {
+                argv.push("--release".into());
+            }
+            argv
+        }
+        PluginToolchain::Go => {
+            let go_target = match target.trim() {
+                "wasm32-wasip2" => "wasip2",
+                "wasm32-wasip1" | "wasm32-wasi" => "wasi",
+                other => other,
+            };
+            let mut argv = vec![
+                "tinygo".into(),
+                "build".into(),
+                "-target".into(),
+                go_target.into(),
+            ];
+            if release {
+                argv.push("-no-debug".into());
+            }
+            argv.extend(["-o".into(), out, ".".into()]);
+            argv
+        }
+        PluginToolchain::Python => {
+            let wit = probe_first(
+                source_dir,
+                &["wit", "cordis-plugin.wit", "wit/cordis-plugin.wit"],
+                false,
+            )
+            .unwrap_or("wit");
+            let module = [
+                ("app.py", "app"),
+                ("plugin.py", "plugin"),
+                ("main.py", "main"),
+            ]
+            .into_iter()
+            .find_map(|(f, m)| source_dir.join(f).is_file().then_some(m))
+            .unwrap_or("app");
+            vec![
+                "componentize-py".into(),
+                "-d".into(),
+                wit.into(),
+                "-w".into(),
+                "plugin".into(),
+                "componentize".into(),
+                module.into(),
+                "-o".into(),
+                out,
+            ]
+        }
+        PluginToolchain::Js | PluginToolchain::Ts => {
+            let entry = if toolchain == PluginToolchain::Ts {
+                probe_first(
+                    source_dir,
+                    &[
+                        "dist/index.js",
+                        "src/index.ts",
+                        "index.ts",
+                        "src/plugin.ts",
+                        "plugin.ts",
+                    ],
+                    true,
+                )
+                .unwrap_or("src/index.ts")
+            } else {
+                probe_first(
+                    source_dir,
+                    &["src/index.js", "index.js", "src/plugin.js", "plugin.js"],
+                    true,
+                )
+                .unwrap_or("index.js")
+            };
+            let wit = probe_first(
+                source_dir,
+                &["wit", "cordis-plugin.wit", "wit/cordis-plugin.wit"],
+                false,
+            )
+            .unwrap_or("wit");
+            vec![
+                "jco".into(),
+                "componentize".into(),
+                entry.into(),
+                "--wit".into(),
+                wit.into(),
+                "--world-name".into(),
+                "plugin".into(),
+                "-o".into(),
+                out,
+            ]
+        }
+        PluginToolchain::C | PluginToolchain::Cpp => {
+            let is_cpp = toolchain == PluginToolchain::Cpp;
+            let (compiler, candidates, exts, fallback): (&str, &[&str], &[&str], &str) = if is_cpp {
+                (
+                    "clang++",
+                    &[
+                        "src/plugin.cpp",
+                        "src/main.cpp",
+                        "plugin.cpp",
+                        "main.cpp",
+                        "src/plugin.cc",
+                        "plugin.cc",
+                    ],
+                    &["cpp", "cc", "cxx"],
+                    "plugin.cpp",
+                )
+            } else {
+                (
+                    "clang",
+                    &["src/plugin.c", "src/main.c", "plugin.c", "main.c"],
+                    &["c"],
+                    "plugin.c",
+                )
+            };
+            if let Some(entry) = probe_first(source_dir, candidates, true)
+                .map(str::to_string)
+                .or_else(|| find_first_with_exts(source_dir, exts))
+            {
+                let opt = if release { "-O2" } else { "-O0" };
+                vec![
+                    compiler.into(),
+                    format!("--target={target}"),
+                    opt.into(),
+                    "-o".into(),
+                    out,
+                    entry,
+                ]
+            } else if source_dir.join("CMakeLists.txt").is_file() {
+                let mut argv = vec!["cmake".into(), "--build".into(), "build".into()];
+                if release {
+                    argv.extend(["--config".into(), "Release".into()]);
+                }
+                argv
+            } else if source_dir.join("Makefile").is_file() {
+                vec!["make".into()]
+            } else {
+                let opt = if release { "-O2" } else { "-O0" };
+                vec![
+                    compiler.into(),
+                    format!("--target={target}"),
+                    opt.into(),
+                    "-o".into(),
+                    out,
+                    fallback.into(),
+                ]
+            }
+        }
+    }
+}
+
+/// Returns an actionable installation/configuration hint when a compiler binary is missing.
+pub fn missing_toolchain_hint(program: &str, toolchain: PluginToolchain) -> &'static str {
+    match program {
+        "cargo" => "install Rust (https://rustup.rs) and run `rustup target add wasm32-wasip2`",
+        "tinygo" => "install TinyGo (https://tinygo.org) or set an explicit `build: [...]` argv",
+        "componentize-py" => {
+            "install `componentize-py` (`pip install componentize-py`) or set `build: [...]`"
+        }
+        "jco" => {
+            "install `@bytecodealliance/jco` (`npm i -g @bytecodealliance/jco`) or set `build: [...]`"
+        }
+        "clang" | "clang++" => {
+            "install WASI SDK / LLVM clang or set an explicit `build: [...]` argv"
+        }
+        "cmake" => "install CMake with a WASI toolchain or set an explicit `build: [...]` argv",
+        "make" => "install GNU Make or set an explicit `build: [...]` argv",
+        _ => match toolchain {
+            PluginToolchain::Rust | PluginToolchain::Auto => {
+                "ensure the Rust build binary is on PATH"
+            }
+            PluginToolchain::Go => "ensure TinyGo or your Go build binary is on PATH",
+            PluginToolchain::Python => {
+                "ensure `componentize-py` or your Python build binary is on PATH"
+            }
+            PluginToolchain::Js | PluginToolchain::Ts => {
+                "ensure `jco` or your JS/TS build binary is on PATH"
+            }
+            PluginToolchain::C | PluginToolchain::Cpp => {
+                "ensure `clang`/`clang++` or your C/C++ build binary is on PATH"
+            }
+        },
+    }
+}
+
+/// Returns the default lowercase source extensions watched for `toolchain` (always includes `"wit"`).
+pub const fn preset_watch_extensions(toolchain: PluginToolchain) -> &'static [&'static str] {
+    match toolchain {
+        PluginToolchain::Auto | PluginToolchain::Rust => &["rs", "wit"],
+        PluginToolchain::Go => &["go", "wit"],
+        PluginToolchain::Python => &["py", "pyi", "wit"],
+        PluginToolchain::Js => &["js", "mjs", "cjs", "wit"],
+        PluginToolchain::Ts => &["ts", "mts", "cts", "js", "mjs", "cjs", "wit"],
+        PluginToolchain::C => &["c", "h", "wit"],
+        PluginToolchain::Cpp => &["cpp", "cc", "cxx", "c", "h", "hpp", "hh", "hxx", "wit"],
+    }
+}
+
+/// Returns the exact manifest/project filenames watched for `toolchain`.
+pub const fn preset_watch_filenames(toolchain: PluginToolchain) -> &'static [&'static str] {
+    match toolchain {
+        PluginToolchain::Auto | PluginToolchain::Rust => &["Cargo.toml", "Cargo.lock"],
+        PluginToolchain::Go => &["go.mod", "go.sum"],
+        PluginToolchain::Python => &["pyproject.toml", "requirements.txt"],
+        PluginToolchain::Js => &["package.json"],
+        PluginToolchain::Ts => &["package.json", "tsconfig.json"],
+        PluginToolchain::C | PluginToolchain::Cpp => &["CMakeLists.txt", "Makefile"],
+    }
+}
+
+fn probe_first<'a>(source_dir: &Path, candidates: &[&'a str], files_only: bool) -> Option<&'a str> {
+    candidates.iter().copied().find(|c| {
+        let p = source_dir.join(c);
+        if files_only { p.is_file() } else { p.exists() }
+    })
+}
+
+fn find_first_with_exts(source_dir: &Path, exts: &[&str]) -> Option<String> {
+    for (prefix, dir) in [
+        ("", source_dir.to_path_buf()),
+        ("src/", source_dir.join("src")),
+    ] {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut names: Vec<String> = entries
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                let ext = p.is_file().then(|| p.extension()?.to_str()).flatten()?;
+                exts.iter()
+                    .any(|w| ext.eq_ignore_ascii_case(w))
+                    .then(|| p.file_name()?.to_str().map(|n| format!("{prefix}{n}")))?
+            })
+            .collect();
+        names.sort_unstable();
+        if let Some(first) = names.into_iter().next() {
+            return Some(first);
+        }
+    }
+    None
 }
