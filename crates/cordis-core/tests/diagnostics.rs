@@ -1,4 +1,6 @@
-use cordis_core::diagnostics::{find_closest_services, levenshtein};
+use cordis_core::diagnostics::{
+    damerau_levenshtein, find_closest_match, find_closest_services, levenshtein,
+};
 use cordis_core::{
     Component, Context, CoreError, EffectOutput, FiberError, FiberErrorCode, FiberState,
     PendingDiagnostic, format_pending_details,
@@ -17,6 +19,9 @@ fn computes_bounded_levenshtein_distance_and_sorted_suggestions() {
     assert_eq!(levenshtein("loggr", "logger", 2), 1);
     assert_eq!(levenshtein("", "ab", 2), 2);
     assert!(levenshtein("", "abc", 2) > 2);
+    assert_eq!(levenshtein("café", "cafe", 2), 1);
+    assert_eq!(levenshtein("日本語", "日本", 2), 1);
+    assert_eq!(levenshtein("abc", "abd", 0), 1);
 
     // Excludes exact self-matches, deduplicates, and sorts by distance then lexicographically.
     let candidates = [
@@ -26,6 +31,72 @@ fn computes_bounded_levenshtein_distance_and_sorted_suggestions() {
         find_closest_services("cat", candidates, 2),
         vec!["bat", "car", "cart", "cats", "bar", "carts"]
     );
+}
+
+#[test]
+fn computes_bounded_damerau_levenshtein_and_closest_match() {
+    // Transposition distance 1 (ASCII and non-ASCII).
+    assert_eq!(damerau_levenshtein("rnu", "run", 1), 1);
+    assert_eq!(damerau_levenshtein("froce", "force", 1), 1);
+    assert_eq!(damerau_levenshtein("ab", "ba", 1), 1);
+    assert_eq!(damerau_levenshtein("caéf", "café", 1), 1);
+    assert_eq!(damerau_levenshtein("日語本", "日本語", 1), 1);
+
+    // Early-exit boundaries and length-difference pruning.
+    assert_eq!(damerau_levenshtein("abcdef", "abcxyz", 2), 3);
+    assert_eq!(damerau_levenshtein("abcdef", "abcxyz", 3), 3);
+    assert_eq!(damerau_levenshtein("abc", "abcdef", 2), 3);
+    assert_eq!(damerau_levenshtein("abc", "abd", 0), 1);
+    assert_eq!(damerau_levenshtein("abc", "abc", 0), 0);
+    assert_eq!(damerau_levenshtein("", "abc", 2), 3);
+    assert_eq!(damerau_levenshtein("run", "", usize::MAX), 3);
+    assert_eq!(damerau_levenshtein("rnu", "run", usize::MAX), 1);
+    assert_eq!(damerau_levenshtein("日", "日本語英語", 1), 2);
+
+    // Case-insensitive closest match with adaptive threshold and first-best tie-breaking.
+    assert_eq!(
+        find_closest_match("rnu", ["run", "build", "test"]),
+        Some("run".to_string())
+    );
+    assert_eq!(
+        find_closest_match("RUN", ["run", "build"]),
+        Some("run".to_string())
+    );
+    assert_eq!(
+        find_closest_match("cat", ["bat", "car"]),
+        Some("bat".to_string())
+    );
+    assert_eq!(
+        find_closest_match("cat", ["car", "bat"]),
+        Some("car".to_string())
+    );
+    // Threshold boundary: max_len = 5 => ((5 * 2) / 5).clamp(1, 3) = 2.
+    assert_eq!(
+        find_closest_match("abcxy", ["abcde"]),
+        Some("abcde".to_string())
+    );
+    assert_eq!(find_closest_match("abxyz", ["abcde"]), None);
+
+    // Non-ASCII inputs.
+    assert_eq!(
+        find_closest_match("CAFÉ", ["café", "tea"]),
+        Some("café".to_string())
+    );
+    assert_eq!(
+        find_closest_match("caéf", ["café", "tea"]),
+        Some("café".to_string())
+    );
+    assert_eq!(
+        find_closest_match("日語本", ["日本語", "英語"]),
+        Some("日本語".to_string())
+    );
+
+    // Single-character case-only fallback.
+    assert_eq!(find_closest_match("a", ["b", "c"]), None);
+    assert_eq!(find_closest_match("a", ["a", "b"]), None);
+    assert_eq!(find_closest_match("a", ["a", "A"]), Some("A".to_string()));
+    assert_eq!(find_closest_match("ä", ["ä", "Ä"]), Some("Ä".to_string()));
+    assert_eq!(find_closest_match("", ["run"]), None);
 }
 
 #[test]
