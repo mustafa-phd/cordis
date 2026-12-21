@@ -44,9 +44,9 @@ pub use events::{
     EventOptions, SupportsSyncListener, SyncMode, WaterfallMode,
 };
 pub use fiber::{
-    AbortController, AbortSignal, AbortedFuture, AbortedReasonFuture, Disposable, DisposerFn,
-    EffectMetadata, EffectOutput, Fiber, FiberConfigHook, FiberOptions, FiberSnapshot, FiberState,
-    FiberUpdateEvent, SleepFn, TimeoutPolicy,
+    AbortController, AbortSignal, AbortSubscription, AbortedFuture, AbortedReasonFuture,
+    Disposable, DisposerFn, EffectMetadata, EffectOutput, Fiber, FiberConfigHook, FiberOptions,
+    FiberSnapshot, FiberState, FiberUpdateEvent, SleepFn, TimeoutPolicy,
 };
 pub use http_envelope::{HttpRequestEnvelope, HttpResponseEnvelope, POSTCARD_CONTENT_TYPE};
 pub use http_util::{

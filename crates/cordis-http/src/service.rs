@@ -24,8 +24,8 @@ use crate::config::{
 };
 use crate::error::{HttpError, HttpErrorCode};
 use crate::events::{
-    AbortController, AbortSignal, ClientWebSocket, FetchInit, HttpFetchEvent, HttpFetchPayload,
-    HttpWebSocketEvent, HttpWebSocketPayload, WebSocketInit,
+    AbortController, AbortSignal, AbortSubscription, ClientWebSocket, FetchInit, HttpFetchEvent,
+    HttpFetchPayload, HttpWebSocketEvent, HttpWebSocketPayload, WebSocketInit,
 };
 use crate::protocol::{handle_data_url, handle_file_url};
 use crate::retry::{compute_backoff_delay, resolve_retry_policy};
@@ -674,7 +674,7 @@ impl Http {
                 connect_timeout: effective_connect_timeout,
                 headers_timeout: config.headers_timeout,
                 body_timeout: config.body_timeout,
-                signal: attempt_signal.as_ref().map(|(sig, _)| sig.clone()),
+                signal: attempt_signal.as_ref().map(|s| s.signal.clone()),
                 proxy: resolved_proxy.as_ref().map(|(p, _)| p.clone()),
             };
 
@@ -773,7 +773,7 @@ impl Http {
                         connect_timeout: effective_connect_timeout,
                         headers_timeout: config.headers_timeout,
                         body_timeout: config.body_timeout,
-                        signal: attempt_signal.as_ref().map(|(sig, _)| sig.clone()),
+                        signal: attempt_signal.as_ref().map(|s| s.signal.clone()),
                         proxy: resolved_proxy.as_ref().map(|(p, _)| p.clone()),
                     });
                     let mut cur_scope: Option<HttpProxyScope>;
@@ -887,7 +887,7 @@ impl Http {
                     &method,
                     &display_url,
                     req_cfg.signal.as_ref(),
-                    attempt_signal.as_ref().map(|(_, ctrl)| ctrl),
+                    attempt_signal.as_ref().and_then(|s| s.controller.as_ref()),
                 )
                 .await
             } else {
@@ -1071,7 +1071,7 @@ impl Http {
                     &method,
                     &display_url,
                     req_cfg.signal.as_ref(),
-                    attempt_signal.as_ref().map(|(_, ctrl)| ctrl),
+                    attempt_signal.as_ref().and_then(|s| s.controller.as_ref()),
                 )
                 .await;
                 saved_final_cookies_direct = saved_final_cookies.load(Ordering::Acquire);
@@ -1081,6 +1081,7 @@ impl Http {
             let mut response = match attempt_result {
                 Ok(resp) => resp,
                 Err(err) => {
+                    drop(attempt_signal);
                     let caller_aborted =
                         req_cfg.signal.as_ref().is_some_and(AbortSignal::is_aborted);
                     let retryable_err = err.code().is_some_and(HttpErrorCode::is_retryable);
@@ -1111,6 +1112,7 @@ impl Http {
                     response.headers.get("retry-after"),
                 );
                 response.cancel();
+                drop(attempt_signal);
                 sleep_with_signal(wait_ms, req_cfg.signal.as_ref()).await?;
                 attempt += 1;
                 continue;
@@ -1134,6 +1136,9 @@ impl Http {
                 caller_supplied_accept_encoding,
                 caller_supplied_range,
             );
+            if let Some(sub) = attempt_signal.and_then(|s| s.subscription) {
+                response.body.attach_abort_guard(sub);
+            }
             response.meta = Some(HttpRequestMeta {
                 method,
                 url: display_url,
@@ -1437,21 +1442,44 @@ impl std::fmt::Display for WsOpenError {
 
 impl std::error::Error for WsOpenError {}
 
+struct AttemptSignal {
+    signal: AbortSignal,
+    controller: Option<AbortController>,
+    subscription: Option<AbortSubscription>,
+}
+
 fn make_attempt_signal(
     caller: Option<&AbortSignal>,
     timeout_ms: Option<u64>,
-) -> Option<(AbortSignal, AbortController)> {
-    if caller.is_none() && timeout_ms.is_none() {
-        return None;
+) -> Option<AttemptSignal> {
+    match (caller, timeout_ms) {
+        (None, None) => None,
+        (Some(caller_sig), None) => Some(AttemptSignal {
+            signal: caller_sig.clone(),
+            controller: None,
+            subscription: None,
+        }),
+        (None, Some(_)) => {
+            let ctrl = AbortController::new();
+            Some(AttemptSignal {
+                signal: ctrl.signal(),
+                controller: Some(ctrl),
+                subscription: None,
+            })
+        }
+        (Some(caller_sig), Some(_)) => {
+            let ctrl = AbortController::new();
+            let ctrl_clone = ctrl.clone();
+            let subscription = caller_sig.on_abort_scoped(move |reason| {
+                ctrl_clone.abort(reason.to_owned());
+            });
+            Some(AttemptSignal {
+                signal: ctrl.signal(),
+                controller: Some(ctrl),
+                subscription: Some(subscription),
+            })
+        }
     }
-    let ctrl = AbortController::new();
-    if let Some(caller_sig) = caller {
-        let ctrl_clone = ctrl.clone();
-        caller_sig.on_abort(move |reason| {
-            ctrl_clone.abort(reason.to_owned());
-        });
-    }
-    Some((ctrl.signal(), ctrl))
 }
 
 async fn run_with_timeout<F>(

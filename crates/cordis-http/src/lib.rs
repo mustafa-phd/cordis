@@ -57,9 +57,9 @@ pub use event_stream::{
     EventStream, ServerSentEvent, parse_event_stream, parse_event_stream_with_limit,
 };
 pub use events::{
-    AbortController, AbortFuture, AbortSignal, ClientWebSocket, FetchInit, HttpFetchEvent,
-    HttpFetchPayload, HttpWebSocketEvent, HttpWebSocketPayload, WebSocketInit, WsHandleBackend,
-    WsMessage, WsOpenInfo, WsReadyFuture,
+    AbortController, AbortFuture, AbortSignal, AbortSubscription, ClientWebSocket, FetchInit,
+    HttpFetchEvent, HttpFetchPayload, HttpWebSocketEvent, HttpWebSocketPayload, WebSocketInit,
+    WsHandleBackend, WsMessage, WsOpenInfo, WsReadyFuture,
 };
 pub use multipart::{MultipartForm, MultipartPart};
 pub use protocol::{handle_data_url, handle_file_url};
