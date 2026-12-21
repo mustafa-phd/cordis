@@ -6,11 +6,12 @@
 //! with [`cordis_ssr::RenderOptions`], [`cordis_ssr::HtmlStream`], and
 //! [`cordis_ssr::render_stream_with_options`].
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
+use cordis_core::integrity::Blake3Hash;
 use cordis_ssr::{
     ErrorMode, FALLBACK, Html, HtmlStream, RenderOptions, escape_attr, escape_script_json,
     escape_style, escape_template, escape_text, raw, render_stream_with_options,
@@ -19,7 +20,7 @@ use cordis_ssr::{
 use futures_util::future::BoxFuture;
 use futures_util::stream::{FuturesOrdered, Stream, StreamExt};
 
-use crate::error::TemplateError;
+use crate::error::{TemplateError, VmErrorKind};
 use crate::ir::{CompiledTemplate, ComponentLibrary, DEFAULT_SLOT, IrOp, PropArg};
 use crate::value::TemplateValue;
 use crate::vm::{HostRegistry, VmLimits, eval_expression, execute_chunk};
@@ -120,7 +121,18 @@ pub fn render_to_string(
 ) -> Result<String, TemplateError> {
     let mut out = String::with_capacity(template.estimated_size);
     let mut segments = Vec::new();
-    eval_template_segments(template, props, &HashMap::new(), ctx, 0, &mut segments)?;
+    let mut emitted_styles = HashSet::new();
+    let mut loop_iterations = 0usize;
+    eval_template_segments(
+        template,
+        props,
+        &HashMap::new(),
+        &mut emitted_styles,
+        &mut loop_iterations,
+        ctx,
+        0,
+        &mut segments,
+    )?;
     for seg in segments {
         match seg {
             OutputSegment::Ready(s) => out.push_str(&s),
@@ -215,7 +227,18 @@ pub fn render_stream(
     ctx: &RenderContext,
 ) -> Result<TemplateStream, TemplateError> {
     let mut segments = Vec::new();
-    eval_template_segments(template, props, &HashMap::new(), ctx, 0, &mut segments)?;
+    let mut emitted_styles = HashSet::new();
+    let mut loop_iterations = 0usize;
+    eval_template_segments(
+        template,
+        props,
+        &HashMap::new(),
+        &mut emitted_styles,
+        &mut loop_iterations,
+        ctx,
+        0,
+        &mut segments,
+    )?;
 
     let mut queue = VecDeque::new();
     let mut current_ready = String::new();
@@ -301,10 +324,13 @@ fn push_ready(segments: &mut Vec<OutputSegment>, text: &str) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_template_segments(
     template: &CompiledTemplate,
     props: &HashMap<String, TemplateValue>,
     caller_slots: &HashMap<String, Vec<OutputSegment>>,
+    emitted_styles: &mut HashSet<Blake3Hash>,
+    loop_iterations: &mut usize,
     ctx: &RenderContext,
     depth: usize,
     out: &mut Vec<OutputSegment>,
@@ -318,16 +344,21 @@ fn eval_template_segments(
 
     // Build dense O(1) initial local slots: slot 0 = props map, slots 1..=N = declared props
     let dense_props = template.prop_schema.bind_map(props);
-    let mut initial_locals = Vec::with_capacity(1 + dense_props.len());
+    let mut initial_locals =
+        Vec::with_capacity(usize::from(template.local_count).max(1 + dense_props.len()));
     initial_locals.push(TemplateValue::Map(props.clone()));
     initial_locals.extend(dense_props);
 
-    let locals = if let Some(fm) = &template.frontmatter {
+    let mut locals = if let Some(fm) = &template.frontmatter {
         let frame = execute_chunk(fm, initial_locals, &ctx.hosts, &ctx.limits)?;
         frame.locals
     } else {
         initial_locals
     };
+    let needed_locals = usize::from(template.local_count);
+    if locals.len() < needed_locals {
+        locals.resize(needed_locals, TemplateValue::Null);
+    }
 
     // Map caller slots into a dense O(1) integer-indexed table aligned with template.slot_schema
     let mut dense_slots: Vec<Option<Vec<OutputSegment>>> = (0..template.slot_schema.names.len())
@@ -351,13 +382,25 @@ fn eval_template_segments(
         }
     }
 
-    eval_ops_into(&template.ops, &locals, &mut dense_slots, ctx, depth, out)
+    eval_ops_into(
+        &template.ops,
+        &mut locals,
+        &mut dense_slots,
+        emitted_styles,
+        loop_iterations,
+        ctx,
+        depth,
+        out,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_ops_into(
     ops: &[IrOp],
-    locals: &[TemplateValue],
+    locals: &mut Vec<TemplateValue>,
     dense_slots: &mut [Option<Vec<OutputSegment>>],
+    emitted_styles: &mut HashSet<Blake3Hash>,
+    loop_iterations: &mut usize,
     ctx: &RenderContext,
     depth: usize,
     out: &mut Vec<OutputSegment>,
@@ -413,6 +456,20 @@ fn eval_ops_into(
                 let escaped = escape_style(&css);
                 push_ready(out, escaped.as_ref());
             }
+            IrOp::StyleBlock { id, ops } => {
+                if emitted_styles.insert(*id) {
+                    eval_ops_into(
+                        ops,
+                        locals,
+                        dense_slots,
+                        emitted_styles,
+                        loop_iterations,
+                        ctx,
+                        depth,
+                        out,
+                    )?;
+                }
+            }
             IrOp::ScriptJsonExpr(expr) => {
                 let val = eval_expression(expr, locals, &ctx.hosts, &ctx.limits)?;
                 let json = val.to_json_string();
@@ -427,6 +484,111 @@ fn eval_ops_into(
                     push_ready(out, safe.as_ref());
                 } else {
                     push_ready(out, &raw_html);
+                }
+            }
+            IrOp::Conditional { branches, else_ops } => {
+                let mut matched = false;
+                for branch in branches {
+                    let cond = eval_expression(&branch.condition, locals, &ctx.hosts, &ctx.limits)?;
+                    if cond.is_truthy() {
+                        eval_ops_into(
+                            &branch.ops,
+                            locals,
+                            dense_slots,
+                            emitted_styles,
+                            loop_iterations,
+                            ctx,
+                            depth,
+                            out,
+                        )?;
+                        matched = true;
+                        break;
+                    }
+                }
+                if !matched && !else_ops.is_empty() {
+                    eval_ops_into(
+                        else_ops,
+                        locals,
+                        dense_slots,
+                        emitted_styles,
+                        loop_iterations,
+                        ctx,
+                        depth,
+                        out,
+                    )?;
+                }
+            }
+            IrOp::Loop {
+                iterable,
+                item_slot,
+                index_slot,
+                span,
+                body,
+                else_ops,
+            } => {
+                let iter_val = eval_expression(iterable, locals, &ctx.hosts, &ctx.limits)?;
+                let items: Vec<TemplateValue> = match iter_val {
+                    TemplateValue::List(items) => items,
+                    TemplateValue::Map(map) => {
+                        let mut keys: Vec<String> = map.into_keys().collect();
+                        keys.sort();
+                        keys.into_iter().map(TemplateValue::String).collect()
+                    }
+                    other => {
+                        return Err(TemplateError::vm(
+                            VmErrorKind::TypeMismatch(format!(
+                                "cannot iterate over {}",
+                                other.type_name()
+                            )),
+                            *span,
+                        ));
+                    }
+                };
+
+                if items.is_empty() {
+                    if !else_ops.is_empty() {
+                        eval_ops_into(
+                            else_ops,
+                            locals,
+                            dense_slots,
+                            emitted_styles,
+                            loop_iterations,
+                            ctx,
+                            depth,
+                            out,
+                        )?;
+                    }
+                } else {
+                    let max_slot = index_slot.map_or(*item_slot, |idx| (*item_slot).max(idx));
+                    let needed = usize::from(max_slot) + 1;
+                    if locals.len() < needed {
+                        locals.resize(needed, TemplateValue::Null);
+                    }
+                    for (i, item) in items.into_iter().enumerate() {
+                        *loop_iterations += 1;
+                        if *loop_iterations > ctx.limits.max_loop_iterations {
+                            return Err(TemplateError::vm(
+                                VmErrorKind::LoopLimitExceeded {
+                                    limit: ctx.limits.max_loop_iterations,
+                                },
+                                *span,
+                            ));
+                        }
+                        locals[usize::from(*item_slot)] = item;
+                        if let Some(idx_slot) = *index_slot {
+                            locals[usize::from(idx_slot)] = TemplateValue::Int(i as i64);
+                        }
+                        eval_ops_into(
+                            body,
+                            locals,
+                            dense_slots,
+                            emitted_styles,
+                            loop_iterations,
+                            ctx,
+                            depth,
+                            out,
+                        )?;
+                    }
                 }
             }
             IrOp::SlotOutlet {
@@ -448,7 +610,16 @@ fn eval_ops_into(
                 } else if let Some(producer) = ctx.async_slots.get(key) {
                     out.push(OutputSegment::Pending(producer()));
                 } else {
-                    eval_ops_into(fallback, locals, dense_slots, ctx, depth, out)?;
+                    eval_ops_into(
+                        fallback,
+                        locals,
+                        dense_slots,
+                        emitted_styles,
+                        loop_iterations,
+                        ctx,
+                        depth,
+                        out,
+                    )?;
                 }
             }
             IrOp::ComponentCall { name, props, slots } => {
@@ -477,7 +648,16 @@ fn eval_ops_into(
                 for (slot_name, slot_ops) in slots {
                     if let Some(idx) = child_template.slot_schema.index_of(slot_name) {
                         let mut segs = Vec::new();
-                        eval_ops_into(slot_ops, locals, dense_slots, ctx, depth, &mut segs)?;
+                        eval_ops_into(
+                            slot_ops,
+                            locals,
+                            dense_slots,
+                            emitted_styles,
+                            loop_iterations,
+                            ctx,
+                            depth,
+                            &mut segs,
+                        )?;
                         if !segs.is_empty() {
                             child_dense_slots[usize::from(idx)] = Some(segs);
                         }
@@ -492,21 +672,29 @@ fn eval_ops_into(
                     )));
                 }
                 let dense_props = child_template.prop_schema.bind_map(&child_props);
-                let mut initial_locals = Vec::with_capacity(1 + dense_props.len());
+                let mut initial_locals = Vec::with_capacity(
+                    usize::from(child_template.local_count).max(1 + dense_props.len()),
+                );
                 initial_locals.push(TemplateValue::Map(child_props));
                 initial_locals.extend(dense_props);
 
-                let child_locals = if let Some(fm) = &child_template.frontmatter {
+                let mut child_locals = if let Some(fm) = &child_template.frontmatter {
                     let frame = execute_chunk(fm, initial_locals, &ctx.hosts, &ctx.limits)?;
                     frame.locals
                 } else {
                     initial_locals
                 };
+                let needed_child_locals = usize::from(child_template.local_count);
+                if child_locals.len() < needed_child_locals {
+                    child_locals.resize(needed_child_locals, TemplateValue::Null);
+                }
 
                 eval_ops_into(
                     &child_template.ops,
-                    &child_locals,
+                    &mut child_locals,
                     &mut child_dense_slots,
+                    emitted_styles,
+                    loop_iterations,
                     ctx,
                     depth + 1,
                     out,

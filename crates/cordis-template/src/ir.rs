@@ -7,11 +7,12 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use cordis_core::integrity::{Blake3Hash, blake3_hash};
+use cordis_core::integrity::{Blake3Hash, blake3_hash, blake3_hash_postcard};
 use cordis_ssr::{escape_attr, is_void_tag};
 use serde::{Deserialize, Serialize};
 
-use crate::error::TemplateError;
+use crate::css::{CssScoper, derive_scope_attr};
+use crate::error::{SourceSpan, TemplateError};
 use crate::parser::{
     AttrPart, ParsedAttr, RawTextPart, TemplateNode, parse_template_body, split_frontmatter,
 };
@@ -144,6 +145,15 @@ pub struct PropBinding {
     pub arg: PropArg,
 }
 
+/// A single compiled condition/body branch inside [`IrOp::Conditional`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConditionalBranch {
+    /// Compiled condition expression evaluated with [`TemplateValue::is_truthy`].
+    pub condition: BytecodeChunk,
+    /// IR instructions executed when `condition` is truthy.
+    pub ops: Vec<IrOp>,
+}
+
 /// Flat pre-compiled IR instruction for a `.cordis` / `.astro` template.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum IrOp {
@@ -163,6 +173,8 @@ pub enum IrOp {
     },
     /// Dynamic expression inside `<style>` (escaped via `escape_style`).
     StyleExpr(BytecodeChunk),
+    /// Inline `<style>` block with a content-addressed BLAKE3 digest for O(1) per-render deduplication.
+    StyleBlock { id: Blake3Hash, ops: Vec<IrOp> },
     /// Dynamic expression inside `<script type="application/json">` (serialized as JSON and escaped via `escape_script_json`).
     ScriptJsonExpr(BytecodeChunk),
     /// Nested component invocation with prop bindings and O(1) named/default slot projections.
@@ -183,6 +195,20 @@ pub enum IrOp {
         expr: BytecodeChunk,
         in_template: bool,
     },
+    /// Conditional `{#if}` / `{:else if}` / `{:else}` block.
+    Conditional {
+        branches: Vec<ConditionalBranch>,
+        else_ops: Vec<IrOp>,
+    },
+    /// Bounded iteration `{#each iterable as item[, index]}` block with dense O(1) local slots.
+    Loop {
+        iterable: BytecodeChunk,
+        item_slot: u16,
+        index_slot: Option<u16>,
+        span: SourceSpan,
+        body: Vec<IrOp>,
+        else_ops: Vec<IrOp>,
+    },
 }
 
 /// Fully compiled template artifact ready for O(1) caching, `postcard` serialization,
@@ -195,6 +221,8 @@ pub struct CompiledTemplate {
     pub frontmatter: Option<BytecodeChunk>,
     /// Local variable slot index reserved for the `props` map (`0`).
     pub props_slot: u16,
+    /// Total dense local slot count across props, frontmatter, and markup loop bindings.
+    pub local_count: u16,
     /// Dense O(1) prop schema (declared props occupy slots `1..=prop_schema.len()`).
     pub prop_schema: PropSchema,
     /// Dense O(1) slot schema for `<slot>` outlets declared in this template.
@@ -340,21 +368,37 @@ impl TemplateCompiler {
         };
 
         let nodes = parse_template_body(source, split.body_offset)?;
+        let scope_attr = has_scoped_style(&nodes).then(|| derive_scope_attr(&hash));
+        let initial_next_slot = frontmatter
+            .as_ref()
+            .map_or(prebound.len() as u16, |fm| fm.local_count)
+            .max(
+                slot_map
+                    .values()
+                    .copied()
+                    .max()
+                    .map_or(0, |m| m.saturating_add(1)),
+            );
+
         let mut slot_schema = SlotSchema::default();
         let mut builder = IrBuilder {
-            slot_map: &slot_map,
+            slot_map,
+            next_slot: initial_next_slot,
             slot_schema: &mut slot_schema,
             limits: self.limits,
             in_template_depth: 0,
+            scope_attr,
         };
         let mut ops = Vec::new();
         builder.lower_nodes(&nodes, &mut ops)?;
+        let local_count = builder.next_slot;
         let estimated_size = estimate_ir_size(&ops);
 
         Ok(CompiledTemplate {
             hash,
             frontmatter,
             props_slot: 0,
+            local_count,
             prop_schema,
             slot_schema,
             ops,
@@ -365,13 +409,26 @@ impl TemplateCompiler {
 }
 
 struct IrBuilder<'a> {
-    slot_map: &'a HashMap<String, u16>,
+    slot_map: HashMap<String, u16>,
+    next_slot: u16,
     slot_schema: &'a mut SlotSchema,
     limits: VmLimits,
     in_template_depth: usize,
+    scope_attr: Option<String>,
 }
 
 impl<'a> IrBuilder<'a> {
+    fn alloc_slot(&mut self, span: SourceSpan) -> Result<u16, TemplateError> {
+        let slot = self.next_slot;
+        self.next_slot = self.next_slot.checked_add(1).ok_or_else(|| {
+            TemplateError::compile(
+                "template exceeded maximum local variable slots (65535)",
+                span,
+            )
+        })?;
+        Ok(slot)
+    }
+
     fn push_static(ops: &mut Vec<IrOp>, text: &str) {
         if text.is_empty() {
             return;
@@ -410,14 +467,14 @@ impl<'a> IrBuilder<'a> {
                 Self::push_static(ops, comment);
             }
             TemplateNode::Expr { expr, span } => {
-                let compiled = compile_expression(expr, self.slot_map, *span, &self.limits)?;
+                let compiled = compile_expression(expr, &self.slot_map, *span, &self.limits)?;
                 ops.push(IrOp::TextExpr {
                     expr: compiled,
                     in_template: self.in_template_depth > 0,
                 });
             }
             TemplateNode::RawExpr { expr, span } => {
-                let compiled = compile_expression(expr, self.slot_map, *span, &self.limits)?;
+                let compiled = compile_expression(expr, &self.slot_map, *span, &self.limits)?;
                 ops.push(IrOp::RawExpr {
                     expr: compiled,
                     in_template: self.in_template_depth > 0,
@@ -431,6 +488,72 @@ impl<'a> IrBuilder<'a> {
                 is_script_json,
                 ..
             } => {
+                if *is_style {
+                    let is_global = has_is_global_attr(attrs);
+                    let mut style_ops = Vec::new();
+                    Self::push_static(&mut style_ops, "<");
+                    Self::push_static(&mut style_ops, tag);
+                    let filtered_attrs: Vec<ParsedAttr> = attrs
+                        .iter()
+                        .filter(|a| !a.name().eq_ignore_ascii_case("is:global"))
+                        .cloned()
+                        .collect();
+                    self.lower_html_attrs(&filtered_attrs, &mut style_ops)?;
+                    Self::push_static(&mut style_ops, ">");
+
+                    if !is_global && let Some(scope_attr) = self.scope_attr.clone() {
+                        let mut scoper = CssScoper::new(&scope_attr);
+                        let mut css_buf = String::new();
+                        for part in parts {
+                            match part {
+                                RawTextPart::Static(s) => {
+                                    scoper.push_static(s, &mut css_buf);
+                                    Self::push_static(&mut style_ops, &css_buf);
+                                    css_buf.clear();
+                                }
+                                RawTextPart::Expr { expr, span } => {
+                                    scoper.finish(&mut css_buf);
+                                    Self::push_static(&mut style_ops, &css_buf);
+                                    css_buf.clear();
+                                    let compiled = compile_expression(
+                                        expr,
+                                        &self.slot_map,
+                                        *span,
+                                        &self.limits,
+                                    )?;
+                                    style_ops.push(IrOp::StyleExpr(compiled));
+                                }
+                            }
+                        }
+                        scoper.finish(&mut css_buf);
+                        Self::push_static(&mut style_ops, &css_buf);
+                    } else {
+                        for part in parts {
+                            match part {
+                                RawTextPart::Static(s) => Self::push_static(&mut style_ops, s),
+                                RawTextPart::Expr { expr, span } => {
+                                    let compiled = compile_expression(
+                                        expr,
+                                        &self.slot_map,
+                                        *span,
+                                        &self.limits,
+                                    )?;
+                                    style_ops.push(IrOp::StyleExpr(compiled));
+                                }
+                            }
+                        }
+                    }
+
+                    Self::push_static(&mut style_ops, "</");
+                    Self::push_static(&mut style_ops, tag);
+                    Self::push_static(&mut style_ops, ">");
+
+                    let id = blake3_hash_postcard(&style_ops)
+                        .unwrap_or_else(|_| blake3_hash(b"cordis-style-block"));
+                    ops.push(IrOp::StyleBlock { id, ops: style_ops });
+                    return Ok(());
+                }
+
                 Self::push_static(ops, "<");
                 Self::push_static(ops, tag);
                 self.lower_html_attrs(attrs, ops)?;
@@ -441,10 +564,8 @@ impl<'a> IrBuilder<'a> {
                         RawTextPart::Static(s) => Self::push_static(ops, s),
                         RawTextPart::Expr { expr, span } => {
                             let compiled =
-                                compile_expression(expr, self.slot_map, *span, &self.limits)?;
-                            if *is_style {
-                                ops.push(IrOp::StyleExpr(compiled));
-                            } else if *is_script_json {
+                                compile_expression(expr, &self.slot_map, *span, &self.limits)?;
+                            if *is_script_json {
                                 ops.push(IrOp::ScriptJsonExpr(compiled));
                             } else {
                                 ops.push(IrOp::TextExpr {
@@ -459,6 +580,99 @@ impl<'a> IrBuilder<'a> {
                 Self::push_static(ops, "</");
                 Self::push_static(ops, tag);
                 Self::push_static(ops, ">");
+            }
+            TemplateNode::If {
+                branches,
+                else_branch,
+                ..
+            } => {
+                let mut compiled_branches = Vec::with_capacity(branches.len());
+                for branch in branches {
+                    let condition = compile_expression(
+                        &branch.condition,
+                        &self.slot_map,
+                        branch.span,
+                        &self.limits,
+                    )?;
+                    let mut branch_ops = Vec::new();
+                    self.lower_nodes(&branch.body, &mut branch_ops)?;
+                    compiled_branches.push(ConditionalBranch {
+                        condition,
+                        ops: branch_ops,
+                    });
+                }
+                let mut else_ops = Vec::new();
+                if let Some(else_nodes) = else_branch {
+                    self.lower_nodes(else_nodes, &mut else_ops)?;
+                }
+                ops.push(IrOp::Conditional {
+                    branches: compiled_branches,
+                    else_ops,
+                });
+            }
+            TemplateNode::Each {
+                iterable,
+                iterable_span,
+                item_name,
+                index_name,
+                body,
+                else_branch,
+                span,
+            } => {
+                let compiled_iterable =
+                    compile_expression(iterable, &self.slot_map, *iterable_span, &self.limits)?;
+                let item_slot = self.alloc_slot(*span)?;
+                let index_slot = match index_name {
+                    Some(_) => Some(self.alloc_slot(*span)?),
+                    None => None,
+                };
+
+                // Shadow outer bindings safely for the loop body, then restore.
+                let prev_item = self.slot_map.insert(item_name.clone(), item_slot);
+                let prev_index = match (index_name, index_slot) {
+                    (Some(name), Some(slot)) => {
+                        Some((name.clone(), self.slot_map.insert(name.clone(), slot)))
+                    }
+                    _ => None,
+                };
+
+                let mut body_ops = Vec::new();
+                let body_result = self.lower_nodes(body, &mut body_ops);
+
+                // Always restore shadowed bindings even if lowering failed.
+                if let Some((idx_name, prev)) = prev_index {
+                    match prev {
+                        Some(old_slot) => {
+                            self.slot_map.insert(idx_name, old_slot);
+                        }
+                        None => {
+                            self.slot_map.remove(&idx_name);
+                        }
+                    }
+                }
+                match prev_item {
+                    Some(old_slot) => {
+                        self.slot_map.insert(item_name.clone(), old_slot);
+                    }
+                    None => {
+                        self.slot_map.remove(item_name);
+                    }
+                }
+                body_result?;
+
+                let mut else_ops = Vec::new();
+                if let Some(else_nodes) = else_branch {
+                    self.lower_nodes(else_nodes, &mut else_ops)?;
+                }
+
+                ops.push(IrOp::Loop {
+                    iterable: compiled_iterable,
+                    item_slot,
+                    index_slot,
+                    span: *span,
+                    body: body_ops,
+                    else_ops,
+                });
             }
             TemplateNode::Element {
                 tag,
@@ -501,7 +715,7 @@ impl<'a> IrBuilder<'a> {
                             }
                             ParsedAttr::Expr { name, expr, span } => {
                                 let compiled =
-                                    compile_expression(expr, self.slot_map, *span, &self.limits)?;
+                                    compile_expression(expr, &self.slot_map, *span, &self.limits)?;
                                 props.push(PropBinding {
                                     name: name.clone(),
                                     arg: PropArg::Expr(compiled),
@@ -512,7 +726,7 @@ impl<'a> IrBuilder<'a> {
                                 let concat_src = build_interpolated_expr(parts);
                                 let compiled = compile_expression(
                                     &concat_src,
-                                    self.slot_map,
+                                    &self.slot_map,
                                     *span,
                                     &self.limits,
                                 )?;
@@ -548,6 +762,12 @@ impl<'a> IrBuilder<'a> {
                 Self::push_static(ops, "<");
                 Self::push_static(ops, tag);
                 self.lower_html_attrs(attrs, ops)?;
+                if let Some(scope) = &self.scope_attr
+                    && !is_unscoped_metadata_tag(tag)
+                {
+                    Self::push_static(ops, " ");
+                    Self::push_static(ops, scope);
+                }
                 Self::push_static(ops, ">");
 
                 if is_void_tag(tag) || *self_closing {
@@ -591,7 +811,7 @@ impl<'a> IrBuilder<'a> {
                     Self::push_static(ops, "\"");
                 }
                 ParsedAttr::Expr { name, expr, span } => {
-                    let compiled = compile_expression(expr, self.slot_map, *span, &self.limits)?;
+                    let compiled = compile_expression(expr, &self.slot_map, *span, &self.limits)?;
                     ops.push(IrOp::AttrExpr {
                         name: name.clone(),
                         expr: compiled,
@@ -610,7 +830,7 @@ impl<'a> IrBuilder<'a> {
                             }
                             AttrPart::Expr { expr, span } => {
                                 let compiled =
-                                    compile_expression(expr, self.slot_map, *span, &self.limits)?;
+                                    compile_expression(expr, &self.slot_map, *span, &self.limits)?;
                                 ops.push(IrOp::AttrExpr {
                                     name: name.clone(),
                                     expr: compiled,
@@ -710,6 +930,65 @@ fn build_interpolated_expr(parts: &[AttrPart]) -> String {
     out
 }
 
+fn has_is_global_attr(attrs: &[ParsedAttr]) -> bool {
+    attrs
+        .iter()
+        .any(|attr| attr.name().eq_ignore_ascii_case("is:global"))
+}
+
+fn has_scoped_style(nodes: &[TemplateNode]) -> bool {
+    for node in nodes {
+        match node {
+            TemplateNode::RawTextElement {
+                is_style: true,
+                attrs,
+                ..
+            } if !has_is_global_attr(attrs) => return true,
+            TemplateNode::Element { children, .. } => {
+                if has_scoped_style(children) {
+                    return true;
+                }
+            }
+            TemplateNode::If {
+                branches,
+                else_branch,
+                ..
+            } => {
+                if branches.iter().any(|b| has_scoped_style(&b.body)) {
+                    return true;
+                }
+                if else_branch.as_deref().is_some_and(has_scoped_style) {
+                    return true;
+                }
+            }
+            TemplateNode::Each {
+                body, else_branch, ..
+            } => {
+                if has_scoped_style(body) {
+                    return true;
+                }
+                if else_branch.as_deref().is_some_and(has_scoped_style) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+#[inline]
+fn is_unscoped_metadata_tag(tag: &str) -> bool {
+    tag.eq_ignore_ascii_case("html")
+        || tag.eq_ignore_ascii_case("head")
+        || tag.eq_ignore_ascii_case("meta")
+        || tag.eq_ignore_ascii_case("title")
+        || tag.eq_ignore_ascii_case("link")
+        || tag.eq_ignore_ascii_case("style")
+        || tag.eq_ignore_ascii_case("script")
+        || tag.eq_ignore_ascii_case("template")
+}
+
 fn estimate_ir_size(ops: &[IrOp]) -> usize {
     let mut size = 0usize;
     for op in ops {
@@ -720,10 +999,24 @@ fn estimate_ir_size(ops: &[IrOp]) -> usize {
             | IrOp::StyleExpr(_)
             | IrOp::ScriptJsonExpr(_)
             | IrOp::RawExpr { .. } => size += 32,
+            IrOp::StyleBlock { ops, .. } => size += estimate_ir_size(ops),
             IrOp::ComponentCall { slots, .. } => {
                 size += 64 + slots.values().map(|v| estimate_ir_size(v)).sum::<usize>();
             }
             IrOp::SlotOutlet { fallback, .. } => size += 32 + estimate_ir_size(fallback),
+            IrOp::Conditional { branches, else_ops } => {
+                let max_branch = branches
+                    .iter()
+                    .map(|b| estimate_ir_size(&b.ops))
+                    .max()
+                    .unwrap_or(0);
+                size += max_branch.max(estimate_ir_size(else_ops));
+            }
+            IrOp::Loop { body, else_ops, .. } => {
+                size += estimate_ir_size(body)
+                    .saturating_mul(2)
+                    .max(estimate_ir_size(else_ops));
+            }
         }
     }
     size

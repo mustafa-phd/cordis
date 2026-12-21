@@ -729,3 +729,350 @@ fn native_cordis_fs_watcher_triggers_targeted_invalidation() {
     assert!(events[0].invalidated.contains(&parent_id));
     assert!(!events[0].invalidated.contains(&unrelated_id));
 }
+
+// ===========================================================================
+// Deliverable 5: Compile-Time CSS Scoping & O(1) Inline Style Deduplication
+// ===========================================================================
+
+#[test]
+fn css_scoping_rewrites_selectors_isolates_children_and_excludes_metadata_tags() {
+    let compiler = TemplateCompiler::new();
+
+    let child_src = "<p class=\"child\">Child</p>";
+    let child = Arc::new(compiler.compile(child_src).expect("compile Child"));
+
+    let parent_src = concat!(
+        "<html><head><title>Doc</title><meta charset=\"utf-8\"><link rel=\"icon\" href=\"/f.ico\"></head>",
+        "<body><p>Owned</p><Child />",
+        "<style>",
+        "p { color: red; } ",
+        "p::before { content: \">\"; } ",
+        ":global(.ext) { font-weight: bold; } ",
+        "@media (min-width: 600px) { p { color: navy; } } ",
+        "@keyframes spin { from { opacity: 0; } to { opacity: 1; } } ",
+        "@font-face { font-family: 'Cordis'; src: url('/c.woff2'); }",
+        "</style>",
+        "</body></html>"
+    );
+    let parent = compiler.compile(parent_src).expect("compile Parent");
+    let scope = cordis_template::derive_scope_attr(&parent.hash);
+
+    let mut lib = ComponentLibrary::new();
+    lib.register("Child", child);
+    let ctx = RenderContext::new().with_components(Arc::new(lib));
+
+    let html = render_to_string(&parent, &HashMap::new(), &ctx).expect("render");
+
+    // 1. Scoped selector rewriting
+    assert!(html.contains(&format!("p:where([{scope}]) {{ color: red; }}")));
+    assert!(html.contains(&format!("p:where([{scope}])::before {{ content: \">\"; }}")));
+    assert!(html.contains(&format!(
+        "@media (min-width: 600px) {{ p:where([{scope}]) {{ color: navy; }} }}"
+    )));
+    // 2. :global(...) unwrapped verbatim without scope attribute
+    assert!(html.contains(".ext { font-weight: bold; }"));
+    assert!(!html.contains(":global("));
+    // 3. @keyframes and @font-face preserved unscoped
+    assert!(html.contains("@keyframes spin { from { opacity: 0; } to { opacity: 1; } }"));
+    assert!(html.contains("@font-face { font-family: 'Cordis'; src: url('/c.woff2'); }"));
+    // 4. Owned elements receive scope attribute
+    assert!(html.contains(&format!("<body {scope}>")));
+    assert!(html.contains(&format!("<p {scope}>Owned</p>")));
+    // 5. Metadata tags do NOT receive scope attribute
+    assert!(html.contains("<html><head><title>Doc</title><meta charset=\"utf-8\"><link rel=\"icon\" href=\"/f.ico\"></head>"));
+    // 6. Child component internal HTML does NOT receive parent's scope attribute
+    assert!(html.contains("<p class=\"child\">Child</p>"));
+}
+
+#[test]
+fn css_is_global_strips_attribute_and_preserves_dynamic_style_escaping() {
+    let compiler = TemplateCompiler::new();
+
+    // Global stylesheet: strips `is:global`, leaves selectors untouched, does not inject scope attrs
+    let global_src = "<div class=\"wrap\"><p>Hello</p><style is:global media=\"screen\">p { color: teal; }</style></div>";
+    let compiled_global = compiler.compile(global_src).expect("compile global");
+    let rendered_global =
+        render_to_string(&compiled_global, &HashMap::new(), &RenderContext::new())
+            .expect("render global");
+    assert_eq!(
+        rendered_global,
+        "<div class=\"wrap\"><p>Hello</p><style media=\"screen\">p { color: teal; }</style></div>"
+    );
+    assert!(!rendered_global.contains("is:global"));
+    assert!(!rendered_global.contains("data-cordis-cid-"));
+
+    // Dynamic expression inside scoped <style> still applies `escape_style`
+    let dyn_src =
+        "---\nconst accent = props.accent;\n---\n<p>Hi</p><style>p { color: {accent}; }</style>";
+    let compiled_dyn = compiler.compile(dyn_src).expect("compile dynamic style");
+    let scope = cordis_template::derive_scope_attr(&compiled_dyn.hash);
+    let mut props = HashMap::new();
+    props.insert(
+        "accent".to_owned(),
+        TemplateValue::from("red; }</style><script>evil()</script>"),
+    );
+    let html = render_to_string(&compiled_dyn, &props, &RenderContext::new()).expect("render");
+    assert!(html.contains(&format!("<p {scope}>Hi</p>")));
+    assert!(html.contains(&format!(
+        "<style>p:where([{scope}]) {{ color: red; }}<\\/style><script>evil()<\\/script>; }}</style>"
+    )));
+}
+
+#[tokio::test]
+async fn css_o1_deduplication_across_sync_async_stream_and_postcard_roundtrip() {
+    let compiler = TemplateCompiler::new();
+
+    let mut card_schema = PropSchema::new();
+    card_schema.define("label");
+    let card_src = "<div class=\"card\"><p>{label}</p><style>p { color: navy; }</style></div>";
+    let card = compiler
+        .compile_with_props(card_src, card_schema)
+        .expect("compile Card");
+
+    // Binary postcard round-trip preserves IrOp::StyleBlock
+    let card_bytes = card.to_postcard().expect("encode card");
+    let card_decoded = CompiledTemplate::from_postcard(&card_bytes).expect("decode card");
+    assert_eq!(card_decoded, card);
+
+    let page_src = "<main><Card label=\"A\" /><slot name=\"mid\" /><Card label=\"B\" /><Card label=\"C\" /></main>";
+    let page = compiler.compile(page_src).expect("compile Page");
+    let page_bytes = page.to_postcard().expect("encode page");
+    let page_decoded = CompiledTemplate::from_postcard(&page_bytes).expect("decode page");
+    assert_eq!(page_decoded, page);
+
+    let mut lib = ComponentLibrary::new();
+    lib.register("Card", Arc::new(card_decoded));
+    let lib = Arc::new(lib);
+
+    // 1. Synchronous render_to_string
+    let sync_ctx = RenderContext::new().with_components(Arc::clone(&lib));
+    let sync_html = render_to_string(&page_decoded, &HashMap::new(), &sync_ctx).expect("sync");
+    assert_eq!(sync_html.matches("<style>").count(), 1);
+    assert_eq!(sync_html.matches("</style>").count(), 1);
+
+    // 2. Async buffered render_to_string_async with async slot between repeated components
+    let make_async_ctx = || {
+        RenderContext::new()
+            .with_components(Arc::clone(&lib))
+            .with_async_slot("mid", || async { Ok("<span>MID</span>".to_owned()) })
+    };
+    let async_html = render_to_string_async(&page_decoded, &HashMap::new(), &make_async_ctx())
+        .await
+        .expect("async");
+    assert_eq!(async_html.matches("<style>").count(), 1);
+    assert!(async_html.contains("<span>MID</span>"));
+
+    // 3. Streaming render_stream
+    let mut stream =
+        render_stream(&page_decoded, &HashMap::new(), &make_async_ctx()).expect("stream");
+    let mut chunks = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        chunks.push(chunk.expect("chunk"));
+    }
+    let streamed_html = chunks.concat();
+    assert_eq!(streamed_html, async_html);
+    assert_eq!(streamed_html.matches("<style>").count(), 1);
+}
+
+// ===========================================================================
+// Deliverable 6: Block Control-Flow Directives & Scoped IR Opcodes
+// ===========================================================================
+
+#[test]
+fn control_flow_if_else_if_else_and_each_with_index_empty_fallback_and_shadowing() {
+    let compiler = TemplateCompiler::new();
+
+    let src = r#"---
+const role = props.role;
+const items = props.items;
+const item = "OUTER";
+---
+<section>{#if role == "admin"}<b>Admin</b>{:else if role == "member"}<i>Member</i>{:else}<span>Guest</span>{/if}|{#if props.flag}<u>Flagged</u>{/if}|{#each items as item, idx}<p data-i={idx}>{idx}:{item}</p>{:else}<em>Empty</em>{/each}|<span>{item}</span></section>"#;
+
+    let compiled = compiler.compile(src).expect("compile control flow");
+
+    // Binary postcard round-trip preserves Conditional and Loop opcodes
+    let encoded = compiled.to_postcard().expect("encode");
+    let decoded = CompiledTemplate::from_postcard(&encoded).expect("decode");
+    assert_eq!(decoded, compiled);
+
+    // Case 1: admin + non-empty list + truthy flag (also verifies XSS escaping & outer shadowing restore)
+    let mut props1 = HashMap::new();
+    props1.insert("role".to_owned(), TemplateValue::from("admin"));
+    props1.insert("flag".to_owned(), TemplateValue::Bool(true));
+    props1.insert(
+        "items".to_owned(),
+        TemplateValue::List(vec![
+            TemplateValue::from("Alpha"),
+            TemplateValue::from("<Beta>"),
+        ]),
+    );
+    let html1 = render_to_string(&decoded, &props1, &RenderContext::new()).expect("render 1");
+    assert_eq!(
+        html1,
+        "<section><b>Admin</b>|<u>Flagged</u>|<p data-i=\"0\">0:Alpha</p><p data-i=\"1\">1:&lt;Beta&gt;</p>|<span>OUTER</span></section>"
+    );
+
+    // Case 2: member + empty list -> {:else} renders, falsy flag omits output
+    let mut props2 = HashMap::new();
+    props2.insert("role".to_owned(), TemplateValue::from("member"));
+    props2.insert("flag".to_owned(), TemplateValue::Bool(false));
+    props2.insert("items".to_owned(), TemplateValue::List(Vec::new()));
+    let html2 = render_to_string(&decoded, &props2, &RenderContext::new()).expect("render 2");
+    assert_eq!(
+        html2,
+        "<section><i>Member</i>||<em>Empty</em>|<span>OUTER</span></section>"
+    );
+
+    // Case 3: guest fallback + Map key iteration (sorted deterministically)
+    let mut map = HashMap::new();
+    map.insert("b".to_owned(), TemplateValue::Int(2));
+    map.insert("a".to_owned(), TemplateValue::Int(1));
+    let mut props3 = HashMap::new();
+    props3.insert("role".to_owned(), TemplateValue::from("other"));
+    props3.insert("flag".to_owned(), TemplateValue::Null);
+    props3.insert("items".to_owned(), TemplateValue::Map(map));
+    let html3 = render_to_string(&decoded, &props3, &RenderContext::new()).expect("render 3");
+    assert_eq!(
+        html3,
+        "<section><span>Guest</span>||<p data-i=\"0\">0:a</p><p data-i=\"1\">1:b</p>|<span>OUTER</span></section>"
+    );
+}
+
+#[tokio::test]
+async fn control_flow_nested_loops_components_async_slots_css_scoping_and_template_escaping() {
+    let compiler = TemplateCompiler::new();
+
+    let mut badge_schema = PropSchema::new();
+    badge_schema.define("label");
+    let badge = Arc::new(
+        compiler
+            .compile_with_props(
+                "<span class=\"b\">{label}</span><style>.b { color: purple; }</style>",
+                badge_schema,
+            )
+            .expect("compile Badge"),
+    );
+
+    let page_src = r#"---
+const groups = props.groups;
+const showAsync = props.showAsync;
+const tpl = props.tpl;
+---
+<div>{#each groups as group}<ul>{#each group as name, i}<li><Badge label={name} />#{i}</li>{/each}</ul>{/each}{#if showAsync}<slot name="async" />{/if}<template>{#if showAsync}{@html tpl}{/if}</template><style>li { margin: 2px; }</style></div>"#;
+    let page = compiler.compile(page_src).expect("compile Page");
+    let page_scope = cordis_template::derive_scope_attr(&page.hash);
+
+    let mut lib = ComponentLibrary::new();
+    lib.register("Badge", badge);
+    let ctx = RenderContext::new()
+        .with_components(Arc::new(lib))
+        .with_async_slot("async", || async {
+            Ok("<strong>ASYNC</strong>".to_owned())
+        });
+
+    let mut props = HashMap::new();
+    props.insert(
+        "groups".to_owned(),
+        TemplateValue::List(vec![
+            TemplateValue::List(vec![TemplateValue::from("x"), TemplateValue::from("y")]),
+            TemplateValue::List(vec![TemplateValue::from("z")]),
+        ]),
+    );
+    props.insert("showAsync".to_owned(), TemplateValue::Bool(true));
+    props.insert(
+        "tpl".to_owned(),
+        TemplateValue::from("ok</template><script>bad()</script>"),
+    );
+
+    let async_html = render_to_string_async(&page, &props, &ctx)
+        .await
+        .expect("render async");
+    let mut stream = render_stream(&page, &props, &ctx).expect("stream");
+    let mut chunks = Vec::new();
+    while let Some(c) = stream.next().await {
+        chunks.push(c.expect("chunk"));
+    }
+    assert_eq!(chunks.concat(), async_html);
+
+    // Scoped CSS applied to elements inside {#each}
+    assert!(async_html.contains(&format!("<li {page_scope}>")));
+    // Badge's <style> emitted exactly once across 3 loop iterations + Page's <style> once = 2 total
+    assert_eq!(async_html.matches("<style>").count(), 2);
+    // Async slot rendered in order
+    assert!(async_html.contains("<strong>ASYNC</strong>"));
+    // <template> breakout escaped inside {#if}
+    assert!(async_html.contains("<template>ok&lt;/template><script>bad()</script></template>"));
+
+    // Enforce max_loop_iterations across nested loops
+    let tight_ctx = RenderContext::new().with_limits(VmLimits {
+        max_loop_iterations: 3,
+        ..VmLimits::default()
+    });
+    let nested_src = "{#each props.a as x}{#each props.b as y}<span>{x}{y}</span>{/each}{/each}";
+    let nested = compiler.compile(nested_src).expect("compile nested");
+    let mut nested_props = HashMap::new();
+    nested_props.insert(
+        "a".to_owned(),
+        TemplateValue::List(vec![TemplateValue::Int(1), TemplateValue::Int(2)]),
+    );
+    nested_props.insert(
+        "b".to_owned(),
+        TemplateValue::List(vec![TemplateValue::Int(10), TemplateValue::Int(20)]),
+    );
+    let err = render_to_string(&nested, &nested_props, &tight_ctx).unwrap_err();
+    assert!(matches!(
+        err,
+        TemplateError::Vm {
+            kind: VmErrorKind::LoopLimitExceeded { limit: 3 },
+            ..
+        }
+    ));
+}
+
+#[test]
+fn control_flow_parser_diagnostics_and_depth_limit() {
+    // Unclosed {#if}
+    let err = parse_template_body("{#if ok}<p>hi</p>", 0).unwrap_err();
+    assert!(matches!(err, TemplateError::Parse { .. }));
+    assert_eq!(err.span().unwrap().line, 1);
+
+    // Unclosed {#each}
+    let err = parse_template_body("\n{#each items as item}<p>{item}</p>", 0).unwrap_err();
+    assert!(matches!(err, TemplateError::Parse { .. }));
+    assert_eq!(err.span().unwrap().line, 2);
+
+    // Mismatched {/each} for {#if}
+    let err = parse_template_body("{#if ok}<p>hi</p>{/each}", 0).unwrap_err();
+    assert!(matches!(err, TemplateError::Parse { .. }));
+
+    // Mismatched {/if} for {#each}
+    let err = parse_template_body("{#each items as x}<p>{x}</p>{/if}", 0).unwrap_err();
+    assert!(matches!(err, TemplateError::Parse { .. }));
+
+    // Unexpected {:else} at root
+    let err = parse_template_body("{:else}<p>nope</p>", 0).unwrap_err();
+    assert!(matches!(err, TemplateError::Parse { .. }));
+
+    // {:else if} inside {#each}
+    let err = parse_template_body("{#each items as x}{x}{:else if y}no{/each}", 0).unwrap_err();
+    assert!(matches!(err, TemplateError::Parse { .. }));
+
+    // Duplicate {:else}
+    let err = parse_template_body("{#if a}1{:else}2{:else}3{/if}", 0).unwrap_err();
+    assert!(matches!(err, TemplateError::Parse { .. }));
+
+    // Unclosed HTML tag inside block
+    let err = parse_template_body("{#if a}<div>hi{/if}", 0).unwrap_err();
+    assert!(matches!(err, TemplateError::Parse { .. }));
+
+    // Duplicate item/index binding names
+    let err = parse_template_body("{#each items as x, x}{x}{/each}", 0).unwrap_err();
+    assert!(matches!(err, TemplateError::Parse { .. }));
+
+    // Exceeding DEFAULT_MAX_PARSE_DEPTH rejected cleanly
+    let deep = "{#if a}".repeat(cordis_template::DEFAULT_MAX_PARSE_DEPTH + 2)
+        + &"{/if}".repeat(cordis_template::DEFAULT_MAX_PARSE_DEPTH + 2);
+    let err = parse_template_body(&deep, 0).unwrap_err();
+    assert!(matches!(err, TemplateError::Parse { .. }));
+}
