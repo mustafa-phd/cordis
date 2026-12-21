@@ -47,4 +47,7 @@ cargo test --locked --manifest-path examples/rust-server/Cargo.toml --all-target
 cargo fmt --manifest-path examples/wasmtime-plugin/Cargo.toml -- --check
 cargo clippy --locked --manifest-path examples/wasmtime-plugin/Cargo.toml --all-targets -- -D warnings
 cargo test --locked --manifest-path examples/wasmtime-plugin/Cargo.toml --all-targets
+cargo fmt --manifest-path crates/cordis-wasm-host/tests/e2e_guest/Cargo.toml -- --check
+cargo clippy --locked --manifest-path crates/cordis-wasm-host/tests/e2e_guest/Cargo.toml --all-targets -- -D warnings
+cargo clippy --locked --manifest-path crates/cordis-wasm-host/tests/e2e_guest/Cargo.toml --target wasm32-wasip2 -- -D warnings
 ```

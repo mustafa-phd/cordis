@@ -47,6 +47,18 @@ struct PmQueryResponse {
 
 static BUILD_LOCK: Mutex<()> = Mutex::new(());
 static E2E_WASM_PATH: OnceLock<PathBuf> = OnceLock::new();
+static SHARED_E2E_LOADER: OnceLock<WasmPluginLoader> = OnceLock::new();
+
+fn shared_e2e_loader() -> WasmPluginLoader {
+    SHARED_E2E_LOADER
+        .get_or_init(|| {
+            WasmPluginLoader::with_defaults()
+                .unwrap()
+                .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
+                .with_allowed_events(e2e_allowed_events())
+        })
+        .clone()
+}
 
 fn compiled_e2e_guest_wasm() -> PathBuf {
     if let Some(path) = E2E_WASM_PATH.get() {
@@ -69,6 +81,8 @@ fn compiled_e2e_guest_wasm() -> PathBuf {
 
     let status = Command::new("cargo")
         .arg("build")
+        .arg("--release")
+        .arg("--locked")
         .arg("--manifest-path")
         .arg(&guest_manifest)
         .arg("--target")
@@ -84,7 +98,7 @@ fn compiled_e2e_guest_wasm() -> PathBuf {
 
     let wasm_path = target_dir
         .join("wasm32-wasip2")
-        .join("debug")
+        .join("release")
         .join("cordis_wasm_e2e_guest.wasm");
     assert!(
         wasm_path.exists(),
@@ -203,10 +217,7 @@ async fn e2e_wasm32_wasip2_live_server_routes_acls_body_limit_and_disposal() {
     .unwrap();
 
     let wasm_path = compiled_e2e_guest_wasm();
-    let loader = WasmPluginLoader::with_defaults()
-        .unwrap()
-        .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
-        .with_allowed_events(e2e_allowed_events());
+    let loader = shared_e2e_loader();
     let compiled = loader.compile_file_async(&wasm_path).await.unwrap();
     let observer = WasmPluginObserver::new();
     let component = loader.into_component_with_observer(
@@ -586,7 +597,7 @@ async fn e2e_wasm32_wasip2_builtin_http_ssr_and_package_manager_bridges() {
 #[tokio::test]
 async fn e2e_wasm32_wasip2_ssr_multi_plugin_head_collection_and_dedupe() {
     use cordis_ssr::{HeadElement as SsrNativeHeadElement, PageInfo};
-    use cordis_wasm_host::{SsrBridge, WasmResourceLimits, ssr_rpc_service};
+    use cordis_wasm_host::{SsrBridge, ssr_rpc_service};
 
     let ctx = Context::new();
     let ssr_bridge = SsrBridge::new();
@@ -594,10 +605,7 @@ async fn e2e_wasm32_wasip2_ssr_multi_plugin_head_collection_and_dedupe() {
         .unwrap();
 
     let wasm_path = compiled_e2e_guest_wasm();
-    let loader = WasmPluginLoader::new(WasmResourceLimits::default())
-        .unwrap()
-        .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
-        .with_allowed_events(e2e_allowed_events());
+    let loader = shared_e2e_loader();
     let compiled = loader.compile_file_async(&wasm_path).await.unwrap();
 
     let cfg: Arc<dyn std::any::Any + Send + Sync> = Arc::new(
@@ -682,11 +690,7 @@ async fn e2e_wasm32_wasip2_wit_fs_mutations_watch_unwatch_and_escape_rejection()
 
     let wasm_path = compiled_e2e_guest_wasm();
     let scope = WasmFsScope::new(fs.clone(), Url::parse("memory:///sandbox/").unwrap()).unwrap();
-    let loader = WasmPluginLoader::with_defaults()
-        .unwrap()
-        .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
-        .with_fs_scope(scope)
-        .with_allowed_events(e2e_allowed_events());
+    let loader = shared_e2e_loader().with_fs_scope(scope);
     let compiled = loader.compile_file_async(&wasm_path).await.unwrap();
     let observer = WasmPluginObserver::new();
     let component =
@@ -839,11 +843,7 @@ async fn e2e_wasm32_wasip2_wit_fs_mutations_watch_unwatch_and_escape_rejection()
         let root_url = Url::from_directory_path(sandbox_dir.canonicalize().unwrap()).unwrap();
         let local_scope = WasmFsScope::new(local_fs, root_url).unwrap();
 
-        let local_loader = WasmPluginLoader::with_defaults()
-            .unwrap()
-            .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
-            .with_fs_scope(local_scope)
-            .with_allowed_events(e2e_allowed_events());
+        let local_loader = shared_e2e_loader().with_fs_scope(local_scope);
         let compiled_local = local_loader.compile_file_async(&wasm_path).await.unwrap();
         let local_observer = WasmPluginObserver::new();
         let local_component = local_loader.into_component_with_observer(
