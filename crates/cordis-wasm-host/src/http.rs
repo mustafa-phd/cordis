@@ -5,6 +5,7 @@
 //! named path parameters, `bodyLimit`, `server/route-check` ACLs, `server/error` cascades,
 //! dynamic compression, and `cordis-core` fiber disposal.
 
+use crate::abi::{HttpRequestEnvelope, WasmPluginAbiVersion};
 use crate::error::WasmHostError;
 use crate::loader::{WasmPluginHandle, WasmPluginHandleSlot};
 use cordis_core::Context;
@@ -41,6 +42,19 @@ pub fn wasm_plugin_handler(
     wasm_plugin_handler_with_hook(event_name, handle, None, None)
 }
 
+async fn dispatch_http_bytes(
+    handle: &WasmPluginHandle,
+    event_name: &str,
+    req_bytes: Vec<u8>,
+) -> Result<Vec<u8>, WasmHostError> {
+    if handle.abi_version() == WasmPluginAbiVersion::V0_1_0 {
+        return handle.call_event(event_name, req_bytes).await;
+    }
+    let request = HttpRequestEnvelope::from_postcard(&req_bytes)?;
+    let response = handle.call_http_request(event_name, &request).await?;
+    Ok(response.to_postcard()?)
+}
+
 fn wasm_plugin_handler_with_hook(
     event_name: impl Into<String>,
     handle: WasmPluginHandle,
@@ -54,8 +68,7 @@ fn wasm_plugin_handler_with_hook(
         let error_hook = error_hook.clone();
         let next_error_id = next_error_id.clone();
         Box::pin(async move {
-            handle
-                .call_event(&event_name, req_bytes)
+            dispatch_http_bytes(&handle, &event_name, req_bytes)
                 .await
                 .map_err(|err| {
                     let correlation_id = match next_error_id {
@@ -98,8 +111,7 @@ fn wasm_plugin_handler_from_slot_with_hook(
             let Some(handle) = slot.get() else {
                 return Err(ServerError::internal("wasm plugin handle unavailable"));
             };
-            handle
-                .call_event(&event_name, req_bytes)
+            dispatch_http_bytes(&handle, &event_name, req_bytes)
                 .await
                 .map_err(|err| {
                     let correlation_id = match next_error_id {

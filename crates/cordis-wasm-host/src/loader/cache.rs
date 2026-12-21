@@ -1,4 +1,5 @@
-use crate::host::{PluginPre, WasmStoreState};
+use crate::abi::WasmPluginAbiVersion;
+use crate::host::VersionedPluginPre;
 use cordis_core::Blake3Hash;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -12,13 +13,19 @@ pub struct CompiledWasmPlugin {
     pub(super) name: String,
     pub(super) digest: Blake3Hash,
     pub(super) signer_key_id: Option<Blake3Hash>,
-    pub(super) plugin_pre: Arc<PluginPre<WasmStoreState>>,
+    pub(super) plugin_pre: Arc<VersionedPluginPre>,
 }
 
 impl CompiledWasmPlugin {
     /// Returns the logical plugin name.
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Returns the detected WIT ABI version (`0.1.0` or `0.2.0`) of this compiled plugin.
+    #[inline]
+    pub fn abi_version(&self) -> WasmPluginAbiVersion {
+        self.plugin_pre.abi_version()
     }
 
     /// Returns the 32-byte BLAKE3 digest of the compiled `.wasm` bytes.
@@ -40,7 +47,7 @@ impl CompiledWasmPlugin {
 
 struct LruNode {
     key: Blake3Hash,
-    value: Arc<PluginPre<WasmStoreState>>,
+    value: Arc<VersionedPluginPre>,
     prev: Option<usize>,
     next: Option<usize>,
 }
@@ -72,7 +79,7 @@ impl ComponentLruCache {
         self.index.len()
     }
 
-    pub(super) fn get(&mut self, key: &Blake3Hash) -> Option<Arc<PluginPre<WasmStoreState>>> {
+    pub(super) fn get(&mut self, key: &Blake3Hash) -> Option<Arc<VersionedPluginPre>> {
         let idx = *self.index.get(key)?;
         self.move_to_front(idx);
         self.nodes[idx].as_ref().map(|node| Arc::clone(&node.value))
@@ -81,8 +88,8 @@ impl ComponentLruCache {
     pub(super) fn insert(
         &mut self,
         key: Blake3Hash,
-        value: Arc<PluginPre<WasmStoreState>>,
-    ) -> Arc<PluginPre<WasmStoreState>> {
+        value: Arc<VersionedPluginPre>,
+    ) -> Arc<VersionedPluginPre> {
         if self.capacity == 0 {
             return value;
         }
@@ -199,7 +206,7 @@ impl ComponentLruCache {
     }
 }
 
-pub(super) type InFlightCompileOutcome = Option<Result<Arc<PluginPre<WasmStoreState>>, String>>;
+pub(super) type InFlightCompileOutcome = Option<Result<Arc<VersionedPluginPre>, String>>;
 pub(super) type InFlightCompileSender = watch::Sender<InFlightCompileOutcome>;
 pub(super) type InFlightCompileReceiver = watch::Receiver<InFlightCompileOutcome>;
 pub(super) type InFlightCompileMap = Arc<Mutex<HashMap<Blake3Hash, InFlightCompileSender>>>;

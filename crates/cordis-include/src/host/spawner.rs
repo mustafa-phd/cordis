@@ -11,7 +11,10 @@ use cordis_core::{
 };
 use cordis_group::{CommitHook, Group, GroupCommitCallback, SpecSpawner};
 #[cfg(not(target_arch = "wasm32"))]
-use cordis_wasm_host::{WasmPluginConfig, WasmPluginLoader, WasmPluginObserver};
+use cordis_wasm_host::{
+    WasmConfigEntry, WasmConfigField, WasmConfigValue, WasmPluginAbiVersion, WasmPluginConfig,
+    WasmPluginLoader, WasmPluginObserver,
+};
 
 use super::decl::{
     SpecIsolateState, apply_decl_intercepts, merge_component_inject, parse_decl_inject,
@@ -447,14 +450,18 @@ fn spawn_inner_fiber(
                 let digest = compiled.digest();
                 let signer_key_id = compiled.signer_key_id();
 
-                let wasm_config = match current_decl.get("config") {
-                    Some(cfg_val) => {
+                let wasm_config = match (compiled.abi_version(), current_decl.get("config")) {
+                    (WasmPluginAbiVersion::V0_2_0, Some(cfg_val)) => {
+                        WasmPluginConfig::from_entries(lower_config_value_to_entries(cfg_val)?)
+                    }
+                    (WasmPluginAbiVersion::V0_2_0, None) => WasmPluginConfig::empty(),
+                    (WasmPluginAbiVersion::V0_1_0, Some(cfg_val)) => {
                         let bytes = postcard::to_allocvec(cfg_val).map_err(|err| {
                             CoreError::custom(format!("WASM_CONFIG_ENCODE_FAILED: {err}"))
                         })?;
                         WasmPluginConfig::from_raw(bytes)
                     }
-                    None => WasmPluginConfig::empty(),
+                    (WasmPluginAbiVersion::V0_1_0, None) => WasmPluginConfig::empty(),
                 };
 
                 let observer = WasmPluginObserver::new();
@@ -775,4 +782,163 @@ fn spawn_decl_fiber(
     .with_name(name);
 
     spec_parent.use_component_with(controller, Arc::new(decl), FiberOptions::default())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_CONFIG_LOWER_DEPTH: usize = 64;
+
+#[cfg(not(target_arch = "wasm32"))]
+fn lower_config_value_node(
+    value: &ConfigValue,
+    nodes: &mut Vec<WasmConfigValue>,
+    depth: usize,
+) -> Result<WasmConfigValue, CoreError> {
+    if depth > MAX_CONFIG_LOWER_DEPTH {
+        return Err(CoreError::custom(format!(
+            "WASM_CONFIG_ENCODE_FAILED: declarative config nesting exceeds maximum depth {MAX_CONFIG_LOWER_DEPTH}"
+        )));
+    }
+    match value {
+        ConfigValue::Null => Ok(WasmConfigValue::Null),
+        ConfigValue::Bool(b) => Ok(WasmConfigValue::Bool(*b)),
+        ConfigValue::Int(i) => Ok(WasmConfigValue::Int(*i)),
+        ConfigValue::Float(f) => Ok(WasmConfigValue::Float(*f)),
+        ConfigValue::String(s) => Ok(WasmConfigValue::String(s.clone())),
+        ConfigValue::Array(items) => {
+            let mut indices = Vec::with_capacity(items.len());
+            for item in items {
+                let lowered = lower_config_value_node(item, nodes, depth + 1)?;
+                let idx = u32::try_from(nodes.len()).map_err(|_| {
+                    CoreError::custom(
+                        "WASM_CONFIG_ENCODE_FAILED: declarative config node table exceeds u32::MAX",
+                    )
+                })?;
+                nodes.push(lowered);
+                indices.push(idx);
+            }
+            Ok(WasmConfigValue::Array(indices))
+        }
+        ConfigValue::Object(map) => {
+            let mut fields = Vec::with_capacity(map.len());
+            for (k, v) in map {
+                let lowered = lower_config_value_node(v, nodes, depth + 1)?;
+                let idx = u32::try_from(nodes.len()).map_err(|_| {
+                    CoreError::custom(
+                        "WASM_CONFIG_ENCODE_FAILED: declarative config node table exceeds u32::MAX",
+                    )
+                })?;
+                nodes.push(lowered);
+                fields.push(WasmConfigField {
+                    key: k.clone(),
+                    node: idx,
+                });
+            }
+            Ok(WasmConfigValue::Object(fields))
+        }
+        ConfigValue::RawValue(inner) => lower_config_value_node(inner, nodes, depth + 1),
+        ConfigValue::JsExpr(expr) => Ok(WasmConfigValue::String(expr.clone())),
+        ConfigValue::Opaque(_) => Err(CoreError::custom(
+            "WASM_CONFIG_ENCODE_FAILED: opaque host values cannot be lowered to WASM 0.2.0 config",
+        )),
+    }
+}
+
+/// Lowers a declarative [`ConfigValue`] into typed `cordis:plugin@0.2.0` [`WasmConfigEntry`] items
+/// without using `postcard` serialization.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn lower_config_value_to_entries(
+    cfg_val: &ConfigValue,
+) -> Result<Vec<WasmConfigEntry>, CoreError> {
+    match cfg_val {
+        ConfigValue::Object(map) => {
+            let mut entries = Vec::with_capacity(map.len());
+            for (key, value) in map {
+                let mut nodes = Vec::new();
+                let lowered = lower_config_value_node(value, &mut nodes, 0)?;
+                entries.push(WasmConfigEntry {
+                    key: key.clone(),
+                    value: lowered,
+                    nodes,
+                });
+            }
+            Ok(entries)
+        }
+        other => {
+            let mut nodes = Vec::new();
+            let lowered = lower_config_value_node(other, &mut nodes, 0)?;
+            Ok(vec![WasmConfigEntry {
+                key: String::new(),
+                value: lowered,
+                nodes,
+            }])
+        }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod v2_config_lowering_tests {
+    use super::*;
+
+    #[test]
+    fn lowers_nested_config_value_variants_to_typed_entries() {
+        let inner_obj = cordis_config_core::ConfigObject::from_entries(vec![
+            ("flag".to_owned(), ConfigValue::Bool(true)),
+            ("ratio".to_owned(), ConfigValue::Float(1.5)),
+            ("empty".to_owned(), ConfigValue::Null),
+            (
+                "raw".to_owned(),
+                ConfigValue::RawValue(Box::new(ConfigValue::String("literal".to_owned()))),
+            ),
+            ("expr".to_owned(), ConfigValue::JsExpr("1 + 1".to_owned())),
+        ]);
+
+        let root = cordis_config_core::ConfigObject::from_entries(vec![
+            ("name".to_owned(), ConfigValue::String("demo".to_owned())),
+            ("count".to_owned(), ConfigValue::Int(42)),
+            (
+                "items".to_owned(),
+                ConfigValue::Array(vec![ConfigValue::Int(1), ConfigValue::Object(inner_obj)]),
+            ),
+        ]);
+
+        let entries = lower_config_value_to_entries(&ConfigValue::Object(root)).unwrap();
+        assert_eq!(entries.len(), 3);
+        let name = entries.iter().find(|e| e.key == "name").unwrap();
+        assert_eq!(name.value, WasmConfigValue::String("demo".to_owned()));
+        assert!(name.nodes.is_empty());
+
+        let count = entries.iter().find(|e| e.key == "count").unwrap();
+        assert_eq!(count.value, WasmConfigValue::Int(42));
+
+        let items = entries.iter().find(|e| e.key == "items").unwrap();
+        match &items.value {
+            WasmConfigValue::Array(indices) => {
+                assert_eq!(indices.len(), 2);
+                assert_eq!(items.nodes[indices[0] as usize], WasmConfigValue::Int(1));
+                match &items.nodes[indices[1] as usize] {
+                    WasmConfigValue::Object(fields) => {
+                        assert_eq!(fields.len(), 5);
+                        let raw_field = fields.iter().find(|f| f.key == "raw").unwrap();
+                        assert_eq!(
+                            items.nodes[raw_field.node as usize],
+                            WasmConfigValue::String("literal".to_owned())
+                        );
+                    }
+                    other => panic!("expected nested object, got {other:?}"),
+                }
+            }
+            other => panic!("expected array, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_opaque_host_value_when_lowering() {
+        let root = cordis_config_core::ConfigObject::from_entries(vec![(
+            "bad".to_owned(),
+            ConfigValue::Opaque(7),
+        )]);
+        let err = lower_config_value_to_entries(&ConfigValue::Object(root))
+            .expect_err("opaque values must be rejected");
+        assert!(err.to_string().contains("opaque"));
+    }
 }

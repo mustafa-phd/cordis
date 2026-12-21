@@ -119,7 +119,7 @@ impl WasmStoreState {
         self.caller_context.set_active_event_hops(hops);
     }
 
-    fn check_payload_size(&self, len: usize) -> Result<(), String> {
+    pub(super) fn check_payload_size(&self, len: usize) -> Result<(), String> {
         if len > self.max_payload_bytes {
             return Err(format!(
                 "payload size {len} exceeds maximum allowed {} bytes",
@@ -129,7 +129,7 @@ impl WasmStoreState {
         Ok(())
     }
 
-    fn check_event_capability(&self, event_name: &str) -> Result<(), String> {
+    pub(super) fn check_event_capability(&self, event_name: &str) -> Result<(), String> {
         if !self.allowed_events.contains(event_name) {
             return Err(format_capability_denial(
                 Some(self.plugin_name.as_ref()),
@@ -141,7 +141,7 @@ impl WasmStoreState {
         Ok(())
     }
 
-    fn require_fs_scope(&self, target_path: &str) -> Result<&WasmFsScope, String> {
+    pub(super) fn require_fs_scope(&self, target_path: &str) -> Result<&WasmFsScope, String> {
         self.fs_scope.as_ref().ok_or_else(|| {
             format_capability_denial(
                 Some(self.plugin_name.as_ref()),
@@ -160,22 +160,12 @@ impl WasmStoreState {
         }
     }
 
-    /// Returns the plugin's `cordis-core` [`Context`].
-    pub fn ctx(&self) -> &Context {
-        &self.ctx
-    }
-
-    /// Returns the plugin's declared [`Inject`] capability set.
-    pub fn inject(&self) -> &Inject {
-        &self.inject
-    }
-}
-
-impl cordis::plugin::service::Host for WasmStoreState {
-    async fn call(
+    /// Shared capability-scoped service call implementation used by both `0.1.0` and `0.2.0`
+    /// host imports.
+    pub(super) async fn call_service_impl(
         &mut self,
         service_name: String,
-        method: String,
+        method: &str,
         payload: Vec<u8>,
     ) -> Result<Vec<u8>, String> {
         if !self.inject.contains(&service_name) {
@@ -205,13 +195,13 @@ impl cordis::plugin::service::Host for WasmStoreState {
         };
 
         let response = service
-            .call_with_arc_context(&self.caller_context, &method, payload)
+            .call_with_arc_context(&self.caller_context, method, payload)
             .await?;
         self.check_payload_size(response.len())?;
         Ok(response)
     }
 
-    async fn has_service(&mut self, service_name: String) -> bool {
+    pub(super) fn has_service_impl(&mut self, service_name: String) -> bool {
         if !self.inject.contains(&service_name) {
             return false;
         }
@@ -230,10 +220,12 @@ impl cordis::plugin::service::Host for WasmStoreState {
             .get_named::<WasmRpcService>(&service_name)
             .is_some()
     }
-}
 
-impl cordis::plugin::events::Host for WasmStoreState {
-    async fn emit(&mut self, event_name: String, payload: Vec<u8>) -> Result<(), String> {
+    pub(super) fn emit_event_impl(
+        &mut self,
+        event_name: String,
+        payload: Vec<u8>,
+    ) -> Result<(), String> {
         self.check_event_capability(&event_name)?;
         self.check_payload_size(payload.len())?;
         let next_hops = self
@@ -254,7 +246,7 @@ impl cordis::plugin::events::Host for WasmStoreState {
             .map_err(|err| err.to_string())
     }
 
-    async fn subscribe(&mut self, event_name: String) -> Result<u64, String> {
+    pub(super) fn subscribe_event_impl(&mut self, event_name: String) -> Result<u64, String> {
         self.check_event_capability(&event_name)?;
         let root = self.ctx.root();
         self.resources.subscribe(
@@ -266,13 +258,14 @@ impl cordis::plugin::events::Host for WasmStoreState {
         )
     }
 
-    async fn unsubscribe(&mut self, subscription_id: u64) -> Result<(), String> {
+    pub(super) fn unsubscribe_event_impl(&mut self, subscription_id: u64) -> Result<(), String> {
         self.resources.unsubscribe(subscription_id)
     }
-}
 
-impl cordis::plugin::fs::Host for WasmStoreState {
-    async fn read_file(&mut self, virtual_path: String) -> Result<Vec<u8>, String> {
+    pub(super) async fn fs_read_file_impl(
+        &mut self,
+        virtual_path: String,
+    ) -> Result<Vec<u8>, String> {
         let scope = self.require_fs_scope(&virtual_path)?;
         let url = scope.resolve_canonical(&virtual_path).await?;
         let stats = scope
@@ -305,7 +298,11 @@ impl cordis::plugin::fs::Host for WasmStoreState {
         Ok(buf)
     }
 
-    async fn write_file(&mut self, virtual_path: String, data: Vec<u8>) -> Result<(), String> {
+    pub(super) async fn fs_write_file_impl(
+        &mut self,
+        virtual_path: String,
+        data: Vec<u8>,
+    ) -> Result<(), String> {
         let scope = self.require_fs_scope(&virtual_path)?;
         self.check_payload_size(data.len())?;
         let url = scope.resolve_canonical(&virtual_path).await?;
@@ -316,18 +313,23 @@ impl cordis::plugin::fs::Host for WasmStoreState {
             .map_err(|err| err.to_string())
     }
 
-    async fn stat(&mut self, virtual_path: String) -> Result<Vec<u8>, String> {
+    pub(super) async fn fs_stat_raw_impl(
+        &mut self,
+        virtual_path: String,
+    ) -> Result<cordis_fs::Stats, String> {
         let scope = self.require_fs_scope(&virtual_path)?;
         let url = scope.resolve_canonical(&virtual_path).await?;
-        let stats = scope
+        scope
             .fs()
             .stat(url, StatOptions::default())
             .await
-            .map_err(|err| err.to_string())?;
-        encode_postcard(&stats).map_err(|err| err.to_string())
+            .map_err(|err| err.to_string())
     }
 
-    async fn read_dir(&mut self, virtual_path: String) -> Result<Vec<u8>, String> {
+    pub(super) async fn fs_read_dir_raw_impl(
+        &mut self,
+        virtual_path: String,
+    ) -> Result<Vec<DirEntry>, String> {
         let scope = self.require_fs_scope(&virtual_path)?;
         let url = scope.resolve_canonical(&virtual_path).await?;
         let entries = scope
@@ -335,7 +337,7 @@ impl cordis::plugin::fs::Host for WasmStoreState {
             .readdir(url)
             .await
             .map_err(|err| err.to_string())?;
-        // Each postcard-encoded DirEntry requires at least 2 bytes (name length varint + entry_type discriminant).
+        // Each entry requires at least 2 bytes (name length + entry_type discriminant).
         self.check_payload_size(entries.len().saturating_mul(2))?;
         let mut raw_entries = Vec::with_capacity(entries.len());
         let mut cumulative_bytes = 0usize;
@@ -356,12 +358,14 @@ impl cordis::plugin::fs::Host for WasmStoreState {
                 entry_type: entry.entry_type(),
             });
         }
-        let encoded = encode_postcard(&raw_entries).map_err(|err| err.to_string())?;
-        self.check_payload_size(encoded.len())?;
-        Ok(encoded)
+        Ok(raw_entries)
     }
 
-    async fn mkdir(&mut self, virtual_path: String, recursive: bool) -> Result<(), String> {
+    pub(super) async fn fs_mkdir_impl(
+        &mut self,
+        virtual_path: String,
+        recursive: bool,
+    ) -> Result<(), String> {
         let scope = self.require_fs_scope(&virtual_path)?;
         let url = scope.resolve_canonical(&virtual_path).await?;
         scope
@@ -371,7 +375,7 @@ impl cordis::plugin::fs::Host for WasmStoreState {
             .map_err(|err| err.to_string())
     }
 
-    async fn remove(
+    pub(super) async fn fs_remove_impl(
         &mut self,
         virtual_path: String,
         recursive: bool,
@@ -389,7 +393,11 @@ impl cordis::plugin::fs::Host for WasmStoreState {
             .map_err(|err| err.to_string())
     }
 
-    async fn rename(&mut self, from_path: String, to_path: String) -> Result<(), String> {
+    pub(super) async fn fs_rename_impl(
+        &mut self,
+        from_path: String,
+        to_path: String,
+    ) -> Result<(), String> {
         let scope = self.require_fs_scope(&from_path)?;
         let from_url = scope.resolve_canonical(&from_path).await?;
         if scope.is_canonical_root(&from_url).await? {
@@ -404,6 +412,108 @@ impl cordis::plugin::fs::Host for WasmStoreState {
             .rename(from_url, to_url)
             .await
             .map_err(|err| err.to_string())
+    }
+
+    pub(super) async fn fs_watch_v2_impl(
+        &mut self,
+        virtual_path: String,
+        event_name: String,
+    ) -> Result<u64, String> {
+        let scope = self.require_fs_scope(&virtual_path)?.clone();
+        self.check_event_capability(&event_name)?;
+        self.resources
+            .watch_v2(
+                self.slot_id,
+                &scope,
+                &virtual_path,
+                event_name,
+                self.max_payload_bytes,
+                self.event_tx.clone(),
+                self.observer.clone(),
+            )
+            .await
+    }
+
+    pub(super) fn fs_unwatch_impl(&mut self, watch_id: u64) -> Result<(), String> {
+        self.resources.unwatch(watch_id)
+    }
+
+    /// Returns the plugin's `cordis-core` [`Context`].
+    pub fn ctx(&self) -> &Context {
+        &self.ctx
+    }
+
+    /// Returns the plugin's declared [`Inject`] capability set.
+    pub fn inject(&self) -> &Inject {
+        &self.inject
+    }
+}
+
+impl cordis::plugin::service::Host for WasmStoreState {
+    async fn call(
+        &mut self,
+        service_name: String,
+        method: String,
+        payload: Vec<u8>,
+    ) -> Result<Vec<u8>, String> {
+        self.call_service_impl(service_name, &method, payload).await
+    }
+
+    async fn has_service(&mut self, service_name: String) -> bool {
+        self.has_service_impl(service_name)
+    }
+}
+
+impl cordis::plugin::events::Host for WasmStoreState {
+    async fn emit(&mut self, event_name: String, payload: Vec<u8>) -> Result<(), String> {
+        self.emit_event_impl(event_name, payload)
+    }
+
+    async fn subscribe(&mut self, event_name: String) -> Result<u64, String> {
+        self.subscribe_event_impl(event_name)
+    }
+
+    async fn unsubscribe(&mut self, subscription_id: u64) -> Result<(), String> {
+        self.unsubscribe_event_impl(subscription_id)
+    }
+}
+
+impl cordis::plugin::fs::Host for WasmStoreState {
+    async fn read_file(&mut self, virtual_path: String) -> Result<Vec<u8>, String> {
+        self.fs_read_file_impl(virtual_path).await
+    }
+
+    async fn write_file(&mut self, virtual_path: String, data: Vec<u8>) -> Result<(), String> {
+        self.fs_write_file_impl(virtual_path, data).await
+    }
+
+    async fn stat(&mut self, virtual_path: String) -> Result<Vec<u8>, String> {
+        let stats = self.fs_stat_raw_impl(virtual_path).await?;
+        encode_postcard(&stats).map_err(|err| err.to_string())
+    }
+
+    async fn read_dir(&mut self, virtual_path: String) -> Result<Vec<u8>, String> {
+        let raw_entries = self.fs_read_dir_raw_impl(virtual_path).await?;
+        let encoded = encode_postcard(&raw_entries).map_err(|err| err.to_string())?;
+        self.check_payload_size(encoded.len())?;
+        Ok(encoded)
+    }
+
+    async fn mkdir(&mut self, virtual_path: String, recursive: bool) -> Result<(), String> {
+        self.fs_mkdir_impl(virtual_path, recursive).await
+    }
+
+    async fn remove(
+        &mut self,
+        virtual_path: String,
+        recursive: bool,
+        force: bool,
+    ) -> Result<(), String> {
+        self.fs_remove_impl(virtual_path, recursive, force).await
+    }
+
+    async fn rename(&mut self, from_path: String, to_path: String) -> Result<(), String> {
+        self.fs_rename_impl(from_path, to_path).await
     }
 
     async fn watch(&mut self, virtual_path: String, event_name: String) -> Result<u64, String> {
@@ -422,6 +532,6 @@ impl cordis::plugin::fs::Host for WasmStoreState {
     }
 
     async fn unwatch(&mut self, watch_id: u64) -> Result<(), String> {
-        self.resources.unwatch(watch_id)
+        self.fs_unwatch_impl(watch_id)
     }
 }

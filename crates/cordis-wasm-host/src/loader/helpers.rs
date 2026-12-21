@@ -1,4 +1,4 @@
-use crate::abi::WasmPluginConfig;
+use crate::abi::{WasmConfigEntry, WasmPluginConfig};
 use crate::error::{WasmErrorContext, WasmHostError, WasmLifecycleStage, WasmTrapKind};
 use crate::limits::WasmResourceLimits;
 use crate::manifest::{
@@ -437,6 +437,35 @@ pub(super) fn extract_postcard_config(
     Err(CoreError::custom(
         "WASM plugin config must be WasmPluginConfig, Vec<u8>, or () (postcard binary only)",
     ))
+}
+
+pub(super) fn extract_typed_config(
+    raw: &Arc<dyn Any + Send + Sync>,
+    max_payload_bytes: usize,
+) -> Result<Vec<WasmConfigEntry>, CoreError> {
+    let entries = if let Some(cfg) = raw.downcast_ref::<WasmPluginConfig>() {
+        cfg.entries()
+            .map(<[WasmConfigEntry]>::to_vec)
+            .unwrap_or_default()
+    } else if let Some(entries) = raw.downcast_ref::<Vec<WasmConfigEntry>>() {
+        entries.clone()
+    } else if raw.downcast_ref::<()>().is_some() {
+        Vec::new()
+    } else {
+        return Err(CoreError::custom(
+            "WASM 0.2.0 plugin config must be WasmPluginConfig, Vec<WasmConfigEntry>, or ()",
+        ));
+    };
+
+    let estimated: usize = entries.iter().fold(0usize, |acc, entry| {
+        acc.saturating_add(entry.estimated_bytes())
+    });
+    if estimated > max_payload_bytes {
+        return Err(CoreError::custom(format!(
+            "typed config size {estimated} exceeds maximum allowed {max_payload_bytes} bytes"
+        )));
+    }
+    Ok(entries)
 }
 
 /// Re-exported zero-dependency FIPS 180-4 SHA-256 helpers from `cordis-core`.

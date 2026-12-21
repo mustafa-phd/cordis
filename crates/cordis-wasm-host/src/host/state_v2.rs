@@ -1,0 +1,639 @@
+use super::state::WasmStoreState;
+use super::v2::cordis::plugin as wit_v2;
+use crate::abi::{
+    AgentInfoResponse, CancelTimerRequest, CancelTimerResponse, EnvGetRequest, EnvGetResponse,
+    EnvListResponse, FsWatchEvent, FsWatchEventKind, GetPackageRequest, GetPackageResponse,
+    HttpRequestEnvelope, HttpResponseEnvelope, HttpRpcRequest, HttpRpcResponse, KvDeleteRequest,
+    KvDeleteResponse, KvExistsRequest, KvExistsResponse, KvGetRequest, KvGetResponse,
+    KvListKeysPrefixRequest, KvListKeysRequest, KvListKeysResponse, KvSetRequest,
+    ListPackagesResponse, LogRpcLevel, LogRpcRequest, RegisterHeadHookRequest,
+    RegisterHeadHookResponse, RegisterRouteRequest, RegisterRouteResponse,
+    RegisterSlotProviderRequest, RegisterSlotProviderResponse, RenderFragmentRequest,
+    RenderFragmentResponse, RenderTemplateRequest, RenderTemplateResponse, ResolvePackageRequest,
+    ResolvePackageResponse, SERVICE_ENV, SERVICE_HTTP, SERVICE_KV, SERVICE_LOGGER,
+    SERVICE_PACKAGE_MANAGER, SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER, SERVICE_VARIABLES,
+    ScheduleTimerRequest, ScheduleTimerResponse, SlotProviderSource, SsrFragmentBody,
+    SsrHeadElement, UnregisterHeadHookRequest, UnregisterHeadHookResponse, UnregisterRouteRequest,
+    UnregisterRouteResponse, UnregisterSlotProviderRequest, UnregisterSlotProviderResponse,
+    VariableGetRequest, VariableGetResponse, VariableListKeysResponse, WasmConfigEntry,
+    WasmConfigField, WasmConfigValue, decode_postcard, encode_postcard,
+};
+use serde::{Serialize, de::DeserializeOwned};
+
+fn convert_entry_type(entry_type: cordis_fs::EntryType) -> wit_v2::fs::EntryType {
+    match entry_type {
+        cordis_fs::EntryType::File => wit_v2::fs::EntryType::File,
+        cordis_fs::EntryType::Directory => wit_v2::fs::EntryType::Directory,
+        cordis_fs::EntryType::Symlink => wit_v2::fs::EntryType::Symlink,
+        cordis_fs::EntryType::Other => wit_v2::fs::EntryType::Other,
+    }
+}
+
+pub(crate) fn to_wit_config_value(value: &WasmConfigValue) -> wit_v2::types::ConfigValue {
+    match value {
+        WasmConfigValue::Null => wit_v2::types::ConfigValue::NullVal,
+        WasmConfigValue::Bool(b) => wit_v2::types::ConfigValue::BoolVal(*b),
+        WasmConfigValue::Int(i) => wit_v2::types::ConfigValue::IntVal(*i),
+        WasmConfigValue::Float(f) => wit_v2::types::ConfigValue::FloatVal(*f),
+        WasmConfigValue::String(s) => wit_v2::types::ConfigValue::StringVal(s.clone()),
+        WasmConfigValue::Array(indices) => wit_v2::types::ConfigValue::ArrayVal(indices.clone()),
+        WasmConfigValue::Object(fields) => wit_v2::types::ConfigValue::ObjectVal(
+            fields
+                .iter()
+                .map(|WasmConfigField { key, node }| wit_v2::types::ConfigField {
+                    key: key.clone(),
+                    node: *node,
+                })
+                .collect(),
+        ),
+    }
+}
+
+pub(crate) fn to_wit_config_entries(
+    entries: &[WasmConfigEntry],
+) -> Vec<wit_v2::types::ConfigEntry> {
+    entries
+        .iter()
+        .map(|entry| wit_v2::types::ConfigEntry {
+            key: entry.key.clone(),
+            value: to_wit_config_value(&entry.value),
+            nodes: entry.nodes.iter().map(to_wit_config_value).collect(),
+        })
+        .collect()
+}
+
+pub(crate) fn to_wit_http_request(req: &HttpRequestEnvelope) -> wit_v2::types::HttpRequestEnvelope {
+    wit_v2::types::HttpRequestEnvelope {
+        method: req.method.clone(),
+        url: req.url.clone(),
+        path: req.path.clone(),
+        query: req
+            .query
+            .iter()
+            .map(|(k, v)| wit_v2::types::KeyValue {
+                key: k.clone(),
+                value: v.clone(),
+            })
+            .collect(),
+        headers: req
+            .headers
+            .iter()
+            .map(|(n, v)| wit_v2::types::Header {
+                name: n.clone(),
+                value: v.clone(),
+            })
+            .collect(),
+        params: req
+            .params
+            .iter()
+            .map(|(k, v)| wit_v2::types::KeyValue {
+                key: k.clone(),
+                value: v.clone(),
+            })
+            .collect(),
+        body: req.body.clone(),
+    }
+}
+
+pub(crate) fn from_wit_http_response(
+    resp: wit_v2::types::HttpResponseEnvelope,
+) -> HttpResponseEnvelope {
+    HttpResponseEnvelope {
+        status: resp.status,
+        status_text: resp.status_text,
+        headers: resp
+            .headers
+            .into_iter()
+            .map(|h| (h.name, h.value))
+            .collect(),
+        body: resp.body,
+    }
+}
+
+pub(crate) fn to_wit_watch_event(event: &FsWatchEvent) -> wit_v2::fs::WatchEvent {
+    let kind = match event.kind {
+        FsWatchEventKind::Create => wit_v2::fs::WatchEventKind::Create,
+        FsWatchEventKind::Modify => wit_v2::fs::WatchEventKind::Modify,
+        FsWatchEventKind::Remove => wit_v2::fs::WatchEventKind::Remove,
+        FsWatchEventKind::Any => wit_v2::fs::WatchEventKind::Any,
+        FsWatchEventKind::CreateDir => wit_v2::fs::WatchEventKind::CreateDir,
+        FsWatchEventKind::RemoveDir => wit_v2::fs::WatchEventKind::RemoveDir,
+    };
+    wit_v2::fs::WatchEvent {
+        path: event.path.clone(),
+        kind,
+    }
+}
+
+impl WasmStoreState {
+    async fn call_typed_bridge<Req, Resp>(
+        &mut self,
+        service_name: &'static str,
+        method: &'static str,
+        estimated_req_bytes: usize,
+        req: &Req,
+    ) -> Result<Resp, String>
+    where
+        Req: Serialize,
+        Resp: DeserializeOwned,
+    {
+        self.check_payload_size(estimated_req_bytes)?;
+        let payload = encode_postcard(req).map_err(|err| err.to_string())?;
+        let response_bytes = self
+            .call_service_impl(service_name.to_owned(), method, payload)
+            .await?;
+        decode_postcard(&response_bytes).map_err(|err| err.to_string())
+    }
+}
+
+impl wit_v2::types::Host for WasmStoreState {}
+
+impl wit_v2::service::Host for WasmStoreState {
+    async fn call(
+        &mut self,
+        service_name: String,
+        method: String,
+        payload: Vec<u8>,
+    ) -> Result<Vec<u8>, String> {
+        self.call_service_impl(service_name, &method, payload).await
+    }
+
+    async fn has_service(&mut self, service_name: String) -> bool {
+        self.has_service_impl(service_name)
+    }
+}
+
+impl wit_v2::events::Host for WasmStoreState {
+    async fn emit(&mut self, event_name: String, payload: Vec<u8>) -> Result<(), String> {
+        self.emit_event_impl(event_name, payload)
+    }
+
+    async fn subscribe(&mut self, event_name: String) -> Result<u64, String> {
+        self.subscribe_event_impl(event_name)
+    }
+
+    async fn unsubscribe(&mut self, subscription_id: u64) -> Result<(), String> {
+        self.unsubscribe_event_impl(subscription_id)
+    }
+}
+
+impl wit_v2::fs::Host for WasmStoreState {
+    async fn read_file(&mut self, virtual_path: String) -> Result<Vec<u8>, String> {
+        self.fs_read_file_impl(virtual_path).await
+    }
+
+    async fn write_file(&mut self, virtual_path: String, data: Vec<u8>) -> Result<(), String> {
+        self.fs_write_file_impl(virtual_path, data).await
+    }
+
+    async fn stat(&mut self, virtual_path: String) -> Result<wit_v2::fs::Stats, String> {
+        let stats = self.fs_stat_raw_impl(virtual_path).await?;
+        Ok(wit_v2::fs::Stats {
+            entry_type: convert_entry_type(stats.entry_type),
+            size: stats.size,
+            mtime_ms: stats.mtime_ms,
+            mode: stats.mode,
+            ino: stats.ino,
+            dev: stats.dev,
+            version: stats.version,
+        })
+    }
+
+    async fn read_dir(
+        &mut self,
+        virtual_path: String,
+    ) -> Result<Vec<wit_v2::fs::DirEntry>, String> {
+        let entries = self.fs_read_dir_raw_impl(virtual_path).await?;
+        Ok(entries
+            .into_iter()
+            .map(|entry| wit_v2::fs::DirEntry {
+                name: entry.name,
+                entry_type: convert_entry_type(entry.entry_type),
+            })
+            .collect())
+    }
+
+    async fn mkdir(&mut self, virtual_path: String, recursive: bool) -> Result<(), String> {
+        self.fs_mkdir_impl(virtual_path, recursive).await
+    }
+
+    async fn remove(
+        &mut self,
+        virtual_path: String,
+        recursive: bool,
+        force: bool,
+    ) -> Result<(), String> {
+        self.fs_remove_impl(virtual_path, recursive, force).await
+    }
+
+    async fn rename(&mut self, from_path: String, to_path: String) -> Result<(), String> {
+        self.fs_rename_impl(from_path, to_path).await
+    }
+
+    async fn watch(&mut self, virtual_path: String, event_name: String) -> Result<u64, String> {
+        self.fs_watch_v2_impl(virtual_path, event_name).await
+    }
+
+    async fn unwatch(&mut self, watch_id: u64) -> Result<(), String> {
+        self.fs_unwatch_impl(watch_id)
+    }
+}
+
+impl wit_v2::http::Host for WasmStoreState {
+    async fn request(
+        &mut self,
+        req: wit_v2::http::HttpRequest,
+    ) -> Result<wit_v2::http::HttpResponse, String> {
+        let estimated = req
+            .method
+            .len()
+            .saturating_add(req.url.len())
+            .saturating_add(req.body.len())
+            .saturating_add(req.headers.iter().fold(0usize, |acc, h| {
+                acc.saturating_add(h.name.len())
+                    .saturating_add(h.value.len())
+            }));
+        let rpc_req = HttpRpcRequest {
+            method: req.method,
+            url: req.url,
+            headers: req.headers.into_iter().map(|h| (h.name, h.value)).collect(),
+            body: req.body,
+            timeout_ms: req.timeout_ms,
+        };
+        let resp: HttpRpcResponse = self
+            .call_typed_bridge(SERVICE_HTTP, "request", estimated, &rpc_req)
+            .await?;
+        Ok(wit_v2::http::HttpResponse {
+            status: resp.status,
+            headers: resp
+                .headers
+                .into_iter()
+                .map(|(name, value)| wit_v2::types::Header { name, value })
+                .collect(),
+            body: resp.body,
+        })
+    }
+}
+
+impl wit_v2::timer::Host for WasmStoreState {
+    async fn schedule(&mut self, req: wit_v2::timer::ScheduleTimerRequest) -> Result<u64, String> {
+        let estimated = req
+            .event_name
+            .len()
+            .saturating_add(req.payload.len())
+            .saturating_add(9);
+        let rpc_req = ScheduleTimerRequest {
+            delay_ms: req.delay_ms,
+            event_name: req.event_name,
+            payload: req.payload,
+            repeat: req.repeat,
+        };
+        let resp: ScheduleTimerResponse = self
+            .call_typed_bridge(SERVICE_TIMER, "schedule", estimated, &rpc_req)
+            .await?;
+        Ok(resp.timer_id)
+    }
+
+    async fn cancel(&mut self, timer_id: u64) -> Result<bool, String> {
+        let rpc_req = CancelTimerRequest { timer_id };
+        let resp: CancelTimerResponse = self
+            .call_typed_bridge(SERVICE_TIMER, "cancel", 8, &rpc_req)
+            .await?;
+        Ok(resp.cancelled)
+    }
+}
+
+impl wit_v2::logger::Host for WasmStoreState {
+    async fn log(&mut self, entry: wit_v2::logger::LogEntry) -> Result<(), String> {
+        let estimated = entry
+            .target
+            .len()
+            .saturating_add(entry.message.len())
+            .saturating_add(entry.fields.iter().fold(0usize, |acc, kv| {
+                acc.saturating_add(kv.key.len())
+                    .saturating_add(kv.value.len())
+            }));
+        let level = match entry.level {
+            wit_v2::logger::LogLevel::Error => LogRpcLevel::Error,
+            wit_v2::logger::LogLevel::Warn => LogRpcLevel::Warn,
+            wit_v2::logger::LogLevel::Info => LogRpcLevel::Info,
+            wit_v2::logger::LogLevel::Debug => LogRpcLevel::Debug,
+        };
+        let rpc_req = LogRpcRequest {
+            level,
+            target: entry.target,
+            message: entry.message,
+            fields: entry
+                .fields
+                .into_iter()
+                .map(|kv| (kv.key, kv.value))
+                .collect(),
+        };
+        let (): () = self
+            .call_typed_bridge(SERVICE_LOGGER, "log", estimated, &rpc_req)
+            .await?;
+        Ok(())
+    }
+}
+
+impl wit_v2::env::Host for WasmStoreState {
+    async fn get(&mut self, key: String) -> Result<Option<String>, String> {
+        let estimated = key.len();
+        let rpc_req = EnvGetRequest { key };
+        let resp: EnvGetResponse = self
+            .call_typed_bridge(SERVICE_ENV, "get", estimated, &rpc_req)
+            .await?;
+        Ok(resp.value)
+    }
+
+    async fn list_keys(&mut self) -> Result<Vec<String>, String> {
+        let resp: EnvListResponse = self.call_typed_bridge(SERVICE_ENV, "list", 0, &()).await?;
+        Ok(resp.keys)
+    }
+}
+
+impl wit_v2::server::Host for WasmStoreState {
+    async fn register_route(
+        &mut self,
+        method: String,
+        path: String,
+        event_name: String,
+    ) -> Result<u64, String> {
+        let estimated = method
+            .len()
+            .saturating_add(path.len())
+            .saturating_add(event_name.len());
+        let rpc_req = RegisterRouteRequest {
+            method,
+            path,
+            event_name,
+        };
+        let resp: RegisterRouteResponse = self
+            .call_typed_bridge(SERVICE_SERVER, "register_route", estimated, &rpc_req)
+            .await?;
+        Ok(resp.route_id)
+    }
+
+    async fn unregister_route(&mut self, route_id: u64) -> Result<bool, String> {
+        let rpc_req = UnregisterRouteRequest { route_id };
+        let resp: UnregisterRouteResponse = self
+            .call_typed_bridge(SERVICE_SERVER, "unregister_route", 8, &rpc_req)
+            .await?;
+        Ok(resp.removed)
+    }
+}
+
+impl wit_v2::ssr::Host for WasmStoreState {
+    async fn render_fragment(
+        &mut self,
+        req: wit_v2::ssr::RenderFragmentRequest,
+    ) -> Result<wit_v2::ssr::RenderFragmentResponse, String> {
+        let estimated = req
+            .fragment
+            .len()
+            .saturating_add(req.path.len())
+            .saturating_add(req.props.len());
+        let rpc_req = RenderFragmentRequest {
+            fragment: req.fragment,
+            path: req.path,
+            props: req.props,
+        };
+        let resp: RenderFragmentResponse = self
+            .call_typed_bridge(SERVICE_SSR, "render_fragment", estimated, &rpc_req)
+            .await?;
+        let head = resp
+            .head
+            .into_iter()
+            .map(|el| match el {
+                SsrHeadElement::Meta { name, content } => {
+                    wit_v2::ssr::HeadElement::Meta(wit_v2::ssr::MetaElement { name, content })
+                }
+                SsrHeadElement::Link { rel, href } => {
+                    wit_v2::ssr::HeadElement::Link(wit_v2::ssr::LinkElement { rel, href })
+                }
+                SsrHeadElement::Style(css) => wit_v2::ssr::HeadElement::Style(css),
+            })
+            .collect();
+        let body = match resp.body {
+            SsrFragmentBody::Text(t) => wit_v2::ssr::FragmentBody::Text(t),
+            SsrFragmentBody::Markup(m) => wit_v2::ssr::FragmentBody::Markup(m),
+            SsrFragmentBody::Error(e) => wit_v2::ssr::FragmentBody::Error(e),
+        };
+        Ok(wit_v2::ssr::RenderFragmentResponse { head, body })
+    }
+
+    async fn register_head_hook(
+        &mut self,
+        event_name: String,
+        priority: i32,
+    ) -> Result<u64, String> {
+        let estimated = event_name.len().saturating_add(4);
+        let rpc_req = RegisterHeadHookRequest {
+            event_name,
+            priority,
+        };
+        let resp: RegisterHeadHookResponse = self
+            .call_typed_bridge(SERVICE_SSR, "register_head_hook", estimated, &rpc_req)
+            .await?;
+        Ok(resp.hook_id)
+    }
+
+    async fn unregister_head_hook(&mut self, hook_id: u64) -> Result<bool, String> {
+        let rpc_req = UnregisterHeadHookRequest { hook_id };
+        let resp: UnregisterHeadHookResponse = self
+            .call_typed_bridge(SERVICE_SSR, "unregister_head_hook", 8, &rpc_req)
+            .await?;
+        Ok(resp.removed)
+    }
+
+    async fn render_template(
+        &mut self,
+        req: wit_v2::ssr::RenderTemplateRequest,
+    ) -> Result<wit_v2::ssr::RenderTemplateResponse, String> {
+        let estimated = req.template_id.len().saturating_add(req.props.len());
+        let rpc_req = RenderTemplateRequest {
+            template_id: req.template_id,
+            props: req.props,
+        };
+        let resp: RenderTemplateResponse = self
+            .call_typed_bridge(SERVICE_SSR, "render_template", estimated, &rpc_req)
+            .await?;
+        Ok(wit_v2::ssr::RenderTemplateResponse { html: resp.html })
+    }
+
+    async fn register_slot_provider(
+        &mut self,
+        slot_name: String,
+        source: wit_v2::ssr::SlotProviderSource,
+        priority: i32,
+    ) -> Result<u64, String> {
+        let (source_len, rpc_source) = match source {
+            wit_v2::ssr::SlotProviderSource::Text(t) => (t.len(), SlotProviderSource::Text(t)),
+            wit_v2::ssr::SlotProviderSource::Event(e) => (e.len(), SlotProviderSource::Event(e)),
+        };
+        let estimated = slot_name.len().saturating_add(source_len).saturating_add(4);
+        let rpc_req = RegisterSlotProviderRequest {
+            slot_name,
+            source: rpc_source,
+            priority,
+        };
+        let resp: RegisterSlotProviderResponse = self
+            .call_typed_bridge(SERVICE_SSR, "register_slot_provider", estimated, &rpc_req)
+            .await?;
+        Ok(resp.slot_id)
+    }
+
+    async fn unregister_slot_provider(&mut self, slot_id: u64) -> Result<bool, String> {
+        let rpc_req = UnregisterSlotProviderRequest { slot_id };
+        let resp: UnregisterSlotProviderResponse = self
+            .call_typed_bridge(SERVICE_SSR, "unregister_slot_provider", 8, &rpc_req)
+            .await?;
+        Ok(resp.removed)
+    }
+}
+
+impl wit_v2::package_manager::Host for WasmStoreState {
+    async fn get(
+        &mut self,
+        name: String,
+    ) -> Result<Option<wit_v2::package_manager::PackageInfo>, String> {
+        let estimated = name.len();
+        let rpc_req = GetPackageRequest { name };
+        let resp: GetPackageResponse = self
+            .call_typed_bridge(SERVICE_PACKAGE_MANAGER, "get", estimated, &rpc_req)
+            .await?;
+        Ok(resp.package.map(|p| wit_v2::package_manager::PackageInfo {
+            name: p.name,
+            version: p.version,
+            resolution: p.resolution,
+            local: p.local,
+            realpath: p.realpath,
+        }))
+    }
+
+    async fn list_packages(&mut self) -> Result<Vec<wit_v2::package_manager::PackageInfo>, String> {
+        let resp: ListPackagesResponse = self
+            .call_typed_bridge(SERVICE_PACKAGE_MANAGER, "list", 0, &())
+            .await?;
+        Ok(resp
+            .packages
+            .into_iter()
+            .map(|p| wit_v2::package_manager::PackageInfo {
+                name: p.name,
+                version: p.version,
+                resolution: p.resolution,
+                local: p.local,
+                realpath: p.realpath,
+            })
+            .collect())
+    }
+
+    async fn resolve(
+        &mut self,
+        specifier: String,
+        from_dir: Option<String>,
+    ) -> Result<Option<String>, String> {
+        let estimated = specifier
+            .len()
+            .saturating_add(from_dir.as_ref().map_or(0, String::len));
+        let rpc_req = ResolvePackageRequest {
+            specifier,
+            from_dir,
+        };
+        let resp: ResolvePackageResponse = self
+            .call_typed_bridge(SERVICE_PACKAGE_MANAGER, "resolve", estimated, &rpc_req)
+            .await?;
+        Ok(resp.resolved_path)
+    }
+
+    async fn agent(&mut self) -> Result<wit_v2::package_manager::AgentInfo, String> {
+        let resp: AgentInfoResponse = self
+            .call_typed_bridge(SERVICE_PACKAGE_MANAGER, "agent", 0, &())
+            .await?;
+        Ok(wit_v2::package_manager::AgentInfo {
+            name: resp.name,
+            version: resp.version,
+        })
+    }
+}
+
+impl wit_v2::kv::Host for WasmStoreState {
+    async fn get(&mut self, store: String, key: String) -> Result<Option<Vec<u8>>, String> {
+        let estimated = store.len().saturating_add(key.len());
+        let rpc_req = KvGetRequest { store, key };
+        let resp: KvGetResponse = self
+            .call_typed_bridge(SERVICE_KV, "get", estimated, &rpc_req)
+            .await?;
+        Ok(resp.value)
+    }
+
+    async fn set(&mut self, store: String, key: String, value: Vec<u8>) -> Result<(), String> {
+        let estimated = store
+            .len()
+            .saturating_add(key.len())
+            .saturating_add(value.len());
+        let rpc_req = KvSetRequest { store, key, value };
+        let (): () = self
+            .call_typed_bridge(SERVICE_KV, "set", estimated, &rpc_req)
+            .await?;
+        Ok(())
+    }
+
+    async fn delete(&mut self, store: String, key: String) -> Result<bool, String> {
+        let estimated = store.len().saturating_add(key.len());
+        let rpc_req = KvDeleteRequest { store, key };
+        let resp: KvDeleteResponse = self
+            .call_typed_bridge(SERVICE_KV, "delete", estimated, &rpc_req)
+            .await?;
+        Ok(resp.deleted)
+    }
+
+    async fn exists(&mut self, store: String, key: String) -> Result<bool, String> {
+        let estimated = store.len().saturating_add(key.len());
+        let rpc_req = KvExistsRequest { store, key };
+        let resp: KvExistsResponse = self
+            .call_typed_bridge(SERVICE_KV, "exists", estimated, &rpc_req)
+            .await?;
+        Ok(resp.exists)
+    }
+
+    async fn list_keys(&mut self, store: String) -> Result<Vec<String>, String> {
+        let estimated = store.len();
+        let rpc_req = KvListKeysRequest { store };
+        let resp: KvListKeysResponse = self
+            .call_typed_bridge(SERVICE_KV, "list_keys", estimated, &rpc_req)
+            .await?;
+        Ok(resp.keys)
+    }
+
+    async fn list_keys_prefix(
+        &mut self,
+        store: String,
+        prefix: String,
+    ) -> Result<Vec<String>, String> {
+        let estimated = store.len().saturating_add(prefix.len());
+        let rpc_req = KvListKeysPrefixRequest { store, prefix };
+        let resp: KvListKeysResponse = self
+            .call_typed_bridge(SERVICE_KV, "list_keys_prefix", estimated, &rpc_req)
+            .await?;
+        Ok(resp.keys)
+    }
+}
+
+impl wit_v2::variables::Host for WasmStoreState {
+    async fn get(&mut self, key: String) -> Result<Option<String>, String> {
+        let estimated = key.len();
+        let rpc_req = VariableGetRequest { key };
+        let resp: VariableGetResponse = self
+            .call_typed_bridge(SERVICE_VARIABLES, "get", estimated, &rpc_req)
+            .await?;
+        Ok(resp.value)
+    }
+
+    async fn list_keys(&mut self) -> Result<Vec<String>, String> {
+        let resp: VariableListKeysResponse = self
+            .call_typed_bridge(SERVICE_VARIABLES, "list_keys", 0, &())
+            .await?;
+        Ok(resp.keys)
+    }
+}

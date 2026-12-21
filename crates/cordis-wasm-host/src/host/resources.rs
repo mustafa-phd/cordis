@@ -266,6 +266,107 @@ impl PluginResourceRegistry {
         Ok(watch_id)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn watch_v2(
+        &self,
+        slot_id: u64,
+        scope: &WasmFsScope,
+        virtual_path: &str,
+        event_name: String,
+        max_payload_bytes: usize,
+        event_tx: mpsc::Sender<SharedWasmEvent>,
+        observer: Option<WasmPluginObserver>,
+    ) -> Result<u64, String> {
+        let url = scope.resolve_canonical(virtual_path).await?;
+        let canonical_root = scope.canonical_root_url().await?.clone();
+        let key = (url.as_str().to_owned(), event_name.clone());
+
+        {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(&existing_id) = guard.watches_by_key.get(&key)
+                && let Some(entry) = guard.watches_by_id.get_mut(&existing_id)
+                && entry.seen_slots.insert(slot_id)
+            {
+                return Ok(existing_id);
+            }
+            if guard.watches_by_id.len() >= self.max_subscriptions {
+                return Err(format!(
+                    "watch limit exceeded: max {} active watches allowed",
+                    self.max_subscriptions
+                ));
+            }
+        }
+
+        let watcher = scope
+            .fs()
+            .watch(url, WatchOptions::default())
+            .map_err(|err| err.to_string())?;
+
+        let event_name_arc: Arc<str> = Arc::from(event_name.as_str());
+        let _unsub = watcher.on_event(move |event| {
+            let rel_path = WasmFsScope::to_virtual_path(&canonical_root, &event.url);
+            if rel_path.len() > max_payload_bytes {
+                return;
+            }
+            let kind = match event.kind {
+                WatchEventKind::Create => FsWatchEventKind::Create,
+                WatchEventKind::Modify => FsWatchEventKind::Modify,
+                WatchEventKind::Remove => FsWatchEventKind::Remove,
+                WatchEventKind::Any => FsWatchEventKind::Any,
+                WatchEventKind::CreateDir => FsWatchEventKind::CreateDir,
+                WatchEventKind::RemoveDir => FsWatchEventKind::RemoveDir,
+            };
+            let wire_event = FsWatchEvent {
+                path: rel_path,
+                kind,
+            };
+            let shared = SharedWasmEvent::fs_watch(Arc::clone(&event_name_arc), wire_event);
+            if event_tx.try_send(shared).is_err()
+                && let Some(obs) = &observer
+            {
+                obs.record_dropped_event(&event_name_arc);
+            }
+        });
+
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(&existing_id) = guard.watches_by_key.get(&key)
+            && let Some(entry) = guard.watches_by_id.get_mut(&existing_id)
+            && entry.seen_slots.insert(slot_id)
+        {
+            drop(guard);
+            watcher.dispose();
+            return Ok(existing_id);
+        }
+        if guard.watches_by_id.len() >= self.max_subscriptions {
+            drop(guard);
+            watcher.dispose();
+            return Err(format!(
+                "watch limit exceeded: max {} active watches allowed",
+                self.max_subscriptions
+            ));
+        }
+
+        let watch_id = self.next_watch_id.fetch_add(1, Ordering::Relaxed);
+        guard.watches_by_key.entry(key.clone()).or_insert(watch_id);
+        let mut seen_slots = HashSet::with_capacity(1);
+        seen_slots.insert(slot_id);
+        guard.watches_by_id.insert(
+            watch_id,
+            FiberWatchEntry {
+                key,
+                watcher,
+                seen_slots,
+            },
+        );
+        Ok(watch_id)
+    }
+
     pub(crate) fn unwatch(&self, watch_id: u64) -> Result<(), String> {
         let entry = {
             let mut guard = self

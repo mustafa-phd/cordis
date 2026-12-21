@@ -1,18 +1,19 @@
 use super::cache::CompiledWasmPlugin;
 use super::handle::{WasmPluginHandle, WasmPluginHandleSlot, WasmPluginObserver};
 use super::helpers::{
-    contextualize_wasmtime_error, extract_postcard_config, record_wasm_ledger_event,
-    report_delivery_error,
+    contextualize_wasmtime_error, extract_postcard_config, extract_typed_config,
+    record_wasm_ledger_event, report_delivery_error,
 };
 use super::instance::{
     InstanceFactory, InstancePool, LivePluginInstance, arm_store_epoch_deadline,
     effective_fuel_async_yield_interval,
 };
 use super::runtime::WasmPluginLoader;
-use crate::abi::decode_postcard;
+use crate::abi::{WasmConfigEntry, WasmPluginAbiVersion, decode_postcard};
 use crate::error::{WasmErrorContext, WasmHostError, WasmLifecycleStage};
 use crate::host::{
-    OutboundHostMatcher, PluginResourceRegistry, SharedWasmEvent, WasmFsScope, WasmStoreState,
+    OutboundHostMatcher, PluginResourceRegistry, SharedWasmEvent, VersionedPlugin, WasmFsScope,
+    WasmStoreState,
 };
 use crate::limits::WasmResourceLimits;
 use crate::manifest::{WasmConfigSchema, WasmPluginManifest};
@@ -112,9 +113,11 @@ impl WasmPluginLoader {
                 )
             })?;
 
-        let Some(iface_idx) =
-            instance.get_export_index(&mut store, None, "cordis:plugin/config-schema@0.1.0")
-        else {
+        let schema_interface = match compiled.abi_version() {
+            WasmPluginAbiVersion::V0_1_0 => "cordis:plugin/config-schema@0.1.0",
+            WasmPluginAbiVersion::V0_2_0 => "cordis:plugin/config-schema@0.2.0",
+        };
+        let Some(iface_idx) = instance.get_export_index(&mut store, None, schema_interface) else {
             return Ok(None);
         };
         let Some(func_idx) = instance.get_export_index(&mut store, Some(&iface_idx), "schema")
@@ -275,7 +278,17 @@ impl WasmPluginLoader {
             let observer = observer.clone();
 
             Box::pin(async move {
-                let config_bytes: Arc<[u8]> = Arc::from(extract_postcard_config(&raw_config)?);
+                let (config_bytes, config_entries): (Arc<[u8]>, Arc<[WasmConfigEntry]>) =
+                    match plugin_pre.abi_version() {
+                        WasmPluginAbiVersion::V0_1_0 => (
+                            Arc::from(extract_postcard_config(&raw_config)?),
+                            Arc::from([]),
+                        ),
+                        WasmPluginAbiVersion::V0_2_0 => (
+                            Arc::from([]),
+                            Arc::from(extract_typed_config(&raw_config, limits.max_payload_bytes)?),
+                        ),
+                    };
                 let queue_capacity = limits.event_queue_capacity.max(1);
                 let (event_tx, mut event_rx) = mpsc::channel(queue_capacity);
 
@@ -313,6 +326,7 @@ impl WasmPluginLoader {
                     tick_epoch,
                     aborted,
                     config_bytes,
+                    config_entries,
                 };
 
                 let (initial_instance, init_output) = factory.instantiate_and_init().await?;
@@ -368,14 +382,21 @@ impl WasmPluginLoader {
                             if !delivery_handle.is_alive().await {
                                 break;
                             }
-                            if let Err(err) = delivery_handle
-                                .call_event_with_hops(
-                                    &envelope.event_name,
-                                    &envelope.payload,
-                                    envelope.hops,
-                                )
-                                .await
-                            {
+                            let dispatch_res = if let Some(fs_event) = &envelope.fs_watch_event {
+                                delivery_handle
+                                    .call_fs_watch(&envelope.event_name, fs_event)
+                                    .await
+                                    .map(|()| Vec::new())
+                            } else {
+                                delivery_handle
+                                    .call_event_with_hops(
+                                        &envelope.event_name,
+                                        &envelope.payload,
+                                        envelope.hops,
+                                    )
+                                    .await
+                            };
+                            if let Err(err) = dispatch_res {
                                 if !delivery_handle.is_alive().await {
                                     break;
                                 }
@@ -457,13 +478,20 @@ impl WasmPluginLoader {
                                 }
                                 let handle = delivery_handle.clone();
                                 in_flight.spawn(async move {
-                                    handle
-                                        .call_event_with_hops(
-                                            &envelope.event_name,
-                                            &envelope.payload,
-                                            envelope.hops,
-                                        )
-                                        .await
+                                    if let Some(fs_event) = &envelope.fs_watch_event {
+                                        handle
+                                            .call_fs_watch(&envelope.event_name, fs_event)
+                                            .await
+                                            .map(|()| Vec::new())
+                                    } else {
+                                        handle
+                                            .call_event_with_hops(
+                                                &envelope.event_name,
+                                                &envelope.payload,
+                                                envelope.hops,
+                                            )
+                                            .await
+                                    }
                                 });
                             }
                             DeliveryStep::Event(None) => {
@@ -538,12 +566,21 @@ impl WasmPluginLoader {
                                     }
                                 } else {
                                     live.arm_epoch_deadline();
-                                    match live
-                                        .bindings
-                                        .cordis_plugin_lifecycle()
-                                        .call_dispose(&mut live.store)
-                                        .await
-                                    {
+                                    let dispose_result = match &live.bindings {
+                                        VersionedPlugin::V0_1_0(plugin) => {
+                                            plugin
+                                                .cordis_plugin_lifecycle()
+                                                .call_dispose(&mut live.store)
+                                                .await
+                                        }
+                                        VersionedPlugin::V0_2_0(plugin) => {
+                                            plugin
+                                                .cordis_plugin_lifecycle()
+                                                .call_dispose(&mut live.store)
+                                                .await
+                                        }
+                                    };
+                                    match dispose_result {
                                         Ok(Ok(())) => {}
                                         Ok(Err(msg)) => {
                                             if dispose_err.is_none() {

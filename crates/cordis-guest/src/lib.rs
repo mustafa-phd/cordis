@@ -38,9 +38,13 @@ mod host;
 #[cfg(feature = "runtime")]
 pub mod runtime;
 pub mod services;
+pub mod v2;
 #[cfg(all(feature = "runtime", target_arch = "wasm32"))]
 #[doc(hidden)]
 pub mod wit;
+#[cfg(all(feature = "runtime", target_arch = "wasm32"))]
+#[doc(hidden)]
+pub mod wit_v2;
 
 /// Native host testing harness available on non-`wasm32` targets for `cargo test`.
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
@@ -68,6 +72,7 @@ pub use services::{
     SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER, SERVICE_VARIABLES, env, http, kv, logger,
     package_manager, server, ssr, timer, variables,
 };
+pub use v2::CordisPluginV2;
 
 /// Supported scalar/structural field types in a self-declared guest [`ConfigSchema`].
 ///
@@ -354,6 +359,104 @@ macro_rules! export_plugin {
 
             pub fn dispose() -> Result<(), $crate::String> {
                 <$plugin as $crate::CordisPlugin>::dispose()
+            }
+        }
+    };
+}
+
+/// Exports a [`CordisPluginV2`] trait implementation for typed `cordis:plugin@0.2.0`.
+#[cfg(feature = "runtime")]
+#[macro_export]
+macro_rules! export_plugin_v2 {
+    ($plugin:ty) => {
+        #[cfg(target_arch = "wasm32")]
+        mod __cordis_plugin_v2_export {
+            use super::*;
+
+            struct __CordisTraitGuestV2;
+
+            impl $crate::wit_v2::exports::cordis::plugin::lifecycle::Guest for __CordisTraitGuestV2 {
+                fn init(
+                    config: $crate::Vec<$crate::v2::types::ConfigEntry>,
+                ) -> Result<$crate::Vec<u8>, $crate::String> {
+                    <$plugin as $crate::CordisPluginV2>::init(config)
+                }
+
+                fn on_event(
+                    event_name: $crate::String,
+                    payload: $crate::Vec<u8>,
+                ) -> Result<$crate::Vec<u8>, $crate::String> {
+                    <$plugin as $crate::CordisPluginV2>::on_event(&event_name, &payload)
+                }
+
+                fn on_http_request(
+                    event_name: $crate::String,
+                    request: $crate::v2::types::HttpRequestEnvelope,
+                ) -> Result<$crate::v2::types::HttpResponseEnvelope, $crate::String> {
+                    <$plugin as $crate::CordisPluginV2>::on_http_request(&event_name, request)
+                }
+
+                fn on_fs_watch(
+                    event_name: $crate::String,
+                    event: $crate::v2::fs::WatchEvent,
+                ) -> Result<(), $crate::String> {
+                    <$plugin as $crate::CordisPluginV2>::on_fs_watch(&event_name, event)
+                }
+
+                fn dispose() -> Result<(), $crate::String> {
+                    <$plugin as $crate::CordisPluginV2>::dispose()
+                }
+            }
+
+            impl $crate::wit_v2::exports::cordis::plugin::config_schema::Guest
+                for __CordisTraitGuestV2
+            {
+                fn schema() -> Result<$crate::Vec<u8>, $crate::String> {
+                    $crate::v2::__schema_trait_plugin_v2::<$plugin>()
+                }
+            }
+
+            $crate::wit_v2::export_wit_plugin_v2!(__CordisTraitGuestV2 with_types_in $crate::wit_v2);
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        #[allow(dead_code)]
+        pub mod __cordis_plugin_v2_native {
+            use super::*;
+
+            pub fn schema() -> Result<$crate::Vec<u8>, $crate::String> {
+                $crate::v2::__schema_trait_plugin_v2::<$plugin>()
+            }
+
+            pub fn init(
+                config: $crate::Vec<$crate::v2::types::ConfigEntry>,
+            ) -> Result<$crate::Vec<u8>, $crate::String> {
+                <$plugin as $crate::CordisPluginV2>::init(config)
+            }
+
+            pub fn on_event(
+                event_name: &str,
+                payload: &[u8],
+            ) -> Result<$crate::Vec<u8>, $crate::String> {
+                <$plugin as $crate::CordisPluginV2>::on_event(event_name, payload)
+            }
+
+            pub fn on_http_request(
+                event_name: &str,
+                request: $crate::v2::types::HttpRequestEnvelope,
+            ) -> Result<$crate::v2::types::HttpResponseEnvelope, $crate::String> {
+                <$plugin as $crate::CordisPluginV2>::on_http_request(event_name, request)
+            }
+
+            pub fn on_fs_watch(
+                event_name: &str,
+                event: $crate::v2::fs::WatchEvent,
+            ) -> Result<(), $crate::String> {
+                <$plugin as $crate::CordisPluginV2>::on_fs_watch(event_name, event)
+            }
+
+            pub fn dispose() -> Result<(), $crate::String> {
+                <$plugin as $crate::CordisPluginV2>::dispose()
             }
         }
     };
