@@ -22,6 +22,31 @@ pub enum OutputFormat {
     Postcard,
 }
 
+impl OutputFormat {
+    /// Parses a log output format name (`pretty`, `json`, or `postcard`, case-insensitive ASCII).
+    pub fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("pretty") {
+            Some(Self::Pretty)
+        } else if trimmed.eq_ignore_ascii_case("json") {
+            Some(Self::Json)
+        } else if trimmed.eq_ignore_ascii_case("postcard") {
+            Some(Self::Postcard)
+        } else {
+            None
+        }
+    }
+
+    /// Returns the canonical lowercase name for this output format.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pretty => "pretty",
+            Self::Json => "json",
+            Self::Postcard => "postcard",
+        }
+    }
+}
+
 /// Encoded log record returned by [`crate::Logger::encode`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EncodedRecord {

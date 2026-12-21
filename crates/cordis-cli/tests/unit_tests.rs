@@ -263,6 +263,10 @@ fn postcard_ipc_roundtrips_all_message_types_and_enforces_frame_limits() {
                 allow_unsigned_wasm: false,
                 allow_loopback_http: false,
                 trust_keys: Vec::new(),
+                log_format: Some(cordis_logger::OutputFormat::Json),
+                log_file: Some("/var/log/cordis/app.ndjson".to_string()),
+                log_rotate: Some("size:10mb".to_string()),
+                log_max_files: Some(5),
                 env_allow: vec!["PUBLIC_API".to_string()],
                 plugin_builds: vec![cordis_cli::PluginBuildConfig {
                     id: Some("demo".to_string()),
@@ -862,4 +866,130 @@ fn cli_parses_wasm_manifest_flag_on_run_and_dev() {
         }
         other => panic!("expected Dev, got {other:?}"),
     }
+}
+
+#[test]
+fn cli_parses_log_format_file_rotate_and_max_files_on_run_and_dev() {
+    use cordis_logger::OutputFormat;
+
+    // `run` with all logging flags
+    let run_parsed = parse_args(
+        &args(&[
+            "run",
+            "--log-format",
+            "json",
+            "--log-file",
+            "/tmp/cordis-app.log",
+            "--log-rotate",
+            "size:10mb",
+            "--log-max-files",
+            "5",
+        ]),
+        WorkerConfig::default(),
+        false,
+    )
+    .unwrap();
+    match run_parsed {
+        CliAction::Run(run) => {
+            assert_eq!(run.config.log_format, Some(OutputFormat::Json));
+            assert_eq!(run.config.log_file.as_deref(), Some("/tmp/cordis-app.log"));
+            assert_eq!(run.config.log_rotate.as_deref(), Some("size:10mb"));
+            assert_eq!(run.config.log_max_files, Some(5));
+        }
+        other => panic!("expected Run, got {other:?}"),
+    }
+
+    // `dev` with postcard + daily-or-size rotation
+    let dev_parsed = parse_args(
+        &args(&[
+            "dev",
+            "--log-format",
+            "postcard",
+            "--log-file",
+            "/tmp/cordis-dev.bin",
+            "--log-rotate",
+            "daily-or-size:512kb",
+            "--log-max-files",
+            "3",
+        ]),
+        WorkerConfig::default(),
+        false,
+    )
+    .unwrap();
+    match dev_parsed {
+        CliAction::Dev(dev) => {
+            assert_eq!(dev.config.log_format, Some(OutputFormat::Postcard));
+            assert_eq!(dev.config.log_file.as_deref(), Some("/tmp/cordis-dev.bin"));
+            assert_eq!(
+                dev.config.log_rotate.as_deref(),
+                Some("daily-or-size:512kb")
+            );
+            assert_eq!(dev.config.log_max_files, Some(3));
+        }
+        other => panic!("expected Dev, got {other:?}"),
+    }
+
+    // `none` and `daily` rotation policies are accepted
+    for policy in [
+        "none",
+        "daily",
+        "size:1gb",
+        "size:64kb",
+        "daily-or-size:2mb",
+    ] {
+        let parsed = parse_args(
+            &args(&["run", "--log-rotate", policy]),
+            WorkerConfig::default(),
+            false,
+        )
+        .unwrap_or_else(|err| panic!("expected policy {policy:?} to parse, got {err}"));
+        match parsed {
+            CliAction::Run(run) => assert_eq!(run.config.log_rotate.as_deref(), Some(policy)),
+            other => panic!("expected Run, got {other:?}"),
+        }
+    }
+
+    // Invalid `--log-format` fails fast with actionable error
+    let bad_format = parse_args(
+        &args(&["run", "--log-format", "xml"]),
+        WorkerConfig::default(),
+        false,
+    )
+    .unwrap_err();
+    assert!(
+        bad_format.to_string().contains("pretty, json, postcard"),
+        "expected actionable format error, got: {bad_format}"
+    );
+
+    // Invalid `--log-rotate` fails fast with actionable error
+    for bad_policy in ["weekly", "size:0mb", "size:10tb", "daily-or-size:0"] {
+        let err = parse_args(
+            &args(&["run", "--log-rotate", bad_policy]),
+            WorkerConfig::default(),
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("invalid log rotation policy"),
+            "expected actionable rotate error for {bad_policy:?}, got: {err}"
+        );
+    }
+
+    // Invalid `--log-max-files` fails fast
+    assert!(
+        parse_args(
+            &args(&["run", "--log-max-files", "0"]),
+            WorkerConfig::default(),
+            false,
+        )
+        .is_err()
+    );
+    assert!(
+        parse_args(
+            &args(&["run", "--log-max-files", "abc"]),
+            WorkerConfig::default(),
+            false,
+        )
+        .is_err()
+    );
 }

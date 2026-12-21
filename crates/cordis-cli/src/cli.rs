@@ -5,10 +5,11 @@ use crate::{
     Argv, ArgvInput, Cli, CliConfig, CliError, CliSyntaxError, CommandConfig, CommandHandle, Input,
     OptionConfig, ParamType, SUPPORTED_SHELLS, Shell, Value, generate_completions,
 };
-use cordis_logger::LogLevelFilter;
+use cordis_logger::{LogLevelFilter, OutputFormat};
 
 use crate::config::{
     DEFAULT_DEV_DEBOUNCE_MS, DEFAULT_WASM_BUILD_TARGET, EnvLoadOptions, WorkerConfig,
+    validate_log_rotate_spec,
 };
 
 /// Package version reported by `cordis --version`.
@@ -190,6 +191,25 @@ pub(crate) fn resolve_env_log_filter_spec() -> Option<String> {
     }
 }
 
+pub(crate) fn resolve_env_log_format() -> Option<OutputFormat> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        resolve_env_log_format_from(|key| std::env::var(key).ok())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        None
+    }
+}
+
+pub(crate) fn resolve_env_log_format_from<F>(get_var: F) -> Option<OutputFormat>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let raw = get_var("CORDIS_LOG_FORMAT")?;
+    OutputFormat::parse(&raw)
+}
+
 fn log_level_param_type() -> ParamType {
     ParamType::new(
         Some("filter".to_string()),
@@ -205,6 +225,121 @@ fn log_level_param_type() -> ParamType {
         false,
         false,
     )
+}
+
+fn log_format_param_type() -> ParamType {
+    ParamType::new(
+        Some("pretty|json|postcard".to_string()),
+        Arc::new(|raw| match OutputFormat::parse(raw) {
+            Some(fmt) => Ok(Value::String(fmt.as_str().to_string())),
+            None => Err(CliSyntaxError::new(format!(
+                "invalid log format \"{raw}\" (expected one of: pretty, json, postcard)"
+            ))),
+        }),
+        false,
+        false,
+    )
+}
+
+fn log_rotate_param_type() -> ParamType {
+    ParamType::new(
+        Some("policy".to_string()),
+        Arc::new(|raw| match validate_log_rotate_spec(raw) {
+            Ok(canonical) => Ok(Value::String(canonical)),
+            Err(err) => Err(CliSyntaxError::new(err)),
+        }),
+        false,
+        false,
+    )
+}
+
+fn register_log_options(cmd: &CommandHandle) {
+    cmd.option(
+        "--log-level [level:log-level]",
+        "Set log verbosity level or target filter (e.g. info, http=debug, db::pool=warn)",
+        OptionConfig::default(),
+    )
+    .expect("--log-level option should register");
+    cmd.option(
+        "--log-format [format:log-format]",
+        "Set log output format (pretty, json, postcard; defaults to CORDIS_LOG_FORMAT or pretty)",
+        OptionConfig::default(),
+    )
+    .expect("--log-format option should register");
+    cmd.option(
+        "--log-file [path:string]",
+        "Write logs to a rotating file sink at the given path",
+        OptionConfig::default(),
+    )
+    .expect("--log-file option should register");
+    cmd.option(
+        "--log-rotate [policy:log-rotate]",
+        "Set log file rotation policy (none, daily, size:<N>[kb|mb|gb], daily-or-size:<N>[kb|mb|gb])",
+        OptionConfig::default(),
+    )
+    .expect("--log-rotate option should register");
+    cmd.option(
+        "--log-max-files [count:posint]",
+        "Maximum number of rotated archive log files to retain",
+        OptionConfig::default(),
+    )
+    .expect("--log-max-files option should register");
+}
+
+fn apply_log_options(
+    argv: &Argv,
+    base_config: &WorkerConfig,
+    worker_config: &mut WorkerConfig,
+) -> Result<(), String> {
+    let cli_log_level = argv
+        .options
+        .get("logLevel")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    worker_config.log_level = cli_log_level
+        .or_else(|| base_config.log_level.clone())
+        .or_else(resolve_env_log_filter_spec);
+
+    let cli_log_format = match argv.options.get("logFormat") {
+        None => None,
+        Some(Value::String(raw)) => Some(OutputFormat::parse(raw).ok_or_else(|| {
+            format!("invalid log format \"{raw}\" (expected one of: pretty, json, postcard)")
+        })?),
+        Some(_) => {
+            return Err(
+                "--log-format requires a format (expected one of: pretty, json, postcard)"
+                    .to_string(),
+            );
+        }
+    };
+    worker_config.log_format = cli_log_format
+        .or(base_config.log_format)
+        .or_else(resolve_env_log_format);
+
+    let cli_log_file = match argv.options.get("logFile") {
+        None => None,
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        Some(_) => return Err("--log-file requires a non-empty file path".to_string()),
+    };
+    worker_config.log_file = cli_log_file.or_else(|| base_config.log_file.clone());
+
+    let cli_log_rotate = match argv.options.get("logRotate") {
+        None => None,
+        Some(Value::String(raw)) => Some(validate_log_rotate_spec(raw)?),
+        Some(_) => {
+            return Err(
+                "--log-rotate requires a policy (expected one of: none, daily, size:<N>[kb|mb|gb], daily-or-size:<N>[kb|mb|gb])"
+                    .to_string(),
+            );
+        }
+    };
+    worker_config.log_rotate = cli_log_rotate.or_else(|| base_config.log_rotate.clone());
+
+    let cli_log_max_files = extract_posint_option(argv, "logMaxFiles", "--log-max-files")?
+        .map(|n| usize::try_from(n).unwrap_or(usize::MAX));
+    worker_config.log_max_files = cli_log_max_files.or(base_config.log_max_files);
+
+    Ok(())
 }
 
 fn register_env_options(cmd: &CommandHandle) {
@@ -438,6 +573,8 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
         ansi,
     });
     cli.define("log-level", log_level_param_type());
+    cli.define("log-format", log_format_param_type());
+    cli.define("log-rotate", log_rotate_param_type());
     cli.define("shell", shell_param_type());
 
     let pending_action: Arc<Mutex<Option<CliAction>>> = Arc::new(Mutex::new(None));
@@ -844,13 +981,7 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
             OptionConfig::default().with_default(Value::Bool(base_config.watch)),
         )
         .expect("--watch option should register");
-    run_cmd
-        .option(
-            "--log-level [level:log-level]",
-            "Set log verbosity level or target filter (e.g. info, http=debug, db::pool=warn)",
-            OptionConfig::default(),
-        )
-        .expect("--log-level option should register");
+    register_log_options(&run_cmd);
     run_cmd
         .option(
             "--in-process",
@@ -916,18 +1047,10 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
             .and_then(Value::as_bool)
             .unwrap_or(run_base_config.watch);
 
-        let cli_log_level = argv
-            .options
-            .get("logLevel")
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
-
         let mut worker_config = run_base_config.clone();
         worker_config.daemon.enabled = daemon_enabled;
         worker_config.watch = watch_enabled;
-        worker_config.log_level = cli_log_level
-            .or_else(|| run_base_config.log_level.clone())
-            .or_else(resolve_env_log_filter_spec);
+        apply_log_options(argv, &run_base_config, &mut worker_config)?;
 
         let env = extract_env_options(argv)?;
         worker_config.mode = env.mode.clone().or_else(|| run_base_config.mode.clone());
@@ -1096,13 +1219,7 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
             OptionConfig::default(),
         )
         .expect("--jobs option should register");
-    dev_cmd
-        .option(
-            "--log-level [level:log-level]",
-            "Set log verbosity level or target filter (e.g. info, http=debug, db::pool=warn)",
-            OptionConfig::default(),
-        )
-        .expect("--log-level option should register");
+    register_log_options(&dev_cmd);
     dev_cmd
         .option(
             "--wasm [...path:string]",
@@ -1190,18 +1307,10 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
             Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
             Some(_) => return Err("--sign-key requires a non-empty secret key path".to_string()),
         };
-        let cli_log_level = argv
-            .options
-            .get("logLevel")
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
-
         let mut worker_config = dev_base_config.clone();
         worker_config.daemon.enabled = false;
         worker_config.watch = true;
-        worker_config.log_level = cli_log_level
-            .or_else(|| dev_base_config.log_level.clone())
-            .or_else(resolve_env_log_filter_spec);
+        apply_log_options(argv, &dev_base_config, &mut worker_config)?;
 
         let env = extract_env_options(argv)?;
         worker_config.mode = env.mode.clone().or_else(|| dev_base_config.mode.clone());

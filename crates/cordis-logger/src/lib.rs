@@ -32,6 +32,8 @@ mod lock {
 
 mod console;
 mod exporter;
+#[cfg(not(target_arch = "wasm32"))]
+mod file;
 mod format;
 mod level;
 mod redact;
@@ -47,6 +49,8 @@ pub use console::{
 pub use exporter::{
     EncodedRecord, ExportOutcome, Exporter, ExporterConfig, ExporterMeta, FormatterFn, OutputFormat,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use file::{DEFAULT_FILE_CHANNEL_CAPACITY, FileExporter, FileExporterConfig, RotationPolicy};
 pub use format::{C16, C256, DEFAULT_MAX_LENGTH, Logger, expand_error, hyphenate};
 pub use level::{
     LogLevelFilter, LoggerLevel, parse_log_level, parse_log_level_filter, resolve_env_log_filter,

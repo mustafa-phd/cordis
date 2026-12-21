@@ -493,6 +493,18 @@ pub struct WorkerConfig {
     /// File paths to trusted ML-DSA-65 public keys or `postcard` trust bundles.
     #[serde(default)]
     pub trust_keys: Vec<String>,
+    /// Optional log output format (`pretty`, `json`, or `postcard`).
+    #[serde(default)]
+    pub log_format: Option<cordis_logger::OutputFormat>,
+    /// Optional destination path for rotating file logs.
+    #[serde(default)]
+    pub log_file: Option<String>,
+    /// Optional file rotation policy (`none`, `daily`, `size:<N>[kb|mb|gb]`, `daily-or-size:<N>[kb|mb|gb]`).
+    #[serde(default)]
+    pub log_rotate: Option<String>,
+    /// Optional maximum number of rotated archive files retained alongside the active log file.
+    #[serde(default)]
+    pub log_max_files: Option<usize>,
 }
 
 impl Default for WorkerConfig {
@@ -512,8 +524,78 @@ impl Default for WorkerConfig {
             allow_unsigned_wasm: false,
             allow_loopback_http: false,
             trust_keys: Vec::new(),
+            log_format: None,
+            log_file: None,
+            log_rotate: None,
+            log_max_files: None,
         }
     }
+}
+
+/// Validates and normalizes a `--log-rotate` policy string using O(1) ASCII matching (zero `regex`).
+pub fn validate_log_rotate_spec(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("none") {
+        return Ok("none".to_string());
+    }
+    if trimmed.eq_ignore_ascii_case("daily") {
+        return Ok("daily".to_string());
+    }
+    if let Some((prefix, rest)) = trimmed.split_once(':') {
+        let canonical_prefix = if prefix.eq_ignore_ascii_case("size") {
+            Some("size")
+        } else if prefix.eq_ignore_ascii_case("daily-or-size") {
+            Some("daily-or-size")
+        } else {
+            None
+        };
+        if let Some(prefix_name) = canonical_prefix {
+            let size_trimmed = rest.trim();
+            let bytes = size_trimmed.as_bytes();
+            let split = bytes
+                .iter()
+                .position(|b| !b.is_ascii_digit())
+                .unwrap_or(bytes.len());
+            let (num_part, unit_part) = size_trimmed.split_at(split);
+            if num_part.is_empty() {
+                return Err(format!(
+                    "invalid log rotation policy \"{raw}\": missing positive size value"
+                ));
+            }
+            let count = num_part.parse::<u64>().map_err(|_| {
+                format!("invalid log rotation policy \"{raw}\": size value overflows u64")
+            })?;
+            if count == 0 {
+                return Err(format!(
+                    "invalid log rotation policy \"{raw}\": rotation size must be greater than zero"
+                ));
+            }
+            let (multiplier, canonical_unit): (u64, &str) = if unit_part.is_empty()
+                || unit_part.eq_ignore_ascii_case("b")
+            {
+                (1, "b")
+            } else if unit_part.eq_ignore_ascii_case("kb") {
+                (1024, "kb")
+            } else if unit_part.eq_ignore_ascii_case("mb") {
+                (1024 * 1024, "mb")
+            } else if unit_part.eq_ignore_ascii_case("gb") {
+                (1024 * 1024 * 1024, "gb")
+            } else {
+                return Err(format!(
+                    "invalid log rotation policy \"{raw}\": unknown size unit \"{unit_part}\" (expected b, kb, mb, or gb)"
+                ));
+            };
+            if count.checked_mul(multiplier).is_none() {
+                return Err(format!(
+                    "invalid log rotation policy \"{raw}\": size exceeds maximum u64 bytes"
+                ));
+            }
+            return Ok(format!("{prefix_name}:{count}{canonical_unit}"));
+        }
+    }
+    Err(format!(
+        "invalid log rotation policy \"{raw}\" (expected one of: none, daily, size:<N>[kb|mb|gb], daily-or-size:<N>[kb|mb|gb])"
+    ))
 }
 
 impl WorkerConfig {

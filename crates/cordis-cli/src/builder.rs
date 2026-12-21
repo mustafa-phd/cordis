@@ -1528,7 +1528,8 @@ pub async fn run_dev(
     options: DevOptions,
     env_map: &BTreeMap<String, String>,
 ) -> Result<i32, BuildError> {
-    let logger_service = build_logger(options.config.log_level.as_deref());
+    let logger_service =
+        build_logger(&options.config, true).map_err(|err| BuildError::Io(err.to_string()))?;
     let logger = logger_service.logger("dev");
 
     let (signing_key, extra_trust_keys) = resolve_dev_signing_session(&options, &logger)?;
@@ -1626,6 +1627,7 @@ pub async fn run_dev(
 
     coordinator.shutdown().await;
     runtime.shutdown(shutdown_signal).await;
+    logger_service.flush();
     Ok(0)
 }
 
