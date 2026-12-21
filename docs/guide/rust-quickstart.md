@@ -1,14 +1,14 @@
 ---
-description: Build and run a native Rust Cordis HTTP server on ntex + tokio, invoke cordis-cli-cordis, and load a Wasmtime Component Model plugin using binary postcard payloads.
+description: Build and run a native Rust Cordis HTTP server on ntex + tokio, invoke cordis-cli, and load a signed Wasmtime Component Model plugin using binary postcard payloads.
 ---
 
 # Rust Quickstart
 
-Cordis provides a native Rust runtime built around `cordis-core`, `cordis-server` (`ntex` + `tokio`), `cordis-fs`, `cordis-cli-cordis`, and `cordis-wasm-host` (Wasmtime Component Model with binary `postcard` framing). You can run native Rust servers and sandboxed WebAssembly plugins without installing Node.js.
+Cordis provides a native Rust runtime built around `cordis-core`, `cordis-server` (`ntex` + `tokio`), `cordis-fs`, `cordis-cli`, and `cordis-wasm-host` (Wasmtime Component Model with binary `postcard` framing and ML-DSA-65 signature verification). You can run native Rust servers and sandboxed WebAssembly plugins without installing Node.js.
 
 ## Prerequisites
 
-- **Rust `1.99.1`** (pinned in the repository root `rust-toolchain.toml`) with `rustfmt`, `clippy`, and the **`wasm32-unknown-unknown`** target:
+- **Rust `1.99.1`** (pinned in the repository root `rust-toolchain.toml`) with `rustfmt`, `clippy`, and the **`wasm32-wasip2`** target:
 
 ```bash
 rustc --version
@@ -85,28 +85,33 @@ route_fiber.dispose().await?;
 ctx.fiber().dispose().await?;
 ```
 
-## 2. Run the Native CLI (`cordis-cli-cordis`)
+## 2. Run the Native CLI (`cordis-cli`)
 
-The native Rust CLI in [`crates/cordis-cli-cordis`](https://github.com/cordiverse/cordis/tree/main/crates/cordis-cli-cordis) implements the `cordis` binary and daemon supervisor with length-prefixed binary `postcard` IPC.
+The native Rust CLI in [`crates/cordis-cli`](https://github.com/cordiverse/cordis/tree/main/crates/cordis-cli) implements the `cordis` binary, daemon supervisor with length-prefixed binary `postcard` IPC, and ML-DSA-65 WASM plugin signing commands (`keygen`, `sign-wasm`, `verify-wasm`).
 
 Inspect available commands and flags:
 
 ```bash
-cargo run --locked -p cordis-cli-cordis -- --help
-cargo run --locked -p cordis-cli-cordis -- run --help
+cargo run --locked -p cordis-cli -- --help
+cargo run --locked -p cordis-cli -- run --help
 ```
 
-Common invocations matching `@cordisjs/cli-cordis`:
+Common invocations:
 
 ```bash
 # Run with file watching and debug logging
-cargo run --locked -p cordis-cli-cordis -- run ./cordis.yml --watch --log-level debug
+cargo run --locked -p cordis-cli -- run ./cordis.yml --watch --log-level debug
 
 # Run under daemon supervision with heartbeat monitoring
-cargo run --locked -p cordis-cli-cordis -- run ./cordis.yml --daemon
+cargo run --locked -p cordis-cli -- run ./cordis.yml --daemon
 
 # Run directly in the current process without spawning a worker
-cargo run --locked -p cordis-cli-cordis -- run ./cordis.yml --in-process
+cargo run --locked -p cordis-cli -- run ./cordis.yml --in-process
+
+# Generate an ML-DSA-65 keypair, sign a .wasm component, and verify it
+cargo run --locked -p cordis-cli -- keygen
+cargo run --locked -p cordis-cli -- sign-wasm ./my_plugin.wasm --key ./cordis.ml-dsa-65.sk
+cargo run --locked -p cordis-cli -- verify-wasm ./my_plugin.wasm --trust-key ./cordis.ml-dsa-65.pk
 ```
 
 ## 3. Load a Wasmtime Component Plugin (`cordis-wasm-host`)
@@ -122,12 +127,12 @@ cargo run --manifest-path examples/wasmtime-plugin/Cargo.toml
 Expected output:
 
 ```text
-Plugin init reply: GreetingReply { message: "Hello from Wasmtime host, Cordis!", count: 42 }
-Plugin event echo: PingEvent { sequence: 1, note: "postcard-round-trip" }
+Plugin local reply: PluginResponse { greeting: "Welcome, Cordis!", count: 42, plugin: "cordis-example-wasm-plugin" }
+Plugin host RPC reply: PluginResponse { greeting: "Hello from Wasmtime host, Wasmtime!", count: 10, plugin: "host-greeter-rpc" }
 Plugin fiber disposed and Wasmtime store dropped cleanly.
 ```
 
-Run its tests (covering both the `postcard` RPC round-trip and `Inject` capability-scoping denial) and Clippy check:
+Run its tests (covering the `postcard` RPC round-trip, `Inject` capability-scoping denial, and strict ML-DSA-65 verification) and Clippy check:
 
 ```bash
 cargo test --manifest-path examples/wasmtime-plugin/Cargo.toml --all-targets
@@ -136,12 +141,16 @@ cargo clippy --manifest-path examples/wasmtime-plugin/Cargo.toml --all-targets -
 
 ### Host Wiring Overview
 
+`WasmPluginLoader::with_defaults()` enforces `WasmTrustPolicy::Strict` by default: sign the `.wasm` component with an ML-DSA-65 keypair (writing a detached `<plugin>.wasm.sig` sidecar) and register its public key via `with_trusted_key(...)`. For local-only testing of unsigned artifacts, you can explicitly opt out with `.with_trust_policy(WasmTrustPolicy::AllowUnsigned)`.
+
 ```rust
+use std::path::Path;
 use std::sync::Arc;
+use cordis_core::integrity::MlDsa65Keypair;
 use cordis_core::{Context, FiberOptions, Inject};
 use cordis_wasm_host::{
     decode_postcard, encode_postcard, WasmPluginConfig, WasmPluginLoader, WasmPluginObserver,
-    WasmRpcService,
+    WasmRpcService, WasmSignatureEnvelope,
 };
 
 let ctx = Context::new();
@@ -155,8 +164,18 @@ let greeter = Arc::new(WasmRpcService::new_sync("greeter", |_method, payload| {
 }));
 ctx.provide_named("greeter", greeter)?;
 
-let loader = WasmPluginLoader::with_defaults()?;
-let compiled = loader.compile_file("./my_plugin.wasm")?;
+// Sign the .wasm component with ML-DSA-65 and trust the public key under WasmTrustPolicy::Strict.
+let wasm_path = Path::new("./my_plugin.wasm");
+let keypair = MlDsa65Keypair::generate()?;
+let wasm_bytes = std::fs::read(wasm_path)?;
+let envelope = WasmSignatureEnvelope::sign(keypair.secret_key(), &wasm_bytes, Some("my-plugin".into()))?;
+std::fs::write(
+    WasmSignatureEnvelope::sidecar_path_for(wasm_path),
+    envelope.to_postcard()?,
+)?;
+
+let loader = WasmPluginLoader::with_defaults()?.with_trusted_key(keypair.public_key().clone());
+let compiled = loader.compile_file(wasm_path)?;
 let observer = WasmPluginObserver::new();
 let component = loader.into_component_with_observer(
     compiled,
@@ -180,5 +199,5 @@ fiber.dispose().await?;
 ## Next Steps
 
 - [HTTP Server](./essentials/http-server.md): HTTP and WebSocket routing concepts for `@cordisjs/server` and `cordis-server`.
-- [CLI Reference](./essentials/cli.md): full option tables for `cordis`, `@cordisjs/cli-cordis`, and `cordis-cli-cordis`.
-- [Rust & WebAssembly Plugins](./advanced/rust-wasm-plugins.md): authoring `wasm32-unknown-unknown` plugins and Wasmtime components with `postcard`.
+- [CLI Reference](./essentials/cli.md): full option tables for `cordis` (`crates/cordis-cli`).
+- [WebAssembly Component Model Plugins](./advanced/rust-wasm-plugins.md): authoring `wasm32-wasip2` components in Rust, C, Go, Python, and JS/TS with binary `postcard` and ML-DSA-65 signing.

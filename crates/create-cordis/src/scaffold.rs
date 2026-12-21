@@ -214,31 +214,31 @@ fn confirm<R: BufRead>(
 }
 
 fn select_template_interactive<R: BufRead>(reader: &mut R) -> Result<BuiltinTemplate, StepError> {
+    let count = BUILTIN_TEMPLATES.len();
     println!("Select a template:");
     for (idx, &tpl) in BUILTIN_TEMPLATES.iter().enumerate() {
-        println!("  {}) {:<12} - {}", idx + 1, tpl.name(), tpl.description());
+        println!("  {}) {:<18} - {}", idx + 1, tpl.name(), tpl.description());
     }
+    let eof_msg = format!(
+        "stdin closed before template was selected; pass --template <{SUPPORTED_TEMPLATE_NAMES}> or --yes for non-interactive mode"
+    );
     loop {
-        print!("Template [1-2 or name] (rust-app): ");
+        print!("Template [1-{count} or name] (rust-app): ");
         let _ = io::stdout().flush();
-        let line = read_prompt_line(
-            reader,
-            "stdin closed before template was selected; pass --template <rust-app|wasm-plugin> or --yes for non-interactive mode",
-        )?;
+        let line = read_prompt_line(reader, &eof_msg)?;
         let trimmed = line.trim();
         if trimmed.is_empty() {
             return Ok(BuiltinTemplate::RustApp);
         }
-        match trimmed {
-            "1" => return Ok(BuiltinTemplate::RustApp),
-            "2" => return Ok(BuiltinTemplate::WasmPlugin),
-            other => {
-                if let Some(tpl) = BuiltinTemplate::from_name(other) {
-                    return Ok(tpl);
-                }
-                eprintln!("Invalid template selection. Enter 1-2 or {SUPPORTED_TEMPLATE_NAMES}.");
-            }
+        if let Ok(index) = trimmed.parse::<usize>()
+            && (1..=count).contains(&index)
+        {
+            return Ok(BUILTIN_TEMPLATES[index - 1]);
         }
+        if let Some(tpl) = BuiltinTemplate::from_name(trimmed) {
+            return Ok(tpl);
+        }
+        eprintln!("Invalid template selection. Enter 1-{count} or {SUPPORTED_TEMPLATE_NAMES}.");
     }
 }
 
@@ -651,6 +651,65 @@ fn print_next_steps(root_dir: &Path, cwd: &Path, project: &str, template: Builti
             println!(
                 "  cordis run --wasm ./target/wasm32-wasip2/release/{crate_ident}.wasm --trust-key ./cordis.pub"
             );
+            println!();
+        }
+        BuiltinTemplate::WasmPluginC => {
+            let crate_ident = to_valid_cargo_name(project).replace('-', "_");
+            println!("  You can build, sign, and run your C WASM plugin with:\n");
+            print_cd_step(root_dir, cwd);
+            println!("  make");
+            println!("  cordis keygen");
+            println!("  cordis sign-wasm ./build/{crate_ident}.wasm --key ./cordis.ml-dsa-65.sk");
+            println!(
+                "  cordis verify-wasm ./build/{crate_ident}.wasm --trust-key ./cordis.ml-dsa-65.pk"
+            );
+            println!("  cordis run --trust-key ./cordis.ml-dsa-65.pk");
+            println!();
+        }
+        BuiltinTemplate::WasmPluginGo => {
+            let crate_ident = to_valid_cargo_name(project).replace('-', "_");
+            println!("  You can build, sign, and run your Go WASM plugin with:\n");
+            print_cd_step(root_dir, cwd);
+            println!("  wit-bindgen-go generate --world plugin --out internal/gen ./wit");
+            println!("  mkdir -p build");
+            println!(
+                "  tinygo build -target=wasip2 --wit-package ./wit --wit-world plugin -o ./build/{crate_ident}.wasm ."
+            );
+            println!("  cordis keygen");
+            println!("  cordis sign-wasm ./build/{crate_ident}.wasm --key ./cordis.ml-dsa-65.sk");
+            println!(
+                "  cordis verify-wasm ./build/{crate_ident}.wasm --trust-key ./cordis.ml-dsa-65.pk"
+            );
+            println!("  cordis run --trust-key ./cordis.ml-dsa-65.pk");
+            println!();
+        }
+        BuiltinTemplate::WasmPluginPython => {
+            let crate_ident = to_valid_cargo_name(project).replace('-', "_");
+            println!("  You can build, sign, and run your Python WASM plugin with:\n");
+            print_cd_step(root_dir, cwd);
+            println!("  mkdir -p build");
+            println!(
+                "  componentize-py -d wit -w plugin componentize app -o ./build/{crate_ident}.wasm"
+            );
+            println!("  cordis keygen");
+            println!("  cordis sign-wasm ./build/{crate_ident}.wasm --key ./cordis.ml-dsa-65.sk");
+            println!(
+                "  cordis verify-wasm ./build/{crate_ident}.wasm --trust-key ./cordis.ml-dsa-65.pk"
+            );
+            println!("  cordis run --trust-key ./cordis.ml-dsa-65.pk");
+            println!();
+        }
+        BuiltinTemplate::WasmPluginJs => {
+            let crate_ident = to_valid_cargo_name(project).replace('-', "_");
+            println!("  You can build, sign, and run your JS/TS WASM plugin with:\n");
+            print_cd_step(root_dir, cwd);
+            println!("  npm install && npm run build");
+            println!("  cordis keygen");
+            println!("  cordis sign-wasm ./build/{crate_ident}.wasm --key ./cordis.ml-dsa-65.sk");
+            println!(
+                "  cordis verify-wasm ./build/{crate_ident}.wasm --trust-key ./cordis.ml-dsa-65.pk"
+            );
+            println!("  cordis run --trust-key ./cordis.ml-dsa-65.pk");
             println!();
         }
     }

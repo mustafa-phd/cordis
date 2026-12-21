@@ -1,0 +1,13 @@
+{
+  "name": "cordis-example-wasm-plugin-js",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "mkdir -p build && npx jco componentize src/plugin.js --wit wit --world-name plugin -o build/cordis_example_wasm_plugin_js.wasm"
+  },
+  "devDependencies": {
+    "@bytecodealliance/componentize-js": "^0.18.0",
+    "@bytecodealliance/jco": "^1.11.0"
+  }
+}

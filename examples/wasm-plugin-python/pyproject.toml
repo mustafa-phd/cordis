@@ -1,0 +1,9 @@
+[project]
+name = "cordis-example-wasm-plugin-python"
+version = "0.1.0"
+description = "Standalone Python WebAssembly Component Model plugin example (cordis:plugin@0.1.0) using componentize-py and binary postcard"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["componentize-py>=0.16"]
