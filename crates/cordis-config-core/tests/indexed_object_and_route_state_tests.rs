@@ -372,7 +372,8 @@ fn incremental_route_journal_matches_step_by_step_rebuild_across_complex_operati
                         vec![make_plugin("e_nested_1", "emb-b", vec![])],
                     ),
                 ]))),
-            )],
+            )]
+            .into(),
         },
         // Patch 1: inserts into g_insert_target
         PatchOptions {
@@ -382,14 +383,14 @@ fn incremental_route_journal_matches_step_by_step_rebuild_across_complex_operati
                 make_plugin("e_ins_2", "ins-b", vec![]),
             ]),
             name: None,
-            overrides: vec![],
+            overrides: Default::default(),
         },
         // Patch 2: overrides a field on f1 (with expected name)
         PatchOptions {
             id: Some("f1".into()),
             insert: None,
             name: Some("plugin-a".into()),
-            overrides: vec![("enabled".into(), ConfigValue::Bool(false))],
+            overrides: vec![("enabled".into(), ConfigValue::Bool(false))].into(),
         },
     ];
 
@@ -527,7 +528,7 @@ fn overlaid_batch_name_change_upserts_match_step_by_step_and_scale() {
             } else {
                 None
             },
-            overrides: vec![("disabled".into(), ConfigValue::Bool(true))],
+            overrides: vec![("disabled".into(), ConfigValue::Bool(true))].into(),
         });
     }
 
@@ -579,7 +580,7 @@ fn overlaid_batch_name_change_upserts_match_step_by_step_and_scale() {
             id: Some(id.clone()),
             insert: None,
             name: Some("plugin-old".into()),
-            overrides: vec![("disabled".into(), ConfigValue::Bool(true))],
+            overrides: vec![("disabled".into(), ConfigValue::Bool(true))].into(),
         });
         large_journal.set(
             id,
@@ -619,7 +620,7 @@ fn overlaid_batch_removals_and_patch_target_upserts_match_step_by_step() {
             } else {
                 None
             },
-            overrides: vec![("disabled".into(), ConfigValue::Bool(true))],
+            overrides: vec![("disabled".into(), ConfigValue::Bool(true))].into(),
         });
     }
     // Add an embedded insert patch with 20 entries and a patch targeting a not-yet-created entry.
@@ -630,13 +631,13 @@ fn overlaid_batch_removals_and_patch_target_upserts_match_step_by_step() {
         id: None,
         insert: Some(emb_items),
         name: None,
-        overrides: vec![],
+        overrides: Default::default(),
     });
     patches.push(PatchOptions {
         id: Some("future_target".into()),
         insert: None,
         name: Some("plugin-future".into()),
-        overrides: vec![("disabled".into(), ConfigValue::Bool(true))],
+        overrides: vec![("disabled".into(), ConfigValue::Bool(true))].into(),
     });
 
     let mut journal = Journal::new();
@@ -693,7 +694,7 @@ fn overlaid_batch_removals_and_patch_target_upserts_match_step_by_step() {
                 id: Some(id.clone()),
                 insert: None,
                 name: None,
-                overrides: vec![("disabled".into(), ConfigValue::Bool(true))],
+                overrides: vec![("disabled".into(), ConfigValue::Bool(true))].into(),
             });
             large_journal.set(id, JournalRecord::Remove);
         }
@@ -726,7 +727,8 @@ fn deferred_structural_patch_config_change_matches_step_by_step() {
                 "plugin-e",
                 vec![],
             )]))),
-        )],
+        )]
+        .into(),
     }];
 
     let mut journal = Journal::new();

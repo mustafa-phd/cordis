@@ -43,7 +43,8 @@ async fn incremental_mutations_match_full_replay_for_flat_and_nested_ops() {
         overrides: vec![(
             "extra".to_owned(),
             ConfigValue::String("patched".to_owned()),
-        )],
+        )]
+        .into(),
     };
 
     let ctx = Context::new();

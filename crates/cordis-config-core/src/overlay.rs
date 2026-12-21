@@ -4,7 +4,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::patch::{OverrideIndex, PatchOptions};
+use crate::patch::{OverrideMap, PatchOptions};
 use crate::value::ConfigValue;
 use crate::yaml::{Utf16Range, YamlError, parse_yaml_with_offsets};
 
@@ -176,7 +176,7 @@ fn merge_config_objects(base: &ConfigValue, overlay: &ConfigValue) -> ConfigValu
 /// Converts ordered overlay declaration layers (e.g. `.local`, `.<mode>`, `.<mode>.local`)
 /// into ordered [`PatchOptions`] records on top of `base_data`.
 ///
-/// Uses an O(1) `HashMap` entry index and [`OverrideIndex`] so all entry and key lookups
+/// Uses an O(1) `HashMap` entry index and [`OverrideMap`] so all entry and key lookups
 /// stay O(1) while preserving key order:
 /// - Entries whose `id` already exists in `base_data` or an earlier overlay layer become
 ///   targeted override patches (deep-merging `config` objects so partial overrides preserve
@@ -201,7 +201,7 @@ pub fn overlay_layers_to_patches(
                     id: None,
                     insert: Some(vec![entry.clone()]),
                     name: None,
-                    overrides: Vec::new(),
+                    overrides: OverrideMap::new(),
                 });
                 continue;
             };
@@ -211,7 +211,7 @@ pub fn overlay_layers_to_patches(
                     id: None,
                     insert: Some(vec![entry.clone()]),
                     name: None,
-                    overrides: Vec::new(),
+                    overrides: OverrideMap::new(),
                 });
                 known_entries.insert(id, Cow::Borrowed(entry));
                 if let Some(children) = entry.group_members() {
@@ -228,9 +228,8 @@ pub fn overlay_layers_to_patches(
                 id: Some(id.to_owned()),
                 insert: None,
                 name: None,
-                overrides: Vec::with_capacity(fields.len()),
+                overrides: OverrideMap::with_capacity(fields.len()),
             };
-            let mut override_index = OverrideIndex::from_patch(&patch);
 
             for (key, value) in fields {
                 if key == "id" {
@@ -244,7 +243,7 @@ pub fn overlay_layers_to_patches(
                         patch.name = Some(overlay_name.to_owned());
                         continue;
                     }
-                    override_index.set(&mut patch, key.clone(), value.clone());
+                    patch.set_override(key.clone(), value.clone());
                     existing.to_mut().set_field(key.clone(), value.clone());
                     continue;
                 }
@@ -260,7 +259,7 @@ pub fn overlay_layers_to_patches(
                     value.clone()
                 };
 
-                override_index.set(&mut patch, key.clone(), effective_value.clone());
+                patch.set_override(key.clone(), effective_value.clone());
                 existing.to_mut().set_field(key.clone(), effective_value);
             }
 

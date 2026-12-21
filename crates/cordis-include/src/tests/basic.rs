@@ -57,7 +57,8 @@ async fn patch_overlay_and_conflict_resolution_file_wins() {
         overrides: vec![(
             "config".to_owned(),
             ConfigValue::object(vec![("value".to_owned(), ConfigValue::Int(10))]),
-        )],
+        )]
+        .into(),
     };
 
     let ctx = Context::new();

@@ -77,7 +77,7 @@ fn load_and_reconcile_propagates_host_error_without_committing_state_and_allows_
         id: Some("srv".into()),
         insert: None,
         name: Some("./http".into()),
-        overrides: vec![("disabled".into(), ConfigValue::Bool(false))],
+        overrides: vec![("disabled".into(), ConfigValue::Bool(false))].into(),
     }]);
 
     let initial_yaml = [

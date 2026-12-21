@@ -34,8 +34,8 @@ pub use overlay::{
     validate_mode_name,
 };
 pub use patch::{
-    EmbeddedKey, EntryOwner, OverrideIndex, PatchIndex, PatchOptions, PatchResult, RouteResult,
-    apply_patches, embedded_list, route_journal,
+    EmbeddedKey, EntryOwner, OverrideIndex, OverrideMap, PatchIndex, PatchOptions, PatchResult,
+    RouteResult, apply_patches, embedded_list, route_journal,
 };
 pub use schema::{Field, ObjectBuilder, Schema, SchemaError, SchemaType};
 pub use value::{
