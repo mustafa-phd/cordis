@@ -464,6 +464,7 @@ name = "cordis-fs"
 version = "0.1.0"
 dependencies = [
  "cordis-core",
+ "cordis-fs",
  "cordis-guest",
  "futures-util",
  "libc",
@@ -595,7 +596,6 @@ dependencies = [
  "postcard",
  "rcgen",
  "rustls",
- "rustls-pemfile",
  "serde",
  "serde_json",
  "sonic-rs",
@@ -613,6 +613,19 @@ dependencies = [
  "serde",
  "serde_json",
  "sonic-rs",
+ "tokio",
+]
+
+[[package]]
+name = "cordis-template"
+version = "0.1.0"
+dependencies = [
+ "cordis-core",
+ "cordis-fs",
+ "cordis-ssr",
+ "futures-util",
+ "postcard",
+ "serde",
  "tokio",
 ]
 
