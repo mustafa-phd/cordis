@@ -546,3 +546,40 @@ async fn disposed_fiber_emits_no_resolved_or_unresolved_edges_while_retained() {
         "disposed fiber must emit zero outgoing edges"
     );
 }
+
+#[tokio::test]
+async fn five_thousand_mount_dispose_cycles_keep_dependency_graph_bounded_with_fifo_eviction() {
+    const RETENTION_CAP: usize = 256;
+    const TOTAL_CYCLES: usize = 5_000;
+
+    let root = Context::new();
+    root.provide_named("shared_dep", Arc::new(1u32)).unwrap();
+
+    let mut disposed_ids = Vec::with_capacity(TOTAL_CYCLES);
+    for idx in 0..TOTAL_CYCLES {
+        let comp = Component::new(|_ctx| Ok(EffectOutput::None))
+            .with_name(format!("Cycle-{idx}"))
+            .with_inject(["shared_dep"]);
+        let fiber = root.use_component(comp).unwrap();
+        fiber.await_active().await.unwrap();
+        disposed_ids.push(fiber.id());
+        fiber.dispose().await.unwrap();
+    }
+
+    let snap = root.dependency_graph();
+    // Only root (1 active fiber) + capped 256 most-recently disposed fibers.
+    assert_eq!(snap.nodes.len(), 1 + RETENTION_CAP);
+    assert!(snap.edges.is_empty());
+
+    // Verify FIFO eviction: oldest (TOTAL_CYCLES - RETENTION_CAP) fibers were evicted,
+    // newest RETENTION_CAP fibers are retained in Disposed state.
+    let expected_retained_ids: Vec<u64> = std::iter::once(0)
+        .chain(disposed_ids[TOTAL_CYCLES - RETENTION_CAP..].iter().copied())
+        .collect();
+    let actual_ids: Vec<u64> = snap.nodes.iter().map(|n| n.fiber_id).collect();
+    assert_eq!(actual_ids, expected_retained_ids);
+    assert_eq!(snap.nodes[0].state, FiberState::Active);
+    for node in &snap.nodes[1..] {
+        assert_eq!(node.state, FiberState::Disposed);
+    }
+}
