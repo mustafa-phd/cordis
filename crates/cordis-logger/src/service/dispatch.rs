@@ -9,7 +9,7 @@ use crate::lock::{lock, read};
 use crate::redact::{ActiveNodes, redact_map_cow, redact_message_compiled, redact_value_cow};
 use crate::value::{LogError, LogValue, LoggerType, Message, TraceContext, current_trace_context};
 
-use super::{DYNAMIC_MAX_LEVEL, LoggerService, RegisteredExporter, RingBuffer};
+use super::{LoggerService, RegisteredExporter, RingBuffer};
 
 impl LoggerService {
     #[allow(clippy::too_many_arguments)]
@@ -24,13 +24,10 @@ impl LoggerService {
         fiber: Option<&str>,
         bindings: &Arc<BTreeMap<String, LogValue>>,
         explicit_trace: Option<TraceContext>,
+        ts_override: Option<u64>,
     ) {
-        let max_active = self.state.max_active_level.load(Ordering::Acquire);
-        if max_active != DYNAMIC_MAX_LEVEL {
-            let effective_max = logger_level.map_or(max_active, |ll| max_active.max(ll));
-            if level > effective_max {
-                return;
-            }
+        if !self.is_level_enabled(level, logger_level) {
+            return;
         }
 
         // Snapshot immutable exporter list, pre-compiled service redaction config, and
@@ -89,7 +86,7 @@ impl LoggerService {
             if sn.is_none() {
                 let next_sn = self.state.sn_message.fetch_add(1, Ordering::AcqRel) + 1;
                 *sn = Some(next_sn);
-                *ts = Some((self.state.clock)());
+                *ts = Some(ts_override.unwrap_or_else(|| (self.state.clock)()));
             }
         };
 

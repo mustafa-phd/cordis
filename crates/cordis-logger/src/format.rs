@@ -1,4 +1,5 @@
 mod logger;
+mod span;
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
@@ -6,6 +7,7 @@ use std::fmt;
 use crate::value::{LogError, LogValue, Message};
 
 pub use logger::Logger;
+pub use span::SpanGuard;
 
 /// ANSI 16-color palette indices used for logger name coloring.
 pub const C16: [u8; 6] = [6, 2, 3, 4, 5, 1];

@@ -368,7 +368,7 @@ impl Logger {
     }
 
     #[inline]
-    fn resolved_shared_name(&self) -> Cow<'_, Arc<str>> {
+    pub(super) fn resolved_shared_name(&self) -> Cow<'_, Arc<str>> {
         if self.shared_name.as_ref() == self.name.as_str() {
             Cow::Borrowed(&self.shared_name)
         } else {

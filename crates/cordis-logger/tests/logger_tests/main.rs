@@ -5,3 +5,4 @@ mod formatting;
 mod harness;
 mod levels_and_tracing;
 mod redaction;
+mod spans;

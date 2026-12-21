@@ -1,6 +1,22 @@
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
+
+static NEXT_SPAN_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_nonzero_span_id(parent: [u8; 8]) -> [u8; 8] {
+    loop {
+        let raw = NEXT_SPAN_ID.fetch_add(1, Ordering::Relaxed);
+        if raw == 0 {
+            continue;
+        }
+        let bytes = raw.to_be_bytes();
+        if bytes != parent {
+            return bytes;
+        }
+    }
+}
 
 const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
 
@@ -110,6 +126,16 @@ impl TraceContext {
         })
     }
 
+    /// Derives a child [`TraceContext`] with the same `trace_id` and `trace_flags`
+    /// and a fresh, non-zero 8-byte `span_id` distinct from `self.span_id` in O(1) time.
+    pub fn child_span(&self) -> Self {
+        Self {
+            trace_id: self.trace_id,
+            span_id: next_nonzero_span_id(self.span_id),
+            trace_flags: self.trace_flags,
+        }
+    }
+
     /// Formats this context as a 55-byte W3C `traceparent` header (`00-<32hex>-<16hex>-<2hex>`).
     pub fn to_traceparent(&self) -> String {
         let mut out = String::with_capacity(55);
@@ -132,7 +158,7 @@ tokio::task_local! {
     static ASYNC_TRACE_CONTEXT: TraceContext;
 }
 
-struct SyncTraceContextGuard(Option<TraceContext>);
+pub(crate) struct SyncTraceContextGuard(Option<TraceContext>);
 
 impl Drop for SyncTraceContextGuard {
     fn drop(&mut self) {
@@ -145,15 +171,19 @@ impl Drop for SyncTraceContextGuard {
     }
 }
 
-/// Runs a synchronous closure with `ctx` installed in the current thread's trace context,
-/// restoring any previous synchronous context when the closure returns or unwinds.
-pub fn with_sync_trace_context<R>(ctx: TraceContext, f: impl FnOnce() -> R) -> R {
+pub(crate) fn enter_sync_trace_context(ctx: TraceContext) -> SyncTraceContextGuard {
     let prev = SYNC_TRACE_CONTEXT.with(|cell| {
         cell.try_borrow_mut()
             .ok()
             .and_then(|mut guard| guard.replace(ctx))
     });
-    let _guard = SyncTraceContextGuard(prev);
+    SyncTraceContextGuard(prev)
+}
+
+/// Runs a synchronous closure with `ctx` installed in the current thread's trace context,
+/// restoring any previous synchronous context when the closure returns or unwinds.
+pub fn with_sync_trace_context<R>(ctx: TraceContext, f: impl FnOnce() -> R) -> R {
+    let _guard = enter_sync_trace_context(ctx);
     f()
 }
 
