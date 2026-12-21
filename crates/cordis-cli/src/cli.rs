@@ -20,6 +20,10 @@ pub const CORDIS_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub enum CliAction {
     /// Immediate text output (e.g. `--version` or `help`) with exit code 0.
     Output(String),
+    /// Initialize a Cordis project in the current or specified directory (`cordis init [dir]`).
+    Init(ScaffoldActionOptions),
+    /// Create a new Cordis application or WASM plugin project (`cordis new [name]`).
+    New(ScaffoldActionOptions),
     /// Run a Cordis application (either supervised or `--in-process`).
     Run(Box<RunOptions>),
     /// Compile declared WASM plugin sources (`cordis build [path]`).
@@ -42,6 +46,33 @@ pub enum CliAction {
     Completions(Shell),
     /// No-op invocation (e.g. bare `cordis` with no flags).
     None,
+}
+
+/// Resolved options for the `cordis init [dir]` and `cordis new [name]` commands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScaffoldActionOptions {
+    pub target: Option<String>,
+    pub template: Option<String>,
+    pub yes: bool,
+    pub forced: bool,
+    pub git: bool,
+    pub dry_run: bool,
+}
+
+impl ScaffoldActionOptions {
+    /// Converts these CLI options into [`create_cordis::CreateArgs`].
+    pub fn to_create_args(&self) -> create_cordis::CreateArgs {
+        create_cordis::CreateArgs {
+            dry_run: self.dry_run,
+            forced: self.forced,
+            git: self.git,
+            help: false,
+            template: self.template.clone(),
+            version: false,
+            yes: self.yes,
+            project: self.target.clone(),
+        }
+    }
 }
 
 /// Resolved options for the `cordis run [url]` command.
@@ -562,8 +593,119 @@ fn shell_param_type() -> ParamType {
     )
 }
 
-/// Registers the root `--version` option and `run`, `info`, `check`, `doctor`, and `completions`
-/// subcommands on a [`Cli`] instance.
+fn template_param_type() -> ParamType {
+    let choices = create_cordis::BUILTIN_TEMPLATES
+        .iter()
+        .map(|tpl| tpl.name())
+        .collect::<Vec<_>>()
+        .join("|");
+    ParamType::new(
+        Some(choices),
+        Arc::new(|raw| {
+            let trimmed = raw.trim();
+            match create_cordis::BuiltinTemplate::from_name(trimmed) {
+                Some(tpl) => Ok(Value::String(tpl.name().to_string())),
+                None => Err(CliSyntaxError::new(
+                    create_cordis::format_unknown_template_error(trimmed),
+                )),
+            }
+        }),
+        false,
+        false,
+    )
+}
+
+fn register_scaffold_options(cmd: &CommandHandle) {
+    cmd.option(
+        "-t, --template [name:template]",
+        &format!(
+            "Built-in offline template ({}; default: rust-app)",
+            create_cordis::SUPPORTED_TEMPLATE_NAMES
+        ),
+        OptionConfig::default(),
+    )
+    .expect("--template option should register");
+    cmd.option(
+        "-y, --yes",
+        "Skip interactive prompts and use defaults",
+        OptionConfig::default(),
+    )
+    .expect("--yes option should register");
+    cmd.option(
+        "-f, --force, --forced, --overwrite",
+        "Overwrite target directory if it exists",
+        OptionConfig::default(),
+    )
+    .expect("--force option should register");
+    cmd.option(
+        "-g, --git",
+        "Initialize a git repository",
+        OptionConfig::default(),
+    )
+    .expect("--git option should register");
+    cmd.option(
+        "-d, --dry-run",
+        "Preview planned actions and files without writing",
+        OptionConfig::default(),
+    )
+    .expect("--dry-run option should register");
+}
+
+fn extract_scaffold_options(
+    argv: &Argv,
+    default_target: Option<&str>,
+) -> Result<ScaffoldActionOptions, String> {
+    let target = argv
+        .args
+        .first()
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| default_target.map(ToString::to_string));
+    let template = match argv.options.get("template") {
+        None => None,
+        Some(Value::String(raw)) => Some(raw.clone()),
+        Some(_) => {
+            return Err(format!(
+                "--template requires a template name (supported: {})",
+                create_cordis::SUPPORTED_TEMPLATE_NAMES
+            ));
+        }
+    };
+    let yes = argv
+        .options
+        .get("yes")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let forced = argv
+        .options
+        .get("force")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let git = argv
+        .options
+        .get("git")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let dry_run = argv
+        .options
+        .get("dryRun")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    Ok(ScaffoldActionOptions {
+        target,
+        template,
+        yes,
+        forced,
+        git,
+        dry_run,
+    })
+}
+
+/// Registers the root `--version` option and `init`, `new`, `run`, `build`, `dev`, `info`,
+/// `check`, `doctor`, `keygen`, `sign-wasm`, `verify-wasm`, and `completions` subcommands on a
+/// [`Cli`] instance.
 ///
 /// Mirrors `packages/cli-cordis/src/index.ts` while intentionally omitting Node.js-specific
 /// `--inspect` and `--expose-internals` flags.
@@ -576,6 +718,7 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
     cli.define("log-format", log_format_param_type());
     cli.define("log-rotate", log_rotate_param_type());
     cli.define("shell", shell_param_type());
+    cli.define("template", template_param_type());
 
     let pending_action: Arc<Mutex<Option<CliAction>>> = Arc::new(Mutex::new(None));
 
@@ -598,6 +741,38 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
         {
             return Ok(Some(format!("cordis {CORDIS_VERSION}")));
         }
+        Ok(None)
+    });
+
+    // `cordis init [dir]`
+    let init_cmd = cli
+        .command(
+            "init [dir]",
+            "Initialize a Cordis project in the current or specified directory",
+            CommandConfig::default(),
+        )
+        .expect("init command should register");
+    register_scaffold_options(&init_cmd);
+    let init_slot = Arc::clone(&pending_action);
+    init_cmd.action(move |argv| {
+        let opts = extract_scaffold_options(argv, Some("."))?;
+        *lock(&init_slot) = Some(CliAction::Init(opts));
+        Ok(None)
+    });
+
+    // `cordis new [name]`
+    let new_cmd = cli
+        .command(
+            "new [name]",
+            "Create a new Cordis application or WASM plugin project",
+            CommandConfig::default(),
+        )
+        .expect("new command should register");
+    register_scaffold_options(&new_cmd);
+    let new_slot = Arc::clone(&pending_action);
+    new_cmd.action(move |argv| {
+        let opts = extract_scaffold_options(argv, None)?;
+        *lock(&new_slot) = Some(CliAction::New(opts));
         Ok(None)
     });
 

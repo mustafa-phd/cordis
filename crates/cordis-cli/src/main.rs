@@ -62,6 +62,22 @@ fn main() {
         Ok(CliAction::Output(text)) => {
             println!("{text}");
         }
+        Ok(CliAction::Init(options) | CliAction::New(options)) => {
+            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            let scaffold_options = create_cordis::ScaffoldOptions {
+                name: "cordis".to_string(),
+                version: cordis_cli::CORDIS_VERSION.to_string(),
+                ..create_cordis::ScaffoldOptions::default()
+            };
+            let code = create_cordis::run_scaffold_with_args(
+                scaffold_options,
+                options.to_create_args(),
+                &cwd,
+            );
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
         Ok(CliAction::Info(options)) => {
             if let Some(graph_format) = options.graph {
                 let snapshot = match build_dependency_graph_for_config(

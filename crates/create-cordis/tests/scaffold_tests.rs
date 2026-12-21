@@ -898,3 +898,95 @@ fn interactive_template_picker_lists_and_selects_all_six_templates() {
     assert_eq!(r_js.code, 0, "output: {}", r_js.output);
     assert!(r_js.cwd.join("js-demo/src/plugin.js").exists());
 }
+
+#[test]
+fn run_scaffold_with_args_executes_pre_parsed_args_directly() {
+    let cwd = make_temp_dir("with-args");
+
+    // 1. Named rust-app project
+    let code = create_cordis::run_scaffold_with_args(
+        ScaffoldOptions::default(),
+        create_cordis::CreateArgs {
+            project: Some("lib-app".to_string()),
+            template: Some("rust-app".to_string()),
+            yes: true,
+            ..Default::default()
+        },
+        &cwd,
+    );
+    assert_eq!(code, 0);
+    assert!(cwd.join("lib-app/Cargo.toml").is_file());
+    assert!(cwd.join("lib-app/cordis.yml").is_file());
+
+    // 2. Dry-run does not create directory on disk
+    let code = create_cordis::run_scaffold_with_args(
+        ScaffoldOptions::default(),
+        create_cordis::CreateArgs {
+            project: Some("dry-only".to_string()),
+            template: Some("wasm-plugin".to_string()),
+            dry_run: true,
+            yes: true,
+            ..Default::default()
+        },
+        &cwd,
+    );
+    assert_eq!(code, 0);
+    assert!(!cwd.join("dry-only").exists());
+
+    // 3. In-place `.` with only `.git` succeeds and preserves `.git`
+    let inplace = make_temp_dir("with-args-inplace");
+    std::fs::create_dir_all(inplace.join(".git")).unwrap();
+    std::fs::write(inplace.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    let code = create_cordis::run_scaffold_with_args(
+        ScaffoldOptions::default(),
+        create_cordis::CreateArgs {
+            project: Some(".".to_string()),
+            template: Some("wasm-plugin".to_string()),
+            yes: true,
+            ..Default::default()
+        },
+        &inplace,
+    );
+    assert_eq!(code, 0);
+    assert!(inplace.join("Cargo.toml").is_file());
+    assert!(inplace.join("wit/cordis-plugin.wit").is_file());
+    assert!(inplace.join(".git/HEAD").is_file());
+
+    // 4. Forced overwrite of non-empty sibling clears stale files while preserving `.git`
+    let sibling = cwd.join("existing-plugin");
+    std::fs::create_dir_all(sibling.join(".git")).unwrap();
+    std::fs::write(sibling.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::write(sibling.join("old.txt"), "stale").unwrap();
+    let code = create_cordis::run_scaffold_with_args(
+        ScaffoldOptions::default(),
+        create_cordis::CreateArgs {
+            project: Some("existing-plugin".to_string()),
+            template: Some("wasm-plugin".to_string()),
+            forced: true,
+            yes: true,
+            ..Default::default()
+        },
+        &cwd,
+    );
+    assert_eq!(code, 0);
+    assert!(sibling.join("Cargo.toml").is_file());
+    assert!(sibling.join(".git/HEAD").is_file());
+    assert!(!sibling.join("old.txt").exists());
+
+    // 5. Invalid template returns non-zero exit code
+    let code = create_cordis::run_scaffold_with_args(
+        ScaffoldOptions::default(),
+        create_cordis::CreateArgs {
+            project: Some("bad-tpl".to_string()),
+            template: Some("not-a-template".to_string()),
+            yes: true,
+            ..Default::default()
+        },
+        &cwd,
+    );
+    assert_eq!(code, 1);
+    assert!(!cwd.join("bad-tpl").exists());
+
+    let _ = std::fs::remove_dir_all(&cwd);
+    let _ = std::fs::remove_dir_all(&inplace);
+}

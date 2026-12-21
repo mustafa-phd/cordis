@@ -22,11 +22,18 @@ enum TargetState {
     File,
 }
 
-/// Runs the `create-cordis` CLI against `args` in `cwd`, returning the process exit code.
+/// Runs the `create-cordis` CLI against `raw_args` in `cwd`, returning the process exit code.
 pub fn run_scaffold(options: ScaffoldOptions, raw_args: &[String], cwd: &Path) -> i32 {
     let stdin = io::stdin();
     let mut reader = stdin.lock();
     run_scaffold_with_reader(options, raw_args, cwd, &mut reader)
+}
+
+/// Runs the scaffolder with pre-parsed [`CreateArgs`] in `cwd`, returning the process exit code.
+pub fn run_scaffold_with_args(options: ScaffoldOptions, args: CreateArgs, cwd: &Path) -> i32 {
+    let stdin = io::stdin();
+    let mut reader = stdin.lock();
+    run_scaffold_with_args_and_reader(options, args, cwd, &mut reader)
 }
 
 pub(crate) fn run_scaffold_with_reader<R: BufRead>(
@@ -43,6 +50,15 @@ pub(crate) fn run_scaffold_with_reader<R: BufRead>(
             return 1;
         }
     };
+    run_scaffold_with_args_and_reader(options, args, cwd, reader)
+}
+
+pub(crate) fn run_scaffold_with_args_and_reader<R: BufRead>(
+    options: ScaffoldOptions,
+    args: CreateArgs,
+    cwd: &Path,
+    reader: &mut R,
+) -> i32 {
     if args.help {
         println!("{}", format_help(Some(&options.name)));
         return 0;

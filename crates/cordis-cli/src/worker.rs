@@ -1511,7 +1511,7 @@ fn push_missing_config_hint(out: &mut String, target: Option<&str>) {
         None => out.push_str("\nhint: configuration file was not found."),
     }
     out.push_str(
-        "\n  - Run `create-cordis` to scaffold a new project\n  - Pass an explicit config path: `cordis run <path/to/cordis.yml>`\n  - Run `cordis doctor` to diagnose your workspace",
+        "\n  - Run `cordis init` or `cordis new <name>` (or `create-cordis`) to scaffold a new project\n  - Pass an explicit config path: `cordis run <path/to/cordis.yml>`\n  - Run `cordis doctor` to diagnose your workspace",
     );
 }
 

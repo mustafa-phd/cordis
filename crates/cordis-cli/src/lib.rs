@@ -59,8 +59,8 @@ pub use builder::{
 #[cfg(feature = "runtime")]
 pub use cli::{
     BuildOptions, CORDIS_VERSION, CheckOptions, CliAction, DevOptions, DoctorOptions, GraphFormat,
-    InfoOptions, KeygenOptions, RunOptions, SignWasmOptions, VerifyWasmOptions, build_cli,
-    parse_args, parse_input, render_completions,
+    InfoOptions, KeygenOptions, RunOptions, ScaffoldActionOptions, SignWasmOptions,
+    VerifyWasmOptions, build_cli, parse_args, parse_input, render_completions,
 };
 pub use command::{
     ActionFn, Argv, Command, CommandAlias, CommandConfig, DefinitionError, OptionConfig, OptionDef,

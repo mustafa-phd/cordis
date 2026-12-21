@@ -104,7 +104,8 @@ fn format_unknown_long_option_error(flag: &str) -> String {
     }
 }
 
-pub(crate) fn format_unknown_template_error(tpl: &str) -> String {
+/// Formats an unknown template error with an optional closest-match typo suggestion.
+pub fn format_unknown_template_error(tpl: &str) -> String {
     match find_closest_match(tpl, BUILTIN_TEMPLATES.iter().map(|t| t.name())) {
         Some(suggestion) => format!(
             "unknown template \"{tpl}\". Did you mean \"{suggestion}\"? Supported templates: {SUPPORTED_TEMPLATE_NAMES}"
