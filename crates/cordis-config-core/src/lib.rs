@@ -23,9 +23,9 @@ pub use isolate::{
     NewLocalRealm, ProviderSnapshot, RealmId, RealmTransfer, plan_isolate,
 };
 pub use journal::{
-    ChangeValue, Conflict, FlatEntry, Journal, JournalRecord, ParentTarget, TreeIndex,
-    apply_changes, apply_journal, apply_journal_with_ledger, detach, diff_options, find_entry,
-    flatten, merge_journal, merge_records, place, reconcile,
+    ChangeValue, Conflict, FlatEntry, Journal, JournalEntries, JournalEntriesIter, JournalRecord,
+    ParentTarget, TreeIndex, apply_changes, apply_journal, apply_journal_with_ledger, detach,
+    diff_options, find_entry, flatten, merge_journal, merge_records, place, reconcile,
 };
 pub use json::dump_json;
 pub use patch::{

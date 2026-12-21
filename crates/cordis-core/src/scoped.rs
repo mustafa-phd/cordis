@@ -39,6 +39,26 @@ impl<T: ?Sized> Scoped<T> {
         }
     }
 
+    /// Create a new [`Scoped<T>`] handle from already-normalized `def_site`, `use_site`,
+    /// and `caller` contexts (each with `shadow_depth() == 0`), avoiding redundant clones.
+    #[inline]
+    pub(crate) fn new_normalized(
+        service: Arc<T>,
+        def_site: Context,
+        use_site: Context,
+        caller: Context,
+    ) -> Self {
+        debug_assert_eq!(def_site.shadow_depth(), 0);
+        debug_assert_eq!(use_site.shadow_depth(), 0);
+        debug_assert_eq!(caller.shadow_depth(), 0);
+        Self {
+            service,
+            def_site,
+            use_site,
+            caller,
+        }
+    }
+
     /// Returns a reference to the underlying `Arc<T>`.
     pub fn inner(&self) -> &Arc<T> {
         &self.service

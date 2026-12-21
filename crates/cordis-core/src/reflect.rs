@@ -62,6 +62,7 @@ pub struct ServiceImpl {
     pub(crate) place: Place,
     pub(crate) registered_at: Timestamp,
     pub(crate) value: RwLock<Arc<dyn Any + Send + Sync>>,
+    pub(crate) value_epoch: AtomicU64,
     pub(crate) check: Option<CheckFn>,
     pub(crate) dependents: Mutex<HashMap<u64, Fiber>>,
     pub(crate) contenders: Mutex<HashMap<u64, Fiber>>,
@@ -84,8 +85,22 @@ impl ServiceImpl {
         Arc::clone(&read(&self.value))
     }
 
+    #[inline]
+    pub(crate) fn value_epoch(&self) -> u64 {
+        self.value_epoch.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn value_with_epoch(&self) -> (Arc<dyn Any + Send + Sync>, u64) {
+        let guard = read(&self.value);
+        let epoch = self.value_epoch.load(Ordering::Acquire);
+        (Arc::clone(&guard), epoch)
+    }
+
     pub(crate) fn set_value(&self, val: Arc<dyn Any + Send + Sync>) {
-        *write(&self.value) = val;
+        let mut guard = write(&self.value);
+        *guard = val;
+        self.value_epoch.fetch_add(1, Ordering::Release);
     }
 
     pub(crate) fn add_dependent(&self, fiber: Fiber) {
@@ -185,12 +200,36 @@ pub(crate) struct LocalAdmission {
     pub(crate) isolated_from_parent: HashMap<String, RealmId>,
 }
 
-/// Lazy epoch-validated per-fiber admission lookup cache (including negative hits).
+/// Per-service epoch-validated cached named admission entry.
+pub(crate) struct NamedCacheEntry {
+    pub(crate) counter: Arc<AtomicU64>,
+    pub(crate) epoch: u64,
+    pub(crate) entry: Option<AdmissionEntry>,
+}
+
+/// Per-service epoch-validated cached typed admission entry, including resolved realm
+/// and value snapshot validated by `ServiceImpl::value_epoch`.
+pub(crate) struct TypedCacheEntry {
+    pub(crate) counter: Arc<AtomicU64>,
+    pub(crate) epoch: u64,
+    pub(crate) realm: Option<RealmId>,
+    pub(crate) entry: Option<AdmissionEntry>,
+    pub(crate) cached_value: Option<(u64, Arc<dyn Any + Send + Sync>)>,
+}
+
+/// Result of a fast typed admission lookup returning the resolved implementation and
+/// already-validated value snapshot without acquiring `ServiceImpl::value` in steady state.
+pub(crate) struct TypedAdmissionHit {
+    pub(crate) realm: Option<RealmId>,
+    pub(crate) impl_: Option<Arc<ServiceImpl>>,
+    pub(crate) value: Option<Arc<dyn Any + Send + Sync>>,
+}
+
+/// Lazy per-service epoch-validated per-fiber admission lookup cache (including negative hits).
 #[derive(Default)]
 pub(crate) struct AdmissionCache {
-    pub(crate) epoch: u64,
-    pub(crate) named: HashMap<String, Option<AdmissionEntry>>,
-    pub(crate) typed: HashMap<(TypeId, RealmId), Option<AdmissionEntry>>,
+    pub(crate) named: HashMap<String, NamedCacheEntry>,
+    pub(crate) typed: HashMap<TypeId, TypedCacheEntry>,
 }
 
 /// Resolves an access to service `name` from the def-site `ctx` in O(1) time.
@@ -377,6 +416,100 @@ impl ServiceRegistryInner {
         Some(impl_)
     }
 
+    /// Direct typed service lookup path used by both `Context::service` and `ServiceRegistry::service`
+    /// without intermediate `ServiceRegistry` cloning or redundant `Context` normalization.
+    #[inline]
+    pub(crate) fn resolve_service_typed<S: Service>(
+        &self,
+        ctx: &Context,
+    ) -> Result<Scoped<S>, AccessError> {
+        let shadow_opt = ctx.inner.shadow.as_ref();
+        let def_fiber = match shadow_opt {
+            Some(shadow) => &shadow.fiber,
+            None => &ctx.inner.fiber,
+        };
+
+        if def_fiber.is_root() {
+            let impl_ = self
+                .get_impl_typed::<S>(ctx, false)
+                .ok_or_else(|| AccessError::not_provided(S::NAME))?;
+            let typed = impl_
+                .value()
+                .downcast::<S>()
+                .map_err(|_| AccessError::type_mismatch(S::NAME, std::any::type_name::<S>()))?;
+            let (use_site, def_site) = if shadow_opt.is_none() {
+                (ctx.clone(), ctx.clone())
+            } else {
+                (ctx.use_site(), ctx.def_site())
+            };
+            return Ok(Scoped::new_normalized(
+                typed,
+                impl_.ctx.clone(),
+                use_site,
+                def_site,
+            ));
+        }
+
+        let base_ctx = def_fiber.base_ctx();
+        let (same_isolate, def_ctx_owned) = match shadow_opt {
+            None => {
+                let same = Arc::ptr_eq(&ctx.inner.isolate_named, &base_ctx.inner.isolate_named)
+                    || ctx.isolate_version(S::NAME) == base_ctx.isolate_version(S::NAME);
+                (same, None)
+            }
+            Some(_) => {
+                let def_ctx = ctx.def_site();
+                let same = Arc::ptr_eq(&def_ctx.inner.isolate_named, &base_ctx.inner.isolate_named)
+                    || def_ctx.isolate_version(S::NAME) == base_ctx.isolate_version(S::NAME);
+                (same, Some(def_ctx))
+            }
+        };
+        let def_ref = def_ctx_owned.as_ref().unwrap_or(ctx);
+
+        let hit = if same_isolate {
+            def_fiber.lookup_admission_typed_value::<S>(def_ref)
+        } else {
+            let key = def_ref.realm_of_typed::<S>();
+            def_fiber.find_provision(S::NAME, key).map(|provision| {
+                let value = provision.value();
+                TypedAdmissionHit {
+                    realm: key,
+                    impl_: Some(provision),
+                    value: Some(value),
+                }
+            })
+        };
+
+        let hit = hit.ok_or_else(|| AccessError::not_injected(S::NAME))?;
+        let mut impl_ = hit
+            .impl_
+            .ok_or_else(|| AccessError::inactive_context(S::NAME))?;
+        let override_realm = hit.realm.unwrap_or(impl_.isolate);
+        let raw_value = if let Some(overrides) = &self.test_overrides
+            && let Some(overridden) = overrides.get_by_typed::<S>(override_realm)
+        {
+            let val = overridden.value();
+            impl_ = overridden;
+            val
+        } else {
+            hit.value.unwrap_or_else(|| impl_.value())
+        };
+
+        let typed = raw_value
+            .downcast::<S>()
+            .map_err(|_| AccessError::type_mismatch(S::NAME, std::any::type_name::<S>()))?;
+        let (use_site, def_site) = match def_ctx_owned {
+            Some(def_ctx) => (ctx.use_site(), def_ctx),
+            None => (ctx.clone(), ctx.clone()),
+        };
+        Ok(Scoped::new_normalized(
+            typed,
+            impl_.ctx.clone(),
+            use_site,
+            def_site,
+        ))
+    }
+
     pub(crate) fn track(&self, fiber: &Fiber, name: &str) {
         let mut deps = lock(&self.dependents);
         deps.entry(name.to_owned())
@@ -424,52 +557,9 @@ impl ServiceRegistry {
     }
 
     /// Resolves typed service `S` enforcing `inject` permissions, returning `Result<Scoped<S>, AccessError>`.
+    #[inline]
     pub fn service<S: Service>(&self) -> Result<Scoped<S>, AccessError> {
-        let def_site = self.ctx.def_site();
-        let use_site = self.ctx.use_site();
-
-        if def_site.fiber().is_root() {
-            let impl_ = self
-                .inner
-                .get_impl_typed::<S>(&self.ctx, false)
-                .ok_or_else(|| AccessError::not_provided(S::NAME))?;
-            let typed = impl_
-                .value()
-                .downcast::<S>()
-                .map_err(|_| AccessError::type_mismatch(S::NAME, std::any::type_name::<S>()))?;
-            return Ok(Scoped::new(typed, impl_.ctx.clone(), use_site, def_site));
-        }
-
-        let fiber = def_site.fiber();
-        let base_ctx = fiber.base_ctx();
-        let same_isolate =
-            Arc::ptr_eq(&def_site.inner.isolate_named, &base_ctx.inner.isolate_named)
-                || def_site.isolate_version(S::NAME) == base_ctx.isolate_version(S::NAME);
-
-        let located = if same_isolate {
-            fiber.lookup_admission_typed::<S>(&def_site)
-        } else {
-            let key = def_site.realm_of_typed::<S>();
-            fiber.find_provision(S::NAME, key).map(|provision| Located {
-                fiber: None,
-                impl_: Some(provision),
-            })
-        };
-
-        let located = located.ok_or_else(|| AccessError::not_injected(S::NAME))?;
-        let mut impl_ = located
-            .impl_
-            .ok_or_else(|| AccessError::inactive_context(S::NAME))?;
-        if let Some(overrides) = &self.inner.test_overrides
-            && let Some(overridden) = overrides.get_by_typed::<S>(impl_.isolate)
-        {
-            impl_ = overridden;
-        }
-        let typed = impl_
-            .value()
-            .downcast::<S>()
-            .map_err(|_| AccessError::type_mismatch(S::NAME, std::any::type_name::<S>()))?;
-        Ok(Scoped::new(typed, impl_.ctx.clone(), use_site, def_site))
+        self.inner.resolve_service_typed::<S>(&self.ctx)
     }
 
     /// Resolves service `name` enforcing `inject` permissions and downcasting to `T`.
@@ -591,6 +681,7 @@ impl ServiceRegistry {
                 place: Place::caller(),
                 registered_at: Timestamp::now(),
                 value: RwLock::new(value),
+                value_epoch: AtomicU64::new(1),
                 check: existing.check.clone(),
                 dependents: Mutex::new(HashMap::new()),
                 contenders: Mutex::new(HashMap::new()),
@@ -663,6 +754,7 @@ impl ServiceRegistry {
             place: Place::caller(),
             registered_at: Timestamp::now(),
             value: RwLock::new(value),
+            value_epoch: AtomicU64::new(1),
             check,
             dependents: Mutex::new(HashMap::new()),
             contenders: Mutex::new(HashMap::new()),
@@ -801,6 +893,7 @@ impl ServiceRegistry {
                     place: caller_place,
                     registered_at,
                     value: RwLock::new(value),
+                    value_epoch: AtomicU64::new(1),
                     check,
                     dependents: Mutex::new(HashMap::new()),
                     contenders: Mutex::new(HashMap::new()),

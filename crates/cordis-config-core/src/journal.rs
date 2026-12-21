@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use cordis_core::integrity::{
     Blake3Hash, Blake3Hasher, IntegrityError, IntegrityLedger, blake3_hash_postcard,
@@ -7,45 +7,117 @@ use serde::{Deserialize, Serialize};
 
 use crate::value::{ConfigValue, DiagnosticWarning, PathSegment, deep_equal};
 
-const JOURNAL_PAYLOAD_DOMAIN: &[u8] = b"cordis:config:journal:v1\0";
+const LTHASH_LANES: usize = 1024;
+const LTHASH_BYTES: usize = LTHASH_LANES * 2;
+const JOURNAL_ENTRY_DOMAIN: &[u8] = b"cordis:config:journal:entry:v2\0";
+const JOURNAL_STATE_DOMAIN: &[u8] = b"cordis:config:journal:state:v2\0";
+const JOURNAL_XOF_CONTEXT: &str = "cordis:config:journal:lthash16:v2";
 
-fn hash_journal_payload<T: Serialize>(
-    kind: &str,
-    payload: &T,
-) -> Result<Blake3Hash, IntegrityError> {
-    let digest = blake3_hash_postcard(payload)?;
+fn hash_journal_entry(id: &str, record: &JournalRecord) -> Result<Blake3Hash, IntegrityError> {
+    let record_digest = blake3_hash_postcard(record)?;
     let mut hasher = Blake3Hasher::new();
     hasher
-        .update(JOURNAL_PAYLOAD_DOMAIN)
-        .update_len_prefixed(kind.as_bytes())
-        .update(digest.as_bytes());
+        .update(JOURNAL_ENTRY_DOMAIN)
+        .update_len_prefixed(id.as_bytes())
+        .update(record_digest.as_bytes());
     Ok(hasher.finalize())
 }
 
-fn hash_journal_state(entries: &[(String, JournalRecord)]) -> Result<Blake3Hash, IntegrityError> {
-    hash_journal_payload("journal.state", &entries)
+#[inline]
+fn expand_entry_lanes(entry_digest: &Blake3Hash, out: &mut [u8; LTHASH_BYTES]) {
+    let mut hasher = Blake3Hasher::new_derive_key(JOURNAL_XOF_CONTEXT);
+    hasher.update(entry_digest.as_bytes());
+    hasher.finalize_xof_into(out);
 }
 
-fn verify_journal_state(
-    entries: &[(String, JournalRecord)],
+/// Incremental 1024-lane `u16` wrapping-addition BLAKE3-XOF homomorphic accumulator.
+#[derive(Debug, Clone, Default)]
+struct LtHash16 {
+    lanes: Option<Box<[u16; LTHASH_LANES]>>,
+    count: u64,
+}
+
+impl LtHash16 {
+    fn add(&mut self, entry_digest: &Blake3Hash) {
+        let mut buf = [0u8; LTHASH_BYTES];
+        expand_entry_lanes(entry_digest, &mut buf);
+        let lanes = self
+            .lanes
+            .get_or_insert_with(|| Box::new([0u16; LTHASH_LANES]));
+        for (i, lane) in lanes.iter_mut().enumerate() {
+            let v = u16::from_le_bytes([buf[i * 2], buf[i * 2 + 1]]);
+            *lane = lane.wrapping_add(v);
+        }
+        self.count += 1;
+    }
+
+    fn sub(&mut self, entry_digest: &Blake3Hash) {
+        let mut buf = [0u8; LTHASH_BYTES];
+        expand_entry_lanes(entry_digest, &mut buf);
+        if let Some(lanes) = self.lanes.as_mut() {
+            for (i, lane) in lanes.iter_mut().enumerate() {
+                let v = u16::from_le_bytes([buf[i * 2], buf[i * 2 + 1]]);
+                *lane = lane.wrapping_sub(v);
+            }
+        }
+        self.count = self.count.saturating_sub(1);
+    }
+
+    fn state_hash(&self) -> Blake3Hash {
+        let mut hasher = Blake3Hasher::new();
+        hasher
+            .update(JOURNAL_STATE_DOMAIN)
+            .update(&self.count.to_le_bytes());
+        if let Some(lanes) = &self.lanes {
+            let mut buf = [0u8; LTHASH_BYTES];
+            for (i, &lane) in lanes.iter().enumerate() {
+                let bytes = lane.to_le_bytes();
+                buf[i * 2] = bytes[0];
+                buf[i * 2 + 1] = bytes[1];
+            }
+            hasher.update(&buf);
+        } else {
+            hasher.update(&[0u8; LTHASH_BYTES]);
+        }
+        hasher.finalize()
+    }
+}
+
+fn verify_journal_entries<'a>(
+    entries: impl Iterator<Item = (&'a str, &'a JournalRecord)>,
     ledger: &IntegrityLedger,
 ) -> Result<(), IntegrityError> {
     ledger.verify()?;
+    let mut acc = LtHash16::default();
+    let mut seen = HashSet::new();
+    let mut duplicate = false;
+    for (id, record) in entries {
+        if !seen.insert(id) {
+            duplicate = true;
+        }
+        let digest = hash_journal_entry(id, record)?;
+        acc.add(&digest);
+    }
     match ledger.head_entry() {
         None => {
-            if !entries.is_empty() {
+            if acc.count > 0 {
                 return Err(IntegrityError::Serialization(
                     "non-empty journal has empty integrity ledger".to_string(),
                 ));
             }
         }
         Some(head) => {
-            let actual = hash_journal_state(entries)?;
-            if actual != head.payload_hash {
+            let actual = acc.state_hash();
+            if duplicate || actual != head.payload_hash {
+                let reported = if actual == head.payload_hash {
+                    Blake3Hash::ZERO
+                } else {
+                    actual
+                };
                 return Err(IntegrityError::DigestMismatch {
                     label: "journal entries".to_string(),
                     expected: head.payload_hash,
-                    actual,
+                    actual: reported,
                 });
             }
         }
@@ -105,12 +177,143 @@ pub enum JournalRecord {
     },
 }
 
+#[derive(Debug, Clone)]
+struct JournalSlot {
+    entry: Option<(String, JournalRecord)>,
+    digest: Blake3Hash,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+/// Borrowed insertion-ordered view over a [`Journal`]'s live entries.
+#[derive(Debug, Clone, Copy)]
+pub struct JournalEntries<'a> {
+    journal: &'a Journal,
+}
+
+impl<'a> JournalEntries<'a> {
+    /// Returns an iterator yielding `(&String, &JournalRecord)` in insertion order.
+    #[inline]
+    pub fn iter(&self) -> JournalEntriesIter<'a> {
+        JournalEntriesIter {
+            slots: &self.journal.slots,
+            front: self.journal.head,
+            back: self.journal.tail,
+            remaining: self.journal.len,
+        }
+    }
+
+    /// Returns the number of live entries in the journal.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.journal.len
+    }
+
+    /// Returns `true` if the journal contains no live entries.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.journal.len == 0
+    }
+}
+
+impl<'a> IntoIterator for JournalEntries<'a> {
+    type Item = (&'a String, &'a JournalRecord);
+    type IntoIter = JournalEntriesIter<'a>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+/// Insertion-ordered iterator over live entries in a [`Journal`].
+#[derive(Debug, Clone)]
+pub struct JournalEntriesIter<'a> {
+    slots: &'a [JournalSlot],
+    front: Option<usize>,
+    back: Option<usize>,
+    remaining: usize,
+}
+
+impl<'a> Iterator for JournalEntriesIter<'a> {
+    type Item = (&'a String, &'a JournalRecord);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.remaining == 0 {
+            return None;
+        }
+        let idx = self.front?;
+        let slot = &self.slots[idx];
+        self.remaining -= 1;
+        self.front = if self.remaining == 0 {
+            self.back = None;
+            None
+        } else {
+            slot.next
+        };
+        slot.entry.as_ref().map(|(k, v)| (k, v))
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.remaining, Some(self.remaining))
+    }
+}
+
+impl ExactSizeIterator for JournalEntriesIter<'_> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.remaining
+    }
+}
+
+impl DoubleEndedIterator for JournalEntriesIter<'_> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        if self.remaining == 0 {
+            return None;
+        }
+        let idx = self.back?;
+        let slot = &self.slots[idx];
+        self.remaining -= 1;
+        self.back = if self.remaining == 0 {
+            self.front = None;
+            None
+        } else {
+            slot.prev
+        };
+        slot.entry.as_ref().map(|(k, v)| (k, v))
+    }
+}
+
+struct SerializeJournalEntries<'a>(JournalEntries<'a>);
+
+impl Serialize for SerializeJournalEntries<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeSeq;
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for pair in self.0.iter() {
+            seq.serialize_element(&pair)?;
+        }
+        seq.end()
+    }
+}
+
 /// Insertion-ordered journal mapping entry id -> `JournalRecord`, backed by a
 /// BLAKE3 hash-chained [`IntegrityLedger`] of transitions.
 #[derive(Debug, Clone, Default)]
 pub struct Journal {
-    entries: Vec<(String, JournalRecord)>,
+    slots: Vec<JournalSlot>,
+    head: Option<usize>,
+    tail: Option<usize>,
+    free_head: Option<usize>,
+    len: usize,
     index: HashMap<String, usize>,
+    acc: LtHash16,
     ledger: IntegrityLedger,
 }
 
@@ -123,7 +326,7 @@ struct JournalWire {
 
 impl PartialEq for Journal {
     fn eq(&self, other: &Self) -> bool {
-        self.entries == other.entries
+        self.len == other.len && self.entries().iter().eq(other.entries().iter())
     }
 }
 
@@ -134,7 +337,7 @@ impl Serialize for Journal {
     {
         use serde::ser::SerializeStruct;
         let mut state = serializer.serialize_struct("Journal", 2)?;
-        state.serialize_field("entries", &self.entries)?;
+        state.serialize_field("entries", &SerializeJournalEntries(self.entries()))?;
         state.serialize_field("ledger", &self.ledger)?;
         state.end()
     }
@@ -146,28 +349,100 @@ impl<'de> Deserialize<'de> for Journal {
         D: serde::Deserializer<'de>,
     {
         let wire = JournalWire::deserialize(deserializer)?;
-        verify_journal_state(&wire.entries, &wire.ledger).map_err(|err| {
+        verify_journal_entries(
+            wire.entries.iter().map(|(k, v)| (k.as_str(), v)),
+            &wire.ledger,
+        )
+        .map_err(|err| {
             serde::de::Error::custom(format!(
                 "journal integrity ledger verification failed: {err}"
             ))
         })?;
-        let mut journal = Self {
-            entries: wire.entries,
-            index: HashMap::new(),
-            ledger: wire.ledger,
-        };
-        journal.rebuild_index();
-        Ok(journal)
+        Self::from_parts(wire.entries, wire.ledger).map_err(|err| {
+            serde::de::Error::custom(format!(
+                "journal integrity ledger verification failed: {err}"
+            ))
+        })
     }
 }
 
 impl Journal {
     pub fn new() -> Self {
-        Self {
-            entries: Vec::new(),
-            index: HashMap::new(),
-            ledger: IntegrityLedger::new(),
+        Self::default()
+    }
+
+    fn from_parts(
+        entries: Vec<(String, JournalRecord)>,
+        ledger: IntegrityLedger,
+    ) -> Result<Self, IntegrityError> {
+        let mut journal = Self {
+            slots: Vec::with_capacity(entries.len()),
+            head: None,
+            tail: None,
+            free_head: None,
+            len: 0,
+            index: HashMap::with_capacity(entries.len()),
+            acc: LtHash16::default(),
+            ledger,
+        };
+        journal.load_entries(entries)?;
+        Ok(journal)
+    }
+
+    fn load_entries(
+        &mut self,
+        entries: Vec<(String, JournalRecord)>,
+    ) -> Result<(), IntegrityError> {
+        self.slots.clear();
+        self.head = None;
+        self.tail = None;
+        self.free_head = None;
+        self.len = 0;
+        self.index.clear();
+        self.acc = LtHash16::default();
+        self.slots.reserve(entries.len());
+        self.index.reserve(entries.len());
+        for (id, record) in entries {
+            let digest = hash_journal_entry(&id, &record)?;
+            let idx = self.slots.len();
+            let prev = self.tail;
+            self.slots.push(JournalSlot {
+                entry: Some((id.clone(), record)),
+                digest,
+                prev,
+                next: None,
+            });
+            if let Some(prev_idx) = prev {
+                self.slots[prev_idx].next = Some(idx);
+            } else {
+                self.head = Some(idx);
+            }
+            self.tail = Some(idx);
+            self.index.insert(id, idx);
+            self.len += 1;
+            self.acc.add(&digest);
         }
+        Ok(())
+    }
+
+    fn take_entries(&mut self) -> Vec<(String, JournalRecord)> {
+        let mut out = Vec::with_capacity(self.len);
+        let mut cursor = self.head;
+        while let Some(idx) = cursor {
+            let slot = &mut self.slots[idx];
+            cursor = slot.next;
+            if let Some(pair) = slot.entry.take() {
+                out.push(pair);
+            }
+        }
+        self.slots.clear();
+        self.head = None;
+        self.tail = None;
+        self.free_head = None;
+        self.len = 0;
+        self.index.clear();
+        self.acc = LtHash16::default();
+        out
     }
 
     /// Borrow the verifiable BLAKE3 hash-chain ledger recording journal transitions.
@@ -184,19 +459,22 @@ impl Journal {
 
     /// Borrow all journal entries in insertion order.
     #[inline]
-    pub fn entries(&self) -> &[(String, JournalRecord)] {
-        &self.entries
+    pub fn entries(&self) -> JournalEntries<'_> {
+        JournalEntries { journal: self }
     }
 
     /// Consume the journal and return its insertion-ordered entries.
     #[inline]
-    pub fn into_entries(self) -> Vec<(String, JournalRecord)> {
-        self.entries
+    pub fn into_entries(mut self) -> Vec<(String, JournalRecord)> {
+        self.take_entries()
     }
 
     /// Verify the journal's BLAKE3 hash-chain ledger and canonical entries state digest in O(n) time.
     pub fn verify_ledger(&self) -> Result<(), IntegrityError> {
-        verify_journal_state(&self.entries, &self.ledger)
+        verify_journal_entries(
+            self.entries().iter().map(|(k, v)| (k.as_str(), v)),
+            &self.ledger,
+        )
     }
 
     /// Serialize this journal (including its BLAKE3 hash-chain ledger) to binary `postcard`.
@@ -214,65 +492,102 @@ impl Journal {
                 "unexpected trailing bytes after journal".to_string(),
             ));
         }
-        verify_journal_state(&wire.entries, &wire.ledger)?;
-        let mut journal = Self {
-            entries: wire.entries,
-            index: HashMap::new(),
-            ledger: wire.ledger,
-        };
-        journal.rebuild_index();
-        Ok(journal)
-    }
-
-    fn rebuild_index(&mut self) {
-        self.index.clear();
-        self.index.reserve(self.entries.len());
-        for (pos, (id, _)) in self.entries.iter().enumerate() {
-            self.index.insert(id.clone(), pos);
-        }
+        verify_journal_entries(
+            wire.entries.iter().map(|(k, v)| (k.as_str(), v)),
+            &wire.ledger,
+        )?;
+        Self::from_parts(wire.entries, wire.ledger)
     }
 
     pub fn get(&self, id: &str) -> Option<&JournalRecord> {
-        let &pos = self.index.get(id)?;
-        self.entries.get(pos).map(|(_, v)| v)
+        let &slot_idx = self.index.get(id)?;
+        self.slots
+            .get(slot_idx)
+            .and_then(|slot| slot.entry.as_ref())
+            .map(|(_, v)| v)
     }
 
     pub fn set(&mut self, id: impl Into<String>, record: JournalRecord) {
         let id = id.into();
-        if let Some(&pos) = self.index.get(&id) {
-            self.entries[pos].1 = record;
+        let new_digest =
+            hash_journal_entry(&id, &record).expect("journal entry postcard serialization failed");
+        if let Some(&slot_idx) = self.index.get(&id) {
+            let slot = &mut self.slots[slot_idx];
+            self.acc.sub(&slot.digest);
+            self.acc.add(&new_digest);
+            slot.digest = new_digest;
+            if let Some((_, existing)) = slot.entry.as_mut() {
+                *existing = record;
+            }
         } else {
-            let pos = self.entries.len();
-            self.index.insert(id.clone(), pos);
-            self.entries.push((id, record));
+            let prev = self.tail;
+            let slot_idx = if let Some(free_idx) = self.free_head {
+                self.free_head = self.slots[free_idx].next;
+                self.slots[free_idx] = JournalSlot {
+                    entry: Some((id.clone(), record)),
+                    digest: new_digest,
+                    prev,
+                    next: None,
+                };
+                free_idx
+            } else {
+                let idx = self.slots.len();
+                self.slots.push(JournalSlot {
+                    entry: Some((id.clone(), record)),
+                    digest: new_digest,
+                    prev,
+                    next: None,
+                });
+                idx
+            };
+            if let Some(prev_idx) = prev {
+                self.slots[prev_idx].next = Some(slot_idx);
+            } else {
+                self.head = Some(slot_idx);
+            }
+            self.tail = Some(slot_idx);
+            self.index.insert(id, slot_idx);
+            self.len += 1;
+            self.acc.add(&new_digest);
         }
-        let payload_hash =
-            hash_journal_state(&self.entries).expect("journal state postcard serialization failed");
+        let payload_hash = self.acc.state_hash();
         self.ledger.append("journal.set", payload_hash);
     }
 
     pub fn delete(&mut self, id: &str) -> bool {
-        let Some(pos) = self.index.remove(id) else {
+        let Some(slot_idx) = self.index.remove(id) else {
             return false;
         };
-        self.entries.remove(pos);
-        for (idx, (k, _)) in self.entries.iter().enumerate().skip(pos) {
-            if let Some(slot) = self.index.get_mut(k) {
-                *slot = idx;
-            }
+        let (prev, next, digest) = {
+            let slot = &mut self.slots[slot_idx];
+            slot.entry = None;
+            (slot.prev, slot.next, slot.digest)
+        };
+        match prev {
+            Some(prev_idx) => self.slots[prev_idx].next = next,
+            None => self.head = next,
         }
-        let payload_hash =
-            hash_journal_state(&self.entries).expect("journal state postcard serialization failed");
+        match next {
+            Some(next_idx) => self.slots[next_idx].prev = prev,
+            None => self.tail = prev,
+        }
+        self.slots[slot_idx].prev = None;
+        self.slots[slot_idx].next = self.free_head;
+        self.slots[slot_idx].digest = Blake3Hash::ZERO;
+        self.free_head = Some(slot_idx);
+        self.len -= 1;
+        self.acc.sub(&digest);
+        let payload_hash = self.acc.state_hash();
         self.ledger.append("journal.delete", payload_hash);
         true
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.len == 0
     }
 
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.len
     }
 }
 
@@ -873,7 +1188,7 @@ where
     let mut warnings = Vec::new();
     let mut tree_index = TreeIndex::build(data);
 
-    for (id, record) in &journal.entries {
+    for (id, record) in journal.entries() {
         if !filter(id, None) {
             continue;
         }
@@ -964,7 +1279,7 @@ where
 {
     journal.verify_ledger()?;
     let warnings = apply_journal(data, journal, filter);
-    let payload_hash = hash_journal_state(&journal.entries)?;
+    let payload_hash = journal.acc.state_hash();
     journal.ledger.append("journal.apply", payload_hash);
     Ok(warnings)
 }
@@ -982,9 +1297,10 @@ where
     F: FnMut(&str, Option<&str>) -> bool,
 {
     let mut conflicts = Vec::new();
-    let mut next_entries = Vec::with_capacity(journal.entries.len());
+    let old_entries = journal.take_entries();
+    let mut next_entries = Vec::with_capacity(old_entries.len());
 
-    for (id, record) in std::mem::take(&mut journal.entries) {
+    for (id, record) in old_entries {
         if !file_owned(&id, None) {
             next_entries.push((id, record));
             continue;
@@ -1116,10 +1432,10 @@ where
         }
     }
 
-    journal.entries = next_entries;
-    journal.rebuild_index();
-    let payload_hash =
-        hash_journal_state(&journal.entries).expect("journal state postcard serialization failed");
+    journal
+        .load_entries(next_entries)
+        .expect("journal entry postcard serialization failed");
+    let payload_hash = journal.acc.state_hash();
     journal.ledger.append("journal.reconcile", payload_hash);
     conflicts
 }
@@ -1225,7 +1541,7 @@ mod tests {
         let mut bad_entries = journal.ledger().entries().to_vec();
         bad_entries[0].entry_hash = Blake3Hash::from_bytes([0xFF; 32]);
         let wire = RawJournalWire {
-            entries: journal.entries.clone(),
+            entries: journal.clone().into_entries(),
             ledger: IntegrityLedger::from_entries_unverified(bad_entries),
         };
         let raw = postcard::to_allocvec(&wire).unwrap();
@@ -1242,7 +1558,7 @@ mod tests {
             &broken_link[0].kind,
         );
         let wire = RawJournalWire {
-            entries: journal.entries.clone(),
+            entries: journal.clone().into_entries(),
             ledger: IntegrityLedger::from_entries_unverified(broken_link),
         };
         let raw = postcard::to_allocvec(&wire).unwrap();
@@ -1250,7 +1566,7 @@ mod tests {
 
         // 3. Stripped ledger on non-empty journal
         let wire = RawJournalWire {
-            entries: journal.entries.clone(),
+            entries: journal.clone().into_entries(),
             ledger: IntegrityLedger::new(),
         };
         let raw = postcard::to_allocvec(&wire).unwrap();
@@ -1296,11 +1612,8 @@ mod tests {
             ));
 
             // Direct verify_ledger check on an in-memory tampered Journal.
-            let tampered_journal = Journal {
-                entries: tampered_entries,
-                index: HashMap::new(),
-                ledger: valid_ledger.clone(),
-            };
+            let tampered_journal =
+                Journal::from_parts(tampered_entries, valid_ledger.clone()).unwrap();
             assert!(matches!(
                 tampered_journal.verify_ledger(),
                 Err(IntegrityError::DigestMismatch { .. })
@@ -1423,5 +1736,130 @@ mod tests {
         assert_eq!(index.root_ancestor("r0"), None);
         assert_eq!(index.root_pos("r0", tree.len()), None);
         assert_eq!(index.nodes.capacity(), capacity_before);
+    }
+
+    fn sample_upsert(val: i64) -> JournalRecord {
+        JournalRecord::Upsert {
+            created: false,
+            parent: ParentTarget::Unchanged,
+            position: None,
+            changes: vec![("port".into(), ChangeValue::Set(ConfigValue::Int(val)))],
+        }
+    }
+
+    #[test]
+    fn lthash_incremental_journal_rejects_tampered_duplicated_injected_and_missing_entries() {
+        let mut journal = Journal::new();
+        journal.set("a", sample_upsert(1));
+        journal.set("b", sample_upsert(2));
+        journal.set("c", sample_upsert(3));
+
+        let ledger = journal.ledger();
+        let baseline: Vec<(String, JournalRecord)> = journal.clone().into_entries();
+        let verify = |items: &[(String, JournalRecord)]| {
+            verify_journal_entries(items.iter().map(|(k, v)| (k.as_str(), v)), ledger)
+        };
+        verify(&baseline).unwrap();
+
+        // Modified entry
+        let mut modified = baseline.clone();
+        modified[1].1 = sample_upsert(999);
+        assert!(matches!(
+            verify(&modified),
+            Err(IntegrityError::DigestMismatch { .. })
+        ));
+
+        // Injected extra entry
+        let mut injected = baseline.clone();
+        injected.push(("d".to_string(), sample_upsert(4)));
+        assert!(matches!(
+            verify(&injected),
+            Err(IntegrityError::DigestMismatch { .. })
+        ));
+
+        // Duplicated entry
+        let mut duplicated = baseline.clone();
+        duplicated.push(baseline[0].clone());
+        assert!(matches!(
+            verify(&duplicated),
+            Err(IntegrityError::DigestMismatch { .. })
+        ));
+
+        // Missing entry
+        let mut missing = baseline.clone();
+        missing.pop();
+        assert!(matches!(
+            verify(&missing),
+            Err(IntegrityError::DigestMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn emptied_journal_with_non_empty_ledger_round_trips_and_verifies() {
+        let mut journal = Journal::new();
+        journal.set("only", sample_upsert(1));
+        assert!(journal.delete("only"));
+        assert!(journal.is_empty());
+        assert!(!journal.ledger().is_empty());
+
+        journal.verify_ledger().unwrap();
+
+        let bytes = cordis_core::encode_postcard(&journal).unwrap();
+        let decoded: Journal = cordis_core::decode_postcard(&bytes).unwrap();
+        assert!(decoded.is_empty());
+        assert_eq!(decoded.ledger().len(), journal.ledger().len());
+        decoded.verify_ledger().unwrap();
+    }
+
+    #[test]
+    fn linked_slots_preserve_insertion_order_across_middle_deletes_and_reuse_free_slots() {
+        let mut journal = Journal::new();
+        for i in 0..6 {
+            let id = format!("k{i}");
+            journal.set(&id, sample_upsert(i as i64));
+        }
+
+        // Delete middle, head, and tail entries.
+        assert!(journal.delete("k2"));
+        assert!(journal.delete("k0"));
+        assert!(journal.delete("k5"));
+        let remaining: Vec<String> = journal.entries().iter().map(|(k, _)| k.clone()).collect();
+        assert_eq!(remaining, vec!["k1", "k3", "k4"]);
+
+        let slots_before_reuse = journal.slots.len();
+        // Insert 3 new entries -> should reuse the 3 freed slots without growing `slots`.
+        journal.set("k6", sample_upsert(6));
+        journal.set("k7", sample_upsert(7));
+        journal.set("k8", sample_upsert(8));
+        assert_eq!(journal.slots.len(), slots_before_reuse);
+
+        // Updating an existing entry in-place preserves its position.
+        journal.set("k3", sample_upsert(33));
+        let order: Vec<String> = journal.entries().iter().map(|(k, _)| k.clone()).collect();
+        assert_eq!(order, vec!["k1", "k3", "k4", "k6", "k7", "k8"]);
+
+        journal.verify_ledger().unwrap();
+    }
+
+    #[test]
+    fn ten_thousand_journal_mutations_complete_linearly_and_verify() {
+        let mut journal = Journal::new();
+        for i in 0..5_000u64 {
+            let id = format!("item-{i}");
+            journal.set(&id, sample_upsert(i as i64));
+        }
+        // Update 2,500 entries in place and delete 2,500 entries from the middle.
+        for i in 0..2_500u64 {
+            let id = format!("item-{i}");
+            journal.set(&id, sample_upsert((i + 10_000) as i64));
+        }
+        for i in 2_500..5_000u64 {
+            let id = format!("item-{i}");
+            assert!(journal.delete(&id));
+        }
+
+        assert_eq!(journal.len(), 2_500);
+        assert_eq!(journal.ledger().len(), 10_000);
+        journal.verify_ledger().unwrap();
     }
 }

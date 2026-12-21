@@ -7,12 +7,13 @@ use crate::error::{CoreError, FiberError, FiberErrorCode, UpdateSupersededError}
 use crate::events::{AsyncCascadeMode, EventEmitter, EventEmitterInner, EventKey, EventOptions};
 use crate::lock::{lock, read, write};
 use crate::reflect::{
-    AdmissionCache, AdmissionEntry, LocalAdmission, Located, ServiceImpl, ServiceRegistry,
+    AdmissionCache, AdmissionEntry, LocalAdmission, Located, NamedCacheEntry, ServiceImpl,
+    ServiceRegistry, TypedAdmissionHit, TypedCacheEntry,
 };
 use crate::scheduler::{OneshotReceiver, OneshotSender, YieldNow, oneshot, push_waker_dedup};
 use crate::service::Service;
 use futures_util::FutureExt;
-use futures_util::future::{BoxFuture, Either, join_all, select};
+use futures_util::future::{BoxFuture, join_all};
 use serde::{Deserialize, Serialize};
 use std::any::{Any, TypeId};
 use std::collections::{BTreeMap, HashMap};
@@ -717,33 +718,105 @@ impl FiberOptions {
     }
 }
 
-async fn run_with_timeout<T>(
-    fiber: &Fiber,
-    fut: BoxFuture<'static, Result<T, CoreError>>,
-    timeout: Option<Duration>,
-    sleep: Option<&SleepFn>,
+enum ArmedTimer {
+    Unarmed,
+    #[cfg(not(target_arch = "wasm32"))]
+    Coordinator(crate::context::DeadlineRegistration),
+    Custom(BoxFuture<'static, ()>),
+    Disabled,
+}
+
+struct LazyTimeoutFuture<'a, F> {
+    fiber: &'a Fiber,
+    fut: Pin<Box<F>>,
+    duration: Duration,
+    sleep: Option<&'a SleepFn>,
+    use_root_deadlines: bool,
     phase: &'static str,
-) -> Result<T, CoreError> {
-    let (Some(duration), Some(sleep_fn)) = (timeout, sleep) else {
-        return fut.await;
-    };
-    if duration.is_zero() {
-        return fut.await;
-    }
-    let timer = sleep_fn(duration);
-    match select(fut, timer).await {
-        Either::Left((res, _timer)) => res,
-        Either::Right(((), _dropped_fut)) => {
-            let timeout_ms = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
-            let missing = fiber.collect_timeout_missing();
-            Err(CoreError::Fiber(FiberError::timeout_with_details(
-                Some(fiber.name()),
-                phase,
+    timer: ArmedTimer,
+}
+
+impl<F, T> Future for LazyTimeoutFuture<'_, F>
+where
+    F: Future<Output = Result<T, CoreError>>,
+{
+    type Output = Result<T, CoreError>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        // Poll the inner future first: if it completes on its first poll, never arm a timer.
+        if let Poll::Ready(res) = self.fut.as_mut().poll(cx) {
+            return Poll::Ready(res);
+        }
+
+        if matches!(self.timer, ArmedTimer::Unarmed) {
+            self.timer = if let Some(sleep_fn) = self.sleep {
+                ArmedTimer::Custom(sleep_fn(self.duration))
+            } else if self.use_root_deadlines {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    match self.fiber.inner.root.deadlines.arm(self.duration) {
+                        Some(reg) => ArmedTimer::Coordinator(reg),
+                        None => ArmedTimer::Disabled,
+                    }
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    ArmedTimer::Disabled
+                }
+            } else {
+                ArmedTimer::Disabled
+            };
+        }
+
+        let timed_out = match &mut self.timer {
+            ArmedTimer::Unarmed | ArmedTimer::Disabled => false,
+            #[cfg(not(target_arch = "wasm32"))]
+            ArmedTimer::Coordinator(reg) => Pin::new(reg).poll(cx).is_ready(),
+            ArmedTimer::Custom(timer_fut) => timer_fut.as_mut().poll(cx).is_ready(),
+        };
+
+        if timed_out {
+            let timeout_ms = u64::try_from(self.duration.as_millis()).unwrap_or(u64::MAX);
+            let missing = self.fiber.collect_timeout_missing();
+            return Poll::Ready(Err(CoreError::Fiber(FiberError::timeout_with_details(
+                Some(self.fiber.name()),
+                self.phase,
                 timeout_ms,
                 missing,
-            )))
+            ))));
         }
+
+        Poll::Pending
     }
+}
+
+async fn run_with_timeout<T, F>(
+    fiber: &Fiber,
+    fut: F,
+    timeout: Option<Duration>,
+    sleep: Option<&SleepFn>,
+    use_root_deadlines: bool,
+    phase: &'static str,
+) -> Result<T, CoreError>
+where
+    F: Future<Output = Result<T, CoreError>>,
+{
+    let Some(duration) = timeout else {
+        return fut.await;
+    };
+    if duration.is_zero() || (sleep.is_none() && !use_root_deadlines) {
+        return fut.await;
+    }
+    LazyTimeoutFuture {
+        fiber,
+        fut: Box::pin(fut),
+        duration,
+        sleep,
+        use_root_deadlines,
+        phase,
+        timer: ArmedTimer::Unarmed,
+    }
+    .await
 }
 
 #[derive(Clone)]
@@ -820,6 +893,7 @@ pub(crate) struct FiberInner {
     root: Arc<RootState>,
     events: Arc<EventEmitterInner>,
     options: FiberOptions,
+    use_root_deadlines: bool,
     base_ctx: OnceLock<Context>,
     parent: OnceLock<Context>,
     local_admission: RwLock<LocalAdmission>,
@@ -842,6 +916,7 @@ impl Fiber {
             root,
             events: Arc::new(EventEmitterInner::new("ctx.fiber")),
             options: FiberOptions::default(),
+            use_root_deadlines: cfg!(not(target_arch = "wasm32")),
             base_ctx: OnceLock::new(),
             parent: OnceLock::new(),
             local_admission: RwLock::new(LocalAdmission::default()),
@@ -901,7 +976,7 @@ impl Fiber {
         options: FiberOptions,
     ) -> Result<Self, CoreError> {
         let root = Arc::clone(&parent.inner.root);
-        let options = root.resolve_fiber_options(options);
+        let (options, use_root_deadlines) = root.resolve_fiber_options(options);
         let id = root.components.allocate_id();
         let parent_cell = OnceLock::new();
         let _ = parent_cell.set(parent.clone());
@@ -911,6 +986,7 @@ impl Fiber {
                 root: Arc::clone(&root),
                 events: Arc::new(EventEmitterInner::new("ctx.fiber")),
                 options,
+                use_root_deadlines,
                 base_ctx: OnceLock::new(),
                 parent: parent_cell,
                 local_admission: RwLock::new(LocalAdmission::default()),
@@ -1584,64 +1660,122 @@ impl Fiber {
 
     #[inline]
     pub(crate) fn lookup_admission_named(&self, name: &str) -> Option<Located> {
-        let epoch_before = self.inner.root.admission_epoch();
         {
             let cache = read(&self.inner.admission_cache);
-            if cache.epoch == epoch_before
-                && let Some(entry_opt) = cache.named.get(name)
+            if let Some(cached) = cache.named.get(name)
+                && cached.counter.load(Ordering::Acquire) == cached.epoch
             {
-                return entry_opt.as_ref().map(AdmissionEntry::to_located);
+                return cached.entry.as_ref().map(AdmissionEntry::to_located);
             }
         }
 
+        let counter = self.inner.root.service_epoch_counter(name);
+        let epoch_before = counter.load(Ordering::Acquire);
         let resolved = self.resolve_admission_named(name);
         let located = resolved.as_ref().map(AdmissionEntry::to_located);
-        if self.inner.root.admission_epoch() == epoch_before {
+        if counter.load(Ordering::Acquire) == epoch_before {
             let mut cache = write(&self.inner.admission_cache);
-            if self.inner.root.admission_epoch() == epoch_before {
-                if cache.epoch != epoch_before {
-                    cache.named.clear();
-                    cache.typed.clear();
-                    cache.epoch = epoch_before;
-                }
-                cache.named.insert(name.to_owned(), resolved);
+            if counter.load(Ordering::Acquire) == epoch_before {
+                cache.named.insert(
+                    name.to_owned(),
+                    NamedCacheEntry {
+                        counter,
+                        epoch: epoch_before,
+                        entry: resolved,
+                    },
+                );
             }
         }
         located
     }
 
     #[inline]
-    pub(crate) fn lookup_admission_typed<S: Service>(&self, def_site: &Context) -> Option<Located> {
-        // Hoist `realm_of_typed::<S>()` BEFORE acquiring any admission lock so
-        // `root_realms_typed` is never locked inside an admission read guard.
-        let Some(realm) = def_site.realm_of_typed::<S>() else {
-            return self.lookup_admission_named(S::NAME);
-        };
-        let key = (TypeId::of::<S>(), realm);
-        let epoch_before = self.inner.root.admission_epoch();
+    pub(crate) fn lookup_admission_typed_value<S: Service>(
+        &self,
+        def_site: &Context,
+    ) -> Option<TypedAdmissionHit> {
+        let type_id = TypeId::of::<S>();
+        let mut stale_value: Option<(Option<RealmId>, Arc<ServiceImpl>)> = None;
         {
             let cache = read(&self.inner.admission_cache);
-            if cache.epoch == epoch_before
-                && let Some(entry_opt) = cache.typed.get(&key)
+            if let Some(cached) = cache.typed.get(&type_id)
+                && cached.counter.load(Ordering::Acquire) == cached.epoch
             {
-                return entry_opt.as_ref().map(AdmissionEntry::to_located);
+                let entry = cached.entry.as_ref()?;
+                match &entry.impl_ {
+                    None => {
+                        return Some(TypedAdmissionHit {
+                            realm: cached.realm,
+                            impl_: None,
+                            value: None,
+                        });
+                    }
+                    Some(impl_) => {
+                        if let Some((v_epoch, val)) = &cached.cached_value
+                            && impl_.value_epoch() == *v_epoch
+                        {
+                            return Some(TypedAdmissionHit {
+                                realm: cached.realm,
+                                impl_: Some(Arc::clone(impl_)),
+                                value: Some(Arc::clone(val)),
+                            });
+                        }
+                        stale_value = Some((cached.realm, Arc::clone(impl_)));
+                    }
+                }
             }
         }
 
-        let resolved = self.resolve_admission_named(S::NAME);
-        let located = resolved.as_ref().map(AdmissionEntry::to_located);
-        if self.inner.root.admission_epoch() == epoch_before {
-            let mut cache = write(&self.inner.admission_cache);
-            if self.inner.root.admission_epoch() == epoch_before {
-                if cache.epoch != epoch_before {
-                    cache.named.clear();
-                    cache.typed.clear();
-                    cache.epoch = epoch_before;
+        if let Some((realm, impl_)) = stale_value {
+            let (fresh_val, fresh_epoch) = impl_.value_with_epoch();
+            {
+                let mut cache = write(&self.inner.admission_cache);
+                if let Some(cached) = cache.typed.get_mut(&type_id)
+                    && let Some(entry) = &cached.entry
+                    && entry.impl_.as_ref().is_some_and(|cur| cur.id == impl_.id)
+                {
+                    cached.cached_value = Some((fresh_epoch, Arc::clone(&fresh_val)));
                 }
-                cache.typed.insert(key, resolved);
+            }
+            return Some(TypedAdmissionHit {
+                realm,
+                impl_: Some(impl_),
+                value: Some(fresh_val),
+            });
+        }
+
+        let counter = self.inner.root.service_epoch_counter(S::NAME);
+        let epoch_before = counter.load(Ordering::Acquire);
+        let realm = def_site.realm_of_typed::<S>();
+        let resolved = self.resolve_admission_named(S::NAME);
+        let cached_value = resolved
+            .as_ref()
+            .and_then(|e| e.impl_.as_ref())
+            .map(|impl_| {
+                let (val, v_epoch) = impl_.value_with_epoch();
+                (v_epoch, val)
+            });
+        let hit = resolved.as_ref().map(|entry| TypedAdmissionHit {
+            realm,
+            impl_: entry.impl_.clone(),
+            value: cached_value.as_ref().map(|(_, v)| Arc::clone(v)),
+        });
+        if counter.load(Ordering::Acquire) == epoch_before {
+            let mut cache = write(&self.inner.admission_cache);
+            if counter.load(Ordering::Acquire) == epoch_before {
+                cache.typed.insert(
+                    type_id,
+                    TypedCacheEntry {
+                        counter,
+                        epoch: epoch_before,
+                        realm,
+                        entry: resolved,
+                        cached_value,
+                    },
+                );
             }
         }
-        located
+        hit
     }
 
     fn compute_isolated_from_parent(&self) -> HashMap<String, RealmId> {
@@ -1729,13 +1863,25 @@ impl Fiber {
             }
         }
 
-        {
+        let affected: std::collections::HashSet<String> = {
             let mut local = write(&self.inner.local_admission);
+            let mut affected = std::collections::HashSet::new();
+            affected.extend(local.own_provisions.keys().cloned());
+            affected.extend(local.own_inject.keys().cloned());
+            affected.extend(local.isolated_from_parent.keys().cloned());
+            affected.extend(own_provisions.keys().cloned());
+            affected.extend(own_inject.keys().cloned());
+            affected.extend(isolated_from_parent.keys().cloned());
             local.own_provisions = own_provisions;
             local.own_inject = own_inject;
             local.isolated_from_parent = isolated_from_parent;
+            affected
+        };
+        if !affected.is_empty() {
+            self.inner
+                .root
+                .bump_service_epochs(affected.iter().map(String::as_str));
         }
-        self.inner.root.bump_admission_epoch();
     }
 
     pub(crate) fn add_provision(&self, impl_: Arc<ServiceImpl>) {
@@ -1760,7 +1906,7 @@ impl Fiber {
                 },
             );
         }
-        self.inner.root.bump_admission_epoch();
+        self.inner.root.bump_service_epoch(&name);
         self.inner
             .root
             .components
@@ -1799,7 +1945,7 @@ impl Fiber {
                 local.own_provisions.remove(name);
             }
         }
-        self.inner.root.bump_admission_epoch();
+        self.inner.root.bump_service_epoch(name);
         self.inner
             .root
             .components
@@ -2225,20 +2371,20 @@ impl Fiber {
                                     return Err(CoreError::from_panic(payload, "plugin executor"));
                                 }
                             };
-                            let guarded: BoxFuture<'static, Result<EffectOutput, CoreError>> =
-                                Box::pin(async move {
-                                    match AssertUnwindSafe(exec_fut).catch_unwind().await {
-                                        Ok(res) => res,
-                                        Err(payload) => {
-                                            Err(CoreError::from_panic(payload, "plugin executor"))
-                                        }
+                            let guarded = async move {
+                                match AssertUnwindSafe(exec_fut).catch_unwind().await {
+                                    Ok(res) => res,
+                                    Err(payload) => {
+                                        Err(CoreError::from_panic(payload, "plugin executor"))
                                     }
-                                });
+                                }
+                            };
                             let output = run_with_timeout(
                                 self,
                                 guarded,
                                 self.inner.options.apply_timeout,
                                 self.inner.options.sleep.as_ref(),
+                                self.inner.use_root_deadlines,
                                 "apply",
                             )
                             .await?;
@@ -2300,72 +2446,73 @@ impl Fiber {
             sig.trigger();
         }
 
-        let (dispose_timeout, sleep_owned) = if self.is_root() {
+        let (dispose_timeout, sleep_owned, use_root_deadlines) = if self.is_root() {
             let cfg = read(&self.inner.root.timeouts);
-            (cfg.dispose_timeout, cfg.sleep.clone())
+            let sleep = if cfg.using_default_sleep {
+                None
+            } else {
+                cfg.sleep.clone()
+            };
+            (cfg.dispose_timeout, sleep, cfg.using_default_sleep)
         } else {
             (
                 self.inner.options.dispose_timeout,
                 self.inner.options.sleep.clone(),
+                self.inner.use_root_deadlines,
             )
         };
         let sleep = sleep_owned.as_ref();
-        let mut timeout_err: Option<CoreError> = None;
 
-        // Wait for dependent fibers and active tasks to settle before reverting effects.
-        let fiber_for_wait = self.clone();
-        let wait_fut: BoxFuture<'static, Result<(), CoreError>> = Box::pin(async move {
-            while fiber_for_wait.has_provision_dependents() {
+        // Consolidate waiting for dependents/tasks and reverting effects under a single
+        // timeout budget so at most one deadline is armed across both unload phases.
+        let fiber_for_unload = self.clone();
+        let unload_fut = async move {
+            while fiber_for_unload.has_provision_dependents() {
                 WaitRelease {
-                    fiber: fiber_for_wait.clone(),
+                    fiber: fiber_for_unload.clone(),
                 }
                 .await;
             }
             WaitTasks {
-                fiber: fiber_for_wait,
+                fiber: fiber_for_unload.clone(),
             }
             .await;
-            Ok(())
-        });
-        if let Err(err) = run_with_timeout(self, wait_fut, dispose_timeout, sleep, "dispose").await
-        {
-            self.report_error(err.clone());
-            timeout_err = Some(err);
-        }
 
-        // Disposers are started in reverse registration order (LIFO) and run concurrently.
-        let disposables: Vec<Arc<EffectEntry>> = {
-            let mut data = write(&self.inner.data);
-            std::mem::take(&mut data.disposables)
-                .into_values()
-                .rev()
-                .collect()
+            // Disposers are started in reverse registration order (LIFO) and run concurrently.
+            let disposables: Vec<Arc<EffectEntry>> = {
+                let mut data = write(&fiber_for_unload.inner.data);
+                std::mem::take(&mut data.disposables)
+                    .into_values()
+                    .rev()
+                    .collect()
+            };
+            if !disposables.is_empty() {
+                let futs = disposables.into_iter().map(|entry| {
+                    let fiber = fiber_for_unload.clone();
+                    async move {
+                        if let Err(err) = entry.dispose_async().await {
+                            fiber.report_error(err);
+                        }
+                    }
+                });
+                join_all(futs).await;
+            }
+            Ok(())
         };
 
-        let fiber_for_dispose = self.clone();
-        let dispose_fut: BoxFuture<'static, Result<(), CoreError>> = Box::pin(async move {
-            let futs = disposables.into_iter().map(|entry| {
-                let fiber = fiber_for_dispose.clone();
-                async move {
-                    if let Err(err) = entry.dispose_async().await {
-                        fiber.report_error(err);
-                    }
-                }
-            });
-            join_all(futs).await;
-            Ok(())
-        });
-        if let Err(err) =
-            run_with_timeout(self, dispose_fut, dispose_timeout, sleep, "dispose").await
+        if let Err(err) = run_with_timeout(
+            self,
+            unload_fut,
+            dispose_timeout,
+            sleep,
+            use_root_deadlines,
+            "dispose",
+        )
+        .await
         {
             self.report_error(err.clone());
-            if timeout_err.is_none() {
-                timeout_err = Some(err);
-            }
-        }
-
-        if let Some(err) = timeout_err {
             let mut data = write(&self.inner.data);
+            data.disposables.clear();
             if !data.disposed && data.failure.is_none() {
                 data.failure = Some(err);
             }
@@ -2449,7 +2596,41 @@ impl Fiber {
         true
     }
 
+    #[inline]
+    fn needs_async_validation(&self) -> bool {
+        if self.inner.options.config.is_some() {
+            return true;
+        }
+        self.runtime()
+            .is_some_and(|rt| rt.spec.config_validator.is_some())
+    }
+
     fn validate_config(&self) {
+        if !self.needs_async_validation() {
+            let waker = {
+                let mut data = write(&self.inner.data);
+                if data.disposed {
+                    return;
+                }
+                let raw = match &data.validation {
+                    ValidationState::Pending { raw, .. } => Arc::clone(raw),
+                    _ => return,
+                };
+                data.validation = ValidationState::Fulfilled {
+                    raw: Arc::clone(&raw),
+                    value: raw,
+                };
+                if data.pending_updates.is_empty() {
+                    data.config_waker.take()
+                } else {
+                    None
+                }
+            };
+            if let Some(w) = waker {
+                w.wake();
+            }
+            return;
+        }
         let (raw, generation) = {
             let data = read(&self.inner.data);
             match &data.validation {
@@ -2484,6 +2665,49 @@ impl Fiber {
     }
 
     fn validate_update(&self, update_id: u64, generation: u64, raw: Arc<dyn Any + Send + Sync>) {
+        if !self.needs_async_validation() {
+            let (should_wake, should_advance) = {
+                let mut data = write(&self.inner.data);
+                if data.disposed {
+                    return;
+                }
+                let Some(pos) = data.pending_updates.iter().position(|u| u.id == update_id) else {
+                    return;
+                };
+                let same_gen = matches!(
+                    data.pending_updates[pos].validation,
+                    ValidationState::Pending { generation: g, .. } if g == generation
+                );
+                if !same_gen {
+                    return;
+                }
+                data.pending_updates[pos].validation = ValidationState::Fulfilled {
+                    raw: Arc::clone(&raw),
+                    value: raw,
+                };
+
+                if let Some(last) = data.pending_updates.last() {
+                    if matches!(last.validation, ValidationState::Pending { .. }) {
+                        (None, false)
+                    } else if let Some(w) = data.config_waker.take() {
+                        (Some(w), false)
+                    } else {
+                        (None, true)
+                    }
+                } else if !matches!(data.validation, ValidationState::Pending { .. }) {
+                    (data.config_waker.take(), false)
+                } else {
+                    (None, false)
+                }
+            };
+            if let Some(w) = should_wake {
+                w.wake();
+            }
+            if should_advance {
+                self.advance(None);
+            }
+            return;
+        }
         let fiber = self.clone();
         self.inner.root.scheduler.spawn(Box::pin(async move {
             let result = fiber.run_validation(Arc::clone(&raw)).await;

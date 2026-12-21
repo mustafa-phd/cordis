@@ -25,6 +25,215 @@ pub const DEFAULT_APPLY_TIMEOUT: Duration = Duration::from_millis(10_000);
 pub const DEFAULT_DISPOSE_TIMEOUT: Duration = Duration::from_millis(10_000);
 
 #[cfg(not(target_arch = "wasm32"))]
+struct DeadlineState {
+    next_id: u64,
+    entries: std::collections::BTreeMap<(tokio::time::Instant, u64), Option<std::task::Waker>>,
+    driver_running: bool,
+    driver_deadline: Option<tokio::time::Instant>,
+    driver_waker: Option<std::task::Waker>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct DeadlineDriverFuture {
+    state: Arc<std::sync::Mutex<DeadlineState>>,
+    sleep: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+    sleep_target: Option<tokio::time::Instant>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::future::Future for DeadlineDriverFuture {
+    type Output = ();
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<()> {
+        use std::task::Poll;
+        let this = self.get_mut();
+        loop {
+            let now = tokio::time::Instant::now();
+            let (to_wake, earliest) = {
+                let mut state = crate::lock::lock(&this.state);
+                let mut to_wake = Vec::new();
+                while let Some((&(deadline, _), _)) = state.entries.first_key_value() {
+                    if deadline <= now {
+                        if let Some((_, Some(w))) = state.entries.pop_first() {
+                            to_wake.push(w);
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                if let Some(&(earliest, _)) = state.entries.keys().next() {
+                    state.driver_deadline = Some(earliest);
+                    state.driver_waker = Some(cx.waker().clone());
+                    (to_wake, Some(earliest))
+                } else {
+                    state.driver_running = false;
+                    state.driver_deadline = None;
+                    state.driver_waker = None;
+                    (to_wake, None)
+                }
+            };
+
+            for w in to_wake {
+                w.wake();
+            }
+
+            let Some(earliest) = earliest else {
+                return Poll::Ready(());
+            };
+
+            if let Some(sleep) = this.sleep.as_mut() {
+                if this.sleep_target != Some(earliest) {
+                    sleep.as_mut().reset(earliest);
+                    this.sleep_target = Some(earliest);
+                }
+            } else {
+                match std::panic::catch_unwind(|| tokio::time::sleep_until(earliest)) {
+                    Ok(sleep) => {
+                        this.sleep = Some(Box::pin(sleep));
+                        this.sleep_target = Some(earliest);
+                    }
+                    Err(_) => {
+                        let mut state = crate::lock::lock(&this.state);
+                        state.driver_running = false;
+                        state.driver_deadline = None;
+                        state.driver_waker = None;
+                        return Poll::Ready(());
+                    }
+                }
+            }
+
+            if this
+                .sleep
+                .as_mut()
+                .expect("sleep initialized above")
+                .as_mut()
+                .poll(cx)
+                .is_pending()
+            {
+                return Poll::Pending;
+            }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct DeadlineRegistration {
+    state: Arc<std::sync::Mutex<DeadlineState>>,
+    key: (tokio::time::Instant, u64),
+    completed: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::future::Future for DeadlineRegistration {
+    type Output = ();
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<()> {
+        use std::task::Poll;
+        let this = self.get_mut();
+        if this.completed {
+            return Poll::Ready(());
+        }
+        let mut state = crate::lock::lock(&this.state);
+        if let Some(slot) = state.entries.get_mut(&this.key) {
+            if tokio::time::Instant::now() >= this.key.0 {
+                state.entries.remove(&this.key);
+                this.completed = true;
+                return Poll::Ready(());
+            }
+            *slot = Some(cx.waker().clone());
+            Poll::Pending
+        } else {
+            this.completed = true;
+            Poll::Ready(())
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for DeadlineRegistration {
+    fn drop(&mut self) {
+        if !self.completed {
+            let wake_driver = {
+                let mut state = crate::lock::lock(&self.state);
+                state.entries.remove(&self.key);
+                if state.entries.is_empty() {
+                    state.driver_waker.take()
+                } else {
+                    None
+                }
+            };
+            if let Some(w) = wake_driver {
+                w.wake();
+            }
+        }
+    }
+}
+
+/// Shared per-root deadline coordinator that multiplexes default Tokio fiber timeouts
+/// onto a single lazily-spawned `tokio::time::Sleep` driver.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct RootDeadlineCoordinator {
+    state: Arc<std::sync::Mutex<DeadlineState>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl RootDeadlineCoordinator {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: Arc::new(std::sync::Mutex::new(DeadlineState {
+                next_id: 1,
+                entries: std::collections::BTreeMap::new(),
+                driver_running: false,
+                driver_deadline: None,
+                driver_waker: None,
+            })),
+        }
+    }
+
+    pub(crate) fn arm(&self, duration: Duration) -> Option<DeadlineRegistration> {
+        let handle = tokio::runtime::Handle::try_current().ok()?;
+        let deadline = tokio::time::Instant::now() + duration;
+        let (key, should_spawn, wake_driver) = {
+            let mut state = crate::lock::lock(&self.state);
+            let id = state.next_id;
+            state.next_id = state.next_id.wrapping_add(1);
+            let key = (deadline, id);
+            state.entries.insert(key, None);
+            if !state.driver_running {
+                state.driver_running = true;
+                state.driver_deadline = Some(deadline);
+                (key, true, None)
+            } else if state.driver_deadline.is_none_or(|d| deadline < d) {
+                state.driver_deadline = Some(deadline);
+                (key, false, state.driver_waker.take())
+            } else {
+                (key, false, None)
+            }
+        };
+        if should_spawn {
+            handle.spawn(DeadlineDriverFuture {
+                state: Arc::clone(&self.state),
+                sleep: None,
+                sleep_target: None,
+            });
+        } else if let Some(w) = wake_driver {
+            w.wake();
+        }
+        Some(DeadlineRegistration {
+            state: Arc::clone(&self.state),
+            key,
+            completed: false,
+        })
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn default_sleep_fn() -> Option<SleepFn> {
     Some(Arc::new(|duration: Duration| {
         if tokio::runtime::Handle::try_current().is_ok()
@@ -49,6 +258,7 @@ pub(crate) struct TimeoutConfig {
     pub(crate) apply_timeout: Option<Duration>,
     pub(crate) dispose_timeout: Option<Duration>,
     pub(crate) sleep: Option<SleepFn>,
+    pub(crate) using_default_sleep: bool,
 }
 
 impl Default for TimeoutConfig {
@@ -57,6 +267,7 @@ impl Default for TimeoutConfig {
             apply_timeout: Some(DEFAULT_APPLY_TIMEOUT),
             dispose_timeout: Some(DEFAULT_DISPOSE_TIMEOUT),
             sleep: default_sleep_fn(),
+            using_default_sleep: cfg!(not(target_arch = "wasm32")),
         }
     }
 }
@@ -106,24 +317,71 @@ pub(crate) type MetaMap = HashMap<String, Arc<dyn Any + Send + Sync>>;
 /// Shared state owned by the root [`Context`] and referenced by all derived contexts.
 pub(crate) struct RootState {
     pub(crate) scheduler: Scheduler,
-    pub(crate) admission_epoch: AtomicU64,
+    pub(crate) service_epochs: RwLock<HashMap<String, Arc<AtomicU64>>>,
     pub(crate) root_realms: RwLock<HashMap<String, RealmId>>,
     pub(crate) root_realms_typed: RwLock<HashMap<TypeId, RealmId>>,
     pub(crate) services: Arc<ServiceRegistryInner>,
     pub(crate) components: Arc<ComponentRegistryInner>,
     pub(crate) events: Arc<EventEmitterInner>,
     pub(crate) timeouts: RwLock<TimeoutConfig>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) deadlines: RootDeadlineCoordinator,
 }
 
 impl RootState {
     #[inline]
-    pub(crate) fn bump_admission_epoch(&self) {
-        self.admission_epoch.fetch_add(1, Ordering::Release);
+    pub(crate) fn service_epoch_counter(&self, name: &str) -> Arc<AtomicU64> {
+        {
+            let epochs = read(&self.service_epochs);
+            if let Some(counter) = epochs.get(name) {
+                return Arc::clone(counter);
+            }
+        }
+        let mut epochs = write(&self.service_epochs);
+        Arc::clone(
+            epochs
+                .entry(name.to_owned())
+                .or_insert_with(|| Arc::new(AtomicU64::new(1))),
+        )
     }
 
     #[inline]
-    pub(crate) fn admission_epoch(&self) -> u64 {
-        self.admission_epoch.load(Ordering::Acquire)
+    pub(crate) fn bump_service_epoch(&self, name: &str) {
+        {
+            let epochs = read(&self.service_epochs);
+            if let Some(counter) = epochs.get(name) {
+                counter.fetch_add(1, Ordering::Release);
+                return;
+            }
+        }
+        let mut epochs = write(&self.service_epochs);
+        epochs
+            .entry(name.to_owned())
+            .or_insert_with(|| Arc::new(AtomicU64::new(1)))
+            .fetch_add(1, Ordering::Release);
+    }
+
+    pub(crate) fn bump_service_epochs<'a>(&self, names: impl IntoIterator<Item = &'a str>) {
+        let mut missing: Vec<&'a str> = Vec::new();
+        {
+            let epochs = read(&self.service_epochs);
+            for name in names {
+                if let Some(counter) = epochs.get(name) {
+                    counter.fetch_add(1, Ordering::Release);
+                } else {
+                    missing.push(name);
+                }
+            }
+        }
+        if !missing.is_empty() {
+            let mut epochs = write(&self.service_epochs);
+            for name in missing {
+                epochs
+                    .entry(name.to_owned())
+                    .or_insert_with(|| Arc::new(AtomicU64::new(1)))
+                    .fetch_add(1, Ordering::Release);
+            }
+        }
     }
     pub(crate) fn get_or_create_root_realm(&self, name: &str) -> RealmId {
         {
@@ -171,7 +429,7 @@ impl RootState {
     /// - `None` inherits the root default.
     /// - `Some(Duration::ZERO)` explicitly disables the timeout for this fiber.
     /// - `Some(d)` with `d > 0` overrides the root default.
-    pub(crate) fn resolve_fiber_options(&self, mut options: FiberOptions) -> FiberOptions {
+    pub(crate) fn resolve_fiber_options(&self, mut options: FiberOptions) -> (FiberOptions, bool) {
         let cfg = read(&self.timeouts);
         options.apply_timeout = match options.apply_timeout {
             None => cfg.apply_timeout,
@@ -183,10 +441,17 @@ impl RootState {
             Some(d) if d.is_zero() => None,
             Some(d) => Some(d),
         };
-        if options.sleep.is_none() {
-            options.sleep = cfg.sleep.clone();
-        }
-        options
+        let use_root_deadlines = if options.sleep.is_none() {
+            if cfg.using_default_sleep {
+                true
+            } else {
+                options.sleep = cfg.sleep.clone();
+                false
+            }
+        } else {
+            false
+        };
+        (options, use_root_deadlines)
     }
 }
 
@@ -239,13 +504,15 @@ impl Context {
     ) -> Self {
         let root = Arc::new(RootState {
             scheduler: Scheduler::new(spawner),
-            admission_epoch: AtomicU64::new(1),
+            service_epochs: RwLock::new(HashMap::new()),
             root_realms: RwLock::new(HashMap::new()),
             root_realms_typed: RwLock::new(HashMap::new()),
             services,
             components: Arc::new(ComponentRegistryInner::new()),
             events: Arc::new(EventEmitterInner::new("ctx")),
             timeouts: RwLock::new(TimeoutConfig::default()),
+            #[cfg(not(target_arch = "wasm32"))]
+            deadlines: RootDeadlineCoordinator::new(),
         });
 
         let root_fiber = Fiber::new_root(Arc::clone(&root));
@@ -322,7 +589,9 @@ impl Context {
 
     /// Sets the root default [`SleepFn`] timer factory inherited by child fibers.
     pub fn set_sleep(&self, sleep: Option<SleepFn>) {
-        write(&self.inner.root.timeouts).sleep = sleep;
+        let mut cfg = write(&self.inner.root.timeouts);
+        cfg.sleep = sleep;
+        cfg.using_default_sleep = false;
     }
 
     /// Disables both default `apply` and `dispose` timeouts on this root context.
@@ -718,8 +987,9 @@ impl Context {
     // ---- Convenience delegators matching Cordis Context mixins ----
 
     /// Resolves a typed service enforcing `inject` permissions, returning `Result<Scoped<S>, AccessError>`.
+    #[inline]
     pub fn service<S: Service>(&self) -> Result<Scoped<S>, AccessError> {
-        self.services().service::<S>()
+        self.inner.root.services.resolve_service_typed::<S>(self)
     }
 
     /// Resolves a service by name enforcing `inject` permissions, downcasting to `T`.
