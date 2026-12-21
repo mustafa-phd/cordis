@@ -19,8 +19,18 @@ pub const DEFAULT_SOCKS_PORT: u16 = 1080;
 pub const SOCKS_SCHEMES: &[&str] = &["socks", "socks4", "socks4a", "socks5", "socks5h"];
 
 /// Converts a `socks://`, `socks4://`, `socks4a://`, `socks5://`, or `socks5h://` [`Url`]
-/// into a declarative [`SocksProxyDescriptor`].
+/// into a declarative [`SocksProxyDescriptor`] whose `timeout` is `None` so the transport
+/// inherits the caller's effective `connect_timeout` / `timeout`.
 pub fn resolve_socks_descriptor(url: &Url) -> SocksProxyDescriptor {
+    resolve_socks_descriptor_with_timeout(url, None)
+}
+
+/// Converts a SOCKS [`Url`] into a declarative [`SocksProxyDescriptor`] with an optional
+/// explicit handshake timeout override in milliseconds (`None` inherits the caller's timeout).
+pub fn resolve_socks_descriptor_with_timeout(
+    url: &Url,
+    timeout: Option<u64>,
+) -> SocksProxyDescriptor {
     let port = url.port().unwrap_or(DEFAULT_SOCKS_PORT);
     let host = url.host_str().unwrap_or("").to_owned();
 
@@ -56,7 +66,7 @@ pub fn resolve_socks_descriptor(url: &Url) -> SocksProxyDescriptor {
         dns,
         username,
         password,
-        timeout: None,
+        timeout,
     }
 }
 

@@ -11,8 +11,9 @@ use cordis_core::Context;
 use cordis_http::{
     bypass_proxy, negotiate_http_connect, negotiate_socks4, open_http_connect_stream,
     open_socks_stream, proxy_cache_key, AbortController, HeaderPatch, Http, HttpConfig,
-    HttpProxyScope, LruProxyPool, ProxyConnector, ProxyDescriptor, RequestBody, RequestConfig,
-    SocksDnsMode, SocksProxyDescriptor, SocksVersion, PROXY_DISPATCHER_CACHE_LIMIT,
+    HttpProxyScope, HttpTransport, LruProxyPool, NtexHttpTransport, ProxyConnector,
+    ProxyDescriptor, RequestBody, RequestConfig, SocksDnsMode, SocksProxyDescriptor, SocksVersion,
+    PROXY_DISPATCHER_CACHE_LIMIT,
 };
 use futures_util::stream::StreamExt;
 use percent_encoding::percent_decode_str;
@@ -998,12 +999,14 @@ async fn http_forward_proxy_valid_chunked_and_pool_recovery_after_rejected_respo
     });
 
     let ctx = Context::new();
-    let http = Http::register(
+    let http = Http::register_with(
         &ctx,
         HttpConfig {
             proxy_agent: Some(format!("http://127.0.0.1:{port}")),
             ..HttpConfig::default()
         },
+        Arc::new(cordis_fs::Fs::new()),
+        Arc::new(cordis_http::NtexHttpTransport::with_workers(1)),
     )
     .unwrap();
 
@@ -2025,4 +2028,347 @@ async fn proxy_connect_headers_and_body_timeouts_enforce_without_rebuilding_pool
 
     socks_task.abort();
     fwd_task.abort();
+}
+
+#[tokio::test]
+async fn multi_worker_transport_dispatches_round_robin_evicts_all_workers_and_joins_on_close() {
+    let conn_count = Arc::new(AtomicUsize::new(0));
+    let conn_srv = Arc::clone(&conn_count);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            conn_srv.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 2048];
+                loop {
+                    let header_end = loop {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos;
+                        }
+                        match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                        }
+                    };
+                    buf.drain(..header_end + 4);
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok";
+                    if sock.write_all(resp.as_bytes()).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+
+    let transport = Arc::new(NtexHttpTransport::with_workers(4));
+    assert_eq!(transport.worker_count(), 4);
+
+    let ctx = Context::new();
+    let http = Http::register_with(
+        &ctx,
+        HttpConfig {
+            proxy_agent: Some(format!("http://127.0.0.1:{port}")),
+            ..HttpConfig::default()
+        },
+        Arc::new(cordis_fs::Fs::new()),
+        transport.clone(),
+    )
+    .unwrap();
+
+    // 4 sequential requests round-robin across all 4 workers -> 4 distinct cached proxy connections.
+    for i in 0..4 {
+        let body = http
+            .get(
+                &format!("http://example.invalid/w-{i}"),
+                RequestConfig::default(),
+            )
+            .await
+            .unwrap()
+            .into_text()
+            .unwrap();
+        assert_eq!(body, "ok");
+    }
+    assert_eq!(
+        conn_count.load(Ordering::SeqCst),
+        4,
+        "4 requests on 4-worker pool should populate all 4 workers via round-robin"
+    );
+
+    // 4 more sequential requests reuse the 4 per-worker cached keep-alive connections.
+    for i in 0..4 {
+        let body = http
+            .get(
+                &format!("http://example.invalid/reuse-{i}"),
+                RequestConfig::default(),
+            )
+            .await
+            .unwrap()
+            .into_text()
+            .unwrap();
+        assert_eq!(body, "ok");
+    }
+    assert_eq!(
+        conn_count.load(Ordering::SeqCst),
+        4,
+        "reused requests should not open new connections before eviction"
+    );
+
+    // Evict proxy across all 4 workers by registering and disposing a custom proxy override.
+    let reg = http
+        .proxy(&["http"], move |url| ProxyDescriptor::Http {
+            url: url.as_str().to_owned(),
+        })
+        .unwrap();
+    // Populate the new registration scope across all 4 workers.
+    for i in 0..4 {
+        let body = http
+            .get(
+                &format!("http://example.invalid/scoped-{i}"),
+                RequestConfig::default(),
+            )
+            .await
+            .unwrap()
+            .into_text()
+            .unwrap();
+        assert_eq!(body, "ok");
+    }
+    let before_evict = conn_count.load(Ordering::SeqCst);
+    assert_eq!(before_evict, 8);
+
+    // Disposing `reg` broadcasts EvictProxy to every worker.
+    reg.dispose_sync().unwrap();
+    // Re-register and issue 4 requests -> must open 4 fresh connections (evicted from all workers).
+    let _reg2 = http
+        .proxy(&["http"], move |url| ProxyDescriptor::Http {
+            url: url.as_str().to_owned(),
+        })
+        .unwrap();
+    for i in 0..4 {
+        let body = http
+            .get(
+                &format!("http://example.invalid/after-evict-{i}"),
+                RequestConfig::default(),
+            )
+            .await
+            .unwrap()
+            .into_text()
+            .unwrap();
+        assert_eq!(body, "ok");
+    }
+    assert_eq!(conn_count.load(Ordering::SeqCst), before_evict + 4);
+
+    // Cleanly close and join all 4 worker threads.
+    transport.close();
+    task.abort();
+}
+
+#[tokio::test]
+async fn proxy_handshake_honors_caller_http_config_timeout_below_10s() {
+    use cordis_http::HttpErrorCode;
+
+    let stalled_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stalled_port = stalled_listener.local_addr().unwrap().port();
+    let stalled_task = tokio::spawn(async move {
+        loop {
+            let Ok((sock, _)) = stalled_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let _keep_open = sock;
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            });
+        }
+    });
+
+    let ctx = Context::new();
+    let http = Http::register(&ctx, HttpConfig::default()).unwrap();
+    let _socks_reg = http
+        .proxy(&["socks5"], |url| {
+            ProxyDescriptor::Socks(SocksProxyDescriptor {
+                version: SocksVersion::V5,
+                host: url.host_str().unwrap_or("127.0.0.1").to_owned(),
+                port: url.port().unwrap_or(1080),
+                dns: SocksDnsMode::Remote,
+                username: None,
+                password: None,
+                timeout: None,
+            })
+        })
+        .unwrap();
+
+    // 1. Stalled SOCKS5 proxy with descriptor timeout=None honors caller HttpConfig.timeout (120ms).
+    let start = std::time::Instant::now();
+    let err = http
+        .request(
+            "http://example.invalid/socks-timeout",
+            RequestConfig::new()
+                .proxy_agent(format!("socks5://127.0.0.1:{stalled_port}"))
+                .timeout(120),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some(HttpErrorCode::Timeout));
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "SOCKS handshake did not honor caller timeout: {:?}",
+        start.elapsed()
+    );
+
+    // 2. Stalled HTTP CONNECT proxy (ws:// target through HTTP proxy) honors caller HttpConfig.timeout (120ms).
+    let start = std::time::Instant::now();
+    let ws = http
+        .ws(
+            "ws://example.invalid/connect-timeout",
+            Some(HttpConfig {
+                proxy_agent: Some(format!("http://127.0.0.1:{stalled_port}")),
+                timeout: Some(120),
+                ..HttpConfig::default()
+            }),
+        )
+        .unwrap();
+    let err = ws
+        .recv()
+        .await
+        .expect("expected timeout error")
+        .unwrap_err();
+    assert_eq!(err.code(), Some(HttpErrorCode::Timeout));
+    assert_eq!(err.timeout_ms(), Some(120));
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "HTTP CONNECT handshake did not honor caller timeout: {:?}",
+        start.elapsed()
+    );
+
+    stalled_task.abort();
+}
+
+#[tokio::test]
+async fn tunneled_socks_fetch_rejects_invalid_headers_and_honors_keep_alive_false() {
+    use cordis_http::HttpErrorCode;
+
+    // Minimal SOCKS5 server that tunnels to a local HTTP echo server.
+    let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_port = origin_listener.local_addr().unwrap().port();
+    let origin_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = origin_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 2048];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match sock.read(&mut tmp).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                    }
+                }
+                let head = String::from_utf8_lossy(&buf).into_owned();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    head.len(),
+                    head
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let socks_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let socks_port = socks_listener.local_addr().unwrap().port();
+    let socks_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut client, _)) = socks_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut greet = [0u8; 3];
+                if client.read_exact(&mut greet).await.is_err() {
+                    return;
+                }
+                let _ = client.write_all(&[0x05, 0x00]).await;
+                let mut hdr = [0u8; 4];
+                if client.read_exact(&mut hdr).await.is_err() {
+                    return;
+                }
+                match hdr[3] {
+                    0x01 => {
+                        let mut skip = [0u8; 6];
+                        let _ = client.read_exact(&mut skip).await;
+                    }
+                    0x03 => {
+                        let mut len = [0u8; 1];
+                        let _ = client.read_exact(&mut len).await;
+                        let mut skip = vec![0u8; usize::from(len[0]) + 2];
+                        let _ = client.read_exact(&mut skip).await;
+                    }
+                    _ => return,
+                }
+                let _ = client
+                    .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+                    .await;
+                if let Ok(mut upstream) = TcpStream::connect(("127.0.0.1", origin_port)).await {
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                }
+            });
+        }
+    });
+
+    let ctx = Context::new();
+    let http = Http::register(
+        &ctx,
+        HttpConfig {
+            keep_alive: Some(false),
+            ..HttpConfig::default()
+        },
+    )
+    .unwrap();
+    let _socks_reg = http
+        .proxy(&["socks5"], |url| {
+            ProxyDescriptor::Socks(SocksProxyDescriptor {
+                version: SocksVersion::V5,
+                host: url.host_str().unwrap_or("127.0.0.1").to_owned(),
+                port: url.port().unwrap_or(1080),
+                dns: SocksDnsMode::Remote,
+                username: None,
+                password: None,
+                timeout: None,
+            })
+        })
+        .unwrap();
+
+    // 1. Invalid header rejected with ConfigError over SOCKS tunnel.
+    let bad_err = http
+        .request(
+            "http://example.invalid/bad-hdr",
+            RequestConfig::new()
+                .proxy_agent(format!("socks5://127.0.0.1:{socks_port}"))
+                .header("X-Bad", "line1\r\nline2"),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(bad_err.code(), Some(HttpErrorCode::ConfigError));
+
+    // 2. keep_alive: Some(false) emits Connection: close over SOCKS tunnel.
+    let echoed = http
+        .get(
+            "http://example.invalid/keep-alive-false",
+            RequestConfig::new().proxy_agent(format!("socks5://127.0.0.1:{socks_port}")),
+        )
+        .await
+        .unwrap()
+        .into_text()
+        .unwrap();
+    assert!(
+        echoed.to_ascii_lowercase().contains("connection: close"),
+        "expected Connection: close over SOCKS tunnel, got:\n{echoed}"
+    );
+
+    socks_task.abort();
+    origin_task.abort();
 }
