@@ -160,7 +160,7 @@ fn main() {
                 }
             }
         }
-        Ok(CliAction::Dev(options)) => {
+        Ok(CliAction::Dev(mut options)) => {
             let config_path = options.config.path.clone();
             let env_res = match load_cli_env_for_config(&config_path, &options.env) {
                 Ok(res) => res,
@@ -170,6 +170,7 @@ fn main() {
                 }
             };
             report_env_parse_warnings(&env_res.loaded.diagnostics);
+            options.config.mode = Some(env_res.mode.clone());
             let env_map = env_res.loaded.env.as_map().clone();
             let rt = build_tokio_runtime();
             let result = rt.block_on(run_dev(*options, &env_map));
@@ -185,7 +186,7 @@ fn main() {
             }
         }
         Ok(CliAction::None) => {}
-        Ok(CliAction::Run(run)) => {
+        Ok(CliAction::Run(mut run)) => {
             let config_path = run.config.path.clone();
             let env_res = match load_cli_env_for_config(&config_path, &run.env) {
                 Ok(res) => res,
@@ -195,6 +196,7 @@ fn main() {
                 }
             };
             report_env_parse_warnings(&env_res.loaded.diagnostics);
+            run.config.mode = Some(env_res.mode.clone());
 
             if run.in_process {
                 let explicit_env = (!env_res.disabled).then(|| env_res.loaded.env.as_map());

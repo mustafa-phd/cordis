@@ -837,6 +837,7 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
             .or_else(resolve_env_log_filter_spec);
 
         let env = extract_env_options(argv)?;
+        worker_config.mode = env.mode.clone().or_else(|| run_base_config.mode.clone());
 
         if let Some(wasm_opt) = argv.options.get("wasm") {
             extract_wasm_paths(wasm_opt, &mut worker_config.wasm_plugins)?;
@@ -1096,6 +1097,7 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
             .or_else(resolve_env_log_filter_spec);
 
         let env = extract_env_options(argv)?;
+        worker_config.mode = env.mode.clone().or_else(|| dev_base_config.mode.clone());
 
         if let Some(wasm_opt) = argv.options.get("wasm") {
             extract_wasm_paths(wasm_opt, &mut worker_config.wasm_plugins)?;

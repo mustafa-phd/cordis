@@ -428,6 +428,10 @@ pub struct WorkerConfig {
     pub base_url: Option<String>,
     /// Entry configuration path (defaults to `./cordis.yml`).
     pub path: String,
+    /// Optional mode name for Vite-style config overlays
+    /// (`<stem>.local.<ext>`, `<stem>.<mode>.<ext>`, `<stem>.<mode>.local.<ext>`).
+    #[serde(default)]
+    pub mode: Option<String>,
     /// Daemon supervision options.
     pub daemon: DaemonConfig,
     /// Enable file watching / reload notifications.
@@ -470,6 +474,7 @@ impl Default for WorkerConfig {
         Self {
             base_url: None,
             path: DEFAULT_CONFIG_PATH.to_string(),
+            mode: None,
             daemon: DaemonConfig::default(),
             watch: false,
             log_level: None,
