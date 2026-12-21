@@ -67,26 +67,8 @@ impl Include {
         let (base_res, overlay_results) = join(base_future, join_all(overlay_futures)).await;
         let VersionedText {
             text: content,
-            mut version,
+            version,
         } = base_res?;
-        if version.is_none()
-            && self
-                .state
-                .fs
-                .supports_versioned_stat(PathInput::from(self.state.url.clone()))
-                .unwrap_or(false)
-        {
-            version = self
-                .state
-                .fs
-                .stat(
-                    PathInput::from(self.state.url.clone()),
-                    StatOptions::default(),
-                )
-                .await
-                .ok()
-                .and_then(|stats| stats.version);
-        }
 
         let base_digest = blake3_hash(content.as_bytes());
         let mut overlay_texts: [Option<(String, String)>; 3] = [None, None, None];
