@@ -437,3 +437,112 @@ fn postcard_round_trip_and_formatter_escaping_work_deterministically() {
         assert!(!line.is_empty());
     }
 }
+
+#[tokio::test]
+async fn disposed_fibers_are_bounded_with_fifo_eviction_and_emit_zero_edges() {
+    const RETENTION_CAP: usize = 256;
+    const TOTAL_DISPOSED: usize = RETENTION_CAP + 14;
+
+    let root = Context::new();
+    root.provide_named("base_svc", Arc::new(1u32)).unwrap();
+
+    // Keep one active consumer to confirm active edges are still emitted normally.
+    let active_consumer = Component::new(|_ctx| Ok(EffectOutput::None))
+        .with_name("ActiveConsumer")
+        .with_inject(["base_svc"]);
+    let f_active = root.use_component(active_consumer).unwrap();
+    f_active.await_active().await.unwrap();
+
+    // Dispose more fibers than the 256 retention cap, each injecting `base_svc`.
+    let mut disposed_ids = Vec::with_capacity(TOTAL_DISPOSED);
+    for idx in 0..TOTAL_DISPOSED {
+        let comp = Component::new(move |ctx| {
+            ctx.provide_named("ephemeral_out", Arc::new(idx))?;
+            Ok(EffectOutput::None)
+        })
+        .with_name(format!("Ephemeral-{idx}"))
+        .with_inject(["base_svc"])
+        .with_provide(["ephemeral_out"]);
+
+        let fiber = root.use_component(comp).unwrap();
+        fiber.await_active().await.unwrap();
+        let fid = fiber.id();
+        fiber.dispose().await.unwrap();
+        disposed_ids.push(fid);
+    }
+    root.flush().await;
+
+    let snap = root.dependency_graph();
+
+    // Root + ActiveConsumer + 256 retained disposed fibers.
+    assert_eq!(snap.nodes.len(), 2 + RETENTION_CAP);
+
+    // Oldest 14 disposed fibers were evicted in FIFO order.
+    let evicted = &disposed_ids[..TOTAL_DISPOSED - RETENTION_CAP];
+    let retained = &disposed_ids[TOTAL_DISPOSED - RETENTION_CAP..];
+    for &fid in evicted {
+        assert!(
+            !snap.nodes.iter().any(|n| n.fiber_id == fid),
+            "oldest disposed fiber {fid} should have been evicted"
+        );
+    }
+
+    // Most recent 256 disposed fibers remain visible with Disposed state and empty live_provides.
+    for &fid in retained {
+        let node = snap
+            .nodes
+            .iter()
+            .find(|n| n.fiber_id == fid)
+            .unwrap_or_else(|| panic!("recently disposed fiber {fid} should be retained"));
+        assert_eq!(node.state, FiberState::Disposed);
+        assert!(node.live_provides.is_empty());
+        assert_eq!(node.declared_provides, vec!["ephemeral_out".to_string()]);
+    }
+
+    // Disposed fibers emit zero dependency edges; only ActiveConsumer's edge remains.
+    assert_eq!(snap.edges.len(), 1);
+    assert_eq!(snap.edges[0].from_fiber_id, f_active.id());
+    assert_eq!(snap.edges[0].to_fiber_id, Some(0));
+    assert_eq!(snap.edges[0].service, "base_svc");
+    assert!(snap.edges[0].resolved);
+}
+
+#[tokio::test]
+async fn disposed_fiber_emits_no_resolved_or_unresolved_edges_while_retained() {
+    let root = Context::new();
+    root.provide_named("ready_svc", Arc::new(42u32)).unwrap();
+
+    // Pending fiber with both a resolved dependency and an unresolved dependency.
+    let consumer = Component::new(|_ctx| Ok(EffectOutput::None))
+        .with_name("MixedConsumer")
+        .with_inject(["ready_svc", "missing_svc"]);
+    let fiber = root.use_component(consumer).unwrap();
+    let fid = fiber.id();
+    root.flush().await;
+
+    // Before disposal, both outgoing edges are present in the snapshot.
+    let snap_before = root.dependency_graph();
+    let before_edges: Vec<&DependencyGraphEdge> = snap_before
+        .edges
+        .iter()
+        .filter(|e| e.from_fiber_id == fid)
+        .collect();
+    assert_eq!(before_edges.len(), 2);
+
+    // After disposal, the fiber stays in the snapshot as Disposed with zero outgoing edges.
+    fiber.dispose().await.unwrap();
+    root.flush().await;
+
+    let snap_after = root.dependency_graph();
+    let disposed_node = snap_after
+        .nodes
+        .iter()
+        .find(|n| n.fiber_id == fid)
+        .expect("disposed fiber should be retained in snapshot");
+    assert_eq!(disposed_node.state, FiberState::Disposed);
+    assert!(disposed_node.live_provides.is_empty());
+    assert!(
+        !snap_after.edges.iter().any(|e| e.from_fiber_id == fid),
+        "disposed fiber must emit zero outgoing edges"
+    );
+}

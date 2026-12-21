@@ -1,9 +1,18 @@
 use crate::context::{BaseContextScope, Context, RealmId, RootState};
 use crate::diagnostics::{DependencyGraphEdge, DependencyGraphNode, DependencyGraphSnapshot};
 use crate::fiber::FiberState;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+
+const DEFAULT_MAX_DISPOSED_NODES: usize = 256;
 
 pub(crate) type ServiceKey = (RealmId, String);
+
+struct DisposedDepNode {
+    display_name: String,
+    state: FiberState,
+    realms: Vec<RealmId>,
+    declared_provides: Vec<String>,
+}
 
 pub(super) struct FiberDepNode {
     pub(super) display_name: String,
@@ -55,12 +64,26 @@ impl GraphOverlay {
 
 /// Realm-aware indexed dependency graph mapping `(RealmId, service_name)` to
 /// provider and consumer fiber IDs in O(1) amortized time.
-#[derive(Default)]
 pub(crate) struct DependencyGraph {
     pub(super) nodes: HashMap<u64, FiberDepNode>,
-    disposed_nodes: HashMap<u64, FiberDepNode>,
+    disposed_nodes: HashMap<u64, DisposedDepNode>,
+    disposed_order: VecDeque<u64>,
+    max_disposed_nodes: usize,
     providers: HashMap<ServiceKey, BTreeSet<u64>>,
     consumers: HashMap<ServiceKey, BTreeSet<u64>>,
+}
+
+impl Default for DependencyGraph {
+    fn default() -> Self {
+        Self {
+            nodes: HashMap::new(),
+            disposed_nodes: HashMap::new(),
+            disposed_order: VecDeque::new(),
+            max_disposed_nodes: DEFAULT_MAX_DISPOSED_NODES,
+            providers: HashMap::new(),
+            consumers: HashMap::new(),
+        }
+    }
 }
 
 impl DependencyGraph {
@@ -109,6 +132,9 @@ impl DependencyGraph {
         declared_provides: HashSet<ServiceKey>,
     ) {
         self.disposed_nodes.remove(&fiber_id);
+        if self.disposed_nodes.is_empty() {
+            self.disposed_order.clear();
+        }
         self.remove_fiber(fiber_id);
         for key in &injects {
             self.add_consumer_edge(key.clone(), fiber_id);
@@ -143,10 +169,41 @@ impl DependencyGraph {
     }
 
     pub(super) fn dispose_fiber(&mut self, fiber_id: u64) {
-        if let Some(mut node) = self.remove_fiber(fiber_id) {
-            node.state = FiberState::Disposed;
-            node.live_provides.clear();
-            self.disposed_nodes.insert(fiber_id, node);
+        let Some(node) = self.remove_fiber(fiber_id) else {
+            return;
+        };
+        if self.max_disposed_nodes == 0 {
+            return;
+        }
+
+        let mut realm_set: BTreeSet<RealmId> = BTreeSet::new();
+        let mut declared_set: BTreeSet<String> = BTreeSet::new();
+        for (realm, service) in node.declared_provides {
+            realm_set.insert(realm);
+            declared_set.insert(service);
+        }
+        for (realm, _) in node.injects {
+            realm_set.insert(realm);
+        }
+
+        let disposed = DisposedDepNode {
+            display_name: node.display_name,
+            state: FiberState::Disposed,
+            realms: realm_set.into_iter().collect(),
+            declared_provides: declared_set.into_iter().collect(),
+        };
+
+        self.disposed_nodes.insert(fiber_id, disposed);
+        self.disposed_order.push_back(fiber_id);
+
+        while self.disposed_nodes.len() > self.max_disposed_nodes {
+            let Some(oldest_id) = self.disposed_order.pop_front() else {
+                break;
+            };
+            self.disposed_nodes.remove(&oldest_id);
+        }
+        if self.disposed_nodes.is_empty() {
+            self.disposed_order.clear();
         }
     }
 
@@ -163,7 +220,7 @@ impl DependencyGraph {
         let mut nodes = Vec::with_capacity(total_nodes);
         let mut edges = Vec::new();
 
-        for (&fiber_id, dep_node) in self.nodes.iter().chain(self.disposed_nodes.iter()) {
+        for (&fiber_id, dep_node) in &self.nodes {
             let mut realm_set: BTreeSet<RealmId> = BTreeSet::new();
             let mut declared_set: BTreeSet<String> = BTreeSet::new();
             let mut live_set: BTreeSet<String> = BTreeSet::new();
@@ -209,6 +266,17 @@ impl DependencyGraph {
                 realms: realm_set.into_iter().collect(),
                 declared_provides: declared_set.into_iter().collect(),
                 live_provides: live_set.into_iter().collect(),
+            });
+        }
+
+        for (&fiber_id, disposed) in &self.disposed_nodes {
+            nodes.push(DependencyGraphNode {
+                fiber_id,
+                name: disposed.display_name.clone(),
+                state: disposed.state,
+                realms: disposed.realms.clone(),
+                declared_provides: disposed.declared_provides.clone(),
+                live_provides: Vec::new(),
             });
         }
 
@@ -439,4 +507,97 @@ where
         .into_iter()
         .map(|name| (scope.realm_of_or_init(root, name), name.to_owned()))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dispose_fiber_skips_retention_when_cap_is_zero() {
+        let mut graph = DependencyGraph {
+            max_disposed_nodes: 0,
+            ..DependencyGraph::default()
+        };
+        graph.register_fiber(
+            1,
+            "ephemeral".to_owned(),
+            FiberState::Active,
+            HashSet::new(),
+            HashSet::new(),
+        );
+        graph.dispose_fiber(1);
+
+        assert!(graph.nodes.is_empty());
+        assert!(graph.disposed_nodes.is_empty());
+        assert!(graph.disposed_order.is_empty());
+        assert!(graph.snapshot().nodes.is_empty());
+    }
+
+    #[test]
+    fn register_fiber_reusing_disposed_id_handles_stale_queue_entries() {
+        let mut graph = DependencyGraph {
+            max_disposed_nodes: 2,
+            ..DependencyGraph::default()
+        };
+
+        for id in 1..=2 {
+            graph.register_fiber(
+                id,
+                format!("f{id}"),
+                FiberState::Active,
+                HashSet::new(),
+                HashSet::new(),
+            );
+            graph.dispose_fiber(id);
+        }
+        assert_eq!(graph.disposed_nodes.len(), 2);
+
+        // Reuse ID 1: leaves stale ID 1 in disposed_order while ID 2 remains disposed.
+        graph.register_fiber(
+            1,
+            "f1-reused".to_owned(),
+            FiberState::Active,
+            HashSet::new(),
+            HashSet::new(),
+        );
+        assert_eq!(graph.disposed_nodes.len(), 1);
+        assert!(!graph.disposed_nodes.contains_key(&1));
+        assert!(graph.disposed_nodes.contains_key(&2));
+
+        // Dispose two more fibers (3 and 4): eviction must skip stale ID 1 and evict ID 2.
+        for id in 3..=4 {
+            graph.register_fiber(
+                id,
+                format!("f{id}"),
+                FiberState::Active,
+                HashSet::new(),
+                HashSet::new(),
+            );
+            graph.dispose_fiber(id);
+        }
+
+        assert_eq!(graph.disposed_nodes.len(), 2);
+        assert!(!graph.disposed_nodes.contains_key(&2));
+        assert!(graph.disposed_nodes.contains_key(&3));
+        assert!(graph.disposed_nodes.contains_key(&4));
+
+        // Reusing all remaining disposed IDs clears the FIFO queue once disposed_nodes is empty.
+        graph.register_fiber(
+            3,
+            "f3-reused".to_owned(),
+            FiberState::Active,
+            HashSet::new(),
+            HashSet::new(),
+        );
+        graph.register_fiber(
+            4,
+            "f4-reused".to_owned(),
+            FiberState::Active,
+            HashSet::new(),
+            HashSet::new(),
+        );
+        assert!(graph.disposed_nodes.is_empty());
+        assert!(graph.disposed_order.is_empty());
+    }
 }
