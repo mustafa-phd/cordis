@@ -58,3 +58,43 @@ fn ssr_template_and_slot_provider_postcard_helpers_round_trip() {
     assert!(ssr::unregister_slot_provider(11).unwrap());
     assert!(!ssr::unregister_slot_provider(99).unwrap());
 }
+
+#[test]
+fn prelude_reexports_kv_and_variables_modules_and_service_constants() {
+    use crate::prelude::*;
+
+    assert_eq!(SERVICE_KV, "kv");
+    assert_eq!(SERVICE_VARIABLES, "variables");
+
+    let harness = TestHarness::new();
+    harness.mock_service_typed::<variables::VariableGetRequest, variables::VariableGetResponse, _>(
+        SERVICE_VARIABLES,
+        "get",
+        |req| {
+            assert_eq!(req.key, "api_token");
+            Ok(variables::VariableGetResponse {
+                value: Some("tok-123".to_string()),
+            })
+        },
+    );
+    harness.mock_service_typed::<kv::KvListKeysPrefixRequest, kv::KvListKeysResponse, _>(
+        SERVICE_KV,
+        "list_keys_prefix",
+        |req| {
+            assert_eq!(req.store, "default");
+            assert_eq!(req.prefix, "session:");
+            Ok(kv::KvListKeysResponse {
+                keys: vec!["session:a".to_string()],
+            })
+        },
+    );
+
+    assert_eq!(
+        variables::get("api_token").unwrap().as_deref(),
+        Some("tok-123")
+    );
+    assert_eq!(
+        kv::list_keys_with_prefix("default", "session:").unwrap(),
+        vec!["session:a".to_string()]
+    );
+}

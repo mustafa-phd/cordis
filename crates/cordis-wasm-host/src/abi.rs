@@ -8,7 +8,7 @@ pub use cordis_guest::services::http::{
 };
 pub use cordis_guest::services::kv::{
     KvDeleteRequest, KvDeleteResponse, KvExistsRequest, KvExistsResponse, KvGetRequest,
-    KvGetResponse, KvListKeysRequest, KvListKeysResponse, KvSetRequest,
+    KvGetResponse, KvListKeysPrefixRequest, KvListKeysRequest, KvListKeysResponse, KvSetRequest,
 };
 pub use cordis_guest::services::logger::{LogEntry as LogRpcRequest, LogLevel as LogRpcLevel};
 pub use cordis_guest::services::package_manager::{
