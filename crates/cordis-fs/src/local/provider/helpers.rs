@@ -13,7 +13,7 @@ use super::super::error::{Operation, to_fs_error};
 /// Maximum number of symbolic links followed by `realpath()` to a missing entry (Linux `SYMLOOP_MAX`).
 pub const MAX_LINKS: usize = 40;
 
-pub(super) const CHUNK_SIZE: usize = 64 * 1024;
+pub(super) const CHUNK_SIZE: usize = 256 * 1024;
 
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
