@@ -23,7 +23,7 @@ use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::task::{Context as TaskContext, Poll, Waker};
 use std::time::Duration;
 
@@ -356,7 +356,7 @@ pub(crate) struct RootState {
     pub(crate) has_root_realms_typed: AtomicBool,
     pub(crate) root_realms: RwLock<FastHashMap<String, RealmId>>,
     pub(crate) root_realms_typed: RwLock<FastHashMap<TypeId, RealmId>>,
-    pub(crate) service_epochs: RwLock<HashMap<String, HashMap<RealmId, Arc<AtomicU64>>>>,
+    pub(crate) service_epochs: RwLock<FastHashMap<String, FastHashMap<RealmId, Weak<AtomicU64>>>>,
     pub(crate) services: Arc<ServiceRegistryInner>,
     pub(crate) components: Arc<ComponentRegistryInner>,
     pub(crate) events: Arc<EventEmitterInner>,
@@ -372,25 +372,86 @@ impl RootState {
     pub(crate) fn service_epoch_counter(&self, name: &str, realm: RealmId) -> Arc<AtomicU64> {
         {
             let epochs = read(&self.service_epochs);
-            if let Some(counter) = epochs.get(name).and_then(|realms| realms.get(&realm)) {
-                return Arc::clone(counter);
+            if let Some(counter) = epochs
+                .get(name)
+                .and_then(|realms| realms.get(&realm))
+                .and_then(Weak::upgrade)
+            {
+                return counter;
             }
         }
         let mut epochs = write(&self.service_epochs);
-        Arc::clone(
-            epochs
-                .entry(name.to_owned())
-                .or_default()
-                .entry(realm)
-                .or_insert_with(|| Arc::new(AtomicU64::new(1))),
-        )
+        let realms = epochs.entry(name.to_owned()).or_default();
+        if let Some(counter) = realms.get(&realm).and_then(Weak::upgrade) {
+            return counter;
+        }
+        let counter = Arc::new(AtomicU64::new(1));
+        realms.insert(realm, Arc::downgrade(&counter));
+        counter
     }
 
     #[inline]
     pub(crate) fn bump_service_epoch(&self, name: &str, realm: RealmId) {
-        let epochs = read(&self.service_epochs);
-        if let Some(counter) = epochs.get(name).and_then(|realms| realms.get(&realm)) {
-            counter.fetch_add(1, Ordering::Release);
+        {
+            let epochs = read(&self.service_epochs);
+            let Some(weak) = epochs.get(name).and_then(|realms| realms.get(&realm)) else {
+                return;
+            };
+            if let Some(counter) = weak.upgrade() {
+                counter.fetch_add(1, Ordering::Release);
+                return;
+            }
+        }
+        let mut epochs = write(&self.service_epochs);
+        let remove_service = if let Some(realms) = epochs.get_mut(name) {
+            if let Some(weak) = realms.get(&realm) {
+                if let Some(counter) = weak.upgrade() {
+                    counter.fetch_add(1, Ordering::Release);
+                } else {
+                    realms.remove(&realm);
+                }
+            }
+            realms.is_empty()
+        } else {
+            false
+        };
+        if remove_service {
+            epochs.remove(name);
+        }
+    }
+
+    pub(crate) fn prune_dead_service_epochs(&self, isolates: &NamedIsolateMap) {
+        if isolates.is_empty() {
+            return;
+        }
+        let has_dead = {
+            let epochs = read(&self.service_epochs);
+            isolates.iter().any(|(name, entry)| {
+                epochs
+                    .get(name.as_str())
+                    .and_then(|realms| realms.get(&entry.realm))
+                    .is_some_and(|weak| weak.strong_count() == 0)
+            })
+        };
+        if !has_dead {
+            return;
+        }
+        let mut epochs = write(&self.service_epochs);
+        for (name, entry) in isolates {
+            let remove_service = if let Some(realms) = epochs.get_mut(name.as_str()) {
+                if realms
+                    .get(&entry.realm)
+                    .is_some_and(|weak| weak.strong_count() == 0)
+                {
+                    realms.remove(&entry.realm);
+                }
+                realms.is_empty()
+            } else {
+                false
+            };
+            if remove_service {
+                epochs.remove(name.as_str());
+            }
         }
     }
 
@@ -599,7 +660,7 @@ impl Context {
             has_root_realms_typed: AtomicBool::new(false),
             root_realms: RwLock::new(FastHashMap::default()),
             root_realms_typed: RwLock::new(FastHashMap::default()),
-            service_epochs: RwLock::new(HashMap::new()),
+            service_epochs: RwLock::new(FastHashMap::default()),
             services,
             components: Arc::new(ComponentRegistryInner::new()),
             events: Arc::new(EventEmitterInner::new("ctx")),
