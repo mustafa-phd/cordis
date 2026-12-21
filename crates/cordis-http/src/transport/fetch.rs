@@ -27,7 +27,7 @@ use crate::error::HttpError;
 use crate::events::{AbortSignal, FetchInit};
 use crate::proxy_pool::LruProxyPool;
 use crate::socks::ConnectTimeoutRegistry;
-use crate::ssrf::SsrfDnsCache;
+use crate::ssrf::{SsrfDnsCache, is_private_ip};
 
 use super::connector::{
     CachedProxyClient, DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_HEADERS_TIMEOUT_MS, DirectConnector,
@@ -36,6 +36,7 @@ use super::connector::{
     validate_request_headers,
 };
 use super::forward_proxy::{HttpForwardProxyConn, execute_http_forward_proxy};
+use super::worker::{CachedPinnedClient, LruPinnedClientPool, PinnedClientKey};
 
 const DEFAULT_MAX_REDIRECTS: usize = 20;
 
@@ -45,6 +46,7 @@ pub(super) async fn execute_fetch(
     guarded_client: &Client,
     pool: &Rc<RefCell<LruProxyPool<CachedProxyClient>>>,
     guarded_pool: &Rc<RefCell<LruProxyPool<CachedProxyClient>>>,
+    pinned_pool: &Rc<RefCell<LruPinnedClientPool<CachedPinnedClient>>>,
     connect_timeouts: &ConnectTimeoutRegistry,
     http_tls: &Arc<RustlsClientConfig>,
     dns_cache: &SsrfDnsCache,
@@ -61,6 +63,7 @@ pub(super) async fn execute_fetch(
             guarded_client,
             pool,
             guarded_pool,
+            pinned_pool,
             connect_timeouts,
             http_tls,
             dns_cache,
@@ -250,6 +253,7 @@ async fn execute_fetch_once(
     guarded_client: &Client,
     pool: &Rc<RefCell<LruProxyPool<CachedProxyClient>>>,
     guarded_pool: &Rc<RefCell<LruProxyPool<CachedProxyClient>>>,
+    pinned_pool: &Rc<RefCell<LruPinnedClientPool<CachedPinnedClient>>>,
     connect_timeouts: &ConnectTimeoutRegistry,
     http_tls: &Arc<RustlsClientConfig>,
     dns_cache: &SsrfDnsCache,
@@ -305,7 +309,8 @@ async fn execute_fetch_once(
     }
 
     let mut _pinned_addr_guard = None;
-    let is_pinned_request = init.pinned_addrs.is_some();
+    let mut _pooled_pinned_client = None;
+    let mut used_pooled_pinned_client = false;
     let client = if let Some(ref proxy) = init.proxy {
         if let Some(ref addrs) = init.pinned_addrs {
             // Dedicated per-request PinnedAddrRegistry and non-shared Client so pinned
@@ -349,23 +354,61 @@ async fn execute_fetch_once(
             entry.client.clone()
         }
     } else if let Some(ref addrs) = init.pinned_addrs {
-        // Use a dedicated per-request PinnedAddrRegistry and non-shared Client so
-        // pinned requests never reuse idle keep-alive sockets from unpinned DNS or
-        // from a different pinned IP set, and never poison `default_client`'s pool.
-        let pinned_registry = PinnedAddrRegistry::new();
-        if let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default()) {
-            _pinned_addr_guard = Some(pinned_registry.register(host, port, addrs.clone()));
+        // Fail closed before consulting or inserting into the pinned direct pool.
+        if addrs.is_empty() {
+            return Err(HttpError::network(
+                &init.method,
+                url.as_str(),
+                Some(Arc::new(io::Error::new(
+                    io::ErrorKind::AddrNotAvailable,
+                    "pinned address list is empty",
+                ))),
+            ));
         }
-        let connector = DirectConnector {
-            connect_timeouts: connect_timeouts.clone(),
-            pinned_addrs: pinned_registry,
-            block_private_ips: init.block_private_ips,
-            dns_cache: Some(dns_cache.clone()),
+        if init.block_private_ips && addrs.iter().any(|addr| is_private_ip(addr.ip())) {
+            return Err(HttpError::config_error(format!(
+                "{SSRF_BLOCKED_PREFIX} blocked IP address"
+            )));
+        }
+        let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default()) else {
+            return Err(HttpError::config_error(
+                "pinned request URL must have a valid host and port",
+            ));
         };
-        Client::builder()
-            .connector(connector.clone())
-            .tls_connector(RustlsTlsConnector::from(Arc::clone(http_tls)).connector(connector))
-            .build(build_shared_client_cfg("CORDIS-HTTP-PINNED"))
+
+        let key = PinnedClientKey::new(host, port, addrs, init.block_private_ips);
+        let entry = {
+            let mut p = pinned_pool.borrow_mut();
+            used_pooled_pinned_client = p.capacity() > 0;
+            p.get_or_insert_with(
+                key,
+                |canonical_key| {
+                    let pinned_registry = PinnedAddrRegistry::new();
+                    let guard = pinned_registry.register(
+                        canonical_key.host(),
+                        canonical_key.port(),
+                        canonical_key.addrs().to_vec(),
+                    );
+                    let connector = DirectConnector {
+                        connect_timeouts: connect_timeouts.clone(),
+                        pinned_addrs: pinned_registry,
+                        block_private_ips: init.block_private_ips,
+                        dns_cache: Some(dns_cache.clone()),
+                    };
+                    let client = Client::builder()
+                        .connector(connector.clone())
+                        .tls_connector(
+                            RustlsTlsConnector::from(Arc::clone(http_tls)).connector(connector),
+                        )
+                        .build(build_shared_client_cfg("CORDIS-HTTP-PINNED"));
+                    Ok::<CachedPinnedClient, HttpError>(CachedPinnedClient::new(client, guard))
+                },
+                |evicted| evicted.close(),
+            )?
+        };
+        let client = entry.client.clone();
+        _pooled_pinned_client = Some(entry);
+        client
     } else if init.block_private_ips {
         guarded_client.clone()
     } else {
@@ -381,7 +424,9 @@ async fn execute_fetch_once(
     for (name, val) in validated_headers {
         req = req.header(name, val);
     }
-    if (init.keep_alive == Some(false) || (is_pinned_request && init.keep_alive != Some(true)))
+    let is_unpooled_pinned_request = init.pinned_addrs.is_some() && !used_pooled_pinned_client;
+    if (init.keep_alive == Some(false)
+        || (is_unpooled_pinned_request && init.keep_alive != Some(true)))
         && !init.headers.contains("connection")
     {
         req = req.header(
