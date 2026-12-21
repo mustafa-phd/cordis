@@ -344,3 +344,105 @@ async fn take_injected_config_from_def_site_and_custom_merge() {
         vec!["inject", "outer", "inner"]
     );
 }
+
+#[tokio::test]
+async fn intercept_named_batch_matches_sequential_resolution_and_empty_identity() {
+    use std::any::Any;
+
+    let root = Context::new();
+    root.provide(Arc::new(Foo)).unwrap();
+    root.provide(Arc::new(TaggedFoo)).unwrap();
+
+    let outer = root.intercept::<TaggedFoo>(FooConfig {
+        tags: vec!["ancestor".to_owned()],
+        ..Default::default()
+    });
+
+    // Empty batch returns identical ContextNode pointer.
+    let empty =
+        outer.intercept_named_batch(std::iter::empty::<(&str, Arc<dyn Any + Send + Sync>)>());
+    assert!(outer.ptr_eq(&empty));
+
+    let batch_entries: Vec<(&str, Arc<dyn Any + Send + Sync>)> = vec![
+        (
+            Foo::NAME,
+            Arc::new(FooConfig {
+                a: Some(1),
+                b: Some(1),
+                ..Default::default()
+            }),
+        ),
+        (
+            TaggedFoo::NAME,
+            Arc::new(FooConfig {
+                tags: vec!["first".to_owned()],
+                ..Default::default()
+            }),
+        ),
+        (
+            Foo::NAME,
+            Arc::new(FooConfig {
+                b: Some(2),
+                c: Some(3),
+                ..Default::default()
+            }),
+        ),
+        (
+            TaggedFoo::NAME,
+            Arc::new(FooConfig {
+                tags: vec!["second".to_owned()],
+                ..Default::default()
+            }),
+        ),
+    ];
+
+    let batch_ctx = outer.intercept_named_batch(batch_entries);
+    let seq_ctx = outer
+        .intercept::<Foo>(FooConfig {
+            a: Some(1),
+            b: Some(1),
+            ..Default::default()
+        })
+        .intercept::<TaggedFoo>(FooConfig {
+            tags: vec!["first".to_owned()],
+            ..Default::default()
+        })
+        .intercept::<Foo>(FooConfig {
+            b: Some(2),
+            c: Some(3),
+            ..Default::default()
+        })
+        .intercept::<TaggedFoo>(FooConfig {
+            tags: vec!["second".to_owned()],
+            ..Default::default()
+        });
+
+    assert_eq!(
+        batch_ctx.service::<Foo>().unwrap().resolve_intercept(),
+        seq_ctx.service::<Foo>().unwrap().resolve_intercept()
+    );
+    assert_eq!(
+        batch_ctx.service::<Foo>().unwrap().resolve_intercept(),
+        FooConfig {
+            a: Some(1),
+            b: Some(2),
+            c: Some(3),
+            tags: Vec::new(),
+        }
+    );
+    assert_eq!(
+        batch_ctx
+            .service::<TaggedFoo>()
+            .unwrap()
+            .resolve_intercept(),
+        seq_ctx.service::<TaggedFoo>().unwrap().resolve_intercept()
+    );
+    assert_eq!(
+        batch_ctx
+            .service::<TaggedFoo>()
+            .unwrap()
+            .resolve_intercept()
+            .tags,
+        vec!["ancestor", "first", "second"]
+    );
+}

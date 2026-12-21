@@ -430,3 +430,93 @@ fn blake3_hasher_finalize_xof_into_matches_standard_prefix_and_is_deterministic(
     h2.finalize_xof_into(&mut xof_c);
     assert_ne!(xof_a, xof_c);
 }
+
+#[test]
+#[ignore = "release scaling benchmark: run with cargo test --release -- --ignored --nocapture"]
+fn bench_context_batch_isolate_and_intercept_scaling() {
+    use cordis_core::RealmId;
+    use std::any::Any;
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    let root = Context::new();
+    for &k in &[10usize, 50, 100, 200] {
+        let iso_entries: Vec<(String, Option<RealmId>)> = (0..k)
+            .map(|i| (format!("svc_{i}"), Some(RealmId::new())))
+            .collect();
+        let iters = if k <= 50 { 500 } else { 200 };
+
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            let mut ctx = root.clone();
+            for (name, realm) in &iso_entries {
+                ctx = ctx.isolate_named(name.clone(), *realm);
+            }
+            black_box(ctx);
+        }
+        let seq_iso = t0.elapsed();
+
+        let t1 = Instant::now();
+        for _ in 0..iters {
+            let ctx = root.isolate_named_batch(
+                iso_entries
+                    .iter()
+                    .map(|(name, realm)| (name.clone(), *realm)),
+            );
+            black_box(ctx);
+        }
+        let batch_iso = t1.elapsed();
+
+        let int_entries: Vec<(String, Arc<dyn Any + Send + Sync>)> = (0..k)
+            .flat_map(|i| {
+                let name = format!("svc_{i}");
+                [
+                    (
+                        name.clone(),
+                        Arc::new(i as u64) as Arc<dyn Any + Send + Sync>,
+                    ),
+                    (name, Arc::new(Some(i as u64)) as Arc<dyn Any + Send + Sync>),
+                ]
+            })
+            .collect();
+
+        let t2 = Instant::now();
+        for _ in 0..iters {
+            let mut ctx = root.clone();
+            for i in 0..k {
+                let name = format!("svc_{i}");
+                ctx = ctx.intercept_named(name.clone(), i as u64);
+                ctx = ctx.intercept_named(name, Some(i as u64));
+            }
+            black_box(ctx);
+        }
+        let seq_int = t2.elapsed();
+
+        let t3 = Instant::now();
+        for _ in 0..iters {
+            let ctx = root.intercept_named_batch(
+                int_entries
+                    .iter()
+                    .map(|(name, meta)| (name.clone(), Arc::clone(meta))),
+            );
+            black_box(ctx);
+        }
+        let batch_int = t3.elapsed();
+
+        let iso_speedup = seq_iso.as_secs_f64() / batch_iso.as_secs_f64().max(1e-9);
+        let int_speedup = seq_int.as_secs_f64() / batch_int.as_secs_f64().max(1e-9);
+        eprintln!(
+            "K={k:3}: isolate seq={seq_iso:?} batch={batch_iso:?} ({iso_speedup:.1}x) | intercept seq={seq_int:?} batch={batch_int:?} ({int_speedup:.1}x)"
+        );
+        if k >= 50 {
+            assert!(
+                batch_iso < seq_iso,
+                "expected batch isolate to outperform sequential at K={k}"
+            );
+            assert!(
+                batch_int < seq_int,
+                "expected batch intercept to outperform sequential at K={k}"
+            );
+        }
+    }
+}
