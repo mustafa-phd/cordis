@@ -767,7 +767,7 @@ async fn overlay_files_are_fetched_concurrently_during_reload() {
 }
 
 #[tokio::test]
-async fn unversioned_read_falls_back_to_single_base_stat_only_when_conditional_stat_supported() {
+async fn unversioned_read_skips_post_read_stat_fallback_even_when_conditional_stat_supported() {
     struct CustomVersionlessReadFs {
         inner: Arc<MemoryFs>,
         conditional_stat: bool,
@@ -825,7 +825,7 @@ async fn unversioned_read_falls_back_to_single_base_stat_only_when_conditional_s
         }
     }
 
-    for (conditional_stat, expected_base_stats) in [(true, 1usize), (false, 0usize)] {
+    for conditional_stat in [true, false] {
         let mem = Arc::new(MemoryFs::new());
         let tree: BTreeMap<String, MemoryTree> = [
             (
@@ -876,8 +876,8 @@ async fn unversioned_read_falls_back_to_single_base_stat_only_when_conditional_s
         assert_eq!(provider.reads.load(Ordering::SeqCst), 4);
         assert_eq!(
             provider.base_stats.load(Ordering::SeqCst),
-            expected_base_stats,
-            "conditional_stat={conditional_stat}"
+            0,
+            "post-read base stat fallback must not run (conditional_stat={conditional_stat})"
         );
         assert_eq!(
             provider.overlay_stats.load(Ordering::SeqCst),
