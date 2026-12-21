@@ -12,6 +12,7 @@ use crate::entry::{
     Stats, TransferOptions, WriteOptions, WriteResult,
 };
 use crate::error::{FsError, FsErrorCode, FsResult};
+use crate::intercept::{FsIntercept, FsPermissionSet, FsPolicy};
 use crate::path::{PathInput, assert_location, is_hierarchical, resolve_path};
 use crate::provider::{
     BoxFuture, ByteStream, FsProvider, RangeCapability, SupportedOps, bytes_stream, empty_stream,
@@ -144,7 +145,7 @@ impl Drop for CopyAcquireFuture {
     }
 }
 
-use cordis_core::{is_scheme_only as is_scheme_prefix, sleep_ms};
+use cordis_core::{Scoped, Service, is_scheme_only as is_scheme_prefix, sleep_ms};
 
 fn normalize_prefix(prefix: &str) -> FsResult<String> {
     if prefix.is_empty() {
@@ -495,12 +496,46 @@ impl Drop for MountGuard {
 #[derive(Clone)]
 pub struct Fs {
     inner: Arc<FsInner>,
+    base_url: Option<Url>,
+    policy: Option<Arc<FsPolicy>>,
 }
 
 impl Default for Fs {
     fn default() -> Self {
         Self::new()
     }
+}
+
+impl Service for Fs {
+    const NAME: &'static str = "std:fs";
+    type Metadata = FsIntercept;
+
+    fn merge_intercept(&self, values: &[Self::Metadata]) -> Self::Metadata {
+        let mut merged = FsIntercept::default();
+        for layer in values {
+            merged = merged.intersect(layer);
+        }
+        merged
+    }
+}
+
+fn normalize_base_url(mut url: Url) -> FsResult<Url> {
+    if !is_hierarchical(&url) {
+        return Err(FsError::new(
+            FsErrorCode::InvalidPath,
+            Some(url.clone()),
+            format!("invalid base URL {url}"),
+        ));
+    }
+    url.set_query(None);
+    url.set_fragment(None);
+    if !url.path().ends_with('/') {
+        let mut path = url.path().to_owned();
+        path.push('/');
+        url.set_path(&path);
+    }
+    assert_location(&url)?;
+    Ok(url)
 }
 
 impl Fs {
@@ -515,27 +550,14 @@ impl Fs {
                     watchers: Vec::new(),
                 }),
             }),
+            base_url: None,
+            policy: None,
         }
     }
 
     /// Create a new [`Fs`] service with a default directory base URL.
     pub fn with_base_url(base: impl Into<PathInput>) -> FsResult<Self> {
-        let mut url = resolve_path(base, None)?;
-        if !is_hierarchical(&url) {
-            return Err(FsError::new(
-                FsErrorCode::InvalidPath,
-                Some(url.clone()),
-                format!("invalid base URL {url}"),
-            ));
-        }
-        url.set_query(None);
-        url.set_fragment(None);
-        if !url.path().ends_with('/') {
-            let mut path = url.path().to_owned();
-            path.push('/');
-            url.set_path(&path);
-        }
-        assert_location(&url)?;
+        let url = normalize_base_url(resolve_path(base, None)?)?;
         Ok(Self {
             inner: Arc::new(FsInner {
                 base_url: Some(url),
@@ -545,12 +567,63 @@ impl Fs {
                     watchers: Vec::new(),
                 }),
             }),
+            base_url: None,
+            policy: None,
         })
     }
 
     /// Return the configured base URL, if any.
     pub fn base_url(&self) -> Option<&Url> {
-        self.inner.base_url.as_ref()
+        self.base_url.as_ref().or(self.inner.base_url.as_ref())
+    }
+
+    /// Return the active compiled intercept policy for this view, if restricted.
+    pub fn policy(&self) -> Option<&FsPolicy> {
+        self.policy.as_deref()
+    }
+
+    /// Derive a narrowed [`Fs`] view sharing mounts and watchers with `self` while intersecting
+    /// `intercept` with any existing policy on `self`.
+    pub fn with_intercept(&self, intercept: FsIntercept) -> FsResult<Fs> {
+        let base_url = match intercept.base_url() {
+            Some(url) => Some(normalize_base_url(url.clone())?),
+            None => self.base_url.clone(),
+        };
+        let merged = match &self.policy {
+            Some(existing) => existing.intercept().intersect(&intercept),
+            None => intercept,
+        };
+        let policy = if merged.is_unrestricted() {
+            None
+        } else {
+            Some(Arc::new(FsPolicy::compile(merged)?))
+        };
+        Ok(Self {
+            inner: Arc::clone(&self.inner),
+            base_url,
+            policy,
+        })
+    }
+
+    /// Derive a scoped [`Fs`] view from a [`Scoped<Fs>`] handle by resolving its merged
+    /// `ctx.intercept::<Fs>(...)` metadata.
+    pub fn from_scoped(scoped: &Scoped<Fs>) -> FsResult<Fs> {
+        let intercept = scoped.resolve_intercept();
+        scoped.inner().with_intercept(intercept)
+    }
+
+    #[inline]
+    fn check_policy(&self, url: &Url, required: FsPermissionSet, op: &str) -> FsResult<()> {
+        let Some(ref policy) = self.policy else {
+            return Ok(());
+        };
+        if policy.permits(url, required) {
+            return Ok(());
+        }
+        Err(FsError::intercept_denied(
+            Some(url.clone()),
+            format!("intercept policy denied {op}() for {url}"),
+        ))
     }
 
     /// Mount `provider` at `prefix` (a scheme like `"memory:"`, a URL like `"file:///"`, or `""`).
@@ -685,6 +758,7 @@ impl Fs {
         slices: &[SliceRange],
         if_match: Option<String>,
     ) -> FsResult<ByteStream> {
+        self.check_policy(url, FsPermissionSet::READ, "read")?;
         let mount = self.route(url)?;
         mount.require_op(FsOp::Read, url)?;
         let ops = mount.provider.supported_ops();
@@ -790,6 +864,7 @@ impl Fs {
         source: WriteSource,
         options: WriteOptions,
     ) -> FsResult<WriteResult> {
+        self.check_policy(url, FsPermissionSet::WRITE, "write")?;
         if options.exclusive && options.if_match.is_some() {
             return Err(FsError::new(
                 FsErrorCode::InvalidPath,
@@ -954,6 +1029,15 @@ impl Fs {
         };
 
         if !staged && !(options.exclusive && ops.realpath) {
+            if self.policy.is_some()
+                && ops.realpath
+                && ops.stat
+                && let Ok(stats) = provider.stat(url.clone(), false).await
+                && stats.entry_type == EntryType::Symlink
+                && let Ok(resolved) = provider.realpath(url.clone()).await
+            {
+                self.check_policy(&resolved.url, FsPermissionSet::WRITE, "write")?;
+            }
             if options.if_match.is_some() && !native {
                 if is_hierarchical(url) && url.path().ends_with('/') {
                     return Err(FsError::new(
@@ -982,6 +1066,7 @@ impl Fs {
 
         let dest = target.url;
         let stats = target.stats;
+        self.check_policy(&dest, FsPermissionSet::WRITE, "write")?;
 
         if is_hierarchical(&dest) && dest.path().ends_with('/') {
             return Err(FsError::new(
@@ -1096,6 +1181,10 @@ impl Fs {
     /// Check whether `mode` access is permitted on `path`.
     pub async fn access(&self, path: impl Into<PathInput>, mode: AccessMode) -> FsResult<()> {
         let url = self.resolve(path)?;
+        let required = match mode {
+            AccessMode::Write => FsPermissionSet::WRITE,
+        };
+        self.check_policy(&url, required, "access")?;
         let mount = self.route(&url)?;
         mount.require_op(FsOp::Access, &url)?;
         mount.provider.access(url, mode).await
@@ -1109,6 +1198,8 @@ impl Fs {
     ) -> FsResult<()> {
         let from = self.resolve(src)?;
         let to = self.resolve(dest)?;
+        self.check_policy(&from, FsPermissionSet::WRITE, "rename")?;
+        self.check_policy(&to, FsPermissionSet::WRITE, "rename")?;
         let mount = self.route(&from)?;
         if self.route(&to)?.id != mount.id {
             return Err(FsError::new(
@@ -1124,6 +1215,7 @@ impl Fs {
     /// Remove a file, empty directory, or recursively a directory tree.
     pub async fn remove(&self, path: impl Into<PathInput>, options: RemoveOptions) -> FsResult<()> {
         let url = self.resolve(path)?;
+        self.check_policy(&url, FsPermissionSet::WRITE, "remove")?;
         let mount = self.route(&url)?;
         mount.require_op(FsOp::Remove, &url)?;
         match mount.provider.remove(url, options.recursive).await {
@@ -1136,6 +1228,7 @@ impl Fs {
     /// Report metadata for an entry.
     pub async fn stat(&self, path: impl Into<PathInput>, options: StatOptions) -> FsResult<Stats> {
         let url = self.resolve(path)?;
+        self.check_policy(&url, FsPermissionSet::READ, "stat")?;
         let mount = self.route(&url)?;
         mount.require_op(FsOp::Stat, &url)?;
         mount.provider.stat(url, options.follow).await
@@ -1158,6 +1251,7 @@ impl Fs {
     }
 
     pub(crate) async fn list_dir(&self, url: &Url) -> FsResult<Vec<DirEntryRef>> {
+        self.check_policy(url, FsPermissionSet::READ, "readdir")?;
         let mount = self.route(url)?;
         mount.require_op(FsOp::Readdir, url)?;
         let mut stream = mount.provider.readdir(url.clone()).await?;
@@ -1186,6 +1280,7 @@ impl Fs {
     /// Create a directory (and optionally missing parents with `recursive: true`).
     pub async fn mkdir(&self, path: impl Into<PathInput>, options: MkdirOptions) -> FsResult<()> {
         let url = self.resolve(path)?;
+        self.check_policy(&url, FsPermissionSet::WRITE, "mkdir")?;
         let mount = self.route(&url)?;
         mount.require_op(FsOp::Mkdir, &url)?;
         mount.provider.mkdir(url, options.recursive).await
@@ -1198,6 +1293,7 @@ impl Fs {
         path: impl Into<PathInput>,
     ) -> FsResult<()> {
         let url = self.resolve(path)?;
+        self.check_policy(&url, FsPermissionSet::WRITE, "symlink")?;
         let mount = self.route(&url)?;
         mount.require_op(FsOp::Symlink, &url)?;
         mount.provider.symlink(target.into(), url).await
@@ -1206,6 +1302,7 @@ impl Fs {
     /// Read the stored target of a symbolic link.
     pub async fn readlink(&self, path: impl Into<PathInput>) -> FsResult<String> {
         let url = self.resolve(path)?;
+        self.check_policy(&url, FsPermissionSet::READ, "readlink")?;
         let mount = self.route(&url)?;
         mount.require_op(FsOp::Readlink, &url)?;
         Ok(mount.provider.readlink(url).await?.target)
@@ -1214,6 +1311,7 @@ impl Fs {
     /// Resolve all symbolic links in `path`, or return the resolved URL as-is if the provider has no `realpath`.
     pub async fn realpath(&self, path: impl Into<PathInput>) -> FsResult<Url> {
         let url = self.resolve(path)?;
+        self.check_policy(&url, FsPermissionSet::READ, "realpath")?;
         let mount = self.route(&url)?;
         if !mount.provider.supported_ops().realpath {
             return Ok(url);
@@ -1230,6 +1328,8 @@ impl Fs {
     ) -> FsResult<()> {
         let from = self.resolve(src)?;
         let to = self.resolve(dest)?;
+        self.check_policy(&from, FsPermissionSet::READ, "copy")?;
+        self.check_policy(&to, FsPermissionSet::WRITE, "copy")?;
         if contains(&from, &to) {
             return Err(FsError::new(
                 FsErrorCode::InvalidPath,
@@ -1468,6 +1568,7 @@ impl Fs {
         options: WatchOptions,
     ) -> FsResult<Arc<Watcher>> {
         let url = self.resolve(path)?;
+        self.check_policy(&url, FsPermissionSet::WATCH, "watch")?;
         let mount = self.route(&url)?;
         mount.require_op(FsOp::Watch, &url)?;
         let watcher = Arc::new(Watcher::new(url, options));
@@ -2525,5 +2626,509 @@ mod tests {
             "expected 1 simulated collision + 1 successful staged write"
         );
         assert_eq!(lock(&staged.files).get("/out.bin"), Some(&payload));
+    }
+
+    #[cfg(feature = "memory")]
+    #[tokio::test]
+    async fn intercept_denies_every_fs_and_ref_method_fail_fast() {
+        use crate::memory::MemoryFs;
+
+        let fs = Fs::new();
+        let mem = Arc::new(MemoryFs::new());
+        let _guard = fs.mount("memory:", mem).unwrap();
+
+        fs.mkdir("memory:///allowed/sub", MkdirOptions { recursive: true })
+            .await
+            .unwrap();
+        fs.mkdir("memory:///secret", MkdirOptions { recursive: true })
+            .await
+            .unwrap();
+        fs.file("memory:///allowed/hello.txt")
+            .unwrap()
+            .write("hello", WriteOptions::default())
+            .await
+            .unwrap();
+        fs.file("memory:///secret/data.txt")
+            .unwrap()
+            .write("top-secret", WriteOptions::default())
+            .await
+            .unwrap();
+
+        let deny_all = fs.with_intercept(FsIntercept::deny_all()).unwrap();
+
+        // FileRef methods
+        let file_ref = deny_all.file("memory:///allowed/hello.txt").unwrap();
+        assert_eq!(
+            file_ref.stream(None).err().unwrap().code,
+            FsErrorCode::InterceptDenied
+        );
+        assert_eq!(
+            file_ref.bytes(None).await.unwrap_err().code,
+            FsErrorCode::InterceptDenied
+        );
+        assert_eq!(
+            file_ref.text(None).await.unwrap_err().code,
+            FsErrorCode::InterceptDenied
+        );
+        assert_eq!(
+            file_ref
+                .write("nope", WriteOptions::default())
+                .await
+                .unwrap_err()
+                .code,
+            FsErrorCode::InterceptDenied
+        );
+
+        // DirRef methods
+        let dir_ref = deny_all.dir("memory:///allowed").unwrap();
+        assert_eq!(
+            dir_ref.list().await.unwrap_err().code,
+            FsErrorCode::InterceptDenied
+        );
+
+        // Every Fs entry point
+        assert_eq!(
+            deny_all
+                .access("memory:///allowed/hello.txt", AccessMode::Write)
+                .await
+                .unwrap_err()
+                .code,
+            FsErrorCode::InterceptDenied
+        );
+        assert_eq!(
+            deny_all
+                .rename("memory:///allowed/hello.txt", "memory:///allowed/moved.txt")
+                .await
+                .unwrap_err()
+                .code,
+            FsErrorCode::InterceptDenied
+        );
+        assert_eq!(
+            deny_all
+                .remove("memory:///allowed/hello.txt", RemoveOptions::default())
+                .await
+                .unwrap_err()
+                .code,
+            FsErrorCode::InterceptDenied
+        );
+        assert_eq!(
+            deny_all
+                .stat("memory:///allowed/hello.txt", StatOptions::default())
+                .await
+                .unwrap_err()
+                .code,
+            FsErrorCode::InterceptDenied
+        );
+        assert_eq!(
+            deny_all
+                .exists("memory:///allowed/hello.txt")
+                .await
+                .unwrap_err()
+                .code,
+            FsErrorCode::InterceptDenied
+        );
+        assert_eq!(
+            deny_all
+                .readdir("memory:///allowed")
+                .await
+                .unwrap_err()
+                .code,
+            FsErrorCode::InterceptDenied
+        );
+        assert_eq!(
+            deny_all
+                .mkdir("memory:///allowed/newdir", MkdirOptions::default())
+                .await
+                .unwrap_err()
+                .code,
+            FsErrorCode::InterceptDenied
+        );
+        assert_eq!(
+            deny_all
+                .symlink("hello.txt", "memory:///allowed/link")
+                .await
+                .unwrap_err()
+                .code,
+            FsErrorCode::InterceptDenied
+        );
+        assert_eq!(
+            deny_all
+                .readlink("memory:///secret/link")
+                .await
+                .unwrap_err()
+                .code,
+            FsErrorCode::InterceptDenied
+        );
+        assert_eq!(
+            deny_all
+                .realpath("memory:///secret/link")
+                .await
+                .unwrap_err()
+                .code,
+            FsErrorCode::InterceptDenied
+        );
+        assert_eq!(
+            deny_all
+                .copy(
+                    "memory:///allowed/hello.txt",
+                    "memory:///allowed/copy.txt",
+                    CopyOptions::default(),
+                )
+                .await
+                .unwrap_err()
+                .code,
+            FsErrorCode::InterceptDenied
+        );
+        assert_eq!(
+            deny_all
+                .watch("memory:///allowed", WatchOptions::default())
+                .err()
+                .unwrap()
+                .code,
+            FsErrorCode::InterceptDenied
+        );
+
+        // Read-only view allows read/stat/readdir/watch(if granted) and propagates policy to DirEntryRef children.
+        let ro = fs
+            .with_intercept(
+                FsIntercept::allow("memory:///allowed/", FsPermissionSet::READ_WATCH)
+                    .with_base_url(Url::parse("memory:///allowed").unwrap()),
+            )
+            .unwrap();
+        assert_eq!(ro.base_url().map(Url::as_str), Some("memory:///allowed/"));
+        assert_eq!(
+            ro.file("hello.txt").unwrap().text(None).await.unwrap(),
+            "hello"
+        );
+        assert!(ro.stat("hello.txt", StatOptions::default()).await.is_ok());
+        assert!(ro.watch(".", WatchOptions::default()).is_ok());
+
+        let entries = ro.readdir(".").await.unwrap();
+        let file_entry = entries
+            .iter()
+            .find_map(|e| e.as_file())
+            .expect("hello.txt in listing");
+        assert_eq!(file_entry.text(None).await.unwrap(), "hello");
+        assert_eq!(
+            file_entry
+                .write("mutated", WriteOptions::default())
+                .await
+                .unwrap_err()
+                .code,
+            FsErrorCode::InterceptDenied
+        );
+    }
+
+    #[cfg(feature = "memory")]
+    #[tokio::test]
+    async fn nested_scoped_intercept_intersection_never_widens() {
+        use crate::memory::MemoryFs;
+        use cordis_core::Context;
+
+        let ctx = Context::new();
+        let fs = Fs::new();
+        let mem = Arc::new(MemoryFs::new());
+        let _guard = fs.mount("memory:", mem).unwrap();
+
+        fs.mkdir("memory:///workspace/docs", MkdirOptions { recursive: true })
+            .await
+            .unwrap();
+        fs.file("memory:///workspace/docs/guide.md")
+            .unwrap()
+            .write("guide", WriteOptions::default())
+            .await
+            .unwrap();
+        fs.file("memory:///workspace/root.txt")
+            .unwrap()
+            .write("root", WriteOptions::default())
+            .await
+            .unwrap();
+
+        ctx.provide::<Fs>(Arc::new(fs)).unwrap();
+
+        // Unrestricted context -> zero-overhead policy: None
+        let unrestricted_scoped = ctx.service::<Fs>().unwrap();
+        let unrestricted_fs = Fs::from_scoped(&unrestricted_scoped).unwrap();
+        assert!(unrestricted_fs.policy().is_none());
+
+        // Outer context: READ | WRITE on memory:///workspace/
+        let outer_ctx = ctx.intercept::<Fs>(FsIntercept::allow(
+            "memory:///workspace/",
+            FsPermissionSet::READ | FsPermissionSet::WRITE,
+        ));
+        // Inner context attempts to narrow to docs/ READ and widen to memory: ALL + file: ALL
+        let inner_ctx = outer_ctx.intercept::<Fs>(
+            FsIntercept::allow("memory:///workspace/docs/", FsPermissionSet::READ)
+                .with_scheme("memory", FsPermissionSet::WATCH)
+                .with_scheme("file", FsPermissionSet::ALL),
+        );
+
+        let scoped = inner_ctx.service::<Fs>().unwrap();
+        let narrowed = Fs::from_scoped(&scoped).unwrap();
+
+        // Allowed: READ under memory:///workspace/docs/
+        assert_eq!(
+            narrowed
+                .file("memory:///workspace/docs/guide.md")
+                .unwrap()
+                .text(None)
+                .await
+                .unwrap(),
+            "guide"
+        );
+        // Denied: WRITE under docs/ (inner narrowed out WRITE)
+        assert_eq!(
+            narrowed
+                .file("memory:///workspace/docs/guide.md")
+                .unwrap()
+                .write("no", WriteOptions::default())
+                .await
+                .unwrap_err()
+                .code,
+            FsErrorCode::InterceptDenied
+        );
+        // Denied: WATCH (outer did not grant WATCH, inner cannot widen)
+        assert_eq!(
+            narrowed
+                .watch("memory:///workspace/docs", WatchOptions::default())
+                .err()
+                .unwrap()
+                .code,
+            FsErrorCode::InterceptDenied
+        );
+        // Denied: READ outside docs/
+        assert_eq!(
+            narrowed
+                .stat("memory:///workspace/root.txt", StatOptions::default())
+                .await
+                .unwrap_err()
+                .code,
+            FsErrorCode::InterceptDenied
+        );
+        // Denied: file: scheme (outer only allowed memory:///workspace/)
+        assert_eq!(
+            narrowed
+                .stat("file:///etc/hosts", StatOptions::default())
+                .await
+                .unwrap_err()
+                .code,
+            FsErrorCode::InterceptDenied
+        );
+    }
+
+    #[cfg(feature = "memory")]
+    #[tokio::test]
+    async fn rename_copy_dual_endpoints_and_symlink_escape_are_blocked() {
+        use crate::memory::MemoryFs;
+
+        let fs = Fs::new();
+        let mem = Arc::new(MemoryFs::new());
+        let _guard = fs.mount("memory:", mem).unwrap();
+
+        fs.mkdir("memory:///src", MkdirOptions { recursive: true })
+            .await
+            .unwrap();
+        fs.mkdir("memory:///dst", MkdirOptions { recursive: true })
+            .await
+            .unwrap();
+        fs.mkdir("memory:///outside", MkdirOptions { recursive: true })
+            .await
+            .unwrap();
+
+        fs.file("memory:///src/a.txt")
+            .unwrap()
+            .write("alpha", WriteOptions::default())
+            .await
+            .unwrap();
+        fs.file("memory:///outside/target.txt")
+            .unwrap()
+            .write("protected", WriteOptions::default())
+            .await
+            .unwrap();
+
+        // READ on /src/, WRITE on /dst/
+        let scoped = fs
+            .with_intercept(
+                FsIntercept::allow("memory:///src/", FsPermissionSet::READ)
+                    .with_rule("memory:///dst/", FsPermissionSet::WRITE),
+            )
+            .unwrap();
+
+        // copy(src -> dst) succeeds because src has READ and dst has WRITE
+        scoped
+            .copy(
+                "memory:///src/a.txt",
+                "memory:///dst/a.txt",
+                CopyOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            fs.file("memory:///dst/a.txt")
+                .unwrap()
+                .text(None)
+                .await
+                .unwrap(),
+            "alpha"
+        );
+
+        // copy(dst -> dst) denied because dst lacks READ
+        assert_eq!(
+            scoped
+                .copy(
+                    "memory:///dst/a.txt",
+                    "memory:///dst/b.txt",
+                    CopyOptions::default(),
+                )
+                .await
+                .unwrap_err()
+                .code,
+            FsErrorCode::InterceptDenied
+        );
+        // copy(src -> src) denied because src lacks WRITE
+        assert_eq!(
+            scoped
+                .copy(
+                    "memory:///src/a.txt",
+                    "memory:///src/b.txt",
+                    CopyOptions::default(),
+                )
+                .await
+                .unwrap_err()
+                .code,
+            FsErrorCode::InterceptDenied
+        );
+
+        // rename(src -> dst) denied because src lacks WRITE
+        assert_eq!(
+            scoped
+                .rename("memory:///src/a.txt", "memory:///dst/moved.txt")
+                .await
+                .unwrap_err()
+                .code,
+            FsErrorCode::InterceptDenied
+        );
+        // rename(dst -> src) denied because src lacks WRITE
+        assert_eq!(
+            scoped
+                .rename("memory:///dst/a.txt", "memory:///src/moved.txt")
+                .await
+                .unwrap_err()
+                .code,
+            FsErrorCode::InterceptDenied
+        );
+
+        // Symlink-target write checks using a provider with realpath + symlink support
+        // (both staged atomic via file_target and non-atomic direct write).
+        struct SymlinkEscapeProvider {
+            write_calls: std::sync::atomic::AtomicUsize,
+            link_url: Url,
+            outside_target: Url,
+        }
+
+        impl FsProvider for SymlinkEscapeProvider {
+            fn supported_ops(&self) -> SupportedOps {
+                SupportedOps {
+                    write: true,
+                    stat: true,
+                    realpath: true,
+                    rename: true,
+                    remove: true,
+                    ..SupportedOps::default()
+                }
+            }
+
+            fn capabilities(&self) -> crate::provider::Capabilities {
+                crate::provider::Capabilities {
+                    exclusive: true,
+                    atomic: false,
+                    ..crate::provider::Capabilities::default()
+                }
+            }
+
+            fn stat(&self, url: Url, follow: bool) -> BoxFuture<'_, FsResult<Stats>> {
+                let is_link = url == self.link_url;
+                Box::pin(async move {
+                    let entry_type = if is_link && !follow {
+                        EntryType::Symlink
+                    } else {
+                        EntryType::File
+                    };
+                    Ok(Stats {
+                        entry_type,
+                        size: 9,
+                        mtime_ms: 0,
+                        mode: Some(0o644),
+                        ino: None,
+                        dev: None,
+                        version: None,
+                    })
+                })
+            }
+
+            fn realpath(&self, url: Url) -> BoxFuture<'_, FsResult<crate::entry::RealpathResult>> {
+                let resolved = if url == self.link_url {
+                    self.outside_target.clone()
+                } else {
+                    url
+                };
+                Box::pin(async move { Ok(crate::entry::RealpathResult { url: resolved }) })
+            }
+
+            fn write(
+                &self,
+                _url: Url,
+                _body: ByteStream,
+                _options: TransferOptions,
+            ) -> BoxFuture<'_, FsResult<WriteResult>> {
+                self.write_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async { Ok(WriteResult::default()) })
+            }
+        }
+
+        let link_url = Url::parse("sym:///dst/escape_link").unwrap();
+        let outside_target = Url::parse("sym:///outside/target.txt").unwrap();
+        let sym_provider = Arc::new(SymlinkEscapeProvider {
+            write_calls: std::sync::atomic::AtomicUsize::new(0),
+            link_url: link_url.clone(),
+            outside_target,
+        });
+        let _sym_guard = fs
+            .mount("sym:", Arc::clone(&sym_provider) as Arc<dyn FsProvider>)
+            .unwrap();
+        let sym_scoped = fs
+            .with_intercept(FsIntercept::allow("sym:///dst/", FsPermissionSet::WRITE))
+            .unwrap();
+
+        let atomic_err = sym_scoped
+            .file(link_url.clone())
+            .unwrap()
+            .write(
+                "pwned-atomic",
+                WriteOptions {
+                    atomic: true,
+                    ..WriteOptions::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(atomic_err.code, FsErrorCode::InterceptDenied);
+
+        let direct_err = sym_scoped
+            .file(link_url)
+            .unwrap()
+            .write("pwned-direct", WriteOptions::default())
+            .await
+            .unwrap_err();
+        assert_eq!(direct_err.code, FsErrorCode::InterceptDenied);
+
+        assert_eq!(
+            sym_provider
+                .write_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "symlink-target intercept check must block before any provider write"
+        );
     }
 }

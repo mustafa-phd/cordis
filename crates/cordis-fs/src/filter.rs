@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use crate::error::{FsError, FsErrorCode, FsResult};
+use crate::glob::GlobPattern;
 
 /// Filter predicate deciding whether a relative path (separated by `/`) below a watched directory is kept.
 pub type FilterPredicate = Arc<dyn Fn(&str, bool) -> bool + Send + Sync>;
@@ -67,7 +68,10 @@ fn contains(base: &str, path: &str) -> bool {
             && path.as_bytes()[base.len()] == b'/')
 }
 
-fn matches_upward(pattern: &GlobPattern, path: &str) -> bool {
+fn matches_upward(pattern: Option<&GlobPattern>, path: &str) -> bool {
+    let Some(pattern) = pattern else {
+        return true;
+    };
     let mut end = path.len();
     loop {
         if pattern.matches(&path[..end]) {
@@ -146,255 +150,10 @@ fn unescape_glob(segment: &str) -> String {
     out
 }
 
-fn static_literal(segment: &str) -> Option<String> {
-    let mut out = String::with_capacity(segment.len());
-    let mut chars = segment.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' => {
-                let next = chars.next()?;
-                out.push(next);
-            }
-            '*' | '?' | '[' => return None,
-            _ => out.push(c),
-        }
-    }
-    Some(out)
-}
-
-#[derive(Clone)]
-enum GlobSegment {
-    Globstar,
-    Literal(String),
-    Pattern(String),
-}
-
-#[derive(Clone)]
-struct GlobPattern {
-    match_all: bool,
-    segments: Vec<GlobSegment>,
-}
-
-impl GlobPattern {
-    fn compile(pattern: &str) -> Self {
-        if pattern == "." {
-            return Self {
-                match_all: true,
-                segments: Vec::new(),
-            };
-        }
-        let mut segments = Vec::new();
-        for seg in pattern.split('/') {
-            if seg == "**" {
-                if !matches!(segments.last(), Some(GlobSegment::Globstar)) {
-                    segments.push(GlobSegment::Globstar);
-                }
-            } else if let Some(lit) = static_literal(seg) {
-                segments.push(GlobSegment::Literal(lit));
-            } else {
-                segments.push(GlobSegment::Pattern(seg.to_owned()));
-            }
-        }
-        Self {
-            match_all: false,
-            segments,
-        }
-    }
-
-    fn matches(&self, path: &str) -> bool {
-        if self.match_all {
-            return true;
-        }
-        match_segments(&self.segments, path)
-    }
-}
-
-#[inline]
-fn next_segment(path: &str, pos: usize) -> (&str, Option<usize>) {
-    match path[pos..].find('/') {
-        Some(rel_slash) => (&path[pos..pos + rel_slash], Some(pos + rel_slash + 1)),
-        None => (&path[pos..], None),
-    }
-}
-
-fn match_segments(pat: &[GlobSegment], path: &str) -> bool {
-    let mut pi = 0;
-    let mut pos: Option<usize> = Some(0);
-    let mut star_pi: Option<usize> = None;
-    let mut star_pos: Option<usize> = None;
-
-    while let Some(cur_pos) = pos {
-        if pi < pat.len() {
-            match &pat[pi] {
-                GlobSegment::Globstar => {
-                    while pi < pat.len() && matches!(pat[pi], GlobSegment::Globstar) {
-                        pi += 1;
-                    }
-                    if pi == pat.len() {
-                        return true;
-                    }
-                    star_pi = Some(pi);
-                    star_pos = Some(cur_pos);
-                    continue;
-                }
-                GlobSegment::Literal(lit) => {
-                    let (seg, next_pos) = next_segment(path, cur_pos);
-                    if lit == seg {
-                        pi += 1;
-                        pos = next_pos;
-                        continue;
-                    }
-                }
-                GlobSegment::Pattern(seg_pat) => {
-                    let (seg, next_pos) = next_segment(path, cur_pos);
-                    if match_segment(seg_pat, seg) {
-                        pi += 1;
-                        pos = next_pos;
-                        continue;
-                    }
-                }
-            }
-        }
-
-        if let (Some(sp), Some(spos)) = (star_pi, star_pos) {
-            let (_, next_star_pos) = next_segment(path, spos);
-            star_pos = next_star_pos;
-            pos = next_star_pos;
-            pi = sp;
-        } else {
-            return false;
-        }
-    }
-
-    while pi < pat.len() && matches!(pat[pi], GlobSegment::Globstar) {
-        pi += 1;
-    }
-    pi == pat.len()
-}
-
-fn match_segment(pattern: &str, text: &str) -> bool {
-    let p_bytes = pattern.as_bytes();
-    let mut pi = 0;
-    let mut ti = 0;
-    let mut star_pi: Option<usize> = None;
-    let mut star_ti = 0;
-
-    while ti < text.len() {
-        if pi < pattern.len() {
-            let pc = pattern[pi..].chars().next().expect("valid utf-8 boundary");
-            match pc {
-                '*' => {
-                    while pi < pattern.len() && p_bytes[pi] == b'*' {
-                        pi += 1;
-                    }
-                    if pi == pattern.len() {
-                        return true;
-                    }
-                    star_pi = Some(pi);
-                    star_ti = ti;
-                    continue;
-                }
-                '?' => {
-                    let tc = text[ti..].chars().next().expect("valid utf-8 boundary");
-                    pi += 1;
-                    ti += tc.len_utf8();
-                    continue;
-                }
-                '\\' => {
-                    let next_pi = pi + 1;
-                    if let Some(esc) = pattern[next_pi..].chars().next() {
-                        let tc = text[ti..].chars().next().expect("valid utf-8 boundary");
-                        if esc == tc {
-                            pi = next_pi + esc.len_utf8();
-                            ti += tc.len_utf8();
-                            continue;
-                        }
-                    }
-                }
-                '[' => {
-                    let tc = text[ti..].chars().next().expect("valid utf-8 boundary");
-                    match match_bracket(&pattern[pi + 1..], tc) {
-                        Some((true, consumed)) => {
-                            pi = pi + 1 + consumed;
-                            ti += tc.len_utf8();
-                            continue;
-                        }
-                        Some((false, _)) => {}
-                        None => {
-                            if tc == '[' {
-                                pi += 1;
-                                ti += 1;
-                                continue;
-                            }
-                        }
-                    }
-                }
-                _ => {
-                    let tc = text[ti..].chars().next().expect("valid utf-8 boundary");
-                    if pc == tc {
-                        pi += pc.len_utf8();
-                        ti += tc.len_utf8();
-                        continue;
-                    }
-                }
-            }
-        }
-
-        if let Some(sp) = star_pi {
-            let tc = text[star_ti..]
-                .chars()
-                .next()
-                .expect("valid utf-8 boundary");
-            star_ti += tc.len_utf8();
-            ti = star_ti;
-            pi = sp;
-        } else {
-            return false;
-        }
-    }
-
-    while pi < pattern.len() && p_bytes[pi] == b'*' {
-        pi += 1;
-    }
-    pi == pattern.len()
-}
-
-fn match_bracket(p: &str, ch: char) -> Option<(bool, usize)> {
-    let mut chars = p.char_indices().peekable();
-    let (_, first) = *chars.peek()?;
-    let negated = matches!(first, '!' | '^');
-    if negated {
-        chars.next();
-    }
-    let mut matched = false;
-    let mut has_item = false;
-    while let Some((idx, c)) = chars.next() {
-        if c == ']' && has_item {
-            let result = if negated { !matched } else { matched };
-            return Some((result, idx + 1));
-        }
-        has_item = true;
-        let mut lookahead = chars.clone();
-        if let (Some((_, '-')), Some((_, end))) = (lookahead.next(), lookahead.next())
-            && end != ']'
-        {
-            if c <= ch && ch <= end {
-                matched = true;
-            }
-            chars.next();
-            chars.next();
-            continue;
-        }
-        if c == ch {
-            matched = true;
-        }
-    }
-    None
-}
-
 struct Rule {
     negated: bool,
-    pattern: GlobPattern,
+    /// `None` represents normalized `"."`, which matches every path under the watched directory.
+    pattern: Option<GlobPattern>,
     base: String,
 }
 
@@ -419,16 +178,21 @@ pub fn create_filter(filter: &WatchFilter) -> FsResult<FilterPredicate> {
                     ));
                 };
                 let base = scan_base(&pattern);
+                let compiled = if pattern == "." {
+                    None
+                } else {
+                    Some(GlobPattern::compile(&pattern))
+                };
                 rules.push(Rule {
                     negated,
-                    pattern: GlobPattern::compile(&pattern),
+                    pattern: compiled,
                     base,
                 });
             }
             Ok(Arc::new(move |path: &str, is_directory: bool| {
                 let mut matched_index: Option<usize> = None;
                 for (idx, rule) in rules.iter().enumerate().rev() {
-                    if matches_upward(&rule.pattern, path) {
+                    if matches_upward(rule.pattern.as_ref(), path) {
                         matched_index = Some(idx);
                         break;
                     }
@@ -462,7 +226,10 @@ mod tests {
         assert!(GlobPattern::compile("a?c").matches("abc"));
         assert!(!GlobPattern::compile("a?c").matches("ac"));
         assert!(GlobPattern::compile("***").matches(""));
-        assert!(GlobPattern::compile(".").matches("any/nested/path.txt"));
+        assert!(GlobPattern::compile(".").matches("."));
+        assert!(!GlobPattern::compile(".").matches("any/nested/path.txt"));
+        let dot_filter = create_filter(&WatchFilter::Patterns(vec![".".to_owned()])).unwrap();
+        assert!(dot_filter("any/nested/path.txt", false));
 
         // Globstar zero, one, and many segments
         let gs = GlobPattern::compile("src/**/index.ts");
