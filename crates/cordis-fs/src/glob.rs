@@ -1,11 +1,58 @@
 //! Zero-allocation, zero-regex iterative glob matcher compatible with POSIX globs
 //! and `picomatch(..., { dot: true })`.
 //!
-//! Uses an O(1)-space iterative two-pointer segment matcher for all path depths and
-//! an ASCII byte-slice fast path with UTF-8 fallback, supporting `*` (single segment),
-//! `?` (single non-`/` char), `**` (zero or more segments), `[...]` character classes
-//! (with `!`/`^` negation and ranges), `{a,b}` brace alternations (in [`GlobMatcher`]),
-//! and `\` character escapes.
+//! [`GlobPattern`] uses an O(1)-space iterative two-pointer segment matcher for all path
+//! depths with an ASCII byte-slice fast path and UTF-8 fallback. [`GlobMatcher`] compiles
+//! `{a,b}` brace alternations directly into a bounded flat Thompson NFA automaton with an
+//! O(1) `HashSet` fast path for pure literal patterns, preventing exponential brace
+//! expansion while supporting `*` (single segment), `?` (single non-`/` char), `**` (zero
+//! or more segments), `[...]` character classes (with `!`/`^` negation and ranges),
+//! `{a,b}` brace alternations, and `\` character escapes.
+
+use std::collections::HashSet;
+use std::fmt;
+
+/// Maximum byte length allowed for a single glob pattern in [`GlobMatcher`].
+pub const MAX_PATTERN_BYTES: usize = 4096;
+/// Maximum `{...}` brace nesting depth allowed in [`GlobMatcher`].
+pub const MAX_BRACE_DEPTH: usize = 16;
+/// Maximum number of compiled NFA states allowed in a [`GlobMatcher`] automaton.
+pub const MAX_AUTOMATON_STATES: usize = 4096;
+/// Threshold for stack-allocated zero-heap-allocation bitset simulation in `is_match`.
+const STACK_STATE_LIMIT: usize = 512;
+const STACK_WORDS: usize = STACK_STATE_LIMIT / 64;
+
+/// Error returned by [`GlobMatcher::try_new`] when a glob pattern exceeds compile-time bounds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GlobError {
+    /// A single pattern exceeded [`MAX_PATTERN_BYTES`].
+    PatternTooLong { len: usize, max: usize },
+    /// Brace nesting `{...}` exceeded [`MAX_BRACE_DEPTH`].
+    MaxBraceDepthExceeded { depth: usize, max: usize },
+    /// The compiled glob automaton exceeded [`MAX_AUTOMATON_STATES`].
+    MaxStatesExceeded { states: usize, max: usize },
+}
+
+impl fmt::Display for GlobError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::PatternTooLong { len, max } => {
+                write!(f, "glob pattern length {len} exceeds maximum {max} bytes")
+            }
+            Self::MaxBraceDepthExceeded { depth, max } => {
+                write!(f, "glob brace nesting depth {depth} exceeds maximum {max}")
+            }
+            Self::MaxStatesExceeded { states, max } => {
+                write!(
+                    f,
+                    "compiled glob automaton size {states} exceeds maximum {max} states"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for GlobError {}
 
 /// Compiled single-pattern glob using O(1)-space iterative two-pointer matching.
 #[derive(Debug, Clone)]
@@ -48,41 +95,92 @@ impl GlobPattern {
     }
 }
 
-/// Compiled set of glob patterns with `{a,b}` brace expansion and `picomatch` `{ dot: true }` semantics.
+/// Compiled set of glob patterns with bounded `{a,b}` brace automaton and `picomatch` `{ dot: true }` semantics.
+///
+/// Pure literal patterns are stored in a [`HashSet`] for O(1) exact lookups; wildcard and
+/// brace patterns are compiled into a single flat Thompson NFA without Cartesian expansion.
 #[derive(Debug, Clone, Default)]
 pub struct GlobMatcher {
-    patterns: Vec<GlobPattern>,
+    literals: HashSet<String>,
+    nfa: Option<GlobNfa>,
 }
 
 impl GlobMatcher {
-    /// Compiles a list of glob patterns, expanding `{a,b}` brace alternations and trimming leading `/`.
-    pub fn new(raw_patterns: &[String]) -> Self {
-        let mut patterns = Vec::new();
+    /// Compiles a list of glob patterns with strict compile-time bounds on pattern length,
+    /// brace nesting depth, and automaton state count.
+    pub fn try_new(raw_patterns: &[String]) -> Result<Self, GlobError> {
+        let mut literals = HashSet::new();
+        let mut builder = NfaBuilder::new();
+        let mut root: Option<usize> = None;
+
         for raw in raw_patterns {
-            for expanded in expand_braces(raw) {
-                let trimmed = expanded.trim_start_matches('/');
-                if trimmed.is_empty() {
-                    continue;
-                }
-                patterns.push(GlobPattern::compile(trimmed));
+            if let Some(entry) = compile_pattern_into(raw, &mut literals, &mut builder)? {
+                root = Some(match root {
+                    None => entry,
+                    Some(prev) => builder.add_state(State::Split(prev, entry))?,
+                });
             }
         }
-        Self { patterns }
+
+        let nfa = builder.finish(root);
+        Ok(Self { literals, nfa })
+    }
+
+    /// Compiles a list of glob patterns, supporting `{a,b}` brace alternations and trimming leading `/`.
+    ///
+    /// Enforces the same compile-time bounds as [`GlobMatcher::try_new`]; patterns exceeding
+    /// limits are safely skipped without panicking or allocating unbounded memory.
+    pub fn new(raw_patterns: &[String]) -> Self {
+        let mut literals = HashSet::new();
+        let mut builder = NfaBuilder::new();
+        let mut root: Option<usize> = None;
+
+        for raw in raw_patterns {
+            let saved_states = builder.states.len();
+            let saved_classes = builder.classes.len();
+            let res = compile_pattern_into(raw, &mut literals, &mut builder).and_then(|entry| {
+                if let Some(entry) = entry {
+                    let next_root = match root {
+                        None => entry,
+                        Some(prev) => builder.add_state(State::Split(prev, entry))?,
+                    };
+                    Ok(Some(next_root))
+                } else {
+                    Ok(root)
+                }
+            });
+            match res {
+                Ok(next_root) => root = next_root,
+                Err(_) => {
+                    builder.states.truncate(saved_states);
+                    builder.classes.truncate(saved_classes);
+                }
+            }
+        }
+
+        let nfa = builder.finish(root);
+        Self { literals, nfa }
     }
 
     /// Returns `true` if `path` (relative to root, using `/` separators) matches any pattern.
     ///
     /// Leading `/` characters are trimmed; empty paths never match.
-    /// Performs zero heap allocations per call.
+    /// Performs zero heap allocations per call for normal automaton sizes (`<= 512` states).
     pub fn is_match(&self, path: &str) -> bool {
-        if self.patterns.is_empty() {
+        if self.literals.is_empty() && self.nfa.is_none() {
             return false;
         }
         let normalized = path.trim_start_matches('/');
         if normalized.is_empty() {
             return false;
         }
-        self.patterns.iter().any(|pat| pat.matches(normalized))
+        if self.literals.contains(normalized) {
+            return true;
+        }
+        match &self.nfa {
+            Some(nfa) => nfa.is_match(normalized),
+            None => false,
+        }
     }
 }
 
@@ -102,57 +200,675 @@ fn static_literal(segment: &str) -> Option<String> {
     Some(out)
 }
 
-fn expand_braces(pattern: &str) -> Vec<String> {
-    let bytes = pattern.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' {
-            i += 2;
+#[derive(Debug, Clone)]
+enum BraceNode {
+    Raw(String),
+    Alt(Vec<Vec<BraceNode>>),
+}
+
+struct BraceFrame {
+    before: Vec<BraceNode>,
+    alts: Vec<Vec<BraceNode>>,
+}
+
+fn flush_raw(buf: &mut String, cur: &mut Vec<BraceNode>) {
+    if !buf.is_empty() {
+        cur.push(BraceNode::Raw(std::mem::take(buf)));
+    }
+}
+
+fn coalesce_raw(nodes: Vec<BraceNode>) -> Vec<BraceNode> {
+    let mut out: Vec<BraceNode> = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        match node {
+            BraceNode::Raw(s) => {
+                if let Some(BraceNode::Raw(prev)) = out.last_mut() {
+                    prev.push_str(&s);
+                } else if !s.is_empty() {
+                    out.push(BraceNode::Raw(s));
+                }
+            }
+            BraceNode::Alt(alts) => {
+                let coalesced_alts = alts.into_iter().map(coalesce_raw).collect();
+                out.push(BraceNode::Alt(coalesced_alts));
+            }
+        }
+    }
+    out
+}
+
+fn parse_braces(pattern: &str) -> Result<Vec<BraceNode>, GlobError> {
+    let mut stack: Vec<BraceFrame> = Vec::new();
+    let mut current: Vec<BraceNode> = Vec::new();
+    let mut raw_buf = String::new();
+    let mut chars = pattern.chars();
+
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                raw_buf.push('\\');
+                if let Some(next) = chars.next() {
+                    raw_buf.push(next);
+                }
+            }
+            '{' => {
+                if stack.len() >= MAX_BRACE_DEPTH {
+                    return Err(GlobError::MaxBraceDepthExceeded {
+                        depth: stack.len() + 1,
+                        max: MAX_BRACE_DEPTH,
+                    });
+                }
+                flush_raw(&mut raw_buf, &mut current);
+                stack.push(BraceFrame {
+                    before: std::mem::take(&mut current),
+                    alts: Vec::new(),
+                });
+            }
+            ',' if !stack.is_empty() => {
+                flush_raw(&mut raw_buf, &mut current);
+                if let Some(frame) = stack.last_mut() {
+                    frame.alts.push(std::mem::take(&mut current));
+                }
+            }
+            '}' if !stack.is_empty() => {
+                flush_raw(&mut raw_buf, &mut current);
+                if let Some(mut frame) = stack.pop() {
+                    frame.alts.push(std::mem::take(&mut current));
+                    current = frame.before;
+                    current.push(BraceNode::Alt(frame.alts));
+                }
+            }
+            _ => raw_buf.push(c),
+        }
+    }
+
+    flush_raw(&mut raw_buf, &mut current);
+
+    // Unwind any unclosed `{` frames back into literal `{` and `,` text.
+    while let Some(frame) = stack.pop() {
+        let mut rebuilt = frame.before;
+        rebuilt.push(BraceNode::Raw("{".to_owned()));
+        for alt in frame.alts {
+            rebuilt.extend(alt);
+            rebuilt.push(BraceNode::Raw(",".to_owned()));
+        }
+        rebuilt.extend(current);
+        current = rebuilt;
+    }
+
+    Ok(coalesce_raw(current))
+}
+
+fn trim_leading_slashes(nodes: &mut Vec<BraceNode>) {
+    while !nodes.is_empty() {
+        match &mut nodes[0] {
+            BraceNode::Raw(s) => {
+                let trimmed = s.trim_start_matches('/');
+                if trimmed.is_empty() {
+                    nodes.remove(0);
+                } else {
+                    if trimmed.len() != s.len() {
+                        *s = trimmed.to_owned();
+                    }
+                    break;
+                }
+            }
+            BraceNode::Alt(alts) => {
+                for alt in alts.iter_mut() {
+                    trim_leading_slashes(alt);
+                }
+                break;
+            }
+        }
+    }
+}
+
+fn try_extract_literal(nodes: &[BraceNode]) -> Option<String> {
+    if nodes.is_empty() {
+        return Some(String::new());
+    }
+    if nodes.len() == 1
+        && let BraceNode::Raw(ref s) = nodes[0]
+    {
+        return static_literal(s);
+    }
+    None
+}
+
+#[derive(Debug, Clone)]
+struct CharClass {
+    negated: bool,
+    ranges: Vec<(char, char)>,
+}
+
+impl CharClass {
+    #[inline]
+    fn matches(&self, ch: char) -> bool {
+        let mut found = false;
+        for &(lo, hi) in &self.ranges {
+            if lo <= ch && ch <= hi {
+                found = true;
+                break;
+            }
+        }
+        if self.negated { !found } else { found }
+    }
+}
+
+fn parse_bracket(p: &str) -> Option<(CharClass, usize)> {
+    let mut chars = p.char_indices().peekable();
+    let (_, first) = *chars.peek()?;
+    let negated = matches!(first, '!' | '^');
+    if negated {
+        chars.next();
+    }
+    let mut ranges = Vec::new();
+    let mut has_item = false;
+    while let Some((idx, c)) = chars.next() {
+        if c == ']' && has_item {
+            return Some((CharClass { negated, ranges }, idx + 1));
+        }
+        has_item = true;
+        let mut lookahead = chars.clone();
+        if let (Some((_, '-')), Some((_, end))) = (lookahead.next(), lookahead.next())
+            && end != ']'
+        {
+            ranges.push((c, end));
+            chars.next();
+            chars.next();
             continue;
         }
-        if bytes[i] == b'{' {
-            let mut depth = 0usize;
-            let mut close = None;
-            let mut parts = Vec::new();
-            let mut part_start = i + 1;
-            let mut j = i;
-            while j < bytes.len() {
-                if bytes[j] == b'\\' {
-                    j += 2;
-                    continue;
-                }
-                match bytes[j] {
-                    b'{' => depth += 1,
-                    b'}' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            parts.push(&pattern[part_start..j]);
-                            close = Some(j);
-                            break;
-                        }
-                    }
-                    b',' if depth == 1 => {
-                        parts.push(&pattern[part_start..j]);
-                        part_start = j + 1;
-                    }
-                    _ => {}
-                }
-                j += 1;
+        ranges.push((c, c));
+    }
+    None
+}
+
+#[derive(Debug, Clone)]
+enum Token {
+    Slash,
+    Globstar,
+    Star,
+    AnyNonSlash,
+    Char(char),
+    Class(CharClass),
+    Dead,
+}
+
+fn tokenize_raw(s: &str, at_seg_start: bool, at_end: bool) -> Vec<Token> {
+    let parts: Vec<&str> = s.split('/').collect();
+    let num_parts = parts.len();
+    let mut tokens = Vec::new();
+
+    for (idx, seg) in parts.into_iter().enumerate() {
+        if idx > 0 {
+            tokens.push(Token::Slash);
+        }
+        let seg_start = idx > 0 || at_seg_start;
+        let seg_end = idx + 1 < num_parts || at_end;
+        if seg == "**" && seg_start && seg_end {
+            // Collapse consecutive `/**/**` into a single `Globstar`.
+            if tokens.len() >= 2
+                && matches!(tokens[tokens.len() - 1], Token::Slash)
+                && matches!(tokens[tokens.len() - 2], Token::Globstar)
+            {
+                tokens.pop();
+            } else {
+                tokens.push(Token::Globstar);
             }
-            if let Some(close_idx) = close {
-                let prefix = &pattern[..i];
-                let suffix = &pattern[close_idx + 1..];
-                let mut results = Vec::new();
-                for part in parts {
-                    let combined = format!("{prefix}{part}{suffix}");
-                    results.extend(expand_braces(&combined));
+            continue;
+        }
+
+        let mut pos = 0;
+        while pos < seg.len() {
+            let c = seg[pos..].chars().next().expect("valid utf-8 boundary");
+            match c {
+                '*' => {
+                    while pos < seg.len() && seg.as_bytes()[pos] == b'*' {
+                        pos += 1;
+                    }
+                    tokens.push(Token::Star);
                 }
-                return results;
+                '?' => {
+                    pos += 1;
+                    tokens.push(Token::AnyNonSlash);
+                }
+                '\\' => {
+                    pos += 1;
+                    if let Some(esc) = seg[pos..].chars().next() {
+                        pos += esc.len_utf8();
+                        tokens.push(Token::Char(esc));
+                    } else {
+                        tokens.push(Token::Dead);
+                    }
+                }
+                '[' => match parse_bracket(&seg[pos + 1..]) {
+                    Some((class, consumed)) => {
+                        pos = pos + 1 + consumed;
+                        tokens.push(Token::Class(class));
+                    }
+                    None => {
+                        pos += 1;
+                        tokens.push(Token::Char('['));
+                    }
+                },
+                _ => {
+                    pos += c.len_utf8();
+                    tokens.push(Token::Char(c));
+                }
             }
         }
-        i += 1;
     }
-    vec![pattern.to_owned()]
+
+    tokens
+}
+
+#[derive(Debug, Clone, Copy)]
+enum State {
+    Match,
+    Dead,
+    Split(usize, usize),
+    Char { ch: char, next: usize },
+    AnyNonSlash { next: usize },
+    Any { next: usize },
+    Class { class_idx: usize, next: usize },
+}
+
+struct NfaBuilder {
+    states: Vec<State>,
+    classes: Vec<CharClass>,
+    match_state: usize,
+}
+
+impl NfaBuilder {
+    fn new() -> Self {
+        Self {
+            states: vec![State::Match],
+            classes: Vec::new(),
+            match_state: 0,
+        }
+    }
+
+    fn add_state(&mut self, state: State) -> Result<usize, GlobError> {
+        if self.states.len() >= MAX_AUTOMATON_STATES {
+            return Err(GlobError::MaxStatesExceeded {
+                states: self.states.len() + 1,
+                max: MAX_AUTOMATON_STATES,
+            });
+        }
+        let id = self.states.len();
+        self.states.push(state);
+        Ok(id)
+    }
+
+    fn add_class(&mut self, class: CharClass) -> usize {
+        let idx = self.classes.len();
+        self.classes.push(class);
+        idx
+    }
+
+    fn compile_tokens(
+        &mut self,
+        tokens: &[Token],
+        mut next: usize,
+        at_end: bool,
+    ) -> Result<usize, GlobError> {
+        let mut i = tokens.len();
+        while i > 0 {
+            i -= 1;
+            // Handle trailing `/**` when at the end of the entire pattern.
+            if at_end
+                && i == tokens.len() - 1
+                && matches!(tokens[i], Token::Globstar)
+                && i > 0
+                && matches!(tokens[i - 1], Token::Slash)
+            {
+                let s_any = self.add_state(State::Any { next: 0 })?;
+                let s_loop = self.add_state(State::Split(next, s_any))?;
+                self.states[s_any] = State::Any { next: s_loop };
+                let s_slash = self.add_state(State::Char {
+                    ch: '/',
+                    next: s_loop,
+                })?;
+                next = self.add_state(State::Split(next, s_slash))?;
+                i -= 1;
+                continue;
+            }
+
+            // Handle `/**/` (zero or more intermediate segments).
+            if matches!(tokens[i], Token::Slash)
+                && i >= 2
+                && matches!(tokens[i - 1], Token::Globstar)
+                && matches!(tokens[i - 2], Token::Slash)
+            {
+                let s_any = self.add_state(State::Any { next: 0 })?;
+                let s_slash_out = self.add_state(State::Char { ch: '/', next })?;
+                let s_branch = self.add_state(State::Split(s_any, s_slash_out))?;
+                self.states[s_any] = State::Any { next: s_branch };
+                let s_after_slash = self.add_state(State::Split(next, s_branch))?;
+                next = self.add_state(State::Char {
+                    ch: '/',
+                    next: s_after_slash,
+                })?;
+                i -= 2;
+                continue;
+            }
+
+            // Handle leading `**/` (zero or more leading segments).
+            if matches!(tokens[i], Token::Slash)
+                && i >= 1
+                && matches!(tokens[i - 1], Token::Globstar)
+            {
+                let s_any = self.add_state(State::Any { next: 0 })?;
+                let s_slash = self.add_state(State::Char { ch: '/', next })?;
+                let s_loop = self.add_state(State::Split(s_any, s_slash))?;
+                self.states[s_any] = State::Any { next: s_loop };
+                next = self.add_state(State::Split(next, s_loop))?;
+                i -= 1;
+                continue;
+            }
+
+            next = match &tokens[i] {
+                Token::Slash => self.add_state(State::Char { ch: '/', next })?,
+                Token::Char(ch) => self.add_state(State::Char { ch: *ch, next })?,
+                Token::AnyNonSlash => self.add_state(State::AnyNonSlash { next })?,
+                Token::Class(class) => {
+                    let class_idx = self.add_class(class.clone());
+                    self.add_state(State::Class { class_idx, next })?
+                }
+                Token::Star => {
+                    let s_step = self.add_state(State::AnyNonSlash { next: 0 })?;
+                    let s_loop = self.add_state(State::Split(next, s_step))?;
+                    self.states[s_step] = State::AnyNonSlash { next: s_loop };
+                    s_loop
+                }
+                Token::Globstar => {
+                    let s_any = self.add_state(State::Any { next: 0 })?;
+                    let s_loop = self.add_state(State::Split(next, s_any))?;
+                    self.states[s_any] = State::Any { next: s_loop };
+                    s_loop
+                }
+                Token::Dead => self.add_state(State::Dead)?,
+            };
+        }
+        Ok(next)
+    }
+
+    fn compile_seq(
+        &mut self,
+        nodes: &[BraceNode],
+        mut next: usize,
+        at_seg_start: bool,
+        at_end: bool,
+    ) -> Result<usize, GlobError> {
+        if nodes.is_empty() {
+            return Ok(next);
+        }
+        let mut seg_starts = Vec::with_capacity(nodes.len());
+        let mut cur_seg_start = at_seg_start;
+        for node in nodes {
+            seg_starts.push(cur_seg_start);
+            cur_seg_start = node_ends_at_seg_start(node, cur_seg_start);
+        }
+
+        for i in (0..nodes.len()).rev() {
+            let node_at_end = at_end && i == nodes.len() - 1;
+            let node_seg_start = seg_starts[i];
+            next = match &nodes[i] {
+                BraceNode::Raw(s) => {
+                    let tokens = tokenize_raw(s, node_seg_start, node_at_end);
+                    self.compile_tokens(&tokens, next, node_at_end)?
+                }
+                BraceNode::Alt(alts) => {
+                    if alts.is_empty() {
+                        next
+                    } else {
+                        let mut branch_entries = Vec::with_capacity(alts.len());
+                        for alt in alts {
+                            branch_entries.push(self.compile_seq(
+                                alt,
+                                next,
+                                node_seg_start,
+                                node_at_end,
+                            )?);
+                        }
+                        let mut combined = branch_entries.pop().expect("non-empty alts");
+                        while let Some(entry) = branch_entries.pop() {
+                            combined = self.add_state(State::Split(entry, combined))?;
+                        }
+                        combined
+                    }
+                }
+            };
+        }
+        Ok(next)
+    }
+
+    fn finish(self, root: Option<usize>) -> Option<GlobNfa> {
+        let start = root?;
+        Some(GlobNfa {
+            states: self.states,
+            classes: self.classes,
+            start,
+            match_state: self.match_state,
+        })
+    }
+}
+
+fn node_ends_at_seg_start(node: &BraceNode, incoming: bool) -> bool {
+    match node {
+        BraceNode::Raw(s) => {
+            if s.is_empty() {
+                incoming
+            } else {
+                s.ends_with('/')
+            }
+        }
+        BraceNode::Alt(alts) => {
+            !alts.is_empty()
+                && alts.iter().all(|alt| {
+                    let mut flag = incoming;
+                    for n in alt {
+                        flag = node_ends_at_seg_start(n, flag);
+                    }
+                    flag
+                })
+        }
+    }
+}
+
+fn compile_pattern_into(
+    raw: &str,
+    literals: &mut HashSet<String>,
+    builder: &mut NfaBuilder,
+) -> Result<Option<usize>, GlobError> {
+    if raw.len() > MAX_PATTERN_BYTES {
+        return Err(GlobError::PatternTooLong {
+            len: raw.len(),
+            max: MAX_PATTERN_BYTES,
+        });
+    }
+    let mut nodes = parse_braces(raw)?;
+    trim_leading_slashes(&mut nodes);
+    if nodes.is_empty() {
+        return Ok(None);
+    }
+    if let Some(lit) = try_extract_literal(&nodes) {
+        if !lit.is_empty() {
+            literals.insert(lit);
+        }
+        return Ok(None);
+    }
+    let entry = builder.compile_seq(&nodes, builder.match_state, true, true)?;
+    Ok(Some(entry))
+}
+
+#[derive(Debug, Clone)]
+struct GlobNfa {
+    states: Vec<State>,
+    classes: Vec<CharClass>,
+    start: usize,
+    match_state: usize,
+}
+
+impl GlobNfa {
+    fn is_match(&self, text: &str) -> bool {
+        if self.states.len() <= STACK_STATE_LIMIT {
+            self.is_match_stack(text)
+        } else {
+            self.is_match_heap(text)
+        }
+    }
+
+    fn is_match_stack(&self, text: &str) -> bool {
+        let word_count = self.states.len().div_ceil(64);
+        let mut curr = [0u64; STACK_WORDS];
+        let mut next = [0u64; STACK_WORDS];
+        let mut eps_stack = [0u16; STACK_STATE_LIMIT];
+
+        self.add_epsilon_stack(self.start, &mut curr, &mut eps_stack);
+
+        for ch in text.chars() {
+            for word in &mut next[..word_count] {
+                *word = 0;
+            }
+            let mut any_next = false;
+            for (wi, &word) in curr[..word_count].iter().enumerate() {
+                let mut bits = word;
+                while bits != 0 {
+                    let tz = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let sid = wi * 64 + tz;
+                    if let Some(target) = self.step_state(sid, ch) {
+                        self.add_epsilon_stack(target, &mut next, &mut eps_stack);
+                        any_next = true;
+                    }
+                }
+            }
+            if !any_next {
+                return false;
+            }
+            std::mem::swap(&mut curr, &mut next);
+        }
+
+        let mw = self.match_state / 64;
+        let mb = self.match_state % 64;
+        (curr[mw] & (1u64 << mb)) != 0
+    }
+
+    fn is_match_heap(&self, text: &str) -> bool {
+        let word_count = self.states.len().div_ceil(64);
+        let mut curr = vec![0u64; word_count];
+        let mut next = vec![0u64; word_count];
+        let mut eps_stack: Vec<usize> = Vec::with_capacity(64);
+
+        self.add_epsilon_heap(self.start, &mut curr, &mut eps_stack);
+
+        for ch in text.chars() {
+            next.fill(0);
+            let mut any_next = false;
+            for (wi, &word) in curr.iter().enumerate() {
+                let mut bits = word;
+                while bits != 0 {
+                    let tz = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let sid = wi * 64 + tz;
+                    if let Some(target) = self.step_state(sid, ch) {
+                        self.add_epsilon_heap(target, &mut next, &mut eps_stack);
+                        any_next = true;
+                    }
+                }
+            }
+            if !any_next {
+                return false;
+            }
+            std::mem::swap(&mut curr, &mut next);
+        }
+
+        let mw = self.match_state / 64;
+        let mb = self.match_state % 64;
+        (curr[mw] & (1u64 << mb)) != 0
+    }
+
+    #[inline]
+    fn step_state(&self, sid: usize, ch: char) -> Option<usize> {
+        match self.states[sid] {
+            State::Char { ch: expected, next } if ch == expected => Some(next),
+            State::AnyNonSlash { next } if ch != '/' => Some(next),
+            State::Any { next } => Some(next),
+            State::Class { class_idx, next }
+                if ch != '/' && self.classes[class_idx].matches(ch) =>
+            {
+                Some(next)
+            }
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn add_epsilon_stack(
+        &self,
+        start: usize,
+        set: &mut [u64; STACK_WORDS],
+        stack: &mut [u16; STACK_STATE_LIMIT],
+    ) {
+        let w0 = start / 64;
+        let m0 = 1u64 << (start % 64);
+        if (set[w0] & m0) != 0 {
+            return;
+        }
+        set[w0] |= m0;
+        let mut top = 0usize;
+        stack[top] = start as u16;
+        top += 1;
+        while top > 0 {
+            top -= 1;
+            let sid = stack[top] as usize;
+            if let State::Split(a, b) = self.states[sid] {
+                let wb = b / 64;
+                let mb = 1u64 << (b % 64);
+                if (set[wb] & mb) == 0 {
+                    set[wb] |= mb;
+                    stack[top] = b as u16;
+                    top += 1;
+                }
+                let wa = a / 64;
+                let ma = 1u64 << (a % 64);
+                if (set[wa] & ma) == 0 {
+                    set[wa] |= ma;
+                    stack[top] = a as u16;
+                    top += 1;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn add_epsilon_heap(&self, start: usize, set: &mut [u64], stack: &mut Vec<usize>) {
+        let w0 = start / 64;
+        let m0 = 1u64 << (start % 64);
+        if (set[w0] & m0) != 0 {
+            return;
+        }
+        set[w0] |= m0;
+        stack.clear();
+        stack.push(start);
+        while let Some(sid) = stack.pop() {
+            if let State::Split(a, b) = self.states[sid] {
+                let wb = b / 64;
+                let mb = 1u64 << (b % 64);
+                if (set[wb] & mb) == 0 {
+                    set[wb] |= mb;
+                    stack.push(b);
+                }
+                let wa = a / 64;
+                let ma = 1u64 << (a % 64);
+                if (set[wa] & ma) == 0 {
+                    set[wa] |= ma;
+                    stack.push(a);
+                }
+            }
+        }
+    }
 }
 
 #[inline]
@@ -561,5 +1277,152 @@ mod tests {
         {
             let _ = (char_elapsed, seg_elapsed);
         }
+    }
+
+    #[test]
+    fn adversarial_repeated_brace_groups_compile_linearly_and_match_fast() {
+        let pat25 = "{a,b}".repeat(25);
+        let t0 = Instant::now();
+        let matcher25 = GlobMatcher::try_new(std::slice::from_ref(&pat25)).unwrap();
+        let compile_elapsed = t0.elapsed();
+
+        let all_a = "a".repeat(25);
+        let all_b = "b".repeat(25);
+        let mixed = format!("{}a", "ab".repeat(12));
+        let wrong_char = format!("{}c", "a".repeat(24));
+
+        let t1 = Instant::now();
+        assert!(matcher25.is_match(&all_a));
+        assert!(matcher25.is_match(&all_b));
+        assert!(matcher25.is_match(&mixed));
+        assert!(!matcher25.is_match(&wrong_char));
+        assert!(!matcher25.is_match(&"a".repeat(24)));
+        assert!(!matcher25.is_match(&"a".repeat(26)));
+        let match_elapsed = t1.elapsed();
+
+        // Also verify `k = 18` via `GlobMatcher::new` (previously expanded 262,144 branches).
+        let pat18 = "{a,b}".repeat(18);
+        let matcher18 = GlobMatcher::new(&[pat18]);
+        assert!(matcher18.is_match(&"a".repeat(18)));
+        assert!(matcher18.is_match(&"b".repeat(18)));
+        assert!(!matcher18.is_match(&"c".repeat(18)));
+
+        // Empty-alternative brace chains must not overflow epsilon-closure stack.
+        let empty_chain = format!("{}x", "{,}".repeat(25));
+        let empty_matcher = GlobMatcher::try_new(&[empty_chain]).unwrap();
+        assert!(empty_matcher.is_match("x"));
+        assert!(!empty_matcher.is_match("y"));
+
+        #[cfg(not(debug_assertions))]
+        {
+            assert!(
+                compile_elapsed.as_micros() < 1_000,
+                "expected 25-group brace compile < 1ms, took {compile_elapsed:?}"
+            );
+            assert!(
+                match_elapsed.as_micros() < 1_000,
+                "expected 25-group brace match < 1ms, took {match_elapsed:?}"
+            );
+        }
+        #[cfg(debug_assertions)]
+        {
+            let _ = (compile_elapsed, match_elapsed);
+        }
+    }
+
+    #[test]
+    fn glob_matcher_enforces_depth_length_and_state_limits() {
+        // Nesting depth > MAX_BRACE_DEPTH returns MaxBraceDepthExceeded.
+        let deep = format!(
+            "{}a{}",
+            "{".repeat(MAX_BRACE_DEPTH + 1),
+            "}".repeat(MAX_BRACE_DEPTH + 1)
+        );
+        assert!(matches!(
+            GlobMatcher::try_new(std::slice::from_ref(&deep)),
+            Err(GlobError::MaxBraceDepthExceeded { .. })
+        ));
+        // GlobMatcher::new skips over-limit patterns safely while preserving valid ones.
+        let safe = GlobMatcher::new(&[deep, "*.rs".to_owned()]);
+        assert!(safe.is_match("lib.rs"));
+        assert!(!safe.is_match("a"));
+
+        // Pattern length > MAX_PATTERN_BYTES returns PatternTooLong.
+        let too_long = "a".repeat(MAX_PATTERN_BYTES + 1);
+        assert!(matches!(
+            GlobMatcher::try_new(&[too_long]),
+            Err(GlobError::PatternTooLong { .. })
+        ));
+
+        // Automaton state budget > MAX_AUTOMATON_STATES returns MaxStatesExceeded.
+        let many_patterns: Vec<String> = (0..100)
+            .map(|i| format!("prefix_{i}_{}*suffix", "x".repeat(50)))
+            .collect();
+        assert!(matches!(
+            GlobMatcher::try_new(&many_patterns),
+            Err(GlobError::MaxStatesExceeded { .. })
+        ));
+        let safe_many = GlobMatcher::new(&many_patterns);
+        assert!(safe_many.is_match(&format!("prefix_0_{}mid_suffix", "x".repeat(50))));
+    }
+
+    #[test]
+    fn glob_matcher_literal_fast_path_and_brace_edge_cases() {
+        // Pure literal patterns stay in the O(1) HashSet with no NFA allocated.
+        let lit_only = GlobMatcher::try_new(&[
+            "exact/path.txt".to_owned(),
+            "/leading/literal.md".to_owned(),
+            r"escaped\*star.txt".to_owned(),
+            r"\{literal,brace\}.txt".to_owned(),
+        ])
+        .unwrap();
+        assert!(lit_only.nfa.is_none());
+        assert_eq!(lit_only.literals.len(), 4);
+        assert!(lit_only.is_match("exact/path.txt"));
+        assert!(lit_only.is_match("leading/literal.md"));
+        assert!(lit_only.is_match("escaped*star.txt"));
+        assert!(!lit_only.is_match("escapedXXstar.txt"));
+        assert!(lit_only.is_match("{literal,brace}.txt"));
+        assert!(!lit_only.is_match("literal.txt"));
+
+        // Malformed unclosed braces are treated as literals (while closed inner braces still work).
+        let unclosed = GlobMatcher::try_new(&[
+            "foo{bar".to_owned(),
+            "foo{a,b".to_owned(),
+            "outer{a,{b,c}".to_owned(),
+        ])
+        .unwrap();
+        assert!(unclosed.is_match("foo{bar"));
+        assert!(unclosed.is_match("foo{a,b"));
+        assert!(unclosed.is_match("outer{a,b"));
+        assert!(unclosed.is_match("outer{a,c"));
+        assert!(!unclosed.is_match("outer{a,d"));
+
+        // Empty alternatives, leading slash inside braces, globstar + braces, and bracket edge cases.
+        let edges = GlobMatcher::try_new(&[
+            "{a,}.txt".to_owned(),
+            "{/x,/y}.md".to_owned(),
+            "{src,lib}/**/*.ts".to_owned(),
+            "[!a-z].bin".to_owned(),
+            "[^0-9].bin".to_owned(),
+            "[]a].bin".to_owned(),
+            "[a-].bin".to_owned(),
+            "[unclosed".to_owned(),
+            r"dangling\".to_owned(),
+        ])
+        .unwrap();
+        assert!(edges.is_match("a.txt"));
+        assert!(edges.is_match(".txt"));
+        assert!(edges.is_match("x.md"));
+        assert!(edges.is_match("y.md"));
+        assert!(edges.is_match("src/index.ts"));
+        assert!(edges.is_match("src/a/b/index.ts"));
+        assert!(edges.is_match("lib/deep/mod.ts"));
+        assert!(!edges.is_match("dist/index.ts"));
+        assert!(edges.is_match("Z.bin"));
+        assert!(edges.is_match("].bin"));
+        assert!(edges.is_match("-.bin"));
+        assert!(edges.is_match("[unclosed"));
+        assert!(!edges.is_match("dangling"));
     }
 }
