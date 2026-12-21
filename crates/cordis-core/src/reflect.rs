@@ -177,6 +177,7 @@ pub struct Located {
 pub(crate) struct AdmissionEntry {
     pub(crate) fiber: Option<Fiber>,
     pub(crate) impl_: Option<Arc<ServiceImpl>>,
+    pub(crate) optional_absent: bool,
 }
 
 impl AdmissionEntry {
@@ -225,6 +226,7 @@ pub(crate) struct TypedAdmissionHit {
     pub(crate) realm: Option<RealmId>,
     pub(crate) impl_: Option<Arc<ServiceImpl>>,
     pub(crate) value: Option<Arc<dyn Any + Send + Sync>>,
+    pub(crate) optional_absent: bool,
 }
 
 /// Lazy per-service epoch-validated per-fiber admission lookup cache (including negative hits).
@@ -234,30 +236,37 @@ pub(crate) struct AdmissionCache {
     pub(crate) typed: HashMap<TypeId, TypedCacheEntry>,
 }
 
-/// Resolves an access to service `name` from the def-site `ctx` in O(1) time.
-///
-/// Mirrors `packages/core/src/reflect.ts:L119-L142`:
-/// - `Some(Located { fiber: None, impl_: Some(impl_) })`: a fiber provides the impl itself in the same isolation realm.
-/// - `Some(Located { fiber: Some(fiber), impl_: Some(impl_) })`: the impl comes from the committed view of `fiber`.
-/// - `Some(Located { fiber: Some(fiber), impl_: None })`: `fiber` declares the service but has no active execution.
-/// - `None`: no fiber declares the service, or the walk crosses an isolation boundary for `name`.
-pub fn locate(ctx: &Context, name: &str) -> Option<Located> {
+pub(crate) fn locate_entry(ctx: &Context, name: &str) -> Option<AdmissionEntry> {
     let fiber = ctx.fiber();
     let base_scope = fiber.base_scope();
     let same_isolate = Arc::ptr_eq(&ctx.inner.isolate_named, base_scope.isolate_named())
         || ctx.isolate_version(name) == base_scope.isolate_version(name);
 
     if same_isolate {
-        return fiber.lookup_admission_named(name);
+        return fiber.lookup_admission_entry_named(name);
     }
 
     // `ctx` introduced an isolation boundary for `name` relative to its own fiber:
     // only own provisions matching `ctx`'s realm are visible; `inject` and ancestors are blocked.
     let key = ctx.realm_of(name);
-    fiber.find_provision(name, key).map(|provision| Located {
-        fiber: None,
-        impl_: Some(provision),
-    })
+    fiber
+        .find_provision(name, key)
+        .map(|provision| AdmissionEntry {
+            fiber: None,
+            impl_: Some(provision),
+            optional_absent: false,
+        })
+}
+
+/// Resolves an access to service `name` from the def-site `ctx` in O(1) time.
+///
+/// Mirrors `packages/core/src/reflect.ts:L119-L142`:
+/// - `Some(Located { fiber: None, impl_: Some(impl_) })`: a fiber provides the impl itself in the same isolation realm.
+/// - `Some(Located { fiber: Some(fiber), impl_: Some(impl_) })`: the impl comes from the committed view of `fiber`.
+/// - `Some(Located { fiber: Some(fiber), impl_: None })`: `fiber` declares the service but has no active execution or an optional dependency is absent.
+/// - `None`: no fiber declares the service, or the walk crosses an isolation boundary for `name`.
+pub fn locate(ctx: &Context, name: &str) -> Option<Located> {
+    locate_entry(ctx, name).map(|entry| entry.to_located())
 }
 
 #[derive(Default)]
@@ -488,14 +497,17 @@ impl ServiceRegistryInner {
                     realm: key,
                     impl_: Some(provision),
                     value: Some(value),
+                    optional_absent: false,
                 }
             })
         };
 
         let hit = hit.ok_or_else(|| AccessError::not_injected(S::NAME))?;
-        let mut impl_ = hit
-            .impl_
-            .ok_or_else(|| AccessError::inactive_context(S::NAME))?;
+        let mut impl_ = match hit.impl_ {
+            Some(impl_) => impl_,
+            None if hit.optional_absent => return Err(AccessError::not_provided(S::NAME)),
+            None => return Err(AccessError::inactive_context(S::NAME)),
+        };
         let override_realm = hit.realm.unwrap_or(impl_.isolate);
         let raw_value = if let Some(overrides) = &self.test_overrides
             && let Some(overridden) = overrides.get_by_typed::<S>(override_realm)
@@ -520,6 +532,103 @@ impl ServiceRegistryInner {
             use_site,
             def_site,
         ))
+    }
+
+    /// Direct typed optional service lookup path used by both `Context::optional_service`
+    /// and `ServiceRegistry::optional_service`.
+    #[inline]
+    pub(crate) fn resolve_optional_service_typed<S: Service>(
+        &self,
+        ctx: &Context,
+    ) -> Result<Option<Scoped<S>>, AccessError> {
+        let shadow_opt = ctx.inner.shadow.as_ref();
+        let def_fiber = match shadow_opt {
+            Some(shadow) => &shadow.fiber,
+            None => &ctx.inner.fiber,
+        };
+
+        if def_fiber.is_root() {
+            let Some(impl_) = self.get_impl_typed::<S>(ctx, false) else {
+                return Ok(None);
+            };
+            let typed = impl_
+                .value()
+                .downcast::<S>()
+                .map_err(|_| AccessError::type_mismatch(S::NAME, std::any::type_name::<S>()))?;
+            let (use_site, def_site) = if shadow_opt.is_none() {
+                (ctx.clone(), ctx.clone())
+            } else {
+                (ctx.use_site(), ctx.def_site())
+            };
+            return Ok(Some(Scoped::new_normalized(
+                typed,
+                impl_.ctx.clone(),
+                use_site,
+                def_site,
+            )));
+        }
+
+        let base_scope = def_fiber.base_scope();
+        let (same_isolate, def_ctx_owned) = match shadow_opt {
+            None => {
+                let same = Arc::ptr_eq(&ctx.inner.isolate_named, base_scope.isolate_named())
+                    || ctx.isolate_version(S::NAME) == base_scope.isolate_version(S::NAME);
+                (same, None)
+            }
+            Some(_) => {
+                let def_ctx = ctx.def_site();
+                let same = Arc::ptr_eq(&def_ctx.inner.isolate_named, base_scope.isolate_named())
+                    || def_ctx.isolate_version(S::NAME) == base_scope.isolate_version(S::NAME);
+                (same, Some(def_ctx))
+            }
+        };
+        let def_ref = def_ctx_owned.as_ref().unwrap_or(ctx);
+
+        let hit = if same_isolate {
+            def_fiber.lookup_admission_typed_value::<S>(def_ref)
+        } else {
+            let key = def_ref.realm_of_typed::<S>();
+            def_fiber.find_provision(S::NAME, key).map(|provision| {
+                let value = provision.value();
+                TypedAdmissionHit {
+                    realm: key,
+                    impl_: Some(provision),
+                    value: Some(value),
+                    optional_absent: false,
+                }
+            })
+        };
+
+        let hit = hit.ok_or_else(|| AccessError::not_injected(S::NAME))?;
+        let mut impl_ = match hit.impl_ {
+            Some(impl_) => impl_,
+            None if hit.optional_absent => return Ok(None),
+            None => return Err(AccessError::inactive_context(S::NAME)),
+        };
+        let override_realm = hit.realm.unwrap_or(impl_.isolate);
+        let raw_value = if let Some(overrides) = &self.test_overrides
+            && let Some(overridden) = overrides.get_by_typed::<S>(override_realm)
+        {
+            let val = overridden.value();
+            impl_ = overridden;
+            val
+        } else {
+            hit.value.unwrap_or_else(|| impl_.value())
+        };
+
+        let typed = raw_value
+            .downcast::<S>()
+            .map_err(|_| AccessError::type_mismatch(S::NAME, std::any::type_name::<S>()))?;
+        let (use_site, def_site) = match def_ctx_owned {
+            Some(def_ctx) => (ctx.use_site(), def_ctx),
+            None => (ctx.clone(), ctx.clone()),
+        };
+        Ok(Some(Scoped::new_normalized(
+            typed,
+            impl_.ctx.clone(),
+            use_site,
+            def_site,
+        )))
     }
 
     /// Direct typed `get` lookup without intermediate `ServiceRegistry` cloning or redundant normalization.
@@ -883,10 +992,13 @@ impl ServiceRegistry {
             return Ok(Scoped::new(typed, impl_.ctx.clone(), use_site, def_site));
         }
 
-        let located = locate(&def_site, name).ok_or_else(|| AccessError::not_injected(name))?;
-        let mut impl_ = located
-            .impl_
-            .ok_or_else(|| AccessError::inactive_context(name))?;
+        let located =
+            locate_entry(&def_site, name).ok_or_else(|| AccessError::not_injected(name))?;
+        let mut impl_ = match located.impl_ {
+            Some(impl_) => impl_,
+            None if located.optional_absent => return Err(AccessError::not_provided(name)),
+            None => return Err(AccessError::inactive_context(name)),
+        };
         if let Some(overrides) = &self.inner.test_overrides
             && let Some(overridden) = overrides.get_by_realm(impl_.isolate)
         {
@@ -897,6 +1009,60 @@ impl ServiceRegistry {
             .downcast::<T>()
             .map_err(|_| AccessError::type_mismatch(name, std::any::type_name::<T>()))?;
         Ok(Scoped::new(typed, impl_.ctx.clone(), use_site, def_site))
+    }
+
+    /// Resolves optionally declared typed service `S` enforcing `inject` permissions.
+    #[inline]
+    pub fn optional_service<S: Service>(&self) -> Result<Option<Scoped<S>>, AccessError> {
+        self.inner.resolve_optional_service_typed::<S>(&self.ctx)
+    }
+
+    /// Resolves optionally declared service `name` enforcing `inject` permissions and downcasting to `T`.
+    pub fn optional_service_named<T: Any + Send + Sync + 'static>(
+        &self,
+        name: &str,
+    ) -> Result<Option<Scoped<T>>, AccessError> {
+        let def_site = self.ctx.def_site();
+        let use_site = self.ctx.use_site();
+
+        if def_site.fiber().is_root() {
+            let Some(impl_) = self.inner.get_impl(&self.ctx, name, false) else {
+                return Ok(None);
+            };
+            let typed = impl_
+                .value()
+                .downcast::<T>()
+                .map_err(|_| AccessError::type_mismatch(name, std::any::type_name::<T>()))?;
+            return Ok(Some(Scoped::new(
+                typed,
+                impl_.ctx.clone(),
+                use_site,
+                def_site,
+            )));
+        }
+
+        let located =
+            locate_entry(&def_site, name).ok_or_else(|| AccessError::not_injected(name))?;
+        let mut impl_ = match located.impl_ {
+            Some(impl_) => impl_,
+            None if located.optional_absent => return Ok(None),
+            None => return Err(AccessError::inactive_context(name)),
+        };
+        if let Some(overrides) = &self.inner.test_overrides
+            && let Some(overridden) = overrides.get_by_realm(impl_.isolate)
+        {
+            impl_ = overridden;
+        }
+        let typed = impl_
+            .value()
+            .downcast::<T>()
+            .map_err(|_| AccessError::type_mismatch(name, std::any::type_name::<T>()))?;
+        Ok(Some(Scoped::new(
+            typed,
+            impl_.ctx.clone(),
+            use_site,
+            def_site,
+        )))
     }
 
     /// Resolves a service inside a declared namespace (e.g. `namespace = "std"`, `key = "foo"` -> `"std:foo"`).

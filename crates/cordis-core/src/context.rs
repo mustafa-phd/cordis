@@ -1922,6 +1922,29 @@ impl Context {
         self.services().service_named::<T>(name)
     }
 
+    /// Resolves an optionally declared typed service enforcing `inject` permissions.
+    ///
+    /// Returns `Ok(Some(Scoped<S>))` when present, `Ok(None)` when declared optional and absent,
+    /// and `Err(AccessError)` when undeclared, inactive, or mismatched in type.
+    #[inline]
+    pub fn optional_service<S: Service>(&self) -> Result<Option<Scoped<S>>, AccessError> {
+        self.inner
+            .root
+            .services
+            .resolve_optional_service_typed::<S>(self)
+    }
+
+    /// Resolves an optionally declared service by name enforcing `inject` permissions, downcasting to `T`.
+    ///
+    /// Returns `Ok(Some(Scoped<T>))` when present, `Ok(None)` when declared optional and absent,
+    /// and `Err(AccessError)` when undeclared, inactive, or mismatched in type.
+    pub fn optional_service_named<T: Any + Send + Sync + 'static>(
+        &self,
+        name: &str,
+    ) -> Result<Option<Scoped<T>>, AccessError> {
+        self.services().optional_service_named::<T>(name)
+    }
+
     /// Resolves a service inside a namespace (e.g. `namespace = "std"`, `key = "foo"` -> `"std:foo"`).
     pub fn service_in_namespace<T: Any + Send + Sync + 'static>(
         &self,
