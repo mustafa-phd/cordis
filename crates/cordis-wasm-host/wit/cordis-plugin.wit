@@ -35,6 +35,22 @@ interface fs {
 
     /// Return `postcard`-encoded `Vec<cordis_fs::DirEntry>` for a virtual directory.
     read-dir: func(virtual-path: string) -> result<list<u8>, string>;
+
+    /// Create a virtual directory (and missing parent directories when `recursive` is true).
+    mkdir: func(virtual-path: string, recursive: bool) -> result<_, string>;
+
+    /// Remove a virtual file or directory.
+    remove: func(virtual-path: string, recursive: bool, force: bool) -> result<_, string>;
+
+    /// Rename or move a virtual file or directory within the sandbox root.
+    rename: func(from-path: string, to-path: string) -> result<_, string>;
+
+    /// Watch a virtual path and bridge filesystem change events onto `event-name`
+    /// as `postcard`-encoded `WatchEvent` payloads. Returns a host-assigned watch ID.
+    watch: func(virtual-path: string, event-name: string) -> result<u64, string>;
+
+    /// Stop an active filesystem watch by ID.
+    unwatch: func(watch-id: u64) -> result<_, string>;
 }
 
 /// Guest plugin lifecycle exported by every Cordis WebAssembly plugin component.

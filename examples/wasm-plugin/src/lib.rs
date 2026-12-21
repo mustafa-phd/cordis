@@ -51,6 +51,10 @@ fn apply(config: PluginConfig) -> Result<(), String> {
     on_reply("request", move |req: PluginRequest| {
         Ok(handle_request(&greeting, &req))
     })?;
+    on_reply("host_greet", |req: PluginRequest| {
+        call_service::<PluginRequest, PluginResponse>("greeter", "greet", &req)
+            .map_err(|err| err.to_string())
+    })?;
     on_dispose(|| {
         let _ = emit("lifecycle:disposed", &"cordis-example-wasm-plugin");
     });

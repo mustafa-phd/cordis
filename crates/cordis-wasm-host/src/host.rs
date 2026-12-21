@@ -1,12 +1,13 @@
-use crate::abi::{WasmEventEnvelope, encode_postcard};
+use crate::abi::{FsWatchEvent, FsWatchEventKind, WasmEventEnvelope, encode_postcard};
 use crate::error::WasmHostError;
 use crate::limits::{StoreDropGuard, StoreDropTracker, WasmResourceLimits};
-use crate::loader::WasmPluginObserver;
+use crate::loader::{WasmPluginHandleSlot, WasmPluginObserver};
 use cordis_core::{
     Context, CoreError, Disposable, EffectOutput, EventKey, EventOptions, Inject, SyncMode,
 };
 use cordis_fs::{
-    DirEntry, Fs, StatOptions, WriteOptions, WriteSource, assert_location, resolve_path,
+    DirEntry, Fs, MkdirOptions, RemoveOptions, StatOptions, WatchEventKind, WatchOptions,
+    WriteOptions, WriteSource, assert_location, resolve_path,
 };
 use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
@@ -269,7 +270,9 @@ pub type WasmRpcContextHandler = Arc<
 pub struct WasmRpcCallerContext {
     owner_id: Option<u64>,
     ctx: Option<Context>,
+    plugin_handle: Option<WasmPluginHandleSlot>,
     allowed_events: Option<Arc<HashSet<String>>>,
+    max_payload_bytes: usize,
     active_event_hops: u8,
     max_event_hops: u8,
     max_routes_per_plugin: usize,
@@ -283,7 +286,9 @@ impl WasmRpcCallerContext {
         Self {
             owner_id: None,
             ctx: None,
+            plugin_handle: None,
             allowed_events: None,
+            max_payload_bytes: crate::limits::DEFAULT_MAX_PAYLOAD_BYTES,
             active_event_hops: 0,
             max_event_hops: crate::limits::DEFAULT_MAX_EVENT_HOPS,
             max_routes_per_plugin: crate::limits::DEFAULT_MAX_ROUTES_PER_PLUGIN,
@@ -302,7 +307,9 @@ impl WasmRpcCallerContext {
         Self {
             owner_id: Some(owner_id),
             ctx: None,
+            plugin_handle: None,
             allowed_events: Some(allowed_events),
+            max_payload_bytes: limits.max_payload_bytes,
             active_event_hops: 0,
             max_event_hops: limits.max_event_hops,
             max_routes_per_plugin: limits.max_routes_per_plugin,
@@ -314,6 +321,12 @@ impl WasmRpcCallerContext {
     /// Attaches the owning plugin fiber [`Context`] for registering fiber-scoped teardown effects.
     pub fn with_context(mut self, ctx: Context) -> Self {
         self.ctx = Some(ctx);
+        self
+    }
+
+    /// Attaches the owning plugin fiber's deferred [`WasmPluginHandleSlot`].
+    pub fn with_plugin_handle(mut self, slot: WasmPluginHandleSlot) -> Self {
+        self.plugin_handle = Some(slot);
         self
     }
 
@@ -336,6 +349,16 @@ impl WasmRpcCallerContext {
     /// Returns the owning plugin fiber [`Context`], if available.
     pub fn ctx(&self) -> Option<&Context> {
         self.ctx.as_ref()
+    }
+
+    /// Returns the owning plugin fiber's [`WasmPluginHandleSlot`], if available.
+    pub fn plugin_handle(&self) -> Option<&WasmPluginHandleSlot> {
+        self.plugin_handle.as_ref()
+    }
+
+    /// Returns the maximum permitted hostcall payload size in bytes for this caller.
+    pub fn max_payload_bytes(&self) -> usize {
+        self.max_payload_bytes
     }
 
     /// Returns the current event propagation hop depth of the active invocation.
@@ -549,6 +572,36 @@ impl WasmFsScope {
         Ok(canonical_target)
     }
 
+    /// Returns the cached canonical sandbox root URL, resolving it lazily on first use.
+    pub async fn canonical_root_url(&self) -> Result<&Url, String> {
+        self.canonical_root
+            .get_or_try_init(|| async {
+                self.fs
+                    .realpath(self.root_url.clone())
+                    .await
+                    .map_err(|_| "access denied: failed to resolve sandbox root".to_owned())
+            })
+            .await
+    }
+
+    /// Returns `true` if `url` refers to the canonical sandbox root itself.
+    pub async fn is_canonical_root(&self, url: &Url) -> Result<bool, String> {
+        let root = self.canonical_root_url().await?;
+        Ok(url.as_str().trim_end_matches('/') == root.as_str().trim_end_matches('/'))
+    }
+
+    /// Strips the canonical sandbox root prefix from `url`, returning a sandbox-relative
+    /// virtual path without exposing internal host filesystem paths.
+    pub fn to_virtual_path(canonical_root: &Url, url: &Url) -> String {
+        let root_trimmed = canonical_root.as_str().trim_end_matches('/');
+        let target = url.as_str();
+        if let Some(rest) = target.strip_prefix(root_trimmed) {
+            rest.trim_start_matches('/').to_owned()
+        } else {
+            String::new()
+        }
+    }
+
     /// Returns the underlying [`Fs`] instance.
     pub fn fs(&self) -> &Fs {
         &self.fs
@@ -570,6 +623,8 @@ impl WasmFsScope {
 /// - Deterministic drop tracking via [`StoreDropGuard`]
 pub struct WasmStoreState {
     pub(crate) limits: StoreLimits,
+    wasi_ctx: wasmtime_wasi::WasiCtx,
+    wasi_table: wasmtime_wasi::ResourceTable,
     store_id: u64,
     ctx: Context,
     inject: Inject,
@@ -584,9 +639,21 @@ pub struct WasmStoreState {
     min_timer_interval_ms: u64,
     event_tx: mpsc::Sender<SharedWasmEvent>,
     observer: Option<WasmPluginObserver>,
+    handle_slot: Option<WasmPluginHandleSlot>,
     next_sub_id: AtomicU64,
     subscriptions: Mutex<HashMap<u64, Disposable>>,
+    next_watch_id: AtomicU64,
+    watches: Mutex<HashMap<u64, Disposable>>,
     _drop_guard: Option<StoreDropGuard>,
+}
+
+impl wasmtime_wasi::WasiView for WasmStoreState {
+    fn ctx(&mut self) -> wasmtime_wasi::WasiCtxView<'_> {
+        wasmtime_wasi::WasiCtxView {
+            ctx: &mut self.wasi_ctx,
+            table: &mut self.wasi_table,
+        }
+    }
 }
 
 impl WasmStoreState {
@@ -600,10 +667,13 @@ impl WasmStoreState {
         allowed_events: Arc<HashSet<String>>,
         event_tx: mpsc::Sender<SharedWasmEvent>,
         observer: Option<WasmPluginObserver>,
+        handle_slot: Option<WasmPluginHandleSlot>,
         drop_tracker: Option<&Arc<StoreDropTracker>>,
     ) -> Self {
         Self {
             limits: limits.build_store_limits(),
+            wasi_ctx: wasmtime_wasi::WasiCtxBuilder::new().build(),
+            wasi_table: wasmtime_wasi::ResourceTable::new(),
             store_id: NEXT_STORE_ID.fetch_add(1, Ordering::Relaxed),
             ctx,
             inject,
@@ -618,8 +688,11 @@ impl WasmStoreState {
             min_timer_interval_ms: limits.min_timer_interval_ms,
             event_tx,
             observer,
+            handle_slot,
             next_sub_id: AtomicU64::new(1),
             subscriptions: Mutex::new(HashMap::new()),
+            next_watch_id: AtomicU64::new(1),
+            watches: Mutex::new(HashMap::new()),
             _drop_guard: drop_tracker.map(StoreDropTracker::guard),
         }
     }
@@ -630,6 +703,12 @@ impl WasmStoreState {
 
     fn lock_subscriptions(&self) -> MutexGuard<'_, HashMap<u64, Disposable>> {
         self.subscriptions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn lock_watches(&self) -> MutexGuard<'_, HashMap<u64, Disposable>> {
+        self.watches
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -657,7 +736,9 @@ impl WasmStoreState {
         WasmRpcCallerContext {
             owner_id: Some(self.ctx.fiber().id()),
             ctx: Some(self.ctx.clone()),
+            plugin_handle: self.handle_slot.clone(),
             allowed_events: Some(Arc::clone(&self.allowed_events)),
+            max_payload_bytes: self.max_payload_bytes,
             active_event_hops: self.active_event_hops,
             max_event_hops: self.max_event_hops,
             max_routes_per_plugin: self.max_routes_per_plugin,
@@ -697,7 +778,9 @@ impl cordis::plugin::service::Host for WasmStoreState {
             .map_err(|err| format!("service \"{service_name}\" unavailable: {err}"))?;
 
         let caller = self.rpc_caller_context();
-        scoped.call_with_context(&caller, &method, payload).await
+        let response = scoped.call_with_context(&caller, &method, payload).await?;
+        self.check_payload_size(response.len())?;
+        Ok(response)
     }
 
     async fn has_service(&mut self, service_name: String) -> bool {
@@ -805,6 +888,13 @@ impl Drop for WasmStoreState {
         for disposable in disposables {
             let _ = disposable.dispose_sync();
         }
+        let watch_disposables: Vec<Disposable> = {
+            let mut watches = self.lock_watches();
+            watches.drain().map(|(_, d)| d).collect()
+        };
+        for disposable in watch_disposables {
+            let _ = disposable.dispose_sync();
+        }
     }
 }
 
@@ -892,6 +982,147 @@ impl cordis::plugin::fs::Host for WasmStoreState {
             })
             .collect();
         encode_postcard(&raw_entries).map_err(|err| err.to_string())
+    }
+
+    async fn mkdir(&mut self, virtual_path: String, recursive: bool) -> Result<(), String> {
+        let scope = self
+            .fs_scope
+            .as_ref()
+            .ok_or_else(|| "capability denied: virtual filesystem not granted".to_owned())?;
+        let url = scope.resolve_canonical(&virtual_path).await?;
+        scope
+            .fs()
+            .mkdir(url, MkdirOptions { recursive })
+            .await
+            .map_err(|err| err.to_string())
+    }
+
+    async fn remove(
+        &mut self,
+        virtual_path: String,
+        recursive: bool,
+        force: bool,
+    ) -> Result<(), String> {
+        let scope = self
+            .fs_scope
+            .as_ref()
+            .ok_or_else(|| "capability denied: virtual filesystem not granted".to_owned())?;
+        let url = scope.resolve_canonical(&virtual_path).await?;
+        if scope.is_canonical_root(&url).await? {
+            return Err("access denied: cannot remove sandbox root".to_owned());
+        }
+        scope
+            .fs()
+            .remove(url, RemoveOptions { recursive, force })
+            .await
+            .map_err(|err| err.to_string())
+    }
+
+    async fn rename(&mut self, from_path: String, to_path: String) -> Result<(), String> {
+        let scope = self
+            .fs_scope
+            .as_ref()
+            .ok_or_else(|| "capability denied: virtual filesystem not granted".to_owned())?;
+        let from_url = scope.resolve_canonical(&from_path).await?;
+        if scope.is_canonical_root(&from_url).await? {
+            return Err("access denied: cannot rename sandbox root".to_owned());
+        }
+        let to_url = scope.resolve_canonical(&to_path).await?;
+        if scope.is_canonical_root(&to_url).await? {
+            return Err("access denied: cannot overwrite sandbox root".to_owned());
+        }
+        scope
+            .fs()
+            .rename(from_url, to_url)
+            .await
+            .map_err(|err| err.to_string())
+    }
+
+    async fn watch(&mut self, virtual_path: String, event_name: String) -> Result<u64, String> {
+        let scope = self
+            .fs_scope
+            .as_ref()
+            .ok_or_else(|| "capability denied: virtual filesystem not granted".to_owned())?;
+        self.check_event_capability(&event_name)?;
+        if self.lock_watches().len() >= self.max_subscriptions {
+            return Err(format!(
+                "watch limit exceeded: max {} active watches allowed",
+                self.max_subscriptions
+            ));
+        }
+
+        let url = scope.resolve_canonical(&virtual_path).await?;
+        let canonical_root = scope.canonical_root_url().await?.clone();
+        let watcher = scope
+            .fs()
+            .watch(url, WatchOptions::default())
+            .map_err(|err| err.to_string())?;
+
+        let ctx_for_emit = self.ctx.clone();
+        let event_name_for_emit = event_name;
+        let max_payload_bytes = self.max_payload_bytes;
+        let _unsub = watcher.on_event(move |event| {
+            let rel_path = WasmFsScope::to_virtual_path(&canonical_root, &event.url);
+            let kind = match event.kind {
+                WatchEventKind::Create => FsWatchEventKind::Create,
+                WatchEventKind::Modify => FsWatchEventKind::Modify,
+                WatchEventKind::Remove => FsWatchEventKind::Remove,
+                WatchEventKind::Any => FsWatchEventKind::Any,
+                WatchEventKind::CreateDir => FsWatchEventKind::CreateDir,
+                WatchEventKind::RemoveDir => FsWatchEventKind::RemoveDir,
+            };
+            let wire_event = FsWatchEvent {
+                path: rel_path,
+                kind,
+            };
+            if let Ok(payload) = encode_postcard(&wire_event)
+                && payload.len() <= max_payload_bytes
+            {
+                let envelope = WasmEventEnvelope {
+                    event_name: event_name_for_emit.clone(),
+                    payload,
+                    hops: 1,
+                };
+                let _ = ctx_for_emit.events().emit::<WasmEvent>(&envelope);
+            }
+        });
+
+        let watch_id = self.next_watch_id.fetch_add(1, Ordering::Relaxed);
+        let disposed = Arc::new(AtomicBool::new(false));
+        let watcher_for_dispose = Arc::clone(&watcher);
+        let disposed_for_effect = Arc::clone(&disposed);
+        let disposable = match self.ctx.effect(
+            move || {
+                let watcher_for_dispose = Arc::clone(&watcher_for_dispose);
+                let disposed_for_effect = Arc::clone(&disposed_for_effect);
+                Ok(EffectOutput::sync(move || {
+                    if !disposed_for_effect.swap(true, Ordering::AcqRel) {
+                        watcher_for_dispose.dispose();
+                    }
+                    Ok(())
+                }))
+            },
+            Some("wasm:fs:watch"),
+        ) {
+            Ok(disposable) => disposable,
+            Err(err) => {
+                if !disposed.swap(true, Ordering::AcqRel) {
+                    watcher.dispose();
+                }
+                return Err(err.to_string());
+            }
+        };
+
+        self.lock_watches().insert(watch_id, disposable);
+        Ok(watch_id)
+    }
+
+    async fn unwatch(&mut self, watch_id: u64) -> Result<(), String> {
+        let entry = self.lock_watches().remove(&watch_id);
+        match entry {
+            Some(disposable) => disposable.dispose_sync().map_err(|err| err.to_string()),
+            None => Err(format!("unknown watch id {watch_id}")),
+        }
     }
 }
 

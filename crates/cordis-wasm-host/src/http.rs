@@ -6,7 +6,7 @@
 //! dynamic compression, and `cordis-core` fiber disposal.
 
 use crate::error::WasmHostError;
-use crate::loader::WasmPluginHandle;
+use crate::loader::{WasmPluginHandle, WasmPluginHandleSlot};
 use cordis_core::Context;
 use cordis_server::{HttpRoute, RouteOptions, RoutePath, Server, ServerError, WasmPluginHandler};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -54,6 +54,50 @@ fn wasm_plugin_handler_with_hook(
         let error_hook = error_hook.clone();
         let next_error_id = next_error_id.clone();
         Box::pin(async move {
+            handle
+                .call_event(&event_name, req_bytes)
+                .await
+                .map_err(|err| {
+                    let correlation_id = match next_error_id {
+                        Some(ref counter) => {
+                            let seq = counter.fetch_add(1, Ordering::Relaxed) + 1;
+                            format!("wasm-http-{seq:016x}")
+                        }
+                        None => "wasm-http".to_owned(),
+                    };
+                    if let Some(ref hook_slot) = error_hook {
+                        let hook = hook_slot
+                            .read()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .clone();
+                        if let Some(hook) = hook {
+                            hook(&err, &correlation_id);
+                        }
+                    }
+                    ServerError::internal(format!(
+                        "wasm plugin error (correlation_id: {correlation_id})"
+                    ))
+                })
+        })
+    })
+}
+
+fn wasm_plugin_handler_from_slot_with_hook(
+    event_name: impl Into<String>,
+    slot: WasmPluginHandleSlot,
+    error_hook: Option<Arc<RwLock<Option<WasmHttpErrorHook>>>>,
+    next_error_id: Option<Arc<AtomicU64>>,
+) -> WasmPluginHandler {
+    let event_name = Arc::<str>::from(event_name.into());
+    Arc::new(move |req_bytes: Vec<u8>| {
+        let slot = slot.clone();
+        let event_name = Arc::clone(&event_name);
+        let error_hook = error_hook.clone();
+        let next_error_id = next_error_id.clone();
+        Box::pin(async move {
+            let Some(handle) = slot.get() else {
+                return Err(ServerError::internal("wasm plugin handle unavailable"));
+            };
             handle
                 .call_event(&event_name, req_bytes)
                 .await
@@ -145,6 +189,22 @@ impl WasmHttpBridge {
         )
     }
 
+    /// Creates an async [`WasmPluginHandler`] bound to a fiber-scoped [`WasmPluginHandleSlot`]
+    /// and `event_name`, resolving the live [`WasmPluginHandle`] on each incoming request so
+    /// routes can be mounted during `lifecycle.init` before the handle is finalized.
+    pub fn handler_from_slot(
+        &self,
+        event_name: impl Into<String>,
+        slot: WasmPluginHandleSlot,
+    ) -> WasmPluginHandler {
+        wasm_plugin_handler_from_slot_with_hook(
+            event_name,
+            slot,
+            Some(Arc::clone(&self.error_hook)),
+            Some(Arc::clone(&self.next_error_id)),
+        )
+    }
+
     /// Mounts a WASM plugin HTTP route onto [`Server`] scoped to `ctx`'s fiber,
     /// dispatching requests to guest event `http:route:<METHOD> <path>`.
     pub fn register_route(
@@ -172,6 +232,23 @@ impl WasmHttpBridge {
         options: RouteOptions,
     ) -> Result<Arc<HttpRoute>, ServerError> {
         let handler = self.handler(event_name, handle);
+        self.server
+            .register_wasm_route(ctx, method, path, handler, options)
+    }
+
+    /// Mounts a WASM plugin HTTP route onto [`Server`] scoped to `ctx`'s fiber using a
+    /// deferred [`WasmPluginHandleSlot`], allowing plugins to mount live routes during
+    /// `lifecycle.init` or `lifecycle.on-event`.
+    pub fn register_route_from_slot(
+        &self,
+        ctx: &Context,
+        method: &str,
+        path: impl Into<RoutePath>,
+        event_name: impl Into<String>,
+        slot: WasmPluginHandleSlot,
+        options: RouteOptions,
+    ) -> Result<Arc<HttpRoute>, ServerError> {
+        let handler = self.handler_from_slot(event_name, slot);
         self.server
             .register_wasm_route(ctx, method, path, handler, options)
     }

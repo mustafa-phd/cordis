@@ -1,0 +1,15 @@
+[workspace]
+
+[package]
+name = "cordis-wasm-e2e-guest"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+cordis-guest = { path = "../../../cordis-guest" }
+serde = { version = "1.0.230", features = ["derive"] }

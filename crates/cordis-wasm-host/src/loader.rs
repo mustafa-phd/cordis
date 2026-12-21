@@ -11,7 +11,7 @@ use std::any::Any;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::Duration;
 use tokio::sync::{Semaphore, mpsc};
 use wasmtime::component::{Component as WasmComponent, Linker};
@@ -268,6 +268,7 @@ struct InstanceFactory {
     allowed_events: Arc<HashSet<String>>,
     event_tx: mpsc::Sender<SharedWasmEvent>,
     observer: Option<WasmPluginObserver>,
+    handle_slot: WasmPluginHandleSlot,
     tick_epoch: Arc<AtomicU64>,
     aborted: Arc<AtomicBool>,
     config_bytes: Arc<[u8]>,
@@ -283,6 +284,7 @@ impl InstanceFactory {
             Arc::clone(&self.allowed_events),
             self.event_tx.clone(),
             self.observer.clone(),
+            Some(self.handle_slot.clone()),
             self.observer.as_ref().map(WasmPluginObserver::drop_tracker),
         );
         let mut store = Store::new(&self.engine, state);
@@ -560,6 +562,54 @@ impl WasmPluginHandle {
     }
 }
 
+/// Thread-safe fiber-scoped slot holding a plugin's [`WasmPluginHandle`] once initialized.
+///
+/// Populated immediately after `lifecycle.init` completes and cleared deterministically on
+/// fiber disposal so host RPC bridges (such as live `cordis-server` route registration or
+/// SSR head hooks) can bind to the plugin during `lifecycle.init` without forming reference cycles.
+#[derive(Clone, Default)]
+pub struct WasmPluginHandleSlot {
+    inner: Arc<RwLock<Option<WasmPluginHandle>>>,
+}
+
+impl WasmPluginHandleSlot {
+    /// Creates an empty [`WasmPluginHandleSlot`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates a pre-populated [`WasmPluginHandleSlot`].
+    pub fn with_handle(handle: WasmPluginHandle) -> Self {
+        Self {
+            inner: Arc::new(RwLock::new(Some(handle))),
+        }
+    }
+
+    /// Stores the live [`WasmPluginHandle`] in this slot.
+    pub fn set(&self, handle: WasmPluginHandle) {
+        *self
+            .inner
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(handle);
+    }
+
+    /// Returns a cloned [`WasmPluginHandle`] if the plugin is initialized and not yet disposed.
+    pub fn get(&self) -> Option<WasmPluginHandle> {
+        self.inner
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Clears the stored handle (called on fiber disposal to break reference cycles).
+    pub fn clear(&self) {
+        *self
+            .inner
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
+}
+
 /// Observer attached to a [`WasmPluginLoader`] component to capture live handles,
 /// observe Wasmtime `Store` drops across hot reloads and disposal, and receive
 /// event queue drop and async delivery error telemetry.
@@ -725,6 +775,7 @@ impl WasmPluginLoader {
 
         let engine = Engine::new(&config)?;
         let mut linker = Linker::<WasmStoreState>::new(&engine);
+        wasmtime_wasi::p2::add_to_linker_async(&mut linker)?;
         Plugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |state| state)?;
 
         let tick_epoch = Arc::new(AtomicU64::new(0));
@@ -1008,6 +1059,8 @@ impl WasmPluginLoader {
                     engine_for_abort.increment_epoch();
                 });
 
+                let handle_slot = WasmPluginHandleSlot::new();
+
                 let factory = InstanceFactory {
                     engine,
                     plugin_pre,
@@ -1019,6 +1072,7 @@ impl WasmPluginLoader {
                     allowed_events,
                     event_tx,
                     observer: observer.clone(),
+                    handle_slot: handle_slot.clone(),
                     tick_epoch,
                     aborted,
                     config_bytes,
@@ -1042,6 +1096,7 @@ impl WasmPluginLoader {
                     init_output: Arc::from(init_output),
                     pool: Arc::clone(&pool),
                 };
+                handle_slot.set(handle.clone());
 
                 if let Some(obs) = &observer {
                     obs.record_handle(handle.clone());
@@ -1081,11 +1136,14 @@ impl WasmPluginLoader {
                 // drops all `wasmtime::Store` values unconditionally, and propagates any
                 // disposal failure as a contextualized `CoreError`.
                 let dispose_plugin_name = Arc::clone(&plugin_name);
+                let dispose_handle_slot = handle_slot.clone();
                 Ok(EffectOutput::async_disposer(move || {
                     let dispose_plugin_name = Arc::clone(&dispose_plugin_name);
+                    let dispose_handle_slot = dispose_handle_slot.clone();
                     let pool = Arc::clone(&pool);
                     Box::pin(async move {
                         pool.disposed.store(true, Ordering::Release);
+                        dispose_handle_slot.clear();
                         delivery_task.abort();
                         let _ = delivery_task.await;
 

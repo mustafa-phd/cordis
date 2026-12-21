@@ -681,56 +681,35 @@ fn ssr_package_manager_and_fs_ext_clients_round_trip_with_chained_mocks() {
     assert_eq!(agent.name, "pnpm");
     assert_eq!(agent.version.as_deref(), Some("10.0.0"));
 
-    // 3. fs_ext mutations (mkdir, remove, rename)
-    let ops = Arc::new(Mutex::new(Vec::<String>::new()));
-    let ops_mkdir = Arc::clone(&ops);
-    let ops_remove = Arc::clone(&ops);
-    let ops_rename = Arc::clone(&ops);
-    harness
-        .mock_service_typed::<fs::MkdirRequest, (), _>(SERVICE_FS_EXT, "mkdir", move |req| {
-            ops_mkdir
-                .lock()
-                .unwrap()
-                .push(format!("mkdir:{}:{}", req.path, req.recursive));
-            Ok(())
-        })
-        .mock_service_typed::<fs::RemoveRequest, (), _>(SERVICE_FS_EXT, "remove", move |req| {
-            ops_remove.lock().unwrap().push(format!(
-                "remove:{}:{}:{}",
-                req.path, req.recursive, req.force
-            ));
-            Ok(())
-        })
-        .mock_service_typed::<fs::RenameRequest, (), _>(SERVICE_FS_EXT, "rename", move |req| {
-            ops_rename
-                .lock()
-                .unwrap()
-                .push(format!("rename:{}:{}", req.from, req.to));
-            Ok(())
-        });
-
+    // 3. Extended WIT fs operations (mkdir, rename, remove, watch, unwatch)
     fs::mkdir("cache/nested", true).unwrap();
-    fs::rename("cache/a.bin", "cache/b.bin").unwrap();
-    fs::remove("cache/b.bin", false, true).unwrap();
     assert_eq!(
-        *ops.lock().unwrap(),
-        vec![
-            "mkdir:cache/nested:true".to_string(),
-            "rename:cache/a.bin:cache/b.bin".to_string(),
-            "remove:cache/b.bin:false:true".to_string(),
-        ]
+        fs::stat("cache/nested").unwrap().entry_type,
+        EntryType::Directory
     );
+    fs::write_file("cache/a.bin", b"data").unwrap();
+    fs::rename("cache/a.bin", "cache/b.bin").unwrap();
+    assert_eq!(fs::read_file("cache/b.bin").unwrap(), b"data");
+    fs::remove("cache/b.bin", false, false).unwrap();
+    assert!(fs::read_file("cache/b.bin").is_err());
+    fs::remove("cache/missing.bin", false, true).unwrap();
+
+    let watch_id = fs::watch("cache", "fs:changed").unwrap();
+    assert_eq!(
+        harness.watches(),
+        vec![(watch_id, "cache".to_string(), "fs:changed".to_string())]
+    );
+    fs::unwatch(watch_id).unwrap();
+    assert!(harness.watches().is_empty());
+    assert!(fs::unwatch(watch_id).is_err());
 
     // Raw service fallback still works alongside per-method typed handlers.
-    harness.mock_service(SERVICE_FS_EXT, |method, _payload| {
+    harness.mock_service(SERVICE_SSR, |method, _payload| {
         encode(&format!("fallback:{method}")).map_err(String::from)
     });
-    let fallback: String = call_service(SERVICE_FS_EXT, "custom_op", &()).unwrap();
+    let fallback: String = call_service(SERVICE_SSR, "custom_op", &()).unwrap();
     assert_eq!(fallback, "fallback:custom_op");
     // Existing typed handler still takes precedence over raw fallback.
-    fs::mkdir("cache/second", false).unwrap();
-    assert_eq!(
-        ops.lock().unwrap().last().unwrap(),
-        "mkdir:cache/second:false"
-    );
+    let hook_id = ssr::register_head_hook("ssr:head", 10).unwrap();
+    assert_eq!(hook_id, 5);
 }

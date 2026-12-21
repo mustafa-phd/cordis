@@ -27,13 +27,24 @@ pub mod limits;
 pub mod loader;
 
 pub use abi::{
-    CancelTimerRequest, CancelTimerResponse, EnvGetRequest, EnvGetResponse, EnvListResponse,
+    AgentInfoResponse, CancelTimerRequest, CancelTimerResponse, EnvGetRequest, EnvGetResponse,
+    EnvListResponse, FsWatchEvent, FsWatchEventKind, GetPackageRequest, GetPackageResponse,
     HttpErrorEnvelope, HttpRequestEnvelope, HttpResponseEnvelope, HttpRpcRequest, HttpRpcResponse,
-    LogRpcLevel, LogRpcRequest, POSTCARD_CONTENT_TYPE, RegisterRouteRequest, RegisterRouteResponse,
-    SERVICE_ENV, SERVICE_HTTP, SERVICE_LOGGER, SERVICE_SERVER, SERVICE_TIMER, ScheduleTimerRequest,
-    ScheduleTimerResponse, UnregisterRouteRequest, UnregisterRouteResponse, WasmEventEnvelope,
+    ListPackagesResponse, LogRpcLevel, LogRpcRequest, POSTCARD_CONTENT_TYPE, PackageInfo,
+    RegisterHeadHookRequest, RegisterHeadHookResponse, RegisterRouteRequest, RegisterRouteResponse,
+    RenderFragmentRequest, RenderFragmentResponse, ResolvePackageRequest, ResolvePackageResponse,
+    SERVICE_ENV, SERVICE_HTTP, SERVICE_LOGGER, SERVICE_PACKAGE_MANAGER, SERVICE_SERVER,
+    SERVICE_SSR, SERVICE_TIMER, ScheduleTimerRequest, ScheduleTimerResponse, SsrFragmentBody,
+    SsrFragmentRequest, SsrFragmentResponse, SsrHeadElement, UnregisterHeadHookRequest,
+    UnregisterHeadHookResponse, UnregisterRouteRequest, UnregisterRouteResponse, WasmEventEnvelope,
     WasmPluginConfig, decode_postcard, encode_postcard, format_op_error,
 };
+#[cfg(all(not(target_arch = "wasm32"), feature = "http-bridge"))]
+pub use bridges::http_client_rpc_service;
+#[cfg(all(not(target_arch = "wasm32"), feature = "package-manager-bridge"))]
+pub use bridges::package_manager_rpc_service;
+#[cfg(all(not(target_arch = "wasm32"), feature = "ntex"))]
+pub use bridges::server_rpc_service_with_bridge;
 #[cfg(not(target_arch = "wasm32"))]
 pub use bridges::{
     HttpRpcExecutor, RegisteredWasmRoute, ServerRouteRegistry, env_rpc_service,
@@ -41,6 +52,8 @@ pub use bridges::{
     logger_rpc_service_with_sink, server_rpc_service, timer_rpc_service,
     timer_rpc_service_with_global_limit,
 };
+#[cfg(all(not(target_arch = "wasm32"), feature = "ssr-bridge"))]
+pub use bridges::{RegisteredHeadHook, SsrBridge, SsrFragmentRenderer, ssr_rpc_service};
 pub use error::{WasmErrorContext, WasmHostError, WasmLifecycleStage, WasmTrapKind};
 #[cfg(not(target_arch = "wasm32"))]
 pub use host::{
@@ -63,5 +76,5 @@ pub use limits::{
 #[cfg(not(target_arch = "wasm32"))]
 pub use loader::{
     CompiledWasmPlugin, FORBIDDEN_NATIVE_EXTENSIONS, WasmEventDropHook, WasmPluginErrorHook,
-    WasmPluginHandle, WasmPluginLoader, WasmPluginObserver,
+    WasmPluginHandle, WasmPluginHandleSlot, WasmPluginLoader, WasmPluginObserver,
 };

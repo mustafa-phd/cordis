@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use cordis_core::{Context, FiberOptions, FiberSnapshot, FiberState, Inject};
 use cordis_wasm_host::{
@@ -9,115 +11,95 @@ use cordis_wasm_host::{
 };
 use serde::{Deserialize, Serialize};
 
+/// Matches `PluginConfig` in `examples/wasm-plugin/src/lib.rs`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct GreetingRequest {
+struct PluginConfig {
+    greeting: String,
+}
+
+/// Matches `PluginRequest` in `examples/wasm-plugin/src/lib.rs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct PluginRequest {
     name: String,
     count: u32,
 }
 
+/// Matches `PluginResponse` in `examples/wasm-plugin/src/lib.rs`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct GreetingReply {
-    message: String,
+struct PluginResponse {
+    greeting: String,
     count: u32,
+    plugin: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct PingEvent {
-    sequence: u32,
-    note: String,
+static BUILD_LOCK: Mutex<()> = Mutex::new(());
+static COMPILED_COMPONENT_PATH: OnceLock<PathBuf> = OnceLock::new();
+
+/// Resolves (and compiles if needed) the `wasm32-wasip2` Component Model binary
+/// from `examples/wasm-plugin` (`cordis-guest`, zero inline WAT).
+fn resolve_compiled_plugin_wasm() -> Result<PathBuf, Box<dyn std::error::Error>> {
+    if let Ok(explicit) = std::env::var("CORDIS_WASM_PLUGIN_PATH") {
+        let path = PathBuf::from(explicit);
+        if path.exists() {
+            return Ok(path);
+        }
+        return Err(format!("CORDIS_WASM_PLUGIN_PATH does not exist: {}", path.display()).into());
+    }
+
+    if let Some(cached) = COMPILED_COMPONENT_PATH.get() {
+        return Ok(cached.clone());
+    }
+    let _guard = BUILD_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(cached) = COMPILED_COMPONENT_PATH.get() {
+        return Ok(cached.clone());
+    }
+
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let guest_dir = manifest_dir
+        .parent()
+        .ok_or("missing examples/ parent directory")?
+        .join("wasm-plugin");
+    let guest_manifest = guest_dir.join("Cargo.toml");
+    let wasm_path = guest_dir
+        .join("target")
+        .join("wasm32-wasip2")
+        .join("debug")
+        .join("cordis_example_wasm_plugin.wasm");
+
+    let status = Command::new("cargo")
+        .arg("build")
+        .arg("--manifest-path")
+        .arg(&guest_manifest)
+        .arg("--target")
+        .arg("wasm32-wasip2")
+        .status()?;
+    if !status.success() {
+        return Err(format!(
+            "failed to compile examples/wasm-plugin for wasm32-wasip2 (exit status: {status})"
+        )
+        .into());
+    }
+    if !wasm_path.exists() {
+        return Err(format!(
+            "compiled wasm32-wasip2 component not found at {}",
+            wasm_path.display()
+        )
+        .into());
+    }
+
+    let _ = COMPILED_COMPONENT_PATH.set(wasm_path.clone());
+    Ok(wasm_path)
 }
 
-/// Minimal `cordis:plugin@0.1.0` WebAssembly Component Model guest in WAT.
-///
-/// - Imports `cordis:plugin/service@0.1.0` (`call`, `has-service`).
-/// - Exports `cordis:plugin/lifecycle@0.1.0` (`init`, `on-event`, `dispose`).
-/// - During `init(config)`, forwards the binary `postcard`-encoded `config` bytes to
-///   host service `"greeter"` method `"greet"` and returns the host's `postcard` response.
-/// - During `on-event(_name, payload)`, echoes the binary `postcard` payload back to the host.
-/// - During `dispose()`, completes cleanly with `Ok(())`.
-const GREETER_PLUGIN_WAT: &str = r#"
-(component
-  (import "cordis:plugin/service@0.1.0" (instance $svc
-    (export "call" (func (param "service-name" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string)))))
-    (export "has-service" (func (param "service-name" string) (result bool)))
-  ))
+fn create_demo_loader() -> Result<WasmPluginLoader, Box<dyn std::error::Error>> {
+    Ok(WasmPluginLoader::with_defaults()?.with_allowed_events([
+        "request",
+        "host_greet",
+        "lifecycle:disposed",
+    ]))
+}
 
-  (core module $mem_mod
-    (memory (export "memory") 2)
-    (global $bump (mut i32) (i32.const 4096))
-    (func (export "realloc") (param $old_ptr i32) (param $old_size i32) (param $align i32) (param $new_size i32) (result i32)
-      (local $ptr i32)
-      (local $mask i32)
-      (local.set $mask (i32.sub (local.get $align) (i32.const 1)))
-      (local.set $ptr (i32.and (i32.add (global.get $bump) (local.get $mask)) (i32.xor (local.get $mask) (i32.const -1))))
-      (global.set $bump (i32.add (local.get $ptr) (local.get $new_size)))
-      (local.get $ptr)
-    )
-  )
-  (core instance $mem_inst (instantiate $mem_mod))
-  (alias core export $mem_inst "memory" (core memory $memory))
-  (alias core export $mem_inst "realloc" (core func $realloc))
-
-  (alias export $svc "call" (func $svc_call))
-  (core func $core_svc_call (canon lower (func $svc_call) (memory $memory) (realloc $realloc)))
-
-  (core module $impl_mod
-    (import "env" "memory" (memory 2))
-    (import "env" "svc_call" (func $svc_call (param i32 i32 i32 i32 i32 i32 i32)))
-
-    (data (i32.const 64) "greeter")
-    (data (i32.const 192) "greet")
-
-    (func (export "init") (param $cfg_ptr i32) (param $cfg_len i32) (result i32)
-      (call $svc_call
-        (i32.const 64) (i32.const 7)
-        (i32.const 192) (i32.const 5)
-        (local.get $cfg_ptr) (local.get $cfg_len)
-        (i32.const 256)
-      )
-      (i32.const 256)
-    )
-
-    (func (export "on-event") (param $ev_ptr i32) (param $ev_len i32) (param $payload_ptr i32) (param $payload_len i32) (result i32)
-      (i32.store (i32.const 256) (i32.const 0))
-      (i32.store (i32.const 260) (local.get $payload_ptr))
-      (i32.store (i32.const 264) (local.get $payload_len))
-      (i32.const 256)
-    )
-
-    (func (export "dispose") (result i32)
-      (i32.store (i32.const 256) (i32.const 0))
-      (i32.const 256)
-    )
-  )
-
-  (core instance $impl_inst (instantiate $impl_mod
-    (with "env" (instance
-      (export "memory" (memory $memory))
-      (export "svc_call" (func $core_svc_call))
-    ))
-  ))
-
-  (func $lifted_init (param "config" (list u8)) (result (result (list u8) (error string)))
-    (canon lift (core func $impl_inst "init") (memory $memory) (realloc $realloc))
-  )
-  (func $lifted_on_event (param "event-name" string) (param "payload" (list u8)) (result (result (list u8) (error string)))
-    (canon lift (core func $impl_inst "on-event") (memory $memory) (realloc $realloc))
-  )
-  (func $lifted_dispose (result (result (error string)))
-    (canon lift (core func $impl_inst "dispose") (memory $memory) (realloc $realloc))
-  )
-
-  (instance $lifecycle_inst
-    (export "init" (func $lifted_init))
-    (export "on-event" (func $lifted_on_event))
-    (export "dispose" (func $lifted_dispose))
-  )
-  (export "cordis:plugin/lifecycle@0.1.0" (instance $lifecycle_inst))
-)
-"#;
-
-async fn run_plugin_demo() -> Result<(GreetingReply, PingEvent), Box<dyn std::error::Error>> {
+async fn run_plugin_demo() -> Result<(PluginResponse, PluginResponse), Box<dyn std::error::Error>> {
     let ctx = Context::new();
 
     // 1. Provide a capability-scoped host RPC service speaking binary postcard.
@@ -125,18 +107,20 @@ async fn run_plugin_demo() -> Result<(GreetingReply, PingEvent), Box<dyn std::er
         if method != "greet" {
             return Err(format!("unknown method: {method}"));
         }
-        let req: GreetingRequest = decode_postcard(&payload).map_err(|err| err.to_string())?;
-        let reply = GreetingReply {
-            message: format!("Hello from Wasmtime host, {}!", req.name),
+        let req: PluginRequest = decode_postcard(&payload).map_err(|err| err.to_string())?;
+        let reply = PluginResponse {
+            greeting: format!("Hello from Wasmtime host, {}!", req.name),
             count: req.count.saturating_add(1),
+            plugin: "host-greeter-rpc".to_owned(),
         };
         encode_postcard(&reply).map_err(|err| err.to_string())
     }));
     ctx.provide_named("greeter", greeter)?;
 
-    // 2. Compile the cordis:plugin@0.1.0 component and bind it to a Cordis Component.
-    let loader = WasmPluginLoader::with_defaults()?;
-    let compiled = loader.compile_bytes("greeter-plugin", GREETER_PLUGIN_WAT.as_bytes())?;
+    // 2. Load the compiled `cordis-guest` Component Model `.wasm` binary (no inline WAT).
+    let wasm_path = resolve_compiled_plugin_wasm()?;
+    let loader = create_demo_loader()?;
+    let compiled = loader.compile_file_async(&wasm_path).await?;
     let observer = WasmPluginObserver::new();
     let component = loader.into_component_with_observer(
         compiled,
@@ -145,9 +129,8 @@ async fn run_plugin_demo() -> Result<(GreetingReply, PingEvent), Box<dyn std::er
     );
 
     // 3. Pass postcard-encoded configuration and activate the plugin fiber.
-    let plugin_config = WasmPluginConfig::from_value(&GreetingRequest {
-        name: "Cordis".to_owned(),
-        count: 41,
+    let plugin_config = WasmPluginConfig::from_value(&PluginConfig {
+        greeting: "Welcome".to_owned(),
     })?;
     let fiber = ctx.components().use_component_with(
         component,
@@ -160,19 +143,29 @@ async fn run_plugin_demo() -> Result<(GreetingReply, PingEvent), Box<dyn std::er
         return Err(format!("plugin fiber failed to activate: {snapshot:?}").into());
     }
 
-    // 4. Decode the binary postcard result returned by `lifecycle.init`.
     let handle = observer
         .latest_handle()
         .ok_or("expected plugin handle to be recorded")?;
-    let init_reply: GreetingReply = handle.decode_init_output()?;
 
-    // 5. Invoke `lifecycle.on-event` with a binary postcard payload.
-    let ping = PingEvent {
-        sequence: 1,
-        note: "postcard-round-trip".to_owned(),
+    // 4. Invoke guest-handled `request` event over binary postcard.
+    let local_req = PluginRequest {
+        name: "Cordis".to_owned(),
+        count: 41,
     };
-    let event_bytes = handle.call_event("ping", encode_postcard(&ping)?).await?;
-    let echoed_ping: PingEvent = decode_postcard(&event_bytes)?;
+    let local_reply_bytes = handle
+        .call_event("request", encode_postcard(&local_req)?)
+        .await?;
+    let local_reply: PluginResponse = decode_postcard(&local_reply_bytes)?;
+
+    // 5. Invoke `host_greet` event, which calls back into the host's `greeter` RPC service.
+    let rpc_req = PluginRequest {
+        name: "Wasmtime".to_owned(),
+        count: 9,
+    };
+    let rpc_reply_bytes = handle
+        .call_event("host_greet", encode_postcard(&rpc_req)?)
+        .await?;
+    let rpc_reply: PluginResponse = decode_postcard(&rpc_reply_bytes)?;
 
     // 6. Dispose the plugin fiber and verify the Wasmtime store is deterministically dropped.
     fiber.dispose().await?;
@@ -180,14 +173,14 @@ async fn run_plugin_demo() -> Result<(GreetingReply, PingEvent), Box<dyn std::er
         return Err("expected Wasmtime store to drop on fiber disposal".into());
     }
 
-    Ok((init_reply, echoed_ping))
+    Ok((local_reply, rpc_reply))
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let (init_reply, echoed_ping) = run_plugin_demo().await?;
-    println!("Plugin init reply: {init_reply:?}");
-    println!("Plugin event echo: {echoed_ping:?}");
+    let (local_reply, rpc_reply) = run_plugin_demo().await?;
+    println!("Plugin local reply: {local_reply:?}");
+    println!("Plugin host RPC reply: {rpc_reply:?}");
     println!("Plugin fiber disposed and Wasmtime store dropped cleanly.");
     Ok(())
 }
@@ -197,61 +190,71 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn runs_wasmtime_plugin_lifecycle_with_postcard_rpc() {
-        let (init_reply, echoed_ping) = run_plugin_demo()
+    async fn runs_compiled_wasm32_wasip2_guest_with_postcard_rpc() {
+        let (local_reply, rpc_reply) = run_plugin_demo()
             .await
             .expect("wasmtime plugin demo succeeds");
 
         assert_eq!(
-            init_reply,
-            GreetingReply {
-                message: "Hello from Wasmtime host, Cordis!".to_owned(),
+            local_reply,
+            PluginResponse {
+                greeting: "Welcome, Cordis!".to_owned(),
                 count: 42,
+                plugin: "cordis-example-wasm-plugin".to_owned(),
             }
         );
         assert_eq!(
-            echoed_ping,
-            PingEvent {
-                sequence: 1,
-                note: "postcard-round-trip".to_owned(),
+            rpc_reply,
+            PluginResponse {
+                greeting: "Hello from Wasmtime host, Wasmtime!".to_owned(),
+                count: 10,
+                plugin: "host-greeter-rpc".to_owned(),
             }
         );
     }
 
     #[tokio::test]
-    async fn enforces_inject_capability_scoping() {
+    async fn enforces_inject_capability_scoping_on_compiled_guest() {
         let ctx = Context::new();
         let greeter = Arc::new(WasmRpcService::new_sync("greeter", |_method, _payload| {
             encode_postcard(&"ok").map_err(|err| err.to_string())
         }));
         ctx.provide_named("greeter", greeter).unwrap();
 
-        let loader = WasmPluginLoader::with_defaults().unwrap();
-        let compiled = loader
-            .compile_bytes("unauthorized-greeter", GREETER_PLUGIN_WAT.as_bytes())
-            .unwrap();
+        let wasm_path = resolve_compiled_plugin_wasm().unwrap();
+        let loader = create_demo_loader().unwrap();
+        let compiled = loader.compile_file_async(&wasm_path).await.unwrap();
+        let observer = WasmPluginObserver::new();
         // Omit "greeter" from Inject to verify the host denies the capability call.
-        let component = loader.into_component(compiled, Inject::empty());
+        let component =
+            loader.into_component_with_observer(compiled, Inject::empty(), Some(observer.clone()));
 
+        let plugin_config = WasmPluginConfig::from_value(&PluginConfig {
+            greeting: "Hello".to_owned(),
+        })
+        .unwrap();
         let fiber = ctx
             .components()
-            .use_component_with(
-                component,
-                Arc::new(WasmPluginConfig::empty()),
-                FiberOptions::default(),
-            )
+            .use_component_with(component, Arc::new(plugin_config), FiberOptions::default())
             .unwrap();
 
-        let snapshot = fiber.settle().await;
-        assert_eq!(fiber.state(), FiberState::Failed);
-        match snapshot {
-            FiberSnapshot::Failed { reason } => {
-                assert!(
-                    reason.contains("capability denied"),
-                    "expected capability denied error, got: {reason}"
-                );
-            }
-            other => panic!("expected Failed snapshot, got: {other:?}"),
-        }
+        assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+        let handle = observer.latest_handle().expect("plugin handle");
+
+        let req = PluginRequest {
+            name: "Blocked".to_owned(),
+            count: 1,
+        };
+        let err = handle
+            .call_event("host_greet", encode_postcard(&req).unwrap())
+            .await
+            .expect_err("host_greet must be denied without Inject(\"greeter\")");
+        assert!(
+            err.to_string().contains("capability denied"),
+            "expected capability denied error, got: {err}"
+        );
+
+        fiber.dispose().await.unwrap();
+        assert!(observer.drop_tracker().all_dropped());
     }
 }

@@ -1,10 +1,16 @@
 //! Pre-wired binary `postcard` [`WasmRpcService`] bridges for core Cordis host services:
-//! `http`, `timer`, `logger`, `env`, and `server`.
+//! `http`, `timer`, `logger`, `env`, `server`, and (behind optional Cargo features)
+//! `cordis-http`, `ssr`, and `package_manager`.
 //!
 //! Every bridge uses O(1) method/allowlist lookups (`HashMap` / `HashSet`), strict
 //! `postcard::take_from_bytes` decoding (rejecting trailing bytes, zero JSON),
 //! and relies on [`crate::host::WasmStoreState`] `Inject` capability enforcement.
 
+#[cfg(feature = "package-manager-bridge")]
+use crate::abi::{
+    AgentInfoResponse, GetPackageRequest, GetPackageResponse, ListPackagesResponse, PackageInfo,
+    ResolvePackageRequest, ResolvePackageResponse, SERVICE_PACKAGE_MANAGER,
+};
 use crate::abi::{
     CancelTimerRequest, CancelTimerResponse, EnvGetRequest, EnvGetResponse, EnvListResponse,
     HttpRequestEnvelope, HttpResponseEnvelope, HttpRpcRequest, HttpRpcResponse, LogRpcLevel,
@@ -13,13 +19,23 @@ use crate::abi::{
     UnregisterRouteRequest, UnregisterRouteResponse, WasmEventEnvelope, decode_postcard,
     encode_postcard,
 };
+#[cfg(feature = "ssr-bridge")]
+use crate::abi::{
+    RegisterHeadHookRequest, RegisterHeadHookResponse, RenderFragmentRequest,
+    RenderFragmentResponse, SERVICE_SSR, SsrFragmentBody, SsrHeadElement,
+    UnregisterHeadHookRequest, UnregisterHeadHookResponse,
+};
 use crate::error::{WasmErrorContext, WasmHostError, WasmLifecycleStage};
 use crate::host::{WasmEvent, WasmRpcCallerContext, WasmRpcService};
 use crate::limits::{DEFAULT_MAX_GLOBAL_ACTIVE_TIMERS, DEFAULT_MAX_GLOBAL_ROUTES};
 use crate::loader::WasmPluginHandle;
+#[cfg(feature = "ssr-bridge")]
+use crate::loader::WasmPluginHandleSlot;
 use cordis_core::{Context, EffectOutput};
 use cordis_logger::{LogValue, LoggerLevel, LoggerService, LoggerType};
 use cordis_timer::{CancellationScope, TimerHandle, TimerService};
+#[cfg(feature = "http-bridge")]
+use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -109,6 +125,77 @@ where
         }),
     );
     build_routed_service(SERVICE_HTTP, routes)
+}
+
+/// Creates a pre-wired `http` [`WasmRpcService`] bridge backed directly by [`cordis_http::Http`].
+///
+/// Enforces the calling plugin's `max_payload_bytes` limit while streaming the response body
+/// so an oversized upstream response cannot exhaust host memory.
+///
+/// Supported methods:
+/// - `"request"`: [`HttpRpcRequest`] -> [`HttpRpcResponse`]
+#[cfg(feature = "http-bridge")]
+pub fn http_client_rpc_service(http: Arc<cordis_http::Http>) -> WasmRpcService {
+    let mut routes: HashMap<&'static str, ContextMethodFn> = HashMap::with_capacity(1);
+    routes.insert(
+        "request",
+        Arc::new(move |caller, payload| {
+            let http = Arc::clone(&http);
+            let max_payload_bytes = caller.max_payload_bytes();
+            Box::pin(async move {
+                let req: HttpRpcRequest =
+                    decode_postcard(&payload).map_err(|err| err.to_string())?;
+                if req.url.trim().is_empty() {
+                    return Err("http request url must be non-empty".to_owned());
+                }
+                let mut cfg = cordis_http::RequestConfig::new();
+                if !req.method.trim().is_empty() {
+                    cfg.method = Some(req.method.to_ascii_uppercase());
+                }
+                for (name, value) in req.headers {
+                    cfg.config.headers.push_append(name, value);
+                }
+                if let Some(timeout_ms) = req.timeout_ms {
+                    cfg.config.timeout = Some(timeout_ms);
+                }
+                if !req.body.is_empty() {
+                    cfg.body = cordis_http::RequestBody::bytes(req.body);
+                }
+
+                let response = http
+                    .request(&req.url, cfg)
+                    .await
+                    .map_err(|err| err.to_string())?;
+                let status = response.status;
+                let headers: Vec<(String, String)> = response
+                    .headers
+                    .iter()
+                    .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                    .collect();
+
+                let mut body = Vec::new();
+                let mut stream = response.stream();
+                while let Some(chunk) = stream.next().await {
+                    let bytes = chunk.map_err(|err| err.to_string())?;
+                    if body.len().saturating_add(bytes.len()) > max_payload_bytes {
+                        response.body.cancel();
+                        return Err(format!(
+                            "http response body exceeds max_payload_bytes ({max_payload_bytes})"
+                        ));
+                    }
+                    body.extend_from_slice(&bytes);
+                }
+
+                let rpc_resp = HttpRpcResponse {
+                    status,
+                    headers,
+                    body,
+                };
+                encode_postcard(&rpc_resp).map_err(|err| err.to_string())
+            })
+        }),
+    );
+    build_context_routed_service(SERVICE_HTTP, routes)
 }
 
 struct OwnedTimer {
@@ -600,6 +687,8 @@ struct RouteRegistryInner {
     by_key: HashMap<String, HashMap<String, u64>>,
     by_owner: HashMap<u64, HashSet<u64>>,
     hooked_owners: HashSet<u64>,
+    #[cfg(feature = "ntex")]
+    mounted: HashMap<u64, Arc<cordis_server::HttpRoute>>,
 }
 
 impl RouteRegistryInner {
@@ -639,6 +728,10 @@ pub struct ServerRouteRegistry {
     max_routes_per_plugin: Option<usize>,
     max_global_routes: usize,
     inner: Arc<RwLock<RouteRegistryInner>>,
+    #[cfg(feature = "ntex")]
+    http_bridge: Option<crate::http::WasmHttpBridge>,
+    #[cfg(feature = "ntex")]
+    default_route_options: cordis_server::RouteOptions,
 }
 
 impl Default for ServerRouteRegistry {
@@ -655,6 +748,10 @@ impl ServerRouteRegistry {
             max_routes_per_plugin: None,
             max_global_routes: DEFAULT_MAX_GLOBAL_ROUTES,
             inner: Arc::new(RwLock::new(RouteRegistryInner::default())),
+            #[cfg(feature = "ntex")]
+            http_bridge: None,
+            #[cfg(feature = "ntex")]
+            default_route_options: cordis_server::RouteOptions::default(),
         }
     }
 
@@ -665,7 +762,53 @@ impl ServerRouteRegistry {
             max_routes_per_plugin: Some(max_routes_per_plugin),
             max_global_routes,
             inner: Arc::new(RwLock::new(RouteRegistryInner::default())),
+            #[cfg(feature = "ntex")]
+            http_bridge: None,
+            #[cfg(feature = "ntex")]
+            default_route_options: cordis_server::RouteOptions::default(),
         }
+    }
+
+    /// Creates a [`ServerRouteRegistry`] connected directly to a live [`crate::http::WasmHttpBridge`].
+    ///
+    /// Routes registered via `server::register_route` are mounted live onto the underlying
+    /// `cordis-server::Server` with full path parameter, ACL, body-limit, and fiber-teardown support.
+    #[cfg(feature = "ntex")]
+    pub fn with_http_bridge(bridge: crate::http::WasmHttpBridge) -> Self {
+        Self {
+            next_id: Arc::new(AtomicU64::new(1)),
+            max_routes_per_plugin: None,
+            max_global_routes: DEFAULT_MAX_GLOBAL_ROUTES,
+            inner: Arc::new(RwLock::new(RouteRegistryInner::default())),
+            http_bridge: Some(bridge),
+            default_route_options: cordis_server::RouteOptions::default(),
+        }
+    }
+
+    /// Creates a [`ServerRouteRegistry`] connected to a live [`crate::http::WasmHttpBridge`]
+    /// with explicit per-plugin and global route caps.
+    #[cfg(feature = "ntex")]
+    pub fn with_http_bridge_and_limits(
+        bridge: crate::http::WasmHttpBridge,
+        max_routes_per_plugin: usize,
+        max_global_routes: usize,
+    ) -> Self {
+        Self {
+            next_id: Arc::new(AtomicU64::new(1)),
+            max_routes_per_plugin: Some(max_routes_per_plugin),
+            max_global_routes,
+            inner: Arc::new(RwLock::new(RouteRegistryInner::default())),
+            http_bridge: Some(bridge),
+            default_route_options: cordis_server::RouteOptions::default(),
+        }
+    }
+
+    /// Sets default [`cordis_server::RouteOptions`] (e.g. `body_limit`) applied to every
+    /// live route mounted through this registry's [`crate::http::WasmHttpBridge`].
+    #[cfg(feature = "ntex")]
+    pub fn with_default_route_options(mut self, options: cordis_server::RouteOptions) -> Self {
+        self.default_route_options = options;
+        self
     }
 
     fn ensure_owner_teardown(&self, caller: &WasmRpcCallerContext) -> Result<(), String> {
@@ -718,27 +861,49 @@ impl ServerRouteRegistry {
             path: path.into(),
             event_name: event_name.into(),
         };
-        let mut guard = self.inner.write().unwrap_or_else(|p| p.into_inner());
-        if let Some(prev_id) = guard.insert_key(route.method.clone(), route.path.clone(), route_id)
-            && let Some(prev) = guard.by_id.remove(&prev_id)
-            && let Some(prev_owner) = prev.owner_id
+        #[cfg(feature = "ntex")]
+        let replaced_mounted: Option<Arc<cordis_server::HttpRoute>>;
         {
-            let empty = if let Some(set) = guard.by_owner.get_mut(&prev_owner) {
-                set.remove(&prev_id);
-                set.is_empty()
-            } else {
-                false
-            };
-            if empty {
-                guard.by_owner.remove(&prev_owner);
+            let mut guard = self.inner.write().unwrap_or_else(|p| p.into_inner());
+            #[cfg(feature = "ntex")]
+            let mut prev_mounted = None;
+            if let Some(prev_id) =
+                guard.insert_key(route.method.clone(), route.path.clone(), route_id)
+            {
+                #[cfg(feature = "ntex")]
+                {
+                    prev_mounted = guard.mounted.remove(&prev_id);
+                }
+                if let Some(prev) = guard.by_id.remove(&prev_id)
+                    && let Some(prev_owner) = prev.owner_id
+                {
+                    let empty = if let Some(set) = guard.by_owner.get_mut(&prev_owner) {
+                        set.remove(&prev_id);
+                        set.is_empty()
+                    } else {
+                        false
+                    };
+                    if empty {
+                        guard.by_owner.remove(&prev_owner);
+                    }
+                }
+            }
+            guard.by_id.insert(route_id, route);
+            #[cfg(feature = "ntex")]
+            {
+                replaced_mounted = prev_mounted;
             }
         }
-        guard.by_id.insert(route_id, route);
+        #[cfg(feature = "ntex")]
+        if let Some(live_route) = replaced_mounted {
+            live_route.dispose();
+        }
         route_id
     }
 
     /// Registers `(method, path) -> event_name` enforcing caller ownership isolation,
-    /// per-plugin and global route caps, and fiber-scoped teardown cleanup in O(1) time.
+    /// per-plugin and global route caps, live `cordis-server` route mounting (when connected
+    /// to a [`crate::http::WasmHttpBridge`]), and fiber-scoped teardown cleanup in O(1) time.
     pub fn register_for_caller(
         &self,
         caller: &WasmRpcCallerContext,
@@ -753,72 +918,143 @@ impl ServerRouteRegistry {
 
         self.ensure_owner_teardown(caller)?;
 
-        let mut guard = self.inner.write().unwrap_or_else(|p| p.into_inner());
+        #[cfg(feature = "ntex")]
+        let replaced_mounted: Option<Arc<cordis_server::HttpRoute>>;
+        let route_id = {
+            let mut guard = self.inner.write().unwrap_or_else(|p| p.into_inner());
 
-        let replacing_id = if let Some(existing_id) = guard.get_route_id(&method, &path) {
-            if let Some(existing) = guard.by_id.get(&existing_id)
-                && owner_id.is_some()
-                && existing.owner_id != owner_id
-            {
-                return Err(format!(
-                    "permission denied: route \"{method} {path}\" is already owned by another plugin"
-                ));
+            let replacing_id = if let Some(existing_id) = guard.get_route_id(&method, &path) {
+                if let Some(existing) = guard.by_id.get(&existing_id)
+                    && owner_id.is_some()
+                    && existing.owner_id != owner_id
+                {
+                    return Err(format!(
+                        "permission denied: route \"{method} {path}\" is already owned by another plugin"
+                    ));
+                }
+                Some(existing_id)
+            } else {
+                None
+            };
+
+            if replacing_id.is_none() {
+                if guard.by_id.len() >= self.max_global_routes {
+                    return Err(format!(
+                        "route limit exceeded: global max {} routes reached",
+                        self.max_global_routes
+                    ));
+                }
+                if let Some(oid) = owner_id {
+                    let effective_cap = self
+                        .max_routes_per_plugin
+                        .map_or(caller.max_routes_per_plugin(), |cap| {
+                            cap.min(caller.max_routes_per_plugin())
+                        });
+                    let owned = guard.by_owner.get(&oid).map_or(0, HashSet::len);
+                    if owned >= effective_cap {
+                        return Err(format!(
+                            "route limit exceeded: max {effective_cap} routes allowed per plugin"
+                        ));
+                    }
+                }
             }
-            Some(existing_id)
-        } else {
-            None
+
+            let route_id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            #[cfg(feature = "ntex")]
+            let mut prev_mounted = None;
+            if let Some(prev_id) = replacing_id {
+                #[cfg(feature = "ntex")]
+                {
+                    prev_mounted = guard.mounted.remove(&prev_id);
+                }
+                if let Some(prev) = guard.by_id.remove(&prev_id)
+                    && let Some(prev_owner) = prev.owner_id
+                {
+                    let empty = if let Some(set) = guard.by_owner.get_mut(&prev_owner) {
+                        set.remove(&prev_id);
+                        set.is_empty()
+                    } else {
+                        false
+                    };
+                    if empty {
+                        guard.by_owner.remove(&prev_owner);
+                    }
+                }
+            }
+
+            guard.insert_key(method.clone(), path.clone(), route_id);
+            let route = RegisteredWasmRoute {
+                route_id,
+                owner_id,
+                method: method.clone(),
+                path: path.clone(),
+                event_name: event_name.clone(),
+            };
+            guard.by_id.insert(route_id, route);
+            if let Some(oid) = owner_id {
+                guard.by_owner.entry(oid).or_default().insert(route_id);
+            }
+            #[cfg(feature = "ntex")]
+            {
+                replaced_mounted = prev_mounted;
+            }
+            route_id
         };
 
-        if replacing_id.is_none() {
-            if guard.by_id.len() >= self.max_global_routes {
-                return Err(format!(
-                    "route limit exceeded: global max {} routes reached",
-                    self.max_global_routes
-                ));
-            }
-            if let Some(oid) = owner_id {
-                let effective_cap = self
-                    .max_routes_per_plugin
-                    .map_or(caller.max_routes_per_plugin(), |cap| {
-                        cap.min(caller.max_routes_per_plugin())
-                    });
-                let owned = guard.by_owner.get(&oid).map_or(0, HashSet::len);
-                if owned >= effective_cap {
-                    return Err(format!(
-                        "route limit exceeded: max {effective_cap} routes allowed per plugin"
-                    ));
+        #[cfg(feature = "ntex")]
+        if let Some(live_route) = replaced_mounted {
+            live_route.dispose();
+        }
+
+        #[cfg(feature = "ntex")]
+        if let Some(ref bridge) = self.http_bridge
+            && let (Some(ctx), Some(slot)) = (caller.ctx(), caller.plugin_handle())
+        {
+            match bridge.register_route_from_slot(
+                ctx,
+                &method,
+                path.as_str(),
+                event_name.as_str(),
+                slot.clone(),
+                self.default_route_options.clone(),
+            ) {
+                Ok(live_route) => {
+                    let disposed_early = {
+                        let mut guard = self.inner.write().unwrap_or_else(|p| p.into_inner());
+                        if guard.by_id.contains_key(&route_id) {
+                            guard.mounted.insert(route_id, live_route);
+                            None
+                        } else {
+                            Some(live_route)
+                        }
+                    };
+                    if let Some(live_route) = disposed_early {
+                        live_route.dispose();
+                    }
+                }
+                Err(err) => {
+                    let mut guard = self.inner.write().unwrap_or_else(|p| p.into_inner());
+                    if let Some(route) = guard.by_id.remove(&route_id) {
+                        if guard.get_route_id(&route.method, &route.path) == Some(route_id) {
+                            guard.remove_key(&route.method, &route.path);
+                        }
+                        if let Some(oid) = route.owner_id {
+                            let empty = if let Some(set) = guard.by_owner.get_mut(&oid) {
+                                set.remove(&route_id);
+                                set.is_empty()
+                            } else {
+                                false
+                            };
+                            if empty {
+                                guard.by_owner.remove(&oid);
+                            }
+                        }
+                    }
+                    return Err(format!("failed to mount live HTTP route: {err}"));
                 }
             }
         }
 
-        let route_id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        if let Some(prev_id) = replacing_id
-            && let Some(prev) = guard.by_id.remove(&prev_id)
-            && let Some(prev_owner) = prev.owner_id
-        {
-            let empty = if let Some(set) = guard.by_owner.get_mut(&prev_owner) {
-                set.remove(&prev_id);
-                set.is_empty()
-            } else {
-                false
-            };
-            if empty {
-                guard.by_owner.remove(&prev_owner);
-            }
-        }
-
-        guard.insert_key(method.clone(), path.clone(), route_id);
-        let route = RegisteredWasmRoute {
-            route_id,
-            owner_id,
-            method,
-            path,
-            event_name,
-        };
-        guard.by_id.insert(route_id, route);
-        if let Some(oid) = owner_id {
-            guard.by_owner.entry(oid).or_default().insert(route_id);
-        }
         Ok(route_id)
     }
 
@@ -835,27 +1071,39 @@ impl ServerRouteRegistry {
         caller: &WasmRpcCallerContext,
         route_id: u64,
     ) -> Result<bool, String> {
-        let mut guard = self.inner.write().unwrap_or_else(|p| p.into_inner());
-        let Some(route) = guard.by_id.get(&route_id) else {
-            return Ok(false);
-        };
-        if caller.owner_id().is_some() && route.owner_id != caller.owner_id() {
-            return Err(format!(
-                "permission denied: route {route_id} is owned by another plugin"
-            ));
-        }
-        let route = guard.by_id.remove(&route_id).expect("route present");
-        guard.remove_key(&route.method, &route.path);
-        if let Some(oid) = route.owner_id {
-            let empty = if let Some(set) = guard.by_owner.get_mut(&oid) {
-                set.remove(&route_id);
-                set.is_empty()
-            } else {
-                false
+        #[cfg(feature = "ntex")]
+        let mounted_route: Option<Arc<cordis_server::HttpRoute>>;
+        {
+            let mut guard = self.inner.write().unwrap_or_else(|p| p.into_inner());
+            let Some(route) = guard.by_id.get(&route_id) else {
+                return Ok(false);
             };
-            if empty {
-                guard.by_owner.remove(&oid);
+            if caller.owner_id().is_some() && route.owner_id != caller.owner_id() {
+                return Err(format!(
+                    "permission denied: route {route_id} is owned by another plugin"
+                ));
             }
+            let route = guard.by_id.remove(&route_id).expect("route present");
+            guard.remove_key(&route.method, &route.path);
+            #[cfg(feature = "ntex")]
+            {
+                mounted_route = guard.mounted.remove(&route_id);
+            }
+            if let Some(oid) = route.owner_id {
+                let empty = if let Some(set) = guard.by_owner.get_mut(&oid) {
+                    set.remove(&route_id);
+                    set.is_empty()
+                } else {
+                    false
+                };
+                if empty {
+                    guard.by_owner.remove(&oid);
+                }
+            }
+        }
+        #[cfg(feature = "ntex")]
+        if let Some(live_route) = mounted_route {
+            live_route.dispose();
         }
         Ok(true)
     }
@@ -863,17 +1111,30 @@ impl ServerRouteRegistry {
     /// Removes all routes owned by `owner_id` (e.g. on plugin/fiber teardown) and returns
     /// the number of routes removed.
     pub fn unregister_owner(&self, owner_id: u64) -> usize {
-        let mut guard = self.inner.write().unwrap_or_else(|p| p.into_inner());
-        guard.hooked_owners.remove(&owner_id);
-        let Some(route_ids) = guard.by_owner.remove(&owner_id) else {
-            return 0;
-        };
-        let mut removed = 0usize;
-        for route_id in route_ids {
-            if let Some(route) = guard.by_id.remove(&route_id) {
-                guard.remove_key(&route.method, &route.path);
-                removed += 1;
+        #[cfg(feature = "ntex")]
+        let mut mounted_routes: Vec<Arc<cordis_server::HttpRoute>> = Vec::new();
+        let removed = {
+            let mut guard = self.inner.write().unwrap_or_else(|p| p.into_inner());
+            guard.hooked_owners.remove(&owner_id);
+            let Some(route_ids) = guard.by_owner.remove(&owner_id) else {
+                return 0;
+            };
+            let mut removed = 0usize;
+            for route_id in route_ids {
+                if let Some(route) = guard.by_id.remove(&route_id) {
+                    guard.remove_key(&route.method, &route.path);
+                    removed += 1;
+                }
+                #[cfg(feature = "ntex")]
+                if let Some(live_route) = guard.mounted.remove(&route_id) {
+                    mounted_routes.push(live_route);
+                }
             }
+            removed
+        };
+        #[cfg(feature = "ntex")]
+        for live_route in mounted_routes {
+            live_route.dispose();
         }
         removed
     }
@@ -985,6 +1246,568 @@ pub fn server_rpc_service(registry: ServerRouteRegistry) -> WasmRpcService {
     );
 
     build_context_routed_service(SERVICE_SERVER, routes)
+}
+
+/// Convenience constructor creating a live `server` [`WasmRpcService`] backed by a
+/// [`ServerRouteRegistry`] connected to `bridge`.
+#[cfg(feature = "ntex")]
+pub fn server_rpc_service_with_bridge(bridge: crate::http::WasmHttpBridge) -> WasmRpcService {
+    server_rpc_service(ServerRouteRegistry::with_http_bridge(bridge))
+}
+
+/// Async fragment renderer callback registered on [`SsrBridge`].
+#[cfg(feature = "ssr-bridge")]
+pub type SsrFragmentRenderer = Arc<
+    dyn Fn(RenderFragmentRequest) -> BoxFuture<'static, Result<RenderFragmentResponse, String>>
+        + Send
+        + Sync
+        + 'static,
+>;
+
+/// A `<head>` rendering hook registered by a WASM plugin through the `ssr` RPC bridge.
+#[cfg(feature = "ssr-bridge")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegisteredHeadHook {
+    /// Unique host-assigned hook ID.
+    pub hook_id: u64,
+    /// Owning plugin fiber ID (`None` for trusted host registrations).
+    pub owner_id: Option<u64>,
+    /// Guest event name invoked via `lifecycle.on-event`.
+    pub event_name: String,
+    /// Ordering priority (lower values execute earlier).
+    pub priority: i32,
+}
+
+#[cfg(feature = "ssr-bridge")]
+#[derive(Default)]
+struct SsrHooksInner {
+    by_id: HashMap<u64, RegisteredHeadHook>,
+    handles: HashMap<u64, WasmPluginHandleSlot>,
+    by_owner: HashMap<u64, HashSet<u64>>,
+    hooked_owners: HashSet<u64>,
+}
+
+/// Thread-safe SSR fragment and `<head>` hook bridge shared between [`ssr_rpc_service`]
+/// and the host's [`cordis_ssr`] renderer.
+#[cfg(feature = "ssr-bridge")]
+#[derive(Clone)]
+pub struct SsrBridge {
+    next_id: Arc<AtomicU64>,
+    renderers: Arc<RwLock<HashMap<String, SsrFragmentRenderer>>>,
+    default_renderer: Arc<RwLock<Option<SsrFragmentRenderer>>>,
+    hooks: Arc<RwLock<SsrHooksInner>>,
+}
+
+#[cfg(feature = "ssr-bridge")]
+impl Default for SsrBridge {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(feature = "ssr-bridge")]
+impl SsrBridge {
+    /// Creates an empty [`SsrBridge`].
+    pub fn new() -> Self {
+        Self {
+            next_id: Arc::new(AtomicU64::new(1)),
+            renderers: Arc::new(RwLock::new(HashMap::new())),
+            default_renderer: Arc::new(RwLock::new(None)),
+            hooks: Arc::new(RwLock::new(SsrHooksInner::default())),
+        }
+    }
+
+    /// Registers an async renderer for a named SSR fragment (O(1) lookup).
+    pub fn register_fragment<F>(&self, name: impl Into<String>, renderer: F)
+    where
+        F: Fn(RenderFragmentRequest) -> BoxFuture<'static, Result<RenderFragmentResponse, String>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.renderers
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(name.into(), Arc::new(renderer));
+    }
+
+    /// Builder-style helper for registering a named SSR fragment renderer.
+    pub fn with_fragment<F>(self, name: impl Into<String>, renderer: F) -> Self
+    where
+        F: Fn(RenderFragmentRequest) -> BoxFuture<'static, Result<RenderFragmentResponse, String>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.register_fragment(name, renderer);
+        self
+    }
+
+    /// Sets a fallback renderer invoked when no named fragment renderer matches.
+    pub fn set_default_renderer<F>(&self, renderer: F)
+    where
+        F: Fn(RenderFragmentRequest) -> BoxFuture<'static, Result<RenderFragmentResponse, String>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        *self
+            .default_renderer
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(renderer));
+    }
+
+    /// Builder-style helper for setting a fallback SSR fragment renderer.
+    pub fn with_default_renderer<F>(self, renderer: F) -> Self
+    where
+        F: Fn(RenderFragmentRequest) -> BoxFuture<'static, Result<RenderFragmentResponse, String>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.set_default_renderer(renderer);
+        self
+    }
+
+    /// Converts a wire [`SsrHeadElement`] into a [`cordis_ssr::HeadElement`].
+    pub fn to_ssr_head_element(element: &SsrHeadElement) -> cordis_ssr::HeadElement {
+        match element {
+            SsrHeadElement::Meta { name, content } => cordis_ssr::HeadElement::Meta {
+                name: name.clone(),
+                content: content.clone(),
+            },
+            SsrHeadElement::Link { rel, href } => cordis_ssr::HeadElement::Link {
+                rel: rel.clone(),
+                href: href.clone(),
+            },
+            SsrHeadElement::Style(css) => cordis_ssr::HeadElement::Style(css.clone()),
+        }
+    }
+
+    /// Converts a wire [`SsrFragmentBody`] into a [`cordis_ssr::FragmentBody`].
+    pub fn to_ssr_fragment_body(body: &SsrFragmentBody) -> cordis_ssr::FragmentBody {
+        match body {
+            SsrFragmentBody::Text(text) => cordis_ssr::FragmentBody::Text(text.clone()),
+            SsrFragmentBody::Markup(markup) => cordis_ssr::FragmentBody::Markup(markup.clone()),
+            SsrFragmentBody::Error(err) => cordis_ssr::FragmentBody::Error(err.clone()),
+        }
+    }
+
+    /// Returns all currently registered `<head>` hooks ordered by `(priority, hook_id)`.
+    pub fn hooks(&self) -> Vec<RegisteredHeadHook> {
+        let guard = self.hooks.read().unwrap_or_else(|p| p.into_inner());
+        let mut list: Vec<RegisteredHeadHook> = guard.by_id.values().cloned().collect();
+        list.sort_by_key(|h| (h.priority, h.hook_id));
+        list
+    }
+
+    /// Returns the number of currently registered `<head>` hooks.
+    pub fn hook_count(&self) -> usize {
+        self.hooks
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .by_id
+            .len()
+    }
+
+    /// Invokes all registered guest `<head>` hooks in priority order for `page` and
+    /// collects their escaped [`cordis_ssr::HeadElement`] contributions.
+    pub async fn collect_head_elements(
+        &self,
+        page: &cordis_ssr::PageInfo,
+    ) -> Vec<cordis_ssr::HeadElement> {
+        let snapshot: Vec<(RegisteredHeadHook, Option<WasmPluginHandle>)> = {
+            let guard = self.hooks.read().unwrap_or_else(|p| p.into_inner());
+            let mut entries: Vec<_> = guard
+                .by_id
+                .values()
+                .map(|hook| {
+                    let handle = guard
+                        .handles
+                        .get(&hook.hook_id)
+                        .and_then(WasmPluginHandleSlot::get);
+                    (hook.clone(), handle)
+                })
+                .collect();
+            entries.sort_by_key(|(h, _)| (h.priority, h.hook_id));
+            entries
+        };
+
+        let payload = match encode_postcard(&(&page.path, &page.title)) {
+            Ok(bytes) => bytes,
+            Err(_) => return Vec::new(),
+        };
+
+        let mut elements = Vec::new();
+        for (hook, handle) in snapshot {
+            let Some(handle) = handle else {
+                continue;
+            };
+            if let Ok(resp_bytes) = handle.call_event(&hook.event_name, payload.clone()).await
+                && let Ok(wire_elements) = decode_postcard::<Vec<SsrHeadElement>>(&resp_bytes)
+            {
+                elements.extend(wire_elements.iter().map(Self::to_ssr_head_element));
+            }
+        }
+        elements
+    }
+
+    fn ensure_owner_teardown(&self, caller: &WasmRpcCallerContext) -> Result<(), String> {
+        let (Some(owner_id), Some(ctx)) = (caller.owner_id(), caller.ctx()) else {
+            return Ok(());
+        };
+        let needs_hook = {
+            let mut guard = self.hooks.write().unwrap_or_else(|p| p.into_inner());
+            guard.hooked_owners.insert(owner_id)
+        };
+        if !needs_hook {
+            return Ok(());
+        }
+        let bridge = self.clone();
+        if let Err(err) = ctx.effect(
+            move || {
+                let bridge = bridge.clone();
+                Ok(EffectOutput::sync(move || {
+                    bridge.unregister_owner(owner_id);
+                    Ok(())
+                }))
+            },
+            Some("wasm:ssr:head-hooks"),
+        ) {
+            self.hooks
+                .write()
+                .unwrap_or_else(|p| p.into_inner())
+                .hooked_owners
+                .remove(&owner_id);
+            return Err(format!(
+                "failed to bind ssr head-hook cleanup to plugin fiber: {err}"
+            ));
+        }
+        Ok(())
+    }
+
+    fn register_head_hook_for_caller(
+        &self,
+        caller: &WasmRpcCallerContext,
+        event_name: String,
+        priority: i32,
+    ) -> Result<u64, String> {
+        if event_name.trim().is_empty() {
+            return Err("ssr head hook event_name must be non-empty".to_owned());
+        }
+        self.ensure_owner_teardown(caller)?;
+        let hook_id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let owner_id = caller.owner_id();
+        let mut guard = self.hooks.write().unwrap_or_else(|p| p.into_inner());
+        guard.by_id.insert(
+            hook_id,
+            RegisteredHeadHook {
+                hook_id,
+                owner_id,
+                event_name,
+                priority,
+            },
+        );
+        if let Some(slot) = caller.plugin_handle() {
+            guard.handles.insert(hook_id, slot.clone());
+        }
+        if let Some(oid) = owner_id {
+            guard.by_owner.entry(oid).or_default().insert(hook_id);
+        }
+        Ok(hook_id)
+    }
+
+    fn unregister_head_hook_for_caller(
+        &self,
+        caller: &WasmRpcCallerContext,
+        hook_id: u64,
+    ) -> Result<bool, String> {
+        let mut guard = self.hooks.write().unwrap_or_else(|p| p.into_inner());
+        let Some(existing) = guard.by_id.get(&hook_id) else {
+            return Ok(false);
+        };
+        if caller.owner_id().is_some() && existing.owner_id != caller.owner_id() {
+            return Err(format!(
+                "permission denied: ssr head hook {hook_id} is owned by another plugin"
+            ));
+        }
+        let removed = guard.by_id.remove(&hook_id).expect("hook present");
+        guard.handles.remove(&hook_id);
+        if let Some(oid) = removed.owner_id {
+            let empty = if let Some(set) = guard.by_owner.get_mut(&oid) {
+                set.remove(&hook_id);
+                set.is_empty()
+            } else {
+                false
+            };
+            if empty {
+                guard.by_owner.remove(&oid);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Removes all `<head>` hooks owned by `owner_id` and returns how many were removed.
+    pub fn unregister_owner(&self, owner_id: u64) -> usize {
+        let mut guard = self.hooks.write().unwrap_or_else(|p| p.into_inner());
+        guard.hooked_owners.remove(&owner_id);
+        let Some(ids) = guard.by_owner.remove(&owner_id) else {
+            return 0;
+        };
+        let mut removed = 0usize;
+        for id in ids {
+            guard.handles.remove(&id);
+            if guard.by_id.remove(&id).is_some() {
+                removed += 1;
+            }
+        }
+        removed
+    }
+}
+
+/// Creates a pre-wired `ssr` [`WasmRpcService`] bridge backed by [`SsrBridge`].
+///
+/// Supported methods:
+/// - `"render_fragment"`: [`RenderFragmentRequest`] -> [`RenderFragmentResponse`]
+/// - `"register_head_hook"`: [`RegisterHeadHookRequest`] -> [`RegisterHeadHookResponse`]
+/// - `"unregister_head_hook"`: [`UnregisterHeadHookRequest`] -> [`UnregisterHeadHookResponse`]
+#[cfg(feature = "ssr-bridge")]
+pub fn ssr_rpc_service(bridge: SsrBridge) -> WasmRpcService {
+    let mut routes: HashMap<&'static str, ContextMethodFn> = HashMap::with_capacity(3);
+
+    {
+        let bridge = bridge.clone();
+        routes.insert(
+            "render_fragment",
+            Arc::new(move |_caller, payload| {
+                let bridge = bridge.clone();
+                Box::pin(async move {
+                    let req: RenderFragmentRequest =
+                        decode_postcard(&payload).map_err(|err| err.to_string())?;
+                    let renderer = {
+                        let map = bridge.renderers.read().unwrap_or_else(|p| p.into_inner());
+                        map.get(&req.fragment).cloned()
+                    }
+                    .or_else(|| {
+                        bridge
+                            .default_renderer
+                            .read()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .clone()
+                    });
+                    let Some(renderer) = renderer else {
+                        return Err(format!("unknown SSR fragment \"{}\"", req.fragment));
+                    };
+                    let resp = renderer(req).await?;
+                    encode_postcard(&resp).map_err(|err| err.to_string())
+                })
+            }),
+        );
+    }
+
+    {
+        let bridge = bridge.clone();
+        routes.insert(
+            "register_head_hook",
+            Arc::new(move |caller, payload| {
+                let bridge = bridge.clone();
+                let caller = caller.clone();
+                Box::pin(async move {
+                    let req: RegisterHeadHookRequest =
+                        decode_postcard(&payload).map_err(|err| err.to_string())?;
+                    let hook_id = bridge.register_head_hook_for_caller(
+                        &caller,
+                        req.event_name,
+                        req.priority,
+                    )?;
+                    encode_postcard(&RegisterHeadHookResponse { hook_id })
+                        .map_err(|err| err.to_string())
+                })
+            }),
+        );
+    }
+
+    routes.insert(
+        "unregister_head_hook",
+        Arc::new(move |caller, payload| {
+            let bridge = bridge.clone();
+            let caller = caller.clone();
+            Box::pin(async move {
+                let req: UnregisterHeadHookRequest =
+                    decode_postcard(&payload).map_err(|err| err.to_string())?;
+                let removed = bridge.unregister_head_hook_for_caller(&caller, req.hook_id)?;
+                encode_postcard(&UnregisterHeadHookResponse { removed })
+                    .map_err(|err| err.to_string())
+            })
+        }),
+    );
+
+    build_context_routed_service(SERVICE_SSR, routes)
+}
+
+#[cfg(feature = "package-manager-bridge")]
+async fn read_workspace_packages(
+    pm: &cordis_package_manager::PackageManager,
+) -> Result<Vec<PackageInfo>, String> {
+    let env = cordis_package_manager::create_env(None);
+    let state =
+        match cordis_package_manager::detect_agent(pm.root(), &env, Some(Duration::from_secs(5)))
+            .await
+        {
+            Ok(agent) => match agent.read_state().await {
+                Ok(state) => state,
+                Err(_) => cordis_package_manager::read_npm_state(pm.root())
+                    .await
+                    .unwrap_or_default(),
+            },
+            Err(_) => cordis_package_manager::read_npm_state(pm.root())
+                .await
+                .unwrap_or_default(),
+        };
+
+    let mut packages: Vec<PackageInfo> = state
+        .into_values()
+        .map(|pkg| PackageInfo {
+            name: pkg.name,
+            version: pkg.version,
+            resolution: pkg.resolution,
+            local: pkg.local,
+            realpath: pkg.realpath,
+        })
+        .collect();
+    packages.sort_by(|a, b| {
+        a.name
+            .cmp(&b.name)
+            .then_with(|| a.realpath.cmp(&b.realpath))
+    });
+    Ok(packages)
+}
+
+/// Creates a read-only `package_manager` [`WasmRpcService`] bridge backed directly by
+/// [`cordis_package_manager::PackageManager`].
+///
+/// Supported methods:
+/// - `"get"`: [`GetPackageRequest`] -> [`GetPackageResponse`]
+/// - `"list"`: `()` -> [`ListPackagesResponse`]
+/// - `"resolve"`: [`ResolvePackageRequest`] -> [`ResolvePackageResponse`]
+/// - `"agent"`: `()` -> [`AgentInfoResponse`]
+#[cfg(feature = "package-manager-bridge")]
+pub fn package_manager_rpc_service(
+    pm: Arc<cordis_package_manager::PackageManager>,
+) -> WasmRpcService {
+    let mut routes: HashMap<&'static str, MethodFn> = HashMap::with_capacity(4);
+
+    {
+        let pm = Arc::clone(&pm);
+        routes.insert(
+            "get",
+            Arc::new(move |payload| {
+                let pm = Arc::clone(&pm);
+                Box::pin(async move {
+                    let req: GetPackageRequest =
+                        decode_postcard(&payload).map_err(|err| err.to_string())?;
+                    let packages = read_workspace_packages(&pm).await?;
+                    let package = packages.into_iter().find(|pkg| pkg.name == req.name);
+                    encode_postcard(&GetPackageResponse { package }).map_err(|err| err.to_string())
+                })
+            }),
+        );
+    }
+
+    {
+        let pm = Arc::clone(&pm);
+        routes.insert(
+            "list",
+            Arc::new(move |payload| {
+                let pm = Arc::clone(&pm);
+                Box::pin(async move {
+                    decode_postcard::<()>(&payload).map_err(|err| err.to_string())?;
+                    let packages = read_workspace_packages(&pm).await?;
+                    encode_postcard(&ListPackagesResponse { packages })
+                        .map_err(|err| err.to_string())
+                })
+            }),
+        );
+    }
+
+    {
+        let pm = Arc::clone(&pm);
+        routes.insert(
+            "resolve",
+            Arc::new(move |payload| {
+                let pm = Arc::clone(&pm);
+                Box::pin(async move {
+                    let req: ResolvePackageRequest =
+                        decode_postcard(&payload).map_err(|err| err.to_string())?;
+                    if req.specifier.trim().is_empty() {
+                        return Err("package specifier must be non-empty".to_owned());
+                    }
+                    if req.specifier.contains("..") {
+                        return Err(
+                            "package specifier must not contain parent traversal".to_owned()
+                        );
+                    }
+                    let packages = read_workspace_packages(&pm).await?;
+                    if let Some(pkg) = packages.into_iter().find(|p| p.name == req.specifier) {
+                        return encode_postcard(&ResolvePackageResponse {
+                            resolved_path: Some(pkg.realpath),
+                        })
+                        .map_err(|err| err.to_string());
+                    }
+
+                    let root = pm.root();
+                    let base = match req.from_dir {
+                        Some(ref rel) if !rel.is_empty() => {
+                            if rel.contains("..") || std::path::Path::new(rel).is_absolute() {
+                                return Err(
+                                    "from_dir must be a relative path inside the workspace root"
+                                        .to_owned(),
+                                );
+                            }
+                            root.join(rel)
+                        }
+                        _ => root.to_path_buf(),
+                    };
+                    let candidate = base.join("node_modules").join(&req.specifier);
+                    let resolved_path = if tokio::fs::try_exists(&candidate).await.unwrap_or(false)
+                    {
+                        match tokio::fs::canonicalize(&candidate).await {
+                            Ok(canonical) if canonical.starts_with(root) => {
+                                Some(canonical.to_string_lossy().into_owned())
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    encode_postcard(&ResolvePackageResponse { resolved_path })
+                        .map_err(|err| err.to_string())
+                })
+            }),
+        );
+    }
+
+    routes.insert(
+        "agent",
+        Arc::new(move |payload| {
+            let pm = Arc::clone(&pm);
+            Box::pin(async move {
+                decode_postcard::<()>(&payload).map_err(|err| err.to_string())?;
+                let info = pm.agent().await.map_err(|err| err.to_string())?;
+                let resp = AgentInfoResponse {
+                    name: info.name.as_str().to_owned(),
+                    version: if info.version.is_empty() {
+                        None
+                    } else {
+                        Some(info.version)
+                    },
+                };
+                encode_postcard(&resp).map_err(|err| err.to_string())
+            })
+        }),
+    );
+
+    build_routed_service(SERVICE_PACKAGE_MANAGER, routes)
 }
 
 #[cfg(test)]
