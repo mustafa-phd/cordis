@@ -1,4 +1,5 @@
 use crate::component::{FiberLifecycleEvent, ReplaceEvent, StatusChange, StatusEvent};
+use crate::context::track_active_shutdown;
 use crate::error::{CoreError, UpdateSupersededError};
 use crate::lock::{read, write};
 use crate::reflect::ServiceRegistry;
@@ -266,87 +267,90 @@ impl Fiber {
     }
 
     async fn run_unload(&self) {
-        YieldNow::new().await;
+        track_active_shutdown(&self.inner.root, async {
+            YieldNow::new().await;
 
-        let signal = write(&self.inner.data).signal.take();
-        if let Some(sig) = signal {
-            sig.trigger();
-        }
+            let signal = write(&self.inner.data).signal.take();
+            if let Some(sig) = signal {
+                sig.trigger();
+            }
 
-        let (dispose_timeout, sleep_owned, use_root_deadlines) = if self.is_root() {
-            let cfg = read(&self.inner.root.timeouts);
-            let sleep = if cfg.using_default_sleep {
-                None
+            let (dispose_timeout, sleep_owned, use_root_deadlines) = if self.is_root() {
+                let cfg = read(&self.inner.root.timeouts);
+                let sleep = if cfg.using_default_sleep {
+                    None
+                } else {
+                    cfg.sleep.clone()
+                };
+                (cfg.dispose_timeout, sleep, cfg.using_default_sleep)
             } else {
-                cfg.sleep.clone()
+                (
+                    self.inner.options.dispose_timeout,
+                    self.inner.options.sleep.clone(),
+                    self.inner.use_root_deadlines,
+                )
             };
-            (cfg.dispose_timeout, sleep, cfg.using_default_sleep)
-        } else {
-            (
-                self.inner.options.dispose_timeout,
-                self.inner.options.sleep.clone(),
-                self.inner.use_root_deadlines,
-            )
-        };
-        let sleep = sleep_owned.as_ref();
+            let sleep = sleep_owned.as_ref();
 
-        // Consolidate waiting for dependents/tasks and reverting effects under a single
-        // timeout budget so at most one deadline is armed across both unload phases.
-        let fiber_for_unload = self.clone();
-        let unload_fut = async move {
-            while fiber_for_unload.has_provision_dependents() {
-                WaitRelease {
+            // Consolidate waiting for dependents/tasks and reverting effects under a single
+            // timeout budget so at most one deadline is armed across both unload phases.
+            let fiber_for_unload = self.clone();
+            let unload_fut = async move {
+                while fiber_for_unload.has_provision_dependents() {
+                    WaitRelease {
+                        fiber: fiber_for_unload.clone(),
+                    }
+                    .await;
+                }
+                WaitTasks {
                     fiber: fiber_for_unload.clone(),
                 }
                 .await;
-            }
-            WaitTasks {
-                fiber: fiber_for_unload.clone(),
-            }
-            .await;
 
-            // Disposers are started in reverse registration order (LIFO) and run concurrently.
-            let disposables: Vec<Arc<EffectEntry>> = {
-                let mut data = write(&fiber_for_unload.inner.data);
-                std::mem::take(&mut data.disposables)
-                    .into_values()
-                    .rev()
-                    .collect()
-            };
-            if !disposables.is_empty() {
-                let futs = disposables.into_iter().map(|entry| {
-                    let fiber = fiber_for_unload.clone();
-                    async move {
-                        if let Err(err) = entry.dispose_async().await {
-                            fiber.report_error(err);
+                // Disposers are started in reverse registration order (LIFO) and run concurrently.
+                let disposables: Vec<Arc<EffectEntry>> = {
+                    let mut data = write(&fiber_for_unload.inner.data);
+                    std::mem::take(&mut data.disposables)
+                        .into_values()
+                        .rev()
+                        .collect()
+                };
+                if !disposables.is_empty() {
+                    let futs = disposables.into_iter().map(|entry| {
+                        let fiber = fiber_for_unload.clone();
+                        async move {
+                            if let Err(err) = entry.dispose_async().await {
+                                fiber.report_error(err);
+                            }
                         }
-                    }
-                });
-                join_all(futs).await;
-            }
-            Ok(())
-        };
+                    });
+                    join_all(futs).await;
+                }
+                Ok(())
+            };
 
-        if let Err(err) = run_with_timeout(
-            self,
-            unload_fut,
-            dispose_timeout,
-            sleep,
-            use_root_deadlines,
-            "dispose",
-        )
-        .await
-        {
-            self.report_error(err.clone());
-            let mut data = write(&self.inner.data);
-            data.disposables.clear();
-            if !data.disposed && data.failure.is_none() {
-                data.failure = Some(err);
+            if let Err(err) = run_with_timeout(
+                self,
+                unload_fut,
+                dispose_timeout,
+                sleep,
+                use_root_deadlines,
+                "dispose",
+            )
+            .await
+            {
+                self.report_error(err.clone());
+                let mut data = write(&self.inner.data);
+                data.disposables.clear();
+                if !data.disposed && data.failure.is_none() {
+                    data.failure = Some(err);
+                }
             }
-        }
 
-        self.clear_commit();
-        self.advance_inactive();
+            self.clear_commit();
+            self.advance_inactive();
+        })
+        .await;
     }
 
     fn update_active(&self) {

@@ -14,6 +14,7 @@ use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use std::any::{Any, TypeId};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
@@ -531,6 +532,69 @@ impl Future for WaitShutdownFuture {
     }
 }
 
+thread_local! {
+    static ACTIVE_SHUTDOWN_ROOTS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
+#[inline]
+fn root_identity(root: &RootState) -> usize {
+    std::ptr::from_ref(root) as usize
+}
+
+#[inline]
+fn is_shutdown_active_on_thread(root: &RootState) -> bool {
+    let id = root_identity(root);
+    ACTIVE_SHUTDOWN_ROOTS
+        .try_with(|roots| roots.borrow().contains(&id))
+        .unwrap_or(false)
+}
+
+struct ActiveShutdownRootGuard;
+
+impl ActiveShutdownRootGuard {
+    #[inline]
+    fn enter(root_id: usize) -> Self {
+        let _ = ACTIVE_SHUTDOWN_ROOTS.try_with(|roots| {
+            roots.borrow_mut().push(root_id);
+        });
+        Self
+    }
+}
+
+impl Drop for ActiveShutdownRootGuard {
+    #[inline]
+    fn drop(&mut self) {
+        let _ = ACTIVE_SHUTDOWN_ROOTS.try_with(|roots| {
+            roots.borrow_mut().pop();
+        });
+    }
+}
+
+pub(crate) struct TrackedShutdownFuture<F> {
+    root_id: usize,
+    fut: Pin<Box<F>>,
+}
+
+impl<F: Future> Future for TrackedShutdownFuture<F> {
+    type Output = F::Output;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        let _guard = ActiveShutdownRootGuard::enter(self.root_id);
+        self.fut.as_mut().poll(cx)
+    }
+}
+
+#[inline]
+pub(crate) fn track_active_shutdown<F: Future>(
+    root: &RootState,
+    fut: F,
+) -> TrackedShutdownFuture<F> {
+    TrackedShutdownFuture {
+        root_id: root_identity(root),
+        fut: Box::pin(fut),
+    }
+}
+
 enum ShutdownPhaseTimer {
     Unarmed,
     #[cfg(not(target_arch = "wasm32"))]
@@ -549,15 +613,12 @@ struct ShutdownPhaseTimeoutFuture<'a, F> {
     timer: ShutdownPhaseTimer,
 }
 
-impl<F> Future for ShutdownPhaseTimeoutFuture<'_, F>
-where
-    F: Future<Output = ()>,
-{
-    type Output = Result<(), Duration>;
+impl<F: Future> Future for ShutdownPhaseTimeoutFuture<'_, F> {
+    type Output = Result<F::Output, Duration>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
-        if self.fut.as_mut().poll(cx).is_ready() {
-            return Poll::Ready(Ok(()));
+        if let Poll::Ready(output) = self.fut.as_mut().poll(cx) {
+            return Poll::Ready(Ok(output));
         }
 
         if matches!(self.timer, ShutdownPhaseTimer::Unarmed) {
@@ -595,17 +656,10 @@ where
     }
 }
 
-async fn run_shutdown_phase(
+async fn run_with_shutdown_phase_timeout<F: Future>(
     root: &RootState,
-    phase: &'static str,
-    signal: Option<&str>,
-    hooks: Vec<ShutdownHookFn>,
-    errors: &mut Vec<String>,
-) {
-    if hooks.is_empty() {
-        return;
-    }
-
+    fut: F,
+) -> Result<F::Output, Duration> {
     let (dispose_timeout, sleep_owned, use_root_deadlines) = {
         let cfg = read(&root.timeouts);
         let sleep = if cfg.using_default_sleep {
@@ -616,6 +670,34 @@ async fn run_shutdown_phase(
         (cfg.dispose_timeout, sleep, cfg.using_default_sleep)
     };
     let sleep = sleep_owned.as_ref();
+
+    match dispose_timeout {
+        Some(duration) if !duration.is_zero() && (sleep.is_some() || use_root_deadlines) => {
+            ShutdownPhaseTimeoutFuture {
+                #[cfg(not(target_arch = "wasm32"))]
+                root,
+                fut: Box::pin(fut),
+                duration,
+                sleep,
+                use_root_deadlines,
+                timer: ShutdownPhaseTimer::Unarmed,
+            }
+            .await
+        }
+        _ => Ok(fut.await),
+    }
+}
+
+async fn run_shutdown_phase(
+    root: &RootState,
+    phase: &'static str,
+    signal: Option<&str>,
+    hooks: Vec<ShutdownHookFn>,
+    errors: &mut Vec<String>,
+) {
+    if hooks.is_empty() {
+        return;
+    }
 
     let phase_errors = Arc::new(Mutex::new(Vec::<String>::new()));
     let phase_errors_for_run = Arc::clone(&phase_errors);
@@ -643,25 +725,7 @@ async fn run_shutdown_phase(
         }
     };
 
-    let timed_out_duration = match dispose_timeout {
-        Some(duration) if !duration.is_zero() && (sleep.is_some() || use_root_deadlines) => {
-            ShutdownPhaseTimeoutFuture {
-                #[cfg(not(target_arch = "wasm32"))]
-                root,
-                fut: Box::pin(run_fut),
-                duration,
-                sleep,
-                use_root_deadlines,
-                timer: ShutdownPhaseTimer::Unarmed,
-            }
-            .await
-            .err()
-        }
-        _ => {
-            run_fut.await;
-            None
-        }
-    };
+    let timed_out_duration = run_with_shutdown_phase_timeout(root, run_fut).await.err();
 
     errors.extend(std::mem::take(&mut *lock(&phase_errors)));
 
@@ -1658,6 +1722,9 @@ impl Context {
         };
 
         if !should_run {
+            if is_shutdown_active_on_thread(&root) {
+                return Ok(());
+            }
             return WaitShutdownFuture { root }.await;
         }
 
@@ -1669,21 +1736,45 @@ impl Context {
 
         // Phase 1: Run `before_shutdown` hooks in LIFO order while all services & fibers remain active.
         let before_hooks = lock(&root.shutdown).before_shutdown.drain_lifo();
-        run_shutdown_phase(&root, "before_shutdown", signal, before_hooks, &mut errors).await;
+        track_active_shutdown(
+            &root,
+            run_shutdown_phase(&root, "before_shutdown", signal, before_hooks, &mut errors),
+        )
+        .await;
 
         // Stage registered `on_shutdown` hooks before fiber disposal so tearing down child fibers
         // does not unregister hooks that are meant to run in Phase 3.
         let staged_on_shutdown = lock(&root.shutdown).on_shutdown.drain_lifo();
 
         // Phase 2: Dispose the fiber tree / runtime resources.
-        if let Err(err) = teardown().await {
-            errors.push(err.to_string());
+        let teardown_fut = track_active_shutdown(&root, async move { teardown().await });
+        match run_with_shutdown_phase_timeout(&root, teardown_fut).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                errors.push(err.to_string());
+            }
+            Err(duration) => {
+                let timeout_ms = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
+                errors.push(
+                    FiberError::timeout_with_details(
+                        Some("root".to_owned()),
+                        "teardown",
+                        timeout_ms,
+                        None,
+                    )
+                    .to_string(),
+                );
+            }
         }
 
         // Phase 3: Run `on_shutdown` hooks in LIFO order after teardown settles.
         let mut on_hooks = lock(&root.shutdown).on_shutdown.drain_lifo();
         on_hooks.extend(staged_on_shutdown);
-        run_shutdown_phase(&root, "on_shutdown", signal, on_hooks, &mut errors).await;
+        track_active_shutdown(
+            &root,
+            run_shutdown_phase(&root, "on_shutdown", signal, on_hooks, &mut errors),
+        )
+        .await;
 
         let result = if errors.is_empty() {
             Ok(())
