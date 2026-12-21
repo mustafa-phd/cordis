@@ -10,6 +10,8 @@ pub mod entry;
 pub mod error;
 pub mod filter;
 pub mod fs;
+pub mod glob;
+pub mod intercept;
 #[cfg(feature = "local")]
 pub mod local;
 #[cfg(feature = "memory")]
@@ -30,6 +32,8 @@ pub use entry::{
 pub use error::{FsError, FsErrorCode, FsResult};
 pub use filter::{CompiledWatchFilter, FilterPredicate, WatchFilter, create_filter};
 pub use fs::{Fs, MountGuard};
+pub use glob::{GlobMatcher, GlobPattern};
+pub use intercept::{FsIntercept, FsInterceptRule, FsPermissionSet, FsPolicy};
 #[cfg(feature = "local")]
 pub use local::LocalFs;
 #[cfg(feature = "memory")]

@@ -8,7 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-default = ["local", "memory", "conformance"]
+default = ["local", "memory"]
 local = ["dep:notify", "dep:libc"]
 memory = []
 conformance = []
@@ -28,10 +28,19 @@ tokio = { workspace = true, features = ["fs", "io-util", "rt", "sync", "time"] }
 libc = { version = "0.2", optional = true }
 
 [dev-dependencies]
+cordis-fs = { path = ".", default-features = false, features = ["conformance"] }
 postcard = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "rt", "rt-multi-thread", "sync", "time"] }
+
+[[test]]
+name = "local_conformance"
+required-features = ["local", "conformance"]
+
+[[test]]
+name = "memory_conformance"
+required-features = ["memory", "conformance"]
 
 [lints.rust]
 unsafe_code = "deny"
