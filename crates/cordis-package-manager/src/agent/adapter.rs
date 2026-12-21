@@ -1,9 +1,10 @@
-use crate::wire::{LockfileMode, NetworkMode};
+use crate::wire::{AuditScope, LockfileMode, NetworkMode};
 
 use super::types::AgentKind;
 
 const LOCKFILE_MODE_COUNT: usize = 2;
 const NETWORK_MODE_COUNT: usize = 3;
+const AUDIT_SCOPE_COUNT: usize = 2;
 
 const YARN_BERRY_OFFLINE_ENV: &[(&str, &str)] = &[("YARN_ENABLE_NETWORK", "false")];
 
@@ -19,10 +20,16 @@ pub struct Adapter {
     pub restored_files: &'static [&'static str],
     install_table: [[&'static [&'static str]; NETWORK_MODE_COUNT]; LOCKFILE_MODE_COUNT],
     recover_table: [&'static [&'static str]; NETWORK_MODE_COUNT],
+    audit_table: [Option<&'static [&'static str]>; AUDIT_SCOPE_COUNT],
     offline_env: &'static [(&'static str, &'static str)],
 }
 
 impl Adapter {
+    /// Resolve static CLI arguments for a vulnerability audit invocation
+    /// in O(1) time with zero heap allocation, or `None` when unsupported.
+    pub const fn resolve_audit_args(&self, scope: AuditScope) -> Option<&'static [&'static str]> {
+        self.audit_table[scope.index()]
+    }
     /// Resolve static CLI arguments and environment overrides for an install invocation
     /// in O(1) time with zero heap allocation.
     pub const fn resolve_install_args(
@@ -82,6 +89,10 @@ pub const NPM_ADAPTER: Adapter = Adapter {
         &["install", "--no-audit", "--no-fund", "--prefer-offline"],
         &["install", "--no-audit", "--no-fund", "--prefer-offline"],
         &["install", "--no-audit", "--no-fund", "--offline"],
+    ],
+    audit_table: [
+        Some(&["audit", "--json"]),
+        Some(&["audit", "--json", "--omit=dev"]),
     ],
     offline_env: &[],
 };
@@ -166,6 +177,10 @@ pub const PNPM_ADAPTER: Adapter = Adapter {
             "--config.optimisticRepeatInstall=false",
         ],
     ],
+    audit_table: [
+        Some(&["audit", "--json"]),
+        Some(&["audit", "--json", "--prod"]),
+    ],
     offline_env: &[],
 };
 
@@ -223,6 +238,10 @@ pub const YARN_CLASSIC_ADAPTER: Adapter = Adapter {
             "--offline",
         ],
     ],
+    audit_table: [
+        Some(&["audit", "--json"]),
+        Some(&["audit", "--json", "--groups", "dependencies"]),
+    ],
     offline_env: &[],
 };
 
@@ -249,6 +268,10 @@ pub const YARN_BERRY_ADAPTER: Adapter = Adapter {
         &["install", "--immutable"],
         &["install", "--immutable"],
         &["install", "--immutable"],
+    ],
+    audit_table: [
+        Some(&["npm", "audit", "--json"]),
+        Some(&["npm", "audit", "--json", "--environment", "production"]),
     ],
     offline_env: YARN_BERRY_OFFLINE_ENV,
 };

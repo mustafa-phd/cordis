@@ -4,13 +4,16 @@ use std::time::Duration;
 use crate::agent::AgentInfo;
 use crate::process::{CancellationToken, OutputCallback};
 use crate::state::StateDiff;
-use crate::wire::{LockfileMode, NetworkMode};
+use crate::wire::{AuditScope, AuditSeverity, LockfileMode, NetworkMode};
 
 /// Default inactivity timeout for package manager install subprocesses (10 minutes).
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Default maximum bytes retained for `outdated` stdout/stderr capture (1 MiB).
 pub const DEFAULT_OUTDATED_OUTPUT_LIMIT: usize = 1_048_576;
+
+/// Default maximum bytes retained for `audit` stdout/stderr capture (4 MiB).
+pub const DEFAULT_AUDIT_OUTPUT_LIMIT: usize = 4 * 1_048_576;
 
 /// Configuration for [`PackageManager`](super::PackageManager).
 #[derive(Clone)]
@@ -94,6 +97,32 @@ impl Default for OutdatedOptions {
             cancel: None,
             timeout: None,
             output_limit: DEFAULT_OUTDATED_OUTPUT_LIMIT,
+        }
+    }
+}
+
+/// Options for [`PackageManager::audit`](super::PackageManager::audit).
+#[derive(Debug, Clone)]
+pub struct AuditOptions {
+    pub cancel: Option<CancellationToken>,
+    /// Optional inactivity timeout override (defaults to `PackageManagerConfig::timeout`).
+    pub timeout: Option<Duration>,
+    /// Maximum number of bytes retained from subprocess `stdout` and `stderr`.
+    pub output_limit: usize,
+    /// Dependency scope to scan (`All` or `Prod`).
+    pub scope: AuditScope,
+    /// Optional minimum severity threshold applied uniformly in Rust.
+    pub min_severity: Option<AuditSeverity>,
+}
+
+impl Default for AuditOptions {
+    fn default() -> Self {
+        Self {
+            cancel: None,
+            timeout: None,
+            output_limit: DEFAULT_AUDIT_OUTPUT_LIMIT,
+            scope: AuditScope::All,
+            min_severity: None,
         }
     }
 }

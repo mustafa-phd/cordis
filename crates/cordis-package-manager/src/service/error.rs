@@ -2,6 +2,7 @@ use std::fmt;
 use std::path::PathBuf;
 
 use crate::agent::AgentError;
+use crate::audit::AuditParseError;
 use crate::manifest::ManifestError;
 use crate::outdated::OutdatedParseError;
 use crate::process::RunError;
@@ -19,6 +20,8 @@ pub enum PackageManagerError {
     LockfileModified(PathBuf),
     UnsupportedOutdated(String),
     InvalidOutdatedOutput(String),
+    UnsupportedAudit(String),
+    InvalidAuditOutput(String),
     Cancelled(String),
     Io(std::io::Error),
     Manifest(ManifestError),
@@ -49,7 +52,10 @@ impl fmt::Display for PackageManagerError {
                 "lockfile {} was modified during frozen install",
                 path.display()
             ),
-            Self::UnsupportedOutdated(msg) | Self::InvalidOutdatedOutput(msg) => f.write_str(msg),
+            Self::UnsupportedOutdated(msg)
+            | Self::InvalidOutdatedOutput(msg)
+            | Self::UnsupportedAudit(msg)
+            | Self::InvalidAuditOutput(msg) => f.write_str(msg),
             Self::Cancelled(reason) => f.write_str(reason),
             Self::Io(err) => err.fmt(f),
             Self::Manifest(err) => err.fmt(f),
@@ -114,5 +120,11 @@ impl From<RunError> for PackageManagerError {
 impl From<OutdatedParseError> for PackageManagerError {
     fn from(err: OutdatedParseError) -> Self {
         Self::InvalidOutdatedOutput(err.message)
+    }
+}
+
+impl From<AuditParseError> for PackageManagerError {
+    fn from(err: AuditParseError) -> Self {
+        Self::InvalidAuditOutput(err.message)
     }
 }

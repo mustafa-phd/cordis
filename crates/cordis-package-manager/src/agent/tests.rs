@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use crate::wire::{LockfileMode, NetworkMode};
+use crate::wire::{AuditScope, LockfileMode, NetworkMode};
 
 use super::*;
 
@@ -437,4 +437,40 @@ fn exposes_static_outdated_args_for_each_adapter() {
         Some(&["outdated", "--json"][..])
     );
     assert_eq!(adapter_for(AgentKind::YarnBerry).outdated_args, None);
+}
+
+#[test]
+fn resolves_static_audit_args_for_all_adapters_and_scopes() {
+    assert_eq!(
+        adapter_for(AgentKind::Npm).resolve_audit_args(AuditScope::All),
+        Some(&["audit", "--json"][..])
+    );
+    assert_eq!(
+        adapter_for(AgentKind::Npm).resolve_audit_args(AuditScope::Prod),
+        Some(&["audit", "--json", "--omit=dev"][..])
+    );
+    assert_eq!(
+        adapter_for(AgentKind::Pnpm).resolve_audit_args(AuditScope::All),
+        Some(&["audit", "--json"][..])
+    );
+    assert_eq!(
+        adapter_for(AgentKind::Pnpm).resolve_audit_args(AuditScope::Prod),
+        Some(&["audit", "--json", "--prod"][..])
+    );
+    assert_eq!(
+        adapter_for(AgentKind::YarnClassic).resolve_audit_args(AuditScope::All),
+        Some(&["audit", "--json"][..])
+    );
+    assert_eq!(
+        adapter_for(AgentKind::YarnClassic).resolve_audit_args(AuditScope::Prod),
+        Some(&["audit", "--json", "--groups", "dependencies"][..])
+    );
+    assert_eq!(
+        adapter_for(AgentKind::YarnBerry).resolve_audit_args(AuditScope::All),
+        Some(&["npm", "audit", "--json"][..])
+    );
+    assert_eq!(
+        adapter_for(AgentKind::YarnBerry).resolve_audit_args(AuditScope::Prod),
+        Some(&["npm", "audit", "--json", "--environment", "production"][..])
+    );
 }

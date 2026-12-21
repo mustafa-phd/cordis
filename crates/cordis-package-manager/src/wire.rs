@@ -172,6 +172,153 @@ pub struct OutdatedEntry {
     pub dependency_type: Option<String>,
 }
 
+/// Vulnerability severity level ordered from lowest (`Info`) to highest (`Critical`),
+/// compatible with binary `postcard`.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+pub enum AuditSeverity {
+    #[default]
+    Info,
+    Low,
+    Moderate,
+    High,
+    Critical,
+}
+
+impl AuditSeverity {
+    /// Return the canonical lowercase severity string.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Info => "info",
+            Self::Low => "low",
+            Self::Moderate => "moderate",
+            Self::High => "high",
+            Self::Critical => "critical",
+        }
+    }
+
+    /// Parse a case-insensitive severity label without regex.
+    pub fn parse(value: &str) -> Option<Self> {
+        let trimmed = value.trim();
+        if trimmed.eq_ignore_ascii_case("info") {
+            Some(Self::Info)
+        } else if trimmed.eq_ignore_ascii_case("low") {
+            Some(Self::Low)
+        } else if trimmed.eq_ignore_ascii_case("moderate") || trimmed.eq_ignore_ascii_case("medium")
+        {
+            Some(Self::Moderate)
+        } else if trimmed.eq_ignore_ascii_case("high") {
+            Some(Self::High)
+        } else if trimmed.eq_ignore_ascii_case("critical") {
+            Some(Self::Critical)
+        } else {
+            None
+        }
+    }
+}
+
+/// Controls which dependency groups are scanned by `PackageManager::audit`,
+/// compatible with binary `postcard`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum AuditScope {
+    /// Audit all installed dependencies (default).
+    #[default]
+    All,
+    /// Audit production dependencies only.
+    Prod,
+}
+
+impl AuditScope {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) const fn index(self) -> usize {
+        match self {
+            Self::All => 0,
+            Self::Prod => 1,
+        }
+    }
+}
+
+/// Normalized security advisory record returned by `PackageManager::audit`,
+/// compatible with binary `postcard`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditAdvisory {
+    pub id: Option<String>,
+    pub package: String,
+    pub severity: AuditSeverity,
+    pub title: String,
+    pub url: Option<String>,
+    pub vulnerable_versions: Option<String>,
+    pub patched_versions: Option<String>,
+    pub fix_available: bool,
+    pub cves: Vec<String>,
+    pub paths: Vec<String>,
+}
+
+/// Aggregated vulnerability counts by severity level, compatible with binary `postcard`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AuditSummary {
+    pub info: u32,
+    pub low: u32,
+    pub moderate: u32,
+    pub high: u32,
+    pub critical: u32,
+    pub total: u32,
+}
+
+impl AuditSummary {
+    /// Increment the counter for `severity` and `total` in a single pass.
+    pub fn record(&mut self, severity: AuditSeverity) {
+        match severity {
+            AuditSeverity::Info => self.info = self.info.saturating_add(1),
+            AuditSeverity::Low => self.low = self.low.saturating_add(1),
+            AuditSeverity::Moderate => self.moderate = self.moderate.saturating_add(1),
+            AuditSeverity::High => self.high = self.high.saturating_add(1),
+            AuditSeverity::Critical => self.critical = self.critical.saturating_add(1),
+        }
+        self.total = self.total.saturating_add(1);
+    }
+}
+
+/// Normalized dependency vulnerability audit report returned by `PackageManager::audit`,
+/// compatible with binary `postcard`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AuditReport {
+    pub advisories: Vec<AuditAdvisory>,
+    pub summary: AuditSummary,
+    pub scope: AuditScope,
+    pub min_severity: Option<AuditSeverity>,
+    pub threshold_exceeded: bool,
+}
+
+/// Positional wire representation of `AuditOptions` compatible with binary `postcard`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct WireAuditOptions {
+    pub scope: AuditScope,
+    pub min_severity: Option<AuditSeverity>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl From<&crate::service::AuditOptions> for WireAuditOptions {
+    fn from(value: &crate::service::AuditOptions) -> Self {
+        Self {
+            scope: value.scope,
+            min_severity: value.min_severity,
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl From<WireAuditOptions> for crate::service::AuditOptions {
+    fn from(value: WireAuditOptions) -> Self {
+        Self {
+            scope: value.scope,
+            min_severity: value.min_severity,
+            ..Self::default()
+        }
+    }
+}
+
 impl From<PackageState> for WirePackageState {
     fn from(value: PackageState) -> Self {
         Self {
@@ -773,5 +920,93 @@ mod tests {
         let mut trailing_outdated = encoded_outdated;
         trailing_outdated.push(0xFF);
         assert!(decode_exact::<Vec<OutdatedEntry>>(&trailing_outdated).is_err());
+    }
+
+    #[test]
+    fn postcard_roundtrips_and_rejects_trailing_bytes_for_audit_types() {
+        for severity in [
+            AuditSeverity::Info,
+            AuditSeverity::Low,
+            AuditSeverity::Moderate,
+            AuditSeverity::High,
+            AuditSeverity::Critical,
+        ] {
+            let encoded = postcard::to_allocvec(&severity).unwrap();
+            let decoded: AuditSeverity = decode_exact(&encoded).unwrap();
+            assert_eq!(decoded, severity);
+            let mut trailing = encoded;
+            trailing.push(0x01);
+            assert!(decode_exact::<AuditSeverity>(&trailing).is_err());
+        }
+
+        for scope in [AuditScope::All, AuditScope::Prod] {
+            let encoded = postcard::to_allocvec(&scope).unwrap();
+            let decoded: AuditScope = decode_exact(&encoded).unwrap();
+            assert_eq!(decoded, scope);
+            let mut trailing = encoded;
+            trailing.push(0x02);
+            assert!(decode_exact::<AuditScope>(&trailing).is_err());
+        }
+
+        let advisory = AuditAdvisory {
+            id: Some("GHSA-jf85-cpcp-j695".to_owned()),
+            package: "lodash".to_owned(),
+            severity: AuditSeverity::High,
+            title: "Prototype Pollution in lodash".to_owned(),
+            url: Some("https://github.com/advisories/GHSA-jf85-cpcp-j695".to_owned()),
+            vulnerable_versions: Some("<4.17.21".to_owned()),
+            patched_versions: Some(">=4.17.21".to_owned()),
+            fix_available: true,
+            cves: vec!["CVE-2020-8203".to_owned()],
+            paths: vec!["app>lodash".to_owned()],
+        };
+        let encoded_adv = postcard::to_allocvec(&advisory).unwrap();
+        let decoded_adv: AuditAdvisory = decode_exact(&encoded_adv).unwrap();
+        assert_eq!(decoded_adv, advisory);
+        let mut trailing_adv = encoded_adv;
+        trailing_adv.push(0xFF);
+        assert!(decode_exact::<AuditAdvisory>(&trailing_adv).is_err());
+
+        let mut summary = AuditSummary::default();
+        summary.record(AuditSeverity::High);
+        summary.record(AuditSeverity::Critical);
+        assert_eq!(summary.high, 1);
+        assert_eq!(summary.critical, 1);
+        assert_eq!(summary.total, 2);
+        let encoded_sum = postcard::to_allocvec(&summary).unwrap();
+        let decoded_sum: AuditSummary = decode_exact(&encoded_sum).unwrap();
+        assert_eq!(decoded_sum, summary);
+        let mut trailing_sum = encoded_sum;
+        trailing_sum.push(0x00);
+        assert!(decode_exact::<AuditSummary>(&trailing_sum).is_err());
+
+        let report = AuditReport {
+            advisories: vec![advisory],
+            summary,
+            scope: AuditScope::Prod,
+            min_severity: Some(AuditSeverity::Moderate),
+            threshold_exceeded: true,
+        };
+        let encoded_rep = postcard::to_allocvec(&report).unwrap();
+        let decoded_rep: AuditReport = decode_exact(&encoded_rep).unwrap();
+        assert_eq!(decoded_rep, report);
+        let mut trailing_rep = encoded_rep;
+        trailing_rep.push(0xAB);
+        assert!(decode_exact::<AuditReport>(&trailing_rep).is_err());
+
+        for opts in [
+            WireAuditOptions::default(),
+            WireAuditOptions {
+                scope: AuditScope::Prod,
+                min_severity: Some(AuditSeverity::High),
+            },
+        ] {
+            let encoded_opts = postcard::to_allocvec(&opts).unwrap();
+            let decoded_opts: WireAuditOptions = decode_exact(&encoded_opts).unwrap();
+            assert_eq!(decoded_opts, opts);
+            let mut trailing_opts = encoded_opts;
+            trailing_opts.push(0xCD);
+            assert!(decode_exact::<WireAuditOptions>(&trailing_opts).is_err());
+        }
     }
 }
