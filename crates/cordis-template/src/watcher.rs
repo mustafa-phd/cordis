@@ -175,27 +175,66 @@ impl TemplateWatcher {
                     }
                 });
                 watcher.on_event(move |event: WatchEvent| {
-                    let _ = tx.send(event);
-                })
-            } else {
-                watcher.on_event(move |event: WatchEvent| {
-                    if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                    {
-                        rt.block_on(Self::handle_watch_event(
-                            event,
-                            Some(fs.clone()),
-                            Arc::clone(&cache),
-                            on_invalidation.clone(),
-                        ));
-                    } else if let Some(path) = extract_template_event_path(&event) {
-                        let invalidation = apply_watch_event_to_cache(&event, path, None, &cache);
-                        if let Some(ref listener) = on_invalidation {
-                            listener(invalidation);
-                        }
+                    if extract_template_event_path(&event).is_some() {
+                        let _ = tx.send(event);
                     }
                 })
+            } else {
+                let worker_tx = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .ok()
+                    .and_then(|rt| {
+                        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<WatchEvent>();
+                        let fs_for_thread = Some(fs.clone());
+                        let cache_for_thread = Arc::clone(&cache);
+                        let listener_for_thread = on_invalidation.clone();
+                        std::thread::Builder::new()
+                            .name("cordis-template-watcher".to_owned())
+                            .spawn(move || {
+                                rt.block_on(async move {
+                                    while let Some(event) = rx.recv().await {
+                                        Self::handle_watch_event(
+                                            event,
+                                            fs_for_thread.clone(),
+                                            Arc::clone(&cache_for_thread),
+                                            listener_for_thread.clone(),
+                                        )
+                                        .await;
+                                    }
+                                });
+                            })
+                            .ok()
+                            .map(|_| tx)
+                    });
+
+                if let Some(tx) = worker_tx {
+                    watcher.on_event(move |event: WatchEvent| {
+                        if extract_template_event_path(&event).is_some() {
+                            let _ = tx.send(event);
+                        }
+                    })
+                } else {
+                    watcher.on_event(move |event: WatchEvent| {
+                        let Some(path) = extract_template_event_path(&event) else {
+                            return;
+                        };
+                        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                            let fs = Some(fs.clone());
+                            let cache = Arc::clone(&cache);
+                            let listener = on_invalidation.clone();
+                            handle.spawn(async move {
+                                Self::handle_watch_event(event, fs, cache, listener).await;
+                            });
+                        } else {
+                            let invalidation =
+                                apply_watch_event_to_cache(&event, path, None, &cache);
+                            if let Some(ref listener) = on_invalidation {
+                                listener(invalidation);
+                            }
+                        }
+                    })
+                }
             }
         } else {
             watcher.on_event(move |event: WatchEvent| {

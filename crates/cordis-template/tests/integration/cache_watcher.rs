@@ -862,3 +862,270 @@ fn bytecode_cache_enforces_o1_fifo_eviction_bound_across_frontmatter_edits() {
     }
     assert_eq!(service.bytecode_cache().len(), 3);
 }
+
+#[test]
+fn cache_unbounded_edits_reinsertion_eviction_order_and_runtime_cap_transitions() {
+    // 1. Repeated edits under max_artifacts: None keep artifact_count at 1 and allow clean capping later.
+    let mut unbounded = TemplateCache::new();
+    for i in 0..300 {
+        unbounded
+            .reload_source("pages/live.cordis", &format!("<p>edit-{i}</p>"))
+            .expect("reload unbounded");
+        assert_eq!(unbounded.artifact_count(), 1);
+    }
+    assert!(unbounded.get_by_path("pages/live.cordis").is_some());
+
+    // 2. Generation-stamped FIFO eviction prevents stale hashes from prematurely evicting re-inserted artifacts.
+    let mut bounded = TemplateCache::new().with_max_artifacts(2);
+    let src_a = "<p>A</p>";
+    let src_b = "<p>B</p>";
+    let src_c = "<p>C</p>";
+    let src_d = "<p>D</p>";
+
+    let a_hash = bounded
+        .compile_and_insert("pages/a.cordis", src_a)
+        .expect("insert A")
+        .hash();
+    let b_hash = bounded
+        .compile_and_insert("pages/b.cordis", src_b)
+        .expect("insert B")
+        .hash();
+
+    // Release B (leaving a stale generation entry for B behind A), then insert C.
+    bounded.invalidate_path("pages/b.cordis");
+    assert!(bounded.get_by_hash(&b_hash).is_none());
+    let c_hash = bounded
+        .compile_and_insert("pages/c.cordis", src_c)
+        .expect("insert C")
+        .hash();
+
+    // Release A and re-insert B with a newer generation than C.
+    bounded.invalidate_path("pages/a.cordis");
+    assert!(bounded.get_by_hash(&a_hash).is_none());
+    let b_re_hash = bounded
+        .compile_and_insert("pages/b.cordis", src_b)
+        .expect("re-insert B")
+        .hash();
+    assert_eq!(b_re_hash, b_hash);
+    assert_eq!(bounded.artifact_count(), 2);
+
+    // Inserting D must evict C (older live generation), NOT B (re-inserted more recently).
+    let d_hash = bounded
+        .compile_and_insert("pages/d.cordis", src_d)
+        .expect("insert D")
+        .hash();
+    assert_eq!(bounded.artifact_count(), 2);
+    assert!(
+        bounded.get_by_hash(&c_hash).is_none(),
+        "older live artifact C should be evicted first"
+    );
+    assert!(
+        bounded.get_by_hash(&b_hash).is_some(),
+        "re-inserted artifact B must not be prematurely evicted by its stale queue entry"
+    );
+    assert!(bounded.get_by_hash(&d_hash).is_some());
+
+    // 3. Runtime cap transitions: None -> Some -> None -> Some
+    let mut transitioning = TemplateCache::new();
+    let mut hashes = Vec::new();
+    for i in 0..4 {
+        let h = transitioning
+            .compile_and_insert(format!("pages/t{i}.cordis"), &format!("<p>t{i}</p>"))
+            .expect("insert unbounded")
+            .hash();
+        hashes.push(h);
+    }
+    assert_eq!(transitioning.artifact_count(), 4);
+
+    // Enabling cap of 2 immediately seeds FIFO queue in generation order and evicts t0, t1.
+    transitioning.set_max_artifacts(Some(2));
+    assert_eq!(transitioning.artifact_count(), 2);
+    assert!(transitioning.get_by_hash(&hashes[0]).is_none());
+    assert!(transitioning.get_by_hash(&hashes[1]).is_none());
+    assert!(transitioning.get_by_hash(&hashes[2]).is_some());
+    assert!(transitioning.get_by_hash(&hashes[3]).is_some());
+
+    // Disabling cap allows unbounded growth again without eviction.
+    transitioning.set_max_artifacts(None);
+    for i in 4..7 {
+        let h = transitioning
+            .compile_and_insert(format!("pages/t{i}.cordis"), &format!("<p>t{i}</p>"))
+            .expect("insert after clearing cap")
+            .hash();
+        hashes.push(h);
+    }
+    assert_eq!(transitioning.artifact_count(), 5);
+
+    // Re-enabling cap of 3 evicts t2 and t3, preserving newest t4, t5, t6.
+    transitioning.set_max_artifacts(Some(3));
+    assert_eq!(transitioning.artifact_count(), 3);
+    assert!(transitioning.get_by_hash(&hashes[2]).is_none());
+    assert!(transitioning.get_by_hash(&hashes[3]).is_none());
+    assert!(transitioning.get_by_hash(&hashes[4]).is_some());
+    assert!(transitioning.get_by_hash(&hashes[5]).is_some());
+    assert!(transitioning.get_by_hash(&hashes[6]).is_some());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn fallback_watcher_attached_outside_tokio_does_not_panic_when_emitted_inside_tokio() {
+    use std::sync::{RwLock, mpsc};
+    use std::time::Duration;
+
+    use cordis_fs::{
+        Fs, MemoryFs, MkdirOptions, WatchEvent, WatchEventKind, WatchOptions, WriteOptions,
+    };
+    use cordis_template::TemplateWatcher;
+
+    let fs = Fs::new();
+    let _mount = fs
+        .mount("mem:///", Arc::new(MemoryFs::new()))
+        .expect("mount memory fs");
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build tokio runtime");
+
+    let page_url = "mem:///pages/index.cordis";
+    let page_path = "/pages/index.cordis";
+    rt.block_on(async {
+        fs.mkdir("mem:///pages", MkdirOptions { recursive: true })
+            .await
+            .expect("mkdir pages");
+        fs.file(page_url)
+            .expect("file ref")
+            .write("<h1>reloaded-from-worker</h1>", WriteOptions::default())
+            .await
+            .expect("write v2");
+    });
+
+    let cache = Arc::new(RwLock::new(TemplateCache::new()));
+    cache
+        .write()
+        .unwrap()
+        .compile_and_insert(page_path, "<h1>v1</h1>")
+        .expect("compile initial");
+
+    let watcher = fs
+        .watch(
+            "mem:///pages",
+            WatchOptions {
+                filter: None,
+                debounce_ms: Some(10),
+            },
+        )
+        .expect("fs watch");
+
+    let (done_tx, done_rx) = mpsc::channel();
+    // Attach OUTSIDE any Tokio runtime so TemplateWatcher uses its single fallback worker thread.
+    let tw = TemplateWatcher::attach_with_fs(
+        Arc::clone(&watcher),
+        fs.clone(),
+        Arc::clone(&cache),
+        Some(Arc::new(move |ev| {
+            let _ = done_tx.send(ev);
+        })),
+    );
+
+    // Emit both a non-template event (filtered early) and a template event from INSIDE a Tokio worker thread.
+    let watcher_for_tokio = Arc::clone(&watcher);
+    rt.block_on(async move {
+        tokio::spawn(async move {
+            watcher_for_tokio.emit_event(WatchEvent {
+                url: url::Url::parse("mem:///pages/notes.txt").expect("txt url"),
+                kind: WatchEventKind::Modify,
+            });
+            watcher_for_tokio.emit_event(WatchEvent {
+                url: url::Url::parse(page_url).expect("cordis url"),
+                kind: WatchEventKind::Modify,
+            });
+        })
+        .await
+        .expect("tokio task must not panic when invoking fallback watcher callback");
+    });
+
+    let inv = done_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("worker thread should process template event");
+    assert_eq!(inv.path, Path::new(page_path));
+    assert_eq!(inv.kind, WatchEventKind::Modify);
+
+    let updated = cache
+        .read()
+        .unwrap()
+        .get_by_path(page_path)
+        .expect("reloaded template cached");
+    let rendered =
+        render_to_string(&updated, &HashMap::new(), &RenderContext::new()).expect("render");
+    assert_eq!(rendered, "<h1>reloaded-from-worker</h1>");
+
+    // Disposing drops the channel sender so the fallback worker thread exits cleanly.
+    tw.dispose();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn concurrent_register_component_and_cache_reload_stay_serialized() {
+    use std::sync::Barrier;
+
+    let service = Arc::new(TemplateService::new());
+    service
+        .register_template("pages/home.cordis", "<main><Card /></main>")
+        .expect("register home");
+
+    let comp_path = "components/Card.cordis";
+    let barrier = Arc::new(Barrier::new(2));
+
+    let svc_reg = Arc::clone(&service);
+    let b_reg = Arc::clone(&barrier);
+    let t_reg = std::thread::spawn(move || {
+        b_reg.wait();
+        for i in 0..80 {
+            let src = format!("<div class=\"reg-{i}\">reg</div>");
+            svc_reg
+                .register_component("Card", comp_path, &src, PropSchema::new())
+                .expect("register component");
+        }
+    });
+
+    let svc_reload = Arc::clone(&service);
+    let b_reload = Arc::clone(&barrier);
+    let t_reload = std::thread::spawn(move || {
+        b_reload.wait();
+        for i in 0..80 {
+            let src = format!("<div class=\"reload-{i}\">reload</div>");
+            svc_reload
+                .cache()
+                .write()
+                .unwrap()
+                .reload_source(comp_path, &src)
+                .expect("reload component");
+        }
+    });
+
+    t_reg.join().expect("register thread");
+    t_reload.join().expect("reload thread");
+
+    // After both threads finish, the component snapshot in ComponentLibrary MUST match
+    // the active compiled template stored in TemplateCache (no stale overwrite).
+    let cached = service
+        .get_by_path(comp_path)
+        .expect("Card cached in TemplateCache");
+    let ctx = service.render_context();
+    let registered = ctx
+        .components
+        .get("Card")
+        .expect("Card registered in ComponentLibrary");
+    assert_eq!(
+        registered.hash, cached.hash,
+        "ComponentLibrary snapshot must stay consistent with TemplateCache"
+    );
+
+    let expected_inner =
+        render_to_string(&cached, &HashMap::new(), &RenderContext::new()).expect("render cached");
+    let rendered_page = service
+        .render("pages/home.cordis", &HashMap::new())
+        .expect("render page");
+    assert_eq!(rendered_page.html, format!("<main>{expected_inner}</main>"));
+}
