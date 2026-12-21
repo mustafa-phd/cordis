@@ -4,6 +4,7 @@ use std::sync::Arc;
 use cordis_core::integrity::{Blake3Hash, blake3_hash};
 use serde::{Deserialize, Serialize};
 
+use crate::codec::from_postcard_bounded;
 use crate::error::{SourceSpan, TemplateError};
 use crate::value::TemplateValue;
 
@@ -133,8 +134,15 @@ pub struct BytecodeChunk {
 
 impl BytecodeChunk {
     /// Creates an empty no-op chunk with the provided pre-bound local slots.
+    ///
+    /// Uses saturating arithmetic so callers with an infallible signature never panic;
+    /// prefer [`Self::try_empty`] when `u16::MAX` slot indices should be rejected.
     pub fn empty(slot_map: HashMap<String, u16>) -> Self {
-        let local_count = slot_map.values().copied().max().map_or(0, |m| m + 1);
+        let local_count = slot_map
+            .values()
+            .copied()
+            .max()
+            .map_or(0, |m| m.saturating_add(1));
         Self {
             hash: blake3_hash(b""),
             ops: Vec::new(),
@@ -146,14 +154,34 @@ impl BytecodeChunk {
         }
     }
 
+    /// Creates an empty no-op chunk with the provided pre-bound local slots, returning
+    /// [`TemplateError::Compile`] if any slot index equals `u16::MAX`.
+    pub fn try_empty(slot_map: HashMap<String, u16>) -> Result<Self, TemplateError> {
+        let local_count = match slot_map.values().copied().max() {
+            Some(m) => m.checked_add(1).ok_or_else(|| {
+                TemplateError::compile("local variable slot overflow", SourceSpan::default())
+            })?,
+            None => 0,
+        };
+        Ok(Self {
+            hash: blake3_hash(b""),
+            ops: Vec::new(),
+            spans: Vec::new(),
+            constants: Vec::new(),
+            local_count,
+            slot_map,
+            imports: Vec::new(),
+        })
+    }
+
     /// Encodes this compiled chunk to binary `postcard` bytes.
     pub fn to_postcard(&self) -> Result<Vec<u8>, TemplateError> {
         postcard::to_allocvec(self).map_err(TemplateError::from)
     }
 
-    /// Decodes a compiled chunk from binary `postcard` bytes.
+    /// Decodes a compiled chunk from binary `postcard` bytes with bounded nesting depth.
     pub fn from_postcard(bytes: &[u8]) -> Result<Self, TemplateError> {
-        postcard::from_bytes(bytes).map_err(TemplateError::from)
+        from_postcard_bounded(bytes)
     }
 }
 

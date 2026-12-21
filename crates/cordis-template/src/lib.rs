@@ -25,6 +25,7 @@
 #![forbid(unsafe_code)]
 
 pub mod cache;
+pub(crate) mod codec;
 pub mod css;
 pub mod error;
 pub mod ir;
