@@ -1,0 +1,452 @@
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::future::Future;
+use std::io;
+use std::rc::Rc;
+use std::str::FromStr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use futures_util::{StreamExt, stream};
+use ntex::http::Method;
+use ntex::http::header::HeaderValue;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::mpsc;
+use url::Url;
+
+use crate::body::HttpResponse;
+use crate::config::sanitize_parsed_url;
+use crate::error::HttpError;
+use crate::events::{AbortSignal, FetchInit};
+use crate::wire::{
+    is_valid_http_field_value, is_valid_http_host, is_valid_http_token, is_valid_request_target,
+};
+
+use super::connector::{
+    DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_HEADERS_TIMEOUT_MS, INLINE_BUFFER_MAX_BYTES,
+    is_event_stream_headers, validate_request_headers,
+};
+use super::http1::{
+    Http1BodyFraming, Http1BodyReadErr, read_http1_io_with_abort, read_http1_response_head,
+    stream_http1_body,
+};
+
+/// Maximum number of idle keep-alive sockets pooled per HTTP forward proxy.
+const MAX_FORWARD_PROXY_IDLE_CONNS: usize = 32;
+/// Maximum age of an idle keep-alive forward-proxy socket before eviction.
+const FORWARD_PROXY_IDLE_TTL: Duration = Duration::from_secs(60);
+
+/// Pooled HTTP/1.1 forward-proxy connection for plain `http://` requests through an HTTP proxy.
+pub(super) struct HttpForwardProxyConn {
+    proxy_host: String,
+    proxy_port: u16,
+    proxy_auth: Option<String>,
+    /// Bounded LIFO queue of kept-alive TCP streams for reuse across concurrent requests.
+    idle: Rc<RefCell<VecDeque<(TcpStream, Instant)>>>,
+}
+
+impl HttpForwardProxyConn {
+    pub(super) fn new(proxy_url: &str) -> Result<Self, io::Error> {
+        let parsed = crate::socks::parse_http_proxy_url(proxy_url)?;
+        Ok(Self {
+            proxy_host: parsed.host,
+            proxy_port: parsed.port,
+            proxy_auth: parsed.auth,
+            idle: Rc::new(RefCell::new(VecDeque::new())),
+        })
+    }
+
+    fn evict_stale(queue: &mut VecDeque<(TcpStream, Instant)>, now: Instant) {
+        while let Some((_, ts)) = queue.front() {
+            if now.duration_since(*ts) >= FORWARD_PROXY_IDLE_TTL {
+                queue.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn take_idle(&self) -> Option<TcpStream> {
+        let now = Instant::now();
+        let mut queue = self.idle.borrow_mut();
+        Self::evict_stale(&mut queue, now);
+        while let Some((stream, _)) = queue.pop_back() {
+            let mut probe = [0u8; 1];
+            match stream.try_read(&mut probe) {
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => return Some(stream),
+                _ => drop(stream),
+            }
+        }
+        None
+    }
+
+    fn put_idle(&self, stream: TcpStream) {
+        let now = Instant::now();
+        let mut queue = self.idle.borrow_mut();
+        Self::evict_stale(&mut queue, now);
+        while queue.len() >= MAX_FORWARD_PROXY_IDLE_CONNS {
+            queue.pop_front();
+        }
+        queue.push_back((stream, now));
+    }
+
+    pub(super) fn close(&self) {
+        self.idle.borrow_mut().clear();
+    }
+}
+
+async fn race_abort<T, F>(signal: Option<&AbortSignal>, fut: F) -> Result<T, HttpError>
+where
+    F: Future<Output = Result<T, HttpError>>,
+{
+    if let Some(sig) = signal {
+        tokio::select! {
+            res = fut => res,
+            reason = sig.cancelled() => Err(HttpError::aborted(reason)),
+        }
+    } else {
+        fut.await
+    }
+}
+
+pub(super) async fn execute_http_forward_proxy(
+    fwd: &Rc<HttpForwardProxyConn>,
+    url: &Url,
+    init: &FetchInit,
+) -> Result<HttpResponse, HttpError> {
+    if !is_valid_http_token(&init.method) || Method::from_str(&init.method).is_err() {
+        return Err(HttpError::config_error("invalid HTTP method"));
+    }
+
+    let host_header = match (url.host_str(), url.port()) {
+        (Some(h), Some(p)) => format!("{h}:{p}"),
+        (Some(h), None) => h.to_owned(),
+        (None, _) => String::new(),
+    };
+    if !is_valid_http_host(&host_header) || HeaderValue::from_str(&host_header).is_err() {
+        return Err(HttpError::config_error("invalid HTTP Host header"));
+    }
+
+    let request_target = sanitize_parsed_url(url);
+    if !is_valid_request_target(&request_target) {
+        return Err(HttpError::config_error("invalid HTTP request-target"));
+    }
+
+    if let Some(ref auth) = fwd.proxy_auth
+        && (!is_valid_http_field_value(auth) || HeaderValue::from_str(auth).is_err())
+    {
+        return Err(HttpError::config_error(
+            "invalid Proxy-Authorization header value",
+        ));
+    }
+
+    let _ = validate_request_headers(&init.headers)?;
+
+    let is_stream = init.body.is_stream();
+    let (mut body_stream, body_bytes) = if is_stream {
+        (
+            Some(
+                init.body
+                    .take_stream()
+                    .unwrap_or_else(|| Box::pin(stream::empty())),
+            ),
+            Bytes::new(),
+        )
+    } else {
+        let (_, bytes) = init.body.encode_buffered()?;
+        (None, bytes)
+    };
+
+    let req_conn_close = init.keep_alive == Some(false)
+        || init.headers.get_all("connection").iter().any(|v| {
+            v.split(',')
+                .any(|token| token.trim().eq_ignore_ascii_case("close"))
+        });
+
+    let mut raw_req = format!("{} {} HTTP/1.1\r\n", init.method, request_target);
+    if !init.headers.contains("host") {
+        raw_req.push_str(&format!("Host: {host_header}\r\n"));
+    }
+    if let Some(ref auth) = fwd.proxy_auth
+        && !init.headers.contains("proxy-authorization")
+    {
+        raw_req.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
+    }
+    if !init.headers.contains("connection") {
+        if req_conn_close {
+            raw_req.push_str("Connection: close\r\n");
+        } else {
+            raw_req.push_str("Connection: keep-alive\r\n");
+        }
+    }
+    for (k, v) in init.headers.iter() {
+        if is_stream && k.eq_ignore_ascii_case("content-length") {
+            continue;
+        }
+        raw_req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if is_stream {
+        if !init.headers.contains("transfer-encoding") {
+            raw_req.push_str("Transfer-Encoding: chunked\r\n");
+        }
+    } else if !body_bytes.is_empty() && !init.headers.contains("content-length") {
+        raw_req.push_str(&format!("Content-Length: {}\r\n", body_bytes.len()));
+    }
+    raw_req.push_str("\r\n");
+
+    let connect_timeout_ms = init.connect_timeout.unwrap_or(DEFAULT_CONNECT_TIMEOUT_MS);
+    let headers_timeout_ms = init.headers_timeout.unwrap_or(DEFAULT_HEADERS_TIMEOUT_MS);
+    let body_timeout_ms = init.body_timeout.filter(|&ms| ms > 0);
+
+    // Try reusing an idle pooled connection once; reconnect if stale (unless a single-use
+    // streaming upload has already begun consuming/writing bytes).
+    let io_fut = async {
+        let mut reused = fwd.take_idle();
+        let mut attempt_fresh = reused.is_none();
+        let mut stream_started = false;
+        loop {
+            let mut tcp = match reused.take() {
+                Some(s) => s,
+                None => {
+                    let addr = format!("{}:{}", fwd.proxy_host, fwd.proxy_port);
+                    let s = if connect_timeout_ms == 0 {
+                        TcpStream::connect(&addr).await.map_err(|e| {
+                            HttpError::network(&init.method, url.as_str(), Some(Arc::new(e)))
+                        })?
+                    } else {
+                        tokio::time::timeout(
+                            Duration::from_millis(connect_timeout_ms),
+                            TcpStream::connect(&addr),
+                        )
+                        .await
+                        .map_err(|_| {
+                            HttpError::timeout(&init.method, url.as_str(), connect_timeout_ms)
+                        })?
+                        .map_err(|e| {
+                            HttpError::network(&init.method, url.as_str(), Some(Arc::new(e)))
+                        })?
+                    };
+                    let _ = s.set_nodelay(true);
+                    s
+                }
+            };
+
+            let head_write_res = async {
+                tcp.write_all(raw_req.as_bytes()).await?;
+                if !is_stream && !body_bytes.is_empty() {
+                    tcp.write_all(&body_bytes).await?;
+                }
+                tcp.flush().await
+            }
+            .await;
+
+            if let Err(err) = head_write_res {
+                if !attempt_fresh && !stream_started {
+                    attempt_fresh = true;
+                    continue;
+                }
+                return Err(HttpError::network(
+                    &init.method,
+                    url.as_str(),
+                    Some(Arc::new(err)),
+                ));
+            }
+
+            if is_stream {
+                stream_started = true;
+                if let Some(mut stream_in) = body_stream.take() {
+                    while let Some(item) = stream_in.next().await {
+                        let chunk = item?;
+                        if chunk.is_empty() {
+                            continue;
+                        }
+                        let size_hdr = format!("{:x}\r\n", chunk.len());
+                        let write_chunk_res = async {
+                            tcp.write_all(size_hdr.as_bytes()).await?;
+                            tcp.write_all(&chunk).await?;
+                            tcp.write_all(b"\r\n").await?;
+                            tcp.flush().await
+                        }
+                        .await;
+                        if let Err(err) = write_chunk_res {
+                            return Err(HttpError::network(
+                                &init.method,
+                                url.as_str(),
+                                Some(Arc::new(err)),
+                            ));
+                        }
+                    }
+                }
+                let term_res = async {
+                    tcp.write_all(b"0\r\n\r\n").await?;
+                    tcp.flush().await
+                }
+                .await;
+                if let Err(err) = term_res {
+                    return Err(HttpError::network(
+                        &init.method,
+                        url.as_str(),
+                        Some(Arc::new(err)),
+                    ));
+                }
+            }
+
+            let read_head_res = if headers_timeout_ms == 0 {
+                read_http1_response_head(tcp, &init.method, req_conn_close)
+                    .await
+                    .map_err(Ok)
+            } else {
+                match tokio::time::timeout(
+                    Duration::from_millis(headers_timeout_ms),
+                    read_http1_response_head(tcp, &init.method, req_conn_close),
+                )
+                .await
+                {
+                    Ok(Ok(head)) => Ok(head),
+                    Ok(Err(err)) => Err(Ok(err)),
+                    Err(_) => Err(Err(HttpError::timeout(
+                        &init.method,
+                        url.as_str(),
+                        headers_timeout_ms,
+                    ))),
+                }
+            };
+
+            match read_head_res {
+                Ok(head) => return Ok(head),
+                Err(Err(timeout_err)) => return Err(timeout_err),
+                Err(Ok(err))
+                    if !attempt_fresh
+                        && !stream_started
+                        && err.kind() != io::ErrorKind::InvalidData =>
+                {
+                    attempt_fresh = true;
+                    continue;
+                }
+                Err(Ok(err)) => {
+                    return Err(HttpError::network(
+                        &init.method,
+                        url.as_str(),
+                        Some(Arc::new(err)),
+                    ));
+                }
+            }
+        }
+    };
+
+    let head = race_abort(init.signal.as_ref(), io_fut).await?;
+
+    if matches!(head.framing, Http1BodyFraming::Empty) {
+        if head.keep_alive && head.reader.buffer().is_empty() {
+            fwd.put_idle(head.reader.into_inner());
+        }
+        return Ok(HttpResponse::empty(head.status, head.status_text)
+            .with_url(request_target)
+            .with_headers(head.headers));
+    }
+
+    if let Http1BodyFraming::ContentLength(len) = head.framing
+        && len <= INLINE_BUFFER_MAX_BYTES
+        && !is_event_stream_headers(&head.headers)
+    {
+        let mut reader = head.reader;
+        let mut buf = vec![0u8; len];
+        let mut offset = 0usize;
+        let mut read_err: Option<HttpError> = None;
+
+        while offset < len {
+            match read_http1_io_with_abort(
+                init.signal.as_ref(),
+                body_timeout_ms,
+                reader.read(&mut buf[offset..]),
+            )
+            .await
+            {
+                Ok(0) => {
+                    read_err = Some(HttpError::network(
+                        &init.method,
+                        &request_target,
+                        Some(Arc::new(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "unexpected EOF while reading HTTP/1.1 response body",
+                        ))),
+                    ));
+                    break;
+                }
+                Ok(n) => offset += n,
+                Err(err) => {
+                    read_err = Some(match err {
+                        Http1BodyReadErr::Aborted(reason) => HttpError::aborted(reason),
+                        Http1BodyReadErr::TimedOut(ms) => {
+                            HttpError::timeout(&init.method, &request_target, ms)
+                        }
+                        Http1BodyReadErr::Io(io_err) => HttpError::network(
+                            &init.method,
+                            &request_target,
+                            Some(Arc::new(io_err)),
+                        ),
+                    });
+                    break;
+                }
+            }
+        }
+
+        if let Some(err) = read_err {
+            // Drop dirty socket without returning to idle pool.
+            return Ok(HttpResponse::streaming(
+                head.status,
+                head.status_text,
+                head.headers,
+                stream::once(async move { Err(err) }),
+            )
+            .with_url(request_target));
+        }
+
+        if head.keep_alive && reader.buffer().is_empty() {
+            fwd.put_idle(reader.into_inner());
+        }
+        return Ok(HttpResponse::new(head.status, head.status_text, buf)
+            .with_headers(head.headers)
+            .with_url(request_target));
+    }
+
+    let (chunk_tx, chunk_rx) = mpsc::channel::<Result<Bytes, HttpError>>(16);
+    let fwd_pool = Rc::clone(fwd);
+    let signal_for_body = init.signal.clone();
+    let method_for_body = init.method.clone();
+    let url_for_body = request_target;
+    let response_url = url_for_body.clone();
+
+    ntex::rt::spawn(async move {
+        let mut reader = head.reader;
+        let completed = tokio::select! {
+            _ = chunk_tx.closed() => false,
+            done = stream_http1_body(
+                &mut reader,
+                head.framing,
+                signal_for_body.as_ref(),
+                body_timeout_ms,
+                &method_for_body,
+                &url_for_body,
+                &chunk_tx,
+            ) => done,
+        };
+
+        // Return the socket to the idle pool ONLY after a clean keep-alive body completion
+        // and BEFORE dropping `chunk_tx` so sequential callers immediately observe it.
+        if completed && head.keep_alive && reader.buffer().is_empty() {
+            fwd_pool.put_idle(reader.into_inner());
+        }
+    });
+
+    let body_stream = stream::unfold(chunk_rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    });
+
+    Ok(
+        HttpResponse::streaming(head.status, head.status_text, head.headers, body_stream)
+            .with_url(response_url),
+    )
+}
