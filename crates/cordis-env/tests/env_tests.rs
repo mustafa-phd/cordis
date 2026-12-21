@@ -1012,3 +1012,153 @@ fn postcard_wire_parse_diagnostics_and_load_with_prefix_round_trip() {
     assert_eq!(loaded.diagnostics.len(), 1);
     assert_eq!(loaded.diagnostics[0].line, 3);
 }
+
+#[test]
+fn missing_explicit_env_file_path_returns_not_found() {
+    let reader = MemoryFileReader::new();
+    let cfg = EnvConfig {
+        env_file_path: vec![".env.staging".into()],
+        ..Default::default()
+    };
+
+    let err = load_env_with_config(&reader, &BTreeMap::new(), &cfg).unwrap_err();
+    assert_eq!(err, EnvError::NotFound(".env.staging".into()));
+    assert!(err.to_string().contains(".env.staging"));
+
+    let dir_cfg = EnvConfig {
+        env_dir: Some("./deploy".into()),
+        env_file_path: vec!["missing.env".into()],
+        ..Default::default()
+    };
+    let dir_err = load_env_with_config(&reader, &BTreeMap::new(), &dir_cfg).unwrap_err();
+    assert_eq!(dir_err, EnvError::NotFound("./deploy/missing.env".into()));
+}
+
+#[test]
+fn multiple_explicit_env_file_paths_fail_when_any_is_missing() {
+    let mut reader = MemoryFileReader::new();
+    reader.insert("config/base.env", "HOST=localhost\n");
+
+    let cfg_second_missing = EnvConfig {
+        env_file_path: vec!["config/base.env".into(), "config/missing.env".into()],
+        ..Default::default()
+    };
+    let err = load_env_with_config(&reader, &BTreeMap::new(), &cfg_second_missing).unwrap_err();
+    assert_eq!(err, EnvError::NotFound("config/missing.env".into()));
+
+    let cfg_first_missing = EnvConfig {
+        env_file_path: vec!["config/missing.env".into(), "config/base.env".into()],
+        ..Default::default()
+    };
+    let err = load_env_with_config(&reader, &BTreeMap::new(), &cfg_first_missing).unwrap_err();
+    assert_eq!(err, EnvError::NotFound("config/missing.env".into()));
+}
+
+#[test]
+fn whitespace_only_explicit_env_file_path_returns_config_error() {
+    let reader = MemoryFileReader::new();
+    let cfg = EnvConfig {
+        env_file_path: vec!["".into(), "   ".into(), "\t\n".into()],
+        ..Default::default()
+    };
+
+    let err = load_env_with_config(&reader, &BTreeMap::new(), &cfg).unwrap_err();
+    assert!(
+        matches!(err, EnvError::Config(ref msg) if !msg.is_empty()),
+        "expected EnvError::Config, got: {err:?}"
+    );
+}
+
+#[test]
+fn missing_default_cascade_files_succeed_cleanly() {
+    let reader = MemoryFileReader::new();
+    let mut process_env = BTreeMap::new();
+    process_env.insert("NODE_ENV".into(), "production".into());
+    process_env.insert("APP_PORT".into(), "8080".into());
+
+    let loaded = load_env_with_config(&reader, &process_env, &EnvConfig::default()).unwrap();
+    assert_eq!(loaded.env.get("NODE_ENV"), Some("production"));
+    assert_eq!(loaded.env.get("APP_PORT"), Some("8080"));
+    assert!(loaded.file_keys.is_empty());
+    assert!(loaded.diagnostics.is_empty());
+}
+
+#[test]
+fn postcard_wire_explicit_env_file_errors_and_resolve_round_trip() {
+    let missing_cfg = EnvConfig {
+        env_file_path: vec!["config/missing.env".into()],
+        ..Default::default()
+    };
+
+    // resolve_env_files_bytes preserves its Vec<String> wire format.
+    let files_bytes = resolve_env_files_bytes(
+        &postcard::to_allocvec(&ResolveEnvFilesRequest {
+            config: missing_cfg.clone(),
+            process_env: BTreeMap::new(),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    let files: Vec<String> = postcard::from_bytes(&files_bytes).unwrap();
+    assert_eq!(files, vec!["config/missing.env".to_string()]);
+
+    // load_env_bytes propagates EnvError::NotFound for missing explicit files.
+    let missing_bytes = load_env_bytes(
+        &postcard::to_allocvec(&LoadEnvRequest {
+            config: missing_cfg,
+            process_env: BTreeMap::new(),
+            files: BTreeMap::new(),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    let missing_res: Result<LoadedEnv, EnvError> = postcard::from_bytes(&missing_bytes).unwrap();
+    assert_eq!(
+        missing_res,
+        Err(EnvError::NotFound("config/missing.env".into()))
+    );
+
+    // load_env_bytes propagates EnvError::Config for whitespace-only explicit paths.
+    let blank_bytes = load_env_bytes(
+        &postcard::to_allocvec(&LoadEnvRequest {
+            config: EnvConfig {
+                env_file_path: vec!["   ".into()],
+                ..Default::default()
+            },
+            process_env: BTreeMap::new(),
+            files: BTreeMap::new(),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    let blank_res: Result<LoadedEnv, EnvError> = postcard::from_bytes(&blank_bytes).unwrap();
+    assert!(matches!(blank_res, Err(EnvError::Config(_))));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn fs_file_reader_missing_explicit_env_file_returns_not_found_with_path() {
+    use cordis_env::FsFileReader;
+
+    let unique = format!(
+        "cordis-env-missing-explicit-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let dir = std::env::temp_dir().join(unique);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let reader = FsFileReader::new(&dir);
+    let cfg = EnvConfig {
+        env_file_path: vec![".env.does-not-exist".into()],
+        ..Default::default()
+    };
+    let err = load_env_with_config(&reader, &BTreeMap::new(), &cfg).unwrap_err();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let expected_path = dir.join(".env.does-not-exist").display().to_string();
+    assert_eq!(err, EnvError::NotFound(expected_path));
+}
