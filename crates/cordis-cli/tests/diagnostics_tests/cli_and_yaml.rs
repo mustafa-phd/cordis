@@ -115,8 +115,27 @@ fn cli_parses_info_check_doctor_and_completions() {
         CliAction::Completions(Shell::Fish)
     );
 
+    assert_eq!(
+        parse_args(
+            &args(&["completions", "powershell"]),
+            WorkerConfig::default(),
+            false
+        )
+        .unwrap(),
+        CliAction::Completions(Shell::PowerShell)
+    );
+    assert_eq!(
+        parse_args(
+            &args(&["completions", "pwsh"]),
+            WorkerConfig::default(),
+            false
+        )
+        .unwrap(),
+        CliAction::Completions(Shell::PowerShell)
+    );
+
     let err = parse_args(
-        &args(&["completions", "powershell"]),
+        &args(&["completions", "tcsh"]),
         WorkerConfig::default(),
         false,
     )
@@ -278,7 +297,7 @@ wasm_plugins:
 
 #[test]
 fn completions_emit_all_cordis_commands_and_flags_for_all_shells() {
-    for shell in [Shell::Bash, Shell::Zsh, Shell::Fish] {
+    for shell in [Shell::Bash, Shell::Zsh, Shell::Fish, Shell::PowerShell] {
         let script = render_completions(shell);
         assert!(!script.is_empty());
         for expected in ["run", "info", "check", "doctor", "completions", "help"] {
@@ -288,7 +307,7 @@ fn completions_emit_all_cordis_commands_and_flags_for_all_shells() {
             );
         }
         let expected_flags: &[&str] = match shell {
-            Shell::Bash | Shell::Zsh => &[
+            Shell::Bash | Shell::Zsh | Shell::PowerShell => &[
                 "--version",
                 "--daemon",
                 "--watch",

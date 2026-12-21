@@ -146,7 +146,7 @@ fn cli_parses_build_and_dev_subcommands_and_flags() {
 
 #[test]
 fn shell_completions_include_build_and_dev_subcommands_and_flags() {
-    for shell in [Shell::Bash, Shell::Zsh, Shell::Fish] {
+    for shell in [Shell::Bash, Shell::Zsh, Shell::Fish, Shell::PowerShell] {
         let script = render_completions(shell);
         assert!(
             script.contains("build"),
@@ -366,7 +366,7 @@ fn cli_parses_repeatable_watch_ignore_and_watch_ext_flags_and_completions() {
         other => panic!("expected Dev action, got {other:?}"),
     }
 
-    for shell in [Shell::Bash, Shell::Zsh, Shell::Fish] {
+    for shell in [Shell::Bash, Shell::Zsh, Shell::Fish, Shell::PowerShell] {
         let script = render_completions(shell);
         assert!(
             script.contains("watch-ignore"),

@@ -770,7 +770,7 @@ fn build_and_dev_help_text_and_completions_reflect_polyglot_and_tooling() {
         other => panic!("expected help output, got {other:?}"),
     }
 
-    for shell in [Shell::Bash, Shell::Zsh, Shell::Fish] {
+    for shell in [Shell::Bash, Shell::Zsh, Shell::Fish, Shell::PowerShell] {
         let script = render_completions(shell);
         assert!(script.contains("wit"), "{shell} completions missing `wit`");
         assert!(

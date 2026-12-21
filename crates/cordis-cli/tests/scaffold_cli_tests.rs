@@ -203,7 +203,7 @@ fn help_and_completions_include_init_and_new_with_all_flags() {
         }
     }
 
-    for shell in [Shell::Bash, Shell::Zsh, Shell::Fish] {
+    for shell in [Shell::Bash, Shell::Zsh, Shell::Fish, Shell::PowerShell] {
         let script = render_completions(shell);
         assert!(
             script.contains("init"),
@@ -224,7 +224,7 @@ fn help_and_completions_include_init_and_new_with_all_flags() {
         ] {
             let needle = match shell {
                 Shell::Fish => format!("-l '{flag}'"),
-                Shell::Bash | Shell::Zsh => format!("--{flag}"),
+                Shell::Bash | Shell::Zsh | Shell::PowerShell => format!("--{flag}"),
             };
             assert!(
                 script.contains(&needle),

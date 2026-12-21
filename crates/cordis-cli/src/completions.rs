@@ -1,4 +1,4 @@
-//! Pure-Rust shell completion script emitter for `bash`, `zsh`, and `fish`.
+//! Pure-Rust shell completion script emitter for `bash`, `zsh`, `fish`, and `powershell`.
 //!
 //! Walks [`Cli`] and [`Command`] read-only introspection metadata (`list_commands`,
 //! `subcommands`, `options`, `arguments`, and `aliases`) without external dependencies
@@ -11,8 +11,10 @@ use std::str::FromStr;
 use crate::Cli;
 use crate::command::{Command, OptionDef, hyphenate};
 
+mod powershell;
+
 /// Supported target shells for completion script generation.
-pub const SUPPORTED_SHELLS: [&str; 3] = ["bash", "zsh", "fish"];
+pub const SUPPORTED_SHELLS: [&str; 4] = ["bash", "zsh", "fish", "powershell"];
 
 /// Target shell for completion script generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -20,10 +22,11 @@ pub enum Shell {
     Bash,
     Zsh,
     Fish,
+    PowerShell,
 }
 
 impl Shell {
-    /// Parses a shell name (`bash`, `zsh`, or `fish`, case-insensitive).
+    /// Parses a shell name (`bash`, `zsh`, `fish`, `powershell`, or `pwsh`, case-insensitive).
     pub fn parse(raw: &str) -> Option<Self> {
         let trimmed = raw.trim();
         if trimmed.eq_ignore_ascii_case("bash") {
@@ -32,6 +35,9 @@ impl Shell {
             Some(Self::Zsh)
         } else if trimmed.eq_ignore_ascii_case("fish") {
             Some(Self::Fish)
+        } else if trimmed.eq_ignore_ascii_case("powershell") || trimmed.eq_ignore_ascii_case("pwsh")
+        {
+            Some(Self::PowerShell)
         } else {
             None
         }
@@ -43,6 +49,7 @@ impl Shell {
             Self::Bash => "bash",
             Self::Zsh => "zsh",
             Self::Fish => "fish",
+            Self::PowerShell => "powershell",
         }
     }
 }
@@ -67,26 +74,26 @@ impl FromStr for Shell {
 }
 
 #[derive(Debug, Clone)]
-struct FlagEntry {
-    short: Option<char>,
-    long: Option<String>,
-    description: String,
-    takes_value: bool,
-    value_hint: Option<String>,
-    enum_values: Vec<String>,
+pub(super) struct FlagEntry {
+    pub(super) short: Option<char>,
+    pub(super) long: Option<String>,
+    pub(super) description: String,
+    pub(super) takes_value: bool,
+    pub(super) value_hint: Option<String>,
+    pub(super) enum_values: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
-struct CommandNode {
+pub(super) struct CommandNode {
     /// Leaf segment name (e.g. `"run"`, `"add"`).
-    leaf: String,
-    description: String,
+    pub(super) leaf: String,
+    pub(super) description: String,
     /// Additional visible aliases for this command at the same parent level.
-    aliases: Vec<String>,
-    flags: Vec<FlagEntry>,
+    pub(super) aliases: Vec<String>,
+    pub(super) flags: Vec<FlagEntry>,
     /// Static enum values extracted from positional arguments (if any).
-    arg_enum_values: Vec<String>,
-    children: Vec<CommandNode>,
+    pub(super) arg_enum_values: Vec<String>,
+    pub(super) children: Vec<CommandNode>,
 }
 
 /// Generates a shell completion script for `cli` targeting `shell`.
@@ -101,6 +108,7 @@ pub fn generate_completions(cli: &Cli, shell: Shell) -> String {
         Shell::Bash => emit_bash(&program, &tree),
         Shell::Zsh => emit_zsh(&program, &tree),
         Shell::Fish => emit_fish(&program, &tree),
+        Shell::PowerShell => powershell::emit_powershell(&program, &tree),
     }
 }
 
@@ -327,7 +335,7 @@ fn sanitize_ident(name: &str) -> String {
     }
 }
 
-fn sanitize_comment(s: &str) -> String {
+pub(super) fn sanitize_comment(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         if matches!(ch, '\n' | '\r' | '\0') || ch.is_control() {
