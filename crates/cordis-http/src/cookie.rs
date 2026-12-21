@@ -1,7 +1,8 @@
 //! RFC 6265 cookie storage (`CookieStore` trait), zero-regex `Set-Cookie` parsing,
 //! domain-indexed [`MemoryCookieJar`], and `postcard` snapshot persistence.
 
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
 use std::sync::RwLock;
 
@@ -67,13 +68,393 @@ struct CookieJarSnapshot {
 }
 
 #[derive(Debug)]
+struct CookieNode {
+    cookie: StoredCookie,
+    global_prev: Option<usize>,
+    global_next: Option<usize>,
+    domain_prev: Option<usize>,
+    domain_next: Option<usize>,
+    path_prev: Option<usize>,
+    path_next: Option<usize>,
+}
+
+#[derive(Debug, Default)]
+struct PathLengthBucket {
+    head: Option<usize>,
+    tail: Option<usize>,
+    len: usize,
+}
+
+#[derive(Debug, Default)]
+struct DomainBucket {
+    fifo_head: Option<usize>,
+    fifo_tail: Option<usize>,
+    count: usize,
+    /// Pre-sorted by descending `path.len()`; each bucket's intrusive list is ordered by
+    /// ascending `created_seq`.
+    by_path_len: BTreeMap<Reverse<usize>, PathLengthBucket>,
+}
+
+#[derive(Debug)]
 struct CookieJarInner {
+    /// Arena slab storing live cookies; freed indices are recycled via `free_slots`.
+    nodes: Vec<Option<CookieNode>>,
+    free_slots: Vec<usize>,
+    /// Exact `(domain, path, name)` key index for O(1) duplicate replacement and deletion.
+    by_key: HashMap<(String, String, String), usize>,
     /// Keyed by lowercase domain (no leading/trailing dot) for O(1) lookup per DNS label.
-    by_domain: HashMap<String, Vec<StoredCookie>>,
+    by_domain: HashMap<String, DomainBucket>,
+    /// Global intrusive FIFO list ordered by ascending `created_seq`.
+    global_head: Option<usize>,
+    global_tail: Option<usize>,
     total_cookies: usize,
     max_cookies: usize,
     max_cookies_per_domain: usize,
     next_seq: u64,
+}
+
+impl CookieJarInner {
+    fn new(max_cookies: usize, max_cookies_per_domain: usize) -> Self {
+        Self {
+            nodes: Vec::new(),
+            free_slots: Vec::new(),
+            by_key: HashMap::new(),
+            by_domain: HashMap::new(),
+            global_head: None,
+            global_tail: None,
+            total_cookies: 0,
+            max_cookies,
+            max_cookies_per_domain,
+            next_seq: 1,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.nodes.clear();
+        self.free_slots.clear();
+        self.by_key.clear();
+        self.by_domain.clear();
+        self.global_head = None;
+        self.global_tail = None;
+        self.total_cookies = 0;
+    }
+
+    fn remove_slot(&mut self, slot: usize) {
+        let Some(node) = self.nodes[slot].take() else {
+            return;
+        };
+
+        // 1. Unlink from global FIFO list.
+        match node.global_prev {
+            Some(prev) => {
+                if let Some(prev_node) = self.nodes[prev].as_mut() {
+                    prev_node.global_next = node.global_next;
+                }
+            }
+            None => self.global_head = node.global_next,
+        }
+        match node.global_next {
+            Some(next) => {
+                if let Some(next_node) = self.nodes[next].as_mut() {
+                    next_node.global_prev = node.global_prev;
+                }
+            }
+            None => self.global_tail = node.global_prev,
+        }
+
+        // 2. Unlink from per-domain FIFO list and pre-sorted path-length bucket.
+        let path_len = node.cookie.path.len();
+        let remove_domain = if let Some(domain_bucket) = self.by_domain.get_mut(&node.cookie.domain)
+        {
+            match node.domain_prev {
+                Some(prev) => {
+                    if let Some(prev_node) = self.nodes[prev].as_mut() {
+                        prev_node.domain_next = node.domain_next;
+                    }
+                }
+                None => domain_bucket.fifo_head = node.domain_next,
+            }
+            match node.domain_next {
+                Some(next) => {
+                    if let Some(next_node) = self.nodes[next].as_mut() {
+                        next_node.domain_prev = node.domain_prev;
+                    }
+                }
+                None => domain_bucket.fifo_tail = node.domain_prev,
+            }
+            domain_bucket.count = domain_bucket.count.saturating_sub(1);
+
+            let remove_path_bucket =
+                if let Some(path_bucket) = domain_bucket.by_path_len.get_mut(&Reverse(path_len)) {
+                    match node.path_prev {
+                        Some(prev) => {
+                            if let Some(prev_node) = self.nodes[prev].as_mut() {
+                                prev_node.path_next = node.path_next;
+                            }
+                        }
+                        None => path_bucket.head = node.path_next,
+                    }
+                    match node.path_next {
+                        Some(next) => {
+                            if let Some(next_node) = self.nodes[next].as_mut() {
+                                next_node.path_prev = node.path_prev;
+                            }
+                        }
+                        None => path_bucket.tail = node.path_prev,
+                    }
+                    path_bucket.len = path_bucket.len.saturating_sub(1);
+                    path_bucket.len == 0
+                } else {
+                    false
+                };
+            if remove_path_bucket {
+                domain_bucket.by_path_len.remove(&Reverse(path_len));
+            }
+            domain_bucket.count == 0
+        } else {
+            false
+        };
+        if remove_domain {
+            self.by_domain.remove(&node.cookie.domain);
+        }
+
+        // 3. Remove exact key index entry and recycle the slab slot.
+        self.by_key
+            .remove(&(node.cookie.domain, node.cookie.path, node.cookie.name));
+        self.total_cookies = self.total_cookies.saturating_sub(1);
+        self.free_slots.push(slot);
+    }
+
+    fn reclaim_expired_domain_head(&mut self, domain: &str, now_unix_secs: i64) {
+        loop {
+            let head = self
+                .by_domain
+                .get(domain)
+                .and_then(|bucket| bucket.fifo_head);
+            let Some(slot) = head else {
+                break;
+            };
+            let is_expired = self.nodes[slot]
+                .as_ref()
+                .is_some_and(|n| n.cookie.is_expired(now_unix_secs));
+            if is_expired {
+                self.remove_slot(slot);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn reclaim_expired_global_head(&mut self, now_unix_secs: i64) {
+        while let Some(slot) = self.global_head {
+            let is_expired = self.nodes[slot]
+                .as_ref()
+                .is_some_and(|n| n.cookie.is_expired(now_unix_secs));
+            if is_expired {
+                self.remove_slot(slot);
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Unified O(1) insert/replace/evict path shared by `store_response_cookies_at` and
+    /// `load_postcard_bytes_at`.
+    fn upsert_cookie(&mut self, mut cookie: StoredCookie, now_unix_secs: i64) {
+        let key = (
+            cookie.domain.clone(),
+            cookie.path.clone(),
+            cookie.name.clone(),
+        );
+        if let Some(&existing_slot) = self.by_key.get(&key) {
+            self.remove_slot(existing_slot);
+        }
+
+        // Expired / Max-Age<=0 cookies only delete any existing matching cookie.
+        if cookie.is_expired(now_unix_secs)
+            || self.max_cookies == 0
+            || self.max_cookies_per_domain == 0
+        {
+            return;
+        }
+
+        // Reclaim expired entries at the head of this domain's FIFO list, then enforce
+        // per-domain capacity bound in O(1) by evicting the oldest domain entry.
+        self.reclaim_expired_domain_head(&cookie.domain, now_unix_secs);
+        while self
+            .by_domain
+            .get(&cookie.domain)
+            .is_some_and(|bucket| bucket.count >= self.max_cookies_per_domain)
+        {
+            let Some(oldest_domain_slot) = self
+                .by_domain
+                .get(&cookie.domain)
+                .and_then(|bucket| bucket.fifo_head)
+            else {
+                break;
+            };
+            self.remove_slot(oldest_domain_slot);
+        }
+
+        // Reclaim expired entries at the global FIFO head, then enforce global capacity
+        // bound in O(1) by evicting the globally oldest entry.
+        self.reclaim_expired_global_head(now_unix_secs);
+        while self.total_cookies >= self.max_cookies {
+            let Some(oldest_global_slot) = self.global_head else {
+                break;
+            };
+            self.remove_slot(oldest_global_slot);
+        }
+
+        cookie.created_seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+
+        let domain_key = cookie.domain.clone();
+        let path_len = cookie.path.len();
+
+        let global_prev = self.global_tail;
+        let domain_prev = self
+            .by_domain
+            .get(&domain_key)
+            .and_then(|bucket| bucket.fifo_tail);
+        let path_prev = self
+            .by_domain
+            .get(&domain_key)
+            .and_then(|bucket| bucket.by_path_len.get(&Reverse(path_len)))
+            .and_then(|pb| pb.tail);
+
+        let node = CookieNode {
+            cookie,
+            global_prev,
+            global_next: None,
+            domain_prev,
+            domain_next: None,
+            path_prev,
+            path_next: None,
+        };
+
+        let slot = if let Some(reused) = self.free_slots.pop() {
+            self.nodes[reused] = Some(node);
+            reused
+        } else {
+            let idx = self.nodes.len();
+            self.nodes.push(Some(node));
+            idx
+        };
+
+        // Link into global FIFO tail.
+        match global_prev {
+            Some(prev) => {
+                if let Some(prev_node) = self.nodes[prev].as_mut() {
+                    prev_node.global_next = Some(slot);
+                }
+            }
+            None => self.global_head = Some(slot),
+        }
+        self.global_tail = Some(slot);
+
+        // Link into per-domain FIFO tail and path-length bucket tail.
+        if let Some(prev) = domain_prev
+            && let Some(prev_node) = self.nodes[prev].as_mut()
+        {
+            prev_node.domain_next = Some(slot);
+        }
+        if let Some(prev) = path_prev
+            && let Some(prev_node) = self.nodes[prev].as_mut()
+        {
+            prev_node.path_next = Some(slot);
+        }
+
+        let domain_bucket = self.by_domain.entry(domain_key).or_default();
+        if domain_prev.is_none() {
+            domain_bucket.fifo_head = Some(slot);
+        }
+        domain_bucket.fifo_tail = Some(slot);
+        domain_bucket.count += 1;
+
+        let path_bucket = domain_bucket
+            .by_path_len
+            .entry(Reverse(path_len))
+            .or_default();
+        if path_prev.is_none() {
+            path_bucket.head = Some(slot);
+        }
+        path_bucket.tail = Some(slot);
+        path_bucket.len += 1;
+
+        self.by_key.insert(key, slot);
+        self.total_cookies += 1;
+    }
+}
+
+struct DomainCursor<'a> {
+    nodes: &'a [Option<CookieNode>],
+    buckets: std::collections::btree_map::Iter<'a, Reverse<usize>, PathLengthBucket>,
+    next_slot: Option<usize>,
+    exact: bool,
+    is_secure: bool,
+    now_unix_secs: i64,
+    req_path: &'a str,
+    current: Option<&'a StoredCookie>,
+}
+
+impl<'a> DomainCursor<'a> {
+    fn new(
+        nodes: &'a [Option<CookieNode>],
+        domain_bucket: &'a DomainBucket,
+        exact: bool,
+        is_secure: bool,
+        now_unix_secs: i64,
+        req_path: &'a str,
+    ) -> Option<Self> {
+        let mut cursor = Self {
+            nodes,
+            buckets: domain_bucket.by_path_len.iter(),
+            next_slot: None,
+            exact,
+            is_secure,
+            now_unix_secs,
+            req_path,
+            current: None,
+        };
+        cursor.advance()?;
+        Some(cursor)
+    }
+
+    fn advance(&mut self) -> Option<&'a StoredCookie> {
+        loop {
+            while let Some(slot) = self.next_slot {
+                let Some(node) = self.nodes[slot].as_ref() else {
+                    self.next_slot = None;
+                    break;
+                };
+                self.next_slot = node.path_next;
+                let cookie = &node.cookie;
+                if !self.exact && cookie.host_only {
+                    continue;
+                }
+                if cookie.secure && !self.is_secure {
+                    continue;
+                }
+                if cookie.is_expired(self.now_unix_secs) {
+                    continue;
+                }
+                if !path_matches(self.req_path, &cookie.path) {
+                    continue;
+                }
+                self.current = Some(cookie);
+                return Some(cookie);
+            }
+            let (_, path_bucket) = match self.buckets.next() {
+                Some(entry) => entry,
+                None => {
+                    self.current = None;
+                    return None;
+                }
+            };
+            self.next_slot = path_bucket.head;
+        }
+    }
 }
 
 /// Thread-safe, domain-indexed in-memory RFC 6265 cookie jar.
@@ -102,13 +483,7 @@ impl MemoryCookieJar {
     /// Creates an empty [`MemoryCookieJar`] with explicit global and per-domain capacity bounds.
     pub fn with_capacity(max_cookies: usize, max_cookies_per_domain: usize) -> Self {
         Self {
-            inner: RwLock::new(CookieJarInner {
-                by_domain: HashMap::new(),
-                total_cookies: 0,
-                max_cookies,
-                max_cookies_per_domain,
-                next_seq: 1,
-            }),
+            inner: RwLock::new(CookieJarInner::new(max_cookies, max_cookies_per_domain)),
         }
     }
 
@@ -124,9 +499,7 @@ impl MemoryCookieJar {
 
     /// Removes all stored cookies.
     pub fn clear(&self) {
-        let mut guard = write(&self.inner);
-        guard.by_domain.clear();
-        guard.total_cookies = 0;
+        write(&self.inner).clear();
     }
 
     /// Stores response cookies using an explicit current Unix timestamp (seconds since epoch).
@@ -146,64 +519,10 @@ impl MemoryCookieJar {
 
         let mut guard = write(&self.inner);
         for raw in set_cookie_headers {
-            let Some(mut cookie) = parse_set_cookie(raw, &req_host, req_path, now_unix_secs) else {
+            let Some(cookie) = parse_set_cookie(raw, &req_host, req_path, now_unix_secs) else {
                 continue;
             };
-            let expired = cookie.is_expired(now_unix_secs);
-            let domain_key = cookie.domain.clone();
-
-            // Remove existing cookie with same (domain, path, name), and prune expired entries
-            // in this domain bucket.
-            let mut removed_count = 0usize;
-            if let Some(bucket) = guard.by_domain.get_mut(&domain_key) {
-                let before = bucket.len();
-                bucket.retain(|c| {
-                    if c.is_expired(now_unix_secs) {
-                        return false;
-                    }
-                    !(c.name == cookie.name && c.path == cookie.path)
-                });
-                removed_count = before - bucket.len();
-                if bucket.is_empty() {
-                    guard.by_domain.remove(&domain_key);
-                }
-            }
-            guard.total_cookies = guard.total_cookies.saturating_sub(removed_count);
-
-            // Expired / Max-Age<=0 cookies only evict any existing matching cookie.
-            if expired || guard.max_cookies == 0 || guard.max_cookies_per_domain == 0 {
-                continue;
-            }
-
-            cookie.created_seq = guard.next_seq;
-            guard.next_seq = guard.next_seq.wrapping_add(1);
-
-            // Enforce per-domain capacity bound before inserting.
-            let max_per_domain = guard.max_cookies_per_domain;
-            let mut evicted = 0usize;
-            if let Some(bucket) = guard.by_domain.get_mut(&domain_key) {
-                while bucket.len() >= max_per_domain {
-                    if let Some((oldest_idx, _)) =
-                        bucket.iter().enumerate().min_by_key(|(_, c)| c.created_seq)
-                    {
-                        bucket.remove(oldest_idx);
-                        evicted += 1;
-                    } else {
-                        break;
-                    }
-                }
-            }
-            guard.total_cookies = guard.total_cookies.saturating_sub(evicted);
-
-            // Enforce global capacity bound before inserting.
-            while guard.total_cookies >= guard.max_cookies {
-                if !evict_oldest_cookie(&mut guard, now_unix_secs) {
-                    break;
-                }
-            }
-
-            guard.by_domain.entry(domain_key).or_default().push(cookie);
-            guard.total_cookies += 1;
+            guard.upsert_cookie(cookie, now_unix_secs);
         }
     }
 
@@ -223,7 +542,7 @@ impl MemoryCookieJar {
             return None;
         }
 
-        let mut matched: Vec<(&str, &str, usize, u64)> = Vec::new();
+        let mut cursors: Vec<DomainCursor<'_>> = Vec::new();
         let is_ip = is_ip_literal(&req_host);
 
         // Probe exact host first (matches both host_only and domain cookies), then each parent
@@ -231,27 +550,17 @@ impl MemoryCookieJar {
         let mut probe = req_host.as_str();
         let mut exact = true;
         loop {
-            if let Some(bucket) = guard.by_domain.get(probe) {
-                for cookie in bucket {
-                    if !exact && cookie.host_only {
-                        continue;
-                    }
-                    if cookie.secure && !is_secure {
-                        continue;
-                    }
-                    if cookie.is_expired(now_unix_secs) {
-                        continue;
-                    }
-                    if !path_matches(req_path, &cookie.path) {
-                        continue;
-                    }
-                    matched.push((
-                        cookie.name.as_str(),
-                        cookie.value.as_str(),
-                        cookie.path.len(),
-                        cookie.created_seq,
-                    ));
-                }
+            if let Some(bucket) = guard.by_domain.get(probe)
+                && let Some(cursor) = DomainCursor::new(
+                    &guard.nodes,
+                    bucket,
+                    exact,
+                    is_secure,
+                    now_unix_secs,
+                    req_path,
+                )
+            {
+                cursors.push(cursor);
             }
             if is_ip {
                 break;
@@ -267,23 +576,57 @@ impl MemoryCookieJar {
             exact = false;
         }
 
-        if matched.is_empty() {
+        if cursors.is_empty() {
             return None;
         }
 
-        // RFC 6265 Section 5.4: longer path first, then earlier creation order.
-        matched.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.3.cmp(&b.3)));
-
         let mut out = String::new();
-        for (i, (name, value, _, _)) in matched.iter().enumerate() {
-            if i > 0 {
+        let mut emitted = false;
+
+        // Fast path: single matched domain — already pre-ordered by descending path.len(),
+        // then ascending created_seq.
+        if cursors.len() == 1 {
+            let cursor = &mut cursors[0];
+            while let Some(cookie) = cursor.current {
+                if emitted {
+                    out.push_str("; ");
+                }
+                out.push_str(&cookie.name);
+                out.push('=');
+                out.push_str(&cookie.value);
+                emitted = true;
+                cursor.advance();
+            }
+            return if emitted { Some(out) } else { None };
+        }
+
+        // General path: k-way merge across matched domain cursors in RFC 6265 Section 5.4 order
+        // (longer path first, then earlier creation order) without sorting.
+        while !cursors.is_empty() {
+            let mut best_idx = 0usize;
+            for idx in 1..cursors.len() {
+                let best = cursors[best_idx].current.expect("active cursor has item");
+                let cand = cursors[idx].current.expect("active cursor has item");
+                let is_better = cand.path.len() > best.path.len()
+                    || (cand.path.len() == best.path.len() && cand.created_seq < best.created_seq);
+                if is_better {
+                    best_idx = idx;
+                }
+            }
+            let cookie = cursors[best_idx].current.expect("active cursor has item");
+            if emitted {
                 out.push_str("; ");
             }
-            out.push_str(name);
+            out.push_str(&cookie.name);
             out.push('=');
-            out.push_str(value);
+            out.push_str(&cookie.value);
+            emitted = true;
+            if cursors[best_idx].advance().is_none() {
+                cursors.swap_remove(best_idx);
+            }
         }
-        Some(out)
+
+        if emitted { Some(out) } else { None }
     }
 
     /// Serializes all non-session, non-expired cookies in compact binary `postcard` format.
@@ -295,14 +638,17 @@ impl MemoryCookieJar {
     pub fn to_postcard_bytes_at(&self, now_unix_secs: i64) -> Result<Vec<u8>, postcard::Error> {
         let guard = read(&self.inner);
         let mut cookies = Vec::new();
-        for bucket in guard.by_domain.values() {
-            for cookie in bucket {
-                if cookie.expires_at_unix_secs.is_some() && !cookie.is_expired(now_unix_secs) {
-                    cookies.push(cookie.clone());
-                }
+        let mut cur = guard.global_head;
+        while let Some(slot) = cur {
+            let Some(node) = guard.nodes[slot].as_ref() else {
+                break;
+            };
+            if node.cookie.expires_at_unix_secs.is_some() && !node.cookie.is_expired(now_unix_secs)
+            {
+                cookies.push(node.cookie.clone());
             }
+            cur = node.global_next;
         }
-        cookies.sort_by_key(|c| c.created_seq);
         crate::config::to_postcard_bytes(&CookieJarSnapshot { cookies })
     }
 
@@ -343,47 +689,7 @@ impl MemoryCookieJar {
                 continue;
             }
             cookie.domain = cookie.domain.to_ascii_lowercase();
-            let domain_key = cookie.domain.clone();
-
-            let mut removed = 0usize;
-            if let Some(bucket) = guard.by_domain.get_mut(&domain_key) {
-                let before = bucket.len();
-                bucket.retain(|c| !(c.name == cookie.name && c.path == cookie.path));
-                removed = before - bucket.len();
-            }
-            guard.total_cookies = guard.total_cookies.saturating_sub(removed);
-
-            if guard.max_cookies == 0 || guard.max_cookies_per_domain == 0 {
-                continue;
-            }
-
-            cookie.created_seq = guard.next_seq;
-            guard.next_seq = guard.next_seq.wrapping_add(1);
-
-            let max_per_domain = guard.max_cookies_per_domain;
-            let mut evicted = 0usize;
-            if let Some(bucket) = guard.by_domain.get_mut(&domain_key) {
-                while bucket.len() >= max_per_domain {
-                    if let Some((oldest_idx, _)) =
-                        bucket.iter().enumerate().min_by_key(|(_, c)| c.created_seq)
-                    {
-                        bucket.remove(oldest_idx);
-                        evicted += 1;
-                    } else {
-                        break;
-                    }
-                }
-            }
-            guard.total_cookies = guard.total_cookies.saturating_sub(evicted);
-
-            while guard.total_cookies >= guard.max_cookies {
-                if !evict_oldest_cookie(&mut guard, now_unix_secs) {
-                    break;
-                }
-            }
-
-            guard.by_domain.entry(domain_key).or_default().push(cookie);
-            guard.total_cookies += 1;
+            guard.upsert_cookie(cookie, now_unix_secs);
         }
         Ok(())
     }
@@ -397,47 +703,6 @@ impl CookieStore for MemoryCookieJar {
     fn cookie_header_for_url(&self, url: &Url) -> Option<String> {
         self.cookie_header_for_url_at(url, now_unix_secs())
     }
-}
-
-fn evict_oldest_cookie(guard: &mut CookieJarInner, now_unix_secs: i64) -> bool {
-    // First try purging any expired cookies across buckets.
-    let mut purged = 0usize;
-    guard.by_domain.retain(|_, bucket| {
-        let before = bucket.len();
-        bucket.retain(|c| !c.is_expired(now_unix_secs));
-        purged += before - bucket.len();
-        !bucket.is_empty()
-    });
-    if purged > 0 {
-        guard.total_cookies = guard.total_cookies.saturating_sub(purged);
-        return true;
-    }
-
-    // Otherwise evict the single cookie with the smallest `created_seq`.
-    let mut oldest: Option<(String, usize, u64)> = None;
-    for (domain, bucket) in &guard.by_domain {
-        for (idx, c) in bucket.iter().enumerate() {
-            let replace = match &oldest {
-                None => true,
-                Some((_, _, best_seq)) => c.created_seq < *best_seq,
-            };
-            if replace {
-                oldest = Some((domain.clone(), idx, c.created_seq));
-            }
-        }
-    }
-    let Some((domain, idx, _)) = oldest else {
-        return false;
-    };
-    if let Some(bucket) = guard.by_domain.get_mut(&domain) {
-        bucket.remove(idx);
-        if bucket.is_empty() {
-            guard.by_domain.remove(&domain);
-        }
-        guard.total_cookies = guard.total_cookies.saturating_sub(1);
-        return true;
-    }
-    false
 }
 
 /// Returns the current Unix timestamp in seconds (`0` on `wasm32` where `SystemTime::now` panics).
@@ -883,6 +1148,114 @@ mod tests {
                 .cookie_header_for_url_at(&url, now + 20)
                 .as_deref(),
             Some("persistent=xyz")
+        );
+    }
+
+    #[test]
+    fn slab_slot_reuse_and_exact_replacement_preserve_bounds() {
+        let jar = MemoryCookieJar::with_capacity(4, 4);
+        let now = 1_700_000_000;
+        let url = Url::parse("https://example.com/app").unwrap();
+
+        // Insert 4 cookies, then replace and evict repeatedly — slab length must stay bounded.
+        for i in 0..20 {
+            jar.store_response_cookies_at(&url, &[format!("k{}=v{i}; Path=/app", i % 4)], now);
+        }
+        assert_eq!(jar.len(), 4);
+        let inner = read(&jar.inner);
+        assert!(
+            inner.nodes.len() <= 5,
+            "expected slab slot reuse, got nodes.len() = {}",
+            inner.nodes.len()
+        );
+        assert_eq!(inner.by_key.len(), 4);
+        drop(inner);
+
+        // Replacing k0 updates its value and moves its created_seq to the newest position.
+        jar.store_response_cookies_at(&url, &["k0=updated; Path=/app".to_owned()], now);
+        assert_eq!(jar.len(), 4);
+        assert_eq!(
+            jar.cookie_header_for_url_at(&url, now).as_deref(),
+            Some("k1=v17; k2=v18; k3=v19; k0=updated")
+        );
+    }
+
+    #[test]
+    fn multi_subdomain_kway_merge_preserves_rfc6265_ordering() {
+        let jar = MemoryCookieJar::new();
+        let now = 1_700_000_000;
+        let deep_url = Url::parse("https://v2.api.example.com/a/b/c").unwrap();
+
+        // Interleave path lengths and creation sequences across 3 domain levels:
+        // example.com, api.example.com, v2.api.example.com.
+        jar.store_response_cookies_at(
+            &deep_url,
+            &[
+                "apex_root=1; Domain=example.com; Path=/".to_owned(),
+                "api_ab=2; Domain=api.example.com; Path=/a/b".to_owned(),
+                "host_a=3; Path=/a".to_owned(),
+                "apex_ab=4; Domain=example.com; Path=/a/b".to_owned(),
+                "host_abc=5; Path=/a/b/c".to_owned(),
+                "api_root=6; Domain=api.example.com; Path=/".to_owned(),
+                "host_root=7; Path=/".to_owned(),
+                // Non-matching sibling path of equal length must be filtered out:
+                "other_ab=8; Domain=example.com; Path=/x/y".to_owned(),
+            ],
+            now,
+        );
+
+        // Expected RFC 6265 §5.4 order:
+        // len 6 (/a/b/c): host_abc (seq 5)
+        // len 4 (/a/b):   api_ab (seq 2), apex_ab (seq 4)
+        // len 2 (/a):     host_a (seq 3)
+        // len 1 (/):      apex_root (seq 1), api_root (seq 6), host_root (seq 7)
+        assert_eq!(
+            jar.cookie_header_for_url_at(&deep_url, now).as_deref(),
+            Some("host_abc=5; api_ab=2; apex_ab=4; host_a=3; apex_root=1; api_root=6; host_root=7")
+        );
+    }
+
+    #[test]
+    fn expired_head_reclaimed_before_live_eviction_and_snapshot_fifo_order() {
+        let jar = MemoryCookieJar::with_capacity(2, 2);
+        let now = 1_700_000_000;
+        let a = Url::parse("https://a.example.com/").unwrap();
+        let b = Url::parse("https://b.example.com/").unwrap();
+
+        jar.store_response_cookies_at(
+            &a,
+            &[
+                "short=1; Max-Age=5; Path=/".to_owned(),
+                "long=2; Max-Age=3600; Path=/".to_owned(),
+            ],
+            now,
+        );
+        assert_eq!(jar.len(), 2);
+
+        // At now + 10, `short` is at the global & domain FIFO head and expired; inserting
+        // on `b` reclaims `short` without evicting `long`.
+        jar.store_response_cookies_at(&b, &["b1=3; Max-Age=3600; Path=/".to_owned()], now + 10);
+        assert_eq!(jar.len(), 2);
+        assert_eq!(
+            jar.cookie_header_for_url_at(&a, now + 10).as_deref(),
+            Some("long=2")
+        );
+        assert_eq!(
+            jar.cookie_header_for_url_at(&b, now + 10).as_deref(),
+            Some("b1=3")
+        );
+
+        // Snapshot emits cookies in global FIFO order without sorting, and load_postcard_bytes_at
+        // enforces capacity via the unified upsert path.
+        let bytes = jar.to_postcard_bytes_at(now + 10).unwrap();
+        let small = MemoryCookieJar::with_capacity(1, 1);
+        small.load_postcard_bytes_at(&bytes, now + 10).unwrap();
+        assert_eq!(small.len(), 1);
+        // `long` was inserted first, `b1` second -> global cap 1 keeps `b1`.
+        assert_eq!(small.cookie_header_for_url_at(&a, now + 10), None);
+        assert_eq!(
+            small.cookie_header_for_url_at(&b, now + 10).as_deref(),
+            Some("b1=3")
         );
     }
 }

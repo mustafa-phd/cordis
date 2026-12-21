@@ -615,6 +615,7 @@ impl Http {
                 ));
             }
 
+            let auto_decompress = config.effective_auto_decompress();
             let build_initial_headers = || {
                 let mut headers = HttpHeaders::new();
                 if !config.headers.is_empty() {
@@ -625,6 +626,12 @@ impl Http {
                 {
                     headers.set("content-type", default_ct);
                 }
+                let caller_supplied_accept_encoding = headers.contains("accept-encoding");
+                let caller_supplied_range = headers.contains("range");
+                #[cfg(not(target_arch = "wasm32"))]
+                if auto_decompress && !caller_supplied_accept_encoding && !caller_supplied_range {
+                    headers.set("accept-encoding", crate::decompress::AUTO_ACCEPT_ENCODING);
+                }
                 let explicit_cookie = headers.contains("cookie");
                 if !explicit_cookie
                     && let Some(ref store) = config.cookie_store
@@ -632,10 +639,16 @@ impl Http {
                 {
                     headers.set("cookie", cookie_hdr);
                 }
-                (headers, explicit_cookie)
+                (
+                    headers,
+                    explicit_cookie,
+                    caller_supplied_accept_encoding,
+                    caller_supplied_range,
+                )
             };
 
-            let (headers, explicit_cookie) = build_initial_headers();
+            let (headers, explicit_cookie, caller_supplied_accept_encoding, caller_supplied_range) =
+                build_initial_headers();
 
             // Combine caller signal with per-attempt timeout signal if timeout is configured.
             let attempt_signal = make_attempt_signal(req_cfg.signal.as_ref(), config.timeout);
@@ -747,7 +760,8 @@ impl Http {
                     }
 
                     // Reconstruct mutable redirect state only when a redirect actually occurs.
-                    let (redirect_headers, mut explicit_cookie_on_origin) = build_initial_headers();
+                    let (redirect_headers, mut explicit_cookie_on_origin, _, _) =
+                        build_initial_headers();
                     let mut cur_url = url.clone();
                     let mut cur_init = Some(FetchInit {
                         method: method.clone(),
@@ -1102,9 +1116,23 @@ impl Http {
                 continue;
             }
 
-            response.apply_consumer_limits(
-                config.effective_max_body_bytes(),
-                config.effective_max_sse_event_bytes(),
+            let max_body_bytes = config.effective_max_body_bytes();
+            response.apply_consumer_limits(max_body_bytes, config.effective_max_sse_event_bytes());
+            #[cfg(not(target_arch = "wasm32"))]
+            crate::decompress::maybe_decompress_response(
+                &mut response,
+                &method,
+                auto_decompress,
+                caller_supplied_accept_encoding,
+                caller_supplied_range,
+                max_body_bytes,
+                config.effective_max_decompression_ratio(),
+            )?;
+            #[cfg(target_arch = "wasm32")]
+            let _ = (
+                auto_decompress,
+                caller_supplied_accept_encoding,
+                caller_supplied_range,
             );
             response.meta = Some(HttpRequestMeta {
                 method,

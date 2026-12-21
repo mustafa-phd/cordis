@@ -23,6 +23,10 @@ pub const DEFAULT_MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 /// Default maximum buffered SSE line/event size in bytes (1 MiB) for `event_stream`.
 pub const DEFAULT_MAX_SSE_EVENT_BYTES: usize = 1024 * 1024;
 
+/// Default maximum decompressed-to-compressed expansion ratio (100x) enforced by streaming
+/// response decompression to guard against zip bombs.
+pub const DEFAULT_MAX_DECOMPRESSION_RATIO: usize = 100;
+
 /// Serializes any internal Cordis HTTP type to compact binary `postcard` bytes.
 pub fn to_postcard_bytes<T: Serialize>(value: &T) -> Result<Vec<u8>, postcard::Error> {
     cordis_core::encode_postcard(value)
@@ -475,6 +479,12 @@ pub struct HttpConfig {
     pub max_body_bytes: Option<usize>,
     /// Maximum buffered SSE line/event size in bytes (`None` defaults to 1 MiB, `Some(0)` disables).
     pub max_sse_event_bytes: Option<usize>,
+    /// Automatically negotiate `Accept-Encoding: gzip, deflate, br` and transparently decompress
+    /// responses (`None` defaults to `true`, `Some(false)` disables).
+    pub auto_decompress: Option<bool>,
+    /// Maximum allowed decompressed-to-compressed byte ratio (`None` defaults to
+    /// [`DEFAULT_MAX_DECOMPRESSION_RATIO`], `Some(0)` disables).
+    pub max_decompression_ratio: Option<usize>,
     /// Keep-alive hint for outgoing requests.
     pub keep_alive: Option<bool>,
     /// Proxy server URL whose scheme is resolved via `Http::proxy()`.
@@ -507,6 +517,8 @@ impl fmt::Debug for HttpConfig {
             .field("max_redirects", &self.max_redirects)
             .field("max_body_bytes", &self.max_body_bytes)
             .field("max_sse_event_bytes", &self.max_sse_event_bytes)
+            .field("auto_decompress", &self.auto_decompress)
+            .field("max_decompression_ratio", &self.max_decompression_ratio)
             .field("keep_alive", &self.keep_alive)
             .field("proxy_agent", &self.proxy_agent)
             .field("no_proxy", &self.no_proxy)
@@ -530,6 +542,8 @@ impl PartialEq for HttpConfig {
             && self.max_redirects == other.max_redirects
             && self.max_body_bytes == other.max_body_bytes
             && self.max_sse_event_bytes == other.max_sse_event_bytes
+            && self.auto_decompress == other.auto_decompress
+            && self.max_decompression_ratio == other.max_decompression_ratio
             && self.keep_alive == other.keep_alive
             && self.proxy_agent == other.proxy_agent
             && self.no_proxy == other.no_proxy
@@ -612,6 +626,22 @@ impl HttpConfig {
         }
     }
 
+    /// Resolves whether automatic `Accept-Encoding` negotiation and response decompression
+    /// is enabled (`None` defaults to `true`).
+    pub fn effective_auto_decompress(&self) -> bool {
+        self.auto_decompress.unwrap_or(true)
+    }
+
+    /// Resolves the effective maximum decompression expansion ratio (`None` defaults to
+    /// [`DEFAULT_MAX_DECOMPRESSION_RATIO`]; `Some(0)` disables the ratio guard).
+    pub fn effective_max_decompression_ratio(&self) -> Option<usize> {
+        match self.max_decompression_ratio {
+            None => Some(DEFAULT_MAX_DECOMPRESSION_RATIO),
+            Some(0) => None,
+            Some(ratio) => Some(ratio),
+        }
+    }
+
     /// Builder-style helper to attach an automatic [`CookieStore`] to this [`HttpConfig`].
     pub fn with_cookie_store(mut self, store: Arc<dyn CookieStore>) -> Self {
         self.cookie_store = Some(store);
@@ -636,6 +666,8 @@ impl HttpConfig {
             && self.max_redirects.is_none()
             && self.max_body_bytes.is_none()
             && self.max_sse_event_bytes.is_none()
+            && self.auto_decompress.is_none()
+            && self.max_decompression_ratio.is_none()
             && self.keep_alive.is_none()
             && self.proxy_agent.is_none()
             && self.no_proxy.is_none()
@@ -673,6 +705,12 @@ impl HttpConfig {
         }
         if ov.max_sse_event_bytes.is_some() {
             self.max_sse_event_bytes = ov.max_sse_event_bytes;
+        }
+        if ov.auto_decompress.is_some() {
+            self.auto_decompress = ov.auto_decompress;
+        }
+        if ov.max_decompression_ratio.is_some() {
+            self.max_decompression_ratio = ov.max_decompression_ratio;
         }
         if ov.keep_alive.is_some() {
             self.keep_alive = ov.keep_alive;
@@ -739,6 +777,12 @@ impl HttpConfig {
             }
             if cfg.max_sse_event_bytes.is_some() {
                 merged.max_sse_event_bytes = cfg.max_sse_event_bytes;
+            }
+            if cfg.auto_decompress.is_some() {
+                merged.auto_decompress = cfg.auto_decompress;
+            }
+            if cfg.max_decompression_ratio.is_some() {
+                merged.max_decompression_ratio = cfg.max_decompression_ratio;
             }
             if cfg.keep_alive.is_some() {
                 merged.keep_alive = cfg.keep_alive;
@@ -966,6 +1010,16 @@ pub fn http_config_schema(allow_base_url: bool) -> SchemaType {
             },
             false,
         )
+        .field("autoDecompress", SchemaType::Boolean, false)
+        .field(
+            "maxDecompressionRatio",
+            SchemaType::Number {
+                min: Some(0.0),
+                max: Some(usize::MAX as f64),
+                integer: true,
+            },
+            false,
+        )
         .field("keepAlive", SchemaType::Boolean, false)
         .field("proxyAgent", string_schema(), false)
         .field(
@@ -1079,6 +1133,19 @@ pub fn validate_raw_config_json(
             message: "maxSseEventBytes exceeds supported range".to_owned(),
         })?;
         cfg.max_sse_event_bytes = Some(max_sse_event_bytes);
+    }
+
+    if let Some(ConfigValue::Bool(b)) = value.get("autoDecompress") {
+        cfg.auto_decompress = Some(*b);
+    }
+
+    if let Some(v) = value.get("maxDecompressionRatio") {
+        let raw = parse_natural_u64(v, "maxDecompressionRatio")?;
+        let max_ratio = usize::try_from(raw).map_err(|_| ConfigValidationError {
+            field: "maxDecompressionRatio".to_owned(),
+            message: "maxDecompressionRatio exceeds supported range".to_owned(),
+        })?;
+        cfg.max_decompression_ratio = Some(max_ratio);
     }
 
     if let Some(ConfigValue::Bool(b)) = value.get("keepAlive") {
@@ -1293,6 +1360,16 @@ impl RequestConfig {
     pub fn max_sse_event_bytes(mut self, max_bytes: usize) -> Self {
         self.config.max_sse_event_bytes = Some(max_bytes);
         self.max_sse_event_bytes = Some(max_bytes);
+        self
+    }
+
+    pub fn auto_decompress(mut self, enabled: bool) -> Self {
+        self.config.auto_decompress = Some(enabled);
+        self
+    }
+
+    pub fn max_decompression_ratio(mut self, ratio: usize) -> Self {
+        self.config.max_decompression_ratio = Some(ratio);
         self
     }
 
