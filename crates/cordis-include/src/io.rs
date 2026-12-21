@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use cordis_config_core::{
@@ -212,7 +213,7 @@ impl Include {
                 {
                     // Resync active_tree from live group state so state never drifts.
                     let live_tree = inner.host.group().config();
-                    inner.active_tree.rebuild(live_tree);
+                    inner.active_tree.rebuild(Arc::new(live_tree));
                     return Err(err.into());
                 }
                 Ok(())
@@ -234,10 +235,10 @@ impl Include {
             && let Err(err) = inner.host.apply_group_actions(&actions)
         {
             let live_tree = inner.host.group().config();
-            inner.active_tree.rebuild(live_tree);
+            inner.active_tree.rebuild(Arc::new(live_tree));
             return Err(err.into());
         }
-        inner.active_tree.rebuild(next_tree);
+        inner.active_tree.rebuild(Arc::new(next_tree));
         Ok(())
     }
 
