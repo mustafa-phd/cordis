@@ -500,6 +500,8 @@ pub fn manifest_signing_payload(
         Some(WasmManifestLimits {
             max_memory_bytes,
             max_payload_bytes,
+            max_stdio_line_bytes,
+            max_stdio_buffer_bytes,
             max_subscriptions,
             max_event_hops,
             max_routes_per_plugin,
@@ -519,6 +521,8 @@ pub fn manifest_signing_payload(
             hasher.update(&[1u8]);
             hash_opt_u64(&mut hasher, max_memory_bytes.map(|v| v as u64));
             hash_opt_u64(&mut hasher, max_payload_bytes.map(|v| v as u64));
+            hash_opt_u64(&mut hasher, max_stdio_line_bytes.map(|v| v as u64));
+            hash_opt_u64(&mut hasher, max_stdio_buffer_bytes.map(|v| v as u64));
             hash_opt_u64(&mut hasher, max_subscriptions.map(|v| v as u64));
             hash_opt_u64(&mut hasher, max_event_hops.map(u64::from));
             hash_opt_u64(&mut hasher, max_routes_per_plugin.map(|v| v as u64));
@@ -534,6 +538,43 @@ pub fn manifest_signing_payload(
             hash_opt_u64(&mut hasher, *initial_fuel);
             hash_opt_u64(&mut hasher, *dispose_fuel);
             hash_opt_u64(&mut hasher, *epoch_deadline);
+        }
+        None => {
+            hasher.update(&[0u8]);
+        }
+    }
+    match manifest.wasi.as_ref() {
+        Some(wasi) => {
+            let mode_byte = match wasi.stdio_mode {
+                crate::manifest::WasmWasiStdioMode::Drop => 0u8,
+                crate::manifest::WasmWasiStdioMode::BoundedLogger => 1u8,
+            };
+            hasher.update(&[
+                1u8,
+                mode_byte,
+                u8::from(wasi.allow_stdout),
+                u8::from(wasi.allow_stderr),
+                u8::from(wasi.allow_wall_clock),
+                u8::from(wasi.allow_monotonic_clock),
+            ]);
+            hash_opt_u64(&mut hasher, wasi.max_stdio_line_bytes.map(|v| v as u64));
+            hash_opt_u64(&mut hasher, wasi.max_stdio_buffer_bytes.map(|v| v as u64));
+            let mut sorted_env: Vec<(&str, &str)> = wasi
+                .env
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            sorted_env.sort_unstable_by_key(|(k, _)| *k);
+            hasher.update(&(sorted_env.len() as u64).to_le_bytes());
+            for (k, v) in sorted_env {
+                hasher
+                    .update_len_prefixed(k.as_bytes())
+                    .update_len_prefixed(v.as_bytes());
+            }
+            hasher.update(&(wasi.args.len() as u64).to_le_bytes());
+            for arg in &wasi.args {
+                hasher.update_len_prefixed(arg.as_bytes());
+            }
         }
         None => {
             hasher.update(&[0u8]);

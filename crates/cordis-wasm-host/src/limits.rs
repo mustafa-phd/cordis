@@ -16,6 +16,14 @@ pub const DEFAULT_MAX_SIGNATURE_BYTES: usize = 64 * 1024;
 pub const DEFAULT_MAX_PAYLOAD_BYTES: usize = 1024 * 1024;
 /// Default maximum WASI stdout/stderr capture buffer size in bytes per stream per store (16 KiB).
 pub const DEFAULT_MAX_STDIO_BYTES: usize = 16 * 1024;
+/// Default maximum WASI stdout/stderr single-line byte length before UTF-8-safe truncation (4 KiB).
+pub const DEFAULT_MAX_STDIO_LINE_BYTES: usize = 4 * 1024;
+/// Default maximum WASI stdout/stderr total buffer size in bytes per stream per store (16 KiB).
+pub const DEFAULT_MAX_STDIO_BUFFER_BYTES: usize = DEFAULT_MAX_STDIO_BYTES;
+/// Default maximum number of explicit WASI environment entries permitted per plugin store.
+pub const DEFAULT_MAX_WASI_ENV_ENTRIES: usize = 64;
+/// Default maximum number of explicit WASI CLI arguments permitted per plugin store.
+pub const DEFAULT_MAX_WASI_ARGS: usize = 64;
 /// Default maximum active event subscriptions per plugin store.
 pub const DEFAULT_MAX_SUBSCRIPTIONS: usize = 256;
 /// Default maximum event propagation hop depth before rejecting re-emits.
@@ -71,7 +79,29 @@ pub struct WasmResourceLimits {
     /// `fs::read_file`, `fs::write_file`, `fs::read_dir`) (default: 1 MiB).
     pub max_payload_bytes: usize,
     /// Maximum byte length captured per WASI stdout/stderr stream per store (default: 16 KiB).
+    ///
+    /// Kept in alignment with [`Self::max_stdio_buffer_bytes`]; the tighter of the two is enforced.
     pub max_stdio_bytes: usize,
+    /// Maximum byte length emitted per WASI stdout/stderr line before UTF-8-safe truncation (default: 4 KiB).
+    pub max_stdio_line_bytes: usize,
+    /// Maximum total buffer bytes retained per WASI stdout/stderr stream per store (default: 16 KiB).
+    pub max_stdio_buffer_bytes: usize,
+    /// Maximum number of explicit WASI environment entries permitted per plugin (default: 64).
+    pub max_wasi_env_entries: usize,
+    /// Maximum number of explicit WASI CLI arguments permitted per plugin (default: 64).
+    pub max_wasi_args: usize,
+    /// Host ceiling permitting plugins to capture/forward WASI stdout (default: `true`).
+    pub wasi_allow_stdout: bool,
+    /// Host ceiling permitting plugins to capture/forward WASI stderr (default: `true`).
+    pub wasi_allow_stderr: bool,
+    /// Host ceiling permitting plugins to receive explicit WASI environment entries (default: `true`).
+    pub wasi_allow_env: bool,
+    /// Host ceiling permitting plugins to receive explicit WASI CLI arguments (default: `true`).
+    pub wasi_allow_args: bool,
+    /// Host ceiling permitting plugins to access the host WASI wall clock (default: `true`).
+    pub wasi_allow_wall_clock: bool,
+    /// Host ceiling permitting plugins to access the host WASI monotonic clock (default: `true`).
+    pub wasi_allow_monotonic_clock: bool,
     /// Maximum concurrent event subscriptions per plugin store (default: 256).
     pub max_subscriptions: usize,
     /// Maximum event hop depth before `events::emit` rejects re-entrant/bouncing emits (default: 8).
@@ -133,6 +163,16 @@ impl Default for WasmResourceLimits {
             max_signature_bytes: DEFAULT_MAX_SIGNATURE_BYTES,
             max_payload_bytes: DEFAULT_MAX_PAYLOAD_BYTES,
             max_stdio_bytes: DEFAULT_MAX_STDIO_BYTES,
+            max_stdio_line_bytes: DEFAULT_MAX_STDIO_LINE_BYTES,
+            max_stdio_buffer_bytes: DEFAULT_MAX_STDIO_BUFFER_BYTES,
+            max_wasi_env_entries: DEFAULT_MAX_WASI_ENV_ENTRIES,
+            max_wasi_args: DEFAULT_MAX_WASI_ARGS,
+            wasi_allow_stdout: true,
+            wasi_allow_stderr: true,
+            wasi_allow_env: true,
+            wasi_allow_args: true,
+            wasi_allow_wall_clock: true,
+            wasi_allow_monotonic_clock: true,
             max_subscriptions: DEFAULT_MAX_SUBSCRIPTIONS,
             max_event_hops: DEFAULT_MAX_EVENT_HOPS,
             max_routes_per_plugin: DEFAULT_MAX_ROUTES_PER_PLUGIN,
@@ -172,6 +212,19 @@ impl WasmResourceLimits {
             .build()
     }
 
+    /// Effective maximum WASI stdio buffer size in bytes per stream, taking the tighter of
+    /// `max_stdio_bytes` and `max_stdio_buffer_bytes`.
+    pub fn effective_max_stdio_buffer_bytes(&self) -> usize {
+        self.max_stdio_bytes.min(self.max_stdio_buffer_bytes)
+    }
+
+    /// Effective maximum WASI stdio line length in bytes, never exceeding
+    /// [`Self::effective_max_stdio_buffer_bytes`].
+    pub fn effective_max_stdio_line_bytes(&self) -> usize {
+        self.max_stdio_line_bytes
+            .min(self.effective_max_stdio_buffer_bytes())
+    }
+
     /// Clamps every per-plugin resource limit in `self` against the host `ceiling` so a
     /// plugin manifest can tighten limits but can never exceed host maximums.
     ///
@@ -186,6 +239,19 @@ impl WasmResourceLimits {
             max_signature_bytes: ceiling.max_signature_bytes,
             max_payload_bytes: self.max_payload_bytes.min(ceiling.max_payload_bytes),
             max_stdio_bytes: self.max_stdio_bytes.min(ceiling.max_stdio_bytes),
+            max_stdio_line_bytes: self.max_stdio_line_bytes.min(ceiling.max_stdio_line_bytes),
+            max_stdio_buffer_bytes: self
+                .max_stdio_buffer_bytes
+                .min(ceiling.max_stdio_buffer_bytes),
+            max_wasi_env_entries: self.max_wasi_env_entries.min(ceiling.max_wasi_env_entries),
+            max_wasi_args: self.max_wasi_args.min(ceiling.max_wasi_args),
+            wasi_allow_stdout: self.wasi_allow_stdout && ceiling.wasi_allow_stdout,
+            wasi_allow_stderr: self.wasi_allow_stderr && ceiling.wasi_allow_stderr,
+            wasi_allow_env: self.wasi_allow_env && ceiling.wasi_allow_env,
+            wasi_allow_args: self.wasi_allow_args && ceiling.wasi_allow_args,
+            wasi_allow_wall_clock: self.wasi_allow_wall_clock && ceiling.wasi_allow_wall_clock,
+            wasi_allow_monotonic_clock: self.wasi_allow_monotonic_clock
+                && ceiling.wasi_allow_monotonic_clock,
             max_subscriptions: self.max_subscriptions.min(ceiling.max_subscriptions),
             max_event_hops: self.max_event_hops.min(ceiling.max_event_hops),
             max_routes_per_plugin: self
@@ -235,6 +301,13 @@ impl WasmResourceLimits {
         }
         if let Some(v) = overrides.max_payload_bytes {
             merged.max_payload_bytes = v;
+        }
+        if let Some(v) = overrides.max_stdio_line_bytes {
+            merged.max_stdio_line_bytes = v;
+        }
+        if let Some(v) = overrides.max_stdio_buffer_bytes {
+            merged.max_stdio_buffer_bytes = v;
+            merged.max_stdio_bytes = merged.max_stdio_bytes.min(v);
         }
         if let Some(v) = overrides.max_subscriptions {
             merged.max_subscriptions = v;

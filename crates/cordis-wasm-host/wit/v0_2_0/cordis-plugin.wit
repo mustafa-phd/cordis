@@ -357,6 +357,23 @@ interface config-schema {
 }
 
 /// Complete Component Model world for a typed `cordis:plugin@0.2.0` sandboxed plugin.
+///
+/// ## Supported WASI Preview 2 Interfaces
+/// In addition to the Cordis host interfaces below, the runtime linker provides the
+/// following curated WASI Preview 2 (`0.2.x`) interface subset, governed by each
+/// plugin's clamped `WasmWasiPolicy`:
+/// - `wasi:io/error`, `wasi:io/poll`, `wasi:io/streams`
+/// - `wasi:cli/stdin` (closed), `wasi:cli/stdout`, `wasi:cli/stderr` (bounded logger pipes or dropped)
+/// - `wasi:cli/environment` (explicit manifest env/args only; never inherits host process env/args)
+/// - `wasi:cli/exit`, `wasi:cli/terminal-input`, `wasi:cli/terminal-output`,
+///   `wasi:cli/terminal-stdin`, `wasi:cli/terminal-stdout`, `wasi:cli/terminal-stderr`
+/// - `wasi:clocks/wall-clock`, `wasi:clocks/monotonic-clock` (zeroed unless enabled by policy)
+/// - `wasi:random/random`, `wasi:random/insecure`, `wasi:random/insecure-seed`
+///
+/// ## Excluded WASI Interfaces
+/// `wasi:filesystem/*` and `wasi:sockets/*` are deliberately not linked; filesystem
+/// and network access are mediated exclusively through `cordis:plugin/fs` (`cordis-fs`)
+/// and `cordis:plugin/http` (`cordis-http`).
 world plugin {
     import types;
     import service;

@@ -7,6 +7,7 @@ use crate::host::{
     VersionedPluginPre, WasmFsScope, WasmStoreState, to_wit_config_entries,
 };
 use crate::limits::WasmResourceLimits;
+use crate::manifest::WasmWasiPolicy;
 use cordis_core::{Context, Inject};
 use cordis_logger::LoggerService;
 use std::collections::HashSet;
@@ -56,6 +57,7 @@ pub(super) struct InstanceFactory {
     pub(super) ctx: Context,
     pub(super) inject: Inject,
     pub(super) limits: WasmResourceLimits,
+    pub(super) wasi_policy: WasmWasiPolicy,
     pub(super) fs_scope: Option<WasmFsScope>,
     pub(super) logger: Option<Arc<LoggerService>>,
     pub(super) allowed_events: Arc<HashSet<String>>,
@@ -93,6 +95,7 @@ impl InstanceFactory {
             self.ctx.clone(),
             self.inject.clone(),
             &self.limits,
+            &self.wasi_policy,
             self.fs_scope.clone(),
             Arc::clone(&self.allowed_events),
             self.allowed_outbound_hosts.clone(),

@@ -131,6 +131,307 @@ impl WasmConfigSchema {
     }
 }
 
+/// Stdio forwarding mode for a plugin's WASI stdout/stderr streams.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WasmWasiStdioMode {
+    /// Drop all guest stdout/stderr output (deny-by-default).
+    #[default]
+    Drop,
+    /// Capture guest stdout/stderr in bounded per-stream buffers and forward lines to `cordis-logger`.
+    BoundedLogger,
+}
+
+/// Declarative, deny-by-default WASI policy declared in [`WasmPluginManifest`] and
+/// clamped against host ceilings on `WasmPluginLoader`.
+///
+/// Host process environment variables, host arguments, host stdin, and host filesystem
+/// preopens are never inherited into a plugin's `WasiCtx`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WasmWasiPolicy {
+    /// Stdio routing mode (`drop` by default; `bounded_logger` forwards to `cordis-logger`).
+    #[serde(default)]
+    pub stdio_mode: WasmWasiStdioMode,
+    /// Allow capturing/forwarding guest WASI stdout when `stdio_mode` is `bounded_logger`.
+    #[serde(default)]
+    pub allow_stdout: bool,
+    /// Allow capturing/forwarding guest WASI stderr when `stdio_mode` is `bounded_logger`.
+    #[serde(default)]
+    pub allow_stderr: bool,
+    /// Exact key-value environment entries exposed via `wasi:cli/environment` (O(1) lookup).
+    /// Never inherits host process environment variables.
+    #[serde(default)]
+    pub env: HashMap<String, String>,
+    /// Explicit CLI arguments exposed via `wasi:cli/environment`.
+    /// Never inherits host process arguments.
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// Allow access to host wall-clock time via `wasi:clocks/wall-clock`.
+    /// When `false`, the guest receives a zeroed wall clock (`Duration::ZERO`).
+    #[serde(default)]
+    pub allow_wall_clock: bool,
+    /// Allow access to host monotonic-clock time via `wasi:clocks/monotonic-clock`.
+    /// When `false`, the guest receives a zeroed monotonic clock (`0`).
+    #[serde(default)]
+    pub allow_monotonic_clock: bool,
+    /// Optional per-line byte truncation limit for bounded WASI stdio capture.
+    #[serde(default)]
+    pub max_stdio_line_bytes: Option<usize>,
+    /// Optional per-stream total buffer cap in bytes for bounded WASI stdio capture.
+    #[serde(default)]
+    pub max_stdio_buffer_bytes: Option<usize>,
+}
+
+impl WasmWasiPolicy {
+    /// Creates a new deny-by-default [`WasmWasiPolicy`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates a [`WasmWasiPolicy`] with bounded logger capture enabled for stdout and stderr,
+    /// empty env/args, and clocks denied by default.
+    pub fn bounded_logger() -> Self {
+        Self {
+            stdio_mode: WasmWasiStdioMode::BoundedLogger,
+            allow_stdout: true,
+            allow_stderr: true,
+            ..Self::default()
+        }
+    }
+
+    /// Sets the WASI stdio routing mode.
+    pub fn with_stdio_mode(mut self, mode: WasmWasiStdioMode) -> Self {
+        self.stdio_mode = mode;
+        self
+    }
+
+    /// Enables or disables stdout capture/forwarding.
+    pub fn with_stdout(mut self, allow: bool) -> Self {
+        self.allow_stdout = allow;
+        self
+    }
+
+    /// Enables or disables stderr capture/forwarding.
+    pub fn with_stderr(mut self, allow: bool) -> Self {
+        self.allow_stderr = allow;
+        self
+    }
+
+    /// Inserts an exact environment key-value entry exposed to WASI `environment`.
+    pub fn with_env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.env.insert(key.into(), value.into());
+        self
+    }
+
+    /// Inserts multiple exact environment key-value entries exposed to WASI `environment`.
+    pub fn with_envs<I, K, V>(mut self, entries: I) -> Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: Into<String>,
+        V: Into<String>,
+    {
+        self.env
+            .extend(entries.into_iter().map(|(k, v)| (k.into(), v.into())));
+        self
+    }
+
+    /// Appends an explicit argument exposed to WASI `environment`.
+    pub fn with_arg(mut self, arg: impl Into<String>) -> Self {
+        self.args.push(arg.into());
+        self
+    }
+
+    /// Appends explicit arguments exposed to WASI `environment`.
+    pub fn with_args<I, S>(mut self, args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.args.extend(args.into_iter().map(Into::into));
+        self
+    }
+
+    /// Enables or disables access to the host wall clock.
+    pub fn with_wall_clock(mut self, allow: bool) -> Self {
+        self.allow_wall_clock = allow;
+        self
+    }
+
+    /// Enables or disables access to the host monotonic clock.
+    pub fn with_monotonic_clock(mut self, allow: bool) -> Self {
+        self.allow_monotonic_clock = allow;
+        self
+    }
+
+    /// Sets the per-line byte truncation limit for WASI stdio capture.
+    pub fn with_max_stdio_line_bytes(mut self, bytes: usize) -> Self {
+        self.max_stdio_line_bytes = Some(bytes);
+        self
+    }
+
+    /// Sets the per-stream total buffer cap in bytes for WASI stdio capture.
+    pub fn with_max_stdio_buffer_bytes(mut self, bytes: usize) -> Self {
+        self.max_stdio_buffer_bytes = Some(bytes);
+        self
+    }
+
+    /// Returns `true` when guest stdout should be captured into a bounded logger pipe.
+    pub const fn effective_allow_stdout(&self) -> bool {
+        matches!(self.stdio_mode, WasmWasiStdioMode::BoundedLogger) && self.allow_stdout
+    }
+
+    /// Returns `true` when guest stderr should be captured into a bounded logger pipe.
+    pub const fn effective_allow_stderr(&self) -> bool {
+        matches!(self.stdio_mode, WasmWasiStdioMode::BoundedLogger) && self.allow_stderr
+    }
+
+    /// Validates all WASI policy fields, rejecting zero-byte stdio limits, inconsistent
+    /// line/buffer caps, invalid environment keys, or NUL bytes.
+    pub fn validate(&self) -> Result<(), WasmHostError> {
+        if self.max_stdio_line_bytes == Some(0) {
+            return Err(WasmHostError::InvalidManifest(
+                "wasi.max_stdio_line_bytes must be greater than 0".to_owned(),
+            ));
+        }
+        if self.max_stdio_buffer_bytes == Some(0) {
+            return Err(WasmHostError::InvalidManifest(
+                "wasi.max_stdio_buffer_bytes must be greater than 0".to_owned(),
+            ));
+        }
+        if let (Some(line), Some(buf)) = (self.max_stdio_line_bytes, self.max_stdio_buffer_bytes)
+            && line > buf
+        {
+            return Err(WasmHostError::InvalidManifest(
+                "wasi.max_stdio_line_bytes cannot exceed wasi.max_stdio_buffer_bytes".to_owned(),
+            ));
+        }
+        for (key, value) in &self.env {
+            if key.trim().is_empty() {
+                return Err(WasmHostError::InvalidManifest(
+                    "wasi.env key cannot be empty".to_owned(),
+                ));
+            }
+            if key.contains('=') || key.contains('\0') {
+                return Err(WasmHostError::InvalidManifest(format!(
+                    "wasi.env key {key:?} cannot contain '=' or NUL"
+                )));
+            }
+            if value.contains('\0') {
+                return Err(WasmHostError::InvalidManifest(format!(
+                    "wasi.env value for key {key:?} cannot contain NUL"
+                )));
+            }
+        }
+        for arg in &self.args {
+            if arg.contains('\0') {
+                return Err(WasmHostError::InvalidManifest(
+                    "wasi.args entry cannot contain NUL".to_owned(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Clamps `self` against a host `ceiling` policy and explicit host capability/byte ceilings
+    /// so a plugin manifest can tighten WASI permissions but never exceed host maximums.
+    #[allow(clippy::too_many_arguments)]
+    pub fn clamp_to(
+        &self,
+        ceiling: &Self,
+        allow_stdout_ceiling: bool,
+        allow_stderr_ceiling: bool,
+        allow_env_ceiling: bool,
+        allow_args_ceiling: bool,
+        allow_wall_clock_ceiling: bool,
+        allow_monotonic_clock_ceiling: bool,
+        max_env_entries: usize,
+        max_args: usize,
+        max_line_bytes_ceiling: usize,
+        max_buffer_bytes_ceiling: usize,
+    ) -> Self {
+        let stdio_mode = match (ceiling.stdio_mode, self.stdio_mode) {
+            (WasmWasiStdioMode::BoundedLogger, WasmWasiStdioMode::BoundedLogger) => {
+                WasmWasiStdioMode::BoundedLogger
+            }
+            _ => WasmWasiStdioMode::Drop,
+        };
+        let allow_stdout = matches!(stdio_mode, WasmWasiStdioMode::BoundedLogger)
+            && self.allow_stdout
+            && ceiling.allow_stdout
+            && allow_stdout_ceiling;
+        let allow_stderr = matches!(stdio_mode, WasmWasiStdioMode::BoundedLogger)
+            && self.allow_stderr
+            && ceiling.allow_stderr
+            && allow_stderr_ceiling;
+
+        let effective_buffer_ceiling = match ceiling.max_stdio_buffer_bytes {
+            Some(c) => c.min(max_buffer_bytes_ceiling),
+            None => max_buffer_bytes_ceiling,
+        };
+        let resolved_buffer_bytes = match self.max_stdio_buffer_bytes {
+            Some(req) => req.min(effective_buffer_ceiling),
+            None => effective_buffer_ceiling,
+        };
+        let max_stdio_buffer_bytes = Some(resolved_buffer_bytes);
+
+        let effective_line_ceiling = match ceiling.max_stdio_line_bytes {
+            Some(c) => c.min(max_line_bytes_ceiling),
+            None => max_line_bytes_ceiling,
+        }
+        .min(resolved_buffer_bytes);
+        let max_stdio_line_bytes = Some(match self.max_stdio_line_bytes {
+            Some(req) => req.min(effective_line_ceiling),
+            None => effective_line_ceiling,
+        });
+
+        let env = if !allow_env_ceiling || max_env_entries == 0 {
+            HashMap::new()
+        } else {
+            let mut clamped = HashMap::with_capacity(self.env.len().min(max_env_entries));
+            for (k, v) in &self.env {
+                if clamped.len() >= max_env_entries {
+                    break;
+                }
+                if !ceiling.env.is_empty() && !ceiling.env.contains_key(k) {
+                    continue;
+                }
+                clamped.insert(k.clone(), v.clone());
+            }
+            clamped
+        };
+
+        let args = if !allow_args_ceiling || max_args == 0 {
+            Vec::new()
+        } else if ceiling.args.is_empty() {
+            self.args.iter().take(max_args).cloned().collect()
+        } else {
+            let allowed_args: HashSet<&str> = ceiling.args.iter().map(String::as_str).collect();
+            self.args
+                .iter()
+                .filter(|arg| allowed_args.contains(arg.as_str()))
+                .take(max_args)
+                .cloned()
+                .collect()
+        };
+
+        Self {
+            stdio_mode,
+            allow_stdout,
+            allow_stderr,
+            env,
+            args,
+            allow_wall_clock: self.allow_wall_clock
+                && ceiling.allow_wall_clock
+                && allow_wall_clock_ceiling,
+            allow_monotonic_clock: self.allow_monotonic_clock
+                && ceiling.allow_monotonic_clock
+                && allow_monotonic_clock_ceiling,
+            max_stdio_line_bytes,
+            max_stdio_buffer_bytes,
+        }
+    }
+}
+
 /// Optional per-plugin resource limit overrides declared in [`WasmPluginManifest`].
 ///
 /// Every specified field is validated to be non-zero/in-range and clamped against
@@ -142,6 +443,10 @@ pub struct WasmManifestLimits {
     pub max_memory_bytes: Option<usize>,
     #[serde(default)]
     pub max_payload_bytes: Option<usize>,
+    #[serde(default)]
+    pub max_stdio_line_bytes: Option<usize>,
+    #[serde(default)]
+    pub max_stdio_buffer_bytes: Option<usize>,
     #[serde(default)]
     pub max_subscriptions: Option<usize>,
     #[serde(default)]
@@ -185,6 +490,24 @@ impl WasmManifestLimits {
         if self.max_payload_bytes == Some(0) {
             return Err(WasmHostError::InvalidManifest(
                 "limits.max_payload_bytes must be greater than 0".to_owned(),
+            ));
+        }
+        if self.max_stdio_line_bytes == Some(0) {
+            return Err(WasmHostError::InvalidManifest(
+                "limits.max_stdio_line_bytes must be greater than 0".to_owned(),
+            ));
+        }
+        if self.max_stdio_buffer_bytes == Some(0) {
+            return Err(WasmHostError::InvalidManifest(
+                "limits.max_stdio_buffer_bytes must be greater than 0".to_owned(),
+            ));
+        }
+        if let (Some(line), Some(buf)) = (self.max_stdio_line_bytes, self.max_stdio_buffer_bytes)
+            && line > buf
+        {
+            return Err(WasmHostError::InvalidManifest(
+                "limits.max_stdio_line_bytes cannot exceed limits.max_stdio_buffer_bytes"
+                    .to_owned(),
             ));
         }
         if self.max_head_hooks_per_plugin == Some(0) {
@@ -313,6 +636,10 @@ pub struct WasmPluginManifest {
     /// Optional per-plugin resource limit overrides (clamped against loader ceilings).
     #[serde(default)]
     pub limits: Option<WasmManifestLimits>,
+    /// Optional per-plugin WASI capability and stdio routing policy (clamped against loader ceilings).
+    /// When omitted (`None`), the loader's safe backward-compatible default WASI policy applies.
+    #[serde(default)]
+    pub wasi: Option<WasmWasiPolicy>,
     /// Optional typed configuration schema validated before `postcard` encoding and instantiation.
     #[serde(default)]
     pub config_schema: Option<WasmConfigSchema>,
@@ -413,6 +740,12 @@ impl WasmPluginManifest {
         self
     }
 
+    /// Sets an optional per-plugin WASI capability and stdio routing policy.
+    pub fn with_wasi(mut self, wasi: WasmWasiPolicy) -> Self {
+        self.wasi = Some(wasi);
+        self
+    }
+
     /// Sets an optional typed configuration schema.
     pub fn with_config_schema(mut self, schema: WasmConfigSchema) -> Self {
         self.config_schema = Some(schema);
@@ -495,6 +828,9 @@ impl WasmPluginManifest {
         }
         if let Some(ref limits) = self.limits {
             limits.validate()?;
+        }
+        if let Some(ref wasi) = self.wasi {
+            wasi.validate()?;
         }
         if let Some(ref schema) = self.config_schema {
             schema.validate()?;
