@@ -812,3 +812,384 @@ async fn non_file_watch_event_emits_reload_skipped() {
 
     hmr.dispose();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unregister_disposes_per_file_watcher_in_o1_time() {
+    let temp = TempDir::new("unregister-dispose");
+    let path_a = temp.path().join("alpha.wasm");
+    let path_b = temp.path().join("beta.wasm");
+
+    let v1_payload = encode_postcard(&PluginVersion {
+        version: "v1".to_owned(),
+        build: 1,
+    })
+    .unwrap();
+    let v1_wasm = build_static_plugin_wasm(&v1_payload, &v1_payload);
+    std::fs::write(&path_a, &v1_wasm).unwrap();
+    std::fs::write(&path_b, &v1_wasm).unwrap();
+
+    let ctx = Context::new();
+    let loader = WasmPluginLoader::with_defaults().unwrap();
+
+    let obs_a = WasmPluginObserver::new();
+    let comp_a = loader.into_component_with_observer(
+        loader.compile_file(&path_a).unwrap(),
+        Inject::empty(),
+        Some(obs_a.clone()),
+    );
+    let fiber_a = ctx
+        .components()
+        .use_component_with(
+            comp_a.clone(),
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(fiber_a.settle().await, FiberSnapshot::Active);
+
+    let obs_b = WasmPluginObserver::new();
+    let comp_b = loader.into_component_with_observer(
+        loader.compile_file(&path_b).unwrap(),
+        Inject::empty(),
+        Some(obs_b.clone()),
+    );
+    let fiber_b = ctx
+        .components()
+        .use_component_with(
+            comp_b.clone(),
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(fiber_b.settle().await, FiberSnapshot::Active);
+
+    let hmr = WasmHmr::new(
+        ctx.clone(),
+        loader,
+        HmrConfig {
+            debounce: Duration::from_millis(60),
+            ..HmrConfig::default()
+        },
+    );
+    let mut events = hmr.subscribe();
+    let canonical_a = hmr
+        .register(&path_a, comp_a, Inject::empty(), Some(obs_a))
+        .unwrap();
+    let canonical_b = hmr
+        .register(&path_b, comp_b, Inject::empty(), Some(obs_b))
+        .unwrap();
+
+    let fs = setup_local_fs();
+    let watcher_a = hmr
+        .watch_file(
+            &fs,
+            PathInput::from(Url::from_file_path(&canonical_a).unwrap()),
+        )
+        .unwrap();
+    let watcher_b = hmr
+        .watch_file(
+            &fs,
+            PathInput::from(Url::from_file_path(&canonical_b).unwrap()),
+        )
+        .unwrap();
+    assert_eq!(hmr.watched_file_count(), 2);
+    assert!(!watcher_a.is_closed());
+    assert!(!watcher_b.is_closed());
+
+    // Unregistering path_a must dispose its per-file watcher immediately in O(1) time.
+    assert!(hmr.unregister(&canonical_a));
+    assert_eq!(hmr.watched_file_count(), 1);
+    assert!(
+        watcher_a.is_closed(),
+        "unregister must close the removed plugin's file watcher"
+    );
+    assert!(
+        !watcher_b.is_closed(),
+        "unregister must not close unrelated file watchers"
+    );
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Writing to the unregistered file must NOT trigger a reload.
+    let v2_payload = encode_postcard(&PluginVersion {
+        version: "v2".to_owned(),
+        build: 2,
+    })
+    .unwrap();
+    let v2_wasm = build_static_plugin_wasm(&v2_payload, &v2_payload);
+    std::fs::write(&path_a, &v2_wasm).unwrap();
+    let unexpected = tokio::time::timeout(Duration::from_millis(200), events.recv()).await;
+    assert!(
+        unexpected.is_err(),
+        "expected no reload event for unregistered plugin, got: {unexpected:?}"
+    );
+
+    // Writing to the still-registered file must still reload normally.
+    std::fs::write(&path_b, &v2_wasm).unwrap();
+    let ev = tokio::time::timeout(Duration::from_secs(5), events.recv())
+        .await
+        .expect("timed out waiting for path_b reload")
+        .expect("event channel closed");
+    match ev {
+        ReloadEvent::Reloaded { path, .. } => assert_eq!(PathBuf::from(path), canonical_b),
+        other => panic!("expected ReloadEvent::Reloaded for beta, got: {other:?}"),
+    }
+
+    hmr.dispose();
+    fiber_a.dispose().await.unwrap();
+    fiber_b.dispose().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn batch_reload_paths_preserves_order_and_isolates_failures_with_rollback() {
+    let temp = TempDir::new("batch-reload");
+    let names = ["alpha", "beta", "gamma"];
+    let paths: Vec<PathBuf> = names
+        .iter()
+        .map(|n| temp.path().join(format!("{n}.wasm")))
+        .collect();
+
+    let ctx = Context::new();
+    let loader = WasmPluginLoader::with_defaults().unwrap();
+    let hmr = WasmHmr::with_defaults(ctx.clone(), loader.clone());
+
+    let mut fibers = Vec::new();
+    let mut observers = Vec::new();
+    let mut canonicals = Vec::new();
+
+    for (idx, path) in paths.iter().enumerate() {
+        let v1_payload = encode_postcard(&PluginVersion {
+            version: format!("v1-{}", names[idx]),
+            build: 1,
+        })
+        .unwrap();
+        std::fs::write(path, build_static_plugin_wasm(&v1_payload, &v1_payload)).unwrap();
+
+        let obs = WasmPluginObserver::new();
+        let comp = loader.into_component_with_observer(
+            loader.compile_file(path).unwrap(),
+            Inject::empty(),
+            Some(obs.clone()),
+        );
+        let fiber = ctx
+            .components()
+            .use_component_with(
+                comp.clone(),
+                Arc::new(WasmPluginConfig::empty()),
+                FiberOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+        let canonical = hmr
+            .register(path, comp, Inject::empty(), Some(obs.clone()))
+            .unwrap();
+        fibers.push(fiber);
+        observers.push(obs);
+        canonicals.push(canonical);
+    }
+
+    // Update alpha and gamma to valid v2, but overwrite beta with a trapping init binary.
+    for (idx, path) in paths.iter().enumerate() {
+        if idx == 1 {
+            std::fs::write(path, build_trapping_init_plugin_wasm()).unwrap();
+        } else {
+            let v2_payload = encode_postcard(&PluginVersion {
+                version: format!("v2-{}", names[idx]),
+                build: 2,
+            })
+            .unwrap();
+            std::fs::write(path, build_static_plugin_wasm(&v2_payload, &v2_payload)).unwrap();
+        }
+    }
+
+    let mut events_rx = hmr.subscribe();
+    let path_strings: Vec<String> = paths
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    let results = hmr.reload_paths(&path_strings).await;
+    assert_eq!(results.len(), 3);
+
+    // Verify deterministic input order [alpha, beta, gamma].
+    match &results[0] {
+        ReloadEvent::Reloaded {
+            path,
+            plugin_name,
+            replaced_fibers,
+        } => {
+            assert_eq!(PathBuf::from(path), canonicals[0]);
+            assert_eq!(plugin_name, "alpha");
+            assert_eq!(*replaced_fibers, 1);
+        }
+        other => panic!("expected Reloaded for alpha, got: {other:?}"),
+    }
+    match &results[1] {
+        ReloadEvent::Failed { path, error } => {
+            assert_eq!(PathBuf::from(path), canonicals[1]);
+            assert!(!error.is_empty());
+        }
+        other => panic!("expected Failed for beta, got: {other:?}"),
+    }
+    match &results[2] {
+        ReloadEvent::Reloaded {
+            path,
+            plugin_name,
+            replaced_fibers,
+        } => {
+            assert_eq!(PathBuf::from(path), canonicals[2]);
+            assert_eq!(plugin_name, "gamma");
+            assert_eq!(*replaced_fibers, 1);
+        }
+        other => panic!("expected Reloaded for gamma, got: {other:?}"),
+    }
+
+    // Broadcast events must arrive in the exact same deterministic order.
+    for expected in &results {
+        let ev = tokio::time::timeout(Duration::from_secs(2), events_rx.recv())
+            .await
+            .expect("timed out waiting for batch broadcast event")
+            .expect("event channel closed");
+        assert_eq!(&ev, expected);
+    }
+
+    // Counters reflect 2 successes and 1 rolled-back failure.
+    let status = hmr.status();
+    assert_eq!(status.reloaded_count, 2);
+    assert_eq!(status.failed_count, 1);
+
+    // Alpha and gamma serve v2; beta rolled back to v1 and remains Active.
+    let alpha_meta: PluginVersion = hmr
+        .latest_observer(&canonicals[0])
+        .unwrap()
+        .latest_handle()
+        .unwrap()
+        .decode_init_output()
+        .unwrap();
+    assert_eq!(alpha_meta.version, "v2-alpha");
+
+    assert_eq!(fibers[1].state(), FiberState::Active);
+    let beta_meta: PluginVersion = observers[1]
+        .latest_handle()
+        .unwrap()
+        .call_event_typed("ping", &())
+        .await
+        .unwrap();
+    assert_eq!(beta_meta.version, "v1-beta");
+
+    let gamma_meta: PluginVersion = hmr
+        .latest_observer(&canonicals[2])
+        .unwrap()
+        .latest_handle()
+        .unwrap()
+        .decode_init_output()
+        .unwrap();
+    assert_eq!(gamma_meta.version, "v2-gamma");
+
+    hmr.dispose();
+    for fiber in fibers {
+        fiber.dispose().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn debounced_flush_pending_reloads_multiple_plugins_in_batch() {
+    let temp = TempDir::new("batch-flush");
+    let names = ["one", "two", "three"];
+    let paths: Vec<PathBuf> = names
+        .iter()
+        .map(|n| temp.path().join(format!("{n}.wasm")))
+        .collect();
+
+    let ctx = Context::new();
+    let loader = WasmPluginLoader::with_defaults().unwrap();
+    let hmr = WasmHmr::new(
+        ctx.clone(),
+        loader.clone(),
+        HmrConfig {
+            debounce: Duration::from_millis(80),
+            ..HmrConfig::default()
+        },
+    );
+
+    let mut fibers = Vec::new();
+    let mut v1_observers = Vec::new();
+    let mut canonicals = Vec::new();
+
+    for (idx, path) in paths.iter().enumerate() {
+        let v1_payload = encode_postcard(&PluginVersion {
+            version: format!("v1-{}", names[idx]),
+            build: 1,
+        })
+        .unwrap();
+        std::fs::write(path, build_static_plugin_wasm(&v1_payload, &v1_payload)).unwrap();
+
+        let obs = WasmPluginObserver::new();
+        let comp = loader.into_component_with_observer(
+            loader.compile_file(path).unwrap(),
+            Inject::empty(),
+            Some(obs.clone()),
+        );
+        let fiber = ctx
+            .components()
+            .use_component_with(
+                comp.clone(),
+                Arc::new(WasmPluginConfig::empty()),
+                FiberOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+        let canonical = hmr
+            .register(path, comp, Inject::empty(), Some(obs.clone()))
+            .unwrap();
+        fibers.push(fiber);
+        v1_observers.push(obs);
+        canonicals.push(canonical);
+    }
+
+    let mut events = hmr.subscribe();
+    let fs = setup_local_fs();
+    let dir_url = Url::from_directory_path(temp.path()).unwrap();
+    let _watcher = hmr.watch_dir(&fs, PathInput::from(dir_url)).unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Write v2 to all 3 plugins back-to-back within a single debounce window.
+    for (idx, path) in paths.iter().enumerate() {
+        let v2_payload = encode_postcard(&PluginVersion {
+            version: format!("v2-{}", names[idx]),
+            build: 2,
+        })
+        .unwrap();
+        std::fs::write(path, build_static_plugin_wasm(&v2_payload, &v2_payload)).unwrap();
+    }
+
+    let mut reloaded_paths = std::collections::HashSet::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while reloaded_paths.len() < 3 {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let ev = tokio::time::timeout(remaining, events.recv())
+            .await
+            .expect("timed out waiting for debounced batch reload")
+            .expect("event channel closed");
+        if let ReloadEvent::Reloaded { path, .. } = ev {
+            reloaded_paths.insert(PathBuf::from(path));
+        }
+    }
+
+    for (idx, canonical) in canonicals.iter().enumerate() {
+        assert!(reloaded_paths.contains(canonical));
+        assert!(v1_observers[idx].drop_tracker().all_dropped());
+        let meta: PluginVersion = hmr
+            .latest_observer(canonical)
+            .unwrap()
+            .latest_handle()
+            .unwrap()
+            .decode_init_output()
+            .unwrap();
+        assert_eq!(meta.version, format!("v2-{}", names[idx]));
+    }
+
+    hmr.dispose();
+    for fiber in fibers {
+        fiber.dispose().await.unwrap();
+    }
+}

@@ -9,6 +9,8 @@
 //! - Explicit read-only introspection methods on [`Cli`] and [`Command`] for help rendering
 //! - Isolated `execute_argv` adapter on native targets keeping the core 100% pure and WASM-compatible.
 
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+pub mod builtin_registry;
 #[cfg(feature = "runtime")]
 pub mod cli;
 pub mod command;

@@ -642,3 +642,617 @@ async fn supervised_worker_receives_extra_env_from_dotenv_cascade_and_log_filter
     assert_eq!(outcome.spawns, 1);
     assert_eq!(outcome.heartbeat_timeouts, 0);
 }
+
+/// Builds a Component Model `.wasm` binary whose `lifecycle.init` traps with `unreachable`.
+fn build_trapping_init_wasm() -> Vec<u8> {
+    let wat = r#"
+(component
+  (core module $impl_mod
+    (memory (export "memory") 1)
+    (global $bump (mut i32) (i32.const 4096))
+    (func (export "realloc") (param $old_ptr i32) (param $old_size i32) (param $align i32) (param $new_size i32) (result i32)
+      (local $ptr i32)
+      (local $mask i32)
+      (local.set $mask (i32.sub (local.get $align) (i32.const 1)))
+      (local.set $ptr (i32.and (i32.add (global.get $bump) (local.get $mask)) (i32.xor (local.get $mask) (i32.const -1))))
+      (global.set $bump (i32.add (local.get $ptr) (local.get $new_size)))
+      (local.get $ptr)
+    )
+
+    (func (export "init") (param $cfg_ptr i32) (param $cfg_len i32) (result i32)
+      unreachable
+    )
+
+    (func (export "on-event") (param $ev_ptr i32) (param $ev_len i32) (param $payload_ptr i32) (param $payload_len i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.store (i32.const 260) (i32.const 0))
+      (i32.store (i32.const 264) (i32.const 0))
+      (i32.const 256)
+    )
+
+    (func (export "dispose") (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.const 256)
+    )
+  )
+
+  (core instance $impl_inst (instantiate $impl_mod))
+  (alias core export $impl_inst "memory" (core memory $memory))
+  (alias core export $impl_inst "realloc" (core func $realloc))
+
+  (func $lifted_init (param "config" (list u8)) (result (result (list u8) (error string)))
+    (canon lift (core func $impl_inst "init") (memory $memory) (realloc $realloc))
+  )
+  (func $lifted_on_event (param "event-name" string) (param "payload" (list u8)) (result (result (list u8) (error string)))
+    (canon lift (core func $impl_inst "on-event") (memory $memory) (realloc $realloc))
+  )
+  (func $lifted_dispose (result (result (error string)))
+    (canon lift (core func $impl_inst "dispose") (memory $memory) (realloc $realloc))
+  )
+
+  (instance $lifecycle_inst
+    (export "init" (func $lifted_init))
+    (export "on-event" (func $lifted_on_event))
+    (export "dispose" (func $lifted_dispose))
+  )
+  (export "cordis:plugin/lifecycle@0.1.0" (instance $lifecycle_inst))
+)
+"#;
+    wat::parse_str(wat).expect("valid trapping component WAT")
+}
+
+/// Builds a Component Model `.wasm` binary whose `lifecycle.init` calls host
+/// `cordis:plugin/service@0.1.0#call(service_name, method_name, payload)` with static postcard
+/// payload bytes and returns the host service's `result<list<u8>, string>` directly.
+fn build_static_rpc_calling_wasm(
+    service_name: &str,
+    method_name: &str,
+    payload_bytes: &[u8],
+) -> Vec<u8> {
+    let svc_hex = escape_wat_bytes(service_name.as_bytes());
+    let svc_len = service_name.len();
+    let meth_hex = escape_wat_bytes(method_name.as_bytes());
+    let meth_len = method_name.len();
+    let payload_hex = escape_wat_bytes(payload_bytes);
+    let payload_len = payload_bytes.len();
+
+    let wat = format!(
+        r#"
+(component
+  (import "cordis:plugin/service@0.1.0" (instance $svc
+    (export "call" (func (param "service-name" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string)))))
+    (export "has-service" (func (param "service-name" string) (result bool)))
+  ))
+
+  (core module $mem_mod
+    (memory (export "memory") 2)
+    (global $bump (mut i32) (i32.const 4096))
+    (func (export "realloc") (param $old_ptr i32) (param $old_size i32) (param $align i32) (param $new_size i32) (result i32)
+      (local $ptr i32)
+      (local $mask i32)
+      (local.set $mask (i32.sub (local.get $align) (i32.const 1)))
+      (local.set $ptr (i32.and (i32.add (global.get $bump) (local.get $mask)) (i32.xor (local.get $mask) (i32.const -1))))
+      (global.set $bump (i32.add (local.get $ptr) (local.get $new_size)))
+      (local.get $ptr)
+    )
+  )
+  (core instance $mem_inst (instantiate $mem_mod))
+  (alias core export $mem_inst "memory" (core memory $memory))
+  (alias core export $mem_inst "realloc" (core func $realloc))
+
+  (alias export $svc "call" (func $svc_call))
+  (core func $core_svc_call (canon lower (func $svc_call) (memory $memory) (realloc $realloc)))
+
+  (core module $impl_mod
+    (import "env" "memory" (memory 2))
+    (import "env" "svc_call" (func $svc_call (param i32 i32 i32 i32 i32 i32 i32)))
+
+    (data (i32.const 64) "{svc_hex}")
+    (data (i32.const 192) "{meth_hex}")
+    (data (i32.const 512) "{payload_hex}")
+
+    (func (export "init") (param $cfg_ptr i32) (param $cfg_len i32) (result i32)
+      (call $svc_call
+        (i32.const 64) (i32.const {svc_len})
+        (i32.const 192) (i32.const {meth_len})
+        (i32.const 512) (i32.const {payload_len})
+        (i32.const 256)
+      )
+      (i32.const 256)
+    )
+
+    (func (export "on-event") (param $ev_ptr i32) (param $ev_len i32) (param $payload_ptr i32) (param $payload_len i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.store (i32.const 260) (local.get $payload_ptr))
+      (i32.store (i32.const 264) (local.get $payload_len))
+      (i32.const 256)
+    )
+
+    (func (export "dispose") (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.const 256)
+    )
+  )
+
+  (core instance $impl_inst (instantiate $impl_mod
+    (with "env" (instance
+      (export "memory" (memory $memory))
+      (export "svc_call" (func $core_svc_call))
+    ))
+  ))
+
+  (func $lifted_init (param "config" (list u8)) (result (result (list u8) (error string)))
+    (canon lift (core func $impl_inst "init") (memory $memory) (realloc $realloc))
+  )
+  (func $lifted_on_event (param "event-name" string) (param "payload" (list u8)) (result (result (list u8) (error string)))
+    (canon lift (core func $impl_inst "on-event") (memory $memory) (realloc $realloc))
+  )
+  (func $lifted_dispose (result (result (error string)))
+    (canon lift (core func $impl_inst "dispose") (memory $memory) (realloc $realloc))
+  )
+
+  (instance $lifecycle_inst
+    (export "init" (func $lifted_init))
+    (export "on-event" (func $lifted_on_event))
+    (export "dispose" (func $lifted_dispose))
+  )
+  (export "cordis:plugin/lifecycle@0.1.0" (instance $lifecycle_inst))
+)
+"#
+    );
+    wat::parse_str(&wat).expect("valid RPC-calling component WAT")
+}
+
+#[cfg(feature = "server")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_runtime_resolves_builtin_server_and_rejects_unknown_specifier() {
+    let ws = TempWorkspace::new("builtin-server");
+    let config_path = ws.path().join("cordis.yml");
+    std::fs::write(
+        &config_path,
+        concat!(
+            "- id: server\n",
+            "  name: \"@cordisjs/server\"\n",
+            "  config:\n",
+            "    host: 127.0.0.1\n",
+            "    port: 0\n",
+            "- id: env\n",
+            "  name: \"@cordisjs/env\"\n",
+            "- id: logger\n",
+            "  name: \"@cordisjs/logger\"\n",
+        ),
+    )
+    .unwrap();
+
+    let logger_service = LoggerService::new();
+    let logger = logger_service.logger("test");
+
+    let config = WorkerConfig {
+        base_url: Some(ws.path().to_string_lossy().into_owned()),
+        path: "./cordis.yml".to_owned(),
+        ..WorkerConfig::default()
+    };
+
+    let runtime = NativeRuntime::boot(&config, &logger)
+        .await
+        .expect("built-in @cordisjs/server, @cordisjs/env, @cordisjs/logger should boot");
+
+    let children = runtime.include().children();
+    assert_eq!(children.len(), 3);
+    for (_, fiber) in &children {
+        assert_eq!(fiber.state(), FiberState::Active);
+    }
+    assert!(
+        runtime
+            .ctx()
+            .get_service::<cordis_server::Server>()
+            .is_some(),
+        "expected @cordisjs/server to provide cordis_server::Server on Context"
+    );
+
+    runtime.shutdown().await;
+
+    // Unknown non-`.wasm` specifier must still fail with MODULE_NOT_FOUND.
+    let bad_ws = TempWorkspace::new("unknown-spec");
+    std::fs::write(
+        bad_ws.path().join("cordis.yml"),
+        "- id: bogus\n  name: \"@cordisjs/nonexistent-plugin\"\n",
+    )
+    .unwrap();
+    let bad_config = WorkerConfig {
+        base_url: Some(bad_ws.path().to_string_lossy().into_owned()),
+        path: "./cordis.yml".to_owned(),
+        ..WorkerConfig::default()
+    };
+    let err = match NativeRuntime::boot(&bad_config, &logger).await {
+        Ok(rt) => {
+            rt.shutdown().await;
+            panic!("unknown non-.wasm specifier must fail boot");
+        }
+        Err(err) => err,
+    };
+    assert!(
+        err.to_string().contains("MODULE_NOT_FOUND"),
+        "expected MODULE_NOT_FOUND error, got: {err}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wasm_rpc_bridges_enforce_capabilities_env_allowlist_and_preserve_inject_on_reload() {
+    let ws = TempWorkspace::new("rpc-bridges");
+    let config_path = ws.path().join("cordis.yml");
+    let log_plugin = ws.path().join("logger_caller.wasm");
+    let env_plugin = ws.path().join("env_caller.wasm");
+
+    std::fs::write(&config_path, "[]\n").unwrap();
+
+    // 1. Plugin calling `logger#log` over postcard.
+    let v1_log_req = cordis_wasm_host::LogRpcRequest {
+        level: cordis_wasm_host::LogRpcLevel::Info,
+        target: "wasm-test".to_owned(),
+        message: "hello-from-wasm-v1".to_owned(),
+        fields: Vec::new(),
+    };
+    std::fs::write(
+        &log_plugin,
+        build_static_rpc_calling_wasm(
+            cordis_wasm_host::SERVICE_LOGGER,
+            "log",
+            &encode_postcard(&v1_log_req).unwrap(),
+        ),
+    )
+    .unwrap();
+
+    let logger_service = LoggerService::new();
+    let logger = logger_service.logger("test");
+
+    // Without `--wasm-inject logger`, calling `logger#log` must be denied.
+    let denied_cfg = WorkerConfig {
+        base_url: Some(ws.path().to_string_lossy().into_owned()),
+        path: "./cordis.yml".to_owned(),
+        wasm_plugins: vec!["./logger_caller.wasm".to_owned()],
+        ..WorkerConfig::default()
+    };
+    let denied_err = match NativeRuntime::boot(&denied_cfg, &logger).await {
+        Ok(rt) => {
+            rt.shutdown().await;
+            panic!("calling ungranted logger RPC service must fail");
+        }
+        Err(err) => err,
+    };
+    assert!(
+        !denied_err.to_string().is_empty(),
+        "expected non-empty capability denial error"
+    );
+
+    // 2. Plugin calling `env#get` for `PATH` (always present in process env):
+    //    empty `env_allow` must deny access (return None), while explicit `env_allow` permits it.
+    let env_req = cordis_wasm_host::EnvGetRequest {
+        key: "PATH".to_owned(),
+    };
+    std::fs::write(
+        &env_plugin,
+        build_static_rpc_calling_wasm(
+            cordis_wasm_host::SERVICE_ENV,
+            "get",
+            &encode_postcard(&env_req).unwrap(),
+        ),
+    )
+    .unwrap();
+
+    let blocked_env_cfg = WorkerConfig {
+        base_url: Some(ws.path().to_string_lossy().into_owned()),
+        path: "./cordis.yml".to_owned(),
+        wasm_plugins: vec!["./env_caller.wasm".to_owned()],
+        wasm_inject: vec!["env".to_owned()],
+        env_allow: Vec::new(),
+        ..WorkerConfig::default()
+    };
+    let blocked_err = match NativeRuntime::boot(&blocked_env_cfg, &logger).await {
+        Ok(rt) => {
+            rt.shutdown().await;
+            panic!("unallowlisted host env key must be denied by env RPC bridge");
+        }
+        Err(err) => err,
+    };
+    assert!(
+        blocked_err.to_string().contains("not allowlisted"),
+        "expected env allowlist denial error, got: {blocked_err}"
+    );
+
+    let allowed_env_cfg = WorkerConfig {
+        base_url: Some(ws.path().to_string_lossy().into_owned()),
+        path: "./cordis.yml".to_owned(),
+        wasm_plugins: vec!["./env_caller.wasm".to_owned()],
+        wasm_inject: vec!["env".to_owned()],
+        env_allow: vec!["PATH".to_owned()],
+        ..WorkerConfig::default()
+    };
+    let rt_allowed = NativeRuntime::boot(&allowed_env_cfg, &logger)
+        .await
+        .expect("env caller should boot with explicit env_allow");
+    let allowed_resp: cordis_wasm_host::EnvGetResponse = rt_allowed.preloaded_plugins()[0]
+        .observer
+        .latest_handle()
+        .unwrap()
+        .decode_init_output()
+        .unwrap();
+    assert!(
+        allowed_resp.value.is_some(),
+        "allowlisted host env key PATH should be readable via env RPC bridge"
+    );
+    rt_allowed.shutdown().await;
+
+    // 3. With `--watch` and `--wasm-inject logger`, hot-reloading must preserve `Inject`.
+    let watch_logger_svc = LoggerService::new();
+    let watch_logger = watch_logger_svc.logger("test");
+    let watch_cfg = WorkerConfig {
+        base_url: Some(ws.path().to_string_lossy().into_owned()),
+        path: "./cordis.yml".to_owned(),
+        watch: true,
+        wasm_plugins: vec!["./logger_caller.wasm".to_owned()],
+        wasm_inject: vec!["logger".to_owned()],
+        ..WorkerConfig::default()
+    };
+    let mut rt_watch = NativeRuntime::boot(&watch_cfg, &watch_logger)
+        .await
+        .expect("logger caller should boot with inject=[logger]");
+
+    assert!(
+        watch_logger_svc
+            .buffer_snapshot()
+            .iter()
+            .any(|r| format!("{:?}", r.args).contains("hello-from-wasm-v1")),
+        "expected initial WASM logger RPC message in buffer"
+    );
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let v2_log_req = cordis_wasm_host::LogRpcRequest {
+        level: cordis_wasm_host::LogRpcLevel::Info,
+        target: "wasm-test".to_owned(),
+        message: "hello-from-wasm-v2-reloaded".to_owned(),
+        fields: Vec::new(),
+    };
+    std::fs::write(
+        &log_plugin,
+        build_static_rpc_calling_wasm(
+            cordis_wasm_host::SERVICE_LOGGER,
+            "log",
+            &encode_postcard(&v2_log_req).unwrap(),
+        ),
+    )
+    .unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while rt_watch.wasm_reload_count() < 1 {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        tokio::time::timeout(remaining, rt_watch.next_watch_event(&watch_logger))
+            .await
+            .expect("timed out waiting for WASM RPC reload");
+    }
+
+    assert!(
+        watch_logger_svc
+            .buffer_snapshot()
+            .iter()
+            .any(|r| format!("{:?}", r.args).contains("hello-from-wasm-v2-reloaded")),
+        "expected hot-reloaded WASM plugin to retain logger capability"
+    );
+
+    rt_watch.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failing_wasm_hot_reload_rolls_back_keeps_reload_count_and_logs_warning() {
+    let ws = TempWorkspace::new("rollback-watch");
+    let config_path = ws.path().join("cordis.yml");
+    let plugin_path = ws.path().join("plugin.wasm");
+
+    let v1_meta = BuildMeta {
+        tag: "v1-stable".to_owned(),
+        rev: 1,
+    };
+    std::fs::write(&config_path, "[]\n").unwrap();
+    std::fs::write(
+        &plugin_path,
+        build_static_wasm(&encode_postcard(&v1_meta).unwrap()),
+    )
+    .unwrap();
+
+    let logger_service = LoggerService::new();
+    let logger = logger_service.logger("test");
+
+    let config = WorkerConfig {
+        base_url: Some(ws.path().to_string_lossy().into_owned()),
+        path: "./cordis.yml".to_owned(),
+        watch: true,
+        wasm_plugins: vec!["./plugin.wasm".to_owned()],
+        ..WorkerConfig::default()
+    };
+
+    let mut runtime = NativeRuntime::boot(&config, &logger)
+        .await
+        .expect("runtime should boot v1");
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Overwrite with a trapping binary.
+    std::fs::write(&plugin_path, build_trapping_init_wasm()).unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let has_warn = logger_service.buffer_snapshot().iter().any(|r| {
+            r.kind == cordis_logger::LoggerType::Warn
+                && format!("{:?}", r.args).contains("failed to hot-reload")
+        });
+        if has_warn {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        tokio::time::timeout(remaining, runtime.next_watch_event(&logger))
+            .await
+            .expect("timed out waiting for failed reload warning");
+    }
+
+    assert_eq!(
+        runtime.wasm_reload_count(),
+        0,
+        "failed hot reload must NOT increment wasm_reload_count"
+    );
+    let restored: BuildMeta = runtime
+        .latest_wasm_observer(&plugin_path)
+        .expect("rolled-back observer must remain present")
+        .latest_handle()
+        .expect("rolled-back handle must remain active")
+        .decode_init_output()
+        .unwrap();
+    assert_eq!(restored, v1_meta);
+
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn removing_declarative_wasm_plugin_disposes_watcher_and_single_debounced_config_reload() {
+    let ws = TempWorkspace::new("prune-watcher");
+    let config_path = ws.path().join("cordis.yml");
+    let plugin_a = ws.path().join("alpha.wasm");
+    let plugin_b = ws.path().join("beta.wasm");
+
+    let meta_a = BuildMeta {
+        tag: "alpha".to_owned(),
+        rev: 1,
+    };
+    let meta_b = BuildMeta {
+        tag: "beta".to_owned(),
+        rev: 1,
+    };
+    std::fs::write(
+        &plugin_a,
+        build_static_wasm(&encode_postcard(&meta_a).unwrap()),
+    )
+    .unwrap();
+    std::fs::write(
+        &plugin_b,
+        build_static_wasm(&encode_postcard(&meta_b).unwrap()),
+    )
+    .unwrap();
+    std::fs::write(
+        &config_path,
+        "- id: alpha\n  name: ./alpha.wasm\n- id: beta\n  name: ./beta.wasm\n",
+    )
+    .unwrap();
+
+    let logger_service = LoggerService::new();
+    let logger = logger_service.logger("test");
+
+    let config = WorkerConfig {
+        base_url: Some(ws.path().to_string_lossy().into_owned()),
+        path: "./cordis.yml".to_owned(),
+        watch: true,
+        ..WorkerConfig::default()
+    };
+
+    let mut runtime = NativeRuntime::boot(&config, &logger)
+        .await
+        .expect("runtime should boot with 2 declarative plugins");
+    assert_eq!(runtime.watched_wasm_count(), 2);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Remove alpha.wasm from cordis.yml in a single write.
+    std::fs::write(&config_path, "- id: beta\n  name: ./beta.wasm\n").unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while runtime.watched_wasm_count() != 1 {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        tokio::time::timeout(remaining, runtime.next_watch_event(&logger))
+            .await
+            .expect("timed out waiting for declarative plugin removal");
+    }
+
+    assert_eq!(runtime.watched_wasm_count(), 1);
+    assert_eq!(runtime.include().children().len(), 1);
+    assert_eq!(runtime.include().children()[0].0, "beta");
+
+    // Wait past another debounce window to verify there was NO duplicate config reload.
+    let _ = tokio::time::timeout(
+        Duration::from_millis(250),
+        runtime.next_watch_event(&logger),
+    )
+    .await;
+    let reload_logs = logger_service
+        .buffer_snapshot()
+        .iter()
+        .filter(|r| format!("{:?}", r.args).contains("reloaded config"))
+        .count();
+    assert_eq!(
+        reload_logs, 1,
+        "saving cordis.yml once must trigger exactly one debounced config reload"
+    );
+
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn multi_plugin_parallel_boot_preserves_order_and_disposes_on_failure() {
+    let ws = TempWorkspace::new("parallel-boot");
+    let config_path = ws.path().join("cordis.yml");
+    std::fs::write(&config_path, "[]\n").unwrap();
+
+    let mut specs = Vec::new();
+    for idx in 0..4u32 {
+        let filename = format!("mod_{idx}.wasm");
+        let meta = BuildMeta {
+            tag: format!("mod-{idx}"),
+            rev: idx,
+        };
+        std::fs::write(
+            ws.path().join(&filename),
+            build_static_wasm(&encode_postcard(&meta).unwrap()),
+        )
+        .unwrap();
+        specs.push(format!("./{filename}"));
+    }
+
+    let logger_service = LoggerService::new();
+    let logger = logger_service.logger("test");
+
+    let config = WorkerConfig {
+        base_url: Some(ws.path().to_string_lossy().into_owned()),
+        path: "./cordis.yml".to_owned(),
+        watch: true,
+        wasm_plugins: specs,
+        ..WorkerConfig::default()
+    };
+
+    let runtime = NativeRuntime::boot(&config, &logger)
+        .await
+        .expect("parallel boot of 4 plugins should succeed");
+    assert_eq!(runtime.watched_wasm_count(), 4);
+
+    for idx in 0..4u32 {
+        let p = ws.path().join(format!("mod_{idx}.wasm"));
+        let decoded: BuildMeta = runtime
+            .latest_wasm_observer(&p)
+            .expect("observer present")
+            .latest_handle()
+            .expect("handle present")
+            .decode_init_output()
+            .unwrap();
+        assert_eq!(
+            decoded,
+            BuildMeta {
+                tag: format!("mod-{idx}"),
+                rev: idx,
+            }
+        );
+    }
+    runtime.shutdown().await;
+
+    // Now overwrite mod_1.wasm with a trapping binary; parallel boot must fail cleanly
+    // and dispose already-spawned fibers.
+    std::fs::write(ws.path().join("mod_1.wasm"), build_trapping_init_wasm()).unwrap();
+    let fail_res = NativeRuntime::boot(&config, &logger).await;
+    assert!(
+        fail_res.is_err(),
+        "parallel boot must fail when any preloaded plugin traps during init"
+    );
+}

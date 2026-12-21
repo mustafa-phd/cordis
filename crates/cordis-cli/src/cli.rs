@@ -17,7 +17,7 @@ pub enum CliAction {
     /// Immediate text output (e.g. `--version` or `help`) with exit code 0.
     Output(String),
     /// Run a Cordis application (either supervised or `--in-process`).
-    Run(RunOptions),
+    Run(Box<RunOptions>),
     /// Print runtime environment and configuration summary (`cordis info`).
     Info(InfoOptions),
     /// Validate a Cordis configuration file (`cordis check [path]`).
@@ -162,6 +162,35 @@ fn extract_env_options(argv: &Argv) -> Result<EnvLoadOptions, String> {
         env_files,
         no_env,
     })
+}
+
+fn extract_string_list(opt: &Value, flag: &str, out: &mut Vec<String>) -> Result<(), String> {
+    match opt {
+        Value::List(items) => {
+            for item in items {
+                let Some(raw) = item.as_str() else {
+                    return Err(format!("{flag} requires a string value"));
+                };
+                for part in raw.split(',') {
+                    let trimmed = part.trim();
+                    if !trimmed.is_empty() {
+                        out.push(trimmed.to_string());
+                    }
+                }
+            }
+            Ok(())
+        }
+        Value::String(raw) => {
+            for part in raw.split(',') {
+                let trimmed = part.trim();
+                if !trimmed.is_empty() {
+                    out.push(trimmed.to_string());
+                }
+            }
+            Ok(())
+        }
+        _ => Err(format!("{flag} requires a string value")),
+    }
 }
 
 fn shell_param_type() -> ParamType {
@@ -357,6 +386,20 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
             OptionConfig::default(),
         )
         .expect("--wasm option should register");
+    run_cmd
+        .option(
+            "--wasm-inject [...service:string]",
+            "Grant host service capabilities to preloaded --wasm plugins (repeatable)",
+            OptionConfig::default(),
+        )
+        .expect("--wasm-inject option should register");
+    run_cmd
+        .option(
+            "--env-allow [...key:string]",
+            "Allowlist host environment variable keys for the WASM env RPC bridge (repeatable)",
+            OptionConfig::default(),
+        )
+        .expect("--env-allow option should register");
     register_env_options(&run_cmd);
 
     let run_slot = Arc::clone(&pending_action);
@@ -412,6 +455,14 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
             }
         }
 
+        if let Some(inject_opt) = argv.options.get("wasmInject") {
+            extract_string_list(inject_opt, "--wasm-inject", &mut worker_config.wasm_inject)?;
+        }
+
+        if let Some(env_allow_opt) = argv.options.get("envAllow") {
+            extract_string_list(env_allow_opt, "--env-allow", &mut worker_config.env_allow)?;
+        }
+
         if let Some(url) = argv.args.first().and_then(Value::as_str) {
             if !url.is_empty() {
                 worker_config.path = url.to_string();
@@ -422,11 +473,11 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
             .validate_plugins()
             .map_err(|err| err.to_string())?;
 
-        *run_slot.lock().unwrap() = Some(CliAction::Run(RunOptions {
+        *run_slot.lock().unwrap() = Some(CliAction::Run(Box::new(RunOptions {
             config: worker_config,
             in_process,
             env,
-        }));
+        })));
         Ok(None)
     });
 
