@@ -1,0 +1,231 @@
+use std::collections::BTreeMap;
+
+use cordis_env::{
+    EnvCoercedValue, EnvConfig, EnvError, EnvFieldSchema, EnvMap, EnvParseDiagnosticKind,
+    EnvSchema, EnvValidationIssue, EnvValueType, ExpandEnvRequest, LoadEnvRequest, LoadedEnv,
+    ParseDotenvRequest, ParsedDotenv, ResolveEnvFilesRequest, ValidateEnvRequest,
+    ValidateEnvResponse, expand_env_bytes, load_env_bytes, parse_dotenv_bytes,
+    parse_dotenv_with_diagnostics_bytes, resolve_env_files_bytes, validate_env_bytes,
+};
+
+#[test]
+fn postcard_round_trip_for_env_config_and_map() {
+    let cfg = EnvConfig {
+        populate: true,
+        mode: Some("production".into()),
+        env_dir: Some("./deploy".into()),
+        env_file_path: vec![".env.custom".into()],
+        schema: Some(EnvSchema {
+            fields: BTreeMap::from([(
+                "PORT".into(),
+                EnvFieldSchema {
+                    value_type: EnvValueType::Int,
+                    required: true,
+                    default: Some("8080".into()),
+                    allowed_values: vec![],
+                    secret: false,
+                },
+            )]),
+        }),
+        env_prefix: vec!["PUBLIC_".into()],
+    };
+    let cfg_bytes = postcard::to_allocvec(&cfg).unwrap();
+    let cfg_back: EnvConfig = postcard::from_bytes(&cfg_bytes).unwrap();
+    assert_eq!(cfg_back, cfg);
+
+    let mut map = BTreeMap::new();
+    map.insert("FOO".into(), "bar".into());
+    let env_map = EnvMap::new(map);
+    let bytes = env_map.to_postcard().unwrap();
+    let decoded = EnvMap::from_postcard(&bytes).unwrap();
+    assert_eq!(decoded, env_map);
+}
+
+#[test]
+fn env_error_postcard_round_trip() {
+    let errors = [
+        EnvError::NotFound("/tmp/.env".into()),
+        EnvError::PermissionDenied("/tmp/.env.local: permission denied".into()),
+        EnvError::Io("/tmp/.env: invalid utf-8".into()),
+    ];
+    for err in errors {
+        let bytes = postcard::to_allocvec(&err).unwrap();
+        let decoded: EnvError = postcard::from_bytes(&bytes).unwrap();
+        assert_eq!(decoded, err);
+    }
+}
+
+#[test]
+fn postcard_wire_entrypoints_round_trip() {
+    let parsed_bytes =
+        parse_dotenv_bytes(&postcard::to_allocvec(&"A=1\nB=${A}_2\n".to_string()).unwrap())
+            .unwrap();
+    let parsed: Vec<(String, String)> = postcard::from_bytes(&parsed_bytes).unwrap();
+    assert_eq!(
+        parsed,
+        vec![("A".into(), "1".into()), ("B".into(), "${A}_2".into())]
+    );
+
+    let expanded_bytes = expand_env_bytes(
+        &postcard::to_allocvec(&ExpandEnvRequest {
+            entries: parsed,
+            process_env: BTreeMap::new(),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    let expanded: BTreeMap<String, String> = postcard::from_bytes(&expanded_bytes).unwrap();
+    assert_eq!(expanded.get("B").map(String::as_str), Some("1_2"));
+
+    let cfg = EnvConfig {
+        mode: Some("production".into()),
+        schema: Some(EnvSchema {
+            fields: BTreeMap::from([(
+                "PORT".into(),
+                EnvFieldSchema {
+                    value_type: EnvValueType::Int,
+                    required: true,
+                    ..Default::default()
+                },
+            )]),
+        }),
+        ..Default::default()
+    };
+
+    let files_bytes = resolve_env_files_bytes(
+        &postcard::to_allocvec(&ResolveEnvFilesRequest {
+            config: cfg.clone(),
+            process_env: BTreeMap::new(),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    let files: Vec<String> = postcard::from_bytes(&files_bytes).unwrap();
+    assert_eq!(files[2], "./.env.production");
+
+    let loaded_bytes = load_env_bytes(
+        &postcard::to_allocvec(&LoadEnvRequest {
+            config: cfg.clone(),
+            process_env: BTreeMap::new(),
+            files: BTreeMap::from([("./.env.production".into(), "PORT=443\n".into())]),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    let loaded: Result<LoadedEnv, EnvError> = postcard::from_bytes(&loaded_bytes).unwrap();
+    let loaded = loaded.unwrap();
+    assert_eq!(loaded.typed.get("PORT"), Some(&EnvCoercedValue::Int(443)));
+
+    let validate_bytes = validate_env_bytes(
+        &postcard::to_allocvec(&ValidateEnvRequest {
+            env: BTreeMap::from([("PORT".into(), "8080".into())]),
+            schema: cfg.schema.unwrap(),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    let validated: Result<ValidateEnvResponse, Vec<EnvValidationIssue>> =
+        postcard::from_bytes(&validate_bytes).unwrap();
+    assert_eq!(
+        validated.unwrap().typed.get("PORT"),
+        Some(&EnvCoercedValue::Int(8080))
+    );
+}
+
+#[test]
+fn postcard_wire_parse_diagnostics_and_load_with_prefix_round_trip() {
+    let req = ParseDotenvRequest {
+        source: "OK=1\nBROKEN\nUNCLOSED=\"abc".into(),
+        file: Some("./.env.test".into()),
+    };
+    let resp_bytes =
+        parse_dotenv_with_diagnostics_bytes(&postcard::to_allocvec(&req).unwrap()).unwrap();
+    let parsed: ParsedDotenv = postcard::from_bytes(&resp_bytes).unwrap();
+    assert_eq!(parsed.entries.len(), 2);
+    assert_eq!(parsed.entries[0].key, "OK");
+    assert_eq!(parsed.entries[0].line, 1);
+    assert_eq!(parsed.entries[1].key, "UNCLOSED");
+    assert_eq!(parsed.entries[1].line, 3);
+    assert_eq!(parsed.diagnostics.len(), 2);
+    assert_eq!(
+        parsed.diagnostics[0].kind,
+        EnvParseDiagnosticKind::MissingSeparator
+    );
+    assert_eq!(parsed.diagnostics[0].line, 2);
+    assert_eq!(
+        parsed.diagnostics[1].kind,
+        EnvParseDiagnosticKind::UnclosedQuote
+    );
+    assert_eq!(parsed.diagnostics[1].line, 3);
+
+    let load_req = LoadEnvRequest {
+        config: EnvConfig {
+            env_prefix: vec!["PUBLIC_".into()],
+            ..Default::default()
+        },
+        process_env: BTreeMap::new(),
+        files: BTreeMap::from([(
+            "./.env".into(),
+            "SECRET=hidden\nPUBLIC_VAL=${SECRET}_ok\nNO_SEP\n".into(),
+        )]),
+    };
+    let loaded_bytes = load_env_bytes(&postcard::to_allocvec(&load_req).unwrap()).unwrap();
+    let loaded: Result<LoadedEnv, EnvError> = postcard::from_bytes(&loaded_bytes).unwrap();
+    let loaded = loaded.unwrap();
+    assert_eq!(loaded.env.get("PUBLIC_VAL"), Some("hidden_ok"));
+    assert_eq!(loaded.env.get("SECRET"), None);
+    assert_eq!(loaded.diagnostics.len(), 1);
+    assert_eq!(loaded.diagnostics[0].line, 3);
+}
+
+#[test]
+fn postcard_wire_explicit_env_file_errors_and_resolve_round_trip() {
+    let missing_cfg = EnvConfig {
+        env_file_path: vec!["config/missing.env".into()],
+        ..Default::default()
+    };
+
+    // resolve_env_files_bytes preserves its Vec<String> wire format.
+    let files_bytes = resolve_env_files_bytes(
+        &postcard::to_allocvec(&ResolveEnvFilesRequest {
+            config: missing_cfg.clone(),
+            process_env: BTreeMap::new(),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    let files: Vec<String> = postcard::from_bytes(&files_bytes).unwrap();
+    assert_eq!(files, vec!["config/missing.env".to_string()]);
+
+    // load_env_bytes propagates EnvError::NotFound for missing explicit files.
+    let missing_bytes = load_env_bytes(
+        &postcard::to_allocvec(&LoadEnvRequest {
+            config: missing_cfg,
+            process_env: BTreeMap::new(),
+            files: BTreeMap::new(),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    let missing_res: Result<LoadedEnv, EnvError> = postcard::from_bytes(&missing_bytes).unwrap();
+    assert_eq!(
+        missing_res,
+        Err(EnvError::NotFound("config/missing.env".into()))
+    );
+
+    // load_env_bytes propagates EnvError::Config for whitespace-only explicit paths.
+    let blank_bytes = load_env_bytes(
+        &postcard::to_allocvec(&LoadEnvRequest {
+            config: EnvConfig {
+                env_file_path: vec!["   ".into()],
+                ..Default::default()
+            },
+            process_env: BTreeMap::new(),
+            files: BTreeMap::new(),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    let blank_res: Result<LoadedEnv, EnvError> = postcard::from_bytes(&blank_bytes).unwrap();
+    assert!(matches!(blank_res, Err(EnvError::Config(_))));
+}
