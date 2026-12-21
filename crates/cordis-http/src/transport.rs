@@ -25,6 +25,8 @@ mod worker;
 mod ws_handle;
 
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) use connector::PinnedAddrRegistry;
+#[cfg(not(target_arch = "wasm32"))]
 pub use worker::NtexHttpTransport;
 
 /// Runtime-neutral HTTP and WebSocket client transport boundary.

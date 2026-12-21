@@ -31,9 +31,10 @@ use crate::ssrf::SsrfDnsCache;
 use super::connector::{
     CachedProxyClient, DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_HEADERS_TIMEOUT_MS, DirectConnector,
     INLINE_BUFFER_MAX_BYTES, PinnedAddrRegistry, SSRF_BLOCKED_PREFIX, build_cached_proxy_client,
-    build_shared_client_cfg, is_event_stream_headers, millis_from_u64, validate_request_headers,
+    build_proxy_connector, build_shared_client_cfg, is_event_stream_headers, millis_from_u64,
+    validate_request_headers,
 };
-use super::forward_proxy::execute_http_forward_proxy;
+use super::forward_proxy::{HttpForwardProxyConn, execute_http_forward_proxy};
 
 const DEFAULT_MAX_REDIRECTS: usize = 20;
 
@@ -42,6 +43,7 @@ pub(super) async fn execute_fetch(
     default_client: &Client,
     guarded_client: &Client,
     pool: &Rc<RefCell<LruProxyPool<CachedProxyClient>>>,
+    guarded_pool: &Rc<RefCell<LruProxyPool<CachedProxyClient>>>,
     connect_timeouts: &ConnectTimeoutRegistry,
     http_tls: &Arc<RustlsClientConfig>,
     dns_cache: &SsrfDnsCache,
@@ -57,6 +59,7 @@ pub(super) async fn execute_fetch(
             default_client,
             guarded_client,
             pool,
+            guarded_pool,
             connect_timeouts,
             http_tls,
             dns_cache,
@@ -107,6 +110,17 @@ pub(super) async fn execute_fetch(
                         format!("invalid redirect location {}: {e}", sanitize_url(&loc)),
                     )
                 })?;
+                if !matches!(next_url.scheme(), "http" | "https") {
+                    return Err(HttpError::redirect_error(
+                        &init.method,
+                        url.as_str(),
+                        format!(
+                            "unsupported redirect scheme \"{}\" in {}",
+                            next_url.scheme(),
+                            sanitize_url(&loc)
+                        ),
+                    ));
+                }
                 let cross_origin = next_url.origin() != url.origin();
                 if cross_origin {
                     init.headers.remove("authorization");
@@ -236,6 +250,7 @@ async fn execute_fetch_once(
     default_client: &Client,
     guarded_client: &Client,
     pool: &Rc<RefCell<LruProxyPool<CachedProxyClient>>>,
+    guarded_pool: &Rc<RefCell<LruProxyPool<CachedProxyClient>>>,
     connect_timeouts: &ConnectTimeoutRegistry,
     http_tls: &Arc<RustlsClientConfig>,
     dns_cache: &SsrfDnsCache,
@@ -252,40 +267,88 @@ async fn execute_fetch_once(
     }
 
     // Plain HTTP through an HTTP forward proxy sends absolute-form request-target
-    // with keep-alive connection reuse on the pooled proxy connection.
-    if let Some(ProxyDescriptor::Http { .. }) = init.proxy.as_ref()
+    // with keep-alive connection reuse on the isolated proxy connection pool.
+    if let Some(ProxyDescriptor::Http { url: proxy_url }) = init.proxy.as_ref()
         && url.scheme() == "http"
     {
-        let fwd = {
-            let mut p = pool.borrow_mut();
+        let (fwd, use_idle_pool) = if init.pinned_addrs.is_some() {
+            // Dedicated non-pooled forward-proxy connection for pinned requests so idle
+            // sockets are never shared across security contexts or pinned IP sets.
+            let fresh = HttpForwardProxyConn::new(proxy_url).map_err(|e| {
+                HttpError::config_error(format!("invalid HTTP proxy URL: {e}")).with_cause(e)
+            })?;
+            (Rc::new(fresh), false)
+        } else {
+            let target_pool = if init.block_private_ips {
+                guarded_pool
+            } else {
+                pool
+            };
+            let proxy_desc = init.proxy.as_ref().unwrap();
+            let mut p = target_pool.borrow_mut();
             let entry = p.get_or_insert_with(
-                init.proxy.as_ref().unwrap(),
+                proxy_desc,
                 scope,
                 || {
                     build_cached_proxy_client(
-                        init.proxy.as_ref().unwrap(),
+                        proxy_desc,
                         connect_timeouts,
                         http_tls,
+                        init.block_private_ips,
+                        init.block_private_ips.then_some(dns_cache),
                     )
                 },
                 |evicted| evicted.close(),
             )?;
-            entry.http_forward.clone().unwrap()
+            (entry.http_forward.clone().unwrap(), true)
         };
-        return execute_http_forward_proxy(&fwd, url, init).await;
+        return execute_http_forward_proxy(&fwd, dns_cache, url, init, use_idle_pool).await;
     }
 
     let mut _pinned_addr_guard = None;
-    let is_pinned_direct = init.proxy.is_none() && init.pinned_addrs.is_some();
+    let is_pinned_request = init.pinned_addrs.is_some();
     let client = if let Some(ref proxy) = init.proxy {
-        let mut p = pool.borrow_mut();
-        let entry = p.get_or_insert_with(
-            proxy,
-            scope,
-            || build_cached_proxy_client(proxy, connect_timeouts, http_tls),
-            |evicted| evicted.close(),
-        )?;
-        entry.client.clone()
+        if let Some(ref addrs) = init.pinned_addrs {
+            // Dedicated per-request PinnedAddrRegistry and non-shared Client so pinned
+            // proxied tunnels never share keep-alive sockets with unpinned or unguarded pools.
+            let pinned_registry = PinnedAddrRegistry::new();
+            if let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default()) {
+                _pinned_addr_guard = Some(pinned_registry.register(host, port, addrs.clone()));
+            }
+            let connector = build_proxy_connector(
+                proxy,
+                connect_timeouts,
+                Some(pinned_registry),
+                init.block_private_ips,
+                Some(dns_cache),
+            )?;
+            Client::builder()
+                .connector(connector.clone())
+                .tls_connector(RustlsTlsConnector::from(Arc::clone(http_tls)).connector(connector))
+                .build(build_shared_client_cfg("CORDIS-HTTP-PROXY-PINNED"))
+        } else {
+            let target_pool = if init.block_private_ips {
+                guarded_pool
+            } else {
+                pool
+            };
+            let mut p = target_pool.borrow_mut();
+            let entry = p.get_or_insert_with(
+                proxy,
+                scope,
+                || {
+                    build_cached_proxy_client(
+                        proxy,
+                        connect_timeouts,
+                        http_tls,
+                        init.block_private_ips,
+                        init.block_private_ips.then_some(dns_cache),
+                    )
+                },
+                |evicted| evicted.close(),
+            )?;
+            entry.client.clone()
+        }
     } else if let Some(ref addrs) = init.pinned_addrs {
         // Use a dedicated per-request PinnedAddrRegistry and non-shared Client so
         // pinned requests never reuse idle keep-alive sockets from unpinned DNS or
@@ -319,7 +382,7 @@ async fn execute_fetch_once(
     for (name, val) in validated_headers {
         req = req.header(name, val);
     }
-    if (init.keep_alive == Some(false) || (is_pinned_direct && init.keep_alive != Some(true)))
+    if (init.keep_alive == Some(false) || (is_pinned_request && init.keep_alive != Some(true)))
         && !init.headers.contains("connection")
     {
         req = req.header(

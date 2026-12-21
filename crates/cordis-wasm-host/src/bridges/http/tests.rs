@@ -494,3 +494,130 @@ async fn http_client_rpc_service_strips_proxy_authorization_pins_hops_and_shares
     h.set("content-encoding", "gzip");
     assert_eq!(response_initial_capacity(&h, 65_536), 0);
 }
+
+#[cfg(feature = "http-bridge")]
+#[tokio::test]
+async fn http_client_rpc_service_blocks_loopback_and_private_even_with_configured_proxy() {
+    use cordis_core::Context;
+    use cordis_http::{Http, HttpConfig, HttpTransport, NtexHttpTransport};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    let target_hits = Arc::new(AtomicUsize::new(0));
+    let target_hits_srv = Arc::clone(&target_hits);
+    let target_handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = target_listener.accept().await else {
+                break;
+            };
+            target_hits_srv.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nsecret",
+                )
+                .await;
+        }
+    });
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let proxy_hits = Arc::new(AtomicUsize::new(0));
+    let proxy_hits_srv = Arc::clone(&proxy_hits);
+    let proxy_handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = proxy_listener.accept().await else {
+                break;
+            };
+            proxy_hits_srv.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nproxied",
+                )
+                .await;
+        }
+    });
+
+    let ctx = Context::new();
+    let fs = Arc::new(cordis_fs::Fs::new());
+    let http_cfg = HttpConfig {
+        proxy_agent: Some(format!("http://127.0.0.1:{}", proxy_addr.port())),
+        ..HttpConfig::default()
+    };
+    let transport = Arc::new(NtexHttpTransport::with_workers(1));
+    let transport_dyn: Arc<dyn cordis_http::HttpTransport> = transport.clone();
+    let http = Arc::new(Http::register_with(&ctx, http_cfg, fs, transport_dyn).unwrap());
+
+    // 1. Default strict policy blocks loopback & private targets even with proxy_agent configured.
+    let strict_svc =
+        http_client_rpc_service_with_policy(Arc::clone(&http), WasmHttpPolicy::default());
+    for blocked in [
+        format!("http://127.0.0.1:{}/secret", target_addr.port()),
+        format!("http://localhost:{}/secret", target_addr.port()),
+        format!("http://[::127.0.0.1]:{}/secret", target_addr.port()),
+        format!("http://[fec0::1]:{}/secret", target_addr.port()),
+        "http://169.254.169.254/latest/meta-data/".to_owned(),
+    ] {
+        let req = encode_postcard(&HttpRpcRequest {
+            method: "GET".to_owned(),
+            url: blocked.clone(),
+            headers: Vec::new(),
+            body: Vec::new(),
+            timeout_ms: Some(2_000),
+        })
+        .unwrap();
+        let err = strict_svc
+            .call("request", req)
+            .await
+            .expect_err("WASM HTTP RPC must block private/loopback target through proxy");
+        assert!(
+            err.contains("ssrf protection denied") || err.contains("SSRF blocked:"),
+            "{blocked} -> {err}"
+        );
+    }
+
+    // 2. Defense-in-depth: even when policy allows loopback in validate_and_resolve_url while
+    //    `allow_private_ips == false`, `cfg.block_private_ips = true` causes the proxied
+    //    cordis-http transport to fail closed before dialing the proxy.
+    let defense_svc = http_client_rpc_service_with_policy(
+        http,
+        WasmHttpPolicy::default().with_allow_loopback(true),
+    );
+    let req = encode_postcard(&HttpRpcRequest {
+        method: "GET".to_owned(),
+        url: format!("http://127.0.0.1:{}/secret", target_addr.port()),
+        headers: Vec::new(),
+        body: Vec::new(),
+        timeout_ms: Some(2_000),
+    })
+    .unwrap();
+    let err = defense_svc
+        .call("request", req)
+        .await
+        .expect_err("proxied cordis-http must fail closed with block_private_ips=true");
+    assert!(
+        err.contains("SSRF blocked:"),
+        "expected transport SSRF block, got: {err}"
+    );
+
+    assert_eq!(
+        proxy_hits.load(Ordering::SeqCst),
+        0,
+        "proxy must never be dialed for blocked WASM requests"
+    );
+    assert_eq!(
+        target_hits.load(Ordering::SeqCst),
+        0,
+        "loopback target must never be reached"
+    );
+
+    transport.close();
+    proxy_handle.abort();
+    target_handle.abort();
+}

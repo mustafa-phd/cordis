@@ -20,6 +20,7 @@ use crate::body::HttpResponse;
 use crate::config::sanitize_parsed_url;
 use crate::error::HttpError;
 use crate::events::{AbortSignal, FetchInit};
+use crate::ssrf::{SSRF_BLOCKED_PREFIX, SsrfDnsCache, is_private_ip};
 use crate::wire::{
     is_valid_http_field_value, is_valid_http_host, is_valid_http_token, is_valid_request_target,
 };
@@ -111,10 +112,33 @@ where
     }
 }
 
+fn rewrite_request_target_to_ip(
+    url: &Url,
+    target: std::net::SocketAddr,
+) -> Result<String, HttpError> {
+    let mut rewritten = url.clone();
+    let _ = rewritten.set_username("");
+    let _ = rewritten.set_password(None);
+    rewritten.set_fragment(None);
+    rewritten
+        .set_ip_host(target.ip())
+        .map_err(|_| HttpError::config_error("invalid validated IP host"))?;
+    let port_opt = match (rewritten.scheme(), target.port()) {
+        ("http", 80) | ("https", 443) => None,
+        (_, p) => Some(p),
+    };
+    rewritten
+        .set_port(port_opt)
+        .map_err(|_| HttpError::config_error("invalid validated port"))?;
+    Ok(sanitize_parsed_url(&rewritten))
+}
+
 pub(super) async fn execute_http_forward_proxy(
     fwd: &Rc<HttpForwardProxyConn>,
+    dns_cache: &SsrfDnsCache,
     url: &Url,
     init: &FetchInit,
+    use_idle_pool: bool,
 ) -> Result<HttpResponse, HttpError> {
     if !is_valid_http_token(&init.method) || Method::from_str(&init.method).is_err() {
         return Err(HttpError::config_error("invalid HTTP method"));
@@ -129,10 +153,43 @@ pub(super) async fn execute_http_forward_proxy(
         return Err(HttpError::config_error("invalid HTTP Host header"));
     }
 
-    let request_target = sanitize_parsed_url(url);
-    if !is_valid_request_target(&request_target) {
+    let display_url = sanitize_parsed_url(url);
+    if !is_valid_request_target(&display_url) {
         return Err(HttpError::config_error("invalid HTTP request-target"));
     }
+
+    let wire_request_target = match &init.pinned_addrs {
+        Some(addrs) => {
+            if addrs.is_empty() {
+                return Err(HttpError::config_error(if init.block_private_ips {
+                    format!("{SSRF_BLOCKED_PREFIX} pinned address list is empty")
+                } else {
+                    "pinned address list is empty".to_owned()
+                }));
+            }
+            if init.block_private_ips && addrs.iter().any(|addr| is_private_ip(addr.ip())) {
+                return Err(HttpError::config_error(format!(
+                    "{SSRF_BLOCKED_PREFIX} blocked IP address"
+                )));
+            }
+            let rewritten = rewrite_request_target_to_ip(url, addrs[0])?;
+            if !is_valid_request_target(&rewritten) {
+                return Err(HttpError::config_error("invalid HTTP request-target"));
+            }
+            rewritten
+        }
+        None if init.block_private_ips => {
+            let validated = dns_cache.resolve_url(url).await.map_err(|err| {
+                HttpError::config_error(format!("{SSRF_BLOCKED_PREFIX} {}", err.sanitized_reason()))
+            })?;
+            let rewritten = rewrite_request_target_to_ip(url, validated[0])?;
+            if !is_valid_request_target(&rewritten) {
+                return Err(HttpError::config_error("invalid HTTP request-target"));
+            }
+            rewritten
+        }
+        None => display_url.clone(),
+    };
 
     if let Some(ref auth) = fwd.proxy_auth
         && (!is_valid_http_field_value(auth) || HeaderValue::from_str(auth).is_err())
@@ -160,12 +217,13 @@ pub(super) async fn execute_http_forward_proxy(
     };
 
     let req_conn_close = init.keep_alive == Some(false)
+        || (!use_idle_pool && init.keep_alive != Some(true))
         || init.headers.get_all("connection").iter().any(|v| {
             v.split(',')
                 .any(|token| token.trim().eq_ignore_ascii_case("close"))
         });
 
-    let mut raw_req = format!("{} {} HTTP/1.1\r\n", init.method, request_target);
+    let mut raw_req = format!("{} {} HTTP/1.1\r\n", init.method, wire_request_target);
     if !init.headers.contains("host") {
         raw_req.push_str(&format!("Host: {host_header}\r\n"));
     }
@@ -203,7 +261,7 @@ pub(super) async fn execute_http_forward_proxy(
     // Try reusing an idle pooled connection once; reconnect if stale (unless a single-use
     // streaming upload has already begun consuming/writing bytes).
     let io_fut = async {
-        let mut reused = fwd.take_idle();
+        let mut reused = if use_idle_pool { fwd.take_idle() } else { None };
         let mut attempt_fresh = reused.is_none();
         let mut stream_started = false;
         loop {
@@ -339,11 +397,11 @@ pub(super) async fn execute_http_forward_proxy(
     let head = race_abort(init.signal.as_ref(), io_fut).await?;
 
     if matches!(head.framing, Http1BodyFraming::Empty) {
-        if head.keep_alive && head.reader.buffer().is_empty() {
+        if use_idle_pool && head.keep_alive && head.reader.buffer().is_empty() {
             fwd.put_idle(head.reader.into_inner());
         }
         return Ok(HttpResponse::empty(head.status, head.status_text)
-            .with_url(request_target)
+            .with_url(display_url)
             .with_headers(head.headers));
     }
 
@@ -367,7 +425,7 @@ pub(super) async fn execute_http_forward_proxy(
                 Ok(0) => {
                     read_err = Some(HttpError::network(
                         &init.method,
-                        &request_target,
+                        &display_url,
                         Some(Arc::new(io::Error::new(
                             io::ErrorKind::UnexpectedEof,
                             "unexpected EOF while reading HTTP/1.1 response body",
@@ -380,13 +438,11 @@ pub(super) async fn execute_http_forward_proxy(
                     read_err = Some(match err {
                         Http1BodyReadErr::Aborted(reason) => HttpError::aborted(reason),
                         Http1BodyReadErr::TimedOut(ms) => {
-                            HttpError::timeout(&init.method, &request_target, ms)
+                            HttpError::timeout(&init.method, &display_url, ms)
                         }
-                        Http1BodyReadErr::Io(io_err) => HttpError::network(
-                            &init.method,
-                            &request_target,
-                            Some(Arc::new(io_err)),
-                        ),
+                        Http1BodyReadErr::Io(io_err) => {
+                            HttpError::network(&init.method, &display_url, Some(Arc::new(io_err)))
+                        }
                     });
                     break;
                 }
@@ -401,22 +457,22 @@ pub(super) async fn execute_http_forward_proxy(
                 head.headers,
                 stream::once(async move { Err(err) }),
             )
-            .with_url(request_target));
+            .with_url(display_url));
         }
 
-        if head.keep_alive && reader.buffer().is_empty() {
+        if use_idle_pool && head.keep_alive && reader.buffer().is_empty() {
             fwd.put_idle(reader.into_inner());
         }
         return Ok(HttpResponse::new(head.status, head.status_text, buf)
             .with_headers(head.headers)
-            .with_url(request_target));
+            .with_url(display_url));
     }
 
     let (chunk_tx, chunk_rx) = mpsc::channel::<Result<Bytes, HttpError>>(16);
     let fwd_pool = Rc::clone(fwd);
     let signal_for_body = init.signal.clone();
     let method_for_body = init.method.clone();
-    let url_for_body = request_target;
+    let url_for_body = display_url;
     let response_url = url_for_body.clone();
 
     ntex::rt::spawn(async move {
@@ -436,7 +492,7 @@ pub(super) async fn execute_http_forward_proxy(
 
         // Return the socket to the idle pool ONLY after a clean keep-alive body completion
         // and BEFORE dropping `chunk_tx` so sequential callers immediately observe it.
-        if completed && head.keep_alive && reader.buffer().is_empty() {
+        if use_idle_pool && completed && head.keep_alive && reader.buffer().is_empty() {
             fwd_pool.put_idle(reader.into_inner());
         }
     });

@@ -23,6 +23,7 @@ use tokio::net::TcpStream;
 use crate::config::{HttpHeaders, ProxyDescriptor};
 use crate::error::HttpError;
 use crate::socks::{ConnectTimeoutRegistry, DEFAULT_PROXY_HANDSHAKE_TIMEOUT_MS, ProxyConnector};
+pub(super) use crate::ssrf::SSRF_BLOCKED_PREFIX;
 use crate::ssrf::{SsrfDnsCache, is_private_ip};
 use crate::wire::{is_valid_http_field_value, is_valid_http_host, is_valid_http_token};
 
@@ -31,7 +32,6 @@ use super::forward_proxy::HttpForwardProxyConn;
 pub(super) const DEFAULT_CONNECT_TIMEOUT_MS: u64 = DEFAULT_PROXY_HANDSHAKE_TIMEOUT_MS;
 pub(super) const DEFAULT_HEADERS_TIMEOUT_MS: u64 = 300_000;
 pub(super) const INLINE_BUFFER_MAX_BYTES: usize = 64 * 1024;
-pub(super) const SSRF_BLOCKED_PREFIX: &str = "SSRF blocked:";
 
 /// Validates all outgoing request headers using RFC 9110 byte-level checks and `ntex`
 /// header parsers so direct, proxied, and WebSocket paths reject malformed headers
@@ -93,13 +93,13 @@ fn normalize_registry_host(host: &str) -> String {
 
 /// Shared O(1) registry of active per-request pinned socket addresses keyed by `(host, port)`.
 #[derive(Debug, Clone, Default)]
-pub(super) struct PinnedAddrRegistry {
+pub(crate) struct PinnedAddrRegistry {
     inner: Arc<Mutex<PinnedAddrMap>>,
     next_id: Arc<AtomicU64>,
 }
 
 /// RAII guard that removes a registered per-request pinned address entry on drop.
-pub(super) struct PinnedAddrGuard {
+pub(crate) struct PinnedAddrGuard {
     registry: PinnedAddrRegistry,
     key: PinnedAddrKey,
     id: u64,
@@ -120,11 +120,11 @@ impl Drop for PinnedAddrGuard {
 }
 
 impl PinnedAddrRegistry {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::default()
     }
 
-    pub(super) fn register(
+    pub(crate) fn register(
         &self,
         host: &str,
         port: u16,
@@ -143,7 +143,7 @@ impl PinnedAddrRegistry {
         }
     }
 
-    pub(super) fn lookup(&self, host: &str, port: u16) -> Option<Vec<SocketAddr>> {
+    pub(crate) fn lookup(&self, host: &str, port: u16) -> Option<Vec<SocketAddr>> {
         let key = (normalize_registry_host(host), port);
         lock(&self.inner)
             .get(&key)
@@ -212,12 +212,10 @@ impl Service<SharedCfg, Connect<ntex::url::Url>> for DirectConnector {
                         "pinned address list is empty",
                     ))));
                 }
-                if self.block_private_ips
-                    && let Some(bad) = addrs.iter().find(|addr| is_private_ip(addr.ip()))
-                {
+                if self.block_private_ips && addrs.iter().any(|addr| is_private_ip(addr.ip())) {
                     return Err(NtexError::from(ConnectError::Io(io::Error::new(
                         io::ErrorKind::PermissionDenied,
-                        format!("{SSRF_BLOCKED_PREFIX} blocked IP address {}", bad.ip()),
+                        format!("{SSRF_BLOCKED_PREFIX} blocked IP address"),
                     ))));
                 }
                 connect_socket_addrs(addrs.as_slice(), timeout_ms).await?
@@ -230,7 +228,7 @@ impl Service<SharedCfg, Connect<ntex::url::Url>> for DirectConnector {
                     .map_err(|err| {
                         NtexError::from(ConnectError::Io(io::Error::new(
                             io::ErrorKind::PermissionDenied,
-                            format!("{SSRF_BLOCKED_PREFIX} {err}"),
+                            format!("{SSRF_BLOCKED_PREFIX} {}", err.sanitized_reason()),
                         )))
                     })?;
                 connect_socket_addrs(validated.as_ref(), timeout_ms).await?
@@ -281,23 +279,59 @@ impl CachedProxyClient {
     }
 }
 
+pub(super) fn build_proxy_connector(
+    proxy: &ProxyDescriptor,
+    connect_timeouts: &ConnectTimeoutRegistry,
+    pinned_addrs: Option<PinnedAddrRegistry>,
+    block_private_ips: bool,
+    dns_cache: Option<&SsrfDnsCache>,
+) -> Result<ProxyConnector, HttpError> {
+    let mut connector = match proxy {
+        ProxyDescriptor::Http { url } => ProxyConnector::http_connect(url)
+            .map_err(|e| {
+                HttpError::config_error(format!("invalid HTTP proxy descriptor: {e}")).with_cause(e)
+            })?
+            .with_connect_timeouts(connect_timeouts.clone()),
+        ProxyDescriptor::Socks(socks) => {
+            ProxyConnector::socks(socks.clone()).with_connect_timeouts(connect_timeouts.clone())
+        }
+        ProxyDescriptor::Custom { kind, .. } => {
+            return Err(HttpError::config_error(format!(
+                "Unsupported proxy type: {kind}"
+            )));
+        }
+    };
+    if let Some(pinned) = pinned_addrs {
+        connector = connector.with_pinned_addrs(pinned);
+    }
+    if block_private_ips {
+        connector = connector.with_block_private_ips(true);
+    }
+    if let Some(cache) = dns_cache {
+        connector = connector.with_dns_cache(cache.clone());
+    }
+    Ok(connector)
+}
+
 pub(super) fn build_cached_proxy_client(
     proxy: &ProxyDescriptor,
     connect_timeouts: &ConnectTimeoutRegistry,
     http_tls: &Arc<RustlsClientConfig>,
+    block_private_ips: bool,
+    dns_cache: Option<&SsrfDnsCache>,
 ) -> Result<CachedProxyClient, HttpError> {
+    let connector =
+        build_proxy_connector(proxy, connect_timeouts, None, block_private_ips, dns_cache)?;
     match proxy {
         ProxyDescriptor::Http { url } => {
-            let connector = ProxyConnector::http_connect(url)
-                .map_err(|e| {
-                    HttpError::config_error(format!("invalid HTTP proxy descriptor: {e}"))
-                        .with_cause(e)
-                })?
-                .with_connect_timeouts(connect_timeouts.clone());
             let http_forward = HttpForwardProxyConn::new(url).map_err(|e| {
                 HttpError::config_error(format!("invalid HTTP proxy URL: {e}")).with_cause(e)
             })?;
-            let cfg = build_shared_client_cfg("CORDIS-HTTP-PROXY");
+            let cfg = build_shared_client_cfg(if block_private_ips {
+                "CORDIS-HTTP-PROXY-GUARDED"
+            } else {
+                "CORDIS-HTTP-PROXY"
+            });
             let client = Client::builder()
                 .connector(connector.clone())
                 .tls_connector(
@@ -310,10 +344,12 @@ pub(super) fn build_cached_proxy_client(
                 http_forward: Some(Rc::new(http_forward)),
             })
         }
-        ProxyDescriptor::Socks(socks) => {
-            let connector = ProxyConnector::socks(socks.clone())
-                .with_connect_timeouts(connect_timeouts.clone());
-            let cfg = build_shared_client_cfg("CORDIS-SOCKS-PROXY");
+        ProxyDescriptor::Socks(_) => {
+            let cfg = build_shared_client_cfg(if block_private_ips {
+                "CORDIS-SOCKS-PROXY-GUARDED"
+            } else {
+                "CORDIS-SOCKS-PROXY"
+            });
             let client = Client::builder()
                 .connector(connector.clone())
                 .tls_connector(
