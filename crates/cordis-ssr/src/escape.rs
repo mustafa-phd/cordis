@@ -11,7 +11,27 @@ pub const VOID_TAGS: [&str; 13] = [
 /// Returns `true` if `tag` is one of the 13 HTML5 void elements (ASCII case-insensitive).
 #[inline]
 pub fn is_void_tag(tag: &str) -> bool {
-    VOID_TAGS.iter().any(|&v| v.eq_ignore_ascii_case(tag))
+    match tag.len() {
+        2 => tag.eq_ignore_ascii_case("br") || tag.eq_ignore_ascii_case("hr"),
+        3 => {
+            tag.eq_ignore_ascii_case("col")
+                || tag.eq_ignore_ascii_case("img")
+                || tag.eq_ignore_ascii_case("wbr")
+        }
+        4 => {
+            tag.eq_ignore_ascii_case("area")
+                || tag.eq_ignore_ascii_case("base")
+                || tag.eq_ignore_ascii_case("link")
+                || tag.eq_ignore_ascii_case("meta")
+        }
+        5 => {
+            tag.eq_ignore_ascii_case("embed")
+                || tag.eq_ignore_ascii_case("input")
+                || tag.eq_ignore_ascii_case("track")
+        }
+        6 => tag.eq_ignore_ascii_case("source"),
+        _ => false,
+    }
 }
 
 /// Defense-in-depth check that a tag or attribute name contains only `[A-Za-z0-9_:-]`.
@@ -167,6 +187,85 @@ fn find_close_seq(bytes: &[u8], start: usize) -> Option<usize> {
     let mut i = start;
     while i + 1 < bytes.len() {
         if bytes[i] == b'<' && bytes[i + 1] == b'/' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Escapes case-insensitive `</template` sequences by replacing the leading `<`
+/// with `&lt;` so guest or deferred markup cannot prematurely close a `<template>`
+/// wrapper.
+///
+/// Returns `Cow::Borrowed(s)` with zero heap allocation when `s` contains no
+/// `</template` sequence.
+#[inline]
+pub fn escape_template(s: &str) -> Cow<'_, str> {
+    let bytes = s.as_bytes();
+    let Some(first) = find_template_close(bytes, 0) else {
+        return Cow::Borrowed(s);
+    };
+    let mut out = String::with_capacity(s.len() + 8);
+    let mut last = 0;
+    let mut pos = first;
+    loop {
+        if last < pos {
+            out.push_str(&s[last..pos]);
+        }
+        out.push_str("&lt;");
+        last = pos + 1;
+        match find_template_close(bytes, last) {
+            Some(next) => pos = next,
+            None => break,
+        }
+    }
+    if last < s.len() {
+        out.push_str(&s[last..]);
+    }
+    Cow::Owned(out)
+}
+
+/// Appends markup into `out` while escaping any case-insensitive `</template`
+/// sequences without intermediate allocations when none are present.
+#[inline]
+pub(crate) fn write_escaped_template(s: &str, out: &mut String) {
+    let bytes = s.as_bytes();
+    let Some(first) = find_template_close(bytes, 0) else {
+        out.push_str(s);
+        return;
+    };
+    let mut last = 0;
+    let mut pos = first;
+    loop {
+        if last < pos {
+            out.push_str(&s[last..pos]);
+        }
+        out.push_str("&lt;");
+        last = pos + 1;
+        match find_template_close(bytes, last) {
+            Some(next) => pos = next,
+            None => break,
+        }
+    }
+    if last < s.len() {
+        out.push_str(&s[last..]);
+    }
+}
+
+#[inline]
+fn find_template_close(bytes: &[u8], start: usize) -> Option<usize> {
+    const NEEDLE: &[u8; 10] = b"</template";
+    if bytes.len() < start + NEEDLE.len() {
+        return None;
+    }
+    let end = bytes.len() - NEEDLE.len();
+    let mut i = start;
+    while i <= end {
+        if bytes[i] == b'<'
+            && bytes[i + 1] == b'/'
+            && bytes[i..i + NEEDLE.len()].eq_ignore_ascii_case(NEEDLE)
+        {
             return Some(i);
         }
         i += 1;
