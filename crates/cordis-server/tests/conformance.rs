@@ -5806,6 +5806,142 @@ async fn server_rejects_oversized_headers_with_431() {
 }
 
 #[tokio::test]
+async fn server_rejects_oversized_ws_upgrade_headers_with_431() {
+    // 1. Legacy error format with max_header_bytes limit.
+    let (ctx, server) = setup(ServerConfig {
+        max_header_bytes: 256,
+        ..ServerConfig::default()
+    })
+    .await;
+
+    let handler_invocations = Arc::new(AtomicUsize::new(0));
+    let invocations_clone = Arc::clone(&handler_invocations);
+    server
+        .ws(
+            &ctx,
+            "/ws",
+            Some(Arc::new(move |_req, accept| {
+                let invocations = Arc::clone(&invocations_clone);
+                Box::pin(async move {
+                    invocations.fetch_add(1, Ordering::SeqCst);
+                    let _ws = accept().await?;
+                    Ok(None)
+                })
+            })),
+            RouteOptions::default(),
+        )
+        .unwrap();
+
+    // Valid WebSocket upgrade within max_header_bytes succeeds.
+    let (_ws, head) = WsClient::connect_with_headers(server.port(), "/ws", &[])
+        .await
+        .expect("valid ws upgrade within limit should succeed");
+    assert_eq!(head.status, 101);
+    assert_eq!(handler_invocations.load(Ordering::SeqCst), 1);
+
+    // Oversized WebSocket upgrade is rejected with 431 without invoking the handler.
+    let huge = "a".repeat(512);
+    let rejected = WsClient::connect_with_headers(server.port(), "/ws", &[("X-Huge", &huge)])
+        .await
+        .err()
+        .expect("oversized ws upgrade should be rejected with 431");
+    assert_eq!(rejected.status, 431);
+    assert_eq!(rejected.header("connection").as_deref(), Some("close"));
+    assert_eq!(
+        rejected.header("content-type").as_deref(),
+        Some("application/json")
+    );
+    let body = rejected.json();
+    assert_eq!(body["status"], 431);
+    assert_eq!(
+        body["code"].as_str(),
+        Some("REQUEST_HEADER_FIELDS_TOO_LARGE")
+    );
+    assert_eq!(
+        handler_invocations.load(Ordering::SeqCst),
+        1,
+        "oversized ws upgrade must not invoke ws route handler"
+    );
+
+    ctx.fiber().dispose().await.unwrap();
+
+    // 2. ProblemDetails error format preserves application/problem+json on 431 upgrade rejection.
+    let (ctx_pd, server_pd) = setup(ServerConfig {
+        max_header_bytes: 256,
+        error_format: cordis_server::ErrorFormat::ProblemDetails,
+        ..ServerConfig::default()
+    })
+    .await;
+
+    server_pd
+        .ws(
+            &ctx_pd,
+            "/ws-pd",
+            Some(Arc::new(|_req, accept| {
+                Box::pin(async move {
+                    let _ws = accept().await?;
+                    Ok(None)
+                })
+            })),
+            RouteOptions::default(),
+        )
+        .unwrap();
+
+    let rejected_pd =
+        WsClient::connect_with_headers(server_pd.port(), "/ws-pd", &[("X-Huge", &huge)])
+            .await
+            .err()
+            .expect("oversized ws upgrade with ProblemDetails should be rejected with 431");
+    assert_eq!(rejected_pd.status, 431);
+    assert_eq!(rejected_pd.header("connection").as_deref(), Some("close"));
+    assert_eq!(
+        rejected_pd.header("content-type").as_deref(),
+        Some("application/problem+json")
+    );
+    let pd_body = rejected_pd.json();
+    assert_eq!(pd_body["status"], 431);
+    assert_eq!(
+        pd_body["code"].as_str(),
+        Some("REQUEST_HEADER_FIELDS_TOO_LARGE")
+    );
+    assert_eq!(pd_body["instance"].as_str(), Some("/ws-pd"));
+
+    ctx_pd.fiber().dispose().await.unwrap();
+
+    // 3. max_header_bytes: 0 disables the header size limit on WebSocket upgrades.
+    let (ctx_unlimited, server_unlimited) = setup(ServerConfig {
+        max_header_bytes: 0,
+        ..ServerConfig::default()
+    })
+    .await;
+
+    server_unlimited
+        .ws(
+            &ctx_unlimited,
+            "/ws-unlimited",
+            Some(Arc::new(|_req, accept| {
+                Box::pin(async move {
+                    let _ws = accept().await?;
+                    Ok(None)
+                })
+            })),
+            RouteOptions::default(),
+        )
+        .unwrap();
+
+    let (_ws_unlimited, head_unlimited) = WsClient::connect_with_headers(
+        server_unlimited.port(),
+        "/ws-unlimited",
+        &[("X-Huge", &huge)],
+    )
+    .await
+    .expect("ws upgrade with max_header_bytes: 0 should allow oversized headers");
+    assert_eq!(head_unlimited.status, 101);
+
+    ctx_unlimited.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test]
 async fn server_request_timeout_returns_504_and_releases_active_requests() {
     let (ctx, server) = setup(ServerConfig {
         request_timeout_ms: 80,
