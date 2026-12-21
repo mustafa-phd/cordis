@@ -11,7 +11,7 @@ use super::service::Fs;
 /// Maximum number of symbolic link hops followed when canonicalizing missing paths for policy checks.
 const MAX_POLICY_SYMLINK_DEPTH: usize = 40;
 
-pub(super) fn is_root_path(url: &Url) -> bool {
+pub(crate) fn is_root_path(url: &Url) -> bool {
     let path = url.path();
     if path.is_empty() || path == "/" {
         return true;
@@ -28,7 +28,7 @@ pub(super) fn is_root_path(url: &Url) -> bool {
 
 /// Split a hierarchical URL into `(parent_dir_url, raw_percent_encoded_leaf, trailing_slash)`.
 /// Returns `None` for non-hierarchical URLs or root paths.
-pub(super) fn split_parent_leaf(url: &Url) -> Option<(Url, String, bool)> {
+pub(crate) fn split_parent_leaf(url: &Url) -> Option<(Url, String, bool)> {
     if !is_hierarchical(url) || is_root_path(url) {
         return None;
     }
@@ -50,7 +50,11 @@ pub(super) fn split_parent_leaf(url: &Url) -> Option<(Url, String, bool)> {
 }
 
 /// Re-append raw percent-encoded path segments onto a canonical base URL.
-fn append_encoded_segments(base: &Url, segments: &[String], trailing_slash: bool) -> Url {
+pub(crate) fn append_encoded_segments(
+    base: &Url,
+    segments: &[String],
+    trailing_slash: bool,
+) -> Url {
     let mut out = base.clone();
     let mut path = out.path().trim_end_matches('/').to_owned();
     for seg in segments {

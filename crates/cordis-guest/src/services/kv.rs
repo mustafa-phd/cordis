@@ -77,6 +77,15 @@ pub struct KvListKeysRequest {
     pub store: String,
 }
 
+/// Request to list keys matching a prefix in a named KV store (`kv::list_keys_prefix`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KvListKeysPrefixRequest {
+    /// Logical store name.
+    pub store: String,
+    /// Key prefix filter (empty string lists all keys in the store).
+    pub prefix: String,
+}
+
 /// Response returned by `kv::list_keys`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KvListKeysResponse {
@@ -117,6 +126,13 @@ struct KvExistsRequestRef<'a> {
 #[derive(Serialize)]
 struct KvListKeysRequestRef<'a> {
     store: &'a str,
+}
+
+#[cfg(feature = "runtime")]
+#[derive(Serialize)]
+struct KvListKeysPrefixRequestRef<'a> {
+    store: &'a str,
+    prefix: &'a str,
 }
 
 /// Reads raw bytes for `key` from `store`.
@@ -184,6 +200,17 @@ pub fn exists(store: &str, key: &str) -> Result<bool, GuestError> {
 pub fn list_keys(store: &str) -> Result<Vec<String>, GuestError> {
     let resp: KvListKeysResponse =
         call_service(SERVICE_KV, "list_keys", &KvListKeysRequestRef { store })?;
+    Ok(resp.keys)
+}
+
+/// Lists keys in `store` whose name starts with `prefix` in deterministic sorted order.
+#[cfg(feature = "runtime")]
+pub fn list_keys_with_prefix(store: &str, prefix: &str) -> Result<Vec<String>, GuestError> {
+    let resp: KvListKeysResponse = call_service(
+        SERVICE_KV,
+        "list_keys_prefix",
+        &KvListKeysPrefixRequestRef { store, prefix },
+    )?;
     Ok(resp.keys)
 }
 
@@ -272,5 +299,51 @@ mod tests {
             .unwrap(),
             encode(&KvListKeysRequestRef { store: "sessions" }).unwrap(),
         );
+
+        assert_eq!(
+            encode(&KvListKeysPrefixRequest {
+                store: "sessions".to_string(),
+                prefix: "session:".to_string(),
+            })
+            .unwrap(),
+            encode(&KvListKeysPrefixRequestRef {
+                store: "sessions",
+                prefix: "session:",
+            })
+            .unwrap(),
+        );
+
+        assert_eq!(
+            encode(&KvListKeysPrefixRequest {
+                store: "sessions".to_string(),
+                prefix: String::new(),
+            })
+            .unwrap(),
+            encode(&KvListKeysPrefixRequestRef {
+                store: "sessions",
+                prefix: "",
+            })
+            .unwrap(),
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn list_keys_with_prefix_calls_list_keys_prefix_rpc() {
+        let harness = crate::testing::TestHarness::new();
+        harness.mock_service_typed::<KvListKeysPrefixRequest, KvListKeysResponse, _>(
+            SERVICE_KV,
+            "list_keys_prefix",
+            |req| {
+                assert_eq!(req.store, "default");
+                assert_eq!(req.prefix, "session:");
+                Ok(KvListKeysResponse {
+                    keys: vec!["session:1".to_string(), "session:2".to_string()],
+                })
+            },
+        );
+
+        let keys = list_keys_with_prefix("default", "session:").unwrap();
+        assert_eq!(keys, vec!["session:1".to_string(), "session:2".to_string()]);
     }
 }

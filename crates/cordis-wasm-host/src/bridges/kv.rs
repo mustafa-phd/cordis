@@ -2,8 +2,8 @@ use super::kv_snapshot::decode_bounded_snapshot;
 use super::routing::{SyncContextMethodFn, build_sync_context_routed_service};
 use crate::abi::{
     KvDeleteRequest, KvDeleteResponse, KvExistsRequest, KvExistsResponse, KvGetRequest,
-    KvGetResponse, KvListKeysRequest, KvListKeysResponse, KvSetRequest, SERVICE_KV,
-    decode_postcard, encode_postcard,
+    KvGetResponse, KvListKeysPrefixRequest, KvListKeysRequest, KvListKeysResponse, KvSetRequest,
+    SERVICE_KV, decode_postcard, encode_postcard,
 };
 use crate::host::WasmRpcService;
 use futures_util::StreamExt;
@@ -356,8 +356,9 @@ impl KvStore {
 /// - `"delete"`: [`KvDeleteRequest`] -> [`KvDeleteResponse`]
 /// - `"exists"`: [`KvExistsRequest`] -> [`KvExistsResponse`]
 /// - `"list_keys"`: [`KvListKeysRequest`] -> [`KvListKeysResponse`]
+/// - `"list_keys_prefix"`: [`KvListKeysPrefixRequest`] -> [`KvListKeysResponse`]
 pub fn kv_rpc_service(store: KvStore) -> WasmRpcService {
-    let mut routes: HashMap<&'static str, SyncContextMethodFn> = HashMap::with_capacity(5);
+    let mut routes: HashMap<&'static str, SyncContextMethodFn> = HashMap::with_capacity(6);
 
     {
         let store = store.clone();
@@ -413,13 +414,27 @@ pub fn kv_rpc_service(store: KvStore) -> WasmRpcService {
         );
     }
 
+    {
+        let store = store.clone();
+        routes.insert(
+            "list_keys",
+            Arc::new(move |caller, payload| {
+                let req: KvListKeysRequest =
+                    decode_postcard(&payload).map_err(|err| err.to_string())?;
+                caller.check_kv_store(&req.store)?;
+                let keys = store.list_keys(&req.store, None);
+                encode_postcard(&KvListKeysResponse { keys }).map_err(|err| err.to_string())
+            }),
+        );
+    }
+
     routes.insert(
-        "list_keys",
+        "list_keys_prefix",
         Arc::new(move |caller, payload| {
-            let req: KvListKeysRequest =
+            let req: KvListKeysPrefixRequest =
                 decode_postcard(&payload).map_err(|err| err.to_string())?;
             caller.check_kv_store(&req.store)?;
-            let keys = store.list_keys(&req.store, None);
+            let keys = store.list_keys(&req.store, Some(req.prefix.as_str()));
             encode_postcard(&KvListKeysResponse { keys }).map_err(|err| err.to_string())
         }),
     );
@@ -728,5 +743,132 @@ mod tests {
         assert_eq!(bucket.entries.get("dup"), Some(&b"ab".to_vec()));
         // "dup" (3) + "ab" (2) = 5 bytes
         assert_eq!(bucket.total_bytes, 5);
+    }
+
+    #[tokio::test]
+    async fn kv_rpc_service_list_keys_prefix_enforces_allowlist_and_filters_keys() {
+        let kv = KvStore::new();
+        for key in [
+            "session:2",
+            "session:1",
+            "session:10",
+            "user:1",
+            "cache:item",
+        ] {
+            kv.set("default", key.to_owned(), b"v".to_vec()).unwrap();
+        }
+        kv.set("secret", "session:hidden".to_owned(), b"v".to_vec())
+            .unwrap();
+
+        let svc = kv_rpc_service(kv);
+
+        let mut stores = HashSet::new();
+        stores.insert("default".to_owned());
+        let caller = WasmRpcCallerContext::for_plugin(
+            2,
+            Arc::new(HashSet::new()),
+            &WasmResourceLimits::default(),
+        )
+        .with_plugin_name("prefix-plugin")
+        .with_allowed_kv_stores(Arc::new(stores));
+
+        // Unauthorized store is denied on list_keys_prefix.
+        let denied = svc
+            .call_with_context(
+                &caller,
+                "list_keys_prefix",
+                encode_postcard(&KvListKeysPrefixRequest {
+                    store: "secret".to_owned(),
+                    prefix: "session:".to_owned(),
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            denied.contains("prefix-plugin") && denied.contains("allowed_kv_stores"),
+            "{denied}"
+        );
+
+        // Matching prefix returns only matching keys in deterministic sorted order.
+        let filtered = decode_postcard::<KvListKeysResponse>(
+            &svc.call_with_context(
+                &caller,
+                "list_keys_prefix",
+                encode_postcard(&KvListKeysPrefixRequest {
+                    store: "default".to_owned(),
+                    prefix: "session:".to_owned(),
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            filtered.keys,
+            vec![
+                "session:1".to_owned(),
+                "session:10".to_owned(),
+                "session:2".to_owned(),
+            ]
+        );
+
+        // Non-matching prefix returns empty list.
+        let empty = decode_postcard::<KvListKeysResponse>(
+            &svc.call_with_context(
+                &caller,
+                "list_keys_prefix",
+                encode_postcard(&KvListKeysPrefixRequest {
+                    store: "default".to_owned(),
+                    prefix: "missing:".to_owned(),
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(empty.keys.is_empty());
+
+        // Empty prefix returns all sorted keys in the store.
+        let all_via_prefix = decode_postcard::<KvListKeysResponse>(
+            &svc.call_with_context(
+                &caller,
+                "list_keys_prefix",
+                encode_postcard(&KvListKeysPrefixRequest {
+                    store: "default".to_owned(),
+                    prefix: String::new(),
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let expected_all = vec![
+            "cache:item".to_owned(),
+            "session:1".to_owned(),
+            "session:10".to_owned(),
+            "session:2".to_owned(),
+            "user:1".to_owned(),
+        ];
+        assert_eq!(all_via_prefix.keys, expected_all);
+
+        // Existing list_keys route retains full-store compatibility.
+        let all_legacy = decode_postcard::<KvListKeysResponse>(
+            &svc.call_with_context(
+                &caller,
+                "list_keys",
+                encode_postcard(&KvListKeysRequest {
+                    store: "default".to_owned(),
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(all_legacy.keys, expected_all);
     }
 }

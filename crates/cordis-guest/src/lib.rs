@@ -64,9 +64,9 @@ pub use services::server::{
     HttpRequestEnvelope, HttpResponseEnvelope, POSTCARD_CONTENT_TYPE, ServerRequest, ServerResponse,
 };
 pub use services::{
-    SERVICE_ENV, SERVICE_FS_EXT, SERVICE_HTTP, SERVICE_LOGGER, SERVICE_PACKAGE_MANAGER,
-    SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER, env, http, logger, package_manager, server, ssr,
-    timer,
+    SERVICE_ENV, SERVICE_FS_EXT, SERVICE_HTTP, SERVICE_KV, SERVICE_LOGGER, SERVICE_PACKAGE_MANAGER,
+    SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER, SERVICE_VARIABLES, env, http, kv, logger,
+    package_manager, server, ssr, timer, variables,
 };
 
 /// Supported scalar/structural field types in a self-declared guest [`ConfigSchema`].
@@ -174,11 +174,12 @@ pub mod prelude {
     pub use crate::{
         ConfigFieldSchema, ConfigFieldType, ConfigSchema, CordisPlugin,
         DEFAULT_MAX_WIRE_PAYLOAD_BYTES, Deserialize, GuestError, MAX_WIRE_PAYLOAD_BYTES,
-        SERVICE_ENV, SERVICE_FS_EXT, SERVICE_HTTP, SERVICE_LOGGER, SERVICE_PACKAGE_MANAGER,
-        SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER, Serialize, ServerRequest, ServerResponse,
-        String, ToString, Vec, call_service, decode, decode_bounded, emit, encode, encode_bounded,
-        env, export_plugin, format, fs, has_service, http, logger, on, on_dispose, on_reply,
-        package_manager, plugin, server, ssr, timer, unsubscribe, vec,
+        SERVICE_ENV, SERVICE_FS_EXT, SERVICE_HTTP, SERVICE_KV, SERVICE_LOGGER,
+        SERVICE_PACKAGE_MANAGER, SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER, SERVICE_VARIABLES,
+        Serialize, ServerRequest, ServerResponse, String, ToString, Vec, call_service, decode,
+        decode_bounded, emit, encode, encode_bounded, env, export_plugin, format, fs, has_service,
+        http, kv, logger, on, on_dispose, on_reply, package_manager, plugin, server, ssr, timer,
+        unsubscribe, variables, vec,
     };
 }
 

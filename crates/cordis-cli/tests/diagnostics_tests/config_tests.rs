@@ -197,6 +197,7 @@ mod native_config_tests {
         REDACTED_VALUE, run_config_with_process_env,
     };
     use cordis_config_core::{ConfigValue, decode_wire};
+    use sonic_rs::{JsonContainerTrait, JsonValueTrait};
 
     fn temp_workspace(tag: &str) -> PathBuf {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -344,7 +345,6 @@ mod native_config_tests {
         let ConfigOutput::Text(origin_json_text) = origin_out else {
             panic!("expected JSON origin output");
         };
-        use sonic_rs::{JsonContainerTrait, JsonValueTrait};
         let origin_json: sonic_rs::Value =
             sonic_rs::from_str(&origin_json_text).expect("valid origin JSON");
         let entries = origin_json["entries"].as_array().unwrap();
