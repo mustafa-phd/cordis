@@ -105,7 +105,20 @@ pub(super) enum OutputSegment {
 /// renders, or collects ready/pending segments for streaming renders.
 pub(super) enum RenderSink<'a> {
     Direct(&'a mut String),
-    Segments(&'a mut Vec<OutputSegment>),
+    Segments {
+        segments: &'a mut Vec<OutputSegment>,
+        initial_capacity: usize,
+    },
+}
+
+impl<'a> RenderSink<'a> {
+    #[inline]
+    pub(super) fn segments(segments: &'a mut Vec<OutputSegment>, initial_capacity: usize) -> Self {
+        Self::Segments {
+            segments,
+            initial_capacity,
+        }
+    }
 }
 
 impl RenderSink<'_> {
@@ -113,9 +126,13 @@ impl RenderSink<'_> {
     fn target_buf(&mut self) -> &mut String {
         match self {
             Self::Direct(out) => out,
-            Self::Segments(segments) => {
+            Self::Segments {
+                segments,
+                initial_capacity,
+            } => {
                 if !matches!(segments.last(), Some(OutputSegment::Ready(_))) {
-                    segments.push(OutputSegment::Ready(String::new()));
+                    let cap = std::mem::take(initial_capacity);
+                    segments.push(OutputSegment::Ready(String::with_capacity(cap)));
                 }
                 match segments.last_mut() {
                     Some(OutputSegment::Ready(buf)) => buf,
@@ -132,7 +149,10 @@ impl RenderSink<'_> {
         }
         match self {
             Self::Direct(out) => out.push_str(text),
-            Self::Segments(segments) => push_ready(segments, text),
+            Self::Segments {
+                segments,
+                initial_capacity,
+            } => push_ready(segments, initial_capacity, text),
         }
     }
 
@@ -196,7 +216,7 @@ impl RenderSink<'_> {
                 "template contains async slots; use render_to_string_async or render_stream"
                     .to_owned(),
             )),
-            Self::Segments(segments) => {
+            Self::Segments { segments, .. } => {
                 segments.push(OutputSegment::Pending { fallback, fut });
                 Ok(())
             }
@@ -212,13 +232,24 @@ impl fmt::Write for RenderSink<'_> {
     }
 }
 
-pub(super) fn push_ready(segments: &mut Vec<OutputSegment>, text: &str) {
+pub(super) fn push_ready(
+    segments: &mut Vec<OutputSegment>,
+    initial_capacity: &mut usize,
+    text: &str,
+) {
     if text.is_empty() {
         return;
     }
     if let Some(OutputSegment::Ready(prev)) = segments.last_mut() {
         prev.push_str(text);
     } else {
-        segments.push(OutputSegment::Ready(text.to_owned()));
+        let cap = std::mem::take(initial_capacity);
+        if cap > text.len() {
+            let mut buf = String::with_capacity(cap);
+            buf.push_str(text);
+            segments.push(OutputSegment::Ready(buf));
+        } else {
+            segments.push(OutputSegment::Ready(text.to_owned()));
+        }
     }
 }

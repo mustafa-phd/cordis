@@ -34,7 +34,6 @@ pub fn render_to_string(
     eval_template_into(
         template,
         props,
-        &HashMap::new(),
         &mut emitted_styles,
         &mut budget,
         ctx,
@@ -50,24 +49,59 @@ pub async fn render_to_string_async(
     props: &HashMap<String, TemplateValue>,
     ctx: &RenderContext,
 ) -> Result<String, TemplateError> {
+    if ctx.async_slots.is_empty() {
+        return render_to_string(template, props, ctx);
+    }
+
     let mut stream = render_stream(template, props, ctx)?;
-    let mut out = String::with_capacity(template.estimated_size);
+    if stream.pending.is_empty() {
+        return match stream.queue.len() {
+            0 => Ok(String::new()),
+            1 => match stream.queue.pop_front() {
+                Some(StreamItem::Ready(html)) => Ok(html),
+                _ => Ok(String::new()),
+            },
+            _ => {
+                let mut out = String::with_capacity(template.estimated_size);
+                while let Some(chunk) = stream.next().await {
+                    out.push_str(&chunk?);
+                }
+                Ok(out)
+            }
+        };
+    }
+
+    let mut out = if matches!(stream.queue.front(), Some(StreamItem::Ready(_))) {
+        match stream.queue.pop_front() {
+            Some(StreamItem::Ready(mut first)) => {
+                if first.capacity() < template.estimated_size {
+                    first.reserve(template.estimated_size - first.len());
+                }
+                first
+            }
+            _ => unreachable!(),
+        }
+    } else {
+        String::with_capacity(template.estimated_size)
+    };
     while let Some(chunk) = stream.next().await {
         out.push_str(&chunk?);
     }
     Ok(out)
 }
 
-/// In-order HTML stream backed by [`FuturesOrdered`], compatible with [`cordis_ssr::RenderOptions`].
+/// In-order HTML stream backed by a single shared [`FuturesOrdered`] queue, compatible with
+/// [`cordis_ssr::RenderOptions`].
 pub struct TemplateStream {
-    queue: VecDeque<StreamEntry>,
+    queue: VecDeque<StreamItem>,
+    pending: FuturesOrdered<BoxFuture<'static, Result<String, TemplateError>>>,
     error_mode: ErrorMode,
     failed: bool,
 }
 
-enum StreamEntry {
+enum StreamItem {
     Ready(String),
-    Batch(FuturesOrdered<BoxFuture<'static, Result<String, TemplateError>>>),
+    Pending,
 }
 
 impl Stream for TemplateStream {
@@ -78,38 +112,42 @@ impl Stream for TemplateStream {
             return Poll::Ready(None);
         }
         loop {
-            let Some(front) = self.queue.front_mut() else {
-                return Poll::Ready(None);
-            };
-            match front {
-                StreamEntry::Ready(_) => {
-                    if let Some(StreamEntry::Ready(chunk)) = self.queue.pop_front() {
+            match self.queue.front() {
+                None => return Poll::Ready(None),
+                Some(StreamItem::Ready(_)) => {
+                    if let Some(StreamItem::Ready(chunk)) = self.queue.pop_front() {
                         if chunk.is_empty() {
                             continue;
                         }
                         return Poll::Ready(Some(Ok(chunk)));
                     }
                 }
-                StreamEntry::Batch(ordered) => match ordered.poll_next_unpin(cx) {
+                Some(StreamItem::Pending) => match self.pending.poll_next_unpin(cx) {
                     Poll::Pending => return Poll::Pending,
                     Poll::Ready(None) => {
                         self.queue.pop_front();
                     }
                     Poll::Ready(Some(Ok(chunk))) => {
+                        self.queue.pop_front();
                         if chunk.is_empty() {
                             continue;
                         }
                         return Poll::Ready(Some(Ok(chunk)));
                     }
-                    Poll::Ready(Some(Err(err))) => match self.error_mode {
-                        ErrorMode::Fallback => {
-                            return Poll::Ready(Some(Ok(FALLBACK.to_owned())));
+                    Poll::Ready(Some(Err(err))) => {
+                        self.queue.pop_front();
+                        match self.error_mode {
+                            ErrorMode::Fallback => {
+                                return Poll::Ready(Some(Ok(FALLBACK.to_owned())));
+                            }
+                            ErrorMode::Strict => {
+                                self.failed = true;
+                                self.queue.clear();
+                                self.pending = FuturesOrdered::new();
+                                return Poll::Ready(Some(Err(err)));
+                            }
                         }
-                        ErrorMode::Strict => {
-                            self.failed = true;
-                            return Poll::Ready(Some(Err(err)));
-                        }
-                    },
+                    }
                 },
             }
         }
@@ -117,20 +155,33 @@ impl Stream for TemplateStream {
 }
 
 /// Compiles runtime segments of a [`CompiledTemplate`] into an in-order [`TemplateStream`]
-/// backed by [`FuturesOrdered`].
+/// backed by a single shared [`FuturesOrdered`] queue.
 pub fn render_stream(
     template: &CompiledTemplate,
     props: &HashMap<String, TemplateValue>,
     ctx: &RenderContext,
 ) -> Result<TemplateStream, TemplateError> {
+    if ctx.async_slots.is_empty() {
+        let html = render_to_string(template, props, ctx)?;
+        let mut queue = VecDeque::with_capacity(usize::from(!html.is_empty()));
+        if !html.is_empty() {
+            queue.push_back(StreamItem::Ready(html));
+        }
+        return Ok(TemplateStream {
+            queue,
+            pending: FuturesOrdered::new(),
+            error_mode: ctx.options.error_mode,
+            failed: false,
+        });
+    }
+
     let mut segments = Vec::new();
     let mut emitted_styles = HashSet::new();
     let mut budget = VmBudget::new(ctx.limits);
-    let mut sink = RenderSink::Segments(&mut segments);
+    let mut sink = RenderSink::segments(&mut segments, template.estimated_size);
     eval_template_into(
         template,
         props,
-        &HashMap::new(),
         &mut emitted_styles,
         &mut budget,
         ctx,
@@ -138,39 +189,31 @@ pub fn render_stream(
         &mut sink,
     )?;
 
-    let mut queue = VecDeque::new();
-    let mut current_ready = String::new();
-    let mut current_batch: Option<
-        FuturesOrdered<BoxFuture<'static, Result<String, TemplateError>>>,
-    > = None;
+    let mut queue = VecDeque::with_capacity(segments.len());
+    let mut pending = FuturesOrdered::new();
 
     for seg in segments {
         match seg {
             OutputSegment::Ready(s) => {
-                if let Some(batch) = current_batch.take() {
-                    queue.push_back(StreamEntry::Batch(batch));
+                if s.is_empty() {
+                    continue;
                 }
-                current_ready.push_str(&s);
+                if let Some(StreamItem::Ready(prev)) = queue.back_mut() {
+                    prev.push_str(&s);
+                } else {
+                    queue.push_back(StreamItem::Ready(s));
+                }
             }
             OutputSegment::Pending { fut, .. } => {
-                if !current_ready.is_empty() {
-                    queue.push_back(StreamEntry::Ready(std::mem::take(&mut current_ready)));
-                }
-                current_batch
-                    .get_or_insert_with(FuturesOrdered::new)
-                    .push_back(fut);
+                pending.push_back(fut);
+                queue.push_back(StreamItem::Pending);
             }
         }
-    }
-    if let Some(batch) = current_batch {
-        queue.push_back(StreamEntry::Batch(batch));
-    }
-    if !current_ready.is_empty() {
-        queue.push_back(StreamEntry::Ready(current_ready));
     }
 
     Ok(TemplateStream {
         queue,
+        pending,
         error_mode: ctx.options.error_mode,
         failed: false,
     })
@@ -187,11 +230,10 @@ pub fn render_to_ssr_html(
     let mut segments = Vec::new();
     let mut emitted_styles = HashSet::new();
     let mut budget = VmBudget::new(ctx.limits);
-    let mut sink = RenderSink::Segments(&mut segments);
+    let mut sink = RenderSink::segments(&mut segments, template.estimated_size);
     eval_template_into(
         template,
         props,
-        &HashMap::new(),
         &mut emitted_styles,
         &mut budget,
         ctx,
