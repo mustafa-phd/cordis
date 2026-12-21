@@ -156,11 +156,13 @@ components = ["rustfmt", "clippy"]
     TemplateFile {
         path: "Cargo.toml",
         contents: r#"[workspace]
+resolver = "3"
 
 [package]
 name = "{{project_name}}"
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
+rust-version = "1.99.1"
 publish = false
 
 [dependencies]
@@ -180,7 +182,7 @@ tokio = { version = "1.54.2", features = ["io-util", "macros", "net", "rt-multi-
 use std::sync::Arc;
 
 use cordis_core::{Component, Context, CoreError, EffectOutput, Fiber, FiberSnapshot};
-use cordis_server::{HttpError, RouteOptions, Server, ServerConfig, POSTCARD_CONTENT_TYPE};
+use cordis_server::{HttpError, POSTCARD_CONTENT_TYPE, RouteOptions, Server, ServerConfig};
 use futures_util::future;
 use serde::{Deserialize, Serialize};
 
@@ -386,11 +388,13 @@ targets = ["wasm32-wasip2"]
     TemplateFile {
         path: "Cargo.toml",
         contents: r#"[workspace]
+resolver = "3"
 
 [package]
 name = "{{project_name}}"
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
+rust-version = "1.99.1"
 publish = false
 
 [lib]
@@ -405,11 +409,11 @@ serde = { version = "1.0.230", features = ["derive"] }
     TemplateFile {
         path: "cordis.yml",
         contents: r#"# Cordis configuration for {{project_name}} (cordis:plugin@0.1.0)
-# Build the WebAssembly component first:
-#   cargo build --target wasm32-wasip2 --release
-# Then validate with `cordis check`, diagnose with `cordis doctor`, and run with `cordis run`.
+# Develop with live reload using `cordis dev`, or build with `cordis build`.
+# Validate with `cordis check`, diagnose with `cordis doctor`, and run tests with `cargo test`.
 - id: {{project_name}}
   name: ./target/wasm32-wasip2/release/{{crate_name}}.wasm
+  source: .
   config:
     greeting: Hello
 "#,
@@ -574,7 +578,8 @@ Minimal Cordis WebAssembly Component Model plugin (`cordis:plugin@0.1.0`) target
 
 ```bash
 cargo test
-cargo build --target wasm32-wasip2 --release
+cordis dev
+cordis build
 cordis check
 cordis doctor
 cordis run
@@ -713,9 +718,47 @@ mod tests {
             .find(|f| f.path == "Cargo.toml")
             .expect("rust-app Cargo.toml")
             .contents;
+        assert!(rust_cargo.contains("resolver = \"3\""));
+        assert!(rust_cargo.contains("edition = \"2024\""));
+        assert!(rust_cargo.contains("rust-version = \"1.99.1\""));
         assert!(rust_cargo.contains("cordis-core"));
         assert!(rust_cargo.contains("cordis-server"));
         assert!(!rust_cargo.contains("regex"));
+
+        let wasm_cargo = BuiltinTemplate::WasmPlugin
+            .files()
+            .iter()
+            .find(|f| f.path == "Cargo.toml")
+            .expect("wasm-plugin Cargo.toml")
+            .contents;
+        assert!(wasm_cargo.contains("resolver = \"3\""));
+        assert!(wasm_cargo.contains("edition = \"2024\""));
+        assert!(wasm_cargo.contains("rust-version = \"1.99.1\""));
+
+        let wasm_yml = BuiltinTemplate::WasmPlugin
+            .files()
+            .iter()
+            .find(|f| f.path == "cordis.yml")
+            .expect("wasm-plugin cordis.yml")
+            .contents;
+        assert!(wasm_yml.contains("source: ."));
+        assert!(wasm_yml.contains("cordis dev"));
+        assert!(wasm_yml.contains("cordis build"));
+        assert!(wasm_yml.contains("cordis check"));
+        assert!(wasm_yml.contains("cordis doctor"));
+        assert!(wasm_yml.contains("cargo test"));
+
+        let wasm_readme = BuiltinTemplate::WasmPlugin
+            .files()
+            .iter()
+            .find(|f| f.path == "README.md")
+            .expect("wasm-plugin README.md")
+            .contents;
+        assert!(wasm_readme.contains("cordis dev"));
+        assert!(wasm_readme.contains("cordis build"));
+        assert!(wasm_readme.contains("cordis check"));
+        assert!(wasm_readme.contains("cordis doctor"));
+        assert!(wasm_readme.contains("cargo test"));
 
         let rust_main = BuiltinTemplate::RustApp
             .files()

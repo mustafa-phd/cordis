@@ -16,10 +16,12 @@ The `cordis` package ships a lightweight `cordis` executable that boots a `Conte
 # Load ./cordis.yml from the current directory
 npx cordis
 
-# Load a specific configuration file
+# Load a specific configuration file (e.g. legacy Node.js HTTP API example)
 npx cordis ./cordis.yml
 npx cordis ./examples/http-api/cordis.yml
 ```
+
+> For the primary native Rust HTTP server example, see [`examples/rust-server`](https://github.com/cordiverse/cordis/tree/main/examples/rust-server) (`cargo run --manifest-path examples/rust-server/Cargo.toml`).
 
 ::: tip Avoid `npx cordis run ./cordis.yml` with the built-in binary
 Because `packages/core/bin.js` reads `process.argv[2]` as the configuration path, running `npx cordis run ./cordis.yml` looks for a file named `run` and exits with a missing-file error. Use `npx cordis ./cordis.yml` for the built-in binary, or use `@cordisjs/cli-cordis` when you want the `run` subcommand and supervisor flags.

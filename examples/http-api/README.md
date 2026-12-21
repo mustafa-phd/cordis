@@ -1,6 +1,8 @@
-# HTTP API Example (`@cordisjs/server`)
+# Legacy Node.js HTTP API Example (`@cordisjs/server`)
 
-A minimal runnable HTTP API built with Cordis, `@cordisjs/server`, and declarative `cordis.yml` configuration.
+A legacy Node.js runnable HTTP API built with Cordis, `@cordisjs/server`, and declarative `cordis.yml` configuration.
+
+> **Looking for the primary native Rust HTTP server example?** See [`examples/rust-server`](../rust-server/README.md) (`cargo run --manifest-path examples/rust-server/Cargo.toml`).
 
 ## Files
 
@@ -50,4 +52,4 @@ yarn examples:smoke
 
 ## Native Rust Counterpart (`cordis-server`)
 
-Cordis is migrating its HTTP and WebSocket runtime to native Rust in [`crates/cordis-server`](../../crates/cordis-server/README.md), built on **`ntex`**, **`tokio`**, **`serde`**, and **`futures-util`** with fiber-scoped dynamic routing and binary `postcard` protocol envelopes for WASM plugins.
+The primary native Rust HTTP and WebSocket example lives in [`examples/rust-server`](../rust-server/README.md), backed by [`crates/cordis-server`](../../crates/cordis-server/README.md) on **`ntex`**, **`tokio`**, **`serde`**, and **`futures-util`** with fiber-scoped dynamic routing and binary `postcard` protocol envelopes for WASM plugins.

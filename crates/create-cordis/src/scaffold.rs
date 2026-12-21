@@ -117,6 +117,11 @@ pub(crate) fn run_scaffold_with_reader<R: BufRead>(
         };
     }
 
+    if let Err(msg) = validate_git_if_requested(&args) {
+        eprintln!("error {msg}");
+        return 1;
+    }
+
     if let Err(err) = confirm_overwrite_if_needed(&target_state, &project, &args, reader) {
         return match err {
             StepError::Cancelled => 0,
@@ -351,7 +356,13 @@ fn run_dry_run(
     }
 
     if args.git {
-        println!("  Planned git: git init");
+        if supports_git() {
+            println!("  Planned git: git init");
+        } else {
+            println!("  Planned git: unavailable (`git` not found on PATH; omit `--git`)");
+            println!();
+            return Err(StepError::Failed(missing_git_error()));
+        }
     }
     println!();
     Ok(())
@@ -561,9 +572,24 @@ fn supports_git() -> bool {
         .is_ok_and(|s| s.success())
 }
 
+fn missing_git_error() -> String {
+    "requested `--git`, but the `git` binary was not found on PATH; install `git` or omit `--git`"
+        .to_string()
+}
+
+fn validate_git_if_requested(args: &CreateArgs) -> Result<(), String> {
+    if args.git && !supports_git() {
+        return Err(missing_git_error());
+    }
+    Ok(())
+}
+
 fn init_git(root_dir: &Path, args: &CreateArgs) -> Result<(), String> {
-    if !args.git || !supports_git() {
+    if !args.git {
         return Ok(());
+    }
+    if !supports_git() {
+        return Err(missing_git_error());
     }
     println!("  Initializing git repository ...");
     let output = Command::new("git")
@@ -612,7 +638,8 @@ fn print_next_steps(root_dir: &Path, cwd: &Path, project: &str, template: Builti
             println!("  You can test, build, and run it with:\n");
             print_cd_step(root_dir, cwd);
             println!("  cargo test");
-            println!("  cargo build --target wasm32-wasip2 --release");
+            println!("  cordis dev");
+            println!("  cordis build");
             println!("  cordis check");
             println!("  cordis doctor");
             println!("  cordis run");

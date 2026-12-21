@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use cordis_core::{Context, FiberOptions, FiberSnapshot, FiberState, Inject};
 use cordis_wasm_host::{
-    decode_postcard, encode_postcard, WasmPluginConfig, WasmPluginLoader, WasmPluginObserver,
-    WasmRpcService,
+    WasmPluginConfig, WasmPluginLoader, WasmPluginObserver, WasmRpcService, WasmTrustPolicy,
+    decode_postcard, encode_postcard,
 };
 use serde::{Deserialize, Serialize};
 
@@ -92,11 +92,9 @@ fn resolve_compiled_plugin_wasm() -> Result<PathBuf, Box<dyn std::error::Error>>
 }
 
 fn create_demo_loader() -> Result<WasmPluginLoader, Box<dyn std::error::Error>> {
-    Ok(WasmPluginLoader::with_defaults()?.with_allowed_events([
-        "request",
-        "host_greet",
-        "lifecycle:disposed",
-    ]))
+    Ok(WasmPluginLoader::with_defaults()?
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
+        .with_allowed_events(["request", "host_greet", "lifecycle:disposed"]))
 }
 
 async fn run_plugin_demo() -> Result<(PluginResponse, PluginResponse), Box<dyn std::error::Error>> {
