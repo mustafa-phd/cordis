@@ -1556,3 +1556,209 @@ fn client_directives_emit_shared_cordis_island_with_binary_postcard_props_and_di
         .unwrap_err();
     assert!(matches!(empty_media_err, TemplateError::Compile { .. }));
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn render_to_ssr_document_invokes_render_head_and_streams_out_of_order_suspense() {
+    use std::time::Duration;
+
+    use cordis_ssr::{PageInfo, RenderHead, h, style};
+    use cordis_template::{render_to_ssr_html_with_head, render_via_ssr_document_stream};
+
+    let compiler = TemplateCompiler::new();
+    let page_tpl = compiler
+        .compile(
+            r#"<main><slot name="slow"><span>Loading slow...</span></slot><slot name="fast"><span>Loading fast...</span></slot></main>"#,
+        )
+        .expect("compile suspense page");
+
+    let mut head = RenderHead::new();
+    head.register_fn(|info| {
+        vec![
+            h("meta")
+                .attr("name", "description")
+                .attr("content", format!("Page at {}", info.path)),
+        ]
+    })
+    .register_fn(|_| vec![style("main{display:block}")]);
+
+    let page_info = PageInfo::new("/dashboard", "Cordis <Dashboard>");
+    let render_ctx = RenderContext::new()
+        .with_async_slot("slow", || async {
+            tokio::time::sleep(Duration::from_millis(45)).await;
+            Ok("<section>SLOW_DATA</section>".to_owned())
+        })
+        .with_async_slot("fast", || async {
+            Ok("<section>FAST_DATA</section>".to_owned())
+        });
+
+    let mut stream = render_via_ssr_document_stream(
+        &page_tpl,
+        &HashMap::new(),
+        &render_ctx,
+        "en",
+        &page_info,
+        &head,
+    )
+    .expect("document stream");
+
+    let mut chunks = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        chunks.push(chunk.expect("ssr chunk"));
+    }
+
+    // Shell + swap runtime + fast boundary + slow boundary = 4 chunks.
+    assert_eq!(chunks.len(), 4, "chunks: {chunks:?}");
+    assert!(chunks[0].starts_with("<!doctype html><html lang=\"en\"><head>"));
+    assert!(chunks[0].contains("<title>Cordis &lt;Dashboard&gt;</title>"));
+    assert!(chunks[0].contains("<meta name=\"description\" content=\"Page at /dashboard\">"));
+    assert!(chunks[0].contains("<style>main{display:block}</style>"));
+    // Template <slot> fallbacks appear immediately in the initial shell chunk.
+    assert!(chunks[0].contains("<span>Loading slow...</span>"));
+    assert!(chunks[0].contains("<span>Loading fast...</span>"));
+    // Fast async slot swaps BEFORE slow async slot (out-of-order Suspense).
+    assert!(chunks[2].contains("<section>FAST_DATA</section>"));
+    assert!(chunks[3].contains("<section>SLOW_DATA</section>"));
+    assert!(chunks[3].ends_with("</body></html>"));
+
+    // Fragment-level RenderHead helper hoists head nodes into an enclosing document.
+    let frag = render_to_ssr_html_with_head(
+        &compiler.compile("<p>Inner</p>").unwrap(),
+        &HashMap::new(),
+        &RenderContext::new(),
+        &page_info,
+        &head,
+    )
+    .expect("fragment with head");
+    let composed = cordis_ssr::document(
+        "en",
+        h("head").child(h("title").text("Shell")),
+        h("body").child(frag),
+    );
+    let rendered = cordis_ssr::render_to_string(composed).await;
+    let meta_pos = rendered
+        .find("<meta name=\"description\" content=\"Page at /dashboard\">")
+        .expect("hoisted meta");
+    let head_close = rendered.find("</head>").expect("</head>");
+    let body_pos = rendered.find("<p>Inner</p>").expect("inner body");
+    assert!(meta_pos < head_close && head_close < body_pos);
+}
+
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+#[tokio::test]
+async fn mount_template_route_serves_html_streams_head_and_unmounts_on_dispose() {
+    use cordis_core::{Component, Context, CoreError, EffectOutput};
+    use cordis_server::{InjectRequest, Server, ServerConfig};
+    use cordis_ssr::{PageInfo, RenderHead, h};
+    use cordis_template::{
+        mount_template_route, mount_template_stream_route, mount_template_stream_route_with_head,
+    };
+
+    let root = Context::new();
+    let server = Server::new_in_memory(&root, ServerConfig::default()).expect("server");
+
+    let templates = Arc::new(TemplateService::new());
+    templates
+        .register_template("pages/hello.astro", "<h1>Hello {props.name}!</h1>")
+        .expect("register hello template");
+    templates
+        .register_template("pages/stream.astro", "<article>Stream {props.id}</article>")
+        .expect("register stream template");
+    let _tpl_disp = root
+        .provide(Arc::clone(&templates))
+        .expect("provide template service");
+
+    let mut head = RenderHead::new();
+    head.register_fn(|info| {
+        vec![
+            h("meta")
+                .attr("name", "x-route")
+                .attr("content", info.path.clone()),
+        ]
+    });
+    let head = Arc::new(head);
+
+    let head_for_plugin = Arc::clone(&head);
+    let route_plugin = Component::new(move |ctx: Context| -> Result<EffectOutput, CoreError> {
+        mount_template_route(&ctx, "/hello/:name", "pages/hello.astro", |req| {
+            let mut props = HashMap::new();
+            let name = req.params().get("name").unwrap_or("world").to_owned();
+            props.insert("name".to_owned(), TemplateValue::String(name));
+            props
+        })
+        .map_err(|e| CoreError::custom(e.to_string()))?;
+
+        mount_template_stream_route(&ctx, "/stream/:id", "pages/stream.astro", |req| {
+            let mut props = HashMap::new();
+            let id = req.params().get("id").unwrap_or("0").to_owned();
+            props.insert("id".to_owned(), TemplateValue::String(id));
+            props
+        })
+        .map_err(|e| CoreError::custom(e.to_string()))?;
+
+        mount_template_stream_route_with_head(
+            &ctx,
+            "/doc/:id",
+            "pages/stream.astro",
+            "en",
+            Arc::clone(&head_for_plugin),
+            |req| {
+                let id = req.params().get("id").unwrap_or("0").to_owned();
+                let mut props = HashMap::new();
+                props.insert("id".to_owned(), TemplateValue::String(id.clone()));
+                (
+                    PageInfo::new(req.path().to_owned(), format!("Doc {id}")),
+                    props,
+                )
+            },
+        )
+        .map_err(|e| CoreError::custom(e.to_string()))?;
+
+        Ok(EffectOutput::None)
+    })
+    .with_name("template-routes-test")
+    .with_inject(["std:server", TEMPLATE_SERVICE_NAME]);
+
+    let fiber = root
+        .use_component(route_plugin)
+        .expect("mount route plugin");
+    fiber.await_active().await.expect("route plugin active");
+
+    // 1. Buffered mount_template_route serves escaped HTML with text/html; charset=utf-8
+    let res = server
+        .inject(InjectRequest::get("/hello/Cordis%3C1%3E"))
+        .await;
+    assert_eq!(res.status(), 200);
+    assert_eq!(
+        res.headers().get("content-type").as_deref(),
+        Some("text/html; charset=utf-8")
+    );
+    assert_eq!(res.text(), "<h1>Hello Cordis&lt;1&gt;!</h1>");
+
+    // 2. Streaming mount_template_stream_route streams compiled template HTML
+    let stream_res = server.inject(InjectRequest::get("/stream/42")).await;
+    assert_eq!(stream_res.status(), 200);
+    assert_eq!(
+        stream_res.headers().get("content-type").as_deref(),
+        Some("text/html; charset=utf-8")
+    );
+    assert_eq!(stream_res.text(), "<article>Stream 42</article>");
+
+    // 3. Document streaming route invokes RenderHead hooks
+    let doc_res = server.inject(InjectRequest::get("/doc/99")).await;
+    assert_eq!(doc_res.status(), 200);
+    let doc_html = doc_res.text();
+    assert!(doc_html.starts_with("<!doctype html><html lang=\"en\"><head>"));
+    assert!(doc_html.contains("<title>Doc 99</title>"));
+    assert!(doc_html.contains("<meta name=\"x-route\" content=\"/doc/99\">"));
+    assert!(doc_html.contains("<article>Stream 99</article>"));
+
+    // 4. Disposing the owning plugin fiber unmounts all template routes automatically
+    fiber.dispose().await.expect("dispose route plugin");
+    let after_dispose = server.inject(InjectRequest::get("/hello/Cordis")).await;
+    assert_eq!(after_dispose.status(), 404);
+    let after_dispose_stream = server.inject(InjectRequest::get("/stream/42")).await;
+    assert_eq!(after_dispose_stream.status(), 404);
+    let after_dispose_doc = server.inject(InjectRequest::get("/doc/99")).await;
+    assert_eq!(after_dispose_doc.status(), 404);
+}

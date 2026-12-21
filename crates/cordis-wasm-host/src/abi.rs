@@ -24,8 +24,10 @@ pub use cordis_guest::services::server::{
 pub use cordis_guest::services::ssr::{
     FragmentBody as SsrFragmentBody, FragmentRequest as SsrFragmentRequest,
     FragmentResponse as SsrFragmentResponse, HeadElement as SsrHeadElement,
-    RegisterHeadHookRequest, RegisterHeadHookResponse, RenderFragmentRequest,
-    RenderFragmentResponse, UnregisterHeadHookRequest, UnregisterHeadHookResponse,
+    RegisterHeadHookRequest, RegisterHeadHookResponse, RegisterSlotProviderRequest,
+    RegisterSlotProviderResponse, RenderFragmentRequest, RenderFragmentResponse,
+    RenderTemplateRequest, RenderTemplateResponse, SlotProviderSource, UnregisterHeadHookRequest,
+    UnregisterHeadHookResponse, UnregisterSlotProviderRequest, UnregisterSlotProviderResponse,
 };
 pub use cordis_guest::services::timer::{
     CancelTimerRequest, CancelTimerResponse, ScheduleTimerRequest, ScheduleTimerResponse,

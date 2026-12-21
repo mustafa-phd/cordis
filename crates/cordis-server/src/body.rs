@@ -541,7 +541,7 @@ impl From<Bytes> for BodyChunk {
 pub type BoxChunkStream = Pin<Box<dyn Stream<Item = Result<BodyChunk, ServerError>> + Send>>;
 
 /// Internal incoming body representation preserving native `ntex::util::Bytes` chunks on native targets.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "proxy"))]
 pub(crate) enum NativeIncomingBody {
     Empty,
     Buffered(Vec<u8>),
@@ -1094,7 +1094,7 @@ impl Request {
 
     /// Takes ownership of the incoming request body preserving native `ntex::util::Bytes`
     /// chunks where available, enforcing [`BodyLimit`] identically to [`Self::take_body`].
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "proxy"))]
     pub(crate) async fn take_native_body(&self) -> Result<NativeIncomingBody, ServerError> {
         let limit = self.body_limit().effective_bytes();
 
@@ -1825,6 +1825,21 @@ impl Response {
         self
     }
 
+    /// Sets a buffered UTF-8 HTML response body, defaulting `content-type` to
+    /// `text/html; charset=utf-8` when absent (preserving any caller-set `content-type`),
+    /// and marks the response as claimed.
+    pub fn set_html(&self, html: &str) -> &Self {
+        let mut guard = lock(&self.inner);
+        if !guard.headers.has("content-type") {
+            guard
+                .headers
+                .set("content-type", "text/html; charset=utf-8");
+        }
+        guard.body = ResponseBody::Bytes(html.as_bytes().to_vec());
+        guard.claimed = true;
+        self
+    }
+
     /// Streams a `cordis_ssr::Html` document directly as zero-copy `bytes::Bytes` chunks
     /// using default [`cordis_ssr::RenderOptions`], defaulting `content-type` to
     /// `text/html; charset=utf-8` if not already set, and marks the response as claimed.
@@ -2071,6 +2086,54 @@ mod tests {
         assert_eq!(
             sanitize_content_type("text/plain\x7fbar"),
             "application/octet-stream"
+        );
+    }
+
+    #[test]
+    fn response_set_html_sets_default_content_type_preserves_override_and_marks_claimed() {
+        use futures_util::FutureExt;
+
+        let res = Response::new();
+        assert!(!res.claimed());
+        res.set_html("<!doctype html><h1>Hello, Cordis — 世界</h1>");
+        assert!(res.claimed());
+        assert_eq!(
+            res.headers().get("content-type").as_deref(),
+            Some("text/html; charset=utf-8")
+        );
+        let body = res
+            .read_text()
+            .now_or_never()
+            .expect("buffered html resolves immediately")
+            .expect("buffered html read ok");
+        assert_eq!(body, "<!doctype html><h1>Hello, Cordis — 世界</h1>");
+
+        // Preserves explicitly configured content-type header.
+        let custom = Response::new();
+        custom.set_header("content-type", "application/xhtml+xml; charset=utf-8");
+        custom.set_html("<html xmlns=\"http://www.w3.org/1999/xhtml\"/>");
+        assert!(custom.claimed());
+        assert_eq!(
+            custom.headers().get("content-type").as_deref(),
+            Some("application/xhtml+xml; charset=utf-8")
+        );
+        let custom_body = custom
+            .read_text()
+            .now_or_never()
+            .expect("custom buffered html resolves immediately")
+            .expect("custom buffered html read ok");
+        assert_eq!(
+            custom_body,
+            "<html xmlns=\"http://www.w3.org/1999/xhtml\"/>"
+        );
+
+        // Empty HTML still claims the response and sets default content-type.
+        let empty = Response::new();
+        empty.set_html("");
+        assert!(empty.claimed());
+        assert_eq!(
+            empty.headers().get("content-type").as_deref(),
+            Some("text/html; charset=utf-8")
         );
     }
 

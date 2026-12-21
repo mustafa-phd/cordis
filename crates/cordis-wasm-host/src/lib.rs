@@ -34,19 +34,28 @@ pub use abi::{
     KvDeleteResponse, KvExistsRequest, KvExistsResponse, KvGetRequest, KvGetResponse,
     KvListKeysRequest, KvListKeysResponse, KvSetRequest, ListPackagesResponse, LogRpcLevel,
     LogRpcRequest, POSTCARD_CONTENT_TYPE, PackageInfo, RegisterHeadHookRequest,
-    RegisterHeadHookResponse, RegisterRouteRequest, RegisterRouteResponse, RenderFragmentRequest,
-    RenderFragmentResponse, ResolvePackageRequest, ResolvePackageResponse, SERVICE_ENV,
-    SERVICE_HTTP, SERVICE_KV, SERVICE_LOGGER, SERVICE_PACKAGE_MANAGER, SERVICE_SERVER, SERVICE_SSR,
-    SERVICE_TIMER, SERVICE_VARIABLES, ScheduleTimerRequest, ScheduleTimerResponse, SsrFragmentBody,
+    RegisterHeadHookResponse, RegisterRouteRequest, RegisterRouteResponse,
+    RegisterSlotProviderRequest, RegisterSlotProviderResponse, RenderFragmentRequest,
+    RenderFragmentResponse, RenderTemplateRequest, RenderTemplateResponse, ResolvePackageRequest,
+    ResolvePackageResponse, SERVICE_ENV, SERVICE_HTTP, SERVICE_KV, SERVICE_LOGGER,
+    SERVICE_PACKAGE_MANAGER, SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER, SERVICE_VARIABLES,
+    ScheduleTimerRequest, ScheduleTimerResponse, SlotProviderSource, SsrFragmentBody,
     SsrFragmentRequest, SsrFragmentResponse, SsrHeadElement, UnregisterHeadHookRequest,
     UnregisterHeadHookResponse, UnregisterRouteRequest, UnregisterRouteResponse,
-    VariableGetRequest, VariableGetResponse, VariableListKeysResponse, WasmEventEnvelope,
-    WasmPluginConfig, decode_postcard, encode_postcard,
+    UnregisterSlotProviderRequest, UnregisterSlotProviderResponse, VariableGetRequest,
+    VariableGetResponse, VariableListKeysResponse, WasmEventEnvelope, WasmPluginConfig,
+    decode_postcard, encode_postcard,
 };
 #[cfg(all(not(target_arch = "wasm32"), feature = "package-manager-bridge"))]
 pub use bridges::package_manager_rpc_service;
 #[cfg(all(not(target_arch = "wasm32"), feature = "ntex"))]
 pub use bridges::server_rpc_service_with_bridge;
+#[cfg(all(not(target_arch = "wasm32"), feature = "ssr-bridge"))]
+pub use bridges::{
+    DEFAULT_MAX_GLOBAL_SLOT_PROVIDERS, DEFAULT_MAX_OUTPUT_BYTES,
+    DEFAULT_MAX_SLOT_PROVIDERS_PER_PLUGIN, RegisteredHeadHook, RegisteredSlotProvider, SsrBridge,
+    SsrFragmentRenderer, SsrTemplateRenderer, sanitize_guest_output, ssr_rpc_service,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use bridges::{
     DEFAULT_MAX_HTTP_REDIRECTS, HttpRpcExecutor, KvStore, KvStoreLimits, RegisteredWasmRoute,
@@ -55,8 +64,6 @@ pub use bridges::{
     logger_rpc_service, logger_rpc_service_with_sink, server_rpc_service, timer_rpc_service,
     timer_rpc_service_with_global_limit, variables_rpc_service,
 };
-#[cfg(all(not(target_arch = "wasm32"), feature = "ssr-bridge"))]
-pub use bridges::{RegisteredHeadHook, SsrBridge, SsrFragmentRenderer, ssr_rpc_service};
 #[cfg(all(not(target_arch = "wasm32"), feature = "http-bridge"))]
 pub use bridges::{http_client_rpc_service, http_client_rpc_service_with_policy};
 pub use error::{WasmErrorContext, WasmHostError, WasmLifecycleStage, WasmTrapKind};

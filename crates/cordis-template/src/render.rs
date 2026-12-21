@@ -13,9 +13,9 @@ use std::task::{Context, Poll};
 
 use cordis_core::integrity::Blake3Hash;
 use cordis_ssr::{
-    ClientDirective, ErrorMode, FALLBACK, Html, HtmlStream, RenderOptions, SsrError,
-    encode_island_props, escape_attr, escape_script_json, escape_style, escape_template,
-    escape_text, fragment, raw, render_stream_with_options,
+    ClientDirective, ErrorMode, FALLBACK, Html, HtmlStream, PageInfo, RenderHead, RenderOptions,
+    SsrError, encode_island_props, escape_attr, escape_script_json, escape_style, escape_template,
+    escape_text, fragment, h, raw, render_stream_with_options,
     render_to_string_with_options as ssr_render_to_string_with_options, try_suspense,
     write_island_open_with_encoded_props,
 };
@@ -109,7 +109,10 @@ impl RenderContext {
 /// Ordered output segment produced while evaluating flat template IR.
 enum OutputSegment {
     Ready(String),
-    Pending(BoxFuture<'static, Result<String, TemplateError>>),
+    Pending {
+        fallback: Option<String>,
+        fut: BoxFuture<'static, Result<String, TemplateError>>,
+    },
 }
 
 /// Output sink for IR evaluation: writes directly into a pre-sized `String` for synchronous
@@ -133,6 +136,7 @@ impl RenderSink<'_> {
 
     fn push_pending(
         &mut self,
+        fallback: Option<String>,
         fut: BoxFuture<'static, Result<String, TemplateError>>,
     ) -> Result<(), TemplateError> {
         match self {
@@ -141,7 +145,7 @@ impl RenderSink<'_> {
                     .to_owned(),
             )),
             Self::Segments(segments) => {
-                segments.push(OutputSegment::Pending(fut));
+                segments.push(OutputSegment::Pending { fallback, fut });
                 Ok(())
             }
         }
@@ -286,7 +290,7 @@ pub fn render_stream(
                 }
                 current_ready.push_str(&s);
             }
-            OutputSegment::Pending(fut) => {
+            OutputSegment::Pending { fut, .. } => {
                 if !current_ready.is_empty() {
                     queue.push_back(StreamEntry::Ready(std::mem::take(&mut current_ready)));
                 }
@@ -353,8 +357,12 @@ pub fn render_to_ssr_html(
                     nodes.push(raw(s));
                 }
             }
-            OutputSegment::Pending(fut) => {
-                nodes.push(try_suspense(Html::Empty, async move {
+            OutputSegment::Pending { fallback, fut } => {
+                let fallback_html = match fallback {
+                    Some(fb) if !fb.is_empty() => raw(fb),
+                    _ => Html::Empty,
+                };
+                nodes.push(try_suspense(fallback_html, async move {
                     fut.await
                         .map(raw)
                         .map_err(|e| SsrError::Deferred(e.to_string()))
@@ -363,6 +371,58 @@ pub fn render_to_ssr_html(
         }
     }
     Ok(fragment(nodes))
+}
+
+/// Converts a [`CompiledTemplate`] into a [`cordis_ssr::Html`] fragment that also
+/// carries deduplicated `<head>` contributions from [`RenderHead`] hooks for `page`.
+///
+/// When composed inside a [`cordis_ssr::document`], `cordis-ssr` automatically hoists
+/// the collected `Html::Head` nodes into the document `<head>` while preserving
+/// out-of-order `Suspense` streaming for any async slots.
+pub fn render_to_ssr_html_with_head(
+    template: &CompiledTemplate,
+    props: &HashMap<String, TemplateValue>,
+    ctx: &RenderContext,
+    page: &PageInfo,
+    head: &RenderHead,
+) -> Result<Html, TemplateError> {
+    let body = render_to_ssr_html(template, props, ctx)?;
+    let head_nodes = head.collect(page);
+    if head_nodes.is_empty() {
+        Ok(body)
+    } else {
+        Ok(fragment([Html::Head(head_nodes), body]))
+    }
+}
+
+/// Converts a [`CompiledTemplate`] into a complete HTML5 [`cordis_ssr::Html`] document
+/// with standard UTF-8/viewport metadata, escaped `<title>`, deduplicated [`RenderHead`]
+/// hook contributions for `page`, and out-of-order `Suspense` streaming for async slots.
+pub fn render_to_ssr_document(
+    template: &CompiledTemplate,
+    props: &HashMap<String, TemplateValue>,
+    ctx: &RenderContext,
+    lang: &'static str,
+    page: &PageInfo,
+    head: &RenderHead,
+) -> Result<Html, TemplateError> {
+    let body_content = render_to_ssr_html(template, props, ctx)?;
+    Ok(head.document(lang, page, h("body").child(body_content)))
+}
+
+/// Renders a [`CompiledTemplate`] as a full HTML5 [`HtmlStream`] through [`RenderHead`]
+/// hooks and [`cordis_ssr::render_stream_with_options`], preserving out-of-order
+/// `Suspense` fallbacks and swaps.
+pub fn render_via_ssr_document_stream(
+    template: &CompiledTemplate,
+    props: &HashMap<String, TemplateValue>,
+    ctx: &RenderContext,
+    lang: &'static str,
+    page: &PageInfo,
+    head: &RenderHead,
+) -> Result<HtmlStream, TemplateError> {
+    let doc = render_to_ssr_document(template, props, ctx, lang, page, head)?;
+    Ok(render_stream_with_options(doc, ctx.options.clone()))
 }
 
 /// Renders a template through [`cordis_ssr::render_stream_with_options`] returning a native [`HtmlStream`].
@@ -452,7 +512,7 @@ fn eval_template_into(
                 .iter()
                 .filter_map(|seg| match seg {
                     OutputSegment::Ready(s) => Some(OutputSegment::Ready(s.clone())),
-                    OutputSegment::Pending(_) => None,
+                    OutputSegment::Pending { .. } => None,
                 })
                 .collect();
             if !cloned.is_empty() {
@@ -697,11 +757,36 @@ fn eval_ops_into(
                     for seg in slot_segs {
                         match seg {
                             OutputSegment::Ready(s) => sink.push_str(&s),
-                            OutputSegment::Pending(fut) => sink.push_pending(fut)?,
+                            OutputSegment::Pending { fallback, fut } => {
+                                sink.push_pending(fallback, fut)?;
+                            }
                         }
                     }
                 } else if let Some(producer) = ctx.async_slots.get(key) {
-                    sink.push_pending(producer())?;
+                    let fallback_html = if !fallback.is_empty()
+                        && matches!(sink, RenderSink::Segments(_))
+                        && depth < ctx.max_component_depth
+                    {
+                        let mut fb_buf = String::new();
+                        let mut fb_sink = RenderSink::Direct(&mut fb_buf);
+                        match eval_ops_into(
+                            fallback,
+                            locals,
+                            dense_slots,
+                            emitted_styles,
+                            loop_iterations,
+                            ctx,
+                            depth + 1,
+                            stack,
+                            &mut fb_sink,
+                        ) {
+                            Ok(()) if !fb_buf.is_empty() => Some(fb_buf),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    sink.push_pending(fallback_html, producer())?;
                 } else if !fallback.is_empty() {
                     if depth + 1 > ctx.max_component_depth {
                         return Err(TemplateError::Render(format!(

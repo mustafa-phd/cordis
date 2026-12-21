@@ -12,8 +12,9 @@ default = ["ntex"]
 ntex = ["dep:cordis-server"]
 http-bridge = ["dep:cordis-http"]
 ssr-bridge = ["dep:cordis-ssr"]
+template-bridge = ["ssr-bridge", "dep:cordis-template"]
 package-manager-bridge = ["dep:cordis-package-manager"]
-all-bridges = ["ntex", "http-bridge", "ssr-bridge", "package-manager-bridge"]
+all-bridges = ["ntex", "http-bridge", "ssr-bridge", "template-bridge", "package-manager-bridge"]
 
 [dependencies]
 cordis-core = { path = "../cordis-core" }
@@ -28,6 +29,7 @@ cordis-logger = { path = "../cordis-logger" }
 cordis-package-manager = { path = "../cordis-package-manager", optional = true }
 cordis-server = { path = "../cordis-server", optional = true }
 cordis-ssr = { path = "../cordis-ssr", optional = true }
+cordis-template = { path = "../cordis-template", optional = true }
 cordis-timer = { path = "../cordis-timer" }
 futures-util = { workspace = true }
 tokio = { workspace = true, features = ["fs", "net", "rt", "sync"] }

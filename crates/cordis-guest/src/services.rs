@@ -677,6 +677,141 @@ pub mod ssr {
         )?;
         Ok(resp.removed)
     }
+
+    /// Request to render a host-registered template through the `ssr` service (`ssr::render_template`).
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct RenderTemplateRequest {
+        /// Logical template identifier or path registered on the host.
+        pub template_id: String,
+        /// Opaque binary `postcard`-encoded props payload.
+        pub props: Vec<u8>,
+    }
+
+    /// Response returned by `ssr::render_template`.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct RenderTemplateResponse {
+        /// Rendered and host-bounded HTML output.
+        pub html: String,
+    }
+
+    /// Untrusted content source contributed by a WASM plugin to a named layout slot.
+    ///
+    /// All guest slot output is escaped on the host with `cordis_ssr::escape_text`
+    /// and bounded by `MAX_OUTPUT` — external WASM plugins never receive raw HTML bypasses.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum SlotProviderSource {
+        /// Static untrusted text contribution (HTML-escaped on the host).
+        Text(String),
+        /// Dynamic guest event name invoked via `lifecycle.on-event` (output HTML-escaped on the host).
+        Event(String),
+    }
+
+    /// Request to register a named layout slot provider (`ssr::register_slot_provider`).
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct RegisterSlotProviderRequest {
+        /// Target named layout slot (e.g. `"sidebar"`, `"footer"`).
+        pub slot_name: String,
+        /// Static text or dynamic guest event source (always escaped on the host).
+        pub source: SlotProviderSource,
+        /// Ordering priority within the slot (lower values render earlier).
+        pub priority: i32,
+    }
+
+    /// Response returned by `ssr::register_slot_provider`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct RegisterSlotProviderResponse {
+        /// Host-assigned slot provider handle ID.
+        pub slot_id: u64,
+    }
+
+    /// Request to unregister a previously registered layout slot provider (`ssr::unregister_slot_provider`).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct UnregisterSlotProviderRequest {
+        /// Slot provider ID returned by [`register_slot_provider`].
+        pub slot_id: u64,
+    }
+
+    /// Response returned by `ssr::unregister_slot_provider`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct UnregisterSlotProviderResponse {
+        /// `true` if the slot provider existed and was removed.
+        pub removed: bool,
+    }
+
+    /// Renders a host-registered template with typed `postcard`-encoded `props`.
+    #[cfg(feature = "runtime")]
+    pub fn render_template<P: Serialize + ?Sized>(
+        template_id: &str,
+        props: &P,
+    ) -> Result<RenderTemplateResponse, GuestError> {
+        let props_bytes = crate::codec::encode(props)?;
+        call_service(
+            SERVICE_SSR,
+            "render_template",
+            &RenderTemplateRequest {
+                template_id: template_id.to_string(),
+                props: props_bytes,
+            },
+        )
+    }
+
+    /// Registers a named layout slot provider owned by the calling plugin.
+    #[cfg(feature = "runtime")]
+    pub fn register_slot_provider(
+        slot_name: &str,
+        source: SlotProviderSource,
+        priority: i32,
+    ) -> Result<u64, GuestError> {
+        let resp: RegisterSlotProviderResponse = call_service(
+            SERVICE_SSR,
+            "register_slot_provider",
+            &RegisterSlotProviderRequest {
+                slot_name: slot_name.to_string(),
+                source,
+                priority,
+            },
+        )?;
+        Ok(resp.slot_id)
+    }
+
+    /// Convenience helper registering a static text layout slot contribution (escaped on host).
+    #[cfg(feature = "runtime")]
+    pub fn register_slot_text(
+        slot_name: &str,
+        text: &str,
+        priority: i32,
+    ) -> Result<u64, GuestError> {
+        register_slot_provider(
+            slot_name,
+            SlotProviderSource::Text(text.to_string()),
+            priority,
+        )
+    }
+
+    /// Convenience helper registering a dynamic event-backed layout slot provider (output escaped on host).
+    #[cfg(feature = "runtime")]
+    pub fn register_slot_event(
+        slot_name: &str,
+        event_name: &str,
+        priority: i32,
+    ) -> Result<u64, GuestError> {
+        register_slot_provider(
+            slot_name,
+            SlotProviderSource::Event(event_name.to_string()),
+            priority,
+        )
+    }
+
+    /// Unregisters a previously registered layout slot provider by ID.
+    #[cfg(feature = "runtime")]
+    pub fn unregister_slot_provider(slot_id: u64) -> Result<bool, GuestError> {
+        let resp: UnregisterSlotProviderResponse = call_service(
+            SERVICE_SSR,
+            "unregister_slot_provider",
+            &UnregisterSlotProviderRequest { slot_id },
+        )?;
+        Ok(resp.removed)
+    }
 }
 
 /// Typed `postcard` client for the `package_manager` host service.
@@ -998,5 +1133,67 @@ pub mod variables {
     pub fn list_keys() -> Result<Vec<String>, GuestError> {
         let resp: VariableListKeysResponse = call_service(SERVICE_VARIABLES, "list_keys", &())?;
         Ok(resp.keys)
+    }
+}
+
+#[cfg(all(test, feature = "runtime", not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use crate::testing::TestHarness;
+
+    #[test]
+    fn ssr_template_and_slot_provider_postcard_helpers_round_trip() {
+        let harness = TestHarness::new();
+
+        harness.mock_service_typed::<ssr::RenderTemplateRequest, ssr::RenderTemplateResponse, _>(
+            SERVICE_SSR,
+            "render_template",
+            |req| {
+                let title: String = crate::codec::decode(&req.props).unwrap();
+                Ok(ssr::RenderTemplateResponse {
+                    html: alloc::format!("<h1>{}:{title}</h1>", req.template_id),
+                })
+            },
+        );
+        let rendered = ssr::render_template("pages/home.astro", &"Cordis").unwrap();
+        assert_eq!(rendered.html, "<h1>pages/home.astro:Cordis</h1>");
+
+        harness.mock_service_typed::<
+            ssr::RegisterSlotProviderRequest,
+            ssr::RegisterSlotProviderResponse,
+            _,
+        >(SERVICE_SSR, "register_slot_provider", |req| {
+            match req.source {
+                ssr::SlotProviderSource::Text(ref t) => {
+                    assert_eq!(req.slot_name, "sidebar");
+                    assert_eq!(t, "widget");
+                    assert_eq!(req.priority, 5);
+                    Ok(ssr::RegisterSlotProviderResponse { slot_id: 11 })
+                }
+                ssr::SlotProviderSource::Event(ref ev) => {
+                    assert_eq!(req.slot_name, "footer");
+                    assert_eq!(ev, "slot:footer");
+                    assert_eq!(req.priority, 10);
+                    Ok(ssr::RegisterSlotProviderResponse { slot_id: 12 })
+                }
+            }
+        });
+        assert_eq!(ssr::register_slot_text("sidebar", "widget", 5).unwrap(), 11);
+        assert_eq!(
+            ssr::register_slot_event("footer", "slot:footer", 10).unwrap(),
+            12
+        );
+
+        harness.mock_service_typed::<
+            ssr::UnregisterSlotProviderRequest,
+            ssr::UnregisterSlotProviderResponse,
+            _,
+        >(SERVICE_SSR, "unregister_slot_provider", |req| {
+            Ok(ssr::UnregisterSlotProviderResponse {
+                removed: req.slot_id == 11,
+            })
+        });
+        assert!(ssr::unregister_slot_provider(11).unwrap());
+        assert!(!ssr::unregister_slot_provider(99).unwrap());
     }
 }

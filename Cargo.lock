@@ -625,6 +625,7 @@ version = "0.1.0"
 dependencies = [
  "cordis-core",
  "cordis-fs",
+ "cordis-server",
  "cordis-ssr",
  "futures-util",
  "postcard",
@@ -653,6 +654,7 @@ dependencies = [
  "cordis-package-manager",
  "cordis-server",
  "cordis-ssr",
+ "cordis-template",
  "cordis-timer",
  "futures-util",
  "postcard",
