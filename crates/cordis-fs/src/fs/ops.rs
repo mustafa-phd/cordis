@@ -1,14 +1,16 @@
+use std::future::Future;
+
 use futures_util::{StreamExt, stream};
 use url::Url;
 
 use crate::entry::{
     AccessMode, EntryType, MkdirOptions, ReadOptions, RemoveOptions, ResolveAndStatResult,
-    StatOptions, Stats, WriteOptions, WriteResult,
+    StatOptions, Stats, VersionedText, WriteOptions, WriteResult,
 };
 use crate::error::{FsError, FsErrorCode, FsResult};
 use crate::intercept::FsPermissionSet;
 use crate::path::{PathInput, is_hierarchical, resolve_path};
-use crate::provider::{ByteStream, FsProvider, RangeCapability};
+use crate::provider::{ByteStream, FsProvider, RangeCapability, ReadResult, collect_stream};
 use crate::ref_::{DirEntryRef, DirRef, EntryRef, FileRef, WriteSource};
 use crate::slice::{SliceRange, resolve_slices, slice_stream};
 use crate::version::match_version;
@@ -19,6 +21,21 @@ use super::service::Fs;
 
 pub(super) fn has_versioned_stat(provider: &dyn FsProvider) -> bool {
     provider.capabilities().conditional.stat && provider.supported_ops().stat
+}
+
+pub(crate) fn decode_utf8_strip_bom(bytes: Vec<u8>) -> String {
+    match String::from_utf8(bytes) {
+        Ok(mut text) => {
+            if text.starts_with('\u{FEFF}') {
+                text.drain(..'\u{FEFF}'.len_utf8());
+            }
+            text
+        }
+        Err(err) => {
+            let text = String::from_utf8_lossy(err.as_bytes());
+            text.strip_prefix('\u{FEFF}').unwrap_or(&text).to_owned()
+        }
+    }
 }
 
 fn file_size(stats: &Stats) -> Option<u64> {
@@ -40,13 +57,46 @@ impl Fs {
         self.file(path)?.append(data, options).await
     }
 
-    /// Internal read pipeline implementing range resolution, stream slicing, and conditional read fallbacks.
-    pub(crate) fn read_stream(
+    /// Read a file as UTF-8 text (stripping a leading UTF-8 BOM if present) along with
+    /// the version reported by the provider, if any.
+    pub async fn read_text_with_version(
+        &self,
+        path: impl Into<PathInput>,
+        if_match: Option<String>,
+    ) -> FsResult<VersionedText> {
+        let url = self.resolve(path)?;
+        self.read_text_with_version_url(&url, &[], if_match).await
+    }
+
+    /// Returns `true` if the provider mounted for `path` declares conditional `stat` support.
+    pub fn supports_versioned_stat(&self, path: impl Into<PathInput>) -> FsResult<bool> {
+        let url = self.resolve(path)?;
+        let mount = self.route(&url)?;
+        Ok(has_versioned_stat(mount.provider.as_ref()))
+    }
+
+    /// Internal versioned text read pipeline used by [`Fs::read_text_with_version`] and [`FileRef::text_with_version`].
+    pub(crate) async fn read_text_with_version_url(
         &self,
         url: &Url,
         slices: &[SliceRange],
         if_match: Option<String>,
-    ) -> FsResult<ByteStream> {
+    ) -> FsResult<VersionedText> {
+        let result = self.open_read(url, slices, if_match)?.await?;
+        let bytes = collect_stream(result.stream).await?;
+        Ok(VersionedText {
+            text: decode_utf8_strip_bom(bytes),
+            version: result.version,
+        })
+    }
+
+    /// Internal read pipeline implementing range resolution, stream slicing, and conditional read fallbacks.
+    fn open_read(
+        &self,
+        url: &Url,
+        slices: &[SliceRange],
+        if_match: Option<String>,
+    ) -> FsResult<impl Future<Output = FsResult<ReadResult>> + Send + 'static> {
         self.check_policy(url, FsPermissionSet::READ, "read")?;
         let mount = self.route(url)?;
         mount.require_op(FsOp::Read, url)?;
@@ -68,7 +118,7 @@ impl Fs {
         let url = url.clone();
         let slices = slices.to_vec();
         let policy = self.policy.clone();
-        let open_fut = async move {
+        Ok(async move {
             let provider = mount.provider.as_ref();
             let prefix = mount.prefix.as_str();
 
@@ -109,7 +159,10 @@ impl Fs {
                     for slice in rest {
                         stream = slice_stream(stream, slice);
                     }
-                    Ok::<ByteStream, FsError>(stream)
+                    Ok::<ReadResult, FsError>(ReadResult {
+                        stream,
+                        version: result.version,
+                    })
                 }
             };
 
@@ -155,11 +208,20 @@ impl Fs {
             } else {
                 do_read(ReadOptions::default(), slices).await
             }
-        };
+        })
+    }
 
+    /// Internal read pipeline implementing range resolution, stream slicing, and conditional read fallbacks.
+    pub(crate) fn read_stream(
+        &self,
+        url: &Url,
+        slices: &[SliceRange],
+        if_match: Option<String>,
+    ) -> FsResult<ByteStream> {
+        let open_fut = self.open_read(url, slices, if_match)?;
         // Defer opening into a stream so routing/capability errors are synchronous while I/O errors surface on stream poll.
         let deferred = stream::once(open_fut).flat_map(|res| match res {
-            Ok(s) => s,
+            Ok(read) => read.stream,
             Err(err) => Box::pin(stream::once(async move { Err(err) })),
         });
         Ok(Box::pin(deferred))

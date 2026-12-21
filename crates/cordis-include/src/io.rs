@@ -3,13 +3,13 @@ use std::sync::atomic::Ordering;
 
 use cordis_config_core::{
     ConfigValue, Journal, LoadReconcileError, SpecHostBoundary as _, apply_journal_with_ledger,
-    apply_patches, dump_json, dump_yaml, merge_journal, overlay_layers_to_patches,
+    apply_patches, dump_json_array, dump_yaml_array, merge_journal, overlay_layers_to_patches,
     parse_overlay_yaml, parse_yaml_with_offsets,
 };
 use cordis_core::integrity::{Blake3Hash, blake3_hash};
 use cordis_core::lock::lock;
-use cordis_fs::{AccessMode, FsErrorCode, PathInput, StatOptions, WriteOptions};
-use futures_util::future::join_all;
+use cordis_fs::{AccessMode, FsErrorCode, PathInput, StatOptions, VersionedText, WriteOptions};
+use futures_util::future::{join, join_all};
 
 use crate::error::IncludeError;
 use crate::state::{ConfigFormat, Include, IncludeInner, compute_composite_digest};
@@ -35,24 +35,11 @@ impl Include {
     }
 
     pub(crate) async fn read_and_reconcile(&self) -> Result<(), IncludeError> {
-        let version = self
+        let base_file = self
             .state
             .fs
-            .stat(
-                PathInput::from(self.state.url.clone()),
-                StatOptions::default(),
-            )
-            .await
-            .ok()
-            .and_then(|stats| stats.version);
-        let content = self
-            .state
-            .fs
-            .file(PathInput::from(self.state.url.clone()))?
-            .text(None)
-            .await?;
-
-        let base_digest = blake3_hash(content.as_bytes());
+            .file(PathInput::from(self.state.url.clone()))?;
+        let base_future = base_file.text_with_version(None);
         let overlay_futures =
             self.state
                 .overlay_urls
@@ -62,16 +49,6 @@ impl Include {
                     let Some(overlay_url) = maybe_url else {
                         return Ok((idx, None));
                     };
-                    match self
-                        .state
-                        .fs
-                        .stat(PathInput::from(overlay_url.clone()), StatOptions::default())
-                        .await
-                    {
-                        Ok(_) => {}
-                        Err(err) if err.code == FsErrorCode::NotFound => return Ok((idx, None)),
-                        Err(err) => return Err(IncludeError::Fs(err)),
-                    }
                     match self
                         .state
                         .fs
@@ -87,7 +64,31 @@ impl Include {
                         Err(err) => Err(IncludeError::Fs(err)),
                     }
                 });
-        let overlay_results = join_all(overlay_futures).await;
+        let (base_res, overlay_results) = join(base_future, join_all(overlay_futures)).await;
+        let VersionedText {
+            text: content,
+            mut version,
+        } = base_res?;
+        if version.is_none()
+            && self
+                .state
+                .fs
+                .supports_versioned_stat(PathInput::from(self.state.url.clone()))
+                .unwrap_or(false)
+        {
+            version = self
+                .state
+                .fs
+                .stat(
+                    PathInput::from(self.state.url.clone()),
+                    StatOptions::default(),
+                )
+                .await
+                .ok()
+                .and_then(|stats| stats.version);
+        }
+
+        let base_digest = blake3_hash(content.as_bytes());
         let mut overlay_texts: [Option<(String, String)>; 3] = [None, None, None];
         let mut overlay_digests: [Option<Blake3Hash>; 3] = [None, None, None];
         for res in overlay_results {
@@ -475,11 +476,10 @@ impl Include {
     }
 
     fn dump_declarations(&self, data: &[ConfigValue]) -> Result<String, IncludeError> {
-        let root = ConfigValue::Array(data.to_vec());
         match self.state.format {
-            ConfigFormat::Yaml => Ok(dump_yaml(&root)),
+            ConfigFormat::Yaml => Ok(dump_yaml_array(data)),
             ConfigFormat::Json => {
-                let mut s = dump_json(&root);
+                let mut s = dump_json_array(data);
                 s.push('\n');
                 Ok(s)
             }

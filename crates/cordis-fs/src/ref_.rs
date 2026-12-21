@@ -1,6 +1,6 @@
 use url::Url;
 
-use crate::entry::{EntryRefData, EntryType, WriteOptions, WriteResult};
+use crate::entry::{EntryRefData, EntryType, VersionedText, WriteOptions, WriteResult};
 use crate::error::{FsError, FsErrorCode, FsResult};
 use crate::fs::Fs;
 use crate::path::{PathInput, assert_location, is_hierarchical, percent_decode_segment};
@@ -141,6 +141,15 @@ impl FileRef {
         let bytes = self.bytes(if_match).await?;
         let text = String::from_utf8_lossy(&bytes);
         Ok(text.strip_prefix('\u{FEFF}').unwrap_or(&text).to_owned())
+    }
+
+    /// Read the current content as UTF-8 text (stripping a leading UTF-8 BOM if present)
+    /// along with the version reported by the provider, if any.
+    pub async fn text_with_version(&self, if_match: Option<String>) -> FsResult<VersionedText> {
+        let slices = self.slices.as_deref().unwrap_or(&[]);
+        self.fs
+            .read_text_with_version_url(&self.url, slices, if_match)
+            .await
     }
 
     /// Replace or create the content of the file.

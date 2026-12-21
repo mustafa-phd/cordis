@@ -16,6 +16,16 @@ pub fn dump_json(value: &ConfigValue) -> String {
     out
 }
 
+/// Pretty-prints a slice of [`ConfigValue`] items as a JSON array with two-space
+/// indentation without cloning into a temporary [`ConfigValue::Array`].
+///
+/// Produces byte-for-byte identical output to `dump_json(&ConfigValue::Array(items.to_vec()))`.
+pub fn dump_json_array(items: &[ConfigValue]) -> String {
+    let mut out = String::with_capacity(items.len().saturating_mul(64));
+    write_array(items, 0, &mut out);
+    out
+}
+
 fn write_indent(out: &mut String, depth: usize) {
     for _ in 0..depth {
         out.push_str("  ");
@@ -62,6 +72,24 @@ fn write_float(f: f64, out: &mut String) {
     }
 }
 
+fn write_array(items: &[ConfigValue], depth: usize, out: &mut String) {
+    if items.is_empty() {
+        out.push_str("[]");
+        return;
+    }
+    out.push_str("[\n");
+    for (idx, item) in items.iter().enumerate() {
+        write_indent(out, depth + 1);
+        write_value(item, depth + 1, out);
+        if idx + 1 < items.len() {
+            out.push(',');
+        }
+        out.push('\n');
+    }
+    write_indent(out, depth);
+    out.push(']');
+}
+
 fn write_value(value: &ConfigValue, depth: usize, out: &mut String) {
     match value {
         ConfigValue::Null => out.push_str("null"),
@@ -72,23 +100,7 @@ fn write_value(value: &ConfigValue, depth: usize, out: &mut String) {
         }
         ConfigValue::Float(f) => write_float(*f, out),
         ConfigValue::String(s) => write_escaped_string(s, out),
-        ConfigValue::Array(items) => {
-            if items.is_empty() {
-                out.push_str("[]");
-                return;
-            }
-            out.push_str("[\n");
-            for (idx, item) in items.iter().enumerate() {
-                write_indent(out, depth + 1);
-                write_value(item, depth + 1, out);
-                if idx + 1 < items.len() {
-                    out.push(',');
-                }
-                out.push('\n');
-            }
-            write_indent(out, depth);
-            out.push(']');
-        }
+        ConfigValue::Array(items) => write_array(items, depth, out),
         ConfigValue::Object(entries) => {
             if entries.is_empty() {
                 out.push_str("{}");
@@ -197,5 +209,38 @@ mod tests {
   {}
 ]";
         assert_eq!(dump_json(&value), expected);
+    }
+
+    #[test]
+    fn dump_json_array_is_byte_identical_to_dump_json() {
+        let empty: Vec<ConfigValue> = Vec::new();
+        assert_eq!(
+            dump_json_array(&empty),
+            dump_json(&ConfigValue::Array(empty))
+        );
+
+        let items = vec![
+            ConfigValue::object(vec![
+                ("id".into(), ConfigValue::String("p1".into())),
+                ("zebra".into(), ConfigValue::Int(1)),
+                ("alpha".into(), ConfigValue::Bool(false)),
+            ]),
+            ConfigValue::JsExpr("1 + 2".into()),
+            ConfigValue::RawValue(Box::new(ConfigValue::Array(vec![ConfigValue::Int(42)]))),
+            ConfigValue::Opaque(99),
+            ConfigValue::Float(2.5),
+            ConfigValue::Float(3.0),
+            ConfigValue::Float(-0.0),
+            ConfigValue::Float(f64::NAN),
+            ConfigValue::Float(f64::INFINITY),
+            ConfigValue::String("line1\n\t\"quoted\"\\end\x07".into()),
+            ConfigValue::Array(vec![]),
+            ConfigValue::object(vec![]),
+        ];
+
+        assert_eq!(
+            dump_json_array(&items),
+            dump_json(&ConfigValue::Array(items.clone()))
+        );
     }
 }
