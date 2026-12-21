@@ -12,7 +12,8 @@ pub const DEFAULT_MAX_SUGGESTION_DISTANCE: usize = 2;
 static NEXT_TIMESTAMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[cfg(not(target_arch = "wasm32"))]
-static PROCESS_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+static CLOCK_ANCHOR: std::sync::OnceLock<(std::time::Instant, std::time::Duration)> =
+    std::sync::OnceLock::new();
 
 /// Source code call-site location (`file:line:col`) captured via `#[track_caller]`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -75,16 +76,21 @@ impl Timestamp {
         let seq = NEXT_TIMESTAMP_SEQ.fetch_add(1, Ordering::Relaxed);
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let start = PROCESS_START.get_or_init(std::time::Instant::now);
-            let uptime_nanos = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
-            let dur = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default();
+            let &(start, unix_base) = CLOCK_ANCHOR.get_or_init(|| {
+                let instant = std::time::Instant::now();
+                let unix_base = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default();
+                (instant, unix_base)
+            });
+            let elapsed = start.elapsed();
+            let uptime_nanos = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
+            let unix = unix_base.saturating_add(elapsed);
             Self {
                 seq,
                 uptime_nanos,
-                unix_secs: dur.as_secs(),
-                unix_nanos: dur.subsec_nanos(),
+                unix_secs: unix.as_secs(),
+                unix_nanos: unix.subsec_nanos(),
             }
         }
         #[cfg(target_arch = "wasm32")]

@@ -317,6 +317,12 @@ impl Blake3Hasher {
     pub fn finalize(&self) -> Blake3Hash {
         Blake3Hash(*self.inner.finalize().as_bytes())
     }
+
+    /// Finalize in XOF (extendable-output function) mode and fill `out` with output bytes.
+    #[inline]
+    pub fn finalize_xof_into(&self, out: &mut [u8]) {
+        self.inner.finalize_xof().fill(out);
+    }
 }
 
 /// Compute the BLAKE3 digest of `data`.
