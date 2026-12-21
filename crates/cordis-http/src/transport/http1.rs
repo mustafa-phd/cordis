@@ -3,8 +3,8 @@ use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::Bytes;
-use tokio::io::{AsyncReadExt, BufReader};
+use bytes::{BufMut, Bytes, BytesMut};
+use tokio::io::{AsyncRead, AsyncReadExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
@@ -17,8 +17,10 @@ use crate::wire::{
 
 /// Maximum number of hex digits allowed in an HTTP/1.1 chunk-size line.
 const MAX_HTTP1_CHUNK_HEX_DIGITS: usize = 16;
-/// Fixed scratch slice size used for incremental body reads (16 KiB).
-const HTTP1_READ_SCRATCH_BYTES: usize = 16 * 1024;
+/// Maximum bytes read per streaming HTTP/1.1 body chunk (16 KiB).
+const HTTP1_READ_CHUNK_BYTES: usize = 16 * 1024;
+/// Reusable `BytesMut` slab capacity (64 KiB) for zero-copy `split().freeze()` body reads.
+const HTTP1_READ_BUF_CAPACITY: usize = 64 * 1024;
 
 pub(super) enum Http1BodyFraming {
     Empty,
@@ -216,10 +218,33 @@ where
     }
 }
 
+/// Reads up to `max_bytes` from `reader` directly into reusable `BytesMut` storage
+/// and emits a zero-copy `Bytes` slice via `split().freeze()`.
+///
+/// Returns `Ok(None)` on clean EOF.
+async fn read_http1_chunk_zero_copy<R: AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
+    buf: &mut BytesMut,
+    max_bytes: usize,
+    signal: Option<&AbortSignal>,
+    body_timeout_ms: Option<u64>,
+) -> Result<Option<Bytes>, Http1BodyReadErr> {
+    if buf.capacity() < max_bytes {
+        buf.reserve(HTTP1_READ_BUF_CAPACITY.max(max_bytes));
+    }
+    let mut limited = (&mut *buf).limit(max_bytes);
+    let n =
+        read_http1_io_with_abort(signal, body_timeout_ms, reader.read_buf(&mut limited)).await?;
+    if n == 0 {
+        return Ok(None);
+    }
+    Ok(Some(buf.split().freeze()))
+}
+
 /// Streams an HTTP/1.1 response body into `chunk_tx`.
 /// Returns `true` ONLY when the framed body finished cleanly and the socket is reusable.
-pub(super) async fn stream_http1_body(
-    reader: &mut BufReader<TcpStream>,
+pub(super) async fn stream_http1_body<R: AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
     framing: Http1BodyFraming,
     signal: Option<&AbortSignal>,
     body_timeout_ms: Option<u64>,
@@ -236,7 +261,7 @@ pub(super) async fn stream_http1_body(
         let _ = chunk_tx.send(Err(http_err)).await;
     };
 
-    let mut scratch = [0u8; HTTP1_READ_SCRATCH_BYTES];
+    let mut read_buf = BytesMut::with_capacity(HTTP1_READ_BUF_CAPACITY);
 
     match framing {
         Http1BodyFraming::Empty => true,
@@ -339,15 +364,18 @@ pub(super) async fn stream_http1_body(
 
             let mut remaining = size;
             while remaining > 0 {
-                let to_read = remaining.min(scratch.len());
-                let n = match read_http1_io_with_abort(
+                let to_read = remaining.min(HTTP1_READ_CHUNK_BYTES);
+                let chunk = match read_http1_chunk_zero_copy(
+                    reader,
+                    &mut read_buf,
+                    to_read,
                     signal,
                     body_timeout_ms,
-                    reader.read(&mut scratch[..to_read]),
                 )
                 .await
                 {
-                    Ok(0) => {
+                    Ok(Some(chunk)) => chunk,
+                    Ok(None) => {
                         send_err(Http1BodyReadErr::Io(io::Error::new(
                             io::ErrorKind::UnexpectedEof,
                             "unexpected EOF while reading chunked response body",
@@ -355,18 +383,13 @@ pub(super) async fn stream_http1_body(
                         .await;
                         return false;
                     }
-                    Ok(n) => n,
                     Err(e) => {
                         send_err(e).await;
                         return false;
                     }
                 };
-                remaining -= n;
-                if chunk_tx
-                    .send(Ok(Bytes::copy_from_slice(&scratch[..n])))
-                    .await
-                    .is_err()
-                {
+                remaining -= chunk.len();
+                if chunk_tx.send(Ok(chunk)).await.is_err() {
                     return false;
                 }
             }
@@ -392,15 +415,18 @@ pub(super) async fn stream_http1_body(
         },
         Http1BodyFraming::ContentLength(mut remaining) => {
             while remaining > 0 {
-                let to_read = remaining.min(scratch.len());
-                let n = match read_http1_io_with_abort(
+                let to_read = remaining.min(HTTP1_READ_CHUNK_BYTES);
+                let chunk = match read_http1_chunk_zero_copy(
+                    reader,
+                    &mut read_buf,
+                    to_read,
                     signal,
                     body_timeout_ms,
-                    reader.read(&mut scratch[..to_read]),
                 )
                 .await
                 {
-                    Ok(0) => {
+                    Ok(Some(chunk)) => chunk,
+                    Ok(None) => {
                         send_err(Http1BodyReadErr::Io(io::Error::new(
                             io::ErrorKind::UnexpectedEof,
                             "unexpected EOF while reading HTTP/1.1 response body",
@@ -408,42 +434,129 @@ pub(super) async fn stream_http1_body(
                         .await;
                         return false;
                     }
-                    Ok(n) => n,
                     Err(e) => {
                         send_err(e).await;
                         return false;
                     }
                 };
-                remaining -= n;
-                if chunk_tx
-                    .send(Ok(Bytes::copy_from_slice(&scratch[..n])))
-                    .await
-                    .is_err()
-                {
+                remaining -= chunk.len();
+                if chunk_tx.send(Ok(chunk)).await.is_err() {
                     return false;
                 }
             }
             true
         }
         Http1BodyFraming::CloseDelimited => loop {
-            let n =
-                match read_http1_io_with_abort(signal, body_timeout_ms, reader.read(&mut scratch))
-                    .await
-                {
-                    Ok(0) => return false,
-                    Ok(n) => n,
-                    Err(e) => {
-                        send_err(e).await;
-                        return false;
-                    }
-                };
-            if chunk_tx
-                .send(Ok(Bytes::copy_from_slice(&scratch[..n])))
-                .await
-                .is_err()
+            let chunk = match read_http1_chunk_zero_copy(
+                reader,
+                &mut read_buf,
+                HTTP1_READ_CHUNK_BYTES,
+                signal,
+                body_timeout_ms,
+            )
+            .await
             {
+                Ok(Some(chunk)) => chunk,
+                Ok(None) => return false,
+                Err(e) => {
+                    send_err(e).await;
+                    return false;
+                }
+            };
+            if chunk_tx.send(Ok(chunk)).await.is_err() {
                 return false;
             }
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[tokio::test]
+    async fn stream_http1_body_zero_copy_reads_chunked_content_length_and_close_delimited() {
+        // 1. Chunked with multi-chunk payload, chunk extension, and trailer.
+        let part1 = vec![b'x'; HTTP1_READ_CHUNK_BYTES + 123];
+        let part2 = b"tail-bytes".to_vec();
+        let mut wire = Vec::new();
+        wire.extend_from_slice(format!("{:x};ext=1\r\n", part1.len()).as_bytes());
+        wire.extend_from_slice(&part1);
+        wire.extend_from_slice(b"\r\n");
+        wire.extend_from_slice(format!("{:x}\r\n", part2.len()).as_bytes());
+        wire.extend_from_slice(&part2);
+        wire.extend_from_slice(b"\r\n0\r\nX-Trailer: ok\r\n\r\n");
+
+        let mut reader = BufReader::new(Cursor::new(wire));
+        let (tx, mut rx) = mpsc::channel(16);
+        let done = stream_http1_body(
+            &mut reader,
+            Http1BodyFraming::Chunked,
+            None,
+            None,
+            "GET",
+            "http://example.com/chunked",
+            &tx,
+        )
+        .await;
+        drop(tx);
+        assert!(done);
+        let mut out = Vec::new();
+        while let Some(item) = rx.recv().await {
+            out.extend_from_slice(&item.unwrap());
+        }
+        let mut expected = part1;
+        expected.extend_from_slice(&part2);
+        assert_eq!(out, expected);
+
+        // 2. Content-Length across multiple 16 KiB reads without over-reading trailing bytes.
+        let body = vec![b'y'; HTTP1_READ_CHUNK_BYTES * 2 + 77];
+        let mut cl_wire = body.clone();
+        cl_wire.extend_from_slice(b"NEXT_RESPONSE");
+        let mut reader = BufReader::new(Cursor::new(cl_wire));
+        let (tx, mut rx) = mpsc::channel(16);
+        let done = stream_http1_body(
+            &mut reader,
+            Http1BodyFraming::ContentLength(body.len()),
+            None,
+            None,
+            "GET",
+            "http://example.com/cl",
+            &tx,
+        )
+        .await;
+        drop(tx);
+        assert!(done);
+        let mut out = Vec::new();
+        while let Some(item) = rx.recv().await {
+            out.extend_from_slice(&item.unwrap());
+        }
+        assert_eq!(out, body);
+        let mut trailing = Vec::new();
+        reader.read_to_end(&mut trailing).await.unwrap();
+        assert_eq!(trailing, b"NEXT_RESPONSE");
+
+        // 3. Close-delimited reads until EOF and marks socket non-reusable.
+        let close_body = vec![b'z'; HTTP1_READ_CHUNK_BYTES + 55];
+        let mut reader = BufReader::new(Cursor::new(close_body.clone()));
+        let (tx, mut rx) = mpsc::channel(16);
+        let done = stream_http1_body(
+            &mut reader,
+            Http1BodyFraming::CloseDelimited,
+            None,
+            None,
+            "GET",
+            "http://example.com/close",
+            &tx,
+        )
+        .await;
+        drop(tx);
+        assert!(!done);
+        let mut out = Vec::new();
+        while let Some(item) = rx.recv().await {
+            out.extend_from_slice(&item.unwrap());
+        }
+        assert_eq!(out, close_body);
     }
 }
