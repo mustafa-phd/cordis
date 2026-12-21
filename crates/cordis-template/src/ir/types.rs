@@ -510,8 +510,13 @@ pub enum IrOp {
     },
     /// Dynamic expression inside `<style>` (escaped via `escape_style`).
     StyleExpr(BytecodeChunk),
-    /// Inline `<style>` block with a content-addressed BLAKE3 digest for O(1) per-render deduplication.
-    StyleBlock { id: Blake3Hash, ops: Vec<IrOp> },
+    /// Inline `<style>` block with an optional content-addressed BLAKE3 digest for O(1)
+    /// per-render deduplication. Static blocks carry `Some(id)` and emit once per render;
+    /// dynamic blocks carry `None` and emit on every render.
+    StyleBlock {
+        dedup_id: Option<Blake3Hash>,
+        ops: Vec<IrOp>,
+    },
     /// Dynamic expression inside `<script type="application/json">` (serialized as JSON and escaped via `escape_script_json`).
     ScriptJsonExpr(BytecodeChunk),
     /// Nested component invocation with prop bindings, O(1) named/default slot projections,

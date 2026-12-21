@@ -110,7 +110,7 @@ impl<'a> CssScoper<'a> {
                     let b = bytes[i];
                     if self.escape_next {
                         self.escape_next = false;
-                        i += 1;
+                        i += css[i..].chars().next().map_or(1, char::len_utf8);
                         continue;
                     }
                     if b == b'\\' {
@@ -133,7 +133,33 @@ impl<'a> CssScoper<'a> {
                 continue;
             }
 
+            // Consume a backslash-escaped character outside comments and quotes.
+            if self.escape_next {
+                self.escape_next = false;
+                let ch_len = css[i..].chars().next().map_or(1, char::len_utf8);
+                let slice = &css[i..i + ch_len];
+                if verbatim {
+                    out.push_str(slice);
+                } else {
+                    self.prelude.push_str(slice);
+                }
+                i += ch_len;
+                continue;
+            }
+
             let b = bytes[i];
+
+            // Backslash escape outside quotes (e.g. `.md\:w-1\/2`, `.a\"b`, `\{`).
+            if b == b'\\' {
+                self.escape_next = true;
+                if verbatim {
+                    out.push('\\');
+                } else {
+                    self.prelude.push('\\');
+                }
+                i += 1;
+                continue;
+            }
 
             // Start of CSS comment `/*`.
             if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
@@ -176,7 +202,7 @@ impl<'a> CssScoper<'a> {
                         i += 1;
                         while i < bytes.len() {
                             let c = bytes[i];
-                            if matches!(c, b'{' | b'}' | b'"' | b'\'')
+                            if matches!(c, b'{' | b'}' | b'"' | b'\'' | b'\\')
                                 || (c == b'/' && bytes.get(i + 1) == Some(&b'*'))
                             {
                                 break;
@@ -256,7 +282,7 @@ impl<'a> CssScoper<'a> {
                         let c = bytes[i];
                         if matches!(
                             c,
-                            b'{' | b'}' | b';' | b'(' | b')' | b'[' | b']' | b'"' | b'\''
+                            b'{' | b'}' | b';' | b'(' | b')' | b'[' | b']' | b'"' | b'\'' | b'\\'
                         ) || (c == b'/' && bytes.get(i + 1) == Some(&b'*'))
                         {
                             break;
@@ -331,6 +357,26 @@ fn skip_ws_and_comments(bytes: &[u8], mut i: usize) -> usize {
     i
 }
 
+#[inline]
+fn next_escape_end(s: &str, backslash_idx: usize) -> usize {
+    let after = backslash_idx + 1;
+    if after < s.len() {
+        after + s[after..].chars().next().map_or(1, char::len_utf8)
+    } else {
+        s.len()
+    }
+}
+
+#[inline]
+fn next_escape_end_bytes(bytes: &[u8], backslash_idx: usize) -> usize {
+    let after = backslash_idx + 1;
+    if after < bytes.len() {
+        after + 1
+    } else {
+        bytes.len()
+    }
+}
+
 /// Rewrites a comma-separated CSS selector list in place into `out`.
 fn rewrite_selector_list(selector_list: &str, scope_attr: &str, out: &mut String) {
     let bytes = selector_list.as_bytes();
@@ -343,8 +389,8 @@ fn rewrite_selector_list(selector_list: &str, scope_attr: &str, out: &mut String
     while i < bytes.len() {
         let b = bytes[i];
         if let Some(q) = in_quote {
-            if b == b'\\' && i + 1 < bytes.len() {
-                i += 2;
+            if b == b'\\' {
+                i = next_escape_end(selector_list, i);
                 continue;
             }
             if b == q {
@@ -362,6 +408,10 @@ fn rewrite_selector_list(selector_list: &str, scope_attr: &str, out: &mut String
                 }
                 i += 1;
             }
+            continue;
+        }
+        if b == b'\\' {
+            i = next_escape_end(selector_list, i);
             continue;
         }
         match b {
@@ -463,8 +513,8 @@ fn split_selector_compounds(core: &str) -> Vec<SelectorToken<'_>> {
         while i < bytes.len() {
             let b = bytes[i];
             if let Some(q) = in_quote {
-                if b == b'\\' && i + 1 < bytes.len() {
-                    i += 2;
+                if b == b'\\' {
+                    i = next_escape_end(core, i);
                     continue;
                 }
                 if b == q {
@@ -482,6 +532,10 @@ fn split_selector_compounds(core: &str) -> Vec<SelectorToken<'_>> {
                     }
                     i += 1;
                 }
+                continue;
+            }
+            if b == b'\\' {
+                i = next_escape_end(core, i);
                 continue;
             }
             match b {
@@ -513,12 +567,20 @@ fn split_selector_compounds(core: &str) -> Vec<SelectorToken<'_>> {
         }
 
         let seg = &core[start..i];
-        let is_global = is_pure_global_compound(seg);
-        tokens.push(SelectorToken {
-            text: seg,
-            is_combinator: false,
-            is_global,
-        });
+        if skip_ws_and_comments(seg.as_bytes(), 0) == seg.len() {
+            tokens.push(SelectorToken {
+                text: seg,
+                is_combinator: true,
+                is_global: false,
+            });
+        } else {
+            let is_global = is_pure_global_compound(seg);
+            tokens.push(SelectorToken {
+                text: seg,
+                is_combinator: false,
+                is_global,
+            });
+        }
     }
 
     tokens
@@ -539,31 +601,64 @@ fn is_pure_global_compound(seg: &str) -> bool {
     find_matching_paren(bytes, 7) == Some(bytes.len() - 1)
 }
 
-/// Emits `seg` with any `:global(...)` occurrences unwrapped verbatim.
+/// Emits `seg` with any `:global(...)` occurrences unwrapped verbatim, while ignoring
+/// `:global(...)` inside quoted strings, CSS comments, or backslash escapes.
 fn unwrap_global_compound(seg: &str, out: &mut String) {
     let bytes = seg.as_bytes();
     let mut i = 0usize;
+    let mut last = 0usize;
+    let mut in_quote: Option<u8> = None;
+
     while i < bytes.len() {
-        if i + 8 <= bytes.len()
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if b == b'\\' {
+                i = next_escape_end(seg, i);
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i < bytes.len() {
+                if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    i += 2;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'\\' {
+            i = next_escape_end(seg, i);
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            in_quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if b == b':'
+            && i + 8 <= bytes.len()
             && bytes[i..i + 8].eq_ignore_ascii_case(b":global(")
             && let Some(close) = find_matching_paren(bytes, i + 7)
         {
+            if last < i {
+                out.push_str(&seg[last..i]);
+            }
             out.push_str(&seg[i + 8..close]);
             i = close + 1;
+            last = i;
             continue;
         }
-        let start = i;
         i += 1;
-        while i < bytes.len() {
-            if bytes[i] == b':'
-                && i + 8 <= bytes.len()
-                && bytes[i..i + 8].eq_ignore_ascii_case(b":global(")
-            {
-                break;
-            }
-            i += 1;
-        }
-        out.push_str(&seg[start..i]);
+    }
+    if last < seg.len() {
+        out.push_str(&seg[last..]);
     }
 }
 
@@ -590,14 +685,29 @@ fn find_pseudo_element_offset(compound: &str) -> usize {
     while i < bytes.len() {
         let b = bytes[i];
         if let Some(q) = in_quote {
-            if b == b'\\' && i + 1 < bytes.len() {
-                i += 2;
+            if b == b'\\' {
+                i = next_escape_end(compound, i);
                 continue;
             }
             if b == q {
                 in_quote = None;
             }
             i += 1;
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i < bytes.len() {
+                if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    i += 2;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'\\' {
+            i = next_escape_end(compound, i);
             continue;
         }
         match b {
@@ -666,6 +776,10 @@ fn find_matching_paren(bytes: &[u8], open_idx: usize) -> Option<usize> {
                 }
                 i += 1;
             }
+            continue;
+        }
+        if b == b'\\' {
+            i = next_escape_end_bytes(bytes, i);
             continue;
         }
         match b {
@@ -765,6 +879,64 @@ mod tests {
         assert_eq!(
             out,
             "/* comment { not a rule } */ .btn[data-label=\"a, b { c }\"]:where([data-cordis-cid-00112233]) { content: \"/* not comment */ }\"; }"
+        );
+    }
+
+    #[test]
+    fn handles_backslash_escapes_outside_quotes() {
+        let scope = "data-cordis-cid-44556677";
+        assert_eq!(
+            scope_css(r".md\:w-1\/2 { width: 50%; }", scope),
+            r".md\:w-1\/2:where([data-cordis-cid-44556677]) { width: 50%; }"
+        );
+        assert_eq!(
+            scope_css(r#".foo\:before { content: "x"; }"#, scope),
+            r#".foo\:before:where([data-cordis-cid-44556677]) { content: "x"; }"#
+        );
+        assert_eq!(
+            scope_css(r#".foo\:hover::before { content: "x"; }"#, scope),
+            r#".foo\:hover:where([data-cordis-cid-44556677])::before { content: "x"; }"#
+        );
+        assert_eq!(
+            scope_css(r#".a\"b, .c\,d { color: red; }"#, scope),
+            r#".a\"b:where([data-cordis-cid-44556677]), .c\,d:where([data-cordis-cid-44556677]) { color: red; }"#
+        );
+        assert_eq!(
+            scope_css(r".foo\>bar { color: blue; }", scope),
+            r".foo\>bar:where([data-cordis-cid-44556677]) { color: blue; }"
+        );
+        assert_eq!(
+            scope_css(r":global(.foo\)bar) { color: green; }", scope),
+            r".foo\)bar { color: green; }"
+        );
+        assert_eq!(
+            scope_css(r#".a\{b { content: "\}"; }"#, scope),
+            r#".a\{b:where([data-cordis-cid-44556677]) { content: "\}"; }"#
+        );
+    }
+
+    #[test]
+    fn preserves_quoted_global_and_comments_in_selectors() {
+        let scope = "data-cordis-cid-8899aabb";
+        assert_eq!(
+            scope_css(r#".btn[data-x=":global(a)"] { color: red; }"#, scope),
+            r#".btn[data-x=":global(a)"]:where([data-cordis-cid-8899aabb]) { color: red; }"#
+        );
+        assert_eq!(
+            scope_css(r#"p/*::before*/::after { content: "x"; }"#, scope),
+            r#"p/*::before*/:where([data-cordis-cid-8899aabb])::after { content: "x"; }"#
+        );
+        assert_eq!(
+            scope_css("p /* trailing comment */ { color: red; }", scope),
+            "p:where([data-cordis-cid-8899aabb]) /* trailing comment */ { color: red; }"
+        );
+        assert_eq!(
+            scope_css("p/*:global(a)*/ { color: red; }", scope),
+            "p/*:global(a)*/:where([data-cordis-cid-8899aabb]) { color: red; }"
+        );
+        assert_eq!(
+            scope_css(r".\:global\(a\) { color: red; }", scope),
+            r".\:global\(a\):where([data-cordis-cid-8899aabb]) { color: red; }"
         );
     }
 }
