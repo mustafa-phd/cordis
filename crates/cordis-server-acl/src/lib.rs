@@ -169,23 +169,58 @@ pub fn is_loopback_host(host: &str) -> bool {
     matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]")
 }
 
-/// Lowercases `host` and strips any trailing `:port`, preserving bracketed IPv6 literals.
-pub fn strip_port(host: &str) -> String {
+#[inline]
+fn is_valid_port(port: &str) -> bool {
+    !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok()
+}
+
+/// Strictly parses and lowercases a `Host` header value, stripping any valid `:port`.
+///
+/// Returns `None` if `host` is empty or syntactically malformed (for example unclosed `[`,
+/// trailing junk after `]`, empty/non-numeric/out-of-range ports, or leading `+` on the port).
+pub fn parse_host_without_port(host: &str) -> Option<String> {
+    if host.is_empty() {
+        return None;
+    }
     let lower = host.to_ascii_lowercase();
     if lower.starts_with('[') {
-        if let Some(end) = lower.find(']') {
-            return lower[..=end].to_owned();
+        let end = lower.find(']')?;
+        if end == 1 {
+            return None;
         }
-        return lower;
+        let suffix = &lower[end + 1..];
+        if suffix.is_empty() {
+            return Some(lower);
+        }
+        let port = suffix.strip_prefix(':')?;
+        if !is_valid_port(port) {
+            return None;
+        }
+        return Some(lower[..=end].to_owned());
+    }
+    if lower.contains('[') || lower.contains(']') {
+        return None;
     }
     if let Some(idx) = lower.find(':') {
-        // Preserve bare IPv6 literal `::1` (multiple colons) while stripping `host:port`.
+        // Preserve bare IPv6 literal `::1` (multiple colons) while strictly validating `host:port`.
         if lower[idx + 1..].contains(':') {
-            return lower;
+            return Some(lower);
         }
-        return lower[..idx].to_owned();
+        let host_part = &lower[..idx];
+        let port = &lower[idx + 1..];
+        if host_part.is_empty() || !is_valid_port(port) {
+            return None;
+        }
+        return Some(host_part.to_owned());
     }
-    lower
+    Some(lower)
+}
+
+/// Lowercases `host` and strips any valid trailing `:port`, preserving bracketed IPv6 literals.
+///
+/// Returns an empty string if `host` is malformed.
+pub fn strip_port(host: &str) -> String {
+    parse_host_without_port(host).unwrap_or_default()
 }
 
 /// Returns `true` if `host` (already lowercased and port-stripped) matches `pattern`.
@@ -209,7 +244,9 @@ pub fn is_allowed(allowed: Option<&AllowedHosts>, host_header: Option<&str>) -> 
     if matches!(rule, AllowedHosts::Any) {
         return true;
     }
-    let host = strip_port(host_header.unwrap_or(""));
+    let Some(host) = host_header.and_then(parse_host_without_port) else {
+        return false;
+    };
     if is_loopback_host(&host) {
         return true;
     }
@@ -231,8 +268,10 @@ pub fn register(ctx: &Context, config: AclConfig) -> Result<Disposable, CoreErro
         move |payload| {
             let route_allowed = AclRouteOptions::extract(&payload.route.options);
             let effective = route_allowed.as_ref().or(default_allowed.as_ref());
-            let host = payload.req.header("host");
-            if !is_allowed(effective, host.as_deref()) {
+            let allowed = payload
+                .req
+                .with_headers(|h| is_allowed(effective, h.get_cow("host").as_deref()));
+            if !allowed {
                 return Ok(Some(true));
             }
             Ok(None)
@@ -253,6 +292,68 @@ mod tests {
         assert_eq!(strip_port("[::1]"), "[::1]");
         assert_eq!(strip_port("::1"), "::1");
         assert_eq!(strip_port("127.0.0.1:80"), "127.0.0.1");
+    }
+
+    #[test]
+    fn strict_host_port_validation_rejects_malformed_hosts() {
+        let valid = [
+            ("[::1]", "[::1]"),
+            ("[::1]:8080", "[::1]"),
+            ("::1", "::1"),
+            ("localhost:3000", "localhost"),
+            ("127.0.0.1:80", "127.0.0.1"),
+            ("Example.COM:443", "example.com"),
+        ];
+        for (input, expected) in valid {
+            assert_eq!(
+                parse_host_without_port(input).as_deref(),
+                Some(expected),
+                "expected valid host for {input:?}"
+            );
+            assert!(
+                is_allowed(Some(&AllowedHosts::LoopbackOnly), Some(input))
+                    == is_loopback_host(expected)
+            );
+        }
+
+        let malformed = [
+            "",
+            "[::1]evil.com",
+            "[::1]:notaport",
+            "[::1]:99999",
+            "[::1]:70000",
+            "[::1]:+80",
+            "[::1]:",
+            "[::1]@attacker.example",
+            "[::1",
+            "[]",
+            "localhost:notaport",
+            "localhost:",
+            "localhost:70000",
+            "localhost:+3000",
+            ":8080",
+            "foo[bar]",
+        ];
+        for bad in malformed {
+            assert_eq!(
+                parse_host_without_port(bad),
+                None,
+                "expected None for malformed host {bad:?}"
+            );
+            assert!(
+                !is_allowed(Some(&AllowedHosts::LoopbackOnly), Some(bad)),
+                "LoopbackOnly must reject malformed host {bad:?}"
+            );
+            assert!(
+                !is_allowed(
+                    Some(&AllowedHosts::list(["example.com", ".evil.com"])),
+                    Some(bad)
+                ),
+                "List rule must reject malformed host {bad:?}"
+            );
+        }
+
+        assert!(!is_allowed(Some(&AllowedHosts::LoopbackOnly), None));
     }
 
     #[test]

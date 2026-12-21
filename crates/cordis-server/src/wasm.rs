@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
 
-use crate::body::{HttpResponseData, Request};
+use crate::body::{Headers, HttpResponseData, Request};
 use crate::error::ServerError;
 use crate::protocol::{HttpRequestEnvelope, HttpResponseEnvelope};
 
@@ -29,7 +29,7 @@ pub async fn encode_request_envelope(req: &Request) -> Result<Vec<u8>, ServerErr
         url: req.url().to_owned(),
         path: req.path().to_owned(),
         query: req.query().to_vec(),
-        headers: req.headers().to_vec(),
+        headers: req.with_headers(Headers::to_vec),
         params: req.params().named.clone(),
         body,
     };

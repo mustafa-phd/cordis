@@ -1,9 +1,11 @@
 //! HTTP `Headers`, `FormData`, streaming `BodyStream` with `bodyLimit` enforcement,
 //! `Request`, `Response`, and `HttpResponseData` matching `packages/server/core/src/body.ts`.
 
+use std::borrow::Cow;
+use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
@@ -17,7 +19,7 @@ use crate::accept::{
     negotiate_accept, negotiate_accept_all, negotiate_encodings, negotiate_encodings_all,
 };
 use crate::error::{HttpError, ServerError};
-use crate::protocol::{BodyLimit, CompressionOptions};
+use crate::protocol::{BodyLimit, CompressionOptions, RouteDescriptor};
 use crate::route::RouteParams;
 
 static NEXT_BOUNDARY_ID: AtomicU64 = AtomicU64::new(1);
@@ -29,10 +31,57 @@ pub fn generate_request_id() -> String {
     format!("req-{seq:016x}")
 }
 
+const STACK_HEADER_KEY_LEN: usize = 64;
+
+#[inline]
+fn with_lower_header_key<R>(name: &str, f: impl FnOnce(&str) -> R) -> R {
+    if !name.bytes().any(|b| b.is_ascii_uppercase()) {
+        return f(name);
+    }
+    let bytes = name.as_bytes();
+    if bytes.len() <= STACK_HEADER_KEY_LEN {
+        let mut buf = [0u8; STACK_HEADER_KEY_LEN];
+        for (dst, &src) in buf[..bytes.len()].iter_mut().zip(bytes) {
+            *dst = src.to_ascii_lowercase();
+        }
+        let lower =
+            std::str::from_utf8(&buf[..bytes.len()]).expect("ASCII lowercasing preserves UTF-8");
+        f(lower)
+    } else {
+        let lower = name.to_ascii_lowercase();
+        f(&lower)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HeaderValues {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl HeaderValues {
+    fn push(&mut self, value: String) {
+        match self {
+            Self::One(first) => {
+                let first = std::mem::take(first);
+                *self = Self::Many(vec![first, value]);
+            }
+            Self::Many(values) => values.push(value),
+        }
+    }
+
+    fn as_slice(&self) -> &[String] {
+        match self {
+            Self::One(v) => std::slice::from_ref(v),
+            Self::Many(vs) => vs.as_slice(),
+        }
+    }
+}
+
 /// Case-insensitive HTTP header map preserving multiple values (such as `set-cookie`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Headers {
-    entries: Vec<(String, String)>,
+    entries: HashMap<String, HeaderValues>,
 }
 
 impl Headers {
@@ -57,62 +106,76 @@ impl Headers {
 
     /// Sets `name` to `value`, replacing any existing values for `name`.
     pub fn set(&mut self, name: impl Into<String>, value: impl Into<String>) {
-        let lower = name.into().to_ascii_lowercase();
-        self.entries.retain(|(k, _)| k != &lower);
-        self.entries.push((lower, value.into()));
+        let mut lower = name.into();
+        lower.make_ascii_lowercase();
+        self.entries.insert(lower, HeaderValues::One(value.into()));
     }
 
     /// Appends a `(name, value)` entry without removing existing values for `name`.
     pub fn append(&mut self, name: impl Into<String>, value: impl Into<String>) {
-        let lower = name.into().to_ascii_lowercase();
-        self.entries.push((lower, value.into()));
+        let mut lower = name.into();
+        lower.make_ascii_lowercase();
+        let value = value.into();
+        match self.entries.get_mut(&lower) {
+            Some(existing) => existing.push(value),
+            None => {
+                self.entries.insert(lower, HeaderValues::One(value));
+            }
+        }
     }
 
     /// Deletes all values for `name`.
     pub fn delete(&mut self, name: &str) {
-        let lower = name.to_ascii_lowercase();
-        self.entries.retain(|(k, _)| k != &lower);
+        with_lower_header_key(name, |lower| {
+            self.entries.remove(lower);
+        });
     }
 
     /// Returns whether any value is present for `name`.
     pub fn has(&self, name: &str) -> bool {
-        let lower = name.to_ascii_lowercase();
-        self.entries.iter().any(|(k, _)| k == &lower)
+        with_lower_header_key(name, |lower| self.entries.contains_key(lower))
+    }
+
+    /// Returns a borrowed or comma-joined value for `name` without allocating for single-value headers.
+    pub fn get_cow(&self, name: &str) -> Option<Cow<'_, str>> {
+        with_lower_header_key(name, |lower| {
+            self.entries.get(lower).map(|vals| match vals {
+                HeaderValues::One(v) => Cow::Borrowed(v.as_str()),
+                HeaderValues::Many(vs) => Cow::Owned(vs.join(", ")),
+            })
+        })
     }
 
     /// Returns the combined value for `name` (comma-joined for multiple values, matching Fetch `Headers.get`).
     pub fn get(&self, name: &str) -> Option<String> {
-        let lower = name.to_ascii_lowercase();
-        let vals: Vec<&str> = self
-            .entries
-            .iter()
-            .filter(|(k, _)| k == &lower)
-            .map(|(_, v)| v.as_str())
-            .collect();
-        if vals.is_empty() {
-            None
-        } else {
-            Some(vals.join(", "))
-        }
+        self.get_cow(name).map(Cow::into_owned)
     }
 
     /// Returns all `set-cookie` header values in insertion order.
     pub fn get_set_cookie(&self) -> Vec<String> {
-        self.entries
-            .iter()
-            .filter(|(k, _)| k == "set-cookie")
-            .map(|(_, v)| v.clone())
-            .collect()
+        match self.entries.get("set-cookie") {
+            Some(HeaderValues::One(v)) => vec![v.clone()],
+            Some(HeaderValues::Many(vs)) => vs.clone(),
+            None => Vec::new(),
+        }
     }
 
     /// Returns an iterator over all `(lowercase_name, value)` pairs.
     pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.entries.iter().map(|(k, v)| (k.as_str(), v.as_str()))
+        self.entries.iter().flat_map(|(k, vals)| {
+            vals.as_slice()
+                .iter()
+                .map(move |v| (k.as_str(), v.as_str()))
+        })
     }
 
     /// Returns all entries as a cloned vector of `(name, value)` pairs.
     pub fn to_vec(&self) -> Vec<(String, String)> {
-        self.entries.clone()
+        let mut out = Vec::with_capacity(self.entries.len());
+        for (k, v) in self.iter() {
+            out.push((k.to_owned(), v.to_owned()));
+        }
+        out
     }
 }
 
@@ -155,11 +218,12 @@ impl FormData {
         content_type: impl Into<String>,
         bytes: Vec<u8>,
     ) {
-        let ct = content_type.into();
-        let ct = if ct.is_empty() {
-            "application/octet-stream".to_owned()
+        let raw_ct = content_type.into();
+        let sanitized = sanitize_content_type(&raw_ct);
+        let ct = if sanitized == raw_ct {
+            raw_ct
         } else {
-            ct
+            sanitized.to_owned()
         };
         self.fields.push((
             name.into(),
@@ -179,6 +243,15 @@ impl FormData {
     /// Returns all entries.
     pub fn entries(&self) -> &[(String, FormEntry)] {
         &self.fields
+    }
+}
+
+fn sanitize_content_type(content_type: &str) -> &str {
+    let trimmed = content_type.trim();
+    if trimmed.is_empty() || content_type.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        "application/octet-stream"
+    } else {
+        trimmed
     }
 }
 
@@ -235,11 +308,7 @@ pub fn encode_form_data(data: &FormData) -> (String, Vec<u8>) {
                 bytes,
             } => {
                 let escaped_filename = escape_form_data(filename);
-                let ct = if content_type.is_empty() {
-                    "application/octet-stream"
-                } else {
-                    content_type.as_str()
-                };
+                let ct = sanitize_content_type(content_type);
                 body.extend_from_slice(
                     format!("; filename=\"{escaped_filename}\"\r\nContent-Type: {ct}\r\n\r\n")
                         .as_bytes(),
@@ -380,7 +449,7 @@ struct RequestInner {
     method: String,
     path: String,
     query: Vec<(String, String)>,
-    headers: Mutex<Headers>,
+    headers: RwLock<Headers>,
     body: futures_util::lock::Mutex<RequestBodyState>,
     body_limit: Mutex<BodyLimit>,
 }
@@ -470,7 +539,7 @@ impl Request {
                 method: method.into().to_ascii_uppercase(),
                 path,
                 query,
-                headers: Mutex::new(headers),
+                headers: RwLock::new(headers),
                 body: futures_util::lock::Mutex::new(body_state),
                 body_limit: Mutex::new(body_limit),
             }),
@@ -544,12 +613,21 @@ impl Request {
 
     /// Returns a snapshot of the request [`Headers`].
     pub fn headers(&self) -> Headers {
-        self.inner.headers.lock().unwrap().clone()
+        self.inner.headers.read().unwrap().clone()
+    }
+
+    /// Borrows the request [`Headers`] for read-only inspection without cloning.
+    pub fn with_headers<F, R>(&self, f: F) -> R
+    where
+        F: FnOnce(&Headers) -> R,
+    {
+        let guard = self.inner.headers.read().unwrap();
+        f(&guard)
     }
 
     /// Gets a single request header value (case-insensitive).
     pub fn header(&self, name: &str) -> Option<String> {
-        self.inner.headers.lock().unwrap().get(name)
+        self.inner.headers.read().unwrap().get(name)
     }
 
     /// Mutates the request headers (for example removing `Accept` in middleware/handlers).
@@ -557,7 +635,7 @@ impl Request {
     where
         F: FnOnce(&mut Headers) -> R,
     {
-        let mut guard = self.inner.headers.lock().unwrap();
+        let mut guard = self.inner.headers.write().unwrap();
         f(&mut guard)
     }
 
@@ -568,39 +646,48 @@ impl Request {
 
     /// Returns all media types accepted by the `Accept` header, ordered by preference.
     pub fn accepts_all(&self) -> Vec<String> {
-        let accept = self.header("accept");
-        negotiate_accept_all(accept.as_deref())
+        self.with_headers(|h| {
+            let accept = h.get_cow("accept");
+            negotiate_accept_all(accept.as_deref())
+        })
     }
 
     /// Returns the best matching media type from `types` against the `Accept` header, or `None`.
     pub fn accepts<'a>(&self, types: &'a [&'a str]) -> Option<&'a str> {
-        let accept = self.header("accept");
-        negotiate_accept(accept.as_deref(), types)
+        self.with_headers(|h| {
+            let accept = h.get_cow("accept");
+            negotiate_accept(accept.as_deref(), types)
+        })
     }
 
     /// Returns all content codings accepted by the `Accept-Encoding` header, ordered by preference.
     pub fn accepts_encodings_all(&self) -> Vec<String> {
-        let accept_encoding = self.header("accept-encoding");
-        negotiate_encodings_all(accept_encoding.as_deref())
+        self.with_headers(|h| {
+            let accept_encoding = h.get_cow("accept-encoding");
+            negotiate_encodings_all(accept_encoding.as_deref())
+        })
     }
 
     /// Returns the best matching encoding from `encodings` against the `Accept-Encoding` header,
     /// or `None` if none of the candidates are acceptable.
     pub fn accepts_encodings<'a>(&self, encodings: &'a [&'a str]) -> Option<&'a str> {
-        let accept_encoding = self.header("accept-encoding");
-        negotiate_encodings(accept_encoding.as_deref(), encodings)
+        self.with_headers(|h| {
+            let accept_encoding = h.get_cow("accept-encoding");
+            negotiate_encodings(accept_encoding.as_deref(), encodings)
+        })
     }
 
     /// Validates the `Content-Length` header against the effective [`BodyLimit`],
     /// returning `413 Payload Too Large` immediately when exceeded.
     pub fn check_content_length(&self) -> Result<(), ServerError> {
         if let Some(max_bytes) = self.body_limit().effective_bytes() {
-            if let Some(cl_header) = self.header("content-length") {
-                if let Ok(cl) = cl_header.trim().parse::<usize>() {
-                    if cl > max_bytes {
-                        return Err(HttpError::payload_too_large().into());
-                    }
-                }
+            let exceeds = self.with_headers(|h| {
+                h.get_cow("content-length")
+                    .and_then(|cl_header| cl_header.trim().parse::<usize>().ok())
+                    .is_some_and(|cl| cl > max_bytes)
+            });
+            if exceeds {
+                return Err(HttpError::payload_too_large().into());
             }
         }
         Ok(())
@@ -826,6 +913,7 @@ struct ResponseInner {
     claimed: bool,
     form_type: Option<String>,
     compression: Option<CompressionOptions>,
+    matched_route: Option<Arc<RouteDescriptor>>,
 }
 
 /// Standalone HTTP response value that can be returned from route handlers,
@@ -917,8 +1005,19 @@ impl Response {
                 claimed: false,
                 form_type: None,
                 compression: None,
+                matched_route: None,
             })),
         }
+    }
+
+    /// Records the matched [`RouteDescriptor`] for this response.
+    pub fn set_matched_route(&self, route: Arc<RouteDescriptor>) {
+        self.inner.lock().unwrap().matched_route = Some(route);
+    }
+
+    /// Returns the last matched [`RouteDescriptor`] for this response, if any.
+    pub fn matched_route(&self) -> Option<Arc<RouteDescriptor>> {
+        self.inner.lock().unwrap().matched_route.clone()
     }
 
     /// Merges a per-route [`CompressionOptions`] override onto this response.
@@ -972,6 +1071,15 @@ impl Response {
     /// Returns a snapshot of the response headers.
     pub fn headers(&self) -> Headers {
         self.inner.lock().unwrap().headers.clone()
+    }
+
+    /// Borrows the response headers for read-only inspection without cloning.
+    pub fn with_headers<F, R>(&self, f: F) -> R
+    where
+        F: FnOnce(&Headers) -> R,
+    {
+        let guard = self.inner.lock().unwrap();
+        f(&guard.headers)
     }
 
     /// Mutates the response headers.
@@ -1145,5 +1253,115 @@ impl Response {
         let body = std::mem::replace(&mut guard.body, ResponseBody::Empty);
         let compression = guard.compression.take();
         (status, status_text, headers, body, compression)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::borrow::Cow;
+
+    #[test]
+    fn headers_o1_case_insensitive_multi_value_and_long_names() {
+        let mut h = Headers::new();
+        h.set("Content-Type", "application/json");
+        assert!(h.has("content-type"));
+        assert!(h.has("CONTENT-TYPE"));
+        assert_eq!(
+            h.get_cow("Content-Type"),
+            Some(Cow::Borrowed("application/json"))
+        );
+        assert_eq!(h.get("content-type").as_deref(), Some("application/json"));
+
+        // Multi-value preservation and comma joining
+        h.append("X-Multi", "first");
+        h.append("x-multi", "second");
+        h.append("X-MULTI", "third");
+        assert_eq!(
+            h.get_cow("x-multi"),
+            Some(Cow::Owned("first, second, third".to_owned()))
+        );
+        assert_eq!(h.get("X-Multi").as_deref(), Some("first, second, third"));
+
+        // set replaces all previous values
+        h.set("X-Multi", "replaced");
+        assert_eq!(h.get_cow("x-multi"), Some(Cow::Borrowed("replaced")));
+
+        // set-cookie preserves exact insertion order
+        h.append("Set-Cookie", "a=1; Path=/");
+        h.append("set-cookie", "b=2; HttpOnly");
+        h.append("SET-COOKIE", "c=3; Secure");
+        assert_eq!(
+            h.get_set_cookie(),
+            vec![
+                "a=1; Path=/".to_owned(),
+                "b=2; HttpOnly".to_owned(),
+                "c=3; Secure".to_owned(),
+            ]
+        );
+
+        // Long header names (> 64 bytes) fall back to heap lowercasing cleanly
+        let long_upper = format!("X-{}", "A".repeat(80));
+        let long_lower = long_upper.to_ascii_lowercase();
+        h.set(long_upper.clone(), "long-val");
+        assert!(h.has(&long_upper));
+        assert!(h.has(&long_lower));
+        assert_eq!(h.get_cow(&long_upper), Some(Cow::Borrowed("long-val")));
+        assert_eq!(h.get_cow(&long_lower), Some(Cow::Borrowed("long-val")));
+        h.delete(&long_upper);
+        assert!(!h.has(&long_lower));
+
+        // Non-ASCII bytes in header names do not panic
+        h.set("X-Café-Header", "espresso");
+        assert!(h.has("x-café-header"));
+        assert_eq!(h.get("X-CAFé-HEADER").as_deref(), Some("espresso"));
+    }
+
+    #[test]
+    fn request_and_response_with_headers_borrow_without_cloning() {
+        let mut hdrs = Headers::new();
+        hdrs.set("X-Trace", "abc-123");
+        let req = Request::new("GET", "/test", hdrs, None, BodyLimit::default());
+        let trace = req.with_headers(|h| h.get_cow("x-trace").map(|v| v.into_owned()));
+        assert_eq!(trace.as_deref(), Some("abc-123"));
+
+        let res = Response::new();
+        res.set_header("X-Resp", "ok");
+        let resp_val = res.with_headers(|h| h.get_cow("x-resp").map(|v| v.into_owned()));
+        assert_eq!(resp_val.as_deref(), Some("ok"));
+    }
+
+    #[test]
+    fn sanitize_content_type_rejects_control_bytes_and_preserves_valid_types() {
+        assert_eq!(
+            sanitize_content_type("text/plain; charset=utf-8"),
+            "text/plain; charset=utf-8"
+        );
+        assert_eq!(
+            sanitize_content_type("application/octet-stream"),
+            "application/octet-stream"
+        );
+        assert_eq!(sanitize_content_type(""), "application/octet-stream");
+        assert_eq!(sanitize_content_type("   "), "application/octet-stream");
+        assert_eq!(
+            sanitize_content_type("text/plain\r\nX-Injected: yes"),
+            "application/octet-stream"
+        );
+        assert_eq!(
+            sanitize_content_type("text/plain\rbar"),
+            "application/octet-stream"
+        );
+        assert_eq!(
+            sanitize_content_type("text/plain\nbar"),
+            "application/octet-stream"
+        );
+        assert_eq!(
+            sanitize_content_type("text/plain\0bar"),
+            "application/octet-stream"
+        );
+        assert_eq!(
+            sanitize_content_type("text/plain\x7fbar"),
+            "application/octet-stream"
+        );
     }
 }

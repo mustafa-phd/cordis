@@ -104,9 +104,9 @@ pub fn register(ctx: &Context, config: ProxyConfig) -> Result<ProxyHandle, Proxy
                 RequestBody::Empty
             };
 
-            let incoming_headers = req.headers();
-            let forwarded =
-                forward_request_headers(&incoming_headers, &policy, RESERVED_REQUEST_HEADERS);
+            let forwarded = req.with_headers(|incoming_headers| {
+                forward_request_headers(incoming_headers, &policy, RESERVED_REQUEST_HEADERS)
+            });
 
             let mut req_cfg = RequestConfig::new();
             req_cfg.method = Some(method);
@@ -188,9 +188,9 @@ pub fn register(ctx: &Context, config: ProxyConfig) -> Result<ProxyHandle, Proxy
             };
             convert_http_to_ws_scheme(&mut ws_url);
 
-            let incoming_headers = req.headers();
-            let forwarded_patch =
-                forward_request_headers(&incoming_headers, &policy, WS_HANDSHAKE_HEADERS);
+            let forwarded_patch = req.with_headers(|incoming_headers| {
+                forward_request_headers(incoming_headers, &policy, WS_HANDSHAKE_HEADERS)
+            });
             let resolved_http_cfg = http.resolve_config(Some(&HttpConfig {
                 headers: forwarded_patch,
                 ..HttpConfig::default()

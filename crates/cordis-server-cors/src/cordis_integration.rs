@@ -1,26 +1,27 @@
-//! `cordis-server` integration (`server:cors`) hooking `server/request` and `server/route-request`.
+//! `cordis-server` integration (`server:cors`) hooking `server/request`.
 
-use std::sync::{Arc, Mutex};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, RwLock};
 
-use cordis_core::{Context, Disposable, EventOptions};
-use cordis_server::{Response, Server, ServerError, ServerRouteRequestEvent};
+use cordis_core::{Context, Disposable};
+use cordis_server::{Response, RouteDescriptor, RouteOptionValue, Server, ServerError};
 
-use crate::config::{CorsConfig, CorsRouteOverride};
+use crate::config::{CorsConfig, CorsRouteOverride, ROUTE_OPTION_CORS};
 use crate::core::{merge_vary, CompiledCorsPolicy, CorsDecision, CorsRequestInfo};
 
-/// Handle owning the registered `server:cors` middleware and route-request listeners.
+/// Upper bound on cached per-route compiled custom CORS policies to prevent unbounded growth
+/// across dynamic route registration/disposal cycles.
+const MAX_POLICY_CACHE_ENTRIES: usize = 4096;
+
+/// Handle owning the registered `server:cors` middleware listener.
 pub struct CorsHandle {
     request_disposable: Mutex<Option<Disposable>>,
-    route_disposable: Mutex<Option<Disposable>>,
 }
 
 impl CorsHandle {
-    /// Unregisters the CORS middleware listeners (idempotent).
+    /// Unregisters the CORS middleware listener (idempotent).
     pub fn dispose(&self) {
         if let Some(d) = self.request_disposable.lock().unwrap().take() {
-            let _ = d.dispose_sync();
-        }
-        if let Some(d) = self.route_disposable.lock().unwrap().take() {
             let _ = d.dispose_sync();
         }
     }
@@ -36,30 +37,78 @@ fn apply_headers_to_cordis_response(
             hdrs.set(*name, value.clone());
         }
         if !vary.is_empty() {
-            let existing = hdrs.get("vary");
-            if let Some(merged) = merge_vary(existing.as_deref(), vary) {
+            let merged = {
+                let existing = hdrs.get_cow("vary");
+                merge_vary(existing.as_deref(), vary)
+            };
+            if let Some(merged) = merged {
                 hdrs.set("vary", merged);
             }
         }
     });
 }
 
-fn resolve_policy(
-    base: &Arc<CompiledCorsPolicy>,
-    override_rule: Option<CorsRouteOverride>,
-) -> Result<Option<Arc<CompiledCorsPolicy>>, ServerError> {
-    match override_rule {
-        Some(CorsRouteOverride::Disabled) => Ok(None),
-        None | Some(CorsRouteOverride::Inherit) => Ok(Some(Arc::clone(base))),
-        Some(CorsRouteOverride::Custom(cfg)) => {
-            let compiled = CompiledCorsPolicy::compile(&cfg)
-                .map_err(|err| ServerError::internal(err.to_string()))?;
-            Ok(Some(Arc::new(compiled)))
+struct CorsPolicyCache {
+    base: Arc<CompiledCorsPolicy>,
+    custom: RwLock<HashMap<u64, Arc<CompiledCorsPolicy>>>,
+}
+
+impl CorsPolicyCache {
+    fn new(base: Arc<CompiledCorsPolicy>) -> Self {
+        Self {
+            base,
+            custom: RwLock::new(HashMap::new()),
         }
+    }
+
+    fn resolve(
+        &self,
+        descriptor: Option<&RouteDescriptor>,
+    ) -> Result<Option<Arc<CompiledCorsPolicy>>, ServerError> {
+        let Some(descriptor) = descriptor else {
+            return Ok(Some(Arc::clone(&self.base)));
+        };
+
+        // Lock-free fast path for default, `cors: true`, and `cors: false`.
+        match descriptor.options.metadata.get(ROUTE_OPTION_CORS) {
+            None | Some(RouteOptionValue::Bool(true)) => return Ok(Some(Arc::clone(&self.base))),
+            Some(RouteOptionValue::Bool(false)) => return Ok(None),
+            Some(RouteOptionValue::Map(_)) => {}
+            _ => return Ok(Some(Arc::clone(&self.base))),
+        }
+
+        if let Some(cached) = self.custom.read().unwrap().get(&descriptor.id) {
+            return Ok(Some(Arc::clone(cached)));
+        }
+
+        let Some(CorsRouteOverride::Custom(cfg)) = CorsRouteOverride::extract(&descriptor.options)
+        else {
+            return Ok(Some(Arc::clone(&self.base)));
+        };
+
+        let compiled = Arc::new(
+            CompiledCorsPolicy::compile(&cfg)
+                .map_err(|err| ServerError::internal(err.to_string()))?,
+        );
+
+        let mut guard = self.custom.write().unwrap();
+        if guard.len() >= MAX_POLICY_CACHE_ENTRIES {
+            guard.clear();
+        }
+        let entry = guard
+            .entry(descriptor.id)
+            .or_insert_with(|| Arc::clone(&compiled));
+        Ok(Some(Arc::clone(entry)))
     }
 }
 
-type RouteOverrideMap = Arc<Mutex<Vec<(usize, Option<CorsRouteOverride>)>>>;
+#[inline]
+fn has_cors_override(descriptor: &RouteDescriptor) -> bool {
+    matches!(
+        descriptor.options.metadata.get(ROUTE_OPTION_CORS),
+        Some(RouteOptionValue::Bool(_) | RouteOptionValue::Map(_))
+    )
+}
 
 /// Registers the `server:cors` middleware on `std:server`.
 ///
@@ -78,39 +127,13 @@ pub fn register(ctx: &Context, config: CorsConfig) -> Result<CorsHandle, ServerE
         .get_named::<Server>("std:server")
         .ok_or_else(|| ServerError::internal("std:server service is not registered"))?;
 
-    // Track per-route override observed on `server/route-request` keyed by request pointer/id.
-    // Since each `Response` is unique per request, we store a lightweight list or map of active
-    // route overrides keyed by `Response` Arc pointer address.
-    let active_route_overrides: RouteOverrideMap = Arc::new(Mutex::new(Vec::new()));
-
-    let overrides_for_route = Arc::clone(&active_route_overrides);
-    let route_disposable = ctx
-        .events()
-        .on_cascade_async::<ServerRouteRequestEvent, _>(
-            move |payload, next| {
-                let overrides = Arc::clone(&overrides_for_route);
-                let route_override = CorsRouteOverride::extract(&payload.route.options);
-                let key = response_key(&payload.res);
-                Box::pin(async move {
-                    {
-                        let mut guard = overrides.lock().unwrap();
-                        if let Some(entry) = guard.iter_mut().find(|(k, _)| *k == key) {
-                            entry.1 = route_override;
-                        }
-                    }
-                    next().await
-                })
-            },
-            EventOptions::default(),
-        )?;
+    let policy_cache = Arc::new(CorsPolicyCache::new(base_policy));
 
     let server_for_mw = server.clone();
-    let policy_for_mw = Arc::clone(&base_policy);
-    let overrides_for_mw = Arc::clone(&active_route_overrides);
+    let cache_for_mw = Arc::clone(&policy_cache);
     let request_disposable = server.use_middleware(ctx, move |req, res, next| {
         let server = server_for_mw.clone();
-        let base_policy = Arc::clone(&policy_for_mw);
-        let overrides = Arc::clone(&overrides_for_mw);
+        let policy_cache = Arc::clone(&cache_for_mw);
 
         Box::pin(async move {
             let origin = req.header("origin");
@@ -123,16 +146,12 @@ pub fn register(ctx: &Context, config: CorsConfig) -> Result<CorsHandle, ServerE
                 && request_method.is_some()
             {
                 let target_method = request_method.as_deref().unwrap_or("").trim();
-                let route_override = server
-                    .match_http_route_options(&req, target_method)
-                    .and_then(|opts| CorsRouteOverride::extract(&opts))
-                    .or_else(|| {
-                        server
-                            .match_http_route_options(&req, "options")
-                            .and_then(|opts| CorsRouteOverride::extract(&opts))
-                    });
+                let matched_descriptor = server
+                    .match_http_route(&req, target_method)
+                    .filter(|desc| has_cors_override(desc))
+                    .or_else(|| server.match_http_route(&req, "options"));
 
-                let Some(policy) = resolve_policy(&base_policy, route_override)? else {
+                let Some(policy) = policy_cache.resolve(matched_descriptor.as_deref())? else {
                     let next_res = next().await.map_err(ServerError::from)?;
                     return next_res;
                 };
@@ -161,32 +180,22 @@ pub fn register(ctx: &Context, config: CorsConfig) -> Result<CorsHandle, ServerE
                 }
             }
 
-            // Actual request: register tracker so `server/route-request` can record matched route override.
-            let key = response_key(&res);
-            {
-                overrides.lock().unwrap().push((key, None));
-            }
-
             let downstream_result = next().await;
 
-            // Remove tracker and inspect any matched route override.
-            let matched_override = {
-                let mut guard = overrides.lock().unwrap();
-                if let Some(pos) = guard.iter().position(|(k, _)| *k == key) {
-                    guard.swap_remove(pos).1
+            // Read the matched route descriptor recorded on `Response` during routing.
+            // Only fall back to `match_http_route` when no route ran and downstream errored
+            // (e.g., pre-routing middleware failure), so standard requests never route twice.
+            let downstream_errored = matches!(downstream_result, Err(_) | Ok(Err(_)));
+            let matched_descriptor = res.matched_route().or_else(|| {
+                if downstream_errored {
+                    server.match_http_route(&req, req.method())
                 } else {
                     None
                 }
-            };
-
-            let route_override = matched_override.or_else(|| {
-                server
-                    .match_http_route_options(&req, req.method())
-                    .and_then(|opts| CorsRouteOverride::extract(&opts))
             });
 
             // Apply CORS headers even when downstream returned an Err so `server/error` preserves them!
-            if let Ok(Some(policy)) = resolve_policy(&base_policy, route_override) {
+            if let Ok(Some(policy)) = policy_cache.resolve(matched_descriptor.as_deref()) {
                 let decision = policy.evaluate(&CorsRequestInfo {
                     method: req.method(),
                     origin: origin.as_deref(),
@@ -207,16 +216,5 @@ pub fn register(ctx: &Context, config: CorsConfig) -> Result<CorsHandle, ServerE
 
     Ok(CorsHandle {
         request_disposable: Mutex::new(Some(request_disposable)),
-        route_disposable: Mutex::new(Some(route_disposable)),
     })
-}
-
-/// Stable per-request identifier derived from the `Response` builder's internal address
-/// via a safe header-less key. Wait: `Response` doesn't expose `Arc::as_ptr`, so we can
-/// tag or use a thread-safe atomic counter? Even simpler: let's check if `Response` has an ID
-/// or we can use `Request`'s headers/path? Wait: `Response::with_headers_mut` gives `&mut Headers`
-/// whose pointer is unique per `Response` allocation!
-#[inline]
-fn response_key(res: &Response) -> usize {
-    res.with_headers_mut(|hdrs| hdrs as *const _ as usize)
 }
