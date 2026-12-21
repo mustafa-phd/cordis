@@ -10,7 +10,7 @@ use tokio::sync::{Mutex, OnceCell};
 
 use crate::files::{
     is_within, normalize_lexical, posix_join, read_text, realpath, resolve_path, run_bounded,
-    Locator, ManifestReader, RootSpelling, CONCURRENCY_LIMIT,
+    run_bounded_map, Locator, ManifestReader, RootSpelling, CONCURRENCY_LIMIT,
 };
 use crate::pnpm_path::{
     dep_path_to_filename, may_be_file_directory, parse_dep_path, ref_to_relative,
@@ -59,22 +59,21 @@ pub fn wildcard_match(pattern: &str, input: &str) -> bool {
 
 /// Match an alias against pnpm hoist patterns (matching `@pnpm/config.matcher` without regex).
 pub fn matches_hoist_patterns(patterns: &[String], input: &str) -> bool {
-    let parsed: Vec<(bool, &str)> = patterns
-        .iter()
-        .map(|pat| match pat.strip_prefix('!') {
-            Some(rest) => (true, rest),
-            None => (false, pat.as_str()),
-        })
-        .collect();
+    if patterns.is_empty() {
+        return false;
+    }
 
-    if !parsed.iter().any(|(ignore, _)| !*ignore) {
-        return !parsed.is_empty() && !parsed.iter().any(|(_, pat)| wildcard_match(pat, input));
+    if !patterns.iter().any(|p| !p.starts_with('!')) {
+        return !patterns.iter().any(|p| {
+            p.strip_prefix('!')
+                .is_some_and(|neg| wildcard_match(neg, input))
+        });
     }
 
     let mut matched = false;
-    for (ignore, pat) in parsed {
-        if ignore {
-            if wildcard_match(pat, input) {
+    for pat in patterns {
+        if let Some(neg) = pat.strip_prefix('!') {
+            if matched && wildcard_match(neg, input) {
                 matched = false;
             }
         } else if !matched && wildcard_match(pat, input) {
@@ -162,7 +161,23 @@ pub async fn read_pnpm_hoisted_state(root: &Path) -> Result<InstallState, Reader
     let locate = Locator::new(root).await;
     let manifests = ManifestReader::new();
 
-    let mut tasks = Vec::new();
+    enum PnpmHoistedItem {
+        Hoisted {
+            location: String,
+            name: String,
+            version: Option<String>,
+            resolution: String,
+            local: bool,
+        },
+        Link {
+            location: String,
+            dep_name: String,
+            reference: String,
+            target: PathBuf,
+        },
+    }
+
+    let mut items = Vec::new();
 
     if let Some(hoisted_locations) = modules.get("hoistedLocations").and_then(YamlValue::as_map) {
         let packages = lock.get("packages");
@@ -193,24 +208,13 @@ pub async fn read_pnpm_hoisted_state(root: &Path) -> Result<InstallState, Reader
                     let Some(location) = loc_val.as_str() else {
                         continue;
                     };
-                    let loc = location.to_string();
-                    let name = name.clone();
-                    let ver = ver.clone();
-                    let resolution = resolution.clone();
-                    let locate = locate.clone();
-                    tasks.push(tokio::spawn(async move {
-                        let realpath = locate.locate(&loc, local).await;
-                        (
-                            loc,
-                            PackageState {
-                                name,
-                                version: ver,
-                                resolution,
-                                local,
-                                realpath,
-                            },
-                        )
-                    }));
+                    items.push(PnpmHoistedItem::Hoisted {
+                        location: location.to_string(),
+                        name: name.clone(),
+                        version: ver.clone(),
+                        resolution: resolution.clone(),
+                        local,
+                    });
                 }
             }
         }
@@ -231,33 +235,64 @@ pub async fn read_pnpm_hoisted_state(root: &Path) -> Result<InstallState, Reader
                     };
                     let location = posix_join(&posix_join(importer, "node_modules"), dep_name);
                     let target = resolve_path(&resolve_path(root, importer), rel_target);
-                    let dep_name = dep_name.clone();
-                    let reference = reference.to_string();
-                    let locate = locate.clone();
-                    let manifests = manifests.clone();
-                    tasks.push(tokio::spawn(async move {
-                        let name = manifests.read_name(&target).await.unwrap_or(dep_name);
-                        let realpath = locate.locate(&location, true).await;
-                        (
-                            location,
-                            PackageState {
-                                name,
-                                version: None,
-                                resolution: reference,
-                                local: true,
-                                realpath,
-                            },
-                        )
-                    }));
+                    items.push(PnpmHoistedItem::Link {
+                        location,
+                        dep_name: dep_name.clone(),
+                        reference: reference.to_string(),
+                        target,
+                    });
                 }
             }
         }
     }
 
-    for (location, pkg) in run_bounded(CONCURRENCY_LIMIT, tasks)
-        .await
-        .into_iter()
-        .flatten()
+    for (location, pkg) in run_bounded_map(CONCURRENCY_LIMIT, items, |item| {
+        let locate = &locate;
+        let manifests = &manifests;
+        async move {
+            match item {
+                PnpmHoistedItem::Hoisted {
+                    location,
+                    name,
+                    version,
+                    resolution,
+                    local,
+                } => {
+                    let realpath = locate.locate(&location, local).await;
+                    (
+                        location,
+                        PackageState {
+                            name,
+                            version,
+                            resolution,
+                            local,
+                            realpath,
+                        },
+                    )
+                }
+                PnpmHoistedItem::Link {
+                    location,
+                    dep_name,
+                    reference,
+                    target,
+                } => {
+                    let name = manifests.read_name(&target).await.unwrap_or(dep_name);
+                    let realpath = locate.locate(&location, true).await;
+                    (
+                        location,
+                        PackageState {
+                            name,
+                            version: None,
+                            resolution: reference,
+                            local: true,
+                            realpath,
+                        },
+                    )
+                }
+            }
+        }
+    })
+    .await
     {
         state.insert(location, pkg);
     }
@@ -849,12 +884,23 @@ mod tests {
 
     #[test]
     fn matches_pnpm_hoist_patterns_without_regex() {
+        // Positive patterns
         assert!(matches_hoist_patterns(&["*".into()], "eslint"));
         assert!(matches_hoist_patterns(
             &["*eslint*".into()],
             "@scope/eslint-plugin"
         ));
         assert!(!matches_hoist_patterns(&["*eslint*".into()], "lodash"));
+        assert!(matches_hoist_patterns(
+            &["foo".into(), "bar*".into()],
+            "bar-baz"
+        ));
+        assert!(!matches_hoist_patterns(
+            &["foo".into(), "bar*".into()],
+            "qux"
+        ));
+
+        // Mixed positive and negative patterns (order-sensitive)
         assert!(!matches_hoist_patterns(
             &["*".into(), "!@types/*".into()],
             "@types/node"
@@ -863,9 +909,38 @@ mod tests {
             &["*".into(), "!@types/*".into()],
             "react"
         ));
-        // Ignore-only patterns match everything except ignored
+        // Re-inclusion after negation
+        assert!(matches_hoist_patterns(
+            &["*".into(), "!@types/*".into(), "@types/node".into()],
+            "@types/node"
+        ));
+        assert!(!matches_hoist_patterns(
+            &["*".into(), "!@types/*".into(), "@types/node".into()],
+            "@types/react"
+        ));
+        // Leading negation before positive match is skipped when unmatched
+        assert!(matches_hoist_patterns(
+            &["!@types/*".into(), "*".into()],
+            "@types/node"
+        ));
+        // Negation when no positive pattern matched stays false
+        assert!(!matches_hoist_patterns(
+            &["*eslint*".into(), "!lodash".into()],
+            "lodash"
+        ));
+
+        // Negation-only patterns match everything except ignored
         assert!(matches_hoist_patterns(&["!foo".into()], "bar"));
         assert!(!matches_hoist_patterns(&["!foo".into()], "foo"));
+        assert!(!matches_hoist_patterns(
+            &["!foo".into(), "!bar*".into()],
+            "bar-baz"
+        ));
+        assert!(matches_hoist_patterns(
+            &["!foo".into(), "!bar*".into()],
+            "qux"
+        ));
+
         // Empty patterns match nothing
         assert!(!matches_hoist_patterns(&[], "bar"));
     }

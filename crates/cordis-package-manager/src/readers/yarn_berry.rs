@@ -8,8 +8,8 @@ use std::sync::Arc;
 use tokio::sync::{Mutex, OnceCell};
 
 use crate::files::{
-    is_missing, normalize_lexical, read_text, realpath, resolve_path, run_bounded, Locator,
-    ManifestReader, CONCURRENCY_LIMIT,
+    is_missing, normalize_lexical, read_text, realpath, resolve_path, run_bounded, run_bounded_map,
+    Locator, ManifestReader, CONCURRENCY_LIMIT,
 };
 use crate::readers::ReaderError;
 use crate::state::{insert_isolated_target, split_name, InstallState, PackageState, Target};
@@ -73,9 +73,17 @@ pub async fn read_yarn_berry_hoisted_state(root: &Path) -> Result<InstallState, 
         return Ok(state);
     };
 
+    struct YarnHoistedItem {
+        location: String,
+        locator: String,
+        ident: String,
+        version: Option<String>,
+        local: bool,
+    }
+
     let locate = Locator::new(root).await;
     let manifests = ManifestReader::new();
-    let mut tasks = Vec::new();
+    let mut items = Vec::new();
 
     for (locator, entry) in entries {
         if locator == "__metadata" {
@@ -98,38 +106,40 @@ pub async fn read_yarn_berry_hoisted_state(root: &Path) -> Result<InstallState, 
             if location.is_empty() {
                 continue;
             }
-            let loc = location.to_string();
-            let locator = locator.clone();
-            let ident = ident.clone();
-            let version = version.clone();
-            let locate = locate.clone();
-            let manifests = manifests.clone();
-            let abs_loc = resolve_path(root, &loc);
-            tasks.push(tokio::spawn(async move {
-                let name = if local {
-                    manifests.read_name(&abs_loc).await.unwrap_or(ident)
-                } else {
-                    ident
-                };
-                let realpath = locate.locate(&loc, local).await;
-                (
-                    loc,
-                    PackageState {
-                        name,
-                        version,
-                        resolution: locator,
-                        local,
-                        realpath,
-                    },
-                )
-            }));
+            items.push(YarnHoistedItem {
+                location: location.to_string(),
+                locator: locator.clone(),
+                ident: ident.clone(),
+                version: version.clone(),
+                local,
+            });
         }
     }
 
-    for (location, pkg) in run_bounded(CONCURRENCY_LIMIT, tasks)
-        .await
-        .into_iter()
-        .flatten()
+    for (location, pkg) in run_bounded_map(CONCURRENCY_LIMIT, items, |item| {
+        let locate = &locate;
+        let manifests = &manifests;
+        async move {
+            let name = if item.local {
+                let abs_loc = resolve_path(root, &item.location);
+                manifests.read_name(&abs_loc).await.unwrap_or(item.ident)
+            } else {
+                item.ident
+            };
+            let realpath = locate.locate(&item.location, item.local).await;
+            (
+                item.location,
+                PackageState {
+                    name,
+                    version: item.version,
+                    resolution: item.locator,
+                    local: item.local,
+                    realpath,
+                },
+            )
+        }
+    })
+    .await
     {
         state.insert(location, pkg);
     }
