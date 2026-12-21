@@ -2,7 +2,9 @@ use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use crate::args::{CreateArgs, ScaffoldOptions, format_help, try_parse_args};
+use crate::args::{
+    CreateArgs, ScaffoldOptions, format_help, format_unknown_template_error, try_parse_args,
+};
 use crate::templates::{
     BUILTIN_TEMPLATES, BuiltinTemplate, SUPPORTED_TEMPLATE_NAMES, render_template_contents,
     to_valid_cargo_name, validate_template_rel_path,
@@ -37,6 +39,7 @@ pub(crate) fn run_scaffold_with_reader<R: BufRead>(
         Ok(parsed) => parsed,
         Err(err) => {
             eprintln!("error {err}");
+            eprintln!("For more information, try '--help'.");
             return 1;
         }
     };
@@ -245,11 +248,8 @@ fn resolve_template<R: BufRead>(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        return BuiltinTemplate::from_name(tpl).ok_or_else(|| {
-            StepError::Failed(format!(
-                "unknown template \"{tpl}\". Supported templates: {SUPPORTED_TEMPLATE_NAMES}"
-            ))
-        });
+        return BuiltinTemplate::from_name(tpl)
+            .ok_or_else(|| StepError::Failed(format_unknown_template_error(tpl)));
     }
 
     if args.yes {

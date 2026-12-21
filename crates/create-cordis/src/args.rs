@@ -2,7 +2,118 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::templates::{BuiltinTemplate, SUPPORTED_TEMPLATE_NAMES};
+use crate::templates::{BUILTIN_TEMPLATES, BuiltinTemplate, SUPPORTED_TEMPLATE_NAMES};
+
+const KNOWN_LONG_FLAGS: &[&str] = &[
+    "dry-run",
+    "forced",
+    "force",
+    "overwrite",
+    "git",
+    "help",
+    "template",
+    "version",
+    "yes",
+];
+
+const fn is_known_short_flag(ch: char) -> bool {
+    matches!(ch, 'd' | 'f' | 'g' | 'h' | 't' | 'v' | 'y')
+}
+
+/// Computes optimal string alignment (restricted Damerau-Levenshtein) distance
+/// so single-character transpositions (e.g. `froce` -> `force`) have distance 1.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a_chars: Vec<char> = a.chars().collect();
+    let b_chars: Vec<char> = b.chars().collect();
+    let m = a_chars.len();
+    let n = b_chars.len();
+    if m == 0 {
+        return n;
+    }
+    if n == 0 {
+        return m;
+    }
+
+    let mut prev2 = vec![0usize; n + 1];
+    let mut prev1: Vec<usize> = (0..=n).collect();
+    let mut curr = vec![0usize; n + 1];
+
+    for i in 1..=m {
+        curr[0] = i;
+        for j in 1..=n {
+            let cost = usize::from(a_chars[i - 1] != b_chars[j - 1]);
+            let mut best = (prev1[j] + 1).min(curr[j - 1] + 1).min(prev1[j - 1] + cost);
+            if i > 1
+                && j > 1
+                && a_chars[i - 1] == b_chars[j - 2]
+                && a_chars[i - 2] == b_chars[j - 1]
+            {
+                best = best.min(prev2[j - 2] + 1);
+            }
+            curr[j] = best;
+        }
+        std::mem::swap(&mut prev2, &mut prev1);
+        std::mem::swap(&mut prev1, &mut curr);
+    }
+
+    prev1[n]
+}
+
+/// Returns the closest candidate within edit-distance threshold, or `None` if no
+/// candidate is sufficiently close.
+fn find_closest_match<'a, I>(input: &str, candidates: I) -> Option<&'a str>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let query = input.to_lowercase();
+    if query.is_empty() {
+        return None;
+    }
+    let query_len = query.chars().count();
+
+    let mut best: Option<&'a str> = None;
+    let mut best_distance = usize::MAX;
+
+    for candidate in candidates {
+        if candidate.is_empty() {
+            continue;
+        }
+        let normalized = candidate.to_lowercase();
+        if query_len < 2 {
+            if normalized == query && candidate != input {
+                return Some(candidate);
+            }
+            continue;
+        }
+        let max_len = query_len.max(normalized.chars().count());
+        let max_distance = ((max_len * 2) / 5).clamp(1, 3);
+        let distance = edit_distance(&query, &normalized);
+        if distance <= max_distance && distance < best_distance {
+            best_distance = distance;
+            best = Some(candidate);
+        }
+    }
+
+    best
+}
+
+fn format_unknown_long_option_error(flag: &str) -> String {
+    match find_closest_match(flag, KNOWN_LONG_FLAGS.iter().copied()) {
+        Some(suggestion) => format!("unknown option --{flag}. Did you mean \"--{suggestion}\"?"),
+        None => format!("unknown option --{flag}"),
+    }
+}
+
+pub(crate) fn format_unknown_template_error(tpl: &str) -> String {
+    match find_closest_match(tpl, BUILTIN_TEMPLATES.iter().map(|t| t.name())) {
+        Some(suggestion) => format!(
+            "unknown template \"{tpl}\". Did you mean \"{suggestion}\"? Supported templates: {SUPPORTED_TEMPLATE_NAMES}"
+        ),
+        None => {
+            format!("unknown template \"{tpl}\". Supported templates: {SUPPORTED_TEMPLATE_NAMES}")
+        }
+    }
+}
 
 /// Error returned when CLI argument parsing or validation fails.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,7 +234,7 @@ where
                 }
                 _ => {
                     if strict {
-                        return Err(ArgParseError(format!("unknown option --{flag}")));
+                        return Err(ArgParseError(format_unknown_long_option_error(flag)));
                     }
                 }
             }
@@ -137,6 +248,16 @@ where
                 Some((k, v)) => (k, Some(v.to_string())),
                 None => (shorts, None),
             };
+            if strict
+                && flags_part.chars().count() > 1
+                && !flags_part.chars().all(is_known_short_flag)
+                && let Some(suggestion) =
+                    find_closest_match(flags_part, KNOWN_LONG_FLAGS.iter().copied())
+            {
+                return Err(ArgParseError(format!(
+                    "unknown option -{flags_part}. Did you mean \"--{suggestion}\"?"
+                )));
+            }
             let chars: Vec<char> = flags_part.chars().collect();
             for (idx, &ch) in chars.iter().enumerate() {
                 let is_last = idx + 1 == chars.len();
@@ -180,9 +301,7 @@ where
         && let Some(ref tpl) = parsed.template
         && BuiltinTemplate::from_name(tpl).is_none()
     {
-        return Err(ArgParseError(format!(
-            "unknown template \"{tpl}\". Supported templates: {SUPPORTED_TEMPLATE_NAMES}"
-        )));
+        return Err(ArgParseError(format_unknown_template_error(tpl)));
     }
 
     Ok(parsed)
@@ -312,6 +431,83 @@ mod tests {
         let err = try_parse_args(["--template", "@cordisjs/boilerplate"]).unwrap_err();
         assert!(err.to_string().contains("unknown template"));
         assert!(err.to_string().contains("rust-app, wasm-plugin"));
+        assert!(!err.to_string().contains("Did you mean"));
+    }
+
+    #[test]
+    fn suggests_closest_flag_for_double_and_single_dash_typos() {
+        for (input, expected) in [
+            ("--templat", "--template"),
+            ("--tempalte", "--template"),
+            ("--forc", "--force"),
+            ("--froce", "--force"),
+            ("--dryrun", "--dry-run"),
+            ("--overwrit", "--overwrite"),
+            ("--versoin", "--version"),
+            ("-template", "--template"),
+            ("-templat", "--template"),
+            ("-force", "--force"),
+            ("-dryrun", "--dry-run"),
+            ("-help", "--help"),
+            ("-template=rust-app", "--template"),
+        ] {
+            let err = try_parse_args([input]).unwrap_err().to_string();
+            assert!(
+                err.contains(&format!("Did you mean \"{expected}\"?")),
+                "expected suggestion {expected:?} for {input:?}, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn omits_suggestions_for_unrelated_flags_and_preserves_bundled_shorts() {
+        for unrelated in ["--unknown-flag", "--foobar", "--xyz", "-z", "-xyz"] {
+            let err = try_parse_args([unrelated]).unwrap_err().to_string();
+            assert!(
+                !err.contains("Did you mean"),
+                "unexpected noisy suggestion for {unrelated:?}: {err}"
+            );
+        }
+
+        let bundled = try_parse_args(["-dfgt", "wasm-plugin", "demo"]).unwrap();
+        assert!(bundled.dry_run);
+        assert!(bundled.forced);
+        assert!(bundled.git);
+        assert_eq!(bundled.template.as_deref(), Some("wasm-plugin"));
+        assert_eq!(bundled.project.as_deref(), Some("demo"));
+    }
+
+    #[test]
+    fn suggests_closest_template_on_typo_and_omits_for_unrelated() {
+        for (input, expected) in [
+            ("rustapp", "rust-app"),
+            ("rsut-app", "rust-app"),
+            ("wasmplugin", "wasm-plugin"),
+            ("wasm-plguin", "wasm-plugin"),
+        ] {
+            let err = try_parse_args(["--template", input])
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains(&format!("Did you mean \"{expected}\"?")),
+                "expected template suggestion {expected:?} for {input:?}, got: {err}"
+            );
+            assert!(
+                err.contains(SUPPORTED_TEMPLATE_NAMES),
+                "expected supported templates list for {input:?}, got: {err}"
+            );
+        }
+
+        for unrelated in ["@cordisjs/boilerplate", "python-cli", "foobar"] {
+            let err = try_parse_args(["--template", unrelated])
+                .unwrap_err()
+                .to_string();
+            assert!(
+                !err.contains("Did you mean"),
+                "unexpected noisy template suggestion for {unrelated:?}: {err}"
+            );
+            assert!(err.contains(SUPPORTED_TEMPLATE_NAMES));
+        }
     }
 
     #[test]
