@@ -19,6 +19,8 @@ pub enum FiberErrorCode {
     StaleContext,
     /// A fiber lifecycle phase (apply or dispose) exceeded its configured timeout.
     Timeout,
+    /// A circular dependency between components was detected.
+    CircularDependency,
 }
 
 impl FiberErrorCode {
@@ -33,6 +35,7 @@ impl FiberErrorCode {
             }
             Self::StaleContext => "stale context: fiber has moved to a newer generation",
             Self::Timeout => "fiber lifecycle operation timed out",
+            Self::CircularDependency => "circular dependency detected",
         }
     }
 }
@@ -196,6 +199,32 @@ impl FiberError {
                 phase: phase.to_owned(),
                 timeout_ms: Some(timeout_ms),
             })),
+        }
+    }
+
+    /// Creates a `CIRCULAR_DEPENDENCY` [`FiberError`] with the ordered cycle chain.
+    pub fn circular_dependency(component: Option<String>, cycle: Vec<String>) -> Self {
+        let prefix = match component.as_deref() {
+            Some(name) if !name.is_empty() => {
+                format!("circular dependency detected for fiber <{name}>")
+            }
+            _ => FiberErrorCode::CircularDependency
+                .default_message()
+                .to_owned(),
+        };
+        let message = if cycle.is_empty() {
+            prefix
+        } else {
+            format!("{prefix}: {}", cycle.join(" -> "))
+        };
+        Self {
+            code: FiberErrorCode::CircularDependency,
+            message,
+            missing: None,
+            component,
+            suggestions: None,
+            cycle: Some(cycle),
+            timeout: None,
         }
     }
 
@@ -469,6 +498,7 @@ pub enum CoreError {
     Validation(ValidationError),
     Access(AccessError),
     Aggregate(AggregateError),
+    Aborted,
     Panic(String),
     Custom(String),
 }
@@ -541,6 +571,7 @@ impl fmt::Display for CoreError {
             Self::Validation(err) => err.fmt(f),
             Self::Access(err) => err.fmt(f),
             Self::Aggregate(err) => err.fmt(f),
+            Self::Aborted => f.write_str("operation aborted"),
             Self::Panic(msg) => f.write_str(msg),
             Self::Custom(msg) => f.write_str(msg),
         }

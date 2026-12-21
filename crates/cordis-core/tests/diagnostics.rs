@@ -200,28 +200,32 @@ async fn detects_three_node_cycle_with_explicit_provide_metadata() {
 
     let fiber_alpha = root.use_component(alpha.clone()).unwrap();
     let _fiber_beta = root.use_component(beta).unwrap();
-    let _fiber_gamma = root.use_component(gamma).unwrap();
+    let err = root
+        .use_component(gamma)
+        .err()
+        .expect("expected circular dependency error");
 
     let runtime_alpha = root.components().get(&alpha).expect("alpha runtime");
     assert_eq!(runtime_alpha.provide(), &["svc:alpha".to_owned()]);
+    assert_eq!(fiber_alpha.state(), FiberState::Pending);
 
-    match fiber_alpha.await_active().await.unwrap_err() {
+    match err {
         CoreError::Fiber(fe) => {
-            assert_eq!(fe.code, FiberErrorCode::Pending);
+            assert_eq!(fe.code, FiberErrorCode::CircularDependency);
             assert_eq!(
                 fe.cycle,
                 Some(vec![
+                    "GammaPlugin".to_owned(),
                     "AlphaPlugin".to_owned(),
                     "BetaPlugin".to_owned(),
                     "GammaPlugin".to_owned(),
-                    "AlphaPlugin".to_owned(),
                 ])
             );
             assert!(fe
                 .message
-                .contains("AlphaPlugin -> BetaPlugin -> GammaPlugin -> AlphaPlugin"));
+                .contains("GammaPlugin -> AlphaPlugin -> BetaPlugin -> GammaPlugin"));
         }
-        other => panic!("expected Pending FiberError, got {other:?}"),
+        other => panic!("expected CircularDependency FiberError, got {other:?}"),
     }
 }
 
@@ -275,21 +279,27 @@ async fn avoids_false_positive_cycles_and_suggestions_across_isolated_realms() {
         other => panic!("expected Pending FiberError, got {other:?}"),
     }
 
-    // Two pending fibers inside the SAME isolated realm DO report a cycle.
-    let fiber_b_in_realm1 = realm1.use_component(service_b).unwrap();
-    let diag_a = root
-        .components()
-        .get_pending_diagnostic(&fiber_a)
-        .expect("expected diagnostic for fiber_a");
-    assert_eq!(
-        diag_a.cycle,
-        Some(vec![
-            "ServiceA".to_owned(),
-            "ServiceB".to_owned(),
-            "ServiceA".to_owned(),
-        ])
-    );
-    assert_eq!(fiber_b_in_realm1.state(), FiberState::Pending);
+    // Two components with explicit `with_provide` inside the SAME isolated realm
+    // are eagerly rejected with CircularDependency.
+    let err = realm1
+        .use_component(service_b)
+        .err()
+        .expect("expected circular dependency error");
+    match err {
+        CoreError::Fiber(fe) => {
+            assert_eq!(fe.code, FiberErrorCode::CircularDependency);
+            assert_eq!(
+                fe.cycle,
+                Some(vec![
+                    "ServiceB".to_owned(),
+                    "ServiceA".to_owned(),
+                    "ServiceB".to_owned(),
+                ])
+            );
+        }
+        other => panic!("expected CircularDependency FiberError, got {other:?}"),
+    }
+    assert_eq!(fiber_a.state(), FiberState::Pending);
 }
 
 #[tokio::test]

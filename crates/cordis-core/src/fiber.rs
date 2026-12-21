@@ -414,6 +414,47 @@ impl AbortSignal {
     }
 }
 
+/// Controller that creates and triggers a standalone [`AbortSignal`].
+///
+/// Useful for request-scoped timeouts or manual cancellation alongside
+/// fiber-scoped signals returned by [`Fiber::signal`].
+#[derive(Clone)]
+pub struct AbortController {
+    signal: AbortSignal,
+}
+
+impl AbortController {
+    /// Creates a new unaborted [`AbortController`].
+    pub fn new() -> Self {
+        Self {
+            signal: AbortSignal::new(),
+        }
+    }
+
+    /// Returns a clone of the [`AbortSignal`] controlled by this controller.
+    pub fn signal(&self) -> AbortSignal {
+        self.signal.clone()
+    }
+
+    /// Returns whether this controller has already been aborted.
+    pub fn is_aborted(&self) -> bool {
+        self.signal.is_aborted()
+    }
+
+    /// Aborts the associated [`AbortSignal`], invoking registered listeners
+    /// and waking pending [`AbortSignal::aborted`] futures. Calling `abort()`
+    /// more than once is idempotent.
+    pub fn abort(&self) {
+        self.signal.trigger();
+    }
+}
+
+impl Default for AbortController {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Future returned by [`AbortSignal::aborted`].
 pub struct AbortedFuture {
     inner: Arc<AbortInner>,
@@ -844,6 +885,11 @@ impl Fiber {
                     .children
                     .insert(fiber_for_setup.id(), Arc::downgrade(&fiber_for_setup.inner));
                 runtime.add_fiber(fiber_for_setup.clone());
+                fiber_for_setup.inner.root.components.register_fiber_deps(
+                    &fiber_for_setup,
+                    &inject,
+                    &runtime,
+                );
                 fiber_for_setup.set_inject_internal(inject);
                 fiber_for_setup.emit_fiber_event();
                 fiber_for_setup.validate_config();
@@ -899,6 +945,7 @@ impl Fiber {
         }
 
         if let Some(runtime) = runtime_opt {
+            self.inner.root.components.unregister_fiber_deps(self.id());
             let empty = runtime.remove_fiber(self.id());
             for name in &inject_names {
                 self.inner.root.services.untrack(self.id(), name);
@@ -1243,7 +1290,14 @@ impl Fiber {
         if self.inner.data.read().unwrap().disposed {
             return Err(FiberError::new(FiberErrorCode::Disposed));
         }
-        self.set_inject_internal(inject.into());
+        let inject = inject.into();
+        if !self.is_root() {
+            self.inner
+                .root
+                .components
+                .validate_set_inject(self, &inject)?;
+        }
+        self.set_inject_internal(inject);
         self.advance(None);
         Ok(())
     }
@@ -1259,6 +1313,10 @@ impl Fiber {
                 runtime.add_fiber(self.clone());
             }
         }
+        self.inner
+            .root
+            .components
+            .update_fiber_runtime(self, &runtime);
         self.set_inject_internal(inject);
         self.emit_replace_event();
 
@@ -1606,6 +1664,8 @@ impl Fiber {
     }
 
     pub(crate) fn add_provision(&self, impl_: Arc<ServiceImpl>) {
+        let realm = impl_.isolate;
+        let name = impl_.name.clone();
         {
             let mut data = self.inner.data.write().unwrap();
             data.provisions
@@ -1615,6 +1675,10 @@ impl Fiber {
                 .or_default()
                 .push(impl_);
         }
+        self.inner
+            .root
+            .components
+            .add_fiber_live_provision(self.id(), realm, name);
         self.refresh_admission_subtree();
     }
 
@@ -1633,6 +1697,10 @@ impl Fiber {
                 }
             }
         }
+        self.inner
+            .root
+            .components
+            .remove_fiber_live_provision(self.id(), isolate, name);
         self.refresh_admission_subtree();
     }
 
@@ -1686,18 +1754,6 @@ impl Fiber {
             missing.sort();
             Some(missing)
         }
-    }
-
-    /// Returns whether this fiber holds a live provision for `name` matching `realm`.
-    pub(crate) fn has_provision_in_realm(&self, name: &str, realm: Option<RealmId>) -> bool {
-        let Some(realm) = realm else {
-            return false;
-        };
-        let data = self.inner.data.read().unwrap();
-        data.provisions
-            .get(name)
-            .and_then(|realm_map| realm_map.get(&realm))
-            .is_some_and(|list| !list.is_empty())
     }
 
     /// Returns all registered service names visible in this fiber's isolation realm.
@@ -1785,6 +1841,12 @@ impl Fiber {
                 self.inner.root.services.track(self, &name);
             }
             self.stage(&name);
+        }
+        if !self.is_root() {
+            self.inner
+                .root
+                .components
+                .update_fiber_injects(self, &inject);
         }
         self.refresh_admission_subtree();
     }
@@ -2070,6 +2132,29 @@ impl Fiber {
                             .await?;
                             if !matches!(output, EffectOutput::None) {
                                 self.register_effect_output(output, Some("apply".to_owned()));
+                            }
+                            let declared = runtime.provide();
+                            if !declared.is_empty() {
+                                let missing_declared: Vec<String> = {
+                                    let data = self.inner.data.read().unwrap();
+                                    declared
+                                        .iter()
+                                        .filter(|svc| {
+                                            !data
+                                                .provisions
+                                                .get(svc.as_str())
+                                                .is_some_and(|realms| !realms.is_empty())
+                                        })
+                                        .cloned()
+                                        .collect()
+                                };
+                                if !missing_declared.is_empty() {
+                                    return Err(CoreError::custom(format!(
+                                        "component <{}> finished activation without providing declared services: {}",
+                                        self.name(),
+                                        missing_declared.join(", ")
+                                    )));
+                                }
                             }
                             break;
                         }

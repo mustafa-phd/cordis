@@ -1,7 +1,7 @@
 use crate::context::{Context, RealmId};
-use crate::error::{AccessError, CoreError};
+use crate::error::{AccessError, CoreError, FiberErrorCode};
 use crate::events::{EventEmitter, EventEmitterInner, EventKey, EventOptions, SyncMode};
-use crate::fiber::{Disposable, EffectOutput, Fiber};
+use crate::fiber::{Disposable, EffectOutput, Fiber, FiberState};
 use crate::scheduler::push_waker_dedup;
 use crate::scoped::Scoped;
 use crate::service::Service;
@@ -60,6 +60,7 @@ pub struct ServiceImpl {
     pub(crate) value: RwLock<Arc<dyn Any + Send + Sync>>,
     pub(crate) check: Option<CheckFn>,
     pub(crate) dependents: Mutex<HashMap<u64, Fiber>>,
+    pub(crate) contenders: Mutex<HashMap<u64, Fiber>>,
     pub(crate) release_waiters: Mutex<Vec<Waker>>,
 }
 
@@ -489,6 +490,17 @@ impl ServiceRegistry {
         owner_for_check.fiber().effect_in_context(
             &owner_for_check,
             move || {
+                if let Some(runtime) = owner_ctx.fiber().runtime() {
+                    let declared = runtime.provide();
+                    if !declared.is_empty() && !declared.iter().any(|p| p == &name) {
+                        return Err(CoreError::custom(format!(
+                            "component <{}> attempted to provide undeclared service \"{name}\" (declared: {})",
+                            owner_ctx.fiber().name(),
+                            declared.join(", ")
+                        )));
+                    }
+                }
+
                 {
                     let mut props = inner.props.write().unwrap();
                     if let Some(existing) = props.get(&name) {
@@ -503,6 +515,12 @@ impl ServiceRegistry {
                 }
 
                 let key = resolved_key.unwrap_or_else(|| owner_ctx.realm_of_or_init(&name));
+                owner_ctx
+                    .inner
+                    .root
+                    .components
+                    .validate_provide(owner_ctx.fiber(), key, &name)?;
+
                 let impl_ = Arc::new(ServiceImpl {
                     id: NEXT_IMPL_ID.fetch_add(1, Ordering::Relaxed),
                     name: name.clone(),
@@ -512,22 +530,53 @@ impl ServiceRegistry {
                     value: RwLock::new(value),
                     check,
                     dependents: Mutex::new(HashMap::new()),
+                    contenders: Mutex::new(HashMap::new()),
                     release_waiters: Mutex::new(Vec::new()),
                 });
 
-                {
+                let stale_typed = {
                     let mut store = inner.store.write().unwrap();
-                    if let Some(existing) = store.get(&key) {
-                        return Err(AccessError::already_registered(
-                            &name,
-                            &existing.ctx.fiber().name(),
-                        )
-                        .into());
-                    }
+                    let stale = if let Some(existing) = store.get(&key) {
+                        let holder_state = existing.ctx.fiber().state();
+                        if matches!(holder_state, FiberState::Unloading | FiberState::Disposed) {
+                            let mut transferred =
+                                std::mem::take(&mut *existing.contenders.lock().unwrap());
+                            transferred.remove(&owner_ctx.fiber().id());
+                            if !transferred.is_empty() {
+                                impl_.contenders.lock().unwrap().extend(transferred);
+                            }
+                            (existing.type_id != type_id).then_some((existing.type_id, existing.id))
+                        } else {
+                            if existing.ctx.fiber().id() != owner_ctx.fiber().id() {
+                                existing
+                                    .contenders
+                                    .lock()
+                                    .unwrap()
+                                    .entry(owner_ctx.fiber().id())
+                                    .or_insert_with(|| owner_ctx.fiber().clone());
+                            }
+                            return Err(AccessError::already_registered(
+                                &name,
+                                &existing.ctx.fiber().name(),
+                            )
+                            .into());
+                        }
+                    } else {
+                        None
+                    };
                     store.insert(key, Arc::clone(&impl_));
-                }
+                    stale
+                };
                 {
                     let mut typed_store = inner.typed_store.write().unwrap();
+                    if let Some((stale_type_id, stale_id)) = stale_typed {
+                        if typed_store
+                            .get(&(stale_type_id, key))
+                            .is_some_and(|cur| cur.id == stale_id)
+                        {
+                            typed_store.remove(&(stale_type_id, key));
+                        }
+                    }
                     typed_store.insert((type_id, key), Arc::clone(&impl_));
                 }
 
@@ -542,15 +591,18 @@ impl ServiceRegistry {
                 let impl_dispose = Arc::clone(&impl_);
                 Ok(EffectOutput::async_disposer(move || {
                     Box::pin(async move {
-                        {
+                        let removed_from_store = {
                             let mut store = inner_dispose.store.write().unwrap();
                             if store
                                 .get(&impl_dispose.isolate)
                                 .is_some_and(|cur| cur.id == impl_dispose.id)
                             {
                                 store.remove(&impl_dispose.isolate);
+                                true
+                            } else {
+                                false
                             }
-                        }
+                        };
                         {
                             let mut typed_store = inner_dispose.typed_store.write().unwrap();
                             if typed_store
@@ -570,6 +622,19 @@ impl ServiceRegistry {
                             &impl_dispose.name,
                             impl_dispose.isolate,
                         );
+                        if removed_from_store {
+                            let contenders: Vec<Fiber> = {
+                                let mut map = impl_dispose.contenders.lock().unwrap();
+                                map.drain().map(|(_, fiber)| fiber).collect()
+                            };
+                            for contender in contenders {
+                                if contender.state() == FiberState::Failed {
+                                    if let Err(err) = contender.restart() {
+                                        debug_assert_eq!(err.code, FiberErrorCode::Disposed);
+                                    }
+                                }
+                            }
+                        }
                         Ok(())
                     })
                 }))

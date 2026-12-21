@@ -126,48 +126,12 @@ pub fn format_pending_details(
     }
 }
 
-/// Determine whether `provider` can provide `service_name` in `consumer`'s isolation realm.
-/// Checks live fiber provisions first, then explicit `runtime.provide()`, then `runtime.name()`
-/// (exact or case-insensitive, matching Cordis service naming conventions).
-fn can_provide_in_realm(consumer: &Fiber, provider: &Fiber, service_name: &str) -> bool {
-    let consumer_realm = consumer.ctx().realm_of(service_name);
-
-    // 1. Live provisions already registered by the provider fiber.
-    if provider.has_provision_in_realm(service_name, consumer_realm) {
-        return true;
-    }
-
-    // 2. Declared provisions or component name on the provider's runtime.
-    let Some(runtime) = provider.runtime() else {
-        return false;
-    };
-
-    let provider_realm = provider.ctx().realm_of(service_name);
-    if consumer_realm != provider_realm {
-        return false;
-    }
-
-    if runtime.provide().iter().any(|p| p == service_name) {
-        return true;
-    }
-
-    if let Some(name) = runtime.name() {
-        if name == service_name
-            || name.eq_ignore_ascii_case(service_name)
-            || name.to_lowercase() == service_name.to_lowercase()
-        {
-            return true;
-        }
-    }
-
-    false
-}
-
 /// Detect a circular dependency chain reachable from `start` among pending fibers
-/// within matching isolation realms, without mutating any fiber state.
+/// within matching isolation realms using the indexed `DependencyGraph`, without
+/// mutating any fiber state.
 fn detect_dependency_cycle(
     start: &Fiber,
-    pending_fibers: &[Fiber],
+    registry: &ComponentRegistryInner,
     missing_by_fiber: &HashMap<u64, Vec<String>>,
 ) -> Option<Vec<String>> {
     let mut path: Vec<Fiber> = vec![start.clone()];
@@ -177,7 +141,7 @@ fn detect_dependency_cycle(
 
     fn dfs(
         current: &Fiber,
-        pending_fibers: &[Fiber],
+        registry: &ComponentRegistryInner,
         missing_by_fiber: &HashMap<u64, Vec<String>>,
         path: &mut Vec<Fiber>,
         path_index: &mut HashMap<u64, usize>,
@@ -189,14 +153,18 @@ fn detect_dependency_cycle(
         }
 
         for service_name in missing {
-            for candidate in pending_fibers {
-                if !can_provide_in_realm(current, candidate, service_name) {
+            let candidates = {
+                let graph = registry.dep_graph.read().unwrap();
+                graph.pending_cycle_candidates(current, service_name)
+            };
+            for candidate in candidates {
+                if !missing_by_fiber.contains_key(&candidate.id()) {
                     continue;
                 }
                 if let Some(&existing_index) = path_index.get(&candidate.id()) {
                     let chain = path[existing_index..]
                         .iter()
-                        .chain(std::iter::once(candidate))
+                        .chain(std::iter::once(&candidate))
                         .map(Fiber::name)
                         .collect();
                     return Some(chain);
@@ -207,8 +175,8 @@ fn detect_dependency_cycle(
                 path_index.insert(candidate.id(), path.len());
                 path.push(candidate.clone());
                 if let Some(found) = dfs(
-                    candidate,
-                    pending_fibers,
+                    &candidate,
+                    registry,
                     missing_by_fiber,
                     path,
                     path_index,
@@ -227,7 +195,7 @@ fn detect_dependency_cycle(
 
     dfs(
         start,
-        pending_fibers,
+        registry,
         missing_by_fiber,
         &mut path,
         &mut path_index,
@@ -255,7 +223,7 @@ fn collect_pending_state(
 fn build_diagnostic(
     fiber: &Fiber,
     missing: Vec<String>,
-    pending_fibers: &[Fiber],
+    registry: &ComponentRegistryInner,
     missing_by_fiber: &HashMap<u64, Vec<String>>,
 ) -> PendingDiagnostic {
     let registered = fiber.registered_services_in_realm();
@@ -266,7 +234,7 @@ fn build_diagnostic(
             suggestions.insert(token.clone(), matches);
         }
     }
-    let cycle = detect_dependency_cycle(fiber, pending_fibers, missing_by_fiber);
+    let cycle = detect_dependency_cycle(fiber, registry, missing_by_fiber);
     PendingDiagnostic {
         fiber_id: fiber.id(),
         name: fiber.name(),
@@ -289,7 +257,7 @@ pub(crate) fn collect_pending_diagnostics(
                 .get(&fiber.id())
                 .cloned()
                 .unwrap_or_default();
-            build_diagnostic(fiber, missing, &pending_fibers, &missing_by_fiber)
+            build_diagnostic(fiber, missing, registry, &missing_by_fiber)
         })
         .collect()
 }
@@ -301,12 +269,10 @@ pub(crate) fn collect_pending_diagnostic(
     fiber: &Fiber,
 ) -> Option<PendingDiagnostic> {
     let missing = fiber.pending_missing()?;
-    let (mut pending_fibers, mut missing_by_fiber) = collect_pending_state(registry);
-    if let std::collections::hash_map::Entry::Vacant(entry) = missing_by_fiber.entry(fiber.id()) {
-        entry.insert(missing.clone());
-        pending_fibers.push(fiber.clone());
-        pending_fibers.sort_by_key(Fiber::id);
-    }
+    let (_, mut missing_by_fiber) = collect_pending_state(registry);
+    missing_by_fiber
+        .entry(fiber.id())
+        .or_insert_with(|| missing.clone());
     let effective_missing = missing_by_fiber
         .get(&fiber.id())
         .cloned()
@@ -314,7 +280,7 @@ pub(crate) fn collect_pending_diagnostic(
     Some(build_diagnostic(
         fiber,
         effective_missing,
-        &pending_fibers,
+        registry,
         &missing_by_fiber,
     ))
 }

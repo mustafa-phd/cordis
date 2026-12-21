@@ -1,6 +1,6 @@
 use crate::context::{Context, ContextFilter};
 use crate::error::{AggregateError, CoreError};
-use crate::fiber::{Disposable, EffectOutput};
+use crate::fiber::{AbortSignal, Disposable, EffectOutput};
 use futures_util::future::{join_all, BoxFuture};
 use futures_util::FutureExt;
 use serde::{Deserialize, Serialize};
@@ -331,6 +331,23 @@ impl EventOptions {
     }
 }
 
+/// Options controlling cascade middleware dispatch.
+#[derive(Clone, Default)]
+pub struct CascadeOptions {
+    /// Optional [`AbortSignal`] checked before dispatch, before each `next()`
+    /// step, and before invoking the inner handler.
+    pub signal: Option<AbortSignal>,
+}
+
+impl CascadeOptions {
+    /// Creates [`CascadeOptions`] configured with the given [`AbortSignal`].
+    pub fn with_signal(signal: AbortSignal) -> Self {
+        Self {
+            signal: Some(signal),
+        }
+    }
+}
+
 type SyncCallback =
     Arc<dyn Fn(&dyn Any) -> Result<Box<dyn Any + Send + Sync>, CoreError> + Send + Sync>;
 
@@ -348,6 +365,15 @@ type CascadeCallback = Arc<
         + Send
         + Sync,
 >;
+type CascadeSignalCallback = Arc<
+    dyn Fn(
+            &dyn Any,
+            Option<&AbortSignal>,
+            CascadeNextFn<'_>,
+        ) -> Result<Box<dyn Any + Send + Sync>, CoreError>
+        + Send
+        + Sync,
+>;
 
 type AsyncCascadeNext = Arc<
     dyn Fn() -> BoxFuture<'static, Result<Box<dyn Any + Send + Sync>, CoreError>> + Send + Sync,
@@ -360,12 +386,23 @@ type AsyncCascadeCallback = Arc<
         + Send
         + Sync,
 >;
+type AsyncCascadeSignalCallback = Arc<
+    dyn Fn(
+            Arc<dyn Any + Send + Sync>,
+            Option<AbortSignal>,
+            AsyncCascadeNext,
+        ) -> BoxFuture<'static, Result<Box<dyn Any + Send + Sync>, CoreError>>
+        + Send
+        + Sync,
+>;
 
 enum HookCallback {
     Sync(SyncCallback),
     Async(AsyncCallback),
     Cascade(CascadeCallback),
+    CascadeWithSignal(CascadeSignalCallback),
     CascadeAsync(AsyncCascadeCallback),
+    CascadeAsyncWithSignal(AsyncCascadeSignalCallback),
 }
 
 impl HookCallback {
@@ -373,8 +410,8 @@ impl HookCallback {
         match self {
             Self::Sync(_) => "sync",
             Self::Async(_) => "async",
-            Self::Cascade(_) => "cascade",
-            Self::CascadeAsync(_) => "cascade_async",
+            Self::Cascade(_) | Self::CascadeWithSignal(_) => "cascade",
+            Self::CascadeAsync(_) | Self::CascadeAsyncWithSignal(_) => "cascade_async",
         }
     }
 }
@@ -801,6 +838,48 @@ impl EventEmitter {
             .register_entry(&self.ctx, E::NAME, options, HookCallback::Cascade(cb))
     }
 
+    /// Registers a signal-aware synchronous cascade middleware listener for a [`CascadeMode`] event `E`.
+    ///
+    /// Composes seamlessly in the same middleware chain as listeners registered with
+    /// [`EventEmitter::on_cascade`].
+    pub fn on_cascade_with_signal<E, F>(
+        &self,
+        listener: F,
+        options: EventOptions,
+    ) -> Result<Disposable, CoreError>
+    where
+        E: EventKey<Mode = CascadeMode>,
+        F: Fn(
+                &E::Payload,
+                Option<&AbortSignal>,
+                &mut dyn FnMut() -> Result<E::Output, CoreError>,
+            ) -> Result<E::Output, CoreError>
+            + Send
+            + Sync
+            + 'static,
+    {
+        let cb: CascadeSignalCallback = Arc::new(move |payload, signal, next| {
+            let typed = payload
+                .downcast_ref::<E::Payload>()
+                .ok_or_else(|| event_type_mismatch::<E::Payload>(E::NAME, "payload"))?;
+            let mut typed_next = || -> Result<E::Output, CoreError> {
+                let boxed = next()?;
+                boxed
+                    .downcast::<E::Output>()
+                    .map(|b| *b)
+                    .map_err(|_| event_type_mismatch::<E::Output>(E::NAME, "cascade output"))
+            };
+            let out = listener(typed, signal, &mut typed_next)?;
+            Ok(Box::new(out))
+        });
+        self.inner.register_entry(
+            &self.ctx,
+            E::NAME,
+            options,
+            HookCallback::CascadeWithSignal(cb),
+        )
+    }
+
     /// Registers an asynchronous cascade middleware listener for an [`AsyncCascadeMode`] event `E`.
     pub fn on_cascade_async<E, F>(
         &self,
@@ -846,6 +925,62 @@ impl EventEmitter {
         });
         self.inner
             .register_entry(&self.ctx, E::NAME, options, HookCallback::CascadeAsync(cb))
+    }
+
+    /// Registers a signal-aware asynchronous cascade middleware listener for an
+    /// [`AsyncCascadeMode`] event `E`.
+    ///
+    /// Composes seamlessly in the same middleware chain as listeners registered with
+    /// [`EventEmitter::on_cascade_async`].
+    pub fn on_cascade_async_with_signal<E, F>(
+        &self,
+        listener: F,
+        options: EventOptions,
+    ) -> Result<Disposable, CoreError>
+    where
+        E: EventKey<Mode = AsyncCascadeMode>,
+        F: Fn(
+                Arc<E::Payload>,
+                Option<AbortSignal>,
+                Arc<dyn Fn() -> BoxFuture<'static, Result<E::Output, CoreError>> + Send + Sync>,
+            ) -> BoxFuture<'static, Result<E::Output, CoreError>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        let cb: AsyncCascadeSignalCallback = Arc::new(move |payload, signal, next| {
+            let typed = match payload.downcast::<E::Payload>() {
+                Ok(v) => v,
+                Err(_) => {
+                    return Box::pin(async {
+                        Err(event_type_mismatch::<E::Payload>(E::NAME, "payload"))
+                    });
+                }
+            };
+            let typed_next: Arc<
+                dyn Fn() -> BoxFuture<'static, Result<E::Output, CoreError>> + Send + Sync,
+            > = Arc::new(move || {
+                let fut = next();
+                Box::pin(async move {
+                    let boxed = fut.await?;
+                    boxed
+                        .downcast::<E::Output>()
+                        .map(|b| *b)
+                        .map_err(|_| event_type_mismatch::<E::Output>(E::NAME, "cascade output"))
+                })
+            });
+            let fut = listener(typed, signal, typed_next);
+            Box::pin(async move {
+                let out = fut.await?;
+                Ok(Box::new(out) as Box<dyn Any + Send + Sync>)
+            })
+        });
+        self.inner.register_entry(
+            &self.ctx,
+            E::NAME,
+            options,
+            HookCallback::CascadeAsyncWithSignal(cb),
+        )
     }
 
     /// Dispatches a [`SyncMode`] event synchronously to all matching listeners.
@@ -1182,7 +1317,27 @@ impl EventEmitter {
         E: EventKey<Mode = CascadeMode>,
         F: FnOnce() -> Result<E::Output, CoreError>,
     {
-        self.cascade_filtered::<E, F>(None, None, payload, inner)
+        self.cascade_filtered_with_signal::<E, F>(
+            None,
+            None,
+            payload,
+            CascadeOptions::default(),
+            inner,
+        )
+    }
+
+    /// Dispatches a [`CascadeMode`] synchronous cascade middleware chain with [`CascadeOptions`].
+    pub fn cascade_with_signal<E, F>(
+        &self,
+        payload: &E::Payload,
+        options: CascadeOptions,
+        inner: F,
+    ) -> Result<E::Output, CoreError>
+    where
+        E: EventKey<Mode = CascadeMode>,
+        F: FnOnce() -> Result<E::Output, CoreError>,
+    {
+        self.cascade_filtered_with_signal::<E, F>(None, None, payload, options, inner)
     }
 
     /// Dispatches a [`CascadeMode`] synchronous cascade middleware chain with optional filtering.
@@ -1197,6 +1352,33 @@ impl EventEmitter {
         E: EventKey<Mode = CascadeMode>,
         F: FnOnce() -> Result<E::Output, CoreError>,
     {
+        self.cascade_filtered_with_signal::<E, F>(
+            source,
+            filter,
+            payload,
+            CascadeOptions::default(),
+            inner,
+        )
+    }
+
+    /// Dispatches a [`CascadeMode`] synchronous cascade middleware chain with optional
+    /// filtering and [`CascadeOptions`].
+    pub fn cascade_filtered_with_signal<E, F>(
+        &self,
+        source: Option<&Context>,
+        filter: Option<&dyn Fn(&Context) -> bool>,
+        payload: &E::Payload,
+        options: CascadeOptions,
+        inner: F,
+    ) -> Result<E::Output, CoreError>
+    where
+        E: EventKey<Mode = CascadeMode>,
+        F: FnOnce() -> Result<E::Output, CoreError>,
+    {
+        let signal = options.signal.as_ref();
+        if signal.is_some_and(AbortSignal::is_aborted) {
+            return Err(CoreError::Aborted);
+        }
         let Some(hooks) = self.inner.snapshot_hooks(E::NAME) else {
             return inner();
         };
@@ -1212,6 +1394,7 @@ impl EventEmitter {
             source_filter,
             filter,
             payload,
+            signal,
             &mut || {
                 let f = inner_opt
                     .take()
@@ -1236,7 +1419,29 @@ impl EventEmitter {
         E: EventKey<Mode = AsyncCascadeMode>,
         F: FnOnce() -> BoxFuture<'static, Result<E::Output, CoreError>> + Send + 'static,
     {
-        self.cascade_async_filtered::<E, F>(None, None, payload, inner)
+        self.cascade_async_filtered_with_signal::<E, F>(
+            None,
+            None,
+            payload,
+            CascadeOptions::default(),
+            inner,
+        )
+        .await
+    }
+
+    /// Dispatches an [`AsyncCascadeMode`] asynchronous cascade middleware chain with
+    /// [`CascadeOptions`].
+    pub async fn cascade_async_with_signal<E, F>(
+        &self,
+        payload: Arc<E::Payload>,
+        options: CascadeOptions,
+        inner: F,
+    ) -> Result<E::Output, CoreError>
+    where
+        E: EventKey<Mode = AsyncCascadeMode>,
+        F: FnOnce() -> BoxFuture<'static, Result<E::Output, CoreError>> + Send + 'static,
+    {
+        self.cascade_async_filtered_with_signal::<E, F>(None, None, payload, options, inner)
             .await
     }
 
@@ -1252,6 +1457,34 @@ impl EventEmitter {
         E: EventKey<Mode = AsyncCascadeMode>,
         F: FnOnce() -> BoxFuture<'static, Result<E::Output, CoreError>> + Send + 'static,
     {
+        self.cascade_async_filtered_with_signal::<E, F>(
+            source,
+            filter,
+            payload,
+            CascadeOptions::default(),
+            inner,
+        )
+        .await
+    }
+
+    /// Dispatches an [`AsyncCascadeMode`] asynchronous cascade middleware chain with optional
+    /// filtering and [`CascadeOptions`].
+    pub async fn cascade_async_filtered_with_signal<E, F>(
+        &self,
+        source: Option<&Context>,
+        filter: Option<&(dyn Fn(&Context) -> bool + Sync)>,
+        payload: Arc<E::Payload>,
+        options: CascadeOptions,
+        inner: F,
+    ) -> Result<E::Output, CoreError>
+    where
+        E: EventKey<Mode = AsyncCascadeMode>,
+        F: FnOnce() -> BoxFuture<'static, Result<E::Output, CoreError>> + Send + 'static,
+    {
+        let signal = options.signal;
+        if signal.as_ref().is_some_and(AbortSignal::is_aborted) {
+            return Err(CoreError::Aborted);
+        }
         let Some(hooks) = self.inner.snapshot_hooks(E::NAME) else {
             return inner().await;
         };
@@ -1266,6 +1499,9 @@ impl EventEmitter {
                 .cloned()
                 .collect();
             if filtered.is_empty() {
+                if signal.as_ref().is_some_and(AbortSignal::is_aborted) {
+                    return Err(CoreError::Aborted);
+                }
                 return inner().await;
             }
             (filtered, None)
@@ -1280,9 +1516,16 @@ impl EventEmitter {
             })
         }))));
         let any_payload: Arc<dyn Any + Send + Sync> = payload;
-        let boxed =
-            dispatch_cascade_async(E::NAME, hooks, 0, source_filter, any_payload, inner_cell)
-                .await?;
+        let boxed = dispatch_cascade_async(
+            E::NAME,
+            hooks,
+            0,
+            source_filter,
+            any_payload,
+            signal,
+            inner_cell,
+        )
+        .await?;
         boxed
             .downcast::<E::Output>()
             .map(|b| *b)
@@ -1290,6 +1533,7 @@ impl EventEmitter {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dispatch_cascade_sync(
     event_name: &'static str,
     hooks: &[Arc<HookEntry>],
@@ -1297,12 +1541,19 @@ fn dispatch_cascade_sync(
     source_filter: Option<&ContextFilter>,
     custom_filter: Option<&dyn Fn(&Context) -> bool>,
     payload: &dyn Any,
+    signal: Option<&AbortSignal>,
     inner: &mut dyn FnMut() -> Result<Box<dyn Any + Send + Sync>, CoreError>,
 ) -> Result<Box<dyn Any + Send + Sync>, CoreError> {
+    if signal.is_some_and(AbortSignal::is_aborted) {
+        return Err(CoreError::Aborted);
+    }
     while index < hooks.len() && !hook_matches(&hooks[index], source_filter, custom_filter) {
         index += 1;
     }
     if index >= hooks.len() {
+        if signal.is_some_and(AbortSignal::is_aborted) {
+            return Err(CoreError::Aborted);
+        }
         return match std::panic::catch_unwind(AssertUnwindSafe(inner)) {
             Ok(res) => res,
             Err(panic_payload) => Err(CoreError::from_panic(
@@ -1320,6 +1571,9 @@ fn dispatch_cascade_sync(
                     return Err(CoreError::custom("next() called multiple times"));
                 }
                 called = true;
+                if signal.is_some_and(AbortSignal::is_aborted) {
+                    return Err(CoreError::Aborted);
+                }
                 dispatch_cascade_sync(
                     event_name,
                     hooks,
@@ -1327,10 +1581,40 @@ fn dispatch_cascade_sync(
                     source_filter,
                     custom_filter,
                     payload,
+                    signal,
                     inner,
                 )
             };
             match std::panic::catch_unwind(AssertUnwindSafe(|| cb(payload, &mut next))) {
+                Ok(res) => res,
+                Err(panic_payload) => Err(CoreError::from_panic(
+                    panic_payload,
+                    &format!("sync cascade listener for event {event_name:?}"),
+                )),
+            }
+        }
+        HookCallback::CascadeWithSignal(cb) => {
+            let mut called = false;
+            let mut next = || {
+                if called {
+                    return Err(CoreError::custom("next() called multiple times"));
+                }
+                called = true;
+                if signal.is_some_and(AbortSignal::is_aborted) {
+                    return Err(CoreError::Aborted);
+                }
+                dispatch_cascade_sync(
+                    event_name,
+                    hooks,
+                    index + 1,
+                    source_filter,
+                    custom_filter,
+                    payload,
+                    signal,
+                    inner,
+                )
+            };
+            match std::panic::catch_unwind(AssertUnwindSafe(|| cb(payload, signal, &mut next))) {
                 Ok(res) => res,
                 Err(panic_payload) => Err(CoreError::from_panic(
                     panic_payload,
@@ -1361,15 +1645,22 @@ fn dispatch_cascade_async(
     mut index: usize,
     source_filter: Option<ContextFilter>,
     payload: Arc<dyn Any + Send + Sync>,
+    signal: Option<AbortSignal>,
     inner: AsyncInnerCell,
 ) -> BoxFuture<'static, Result<Box<dyn Any + Send + Sync>, CoreError>> {
     Box::pin(async move {
+        if signal.as_ref().is_some_and(AbortSignal::is_aborted) {
+            return Err(CoreError::Aborted);
+        }
         let no_custom: Option<&dyn Fn(&Context) -> bool> = None;
         while index < hooks.len() && !hook_matches(&hooks[index], source_filter.as_ref(), no_custom)
         {
             index += 1;
         }
         if index >= hooks.len() {
+            if signal.as_ref().is_some_and(AbortSignal::is_aborted) {
+                return Err(CoreError::Aborted);
+            }
             let f = inner
                 .lock()
                 .unwrap()
@@ -1396,6 +1687,7 @@ fn dispatch_cascade_async(
                 let hooks_next = Arc::clone(&hooks);
                 let source_filter_next = source_filter.clone();
                 let payload_next = Arc::clone(&payload);
+                let signal_next = signal.clone();
                 let inner_next = Arc::clone(&inner);
                 let next: AsyncCascadeNext = Arc::new(move || {
                     if called.swap(true, Ordering::SeqCst) {
@@ -1403,16 +1695,60 @@ fn dispatch_cascade_async(
                             Err(CoreError::custom("next() called multiple times"))
                         });
                     }
+                    if signal_next.as_ref().is_some_and(AbortSignal::is_aborted) {
+                        return Box::pin(async { Err(CoreError::Aborted) });
+                    }
                     dispatch_cascade_async(
                         event_name,
                         Arc::clone(&hooks_next),
                         index + 1,
                         source_filter_next.clone(),
                         Arc::clone(&payload_next),
+                        signal_next.clone(),
                         Arc::clone(&inner_next),
                     )
                 });
                 match std::panic::catch_unwind(AssertUnwindSafe(|| cb(payload, next))) {
+                    Ok(fut) => match AssertUnwindSafe(fut).catch_unwind().await {
+                        Ok(res) => res,
+                        Err(panic_payload) => Err(CoreError::from_panic(
+                            panic_payload,
+                            &format!("async cascade listener for event {event_name:?}"),
+                        )),
+                    },
+                    Err(panic_payload) => Err(CoreError::from_panic(
+                        panic_payload,
+                        &format!("async cascade listener for event {event_name:?}"),
+                    )),
+                }
+            }
+            HookCallback::CascadeAsyncWithSignal(cb) => {
+                let called = Arc::new(AtomicBool::new(false));
+                let hooks_next = Arc::clone(&hooks);
+                let source_filter_next = source_filter.clone();
+                let payload_next = Arc::clone(&payload);
+                let signal_next = signal.clone();
+                let inner_next = Arc::clone(&inner);
+                let next: AsyncCascadeNext = Arc::new(move || {
+                    if called.swap(true, Ordering::SeqCst) {
+                        return Box::pin(async {
+                            Err(CoreError::custom("next() called multiple times"))
+                        });
+                    }
+                    if signal_next.as_ref().is_some_and(AbortSignal::is_aborted) {
+                        return Box::pin(async { Err(CoreError::Aborted) });
+                    }
+                    dispatch_cascade_async(
+                        event_name,
+                        Arc::clone(&hooks_next),
+                        index + 1,
+                        source_filter_next.clone(),
+                        Arc::clone(&payload_next),
+                        signal_next.clone(),
+                        Arc::clone(&inner_next),
+                    )
+                });
+                match std::panic::catch_unwind(AssertUnwindSafe(|| cb(payload, signal, next))) {
                     Ok(fut) => match AssertUnwindSafe(fut).catch_unwind().await {
                         Ok(res) => res,
                         Err(panic_payload) => Err(CoreError::from_panic(
