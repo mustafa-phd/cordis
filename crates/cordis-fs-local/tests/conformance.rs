@@ -755,3 +755,243 @@ async fn local_watch_dispose_cancels_pending_debounce_and_releases_handles() {
         "expected 0 events after disposing before debounce elapsed, got {captured:?}"
     );
 }
+
+#[tokio::test]
+async fn local_watch_keeps_tokio_responsive_during_large_directory_creation() {
+    let dir = TempDir::new("watch-tokio-responsive");
+    let canonical_root = std::fs::canonicalize(dir.path()).unwrap();
+    let root_url = Url::from_directory_path(&canonical_root).unwrap();
+    let watcher = Arc::new(Watcher::new(root_url, WatchOptions::default()));
+
+    let mut session = start_watch(Arc::clone(&watcher), canonical_root.clone()).unwrap();
+
+    let (tx, rx) = tokio::sync::oneshot::channel::<Url>();
+    let tx_cell = Arc::new(Mutex::new(Some(tx)));
+    let _unsub = watcher.on_change(move |url| {
+        if url.as_str().ends_with("/sentinel.txt") {
+            if let Some(tx) = tx_cell.lock().unwrap().take() {
+                let _ = tx.send(url);
+            }
+        }
+    });
+
+    // Concurrently measure Tokio timer responsiveness while creating a large directory tree
+    let max_jitter = Arc::new(Mutex::new(Duration::ZERO));
+    let jitter_handle = {
+        let max_jitter = Arc::clone(&max_jitter);
+        tokio::spawn(async move {
+            for _ in 0..15 {
+                let start = std::time::Instant::now();
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                let elapsed = start.elapsed();
+                let mut guard = max_jitter.lock().unwrap();
+                if elapsed > *guard {
+                    *guard = elapsed;
+                }
+            }
+        })
+    };
+
+    let bulk_root = canonical_root.join("bulk");
+    tokio::task::spawn_blocking(move || {
+        for i in 0..40 {
+            let sub = bulk_root.join(format!("dir_{i:03}/nested"));
+            std::fs::create_dir_all(&sub).unwrap();
+            std::fs::write(sub.join("file.txt"), "payload").unwrap();
+        }
+        std::fs::write(bulk_root.join("sentinel.txt"), "done").unwrap();
+    })
+    .await
+    .unwrap();
+
+    jitter_handle.await.unwrap();
+    let observed_jitter = *max_jitter.lock().unwrap();
+    assert!(
+        observed_jitter < Duration::from_millis(250),
+        "Tokio worker stalled during directory burst: max 5ms sleep took {observed_jitter:?}"
+    );
+
+    let sentinel_url = tokio::time::timeout(Duration::from_secs(5), rx)
+        .await
+        .expect("timed out waiting for sentinel file event")
+        .expect("sentinel channel");
+    assert!(sentinel_url.as_str().ends_with("/sentinel.txt"));
+
+    session.dispose();
+    watcher.dispose();
+}
+
+#[tokio::test]
+async fn local_watch_filters_directory_modify_and_excludes_dirs_from_on_change() {
+    let dir = TempDir::new("watch-dir-filter");
+    let sub = dir.path().join("subdir");
+    std::fs::create_dir_all(&sub).unwrap();
+
+    let fs = Fs::new();
+    fs.mount("file:", Arc::new(LocalFs::new()))
+        .unwrap()
+        .detach();
+
+    let events = Arc::new(Mutex::new(Vec::<WatchEvent>::new()));
+    let changes = Arc::new(Mutex::new(Vec::<Url>::new()));
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let tx_cell = Arc::new(Mutex::new(Some(tx)));
+
+    let watcher = fs.watch(dir.url(""), WatchOptions::default()).unwrap();
+    let ev_cb = Arc::clone(&events);
+    let _unsub_ev = watcher.on_event(move |ev| {
+        ev_cb.lock().unwrap().push(ev);
+    });
+    let ch_cb = Arc::clone(&changes);
+    let _unsub_ch = watcher.on_change(move |url| {
+        ch_cb.lock().unwrap().push(url.clone());
+        if url.as_str().ends_with("/marker.txt") {
+            if let Some(tx) = tx_cell.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+        }
+    });
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Create and remove a new empty directory, and touch metadata on existing subdir
+    let transient_dir = dir.path().join("ephemeral_dir");
+    std::fs::create_dir_all(&transient_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    std::fs::remove_dir(&transient_dir).unwrap();
+
+    // Write a marker file so we know the watcher has processed all prior events
+    std::fs::write(dir.path().join("marker.txt"), "ok").unwrap();
+
+    tokio::time::timeout(Duration::from_secs(3), rx)
+        .await
+        .expect("timed out waiting for marker file event")
+        .expect("marker channel");
+
+    let captured_changes = changes.lock().unwrap().clone();
+    assert!(
+        !captured_changes
+            .iter()
+            .any(|u| u.as_str().ends_with("/subdir") || u.as_str().ends_with("/ephemeral_dir")),
+        "on_change must never receive directory URLs: {captured_changes:?}"
+    );
+
+    let captured_events = events.lock().unwrap().clone();
+    assert!(
+        !captured_events.iter().any(|ev| {
+            (ev.url.as_str().ends_with("/subdir") || ev.url.as_str().ends_with("/ephemeral_dir"))
+                && ev.kind == WatchEventKind::Modify
+        }),
+        "directory Modify events must be dropped: {captured_events:?}"
+    );
+
+    watcher.dispose();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn local_watch_follows_directory_symlinks_and_file_to_symlink_replacements() {
+    use std::os::unix::fs::symlink;
+
+    let workspace = TempDir::new("watch-symlink-ws");
+    let external1 = TempDir::new("watch-symlink-ext1");
+    let external2 = TempDir::new("watch-symlink-ext2");
+
+    let canonical_ws = std::fs::canonicalize(workspace.path()).unwrap();
+    let canonical_ext1 = std::fs::canonicalize(external1.path()).unwrap();
+    let canonical_ext2 = std::fs::canonicalize(external2.path()).unwrap();
+
+    // Initial directory symlink inside watched root
+    let linked = canonical_ws.join("linked");
+    symlink(&canonical_ext1, &linked).unwrap();
+
+    // Regular file that will later be replaced by a symlink to `external2`
+    let swap_path = canonical_ws.join("swap");
+    std::fs::write(&swap_path, "regular file").unwrap();
+    std::fs::write(canonical_ext2.join("inside.txt"), "from ext2").unwrap();
+
+    let root_url = Url::from_directory_path(&canonical_ws).unwrap();
+    let watcher = Arc::new(Watcher::new(root_url, WatchOptions::default()));
+    let mut session = start_watch(Arc::clone(&watcher), canonical_ws.clone()).unwrap();
+
+    assert!(
+        session.watched_dirs().contains(&linked),
+        "expected symlinked directory to be watched: {:?}",
+        session.watched_dirs()
+    );
+
+    let (tx_ext1, rx_ext1) = tokio::sync::oneshot::channel::<Url>();
+    let tx_ext1 = Arc::new(Mutex::new(Some(tx_ext1)));
+    let (tx_swap_inside, rx_swap_inside) = tokio::sync::oneshot::channel::<Url>();
+    let tx_swap_inside = Arc::new(Mutex::new(Some(tx_swap_inside)));
+    let (tx_swap_next, rx_swap_next) = tokio::sync::oneshot::channel::<Url>();
+    let tx_swap_next = Arc::new(Mutex::new(Some(tx_swap_next)));
+
+    let _unsub = watcher.on_change(move |url| {
+        let s = url.as_str();
+        if s.ends_with("/linked/hello.txt") {
+            if let Some(tx) = tx_ext1.lock().unwrap().take() {
+                let _ = tx.send(url);
+            }
+        } else if s.ends_with("/swap/inside.txt") {
+            if let Some(tx) = tx_swap_inside.lock().unwrap().take() {
+                let _ = tx.send(url);
+            }
+        } else if s.ends_with("/swap/next.txt") {
+            if let Some(tx) = tx_swap_next.lock().unwrap().take() {
+                let _ = tx.send(url);
+            }
+        }
+    });
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // 1. Write inside external1 -> must emit under logical URL `/linked/hello.txt`
+    std::fs::write(canonical_ext1.join("hello.txt"), "hi").unwrap();
+    let url1 = tokio::time::timeout(Duration::from_secs(3), rx_ext1)
+        .await
+        .expect("timed out waiting for symlinked directory file event")
+        .expect("ext1 channel");
+    assert!(url1.as_str().ends_with("/linked/hello.txt"));
+
+    // 2. Removing the symlink cleans up the watched directory entry
+    std::fs::remove_file(&linked).unwrap();
+    let mut removed = false;
+    for _ in 0..30 {
+        if !session.watched_dirs().contains(&linked) {
+            removed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        removed,
+        "expected removed directory symlink to be unwatched"
+    );
+
+    // 3. Replace regular file `swap` with a symlink to `external2`
+    std::fs::remove_file(&swap_path).unwrap();
+    symlink(&canonical_ext2, &swap_path).unwrap();
+
+    let url_inside = tokio::time::timeout(Duration::from_secs(3), rx_swap_inside)
+        .await
+        .expect("timed out waiting for discovered file inside replaced symlink dir")
+        .expect("swap inside channel");
+    assert!(url_inside.as_str().ends_with("/swap/inside.txt"));
+
+    // Subsequent writes in `external2` emit under `/swap/next.txt`
+    std::fs::write(canonical_ext2.join("next.txt"), "after swap").unwrap();
+    let url_next = tokio::time::timeout(Duration::from_secs(3), rx_swap_next)
+        .await
+        .expect("timed out waiting for new file event inside replaced symlink dir")
+        .expect("swap next channel");
+    assert!(url_next.as_str().ends_with("/swap/next.txt"));
+
+    session.dispose();
+    watcher.dispose();
+}
