@@ -8,7 +8,7 @@ use std::sync::Arc;
 use serde::Deserialize;
 use tokio::sync::{Mutex, Semaphore};
 
-use crate::files::{posix_join, read_text, resolve_path, Locator, CONCURRENCY_LIMIT};
+use crate::files::{is_missing, posix_join, read_text, resolve_path, Locator, CONCURRENCY_LIMIT};
 use crate::readers::ReaderError;
 use crate::state::{name_of, split_name, InstallState, PackageState};
 use crate::yarn_classic::parse_lock_versions;
@@ -146,37 +146,76 @@ pub async fn read_yarn_classic_state(root: &Path) -> Result<InstallState, Reader
     for folder in folders {
         let ctx = Arc::clone(&ctx);
         handles.push(tokio::spawn(async move {
-            walk_folder(ctx, folder, BundlerRule::None).await;
+            walk_folder(ctx, folder, BundlerRule::None).await
         }));
     }
-    for h in handles {
-        let _ = h.await;
-    }
+    join_all_tasks(handles).await?;
 
     let state = ctx.state.lock().await.clone();
     Ok(state)
+}
+
+async fn join_all_tasks(
+    handles: Vec<tokio::task::JoinHandle<Result<(), ReaderError>>>,
+) -> Result<(), ReaderError> {
+    let mut first_err: Option<ReaderError> = None;
+    for h in handles {
+        match h.await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+            Err(join_err) => {
+                if first_err.is_none() {
+                    first_err = Some(ReaderError::Io(std::io::Error::other(join_err)));
+                }
+            }
+        }
+    }
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+async fn read_dir_entries(
+    ctx: &WalkContext,
+    dir_path: &Path,
+) -> Result<Option<Vec<(String, bool)>>, ReaderError> {
+    let _permit = ctx
+        .sem
+        .acquire()
+        .await
+        .map_err(|err| ReaderError::Io(std::io::Error::other(err)))?;
+    let mut rd = match tokio::fs::read_dir(dir_path).await {
+        Ok(rd) => rd,
+        Err(err) if is_missing(&err) => return Ok(None),
+        Err(err) => return Err(ReaderError::Io(err)),
+    };
+    let mut list = Vec::new();
+    while let Some(entry) = rd.next_entry().await? {
+        let ft = match entry.file_type().await {
+            Ok(ft) => ft,
+            Err(err) if is_missing(&err) => continue,
+            Err(err) => return Err(ReaderError::Io(err)),
+        };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        list.push((name, ft.is_symlink()));
+    }
+    Ok(Some(list))
 }
 
 fn walk_folder(
     ctx: Arc<WalkContext>,
     folder: String,
     bundler: BundlerRule,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), ReaderError>> + Send>> {
     Box::pin(async move {
         let dir_path = resolve_path(&ctx.root, &folder);
-        let entries = {
-            let _permit = ctx.sem.acquire().await.ok();
-            let Ok(mut rd) = tokio::fs::read_dir(&dir_path).await else {
-                return;
-            };
-            let mut list = Vec::new();
-            while let Ok(Some(entry)) = rd.next_entry().await {
-                if let Ok(ft) = entry.file_type().await {
-                    let name = entry.file_name().to_string_lossy().into_owned();
-                    list.push((name, ft.is_symlink()));
-                }
-            }
-            list
+        let Some(entries) = read_dir_entries(&ctx, &dir_path).await? else {
+            return Ok(());
         };
 
         let mut handles = Vec::new();
@@ -189,26 +228,15 @@ fn walk_folder(
                 let ctx = Arc::clone(&ctx);
                 let bundler = bundler.clone();
                 handles.push(tokio::spawn(async move {
-                    visit_package(ctx, location, is_symlink, bundler).await;
+                    visit_package(ctx, location, is_symlink, bundler).await
                 }));
             } else {
                 let ctx = Arc::clone(&ctx);
                 let bundler = bundler.clone();
                 handles.push(tokio::spawn(async move {
                     let scope_dir = resolve_path(&ctx.root, &location);
-                    let scoped = {
-                        let _permit = ctx.sem.acquire().await.ok();
-                        let Ok(mut rd) = tokio::fs::read_dir(&scope_dir).await else {
-                            return;
-                        };
-                        let mut list = Vec::new();
-                        while let Ok(Some(entry)) = rd.next_entry().await {
-                            if let Ok(ft) = entry.file_type().await {
-                                let child = entry.file_name().to_string_lossy().into_owned();
-                                list.push((child, ft.is_symlink()));
-                            }
-                        }
-                        list
+                    let Some(scoped) = read_dir_entries(&ctx, &scope_dir).await? else {
+                        return Ok(());
                     };
                     let mut sub = Vec::new();
                     for (child, child_symlink) in scoped {
@@ -216,19 +244,15 @@ fn walk_folder(
                         let ctx = Arc::clone(&ctx);
                         let bundler = bundler.clone();
                         sub.push(tokio::spawn(async move {
-                            visit_package(ctx, child_loc, child_symlink, bundler).await;
+                            visit_package(ctx, child_loc, child_symlink, bundler).await
                         }));
                     }
-                    for h in sub {
-                        let _ = h.await;
-                    }
+                    join_all_tasks(sub).await
                 }));
             }
         }
 
-        for h in handles {
-            let _ = h.await;
-        }
+        join_all_tasks(handles).await
     })
 }
 
@@ -237,27 +261,33 @@ async fn visit_package(
     location: String,
     is_symlink: bool,
     bundler: BundlerRule,
-) {
+) -> Result<(), ReaderError> {
     let dir = resolve_path(&ctx.root, &location);
     let manifest_text = {
-        let _permit = ctx.sem.acquire().await.ok();
-        match read_text(&dir.join("package.json")).await {
-            Ok(Some(text)) => text,
-            _ => return,
+        let _permit = ctx
+            .sem
+            .acquire()
+            .await
+            .map_err(|err| ReaderError::Io(std::io::Error::other(err)))?;
+        match read_text(&dir.join("package.json")).await? {
+            Some(text) => text,
+            None => return Ok(()),
         }
     };
-    let Ok(manifest) = crate::json::from_str::<PackageManifest>(&manifest_text) else {
-        return;
-    };
+    let manifest: PackageManifest = crate::json::from_str(&manifest_text)?;
     let key = name_of(&location);
 
     if is_symlink {
         let link_target = {
-            let _permit = ctx.sem.acquire().await.ok();
-            tokio::fs::read_link(&dir)
+            let _permit = ctx
+                .sem
+                .acquire()
                 .await
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default()
+                .map_err(|err| ReaderError::Io(std::io::Error::other(err)))?;
+            tokio::fs::read_link(&dir)
+                .await?
+                .to_string_lossy()
+                .into_owned()
         };
         let realpath = ctx.locate.locate(&location, true).await;
         ctx.state.lock().await.insert(
@@ -270,7 +300,7 @@ async fn visit_package(
                 realpath,
             },
         );
-        return;
+        return Ok(());
     }
 
     let outer = bundler.resolve(&key);
@@ -331,7 +361,7 @@ async fn visit_package(
     };
 
     let _ = BundledDeps::includes;
-    walk_folder(ctx, posix_join(&location, "node_modules"), next_bundler).await;
+    walk_folder(ctx, posix_join(&location, "node_modules"), next_bundler).await
 }
 
 #[cfg(test)]
@@ -387,5 +417,68 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn propagates_invalid_manifest_json_and_unreadable_manifest_errors() {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "cordis-pm-yarn-classic-err-{}-{seq}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(dir.join("node_modules/broken")).unwrap();
+        std::fs::write(
+            dir.join("node_modules/.yarn-integrity"),
+            r#"{"modulesFolders":["node_modules"],"lockfileEntries":{}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("node_modules/broken/package.json"),
+            "{invalid json",
+        )
+        .unwrap();
+
+        let err = read_yarn_classic_state(&dir).await.unwrap_err();
+        assert!(matches!(err, ReaderError::Json(_)));
+
+        // Replace package.json with a directory to trigger an I/O read error (EISDIR).
+        std::fs::remove_file(dir.join("node_modules/broken/package.json")).unwrap();
+        std::fs::create_dir_all(dir.join("node_modules/broken/package.json")).unwrap();
+        let err = read_yarn_classic_state(&dir).await.unwrap_err();
+        assert!(matches!(err, ReaderError::Io(_)));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn propagates_unreadable_scoped_directory_error() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Root bypasses directory read permission bits on Unix.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "cordis-pm-yarn-classic-perm-{}-{seq}",
+            std::process::id()
+        ));
+        let scope_dir = dir.join("node_modules/@scope");
+        std::fs::create_dir_all(&scope_dir).unwrap();
+        std::fs::write(
+            dir.join("node_modules/.yarn-integrity"),
+            r#"{"modulesFolders":["node_modules"],"lockfileEntries":{}}"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&scope_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let res = read_yarn_classic_state(&dir).await;
+        std::fs::set_permissions(&scope_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let err = res.unwrap_err();
+        assert!(matches!(err, ReaderError::Io(_)));
     }
 }

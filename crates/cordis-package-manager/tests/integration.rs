@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use cordis_package_manager::manifest::ManifestValue;
 use cordis_package_manager::wire::{
@@ -117,7 +118,9 @@ async fn detects_yarn_classic_yarn_berry_and_rejects_pnp_and_version_mismatch() 
          if [ \"$1\" = \"config\" ] && [ \"$2\" = \"list\" ]; then echo '{\"type\":\"inspect\",\"data\":{}}'; exit 0; fi\n\
          exit 1\n",
     );
-    let agent1 = detect_agent(&dir1, &env_with_bin(&bin1)).await.unwrap();
+    let agent1 = detect_agent(&dir1, &env_with_bin(&bin1), Some(Duration::from_secs(60)))
+        .await
+        .unwrap();
     assert_eq!(agent1.info.kind, AgentKind::YarnClassic);
     assert_eq!(agent1.info.layout, AgentLayout::Hoisted);
 
@@ -127,7 +130,9 @@ async fn detects_yarn_classic_yarn_berry_and_rejects_pnp_and_version_mismatch() 
         r#"{"name":"yc","packageManager":"yarn@1.22.22","installConfig":{"pnp":true}}"#,
     )
     .unwrap();
-    let err = detect_agent(&dir1, &env_with_bin(&bin1)).await.unwrap_err();
+    let err = detect_agent(&dir1, &env_with_bin(&bin1), Some(Duration::from_secs(60)))
+        .await
+        .unwrap_err();
     assert!(matches!(err, AgentError::UnsupportedLayout(_)));
     let _ = std::fs::remove_dir_all(&dir1);
 
@@ -148,7 +153,9 @@ async fn detects_yarn_classic_yarn_berry_and_rejects_pnp_and_version_mismatch() 
          if [ \"$1\" = \"config\" ] && [ \"$2\" = \"get\" ] && [ \"$3\" = \"installStatePath\" ]; then echo '.yarn/install-state.gz'; exit 0; fi\n\
          exit 1\n",
     );
-    let agent2 = detect_agent(&dir2, &env_with_bin(&bin2)).await.unwrap();
+    let agent2 = detect_agent(&dir2, &env_with_bin(&bin2), Some(Duration::from_secs(60)))
+        .await
+        .unwrap();
     assert_eq!(agent2.info.kind, AgentKind::YarnBerry);
     assert_eq!(agent2.info.layout, AgentLayout::Isolated);
 
@@ -158,7 +165,9 @@ async fn detects_yarn_classic_yarn_berry_and_rejects_pnp_and_version_mismatch() 
         r#"{"name":"yb","packageManager":"yarn@3.6.0"}"#,
     )
     .unwrap();
-    let err2 = detect_agent(&dir2, &env_with_bin(&bin2)).await.unwrap_err();
+    let err2 = detect_agent(&dir2, &env_with_bin(&bin2), Some(Duration::from_secs(60)))
+        .await
+        .unwrap_err();
     assert!(matches!(err2, AgentError::VersionMismatch(_)));
     let _ = std::fs::remove_dir_all(&dir2);
 }

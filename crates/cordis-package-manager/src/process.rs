@@ -150,18 +150,23 @@ fn get_path_key(env: &Env) -> String {
     }
 }
 
-/// Matches `^npm_(package_|lifecycle_|config_user_agent$|execpath$|node_execpath$|command$)`
-/// in linear time without regex.
+/// Matches inherited `npm_*` lifecycle/package/exec metadata and any `npm_config_*`
+/// (case-insensitive) in O(1) without regex.
 fn is_sanitized_npm_env(key: &str) -> bool {
+    const NPM_CONFIG_PREFIX: &[u8] = b"npm_config_";
+    if key
+        .as_bytes()
+        .get(..NPM_CONFIG_PREFIX.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(NPM_CONFIG_PREFIX))
+    {
+        return true;
+    }
     let Some(rest) = key.strip_prefix("npm_") else {
         return false;
     };
     rest.starts_with("package_")
         || rest.starts_with("lifecycle_")
-        || matches!(
-            rest,
-            "config_user_agent" | "execpath" | "node_execpath" | "command"
-        )
+        || matches!(rest, "execpath" | "node_execpath" | "command")
 }
 
 /// Matches Yarn Berry's temporary `xfs-<hex>` wrapper bin directory without regex.
@@ -527,8 +532,13 @@ pub async fn run<S: AsRef<str>>(
             }
             _ = sleep_fut => {
                 let ms = options.timeout.map(|d| d.as_millis()).unwrap_or(0);
+                let command = if arg_list.is_empty() {
+                    file.display().to_string()
+                } else {
+                    format!("{} {}", file.display(), arg_list.join(" "))
+                };
                 failure = Some(RunError {
-                    message: format!("{} produced no output for {ms}ms", file.display()),
+                    message: format!("{command} produced no output for {ms}ms"),
                     output: output_buf.clone(),
                     code: None,
                     cancelled: false,
@@ -619,6 +629,8 @@ mod tests {
         base.insert("npm_node_execpath".into(), "/usr/bin/node".into());
         base.insert("npm_command".into(), "run".into());
         base.insert("npm_config_registry".into(), "https://example.com".into());
+        base.insert("NPM_CONFIG_CACHE".into(), "/tmp/npm-cache".into());
+        base.insert("CUSTOM_ENV".into(), "keep-me".into());
         base.insert("PROJECT_CWD".into(), "/proj".into());
         base.insert("INIT_CWD".into(), "/proj".into());
         base.insert("BERRY_BIN_FOLDER".into(), "/tmp/xfs-deadbeef".into());
@@ -631,10 +643,9 @@ mod tests {
         assert!(!env.contains_key("npm_execpath"));
         assert!(!env.contains_key("npm_node_execpath"));
         assert!(!env.contains_key("npm_command"));
-        assert_eq!(
-            env.get("npm_config_registry").map(String::as_str),
-            Some("https://example.com")
-        );
+        assert!(!env.contains_key("npm_config_registry"));
+        assert!(!env.contains_key("NPM_CONFIG_CACHE"));
+        assert_eq!(env.get("CUSTOM_ENV").map(String::as_str), Some("keep-me"));
         assert!(!env.contains_key("PROJECT_CWD"));
         assert!(!env.contains_key("INIT_CWD"));
         assert!(!env.contains_key("BERRY_BIN_FOLDER"));
@@ -664,7 +675,37 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.timed_out);
-        assert!(err.message.contains("produced no output"));
+        assert!(
+            err.message
+                .contains("/bin/sh -c sleep 30 produced no output for 200ms"),
+            "unexpected timeout message: {}",
+            err.message
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn formats_timeout_message_without_trailing_space_when_args_empty() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("cordis-pm-no-args-timeout-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("sleep-forever");
+        std::fs::write(&script, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let env = create_env(None);
+        let mut opts = RunOptions::new(&dir, env);
+        opts.timeout = Some(Duration::from_millis(150));
+        let err = run(&script, &[] as &[&str], &opts).await.unwrap_err();
+        assert!(err.timed_out);
+        assert_eq!(
+            err.message,
+            format!("{} produced no output for 150ms", script.display())
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
