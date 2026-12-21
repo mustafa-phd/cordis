@@ -62,9 +62,9 @@ impl WasmHmr {
             let (wasm_name, sig_name) = watched_file_names(&canonical);
 
             // Fast path: reuse existing shared watcher for this canonical parent directory.
-            {
+            let initial_dispose_epoch = {
                 let mut stale_dir: Option<DirWatchEntry> = None;
-                let existing_watcher = {
+                let (existing_watcher, dispose_epoch) = {
                     let mut shared = self
                         .inner
                         .shared_file_watches
@@ -85,9 +85,9 @@ impl WasmHmr {
                         {
                             stale_dir = remove_from_dir_entry(&mut shared, &old_parent, &canonical);
                         }
-                        Some(watcher)
+                        (Some(watcher), shared.dispose_epoch)
                     } else {
-                        None
+                        (None, shared.dispose_epoch)
                     }
                 };
                 if let Some(mut old_dir) = stale_dir {
@@ -97,14 +97,15 @@ impl WasmHmr {
                     let _ = self.ensure_shared_debounce();
                     return Ok(watcher);
                 }
-            }
+                dispose_epoch
+            };
 
             // Slow path: invoke `fs.watch` WITHOUT holding `shared_file_watches` lock.
-            let tx = self.ensure_shared_debounce();
-            let mut parent_url = url.clone();
-            if let Ok(mut segments) = parent_url.path_segments_mut() {
-                segments.pop();
-            }
+            let _ = self.ensure_shared_debounce();
+            let parent_url = fs.resolve_from(
+                PathInput::from(parent_dir.to_string_lossy().into_owned()),
+                Some(url),
+            )?;
             let watcher = fs.watch(PathInput::from(parent_url), WatchOptions::default())?;
 
             let watched_names = Arc::new(Mutex::new(HashMap::with_capacity(2)));
@@ -119,6 +120,7 @@ impl WasmHmr {
             }
 
             let names_for_cb = Arc::clone(&watched_names);
+            let weak_for_cb = Arc::downgrade(&self.inner);
             let unsub = watcher.on_change(move |changed_url| {
                 let Some(file_name) = changed_url
                     .to_file_path()
@@ -127,13 +129,20 @@ impl WasmHmr {
                 else {
                     return;
                 };
-                let names = names_for_cb.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(target_canonical) = names.get(&file_name) {
-                    let _ = tx.send(target_canonical.clone());
+                let target_canonical = {
+                    let names = names_for_cb.lock().unwrap_or_else(|e| e.into_inner());
+                    names.get(&file_name).cloned()
+                };
+                if let Some(target_canonical) = target_canonical
+                    && let Some(inner) = weak_for_cb.upgrade()
+                {
+                    let hmr = WasmHmr { inner };
+                    hmr.send_shared_debounce(target_canonical);
                 }
             });
 
-            // Re-acquire lock and double-check in case another thread raced on the same directory.
+            // Re-acquire lock and double-check in case another thread raced on the same directory
+            // or `dispose()` ran concurrently while `fs.watch` was in flight.
             let mut redundant_dir: Option<DirWatchEntry> = None;
             let mut stale_dir: Option<DirWatchEntry> = None;
             let result_watcher = {
@@ -142,7 +151,16 @@ impl WasmHmr {
                     .shared_file_watches
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                if let Some(existing) = shared.dirs.get_mut(&parent_dir) {
+                if shared.dispose_epoch != initial_dispose_epoch {
+                    let returned = Arc::clone(&watcher);
+                    redundant_dir = Some(DirWatchEntry {
+                        watcher,
+                        unsub: Some(unsub),
+                        watched_names,
+                        watched_plugins: HashSet::new(),
+                    });
+                    returned
+                } else if let Some(existing) = shared.dirs.get_mut(&parent_dir) {
                     insert_entry_names(existing, &canonical, wasm_name.as_ref(), sig_name.as_ref());
                     let existing_watcher = Arc::clone(&existing.watcher);
                     if let Some(old_parent) = shared
@@ -244,6 +262,28 @@ impl WasmHmr {
         removed
     }
 
+    fn send_shared_debounce(&self, path: PathBuf) {
+        let existing_tx = {
+            let slot = self
+                .inner
+                .shared_debounce
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            slot.as_ref()
+                .filter(|d| !d.task.is_finished() && !d.tx.is_closed())
+                .map(|d| d.tx.clone())
+        };
+        if let Some(tx) = existing_tx
+            && tx.send(path.clone()).is_ok()
+        {
+            return;
+        }
+        if tokio::runtime::Handle::try_current().is_ok() {
+            let tx = self.ensure_shared_debounce();
+            let _ = tx.send(path);
+        }
+    }
+
     fn ensure_shared_debounce(&self) -> mpsc::UnboundedSender<PathBuf> {
         let mut slot = self
             .inner
@@ -252,6 +292,7 @@ impl WasmHmr {
             .unwrap_or_else(|e| e.into_inner());
         if let Some(ref existing) = *slot
             && !existing.task.is_finished()
+            && !existing.tx.is_closed()
         {
             return existing.tx.clone();
         }
@@ -325,6 +366,7 @@ impl WasmHmr {
                 .shared_file_watches
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            guard.dispose_epoch = guard.dispose_epoch.wrapping_add(1);
             guard.file_parents.clear();
             guard.dirs.drain().map(|(_, entry)| entry).collect()
         };
@@ -549,6 +591,253 @@ mod tests {
         }
 
         assert_eq!(provider.dispose_calls.load(Ordering::SeqCst), 1);
+        hmr.dispose();
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    type OnWatchHook = Box<dyn FnOnce() + Send>;
+
+    struct RecordingFileFs {
+        watched_urls: Mutex<Vec<Url>>,
+        dispose_calls: Arc<AtomicUsize>,
+        on_first_watch: Mutex<Option<OnWatchHook>>,
+    }
+
+    impl RecordingFileFs {
+        fn new(on_first_watch: Option<OnWatchHook>) -> Self {
+            Self {
+                watched_urls: Mutex::new(Vec::new()),
+                dispose_calls: Arc::new(AtomicUsize::new(0)),
+                on_first_watch: Mutex::new(on_first_watch),
+            }
+        }
+    }
+
+    impl FsProvider for RecordingFileFs {
+        fn capabilities(&self) -> Capabilities {
+            Capabilities::default()
+        }
+
+        fn supported_ops(&self) -> SupportedOps {
+            SupportedOps {
+                watch: true,
+                ..SupportedOps::default()
+            }
+        }
+
+        fn watch(&self, watcher: Arc<Watcher>) -> FsResult<WatchDisposer> {
+            self.watched_urls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(watcher.url().clone());
+            if let Some(hook) = self
+                .on_first_watch
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                hook();
+            }
+            watcher.emit_ready();
+            let disposed = Arc::clone(&self.dispose_calls);
+            Ok(Box::new(move || {
+                disposed.fetch_add(1, Ordering::SeqCst);
+            }))
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlinked_wasm_plugin_watches_canonical_parent_dir_and_fires_reload() {
+        use std::os::unix::fs::symlink;
+        use std::time::Duration;
+
+        use crate::protocol::HmrConfig;
+
+        let base_dir =
+            std::env::temp_dir().join(format!("cordis-hmr-unit-symlink-{}", std::process::id()));
+        let real_dir = base_dir.join("real");
+        let link_dir = base_dir.join("links");
+        let _ = std::fs::remove_dir_all(&base_dir);
+        std::fs::create_dir_all(&real_dir).unwrap();
+        std::fs::create_dir_all(&link_dir).unwrap();
+
+        let target_wasm = real_dir.join("target.wasm");
+        std::fs::write(&target_wasm, b"").unwrap();
+        let link_wasm = link_dir.join("alias.wasm");
+        symlink(&target_wasm, &link_wasm).unwrap();
+
+        let canonical_real_dir = canonicalize_best_effort(&real_dir);
+        let canonical_target = canonicalize_best_effort(&target_wasm);
+
+        let ctx = Context::new();
+        let loader = WasmPluginLoader::with_defaults()
+            .unwrap()
+            .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+        let config = HmrConfig {
+            debounce: Duration::from_millis(10),
+            ..HmrConfig::default()
+        };
+        let hmr = WasmHmr::new(ctx, loader, config);
+        let mut events = hmr.subscribe();
+
+        let provider = Arc::new(RecordingFileFs::new(None));
+        let fs = Fs::new();
+        let guard = fs.mount("file:", Arc::clone(&provider) as Arc<dyn FsProvider>);
+        std::mem::forget(guard);
+
+        let link_url = Url::from_file_path(&link_wasm).unwrap();
+        let watcher = hmr.watch_file(&fs, PathInput::from(link_url)).unwrap();
+
+        let watched_urls = provider
+            .watched_urls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        assert_eq!(watched_urls.len(), 1);
+        let watched_path = watched_urls[0].to_file_path().unwrap();
+        assert_eq!(
+            canonicalize_best_effort(&watched_path),
+            canonical_real_dir,
+            "fs.watch must watch the canonical parent directory of the symlink target"
+        );
+
+        let target_url = Url::from_file_path(&canonical_target).unwrap();
+        watcher.emit_change(target_url);
+
+        let envelope = tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .expect("reload event should fire for symlink target change")
+            .expect("event channel should stay open");
+        let event_path = match envelope.event {
+            ReloadEvent::Skipped { path, .. }
+            | ReloadEvent::Reloaded { path, .. }
+            | ReloadEvent::Failed { path, .. } => path,
+            other => panic!("unexpected reload event: {other:?}"),
+        };
+        assert_eq!(
+            event_path,
+            canonical_target.to_string_lossy(),
+            "reload event should reference canonical target wasm path"
+        );
+
+        hmr.dispose();
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[tokio::test]
+    async fn concurrent_dispose_during_watch_file_slow_path_leaves_no_stale_entry_and_recovers() {
+        use std::time::Duration;
+
+        use crate::protocol::HmrConfig;
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "cordis-hmr-unit-dispose-race-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let plugin_wasm = temp_dir.join("plugin.wasm");
+        std::fs::write(&plugin_wasm, b"").unwrap();
+        let canonical_plugin = canonicalize_best_effort(&plugin_wasm);
+
+        let ctx = Context::new();
+        let loader = WasmPluginLoader::with_defaults()
+            .unwrap()
+            .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+        let config = HmrConfig {
+            debounce: Duration::from_millis(10),
+            ..HmrConfig::default()
+        };
+        let hmr = WasmHmr::new(ctx, loader, config);
+        let mut events = hmr.subscribe();
+
+        // Deterministically invoke `hmr.dispose()` while `fs.watch` is in flight on the slow path.
+        let hmr_for_hook = hmr.clone();
+        let provider = Arc::new(RecordingFileFs::new(Some(Box::new(move || {
+            hmr_for_hook.dispose();
+        }))));
+        let fs = Fs::new();
+        let guard = fs.mount("file:", Arc::clone(&provider) as Arc<dyn FsProvider>);
+        std::mem::forget(guard);
+
+        let plugin_url = Url::from_file_path(&plugin_wasm).unwrap();
+        let w1 = hmr
+            .watch_file(&fs, PathInput::from(plugin_url.clone()))
+            .unwrap();
+
+        assert!(
+            w1.is_closed(),
+            "in-flight watcher must be disposed when dispose() raced with slow-path fs.watch"
+        );
+        assert_eq!(
+            provider.dispose_calls.load(Ordering::SeqCst),
+            1,
+            "provider disposer must be called once outside locks"
+        );
+        assert_eq!(hmr.watched_file_count(), 0);
+        {
+            let shared = hmr
+                .inner
+                .shared_file_watches
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert!(
+                shared.dirs.is_empty(),
+                "no stale DirWatchEntry may remain cached after concurrent dispose"
+            );
+            assert!(shared.file_parents.is_empty());
+            assert_eq!(shared.dispose_epoch, 1);
+        }
+
+        // Subsequent `watch_file` creates a fresh watcher and routes reload events on a live channel.
+        let w2 = hmr
+            .watch_file(&fs, PathInput::from(plugin_url.clone()))
+            .unwrap();
+        assert!(!w2.is_closed());
+        assert_eq!(hmr.watched_file_count(), 1);
+
+        let canonical_url = Url::from_file_path(&canonical_plugin).unwrap();
+        w2.emit_change(canonical_url.clone());
+
+        let envelope = tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .expect("reload event should fire after recovery watch_file")
+            .expect("event channel should stay open");
+        let event_path = match envelope.event {
+            ReloadEvent::Skipped { path, .. }
+            | ReloadEvent::Reloaded { path, .. }
+            | ReloadEvent::Failed { path, .. } => path,
+            other => panic!("unexpected reload event: {other:?}"),
+        };
+        assert_eq!(event_path, canonical_plugin.to_string_lossy());
+
+        // Even if the cached shared_debounce task is aborted/cleared, the live on_change lookup
+        // refreshes the debounce channel and still delivers reload events.
+        if let Some(old_debounce) = hmr
+            .inner
+            .shared_debounce
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            old_debounce.task.abort();
+        }
+        w2.emit_change(canonical_url);
+
+        let envelope2 = tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .expect("reload event should fire after refreshing closed shared_debounce")
+            .expect("event channel should stay open");
+        let event_path2 = match envelope2.event {
+            ReloadEvent::Skipped { path, .. }
+            | ReloadEvent::Reloaded { path, .. }
+            | ReloadEvent::Failed { path, .. } => path,
+            other => panic!("unexpected reload event: {other:?}"),
+        };
+        assert_eq!(event_path2, canonical_plugin.to_string_lossy());
+
         hmr.dispose();
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
