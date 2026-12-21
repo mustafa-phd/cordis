@@ -991,7 +991,7 @@ fn journal_hash_index_order_reconcile_and_postcard_roundtrip() {
             changes: vec![],
         },
     );
-    let keys: Vec<&str> = journal.entries.iter().map(|(k, _)| k.as_str()).collect();
+    let keys: Vec<&str> = journal.entries().iter().map(|(k, _)| k.as_str()).collect();
     assert_eq!(keys, vec!["first", "second", "third"]);
     assert!(matches!(
         journal.get("first"),
@@ -1003,14 +1003,15 @@ fn journal_hash_index_order_reconcile_and_postcard_roundtrip() {
     assert!(!journal.delete("second"));
     assert!(journal.get("second").is_none());
     assert_eq!(journal.get("third"), Some(&JournalRecord::Remove));
-    if let Some(rec) = journal.get_mut("third") {
-        *rec = JournalRecord::Upsert {
+    journal.set(
+        "third",
+        JournalRecord::Upsert {
             created: false,
             parent: ParentTarget::Root,
             position: Some(1),
             changes: vec![],
-        };
-    }
+        },
+    );
     assert!(matches!(
         journal.get("third"),
         Some(JournalRecord::Upsert {
