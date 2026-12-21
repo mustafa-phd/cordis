@@ -31,6 +31,8 @@ pub mod tls;
 pub mod transport;
 pub mod wire;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub use body::{BodyChunk, BoxChunkStream};
 pub use body::{
     BoxByteStream, DecodedValue, HttpRequestMeta, HttpResponse, RequestBody, ResponseBody,
 };

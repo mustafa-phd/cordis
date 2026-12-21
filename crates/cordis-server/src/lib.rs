@@ -58,6 +58,8 @@ pub use bytes::Bytes;
 pub use accept::{
     negotiate_accept, negotiate_accept_all, negotiate_encodings, negotiate_encodings_all,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use body::{BodyChunk, BoxChunkStream};
 pub use body::{
     BoxByteStream, FinalizedBody, FormData, FormEntry, Headers, HttpResponseData, IncomingBody,
     Request, Response, TeeBodyStream, encode_form_data, parse_form_data,

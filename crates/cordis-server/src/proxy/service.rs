@@ -4,14 +4,15 @@ use cordis_core::lock::{read, write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
+use crate::body::{BodyChunk as ServerBodyChunk, BoxChunkStream, NativeIncomingBody};
 use crate::{
-    BoxByteStream, HttpMiddleware, HttpResponseData, HttpRoute, IncomingBody, RouteOptions, Server,
-    ServerError, WsAcceptOptions, WsMessage, WsOptionsHandler, WsRoute,
+    HttpMiddleware, HttpResponseData, HttpRoute, RouteOptions, Server, ServerError,
+    WsAcceptOptions, WsMessage, WsOptionsHandler, WsRoute,
 };
 use cordis_core::Context;
 use cordis_http::{
-    Http, HttpConfig, HttpError as ClientHttpError, HttpErrorCode, RedirectMode, RequestBody,
-    RequestConfig, WebSocketInit, WsMessage as ClientWsMessage,
+    BodyChunk as ClientBodyChunk, Http, HttpConfig, HttpError as ClientHttpError, HttpErrorCode,
+    RedirectMode, RequestBody, RequestConfig, WebSocketInit, WsMessage as ClientWsMessage,
 };
 use futures_util::StreamExt;
 use url::Url;
@@ -88,13 +89,14 @@ pub fn register(ctx: &Context, config: ProxyConfig) -> Result<ProxyHandle, Proxy
             let body_limit_exceeded = Arc::new(AtomicBool::new(false));
             // Enforce server `bodyLimit` up front on Content-Length and incrementally while
             // streaming request payloads to upstream for any HTTP method (including DELETE, etc.).
-            let body = match req.take_body().await? {
-                IncomingBody::Empty => RequestBody::Empty,
-                IncomingBody::Buffered(bytes) => RequestBody::bytes(bytes),
-                IncomingBody::Stream(stream) => {
+            let body = match req.take_native_body().await? {
+                NativeIncomingBody::Empty => RequestBody::Empty,
+                NativeIncomingBody::Buffered(bytes) => RequestBody::bytes(bytes),
+                NativeIncomingBody::Stream(stream) => {
                     let exceeded = Arc::clone(&body_limit_exceeded);
                     let mapped = stream.map(move |item| match item {
-                        Ok(chunk) => Ok(chunk),
+                        Ok(ServerBodyChunk::Ntex(b)) => Ok(ClientBodyChunk::Ntex(b)),
+                        Ok(ServerBodyChunk::Bytes(b)) => Ok(ClientBodyChunk::Bytes(b)),
                         Err(err) => {
                             if matches!(err, ServerError::Http(ref http_err) if http_err.status == 413)
                             {
@@ -111,7 +113,7 @@ pub fn register(ctx: &Context, config: ProxyConfig) -> Result<ProxyHandle, Proxy
                             ))
                         }
                     });
-                    RequestBody::stream(mapped)
+                    RequestBody::ntex_stream(mapped)
                 }
             };
 
@@ -169,11 +171,15 @@ pub fn register(ctx: &Context, config: ProxyConfig) -> Result<ProxyHandle, Proxy
                 }
             });
 
-            let upstream_stream = upstream_resp.stream();
-            let mapped: BoxByteStream = Box::pin(upstream_stream.map(|item| {
-                item.map_err(|err| ServerError::internal(format!("upstream stream error: {err}")))
+            let upstream_stream = upstream_resp.chunk_stream();
+            let mapped: BoxChunkStream = Box::pin(upstream_stream.map(|item| match item {
+                Ok(ClientBodyChunk::Ntex(b)) => Ok(ServerBodyChunk::Ntex(b)),
+                Ok(ClientBodyChunk::Bytes(b)) => Ok(ServerBodyChunk::Bytes(b)),
+                Err(err) => Err(ServerError::internal(format!(
+                    "upstream stream error: {err}"
+                ))),
             }));
-            res.set_body_stream(mapped);
+            res.set_body_chunk_stream(mapped);
 
             Ok(None)
         })
@@ -285,10 +291,7 @@ pub fn register(ctx: &Context, config: ProxyConfig) -> Result<ProxyHandle, Proxy
                     match item {
                         Ok(ClientWsMessage::Text(t)) => ds_reader.send_text(t),
                         Ok(ClientWsMessage::Binary(b)) => ds_reader.send_binary(b),
-                        Ok(ClientWsMessage::Ping(bytes)) => {
-                            let _ = upstream.send(ClientWsMessage::Pong(bytes));
-                        }
-                        Ok(ClientWsMessage::Pong(_)) => {}
+                        Ok(ClientWsMessage::Ping(_)) | Ok(ClientWsMessage::Pong(_)) => {}
                         Ok(ClientWsMessage::Close { code, reason }) => {
                             let safe_code = sanitize_ws_close_code(code);
                             ds_reader.close(

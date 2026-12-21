@@ -445,6 +445,107 @@ fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 /// Boxed async byte stream used for streaming request and response bodies.
 pub type BoxByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, ServerError>> + Send>>;
 
+/// Dual-buffer byte chunk on native targets carrying either a native `ntex::util::Bytes`
+/// buffer (zero-copy handoff) or a foreign `bytes::Bytes` buffer (single-copy fallback
+/// when converting to `ntex::util::Bytes`).
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BodyChunk {
+    /// Native `ntex` buffer — zero-copy move / O(1) `clone()` when handed back to `ntex`.
+    Ntex(ntex::util::Bytes),
+    /// Standard `bytes::Bytes` buffer — single-copy `copy_from_slice` fallback into `ntex`.
+    Bytes(Bytes),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl BodyChunk {
+    /// Returns the underlying byte slice.
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Ntex(b) => b.as_ref(),
+            Self::Bytes(b) => b.as_ref(),
+        }
+    }
+
+    /// Returns the number of bytes in this chunk.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    /// Returns `true` if this chunk contains no bytes.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.as_slice().is_empty()
+    }
+
+    /// Converts this chunk into `ntex::util::Bytes` with zero copy for [`Self::Ntex`]
+    /// and a single slice copy for foreign [`Self::Bytes`].
+    #[inline]
+    pub fn into_ntex(self) -> ntex::util::Bytes {
+        match self {
+            Self::Ntex(b) => b,
+            Self::Bytes(b) => ntex::util::Bytes::copy_from_slice(&b),
+        }
+    }
+
+    /// Converts this chunk into `ntex::util::Bytes` by O(1) refcount clone for [`Self::Ntex`]
+    /// and a single slice copy for foreign [`Self::Bytes`].
+    #[inline]
+    pub fn to_ntex(&self) -> ntex::util::Bytes {
+        match self {
+            Self::Ntex(b) => b.clone(),
+            Self::Bytes(b) => ntex::util::Bytes::copy_from_slice(b),
+        }
+    }
+
+    /// Converts this chunk into `bytes::Bytes` without copying payload bytes.
+    #[inline]
+    pub fn into_bytes(self) -> Bytes {
+        match self {
+            Self::Ntex(b) => Bytes::from_owner(b),
+            Self::Bytes(b) => b,
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl AsRef<[u8]> for BodyChunk {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl From<ntex::util::Bytes> for BodyChunk {
+    #[inline]
+    fn from(bytes: ntex::util::Bytes) -> Self {
+        Self::Ntex(bytes)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl From<Bytes> for BodyChunk {
+    #[inline]
+    fn from(bytes: Bytes) -> Self {
+        Self::Bytes(bytes)
+    }
+}
+
+/// Boxed async dual-buffer chunk stream preserving native `ntex::util::Bytes` ownership.
+#[cfg(not(target_arch = "wasm32"))]
+pub type BoxChunkStream = Pin<Box<dyn Stream<Item = Result<BodyChunk, ServerError>> + Send>>;
+
+/// Internal incoming body representation preserving native `ntex::util::Bytes` chunks on native targets.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) enum NativeIncomingBody {
+    Empty,
+    Buffered(Vec<u8>),
+    Stream(BoxChunkStream),
+}
+
 /// Consumed incoming request body ready for zero-copy streaming or direct forwarding,
 /// after `Content-Length` pre-checks and with incremental [`BodyLimit`] enforcement on streams.
 pub enum IncomingBody {
@@ -508,11 +609,67 @@ fn limit_byte_stream(stream: BoxByteStream, limit: Option<usize>) -> BoxByteStre
     })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+struct LimitedChunkStream {
+    inner: Option<BoxChunkStream>,
+    limit: Option<usize>,
+    received: usize,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Stream for LimitedChunkStream {
+    type Item = Result<BodyChunk, ServerError>;
+
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        let Some(inner) = self.inner.as_mut() else {
+            return std::task::Poll::Ready(None);
+        };
+        match inner.as_mut().poll_next(cx) {
+            std::task::Poll::Pending => std::task::Poll::Pending,
+            std::task::Poll::Ready(None) => {
+                self.inner = None;
+                std::task::Poll::Ready(None)
+            }
+            std::task::Poll::Ready(Some(Err(err))) => {
+                self.inner = None;
+                std::task::Poll::Ready(Some(Err(err)))
+            }
+            std::task::Poll::Ready(Some(Ok(chunk))) => {
+                if let Some(max_bytes) = self.limit {
+                    let next = self.received.saturating_add(chunk.len());
+                    if next > max_bytes {
+                        self.inner = None;
+                        return std::task::Poll::Ready(Some(Err(
+                            HttpError::payload_too_large().into()
+                        )));
+                    }
+                    self.received = next;
+                }
+                std::task::Poll::Ready(Some(Ok(chunk)))
+            }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn limit_chunk_stream(stream: BoxChunkStream, limit: Option<usize>) -> BoxChunkStream {
+    Box::pin(LimitedChunkStream {
+        inner: Some(stream),
+        limit,
+        received: 0,
+    })
+}
+
 enum RequestBodyState {
     Empty,
     Buffered(Bytes),
     Stream(BoxByteStream),
     Lazy(Box<dyn FnOnce() -> BoxByteStream + Send>),
+    #[cfg(not(target_arch = "wasm32"))]
+    NativeLazy(Box<dyn FnOnce() -> BoxChunkStream + Send>),
     Consumed,
 }
 
@@ -590,6 +747,27 @@ impl Request {
             url,
             headers,
             RequestBodyState::Lazy(Box::new(init)),
+            body_limit,
+        )
+    }
+
+    /// Creates a new [`Request`] backed by a lazily initialized native [`BoxChunkStream`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn from_lazy_chunk_stream<F>(
+        method: impl Into<String>,
+        url: impl Into<String>,
+        headers: Headers,
+        init: F,
+        body_limit: BodyLimit,
+    ) -> Self
+    where
+        F: FnOnce() -> BoxChunkStream + Send + 'static,
+    {
+        Self::from_body_state(
+            method,
+            url,
+            headers,
+            RequestBodyState::NativeLazy(Box::new(init)),
             body_limit,
         )
     }
@@ -891,6 +1069,61 @@ impl Request {
                 let stream = init();
                 Ok(IncomingBody::Stream(limit_byte_stream(stream, limit)))
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            RequestBodyState::NativeLazy(init) => {
+                let stream =
+                    Box::pin(init().map(|item| item.map(BodyChunk::into_bytes))) as BoxByteStream;
+                Ok(IncomingBody::Stream(limit_byte_stream(stream, limit)))
+            }
+        }
+    }
+
+    /// Takes ownership of the incoming request body preserving native `ntex::util::Bytes`
+    /// chunks where available, enforcing [`BodyLimit`] identically to [`Self::take_body`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) async fn take_native_body(&self) -> Result<NativeIncomingBody, ServerError> {
+        let limit = self.body_limit().effective_bytes();
+
+        if let Err(err) = self.check_content_length() {
+            let mut guard = self.inner.body.lock().await;
+            *guard = RequestBodyState::Consumed;
+            return Err(err);
+        }
+
+        let state = {
+            let mut guard = self.inner.body.lock().await;
+            std::mem::replace(&mut *guard, RequestBodyState::Consumed)
+        };
+
+        match state {
+            RequestBodyState::Empty | RequestBodyState::Consumed => Ok(NativeIncomingBody::Empty),
+            RequestBodyState::Buffered(bytes) => {
+                if let Some(max_bytes) = limit
+                    && bytes.len() > max_bytes
+                {
+                    return Err(HttpError::payload_too_large().into());
+                }
+                if bytes.is_empty() {
+                    Ok(NativeIncomingBody::Empty)
+                } else {
+                    Ok(NativeIncomingBody::Buffered(Vec::from(bytes)))
+                }
+            }
+            RequestBodyState::Stream(stream) => {
+                let chunks = Box::pin(stream.map(|item| item.map(BodyChunk::Bytes)));
+                Ok(NativeIncomingBody::Stream(limit_chunk_stream(
+                    chunks, limit,
+                )))
+            }
+            RequestBodyState::Lazy(init) => {
+                let chunks = Box::pin(init().map(|item| item.map(BodyChunk::Bytes)));
+                Ok(NativeIncomingBody::Stream(limit_chunk_stream(
+                    chunks, limit,
+                )))
+            }
+            RequestBodyState::NativeLazy(init) => Ok(NativeIncomingBody::Stream(
+                limit_chunk_stream(init(), limit),
+            )),
         }
     }
 
@@ -966,6 +1199,16 @@ impl Request {
                 while let Some(chunk_res) = limited.next().await {
                     let chunk = chunk_res?;
                     out.extend_from_slice(&chunk);
+                }
+                Ok(Bytes::from(out))
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            RequestBodyState::NativeLazy(init) => {
+                let mut limited = limit_chunk_stream(init(), limit);
+                let mut out = Vec::new();
+                while let Some(chunk_res) = limited.next().await {
+                    let chunk = chunk_res?;
+                    out.extend_from_slice(chunk.as_slice());
                 }
                 Ok(Bytes::from(out))
             }
@@ -1062,8 +1305,14 @@ pub struct TeeBodyStream {
     state: Arc<futures_util::lock::Mutex<TeeStreamState>>,
 }
 
+enum TeeStreamSource {
+    Bytes(BoxByteStream),
+    #[cfg(not(target_arch = "wasm32"))]
+    Chunks(BoxChunkStream),
+}
+
 struct TeeStreamState {
-    source: Option<BoxByteStream>,
+    source: Option<TeeStreamSource>,
     buffer: Vec<u8>,
     done: bool,
 }
@@ -1073,7 +1322,19 @@ impl TeeBodyStream {
     pub fn new(stream: BoxByteStream) -> Self {
         Self {
             state: Arc::new(futures_util::lock::Mutex::new(TeeStreamState {
-                source: Some(stream),
+                source: Some(TeeStreamSource::Bytes(stream)),
+                buffer: Vec::new(),
+                done: false,
+            })),
+        }
+    }
+
+    /// Creates a replayable tee stream wrapping a dual-buffer [`BoxChunkStream`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn new_chunks(stream: BoxChunkStream) -> Self {
+        Self {
+            state: Arc::new(futures_util::lock::Mutex::new(TeeStreamState {
+                source: Some(TeeStreamSource::Chunks(stream)),
                 buffer: Vec::new(),
                 done: false,
             })),
@@ -1084,10 +1345,21 @@ impl TeeBodyStream {
     pub async fn read_all(&self) -> Result<Vec<u8>, ServerError> {
         let mut guard = self.state.lock().await;
         if !guard.done {
-            if let Some(mut stream) = guard.source.take() {
-                while let Some(chunk) = stream.next().await {
-                    let bytes = chunk?;
-                    guard.buffer.extend_from_slice(&bytes);
+            if let Some(source) = guard.source.take() {
+                match source {
+                    TeeStreamSource::Bytes(mut stream) => {
+                        while let Some(chunk) = stream.next().await {
+                            let bytes = chunk?;
+                            guard.buffer.extend_from_slice(&bytes);
+                        }
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    TeeStreamSource::Chunks(mut stream) => {
+                        while let Some(chunk) = stream.next().await {
+                            let bytes = chunk?;
+                            guard.buffer.extend_from_slice(bytes.as_slice());
+                        }
+                    }
                 }
             }
             guard.done = true;
@@ -1101,9 +1373,18 @@ impl TeeBodyStream {
         let mut guard = self.state.lock().await;
         if !guard.done
             && guard.buffer.is_empty()
-            && let Some(stream) = guard.source.take()
+            && let Some(source) = guard.source.take()
         {
             guard.done = true;
+            #[cfg(not(target_arch = "wasm32"))]
+            let stream = match source {
+                TeeStreamSource::Bytes(s) => s,
+                TeeStreamSource::Chunks(s) => {
+                    Box::pin(s.map(|item| item.map(BodyChunk::into_bytes)))
+                }
+            };
+            #[cfg(target_arch = "wasm32")]
+            let TeeStreamSource::Bytes(stream) = source;
             return FinalizedBody::Stream(stream);
         }
         let buf = std::mem::take(&mut guard.buffer);
@@ -1113,6 +1394,38 @@ impl TeeBodyStream {
             FinalizedBody::Bytes(buf)
         }
     }
+
+    /// Consumes this [`TeeBodyStream`] into a [`NativeFinalizedBody`], preserving native
+    /// `ntex::util::Bytes` chunks for zero-copy handoff into `ntex` responses.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) async fn into_native_body(self) -> NativeFinalizedBody {
+        let mut guard = self.state.lock().await;
+        if !guard.done
+            && guard.buffer.is_empty()
+            && let Some(source) = guard.source.take()
+        {
+            guard.done = true;
+            let stream = match source {
+                TeeStreamSource::Chunks(s) => s,
+                TeeStreamSource::Bytes(s) => Box::pin(s.map(|item| item.map(BodyChunk::Bytes))),
+            };
+            return NativeFinalizedBody::Stream(stream);
+        }
+        let buf = std::mem::take(&mut guard.buffer);
+        if buf.is_empty() {
+            NativeFinalizedBody::Empty
+        } else {
+            NativeFinalizedBody::Bytes(buf)
+        }
+    }
+}
+
+/// Internal finalized response body preserving native `ntex::util::Bytes` chunks on native targets.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) enum NativeFinalizedBody {
+    Empty,
+    Bytes(Vec<u8>),
+    Stream(BoxChunkStream),
 }
 
 /// Ownership-transferred response body ready for HTTP transmission.
@@ -1484,6 +1797,16 @@ impl Response {
     pub fn set_body_stream(&self, stream: BoxByteStream) -> &Self {
         let mut guard = lock(&self.inner);
         guard.body = ResponseBody::Stream(TeeBodyStream::new(stream));
+        guard.claimed = true;
+        self
+    }
+
+    /// Sets the response body to a replayable/teeable [`BoxChunkStream`] preserving native
+    /// `ntex::util::Bytes` ownership, and marks the response as claimed.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_body_chunk_stream(&self, stream: BoxChunkStream) -> &Self {
+        let mut guard = lock(&self.inner);
+        guard.body = ResponseBody::Stream(TeeBodyStream::new_chunks(stream));
         guard.claimed = true;
         self
     }
@@ -2067,5 +2390,39 @@ mod tests {
         assert!(
             matches!(err, ServerError::Http(ref h) if h.status == 400 && h.code.as_deref() == Some("INVALID_JSON"))
         );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn server_body_chunk_passthrough_and_foreign_bytes_fallback() {
+        let native_buf = ntex::util::Bytes::copy_from_slice(&vec![b'n'; 256]);
+        let native_ptr = native_buf.as_ptr();
+        let foreign = Bytes::from(vec![b'f', b'o', b'r', b'e', b'i', b'g', b'n']);
+        let foreign_ptr = foreign.as_ptr();
+
+        assert_eq!(
+            BodyChunk::Ntex(native_buf.clone()).into_ntex().as_ptr(),
+            native_ptr
+        );
+        let converted = BodyChunk::Bytes(foreign.clone()).into_ntex();
+        assert_eq!(converted.as_ref(), b"foreign");
+        assert_ne!(converted.as_ptr(), foreign_ptr);
+
+        // TeeBodyStream::new_chunks preserves native ntex::util::Bytes through into_native_body.
+        let tee = TeeBodyStream::new_chunks(Box::pin(futures_util::stream::iter(vec![
+            Ok(BodyChunk::Ntex(native_buf.clone())),
+            Ok(BodyChunk::Bytes(foreign.clone())),
+        ])));
+        match tee.into_native_body().await {
+            NativeFinalizedBody::Stream(mut stream) => {
+                let first = stream.next().await.unwrap().unwrap().into_ntex();
+                assert_eq!(first.as_ptr(), native_ptr);
+                let second = stream.next().await.unwrap().unwrap().into_ntex();
+                assert_eq!(second.as_ref(), b"foreign");
+                assert_ne!(second.as_ptr(), foreign_ptr);
+                assert!(stream.next().await.is_none());
+            }
+            _ => panic!("expected NativeFinalizedBody::Stream"),
+        }
     }
 }
