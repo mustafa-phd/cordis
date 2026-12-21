@@ -10,7 +10,7 @@ use serde::de::DeserializeOwned;
 
 use crate::config::{DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_SSE_EVENT_BYTES, HttpHeaders};
 use crate::error::HttpError;
-use crate::event_stream::{EventStream, parse_event_stream_with_limit};
+use crate::event_stream::{EventStream, parse_unpin_event_stream_with_limit};
 use crate::events::AbortSubscription;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -46,6 +46,49 @@ enum ResponseBodyInner {
     NtexBuffered(Option<ntex::util::Bytes>),
     #[cfg(not(target_arch = "wasm32"))]
     NtexStream(Option<BoxChunkStream>),
+}
+
+enum ResponseStream {
+    Empty,
+    Single(Option<Bytes>),
+    Bytes(BoxByteStream),
+    #[cfg(not(target_arch = "wasm32"))]
+    Ntex(BoxChunkStream),
+}
+
+impl Stream for ResponseStream {
+    type Item = Result<Bytes, HttpError>;
+
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        match &mut *self {
+            Self::Empty => std::task::Poll::Ready(None),
+            Self::Single(bytes) => std::task::Poll::Ready(bytes.take().map(Ok)),
+            Self::Bytes(stream) => stream.as_mut().poll_next(cx),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Ntex(stream) => stream
+                .as_mut()
+                .poll_next(cx)
+                .map(|opt| opt.map(|item| item.map(BodyChunk::into_bytes))),
+        }
+    }
+}
+
+#[inline]
+fn multi_chunk_capacity(
+    declared_content_length: Option<u64>,
+    max_body_bytes: Option<usize>,
+    initial_len: usize,
+) -> usize {
+    let declared = declared_content_length
+        .and_then(|n| usize::try_from(n).ok())
+        .map(|n| match max_body_bytes {
+            Some(limit) => n.min(limit),
+            None => n,
+        });
+    declared.unwrap_or(initial_len).max(initial_len)
 }
 
 /// HTTP response body supporting both buffered bytes and live streaming chunks.
@@ -277,6 +320,33 @@ impl ResponseBody {
         }
     }
 
+    /// Takes the body as an internal `Unpin` stream without double-boxing `NtexStream` or buffered bodies.
+    fn take_response_stream(&self) -> ResponseStream {
+        let mut guard = lock(&self.inner);
+        match &mut *guard {
+            ResponseBodyInner::Buffered(b) => match b.take() {
+                Some(bytes) if !bytes.is_empty() => ResponseStream::Single(Some(bytes)),
+                _ => ResponseStream::Empty,
+            },
+            ResponseBodyInner::Stream(s) => match s.take() {
+                Some(stream) => ResponseStream::Bytes(stream),
+                None => ResponseStream::Empty,
+            },
+            #[cfg(not(target_arch = "wasm32"))]
+            ResponseBodyInner::NtexBuffered(b) => match b.take() {
+                Some(bytes) if !bytes.is_empty() => {
+                    ResponseStream::Single(Some(Bytes::from_owner(bytes)))
+                }
+                _ => ResponseStream::Empty,
+            },
+            #[cfg(not(target_arch = "wasm32"))]
+            ResponseBodyInner::NtexStream(s) => match s.take() {
+                Some(stream) => ResponseStream::Ntex(stream),
+                None => ResponseStream::Empty,
+            },
+        }
+    }
+
     /// Reads the entire response body into memory, enforcing [`Self::max_body_bytes`] in O(1)
     /// upfront (if `Content-Length` is known) and per chunk, cancelling the underlying stream
     /// immediately on overflow.
@@ -315,30 +385,64 @@ impl ResponseBody {
                     }
                     return Ok(bytes);
                 }
-                ResponseBodyInner::Stream(s) => s.take(),
+                ResponseBodyInner::Stream(s) => s.take().map(ResponseStream::Bytes),
                 #[cfg(not(target_arch = "wasm32"))]
-                ResponseBodyInner::NtexStream(s) => s.take().map(|stream| {
-                    Box::pin(stream.map(|item| item.map(BodyChunk::into_bytes))) as BoxByteStream
-                }),
+                ResponseBodyInner::NtexStream(s) => s.take().map(ResponseStream::Ntex),
             }
         };
         let Some(mut stream) = taken else {
             return Ok(Bytes::new());
         };
-        let mut out = Vec::new();
+        let mut first: Option<Bytes> = None;
+        let mut out: Option<Vec<u8>> = None;
         while let Some(chunk) = stream.next().await {
             let bytes = chunk?;
-            if let Some(limit) = self.max_body_bytes
-                && out.len().saturating_add(bytes.len()) > limit
-            {
-                drop(stream);
-                return Err(HttpError::decode_error(format!(
-                    "response body exceeds maximum size of {limit} bytes"
-                )));
+            if bytes.is_empty() {
+                continue;
             }
-            out.extend_from_slice(&bytes);
+            if let Some(vec) = &mut out {
+                if let Some(limit) = self.max_body_bytes
+                    && vec.len().saturating_add(bytes.len()) > limit
+                {
+                    drop(stream);
+                    return Err(HttpError::decode_error(format!(
+                        "response body exceeds maximum size of {limit} bytes"
+                    )));
+                }
+                vec.extend_from_slice(&bytes);
+            } else if let Some(first_bytes) = first.take() {
+                let total = first_bytes.len().saturating_add(bytes.len());
+                if let Some(limit) = self.max_body_bytes
+                    && total > limit
+                {
+                    drop(stream);
+                    return Err(HttpError::decode_error(format!(
+                        "response body exceeds maximum size of {limit} bytes"
+                    )));
+                }
+                let capacity =
+                    multi_chunk_capacity(self.declared_content_length, self.max_body_bytes, total);
+                let mut vec = Vec::with_capacity(capacity);
+                vec.extend_from_slice(&first_bytes);
+                vec.extend_from_slice(&bytes);
+                out = Some(vec);
+            } else {
+                if let Some(limit) = self.max_body_bytes
+                    && bytes.len() > limit
+                {
+                    drop(stream);
+                    return Err(HttpError::decode_error(format!(
+                        "response body exceeds maximum size of {limit} bytes"
+                    )));
+                }
+                first = Some(bytes);
+            }
         }
-        Ok(Bytes::from(out))
+        if let Some(vec) = out {
+            Ok(Bytes::from(vec))
+        } else {
+            Ok(first.unwrap_or_default())
+        }
     }
 }
 
@@ -559,7 +663,10 @@ impl HttpResponse {
     /// Reads the response body as a UTF-8 string.
     pub async fn text(&self) -> Result<String, HttpError> {
         let bytes = self.body.read_all().await?;
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
+        match String::from_utf8(Vec::from(bytes)) {
+            Ok(text) => Ok(text),
+            Err(err) => Ok(String::from_utf8_lossy(err.as_bytes()).into_owned()),
+        }
     }
 
     /// Reads and parses the response body as external HTTP `application/json` directly into `T`.
@@ -590,7 +697,10 @@ impl HttpResponse {
 
     /// Consumes the response body as a parsed WHATWG Server-Sent Events stream.
     pub fn event_stream(&self) -> EventStream {
-        parse_event_stream_with_limit(self.body.into_stream(), self.max_sse_event_bytes)
+        parse_unpin_event_stream_with_limit(
+            self.body.take_response_stream(),
+            self.max_sse_event_bytes,
+        )
     }
 
     /// Cancels any unread response body stream.
@@ -708,5 +818,164 @@ impl DecodedValue {
                 "expected event-stream response, got {other:?}"
             ))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::HttpErrorCode;
+
+    #[test]
+    fn multi_chunk_capacity_respects_declared_content_length_and_limit() {
+        assert_eq!(multi_chunk_capacity(Some(1024), Some(2048), 100), 1024);
+        assert_eq!(multi_chunk_capacity(Some(4096), Some(2048), 100), 2048);
+        assert_eq!(multi_chunk_capacity(Some(50), Some(2048), 100), 100);
+        assert_eq!(multi_chunk_capacity(None, Some(2048), 100), 100);
+        assert_eq!(multi_chunk_capacity(Some(1024), None, 100), 1024);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn single_chunk_read_all_is_zero_copy_and_skips_empty_chunks() {
+        let payload = Bytes::from(vec![b'x'; 128]);
+        let orig_ptr = payload.as_ptr();
+        let body = ResponseBody::from_stream(stream::iter(vec![
+            Ok(Bytes::new()),
+            Ok(payload),
+            Ok(Bytes::new()),
+        ]));
+
+        let read = body.read_all().await.unwrap();
+        assert_eq!(read.len(), 128);
+        assert_eq!(read.as_ptr(), orig_ptr);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn single_chunk_ntex_stream_read_all_is_zero_copy() {
+        let payload = Bytes::from(vec![b'n'; 64]);
+        let orig_ptr = payload.as_ptr();
+        let body = ResponseBody::from_ntex_stream(stream::iter(vec![
+            Ok(BodyChunk::Bytes(Bytes::new())),
+            Ok(BodyChunk::Bytes(payload)),
+        ]));
+
+        let read = body.read_all().await.unwrap();
+        assert_eq!(read.len(), 64);
+        assert_eq!(read.as_ptr(), orig_ptr);
+
+        let ntex_bytes = ntex::util::Bytes::from_static(b"hello-ntex");
+        let ntex_ptr = ntex_bytes.as_ptr();
+        let body =
+            ResponseBody::from_ntex_stream(stream::iter(vec![Ok(BodyChunk::Ntex(ntex_bytes))]));
+        let read = body.read_all().await.unwrap();
+        assert_eq!(read.as_ref(), b"hello-ntex");
+        assert_eq!(read.as_ptr(), ntex_ptr);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn read_all_enforces_max_body_bytes_on_single_and_multi_chunk_streams() {
+        let single_over =
+            ResponseBody::from_stream(stream::iter(vec![Ok(Bytes::from_static(b"123456"))]))
+                .with_max_body_bytes(Some(5));
+        let err = single_over.read_all().await.unwrap_err();
+        assert_eq!(err.code(), Some(HttpErrorCode::DecodeError));
+
+        let second_over = ResponseBody::from_stream(stream::iter(vec![
+            Ok(Bytes::from_static(b"123")),
+            Ok(Bytes::from_static(b"456")),
+        ]))
+        .with_max_body_bytes(Some(5));
+        let err = second_over.read_all().await.unwrap_err();
+        assert_eq!(err.code(), Some(HttpErrorCode::DecodeError));
+
+        let third_over = ResponseBody::from_stream(stream::iter(vec![
+            Ok(Bytes::from_static(b"12")),
+            Ok(Bytes::from_static(b"34")),
+            Ok(Bytes::from_static(b"56")),
+        ]))
+        .with_max_body_bytes(Some(5));
+        let err = third_over.read_all().await.unwrap_err();
+        assert_eq!(err.code(), Some(HttpErrorCode::DecodeError));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn multi_chunk_read_all_concatenates_with_declared_content_length() {
+        let mut body = ResponseBody::from_stream(stream::iter(vec![
+            Ok(Bytes::from_static(b"hello ")),
+            Ok(Bytes::from_static(b"multi ")),
+            Ok(Bytes::from_static(b"chunk")),
+        ]))
+        .with_max_body_bytes(Some(64));
+        body.set_declared_content_length(Some(17));
+        let read = body.read_all().await.unwrap();
+        assert_eq!(read.as_ref(), b"hello multi chunk");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn http_response_text_handles_valid_and_invalid_utf8() {
+        // Uniquely owned valid UTF-8 buffer converts in place without copying.
+        let owned_vec = b"hello zero-copy utf8".to_vec();
+        let orig_ptr = owned_vec.as_ptr();
+        let resp = HttpResponse::new(200, "OK", owned_vec);
+        let text = resp.text().await.unwrap();
+        assert_eq!(text, "hello zero-copy utf8");
+        assert_eq!(text.as_ptr(), orig_ptr);
+
+        // Multi-chunk valid UTF-8 stream
+        let resp = HttpResponse::streaming(
+            200,
+            "OK",
+            HttpHeaders::new(),
+            stream::iter(vec![
+                Ok(Bytes::from_static("hello ".as_bytes())),
+                Ok(Bytes::from_static("世界".as_bytes())),
+            ]),
+        );
+        assert_eq!(resp.text().await.unwrap(), "hello 世界");
+
+        // Invalid UTF-8 falls back to lossy U+FFFD replacement
+        let resp = HttpResponse::new(200, "OK", b"bad \xFF\xFE bytes".to_vec());
+        assert_eq!(resp.text().await.unwrap(), "bad \u{FFFD}\u{FFFD} bytes");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn http_response_event_stream_handles_buffered_and_streaming_bodies() {
+        let buffered = HttpResponse::new(200, "OK", "event: ping\ndata: buffered\n\n");
+        let events: Vec<_> = buffered.event_stream().collect().await;
+        assert_eq!(events.len(), 1);
+        let ev = events[0].as_ref().unwrap();
+        assert_eq!(ev.event, "ping");
+        assert_eq!(ev.data, "buffered");
+
+        let streaming = HttpResponse::streaming(
+            200,
+            "OK",
+            HttpHeaders::new(),
+            stream::iter(vec![
+                Ok(Bytes::from_static(b"data: part1\r")),
+                Ok(Bytes::from_static(b"\ndata: part2\n\n")),
+            ]),
+        );
+        let events: Vec<_> = streaming.event_stream().collect().await;
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].as_ref().unwrap().data, "part1\npart2");
+
+        let ntex_streaming = HttpResponse::streaming_ntex(
+            200,
+            "OK",
+            HttpHeaders::new(),
+            stream::iter(vec![Ok(BodyChunk::Ntex(ntex::util::Bytes::from_static(
+                b"data: from-ntex\n\n",
+            )))]),
+        );
+        let events: Vec<_> = ntex_streaming.event_stream().collect().await;
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].as_ref().unwrap().data, "from-ntex");
     }
 }

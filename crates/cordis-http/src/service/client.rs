@@ -13,7 +13,7 @@ use url::Url;
 use crate::body::{DecodedValue, HttpResponse, RequestBody};
 use crate::config::{
     HttpConfig, HttpIntercept, ProxyDescriptor, ProxyResolver, RequestConfig, ResponseType,
-    default_validate_status, merge_headers, resolve_url,
+    merge_headers, resolve_url,
 };
 use crate::error::HttpError;
 use crate::events::{
@@ -275,11 +275,11 @@ impl Http {
         mut config: RequestConfig,
     ) -> Result<DecodedValue, HttpError> {
         config.method = Some("GET".to_owned());
-        if config.validate_status.is_none() {
-            config.validate_status = Some(Arc::new(default_validate_status));
-        }
-        let resp = self.request(url, config.clone()).await?;
-        self.decode_response(resp, &config).await
+        let validate_status = config.validate_status.take();
+        let response_type = config.response_type.take();
+        let resp = self.request(url, config).await?;
+        self.decode_response(resp, validate_status, response_type)
+            .await
     }
 
     /// Sends an HTTP DELETE request with default status validation (`status < 400`) and decodes the response.
@@ -289,11 +289,11 @@ impl Http {
         mut config: RequestConfig,
     ) -> Result<DecodedValue, HttpError> {
         config.method = Some("DELETE".to_owned());
-        if config.validate_status.is_none() {
-            config.validate_status = Some(Arc::new(default_validate_status));
-        }
-        let resp = self.request(url, config.clone()).await?;
-        self.decode_response(resp, &config).await
+        let validate_status = config.validate_status.take();
+        let response_type = config.response_type.take();
+        let resp = self.request(url, config).await?;
+        self.decode_response(resp, validate_status, response_type)
+            .await
     }
 
     /// Sends an HTTP POST request with `body` and default status validation (`status < 400`).
@@ -305,11 +305,11 @@ impl Http {
     ) -> Result<DecodedValue, HttpError> {
         config.method = Some("POST".to_owned());
         config.body = body.into();
-        if config.validate_status.is_none() {
-            config.validate_status = Some(Arc::new(default_validate_status));
-        }
-        let resp = self.request(url, config.clone()).await?;
-        self.decode_response(resp, &config).await
+        let validate_status = config.validate_status.take();
+        let response_type = config.response_type.take();
+        let resp = self.request(url, config).await?;
+        self.decode_response(resp, validate_status, response_type)
+            .await
     }
 
     /// Sends an HTTP PUT request with `body` and default status validation (`status < 400`).
@@ -321,11 +321,11 @@ impl Http {
     ) -> Result<DecodedValue, HttpError> {
         config.method = Some("PUT".to_owned());
         config.body = body.into();
-        if config.validate_status.is_none() {
-            config.validate_status = Some(Arc::new(default_validate_status));
-        }
-        let resp = self.request(url, config.clone()).await?;
-        self.decode_response(resp, &config).await
+        let validate_status = config.validate_status.take();
+        let response_type = config.response_type.take();
+        let resp = self.request(url, config).await?;
+        self.decode_response(resp, validate_status, response_type)
+            .await
     }
 
     /// Sends an HTTP PATCH request with `body` and default status validation (`status < 400`).
@@ -337,11 +337,11 @@ impl Http {
     ) -> Result<DecodedValue, HttpError> {
         config.method = Some("PATCH".to_owned());
         config.body = body.into();
-        if config.validate_status.is_none() {
-            config.validate_status = Some(Arc::new(default_validate_status));
-        }
-        let resp = self.request(url, config.clone()).await?;
-        self.decode_response(resp, &config).await
+        let validate_status = config.validate_status.take();
+        let response_type = config.response_type.take();
+        let resp = self.request(url, config).await?;
+        self.decode_response(resp, validate_status, response_type)
+            .await
     }
 
     /// Sends an HTTP HEAD request with default status validation (`status < 400`) and returns the response headers.
@@ -351,14 +351,11 @@ impl Http {
         mut config: RequestConfig,
     ) -> Result<DecodedValue, HttpError> {
         config.method = Some("HEAD".to_owned());
-        if config.response_type.is_none() {
-            config.response_type = Some(ResponseType::Headers);
-        }
-        if config.validate_status.is_none() {
-            config.validate_status = Some(Arc::new(default_validate_status));
-        }
-        let resp = self.request(url, config.clone()).await?;
-        self.decode_response(resp, &config).await
+        let response_type = config.response_type.take().or(Some(ResponseType::Headers));
+        let validate_status = config.validate_status.take();
+        let resp = self.request(url, config).await?;
+        self.decode_response(resp, validate_status, response_type)
+            .await
     }
 
     /// Opens a context-scoped WebSocket connection that closes automatically with code `1000`
@@ -508,3 +505,145 @@ impl std::fmt::Display for WsOpenError {
 }
 
 impl std::error::Error for WsOpenError {}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use crate::error::HttpErrorCode;
+
+    fn test_http_with_echo_hook() -> Http {
+        let ctx = Context::new();
+        let http = Http::register(&ctx, HttpConfig::default()).unwrap();
+        ctx.events()
+            .on_cascade_async::<HttpFetchEvent, _>(
+                |payload, _next| {
+                    Box::pin(async move {
+                        let init = payload.init();
+                        let method = init.method.clone();
+                        let url = payload.url.to_string();
+                        let custom_hdr = init.headers.get("x-test").unwrap_or("").to_owned();
+                        if url.contains("/status/404") {
+                            return Ok(Ok(HttpResponse::new(404, "Not Found", "missing")
+                                .with_header("content-type", "text/plain")));
+                        }
+                        let body_text = match init.body {
+                            RequestBody::Empty => String::new(),
+                            RequestBody::Text(text) => text,
+                            RequestBody::Bytes { data, .. } => {
+                                String::from_utf8_lossy(&data).into_owned()
+                            }
+                            _ => "<other>".to_owned(),
+                        };
+                        let resp_body = format!("{method}|{url}|{custom_hdr}|{body_text}");
+                        Ok(Ok(HttpResponse::new(200, "OK", resp_body)
+                            .with_header("content-type", "text/plain")
+                            .with_header("x-method", method)))
+                    })
+                },
+                EventOptions::prepend(),
+            )
+            .unwrap();
+        http
+    }
+
+    #[tokio::test]
+    async fn shorthand_methods_preserve_config_without_cloning() {
+        let http = test_http_with_echo_hook();
+
+        let get_res = http
+            .get(
+                "https://example.test/get",
+                RequestConfig::new()
+                    .param("a", "1")
+                    .header("x-test", "hdr-get"),
+            )
+            .await
+            .unwrap()
+            .into_text()
+            .unwrap();
+        assert_eq!(get_res, "GET|https://example.test/get?a=1|hdr-get|");
+
+        let del_res = http
+            .delete(
+                "https://example.test/del",
+                RequestConfig::new().header("x-test", "hdr-del"),
+            )
+            .await
+            .unwrap()
+            .into_text()
+            .unwrap();
+        assert_eq!(del_res, "DELETE|https://example.test/del|hdr-del|");
+
+        let post_res = http
+            .post(
+                "https://example.test/post",
+                "post-body",
+                RequestConfig::new().header("x-test", "hdr-post"),
+            )
+            .await
+            .unwrap()
+            .into_text()
+            .unwrap();
+        assert_eq!(
+            post_res,
+            "POST|https://example.test/post|hdr-post|post-body"
+        );
+
+        let put_res = http
+            .put(
+                "https://example.test/put",
+                "put-body",
+                RequestConfig::new().header("x-test", "hdr-put"),
+            )
+            .await
+            .unwrap()
+            .into_text()
+            .unwrap();
+        assert_eq!(put_res, "PUT|https://example.test/put|hdr-put|put-body");
+
+        let patch_res = http
+            .patch(
+                "https://example.test/patch",
+                "patch-body",
+                RequestConfig::new().header("x-test", "hdr-patch"),
+            )
+            .await
+            .unwrap()
+            .into_text()
+            .unwrap();
+        assert_eq!(
+            patch_res,
+            "PATCH|https://example.test/patch|hdr-patch|patch-body"
+        );
+
+        // HEAD defaults to ResponseType::Headers
+        let head_headers = http
+            .head("https://example.test/head", RequestConfig::new())
+            .await
+            .unwrap()
+            .into_headers()
+            .unwrap();
+        assert_eq!(head_headers.get("x-method"), Some("HEAD"));
+
+        // Default status validator rejects 404
+        let err = http
+            .get("https://example.test/status/404", RequestConfig::new())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Some(HttpErrorCode::StatusError));
+
+        // Custom status validator accepts 404 and custom response_type overrides decoding
+        let bytes = http
+            .get(
+                "https://example.test/status/404",
+                RequestConfig::new()
+                    .validate_status(|status| status == 404)
+                    .response_type(ResponseType::Bytes),
+            )
+            .await
+            .unwrap()
+            .into_bytes()
+            .unwrap();
+        assert_eq!(bytes.as_ref(), b"missing");
+    }
+}

@@ -8,6 +8,7 @@
 //!   and `retry` (last valid ASCII-digit reconnection time in milliseconds).
 //! - Discards unterminated trailing events at EOF.
 
+use std::any::Any;
 use std::collections::VecDeque;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -16,6 +17,7 @@ use bytes::Bytes;
 use futures_util::Stream;
 use serde::{Deserialize, Serialize};
 
+use crate::body::BoxByteStream;
 use crate::config::DEFAULT_MAX_SSE_EVENT_BYTES;
 use crate::error::HttpError;
 
@@ -227,25 +229,20 @@ impl SseParser {
 
         let bytes = chunk.as_bytes();
         let mut start = 0;
-        let mut i = 0;
-        while i < bytes.len() {
-            if bytes[i] == b'\r' {
-                self.dispatch_line(&chunk[start..i])?;
-                if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
-                    i += 2;
+        while let Some(offset) = memchr::memchr2(b'\r', b'\n', &bytes[start..]) {
+            let idx = start + offset;
+            self.dispatch_line(&chunk[start..idx])?;
+            if bytes[idx] == b'\r' {
+                if bytes.get(idx + 1) == Some(&b'\n') {
+                    start = idx + 2;
                 } else {
-                    if i + 1 == bytes.len() {
+                    if idx + 1 == bytes.len() {
                         self.skip_lf = true;
                     }
-                    i += 1;
+                    start = idx + 1;
                 }
-                start = i;
-            } else if bytes[i] == b'\n' {
-                self.dispatch_line(&chunk[start..i])?;
-                i += 1;
-                start = i;
             } else {
-                i += 1;
+                start = idx + 1;
             }
         }
 
@@ -284,7 +281,7 @@ impl SseParser {
             return Ok(());
         }
 
-        let (field, raw_value) = match line.find(':') {
+        let (field, raw_value) = match memchr::memchr(b':', line.as_bytes()) {
             Some(idx) => (&line[..idx], &line[idx + 1..]),
             None => (line, ""),
         };
@@ -311,7 +308,7 @@ impl SseParser {
                 self.has_data = true;
             }
             "id" => {
-                if !value.contains('\0') {
+                if memchr::memchr(b'\0', value.as_bytes()).is_none() {
                     let projected = self
                         .event
                         .len()
@@ -334,7 +331,7 @@ impl SseParser {
 }
 
 struct ParsedEventStream<S> {
-    inner: Pin<Box<S>>,
+    inner: S,
     parser: SseParser,
     pending_error: Option<HttpError>,
     done: bool,
@@ -342,7 +339,7 @@ struct ParsedEventStream<S> {
 
 impl<S> Stream for ParsedEventStream<S>
 where
-    S: Stream<Item = Result<Bytes, HttpError>> + Send + 'static,
+    S: Stream<Item = Result<Bytes, HttpError>> + Unpin + Send + 'static,
 {
     type Item = Result<ServerSentEvent, HttpError>;
 
@@ -358,7 +355,7 @@ where
             if self.done {
                 return Poll::Ready(None);
             }
-            match self.inner.as_mut().poll_next(cx) {
+            match Pin::new(&mut self.inner).poll_next(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(None) => {
                     self.done = true;
@@ -376,6 +373,21 @@ where
             }
         }
     }
+}
+
+pub(crate) fn parse_unpin_event_stream_with_limit<S>(
+    body: S,
+    max_event_bytes: Option<usize>,
+) -> EventStream
+where
+    S: Stream<Item = Result<Bytes, HttpError>> + Unpin + Send + 'static,
+{
+    Box::pin(ParsedEventStream {
+        inner: body,
+        parser: SseParser::with_limit(max_event_bytes),
+        pending_error: None,
+        done: false,
+    })
 }
 
 /// Parses a byte stream of a `text/event-stream` body into a stream of [`ServerSentEvent`]s
@@ -397,12 +409,16 @@ pub fn parse_event_stream_with_limit<S>(body: S, max_event_bytes: Option<usize>)
 where
     S: Stream<Item = Result<Bytes, HttpError>> + Send + 'static,
 {
-    Box::pin(ParsedEventStream {
-        inner: Box::pin(body),
-        parser: SseParser::with_limit(max_event_bytes),
-        pending_error: None,
-        done: false,
-    })
+    let mut slot = Some(body);
+    if let Some(boxed) = (&mut slot as &mut dyn Any).downcast_mut::<Option<BoxByteStream>>()
+        && let Some(stream) = boxed.take()
+    {
+        return parse_unpin_event_stream_with_limit(stream, max_event_bytes);
+    }
+    let Some(body) = slot else {
+        unreachable!("stream slot is always populated when downcast fails")
+    };
+    parse_unpin_event_stream_with_limit(Box::pin(body), max_event_bytes)
 }
 
 #[cfg(test)]
@@ -632,5 +648,58 @@ mod tests {
         assert_eq!(events[2].event, "message");
         assert_eq!(events[2].id, "");
         assert_eq!(events[2].data, "c");
+    }
+
+    #[test]
+    fn crlf_cr_lf_colon_and_nul_edge_cases() {
+        let events = feed_chunks(
+            &[
+                b":comment line\r\n",
+                b"::double colon comment\r",
+                b"id: initial\n",
+                b"id: \0leading-nul\r\n",
+                b"id: trailing-nul\0\r",
+                b"data: a:b:c\r\n",
+                b"data:no-space\r",
+                b"data:  two-spaces\n",
+                b"data\n\r",
+                b"\ndata: second\r\r",
+            ],
+            Some(DEFAULT_MAX_SSE_EVENT_BYTES),
+        )
+        .unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].id, "initial");
+        assert_eq!(events[0].data, "a:b:c\nno-space\n two-spaces\n");
+        assert_eq!(events[1].id, "initial");
+        assert_eq!(events[1].data, "second");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn parse_event_stream_with_limit_handles_boxed_and_non_unpin_streams() {
+        use futures_util::{StreamExt, stream};
+
+        // BoxByteStream takes the single-box Unpin downcast path
+        let boxed: BoxByteStream = Box::pin(stream::iter(vec![Ok(Bytes::from_static(
+            b"event: boxed\ndata: ok\n\n",
+        ))]));
+        let events: Vec<_> =
+            parse_event_stream_with_limit(boxed, Some(DEFAULT_MAX_SSE_EVENT_BYTES))
+                .collect()
+                .await;
+        assert_eq!(events.len(), 1);
+        let ev = events[0].as_ref().unwrap();
+        assert_eq!(ev.event, "boxed");
+        assert_eq!(ev.data, "ok");
+
+        // !Unpin stream::once works identically
+        let non_unpin = stream::once(async move { Ok(Bytes::from_static(b"data: once\n\n")) });
+        let events: Vec<_> =
+            parse_event_stream_with_limit(non_unpin, Some(DEFAULT_MAX_SSE_EVENT_BYTES))
+                .collect()
+                .await;
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].as_ref().unwrap().data, "once");
     }
 }

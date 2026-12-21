@@ -8,8 +8,8 @@ use url::Url;
 use crate::body::{DecodedValue, HttpRequestMeta, HttpResponse, RequestBody};
 use crate::config::{
     HttpHeaders, HttpProxyScope, ProxyDescriptor, RedirectMode, RequestConfig, ResponseType,
-    apply_header_patch, normalize_method, redirect_changes_host_or_port, resolve_url,
-    sanitize_parsed_url, sanitize_url,
+    StatusValidator, apply_header_patch, default_validate_status, normalize_method,
+    redirect_changes_host_or_port, resolve_url, sanitize_parsed_url, sanitize_url,
 };
 use crate::error::{HttpError, HttpErrorCode};
 use crate::events::{AbortSignal, FetchInit, HttpFetchEvent, HttpFetchPayload};
@@ -636,12 +636,12 @@ impl Http {
     pub(super) async fn decode_response(
         &self,
         response: HttpResponse,
-        req_cfg: &RequestConfig,
+        validate_status: Option<StatusValidator>,
+        response_type: Option<ResponseType>,
     ) -> Result<DecodedValue, HttpError> {
-        let validate = req_cfg.validate_status.as_ref();
-        let status_ok = match validate {
+        let status_ok = match validate_status {
             Some(f) => f(response.status),
-            None => true,
+            None => default_validate_status(response.status),
         };
         if !status_ok {
             let meta = response.meta.clone();
@@ -650,7 +650,7 @@ impl Http {
             return Err(HttpError::status_error(method, url, response));
         }
 
-        match &req_cfg.response_type {
+        match response_type {
             None => {
                 let ct = response.headers.get("content-type").unwrap_or("");
                 let media_type = ct
@@ -676,7 +676,7 @@ impl Http {
                 Ok(DecodedValue::EventStream(response.event_stream()))
             }
             Some(ResponseType::Custom(name)) => {
-                let decoder = read(&self.shared.decoders).get(name).cloned();
+                let decoder = read(&self.shared.decoders).get(&name).cloned();
                 match decoder {
                     Some(f) => f(response).await,
                     None => Err(HttpError::config_error(format!(
