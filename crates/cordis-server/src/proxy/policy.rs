@@ -1,8 +1,9 @@
 //! Compiled proxy forwarding policy with target containment and encoded-separator escape guards.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+use cordis_http::ssrf::is_blocked_hostname;
+pub use cordis_http::ssrf::{is_private_ip, is_private_ipv4, is_private_ipv6};
 use serde::{Deserialize, Serialize};
 use url::{Host, Url};
 
@@ -205,100 +206,6 @@ pub fn replace_encoded_separators(pathname: &str) -> String {
         i += ch.len_utf8();
     }
     out
-}
-
-/// Returns `true` if `ip` belongs to a private, loopback, link-local/metadata, CGNAT,
-/// unspecified, multicast, or broadcast range (O(1) bitmask classification).
-#[inline]
-pub fn is_private_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_private_ipv4(v4),
-        IpAddr::V6(v6) => is_private_ipv6(v6),
-    }
-}
-
-/// Returns `true` if `ip` is a blocked IPv4 SSRF target (O(1) bitmask check):
-/// loopback (`127.0.0.0/8`), RFC 1918 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`),
-/// link-local / cloud metadata (`169.254.0.0/16`), CGNAT (`100.64.0.0/10`),
-/// unspecified (`0.0.0.0/8`), multicast (`224.0.0.0/4`), or broadcast (`255.255.255.255`).
-#[inline]
-pub const fn is_private_ipv4(ip: Ipv4Addr) -> bool {
-    let [a, b, c, d] = ip.octets();
-    // 0.0.0.0/8 (unspecified / "this network")
-    a == 0
-        // 10.0.0.0/8 (RFC 1918)
-        || a == 10
-        // 100.64.0.0/10 (CGNAT)
-        || (a == 100 && (b & 0xc0) == 64)
-        // 127.0.0.0/8 (loopback)
-        || a == 127
-        // 169.254.0.0/16 (link-local / cloud metadata)
-        || (a == 169 && b == 254)
-        // 172.16.0.0/12 (RFC 1918)
-        || (a == 172 && (b & 0xf0) == 16)
-        // 192.168.0.0/16 (RFC 1918)
-        || (a == 192 && b == 168)
-        // 224.0.0.0/4 (multicast)
-        || (a & 0xf0) == 224
-        // 255.255.255.255 (broadcast)
-        || (a == 255 && b == 255 && c == 255 && d == 255)
-}
-
-/// Returns `true` if `ip` is a blocked IPv6 SSRF target (O(1) bitmask check):
-/// loopback (`::1`), unspecified (`::`), unique local (`fc00::/7`), link-local (`fe80::/10`),
-/// multicast (`ff00::/8`), or IPv4-mapped IPv6 (`::ffff:0:0/96`) wrapping a blocked IPv4 address.
-#[inline]
-pub const fn is_private_ipv6(ip: Ipv6Addr) -> bool {
-    let segs = ip.segments();
-    // :: (unspecified) or ::1 (loopback)
-    if segs[0] == 0
-        && segs[1] == 0
-        && segs[2] == 0
-        && segs[3] == 0
-        && segs[4] == 0
-        && segs[5] == 0
-        && segs[6] == 0
-        && segs[7] <= 1
-    {
-        return true;
-    }
-    // ::ffff:0:0/96 (IPv4-mapped IPv6)
-    if segs[0] == 0
-        && segs[1] == 0
-        && segs[2] == 0
-        && segs[3] == 0
-        && segs[4] == 0
-        && segs[5] == 0xffff
-    {
-        let v4 = Ipv4Addr::new(
-            (segs[6] >> 8) as u8,
-            segs[6] as u8,
-            (segs[7] >> 8) as u8,
-            segs[7] as u8,
-        );
-        return is_private_ipv4(v4);
-    }
-    // fc00::/7 (unique local)
-    if (segs[0] & 0xfe00) == 0xfc00 {
-        return true;
-    }
-    // fe80::/10 (link-local)
-    if (segs[0] & 0xffc0) == 0xfe80 {
-        return true;
-    }
-    // ff00::/8 (multicast)
-    (segs[0] & 0xff00) == 0xff00
-}
-
-/// Returns `true` if `domain` is `localhost` or a `*.localhost` subdomain (case-insensitive).
-#[inline]
-pub(crate) fn is_blocked_hostname(domain: &str) -> bool {
-    let host = domain.trim_end_matches('.');
-    if host.eq_ignore_ascii_case("localhost") {
-        return true;
-    }
-    const SUFFIX: &str = ".localhost";
-    host.len() > SUFFIX.len() && host[host.len() - SUFFIX.len()..].eq_ignore_ascii_case(SUFFIX)
 }
 
 fn is_blocked_url_host(url: &Url) -> bool {

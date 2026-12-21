@@ -26,21 +26,25 @@ use crate::error::HttpError;
 use crate::events::{AbortSignal, FetchInit};
 use crate::proxy_pool::LruProxyPool;
 use crate::socks::ConnectTimeoutRegistry;
+use crate::ssrf::SsrfDnsCache;
 
 use super::connector::{
     CachedProxyClient, DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_HEADERS_TIMEOUT_MS, DirectConnector,
-    INLINE_BUFFER_MAX_BYTES, PinnedAddrRegistry, build_cached_proxy_client,
+    INLINE_BUFFER_MAX_BYTES, PinnedAddrRegistry, SSRF_BLOCKED_PREFIX, build_cached_proxy_client,
     build_shared_client_cfg, is_event_stream_headers, millis_from_u64, validate_request_headers,
 };
 use super::forward_proxy::execute_http_forward_proxy;
 
 const DEFAULT_MAX_REDIRECTS: usize = 20;
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_fetch(
     default_client: &Client,
+    guarded_client: &Client,
     pool: &Rc<RefCell<LruProxyPool<CachedProxyClient>>>,
     connect_timeouts: &ConnectTimeoutRegistry,
     http_tls: &Arc<RustlsClientConfig>,
+    dns_cache: &SsrfDnsCache,
     mut url: Url,
     mut init: FetchInit,
     scope: Option<HttpProxyScope>,
@@ -51,9 +55,11 @@ pub(super) async fn execute_fetch(
     loop {
         let response = execute_fetch_once(
             default_client,
+            guarded_client,
             pool,
             connect_timeouts,
             http_tls,
+            dns_cache,
             &url,
             &init,
             scope.as_ref(),
@@ -127,6 +133,16 @@ pub(super) async fn execute_fetch(
     }
 }
 
+fn extract_ssrf_message_from_io(io_err: &io::Error) -> Option<String> {
+    if io_err.kind() == io::ErrorKind::PermissionDenied {
+        let msg = io_err.to_string();
+        if msg.contains(SSRF_BLOCKED_PREFIX) {
+            return Some(msg);
+        }
+    }
+    None
+}
+
 fn map_ntex_client_error(
     err: NtexError<ClientError>,
     method: &str,
@@ -134,6 +150,23 @@ fn map_ntex_client_error(
     connect_timeout_ms: u64,
     headers_timeout_ms: u64,
 ) -> HttpError {
+    if let ClientError::Connect(NtexClientConnectError::Disconnected(Some(io_err))) = &*err
+        && let Some(ssrf_msg) = extract_ssrf_message_from_io(io_err)
+    {
+        return HttpError::config_error(ssrf_msg);
+    }
+    let msg = err.to_string();
+    if msg.contains(SSRF_BLOCKED_PREFIX) {
+        return HttpError::config_error(msg);
+    }
+    let mut src = std::error::Error::source(&*err);
+    while let Some(cause) = src {
+        let cause_msg = cause.to_string();
+        if cause_msg.contains(SSRF_BLOCKED_PREFIX) {
+            return HttpError::config_error(cause_msg);
+        }
+        src = cause.source();
+    }
     match &*err {
         ClientError::Timeout => HttpError::timeout(method, url, headers_timeout_ms),
         ClientError::Connect(NtexClientConnectError::Disconnected(Some(io_err)))
@@ -141,11 +174,7 @@ fn map_ntex_client_error(
         {
             HttpError::timeout(method, url, connect_timeout_ms)
         }
-        _ => HttpError::network(
-            method,
-            url,
-            Some(Arc::new(io::Error::other(err.to_string()))),
-        ),
+        _ => HttpError::network(method, url, Some(Arc::new(io::Error::other(msg)))),
     }
 }
 
@@ -202,11 +231,14 @@ where
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_fetch_once(
     default_client: &Client,
+    guarded_client: &Client,
     pool: &Rc<RefCell<LruProxyPool<CachedProxyClient>>>,
     connect_timeouts: &ConnectTimeoutRegistry,
     http_tls: &Arc<RustlsClientConfig>,
+    dns_cache: &SsrfDnsCache,
     url: &Url,
     init: &FetchInit,
     scope: Option<&HttpProxyScope>,
@@ -265,11 +297,15 @@ async fn execute_fetch_once(
         let connector = DirectConnector {
             connect_timeouts: connect_timeouts.clone(),
             pinned_addrs: pinned_registry,
+            block_private_ips: init.block_private_ips,
+            dns_cache: Some(dns_cache.clone()),
         };
         Client::builder()
             .connector(connector.clone())
             .tls_connector(RustlsTlsConnector::from(Arc::clone(http_tls)).connector(connector))
             .build(build_shared_client_cfg("CORDIS-HTTP-PINNED"))
+    } else if init.block_private_ips {
+        guarded_client.clone()
     } else {
         default_client.clone()
     };

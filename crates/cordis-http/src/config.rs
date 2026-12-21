@@ -1281,6 +1281,9 @@ pub struct RequestConfig {
     /// Optional pre-resolved socket addresses to dial directly (bypassing a second DNS lookup)
     /// while preserving the request URL hostname for the HTTP `Host` header and TLS SNI.
     pub pinned_addrs: Option<Vec<SocketAddr>>,
+    /// When `true`, reject private, loopback, link-local, reserved, and IPv6 transition targets
+    /// (and fail closed on DNS errors/timeouts/empty results) using an isolated connection pool.
+    pub block_private_ips: bool,
 }
 
 impl RequestConfig {
@@ -1346,6 +1349,11 @@ impl RequestConfig {
 
     pub fn pinned_addrs(mut self, addrs: Vec<SocketAddr>) -> Self {
         self.pinned_addrs = Some(addrs);
+        self
+    }
+
+    pub fn block_private_ips(mut self, block: bool) -> Self {
+        self.block_private_ips = block;
         self
     }
 

@@ -176,10 +176,14 @@ mod tests {
             Ipv4Addr::new(169, 254, 169, 254),
             Ipv4Addr::new(172, 16, 0, 1),
             Ipv4Addr::new(172, 31, 255, 254),
+            Ipv4Addr::new(192, 0, 0, 1),
             Ipv4Addr::new(192, 168, 0, 1),
             Ipv4Addr::new(192, 168, 255, 254),
+            Ipv4Addr::new(198, 18, 0, 1),
+            Ipv4Addr::new(198, 19, 255, 254),
             Ipv4Addr::new(224, 0, 0, 1),
             Ipv4Addr::new(239, 255, 255, 255),
+            Ipv4Addr::new(240, 0, 0, 1),
             Ipv4Addr::new(255, 255, 255, 255),
         ];
         for ip in blocked_v4 {
@@ -194,13 +198,16 @@ mod tests {
             Ipv4Addr::new(100, 128, 0, 1),
             Ipv4Addr::new(172, 15, 255, 255),
             Ipv4Addr::new(172, 32, 0, 1),
+            Ipv4Addr::new(192, 0, 1, 1),
             Ipv4Addr::new(192, 167, 1, 1),
+            Ipv4Addr::new(198, 17, 255, 255),
+            Ipv4Addr::new(198, 20, 0, 1),
         ];
         for ip in public_v4 {
             assert!(!is_private_ip(IpAddr::V4(ip)), "expected public IPv4: {ip}");
         }
 
-        let blocked_v6: [&str; 9] = [
+        let blocked_v6 = [
             "::",
             "::1",
             "fc00::1",
@@ -210,6 +217,15 @@ mod tests {
             "ff02::1",
             "::ffff:127.0.0.1",
             "::ffff:169.254.169.254",
+            "::ffff:192.0.0.1",
+            "::ffff:198.18.0.1",
+            "::ffff:240.0.0.1",
+            "::ffff:0:127.0.0.1",
+            "100::1",
+            "64:ff9b::127.0.0.1",
+            "64:ff9b:1::1",
+            "2001::1",
+            "2002:7f00:1::1",
         ];
         for raw in blocked_v6 {
             let ip: Ipv6Addr = raw.parse().unwrap();

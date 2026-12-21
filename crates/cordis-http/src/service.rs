@@ -677,6 +677,7 @@ impl Http {
                 signal: attempt_signal.as_ref().map(|s| s.signal.clone()),
                 proxy: resolved_proxy.as_ref().map(|(p, _)| p.clone()),
                 pinned_addrs: req_cfg.pinned_addrs.clone(),
+                block_private_ips: req_cfg.block_private_ips,
             };
 
             let events = self.ctx.events();
@@ -777,6 +778,7 @@ impl Http {
                         signal: attempt_signal.as_ref().map(|s| s.signal.clone()),
                         proxy: resolved_proxy.as_ref().map(|(p, _)| p.clone()),
                         pinned_addrs: req_cfg.pinned_addrs.clone(),
+                        block_private_ips: req_cfg.block_private_ips,
                     });
                     let mut cur_scope: Option<HttpProxyScope>;
                     let mut hops = 0usize;
