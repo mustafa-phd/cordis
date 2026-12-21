@@ -839,3 +839,307 @@ async fn request_form_enforces_body_limit_via_content_length_and_streaming() {
         other => panic!("expected 413 PAYLOAD_TOO_LARGE, got {other:?}"),
     }
 }
+
+#[test]
+fn http_response_data_redirect_helpers_validate_and_set_headers() {
+    let cases = [
+        (
+            HttpResponseData::redirect(301, "/moved").expect("301 redirect"),
+            301,
+            "/moved",
+        ),
+        (
+            HttpResponseData::redirect_found("/found").expect("302 redirect"),
+            302,
+            "/found",
+        ),
+        (
+            HttpResponseData::redirect_see_other("/after-post").expect("303 redirect"),
+            303,
+            "/after-post",
+        ),
+        (
+            HttpResponseData::redirect_temporary("/temp?a=1&b=2").expect("307 redirect"),
+            307,
+            "/temp?a=1&b=2",
+        ),
+        (
+            HttpResponseData::redirect_permanent("https://example.com/new").expect("308 redirect"),
+            308,
+            "https://example.com/new",
+        ),
+    ];
+
+    for (data, expected_status, expected_location) in cases {
+        assert_eq!(data.status, expected_status);
+        assert!(data.body.is_empty());
+        assert_eq!(
+            data.headers.get("location").as_deref(),
+            Some(expected_location)
+        );
+    }
+
+    // Reject non-3xx statuses.
+    for bad_status in [200, 299, 400, 404, 500] {
+        assert!(
+            matches!(
+                HttpResponseData::redirect(bad_status, "/ok"),
+                Err(ServerError::Internal(_))
+            ),
+            "expected error for status {bad_status}"
+        );
+    }
+
+    // Reject empty location and forbidden control bytes (CR, LF, NUL, DEL, C0).
+    for bad_location in [
+        "",
+        "/bad\r\nSet-Cookie: evil=1",
+        "/bad\rcr",
+        "/bad\nlf",
+        "/bad\0nul",
+        "/bad\x7fdel",
+        "/bad\x01soh",
+    ] {
+        assert!(
+            matches!(
+                HttpResponseData::redirect_found(bad_location),
+                Err(ServerError::Internal(_))
+            ),
+            "expected error for location {bad_location:?}"
+        );
+    }
+}
+
+#[test]
+fn response_redirect_helpers_preserve_headers_replace_location_and_clear_body() {
+    use futures_util::FutureExt;
+
+    type RedirectOp = for<'a> fn(&'a Response, &str) -> Result<&'a Response, ServerError>;
+
+    let cases: &[(u16, RedirectOp)] = &[
+        (301, |r, loc| r.redirect(301, loc)),
+        (302, |r, loc| r.redirect_found(loc)),
+        (303, |r, loc| r.redirect_see_other(loc)),
+        (307, |r, loc| r.redirect_temporary(loc)),
+        (308, |r, loc| r.redirect_permanent(loc)),
+    ];
+
+    for &(expected_status, op) in cases {
+        let res = Response::new();
+        assert!(!res.claimed());
+        assert!(!res.redirected());
+
+        res.append_header("set-cookie", "session=abc; Path=/; HttpOnly")
+            .set_header("x-trace", "trace-1")
+            .set_header("location", "/old")
+            .text("stale body");
+
+        op(&res, "/next").expect("valid redirect");
+        assert_eq!(res.status(), expected_status);
+        assert!(res.claimed());
+        assert!(res.redirected());
+        assert_eq!(res.headers().get("location").as_deref(), Some("/next"));
+        assert_eq!(
+            res.headers().get_set_cookie(),
+            vec!["session=abc; Path=/; HttpOnly".to_owned()]
+        );
+        assert_eq!(res.headers().get("x-trace").as_deref(), Some("trace-1"));
+
+        let body = res
+            .read_bytes()
+            .now_or_never()
+            .expect("empty body resolves immediately")
+            .expect("read ok");
+        assert!(body.is_empty());
+    }
+}
+
+#[test]
+fn response_redirect_rejects_invalid_inputs_without_mutating_state() {
+    use futures_util::FutureExt;
+
+    // 1. Fresh unclaimed Response stays completely untouched on invalid calls.
+    let fresh = Response::new();
+    for bad_status in [200, 299, 400, 500] {
+        assert!(matches!(
+            fresh.redirect(bad_status, "/target"),
+            Err(ServerError::Internal(_))
+        ));
+    }
+    for bad_location in [
+        "", "/a\r\nb", "/a\rb", "/a\nb", "/a\0b", "/a\x7fb", "/a\x01b",
+    ] {
+        assert!(matches!(
+            fresh.redirect_see_other(bad_location),
+            Err(ServerError::Internal(_))
+        ));
+    }
+    assert_eq!(fresh.status(), 200);
+    assert!(!fresh.claimed());
+    assert!(!fresh.redirected());
+    assert!(!fresh.headers().has("location"));
+
+    // 2. Pre-populated Response preserves status, headers, and body on invalid redirect.
+    let existing = Response::new();
+    existing
+        .set_status(201)
+        .set_header("location", "/original")
+        .set_header("x-keep", "yes")
+        .text("keep me");
+
+    assert!(matches!(
+        existing.redirect(400, "/bad-status"),
+        Err(ServerError::Internal(_))
+    ));
+    assert!(matches!(
+        existing.redirect_temporary("/bad\r\nlocation"),
+        Err(ServerError::Internal(_))
+    ));
+    assert_eq!(existing.status(), 201);
+    assert!(existing.claimed());
+    assert!(!existing.redirected());
+    assert_eq!(
+        existing.headers().get("location").as_deref(),
+        Some("/original")
+    );
+    assert_eq!(existing.headers().get("x-keep").as_deref(), Some("yes"));
+    let body = existing
+        .read_text()
+        .now_or_never()
+        .expect("buffered body resolves immediately")
+        .expect("read ok");
+    assert_eq!(body, "keep me");
+}
+
+#[test]
+fn request_query_as_and_query_all_handle_typed_empty_encoded_and_repeated_params() {
+    use std::collections::HashMap;
+
+    #[derive(Debug, PartialEq, serde::Deserialize)]
+    struct ListParams {
+        #[serde(default)]
+        page: u32,
+        limit: Option<u32>,
+        #[serde(default)]
+        active: bool,
+        q: Option<String>,
+    }
+
+    #[derive(Debug, PartialEq, serde::Deserialize)]
+    struct StrictParams {
+        id: i64,
+        ratio: f64,
+        flag: bool,
+        grade: char,
+    }
+
+    // 1. Empty / absent query strings.
+    for url in ["", "/items", "/items?", "?"] {
+        let req = Request::new("GET", url, Headers::new(), None, BodyLimit::default());
+        assert_eq!(req.raw_query(), "");
+        assert!(req.query().is_empty());
+        assert_eq!(req.query_get("page"), None);
+        assert!(req.query_all("page").is_empty());
+
+        let parsed: ListParams = req.query_as().expect("empty query deserializes defaults");
+        assert_eq!(
+            parsed,
+            ListParams {
+                page: 0,
+                limit: None,
+                active: false,
+                q: None,
+            }
+        );
+        let map: HashMap<String, String> = req.query_as().expect("empty query map");
+        assert!(map.is_empty());
+        let opt: Option<ListParams> = req.query_as().expect("empty query option");
+        assert_eq!(opt, None);
+    }
+
+    // 2. Typed struct, primitives, Option<T>, percent-encoding, and maps.
+    let req = Request::new(
+        "GET",
+        "/items?page=2&limit=25&active=true&q=hello+world%20caf%C3%A9%26more",
+        Headers::new(),
+        None,
+        BodyLimit::default(),
+    );
+    assert_eq!(
+        req.raw_query(),
+        "page=2&limit=25&active=true&q=hello+world%20caf%C3%A9%26more"
+    );
+    let parsed: ListParams = req.query_as().expect("typed query struct");
+    assert_eq!(
+        parsed,
+        ListParams {
+            page: 2,
+            limit: Some(25),
+            active: true,
+            q: Some("hello world café&more".to_owned()),
+        }
+    );
+    let map: HashMap<String, String> = req.query_as().expect("query as map");
+    assert_eq!(map.get("page").map(String::as_str), Some("2"));
+    assert_eq!(
+        map.get("q").map(String::as_str),
+        Some("hello world café&more")
+    );
+
+    let strict_req = Request::new(
+        "GET",
+        "/strict?id=-42&ratio=3.5&flag=false&grade=A",
+        Headers::new(),
+        None,
+        BodyLimit::default(),
+    );
+    let strict: StrictParams = strict_req.query_as().expect("strict primitives");
+    assert_eq!(
+        strict,
+        StrictParams {
+            id: -42,
+            ratio: 3.5,
+            flag: false,
+            grade: 'A',
+        }
+    );
+
+    // 3. Repeated keys preserve order in query_all(), keep first match in query_get(),
+    //    and preserve backward compatibility with query().
+    let multi = Request::new(
+        "GET",
+        "/search?tag=rust&page=2&tag=wasm&tag=cordis%20server&hello+world=one&hello%20world=two&page=9",
+        Headers::new(),
+        None,
+        BodyLimit::default(),
+    );
+    assert_eq!(multi.query_get("tag"), Some("rust"));
+    assert_eq!(
+        multi.query_all("tag"),
+        vec!["rust", "wasm", "cordis server"]
+    );
+    assert_eq!(multi.query_get("page"), Some("2"));
+    assert_eq!(multi.query_all("page"), vec!["2", "9"]);
+    assert_eq!(multi.query_all("hello world"), vec!["one", "two"]);
+    assert!(multi.query_all("missing").is_empty());
+    assert_eq!(multi.query().len(), 7);
+
+    // 4. Invalid types and missing required fields -> 400 INVALID_QUERY.
+    for bad_url in [
+        "/strict?id=not_a_num&ratio=1.5&flag=true&grade=A",
+        "/strict?id=1&ratio=1.5&flag=maybe&grade=A",
+        "/strict?id=1&ratio=1.5&flag=true&grade=AB",
+        "/strict?id=1&ratio=1.5",
+        "/strict",
+    ] {
+        let bad_req = Request::new("GET", bad_url, Headers::new(), None, BodyLimit::default());
+        match bad_req.query_as::<StrictParams>().unwrap_err() {
+            ServerError::Http(http_err) => {
+                assert_eq!(http_err.status, 400);
+                assert_eq!(http_err.message, "Invalid query parameters");
+                assert_eq!(http_err.code.as_deref(), Some("INVALID_QUERY"));
+            }
+            other => panic!("expected 400 INVALID_QUERY for {bad_url:?}, got {other:?}"),
+        }
+    }
+}

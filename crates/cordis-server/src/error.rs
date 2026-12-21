@@ -81,6 +81,11 @@ impl HttpError {
         Self::new(400, Some("Invalid form body")).with_code("INVALID_FORM")
     }
 
+    /// Creates a `400 Invalid query parameters` error with code `INVALID_QUERY`.
+    pub fn invalid_query() -> Self {
+        Self::new(400, Some("Invalid query parameters")).with_code("INVALID_QUERY")
+    }
+
     /// Creates a `415 Unsupported Media Type` error with code `UNSUPPORTED_MEDIA_TYPE`.
     pub fn unsupported_media_type() -> Self {
         Self::new(415, Some("Unsupported Media Type")).with_code("UNSUPPORTED_MEDIA_TYPE")
