@@ -3,15 +3,16 @@
 use crate::context::{Context, ContextFilter};
 use crate::error::{AggregateError, CoreError};
 use crate::fiber::{AbortSignal, Disposable, EffectOutput};
-use crate::lock::{lock, read, write};
+use crate::lock::{FastHashMap, lock, read, write};
 use futures_util::FutureExt;
 use futures_util::future::{BoxFuture, join_all};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::any::{Any, TypeId};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::panic::AssertUnwindSafe;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 mod sealed {
@@ -716,7 +717,9 @@ struct HookBucket {
     raw_count: usize,
     typed_count: usize,
     snapshot: Option<HookSnapshot>,
+    typed_sync_fast: Option<((TypeId, TypeId), Arc<dyn Any + Send + Sync>)>,
     typed_sync_snapshots: HashMap<(TypeId, TypeId), Arc<dyn Any + Send + Sync>>,
+    typed_async_fast: Option<((TypeId, TypeId), Arc<dyn Any + Send + Sync>)>,
     typed_async_snapshots: HashMap<(TypeId, TypeId), Arc<dyn Any + Send + Sync>>,
 }
 
@@ -730,7 +733,9 @@ impl HookBucket {
             raw_count: 0,
             typed_count: 0,
             snapshot: None,
+            typed_sync_fast: None,
             typed_sync_snapshots: HashMap::new(),
+            typed_async_fast: None,
             typed_async_snapshots: HashMap::new(),
         }
     }
@@ -762,11 +767,13 @@ impl HookBucket {
         self.entries.insert(key, entry);
         self.index.insert(id, key);
         self.snapshot = None;
+        self.typed_sync_fast = None;
         self.typed_sync_snapshots.clear();
+        self.typed_async_fast = None;
         self.typed_async_snapshots.clear();
     }
 
-    fn remove(&mut self, id: u64) {
+    fn remove(&mut self, id: u64) -> bool {
         if let Some(key) = self.index.remove(&id) {
             if let Some(entry) = self.entries.remove(&key) {
                 if entry.callback.is_raw() {
@@ -776,8 +783,13 @@ impl HookBucket {
                 }
             }
             self.snapshot = None;
+            self.typed_sync_fast = None;
             self.typed_sync_snapshots.clear();
+            self.typed_async_fast = None;
             self.typed_async_snapshots.clear();
+            true
+        } else {
+            false
         }
     }
 
@@ -802,7 +814,16 @@ impl HookBucket {
             return None;
         }
         let key = (TypeId::of::<P>(), TypeId::of::<O>());
-        if let Some(cached) = self.typed_sync_snapshots.get(&key) {
+        if let Some((cached_key, cached)) = &self.typed_sync_fast
+            && *cached_key == key
+        {
+            return Arc::clone(cached)
+                .downcast::<TypedSyncSnapshot<P, O>>()
+                .ok();
+        }
+        if !self.typed_sync_snapshots.is_empty()
+            && let Some(cached) = self.typed_sync_snapshots.get(&key)
+        {
             return Arc::clone(cached)
                 .downcast::<TypedSyncSnapshot<P, O>>()
                 .ok();
@@ -824,8 +845,12 @@ impl HookBucket {
         let snap = Arc::new(TypedSyncSnapshot {
             entries: Arc::from(items),
         });
-        self.typed_sync_snapshots
-            .insert(key, Arc::clone(&snap) as Arc<dyn Any + Send + Sync>);
+        let erased = Arc::clone(&snap) as Arc<dyn Any + Send + Sync>;
+        if self.typed_sync_fast.is_none() {
+            self.typed_sync_fast = Some((key, erased));
+        } else {
+            self.typed_sync_snapshots.insert(key, erased);
+        }
         Some(snap)
     }
 
@@ -836,7 +861,16 @@ impl HookBucket {
             return None;
         }
         let key = (TypeId::of::<P>(), TypeId::of::<O>());
-        if let Some(cached) = self.typed_async_snapshots.get(&key) {
+        if let Some((cached_key, cached)) = &self.typed_async_fast
+            && *cached_key == key
+        {
+            return Arc::clone(cached)
+                .downcast::<TypedAsyncSnapshot<P, O>>()
+                .ok();
+        }
+        if !self.typed_async_snapshots.is_empty()
+            && let Some(cached) = self.typed_async_snapshots.get(&key)
+        {
             return Arc::clone(cached)
                 .downcast::<TypedAsyncSnapshot<P, O>>()
                 .ok();
@@ -873,8 +907,12 @@ impl HookBucket {
             entries: Arc::from(items),
             has_async,
         });
-        self.typed_async_snapshots
-            .insert(key, Arc::clone(&snap) as Arc<dyn Any + Send + Sync>);
+        let erased = Arc::clone(&snap) as Arc<dyn Any + Send + Sync>;
+        if self.typed_async_fast.is_none() {
+            self.typed_async_fast = Some((key, erased));
+        } else {
+            self.typed_async_snapshots.insert(key, erased);
+        }
         Some(snap)
     }
 }
@@ -908,18 +946,25 @@ where
 }
 
 pub(crate) struct EventEmitterInner {
-    label: String,
-    hooks: RwLock<HashMap<String, HookBucket>>,
+    label: Cow<'static, str>,
+    total_hooks: AtomicUsize,
+    hooks: RwLock<FastHashMap<String, HookBucket>>,
     codecs: RwLock<HashMap<String, EventCodec>>,
 }
 
 impl EventEmitterInner {
-    pub(crate) fn new(label: impl Into<String>) -> Self {
+    pub(crate) fn new(label: impl Into<Cow<'static, str>>) -> Self {
         Self {
             label: label.into(),
-            hooks: RwLock::new(HashMap::new()),
+            total_hooks: AtomicUsize::new(0),
+            hooks: RwLock::new(FastHashMap::default()),
             codecs: RwLock::new(HashMap::new()),
         }
+    }
+
+    #[inline]
+    pub(crate) fn has_any_hooks(&self) -> bool {
+        self.total_hooks.load(Ordering::Acquire) > 0
     }
 
     fn register_codec<E>(&self)
@@ -973,21 +1018,33 @@ impl EventEmitterInner {
     }
 
     pub(crate) fn has_hooks(&self, name: &str) -> bool {
+        if self.total_hooks.load(Ordering::Acquire) == 0 {
+            return false;
+        }
         let hooks = read(&self.hooks);
         hooks.get(name).is_some_and(|bucket| !bucket.is_empty())
     }
 
     pub(crate) fn bucket_count(&self, name: &str) -> usize {
+        if self.total_hooks.load(Ordering::Acquire) == 0 {
+            return 0;
+        }
         let hooks = read(&self.hooks);
         hooks.get(name).map_or(0, HookBucket::len)
     }
 
     pub(crate) fn has_bucket(&self, name: &str) -> bool {
+        if self.total_hooks.load(Ordering::Acquire) == 0 {
+            return false;
+        }
         let hooks = read(&self.hooks);
         hooks.contains_key(name)
     }
 
     fn snapshot_hooks(&self, name: &str) -> Option<HookSnapshot> {
+        if self.total_hooks.load(Ordering::Acquire) == 0 {
+            return None;
+        }
         {
             let hooks = read(&self.hooks);
             let bucket = hooks.get(name)?;
@@ -1002,11 +1059,22 @@ impl EventEmitterInner {
 
     #[inline]
     fn snapshot_typed_sync<E: EventKey>(&self) -> Option<TypedSyncSnapshotLookup<E>> {
+        if self.total_hooks.load(Ordering::Acquire) == 0 {
+            return None;
+        }
         let key = (TypeId::of::<E::Payload>(), TypeId::of::<E::Output>());
         {
             let hooks = read(&self.hooks);
             let bucket = hooks.get(E::NAME)?;
-            if let Some(cached) = bucket.typed_sync_snapshots.get(&key)
+            if let Some((cached_key, cached)) = &bucket.typed_sync_fast
+                && *cached_key == key
+                && let Ok(typed) =
+                    Arc::clone(cached).downcast::<TypedSyncSnapshot<E::Payload, E::Output>>()
+            {
+                return Some(Ok(typed));
+            }
+            if !bucket.typed_sync_snapshots.is_empty()
+                && let Some(cached) = bucket.typed_sync_snapshots.get(&key)
                 && let Ok(typed) =
                     Arc::clone(cached).downcast::<TypedSyncSnapshot<E::Payload, E::Output>>()
             {
@@ -1028,11 +1096,22 @@ impl EventEmitterInner {
 
     #[inline]
     fn snapshot_typed_async<E: EventKey>(&self) -> Option<TypedAsyncSnapshotLookup<E>> {
+        if self.total_hooks.load(Ordering::Acquire) == 0 {
+            return None;
+        }
         let key = (TypeId::of::<E::Payload>(), TypeId::of::<E::Output>());
         {
             let hooks = read(&self.hooks);
             let bucket = hooks.get(E::NAME)?;
-            if let Some(cached) = bucket.typed_async_snapshots.get(&key)
+            if let Some((cached_key, cached)) = &bucket.typed_async_fast
+                && *cached_key == key
+                && let Ok(typed) =
+                    Arc::clone(cached).downcast::<TypedAsyncSnapshot<E::Payload, E::Output>>()
+            {
+                return Some(Ok(typed));
+            }
+            if !bucket.typed_async_snapshots.is_empty()
+                && let Some(cached) = bucket.typed_async_snapshots.get(&key)
                 && let Ok(typed) =
                     Arc::clone(cached).downcast::<TypedAsyncSnapshot<E::Payload, E::Output>>()
             {
@@ -1056,7 +1135,9 @@ impl EventEmitterInner {
         hook.removed.store(true, Ordering::Release);
         let mut hooks = write(&self.hooks);
         if let Some(bucket) = hooks.get_mut(name) {
-            bucket.remove(hook.id);
+            if bucket.remove(hook.id) {
+                self.total_hooks.fetch_sub(1, Ordering::Release);
+            }
             if bucket.is_empty() {
                 hooks.remove(name);
             }
@@ -1078,7 +1159,7 @@ impl EventEmitterInner {
         let name_owned = name.to_owned();
         let inner = Arc::clone(self);
         let owner_for_check = owner.clone();
-        owner_for_check.fiber().effect_in_context(
+        owner_for_check.fiber().effect_in_context_owned(
             &owner_for_check,
             move || {
                 let entry = Arc::new(HookEntry {
@@ -1094,6 +1175,7 @@ impl EventEmitterInner {
                         .entry(name_owned.clone())
                         .or_insert_with(HookBucket::new);
                     bucket.insert(Arc::clone(&entry), options.prepend);
+                    inner.total_hooks.fetch_add(1, Ordering::Release);
                 }
                 let inner_dispose = Arc::clone(&inner);
                 let name_dispose = name_owned.clone();
@@ -1102,8 +1184,131 @@ impl EventEmitterInner {
                     Ok(())
                 }))
             },
-            Some(&label),
+            Some(label),
         )
+    }
+
+    #[inline]
+    pub(crate) fn emit_sync_filtered<E: EventKey<Mode = SyncMode>>(
+        &self,
+        source: Option<&Context>,
+        filter: Option<&dyn Fn(&Context) -> bool>,
+        payload: &E::Payload,
+    ) -> Result<(), AggregateError> {
+        let (_, result) = self.emit_sync_filtered_with_count::<E>(source, filter, payload);
+        result
+    }
+
+    #[inline]
+    pub(crate) fn emit_sync_filtered_with_count<E: EventKey<Mode = SyncMode>>(
+        &self,
+        source: Option<&Context>,
+        filter: Option<&dyn Fn(&Context) -> bool>,
+        payload: &E::Payload,
+    ) -> (usize, Result<(), AggregateError>) {
+        if self.total_hooks.load(Ordering::Acquire) == 0 {
+            return (0, Ok(()));
+        }
+        let Some(snap_res) = self.snapshot_typed_sync::<E>() else {
+            return (0, Ok(()));
+        };
+        let source_filter = source.and_then(|ctx| ctx.filter_predicate());
+        let mut matched = 0usize;
+        let mut errors = Vec::new();
+        match snap_res {
+            Ok(typed_snap) => {
+                for entry in typed_snap.entries.iter() {
+                    if !hook_matches(&entry.hook, source_filter, filter) {
+                        continue;
+                    }
+                    let res = match std::panic::catch_unwind(AssertUnwindSafe(|| {
+                        (entry.callback)(payload)
+                    })) {
+                        Ok(res) => res,
+                        Err(panic_payload) => Err(CoreError::from_panic(
+                            panic_payload,
+                            &format!("sync listener for event {:?}", E::NAME),
+                        )),
+                    };
+                    match res {
+                        Ok(_) => {
+                            matched += 1;
+                        }
+                        Err(err) => {
+                            if !is_once_skip(&err) {
+                                matched += 1;
+                                errors.push(err.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            Err(snap) => {
+                let raw_bytes = match self.encode_for_raw(E::NAME, &snap, payload) {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        errors.push(err.to_string());
+                        None
+                    }
+                };
+                for hook in snap.entries.iter() {
+                    if !hook_matches(hook, source_filter, filter) {
+                        continue;
+                    }
+                    match &hook.callback {
+                        HookCallback::Sync(cb) => {
+                            let res = match std::panic::catch_unwind(AssertUnwindSafe(|| {
+                                (cb.erased)(payload)
+                            })) {
+                                Ok(res) => res,
+                                Err(panic_payload) => Err(CoreError::from_panic(
+                                    panic_payload,
+                                    &format!("sync listener for event {:?}", E::NAME),
+                                )),
+                            };
+                            match res {
+                                Ok(_) => {
+                                    matched += 1;
+                                }
+                                Err(err) => {
+                                    if !is_once_skip(&err) {
+                                        matched += 1;
+                                        errors.push(err.to_string());
+                                    }
+                                }
+                            }
+                        }
+                        HookCallback::Raw(cb) => {
+                            let Some(bytes) = raw_bytes.as_ref() else {
+                                continue;
+                            };
+                            let res = match std::panic::catch_unwind(AssertUnwindSafe(|| {
+                                cb(Arc::clone(bytes))
+                            })) {
+                                Ok(res) => res,
+                                Err(panic_payload) => Err(CoreError::from_panic(
+                                    panic_payload,
+                                    &format!("raw listener for event {:?}", E::NAME),
+                                )),
+                            };
+                            matched += 1;
+                            if let Err(err) = res {
+                                errors.push(err.to_string());
+                            }
+                        }
+                        other => {
+                            errors.push(incompatible_listener_message(E::NAME, "sync", other));
+                        }
+                    }
+                }
+            }
+        }
+        let result = if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(AggregateError::new(E::NAME, errors))
+        };
+        (matched, result)
     }
 }
 
@@ -1127,7 +1332,7 @@ impl EventEmitter {
     pub fn standalone(ctx: &Context, label: impl Into<String>) -> Self {
         Self {
             ctx: ctx.use_site(),
-            inner: Arc::new(EventEmitterInner::new(label)),
+            inner: Arc::new(EventEmitterInner::new(label.into())),
         }
     }
 
@@ -1568,150 +1773,45 @@ impl EventEmitter {
     /// Dispatches a [`SyncMode`] event synchronously to all matching listeners.
     /// Every matching listener runs even if an earlier listener errors; errors are
     /// collected into an [`AggregateError`].
+    #[inline]
     pub fn emit<E: EventKey<Mode = SyncMode>>(
         &self,
         payload: &E::Payload,
     ) -> Result<(), AggregateError> {
-        self.emit_filtered::<E>(None, None, payload)
+        self.inner.emit_sync_filtered::<E>(None, None, payload)
     }
 
     /// Dispatches a [`SyncMode`] event synchronously using `source`'s context filter.
+    #[inline]
     pub fn emit_with<E: EventKey<Mode = SyncMode>>(
         &self,
         source: &Context,
         payload: &E::Payload,
     ) -> Result<(), AggregateError> {
-        self.emit_filtered::<E>(Some(source), None, payload)
+        self.inner
+            .emit_sync_filtered::<E>(Some(source), None, payload)
     }
 
     /// Dispatches a [`SyncMode`] event synchronously with an optional source context and custom filter.
+    #[inline]
     pub fn emit_filtered<E: EventKey<Mode = SyncMode>>(
         &self,
         source: Option<&Context>,
         filter: Option<&dyn Fn(&Context) -> bool>,
         payload: &E::Payload,
     ) -> Result<(), AggregateError> {
-        let (_, result) = self.emit_filtered_with_count::<E>(source, filter, payload);
-        result
+        self.inner.emit_sync_filtered::<E>(source, filter, payload)
     }
 
     /// Dispatches a [`SyncMode`] event synchronously and returns the number of active
     /// listeners that handled the event alongside any [`AggregateError`].
+    #[inline]
     pub(crate) fn emit_with_count<E: EventKey<Mode = SyncMode>>(
         &self,
         payload: &E::Payload,
     ) -> (usize, Result<(), AggregateError>) {
-        self.emit_filtered_with_count::<E>(None, None, payload)
-    }
-
-    /// Dispatches a [`SyncMode`] event synchronously with optional filtering, returning
-    /// the number of active listeners that handled the event alongside any [`AggregateError`].
-    pub(crate) fn emit_filtered_with_count<E: EventKey<Mode = SyncMode>>(
-        &self,
-        source: Option<&Context>,
-        filter: Option<&dyn Fn(&Context) -> bool>,
-        payload: &E::Payload,
-    ) -> (usize, Result<(), AggregateError>) {
-        let Some(snap_res) = self.inner.snapshot_typed_sync::<E>() else {
-            return (0, Ok(()));
-        };
-        let source_filter = source.and_then(|ctx| ctx.filter_predicate());
-        let mut matched = 0usize;
-        let mut errors = Vec::new();
-        match snap_res {
-            Ok(typed_snap) => {
-                for entry in typed_snap.entries.iter() {
-                    if !hook_matches(&entry.hook, source_filter, filter) {
-                        continue;
-                    }
-                    let res = match std::panic::catch_unwind(AssertUnwindSafe(|| {
-                        (entry.callback)(payload)
-                    })) {
-                        Ok(res) => res,
-                        Err(panic_payload) => Err(CoreError::from_panic(
-                            panic_payload,
-                            &format!("sync listener for event {:?}", E::NAME),
-                        )),
-                    };
-                    match res {
-                        Ok(_) => {
-                            matched += 1;
-                        }
-                        Err(err) => {
-                            if !is_once_skip(&err) {
-                                matched += 1;
-                                errors.push(err.to_string());
-                            }
-                        }
-                    }
-                }
-            }
-            Err(snap) => {
-                let raw_bytes = match self.inner.encode_for_raw(E::NAME, &snap, payload) {
-                    Ok(bytes) => bytes,
-                    Err(err) => {
-                        errors.push(err.to_string());
-                        None
-                    }
-                };
-                for hook in snap.entries.iter() {
-                    if !hook_matches(hook, source_filter, filter) {
-                        continue;
-                    }
-                    match &hook.callback {
-                        HookCallback::Sync(cb) => {
-                            let res = match std::panic::catch_unwind(AssertUnwindSafe(|| {
-                                (cb.erased)(payload)
-                            })) {
-                                Ok(res) => res,
-                                Err(panic_payload) => Err(CoreError::from_panic(
-                                    panic_payload,
-                                    &format!("sync listener for event {:?}", E::NAME),
-                                )),
-                            };
-                            match res {
-                                Ok(_) => {
-                                    matched += 1;
-                                }
-                                Err(err) => {
-                                    if !is_once_skip(&err) {
-                                        matched += 1;
-                                        errors.push(err.to_string());
-                                    }
-                                }
-                            }
-                        }
-                        HookCallback::Raw(cb) => {
-                            let Some(bytes) = raw_bytes.as_ref() else {
-                                continue;
-                            };
-                            let res = match std::panic::catch_unwind(AssertUnwindSafe(|| {
-                                cb(Arc::clone(bytes))
-                            })) {
-                                Ok(res) => res,
-                                Err(panic_payload) => Err(CoreError::from_panic(
-                                    panic_payload,
-                                    &format!("raw listener for event {:?}", E::NAME),
-                                )),
-                            };
-                            matched += 1;
-                            if let Err(err) = res {
-                                errors.push(err.to_string());
-                            }
-                        }
-                        other => {
-                            errors.push(incompatible_listener_message(E::NAME, "sync", other));
-                        }
-                    }
-                }
-            }
-        }
-        let result = if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(AggregateError::new(E::NAME, errors))
-        };
-        (matched, result)
+        self.inner
+            .emit_sync_filtered_with_count::<E>(None, None, payload)
     }
 
     /// Dispatches an [`AsyncMode`] event asynchronously to all matching listeners concurrently.

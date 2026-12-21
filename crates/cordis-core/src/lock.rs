@@ -4,7 +4,113 @@
 //! cascade into unrelated fibers or trigger double-panic aborts during unwinding,
 //! so these helpers always recover the inner value via [`PoisonError::into_inner`].
 
-use std::sync::{Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::collections::HashMap;
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
+use std::sync::{
+    Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
+};
+
+const FX_K: u64 = 0x517c_c1b7_2722_0a95;
+
+#[inline]
+fn fast_hash_seed() -> u64 {
+    static SEED: OnceLock<u64> = OnceLock::new();
+    *SEED.get_or_init(|| {
+        let mut h = RandomState::new().build_hasher();
+        h.write_u64(0x9e37_79b9_7f4a_7c15);
+        h.finish()
+    })
+}
+
+/// Fast, process-seeded 64-bit Fx-style [`BuildHasher`] for internal runtime lookup tables.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FastBuildHasher(u64);
+
+impl Default for FastBuildHasher {
+    #[inline]
+    fn default() -> Self {
+        Self(fast_hash_seed())
+    }
+}
+
+pub(crate) struct FastHasher {
+    hash: u64,
+}
+
+impl FastHasher {
+    #[inline]
+    fn mix(&mut self, word: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(FX_K);
+    }
+}
+
+impl Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for chunk in chunks {
+            self.mix(u64::from_ne_bytes(*chunk));
+        }
+        let mut tail = rem;
+        if tail.len() >= 4 {
+            let (head, rest) = tail.split_at(4);
+            self.mix(u64::from(u32::from_ne_bytes([
+                head[0], head[1], head[2], head[3],
+            ])));
+            tail = rest;
+        }
+        if tail.len() >= 2 {
+            let (head, rest) = tail.split_at(2);
+            self.mix(u64::from(u16::from_ne_bytes([head[0], head[1]])));
+            tail = rest;
+        }
+        if let Some(&b) = tail.first() {
+            self.mix(u64::from(b));
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.mix(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.mix(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.mix(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.mix(i);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.mix(i as u64);
+    }
+}
+
+impl BuildHasher for FastBuildHasher {
+    type Hasher = FastHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        FastHasher { hash: self.0 }
+    }
+}
+
+pub(crate) type FastHashMap<K, V> = HashMap<K, V, FastBuildHasher>;
 
 /// Acquires a [`Mutex`], recovering the inner guard if the lock was poisoned.
 #[inline]
