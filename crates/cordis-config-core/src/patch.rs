@@ -30,15 +30,18 @@ impl OverrideIndex {
         Self { slots }
     }
 
+    #[inline]
     pub fn contains_key(&self, key: &str) -> bool {
         self.slots.contains_key(key)
     }
 
+    #[inline]
     pub fn get<'a>(&self, patch: &'a PatchOptions, key: &str) -> Option<&'a ConfigValue> {
         let &pos = self.slots.get(key)?;
         patch.overrides.get(pos).map(|(_, v)| v)
     }
 
+    #[inline]
     pub fn get_mut<'a>(
         &self,
         patch: &'a mut PatchOptions,
@@ -48,6 +51,7 @@ impl OverrideIndex {
         patch.overrides.get_mut(pos).map(|(_, v)| v)
     }
 
+    #[inline]
     pub fn set(&mut self, patch: &mut PatchOptions, key: impl Into<String>, value: ConfigValue) {
         let key = key.into();
         if let Some(&pos) = self.slots.get(&key) {
@@ -130,6 +134,7 @@ pub struct PatchIndex {
 
 impl PatchIndex {
     /// Owner of the entry as a whole.
+    #[inline]
     pub fn entry(&self, id: Option<&str>) -> EntryOwner {
         let Some(id) = id else {
             return EntryOwner::File;
@@ -138,6 +143,7 @@ impl PatchIndex {
     }
 
     /// Owner of one key of an entry.
+    #[inline]
     pub fn key(&self, id: &str, key: &str) -> EntryOwner {
         if let Some(&index) = self.keys.get(id).and_then(|m| m.get(key)) {
             EntryOwner::Patch { index }
@@ -147,6 +153,7 @@ impl PatchIndex {
     }
 
     /// Whether the entry (when `key` is `None`) or specific key is owned by the file.
+    #[inline]
     pub fn file_owned(&self, id: &str, key: Option<&str>) -> bool {
         let owner = match key {
             None => self.entry(Some(id)),
@@ -205,6 +212,7 @@ pub fn embedded_list_mut(
     }
 }
 
+#[inline]
 fn embedded_list_indexed<'a>(
     patches: &'a [PatchOptions],
     override_indexes: &[OverrideIndex],
@@ -221,6 +229,7 @@ fn embedded_list_indexed<'a>(
     }
 }
 
+#[inline]
 fn embedded_list_mut_indexed<'a>(
     patches: &'a mut [PatchOptions],
     override_indexes: &[OverrideIndex],
@@ -350,9 +359,8 @@ fn apply_patches_with_index(
                     continue;
                 };
                 let start_pos = list.len();
-                let cloned = insert_items.clone();
                 mount_list(
-                    &cloned,
+                    insert_items,
                     Some(id.as_str()),
                     start_pos,
                     EntryOwner::Embedded {
@@ -363,12 +371,11 @@ fn apply_patches_with_index(
                     &mut keys,
                     &mut tree_index,
                 );
-                list.extend(cloned);
+                list.extend_from_slice(insert_items);
             } else {
                 let start_pos = data.len();
-                let cloned = insert_items.clone();
                 mount_list(
-                    &cloned,
+                    insert_items,
                     None,
                     start_pos,
                     EntryOwner::Embedded {
@@ -379,7 +386,7 @@ fn apply_patches_with_index(
                     &mut keys,
                     &mut tree_index,
                 );
-                data.extend(cloned);
+                data.extend_from_slice(insert_items);
             }
             continue;
         }
@@ -429,9 +436,9 @@ fn apply_patches_with_index(
         }
 
         if overrides_config && let Some(supplied) = target.group_members() {
-            let cloned = supplied.to_vec();
+            let already_raw = matches!(target.get("config"), Some(ConfigValue::RawValue(_)));
             mount_list(
-                &cloned,
+                supplied,
                 Some(id.as_str()),
                 0,
                 EntryOwner::Embedded {
@@ -442,10 +449,11 @@ fn apply_patches_with_index(
                 &mut keys,
                 &mut tree_index,
             );
-            target.set_field(
-                "config",
-                ConfigValue::RawValue(Box::new(ConfigValue::Array(cloned))),
-            );
+            if !already_raw {
+                let wrapped =
+                    ConfigValue::RawValue(Box::new(ConfigValue::Array(supplied.to_vec())));
+                target.set_field("config", wrapped);
+            }
         }
     }
 
@@ -478,10 +486,12 @@ enum Destination {
 }
 
 impl Destination {
+    #[inline]
     fn is_embedded(&self) -> bool {
         !matches!(self, Destination::FileRoot | Destination::FileGroup(_))
     }
 
+    #[inline]
     fn entry_owner(&self) -> EntryOwner {
         match self {
             Destination::FileRoot | Destination::FileGroup(_) => EntryOwner::File,
@@ -516,9 +526,9 @@ impl RouteState {
     ) -> Self {
         let (patched_state, tree_index) = apply_patches_with_index(data, patches);
         let data_index = TreeIndex::build(data);
-        let mut embedded_indexes = HashMap::new();
-        let mut patch_target_ids = HashSet::new();
-        let mut patch_referenced_ids = HashSet::new();
+        let mut embedded_indexes = HashMap::with_capacity(patches.len());
+        let mut patch_target_ids = HashSet::with_capacity(patches.len());
+        let mut patch_referenced_ids = HashSet::with_capacity(patches.len());
 
         for (p_idx, patch) in patches.iter().enumerate() {
             if let Some(ref id) = patch.id {
@@ -555,10 +565,12 @@ impl RouteState {
         }
     }
 
+    #[inline]
     fn mark_dirty(&mut self) {
         self.dirty = true;
     }
 
+    #[inline]
     fn ensure_fresh(
         &mut self,
         data: &[ConfigValue],
@@ -1067,8 +1079,9 @@ pub fn route_journal(
                 // Apply patch-owned key changes to their respective patches.
                 let mut patch_config_changed = false;
                 for (p_idx, p_changes) in patch_changes {
-                    if let Some(target_patch) = patches.get_mut(p_idx) {
-                        let ov_idx = &mut override_indexes[p_idx];
+                    if let Some(target_patch) = patches.get_mut(p_idx)
+                        && let Some(ov_idx) = override_indexes.get_mut(p_idx)
+                    {
                         let had_raw_config = matches!(
                             ov_idx.get(target_patch, "config"),
                             Some(ConfigValue::RawValue(inner)) if inner.as_array().is_some()

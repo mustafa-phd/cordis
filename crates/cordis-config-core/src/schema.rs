@@ -122,6 +122,7 @@ impl SchemaType {
     }
 
     /// Human-readable schema type name for diagnostics.
+    #[inline]
     pub fn name(&self) -> &'static str {
         match self {
             SchemaType::Any => "any",
@@ -305,6 +306,7 @@ macro_rules! int_schema {
 int_schema!(i8, i16, i32, i64, isize, u8, u16, u32, u64, usize);
 
 const MAX_SUGGESTION_DISTANCE: usize = 2;
+const MAX_SCHEMA_DEPTH: usize = 128;
 
 impl SchemaType {
     /// Validates `value` against this schema starting at root path `"$"`, returning the first error.
@@ -314,9 +316,13 @@ impl SchemaType {
 
     /// Validates `value` against this schema starting at a custom JSON path prefix, returning the first error.
     pub fn validate_at(&self, value: &ConfigValue, path: &str) -> Result<(), SchemaError> {
-        match self.validate_all_at(value, path) {
-            Ok(()) => Ok(()),
-            Err(mut errors) => Err(errors.remove(0)),
+        let mut errors = Vec::with_capacity(1);
+        let mut path_stack = PathStack::new(path);
+        self.check_all(value, &mut path_stack, &mut errors, 0, true);
+        if let Some(first) = errors.into_iter().next() {
+            Err(first)
+        } else {
+            Ok(())
         }
     }
 
@@ -329,7 +335,7 @@ impl SchemaType {
     pub fn validate_all_at(&self, value: &ConfigValue, path: &str) -> Result<(), Vec<SchemaError>> {
         let mut errors = Vec::new();
         let mut path_stack = PathStack::new(path);
-        self.check_all(value, &mut path_stack, &mut errors);
+        self.check_all(value, &mut path_stack, &mut errors, 0, false);
         if errors.is_empty() {
             Ok(())
         } else {
@@ -342,13 +348,26 @@ impl SchemaType {
         value: &'a ConfigValue,
         path: &mut PathStack<'a>,
         errors: &mut Vec<SchemaError>,
+        depth: usize,
+        stop_on_first: bool,
     ) {
+        if stop_on_first && !errors.is_empty() {
+            return;
+        }
         let push_err = |path: &PathStack<'_>, errors: &mut Vec<SchemaError>, message: String| {
             errors.push(SchemaError {
                 path: path.materialize(),
                 message,
             });
         };
+        if depth >= MAX_SCHEMA_DEPTH {
+            push_err(
+                path,
+                errors,
+                format!("schema validation nesting depth exceeded (limit: {MAX_SCHEMA_DEPTH})"),
+            );
+            return;
+        }
         match (self, value) {
             (SchemaType::Any, _) => {}
             (SchemaType::Null, ConfigValue::Null) => {}
@@ -359,6 +378,9 @@ impl SchemaType {
                     && n < *min
                 {
                     push_err(path, errors, format!("{i} is below the minimum {min}"));
+                    if stop_on_first {
+                        return;
+                    }
                 }
                 if let Some(max) = max
                     && n > *max
@@ -373,11 +395,17 @@ impl SchemaType {
                 }
                 if *integer && n.fract() != 0.0 {
                     push_err(path, errors, format!("expected integer, got {n}"));
+                    if stop_on_first {
+                        return;
+                    }
                 }
                 if let Some(min) = min
                     && n < min
                 {
                     push_err(path, errors, format!("{n} is below the minimum {min}"));
+                    if stop_on_first {
+                        return;
+                    }
                 }
                 if let Some(max) = max
                     && n > max
@@ -393,16 +421,28 @@ impl SchemaType {
                 },
                 ConfigValue::String(s),
             ) => {
-                let len = s.chars().count();
-                if let Some(min) = min_len
-                    && len < *min
-                {
-                    push_err(path, errors, format!("string shorter than {min} chars"));
-                }
-                if let Some(max) = max_len
-                    && len > *max
-                {
-                    push_err(path, errors, format!("string longer than {max} chars"));
+                if min_len.is_some() || max_len.is_some() {
+                    let len = if s.is_ascii() {
+                        s.len()
+                    } else {
+                        s.chars().count()
+                    };
+                    if let Some(min) = min_len
+                        && len < *min
+                    {
+                        push_err(path, errors, format!("string shorter than {min} chars"));
+                        if stop_on_first {
+                            return;
+                        }
+                    }
+                    if let Some(max) = max_len
+                        && len > *max
+                    {
+                        push_err(path, errors, format!("string longer than {max} chars"));
+                        if stop_on_first {
+                            return;
+                        }
+                    }
                 }
                 if let Some(allowed) = one_of
                     && !allowed.iter().any(|a| a == s)
@@ -421,11 +461,17 @@ impl SchemaType {
                     && a.len() > *max
                 {
                     push_err(path, errors, format!("more than {max} items"));
+                    if stop_on_first {
+                        return;
+                    }
                 }
                 for (i, v) in a.iter().enumerate() {
                     path.push_index(i);
-                    items.check_all(v, path, errors);
+                    items.check_all(v, path, errors, depth + 1, stop_on_first);
                     path.pop();
+                    if stop_on_first && !errors.is_empty() {
+                        return;
+                    }
                 }
             }
             (SchemaType::Object { fields, strict }, ConfigValue::Object(entries)) => {
@@ -433,13 +479,18 @@ impl SchemaType {
                     match entries.get(key.as_str()) {
                         Some(v) => {
                             path.push_field(key.as_str());
-                            field.schema.check_all(v, path, errors);
+                            field
+                                .schema
+                                .check_all(v, path, errors, depth + 1, stop_on_first);
                             path.pop();
                         }
                         None if field.required => {
                             push_err(path, errors, format!("missing required field \"{key}\""));
                         }
                         None => {}
+                    }
+                    if stop_on_first && !errors.is_empty() {
+                        return;
                     }
                 }
                 if *strict {
@@ -450,6 +501,9 @@ impl SchemaType {
                                 fields.keys().map(std::string::String::as_str),
                             );
                             push_err(path, errors, format!("unknown field \"{unknown}\"{hint}"));
+                            if stop_on_first {
+                                return;
+                            }
                         }
                     }
                 }
@@ -457,16 +511,20 @@ impl SchemaType {
             (SchemaType::Map { values }, ConfigValue::Object(entries)) => {
                 for (key, v) in entries {
                     path.push_field(key.as_str());
-                    values.check_all(v, path, errors);
+                    values.check_all(v, path, errors, depth + 1, stop_on_first);
                     path.pop();
+                    if stop_on_first && !errors.is_empty() {
+                        return;
+                    }
                 }
             }
             (SchemaType::Union { variants }, v) => {
                 let mut reasons = Vec::with_capacity(variants.len());
                 let mut current_path: Option<String> = None;
+                let mut variant_errors = Vec::with_capacity(1);
                 for variant in variants {
-                    let mut variant_errors = Vec::new();
-                    variant.check_all(v, path, &mut variant_errors);
+                    variant_errors.clear();
+                    variant.check_all(v, path, &mut variant_errors, depth + 1, true);
                     if variant_errors.is_empty() {
                         return;
                     }
@@ -497,7 +555,9 @@ impl SchemaType {
                 }
             }
             (SchemaType::Optional { .. }, ConfigValue::Null) => {}
-            (SchemaType::Optional { inner }, v) => inner.check_all(v, path, errors),
+            (SchemaType::Optional { inner }, v) => {
+                inner.check_all(v, path, errors, depth + 1, stop_on_first);
+            }
             (expected, got) => {
                 push_err(
                     path,
@@ -520,6 +580,7 @@ struct PathStack<'a> {
 }
 
 impl<'a> PathStack<'a> {
+    #[inline]
     fn new(root: &'a str) -> Self {
         Self {
             root,
@@ -527,14 +588,17 @@ impl<'a> PathStack<'a> {
         }
     }
 
+    #[inline]
     fn push_field(&mut self, key: &'a str) {
         self.frames.push(PathFrame::Field(key));
     }
 
+    #[inline]
     fn push_index(&mut self, index: usize) {
         self.frames.push(PathFrame::Index(index));
     }
 
+    #[inline]
     fn pop(&mut self) {
         self.frames.pop();
     }
@@ -560,15 +624,10 @@ impl<'a> PathStack<'a> {
     }
 }
 
-/// Computes bounded Levenshtein edit distance, stopping early once distance exceeds `max_distance`.
-fn levenshtein(a: &str, b: &str, max_distance: usize) -> usize {
-    if a == b {
-        return 0;
-    }
-    let a_chars: Vec<char> = a.chars().collect();
-    let b_chars: Vec<char> = b.chars().collect();
-    let m = a_chars.len();
-    let n = b_chars.len();
+/// Computes bounded Levenshtein edit distance over slices, stopping early once distance exceeds `max_distance`.
+fn levenshtein_slice<T: PartialEq>(a: &[T], b: &[T], max_distance: usize) -> usize {
+    let m = a.len();
+    let n = b.len();
     if m.abs_diff(n) > max_distance {
         return max_distance.saturating_add(1);
     }
@@ -579,13 +638,39 @@ fn levenshtein(a: &str, b: &str, max_distance: usize) -> usize {
         return m;
     }
 
+    const STACK_CAP: usize = 64;
+    if n <= STACK_CAP {
+        let mut prev = [0usize; STACK_CAP + 1];
+        let mut curr = [0usize; STACK_CAP + 1];
+        for (j, slot) in prev.iter_mut().take(n + 1).enumerate() {
+            *slot = j;
+        }
+        for (i, ca) in a.iter().enumerate() {
+            curr[0] = i + 1;
+            let mut row_min = curr[0];
+            for (j, cb) in b.iter().enumerate() {
+                let cost = usize::from(ca != cb);
+                let val = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+                curr[j + 1] = val;
+                if val < row_min {
+                    row_min = val;
+                }
+            }
+            if row_min > max_distance {
+                return max_distance.saturating_add(1);
+            }
+            prev[..=n].copy_from_slice(&curr[..=n]);
+        }
+        return prev[n];
+    }
+
     let mut prev: Vec<usize> = (0..=n).collect();
     let mut curr: Vec<usize> = vec![0; n + 1];
 
-    for (i, &ca) in a_chars.iter().enumerate() {
+    for (i, ca) in a.iter().enumerate() {
         curr[0] = i + 1;
         let mut row_min = curr[0];
-        for (j, &cb) in b_chars.iter().enumerate() {
+        for (j, cb) in b.iter().enumerate() {
             let cost = usize::from(ca != cb);
             let val = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
             curr[j + 1] = val;
@@ -600,6 +685,25 @@ fn levenshtein(a: &str, b: &str, max_distance: usize) -> usize {
     }
 
     prev[n]
+}
+
+/// Computes bounded Levenshtein edit distance, stopping early once distance exceeds `max_distance`.
+fn levenshtein(a: &str, b: &str, max_distance: usize) -> usize {
+    if a == b {
+        return 0;
+    }
+    // Every UTF-8 scalar occupies 1..=4 bytes, so a byte-length difference larger than
+    // `max_distance * 4` guarantees the character edit distance exceeds `max_distance`
+    // without allocating `Vec<char>` on huge untrusted input.
+    if a.len().abs_diff(b.len()) > max_distance.saturating_mul(4) {
+        return max_distance.saturating_add(1);
+    }
+    if a.is_ascii() && b.is_ascii() {
+        return levenshtein_slice(a.as_bytes(), b.as_bytes(), max_distance);
+    }
+    let a_chars: Vec<char> = a.chars().collect();
+    let b_chars: Vec<char> = b.chars().collect();
+    levenshtein_slice(&a_chars, &b_chars, max_distance)
 }
 
 fn format_did_you_mean<'a, I>(target: &str, candidates: I) -> String
@@ -621,12 +725,23 @@ where
         return String::new();
     }
     matches.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(b.0)));
-    let formatted = matches
-        .into_iter()
-        .map(|(name, _)| format!("\"{name}\""))
-        .collect::<Vec<_>>()
-        .join(" or ");
-    format!(" (did you mean {formatted}?)")
+    let cap = 20
+        + matches
+            .iter()
+            .map(|(name, _)| name.len() + 6)
+            .sum::<usize>();
+    let mut out = String::with_capacity(cap);
+    out.push_str(" (did you mean ");
+    for (idx, (name, _)) in matches.iter().enumerate() {
+        if idx > 0 {
+            out.push_str(" or ");
+        }
+        out.push('"');
+        out.push_str(name);
+        out.push('"');
+    }
+    out.push_str("?)");
+    out
 }
 
 #[cfg(test)]
@@ -1079,5 +1194,35 @@ mod tests {
             .unwrap_err();
         assert!(err.message.contains("$.url: expected string, got number"));
         assert!(err.message.contains("expected number, got object"));
+    }
+
+    #[test]
+    fn enforces_max_schema_depth_without_stack_overflow() {
+        let mut schema = SchemaType::Boolean;
+        let mut value = ConfigValue::Bool(true);
+        for _ in 0..=MAX_SCHEMA_DEPTH {
+            schema = SchemaType::Array {
+                items: Box::new(schema),
+                max_items: None,
+            };
+            value = ConfigValue::Array(vec![value]);
+        }
+        let err = schema.validate(&value).unwrap_err();
+        assert!(
+            err.message.contains("nesting depth exceeded"),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn handles_huge_unknown_field_without_excessive_alloc() {
+        let schema = SchemaType::object()
+            .field("host", String::schema(), false)
+            .build();
+        let huge_key = "x".repeat(65_536);
+        let value = ConfigValue::object(vec![(huge_key.clone(), ConfigValue::Int(1))]);
+        let err = schema.validate(&value).unwrap_err();
+        assert!(err.message.contains("unknown field"));
+        assert!(!err.message.contains("did you mean"));
     }
 }

@@ -38,31 +38,34 @@ struct LtHash16 {
 }
 
 impl LtHash16 {
+    #[inline]
     fn add(&mut self, entry_digest: &Blake3Hash) {
         let mut buf = [0u8; LTHASH_BYTES];
         expand_entry_lanes(entry_digest, &mut buf);
         let lanes = self
             .lanes
             .get_or_insert_with(|| Box::new([0u16; LTHASH_LANES]));
-        for (i, lane) in lanes.iter_mut().enumerate() {
-            let v = u16::from_le_bytes([buf[i * 2], buf[i * 2 + 1]]);
-            *lane = lane.wrapping_add(v);
+        let (chunks, _) = buf.as_chunks::<2>();
+        for (lane, &pair) in lanes.iter_mut().zip(chunks.iter()) {
+            *lane = lane.wrapping_add(u16::from_le_bytes(pair));
         }
         self.count += 1;
     }
 
+    #[inline]
     fn sub(&mut self, entry_digest: &Blake3Hash) {
         let mut buf = [0u8; LTHASH_BYTES];
         expand_entry_lanes(entry_digest, &mut buf);
         if let Some(lanes) = self.lanes.as_mut() {
-            for (i, lane) in lanes.iter_mut().enumerate() {
-                let v = u16::from_le_bytes([buf[i * 2], buf[i * 2 + 1]]);
-                *lane = lane.wrapping_sub(v);
+            let (chunks, _) = buf.as_chunks::<2>();
+            for (lane, &pair) in lanes.iter_mut().zip(chunks.iter()) {
+                *lane = lane.wrapping_sub(u16::from_le_bytes(pair));
             }
         }
         self.count = self.count.saturating_sub(1);
     }
 
+    #[inline]
     fn state_hash(&self) -> Blake3Hash {
         let mut hasher = Blake3Hasher::new();
         hasher
@@ -70,10 +73,9 @@ impl LtHash16 {
             .update(&self.count.to_le_bytes());
         if let Some(lanes) = &self.lanes {
             let mut buf = [0u8; LTHASH_BYTES];
-            for (i, &lane) in lanes.iter().enumerate() {
-                let bytes = lane.to_le_bytes();
-                buf[i * 2] = bytes[0];
-                buf[i * 2 + 1] = bytes[1];
+            let (chunks, _) = buf.as_chunks_mut::<2>();
+            for (slot, &lane) in chunks.iter_mut().zip(lanes.iter()) {
+                *slot = lane.to_le_bytes();
             }
             hasher.update(&buf);
         } else {
@@ -89,7 +91,7 @@ fn verify_journal_entries<'a>(
 ) -> Result<(), IntegrityError> {
     ledger.verify()?;
     let mut acc = LtHash16::default();
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::with_capacity(entries.size_hint().0);
     let mut duplicate = false;
     for (id, record) in entries {
         if !seen.insert(id) {
@@ -137,6 +139,7 @@ pub enum ParentTarget {
 }
 
 impl ParentTarget {
+    #[inline]
     pub fn as_option(&self) -> Option<Option<&str>> {
         match self {
             ParentTarget::Unchanged => None,
@@ -244,7 +247,7 @@ impl<'a> Iterator for JournalEntriesIter<'a> {
             return None;
         }
         let idx = self.front?;
-        let slot = &self.slots[idx];
+        let slot = self.slots.get(idx)?;
         self.remaining -= 1;
         self.front = if self.remaining == 0 {
             self.back = None;
@@ -275,7 +278,7 @@ impl DoubleEndedIterator for JournalEntriesIter<'_> {
             return None;
         }
         let idx = self.back?;
-        let slot = &self.slots[idx];
+        let slot = self.slots.get(idx)?;
         self.remaining -= 1;
         self.back = if self.remaining == 0 {
             self.front = None;
@@ -494,7 +497,9 @@ impl Journal {
         let mut out = Vec::with_capacity(self.len);
         let mut cursor = self.head;
         while let Some(idx) = cursor {
-            let slot = &mut self.slots[idx];
+            let Some(slot) = self.slots.get_mut(idx) else {
+                break;
+            };
             cursor = slot.next;
             if let Some(pair) = slot.entry.take() {
                 out.push(pair);
@@ -565,6 +570,7 @@ impl Journal {
         Self::verify_and_build_journal(wire.entries, wire.ledger)
     }
 
+    #[inline]
     pub fn get(&self, id: &str) -> Option<&JournalRecord> {
         let &slot_idx = self.index.get(id)?;
         self.slots
@@ -646,10 +652,12 @@ impl Journal {
         true
     }
 
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
 
+    #[inline]
     pub fn len(&self) -> usize {
         self.len
     }
@@ -666,7 +674,7 @@ pub struct FlatEntry {
 
 /// Index every entry, group members included, by id.
 pub fn flatten(data: &[ConfigValue]) -> HashMap<String, FlatEntry> {
-    let mut result = HashMap::new();
+    let mut result = HashMap::with_capacity(data.len());
     flatten_into(data, None, &mut result);
     result
 }
@@ -837,29 +845,37 @@ impl TreeIndex {
     }
 
     pub fn build(data: &[ConfigValue]) -> Self {
-        let mut index = Self::new();
+        let mut index = Self {
+            nodes: HashMap::with_capacity(data.len()),
+            has_unindexed_groups: false,
+        };
         index.index_list(data, None);
         index
     }
 
     /// Clear all indexed nodes while retaining `HashMap` capacity and resetting unindexed-group tracking.
+    #[inline]
     pub fn clear(&mut self) {
         self.nodes.clear();
         self.has_unindexed_groups = false;
     }
 
+    #[inline]
     pub fn contains(&self, id: &str) -> bool {
         self.nodes.contains_key(id)
     }
 
+    #[inline]
     pub fn has_unindexed_groups(&self) -> bool {
         self.has_unindexed_groups
     }
 
+    #[inline]
     pub fn parent_of(&self, id: &str) -> Option<Option<&str>> {
         self.nodes.get(id).map(|loc| loc.parent.as_deref())
     }
 
+    #[inline]
     pub fn position_of(&self, id: &str) -> Option<usize> {
         self.nodes.get(id).map(|loc| loc.pos)
     }
@@ -883,6 +899,7 @@ impl TreeIndex {
     }
 
     /// Return the root-list position of `root_id` if it is a top-level entry within `entries_len`.
+    #[inline]
     pub fn root_pos(&self, root_id: &str, entries_len: usize) -> Option<usize> {
         let loc = self.nodes.get(root_id)?;
         if loc.parent.is_none() && loc.pos < entries_len {
@@ -892,14 +909,17 @@ impl TreeIndex {
         }
     }
 
+    #[inline]
     pub fn ids(&self) -> impl Iterator<Item = &String> {
         self.nodes.keys()
     }
 
+    #[inline]
     pub(crate) fn mark_unindexed_group(&mut self) {
         self.has_unindexed_groups = true;
     }
 
+    #[inline]
     pub(crate) fn set_node(&mut self, id: &str, parent: Option<&str>, pos: usize) {
         self.nodes.insert(
             id.to_string(),
@@ -910,6 +930,7 @@ impl TreeIndex {
         );
     }
 
+    #[inline]
     pub(crate) fn remove_node(&mut self, id: &str, parent: Option<&str>) {
         if let Some(loc) = self.nodes.get(id)
             && loc.parent.as_deref() == parent
@@ -957,7 +978,7 @@ impl TreeIndex {
     }
 
     fn path_to(&self, id: &str) -> Option<Vec<usize>> {
-        let mut rev_path = Vec::new();
+        let mut rev_path = Vec::with_capacity(4);
         let mut current = id;
         let max_depth = self.nodes.len();
         while let Some(loc) = self.nodes.get(current) {
@@ -988,6 +1009,20 @@ impl TreeIndex {
     }
 
     pub fn get_entry<'a>(&self, data: &'a [ConfigValue], id: &str) -> Option<&'a ConfigValue> {
+        if let Some(loc) = self.nodes.get(id)
+            && loc.parent.is_none()
+        {
+            if let Some(item) = data.get(loc.pos)
+                && item.spec_id() == Some(id)
+            {
+                return Some(item);
+            }
+            return if self.has_unindexed_groups {
+                find_entry_ref(data, id)
+            } else {
+                None
+            };
+        }
         if let Some(path) = self.path_to(id) {
             let mut list = data;
             for &idx in &path[..path.len() - 1] {
@@ -1009,6 +1044,12 @@ impl TreeIndex {
         data: &'a mut [ConfigValue],
         id: &str,
     ) -> Option<&'a mut ConfigValue> {
+        if let Some(loc) = self.nodes.get(id)
+            && loc.parent.is_none()
+        {
+            let item = data.get_mut(loc.pos)?;
+            return (item.spec_id() == Some(id)).then_some(item);
+        }
         if let Some(path) = self.path_to(id) {
             let mut list = data;
             for &idx in &path[..path.len() - 1] {
