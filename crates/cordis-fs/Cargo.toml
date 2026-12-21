@@ -18,14 +18,14 @@ cordis-core = { path = "../cordis-core" }
 cordis-guest = { path = "../cordis-guest" }
 futures-util = { workspace = true }
 serde = { workspace = true }
-url = { version = "2", features = ["serde"] }
+url = { workspace = true, features = ["serde"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 notify = { version = "8", optional = true }
 tokio = { workspace = true, features = ["fs", "io-util", "rt", "sync", "time"] }
 
 [target.'cfg(unix)'.dependencies]
-libc = { version = "0.2", optional = true }
+libc = { workspace = true, optional = true }
 
 [dev-dependencies]
 cordis-fs = { path = ".", default-features = false, features = ["conformance"] }
