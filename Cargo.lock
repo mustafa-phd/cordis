@@ -464,17 +464,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cordis-group"
-version = "0.1.0"
-dependencies = [
- "cordis-config-core",
- "cordis-core",
- "futures-util",
- "serde",
- "tokio",
-]
-
-[[package]]
 name = "cordis-guest"
 version = "0.1.0"
 dependencies = [
@@ -533,7 +522,6 @@ dependencies = [
  "cordis-config-core",
  "cordis-core",
  "cordis-fs",
- "cordis-group",
  "cordis-wasm-host",
  "futures-util",
  "postcard",

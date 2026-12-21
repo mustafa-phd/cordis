@@ -10,8 +10,8 @@ use cordis_core::{
 };
 use futures_util::future::{Either, join_all, select};
 
-use crate::signal::CompletionSignal;
-use crate::validation::{decl_id, ensure_valid_group_config};
+use super::signal::CompletionSignal;
+use super::validation::{decl_id, ensure_valid_group_config};
 
 /// Metadata key used to store a [`Group`] handle on its owning [`Context`].
 pub const GROUP_META_KEY: &str = "cordis.group";

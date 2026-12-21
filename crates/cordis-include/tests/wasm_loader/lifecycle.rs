@@ -257,7 +257,7 @@ async fn apply_isolate_plan_enforces_context_isolation_realms() {
     let spawner = cordis_include::build_spec_spawner(components.clone());
     // Use NativeSpecHost with a group whose spawner shares `isolates` via Include's wiring,
     // and also verify direct NativeSpecHost::apply_isolate_plan realm enforcement.
-    let group = cordis_group::Group::new(root_ctx.clone(), spawner);
+    let group = cordis_include::Group::new(root_ctx.clone(), spawner);
     let mut host = NativeSpecHost::new(group, components.clone()).with_active_isolates(isolates);
 
     let mut own_entries = BTreeMap::new();

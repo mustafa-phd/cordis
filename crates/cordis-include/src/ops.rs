@@ -91,7 +91,7 @@ impl Include {
         let global_realms: host::GlobalRealmMap = Arc::new(Mutex::new(HashMap::new()));
         let state_ref: Arc<OnceLock<Weak<IncludeState>>> = Arc::new(OnceLock::new());
         let commit_state_ref = Arc::clone(&state_ref);
-        let on_commit: cordis_group::GroupCommitCallback =
+        let on_commit: crate::group::GroupCommitCallback =
             Arc::new(move |id: &str, next: &ConfigValue| {
                 if let Some(weak) = commit_state_ref.get()
                     && let Some(st) = weak.upgrade()
@@ -130,7 +130,7 @@ impl Include {
             Arc::clone(&global_realms),
             Some(Arc::clone(&on_commit)),
         );
-        let group = cordis_group::Group::new(ctx.clone(), spawner).with_on_commit(on_commit);
+        let group = crate::group::Group::new(ctx.clone(), spawner).with_on_commit(on_commit);
         let mut host = NativeSpecHost::new(group, components).with_active_isolates(active_isolates);
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -281,7 +281,7 @@ impl Include {
         lock(&self.state.inner).host.wasm_plugins().clone()
     }
 
-    /// Returns a snapshot of child fibers managed by this [`Include`]'s root [`cordis_group::Group`].
+    /// Returns a snapshot of child fibers managed by this [`Include`]'s root [`crate::group::Group`].
     pub fn children(&self) -> Vec<(String, cordis_core::Fiber)> {
         lock(&self.state.inner).host.group().children()
     }

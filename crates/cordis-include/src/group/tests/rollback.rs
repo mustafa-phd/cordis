@@ -9,8 +9,8 @@ use cordis_core::{
 use futures_util::future::BoxFuture;
 
 use super::make_decl;
-use crate::validation::decl_id;
-use crate::{Group, SpecSpawner};
+use crate::group::validation::decl_id;
+use crate::group::{Group, SpecSpawner};
 
 #[tokio::test]
 async fn reconcile_rolls_back_staged_spawns_on_partial_failure_and_recovers_on_retry() {

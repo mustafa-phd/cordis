@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 //! Native Rust `Group` component for Cordis.
 //!
 //! Realizes a list of keyed [`cordis_config_core::ConfigValue`] declarations as child
@@ -7,6 +5,7 @@
 //! [`cordis_config_core::diff_group`], tracking revisions, write-back commit hooks, in-flight
 //! child disposals, and `settle()` convergence.
 
+#[allow(clippy::module_inception)]
 mod group;
 mod signal;
 mod validation;

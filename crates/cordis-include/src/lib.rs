@@ -6,9 +6,10 @@
 //! patch overlays, three-way journal reconciliation, atomic temp-file writes with
 //! stale-write detection and retry, `settle()` convergence, and pending-spec
 //! dependency injection diagnostics on top of [`cordis_config_core::ConfigEngine`],
-//! [`cordis_group::Group`], [`cordis_core::Context`], and [`cordis_fs::Fs`].
+//! [`crate::group::Group`], [`cordis_core::Context`], and [`cordis_fs::Fs`].
 
 mod error;
+pub mod group;
 pub mod host;
 mod io;
 mod ops;
@@ -19,6 +20,10 @@ mod tree;
 mod tests;
 
 pub use error::IncludeError;
+pub use group::{
+    CommitHook, GROUP_META_KEY, Group, GroupCommitCallback, GroupValidationIssue, SpecSpawner,
+    validate_group_config,
+};
 pub use host::{
     ActiveIsolateMap, ComponentMap, NativeSpecHost, WasmExprEvaluator, build_spec_spawner,
     is_native_dynamic_library, is_wasm_specifier,

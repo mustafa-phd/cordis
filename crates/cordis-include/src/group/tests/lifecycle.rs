@@ -10,8 +10,8 @@ use cordis_core::{
 use futures_util::future::BoxFuture;
 
 use super::make_decl;
-use crate::validation::decl_id;
-use crate::{Group, SpecSpawner, validate_group_config};
+use crate::group::validation::decl_id;
+use crate::group::{Group, SpecSpawner, validate_group_config};
 
 #[test]
 fn validates_group_declarations() {
