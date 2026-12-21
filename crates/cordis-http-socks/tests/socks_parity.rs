@@ -511,3 +511,45 @@ async fn socks4_and_socks4a_percent_encoded_nul_username_rejected_before_writing
 
     proxy_task.abort();
 }
+
+#[tokio::test]
+async fn registered_socks_proxy_inherits_caller_timeout_below_default_10s() {
+    use cordis_http::HttpErrorCode;
+
+    let stalled_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stalled_port = stalled_listener.local_addr().unwrap().port();
+    let stalled_task = tokio::spawn(async move {
+        loop {
+            let Ok((sock, _)) = stalled_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let _keep_open = sock;
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            });
+        }
+    });
+
+    let ctx = Context::new();
+    let http = Http::register(&ctx, HttpConfig::default()).unwrap();
+    let _disp = register_http_socks(&ctx).unwrap();
+
+    let start = std::time::Instant::now();
+    let err = http
+        .request(
+            "http://example.invalid/stalled-socks",
+            RequestConfig::new()
+                .proxy_agent(format!("socks5h://127.0.0.1:{stalled_port}"))
+                .timeout(120),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some(HttpErrorCode::Timeout));
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "SOCKS handshake via register_http_socks took too long: {:?}",
+        start.elapsed()
+    );
+
+    stalled_task.abort();
+}

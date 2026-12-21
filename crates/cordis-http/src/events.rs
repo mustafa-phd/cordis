@@ -186,6 +186,7 @@ pub struct WebSocketInit {
     pub headers: HttpHeaders,
     pub protocols: Vec<String>,
     pub proxy: Option<ProxyDescriptor>,
+    pub timeout: Option<u64>,
 }
 
 /// Payload for the `http/fetch` async cascade event.

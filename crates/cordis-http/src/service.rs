@@ -473,6 +473,17 @@ impl Http {
             // Combine caller signal with per-attempt timeout signal if timeout is configured.
             let attempt_signal = make_attempt_signal(req_cfg.signal.as_ref(), config.timeout);
 
+            let effective_connect_timeout = config.connect_timeout.or_else(|| {
+                let t = config.timeout?;
+                match resolved_proxy.as_ref().map(|(p, _)| p) {
+                    Some(ProxyDescriptor::Socks(desc)) => match desc.timeout {
+                        Some(dt) if dt > 0 => Some(t.min(dt)),
+                        _ => Some(t),
+                    },
+                    _ => Some(t),
+                }
+            });
+
             let init = FetchInit {
                 method: method.clone(),
                 headers,
@@ -480,7 +491,7 @@ impl Http {
                 keep_alive: config.keep_alive,
                 redirect: req_cfg.effective_redirect(&config),
                 max_redirects: config.max_redirects,
-                connect_timeout: config.connect_timeout,
+                connect_timeout: effective_connect_timeout,
                 headers_timeout: config.headers_timeout,
                 body_timeout: config.body_timeout,
                 signal: attempt_signal.as_ref().map(|(sig, _)| sig.clone()),
@@ -823,6 +834,7 @@ impl Http {
             headers,
             protocols: Vec::new(),
             proxy: resolved_proxy.as_ref().map(|(p, _)| p.clone()),
+            timeout: config.connect_timeout.or(config.timeout),
         };
 
         let socket_slot: Arc<Mutex<Option<ClientWebSocket>>> = Arc::new(Mutex::new(None));

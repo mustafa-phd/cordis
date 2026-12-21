@@ -71,7 +71,7 @@ mod native {
     use std::pin::Pin;
     use std::rc::Rc;
     use std::str::FromStr;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
@@ -86,7 +86,10 @@ mod native {
     use ntex::io::{Base, Io, IoConfig};
     use ntex::service::{Ctx, Service};
     use ntex::time::Millis;
-    use ntex::ws::{CloseCode, CloseReason, Frame, Message, WsClient, WsClientConfig, WsSink};
+    use ntex::ws::{
+        CloseCode, CloseReason, Frame, Item as WsContinuationItem, Message, WsClient,
+        WsClientConfig, WsSink,
+    };
     use ntex::{Error as NtexError, SharedCfg};
     use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpStream;
@@ -116,6 +119,43 @@ mod native {
     const DEFAULT_CONNECT_TIMEOUT_MS: u64 = DEFAULT_PROXY_HANDSHAKE_TIMEOUT_MS;
     const DEFAULT_HEADERS_TIMEOUT_MS: u64 = 300_000;
     const DEFAULT_MAX_REDIRECTS: usize = 20;
+    const MIN_WORKERS: usize = 1;
+    const MAX_WORKERS: usize = 16;
+    const WS_CLOSE_HANDSHAKE_TIMEOUT_MS: u64 = 250;
+    const MAX_WS_CONTINUATION_BYTES: usize = 16 * 1024 * 1024;
+
+    fn default_worker_count() -> usize {
+        std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(MIN_WORKERS)
+            .clamp(MIN_WORKERS, MAX_WORKERS)
+    }
+
+    /// Validates all outgoing request headers using RFC 9110 byte-level checks and `ntex`
+    /// header parsers so direct, proxied, and WebSocket paths reject malformed headers
+    /// consistently with `HttpError::config_error`.
+    fn validate_request_headers(
+        headers: &HttpHeaders,
+    ) -> Result<Vec<(HeaderName, HeaderValue)>, HttpError> {
+        let mut validated = Vec::new();
+        for (k, v) in headers.iter() {
+            if !is_valid_http_token(k) {
+                return Err(HttpError::config_error("invalid HTTP header name"));
+            }
+            let name = HeaderName::from_str(k)
+                .map_err(|_| HttpError::config_error("invalid HTTP header name"))?;
+            if !is_valid_http_field_value(v) {
+                return Err(HttpError::config_error("invalid HTTP header value"));
+            }
+            let val = HeaderValue::from_str(v)
+                .map_err(|_| HttpError::config_error("invalid HTTP header value"))?;
+            if k.eq_ignore_ascii_case("host") && !is_valid_http_host(v) {
+                return Err(HttpError::config_error("invalid HTTP Host header"));
+            }
+            validated.push((name, val));
+        }
+        Ok(validated)
+    }
 
     fn millis_from_u64(ms: u64) -> Millis {
         Millis(ms.min(u32::MAX as u64) as u32)
@@ -198,6 +238,7 @@ mod native {
             init: WebSocketInit,
             scope: Option<HttpProxyScope>,
             backend: Arc<NtexWsBackend>,
+            in_tx: mpsc::UnboundedSender<Result<WsMessage, HttpError>>,
             cmd_rx: mpsc::UnboundedReceiver<WsOutCmd>,
         },
         EvictProxy {
@@ -303,112 +344,159 @@ mod native {
     }
 
     /// Native HTTP and WebSocket transport backed by `ntex::client::Client` and `ntex::ws::WsClient`
-    /// running on a dedicated `ntex::rt::System` worker thread with a 64-entry LRU proxy pool.
+    /// running on a sharded pool of `ntex::rt::System` worker threads, each with its own
+    /// `Client`, `ConnectTimeoutRegistry`, and 64-entry LRU proxy pool.
     pub struct NtexHttpTransport {
-        tx: mpsc::UnboundedSender<WorkerCmd>,
+        workers: Vec<mpsc::UnboundedSender<WorkerCmd>>,
+        next_worker: AtomicUsize,
         closed: AtomicBool,
-        thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+        threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
     }
 
     impl NtexHttpTransport {
-        /// Creates a new [`NtexHttpTransport`] with the default 64-entry LRU proxy cache.
+        /// Creates a new [`NtexHttpTransport`] with the default worker count
+        /// (`available_parallelism().clamp(1, 16)`) and 64-entry per-worker LRU proxy cache.
         pub fn new() -> Self {
-            Self::with_proxy_cache_limit(PROXY_DISPATCHER_CACHE_LIMIT)
+            Self::with_workers_and_proxy_cache_limit(
+                default_worker_count(),
+                PROXY_DISPATCHER_CACHE_LIMIT,
+            )
         }
 
-        /// Creates a new [`NtexHttpTransport`] with a custom LRU proxy cache capacity.
+        /// Creates a new [`NtexHttpTransport`] with a custom per-worker LRU proxy cache capacity.
         pub fn with_proxy_cache_limit(max_proxy_entries: usize) -> Self {
-            let (tx, mut rx) = mpsc::unbounded_channel::<WorkerCmd>();
-            let handle = std::thread::Builder::new()
-                .name("cordis-http-ntex".to_owned())
-                .spawn(move || {
-                    let sys = ntex::rt::System::new("cordis-http", ntex::rt::DefaultRuntime);
-                    sys.block_on(async move {
-                        let connect_timeouts = ConnectTimeoutRegistry::new();
-                        let default_client = Client::builder()
-                            .connector(DirectConnector {
-                                connect_timeouts: connect_timeouts.clone(),
-                            })
-                            .build(build_shared_client_cfg("CORDIS-HTTP"));
-                        let pool = Rc::new(RefCell::new(
-                            LruProxyPool::<CachedProxyClient>::with_capacity(max_proxy_entries),
-                        ));
+            Self::with_workers_and_proxy_cache_limit(default_worker_count(), max_proxy_entries)
+        }
 
-                        while let Some(cmd) = rx.recv().await {
-                            match cmd {
-                                WorkerCmd::Fetch {
-                                    url,
-                                    init,
-                                    scope,
-                                    reply,
-                                } => {
-                                    let default_client = default_client.clone();
-                                    let pool = Rc::clone(&pool);
-                                    let connect_timeouts = connect_timeouts.clone();
-                                    ntex::rt::spawn(async move {
-                                        let res = execute_fetch(
-                                            &default_client,
-                                            &pool,
-                                            &connect_timeouts,
-                                            url,
-                                            init,
-                                            scope,
-                                        )
-                                        .await;
-                                        let _ = reply.send(res);
-                                    });
-                                }
-                                WorkerCmd::WebSocket {
-                                    url,
-                                    init,
-                                    scope,
-                                    backend,
-                                    cmd_rx,
-                                } => {
-                                    let pool = Rc::clone(&pool);
-                                    let connect_timeouts = connect_timeouts.clone();
-                                    ntex::rt::spawn(async move {
-                                        execute_websocket(
-                                            &pool,
-                                            &connect_timeouts,
-                                            url,
-                                            init,
-                                            scope,
-                                            backend,
-                                            cmd_rx,
-                                        )
-                                        .await;
-                                    });
-                                }
-                                WorkerCmd::EvictProxy {
-                                    registration_id,
-                                    scheme,
-                                } => {
-                                    let evicted = pool
-                                        .borrow_mut()
-                                        .evict_scope(registration_id, scheme.as_deref());
-                                    for entry in evicted {
-                                        entry.close();
+        /// Creates a new [`NtexHttpTransport`] with an explicit worker thread count
+        /// (clamped to `1..=16`) and the default 64-entry per-worker LRU proxy cache.
+        pub fn with_workers(workers: usize) -> Self {
+            Self::with_workers_and_proxy_cache_limit(workers, PROXY_DISPATCHER_CACHE_LIMIT)
+        }
+
+        /// Creates a new [`NtexHttpTransport`] with an explicit worker thread count
+        /// (clamped to `1..=16`) and per-worker LRU proxy cache capacity.
+        pub fn with_workers_and_proxy_cache_limit(
+            worker_count: usize,
+            max_proxy_entries: usize,
+        ) -> Self {
+            let count = worker_count.clamp(MIN_WORKERS, MAX_WORKERS);
+            let mut workers = Vec::with_capacity(count);
+            let mut threads = Vec::with_capacity(count);
+
+            for idx in 0..count {
+                let (tx, mut rx) = mpsc::unbounded_channel::<WorkerCmd>();
+                let handle = std::thread::Builder::new()
+                    .name(format!("cordis-http-ntex-{idx}"))
+                    .spawn(move || {
+                        let sys = ntex::rt::System::new(
+                            &format!("cordis-http-{idx}"),
+                            ntex::rt::DefaultRuntime,
+                        );
+                        sys.block_on(async move {
+                            let connect_timeouts = ConnectTimeoutRegistry::new();
+                            let default_client = Client::builder()
+                                .connector(DirectConnector {
+                                    connect_timeouts: connect_timeouts.clone(),
+                                })
+                                .build(build_shared_client_cfg("CORDIS-HTTP"));
+                            let pool = Rc::new(RefCell::new(
+                                LruProxyPool::<CachedProxyClient>::with_capacity(max_proxy_entries),
+                            ));
+
+                            while let Some(cmd) = rx.recv().await {
+                                match cmd {
+                                    WorkerCmd::Fetch {
+                                        url,
+                                        init,
+                                        scope,
+                                        reply,
+                                    } => {
+                                        let default_client = default_client.clone();
+                                        let pool = Rc::clone(&pool);
+                                        let connect_timeouts = connect_timeouts.clone();
+                                        ntex::rt::spawn(async move {
+                                            let res = execute_fetch(
+                                                &default_client,
+                                                &pool,
+                                                &connect_timeouts,
+                                                url,
+                                                init,
+                                                scope,
+                                            )
+                                            .await;
+                                            let _ = reply.send(res);
+                                        });
                                     }
-                                }
-                                WorkerCmd::Shutdown => {
-                                    let all = pool.borrow_mut().drain_all();
-                                    for entry in all {
-                                        entry.close();
+                                    WorkerCmd::WebSocket {
+                                        url,
+                                        init,
+                                        scope,
+                                        backend,
+                                        in_tx,
+                                        cmd_rx,
+                                    } => {
+                                        let pool = Rc::clone(&pool);
+                                        let connect_timeouts = connect_timeouts.clone();
+                                        ntex::rt::spawn(async move {
+                                            execute_websocket(
+                                                &pool,
+                                                &connect_timeouts,
+                                                url,
+                                                init,
+                                                scope,
+                                                backend,
+                                                in_tx,
+                                                cmd_rx,
+                                            )
+                                            .await;
+                                        });
                                     }
-                                    break;
+                                    WorkerCmd::EvictProxy {
+                                        registration_id,
+                                        scheme,
+                                    } => {
+                                        let evicted = pool
+                                            .borrow_mut()
+                                            .evict_scope(registration_id, scheme.as_deref());
+                                        for entry in evicted {
+                                            entry.close();
+                                        }
+                                    }
+                                    WorkerCmd::Shutdown => {
+                                        let all = pool.borrow_mut().drain_all();
+                                        for entry in all {
+                                            entry.close();
+                                        }
+                                        break;
+                                    }
                                 }
                             }
-                        }
-                    });
-                })
-                .expect("failed to spawn cordis-http ntex worker thread");
+                        });
+                    })
+                    .expect("failed to spawn cordis-http ntex worker thread");
+                workers.push(tx);
+                threads.push(handle);
+            }
 
             Self {
-                tx,
+                workers,
+                next_worker: AtomicUsize::new(0),
                 closed: AtomicBool::new(false),
-                thread: Mutex::new(Some(handle)),
+                threads: Mutex::new(threads),
             }
+        }
+
+        /// Returns the number of sharded `ntex` worker threads in this transport pool.
+        #[inline]
+        pub fn worker_count(&self) -> usize {
+            self.workers.len()
+        }
+
+        #[inline]
+        fn select_worker(&self) -> &mpsc::UnboundedSender<WorkerCmd> {
+            let idx = self.next_worker.fetch_add(1, Ordering::Relaxed) % self.workers.len();
+            &self.workers[idx]
         }
     }
 
@@ -431,20 +519,23 @@ mod native {
             init: FetchInit,
             proxy_scope: Option<HttpProxyScope>,
         ) -> BoxFuture<'static, Result<HttpResponse, HttpError>> {
-            let tx = self.tx.clone();
+            let tx = self.select_worker().clone();
             Box::pin(async move {
                 let (reply_tx, reply_rx) = oneshot::channel();
-                tx.send(WorkerCmd::Fetch {
-                    url: url.clone(),
-                    init: init.clone(),
-                    scope: proxy_scope,
-                    reply: reply_tx,
-                })
-                .map_err(|_| HttpError::network(&init.method, url.as_str(), None))?;
+                if let Err(mpsc::error::SendError(WorkerCmd::Fetch { url, init, .. })) =
+                    tx.send(WorkerCmd::Fetch {
+                        url,
+                        init,
+                        scope: proxy_scope,
+                        reply: reply_tx,
+                    })
+                {
+                    return Err(HttpError::network(&init.method, url.as_str(), None));
+                }
 
                 reply_rx
                     .await
-                    .map_err(|_| HttpError::network(&init.method, url.as_str(), None))?
+                    .map_err(|_| HttpError::network("HTTP", "", None))?
             })
         }
 
@@ -458,16 +549,21 @@ mod native {
         }
 
         fn evict_proxy(&self, registration_id: u64, scheme: Option<&str>) {
-            let _ = self.tx.send(WorkerCmd::EvictProxy {
-                registration_id,
-                scheme: scheme.map(str::to_owned),
-            });
+            for tx in &self.workers {
+                let _ = tx.send(WorkerCmd::EvictProxy {
+                    registration_id,
+                    scheme: scheme.map(str::to_owned),
+                });
+            }
         }
 
         fn close(&self) {
             if !self.closed.swap(true, Ordering::SeqCst) {
-                let _ = self.tx.send(WorkerCmd::Shutdown);
-                if let Some(handle) = self.thread.lock().unwrap().take() {
+                for tx in &self.workers {
+                    let _ = tx.send(WorkerCmd::Shutdown);
+                }
+                let handles = std::mem::take(&mut *self.threads.lock().unwrap());
+                for handle in handles {
                     let _ = handle.join();
                 }
             }
@@ -676,12 +772,17 @@ mod native {
         let method = Method::from_str(&init.method).map_err(|e| {
             HttpError::config_error(format!("invalid HTTP method {}: {e}", init.method))
         })?;
+        let validated_headers = validate_request_headers(&init.headers)?;
 
         let mut req = client.request(method, url.as_str());
-        for (k, v) in init.headers.iter() {
-            if let (Ok(name), Ok(val)) = (HeaderName::from_str(k), HeaderValue::from_str(v)) {
-                req = req.header(name, val);
-            }
+        for (name, val) in validated_headers {
+            req = req.header(name, val);
+        }
+        if init.keep_alive == Some(false) && !init.headers.contains("connection") {
+            req = req.header(
+                HeaderName::from_static("connection"),
+                HeaderValue::from_static("close"),
+            );
         }
 
         let effective_headers_timeout_ms =
@@ -718,7 +819,7 @@ mod native {
                     .take_stream()
                     .unwrap_or_else(|| Box::pin(stream::empty()));
                 let mapped = body_stream
-                    .map(|item| item.map(|chunk| ntex::util::Bytes::from(Vec::from(chunk))));
+                    .map(|item| item.map(|chunk| ntex::util::Bytes::copy_from_slice(&chunk)));
                 req.send_stream(mapped).await.map_err(|e| {
                     map_ntex_client_error(
                         e,
@@ -741,7 +842,7 @@ mod native {
                         )
                     })
                 } else {
-                    req.send_body(ntex::util::Bytes::from(Vec::from(bytes)))
+                    req.send_body(ntex::util::Bytes::copy_from_slice(&bytes))
                         .await
                         .map_err(|e| {
                             map_ntex_client_error(
@@ -928,17 +1029,7 @@ mod native {
             }
         }
 
-        for (k, v) in init.headers.iter() {
-            if !is_valid_http_token(k) || HeaderName::from_str(k).is_err() {
-                return Err(HttpError::config_error("invalid HTTP header name"));
-            }
-            if !is_valid_http_field_value(v) || HeaderValue::from_str(v).is_err() {
-                return Err(HttpError::config_error("invalid HTTP header value"));
-            }
-            if k.eq_ignore_ascii_case("host") && !is_valid_http_host(v) {
-                return Err(HttpError::config_error("invalid HTTP Host header"));
-            }
-        }
+        let _ = validate_request_headers(&init.headers)?;
 
         let is_stream = init.body.is_stream();
         let (mut body_stream, body_bytes) = if is_stream {
@@ -1638,7 +1729,6 @@ mod native {
 
     struct NtexWsBackend {
         cmd_tx: mpsc::UnboundedSender<WsOutCmd>,
-        in_tx: mpsc::UnboundedSender<Result<WsMessage, HttpError>>,
         closed: AtomicBool,
         close_info: Mutex<Option<(u16, String)>>,
     }
@@ -1716,6 +1806,108 @@ mod native {
         }
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum ContinuationKind {
+        Text,
+        Binary,
+    }
+
+    /// Bounded reassembler for RFC 6455 `Frame::Continuation` sequences.
+    struct WsContinuationReassembler {
+        max_bytes: usize,
+        active: Option<(ContinuationKind, Vec<u8>)>,
+    }
+
+    impl WsContinuationReassembler {
+        fn new(max_bytes: usize) -> Self {
+            Self {
+                max_bytes,
+                active: None,
+            }
+        }
+
+        fn push(&mut self, item: WsContinuationItem) -> Result<Option<WsMessage>, String> {
+            match item {
+                WsContinuationItem::FirstText(b) => {
+                    if self.active.is_some() {
+                        self.active = None;
+                        return Err(
+                            "unexpected WebSocket FirstText while continuation is in progress"
+                                .to_owned(),
+                        );
+                    }
+                    if b.len() > self.max_bytes {
+                        return Err(format!(
+                            "WebSocket fragmented message exceeds maximum size of {} bytes",
+                            self.max_bytes
+                        ));
+                    }
+                    self.active = Some((ContinuationKind::Text, b.to_vec()));
+                    Ok(None)
+                }
+                WsContinuationItem::FirstBinary(b) => {
+                    if self.active.is_some() {
+                        self.active = None;
+                        return Err(
+                            "unexpected WebSocket FirstBinary while continuation is in progress"
+                                .to_owned(),
+                        );
+                    }
+                    if b.len() > self.max_bytes {
+                        return Err(format!(
+                            "WebSocket fragmented message exceeds maximum size of {} bytes",
+                            self.max_bytes
+                        ));
+                    }
+                    self.active = Some((ContinuationKind::Binary, b.to_vec()));
+                    Ok(None)
+                }
+                WsContinuationItem::Continue(b) => {
+                    let Some((_, ref mut buf)) = self.active else {
+                        return Err("unexpected WebSocket continuation frame".to_owned());
+                    };
+                    if buf
+                        .len()
+                        .checked_add(b.len())
+                        .is_none_or(|n| n > self.max_bytes)
+                    {
+                        self.active = None;
+                        return Err(format!(
+                            "WebSocket fragmented message exceeds maximum size of {} bytes",
+                            self.max_bytes
+                        ));
+                    }
+                    buf.extend_from_slice(&b);
+                    Ok(None)
+                }
+                WsContinuationItem::Last(b) => {
+                    let Some((kind, mut buf)) = self.active.take() else {
+                        return Err("unexpected WebSocket final continuation frame".to_owned());
+                    };
+                    if buf
+                        .len()
+                        .checked_add(b.len())
+                        .is_none_or(|n| n > self.max_bytes)
+                    {
+                        return Err(format!(
+                            "WebSocket fragmented message exceeds maximum size of {} bytes",
+                            self.max_bytes
+                        ));
+                    }
+                    buf.extend_from_slice(&b);
+                    match kind {
+                        ContinuationKind::Text => String::from_utf8(buf)
+                            .map(|text| Some(WsMessage::Text(text)))
+                            .map_err(|_| {
+                                "invalid UTF-8 in fragmented WebSocket text message".to_owned()
+                            }),
+                        ContinuationKind::Binary => Ok(Some(WsMessage::Binary(buf))),
+                    }
+                }
+            }
+        }
+    }
+
     impl NtexHttpTransport {
         /// Opens a WebSocket with full bidirectional `send` + `recv` support.
         pub fn open_websocket(
@@ -1724,11 +1916,11 @@ mod native {
             init: WebSocketInit,
             proxy_scope: Option<HttpProxyScope>,
         ) -> Result<ClientWebSocket, HttpError> {
+            let _ = validate_request_headers(&init.headers)?;
             let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
             let (in_tx, in_rx) = mpsc::unbounded_channel();
             let backend = Arc::new(NtexWsBackend {
                 cmd_tx,
-                in_tx,
                 closed: AtomicBool::new(false),
                 close_info: Mutex::new(None),
             });
@@ -1736,12 +1928,13 @@ mod native {
                 inner: Arc::clone(&backend),
                 in_rx: Arc::new(tokio::sync::Mutex::new(in_rx)),
             });
-            self.tx
+            self.select_worker()
                 .send(WorkerCmd::WebSocket {
                     url,
                     init,
                     scope: proxy_scope,
                     backend,
+                    in_tx,
                     cmd_rx,
                 })
                 .map_err(|_| HttpError::config_error("HTTP transport is closed"))?;
@@ -1749,6 +1942,7 @@ mod native {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute_websocket(
         pool: &Rc<RefCell<LruProxyPool<CachedProxyClient>>>,
         connect_timeouts: &ConnectTimeoutRegistry,
@@ -1756,9 +1950,23 @@ mod native {
         init: WebSocketInit,
         scope: Option<HttpProxyScope>,
         backend: Arc<NtexWsBackend>,
+        in_tx: mpsc::UnboundedSender<Result<WsMessage, HttpError>>,
         mut cmd_rx: mpsc::UnboundedReceiver<WsOutCmd>,
     ) {
-        let mut ws_cfg = WsClientConfig::new();
+        if let Err(err) = validate_request_headers(&init.headers) {
+            backend.closed.store(true, Ordering::SeqCst);
+            let _ = in_tx.send(Err(err));
+            return;
+        }
+
+        let mut ws_cfg = WsClientConfig::new()
+            .set_max_message_size(MAX_WS_CONTINUATION_BYTES)
+            .set_close_timeout(millis_from_u64(WS_CLOSE_HANDSHAKE_TIMEOUT_MS));
+        if init.timeout.is_some() {
+            // Let `tokio::time::timeout` (and `connect_timeouts` for proxy handshakes)
+            // be the single authoritative timeout when caller specifies `init.timeout`.
+            ws_cfg = ws_cfg.set_handshake_timeout(Millis::ZERO);
+        }
         for (k, values) in init.headers.iter_grouped() {
             let joined = if values.len() == 1 {
                 values[0].clone()
@@ -1767,16 +1975,28 @@ mod native {
             } else {
                 values.join(", ")
             };
-            if let (Ok(name), Ok(val)) = (HeaderName::from_str(k), HeaderValue::from_str(&joined)) {
-                match ws_cfg.set_header(name, val) {
-                    Ok(next_cfg) => ws_cfg = next_cfg,
-                    Err(err) => {
-                        backend.closed.store(true, Ordering::SeqCst);
-                        let _ = backend
-                            .in_tx
-                            .send(Err(HttpError::config_error(err.to_string())));
-                        return;
-                    }
+            let name = match HeaderName::from_str(k) {
+                Ok(n) => n,
+                Err(_) => {
+                    backend.closed.store(true, Ordering::SeqCst);
+                    let _ = in_tx.send(Err(HttpError::config_error("invalid HTTP header name")));
+                    return;
+                }
+            };
+            let val = match HeaderValue::from_str(&joined) {
+                Ok(v) => v,
+                Err(_) => {
+                    backend.closed.store(true, Ordering::SeqCst);
+                    let _ = in_tx.send(Err(HttpError::config_error("invalid HTTP header value")));
+                    return;
+                }
+            };
+            match ws_cfg.set_header(name, val) {
+                Ok(next_cfg) => ws_cfg = next_cfg,
+                Err(err) => {
+                    backend.closed.store(true, Ordering::SeqCst);
+                    let _ = in_tx.send(Err(HttpError::config_error(err.to_string())));
+                    return;
                 }
             }
         }
@@ -1785,15 +2005,46 @@ mod native {
                 Ok(next_cfg) => ws_cfg = next_cfg,
                 Err(err) => {
                     backend.closed.store(true, Ordering::SeqCst);
-                    let _ = backend
-                        .in_tx
-                        .send(Err(HttpError::config_error(err.to_string())));
+                    let _ = in_tx.send(Err(HttpError::config_error(err.to_string())));
                     return;
                 }
             }
         }
 
         let shared_cfg = SharedCfg::new("CORDIS-WS").add(ws_cfg).build();
+        let ws_timeout_ms = init.timeout.filter(|&ms| ms > 0);
+        let _connect_timeout_guard = init.timeout.and_then(|ms| {
+            let host = url.host_str()?;
+            let port = url.port_or_known_default()?;
+            Some(connect_timeouts.register(host, port, ms))
+        });
+
+        let map_ws_err = |e: NtexError<ntex::ws::error::WsClientError>| -> HttpError {
+            let is_timeout = matches!(&*e, ntex::ws::error::WsClientError::Timeout)
+                || matches!(
+                    &*e,
+                    ntex::ws::error::WsClientError::Connect(ConnectError::Io(io_err))
+                        if io_err.kind() == io::ErrorKind::TimedOut
+                )
+                || matches!(
+                    &*e,
+                    ntex::ws::error::WsClientError::Disconnected(Some(io_err))
+                        if io_err.kind() == io::ErrorKind::TimedOut
+                );
+            if is_timeout {
+                HttpError::timeout(
+                    "GET",
+                    url.as_str(),
+                    ws_timeout_ms.unwrap_or(DEFAULT_CONNECT_TIMEOUT_MS),
+                )
+            } else {
+                HttpError::network(
+                    "GET",
+                    url.as_str(),
+                    Some(Arc::new(io::Error::other(e.to_string()))),
+                )
+            }
+        };
 
         let connect_result = if let Some(ref proxy) = init.proxy {
             let connector_res = {
@@ -1809,32 +2060,38 @@ mod native {
             match connector_res {
                 Ok(connector) => {
                     let client = WsClient::new(url.as_str(), shared_cfg).connector(connector);
-                    client.connect().await.map(|conn| conn.seal()).map_err(|e| {
-                        HttpError::network(
-                            "GET",
-                            url.as_str(),
-                            Some(Arc::new(io::Error::other(e.to_string()))),
-                        )
-                    })
+                    let fut = client.connect();
+                    match ws_timeout_ms {
+                        Some(ms) => {
+                            match tokio::time::timeout(Duration::from_millis(ms), fut).await {
+                                Ok(Ok(conn)) => Ok(conn.seal()),
+                                Ok(Err(e)) => Err(map_ws_err(e)),
+                                Err(_) => Err(HttpError::timeout("GET", url.as_str(), ms)),
+                            }
+                        }
+                        None => fut.await.map(|conn| conn.seal()).map_err(map_ws_err),
+                    }
                 }
                 Err(err) => Err(err),
             }
         } else {
             let client = WsClient::new(url.as_str(), shared_cfg);
-            client.connect().await.map(|conn| conn.seal()).map_err(|e| {
-                HttpError::network(
-                    "GET",
-                    url.as_str(),
-                    Some(Arc::new(io::Error::other(e.to_string()))),
-                )
-            })
+            let fut = client.connect();
+            match ws_timeout_ms {
+                Some(ms) => match tokio::time::timeout(Duration::from_millis(ms), fut).await {
+                    Ok(Ok(conn)) => Ok(conn.seal()),
+                    Ok(Err(e)) => Err(map_ws_err(e)),
+                    Err(_) => Err(HttpError::timeout("GET", url.as_str(), ms)),
+                },
+                None => fut.await.map(|conn| conn.seal()).map_err(map_ws_err),
+            }
         };
 
         let conn = match connect_result {
             Ok(c) => c,
             Err(err) => {
                 backend.closed.store(true, Ordering::SeqCst);
-                let _ = backend.in_tx.send(Err(err));
+                let _ = in_tx.send(Err(err));
                 return;
             }
         };
@@ -1842,9 +2099,29 @@ mod native {
         let sink: WsSink = conn.sink();
         let rx = conn.receiver();
 
+        if backend.is_closed() {
+            if let Some((code, reason)) = backend.close_info() {
+                let _ = sink
+                    .send(Message::Close(Some(CloseReason {
+                        code: CloseCode::from(code),
+                        description: if reason.is_empty() {
+                            None
+                        } else {
+                            Some(reason)
+                        },
+                    })))
+                    .await;
+            }
+            sink.io().close();
+            return;
+        }
+
+        let (close_tx, close_rx) = oneshot::channel::<()>();
+
         // Spawn outgoing command writer.
         let sink_out = sink.clone();
         ntex::rt::spawn(async move {
+            let mut close_tx = Some(close_tx);
             while let Some(cmd) = cmd_rx.recv().await {
                 match cmd {
                     WsOutCmd::Send(msg) => {
@@ -1879,28 +2156,64 @@ mod native {
                                 },
                             })))
                             .await;
-                        let _ = tokio::time::sleep(Duration::from_millis(10)).await;
+                        if let Some(tx) = close_tx.take() {
+                            let _ = tx.send(());
+                        }
                         break;
                     }
                 }
             }
         });
 
-        // Pump incoming frames to `backend.in_tx`.
-        while let Some(item) = rx.recv().await {
+        // Pump incoming frames to `backend.in_tx`, coordinating close teardown via `close_rx`
+        // and reassembling `Frame::Continuation` sequences up to `MAX_WS_CONTINUATION_BYTES`.
+        let mut close_rx = Some(close_rx);
+        let mut close_deadline: Option<Pin<Box<tokio::time::Sleep>>> = None;
+        let mut reassembler = WsContinuationReassembler::new(MAX_WS_CONTINUATION_BYTES);
+
+        loop {
+            let next_item = if let Some(deadline) = close_deadline.as_mut() {
+                tokio::select! {
+                    item = rx.recv() => item,
+                    _ = deadline.as_mut() => {
+                        sink.io().close();
+                        break;
+                    }
+                }
+            } else if let Some(rx_close) = close_rx.as_mut() {
+                tokio::select! {
+                    item = rx.recv() => item,
+                    res = rx_close => {
+                        close_rx = None;
+                        if res.is_ok() {
+                            close_deadline = Some(Box::pin(tokio::time::sleep(
+                                Duration::from_millis(WS_CLOSE_HANDSHAKE_TIMEOUT_MS),
+                            )));
+                        }
+                        continue;
+                    }
+                }
+            } else {
+                rx.recv().await
+            };
+
+            let Some(item) = next_item else {
+                break;
+            };
+
             match item {
                 Ok(Frame::Text(b)) => {
                     let text = String::from_utf8_lossy(&b).into_owned();
-                    let _ = backend.in_tx.send(Ok(WsMessage::Text(text)));
+                    let _ = in_tx.send(Ok(WsMessage::Text(text)));
                 }
                 Ok(Frame::Binary(b)) => {
-                    let _ = backend.in_tx.send(Ok(WsMessage::Binary(b.to_vec())));
+                    let _ = in_tx.send(Ok(WsMessage::Binary(b.to_vec())));
                 }
                 Ok(Frame::Ping(b)) => {
-                    let _ = backend.in_tx.send(Ok(WsMessage::Ping(b.to_vec())));
+                    let _ = in_tx.send(Ok(WsMessage::Ping(b.to_vec())));
                 }
                 Ok(Frame::Pong(b)) => {
-                    let _ = backend.in_tx.send(Ok(WsMessage::Pong(b.to_vec())));
+                    let _ = in_tx.send(Ok(WsMessage::Pong(b.to_vec())));
                 }
                 Ok(Frame::Close(reason)) => {
                     let (code, desc) = match reason {
@@ -1910,15 +2223,28 @@ mod native {
                     if !backend.closed.swap(true, Ordering::SeqCst) {
                         *backend.close_info.lock().unwrap() = Some((code, desc.clone()));
                     }
-                    let _ = backend
-                        .in_tx
-                        .send(Ok(WsMessage::Close { code, reason: desc }));
+                    let _ = in_tx.send(Ok(WsMessage::Close { code, reason: desc }));
                     break;
                 }
-                Ok(Frame::Continuation(_)) => {}
+                Ok(Frame::Continuation(cont)) => match reassembler.push(cont) {
+                    Ok(Some(msg)) => {
+                        let _ = in_tx.send(Ok(msg));
+                    }
+                    Ok(None) => {}
+                    Err(msg) => {
+                        backend.closed.store(true, Ordering::SeqCst);
+                        let _ = in_tx.send(Err(HttpError::network(
+                            "GET",
+                            url.as_str(),
+                            Some(Arc::new(io::Error::new(io::ErrorKind::InvalidData, msg))),
+                        )));
+                        sink.io().close();
+                        break;
+                    }
+                },
                 Err(err) => {
                     backend.closed.store(true, Ordering::SeqCst);
-                    let _ = backend.in_tx.send(Err(HttpError::network(
+                    let _ = in_tx.send(Err(HttpError::network(
                         "GET",
                         url.as_str(),
                         Some(Arc::new(io::Error::other(err.to_string()))),
@@ -1927,7 +2253,190 @@ mod native {
                 }
             }
         }
+        sink.io().close();
         backend.closed.store(true, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::body::RequestBody;
+        use crate::config::RedirectMode;
+        use crate::error::HttpErrorCode;
+
+        #[test]
+        fn ws_continuation_reassembler_handles_text_binary_utf8_and_caps() {
+            // Valid text split across multi-byte UTF-8 boundary ("héllo 🚀").
+            let text = "héllo 🚀";
+            let bytes = text.as_bytes();
+            let mut r = WsContinuationReassembler::new(64);
+            assert_eq!(
+                r.push(WsContinuationItem::FirstText(
+                    ntex::util::Bytes::copy_from_slice(&bytes[..2])
+                ))
+                .unwrap(),
+                None
+            );
+            assert_eq!(
+                r.push(WsContinuationItem::Continue(
+                    ntex::util::Bytes::copy_from_slice(&bytes[2..7])
+                ))
+                .unwrap(),
+                None
+            );
+            assert_eq!(
+                r.push(WsContinuationItem::Last(
+                    ntex::util::Bytes::copy_from_slice(&bytes[7..])
+                ))
+                .unwrap(),
+                Some(WsMessage::Text(text.to_owned()))
+            );
+
+            // Valid binary across 3 fragments.
+            assert_eq!(
+                r.push(WsContinuationItem::FirstBinary(
+                    ntex::util::Bytes::from_static(&[1, 2])
+                ))
+                .unwrap(),
+                None
+            );
+            assert_eq!(
+                r.push(WsContinuationItem::Continue(
+                    ntex::util::Bytes::from_static(&[3, 4])
+                ))
+                .unwrap(),
+                None
+            );
+            assert_eq!(
+                r.push(WsContinuationItem::Last(ntex::util::Bytes::from_static(&[
+                    5, 6
+                ])))
+                .unwrap(),
+                Some(WsMessage::Binary(vec![1, 2, 3, 4, 5, 6]))
+            );
+
+            // Unexpected Continue / Last without First fails cleanly.
+            assert!(r
+                .push(WsContinuationItem::Continue(
+                    ntex::util::Bytes::from_static(b"x")
+                ))
+                .is_err());
+            assert!(r
+                .push(WsContinuationItem::Last(ntex::util::Bytes::from_static(
+                    b"x"
+                )))
+                .is_err());
+
+            // Nested First while active fails cleanly and resets state.
+            assert_eq!(
+                r.push(WsContinuationItem::FirstText(
+                    ntex::util::Bytes::from_static(b"a")
+                ))
+                .unwrap(),
+                None
+            );
+            assert!(r
+                .push(WsContinuationItem::FirstBinary(
+                    ntex::util::Bytes::from_static(b"b")
+                ))
+                .is_err());
+
+            // Invalid UTF-8 in fragmented text fails cleanly.
+            assert_eq!(
+                r.push(WsContinuationItem::FirstText(
+                    ntex::util::Bytes::from_static(&[0xff])
+                ))
+                .unwrap(),
+                None
+            );
+            assert!(r
+                .push(WsContinuationItem::Last(ntex::util::Bytes::from_static(&[
+                    0xfe
+                ])))
+                .is_err());
+
+            // Strict size cap enforced across fragments.
+            let mut capped = WsContinuationReassembler::new(8);
+            assert_eq!(
+                capped
+                    .push(WsContinuationItem::FirstBinary(
+                        ntex::util::Bytes::from_static(b"1234")
+                    ))
+                    .unwrap(),
+                None
+            );
+            assert_eq!(
+                capped
+                    .push(WsContinuationItem::Continue(
+                        ntex::util::Bytes::from_static(b"5678")
+                    ))
+                    .unwrap(),
+                None
+            );
+            let err = capped
+                .push(WsContinuationItem::Last(ntex::util::Bytes::from_static(
+                    b"9",
+                )))
+                .unwrap_err();
+            assert!(
+                err.contains("exceeds maximum size"),
+                "unexpected err: {err}"
+            );
+        }
+
+        #[test]
+        fn worker_pool_clamps_counts_and_closes_cleanly() {
+            let t0 = NtexHttpTransport::with_workers(0);
+            assert_eq!(t0.worker_count(), MIN_WORKERS);
+            t0.close();
+            assert!(t0.threads.lock().unwrap().is_empty());
+
+            let t4 = NtexHttpTransport::with_workers(4);
+            assert_eq!(t4.worker_count(), 4);
+            // Round-robin counter advances O(1) mod workers.len().
+            let mut seen = Vec::new();
+            for _ in 0..8 {
+                let idx = t4.next_worker.fetch_add(1, Ordering::Relaxed) % t4.workers.len();
+                seen.push(idx);
+            }
+            assert_eq!(seen, vec![0, 1, 2, 3, 0, 1, 2, 3]);
+            t4.close();
+            assert!(t4.threads.lock().unwrap().is_empty());
+            // Idempotent close
+            t4.close();
+
+            let tmax = NtexHttpTransport::with_workers(64);
+            assert_eq!(tmax.worker_count(), MAX_WORKERS);
+            tmax.close();
+            assert!(tmax.threads.lock().unwrap().is_empty());
+        }
+
+        #[tokio::test]
+        async fn fetch_after_close_returns_network_error_without_panicking() {
+            let transport = NtexHttpTransport::with_workers(2);
+            transport.close();
+            let err = transport
+                .fetch(
+                    Url::parse("http://127.0.0.1:1/closed").unwrap(),
+                    FetchInit {
+                        method: "GET".to_owned(),
+                        headers: HttpHeaders::new(),
+                        body: RequestBody::Empty,
+                        keep_alive: None,
+                        redirect: RedirectMode::Manual,
+                        max_redirects: None,
+                        connect_timeout: None,
+                        headers_timeout: None,
+                        body_timeout: None,
+                        signal: None,
+                        proxy: None,
+                    },
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), Some(HttpErrorCode::NetworkError));
+        }
     }
 }
 

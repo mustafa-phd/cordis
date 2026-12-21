@@ -16,14 +16,14 @@ use ntex::io::{Base, Io};
 use ntex::service::{Ctx, Service};
 use ntex::{Error as NtexError, SharedCfg};
 use percent_encoding::percent_decode_str;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use url::Url;
 
 use crate::config::{SocksDnsMode, SocksProxyDescriptor, SocksVersion};
 use crate::wire::{
-    is_valid_http_field_value, is_valid_http_host, read_line_bounded, MAX_HTTP1_HEADERS,
-    MAX_HTTP1_HEADER_BYTES, MAX_HTTP1_LINE_BYTES,
+    is_valid_http_field_value, is_valid_http_host, MAX_HTTP1_HEADERS, MAX_HTTP1_HEADER_BYTES,
+    MAX_HTTP1_LINE_BYTES,
 };
 
 pub(crate) const DEFAULT_PROXY_HANDSHAKE_TIMEOUT_MS: u64 = 10_000;
@@ -325,6 +325,52 @@ fn validate_connect_inputs(dest_host: &str, proxy_auth: Option<&str>) -> Result<
     Ok(())
 }
 
+/// Reads a single `\n`-terminated UTF-8 line directly from `stream` without exceeding
+/// `max_bytes` and without consuming any bytes past `\n` (preserving pipelined bytes
+/// queued immediately after the HTTP CONNECT header terminator).
+async fn read_line_bounded_exact(
+    stream: &mut TcpStream,
+    max_bytes: usize,
+) -> Result<Option<String>, io::Error> {
+    let mut line = Vec::new();
+    let mut peek_buf = [0u8; 1024];
+    loop {
+        let n = stream.peek(&mut peek_buf).await?;
+        if n == 0 {
+            if line.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        let chunk = &peek_buf[..n];
+        if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
+            let take_len = pos + 1;
+            if line.len().saturating_add(take_len) > max_bytes {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "HTTP/1.1 response line exceeds maximum length",
+                ));
+            }
+            let start = line.len();
+            line.resize(start + take_len, 0);
+            stream.read_exact(&mut line[start..]).await?;
+            break;
+        }
+        if line.len().saturating_add(n) > max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "HTTP/1.1 response line exceeds maximum length",
+            ));
+        }
+        let start = line.len();
+        line.resize(start + n, 0);
+        stream.read_exact(&mut line[start..]).await?;
+    }
+    String::from_utf8(line)
+        .map(Some)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-8 in HTTP/1.1 line"))
+}
+
 /// Negotiates an HTTP `CONNECT` tunnel on an already-connected proxy TCP stream.
 pub async fn negotiate_http_connect(
     mut stream: TcpStream,
@@ -345,8 +391,8 @@ pub async fn negotiate_http_connect(
     stream.write_all(req.as_bytes()).await?;
     stream.flush().await?;
 
-    let mut reader = BufReader::new(stream);
-    let Some(status_line) = read_line_bounded(&mut reader, MAX_HTTP1_LINE_BYTES).await? else {
+    let Some(status_line) = read_line_bounded_exact(&mut stream, MAX_HTTP1_LINE_BYTES).await?
+    else {
         return Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
             "HTTP CONNECT proxy closed connection unexpectedly",
@@ -364,11 +410,11 @@ pub async fn negotiate_http_connect(
             )
         })?;
 
-    // Drain remaining response headers until blank line with strict bounds.
+    // Drain remaining response headers until blank line with strict bounds and zero over-read.
     let mut header_count = 0usize;
     let mut total_header_bytes = 0usize;
     loop {
-        let Some(line) = read_line_bounded(&mut reader, MAX_HTTP1_LINE_BYTES).await? else {
+        let Some(line) = read_line_bounded_exact(&mut stream, MAX_HTTP1_LINE_BYTES).await? else {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "HTTP CONNECT proxy closed connection before end of headers",
@@ -399,7 +445,7 @@ pub async fn negotiate_http_connect(
         )));
     }
 
-    Ok(reader.into_inner())
+    Ok(stream)
 }
 
 /// Opens a TCP connection to a SOCKS proxy and completes the SOCKS4/4a or SOCKS5/5h handshake.
@@ -897,5 +943,56 @@ mod tests {
             "SOCKS5 proxy rejected connection: 0x05 (connection refused)"
         );
         server5.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn negotiate_http_connect_preserves_pipelined_bytes_after_header_terminator() {
+        use tokio::net::TcpListener;
+
+        for (label, terminator) in [("CRLFCRLF", "\r\n\r\n"), ("LFLF", "\n\n")] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let pipelined_payload = b"PIPELINED-TLS-OR-BANNER-BYTES-0123456789";
+
+            let server = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut req_buf = Vec::new();
+                let mut tmp = [0u8; 512];
+                while !req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = sock.read(&mut tmp).await.unwrap();
+                    if n == 0 {
+                        return;
+                    }
+                    req_buf.extend_from_slice(&tmp[..n]);
+                }
+                let mut combined =
+                    format!(
+                    "HTTP/1.1 200 Connection Established{sep}Proxy-Agent: cordis-test{terminator}",
+                    sep = if terminator == "\r\n\r\n" { "\r\n" } else { "\n" },
+                )
+                    .into_bytes();
+                combined.extend_from_slice(pipelined_payload);
+                sock.write_all(&combined).await.unwrap();
+                sock.flush().await.unwrap();
+            });
+
+            let stream = TcpStream::connect(addr).await.unwrap();
+            let mut tunneled = negotiate_http_connect(stream, None, "example.invalid", 443)
+                .await
+                .unwrap_or_else(|e| panic!("CONNECT failed for {label}: {e}"));
+
+            let mut received = vec![0u8; pipelined_payload.len()];
+            tunneled
+                .read_exact(&mut received)
+                .await
+                .unwrap_or_else(|e| panic!("failed reading pipelined bytes for {label}: {e}"));
+            assert_eq!(
+                received.as_slice(),
+                pipelined_payload,
+                "pipelined bytes after {label} must not be dropped"
+            );
+
+            server.await.unwrap();
+        }
     }
 }
