@@ -1,0 +1,210 @@
+use bytes::Bytes;
+use futures_util::{StreamExt, stream};
+
+use super::request::{decode_json_bytes, encode_json_bytes};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use serde::{Deserialize, Serialize, Serializer};
+
+use super::*;
+use crate::error::HttpErrorCode;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct SamplePayload {
+    id: u64,
+    name: String,
+    active: bool,
+}
+
+struct CountingPayload<'a> {
+    inner: &'a SamplePayload,
+    serialize_calls: &'a AtomicUsize,
+}
+
+impl Serialize for CountingPayload<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.serialize_calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.serialize(serializer)
+    }
+}
+
+struct FailingSerialize;
+
+impl Serialize for FailingSerialize {
+    fn serialize<S: Serializer>(&self, _serializer: S) -> Result<S::Ok, S::Error> {
+        Err(serde::ser::Error::custom("intentional serialize failure"))
+    }
+}
+
+#[test]
+fn request_body_json_serializes_once_and_encodes_buffered_in_o1() {
+    let payload = SamplePayload {
+        id: 42,
+        name: "cordis".to_owned(),
+        active: true,
+    };
+    let calls = AtomicUsize::new(0);
+    let counting = CountingPayload {
+        inner: &payload,
+        serialize_calls: &calls,
+    };
+
+    let body = RequestBody::json(&counting).unwrap();
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "RequestBody::json must serialize the payload in a single pass"
+    );
+    assert_eq!(body.default_content_type(), Some("application/json"));
+
+    // Repeated encode_buffered calls (e.g. across HTTP retries) must not re-serialize
+    // and must share the same underlying Bytes buffer in O(1) time.
+    let (ct1, bytes1) = body.encode_buffered().unwrap();
+    let (ct2, bytes2) = body.encode_buffered().unwrap();
+    let cloned = body.clone();
+    let (ct3, bytes3) = cloned.encode_buffered().unwrap();
+
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(ct1, Some("application/json"));
+    assert_eq!(ct2, Some("application/json"));
+    assert_eq!(ct3, Some("application/json"));
+    assert_eq!(bytes1, bytes2);
+    assert_eq!(bytes1, bytes3);
+    assert_eq!(bytes1.as_ptr(), bytes2.as_ptr());
+    assert_eq!(bytes1.as_ptr(), bytes3.as_ptr());
+
+    let decoded: SamplePayload = decode_json_bytes(&bytes1).unwrap();
+    assert_eq!(decoded, payload);
+}
+
+#[test]
+fn request_body_json_propagates_serialize_error_as_config_error() {
+    let err = RequestBody::json(&FailingSerialize).unwrap_err();
+    assert_eq!(err.code(), Some(HttpErrorCode::ConfigError));
+    assert!(
+        err.to_string().contains("JSON encode failed"),
+        "unexpected error message: {err}"
+    );
+}
+
+#[test]
+fn decoded_value_json_round_trip_and_invalid_payloads() {
+    let payload = SamplePayload {
+        id: 7,
+        name: "fast-json".to_owned(),
+        active: false,
+    };
+
+    let encoded = DecodedValue::from_json(&payload).unwrap();
+    let raw_bytes = encoded.into_json_bytes().unwrap();
+    let decoded: SamplePayload = DecodedValue::Json(raw_bytes).into_json().unwrap();
+    assert_eq!(decoded, payload);
+
+    let syntax_err = DecodedValue::Json(Bytes::from_static(b"{invalid"))
+        .into_json::<SamplePayload>()
+        .unwrap_err();
+    assert_eq!(syntax_err.code(), Some(HttpErrorCode::DecodeError));
+
+    let utf8_err = DecodedValue::Json(Bytes::from_static(&[0xff, 0xfe, 0xfd]))
+        .into_json::<SamplePayload>()
+        .unwrap_err();
+    assert_eq!(utf8_err.code(), Some(HttpErrorCode::DecodeError));
+
+    let wrong_variant = DecodedValue::Text("hello".to_owned())
+        .into_json::<SamplePayload>()
+        .unwrap_err();
+    assert_eq!(wrong_variant.code(), Some(HttpErrorCode::DecodeError));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn http_response_json_and_json_bytes_decode_and_reject_invalid_inputs() {
+    let payload = SamplePayload {
+        id: 99,
+        name: "sonic".to_owned(),
+        active: true,
+    };
+    let encoded = encode_json_bytes(&payload).unwrap();
+
+    let ok_resp = HttpResponse::new(200, "OK", encoded.clone());
+    let decoded: SamplePayload = ok_resp.json().await.unwrap();
+    assert_eq!(decoded, payload);
+
+    let ok_bytes_resp = HttpResponse::new(200, "OK", encoded.clone());
+    let validated = ok_bytes_resp.json_bytes().await.unwrap();
+    assert_eq!(validated, encoded);
+
+    let invalid_json_resp = HttpResponse::new(200, "OK", Bytes::from_static(b"{\"id\":}"));
+    let err = invalid_json_resp.json::<SamplePayload>().await.unwrap_err();
+    assert_eq!(err.code(), Some(HttpErrorCode::DecodeError));
+
+    let invalid_utf8_resp =
+        HttpResponse::new(200, "OK", Bytes::from_static(&[b'"', 0xff, 0xfe, b'"']));
+    let err = invalid_utf8_resp.json::<SamplePayload>().await.unwrap_err();
+    assert_eq!(err.code(), Some(HttpErrorCode::DecodeError));
+
+    let invalid_json_bytes_resp = HttpResponse::new(200, "OK", Bytes::from_static(b"[1, 2,"));
+    let err = invalid_json_bytes_resp.json_bytes().await.unwrap_err();
+    assert_eq!(err.code(), Some(HttpErrorCode::DecodeError));
+
+    let invalid_utf8_bytes_resp = HttpResponse::new(200, "OK", Bytes::from_static(&[0x80, 0x81]));
+    let err = invalid_utf8_bytes_resp.json_bytes().await.unwrap_err();
+    assert_eq!(err.code(), Some(HttpErrorCode::DecodeError));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn body_chunk_and_request_body_preserve_native_ntex_ownership_and_fallback_foreign_bytes() {
+    // Native ntex::util::Bytes passthrough preserves exact heap backing pointer (zero-copy).
+    // Use a payload larger than ntex-bytes inline small-buffer storage so it is heap-backed.
+    let native_payload = vec![b'z'; 256];
+    let native_buf = ntex::util::Bytes::copy_from_slice(&native_payload);
+    let native_ptr = native_buf.as_ptr();
+
+    let chunk = BodyChunk::Ntex(native_buf.clone());
+    let via_to_ntex = chunk.to_ntex();
+    assert_eq!(via_to_ntex.as_ptr(), native_ptr);
+    let via_into_ntex = chunk.into_ntex();
+    assert_eq!(via_into_ntex.as_ptr(), native_ptr);
+
+    // Buffered RequestBody::ntex_bytes avoids copy_from_slice.
+    let req_native = RequestBody::ntex_bytes(native_buf.clone());
+    let (_, encoded_ntex) = req_native.encode_buffered_ntex().unwrap();
+    assert_eq!(encoded_ntex.as_ptr(), native_ptr);
+    assert_eq!(encoded_ntex.as_ref(), native_payload.as_slice());
+
+    // Foreign bytes::Bytes falls back to single-copy copy_from_slice.
+    let foreign = Bytes::from(vec![b'f', b'o', b'r', b'e', b'i', b'g', b'n']);
+    let foreign_ptr = foreign.as_ptr();
+    let foreign_chunk = BodyChunk::Bytes(foreign.clone());
+    let converted = foreign_chunk.into_ntex();
+    assert_eq!(converted.as_ref(), b"foreign");
+    assert_ne!(converted.as_ptr(), foreign_ptr);
+
+    let req_foreign = RequestBody::bytes(foreign.clone());
+    let (_, encoded_foreign) = req_foreign.encode_buffered_ntex().unwrap();
+    assert_eq!(encoded_foreign.as_ref(), b"foreign");
+    assert_ne!(encoded_foreign.as_ptr(), foreign_ptr);
+
+    // Streaming RequestBody::ntex_stream preserves native pointer and falls back for foreign chunks.
+    let ntex_stream = RequestBody::ntex_stream(stream::iter(vec![
+        Ok(BodyChunk::Ntex(native_buf.clone())),
+        Ok(BodyChunk::Bytes(foreign.clone())),
+    ]));
+    assert!(ntex_stream.is_stream());
+    let mut taken = ntex_stream.take_ntex_stream().unwrap();
+    let c1 = taken.next().await.unwrap().unwrap();
+    assert_eq!(c1.as_ptr(), native_ptr);
+    let c2 = taken.next().await.unwrap().unwrap();
+    assert_eq!(c2.as_ref(), b"foreign");
+    assert_ne!(c2.as_ptr(), foreign_ptr);
+    assert!(taken.next().await.is_none());
+
+    // ResponseBody::from_ntex_bytes preserves native pointer via into_chunk_stream.
+    let resp = HttpResponse::from_ntex_bytes(200, "OK", native_buf.clone());
+    let mut resp_chunks = resp.chunk_stream();
+    match resp_chunks.next().await.unwrap().unwrap() {
+        BodyChunk::Ntex(b) => assert_eq!(b.as_ptr(), native_ptr),
+        other => panic!("expected BodyChunk::Ntex, got {other:?}"),
+    }
+}
