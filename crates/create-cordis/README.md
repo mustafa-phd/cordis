@@ -5,10 +5,11 @@ Offline Rust and WASM CLI scaffolder for Cordis applications and plugins.
 ## Highlights
 
 - `#![forbid(unsafe_code)]`, zero `regex` dependencies, and zero network/npm dependencies.
-- Built-in compile-time offline starter templates:
+- Built-in compile-time offline starter templates (each with a runnable `cordis.yml` for `cordis check`, `cordis doctor`, and `cordis run`):
   - `rust-app` (default): Rust `1.99.1` application using `ntex`, `tokio`, `serde`, `futures-util`, and `postcard`.
-  - `wasm-plugin`: WASM-only plugin crate modeled on [`examples/wasm-plugin`](../../examples/wasm-plugin) using `serde`, `postcard`, `wasm-bindgen`, and `serde-wasm-bindgen` targeting `wasm32-unknown-unknown`.
+  - `wasm-plugin`: Wasmtime WebAssembly Component Model plugin (`cordis:plugin@0.1.0`) using `cordis-guest`, `serde`, and binary `postcard` targeting `wasm32-wasip2`.
 - Strict CLI flag validation: value-taking flags (`-t`/`--template`) require an explicit non-flag value and reject unknown template names with a non-zero exit code.
+- Destructive overwrite protection: refuses to overwrite a non-empty current working directory or any ancestor directory (including via `--forced`, `--dry-run`, or interactive confirmation) while preserving safe scaffolding into an empty `.` or sibling/child directories.
 - Safe non-interactive behavior: all inputs and prompts are resolved before creating or modifying the target directory. Stdin EOF or read errors exit non-zero with guidance to pass `--yes` or explicit flags, leaving no partial files on disk.
 
 ## Usage
