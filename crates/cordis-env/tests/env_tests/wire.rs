@@ -25,6 +25,7 @@ fn postcard_round_trip_for_env_config_and_map() {
                     default: Some("8080".into()),
                     allowed_values: vec![],
                     secret: false,
+                    ..Default::default()
                 },
             )]),
         }),

@@ -91,3 +91,67 @@ pub fn load_env_bytes(bytes: &[u8]) -> Result<Vec<u8>, postcard::Error> {
         load_env_with_config(&reader, &req.process_env, &req.config);
     postcard::to_allocvec(&result)
 }
+
+pub fn render_dotenv_example_bytes(bytes: &[u8]) -> Result<Vec<u8>, postcard::Error> {
+    let schema: EnvSchema = postcard::from_bytes(bytes)?;
+    let rendered = schema.render_dotenv_example();
+    postcard::to_allocvec(&rendered)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::loader::{EnvFieldSchema, EnvValueType};
+
+    #[test]
+    fn render_dotenv_example_bytes_round_trip() {
+        let schema = EnvSchema {
+            fields: BTreeMap::from([
+                (
+                    "API_SECRET".into(),
+                    EnvFieldSchema {
+                        value_type: EnvValueType::String,
+                        required: true,
+                        default: Some("do-not-leak".into()),
+                        example: Some("also-do-not-leak".into()),
+                        description: Some("API signing secret".into()),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "PORT".into(),
+                    EnvFieldSchema {
+                        value_type: EnvValueType::Int,
+                        required: true,
+                        default: Some("8080".into()),
+                        example: Some("3000".into()),
+                        description: Some("Server port".into()),
+                        ..Default::default()
+                    },
+                ),
+            ]),
+        };
+
+        let request_bytes = postcard::to_allocvec(&schema).unwrap();
+        let response_bytes = render_dotenv_example_bytes(&request_bytes).unwrap();
+        let rendered: String = postcard::from_bytes(&response_bytes).unwrap();
+
+        assert_eq!(rendered, schema.render_dotenv_example());
+        assert!(rendered.contains("PORT=3000\n"));
+        assert!(rendered.contains("API_SECRET=\n"));
+        assert!(!rendered.contains("do-not-leak"));
+    }
+
+    #[test]
+    fn render_dotenv_example_bytes_empty_schema() {
+        let request_bytes = postcard::to_allocvec(&EnvSchema::default()).unwrap();
+        let response_bytes = render_dotenv_example_bytes(&request_bytes).unwrap();
+        let rendered: String = postcard::from_bytes(&response_bytes).unwrap();
+        assert_eq!(rendered, "");
+    }
+
+    #[test]
+    fn render_dotenv_example_bytes_invalid_payload_returns_error() {
+        assert!(render_dotenv_example_bytes(&[0xff, 0xff]).is_err());
+    }
+}
