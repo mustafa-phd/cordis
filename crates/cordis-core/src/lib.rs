@@ -20,6 +20,7 @@ pub mod reflect;
 pub mod scheduler;
 pub mod scoped;
 pub mod service;
+pub mod testing;
 pub mod wasm_bridge;
 pub mod wasm_policy;
 
@@ -57,6 +58,7 @@ pub use reflect::{
 pub use scheduler::Spawner;
 pub use scoped::Scoped;
 pub use service::{CallableService, Service};
+pub use testing::{TestContext, TestContextBuilder};
 pub use wasm_policy::{
     FORBIDDEN_NATIVE_EXTENSION_STEMS, FORBIDDEN_NATIVE_EXTENSIONS, find_forbidden_native_extension,
     is_forbidden_native_extension, is_wasm_path, strip_query_and_fragment,

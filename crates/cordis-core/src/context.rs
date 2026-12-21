@@ -224,13 +224,25 @@ impl Context {
         Self::create(Some(spawner))
     }
 
+    /// Creates a new root [`Context`] configured with O(1) test-scoped service overrides.
+    pub(crate) fn new_for_testing(spawner: Option<Arc<dyn Spawner>>) -> Self {
+        Self::create_with_services(spawner, Arc::new(ServiceRegistryInner::new_for_testing()))
+    }
+
     fn create(spawner: Option<Arc<dyn Spawner>>) -> Self {
+        Self::create_with_services(spawner, Arc::new(ServiceRegistryInner::new()))
+    }
+
+    fn create_with_services(
+        spawner: Option<Arc<dyn Spawner>>,
+        services: Arc<ServiceRegistryInner>,
+    ) -> Self {
         let root = Arc::new(RootState {
             scheduler: Scheduler::new(spawner),
             admission_epoch: AtomicU64::new(1),
             root_realms: RwLock::new(HashMap::new()),
             root_realms_typed: RwLock::new(HashMap::new()),
-            services: Arc::new(ServiceRegistryInner::new()),
+            services,
             components: Arc::new(ComponentRegistryInner::new()),
             events: Arc::new(EventEmitterInner::new("ctx")),
             timeouts: RwLock::new(TimeoutConfig::default()),
