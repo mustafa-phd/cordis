@@ -316,7 +316,7 @@ impl SchemaType {
 
     /// Validates `value` against this schema starting at a custom JSON path prefix, returning the first error.
     pub fn validate_at(&self, value: &ConfigValue, path: &str) -> Result<(), SchemaError> {
-        let mut errors = Vec::with_capacity(1);
+        let mut errors = Vec::new();
         let mut path_stack = PathStack::new(path);
         self.check_all(value, &mut path_stack, &mut errors, 0, true);
         if let Some(first) = errors.into_iter().next() {
@@ -475,9 +475,11 @@ impl SchemaType {
                 }
             }
             (SchemaType::Object { fields, strict }, ConfigValue::Object(entries)) => {
+                let mut matched_count = 0usize;
                 for (key, field) in fields {
                     match entries.get(key.as_str()) {
                         Some(v) => {
+                            matched_count += 1;
                             path.push_field(key.as_str());
                             field
                                 .schema
@@ -493,7 +495,7 @@ impl SchemaType {
                         return;
                     }
                 }
-                if *strict {
+                if *strict && matched_count != entries.len() {
                     for (unknown, _) in entries {
                         if !fields.contains_key(unknown) {
                             let hint = format_did_you_mean(
@@ -519,14 +521,17 @@ impl SchemaType {
                 }
             }
             (SchemaType::Union { variants }, v) => {
-                let mut reasons = Vec::with_capacity(variants.len());
+                let mut reasons: Vec<String> = Vec::new();
                 let mut current_path: Option<String> = None;
-                let mut variant_errors = Vec::with_capacity(1);
+                let mut variant_errors: Vec<SchemaError> = Vec::new();
                 for variant in variants {
                     variant_errors.clear();
                     variant.check_all(v, path, &mut variant_errors, depth + 1, true);
                     if variant_errors.is_empty() {
                         return;
+                    }
+                    if reasons.is_empty() {
+                        reasons.reserve(variants.len());
                     }
                     let first = &variant_errors[0];
                     let cur = current_path.get_or_insert_with(|| path.materialize());
@@ -569,6 +574,9 @@ impl SchemaType {
     }
 }
 
+const INLINE_PATH_FRAMES: usize = 16;
+
+#[derive(Clone, Copy)]
 enum PathFrame<'a> {
     Field(&'a str),
     Index(usize),
@@ -576,7 +584,9 @@ enum PathFrame<'a> {
 
 struct PathStack<'a> {
     root: &'a str,
-    frames: Vec<PathFrame<'a>>,
+    inline: [PathFrame<'a>; INLINE_PATH_FRAMES],
+    inline_len: usize,
+    overflow: Vec<PathFrame<'a>>,
 }
 
 impl<'a> PathStack<'a> {
@@ -584,32 +594,52 @@ impl<'a> PathStack<'a> {
     fn new(root: &'a str) -> Self {
         Self {
             root,
-            frames: Vec::new(),
+            inline: [PathFrame::Index(0); INLINE_PATH_FRAMES],
+            inline_len: 0,
+            overflow: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, frame: PathFrame<'a>) {
+        if self.inline_len < INLINE_PATH_FRAMES {
+            self.inline[self.inline_len] = frame;
+            self.inline_len += 1;
+        } else {
+            self.overflow.push(frame);
         }
     }
 
     #[inline]
     fn push_field(&mut self, key: &'a str) {
-        self.frames.push(PathFrame::Field(key));
+        self.push(PathFrame::Field(key));
     }
 
     #[inline]
     fn push_index(&mut self, index: usize) {
-        self.frames.push(PathFrame::Index(index));
+        self.push(PathFrame::Index(index));
     }
 
     #[inline]
     fn pop(&mut self) {
-        self.frames.pop();
+        if !self.overflow.is_empty() {
+            self.overflow.pop();
+        } else if self.inline_len > 0 {
+            self.inline_len -= 1;
+        }
     }
 
     fn materialize(&self) -> String {
-        if self.frames.is_empty() {
+        let total_len = self.inline_len + self.overflow.len();
+        if total_len == 0 {
             return self.root.to_owned();
         }
-        let mut out = String::with_capacity(self.root.len() + self.frames.len() * 8);
+        let mut out = String::with_capacity(self.root.len() + total_len * 8);
         out.push_str(self.root);
-        for frame in &self.frames {
+        for frame in self.inline[..self.inline_len]
+            .iter()
+            .chain(self.overflow.iter())
+        {
             match frame {
                 PathFrame::Field(key) => {
                     out.push('.');
@@ -1157,5 +1187,39 @@ mod tests {
             format_did_you_mean("日本語", ["日本", "英語"]),
             " (did you mean \"日本\" or \"英語\"?)"
         );
+    }
+
+    #[test]
+    fn path_stack_overflows_inline_buffer_and_materializes_deep_path() {
+        let depth = INLINE_PATH_FRAMES + 5;
+        let mut schema = SchemaType::Boolean;
+        let mut valid = ConfigValue::Bool(true);
+        let mut invalid = ConfigValue::Int(42);
+        for level in (0..depth).rev() {
+            if level % 2 == 0 {
+                schema = SchemaType::object().field("n", schema, true).build();
+                valid = ConfigValue::object(vec![("n".into(), valid)]);
+                invalid = ConfigValue::object(vec![("n".into(), invalid)]);
+            } else {
+                schema = SchemaType::Array {
+                    items: Box::new(schema),
+                    max_items: None,
+                };
+                valid = ConfigValue::Array(vec![valid]);
+                invalid = ConfigValue::Array(vec![invalid]);
+            }
+        }
+        assert!(schema.validate(&valid).is_ok());
+        let err = schema.validate(&invalid).unwrap_err();
+        let mut expected_path = "$".to_string();
+        for level in 0..depth {
+            if level % 2 == 0 {
+                expected_path.push_str(".n");
+            } else {
+                expected_path.push_str("[0]");
+            }
+        }
+        assert_eq!(err.path, expected_path);
+        assert_eq!(err.message, "expected boolean, got number");
     }
 }

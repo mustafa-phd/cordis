@@ -481,6 +481,7 @@ impl Journal {
         Ok(journal)
     }
 
+    #[cfg(test)]
     fn load_entries(
         &mut self,
         entries: Vec<(String, JournalRecord)>,
@@ -955,7 +956,7 @@ pub struct FlatEntryRef<'a> {
 
 /// Index every entry, group members included, by borrowed id without cloning nodes.
 pub fn flatten_ref<'a>(data: &'a [ConfigValue]) -> HashMap<&'a str, FlatEntryRef<'a>> {
-    let mut result = HashMap::with_capacity(data.len());
+    let mut result = HashMap::new();
     flatten_ref_into(data, None, &mut result);
     result
 }
@@ -967,8 +968,11 @@ pub fn flatten_ref_into<'a>(
     result: &mut HashMap<&'a str, FlatEntryRef<'a>>,
 ) {
     for (position, options) in data.iter().enumerate() {
-        let id = options.spec_id();
+        let (id, children) = options.spec_id_and_group_members();
         if let Some(entry_id) = id {
+            if result.capacity() == 0 {
+                result.reserve(data.len() - position);
+            }
             result.insert(
                 entry_id,
                 FlatEntryRef {
@@ -978,7 +982,8 @@ pub fn flatten_ref_into<'a>(
                 },
             );
         }
-        if let Some(children) = options.group_members() {
+        if let Some(children) = children {
+            result.reserve(children.len());
             flatten_ref_into(children, id, result);
         }
     }
@@ -995,7 +1000,7 @@ pub struct FlatEntry {
 
 /// Index every entry, group members included, by id.
 pub fn flatten(data: &[ConfigValue]) -> HashMap<String, FlatEntry> {
-    let mut result = HashMap::with_capacity(data.len());
+    let mut result = HashMap::new();
     flatten_into(data, None, &mut result);
     result
 }
@@ -1006,19 +1011,23 @@ pub fn flatten_into(
     result: &mut HashMap<String, FlatEntry>,
 ) {
     for (position, options) in data.iter().enumerate() {
-        let id = options.spec_id().map(|s| s.to_string());
-        if let Some(ref entry_id) = id {
+        let (id, children) = options.spec_id_and_group_members();
+        if let Some(entry_id) = id {
+            if result.capacity() == 0 {
+                result.reserve(data.len() - position);
+            }
             result.insert(
-                entry_id.clone(),
+                entry_id.to_owned(),
                 FlatEntry {
-                    parent: parent.map(|s| s.to_string()),
+                    parent: parent.map(str::to_owned),
                     position,
                     options: options.clone(),
                 },
             );
         }
-        if let Some(children) = options.group_members() {
-            flatten_into(children, id.as_deref(), result);
+        if let Some(children) = children {
+            result.reserve(children.len());
+            flatten_into(children, id, result);
         }
     }
 }
@@ -1925,154 +1934,231 @@ where
     M: FlatMap,
     F: FnMut(&str, Option<&str>) -> bool,
 {
-    let mut conflicts = Vec::new();
-    let old_entries = journal.take_entries();
-    let mut next_entries = Vec::with_capacity(old_entries.len());
+    enum ReconcileOutcome {
+        Keep { changed: bool },
+        Remove,
+    }
 
-    for (id, record) in old_entries {
-        if !file_owned(&id, None) {
-            next_entries.push((id, record));
-            continue;
-        }
-        let (b, t) = if same_base {
-            let entry = base.get_ref(&id);
-            (entry, entry)
-        } else {
-            (base.get_ref(&id), theirs.get_ref(&id))
+    let mut conflicts = Vec::new();
+    journal.adopt_committed_cache();
+    for old_digest in journal.pending_removals.drain(..) {
+        journal.acc.sub(&old_digest);
+    }
+    journal.pending_kind = None;
+
+    let mut cursor = journal.head;
+    while let Some(idx) = cursor {
+        let next_cursor = journal.slots[idx].next;
+
+        let outcome = {
+            let Some((ref id, ref mut record)) = journal.slots[idx].entry else {
+                cursor = next_cursor;
+                continue;
+            };
+
+            if !file_owned(id, None) {
+                ReconcileOutcome::Keep { changed: false }
+            } else {
+                let (b, t) = if same_base {
+                    let entry = base.get_ref(id);
+                    (entry, entry)
+                } else {
+                    (base.get_ref(id), theirs.get_ref(id))
+                };
+
+                match record {
+                    JournalRecord::Remove => match t {
+                        None => {
+                            // Already removed in file; drop from journal without conflict.
+                            ReconcileOutcome::Remove
+                        }
+                        Some(t_entry) => {
+                            if !same_base
+                                && b.is_none_or(|b_entry| {
+                                    !deep_equal(t_entry.options, b_entry.options)
+                                })
+                            {
+                                conflicts.push(Conflict {
+                                    id: id.clone(),
+                                    reason: if b.is_some() {
+                                        "modified in file, removed at runtime".to_string()
+                                    } else {
+                                        "added in file, removed at runtime".to_string()
+                                    },
+                                });
+                                ReconcileOutcome::Remove
+                            } else {
+                                ReconcileOutcome::Keep { changed: false }
+                            }
+                        }
+                    },
+                    JournalRecord::Upsert {
+                        created,
+                        parent,
+                        position,
+                        changes,
+                    } => {
+                        if let Some(t_entry) = t {
+                            let mut changed = false;
+                            if *created {
+                                *created = false;
+                                changed = true;
+                            }
+
+                            if !same_base {
+                                let prev_len = changes.len();
+                                changes.retain(|(key, change_val)| {
+                                    if !file_owned(id, Some(key)) {
+                                        return true;
+                                    }
+                                    let bv = b.and_then(|entry| entry.options.get(key));
+                                    let tv = t_entry.options.get(key);
+                                    let bv_eq_tv = match (bv, tv) {
+                                        (None, None) => true,
+                                        (Some(x), Some(y)) => deep_equal(x, y),
+                                        _ => false,
+                                    };
+                                    let tv_eq_ours = match (tv, change_val) {
+                                        (None, ChangeValue::Delete) => true,
+                                        (Some(x), ChangeValue::Set(y)) => deep_equal(x, y),
+                                        _ => false,
+                                    };
+                                    if bv_eq_tv || tv_eq_ours {
+                                        return true;
+                                    }
+                                    conflicts.push(Conflict {
+                                        id: id.clone(),
+                                        reason: format!(
+                                            "key \"{key}\" modified both in file and at runtime"
+                                        ),
+                                    });
+                                    false
+                                });
+                                if changes.len() != prev_len {
+                                    changed = true;
+                                }
+
+                                if let Some(target_parent) = parent.as_option()
+                                    && let Some(b_entry) = b
+                                    && t_entry.parent != b_entry.parent
+                                    && t_entry.parent != target_parent
+                                {
+                                    conflicts.push(Conflict {
+                                        id: id.clone(),
+                                        reason: "transferred both in file and at runtime"
+                                            .to_string(),
+                                    });
+                                    *parent = ParentTarget::Unchanged;
+                                    *position = None;
+                                    changed = true;
+                                }
+                            }
+
+                            let transferred = match parent.as_option() {
+                                Some(target_parent) => target_parent != t_entry.parent,
+                                None => false,
+                            };
+
+                            if !same_base
+                                && !transferred
+                                && let Some(target_pos) = *position
+                                && let Some(b_entry) = b
+                                && (t_entry.parent != b_entry.parent
+                                    || t_entry.position != b_entry.position)
+                                && t_entry.position != target_pos
+                            {
+                                conflicts.push(Conflict {
+                                    id: id.clone(),
+                                    reason: "reordered both in file and at runtime".to_string(),
+                                });
+                                *position = None;
+                                changed = true;
+                            }
+
+                            let reordered =
+                                position.is_some_and(|target_pos| target_pos != t_entry.position);
+                            if !changes.is_empty() || transferred || reordered {
+                                ReconcileOutcome::Keep { changed }
+                            } else {
+                                ReconcileOutcome::Remove
+                            }
+                        } else if b.is_some() {
+                            conflicts.push(Conflict {
+                                id: id.clone(),
+                                reason: "removed in file, modified at runtime".to_string(),
+                            });
+                            ReconcileOutcome::Remove
+                        } else {
+                            // Created at runtime; nothing in the file to conflict with.
+                            ReconcileOutcome::Keep { changed: false }
+                        }
+                    }
+                }
+            }
         };
 
-        match record {
-            JournalRecord::Remove => match t {
-                None => {
-                    // Already removed in file; drop from journal without conflict.
-                }
-                Some(t_entry) => {
-                    if !same_base
-                        && b.is_none_or(|b_entry| !deep_equal(t_entry.options, b_entry.options))
-                    {
-                        conflicts.push(Conflict {
-                            id: id.clone(),
-                            reason: if b.is_some() {
-                                "modified in file, removed at runtime".to_string()
-                            } else {
-                                "added in file, removed at runtime".to_string()
-                            },
-                        });
-                    } else {
-                        next_entries.push((id, JournalRecord::Remove));
+        match outcome {
+            ReconcileOutcome::Keep { changed } => {
+                let slot = &mut journal.slots[idx];
+                if changed || slot.dirty {
+                    if changed {
+                        slot.field_index = None;
+                    }
+                    slot.dirty = false;
+                    if let Some(old_digest) = slot.committed_digest.take() {
+                        journal.acc.sub(&old_digest);
+                    }
+                    if let Some((id, record)) = slot.entry.as_ref() {
+                        let new_digest = hash_journal_entry(id, record)
+                            .expect("journal entry postcard serialization failed");
+                        journal.acc.add(&new_digest);
+                        slot.committed_digest = Some(new_digest);
                     }
                 }
-            },
-            JournalRecord::Upsert {
-                mut created,
-                mut parent,
-                mut position,
-                mut changes,
-            } => {
-                let Some(t_entry) = t else {
-                    if b.is_some() {
-                        conflicts.push(Conflict {
-                            id: id.clone(),
-                            reason: "removed in file, modified at runtime".to_string(),
-                        });
-                    } else {
-                        // Created at runtime; nothing in the file to conflict with.
-                        next_entries.push((
-                            id,
-                            JournalRecord::Upsert {
-                                created,
-                                parent,
-                                position,
-                                changes,
-                            },
-                        ));
-                    }
-                    continue;
+            }
+            ReconcileOutcome::Remove => {
+                let (prev, next, removed_id, committed_digest) = {
+                    let slot = &mut journal.slots[idx];
+                    let removed_id = slot.entry.take().map(|(id, _)| id);
+                    slot.field_index = None;
+                    slot.dirty = false;
+                    (
+                        slot.prev,
+                        slot.next,
+                        removed_id,
+                        slot.committed_digest.take(),
+                    )
                 };
-
-                if created {
-                    created = false;
+                if let Some(id) = removed_id {
+                    journal.index.remove(&id);
                 }
-
-                if !same_base {
-                    changes.retain(|(key, change_val)| {
-                        if !file_owned(&id, Some(key)) {
-                            return true;
-                        }
-                        let bv = b.and_then(|entry| entry.options.get(key));
-                        let tv = t_entry.options.get(key);
-                        let bv_eq_tv = match (bv, tv) {
-                            (None, None) => true,
-                            (Some(x), Some(y)) => deep_equal(x, y),
-                            _ => false,
-                        };
-                        let tv_eq_ours = match (tv, change_val) {
-                            (None, ChangeValue::Delete) => true,
-                            (Some(x), ChangeValue::Set(y)) => deep_equal(x, y),
-                            _ => false,
-                        };
-                        if bv_eq_tv || tv_eq_ours {
-                            return true;
-                        }
-                        conflicts.push(Conflict {
-                            id: id.clone(),
-                            reason: format!("key \"{key}\" modified both in file and at runtime"),
-                        });
-                        false
-                    });
-
-                    if let Some(target_parent) = parent.as_option()
-                        && let Some(b_entry) = b
-                        && t_entry.parent != b_entry.parent
-                        && t_entry.parent != target_parent
-                    {
-                        conflicts.push(Conflict {
-                            id: id.clone(),
-                            reason: "transferred both in file and at runtime".to_string(),
-                        });
-                        parent = ParentTarget::Unchanged;
-                        position = None;
-                    }
+                match prev {
+                    Some(prev_idx) => journal.slots[prev_idx].next = next,
+                    None => journal.head = next,
                 }
-
-                let transferred = match parent.as_option() {
-                    Some(target_parent) => target_parent != t_entry.parent,
-                    None => false,
-                };
-
-                if !same_base
-                    && !transferred
-                    && let Some(target_pos) = position
-                    && let Some(b_entry) = b
-                    && (t_entry.parent != b_entry.parent || t_entry.position != b_entry.position)
-                    && t_entry.position != target_pos
-                {
-                    conflicts.push(Conflict {
-                        id: id.clone(),
-                        reason: "reordered both in file and at runtime".to_string(),
-                    });
-                    position = None;
+                match next {
+                    Some(next_idx) => journal.slots[next_idx].prev = prev,
+                    None => journal.tail = prev,
                 }
-
-                let reordered = position.is_some_and(|target_pos| target_pos != t_entry.position);
-                if !changes.is_empty() || transferred || reordered {
-                    next_entries.push((
-                        id,
-                        JournalRecord::Upsert {
-                            created,
-                            parent,
-                            position,
-                            changes,
-                        },
-                    ));
+                journal.slots[idx].prev = None;
+                journal.slots[idx].next = journal.free_head;
+                journal.free_head = Some(idx);
+                journal.len -= 1;
+                if let Some(old_digest) = committed_digest {
+                    journal.acc.sub(&old_digest);
                 }
             }
         }
+
+        cursor = next_cursor;
     }
 
-    journal
-        .load_entries(next_entries)
-        .expect("journal entry postcard serialization failed");
+    for dirty_idx in journal.dirty_slots.drain(..) {
+        if let Some(slot) = journal.slots.get_mut(dirty_idx) {
+            slot.dirty = false;
+        }
+    }
+
     journal.append_ledger_state("journal.reconcile");
     conflicts
 }
@@ -3182,5 +3268,117 @@ mod tests {
         assert_eq!(j_same_fast.ledger_head(), j_same_owned.ledger_head());
         assert_eq!(j_same_fast.ledger(), j_same_owned.ledger());
         j_same_fast.verify_ledger().unwrap();
+    }
+
+    #[test]
+    fn incremental_reconcile_preserves_lthash_across_clean_dirty_deleted_and_modified_slots() {
+        let base_tree = vec![
+            sample_entry("clean_keep", 80),
+            sample_entry("clean_drop", 81),
+            sample_entry("dirty_keep", 82),
+            sample_entry("dirty_conflict", 83),
+            sample_entry("created_now_in_file", 84),
+        ];
+        let theirs_tree = vec![
+            sample_entry("clean_keep", 80),
+            // clean_drop removed in file -> conflict drops journal entry
+            sample_entry("dirty_keep", 82),
+            ConfigValue::object(vec![
+                (
+                    "id".to_string(),
+                    ConfigValue::String("dirty_conflict".to_string()),
+                ),
+                (
+                    "name".to_string(),
+                    ConfigValue::String("./dirty_conflict".to_string()),
+                ),
+                (
+                    "config".to_string(),
+                    ConfigValue::object(vec![("port".to_string(), ConfigValue::Int(999))]),
+                ),
+                ("k0".to_string(), ConfigValue::Int(100)),
+            ]),
+            sample_entry("created_now_in_file", 84),
+        ];
+
+        let mut j = Journal::new();
+        // Clean committed entries
+        j.set("clean_keep", sample_upsert(1000));
+        j.set("clean_drop", sample_upsert(1001));
+        j.set("deleted_before_reconcile", sample_upsert(1002));
+        j.flush();
+
+        // Pending removal + dirty uncommitted entries (including > 8 changes to populate field_index)
+        assert!(j.delete("deleted_before_reconcile"));
+        j.set("dirty_keep", sample_upsert(2000));
+        let many_changes: Vec<(String, ChangeValue)> = (0..10)
+            .map(|i| (format!("k{i}"), ChangeValue::Set(ConfigValue::Int(i))))
+            .collect();
+        j.set(
+            "dirty_conflict",
+            JournalRecord::Upsert {
+                created: false,
+                parent: ParentTarget::Unchanged,
+                position: None,
+                changes: many_changes,
+            },
+        );
+        // Trigger field_index population on dirty_conflict via merge
+        j.merge(
+            "dirty_conflict",
+            JournalRecord::Upsert {
+                created: false,
+                parent: ParentTarget::Unchanged,
+                position: None,
+                changes: vec![("k1".into(), ChangeValue::Set(ConfigValue::Int(11)))],
+            },
+        );
+        j.set(
+            "created_now_in_file",
+            JournalRecord::Upsert {
+                created: true,
+                parent: ParentTarget::Unchanged,
+                position: None,
+                changes: vec![("disabled".into(), ChangeValue::Set(ConfigValue::Bool(true)))],
+            },
+        );
+
+        let base_ref = flatten_ref(&base_tree);
+        let theirs_ref = flatten_ref(&theirs_tree);
+        let conflicts = reconcile_ref(&mut j, &base_ref, &theirs_ref, |_, _| true);
+
+        // clean_drop (removed in file) + dirty_conflict (k0 modified in both)
+        assert_eq!(conflicts.len(), 2);
+        assert!(j.get("clean_drop").is_none());
+        assert!(j.get("deleted_before_reconcile").is_none());
+        assert!(j.get("clean_keep").is_some());
+        assert!(j.get("dirty_keep").is_some());
+        assert!(matches!(
+            j.get("created_now_in_file"),
+            Some(JournalRecord::Upsert { created: false, .. })
+        ));
+
+        // Verify both O(1) verify_head and full O(N) verify_ledger
+        j.verify_head().unwrap();
+        j.verify_ledger().unwrap();
+
+        // Subsequent merge on dirty_conflict (whose changes shrunk from 10 to 9) must work cleanly
+        j.merge(
+            "dirty_conflict",
+            JournalRecord::Upsert {
+                created: false,
+                parent: ParentTarget::Unchanged,
+                position: None,
+                changes: vec![("k9".into(), ChangeValue::Set(ConfigValue::Int(99)))],
+            },
+        );
+        j.verify_head().unwrap();
+        j.verify_ledger().unwrap();
+
+        // Second reconcile with no changes must keep verify_head/verify_ledger intact
+        let conflicts2 = reconcile_same_base_ref(&mut j, &theirs_ref, |_, _| true);
+        assert!(conflicts2.is_empty());
+        j.verify_head().unwrap();
+        j.verify_ledger().unwrap();
     }
 }

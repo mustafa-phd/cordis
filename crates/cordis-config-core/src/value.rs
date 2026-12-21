@@ -140,6 +140,68 @@ impl ConfigObject {
         }
     }
 
+    /// Returns `(spec_id, group_members)` in a single pass for unindexed small
+    /// objects (`<= 8` entries), or via O(1) indexed lookups for larger objects.
+    #[inline]
+    pub(crate) fn spec_id_and_group_members(&self) -> (Option<&str>, Option<&[ConfigValue]>) {
+        if let Some(ref map) = self.index {
+            let id = map
+                .get("id")
+                .and_then(|&pos| self.entries.get(pos))
+                .and_then(|(_, v)| v.as_str())
+                .filter(|s| !s.is_empty());
+            let is_group = map
+                .get("name")
+                .and_then(|&pos| self.entries.get(pos))
+                .and_then(|(_, v)| v.as_str())
+                == Some(GROUP_NAME);
+            let members = if is_group {
+                map.get("config")
+                    .and_then(|&pos| self.entries.get(pos))
+                    .and_then(|(_, v)| match v {
+                        ConfigValue::RawValue(inner) => inner.as_array(),
+                        _ => None,
+                    })
+            } else {
+                None
+            };
+            return (id, members);
+        }
+
+        let mut id: Option<&str> = None;
+        let mut seen_id = false;
+        let mut is_group = false;
+        let mut seen_name = false;
+        let mut config_members: Option<&[ConfigValue]> = None;
+        let mut seen_config = false;
+
+        for (k, v) in &self.entries {
+            match k.as_str() {
+                "id" if !seen_id => {
+                    seen_id = true;
+                    if let ConfigValue::String(s) = v
+                        && !s.is_empty()
+                    {
+                        id = Some(s.as_str());
+                    }
+                }
+                "name" if !seen_name => {
+                    seen_name = true;
+                    is_group = matches!(v, ConfigValue::String(s) if s == GROUP_NAME);
+                }
+                "config" if !seen_config => {
+                    seen_config = true;
+                    if let ConfigValue::RawValue(inner) = v {
+                        config_members = inner.as_array();
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        (id, if is_group { config_members } else { None })
+    }
+
     /// Removes `key` from the object, returning its previous value if present
     /// and updating stored index offsets above the removed position.
     pub fn remove(&mut self, key: &str) -> Option<ConfigValue> {
@@ -406,6 +468,15 @@ impl ConfigValue {
     /// Returns the `name` field of a spec object if it is a string.
     pub fn spec_name(&self) -> Option<&str> {
         self.get("name").and_then(|v| v.as_str())
+    }
+
+    /// Returns `(spec_id, group_members)` in a single pass over the object fields.
+    #[inline]
+    pub(crate) fn spec_id_and_group_members(&self) -> (Option<&str>, Option<&[ConfigValue]>) {
+        match self.as_object_ref() {
+            Some(obj) => obj.spec_id_and_group_members(),
+            None => (None, None),
+        }
     }
 
     /// Returns the members slice if this value is a `@cordisjs/group` entry with a `!!raw` array config.
