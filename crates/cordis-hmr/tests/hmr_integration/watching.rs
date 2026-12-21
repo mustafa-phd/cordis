@@ -1,0 +1,374 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use cordis_core::{Context, FiberOptions, FiberSnapshot, Inject};
+use cordis_fs::{Fs, FsProvider, PathInput};
+use cordis_hmr::{HmrConfig, ReloadEvent, WasmHmr, encode_postcard};
+use cordis_wasm_host::{
+    WasmPluginConfig, WasmPluginLoader, WasmPluginManifest, WasmPluginObserver, WasmTrustPolicy,
+};
+use url::Url;
+
+use super::common::{PluginVersion, TempDir, build_static_plugin_wasm, setup_local_fs};
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn watch_dir_sets_debounce_ms_to_none() {
+    let temp = TempDir::new("watch-dir-opts");
+    let ctx = Context::new();
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+    let hmr = WasmHmr::with_defaults(ctx, loader);
+    let fs = setup_local_fs();
+    let dir_url = Url::from_directory_path(temp.path()).unwrap();
+
+    let watcher = hmr.watch_dir(&fs, PathInput::from(dir_url)).unwrap();
+    assert_eq!(
+        watcher.options().debounce_ms,
+        None,
+        "watch_dir must leave provider debounce_ms as None to avoid double-debouncing"
+    );
+
+    hmr.dispose();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropping_wasm_hmr_without_dispose_releases_watcher_and_stops_loop() {
+    let temp = TempDir::new("drop-lifecycle");
+    let ctx = Context::new();
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+    let hmr = WasmHmr::with_defaults(ctx, loader);
+    let mut events = hmr.subscribe();
+
+    let fs = setup_local_fs();
+    let dir_url = Url::from_directory_path(temp.path()).unwrap();
+    let watcher = hmr.watch_dir(&fs, PathInput::from(dir_url)).unwrap();
+    assert!(!watcher.is_closed());
+
+    // Drop the last external WasmHmr handle WITHOUT calling dispose().
+    drop(hmr);
+
+    assert!(
+        watcher.is_closed(),
+        "dropping WasmHmr must automatically dispose its watcher"
+    );
+    // The broadcast sender lives in WasmHmrInner; receiving Closed proves there is no Arc cycle.
+    let recv_res = tokio::time::timeout(Duration::from_secs(2), events.recv())
+        .await
+        .expect("event channel should close promptly when WasmHmrInner drops");
+    assert!(
+        matches!(
+            recv_res,
+            Err(tokio::sync::broadcast::error::RecvError::Closed)
+        ),
+        "expected closed event channel proving WasmHmrInner dropped, got: {recv_res:?}"
+    );
+}
+
+struct MockNonFileWatchFs;
+
+impl FsProvider for MockNonFileWatchFs {
+    fn capabilities(&self) -> cordis_fs::Capabilities {
+        cordis_fs::Capabilities::default()
+    }
+
+    fn supported_ops(&self) -> cordis_fs::SupportedOps {
+        cordis_fs::SupportedOps {
+            watch: true,
+            ..cordis_fs::SupportedOps::default()
+        }
+    }
+
+    fn watch(
+        &self,
+        watcher: Arc<cordis_fs::Watcher>,
+    ) -> cordis_fs::FsResult<cordis_fs::WatchDisposer> {
+        watcher.emit_ready();
+        Ok(Box::new(|| {}))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn non_file_watch_event_emits_reload_skipped() {
+    let ctx = Context::new();
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+    let hmr = WasmHmr::with_defaults(ctx, loader);
+    let mut events = hmr.subscribe();
+
+    let fs = Fs::new();
+    let guard = fs.mount("mem:", Arc::new(MockNonFileWatchFs) as Arc<dyn FsProvider>);
+    std::mem::forget(guard);
+
+    let watcher = hmr
+        .watch_file(&fs, PathInput::from("mem:///plugins/demo.wasm"))
+        .unwrap();
+    watcher.emit_change(Url::parse("mem:///plugins/demo.wasm").unwrap());
+
+    let ev = tokio::time::timeout(Duration::from_secs(2), events.recv())
+        .await
+        .expect("timed out waiting for ReloadEvent::Skipped")
+        .expect("event channel closed")
+        .event;
+    match ev {
+        ReloadEvent::Skipped { path, reason } => {
+            assert_eq!(path, "mem:///plugins/demo.wasm");
+            assert!(
+                reason.contains("non-file://"),
+                "expected non-file:// reason, got: {reason}"
+            );
+        }
+        other => panic!("expected ReloadEvent::Skipped for non-file:// URL, got: {other:?}"),
+    }
+    assert_eq!(hmr.status().skipped_count, 1);
+
+    hmr.dispose();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unregister_disposes_per_file_watcher_in_o1_time() {
+    let temp = TempDir::new("unregister-dispose");
+    let path_a = temp.path().join("alpha.wasm");
+    let path_b = temp.path().join("beta.wasm");
+
+    let v1_payload = encode_postcard(&PluginVersion {
+        version: "v1".to_owned(),
+        build: 1,
+    })
+    .unwrap();
+    let v1_wasm = build_static_plugin_wasm(&v1_payload, &v1_payload);
+    std::fs::write(&path_a, &v1_wasm).unwrap();
+    std::fs::write(&path_b, &v1_wasm).unwrap();
+
+    let ctx = Context::new();
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+
+    let obs_a = WasmPluginObserver::new();
+    let comp_a = loader.into_component_with_observer(
+        loader.compile_file(&path_a).unwrap(),
+        Inject::empty(),
+        Some(obs_a.clone()),
+    );
+    let fiber_a = ctx
+        .components()
+        .use_component_with(
+            comp_a.clone(),
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(fiber_a.settle().await, FiberSnapshot::Active);
+
+    let obs_b = WasmPluginObserver::new();
+    let comp_b = loader.into_component_with_observer(
+        loader.compile_file(&path_b).unwrap(),
+        Inject::empty(),
+        Some(obs_b.clone()),
+    );
+    let fiber_b = ctx
+        .components()
+        .use_component_with(
+            comp_b.clone(),
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(fiber_b.settle().await, FiberSnapshot::Active);
+
+    let hmr = WasmHmr::new(
+        ctx.clone(),
+        loader,
+        HmrConfig {
+            debounce: Duration::from_millis(60),
+            ..HmrConfig::default()
+        },
+    );
+    let mut events = hmr.subscribe();
+    let canonical_a = hmr
+        .register(
+            &path_a,
+            comp_a,
+            WasmPluginManifest::new("alpha"),
+            Some(obs_a),
+        )
+        .unwrap();
+    let canonical_b = hmr
+        .register(
+            &path_b,
+            comp_b,
+            WasmPluginManifest::new("beta"),
+            Some(obs_b),
+        )
+        .unwrap();
+
+    let fs = setup_local_fs();
+    let watcher_a = hmr
+        .watch_file(
+            &fs,
+            PathInput::from(Url::from_file_path(&canonical_a).unwrap()),
+        )
+        .unwrap();
+    let watcher_b = hmr
+        .watch_file(
+            &fs,
+            PathInput::from(Url::from_file_path(&canonical_b).unwrap()),
+        )
+        .unwrap();
+    assert_eq!(hmr.watched_file_count(), 2);
+    assert!(!watcher_a.is_closed());
+    assert!(!watcher_b.is_closed());
+
+    // Unregistering path_a must dispose its per-file watcher immediately in O(1) time.
+    assert!(hmr.unregister(&canonical_a));
+    assert_eq!(hmr.watched_file_count(), 1);
+    assert!(
+        watcher_a.is_closed(),
+        "unregister must close the removed plugin's file watcher"
+    );
+    assert!(
+        !watcher_b.is_closed(),
+        "unregister must not close unrelated file watchers"
+    );
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Writing to the unregistered file must NOT trigger a reload.
+    let v2_payload = encode_postcard(&PluginVersion {
+        version: "v2".to_owned(),
+        build: 2,
+    })
+    .unwrap();
+    let v2_wasm = build_static_plugin_wasm(&v2_payload, &v2_payload);
+    std::fs::write(&path_a, &v2_wasm).unwrap();
+    let unexpected = tokio::time::timeout(Duration::from_millis(200), events.recv()).await;
+    assert!(
+        unexpected.is_err(),
+        "expected no reload event for unregistered plugin, got: {unexpected:?}"
+    );
+
+    // Writing to the still-registered file must still reload normally.
+    std::fs::write(&path_b, &v2_wasm).unwrap();
+    let ev = tokio::time::timeout(Duration::from_secs(5), events.recv())
+        .await
+        .expect("timed out waiting for path_b reload")
+        .expect("event channel closed")
+        .event;
+    match ev {
+        ReloadEvent::Reloaded { path, .. } => assert_eq!(PathBuf::from(path), canonical_b),
+        other => panic!("expected ReloadEvent::Reloaded for beta, got: {other:?}"),
+    }
+
+    hmr.dispose();
+    fiber_a.dispose().await.unwrap();
+    fiber_b.dispose().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn watch_file_detects_atomic_rename_on_local_file() {
+    let temp = TempDir::new("atomic-rename");
+    let plugin_path = temp.path().join("renamed.wasm");
+    let staging_path = temp.path().join("renamed.wasm.tmp");
+
+    let v1_payload = encode_postcard(&PluginVersion {
+        version: "v1".to_owned(),
+        build: 1,
+    })
+    .unwrap();
+    std::fs::write(
+        &plugin_path,
+        build_static_plugin_wasm(&v1_payload, &v1_payload),
+    )
+    .unwrap();
+
+    let ctx = Context::new();
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+    let obs = WasmPluginObserver::new();
+    let comp = loader
+        .into_component_with_manifest(
+            loader.compile_file(&plugin_path).unwrap(),
+            &WasmPluginManifest::new("renamed"),
+            Some(obs.clone()),
+        )
+        .unwrap();
+    let fiber = ctx
+        .components()
+        .use_component_with(
+            comp.clone(),
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+
+    let hmr = WasmHmr::new(
+        ctx.clone(),
+        loader,
+        HmrConfig {
+            debounce: Duration::from_millis(50),
+            ..HmrConfig::default()
+        },
+    );
+    let mut events = hmr.subscribe();
+    let canonical = hmr
+        .register(
+            &plugin_path,
+            comp,
+            WasmPluginManifest::new("renamed"),
+            Some(obs),
+        )
+        .unwrap();
+
+    let fs = setup_local_fs();
+    let _watcher = hmr
+        .watch_file(
+            &fs,
+            PathInput::from(Url::from_file_path(&canonical).unwrap()),
+        )
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let v2_payload = encode_postcard(&PluginVersion {
+        version: "v2-atomic".to_owned(),
+        build: 2,
+    })
+    .unwrap();
+    std::fs::write(
+        &staging_path,
+        build_static_plugin_wasm(&v2_payload, &v2_payload),
+    )
+    .unwrap();
+    std::fs::rename(&staging_path, &plugin_path).unwrap();
+
+    let ev = tokio::time::timeout(Duration::from_secs(5), events.recv())
+        .await
+        .expect("timed out waiting for atomic rename reload")
+        .expect("channel closed")
+        .event;
+    assert!(matches!(
+        ev,
+        ReloadEvent::Reloaded {
+            replaced_fibers: 1,
+            ..
+        }
+    ));
+
+    let v2_meta: PluginVersion = hmr
+        .latest_observer(&canonical)
+        .unwrap()
+        .latest_handle()
+        .unwrap()
+        .decode_init_output()
+        .unwrap();
+    assert_eq!(v2_meta.version, "v2-atomic");
+
+    hmr.dispose();
+    fiber.dispose().await.unwrap();
+}
