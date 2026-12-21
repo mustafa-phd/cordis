@@ -13,7 +13,8 @@ use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use futures_util::stream::StreamExt;
 use ntex::http::header::{HeaderName, HeaderValue};
-use ntex::http::{ConnectionType, HttpServiceConfig, StatusCode};
+use ntex::http::{ConnectionType, HttpServiceConfig, KeepAlive, Method, StatusCode};
+use ntex::time::Seconds;
 use ntex::web::types::Payload;
 use ntex::web::{self, App, HttpRequest, HttpResponse};
 use ntex::SharedCfg;
@@ -28,16 +29,17 @@ use crate::body::{
 use crate::compression::{
     apply_compression_headers, compress_bytes_async, compress_stream, select_compression,
 };
-use crate::error::ServerError;
+use crate::error::{HttpError, ServerError};
 use crate::events::{
     ServerErrorEvent, ServerErrorPayload, ServerRequestEvent, ServerRequestPayload,
     ServerRouteCheckEvent, ServerRouteCheckPayload, ServerRouteRequestEvent,
     ServerRouteRequestPayload, ServerUpgradeEvent, ServerUpgradePayload,
 };
+use crate::health::{encode_health_report, HealthIndicatorFn, HealthRegistry};
 use crate::listen::{bind_port_range, BindError};
 use crate::protocol::{
-    ForceCloseConnections, RouteDescriptor, RouteKind, RouteOptions, RoutePatternDescriptor,
-    ServerConfig, ServerIntercept, WsAcceptOptions,
+    ForceCloseConnections, HealthReport, HealthStatus, RouteDescriptor, RouteKind, RouteOptions,
+    RoutePatternDescriptor, SecurityHeadersConfig, ServerConfig, ServerIntercept, WsAcceptOptions,
 };
 use crate::route::{is_encoded, CompiledRoute, RouteIndex, RouteMatch, RouteParams, RoutePath};
 use crate::wasm::{decode_response_envelope, encode_request_envelope, WasmPluginHandler};
@@ -319,6 +321,7 @@ struct ServerState {
     drain_notify: Notify,
     ws_shutdown: Arc<Notify>,
     active_heartbeats: Arc<AtomicUsize>,
+    health_registry: Arc<HealthRegistry>,
 }
 
 /// Resolves the `ntex` worker count from [`ServerConfig::workers`]:
@@ -548,6 +551,7 @@ impl Server {
             drain_notify: Notify::new(),
             ws_shutdown: Arc::new(Notify::new()),
             active_heartbeats: Arc::new(AtomicUsize::new(0)),
+            health_registry: Arc::new(HealthRegistry::new()),
         });
 
         let server = Self {
@@ -673,25 +677,75 @@ impl Server {
                 let runner = ntex::rt::System::new("cordis-server", ntex::rt::DefaultRuntime);
                 runner.block_on(async move {
                     let sys = ntex::rt::System::current();
-                    let http_cfg = HttpServiceConfig::new()
+                    let keep_alive = if ntex_state.config.keep_alive_ms == 0 {
+                        KeepAlive::Disabled
+                    } else {
+                        KeepAlive::Timeout(ms_to_ntex_seconds(ntex_state.config.keep_alive_ms))
+                    };
+                    let client_timeout =
+                        ms_to_ntex_seconds(ntex_state.config.client_request_timeout_ms);
+                    let mut http_cfg = HttpServiceConfig::new()
                         .set_request_target_validation(false)
-                        .set_request_target_normalization(false);
+                        .set_request_target_normalization(false)
+                        .set_keepalive(keep_alive)
+                        .set_client_timeout(client_timeout);
+                    if ntex_state.config.max_header_bytes > 65_535 {
+                        http_cfg = http_cfg.set_max_buf_size(
+                            ntex_state.config.max_header_bytes.saturating_add(4096),
+                        );
+                    }
                     let shared_cfg = SharedCfg::new("cordis-server").add(http_cfg);
+                    let max_connections = ntex_state.config.max_connections;
 
                     let state_for_factory = Arc::clone(&ntex_state);
-                    let srv = match web::HttpServer::new(async move |_| {
-                        let state = Arc::clone(&state_for_factory);
-                        App::new().default_service(web::to(
-                            move |req: HttpRequest, payload: Payload| {
+                    let mut server_builder =
+                        web::HttpServer::new(async move |_| {
+                            let state = Arc::clone(&state_for_factory);
+                            let cfg_state = Arc::clone(&state);
+                            App::new()
+                            .configure(move |cfg| {
+                                if cfg_state.config.health.enabled {
+                                    let liveness_path =
+                                        cfg_state.config.health.liveness_path.trim().to_owned();
+                                    let readiness_path =
+                                        cfg_state.config.health.readiness_path.trim().to_owned();
+                                    if !liveness_path.is_empty() {
+                                        let liveness_state = Arc::clone(&cfg_state);
+                                        cfg.service(web::resource(liveness_path.clone()).to(
+                                            move |req: HttpRequest| {
+                                                let state = Arc::clone(&liveness_state);
+                                                async move {
+                                                    handle_liveness_probe(state, req).await
+                                                }
+                                            },
+                                        ));
+                                    }
+                                    if !readiness_path.is_empty()
+                                        && readiness_path != liveness_path
+                                    {
+                                        let readiness_state = Arc::clone(&cfg_state);
+                                        cfg.service(web::resource(readiness_path).to(
+                                            move |req: HttpRequest| {
+                                                let state = Arc::clone(&readiness_state);
+                                                async move {
+                                                    handle_readiness_probe(state, req).await
+                                                }
+                                            },
+                                        ));
+                                    }
+                                }
+                            })
+                            .default_service(web::to(move |req: HttpRequest, payload: Payload| {
                                 let state = Arc::clone(&state);
                                 async move { handle_ntex_request(state, req, payload).await }
-                            },
-                        ))
-                    })
-                    .workers(worker_count)
-                    .disable_signals()
-                    .listen(listener, shared_cfg)
-                    {
+                            }))
+                        })
+                        .workers(worker_count)
+                        .disable_signals();
+                    if max_connections > 0 {
+                        server_builder = server_builder.max_connections(max_connections);
+                    }
+                    let srv = match server_builder.listen(listener, shared_cfg) {
                         Ok(builder) => builder.run(),
                         Err(err) => {
                             let _ = ready_tx.send(Err(err.to_string()));
@@ -776,6 +830,46 @@ impl Server {
     /// Returns the number of currently running WebSocket heartbeat tasks.
     pub fn active_heartbeat_tasks(&self) -> usize {
         self.state.active_heartbeats.load(Ordering::SeqCst)
+    }
+
+    /// Returns the number of currently active in-flight HTTP requests.
+    pub fn active_requests(&self) -> usize {
+        self.state.active_requests.load(Ordering::SeqCst)
+    }
+
+    /// Registers a fiber-scoped async readiness health indicator for `/readyz`.
+    ///
+    /// The indicator is automatically unregistered when the owning `ctx` fiber disposes
+    /// or when the returned [`Disposable`] is disposed.
+    pub fn register_health_indicator<F>(
+        &self,
+        ctx: &Context,
+        name: impl Into<String>,
+        check: F,
+    ) -> Result<Disposable, CoreError>
+    where
+        F: Fn() -> BoxFuture<'static, Result<(), String>> + Send + Sync + 'static,
+    {
+        let indicator_name = name.into();
+        let check_fn: HealthIndicatorFn = Arc::new(check);
+        let registry = Arc::clone(&self.state.health_registry);
+        let label = format!("ctx.std.server.health.{indicator_name}");
+        ctx.effect(
+            move || {
+                let id = registry.register(indicator_name.clone(), Arc::clone(&check_fn));
+                let reg_rm = Arc::clone(&registry);
+                Ok(EffectOutput::sync(move || {
+                    reg_rm.unregister(id);
+                    Ok(())
+                }))
+            },
+            Some(&label),
+        )
+    }
+
+    /// Returns the number of currently registered readiness health indicators.
+    pub fn health_indicator_count(&self) -> usize {
+        self.state.health_registry.len()
     }
 
     fn apply_intercept(
@@ -1467,6 +1561,39 @@ impl Drop for ActiveRequestGuard {
     }
 }
 
+async fn handle_request_error(
+    state: &Arc<ServerState>,
+    req: &Request,
+    res: &Response,
+    err: ServerError,
+) {
+    let err_state = Arc::clone(state);
+    let err_clone = err.clone();
+    let req_clone = req.clone();
+    let res_clone = res.clone();
+    let err_payload = Arc::new(ServerErrorPayload {
+        error: err,
+        req: req.clone(),
+        res: res.clone(),
+    });
+    let cascade_res = state
+        .ctx
+        .events()
+        .cascade_async::<ServerErrorEvent, _>(err_payload, move || {
+            Box::pin(async move {
+                err_state.handle_error(&req_clone, &err_clone, &res_clone);
+                Ok(Ok(()))
+            })
+        })
+        .await;
+
+    match cascade_res {
+        Ok(Ok(())) => {}
+        Ok(Err(handler_err)) => state.handle_error(req, &handler_err, res),
+        Err(core_err) => state.handle_error(req, &ServerError::from(core_err), res),
+    }
+}
+
 async fn dispatch_http_request(state: &Arc<ServerState>, req: &Request, res: &Response) {
     let request_result: Result<(), ServerError> = if is_encoded(req.path()) {
         let payload = Arc::new(ServerRequestPayload {
@@ -1488,31 +1615,151 @@ async fn dispatch_http_request(state: &Arc<ServerState>, req: &Request, res: &Re
     };
 
     if let Err(err) = request_result {
-        let err_state = Arc::clone(state);
-        let err_clone = err.clone();
-        let req_clone = req.clone();
-        let res_clone = res.clone();
-        let err_payload = Arc::new(ServerErrorPayload {
-            error: err,
-            req: req.clone(),
-            res: res.clone(),
-        });
-        let cascade_res = state
-            .ctx
-            .events()
-            .cascade_async::<ServerErrorEvent, _>(err_payload, move || {
-                Box::pin(async move {
-                    err_state.handle_error(&req_clone, &err_clone, &res_clone);
-                    Ok(Ok(()))
-                })
-            })
-            .await;
+        handle_request_error(state, req, res, err).await;
+    }
+}
 
-        match cascade_res {
-            Ok(Ok(())) => {}
-            Ok(Err(handler_err)) => state.handle_error(req, &handler_err, res),
-            Err(core_err) => state.handle_error(req, &ServerError::from(core_err), res),
+#[inline]
+fn ms_to_ntex_seconds(ms: u64) -> Seconds {
+    if ms == 0 {
+        Seconds::ZERO
+    } else {
+        let secs = ms.div_ceil(1000).min(u16::MAX as u64) as u16;
+        Seconds(secs)
+    }
+}
+
+#[inline]
+fn request_header_bytes(req: &HttpRequest) -> usize {
+    req.headers().iter().fold(0usize, |acc, (name, value)| {
+        // Account for "name: value\r\n" wire framing (+4 bytes per header).
+        acc.saturating_add(name.as_str().len())
+            .saturating_add(value.as_bytes().len())
+            .saturating_add(4)
+    })
+}
+
+fn apply_security_headers(cfg: &SecurityHeadersConfig, headers: &mut Headers) {
+    if !cfg.enabled {
+        return;
+    }
+    if let Some(ref val) = cfg.x_content_type_options {
+        if !val.trim().is_empty() && !headers.has("x-content-type-options") {
+            headers.set("x-content-type-options", val.as_str());
         }
+    }
+    if let Some(ref val) = cfg.x_frame_options {
+        if !val.trim().is_empty() && !headers.has("x-frame-options") {
+            headers.set("x-frame-options", val.as_str());
+        }
+    }
+    if let Some(ref val) = cfg.referrer_policy {
+        if !val.trim().is_empty() && !headers.has("referrer-policy") {
+            headers.set("referrer-policy", val.as_str());
+        }
+    }
+    for (name, val) in &cfg.custom {
+        if !name.trim().is_empty() && !val.trim().is_empty() && !headers.has(name) {
+            headers.set(name.as_str(), val.as_str());
+        }
+    }
+}
+
+fn build_probe_response(
+    state: &ServerState,
+    ntex_req: &HttpRequest,
+    status: StatusCode,
+    report: &HealthReport,
+    force_close: bool,
+) -> HttpResponse {
+    let accept = ntex_req
+        .headers()
+        .get("accept")
+        .and_then(|v| v.to_str().ok());
+    let (content_type, body) = encode_health_report(report, accept);
+
+    let mut headers = Headers::new();
+    headers.set("content-type", content_type);
+    headers.set("cache-control", "no-store");
+    if force_close {
+        headers.set("connection", "close");
+    }
+    apply_security_headers(&state.config.security_headers, &mut headers);
+
+    let mut builder = HttpResponse::builder(status);
+    let mut wants_close = force_close;
+    apply_headers_to_builder(&headers, &mut builder, &mut wants_close);
+
+    let mut resp = if ntex_req.method() == Method::HEAD {
+        builder.body(ntex::http::body::Body::from_message(
+            ntex::http::body::SizedStream::new(
+                body.len() as u64,
+                futures_util::stream::empty::<
+                    Result<ntex::util::Bytes, std::rc::Rc<dyn std::error::Error>>,
+                >(),
+            ),
+        ))
+    } else {
+        builder.body(ntex::util::Bytes::from(body))
+    };
+    if wants_close {
+        resp.head_mut().set_connection_type(ConnectionType::Close);
+    }
+    resp
+}
+
+fn build_probe_method_not_allowed(state: &ServerState) -> HttpResponse {
+    let mut headers = Headers::new();
+    headers.set("allow", "GET, HEAD");
+    apply_security_headers(&state.config.security_headers, &mut headers);
+    let mut builder = HttpResponse::builder(StatusCode::METHOD_NOT_ALLOWED);
+    let mut wants_close = false;
+    apply_headers_to_builder(&headers, &mut builder, &mut wants_close);
+    builder.build()
+}
+
+async fn handle_liveness_probe(state: Arc<ServerState>, ntex_req: HttpRequest) -> HttpResponse {
+    if ntex_req.method() != Method::GET && ntex_req.method() != Method::HEAD {
+        return build_probe_method_not_allowed(&state);
+    }
+    let report = HealthReport {
+        status: HealthStatus::Ok,
+        indicators: Vec::new(),
+    };
+    build_probe_response(&state, &ntex_req, StatusCode::OK, &report, false)
+}
+
+async fn handle_readiness_probe(state: Arc<ServerState>, ntex_req: HttpRequest) -> HttpResponse {
+    if ntex_req.method() != Method::GET && ntex_req.method() != Method::HEAD {
+        return build_probe_method_not_allowed(&state);
+    }
+    if state.closing.load(Ordering::SeqCst) {
+        let report = HealthReport {
+            status: HealthStatus::Draining,
+            indicators: Vec::new(),
+        };
+        return build_probe_response(
+            &state,
+            &ntex_req,
+            StatusCode::SERVICE_UNAVAILABLE,
+            &report,
+            true,
+        );
+    }
+    let report = state
+        .health_registry
+        .evaluate_all(state.config.health.indicator_timeout_ms)
+        .await;
+    if report.status == HealthStatus::Ok {
+        build_probe_response(&state, &ntex_req, StatusCode::OK, &report, false)
+    } else {
+        build_probe_response(
+            &state,
+            &ntex_req,
+            StatusCode::SERVICE_UNAVAILABLE,
+            &report,
+            true,
+        )
     }
 }
 
@@ -1536,11 +1783,39 @@ async fn handle_ntex_request(
         .to_owned();
     let method = ntex_req.method().as_str().to_owned();
     let is_head = method == "HEAD";
+    let header_bytes = request_header_bytes(&ntex_req);
     let headers = ntex_headers_to_headers(&ntex_req);
     let accept_encoding = headers.get("accept-encoding");
     let (req_id, req_id_header) = state.resolve_request_id(&headers);
     let body_limit = state.config.body_limit;
     let res = Response::new();
+
+    if state.config.max_header_bytes > 0 && header_bytes > state.config.max_header_bytes {
+        let err = ServerError::from(
+            HttpError::new(431, Some("Request Header Fields Too Large"))
+                .with_code("REQUEST_HEADER_FIELDS_TOO_LARGE"),
+        );
+        let req =
+            Request::new(method.clone(), url, headers, None, body_limit).with_id(req_id.clone());
+        state.handle_error(&req, &err, &res);
+        let resp = build_ntex_response(
+            &state,
+            &res,
+            true,
+            is_head,
+            accept_encoding.as_deref(),
+            req_id_header.as_deref().map(|h| (h, req_id.as_str())),
+        )
+        .await;
+        state.log_request(&RequestLogEntry {
+            req_id,
+            method,
+            path,
+            status: resp.status().as_u16(),
+            latency: started.elapsed(),
+        });
+        return resp;
+    }
 
     if state.closing.load(Ordering::SeqCst) && state.config.return_503_on_closing {
         res.set_status(503);
@@ -1565,10 +1840,27 @@ async fn handle_ntex_request(
         return resp;
     }
 
+    let request_timeout_ms = state.config.request_timeout_ms;
     if is_bodyless_request(&payload, &headers) {
         let req =
             Request::new(method.clone(), url, headers, None, body_limit).with_id(req_id.clone());
-        dispatch_http_request(&state, &req, &res).await;
+        if request_timeout_ms > 0 {
+            if tokio::time::timeout(
+                Duration::from_millis(request_timeout_ms),
+                dispatch_http_request(&state, &req, &res),
+            )
+            .await
+            .is_err()
+            {
+                res.reset();
+                let err = ServerError::from(
+                    HttpError::new(504, Some("Gateway Timeout")).with_code("GATEWAY_TIMEOUT"),
+                );
+                handle_request_error(&state, &req, &res, err).await;
+            }
+        } else {
+            dispatch_http_request(&state, &req, &res).await;
+        }
     } else {
         let (demand_tx, demand_rx) = oneshot::channel::<mpsc::Sender<Result<Bytes, ServerError>>>();
         let req = Request::from_lazy_stream(
@@ -1583,12 +1875,25 @@ async fn handle_ntex_request(
             body_limit,
         )
         .with_id(req_id.clone());
-        drive_with_lazy_payload(
+        let dispatch_fut = drive_with_lazy_payload(
             payload,
             demand_rx,
             dispatch_http_request(&state, &req, &res),
-        )
-        .await;
+        );
+        if request_timeout_ms > 0 {
+            if tokio::time::timeout(Duration::from_millis(request_timeout_ms), dispatch_fut)
+                .await
+                .is_err()
+            {
+                res.reset();
+                let err = ServerError::from(
+                    HttpError::new(504, Some("Gateway Timeout")).with_code("GATEWAY_TIMEOUT"),
+                );
+                handle_request_error(&state, &req, &res, err).await;
+            }
+        } else {
+            dispatch_fut.await;
+        }
     }
 
     let resp = build_ntex_response(
@@ -1633,6 +1938,7 @@ async fn build_ntex_response(
             headers.set(header_name, req_id);
         }
     }
+    apply_security_headers(&state.config.security_headers, &mut headers);
     let status_code = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
 
     // RFC-compliant HEAD handling: inspect before reading/draining any body stream.

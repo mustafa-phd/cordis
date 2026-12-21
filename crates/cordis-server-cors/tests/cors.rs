@@ -897,3 +897,48 @@ async fn cordis_cors_pre_routing_middleware_error_honors_route_overrides() {
 
     ctx.fiber().dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn cordis_cors_propagates_invalid_route_override_on_preflight_and_actual_requests() {
+    let (ctx, server) = setup(Some(CorsConfig::new())).await;
+
+    // Invalid per-route CORS config: wildcard `*` combined with `credentials: true`.
+    let invalid = CorsConfig::new().with_credentials(true);
+    server
+        .get(
+            &ctx,
+            "/invalid-cors",
+            text_handler("should-not-succeed"),
+            CorsRouteOverride::apply_to(RouteOptions::new(), CorsRouteOverride::Custom(invalid)),
+        )
+        .unwrap();
+
+    // Preflight OPTIONS must surface a 500 error.
+    let preflight = send_raw(
+        server.port(),
+        "OPTIONS",
+        "/invalid-cors",
+        &[
+            ("Origin", "https://app.example.com"),
+            ("Access-Control-Request-Method", "GET"),
+        ],
+    )
+    .await;
+    assert_eq!(preflight.status, 500);
+
+    // Actual GET request must also propagate the error deterministically instead of swallowing it.
+    let actual = send_raw(
+        server.port(),
+        "GET",
+        "/invalid-cors",
+        &[("Origin", "https://app.example.com")],
+    )
+    .await;
+    assert_eq!(actual.status, 500);
+    assert!(
+        !actual.headers.contains_key("access-control-allow-origin"),
+        "invalid CORS override must not emit Access-Control-Allow-Origin"
+    );
+
+    ctx.fiber().dispose().await.unwrap();
+}

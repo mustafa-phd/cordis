@@ -16,6 +16,7 @@ pub mod accept;
 pub mod body;
 pub mod error;
 pub mod events;
+pub mod health;
 pub mod protocol;
 pub mod route;
 pub mod wasm;
@@ -44,13 +45,19 @@ pub use events::{
     ServerRouteCheckEvent, ServerRouteCheckPayload, ServerRouteRequestEvent,
     ServerRouteRequestPayload, ServerUpgradeEvent, ServerUpgradePayload,
 };
+pub use health::{encode_health_report, wants_postcard, HealthIndicatorFn, HealthRegistry};
 pub use protocol::{
     BodyLimit, CompressionConfig, CompressionEncoding, CompressionOptions, ErrorEnvelope,
-    ForceCloseConnections, HttpRequestEnvelope, HttpResponseEnvelope, RouteDescriptor, RouteKind,
-    RouteOptionValue, RouteOptions, RoutePatternDescriptor, ServerConfig, ServerIntercept,
+    ForceCloseConnections, HealthProbeConfig, HealthReport, HealthStatus, HttpRequestEnvelope,
+    HttpResponseEnvelope, IndicatorReport, RouteDescriptor, RouteKind, RouteOptionValue,
+    RouteOptions, RoutePatternDescriptor, SecurityHeadersConfig, ServerConfig, ServerIntercept,
     WasmRequestEnvelope, WasmResponseEnvelope, WsAcceptOptions, DEFAULT_BODY_LIMIT,
-    DEFAULT_CLOSE_TIMEOUT_MS, DEFAULT_COMPRESSION_THRESHOLD, DEFAULT_REQUEST_ID_HEADER,
-    DEFAULT_WS_MAX_PAYLOAD, POSTCARD_CONTENT_TYPE,
+    DEFAULT_CLIENT_REQUEST_TIMEOUT_MS, DEFAULT_CLOSE_TIMEOUT_MS, DEFAULT_COMPRESSION_THRESHOLD,
+    DEFAULT_HEALTH_INDICATOR_TIMEOUT_MS, DEFAULT_HEALTH_LIVENESS_PATH,
+    DEFAULT_HEALTH_READINESS_PATH, DEFAULT_KEEP_ALIVE_MS, DEFAULT_MAX_CONNECTIONS,
+    DEFAULT_MAX_HEADER_BYTES, DEFAULT_REFERRER_POLICY, DEFAULT_REQUEST_ID_HEADER,
+    DEFAULT_REQUEST_TIMEOUT_MS, DEFAULT_WS_MAX_PAYLOAD, DEFAULT_X_CONTENT_TYPE_OPTIONS,
+    DEFAULT_X_FRAME_OPTIONS, POSTCARD_CONTENT_TYPE,
 };
 pub use route::{
     decode_uri_component, is_encoded, CompiledRoute, RouteIndex, RouteMatch, RouteParams,
