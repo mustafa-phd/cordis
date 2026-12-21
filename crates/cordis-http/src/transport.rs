@@ -1104,15 +1104,23 @@ mod native {
         let response_url = url_for_body.clone();
 
         ntex::rt::spawn(async move {
-            while let Some(next_chunk) = read_ntex_next_chunk(
-                &mut resp,
-                signal_for_body.as_ref(),
-                body_timeout_ms,
-                &method_for_body,
-                &url_for_body,
-            )
-            .await
-            {
+            loop {
+                let next_chunk = tokio::select! {
+                    _ = chunk_tx.closed() => {
+                        // Consumer dropped/cancelled the stream -> drop `resp` to close connection immediately.
+                        break;
+                    }
+                    chunk = read_ntex_next_chunk(
+                        &mut resp,
+                        signal_for_body.as_ref(),
+                        body_timeout_ms,
+                        &method_for_body,
+                        &url_for_body,
+                    ) => chunk,
+                };
+                let Some(next_chunk) = next_chunk else {
+                    break;
+                };
                 match next_chunk {
                     Ok(bytes) => {
                         if chunk_tx.send(Ok(BodyChunk::Ntex(bytes))).await.is_err() {
@@ -1483,16 +1491,18 @@ mod native {
 
         ntex::rt::spawn(async move {
             let mut reader = head.reader;
-            let completed = stream_http1_body(
-                &mut reader,
-                head.framing,
-                signal_for_body.as_ref(),
-                body_timeout_ms,
-                &method_for_body,
-                &url_for_body,
-                &chunk_tx,
-            )
-            .await;
+            let completed = tokio::select! {
+                _ = chunk_tx.closed() => false,
+                done = stream_http1_body(
+                    &mut reader,
+                    head.framing,
+                    signal_for_body.as_ref(),
+                    body_timeout_ms,
+                    &method_for_body,
+                    &url_for_body,
+                    &chunk_tx,
+                ) => done,
+            };
 
             // Return the socket to the idle pool ONLY after a clean keep-alive body completion
             // and BEFORE dropping `chunk_tx` so sequential callers immediately observe it.

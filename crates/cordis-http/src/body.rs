@@ -13,6 +13,7 @@ use serde::de::DeserializeOwned;
 use crate::config::{DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_SSE_EVENT_BYTES, HttpHeaders};
 use crate::error::HttpError;
 use crate::event_stream::{EventStream, parse_event_stream_with_limit};
+use crate::events::AbortSubscription;
 use crate::multipart::MultipartForm;
 
 /// Boxed `Send` byte stream for streaming request/response bodies.
@@ -502,6 +503,26 @@ pub struct HttpRequestMeta {
     pub url: String,
 }
 
+struct AbortGuardedStream<S> {
+    inner: S,
+    guard: Option<AbortSubscription>,
+}
+
+impl<S: Stream + Unpin> Stream for AbortGuardedStream<S> {
+    type Item = S::Item;
+
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        let poll = Pin::new(&mut self.inner).poll_next(cx);
+        if matches!(poll, std::task::Poll::Ready(None)) {
+            self.guard = None;
+        }
+        poll
+    }
+}
+
 enum ResponseBodyInner {
     Buffered(Option<Bytes>),
     Stream(Option<BoxByteStream>),
@@ -632,6 +653,37 @@ impl ResponseBody {
         *lock(&self.inner) = ResponseBodyInner::Stream(Some(stream));
         self.max_body_bytes = max_body_bytes.filter(|&n| n > 0);
         self.declared_content_length = None;
+    }
+
+    /// Attaches an [`AbortSubscription`] to a streaming response body so the
+    /// subscription stays alive while chunks are being read and unregisters
+    /// immediately once the stream completes, is cancelled, or is dropped.
+    ///
+    /// For already-buffered or empty bodies, `guard` is dropped immediately.
+    pub(crate) fn attach_abort_guard(&mut self, guard: AbortSubscription) {
+        let mut inner = lock(&self.inner);
+        match &mut *inner {
+            ResponseBodyInner::Stream(slot) => {
+                if let Some(stream) = slot.take() {
+                    *slot = Some(Box::pin(AbortGuardedStream {
+                        inner: stream,
+                        guard: Some(guard),
+                    }));
+                }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            ResponseBodyInner::NtexStream(slot) => {
+                if let Some(stream) = slot.take() {
+                    *slot = Some(Box::pin(AbortGuardedStream {
+                        inner: stream,
+                        guard: Some(guard),
+                    }));
+                }
+            }
+            ResponseBodyInner::Buffered(_) => {}
+            #[cfg(not(target_arch = "wasm32"))]
+            ResponseBodyInner::NtexBuffered(_) => {}
+        }
     }
 
     /// Cancels and drops any unread stream or buffer.

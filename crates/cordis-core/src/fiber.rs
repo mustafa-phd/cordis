@@ -21,7 +21,7 @@ use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::task::{Context as TaskContext, Poll, Waker};
 use std::time::Duration;
 
@@ -332,11 +332,186 @@ impl Future for DisposeEffectFuture {
 
 // ---- AbortController / AbortSignal ----
 
+enum AbortListener {
+    Plain(Box<dyn FnOnce() + Send>),
+    WithReason(Box<dyn FnOnce(&str) + Send>),
+}
+
+impl AbortListener {
+    fn invoke(self, reason: &str) {
+        match self {
+            Self::Plain(f) => f(),
+            Self::WithReason(f) => f(reason),
+        }
+    }
+}
+
+enum ListenerSlot {
+    Occupied {
+        generation: u64,
+        listener: AbortListener,
+    },
+    Vacant {
+        generation: u64,
+        next_free: Option<usize>,
+    },
+}
+
+struct AbortListenerSlab {
+    slots: Vec<ListenerSlot>,
+    free_head: Option<usize>,
+    len: usize,
+}
+
+impl AbortListenerSlab {
+    fn new() -> Self {
+        Self {
+            slots: Vec::new(),
+            free_head: None,
+            len: 0,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn insert(&mut self, listener: AbortListener) -> (usize, u64) {
+        if let Some(index) = self.free_head {
+            let (generation, next_free) = match &self.slots[index] {
+                ListenerSlot::Vacant {
+                    generation,
+                    next_free,
+                } => (*generation, *next_free),
+                ListenerSlot::Occupied { .. } => {
+                    unreachable!("free_head must point to a vacant slab slot")
+                }
+            };
+            self.free_head = next_free;
+            self.slots[index] = ListenerSlot::Occupied {
+                generation,
+                listener,
+            };
+            self.len += 1;
+            (index, generation)
+        } else {
+            let index = self.slots.len();
+            let generation = 1;
+            self.slots.push(ListenerSlot::Occupied {
+                generation,
+                listener,
+            });
+            self.len += 1;
+            (index, generation)
+        }
+    }
+
+    fn remove(&mut self, index: usize, generation: u64) -> Option<AbortListener> {
+        let slot = self.slots.get_mut(index)?;
+        match slot {
+            ListenerSlot::Occupied {
+                generation: slot_gen,
+                ..
+            } if *slot_gen == generation => {
+                let next_gen = slot_gen.wrapping_add(1);
+                let prev = std::mem::replace(
+                    slot,
+                    ListenerSlot::Vacant {
+                        generation: next_gen,
+                        next_free: self.free_head,
+                    },
+                );
+                self.free_head = Some(index);
+                self.len -= 1;
+                match prev {
+                    ListenerSlot::Occupied { listener, .. } => Some(listener),
+                    ListenerSlot::Vacant { .. } => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn drain(&mut self) -> Vec<AbortListener> {
+        self.free_head = None;
+        let count = self.len;
+        self.len = 0;
+        let slots = std::mem::take(&mut self.slots);
+        let mut listeners = Vec::with_capacity(count);
+        for slot in slots {
+            if let ListenerSlot::Occupied { listener, .. } = slot {
+                listeners.push(listener);
+            }
+        }
+        listeners
+    }
+}
+
 struct AbortInner {
     aborted: AtomicBool,
     reason: Mutex<Option<String>>,
-    listeners: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
+    listeners: Mutex<AbortListenerSlab>,
     wakers: Mutex<Vec<Waker>>,
+}
+
+/// RAII guard returned by scoped [`AbortSignal`] listener registration APIs.
+///
+/// Dropping an [`AbortSubscription`] unregisters the associated abort listener
+/// in O(1) time. Call [`AbortSubscription::detach`] to keep the listener
+/// registered for the lifetime of the [`AbortSignal`].
+#[must_use = "dropping an AbortSubscription unregisters the abort listener; call `.detach()` to keep it registered"]
+pub struct AbortSubscription {
+    inner: Option<Weak<AbortInner>>,
+    slot: usize,
+    generation: u64,
+}
+
+impl std::fmt::Debug for AbortSubscription {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AbortSubscription")
+            .field("active", &self.inner.is_some())
+            .field("slot", &self.slot)
+            .field("generation", &self.generation)
+            .finish()
+    }
+}
+
+impl AbortSubscription {
+    fn new(inner: Weak<AbortInner>, slot: usize, generation: u64) -> Self {
+        Self {
+            inner: Some(inner),
+            slot,
+            generation,
+        }
+    }
+
+    fn inert() -> Self {
+        Self {
+            inner: None,
+            slot: 0,
+            generation: 0,
+        }
+    }
+
+    /// Detaches this subscription so the listener remains registered until the
+    /// [`AbortSignal`] aborts or is dropped.
+    pub fn detach(mut self) {
+        self.inner = None;
+    }
+}
+
+impl Drop for AbortSubscription {
+    fn drop(&mut self) {
+        let Some(weak) = self.inner.take() else {
+            return;
+        };
+        let Some(inner) = weak.upgrade() else {
+            return;
+        };
+        // Drop any removed listener outside the slab mutex to avoid re-entrant deadlocks.
+        let removed = lock(&inner.listeners).remove(self.slot, self.generation);
+        drop(removed);
+    }
 }
 
 /// Abort signal for a single execution of a [`Fiber`] or standalone [`AbortController`],
@@ -360,7 +535,7 @@ impl AbortSignal {
             inner: Arc::new(AbortInner {
                 aborted: AtomicBool::new(false),
                 reason: Mutex::new(None),
-                listeners: Mutex::new(Vec::new()),
+                listeners: Mutex::new(AbortListenerSlab::new()),
                 wakers: Mutex::new(Vec::new()),
             }),
         }
@@ -371,7 +546,7 @@ impl AbortSignal {
             inner: Arc::new(AbortInner {
                 aborted: AtomicBool::new(true),
                 reason: Mutex::new(None),
-                listeners: Mutex::new(Vec::new()),
+                listeners: Mutex::new(AbortListenerSlab::new()),
                 wakers: Mutex::new(Vec::new()),
             }),
         }
@@ -387,9 +562,78 @@ impl AbortSignal {
         lock(&self.inner.reason).clone()
     }
 
+    /// Returns the number of currently registered active abort listeners.
+    pub fn listener_count(&self) -> usize {
+        lock(&self.inner.listeners).len()
+    }
+
     /// Checks whether two signals refer to the exact same execution controller.
     pub fn ptr_eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    /// Registers a scoped listener invoked when this signal aborts (or immediately if already aborted).
+    ///
+    /// Dropping the returned [`AbortSubscription`] unregisters the listener in O(1) time.
+    pub fn on_abort_scoped<F>(&self, listener: F) -> AbortSubscription
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        if self.is_aborted() {
+            listener();
+            return AbortSubscription::inert();
+        }
+        let mut listener = Some(listener);
+        let subscription = {
+            let mut listeners = lock(&self.inner.listeners);
+            if !self.is_aborted() {
+                let (slot, generation) =
+                    listeners.insert(AbortListener::Plain(Box::new(listener.take().unwrap())));
+                AbortSubscription::new(Arc::downgrade(&self.inner), slot, generation)
+            } else {
+                AbortSubscription::inert()
+            }
+        };
+        if let Some(f) = listener {
+            f();
+        }
+        subscription
+    }
+
+    /// Registers a scoped one-shot listener receiving the abort reason (defaulting to `"aborted"`),
+    /// invoked immediately if already aborted or when aborted.
+    ///
+    /// Dropping the returned [`AbortSubscription`] unregisters the listener in O(1) time.
+    pub fn on_abort_with_reason_scoped<F>(&self, listener: F) -> AbortSubscription
+    where
+        F: FnOnce(&str) + Send + 'static,
+    {
+        if self.is_aborted() {
+            let reason = lock(&self.inner.reason)
+                .clone()
+                .unwrap_or_else(|| "aborted".to_owned());
+            listener(&reason);
+            return AbortSubscription::inert();
+        }
+        let mut listener = Some(listener);
+        let subscription = {
+            let mut listeners = lock(&self.inner.listeners);
+            if !self.is_aborted() {
+                let (slot, generation) = listeners.insert(AbortListener::WithReason(Box::new(
+                    listener.take().unwrap(),
+                )));
+                AbortSubscription::new(Arc::downgrade(&self.inner), slot, generation)
+            } else {
+                AbortSubscription::inert()
+            }
+        };
+        if let Some(f) = listener {
+            let reason = lock(&self.inner.reason)
+                .clone()
+                .unwrap_or_else(|| "aborted".to_owned());
+            f(&reason);
+        }
+        subscription
     }
 
     /// Registers a listener invoked when this signal aborts (or immediately if already aborted).
@@ -397,20 +641,7 @@ impl AbortSignal {
     where
         F: FnOnce() + Send + 'static,
     {
-        if self.is_aborted() {
-            listener();
-            return;
-        }
-        let mut listener = Some(listener);
-        {
-            let mut listeners = lock(&self.inner.listeners);
-            if !self.is_aborted() {
-                listeners.push(Box::new(listener.take().unwrap()));
-            }
-        }
-        if let Some(f) = listener {
-            f();
-        }
+        self.on_abort_scoped(listener).detach();
     }
 
     /// Registers a one-shot listener receiving the abort reason (defaulting to `"aborted"`),
@@ -419,13 +650,7 @@ impl AbortSignal {
     where
         F: FnOnce(&str) + Send + 'static,
     {
-        let inner = Arc::clone(&self.inner);
-        self.on_abort(move || {
-            let reason = lock(&inner.reason)
-                .clone()
-                .unwrap_or_else(|| "aborted".to_owned());
-            listener(&reason);
-        });
+        self.on_abort_with_reason_scoped(listener).detach();
     }
 
     /// Returns a future that resolves once this signal is aborted.
@@ -448,16 +673,24 @@ impl AbortSignal {
     }
 
     fn trigger_with_reason(&self, reason: Option<String>) {
-        if self.inner.aborted.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        if let Some(reason_str) = reason {
-            *lock(&self.inner.reason) = Some(reason_str);
-        }
-        let listeners = std::mem::take(&mut *lock(&self.inner.listeners));
+        let resolved_reason = {
+            let mut reason_guard = lock(&self.inner.reason);
+            if self.inner.aborted.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            if let Some(reason_str) = reason {
+                *reason_guard = Some(reason_str.clone());
+                reason_str
+            } else {
+                "aborted".to_owned()
+            }
+        };
+        let listeners = lock(&self.inner.listeners).drain();
         let wakers = std::mem::take(&mut *lock(&self.inner.wakers));
         for listener in listeners {
-            let _ = std::panic::catch_unwind(AssertUnwindSafe(listener));
+            let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                listener.invoke(&resolved_reason);
+            }));
         }
         for waker in wakers {
             waker.wake();
@@ -3220,5 +3453,170 @@ mod tests {
 
         fiber.dispose().await.unwrap();
         assert!(disposed.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn abort_slab_reuses_slots_for_10000_scoped_listeners() {
+        let controller = AbortController::new();
+        let signal = controller.signal();
+        let fired = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        for i in 0..10_000usize {
+            let fired_clone = Arc::clone(&fired);
+            if i % 2 == 0 {
+                let sub = signal.on_abort_scoped(move || {
+                    fired_clone.fetch_add(1, Ordering::SeqCst);
+                });
+                assert_eq!(signal.listener_count(), 1);
+                drop(sub);
+            } else {
+                let sub = signal.on_abort_with_reason_scoped(move |_reason| {
+                    fired_clone.fetch_add(1, Ordering::SeqCst);
+                });
+                assert_eq!(signal.listener_count(), 1);
+                drop(sub);
+            }
+            assert_eq!(signal.listener_count(), 0);
+        }
+
+        // Sequential register/drop must reuse slot 0 in O(1) without growing the backing vec.
+        assert_eq!(lock(&signal.inner.listeners).slots.len(), 1);
+
+        // Batch register, interleaved drop, re-register, then drop all: backing vec stays bounded.
+        let mut subs: Vec<Option<AbortSubscription>> = (0..64)
+            .map(|_| {
+                let fired_clone = Arc::clone(&fired);
+                Some(signal.on_abort_scoped(move || {
+                    fired_clone.fetch_add(1, Ordering::SeqCst);
+                }))
+            })
+            .collect();
+        assert_eq!(signal.listener_count(), 64);
+        assert_eq!(lock(&signal.inner.listeners).slots.len(), 64);
+
+        for idx in (0..64).step_by(2) {
+            subs[idx].take();
+        }
+        assert_eq!(signal.listener_count(), 32);
+
+        let mut replacement = Vec::new();
+        for _ in 0..32 {
+            let fired_clone = Arc::clone(&fired);
+            replacement.push(signal.on_abort_with_reason_scoped(move |_| {
+                fired_clone.fetch_add(1, Ordering::SeqCst);
+            }));
+        }
+        assert_eq!(signal.listener_count(), 64);
+        assert_eq!(lock(&signal.inner.listeners).slots.len(), 64);
+
+        drop(subs);
+        drop(replacement);
+        assert_eq!(signal.listener_count(), 0);
+
+        controller.abort_with_reason("done");
+        assert_eq!(fired.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn abort_slab_stale_generation_guard_never_removes_reused_slot() {
+        let controller = AbortController::new();
+        let signal = controller.signal();
+
+        let sub_a = signal.on_abort_scoped(|| {});
+        let slot_a = sub_a.slot;
+        let gen_a = sub_a.generation;
+        drop(sub_a);
+        assert_eq!(signal.listener_count(), 0);
+
+        let received = Arc::new(Mutex::new(None::<String>));
+        let received_clone = Arc::clone(&received);
+        let sub_b = signal.on_abort_with_reason_scoped(move |reason| {
+            *lock(&received_clone) = Some(reason.to_owned());
+        });
+        assert_eq!(sub_b.slot, slot_a);
+        assert_ne!(sub_b.generation, gen_a);
+        assert_eq!(signal.listener_count(), 1);
+
+        // Dropping a stale guard with the old generation must NOT remove sub_b.
+        let stale = AbortSubscription::new(Arc::downgrade(&signal.inner), slot_a, gen_a);
+        drop(stale);
+        assert_eq!(signal.listener_count(), 1);
+
+        controller.abort_with_reason("expected-reason");
+        assert_eq!(lock(&received).as_deref(), Some("expected-reason"));
+        assert_eq!(signal.listener_count(), 0);
+        drop(sub_b);
+    }
+
+    #[test]
+    fn abort_subscription_drop_inside_callback_is_lock_safe() {
+        let controller = AbortController::new();
+        let signal = controller.signal();
+
+        let other_slot: Arc<Mutex<Option<AbortSubscription>>> = Arc::new(Mutex::new(None));
+        let other_for_cb = Arc::clone(&other_slot);
+        let ran = Arc::new(Mutex::new(None::<String>));
+        let ran_clone = Arc::clone(&ran);
+
+        let sub1 = signal.on_abort_with_reason_scoped(move |reason| {
+            // Dropping another subscription on the same AbortSignal inside the callback must not deadlock.
+            let _ = lock(&other_for_cb).take();
+            *lock(&ran_clone) = Some(reason.to_owned());
+        });
+        let sub2 = signal.on_abort_scoped(|| {});
+        *lock(&other_slot) = Some(sub2);
+        assert_eq!(signal.listener_count(), 2);
+
+        controller.abort_with_reason("reentrant-cancel");
+        assert_eq!(lock(&ran).as_deref(), Some("reentrant-cancel"));
+        assert_eq!(signal.listener_count(), 0);
+        drop(sub1);
+    }
+
+    #[test]
+    fn abort_on_abort_with_reason_has_no_reference_cycle() {
+        let controller = AbortController::new();
+        let signal = controller.signal();
+        let weak = Arc::downgrade(&signal.inner);
+
+        signal.on_abort_with_reason(|_reason| {});
+        signal.on_abort_with_reason_scoped(|_reason| {}).detach();
+        assert_eq!(signal.listener_count(), 2);
+        assert!(weak.upgrade().is_some());
+
+        drop(signal);
+        drop(controller);
+
+        // No strong Arc<AbortInner> cycle exists inside listeners, so AbortInner frees immediately.
+        assert_eq!(weak.strong_count(), 0);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn abort_subscription_detach_and_already_aborted_behavior() {
+        let controller = AbortController::new();
+        let signal = controller.signal();
+
+        let got = Arc::new(Mutex::new(None::<String>));
+        let got_clone = Arc::clone(&got);
+        signal
+            .on_abort_with_reason_scoped(move |reason| {
+                *lock(&got_clone) = Some(reason.to_owned());
+            })
+            .detach();
+        assert_eq!(signal.listener_count(), 1);
+
+        controller.abort_with_reason("shutdown");
+        assert_eq!(lock(&got).as_deref(), Some("shutdown"));
+        assert_eq!(signal.listener_count(), 0);
+
+        let immediate = Arc::new(Mutex::new(None::<String>));
+        let immediate_clone = Arc::clone(&immediate);
+        let sub = signal.on_abort_with_reason_scoped(move |reason| {
+            *lock(&immediate_clone) = Some(reason.to_owned());
+        });
+        assert_eq!(lock(&immediate).as_deref(), Some("shutdown"));
+        assert_eq!(signal.listener_count(), 0);
+        drop(sub);
     }
 }

@@ -8,6 +8,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+pub use cordis_core::AbortSubscription;
 use cordis_core::{
     AbortController as CoreAbortController, AbortSignal as CoreAbortSignal, AbortedReasonFuture,
     AsyncCascadeMode, CascadeMode, EventKey,
@@ -86,6 +87,21 @@ impl AbortSignal {
     /// Returns the abort reason string, if aborted.
     pub fn reason(&self) -> Option<String> {
         self.inner.reason()
+    }
+
+    /// Returns the number of currently registered active abort listeners.
+    pub fn listener_count(&self) -> usize {
+        self.inner.listener_count()
+    }
+
+    /// Registers a scoped one-shot callback invoked immediately if already aborted, or when aborted.
+    ///
+    /// Dropping the returned [`AbortSubscription`] unregisters the callback in O(1) time.
+    pub fn on_abort_scoped<F>(&self, cb: F) -> AbortSubscription
+    where
+        F: FnOnce(&str) + Send + 'static,
+    {
+        self.inner.on_abort_with_reason_scoped(cb)
     }
 
     /// Registers a one-shot callback invoked immediately if already aborted, or when aborted.
