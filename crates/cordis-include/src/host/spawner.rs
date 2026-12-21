@@ -2,6 +2,8 @@ use std::any::Any;
 use std::collections::{BTreeMap, HashMap, HashSet};
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::group::{CommitHook, Group, GroupCommitCallback, SpecSpawner};
@@ -31,6 +33,11 @@ use super::types::{
 use super::wasm_path::{resolve_confined_wasm_path, resolve_confined_wasm_path_async};
 #[cfg(not(target_arch = "wasm32"))]
 use super::wasm_table::{ActiveWasmPlugin, WasmPluginTable};
+#[cfg(not(target_arch = "wasm32"))]
+use super::wasm_validation::{
+    SharedValidatedWasmBatch, decl_validation_key, lookup_shared_validated_wasm,
+    new_shared_validated_wasm_batch,
+};
 
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone)]
@@ -38,6 +45,7 @@ struct WasmSpawnerState {
     loader: Arc<Mutex<Option<WasmPluginLoader>>>,
     plugins: WasmPluginTable,
     base_dir: Option<PathBuf>,
+    validated_batch: SharedValidatedWasmBatch,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -93,6 +101,7 @@ pub(crate) fn build_spec_spawner_with_isolates(
             None,
             WasmPluginTable::new(),
             None,
+            new_shared_validated_wasm_batch(),
             active_isolates,
             global_realms,
             on_commit,
@@ -130,6 +139,7 @@ pub fn build_spec_spawner_with_wasm(
         wasm_loader,
         wasm_plugins,
         base_dir,
+        new_shared_validated_wasm_batch(),
         Arc::new(Mutex::new(BTreeMap::new())),
         Arc::new(Mutex::new(HashMap::new())),
         None,
@@ -137,11 +147,13 @@ pub fn build_spec_spawner_with_wasm(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_spec_spawner_with_wasm_and_isolates(
     components: ComponentMap,
     wasm_loader: Option<WasmPluginLoader>,
     wasm_plugins: WasmPluginTable,
     base_dir: Option<PathBuf>,
+    validated_batch: SharedValidatedWasmBatch,
     active_isolates: ActiveIsolateMap,
     global_realms: GlobalRealmMap,
     on_commit: Option<GroupCommitCallback>,
@@ -156,6 +168,7 @@ pub(crate) fn build_spec_spawner_with_wasm_and_isolates(
         loader: Arc::new(Mutex::new(wasm_loader)),
         plugins: wasm_plugins,
         base_dir,
+        validated_batch,
     };
     build_spec_spawner_internal(components, wasm, active_isolates, global_realms, on_commit)
 }
@@ -392,26 +405,47 @@ fn spawn_inner_fiber(
 
     #[cfg(not(target_arch = "wasm32"))]
     if is_wasm_specifier(&name) {
-        let resolved_path = env.wasm.resolve_wasm_path(&name)?;
         let loader = env.wasm.get_or_init_loader()?;
-        let initial_manifest = parse_decl_wasm_manifest(decl)?;
-        if let Some(ref schema) = initial_manifest.config_schema {
-            validate_decl_wasm_config(&name, decl.get("config"), schema)?;
-        }
-        loader
-            .resolve_manifest_limits(&initial_manifest)
-            .map_err(|err| CoreError::custom(format!("INVALID_WASM_MANIFEST: {err}")))?;
-        loader
-            .resolve_manifest_fs_scope(&initial_manifest)
-            .map_err(|err| CoreError::custom(format!("INVALID_WASM_MANIFEST: {err}")))?;
+        let decl_key = decl_validation_key(decl);
+        let (resolved_path, initial_manifest) = if let Some(entry) =
+            lookup_shared_validated_wasm(&env.wasm.validated_batch, &decl_key)
+        {
+            if !entry.checked_with_loader {
+                loader
+                    .resolve_manifest_limits(&entry.manifest)
+                    .map_err(|err| CoreError::custom(format!("INVALID_WASM_MANIFEST: {err}")))?;
+                loader
+                    .resolve_manifest_fs_scope(&entry.manifest)
+                    .map_err(|err| CoreError::custom(format!("INVALID_WASM_MANIFEST: {err}")))?;
+            }
+            (entry.path, entry.manifest)
+        } else {
+            let resolved_path = env.wasm.resolve_wasm_path(&name)?;
+            let manifest = Arc::new(parse_decl_wasm_manifest(decl)?);
+            if let Some(ref schema) = manifest.config_schema {
+                validate_decl_wasm_config(&name, decl.get("config"), schema)?;
+            }
+            loader
+                .resolve_manifest_limits(&manifest)
+                .map_err(|err| CoreError::custom(format!("INVALID_WASM_MANIFEST: {err}")))?;
+            loader
+                .resolve_manifest_fs_scope(&manifest)
+                .map_err(|err| CoreError::custom(format!("INVALID_WASM_MANIFEST: {err}")))?;
+            (resolved_path, manifest)
+        };
 
         let inject = initial_manifest.to_inject();
         let plugins_table = env.wasm.plugins.clone();
         let base_dir = env.wasm.base_dir.clone();
         let specifier = name.clone();
+        let initial_decl = decl.clone();
+        let initial_activation = Arc::new(AtomicBool::new(true));
 
         let wrapper = Component::from_executor(Arc::new(move |ctx, raw_config| {
             let resolved_path = resolved_path.clone();
+            let initial_manifest = Arc::clone(&initial_manifest);
+            let initial_decl = initial_decl.clone();
+            let initial_activation = Arc::clone(&initial_activation);
             let base_dir = base_dir.clone();
             let loader = loader.clone();
             let plugins_table = plugins_table.clone();
@@ -426,19 +460,26 @@ fn spawn_inner_fiber(
                     return Ok(EffectOutput::None);
                 }
 
-                let manifest = Arc::new(parse_decl_wasm_manifest(&current_decl)?);
-                if let Some(ref schema) = manifest.config_schema {
-                    validate_decl_wasm_config(&specifier, current_decl.get("config"), schema)?;
-                }
+                let is_initial = initial_activation.swap(false, Ordering::AcqRel)
+                    && *current_decl == initial_decl;
 
-                let compile_path = if base_dir.is_some() {
-                    resolve_confined_wasm_path_async(&specifier, base_dir.as_deref())
-                        .await
-                        .map_err(|err| {
-                            CoreError::custom(format!("WASM_PATH_OUTSIDE_BASE_DIR: {err}"))
-                        })?
+                let (manifest, compile_path) = if is_initial {
+                    (initial_manifest, resolved_path)
                 } else {
-                    resolved_path.clone()
+                    let manifest = Arc::new(parse_decl_wasm_manifest(&current_decl)?);
+                    if let Some(ref schema) = manifest.config_schema {
+                        validate_decl_wasm_config(&specifier, current_decl.get("config"), schema)?;
+                    }
+                    let compile_path = if base_dir.is_some() {
+                        resolve_confined_wasm_path_async(&specifier, base_dir.as_deref())
+                            .await
+                            .map_err(|err| {
+                                CoreError::custom(format!("WASM_PATH_OUTSIDE_BASE_DIR: {err}"))
+                            })?
+                    } else {
+                        resolved_path
+                    };
+                    (manifest, compile_path)
                 };
 
                 // Verify integrity pins and compile asynchronously via `tokio::fs` + `spawn_blocking`

@@ -114,11 +114,14 @@ impl Include {
             (loader, _) => loader,
         };
         #[cfg(not(target_arch = "wasm32"))]
+        let validated_wasm_batch = host::new_shared_validated_wasm_batch();
+        #[cfg(not(target_arch = "wasm32"))]
         let spawner = host::build_spec_spawner_with_wasm_and_isolates(
             components.clone(),
             wasm_loader.clone(),
             wasm_plugins.clone(),
             base_dir.clone(),
+            Arc::clone(&validated_wasm_batch),
             Arc::clone(&active_isolates),
             Arc::clone(&global_realms),
             Some(Arc::clone(&on_commit)),
@@ -134,7 +137,9 @@ impl Include {
         let mut host = NativeSpecHost::new(group, components).with_active_isolates(active_isolates);
         #[cfg(not(target_arch = "wasm32"))]
         {
-            host = host.with_wasm_plugins(wasm_plugins);
+            host = host
+                .with_wasm_plugins(wasm_plugins)
+                .with_shared_validated_wasm(validated_wasm_batch);
             if let Some(loader) = wasm_loader {
                 host = host.with_wasm_loader(loader);
             }

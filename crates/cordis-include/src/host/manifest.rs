@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use cordis_core::CoreError;
 use cordis_spec::ConfigValue;
 use cordis_wasm_host::{
@@ -10,9 +12,11 @@ use super::types::unwrap_raw;
 
 /// Parses a declarative `.wasm` config entry into a validated [`WasmPluginManifest`].
 ///
-/// Recognizes `inject`, `events` (or `allowed_events`), `fs_root` (or `fsRoot`),
-/// `limits`, `config_schema` (or `configSchema`), `sha256` (or `expected_sha256`),
-/// and `signature`.
+/// Recognizes `inject`, `events` (or `allowed_events`), `allowed_outbound_hosts`
+/// (or `allowedOutboundHosts`), `allowed_env` (or `allowedEnv`), `allowed_kv_stores`
+/// (or `allowedKvStores`), `allowed_variables` (or `allowedVariables`),
+/// `fs_root` (or `fsRoot`), `limits`, `config_schema` (or `configSchema`),
+/// `blake3` (or `expected_blake3`), `sha256` (or `expected_sha256`), and `signature`.
 pub fn parse_decl_wasm_manifest(decl: &ConfigValue) -> Result<WasmPluginManifest, CoreError> {
     let decl = unwrap_raw(decl);
     let specifier = decl
@@ -29,40 +33,52 @@ pub fn parse_decl_wasm_manifest(decl: &ConfigValue) -> Result<WasmPluginManifest
     let mut manifest = WasmPluginManifest::new(logical_name).with_inject(inject.names());
 
     if let Some(events_raw) = decl.get("events").or_else(|| decl.get("allowed_events")) {
-        let events_val = unwrap_raw(events_raw);
-        match events_val {
-            ConfigValue::Null => {}
-            ConfigValue::String(topic) => {
-                let trimmed = topic.trim();
-                if trimmed.is_empty() {
-                    return Err(CoreError::custom(format!(
-                        "wasm plugin `{specifier}`: `events` topic cannot be empty"
-                    )));
-                }
-                manifest.allowed_events.insert(trimmed.to_owned());
-            }
-            ConfigValue::Array(items) => {
-                for item in items {
-                    let Some(topic) = unwrap_raw(item).as_str() else {
-                        return Err(CoreError::custom(format!(
-                            "wasm plugin `{specifier}`: `events` entries must be non-empty strings"
-                        )));
-                    };
-                    let trimmed = topic.trim();
-                    if trimmed.is_empty() {
-                        return Err(CoreError::custom(format!(
-                            "wasm plugin `{specifier}`: `events` entries must be non-empty strings"
-                        )));
-                    }
-                    manifest.allowed_events.insert(trimmed.to_owned());
-                }
-            }
-            _ => {
-                return Err(CoreError::custom(format!(
-                    "wasm plugin `{specifier}`: `events` must be a string or list of event topic strings"
-                )));
-            }
-        }
+        parse_decl_string_set(
+            specifier,
+            "events",
+            events_raw,
+            &mut manifest.allowed_events,
+        )?;
+    }
+
+    if let Some(outbound_raw) = decl
+        .get("allowed_outbound_hosts")
+        .or_else(|| decl.get("allowedOutboundHosts"))
+    {
+        parse_decl_string_set(
+            specifier,
+            "allowed_outbound_hosts",
+            outbound_raw,
+            &mut manifest.allowed_outbound_hosts,
+        )?;
+    }
+
+    if let Some(env_raw) = decl.get("allowed_env").or_else(|| decl.get("allowedEnv")) {
+        parse_decl_string_set(specifier, "allowed_env", env_raw, &mut manifest.allowed_env)?;
+    }
+
+    if let Some(kv_raw) = decl
+        .get("allowed_kv_stores")
+        .or_else(|| decl.get("allowedKvStores"))
+    {
+        parse_decl_string_set(
+            specifier,
+            "allowed_kv_stores",
+            kv_raw,
+            &mut manifest.allowed_kv_stores,
+        )?;
+    }
+
+    if let Some(vars_raw) = decl
+        .get("allowed_variables")
+        .or_else(|| decl.get("allowedVariables"))
+    {
+        parse_decl_string_set(
+            specifier,
+            "allowed_variables",
+            vars_raw,
+            &mut manifest.allowed_variables,
+        )?;
     }
 
     if let Some(fs_root_raw) = decl.get("fs_root").or_else(|| decl.get("fsRoot")) {
@@ -213,6 +229,47 @@ pub fn parse_decl_wasm_manifest(decl: &ConfigValue) -> Result<WasmPluginManifest
     Ok(manifest)
 }
 
+fn parse_decl_string_set(
+    specifier: &str,
+    field_name: &str,
+    raw: &ConfigValue,
+    target: &mut HashSet<String>,
+) -> Result<(), CoreError> {
+    match unwrap_raw(raw) {
+        ConfigValue::Null => Ok(()),
+        ConfigValue::String(entry) => {
+            let trimmed = entry.trim();
+            if trimmed.is_empty() {
+                return Err(CoreError::custom(format!(
+                    "wasm plugin `{specifier}`: `{field_name}` entries must be non-empty strings"
+                )));
+            }
+            target.insert(trimmed.to_owned());
+            Ok(())
+        }
+        ConfigValue::Array(items) => {
+            for item in items {
+                let Some(entry) = unwrap_raw(item).as_str() else {
+                    return Err(CoreError::custom(format!(
+                        "wasm plugin `{specifier}`: `{field_name}` entries must be non-empty strings"
+                    )));
+                };
+                let trimmed = entry.trim();
+                if trimmed.is_empty() {
+                    return Err(CoreError::custom(format!(
+                        "wasm plugin `{specifier}`: `{field_name}` entries must be non-empty strings"
+                    )));
+                }
+                target.insert(trimmed.to_owned());
+            }
+            Ok(())
+        }
+        _ => Err(CoreError::custom(format!(
+            "wasm plugin `{specifier}`: `{field_name}` must be a string or list of strings"
+        ))),
+    }
+}
+
 fn parse_non_negative_u64(specifier: &str, key: &str, val: &ConfigValue) -> Result<u64, CoreError> {
     match unwrap_raw(val) {
         ConfigValue::Int(n) if *n >= 0 => Ok(*n as u64),
@@ -269,6 +326,13 @@ fn parse_decl_manifest_limits(
                 limits.max_routes_per_plugin = Some(usize::try_from(n).map_err(|_| {
                     CoreError::custom(format!(
                         "wasm plugin `{specifier}`: `limits.max_routes_per_plugin` out of range"
+                    ))
+                })?);
+            }
+            "max_head_hooks_per_plugin" => {
+                limits.max_head_hooks_per_plugin = Some(usize::try_from(n).map_err(|_| {
+                    CoreError::custom(format!(
+                        "wasm plugin `{specifier}`: `limits.max_head_hooks_per_plugin` out of range"
                     ))
                 })?);
             }

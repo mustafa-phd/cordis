@@ -3,13 +3,17 @@ use std::sync::atomic::Ordering;
 
 use cordis_core::integrity::{Blake3Hash, blake3_hash};
 use cordis_core::lock::lock;
-use cordis_fs::{AccessMode, FsErrorCode, PathInput, StatOptions, VersionedText, WriteOptions};
+use cordis_fs::{AccessMode, FsErrorCode, PathInput, VersionedText, WriteOptions};
 use cordis_spec::{ConfigValue, SpecHostBoundary as _, dump_json_array};
 use futures_util::future::{join, join_all};
 
 use crate::engine::LoadReconcileError;
 use crate::error::IncludeError;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::host::{ValidatedWasmBatch, prevalidate_wasm_actions_async};
 use crate::journal::{Journal, apply_journal_with_ledger, merge_journal};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::journal::{apply_journal, flatten_ref, reconcile_ref};
 use crate::overlay::{overlay_layers_to_patches, parse_overlay_yaml};
 use crate::patch::apply_patches;
 use crate::state::{ConfigFormat, Include, IncludeInner, compute_composite_digest};
@@ -118,6 +122,88 @@ impl Include {
             Vec::new()
         };
 
+        // Off-lock async pre-validation of all enabled declarative `.wasm` entries so
+        // `Mutex<IncludeInner>` is never held across filesystem canonicalization or manifest
+        // parsing, and each plugin is validated once instead of 3x.
+        #[cfg(not(target_arch = "wasm32"))]
+        let prevalidated_wasm: Option<ValidatedWasmBatch> = if base_valid
+            && let ConfigValue::Array(base_items) = &base_doc.value
+        {
+            let snapshot = {
+                let mut inner = lock(&self.state.inner);
+                inner.engine.journal().verify_head()?;
+                if inner.cached_digest == Some(composite_digest)
+                    && inner.cached_base_digest == Some(base_digest)
+                    && inner.cached_content.as_deref() == Some(content.as_str())
+                {
+                    inner.cached_version = version;
+                    return Ok(());
+                }
+                let has_journal = !inner.engine.journal().is_empty();
+                let prev_base_data = (inner.cached_content.is_some() && has_journal)
+                    .then(|| inner.engine.base_data().to_vec());
+                (
+                    inner.engine.effective_tree().to_vec(),
+                    inner.programmatic_patches.clone(),
+                    has_journal.then(|| inner.engine.journal().clone()),
+                    prev_base_data,
+                    inner.host.base_dir().map(std::path::Path::to_path_buf),
+                    inner.host.wasm_loader().cloned(),
+                    inner.host.components().clone(),
+                )
+            };
+            let (
+                prev_effective_tree,
+                programmatic_patches,
+                maybe_journal,
+                prev_base_data,
+                base_dir,
+                wasm_loader,
+                components,
+            ) = snapshot;
+
+            let owned_candidate_tree: Option<Vec<ConfigValue>> = if next_overlay_patches.is_empty()
+                && programmatic_patches.is_empty()
+                && maybe_journal.is_none()
+            {
+                None
+            } else {
+                let mut combined_patches =
+                    Vec::with_capacity(next_overlay_patches.len() + programmatic_patches.len());
+                combined_patches.extend(next_overlay_patches.iter().cloned());
+                combined_patches.extend(programmatic_patches);
+                let patch_res = apply_patches(base_items, &combined_patches);
+                let mut candidate_tree = patch_res.data;
+                if let Some(mut next_journal) = maybe_journal {
+                    if let Some(prev_base) = prev_base_data {
+                        let base_flat = flatten_ref(&prev_base);
+                        let next_flat = flatten_ref(base_items);
+                        let _ =
+                            reconcile_ref(&mut next_journal, &base_flat, &next_flat, |id, key| {
+                                patch_res.index.file_owned(id, key)
+                            });
+                    }
+                    let _ = apply_journal(&mut candidate_tree, &next_journal, |_, _| true);
+                }
+                Some(candidate_tree)
+            };
+            let candidate_slice = owned_candidate_tree
+                .as_deref()
+                .unwrap_or(base_items.as_slice());
+            let candidate_actions = cordis_spec::diff_group(&prev_effective_tree, candidate_slice);
+            let batch = prevalidate_wasm_actions_async(
+                &candidate_actions,
+                base_dir.as_deref(),
+                wasm_loader.as_ref(),
+                &components,
+            )
+            .await
+            .map_err(|err| IncludeError::from(LoadReconcileError::Host(err)))?;
+            Some(batch)
+        } else {
+            None
+        };
+
         let should_write_after = {
             let mut inner = lock(&self.state.inner);
             inner.engine.journal().verify_head()?;
@@ -153,7 +239,14 @@ impl Include {
                 warnings,
                 ..
             } = &mut *inner;
-            let res = engine.load_parsed_and_reconcile(&content, base_doc, base_offsets, host)?;
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(batch) = prevalidated_wasm {
+                host.set_prevalidated_wasm_batch(batch);
+            }
+            let res = engine.load_parsed_and_reconcile(&content, base_doc, base_offsets, host);
+            #[cfg(not(target_arch = "wasm32"))]
+            host.clear_prevalidated_wasm_batch();
+            let res = res?;
             active_tree.rebuild(res.effective_tree);
             *cached_content = Some(content);
             *cached_base_digest = Some(base_digest);
@@ -304,19 +397,6 @@ impl Include {
             .await
         {
             Ok(written_version) => {
-                let next_version = match written_version {
-                    Some(v) => Some(v),
-                    None => self
-                        .state
-                        .fs
-                        .stat(
-                            PathInput::from(self.state.url.clone()),
-                            StatOptions::default(),
-                        )
-                        .await
-                        .ok()
-                        .and_then(|stats| stats.version),
-                };
                 let written_base_digest = blake3_hash(text.as_bytes());
                 let mut inner = lock(&self.state.inner);
                 let written_composite_digest =
@@ -351,7 +431,7 @@ impl Include {
                 *cached_content = Some(text);
                 *cached_base_digest = Some(written_base_digest);
                 *cached_digest = Some(written_composite_digest);
-                *cached_version = next_version;
+                *cached_version = written_version;
                 let _ = ledger.append_postcard(
                     "include.write",
                     &(
