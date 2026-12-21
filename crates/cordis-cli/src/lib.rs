@@ -62,7 +62,8 @@ pub use builder::{DevHmrServer, dev_build_event_to_reload_event};
 pub use cli::{
     BuildOptions, CORDIS_VERSION, CheckOptions, CliAction, ConfigFormat, ConfigOptions, DevOptions,
     DoctorOptions, GraphFormat, InfoOptions, KeygenOptions, RunOptions, ScaffoldActionOptions,
-    SignWasmOptions, VerifyWasmOptions, build_cli, parse_args, parse_input, render_completions,
+    SignLedgerOptions, SignWasmOptions, VerifyWasmOptions, build_cli, parse_args, parse_input,
+    render_completions,
 };
 pub use command::{
     ActionFn, Argv, Command, CommandAlias, CommandConfig, DefinitionError, OptionConfig, OptionDef,
@@ -110,9 +111,10 @@ pub use help::{
 };
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub use integrity_cli::{
-    KeygenOutput, SignWasmOutput, VerifyWasmOutput, format_keygen_output, format_sign_wasm_output,
-    format_verify_wasm_output, load_public_key, load_secret_key, load_trust_store_from_paths,
-    run_keygen, run_sign_wasm, run_verify_wasm,
+    KeygenOutput, SignLedgerOutput, SignWasmOutput, VerifyWasmOutput, format_keygen_output,
+    format_sign_ledger_output, format_sign_wasm_output, format_verify_wasm_output, load_public_key,
+    load_secret_key, load_trust_store_from_paths, run_keygen, run_sign_ledger, run_sign_wasm,
+    run_verify_wasm,
 };
 #[cfg(feature = "runtime")]
 pub use ipc::{

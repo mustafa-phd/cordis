@@ -31,6 +31,8 @@ pub enum CliAction {
     Keygen(KeygenOptions),
     /// Sign a `.wasm` plugin artifact with an ML-DSA-65 secret key (`cordis sign-wasm <wasm>`).
     SignWasm(SignWasmOptions),
+    /// Sign an `IntegrityLedger` file with an ML-DSA-65 secret key (`cordis sign-ledger <ledger>`).
+    SignLedger(SignLedgerOptions),
     /// Verify a `.wasm` plugin artifact against its detached `.wasm.sig` signature (`cordis verify-wasm <wasm>`).
     VerifyWasm(VerifyWasmOptions),
     /// Emit a shell completion script (`cordis completions <shell>`).
@@ -210,6 +212,7 @@ pub struct DoctorOptions {
     pub extra_plugins: Vec<String>,
     pub env: EnvLoadOptions,
     pub allow_unsigned_wasm: bool,
+    pub allow_unsigned_ledger: bool,
     pub trust_keys: Vec<String>,
     pub ledgers: Vec<String>,
     pub json: bool,
@@ -230,6 +233,14 @@ pub struct SignWasmOptions {
     pub secret_key_path: String,
     pub out_path: Option<String>,
     pub plugin_name: Option<String>,
+}
+
+/// Resolved options for the `cordis sign-ledger <ledger>` command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignLedgerOptions {
+    pub ledger_path: String,
+    pub secret_key_path: String,
+    pub out_path: Option<String>,
 }
 
 /// Resolved options for the `cordis verify-wasm <wasm>` command.

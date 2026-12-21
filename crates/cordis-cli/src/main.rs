@@ -31,11 +31,11 @@ fn main() {
         Cli, CliAction, CliError, ConfigOutput, GraphOutput, Supervisor, WORKER_IPC_FLAG,
         WorkerConfig, WorkerLaunchSpec, build_cli, build_dependency_graph_for_config, collect_info,
         extra_env_pairs, format_check_report, format_dependency_graph, format_doctor_report,
-        format_error, format_info, format_keygen_output, format_sign_wasm_output,
-        format_startup_error, format_verify_wasm_output, load_cli_env_for_config, parse_args,
-        render_completions, report_env_parse_warnings, run_build, run_check, run_config, run_dev,
-        run_doctor, run_in_process_with_env, run_keygen, run_sign_wasm,
-        run_supervised_worker_default, run_verify_wasm,
+        format_error, format_info, format_keygen_output, format_sign_ledger_output,
+        format_sign_wasm_output, format_startup_error, format_verify_wasm_output,
+        load_cli_env_for_config, parse_args, render_completions, report_env_parse_warnings,
+        run_build, run_check, run_config, run_dev, run_doctor, run_in_process_with_env, run_keygen,
+        run_sign_ledger, run_sign_wasm, run_supervised_worker_default, run_verify_wasm,
     };
 
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -219,6 +219,13 @@ fn main() {
             Ok(out) => println!("{}", format_sign_wasm_output(&out)),
             Err(err) => {
                 eprintln!("cordis sign-wasm error: {err}");
+                std::process::exit(1);
+            }
+        },
+        Ok(CliAction::SignLedger(options)) => match run_sign_ledger(&options) {
+            Ok(out) => println!("{}", format_sign_ledger_output(&out)),
+            Err(err) => {
+                eprintln!("cordis sign-ledger error: {err}");
                 std::process::exit(1);
             }
         },

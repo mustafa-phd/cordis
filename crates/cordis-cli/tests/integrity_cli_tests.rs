@@ -3,8 +3,8 @@
 //! verification rollback.
 
 use cordis_cli::{
-    CliAction, DoctorOptions, KeygenOptions, SignWasmOptions, VerifyWasmOptions, WorkerConfig,
-    parse_args,
+    CliAction, DoctorOptions, KeygenOptions, SignLedgerOptions, SignWasmOptions, VerifyWasmOptions,
+    WorkerConfig, parse_args,
 };
 
 fn args(items: &[&str]) -> Vec<String> {
@@ -138,6 +138,7 @@ fn cli_parses_keygen_sign_verify_and_trust_flags() {
             "doctor",
             "./cordis.yml",
             "--allow-unsigned-wasm",
+            "--allow-unsigned-ledger",
             "--trust-key",
             "./keys/dev.pk",
             "--ledger",
@@ -154,9 +155,32 @@ fn cli_parses_keygen_sign_verify_and_trust_flags() {
             extra_plugins: Vec::new(),
             env: Default::default(),
             allow_unsigned_wasm: true,
+            allow_unsigned_ledger: true,
             trust_keys: vec!["./keys/dev.pk".to_string()],
             ledgers: vec!["./cordis.ledger.postcard".to_string()],
             json: false,
+        })
+    );
+
+    let sign_ledger = parse_args(
+        &args(&[
+            "sign-ledger",
+            "./cordis.ledger.postcard",
+            "--key",
+            "./keys/dev.sk",
+            "--out",
+            "./cordis.ledger.postcard.sig",
+        ]),
+        WorkerConfig::default(),
+        false,
+    )
+    .expect("parse sign-ledger");
+    assert_eq!(
+        sign_ledger,
+        CliAction::SignLedger(SignLedgerOptions {
+            ledger_path: "./cordis.ledger.postcard".to_string(),
+            secret_key_path: "./keys/dev.sk".to_string(),
+            out_path: Some("./cordis.ledger.postcard.sig".to_string()),
         })
     );
 }
@@ -487,7 +511,8 @@ mod native {
             String::from_utf8_lossy(&verify_cmd.stdout).contains("ML-DSA-65 signature verified")
         );
 
-        // 4. Write a valid hash-chained `IntegrityLedger` and verify `cordis doctor --ledger` passes.
+        // 4. Write a valid hash-chained `IntegrityLedger` and exercise detached ML-DSA-65 checkpoint
+        //    signing and strict/dev verification modes in `cordis doctor`.
         let mut ledger = IntegrityLedger::new();
         ledger.append(
             "wasm.load",
@@ -496,6 +521,90 @@ mod native {
         ledger.append("config.reconcile", blake3_hash(b"v1"));
         let ledger_bytes = ledger.to_postcard().unwrap();
         std::fs::write(&ledger_path, &ledger_bytes).unwrap();
+
+        // 4a. Without `.sig`, strict `--trust-key` fails with exit code 1.
+        let doctor_missing_sig = Command::new(bin)
+            .args([
+                "doctor",
+                cfg_path.to_str().unwrap(),
+                "--trust-key",
+                pk_path.to_str().unwrap(),
+                "--ledger",
+                ledger_path.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(doctor_missing_sig.status.code(), Some(1));
+        assert!(
+            String::from_utf8_lossy(&doctor_missing_sig.stdout)
+                .contains("missing detached ML-DSA-65 checkpoint signature")
+        );
+
+        // 4b. `--allow-unsigned-ledger` downgrades missing `.sig` from FAIL to WARN.
+        let doctor_allow_unsigned = Command::new(bin)
+            .args([
+                "doctor",
+                cfg_path.to_str().unwrap(),
+                "--trust-key",
+                pk_path.to_str().unwrap(),
+                "--allow-unsigned-ledger",
+                "--ledger",
+                ledger_path.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            doctor_allow_unsigned.status.success(),
+            "expected --allow-unsigned-ledger to succeed:\n{}",
+            String::from_utf8_lossy(&doctor_allow_unsigned.stdout)
+        );
+        assert!(
+            String::from_utf8_lossy(&doctor_allow_unsigned.stdout)
+                .contains("permitted by --allow-unsigned-ledger")
+        );
+
+        // 4c. Without `--trust-key` and without `.sig`, `cordis doctor` warns and advises signing.
+        let doctor_no_key_warn = Command::new(bin)
+            .args([
+                "doctor",
+                cfg_path.to_str().unwrap(),
+                "--allow-unsigned-wasm",
+                "--ledger",
+                ledger_path.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            doctor_no_key_warn.status.success(),
+            "expected unsigned ledger without --trust-key to warn:\n{}",
+            String::from_utf8_lossy(&doctor_no_key_warn.stdout)
+        );
+        let no_key_stdout = String::from_utf8_lossy(&doctor_no_key_warn.stdout);
+        assert!(no_key_stdout.contains("WARN"));
+        assert!(no_key_stdout.contains("cordis sign-ledger"));
+
+        // 4d. Sign the ledger with `cordis sign-ledger` and verify `cordis doctor --trust-key` passes.
+        let sign_ledger_cmd = Command::new(bin)
+            .args([
+                "sign-ledger",
+                ledger_path.to_str().unwrap(),
+                "--key",
+                sk_path.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            sign_ledger_cmd.status.success(),
+            "sign-ledger stderr: {}",
+            String::from_utf8_lossy(&sign_ledger_cmd.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&sign_ledger_cmd.stdout)
+                .contains("Signed IntegrityLedger checkpoint with ML-DSA-65")
+        );
+        let ledger_sig_path =
+            cordis_core::integrity::LedgerCheckpoint::sidecar_path_for(&ledger_path);
+        assert!(ledger_sig_path.is_file());
 
         let doctor_ok = Command::new(bin)
             .args([
@@ -515,9 +624,78 @@ mod native {
             String::from_utf8_lossy(&doctor_ok.stderr)
         );
         let doctor_stdout = String::from_utf8_lossy(&doctor_ok.stdout);
-        assert!(doctor_stdout.contains("hash chain verified"));
+        assert!(doctor_stdout.contains("hash chain and ML-DSA-65 checkpoint verified"));
 
-        // 5. Tamper with the ledger -> `cordis doctor --ledger` must fail with exit code 1.
+        // 4e. Signed ledger with NO `--trust-key` configured must fail clearly.
+        let doctor_sig_without_trust = Command::new(bin)
+            .args([
+                "doctor",
+                cfg_path.to_str().unwrap(),
+                "--allow-unsigned-wasm",
+                "--ledger",
+                ledger_path.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(doctor_sig_without_trust.status.code(), Some(1));
+        assert!(
+            String::from_utf8_lossy(&doctor_sig_without_trust.stdout)
+                .contains("no trusted ML-DSA-65 public keys were configured")
+        );
+
+        // 4f. Signed ledger checked against an untrusted key must fail clearly.
+        let other_sk = dir.join("other.sk");
+        let other_pk = dir.join("other.pk");
+        run_keygen(&KeygenOptions {
+            out_secret: other_sk.to_string_lossy().into_owned(),
+            out_public: other_pk.to_string_lossy().into_owned(),
+            force: false,
+        })
+        .unwrap();
+        let doctor_untrusted = Command::new(bin)
+            .args([
+                "doctor",
+                cfg_path.to_str().unwrap(),
+                "--trust-key",
+                other_pk.to_str().unwrap(),
+                "--ledger",
+                ledger_path.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(doctor_untrusted.status.code(), Some(1));
+        assert!(
+            String::from_utf8_lossy(&doctor_untrusted.stdout)
+                .contains("untrusted ML-DSA-65 key_id")
+        );
+
+        // 4g. Forged ledger with recomputed valid BLAKE3 chain (same length, different content)
+        //     must be rejected by ML-DSA-65 checkpoint verification.
+        let mut forged_ledger = IntegrityLedger::new();
+        forged_ledger.append("wasm.load", blake3_hash(b"attacker-wasm"));
+        forged_ledger.append("config.reconcile", blake3_hash(b"v1"));
+        assert!(forged_ledger.verify().is_ok());
+        std::fs::write(&ledger_path, forged_ledger.to_postcard().unwrap()).unwrap();
+
+        let doctor_forged = Command::new(bin)
+            .args([
+                "doctor",
+                cfg_path.to_str().unwrap(),
+                "--trust-key",
+                pk_path.to_str().unwrap(),
+                "--ledger",
+                ledger_path.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(doctor_forged.status.code(), Some(1));
+        assert!(
+            String::from_utf8_lossy(&doctor_forged.stdout)
+                .contains("ML-DSA-65 ledger checkpoint verification failed")
+        );
+
+        // 5. Tamper with raw ledger bytes (broken BLAKE3 chain) -> `cordis doctor --ledger`
+        //    and `cordis sign-ledger` must both fail with exit code 1.
         let mut tampered_ledger = ledger_bytes.clone();
         let mid = tampered_ledger.len() / 2;
         tampered_ledger[mid] ^= 0x5a;
@@ -538,6 +716,21 @@ mod native {
         assert!(
             String::from_utf8_lossy(&doctor_tampered.stdout)
                 .contains("integrity ledger verification failed")
+        );
+
+        let sign_corrupt = Command::new(bin)
+            .args([
+                "sign-ledger",
+                ledger_path.to_str().unwrap(),
+                "--key",
+                sk_path.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(sign_corrupt.status.code(), Some(1));
+        assert!(
+            String::from_utf8_lossy(&sign_corrupt.stderr)
+                .contains("failed to verify integrity ledger")
         );
 
         let _ = std::fs::remove_dir_all(&dir);
