@@ -1444,6 +1444,23 @@ pub fn dump_yaml(value: &ConfigValue) -> String {
     out
 }
 
+/// Serialize a slice of [`ConfigValue`] items as a root YAML sequence without
+/// cloning into a temporary [`ConfigValue::Array`].
+///
+/// Produces byte-for-byte identical output to `dump_yaml(&ConfigValue::Array(items.to_vec()))`.
+pub fn dump_yaml_array(items: &[ConfigValue]) -> String {
+    let mut out = String::with_capacity(128.max(items.len().saturating_mul(64)));
+    if items.is_empty() {
+        out.push_str("[]");
+    } else {
+        write_yaml_seq(items, 0, 1, &mut out);
+    }
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
 fn needs_quotes(s: &str) -> bool {
     let bytes = s.as_bytes();
     if bytes.is_empty() {
@@ -2632,5 +2649,73 @@ mod tests {
         let dumped = dump_yaml(&val);
         assert!(dumped.ends_with('\n'));
         assert!(dumped.contains("null"));
+    }
+
+    #[test]
+    fn dump_yaml_array_is_byte_identical_to_dump_yaml() {
+        // Empty slice
+        let empty: Vec<ConfigValue> = Vec::new();
+        assert_eq!(
+            dump_yaml_array(&empty),
+            dump_yaml(&ConfigValue::Array(empty))
+        );
+
+        // Rich declaration list with nested objects, arrays, JsExpr, RawValue, Opaque, floats, special strings
+        let items = vec![
+            ConfigValue::object(vec![
+                ("id".into(), ConfigValue::String("alpha".into())),
+                ("name".into(), ConfigValue::String("demo: plugin".into())),
+                (
+                    "config".into(),
+                    ConfigValue::object(vec![
+                        ("enabled".into(), ConfigValue::Bool(true)),
+                        ("count".into(), ConfigValue::Int(42)),
+                        ("ratio".into(), ConfigValue::Float(1.5)),
+                        ("expr".into(), ConfigValue::JsExpr("a + b".into())),
+                        (
+                            "raw_obj".into(),
+                            ConfigValue::RawValue(Box::new(ConfigValue::object(vec![(
+                                "k".into(),
+                                ConfigValue::String("null".into()),
+                            )]))),
+                        ),
+                        (
+                            "raw_arr".into(),
+                            ConfigValue::RawValue(Box::new(ConfigValue::Array(vec![
+                                ConfigValue::Int(1),
+                                ConfigValue::Int(2),
+                            ]))),
+                        ),
+                        ("opaque".into(), ConfigValue::Opaque(7)),
+                        ("empty_arr".into(), ConfigValue::Array(vec![])),
+                        ("empty_obj".into(), ConfigValue::object(vec![])),
+                    ]),
+                ),
+            ]),
+            ConfigValue::Array(vec![
+                ConfigValue::String("nested".into()),
+                ConfigValue::Null,
+                ConfigValue::Float(f64::NAN),
+                ConfigValue::Float(f64::INFINITY),
+                ConfigValue::Float(f64::NEG_INFINITY),
+            ]),
+            ConfigValue::String("line1\nline2".into()),
+        ];
+
+        assert_eq!(
+            dump_yaml_array(&items),
+            dump_yaml(&ConfigValue::Array(items.clone()))
+        );
+
+        // Deeply nested values hit the exact same MAX_EVAL_DEPTH boundary
+        let mut nested = ConfigValue::Int(1);
+        for _ in 0..(MAX_EVAL_DEPTH + 4) {
+            nested = ConfigValue::Array(vec![nested]);
+        }
+        let deep_items = vec![nested];
+        assert_eq!(
+            dump_yaml_array(&deep_items),
+            dump_yaml(&ConfigValue::Array(deep_items.clone()))
+        );
     }
 }

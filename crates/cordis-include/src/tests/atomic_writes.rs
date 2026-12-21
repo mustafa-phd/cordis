@@ -401,7 +401,14 @@ impl FsProvider for CountingFs {
         options: cordis_fs::ReadOptions,
     ) -> BoxFuture<'_, FsResult<cordis_fs::ReadResult>> {
         self.reads.fetch_add(1, Ordering::SeqCst);
-        self.inner.read(url, options)
+        let strip = self.strip_version;
+        Box::pin(async move {
+            let mut res = self.inner.read(url, options).await?;
+            if strip {
+                res.version = None;
+            }
+            Ok(res)
+        })
     }
     fn write(
         &self,
@@ -710,8 +717,9 @@ async fn optimistic_flush_recovers_from_external_edit_via_version_mismatch() {
 
     include.settle().await.unwrap();
     assert_eq!(include.stale_write_retries(), 1);
-    // Only the reconciliation read after VersionMismatch should have occurred.
-    assert_eq!(counting.read_count(), 1);
+    // Only the single-wave reconciliation after VersionMismatch should have occurred
+    // (1 base read + 1 `.local.yml` overlay read, with zero pre-write reads).
+    assert_eq!(counting.read_count(), 2);
 
     let persisted = fs
         .file(PathInput::from("memory:///cordis.yml"))

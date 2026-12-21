@@ -19,7 +19,7 @@ use super::super::watcher::watch_path;
 use super::helpers::{
     CHUNK_SIZE, MAX_LINKS, assert_directory, assert_file, decode_os_str, decode_path_to_url,
     entry_type_from_ft, has_trailing_sep_str, link_target, match_file, mismatch,
-    open_matching_write, to_entry, to_path, to_stats,
+    open_matching_write, to_entry, to_path, to_stats, to_version,
 };
 
 #[cfg(unix)]
@@ -78,13 +78,19 @@ fn read_dir_batch(
 }
 
 enum ReadInit {
-    Empty,
-    Single(Vec<u8>),
+    Empty {
+        version: Option<String>,
+    },
+    Single {
+        buf: Vec<u8>,
+        version: Option<String>,
+    },
     Stream {
         file: std::fs::File,
         first_chunk: Option<Vec<u8>>,
         offset: u64,
         known_end: Option<u64>,
+        version: Option<String>,
     },
 }
 
@@ -307,16 +313,18 @@ impl FsProvider for LocalFs {
                     ));
                 }
 
+                let version = meta.is_file().then(|| to_version(&meta));
+
                 if let Some(e) = end
                     && e <= start
                 {
-                    return Ok(ReadInit::Empty);
+                    return Ok(ReadInit::Empty { version });
                 }
 
                 if meta.is_file() {
                     let file_len = meta.len();
                     if start >= file_len {
-                        return Ok(ReadInit::Empty);
+                        return Ok(ReadInit::Empty { version });
                     }
                     if start > 0 {
                         file.seek(io::SeekFrom::Start(start))
@@ -331,17 +339,18 @@ impl FsProvider for LocalFs {
                         .map_err(|err| to_fs_error(err, &open_url, Operation::Read))?;
                     let n = buf.len();
                     if n == 0 {
-                        return Ok(ReadInit::Empty);
+                        return Ok(ReadInit::Empty { version });
                     }
                     let offset = start + n as u64;
                     if offset >= effective_end || n < to_read {
-                        return Ok(ReadInit::Single(buf));
+                        return Ok(ReadInit::Single { buf, version });
                     }
                     return Ok(ReadInit::Stream {
                         file,
                         first_chunk: Some(buf),
                         offset,
                         known_end: Some(effective_end),
+                        version,
                     });
                 }
 
@@ -350,6 +359,7 @@ impl FsProvider for LocalFs {
                     first_chunk: None,
                     offset: 0,
                     known_end: None,
+                    version,
                 })
             })
             .await
@@ -358,19 +368,20 @@ impl FsProvider for LocalFs {
             })??;
 
             match init {
-                ReadInit::Empty => Ok(ReadResult {
+                ReadInit::Empty { version } => Ok(ReadResult {
                     stream: crate::empty_stream(),
-                    version: None,
+                    version,
                 }),
-                ReadInit::Single(buf) => Ok(ReadResult {
+                ReadInit::Single { buf, version } => Ok(ReadResult {
                     stream: crate::bytes_stream(buf),
-                    version: None,
+                    version,
                 }),
                 ReadInit::Stream {
                     file,
                     first_chunk,
                     offset,
                     known_end,
+                    version,
                 } => {
                     let state = ReadStreamState {
                         file: Some(file),
@@ -421,7 +432,7 @@ impl FsProvider for LocalFs {
 
                     Ok(ReadResult {
                         stream: Box::pin(s),
-                        version: None,
+                        version,
                     })
                 }
             }

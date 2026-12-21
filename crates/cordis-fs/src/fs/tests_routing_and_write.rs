@@ -668,3 +668,160 @@ async fn resolve_and_stat_default_fallback_works_for_memory_and_custom_realpath_
     assert_eq!(rp_calls.load(Ordering::SeqCst), 1);
     assert_eq!(st_calls.load(Ordering::SeqCst), 1);
 }
+
+#[cfg(feature = "memory")]
+#[tokio::test]
+async fn memory_read_with_version_matches_stat_and_strips_bom() {
+    use crate::intercept::{FsIntercept, FsPermissionSet};
+    use crate::memory::MemoryFs;
+
+    let fs = Fs::new();
+    let mem = Arc::new(MemoryFs::new());
+    let _guard = fs.mount("memory:", mem).unwrap();
+
+    // Regular file with UTF-8 BOM
+    fs.file("memory:///bom.yml")
+        .unwrap()
+        .write("\u{FEFF}hello: world\n", WriteOptions::default())
+        .await
+        .unwrap();
+    let stats = fs
+        .stat("memory:///bom.yml", StatOptions::default())
+        .await
+        .unwrap();
+    assert!(stats.version.is_some());
+
+    let via_ref = fs
+        .file("memory:///bom.yml")
+        .unwrap()
+        .text_with_version(None)
+        .await
+        .unwrap();
+    assert_eq!(via_ref.text, "hello: world\n");
+    assert_eq!(via_ref.version, stats.version);
+
+    let via_fs = fs
+        .read_text_with_version("memory:///bom.yml", None)
+        .await
+        .unwrap();
+    assert_eq!(via_fs, via_ref);
+
+    // Empty file still returns matching version
+    fs.file("memory:///empty.yml")
+        .unwrap()
+        .write("", WriteOptions::default())
+        .await
+        .unwrap();
+    let empty_stats = fs
+        .stat("memory:///empty.yml", StatOptions::default())
+        .await
+        .unwrap();
+    let empty_read = fs
+        .file("memory:///empty.yml")
+        .unwrap()
+        .text_with_version(None)
+        .await
+        .unwrap();
+    assert_eq!(empty_read.text, "");
+    assert_eq!(empty_read.version, empty_stats.version);
+
+    // Policy enforcement matches read_stream
+    let denied_fs = fs
+        .with_intercept(FsIntercept::allow(
+            "memory:///allowed/",
+            FsPermissionSet::READ,
+        ))
+        .unwrap();
+    let err = denied_fs
+        .read_text_with_version("memory:///bom.yml", None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, FsErrorCode::InterceptDenied);
+    let ref_err = denied_fs
+        .file("memory:///bom.yml")
+        .unwrap()
+        .text_with_version(None)
+        .await
+        .unwrap_err();
+    assert_eq!(ref_err.code, FsErrorCode::InterceptDenied);
+}
+
+#[cfg(all(feature = "local", not(target_arch = "wasm32")))]
+#[tokio::test]
+async fn local_read_with_version_matches_stat_for_empty_small_and_large_files() {
+    use crate::local::LocalFs;
+
+    let temp_dir = std::env::temp_dir().join(format!(
+        "cordis-fs-versioned-read-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    std::fs::create_dir_all(&temp_dir).unwrap();
+
+    let fs = Fs::new();
+    let local = Arc::new(LocalFs::new());
+    let _guard = fs.mount("file:", local).unwrap();
+
+    let empty_url = Url::from_file_path(temp_dir.join("empty.yml")).unwrap();
+    let small_url = Url::from_file_path(temp_dir.join("small.yml")).unwrap();
+    let large_url = Url::from_file_path(temp_dir.join("large.yml")).unwrap();
+
+    // 1. Empty file (ReadInit::Empty)
+    fs.file(empty_url.clone())
+        .unwrap()
+        .write("", WriteOptions::default())
+        .await
+        .unwrap();
+    let empty_stats = fs
+        .stat(empty_url.clone(), StatOptions::default())
+        .await
+        .unwrap();
+    let empty_read = fs
+        .file(empty_url.clone())
+        .unwrap()
+        .text_with_version(None)
+        .await
+        .unwrap();
+    assert_eq!(empty_read.text, "");
+    assert!(empty_stats.version.is_some());
+    assert_eq!(empty_read.version, empty_stats.version);
+
+    // 2. Small file with BOM (ReadInit::Single)
+    fs.file(small_url.clone())
+        .unwrap()
+        .write("\u{FEFF}- id: a\n", WriteOptions::default())
+        .await
+        .unwrap();
+    let small_stats = fs
+        .stat(small_url.clone(), StatOptions::default())
+        .await
+        .unwrap();
+    let small_read = fs
+        .read_text_with_version(small_url.clone(), None)
+        .await
+        .unwrap();
+    assert_eq!(small_read.text, "- id: a\n");
+    assert_eq!(small_read.version, small_stats.version);
+
+    // 3. Large file > 256 KiB (ReadInit::Stream)
+    let large_body = "x".repeat(300 * 1024);
+    fs.file(large_url.clone())
+        .unwrap()
+        .write(large_body.as_str(), WriteOptions::default())
+        .await
+        .unwrap();
+    let large_stats = fs
+        .stat(large_url.clone(), StatOptions::default())
+        .await
+        .unwrap();
+    let large_read = fs
+        .file(large_url.clone())
+        .unwrap()
+        .text_with_version(None)
+        .await
+        .unwrap();
+    assert_eq!(large_read.text.len(), large_body.len());
+    assert_eq!(large_read.version, large_stats.version);
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}

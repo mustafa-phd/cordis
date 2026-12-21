@@ -66,6 +66,15 @@ pub struct WriteResult {
     pub version: Option<String>,
 }
 
+/// The result of reading UTF-8 text alongside its optional provider version token.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VersionedText {
+    /// Decoded UTF-8 text with any leading UTF-8 BOM stripped.
+    pub text: String,
+    /// Version of the file returned by the provider, if reported.
+    pub version: Option<String>,
+}
+
 /// Options for a read operation, as a provider receives them.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadOptions {

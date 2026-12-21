@@ -619,13 +619,16 @@ async fn mode_overlays_ledger_verifies_and_journal_writes_only_modify_base_file(
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn overlay_files_are_fetched_concurrently_during_reload() {
-    /// Provider that places a 3-party barrier on overlay `stat()` calls.
-    /// Sequential overlay reads would deadlock and time out; concurrent `join_all`
-    /// reads reach the barrier together and complete immediately.
+    /// Provider that places a 4-party barrier on `read()` calls (base + 3 overlays)
+    /// and counts every `stat()` and `read()` operation.
+    /// Sequential stages or missing concurrency would deadlock and time out;
+    /// single-wave concurrent reads reach the barrier together and complete with
+    /// zero `stat()` calls.
     struct BarrierOverlayFs {
         inner: Arc<MemoryFs>,
-        overlay_barrier: Arc<tokio::sync::Barrier>,
-        overlay_stats_started: AtomicUsize,
+        read_barrier: Arc<tokio::sync::Barrier>,
+        reads_started: AtomicUsize,
+        stats_started: AtomicUsize,
     }
 
     impl FsProvider for BarrierOverlayFs {
@@ -640,7 +643,12 @@ async fn overlay_files_are_fetched_concurrently_during_reload() {
             url: Url,
             options: cordis_fs::ReadOptions,
         ) -> BoxFuture<'_, FsResult<cordis_fs::ReadResult>> {
-            self.inner.read(url, options)
+            self.reads_started.fetch_add(1, Ordering::SeqCst);
+            let barrier = Arc::clone(&self.read_barrier);
+            Box::pin(async move {
+                barrier.wait().await;
+                self.inner.read(url, options).await
+            })
         }
         fn write(
             &self,
@@ -660,19 +668,8 @@ async fn overlay_files_are_fetched_concurrently_during_reload() {
             self.inner.access(url, mode)
         }
         fn stat(&self, url: Url, follow: bool) -> BoxFuture<'_, FsResult<cordis_fs::Stats>> {
-            let is_overlay = url.path().ends_with(".local.yml")
-                || url.path().ends_with(".staging.yml")
-                || url.path().ends_with(".staging.local.yml");
-            let barrier = Arc::clone(&self.overlay_barrier);
-            if is_overlay {
-                self.overlay_stats_started.fetch_add(1, Ordering::SeqCst);
-            }
-            Box::pin(async move {
-                if is_overlay {
-                    barrier.wait().await;
-                }
-                self.inner.stat(url, follow).await
-            })
+            self.stats_started.fetch_add(1, Ordering::SeqCst);
+            self.inner.stat(url, follow)
         }
     }
 
@@ -701,8 +698,9 @@ async fn overlay_files_are_fetched_concurrently_during_reload() {
 
     let barrier_fs = Arc::new(BarrierOverlayFs {
         inner: Arc::clone(&mem),
-        overlay_barrier: Arc::new(tokio::sync::Barrier::new(3)),
-        overlay_stats_started: AtomicUsize::new(0),
+        read_barrier: Arc::new(tokio::sync::Barrier::new(4)),
+        reads_started: AtomicUsize::new(0),
+        stats_started: AtomicUsize::new(0),
     });
     let fs = Fs::new();
     let _guard = fs.mount("memory:", Arc::clone(&barrier_fs) as Arc<dyn FsProvider>);
@@ -729,11 +727,31 @@ async fn overlay_files_are_fetched_concurrently_during_reload() {
         ),
     )
     .await
-    .expect("concurrent overlay stat calls must not deadlock")
+    .expect("single-wave concurrent base and overlay reads must not deadlock")
     .unwrap();
     include.settle().await.unwrap();
 
-    assert_eq!(barrier_fs.overlay_stats_started.load(Ordering::SeqCst), 3);
+    assert_eq!(barrier_fs.reads_started.load(Ordering::SeqCst), 4);
+    assert_eq!(
+        barrier_fs.stats_started.load(Ordering::SeqCst),
+        0,
+        "versioned providers must perform zero stat calls during start"
+    );
+
+    // Reload via refresh() also executes in one 4-way concurrent read wave with zero stat calls.
+    barrier_fs.reads_started.store(0, Ordering::SeqCst);
+    barrier_fs.stats_started.store(0, Ordering::SeqCst);
+    tokio::time::timeout(std::time::Duration::from_secs(5), include.refresh())
+        .await
+        .expect("single-wave concurrent reload must not deadlock")
+        .unwrap();
+    assert_eq!(barrier_fs.reads_started.load(Ordering::SeqCst), 4);
+    assert_eq!(
+        barrier_fs.stats_started.load(Ordering::SeqCst),
+        0,
+        "versioned providers must perform zero stat calls during reload"
+    );
+
     let tree = include.effective_tree();
     let cfg = tree[0].get("config").unwrap();
     assert_eq!(cfg.get("value"), Some(&ConfigValue::Int(4)));
@@ -745,6 +763,129 @@ async fn overlay_files_are_fetched_concurrently_during_reload() {
     );
     include.verify_ledger().unwrap();
     include.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn unversioned_read_falls_back_to_single_base_stat_only_when_conditional_stat_supported() {
+    struct CustomVersionlessReadFs {
+        inner: Arc<MemoryFs>,
+        conditional_stat: bool,
+        reads: AtomicUsize,
+        base_stats: AtomicUsize,
+        overlay_stats: AtomicUsize,
+    }
+
+    impl FsProvider for CustomVersionlessReadFs {
+        fn capabilities(&self) -> cordis_fs::Capabilities {
+            let mut caps = self.inner.capabilities();
+            caps.conditional.stat = self.conditional_stat;
+            caps.conditional.read = false;
+            caps
+        }
+        fn supported_ops(&self) -> cordis_fs::SupportedOps {
+            self.inner.supported_ops()
+        }
+        fn read(
+            &self,
+            url: Url,
+            options: cordis_fs::ReadOptions,
+        ) -> BoxFuture<'_, FsResult<cordis_fs::ReadResult>> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                let mut res = self.inner.read(url, options).await?;
+                res.version = None;
+                Ok(res)
+            })
+        }
+        fn write(
+            &self,
+            url: Url,
+            data: cordis_fs::ByteStream,
+            options: cordis_fs::TransferOptions,
+        ) -> BoxFuture<'_, FsResult<cordis_fs::WriteResult>> {
+            self.inner.write(url, data, options)
+        }
+        fn remove(&self, url: Url, recursive: bool) -> BoxFuture<'_, FsResult<()>> {
+            self.inner.remove(url, recursive)
+        }
+        fn rename(&self, src: Url, dest: Url) -> BoxFuture<'_, FsResult<()>> {
+            self.inner.rename(src, dest)
+        }
+        fn access(&self, url: Url, mode: AccessMode) -> BoxFuture<'_, FsResult<()>> {
+            self.inner.access(url, mode)
+        }
+        fn stat(&self, url: Url, follow: bool) -> BoxFuture<'_, FsResult<cordis_fs::Stats>> {
+            if url.path().ends_with("/cordis.yml") {
+                self.base_stats.fetch_add(1, Ordering::SeqCst);
+            } else {
+                self.overlay_stats.fetch_add(1, Ordering::SeqCst);
+            }
+            self.inner.stat(url, follow)
+        }
+    }
+
+    for (conditional_stat, expected_base_stats) in [(true, 1usize), (false, 0usize)] {
+        let mem = Arc::new(MemoryFs::new());
+        let tree: BTreeMap<String, MemoryTree> = [
+            (
+                "cordis.yml".to_owned(),
+                MemoryTree::text("- id: app\n  name: demo\n  config:\n    value: 1\n"),
+            ),
+            (
+                "cordis.local.yml".to_owned(),
+                MemoryTree::text("- id: app\n  config:\n    value: 2\n"),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        mem.populate("memory:///", &tree).unwrap();
+
+        let provider = Arc::new(CustomVersionlessReadFs {
+            inner: Arc::clone(&mem),
+            conditional_stat,
+            reads: AtomicUsize::new(0),
+            base_stats: AtomicUsize::new(0),
+            overlay_stats: AtomicUsize::new(0),
+        });
+        let fs = Fs::new();
+        let _guard = fs.mount("memory:", Arc::clone(&provider) as Arc<dyn FsProvider>);
+        std::mem::forget(_guard);
+
+        let components = ComponentMap::new();
+        components.register(
+            "demo",
+            Component::with_config::<ConfigValue, _>(|_ctx, _cfg| Ok(EffectOutput::None))
+                .with_name("demo"),
+        );
+
+        let include = Include::start(
+            Context::new(),
+            fs,
+            IncludeConfig {
+                path: "memory:///cordis.yml".to_owned(),
+                mode: Some("staging".to_owned()),
+                ..IncludeConfig::default()
+            },
+            components,
+        )
+        .await
+        .unwrap();
+        include.settle().await.unwrap();
+
+        assert_eq!(provider.reads.load(Ordering::SeqCst), 4);
+        assert_eq!(
+            provider.base_stats.load(Ordering::SeqCst),
+            expected_base_stats,
+            "conditional_stat={conditional_stat}"
+        );
+        assert_eq!(
+            provider.overlay_stats.load(Ordering::SeqCst),
+            0,
+            "overlay stat calls must always be 0 (conditional_stat={conditional_stat})"
+        );
+
+        include.dispose().await.unwrap();
+    }
 }
 
 #[tokio::test]

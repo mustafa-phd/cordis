@@ -28,7 +28,7 @@ pub use journal::{
     apply_journal_with_ledger, detach, diff_options, find_entry, flatten, flatten_into,
     flatten_ref, flatten_ref_into, merge_journal, merge_records, place, reconcile, reconcile_ref,
 };
-pub use json::dump_json;
+pub use json::{dump_json, dump_json_array};
 pub use overlay::{
     InvalidModeError, overlay_layers_to_patches, parse_overlay_yaml, resolve_overlay_paths,
     validate_mode_name,
@@ -44,8 +44,9 @@ pub use value::{
 };
 pub use yaml::{
     LineCounter, MAX_EVAL_DEPTH, MAX_EVAL_NODES, OffsetIndex, ParsedDocument, Utf16Range,
-    YamlError, YamlNode, YamlScalarStyle, dump_yaml, parse_yaml, parse_yaml_with_offsets,
-    resolve_core_scalar, scan_scalar_utf16, seek, seek_expr, unresolved_aliases,
+    YamlError, YamlNode, YamlScalarStyle, dump_yaml, dump_yaml_array, parse_yaml,
+    parse_yaml_with_offsets, resolve_core_scalar, scan_scalar_utf16, seek, seek_expr,
+    unresolved_aliases,
 };
 
 /// Encode any serializable config engine payload using the workspace binary `postcard` format.

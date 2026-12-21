@@ -160,7 +160,7 @@ fn mtime_millis(meta: &Metadata) -> i64 {
 }
 
 /// BigIntStats-compatible version fingerprint: `{dev}-{ino}-{mtime_ns}-{ctime_ns}-{size}`.
-fn to_version(meta: &Metadata) -> String {
+pub(super) fn to_version(meta: &Metadata) -> String {
     #[cfg(unix)]
     {
         let mtime_ns = (meta.mtime() as i128) * 1_000_000_000 + (meta.mtime_nsec() as i128);
