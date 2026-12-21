@@ -107,9 +107,10 @@ impl RenderOptions {
 }
 
 /// Inline O(1) swap runtime body that moves deferred `<template>` head and body
-/// chunks into place using `document.getElementById`, zero-clone `replaceWith(t.content)`,
-/// and self-removing `<script>` tags.
-const SWAP_RUNTIME_BODY: &str = "window.$cordisRC=function(i){var s=document.getElementById('cordis-s-'+i),t=document.getElementById('cordis-tpl-'+i),h=document.getElementById('cordis-head-'+i);if(h&&document.head){document.head.appendChild(h.content);h.remove();}if(s&&t){var e='/cordis-s-'+i,n=s.nextSibling;while(n){var x=n.nextSibling;n.remove();if(n.nodeType===8&&n.data===e)break;n=x;}s.replaceWith(t.content);t.remove();}if(document.currentScript)document.currentScript.remove();};if(document.currentScript)document.currentScript.remove();";
+/// chunks into place using `document.getElementById`, in-place `replaceChildren`,
+/// `aria-busy="false"` live-region completion, focus preservation, and
+/// self-removing `<script>` tags.
+const SWAP_RUNTIME_BODY: &str = "window.$cordisRC=function(i){var h=document.getElementById('cordis-head-'+i);if(h&&document.head){document.head.appendChild(h.content);h.remove();}var t=document.getElementById('cordis-c-'+i),s=document.getElementById('cordis-s-'+i);if(t&&s){var f=s.contains(document.activeElement);s.replaceChildren(t.content.cloneNode(true));t.remove();s.setAttribute('aria-busy','false');if(f){var e=s.querySelector('a[href],button:not([disabled]),input:not([disabled]):not([type=\"hidden\"]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex=\"-1\"])');if(e&&e.focus){e.focus({preventScroll:true});}else{s.setAttribute('tabindex','-1');s.focus({preventScroll:true});}}}if(document.currentScript)document.currentScript.remove();};if(document.currentScript)document.currentScript.remove();";
 
 const CLOSING_DOCUMENT_TAIL: &str = "</body></html>";
 
@@ -148,7 +149,7 @@ fn estimate_html_size(html: &Html) -> usize {
             }
             size
         }
-        Html::Suspense { fallback, .. } => estimate_html_size(fallback) + 64,
+        Html::Suspense { fallback, .. } => estimate_html_size(fallback) + 96,
     }
 }
 
@@ -286,9 +287,10 @@ struct Pending {
 
 /// Writes an [`Html`] tree for streaming shells or deferred `<template>` chunks.
 ///
-/// Context-safe `<template id="cordis-s-{id}"></template>...<!--/cordis-s-{id}-->`
-/// placeholders are emitted for `Suspense` boundaries so they remain valid inside
-/// `<p>`, `<span>`, and `<tbody>` without foster-parenting.
+/// Each `Suspense` boundary is wrapped in a persistent polite live-region
+/// `<div id="cordis-s-{id}" data-cordis-s="{id}" aria-busy="true" aria-live="polite">`
+/// container so assistive technologies track pending async regions and announce
+/// in-place swaps cleanly.
 fn write_stream_node(
     html: Html,
     out: &mut String,
@@ -378,9 +380,12 @@ fn write_stream_node(
         } => {
             let id = *next_id;
             *next_id += 1;
-            let _ = write!(out, "<template id=\"cordis-s-{id}\"></template>");
+            let _ = write!(
+                out,
+                "<div id=\"cordis-s-{id}\" data-cordis-s=\"{id}\" aria-busy=\"true\" aria-live=\"polite\">"
+            );
             write_stream_node(*fallback, out, head_out, pending, next_id, inside_template);
-            let _ = write!(out, "<!--/cordis-s-{id}-->");
+            out.push_str("</div>");
             pending.push(Pending {
                 id,
                 error_fallback,
@@ -852,7 +857,7 @@ impl HtmlStream {
         }
         let _ = write!(
             chunk,
-            "<template id=\"cordis-tpl-{id}\">{body_buf}</template>{script_open}$cordisRC({id})</script>"
+            "<template id=\"cordis-c-{id}\" data-cordis-c=\"{id}\">{body_buf}</template>{script_open}$cordisRC({id})</script>"
         );
 
         if let Some(tail) = tail {
@@ -884,7 +889,7 @@ impl HtmlStream {
             }
             let _ = write!(
                 chunk,
-                "<template id=\"cordis-tpl-{id}\">{body_buf}</template>{script_open}$cordisRC({id})</script>"
+                "<template id=\"cordis-c-{id}\" data-cordis-c=\"{id}\">{body_buf}</template>{script_open}$cordisRC({id})</script>"
             );
         }
 
