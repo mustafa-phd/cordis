@@ -354,38 +354,31 @@ mod tests {
         assert_eq!(from_loaded.label, None);
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    #[allow(unsafe_code)]
-    fn from_env_reads_prefixed_process_variables() {
+    fn from_map_reads_prefixed_variables_without_mutating_process_env() {
         const PREFIX: &str = "CORDIS_ENV_TEST_TYPED_";
-        // SAFETY: Test-only unique prefix; no other test reads or writes these variables.
-        unsafe {
-            std::env::set_var(format!("{PREFIX}HOST"), "env.local");
-            std::env::set_var(format!("{PREFIX}PORT"), "7070");
-            std::env::set_var(format!("{PREFIX}DEBUG"), "yes");
-            std::env::set_var(format!("{PREFIX}RATIO"), "3.5");
-            std::env::set_var(format!("{PREFIX}OFFSET"), "42");
-        }
+        let mut map = BTreeMap::new();
+        map.insert(format!("{PREFIX}HOST"), "env.local".to_string());
+        map.insert(format!("{PREFIX}PORT"), "7070".to_string());
+        map.insert(format!("{PREFIX}DEBUG"), "yes".to_string());
+        map.insert(format!("{PREFIX}RATIO"), "3.5".to_string());
+        map.insert(format!("{PREFIX}OFFSET"), "42".to_string());
+        let env_map = EnvMap::new(map);
 
-        let result: Result<ServiceConfig, EnvError> = from_env(PREFIX);
-
-        // SAFETY: Test-only unique prefix; cleaning up variables set above.
-        unsafe {
-            std::env::remove_var(format!("{PREFIX}HOST"));
-            std::env::remove_var(format!("{PREFIX}PORT"));
-            std::env::remove_var(format!("{PREFIX}DEBUG"));
-            std::env::remove_var(format!("{PREFIX}RATIO"));
-            std::env::remove_var(format!("{PREFIX}OFFSET"));
-        }
-
-        let cfg = result.expect("deserialize from process env");
+        let cfg: ServiceConfig = from_map(&env_map, PREFIX).expect("deserialize from env map");
         assert_eq!(cfg.host, "env.local");
         assert_eq!(cfg.port, 7070);
         assert!(cfg.debug);
         assert_eq!(cfg.ratio, 3.5);
         assert_eq!(cfg.offset, 42);
         assert_eq!(cfg.retries, 3);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn from_env_returns_error_when_required_prefixed_vars_absent() {
+        let err = from_env::<ServiceConfig>("CORDIS_ENV_NONEXISTENT_PREFIX_9F8E7D_").unwrap_err();
+        assert!(matches!(err, EnvError::Config(_)));
     }
 
     #[test]

@@ -864,4 +864,169 @@ fi
         coordinator.shutdown().await;
         runtime.shutdown().await;
     }
+
+    #[test]
+    fn cli_parses_sign_key_flag_for_build_and_dev() {
+        let build_cmd = parse_args(
+            &args(&["build", "--release", "--sign-key", "./keys/dev.key"]),
+            WorkerConfig::default(),
+            false,
+        )
+        .expect("parse build --sign-key");
+        match build_cmd {
+            CliAction::Build(opts) => {
+                assert!(opts.release);
+                assert_eq!(opts.sign_key.as_deref(), Some("./keys/dev.key"));
+            }
+            other => panic!("expected Build action, got: {other:?}"),
+        }
+
+        let dev_cmd = parse_args(
+            &args(&["dev", "--sign-key", "./keys/dev.key"]),
+            WorkerConfig::default(),
+            false,
+        )
+        .expect("parse dev --sign-key");
+        match dev_cmd {
+            CliAction::Dev(opts) => {
+                assert_eq!(opts.sign_key.as_deref(), Some("./keys/dev.key"));
+            }
+            other => panic!("expected Dev action, got: {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dev_ephemeral_ml_dsa_65_signing_boots_and_hot_reloads_without_allow_unsigned_wasm() {
+        let tmp = TempDir::new("e2e-ephemeral-signing");
+        let plugin_dir = tmp.path().join("plugin");
+        std::fs::create_dir_all(plugin_dir.join("src")).unwrap();
+
+        let wasm_v1 =
+            build_static_component_wasm(&encode_postcard(&RevPayload { rev: 1 }).unwrap());
+        let wasm_v2 =
+            build_static_component_wasm(&encode_postcard(&RevPayload { rev: 2 }).unwrap());
+        std::fs::write(plugin_dir.join("v1.wasm"), &wasm_v1).unwrap();
+        std::fs::write(plugin_dir.join("v2.wasm"), &wasm_v2).unwrap();
+        std::fs::write(plugin_dir.join("src/lib.rs"), "V1").unwrap();
+
+        let builder_script = plugin_dir.join("build.sh");
+        write_executable_script(
+            &builder_script,
+            r#"#!/bin/sh
+if grep -q "V2" src/lib.rs; then
+  cp v2.wasm staged.wasm
+else
+  cp v1.wasm staged.wasm
+fi
+"#,
+        );
+
+        let config_yml = format!(
+            r#"- id: counter
+  name: ./dist/counter.wasm
+  source: ./plugin
+  build:
+    - "{}"
+  artifact: ./staged.wasm
+"#,
+            builder_script.display()
+        );
+        std::fs::write(tmp.path().join("cordis.yml"), &config_yml).unwrap();
+
+        // 1. Resolve ephemeral dev signing session (zero flags: no --allow-unsigned-wasm, no --sign-key, no --trust-key).
+        let logger_svc = LoggerService::new();
+        let logger = logger_svc.logger("e2e-dev-signed");
+        let dev_opts = match parse_args(&args(&["dev"]), WorkerConfig::default(), false).unwrap() {
+            CliAction::Dev(opts) => opts,
+            other => panic!("expected Dev action, got: {other:?}"),
+        };
+        let (sign_key, extra_trust_keys) =
+            cordis_cli::resolve_dev_signing_session(&dev_opts, &logger)
+                .expect("resolve ephemeral dev signing session");
+        assert!(sign_key.is_some(), "ephemeral keypair must be generated");
+        assert_eq!(extra_trust_keys.len(), 1);
+
+        // 2. Initial signed build writes `.wasm` and `.wasm.sig` sidecar.
+        let specs = cordis_cli::load_plugin_builds_from_file(
+            &tmp.path().join("cordis.yml"),
+            &BTreeMap::new(),
+            &[],
+            &BuildRunOptions::default(),
+        )
+        .unwrap();
+        let summary =
+            cordis_cli::build_all_plugins_with_signing(&specs, Some(1), sign_key.clone()).await;
+        assert!(summary.is_ok(), "signed build must succeed");
+
+        let output_wasm = tmp.path().join("dist/counter.wasm");
+        let output_sig = cordis_wasm_host::WasmSignatureEnvelope::sidecar_path_for(&output_wasm);
+        assert!(output_wasm.exists(), "output .wasm must exist");
+        assert!(output_sig.exists(), "detached .wasm.sig sidecar must exist");
+
+        // Verify signature envelope decodes cleanly and matches the ephemeral key_id.
+        let sig_bytes = std::fs::read(&output_sig).unwrap();
+        let envelope = cordis_wasm_host::WasmSignatureEnvelope::from_postcard(&sig_bytes)
+            .expect("valid postcard WasmSignatureEnvelope");
+        assert_eq!(
+            envelope.key_id,
+            extra_trust_keys[0].key_id(),
+            "detached signature must reference the ephemeral public key ID"
+        );
+
+        // 3. Boot NativeRuntime WITHOUT `--allow-unsigned-wasm`, trusting only the in-memory ephemeral key.
+        let worker_cfg = WorkerConfig {
+            base_url: Some(tmp.path().to_string_lossy().into_owned()),
+            path: "./cordis.yml".to_string(),
+            watch: true,
+            allow_unsigned_wasm: false,
+            ..WorkerConfig::default()
+        };
+        let mut runtime =
+            NativeRuntime::boot_with_options(&worker_cfg, &logger, None, &extra_trust_keys)
+                .await
+                .expect("signed dev plugin must boot without --allow-unsigned-wasm");
+        let output_canon = std::fs::canonicalize(&output_wasm).unwrap();
+
+        let active_rev = |rt: &NativeRuntime| -> u32 {
+            let obs = rt
+                .latest_wasm_observer(&output_canon)
+                .expect("tracked wasm observer");
+            let payload: RevPayload = obs
+                .latest_handle()
+                .expect("live wasm handle")
+                .decode_init_output()
+                .expect("decode postcard rev");
+            payload.rev
+        };
+        assert_eq!(active_rev(&runtime), 1);
+
+        // 4. Watch rebuild with ephemeral signing atomically updates `.wasm.sig` before `.wasm` -> clean hot reload!
+        let mut coordinator = DevWatchCoordinator::start_with_signing(
+            runtime.fs(),
+            specs,
+            Duration::from_millis(40),
+            sign_key.clone(),
+        )
+        .expect("start signed dev watch coordinator");
+
+        let lib_rs = std::fs::canonicalize(plugin_dir.join("src/lib.rs")).unwrap();
+        std::fs::write(&lib_rs, "V2").unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline && active_rev(&runtime) != 2 {
+            tokio::select! {
+                () = runtime.next_watch_event(&logger) => {}
+                _ = coordinator.next_event(&logger) => {}
+                () = tokio::time::sleep(Duration::from_millis(50)) => {}
+            }
+        }
+        assert_eq!(
+            active_rev(&runtime),
+            2,
+            "signed watch rebuild must hot-reload cleanly under strict ML-DSA-65 verification"
+        );
+
+        coordinator.shutdown().await;
+        runtime.shutdown().await;
+    }
 }

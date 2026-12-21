@@ -357,7 +357,7 @@ pub fn format_help(name: Option<&str>) -> String {
         "Next steps after scaffolding:".to_string(),
         "  rust-app:    cargo check && cargo test && cargo run && cordis check && cordis doctor && cordis run"
             .to_string(),
-        "  wasm-plugin: cargo test && cargo build --target wasm32-wasip2 --release && cordis check && cordis doctor && cordis run"
+        "  wasm-plugin: cargo test && cordis dev  (or: cordis keygen && cordis build --release --sign-key ./cordis.key && cordis run --trust-key ./cordis.pub)"
             .to_string(),
     ]
     .join("\n")

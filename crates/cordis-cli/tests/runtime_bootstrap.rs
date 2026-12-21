@@ -965,12 +965,15 @@ async fn wasm_rpc_bridges_enforce_capabilities_env_allowlist_and_preserve_inject
         }
         Err(err) => err,
     };
+    let blocked_msg = blocked_err.to_string();
     assert!(
-        blocked_err.to_string().contains("not allowlisted"),
-        "expected env allowlist denial error, got: {blocked_err}"
+        blocked_msg.contains("capability denied") && blocked_msg.contains("allowed_env"),
+        "expected per-plugin env capability denial error, got: {blocked_msg}"
     );
 
-    let allowed_env_cfg = WorkerConfig {
+    // Even when host `env_allow` permits `PATH`, a plugin without `allowed_env: ["PATH"]`
+    // in its manifest must still be denied (deny-by-default per-plugin policy).
+    let host_only_env_cfg = WorkerConfig {
         base_url: Some(ws.path().to_string_lossy().into_owned()),
         path: "./cordis.yml".to_owned(),
         wasm_plugins: vec!["./env_caller.wasm".to_owned()],
@@ -979,9 +982,42 @@ async fn wasm_rpc_bridges_enforce_capabilities_env_allowlist_and_preserve_inject
         env_allow: vec!["PATH".to_owned()],
         ..WorkerConfig::default()
     };
+    let host_only_err = match NativeRuntime::boot(&host_only_env_cfg, &logger).await {
+        Ok(rt) => {
+            rt.shutdown().await;
+            panic!("plugin without manifest allowed_env must still be denied");
+        }
+        Err(err) => err,
+    };
+    assert!(
+        host_only_err.to_string().contains("allowed_env"),
+        "expected manifest allowed_env denial error, got: {host_only_err}"
+    );
+
+    // Providing BOTH manifest `allowed_env: ["PATH"]` AND host `env_allow: ["PATH"]` succeeds.
+    let env_manifest = cordis_wasm_host::WasmPluginManifest::new("env-caller")
+        .with_inject(vec!["env".to_owned()])
+        .with_allowed_env(vec!["PATH".to_owned()]);
+    let env_manifest_path = ws.path().join("env_caller.manifest.json");
+    std::fs::write(
+        &env_manifest_path,
+        serde_json::to_string(&env_manifest).unwrap(),
+    )
+    .unwrap();
+
+    let allowed_env_cfg = WorkerConfig {
+        base_url: Some(ws.path().to_string_lossy().into_owned()),
+        path: "./cordis.yml".to_owned(),
+        wasm_plugins: vec!["./env_caller.wasm".to_owned()],
+        wasm_manifests: vec!["./env_caller.manifest.json".to_owned()],
+        wasm_inject: vec!["env".to_owned()],
+        allow_unsigned_wasm: true,
+        env_allow: vec!["PATH".to_owned()],
+        ..WorkerConfig::default()
+    };
     let rt_allowed = NativeRuntime::boot(&allowed_env_cfg, &logger)
         .await
-        .expect("env caller should boot with explicit env_allow");
+        .expect("env caller should boot with explicit manifest allowed_env and host env_allow");
     let allowed_resp: cordis_wasm_host::EnvGetResponse = rt_allowed.preloaded_plugins()[0]
         .observer
         .latest_handle()
@@ -2023,10 +2059,10 @@ async fn live_wasm_rpc_bridges_mount_server_routes_stream_http_and_call_ssr_and_
     )
     .unwrap();
 
-    // Run http_dup with `--wasm-inject http` (standalone without @cordisjs/http in config)
-    // and verify duplicate headers are preserved.
+    // Run http_dup with `--wasm-inject http` (standalone without @cordisjs/http in config):
+    // 3a. Without manifest `allowed_outbound_hosts`, NativeRuntime must deny the request by default.
     std::fs::write(ws.path().join("empty.yml"), "[]\n").unwrap();
-    let dup_ws_cfg = WorkerConfig {
+    let dup_denied_cfg = WorkerConfig {
         base_url: Some(ws.path().to_string_lossy().into_owned()),
         path: "./empty.yml".to_owned(),
         wasm_plugins: vec!["./http_dup.wasm".to_owned()],
@@ -2034,11 +2070,94 @@ async fn live_wasm_rpc_bridges_mount_server_routes_stream_http_and_call_ssr_and_
         allow_unsigned_wasm: true,
         ..WorkerConfig::default()
     };
-    let dup_rt = NativeRuntime::boot(&dup_ws_cfg, &logger)
-        .await
-        .expect("http_dup plugin should boot with --wasm-inject http");
-    let dup_resp: cordis_wasm_host::HttpRpcResponse = dup_rt.preloaded_plugins()[0]
-        .observer
+    let dup_denied_err = match NativeRuntime::boot(&dup_denied_cfg, &logger).await {
+        Ok(rt) => {
+            rt.shutdown().await;
+            panic!("http_dup without allowed_outbound_hosts must be denied by default");
+        }
+        Err(err) => err,
+    };
+    assert!(
+        dup_denied_err
+            .to_string()
+            .contains("allowed_outbound_hosts"),
+        "expected allowed_outbound_hosts denial, got: {dup_denied_err}"
+    );
+
+    // 3b. Even with `allowed_outbound_hosts` matching 127.0.0.1, NativeRuntime's default
+    //     WasmHttpPolicy must deny loopback targets (SSRF protection).
+    let loopback_host = base_url.trim_start_matches("http://").to_owned();
+    let dup_manifest = cordis_wasm_host::WasmPluginManifest::new("http-dup")
+        .with_inject(vec!["http".to_owned()])
+        .with_allowed_outbound_hosts(vec![loopback_host.clone()]);
+    let dup_manifest_path = ws.path().join("http_dup.manifest.json");
+    std::fs::write(
+        &dup_manifest_path,
+        serde_json::to_string(&dup_manifest).unwrap(),
+    )
+    .unwrap();
+    let dup_ssrf_cfg = WorkerConfig {
+        base_url: Some(ws.path().to_string_lossy().into_owned()),
+        path: "./empty.yml".to_owned(),
+        wasm_plugins: vec!["./http_dup.wasm".to_owned()],
+        wasm_manifests: vec!["./http_dup.manifest.json".to_owned()],
+        wasm_inject: vec!["http".to_owned()],
+        allow_unsigned_wasm: true,
+        ..WorkerConfig::default()
+    };
+    let dup_ssrf_err = match NativeRuntime::boot(&dup_ssrf_cfg, &logger).await {
+        Ok(rt) => {
+            rt.shutdown().await;
+            panic!("loopback target must be blocked by default SSRF policy");
+        }
+        Err(err) => err,
+    };
+    assert!(
+        dup_ssrf_err.to_string().contains("ssrf protection denied")
+            && dup_ssrf_err.to_string().contains("loopback"),
+        "expected loopback SSRF denial, got: {dup_ssrf_err}"
+    );
+
+    // 3c. With an explicit loopback-allowing WasmHttpPolicy and manifest `allowed_outbound_hosts`,
+    //     verify duplicate headers are preserved AND `max_payload_bytes` is enforced while streaming.
+    let loopback_ctx = cordis_core::Context::new();
+    let loopback_http = std::sync::Arc::new(
+        cordis_http::Http::register(&loopback_ctx, cordis_http::HttpConfig::default()).unwrap(),
+    );
+    let loopback_policy = cordis_wasm_host::WasmHttpPolicy::default().with_allow_loopback(true);
+    let loopback_rpc = std::sync::Arc::new(cordis_wasm_host::http_client_rpc_service_with_policy(
+        loopback_http,
+        loopback_policy,
+    ));
+    loopback_ctx
+        .provide_named(cordis_wasm_host::SERVICE_HTTP, loopback_rpc)
+        .unwrap();
+
+    let loopback_loader =
+        cordis_wasm_host::WasmPluginLoader::new(cordis_wasm_host::WasmResourceLimits::default())
+            .unwrap()
+            .with_trust_policy(cordis_wasm_host::WasmTrustPolicy::AllowUnsigned);
+    let dup_bytes = std::fs::read(&http_dup_wasm).unwrap();
+    let dup_compiled = loopback_loader
+        .compile_bytes("http-dup", &dup_bytes)
+        .unwrap();
+    let dup_observer = cordis_wasm_host::WasmPluginObserver::new();
+    let dup_component = loopback_loader
+        .into_component_with_manifest(dup_compiled, &dup_manifest, Some(dup_observer.clone()))
+        .unwrap();
+    let dup_fiber = loopback_ctx
+        .use_component_with(
+            dup_component,
+            std::sync::Arc::new(cordis_wasm_host::WasmPluginConfig::empty()),
+            cordis_core::FiberOptions::default(),
+        )
+        .unwrap();
+    if let cordis_core::FiberSnapshot::Failed { reason } = dup_fiber.settle().await {
+        panic!(
+            "http_dup should succeed when loopback policy and manifest host allowlist match: {reason}"
+        );
+    }
+    let dup_resp: cordis_wasm_host::HttpRpcResponse = dup_observer
         .latest_handle()
         .unwrap()
         .decode_init_output()
@@ -2049,42 +2168,368 @@ async fn live_wasm_rpc_bridges_mount_server_routes_stream_http_and_call_ssr_and_
         echoed.contains("first") && echoed.contains("second"),
         "http_client_rpc_service must preserve duplicate request headers, got: {echoed:?}"
     );
-    dup_rt.shutdown().await;
 
     // Run http_big with a tiny max_payload_bytes manifest (256 bytes) against 4096-byte response -> must fail!
     let tiny_manifest = cordis_wasm_host::WasmPluginManifest::new("http-big")
         .with_inject(vec!["http".to_owned()])
+        .with_allowed_outbound_hosts(vec![loopback_host])
         .with_limits(cordis_wasm_host::WasmManifestLimits {
             max_payload_bytes: Some(256),
             ..Default::default()
         });
-    let tiny_manifest_path = ws.path().join("http_big.manifest.json");
-    std::fs::write(
-        &tiny_manifest_path,
-        serde_json::to_string(&tiny_manifest).unwrap(),
-    )
-    .unwrap();
+    let big_bytes = std::fs::read(&http_big_wasm).unwrap();
+    let big_compiled = loopback_loader
+        .compile_bytes("http-big", &big_bytes)
+        .unwrap();
+    let big_observer = cordis_wasm_host::WasmPluginObserver::new();
+    let big_component = loopback_loader
+        .into_component_with_manifest(big_compiled, &tiny_manifest, Some(big_observer))
+        .unwrap();
+    let big_fiber = loopback_ctx
+        .use_component_with(
+            big_component,
+            std::sync::Arc::new(cordis_wasm_host::WasmPluginConfig::empty()),
+            cordis_core::FiberOptions::default(),
+        )
+        .unwrap();
+    let big_err = match big_fiber.settle().await {
+        cordis_core::FiberSnapshot::Failed { reason } => reason,
+        other => {
+            panic!(
+                "oversized upstream HTTP body must be rejected by http_client_rpc_service, got: {other:?}"
+            );
+        }
+    };
+    assert!(
+        big_err.contains("max_payload_bytes"),
+        "expected max_payload_bytes error, got: {big_err}"
+    );
+    let _ = loopback_ctx.fiber().dispose().await;
 
-    let big_cfg = WorkerConfig {
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shared_dir_watcher_refcounting_and_parallel_wasm_reloads() {
+    use cordis_wasm_host::encode_postcard;
+
+    #[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq, Eq)]
+    struct RevPayload {
+        rev: u32,
+    }
+
+    let ws = TempWorkspace::new("shared-dir-parallel");
+    let plugins_dir = ws.path().join("plugins");
+    std::fs::create_dir_all(&plugins_dir).unwrap();
+
+    const PLUGIN_COUNT: usize = 8;
+    let mut yml = String::new();
+    let mut wasm_paths = Vec::with_capacity(PLUGIN_COUNT);
+    for idx in 0..PLUGIN_COUNT {
+        let wasm_path = plugins_dir.join(format!("mod_{idx}.wasm"));
+        let bytes = build_static_wasm(&encode_postcard(&RevPayload { rev: 1 }).unwrap());
+        std::fs::write(&wasm_path, &bytes).unwrap();
+        wasm_paths.push(std::fs::canonicalize(&wasm_path).unwrap());
+        yml.push_str(&format!(
+            "- id: mod_{idx}\n  name: ./plugins/mod_{idx}.wasm\n"
+        ));
+    }
+    let config_path = ws.path().join("cordis.yml");
+    std::fs::write(&config_path, &yml).unwrap();
+
+    let logger_svc = LoggerService::new();
+    let logger = logger_svc.logger("shared-watch");
+    let cfg = WorkerConfig {
         base_url: Some(ws.path().to_string_lossy().into_owned()),
-        path: "./empty.yml".to_owned(),
-        wasm_plugins: vec!["./http_big.wasm".to_owned()],
-        wasm_manifests: vec!["./http_big.manifest.json".to_owned()],
-        wasm_inject: vec!["http".to_owned()],
+        path: "./cordis.yml".to_owned(),
+        watch: true,
         allow_unsigned_wasm: true,
         ..WorkerConfig::default()
     };
-    let big_err = match NativeRuntime::boot(&big_cfg, &logger).await {
+
+    let mut runtime = NativeRuntime::boot(&cfg, &logger)
+        .await
+        .expect("boot 8 plugins in shared directory");
+    assert_eq!(runtime.watched_wasm_count(), PLUGIN_COUNT);
+    assert_eq!(
+        runtime.watched_dir_count(),
+        1,
+        "all 8 plugins in the same directory must share exactly 1 directory watcher"
+    );
+
+    let read_rev = |rt: &NativeRuntime, path: &std::path::Path| -> u32 {
+        let obs = rt.latest_wasm_observer(path).expect("tracked observer");
+        let payload: RevPayload = obs
+            .latest_handle()
+            .expect("live handle")
+            .decode_init_output()
+            .expect("decode rev");
+        payload.rev
+    };
+    for path in &wasm_paths {
+        assert_eq!(read_rev(&runtime, path), 1);
+    }
+
+    // Update all 8 plugins in one batch to exercise bounded parallel reloads.
+    let v2_bytes = build_static_wasm(&encode_postcard(&RevPayload { rev: 2 }).unwrap());
+    for path in &wasm_paths {
+        std::fs::write(path, &v2_bytes).unwrap();
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < deadline
+        && wasm_paths.iter().any(|p| read_rev(&runtime, p) != 2)
+    {
+        tokio::select! {
+            () = runtime.next_watch_event(&logger) => {}
+            () = tokio::time::sleep(Duration::from_millis(50)) => {}
+        }
+    }
+    for (idx, path) in wasm_paths.iter().enumerate() {
+        assert_eq!(
+            read_rev(&runtime, path),
+            2,
+            "plugin mod_{idx} should hot-reload to rev 2"
+        );
+    }
+    assert!(
+        runtime.wasm_reload_count() >= PLUGIN_COUNT as u64,
+        "expected at least {PLUGIN_COUNT} reloads, got {}",
+        runtime.wasm_reload_count()
+    );
+
+    // Rapid same-path writes coalesce cleanly to the latest revision (rev 4).
+    let v3_bytes = build_static_wasm(&encode_postcard(&RevPayload { rev: 3 }).unwrap());
+    let v4_bytes = build_static_wasm(&encode_postcard(&RevPayload { rev: 4 }).unwrap());
+    std::fs::write(&wasm_paths[0], &v3_bytes).unwrap();
+    std::fs::write(&wasm_paths[0], &v4_bytes).unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline && read_rev(&runtime, &wasm_paths[0]) != 4 {
+        tokio::select! {
+            () = runtime.next_watch_event(&logger) => {}
+            () = tokio::time::sleep(Duration::from_millis(50)) => {}
+        }
+    }
+    assert_eq!(read_rev(&runtime, &wasm_paths[0]), 4);
+
+    // Removing all plugins from cordis.yml must release the shared directory watcher (refcount -> 0).
+    std::fs::write(&config_path, "[]\n").unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline && runtime.watched_wasm_count() > 0 {
+        tokio::select! {
+            () = runtime.next_watch_event(&logger) => {}
+            () = tokio::time::sleep(Duration::from_millis(50)) => {}
+        }
+    }
+    assert_eq!(runtime.watched_wasm_count(), 0);
+    assert_eq!(
+        runtime.watched_dir_count(),
+        0,
+        "shared directory watcher must be disposed once the last plugin in that directory is removed"
+    );
+
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explicit_env_map_and_per_plugin_env_isolation_without_process_mutation() {
+    use cordis_wasm_host::encode_postcard;
+    use std::collections::BTreeMap;
+
+    let ws = TempWorkspace::new("explicit-env-isolation");
+    std::fs::write(ws.path().join("cordis.yml"), "[]\n").unwrap();
+
+    let key_a = "CORDIS_EXPLICIT_MAP_SECRET_A";
+    let key_b = "CORDIS_EXPLICIT_MAP_SECRET_B";
+    assert!(
+        std::env::var(key_a).is_err(),
+        "test precondition: {key_a} must not exist in process env"
+    );
+
+    let plugin_a_wasm = ws.path().join("plugin_a.wasm");
+    let req_a = cordis_wasm_host::EnvGetRequest {
+        key: key_a.to_owned(),
+    };
+    std::fs::write(
+        &plugin_a_wasm,
+        build_static_rpc_calling_wasm(
+            cordis_wasm_host::SERVICE_ENV,
+            "get",
+            &encode_postcard(&req_a).unwrap(),
+        ),
+    )
+    .unwrap();
+
+    let manifest_a = cordis_wasm_host::WasmPluginManifest::new("plugin-a")
+        .with_inject(vec!["env".to_owned()])
+        .with_allowed_env(vec![key_a.to_owned()]);
+    std::fs::write(
+        ws.path().join("plugin_a.manifest.json"),
+        serde_json::to_string(&manifest_a).unwrap(),
+    )
+    .unwrap();
+
+    let manifest_b = cordis_wasm_host::WasmPluginManifest::new("plugin-b")
+        .with_inject(vec!["env".to_owned()])
+        .with_allowed_env(vec![key_b.to_owned()]);
+    std::fs::write(
+        ws.path().join("plugin_b.manifest.json"),
+        serde_json::to_string(&manifest_b).unwrap(),
+    )
+    .unwrap();
+
+    let mut env_map = BTreeMap::new();
+    env_map.insert(key_a.to_owned(), "alpha-value".to_owned());
+    env_map.insert(key_b.to_owned(), "beta-value".to_owned());
+
+    let logger_svc = LoggerService::new();
+    let logger = logger_svc.logger("env-isolation");
+
+    // Plugin A reads key_a from explicit env_map without mutating std::env.
+    let cfg_a = WorkerConfig {
+        base_url: Some(ws.path().to_string_lossy().into_owned()),
+        path: "./cordis.yml".to_owned(),
+        wasm_plugins: vec!["./plugin_a.wasm".to_owned()],
+        wasm_manifests: vec!["./plugin_a.manifest.json".to_owned()],
+        wasm_inject: vec!["env".to_owned()],
+        env_allow: vec![key_a.to_owned(), key_b.to_owned()],
+        allow_unsigned_wasm: true,
+        ..WorkerConfig::default()
+    };
+    let rt_a = NativeRuntime::boot_with_options(&cfg_a, &logger, Some(&env_map), &[])
+        .await
+        .expect("plugin A should read key_a from explicit env_map");
+    let resp_a: cordis_wasm_host::EnvGetResponse = rt_a.preloaded_plugins()[0]
+        .observer
+        .latest_handle()
+        .unwrap()
+        .decode_init_output()
+        .unwrap();
+    assert_eq!(resp_a.value.as_deref(), Some("alpha-value"));
+    assert!(
+        std::env::var(key_a).is_err(),
+        "NativeRuntime::boot_with_options must never mutate global process env"
+    );
+    rt_a.shutdown().await;
+
+    // Sibling plugin B (only allowed key_b) requesting key_a must be denied despite host env_allow.
+    let cfg_b = WorkerConfig {
+        base_url: Some(ws.path().to_string_lossy().into_owned()),
+        path: "./cordis.yml".to_owned(),
+        wasm_plugins: vec!["./plugin_a.wasm".to_owned()],
+        wasm_manifests: vec!["./plugin_b.manifest.json".to_owned()],
+        wasm_inject: vec!["env".to_owned()],
+        env_allow: vec![key_a.to_owned(), key_b.to_owned()],
+        allow_unsigned_wasm: true,
+        ..WorkerConfig::default()
+    };
+    let err_b = match NativeRuntime::boot_with_options(&cfg_b, &logger, Some(&env_map), &[]).await {
         Ok(rt) => {
             rt.shutdown().await;
-            panic!("oversized upstream HTTP body must be rejected by http_client_rpc_service");
+            panic!("plugin B must not be permitted to read key_a");
         }
         Err(err) => err,
     };
     assert!(
-        big_err.to_string().contains("max_payload_bytes"),
-        "expected max_payload_bytes error, got: {big_err}"
+        err_b.to_string().contains("allowed_env"),
+        "expected per-plugin allowed_env denial for sibling plugin, got: {err_b}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wasm_http_bridge_blocks_file_scheme_and_metadata_ssrf() {
+    use cordis_wasm_host::encode_postcard;
+
+    let ws = TempWorkspace::new("http-ssrf-policy");
+    std::fs::write(ws.path().join("cordis.yml"), "[]\n").unwrap();
+
+    let logger_svc = LoggerService::new();
+    let logger = logger_svc.logger("http-ssrf");
+
+    // 1. Reject `file://` scheme (local file read attempt).
+    let file_wasm = ws.path().join("file_probe.wasm");
+    let file_req = cordis_wasm_host::HttpRpcRequest {
+        method: "GET".to_owned(),
+        url: "file:///etc/passwd".to_owned(),
+        headers: Vec::new(),
+        body: Vec::new(),
+        timeout_ms: Some(1000),
+    };
+    std::fs::write(
+        &file_wasm,
+        build_static_rpc_calling_wasm(
+            cordis_wasm_host::SERVICE_HTTP,
+            "request",
+            &encode_postcard(&file_req).unwrap(),
+        ),
+    )
+    .unwrap();
+    let file_cfg = WorkerConfig {
+        base_url: Some(ws.path().to_string_lossy().into_owned()),
+        path: "./cordis.yml".to_owned(),
+        wasm_plugins: vec!["./file_probe.wasm".to_owned()],
+        wasm_inject: vec!["http".to_owned()],
+        allow_unsigned_wasm: true,
+        ..WorkerConfig::default()
+    };
+    let file_err = match NativeRuntime::boot(&file_cfg, &logger).await {
+        Ok(rt) => {
+            rt.shutdown().await;
+            panic!("file:// scheme must be blocked by SSRF policy");
+        }
+        Err(err) => err,
+    };
+    assert!(
+        file_err.to_string().contains("forbidden scheme") && file_err.to_string().contains("file"),
+        "expected forbidden scheme error for file://, got: {file_err}"
     );
 
-    runtime.shutdown().await;
+    // 2. Reject cloud metadata link-local IP (169.254.169.254) even if listed in allowed_outbound_hosts.
+    let meta_wasm = ws.path().join("meta_probe.wasm");
+    let meta_req = cordis_wasm_host::HttpRpcRequest {
+        method: "GET".to_owned(),
+        url: "http://169.254.169.254/latest/meta-data/".to_owned(),
+        headers: Vec::new(),
+        body: Vec::new(),
+        timeout_ms: Some(1000),
+    };
+    std::fs::write(
+        &meta_wasm,
+        build_static_rpc_calling_wasm(
+            cordis_wasm_host::SERVICE_HTTP,
+            "request",
+            &encode_postcard(&meta_req).unwrap(),
+        ),
+    )
+    .unwrap();
+    let meta_manifest = cordis_wasm_host::WasmPluginManifest::new("meta-probe")
+        .with_inject(vec!["http".to_owned()])
+        .with_allowed_outbound_hosts(vec!["169.254.169.254".to_owned()]);
+    std::fs::write(
+        ws.path().join("meta_probe.manifest.json"),
+        serde_json::to_string(&meta_manifest).unwrap(),
+    )
+    .unwrap();
+    let meta_cfg = WorkerConfig {
+        base_url: Some(ws.path().to_string_lossy().into_owned()),
+        path: "./cordis.yml".to_owned(),
+        wasm_plugins: vec!["./meta_probe.wasm".to_owned()],
+        wasm_manifests: vec!["./meta_probe.manifest.json".to_owned()],
+        wasm_inject: vec!["http".to_owned()],
+        allow_unsigned_wasm: true,
+        ..WorkerConfig::default()
+    };
+    let meta_err = match NativeRuntime::boot(&meta_cfg, &logger).await {
+        Ok(rt) => {
+            rt.shutdown().await;
+            panic!("169.254.169.254 metadata endpoint must be blocked by SSRF policy");
+        }
+        Err(err) => err,
+    };
+    assert!(
+        meta_err.to_string().contains("ssrf protection denied")
+            && meta_err.to_string().contains("link-local"),
+        "expected link-local SSRF denial for 169.254.169.254, got: {meta_err}"
+    );
 }

@@ -409,7 +409,11 @@ serde = { version = "1.0.230", features = ["derive"] }
     TemplateFile {
         path: "cordis.yml",
         contents: r#"# Cordis configuration for {{project_name}} (cordis:plugin@0.1.0)
-# Develop with live reload using `cordis dev`, or build with `cordis build`.
+# Develop with live reload using `cordis dev` (ephemeral ML-DSA-65 dev signing).
+# For signed production builds:
+#   cordis keygen
+#   cordis build --release --sign-key ./cordis.key
+#   cordis run --trust-key ./cordis.pub
 # Validate with `cordis check`, diagnose with `cordis doctor`, and run tests with `cargo test`.
 - id: {{project_name}}
   name: ./target/wasm32-wasip2/release/{{crate_name}}.wasm
@@ -576,13 +580,23 @@ Minimal Cordis WebAssembly Component Model plugin (`cordis:plugin@0.1.0`) target
 
 ## Development
 
+`cordis dev` compiles, signs with an ephemeral in-memory ML-DSA-65 dev key, and hot-reloads under strict trust verification with zero extra flags:
+
 ```bash
 cargo test
 cordis dev
-cordis build
 cordis check
 cordis doctor
-cordis run
+```
+
+## Signed Production Build
+
+Generate a persistent ML-DSA-65 keypair, sign the release build, and run with `--trust-key`:
+
+```bash
+cordis keygen
+cordis build --release --sign-key ./cordis.key
+cordis run --trust-key ./cordis.pub
 ```
 "#,
     },

@@ -22,10 +22,10 @@ fn main() {
         format_doctor_report, format_doctor_report_json, format_error, format_info,
         format_info_json, format_keygen_output, format_sign_wasm_output, format_startup_error,
         format_verify_wasm_output, load_cli_env_for_config, parse_args, render_completions,
-        report_env_parse_warnings, run_build, run_check, run_dev, run_doctor, run_in_process,
-        run_keygen, run_sign_wasm, run_supervised_worker_default, run_verify_wasm,
+        report_env_parse_warnings, run_build, run_check, run_dev, run_doctor,
+        run_in_process_with_env, run_keygen, run_sign_wasm, run_supervised_worker_default,
+        run_verify_wasm,
     };
-    use cordis_env::PopulateGuard;
 
     let args: Vec<String> = std::env::args().skip(1).collect();
 
@@ -171,11 +171,9 @@ fn main() {
             };
             report_env_parse_warnings(&env_res.loaded.diagnostics);
             let env_map = env_res.loaded.env.as_map().clone();
-            let env_guard = (!env_res.disabled).then(|| PopulateGuard::apply(&env_res.loaded));
             let rt = build_tokio_runtime();
             let result = rt.block_on(run_dev(*options, &env_map));
             drop(rt);
-            drop(env_guard);
 
             match result {
                 Ok(code) if code != 0 => std::process::exit(code),
@@ -199,14 +197,10 @@ fn main() {
             report_env_parse_warnings(&env_res.loaded.diagnostics);
 
             if run.in_process {
-                // Apply PopulateGuard strictly BEFORE spawning multi-threaded Tokio worker threads
-                // and drop the runtime BEFORE dropping the guard so std::env mutations remain
-                // single-threaded on POSIX targets.
-                let env_guard = (!env_res.disabled).then(|| PopulateGuard::apply(&env_res.loaded));
+                let explicit_env = (!env_res.disabled).then(|| env_res.loaded.env.as_map());
                 let rt = build_tokio_runtime();
-                let result = rt.block_on(run_in_process(run.config));
+                let result = rt.block_on(run_in_process_with_env(run.config, explicit_env));
                 drop(rt);
-                drop(env_guard);
 
                 match result {
                     Ok(code) if code != 0 => std::process::exit(code),

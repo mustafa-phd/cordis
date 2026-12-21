@@ -635,16 +635,22 @@ fn print_next_steps(root_dir: &Path, cwd: &Path, project: &str, template: Builti
         }
         BuiltinTemplate::WasmPlugin => {
             let crate_ident = to_valid_cargo_name(project).replace('-', "_");
-            println!("  You can test, build, and run it with:\n");
+            println!("  You can test, develop, and ship signed builds with:\n");
             print_cd_step(root_dir, cwd);
             println!("  cargo test");
-            println!("  cordis dev");
-            println!("  cordis build");
+            println!(
+                "  cordis dev                       # auto-signs with an ephemeral ML-DSA-65 dev key"
+            );
             println!("  cordis check");
             println!("  cordis doctor");
-            println!("  cordis run");
+            println!("  # signed production build & strict run:");
+            println!("  cordis keygen");
+            println!("  cordis build --release --sign-key ./cordis.key");
+            println!("  cordis run --trust-key ./cordis.pub");
             println!("  # or preload the compiled component directly:");
-            println!("  cordis run --wasm ./target/wasm32-wasip2/release/{crate_ident}.wasm");
+            println!(
+                "  cordis run --wasm ./target/wasm32-wasip2/release/{crate_ident}.wasm --trust-key ./cordis.pub"
+            );
             println!();
         }
     }

@@ -13,8 +13,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use cordis_config_core::{interpolate_env, parse_yaml};
+use cordis_core::integrity::{MlDsa65Keypair, MlDsa65PublicKey, MlDsa65SecretKey};
 use cordis_fs::{Fs, PathInput, WatchFilter, WatchOptions, Watcher};
 use cordis_logger::Logger;
+use cordis_wasm_host::WasmSignatureEnvelope;
 use futures_util::stream::{self, StreamExt};
 use tokio::process::Command;
 use tokio::sync::mpsc;
@@ -27,6 +29,7 @@ use crate::config::{
     extract_plugin_builds, validate_wasm_plugin_path,
 };
 use crate::diagnostics::WASM_MAGIC_HEADER;
+use crate::integrity_cli::load_secret_key;
 use crate::runtime::build_logger;
 use crate::worker::{NativeRuntime, wait_for_termination_signal};
 
@@ -373,6 +376,10 @@ pub async fn atomic_write_wasm(dest: &Path, bytes: &[u8]) -> Result<(), BuildErr
         });
     }
 
+    atomic_write_bytes(dest, bytes, "WASM artifact").await
+}
+
+async fn atomic_write_bytes(dest: &Path, bytes: &[u8], label: &str) -> Result<(), BuildError> {
     let parent = dest.parent().filter(|p| !p.as_os_str().is_empty());
     if let Some(dir) = parent {
         tokio::fs::create_dir_all(dir).await.map_err(|err| {
@@ -392,7 +399,7 @@ pub async fn atomic_write_wasm(dest: &Path, bytes: &[u8]) -> Result<(), BuildErr
     if let Err(err) = tokio::fs::write(&tmp_path, bytes).await {
         let _ = tokio::fs::remove_file(&tmp_path).await;
         return Err(BuildError::Io(format!(
-            "failed to write temporary WASM artifact {}: {err}",
+            "failed to write temporary {label} {}: {err}",
             tmp_path.display()
         )));
     }
@@ -400,7 +407,7 @@ pub async fn atomic_write_wasm(dest: &Path, bytes: &[u8]) -> Result<(), BuildErr
     if let Err(err) = tokio::fs::rename(&tmp_path, dest).await {
         let _ = tokio::fs::remove_file(&tmp_path).await;
         return Err(BuildError::Io(format!(
-            "failed to atomically replace WASM artifact {}: {err}",
+            "failed to atomically replace {label} {}: {err}",
             dest.display()
         )));
     }
@@ -408,9 +415,44 @@ pub async fn atomic_write_wasm(dest: &Path, bytes: &[u8]) -> Result<(), BuildErr
     Ok(())
 }
 
+/// Signs `wasm_bytes` with `secret_key` and atomically writes the `postcard`-encoded
+/// detached `.wasm.sig` sidecar alongside `wasm_path`.
+pub async fn atomic_write_wasm_signature(
+    wasm_path: &Path,
+    wasm_bytes: &[u8],
+    secret_key: &MlDsa65SecretKey,
+    plugin_name: Option<String>,
+) -> Result<PathBuf, BuildError> {
+    let envelope =
+        WasmSignatureEnvelope::sign(secret_key, wasm_bytes, plugin_name).map_err(|err| {
+            BuildError::Io(format!(
+                "failed to sign WASM artifact {}: {err}",
+                wasm_path.display()
+            ))
+        })?;
+    let sig_bytes = envelope.to_postcard().map_err(|err| {
+        BuildError::Io(format!(
+            "failed to encode ML-DSA-65 signature envelope for {}: {err}",
+            wasm_path.display()
+        ))
+    })?;
+    let sig_path = WasmSignatureEnvelope::sidecar_path_for(wasm_path);
+    atomic_write_bytes(&sig_path, &sig_bytes, "WASM signature sidecar").await?;
+    Ok(sig_path)
+}
+
 /// Compiles a single resolved plugin using `tokio::process::Command` with explicit `argv`
 /// (never a shell) and validates/replaces its `.wasm` output atomically.
 pub async fn build_single_plugin(spec: &ResolvedPluginBuild) -> PluginBuildOutcome {
+    build_single_plugin_with_signing(spec, None).await
+}
+
+/// Compiles a single resolved plugin and, when `signing_key` is provided, atomically writes
+/// a detached `postcard`-encoded ML-DSA-65 `.wasm.sig` sidecar alongside the `.wasm` output.
+pub async fn build_single_plugin_with_signing(
+    spec: &ResolvedPluginBuild,
+    signing_key: Option<&MlDsa65SecretKey>,
+) -> PluginBuildOutcome {
     // Re-enforce WASM-only policy right before spawning any compiler process.
     validate_wasm_plugin_path(&spec.output_path.to_string_lossy())?;
     if let Some(ref art) = spec.artifact_path {
@@ -453,7 +495,7 @@ pub async fn build_single_plugin(spec: &ResolvedPluginBuild) -> PluginBuildOutco
         });
     }
 
-    let bytes_written = finalize_wasm_artifact(spec).await?;
+    let bytes_written = finalize_wasm_artifact(spec, signing_key).await?;
 
     Ok(PluginBuildSuccess {
         plugin_id: spec.id.clone(),
@@ -463,7 +505,10 @@ pub async fn build_single_plugin(spec: &ResolvedPluginBuild) -> PluginBuildOutco
     })
 }
 
-async fn finalize_wasm_artifact(spec: &ResolvedPluginBuild) -> Result<usize, BuildError> {
+async fn finalize_wasm_artifact(
+    spec: &ResolvedPluginBuild,
+    signing_key: Option<&MlDsa65SecretKey>,
+) -> Result<usize, BuildError> {
     let produced_path = if let Some(ref art) = spec.artifact_path {
         art.clone()
     } else if spec.uses_default_cargo {
@@ -491,6 +536,13 @@ async fn finalize_wasm_artifact(spec: &ResolvedPluginBuild) -> Result<usize, Bui
                 "compiled output is not a valid WebAssembly binary (missing \\0asm magic header)"
                     .to_string(),
         });
+    }
+
+    // Write the detached `.wasm.sig` sidecar atomically BEFORE replacing the `.wasm` artifact
+    // so hot-reload watchers never observe a `.wasm` binary with a missing or stale signature.
+    if let Some(secret_key) = signing_key {
+        atomic_write_wasm_signature(&spec.output_path, &bytes, secret_key, Some(spec.id.clone()))
+            .await?;
     }
 
     let same_file =
@@ -594,6 +646,16 @@ fn read_cargo_lib_or_package_name(manifest_path: &Path) -> Option<String> {
 /// Compiles all resolved plugins in bounded parallel batches and returns outcomes in
 /// deterministic declaration order.
 pub async fn build_all_plugins(specs: &[ResolvedPluginBuild], jobs: Option<usize>) -> BuildSummary {
+    build_all_plugins_with_signing(specs, jobs, None).await
+}
+
+/// Compiles all resolved plugins in bounded parallel batches, optionally signing each output
+/// `.wasm` atomically with `signing_key`.
+pub async fn build_all_plugins_with_signing(
+    specs: &[ResolvedPluginBuild],
+    jobs: Option<usize>,
+    signing_key: Option<Arc<MlDsa65SecretKey>>,
+) -> BuildSummary {
     if specs.is_empty() {
         return BuildSummary {
             results: Vec::new(),
@@ -602,7 +664,15 @@ pub async fn build_all_plugins(specs: &[ResolvedPluginBuild], jobs: Option<usize
 
     let concurrency = jobs.unwrap_or_else(default_build_concurrency).max(1);
     let mut indexed: Vec<(usize, PluginBuildOutcome)> = stream::iter(specs.iter().enumerate())
-        .map(|(idx, spec)| async move { (idx, build_single_plugin(spec).await) })
+        .map(|(idx, spec)| {
+            let signing_key = signing_key.clone();
+            async move {
+                (
+                    idx,
+                    build_single_plugin_with_signing(spec, signing_key.as_deref()).await,
+                )
+            }
+        })
         .buffer_unordered(concurrency)
         .collect()
         .await;
@@ -799,6 +869,7 @@ pub struct DevWatchCoordinator {
     specs: Vec<ResolvedPluginBuild>,
     index: SourceWatchIndex,
     debounce: Duration,
+    signing_key: Option<Arc<MlDsa65SecretKey>>,
     watches: Vec<ActiveSourceWatch>,
     change_rx: mpsc::UnboundedReceiver<PathBuf>,
     change_tx: mpsc::UnboundedSender<PathBuf>,
@@ -818,6 +889,17 @@ impl DevWatchCoordinator {
         fs: &Fs,
         specs: Vec<ResolvedPluginBuild>,
         debounce: Duration,
+    ) -> Result<Self, BuildError> {
+        Self::start_with_signing(fs, specs, debounce, None)
+    }
+
+    /// Attaches source watchers and signs every rebuilt `.wasm` artifact atomically when
+    /// `signing_key` is provided.
+    pub fn start_with_signing(
+        fs: &Fs,
+        specs: Vec<ResolvedPluginBuild>,
+        debounce: Duration,
+        signing_key: Option<Arc<MlDsa65SecretKey>>,
     ) -> Result<Self, BuildError> {
         let index = SourceWatchIndex::from_specs(&specs);
         let (change_tx, change_rx) = mpsc::unbounded_channel();
@@ -894,6 +976,7 @@ impl DevWatchCoordinator {
             specs,
             index,
             debounce,
+            signing_key,
             watches,
             change_rx,
             change_tx,
@@ -1018,8 +1101,9 @@ impl DevWatchCoordinator {
         ]);
 
         let done_tx = self.build_done_tx.clone();
+        let signing_key = self.signing_key.clone();
         let handle = tokio::spawn(async move {
-            let outcome = build_single_plugin(&spec).await;
+            let outcome = build_single_plugin_with_signing(&spec, signing_key.as_deref()).await;
             let _ = done_tx.send((plugin_idx, generation, outcome));
         });
 
@@ -1099,12 +1183,55 @@ impl Drop for DevWatchCoordinator {
     }
 }
 
+/// Resolves the active ML-DSA-65 signing session for `cordis dev`.
+///
+/// - When `--sign-key <path>` is passed, loads that persistent secret key.
+/// - When neither `--allow-unsigned-wasm`, `--sign-key`, nor `--trust-key` is provided,
+///   generates an ephemeral in-memory [`MlDsa65Keypair`], logs a concise notice, and returns
+///   its secret key for build signing plus its public key for injection into the session
+///   [`cordis_wasm_host::WasmTrustStore`].
+pub fn resolve_dev_signing_session(
+    options: &DevOptions,
+    logger: &Logger,
+) -> Result<(Option<Arc<MlDsa65SecretKey>>, Vec<MlDsa65PublicKey>), BuildError> {
+    if let Some(ref key_path) = options.sign_key {
+        let sk = load_secret_key(Path::new(key_path)).map_err(BuildError::Config)?;
+        return Ok((Some(Arc::new(sk)), Vec::new()));
+    }
+    if !options.config.allow_unsigned_wasm && options.config.trust_keys.is_empty() {
+        let keypair = MlDsa65Keypair::generate().map_err(|err| {
+            BuildError::Io(format!(
+                "failed to generate ephemeral ML-DSA-65 dev keypair: {err}"
+            ))
+        })?;
+        logger.info(vec![
+            format!(
+                "ephemeral ML-DSA-65 dev signing enabled for this session (key_id: {}, in-memory only; production runs require `cordis keygen`, `cordis build --sign-key`, and `cordis run --trust-key`)",
+                keypair.public_key().key_id()
+            )
+            .into(),
+        ]);
+        let pk = keypair.public_key().clone();
+        let sk = keypair.secret_key().clone();
+        return Ok((Some(Arc::new(sk)), vec![pk]));
+    }
+    Ok((None, Vec::new()))
+}
+
 /// Executes `cordis build [path]`, compiling all declared source plugins in parallel,
-/// printing status/diagnostics, and returning an exit code (`0` on success, `1` on failure).
+/// optionally signing them with `--sign-key`, printing status/diagnostics, and returning
+/// an exit code (`0` on success, `1` on failure).
 pub async fn run_build(
     options: &BuildOptions,
     env_map: &BTreeMap<String, String>,
 ) -> Result<i32, BuildError> {
+    let signing_key = match options.sign_key.as_deref() {
+        Some(key_path) => {
+            let sk = load_secret_key(Path::new(key_path)).map_err(BuildError::Config)?;
+            Some(Arc::new(sk))
+        }
+        None => None,
+    };
     let run_opts = BuildRunOptions {
         release: options.release,
         target: options.target.clone(),
@@ -1119,7 +1246,7 @@ pub async fn run_build(
         return Ok(0);
     }
 
-    let summary = build_all_plugins(&specs, options.jobs).await;
+    let summary = build_all_plugins_with_signing(&specs, options.jobs, signing_key).await;
     for outcome in &summary.results {
         match outcome {
             Ok(success) => {
@@ -1154,16 +1281,18 @@ pub async fn run_build(
 }
 
 /// Executes `cordis dev [path]`:
-/// 1. Loads and validates declared plugin builds.
-/// 2. Compiles all declared source plugins initially.
-/// 3. Boots `NativeRuntime` in watch mode (`watch = true`).
-/// 4. Watches plugin source directories and automatically rebuilds & hot-reloads on edit.
+/// 1. Loads and validates declared plugin builds and initializes ephemeral/explicit ML-DSA-65 signing.
+/// 2. Compiles (and signs) all declared source plugins initially.
+/// 3. Boots `NativeRuntime` in watch mode (`watch = true`) with explicit env map & session trust store.
+/// 4. Watches plugin source directories and automatically rebuilds, signs, & hot-reloads on edit.
 pub async fn run_dev(
     options: DevOptions,
     env_map: &BTreeMap<String, String>,
 ) -> Result<i32, BuildError> {
     let logger_service = build_logger(options.config.log_level.as_deref());
     let logger = logger_service.logger("dev");
+
+    let (signing_key, extra_trust_keys) = resolve_dev_signing_session(&options, &logger)?;
 
     let run_opts = BuildRunOptions {
         release: options.release,
@@ -1185,7 +1314,8 @@ pub async fn run_dev(
             )
             .into(),
         ]);
-        let summary = build_all_plugins(&specs, options.jobs).await;
+        let summary =
+            build_all_plugins_with_signing(&specs, options.jobs, signing_key.clone()).await;
         for outcome in &summary.results {
             match outcome {
                 Ok(success) => {
@@ -1214,14 +1344,16 @@ pub async fn run_dev(
     worker_config.watch = true;
     worker_config.daemon.enabled = false;
 
-    let mut runtime = NativeRuntime::boot(&worker_config, &logger)
-        .await
-        .map_err(|err| BuildError::Io(err.to_string()))?;
+    let mut runtime =
+        NativeRuntime::boot_with_options(&worker_config, &logger, Some(env_map), &extra_trust_keys)
+            .await
+            .map_err(|err| BuildError::Io(err.to_string()))?;
 
-    let mut coordinator = DevWatchCoordinator::start(
+    let mut coordinator = DevWatchCoordinator::start_with_signing(
         runtime.fs(),
         specs,
         Duration::from_millis(options.debounce_ms),
+        signing_key,
     )?;
 
     logger.info(vec![

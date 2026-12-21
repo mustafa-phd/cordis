@@ -19,7 +19,7 @@ use cordis_include::ComponentMap;
 use cordis_logger::Logger;
 use cordis_wasm_host::{
     LogRpcLevel, SERVICE_ENV, SERVICE_LOGGER, ServerRouteRegistry, WasmPluginLoader,
-    env_rpc_service_process, logger_rpc_service_with_sink,
+    env_rpc_service, env_rpc_service_process, logger_rpc_service_with_sink,
 };
 #[cfg(feature = "server")]
 use cordis_wasm_host::{
@@ -74,6 +74,7 @@ pub struct BuiltinServiceContext {
     pub logger: Logger,
     pub base_dir: Option<PathBuf>,
     pub server_route_registry: ServerRouteRegistry,
+    pub env_map: Option<Arc<BTreeMap<String, String>>>,
 }
 
 /// Lifecycle guard owning host resources created for WASM RPC bridges (e.g. timer cancellation scope).
@@ -111,6 +112,7 @@ pub fn register_wasm_rpc_bridges(
     ctx: &Context,
     logger: &Logger,
     env_allow: &[String],
+    env_map: Option<Arc<BTreeMap<String, String>>>,
     preload_inject: &[String],
     server_route_registry: ServerRouteRegistry,
 ) -> Result<WasmRpcBridges, CoreError> {
@@ -139,7 +141,10 @@ pub fn register_wasm_rpc_bridges(
         .filter(|k| !k.is_empty())
         .map(ToOwned::to_owned)
         .collect();
-    let env_svc = Arc::new(env_rpc_service_process(allowlist));
+    let env_svc = match env_map {
+        Some(map) => Arc::new(env_rpc_service(allowlist, move |key| map.get(key).cloned())),
+        None => Arc::new(env_rpc_service_process(allowlist)),
+    };
     ctx.provide_named(SERVICE_ENV, env_svc)?;
 
     // 3. Timer RPC bridge (feature-gated).
@@ -192,7 +197,7 @@ pub fn build_builtin_components(services: BuiltinServiceContext) -> ComponentMap
     let map = ComponentMap::new();
 
     // Always-available runtime services.
-    register_env_component(&map, services.base_dir.clone());
+    register_env_component(&map, services.base_dir.clone(), services.env_map.clone());
     register_logger_component(&map, services.logger.clone());
 
     // Feature-gated services.
@@ -337,7 +342,11 @@ fn cfg_string_list(cfg: &ConfigValue, keys: &[&str]) -> Option<Vec<String>> {
     None
 }
 
-fn register_env_component(map: &ComponentMap, base_dir: Option<PathBuf>) {
+fn register_env_component(
+    map: &ComponentMap,
+    base_dir: Option<PathBuf>,
+    env_map: Option<Arc<BTreeMap<String, String>>>,
+) {
     let comp = Component::with_config::<ConfigValue, _>(move |ctx, decl| {
         let mut cfg = EnvConfig::default();
         if let Some(base) = &base_dir {
@@ -367,7 +376,10 @@ fn register_env_component(map: &ComponentMap, base_dir: Option<PathBuf>) {
             .or_else(|| base_dir.clone())
             .unwrap_or_else(|| PathBuf::from("."));
         let reader = FsFileReader::new(reader_dir);
-        let process_env: BTreeMap<String, String> = std::env::vars().collect();
+        let process_env: BTreeMap<String, String> = match env_map.as_ref() {
+            Some(explicit) => (**explicit).clone(),
+            None => std::env::vars().collect(),
+        };
         let loaded = load_env_with_config(&reader, &process_env, &cfg)
             .map_err(|err| CoreError::custom(format!("@cordisjs/env failed: {err}")))?;
         ctx.provide_named("std:env", Arc::new(loaded))?;
