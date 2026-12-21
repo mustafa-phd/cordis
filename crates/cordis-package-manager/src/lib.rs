@@ -9,6 +9,8 @@ pub mod yarn_classic;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod agent;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod audit;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod backup;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod files;
@@ -27,7 +29,8 @@ pub mod yaml;
 
 pub use state::{InstallGraph, PackageIndex};
 pub use wire::{
-    LockfileMode, NetworkMode, OutdatedEntry, WhyNode, WhyPath, WhyReport, WireInstallOptions,
+    AuditAdvisory, AuditReport, AuditScope, AuditSeverity, AuditSummary, LockfileMode, NetworkMode,
+    OutdatedEntry, WhyNode, WhyPath, WhyReport, WireAuditOptions, WireInstallOptions,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -35,6 +38,8 @@ pub use agent::{
     Adapter, Agent, AgentError, AgentInfo, AgentKind, AgentLayout, AgentName, StateReaderKind,
     adapter_for, detect_agent,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use audit::{AuditParseError, parse_audit_output};
 #[cfg(not(target_arch = "wasm32"))]
 pub use backup::FileBackup;
 #[cfg(not(target_arch = "wasm32"))]
@@ -54,6 +59,6 @@ pub use readers::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use service::{
-    InstallOptions, InstallResult, OutdatedOptions, PackageManager, PackageManagerConfig,
-    PackageManagerError, find_workspace_root,
+    AuditOptions, InstallOptions, InstallResult, OutdatedOptions, PackageManager,
+    PackageManagerConfig, PackageManagerError, find_workspace_root,
 };
