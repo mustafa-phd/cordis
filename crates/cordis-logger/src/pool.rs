@@ -1,9 +1,13 @@
 use std::cell::RefCell;
 #[cfg(not(target_arch = "wasm32"))]
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::HashMap;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::{Arc, Mutex};
 
 #[cfg(not(target_arch = "wasm32"))]
-use super::writer::ConsoleWriteOp;
+use crate::lock::lock;
 
 pub(crate) const SCRATCH_MAX_CAPACITY: usize = 64 * 1024;
 
@@ -22,6 +26,15 @@ pub(crate) const THREAD_SENDER_CACHE_LIMIT: usize = 8;
 pub(crate) static NEXT_WRITER_ID: AtomicU64 = AtomicU64::new(1);
 #[cfg(not(target_arch = "wasm32"))]
 static NEXT_BUFFER_POOL_ID: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct CachedSender<T> {
+    pub(crate) writer_id: u64,
+    pub(crate) tx: std::sync::mpsc::SyncSender<T>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) type PendingRecyclerList = Arc<Mutex<Vec<(u64, std::sync::mpsc::SyncSender<Vec<u8>>)>>>;
 
 #[cfg(not(target_arch = "wasm32"))]
 struct ThreadBufferPool {
@@ -45,19 +58,27 @@ impl ThreadBufferPool {
     }
 
     #[inline]
-    fn acquire(&mut self) -> (String, u64) {
-        if let Some(buf) = self.local_free.pop() {
-            return (empty_vec_to_string(buf), self.id);
+    fn acquire_bytes(&mut self) -> (Vec<u8>, u64) {
+        if let Some(mut buf) = self.local_free.pop() {
+            buf.clear();
+            return (buf, self.id);
         }
         while let Ok(buf) = self.return_rx.try_recv() {
             if self.local_free.len() < THREAD_BUFFER_POOL_LIMIT {
                 self.local_free.push(buf);
             }
         }
-        if let Some(buf) = self.local_free.pop() {
-            return (empty_vec_to_string(buf), self.id);
+        if let Some(mut buf) = self.local_free.pop() {
+            buf.clear();
+            return (buf, self.id);
         }
-        (String::with_capacity(512), self.id)
+        (Vec::with_capacity(512), self.id)
+    }
+
+    #[inline]
+    fn acquire(&mut self) -> (String, u64) {
+        let (buf, id) = self.acquire_bytes();
+        (empty_vec_to_string(buf), id)
     }
 
     #[inline]
@@ -80,15 +101,8 @@ fn empty_vec_to_string(mut buf: Vec<u8>) -> String {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) struct CachedSender {
-    pub(crate) writer_id: u64,
-    pub(crate) tx: std::sync::mpsc::SyncSender<ConsoleWriteOp>,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
 thread_local! {
     static BUFFER_POOL: RefCell<ThreadBufferPool> = RefCell::new(ThreadBufferPool::new());
-    pub(crate) static CONSOLE_SENDER_CACHE: RefCell<Vec<CachedSender>> = const { RefCell::new(Vec::new()) };
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -99,6 +113,18 @@ pub(crate) fn acquire_format_buffer() -> (String, u64) {
             pool.acquire()
         } else {
             (String::with_capacity(512), 0)
+        }
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+pub(crate) fn acquire_byte_buffer() -> (Vec<u8>, u64) {
+    BUFFER_POOL.with(|cell| {
+        if let Ok(mut pool) = cell.try_borrow_mut() {
+            pool.acquire_bytes()
+        } else {
+            (Vec::with_capacity(512), 0)
         }
     })
 }
@@ -124,6 +150,35 @@ pub(crate) fn current_thread_recycler() -> Option<(u64, std::sync::mpsc::SyncSen
         })
         .ok()
         .flatten()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn worker_recycle_buffer(
+    recyclers: &mut HashMap<u64, std::sync::mpsc::SyncSender<Vec<u8>>>,
+    pending_recyclers: &PendingRecyclerList,
+    has_pending_recyclers: &AtomicBool,
+    recycler_id: u64,
+    mut bytes: Vec<u8>,
+) {
+    if recycler_id == 0 {
+        return;
+    }
+    if !recyclers.contains_key(&recycler_id) && has_pending_recyclers.swap(false, Ordering::AcqRel)
+    {
+        let mut guard = lock(pending_recyclers);
+        for (id, tx) in guard.drain(..) {
+            recyclers.insert(id, tx);
+        }
+    }
+    if let Some(tx) = recyclers.get(&recycler_id) {
+        bytes.clear();
+        if bytes.capacity() > SCRATCH_MAX_CAPACITY {
+            bytes.shrink_to(SCRATCH_MAX_CAPACITY);
+        }
+        if let Err(std::sync::mpsc::TrySendError::Disconnected(_)) = tx.try_send(bytes) {
+            recyclers.remove(&recycler_id);
+        }
+    }
 }
 
 pub(crate) fn with_scratch_buf<R>(

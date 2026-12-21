@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -7,9 +9,17 @@ use std::sync::{Arc, Mutex};
 use crate::console::utc_parts_from_millis;
 use crate::exporter::ExportOutcome;
 use crate::lock::lock;
+use crate::pool::{
+    CachedSender, NEXT_WRITER_ID, PendingRecyclerList, THREAD_SENDER_CACHE_LIMIT,
+    current_thread_recycler, release_format_buffer, worker_recycle_buffer,
+};
 use crate::value::LogError;
 
 use super::{RotationPolicy, UTC_DAY_MS};
+
+thread_local! {
+    static FILE_SENDER_CACHE: RefCell<Vec<CachedSender<FileWriteOp>>> = const { RefCell::new(Vec::new()) };
+}
 
 pub(crate) enum FileWriteOp {
     Write {
@@ -17,6 +27,7 @@ pub(crate) enum FileWriteOp {
         ts_ms: u64,
         sn: u64,
         is_report: bool,
+        recycler_id: u64,
     },
     Flush(std::sync::mpsc::SyncSender<()>),
     Shutdown,
@@ -355,16 +366,20 @@ impl BatchSettlement {
 }
 
 pub(crate) struct BackgroundFileWriter {
+    id: u64,
     sender: Mutex<Option<std::sync::mpsc::SyncSender<FileWriteOp>>>,
     worker: Mutex<Option<std::thread::JoinHandle<()>>>,
     dropped: AtomicU64,
     has_settlement: Arc<AtomicBool>,
     settlement: Arc<Mutex<Option<SettlementCallbacks>>>,
     shutdown_requested: Arc<AtomicBool>,
+    has_pending_recyclers: Arc<AtomicBool>,
+    pending_recyclers: PendingRecyclerList,
 }
 
 impl BackgroundFileWriter {
     pub(crate) fn spawn(mut sink: RotatingFileSink, capacity: usize) -> Self {
+        let id = NEXT_WRITER_ID.fetch_add(1, Ordering::Relaxed);
         let cap = capacity.max(1);
         let (tx, rx) = std::sync::mpsc::sync_channel::<FileWriteOp>(cap);
         let has_settlement = Arc::new(AtomicBool::new(false));
@@ -373,11 +388,17 @@ impl BackgroundFileWriter {
         let worker_settlement = Arc::clone(&settlement);
         let shutdown_requested = Arc::new(AtomicBool::new(false));
         let worker_shutdown = Arc::clone(&shutdown_requested);
+        let has_pending_recyclers = Arc::new(AtomicBool::new(false));
+        let worker_has_pending_recyclers = Arc::clone(&has_pending_recyclers);
+        let pending_recyclers: PendingRecyclerList = Arc::new(Mutex::new(Vec::new()));
+        let worker_pending_recyclers = Arc::clone(&pending_recyclers);
 
         let handle = std::thread::Builder::new()
             .name("cordis-logger-file".to_string())
             .spawn(move || {
                 let mut batch = BatchSettlement::new();
+                let mut recyclers: HashMap<u64, std::sync::mpsc::SyncSender<Vec<u8>>> =
+                    HashMap::new();
                 loop {
                     let first = match rx.try_recv() {
                         Ok(op) => op,
@@ -421,8 +442,16 @@ impl BackgroundFileWriter {
                             ts_ms,
                             sn,
                             is_report,
+                            recycler_id,
                         } => {
                             batch.apply_write(&mut sink, &bytes, ts_ms, sn, is_report);
+                            worker_recycle_buffer(
+                                &mut recyclers,
+                                &worker_pending_recyclers,
+                                &worker_has_pending_recyclers,
+                                recycler_id,
+                                bytes,
+                            );
                         }
                         FileWriteOp::Flush(ack) => {
                             batch.flush_and_settle(
@@ -453,8 +482,16 @@ impl BackgroundFileWriter {
                                 ts_ms,
                                 sn,
                                 is_report,
+                                recycler_id,
                             }) => {
                                 batch.apply_write(&mut sink, &bytes, ts_ms, sn, is_report);
+                                worker_recycle_buffer(
+                                    &mut recyclers,
+                                    &worker_pending_recyclers,
+                                    &worker_has_pending_recyclers,
+                                    recycler_id,
+                                    bytes,
+                                );
                             }
                             Ok(FileWriteOp::Flush(ack)) => {
                                 batch.flush_and_settle(
@@ -510,13 +547,58 @@ impl BackgroundFileWriter {
             .expect("failed to spawn cordis-logger file writer thread");
 
         Self {
+            id,
             sender: Mutex::new(Some(tx)),
             worker: Mutex::new(Some(handle)),
             dropped: AtomicU64::new(0),
             has_settlement,
             settlement,
             shutdown_requested,
+            has_pending_recyclers,
+            pending_recyclers,
         }
+    }
+
+    #[inline]
+    fn try_send_lock_free(
+        &self,
+        op: FileWriteOp,
+    ) -> Result<(), std::sync::mpsc::TrySendError<FileWriteOp>> {
+        let writer_id = self.id;
+        FILE_SENDER_CACHE.with(|cell| {
+            if let Ok(mut cache) = cell.try_borrow_mut() {
+                if let Some(pos) = cache.iter().position(|entry| entry.writer_id == writer_id) {
+                    let res = cache[pos].tx.try_send(op);
+                    if matches!(res, Err(std::sync::mpsc::TrySendError::Disconnected(_))) {
+                        cache.remove(pos);
+                    }
+                    return res;
+                }
+                // Cold path: clone sender once per thread per writer and register this thread's recycler.
+                let cloned = lock(&self.sender).clone();
+                if let Some(tx) = cloned {
+                    if let Some(recycler) = current_thread_recycler() {
+                        lock(&self.pending_recyclers).push(recycler);
+                        self.has_pending_recyclers.store(true, Ordering::Release);
+                    }
+                    let res = tx.try_send(op);
+                    if !matches!(res, Err(std::sync::mpsc::TrySendError::Disconnected(_))) {
+                        if cache.len() >= THREAD_SENDER_CACHE_LIMIT {
+                            cache.remove(0);
+                        }
+                        cache.push(CachedSender { writer_id, tx });
+                    }
+                    return res;
+                }
+                return Err(std::sync::mpsc::TrySendError::Disconnected(op));
+            }
+            // Re-entrant fallback: lock sender directly.
+            let guard = lock(&self.sender);
+            match guard.as_ref() {
+                Some(tx) => tx.try_send(op),
+                None => Err(std::sync::mpsc::TrySendError::Disconnected(op)),
+            }
+        })
     }
 
     pub(crate) fn enqueue(
@@ -525,28 +607,25 @@ impl BackgroundFileWriter {
         ts_ms: u64,
         sn: u64,
         is_report: bool,
+        recycler_id: u64,
     ) -> ExportOutcome {
         if self.shutdown_requested.load(Ordering::Acquire) {
+            if recycler_id != 0 {
+                release_format_buffer(bytes);
+            }
             self.dropped.fetch_add(1, Ordering::Relaxed);
             return ExportOutcome::Failed(LogError::new(
                 "file exporter background writer disconnected: record dropped",
             ));
         }
         let has_settlement = self.has_settlement.load(Ordering::Acquire);
-        let sent = {
-            let guard = lock(&self.sender);
-            match guard.as_ref() {
-                Some(tx) => tx.try_send(FileWriteOp::Write {
-                    bytes,
-                    ts_ms,
-                    sn,
-                    is_report,
-                }),
-                None => Err(std::sync::mpsc::TrySendError::Disconnected(
-                    FileWriteOp::Shutdown,
-                )),
-            }
-        };
+        let sent = self.try_send_lock_free(FileWriteOp::Write {
+            bytes,
+            ts_ms,
+            sn,
+            is_report,
+            recycler_id,
+        });
         match sent {
             Ok(()) => {
                 if has_settlement && !is_report && sn > 0 {
@@ -555,13 +634,27 @@ impl BackgroundFileWriter {
                     ExportOutcome::Delivered
                 }
             }
-            Err(std::sync::mpsc::TrySendError::Full(_)) => {
+            Err(std::sync::mpsc::TrySendError::Full(op)) => {
+                if let FileWriteOp::Write {
+                    bytes, recycler_id, ..
+                } = op
+                    && recycler_id != 0
+                {
+                    release_format_buffer(bytes);
+                }
                 self.dropped.fetch_add(1, Ordering::Relaxed);
                 ExportOutcome::Failed(LogError::new(
                     "file exporter queue full (backpressure): record dropped",
                 ))
             }
-            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+            Err(std::sync::mpsc::TrySendError::Disconnected(op)) => {
+                if let FileWriteOp::Write {
+                    bytes, recycler_id, ..
+                } = op
+                    && recycler_id != 0
+                {
+                    release_format_buffer(bytes);
+                }
                 self.dropped.fetch_add(1, Ordering::Relaxed);
                 ExportOutcome::Failed(LogError::new(
                     "file exporter background writer disconnected: record dropped",
@@ -603,6 +696,12 @@ impl BackgroundFileWriter {
 
     pub(crate) fn shutdown_and_join(&self) {
         self.shutdown_requested.store(true, Ordering::SeqCst);
+        let writer_id = self.id;
+        let _ = FILE_SENDER_CACHE.try_with(|cell| {
+            if let Ok(mut cache) = cell.try_borrow_mut() {
+                cache.retain(|entry| entry.writer_id != writer_id);
+            }
+        });
         if let Some(tx) = lock(&self.sender).take() {
             let _ = tx.try_send(FileWriteOp::Shutdown);
             drop(tx);

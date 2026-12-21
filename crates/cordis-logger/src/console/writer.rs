@@ -1,4 +1,6 @@
 #[cfg(not(target_arch = "wasm32"))]
+use std::cell::RefCell;
+#[cfg(not(target_arch = "wasm32"))]
 use std::collections::HashMap;
 #[cfg(not(target_arch = "wasm32"))]
 use std::io::Write;
@@ -12,13 +14,17 @@ use crate::exporter::ExportOutcome;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::lock::lock;
 #[cfg(not(target_arch = "wasm32"))]
+use crate::pool::{
+    CachedSender, NEXT_WRITER_ID, PendingRecyclerList, THREAD_SENDER_CACHE_LIMIT,
+    current_thread_recycler, release_format_buffer, worker_recycle_buffer,
+};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::value::LogError;
 
 #[cfg(not(target_arch = "wasm32"))]
-use super::pool::{
-    CONSOLE_SENDER_CACHE, CachedSender, NEXT_WRITER_ID, SCRATCH_MAX_CAPACITY,
-    THREAD_SENDER_CACHE_LIMIT, current_thread_recycler, release_format_buffer,
-};
+thread_local! {
+    static CONSOLE_SENDER_CACHE: RefCell<Vec<CachedSender<ConsoleWriteOp>>> = const { RefCell::new(Vec::new()) };
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy)]
@@ -274,38 +280,6 @@ impl BatchSettlement {
             } else {
                 self.events.clear();
             }
-        }
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-type PendingRecyclerList = Arc<Mutex<Vec<(u64, std::sync::mpsc::SyncSender<Vec<u8>>)>>>;
-
-#[cfg(not(target_arch = "wasm32"))]
-fn worker_recycle_buffer(
-    recyclers: &mut HashMap<u64, std::sync::mpsc::SyncSender<Vec<u8>>>,
-    pending_recyclers: &PendingRecyclerList,
-    has_pending_recyclers: &AtomicBool,
-    recycler_id: u64,
-    mut bytes: Vec<u8>,
-) {
-    if recycler_id == 0 {
-        return;
-    }
-    if !recyclers.contains_key(&recycler_id) && has_pending_recyclers.swap(false, Ordering::AcqRel)
-    {
-        let mut guard = lock(pending_recyclers);
-        for (id, tx) in guard.drain(..) {
-            recyclers.insert(id, tx);
-        }
-    }
-    if let Some(tx) = recyclers.get(&recycler_id) {
-        bytes.clear();
-        if bytes.capacity() > SCRATCH_MAX_CAPACITY {
-            bytes.shrink_to(SCRATCH_MAX_CAPACITY);
-        }
-        if let Err(std::sync::mpsc::TrySendError::Disconnected(_)) = tx.try_send(bytes) {
-            recyclers.remove(&recycler_id);
         }
     }
 }

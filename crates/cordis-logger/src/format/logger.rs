@@ -2,7 +2,6 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use crate::console::{MSG_SCRATCH, with_scratch_buf};
 use crate::exporter::{EncodedRecord, ExporterConfig, OutputFormat};
 use crate::format::{
     C16, C256, DEFAULT_MAX_LENGTH, LineTruncatingWriter, TextSink, is_builtin_specifier,
@@ -10,6 +9,7 @@ use crate::format::{
     write_escaped_json_string,
 };
 use crate::level::LoggerLevel;
+use crate::pool::{MSG_SCRATCH, with_scratch_buf};
 use crate::redact::{merge_bindings, redact_message_compiled};
 use crate::service::LoggerService;
 use crate::value::{LogValue, LoggerType, Message, TraceContext};

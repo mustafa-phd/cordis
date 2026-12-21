@@ -36,6 +36,7 @@ mod exporter;
 mod file;
 mod format;
 mod level;
+mod pool;
 mod redact;
 mod sanitize;
 mod service;
