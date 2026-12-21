@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use cordis_core::{Context, EffectOutput, EventOptions, Service};
+use cordis_fs::memory::{MemoryFs, MemoryTree};
 use cordis_fs::Fs;
-use cordis_fs_memory::{MemoryFs, MemoryTree};
 use cordis_http::{
     compute_backoff_delay, from_postcard_bytes, merge_headers, parse_event_stream,
     parse_retry_after, parse_retry_after_at, resolve_retry_policy, resolve_url, sanitize_url,
@@ -179,7 +179,7 @@ async fn basic_get_post_put_patch_delete_head_and_auto_json() {
     assert_eq!(text, "hello world");
 
     // GET auto JSON with charset
-    let json = http
+    let json: serde_json::Value = http
         .get("/echo", RequestConfig::default().header("X-Test", "abc"))
         .await
         .unwrap()
@@ -190,7 +190,7 @@ async fn basic_get_post_put_patch_delete_head_and_auto_json() {
     assert_eq!(json["customHeader"], "abc");
 
     // GET +json suffix
-    let vnd = http
+    let vnd: serde_json::Value = http
         .get("/vnd-json", RequestConfig::default())
         .await
         .unwrap()
@@ -199,7 +199,7 @@ async fn basic_get_post_put_patch_delete_head_and_auto_json() {
     assert_eq!(vnd["ok"], true);
 
     // POST JSON
-    let posted = http
+    let posted: serde_json::Value = http
         .post(
             "/items",
             RequestBody::json(&serde_json::json!({"a": 1})).unwrap(),
@@ -214,7 +214,7 @@ async fn basic_get_post_put_patch_delete_head_and_auto_json() {
     assert_eq!(posted["body"], r#"{"a":1}"#);
 
     // POST form-urlencoded
-    let form = http
+    let form: serde_json::Value = http
         .post(
             "/form",
             RequestBody::Bytes {
@@ -231,7 +231,7 @@ async fn basic_get_post_put_patch_delete_head_and_auto_json() {
     assert_eq!(form["body"], "foo=bar+baz&n=42");
 
     // PUT / PATCH / DELETE
-    let put = http
+    let put: serde_json::Value = http
         .put("/r", RequestBody::text("up"), RequestConfig::default())
         .await
         .unwrap()
@@ -240,7 +240,7 @@ async fn basic_get_post_put_patch_delete_head_and_auto_json() {
     assert_eq!(put["method"], "PUT");
     assert_eq!(put["body"], "up");
 
-    let patch = http
+    let patch: serde_json::Value = http
         .patch(
             "/r",
             RequestBody::bytes(b"bin".as_slice()),
@@ -253,7 +253,7 @@ async fn basic_get_post_put_patch_delete_head_and_auto_json() {
     assert_eq!(patch["method"], "PATCH");
     assert_eq!(patch["body"], "bin");
 
-    let del = http
+    let del: serde_json::Value = http
         .delete("/r", RequestConfig::default())
         .await
         .unwrap()
@@ -704,12 +704,12 @@ async fn custom_decoder_and_http_fetch_interceptor() {
             Box::pin(async move {
                 let text = resp.text().await?;
                 let n: i64 = text.trim().parse().unwrap_or(0);
-                Ok(DecodedValue::Json(serde_json::json!(n * 2)))
+                DecodedValue::from_json(&(n * 2))
             })
         })
         .unwrap();
 
-    let val = http
+    let val: i64 = http
         .get(
             "http://intercepted.local/num",
             RequestConfig::default().response_type(ResponseType::Custom("double".into())),
@@ -718,7 +718,7 @@ async fn custom_decoder_and_http_fetch_interceptor() {
         .unwrap()
         .into_json()
         .unwrap();
-    assert_eq!(val, serde_json::json!(42));
+    assert_eq!(val, 42);
 
     // Disposing decoder removes it
     decoder_guard.dispose().await.unwrap();

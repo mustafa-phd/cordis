@@ -528,8 +528,8 @@ async fn enforces_event_hop_limit_and_prevents_infinite_bounce() {
 
 #[tokio::test]
 async fn enforces_payload_size_limits_across_service_events_and_fs() {
+    use cordis_fs::memory::MemoryFs;
     use cordis_fs::Fs;
-    use cordis_fs_memory::MemoryFs;
     use cordis_wasm_host::{WasmFsScope, WasmRpcService};
     use url::Url;
 

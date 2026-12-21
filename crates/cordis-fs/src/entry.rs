@@ -1,34 +1,7 @@
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-/// The type of an entry. A symbolic link is `Symlink`; any type other than these is `Other`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum EntryType {
-    File,
-    Directory,
-    Symlink,
-    Other,
-}
-
-/// The metadata of an entry.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Stats {
-    /// Entry type.
-    pub entry_type: EntryType,
-    /// Length of the content in bytes for a file; implementation-defined for other types.
-    pub size: u64,
-    /// Last modification time in milliseconds since the Unix epoch.
-    pub mtime_ms: i64,
-    /// Permission bits, as in the lower 12 bits of a POSIX mode.
-    pub mode: Option<u32>,
-    /// Number of the entry in its device.
-    pub ino: Option<u64>,
-    /// Number of the device of the entry.
-    pub dev: Option<u64>,
-    /// Opaque version string of a file, reported when `conditional.stat` is supported.
-    pub version: Option<String>,
-}
+pub use cordis_guest::fs::{DirEntry, EntryType, Stats};
 
 /// Options for [`crate::Fs::stat`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,15 +30,6 @@ pub struct RemoveOptions {
     pub recursive: bool,
     /// A missing location is not an error.
     pub force: bool,
-}
-
-/// An entry of a directory, as a provider lists it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DirEntry {
-    /// Decoded entry name.
-    pub name: String,
-    /// Type of the entry itself, not of the target of a link.
-    pub entry_type: EntryType,
 }
 
 /// Options for [`crate::FileRef::write`].

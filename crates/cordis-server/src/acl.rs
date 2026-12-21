@@ -76,12 +76,12 @@ impl AllowedHosts {
 
     /// Serializes this rule to binary `postcard` format.
     pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
-        postcard::to_allocvec(self)
+        cordis_core::encode_postcard(self)
     }
 
     /// Deserializes an [`AllowedHosts`] rule from binary `postcard` bytes.
     pub fn from_postcard(bytes: &[u8]) -> Result<Self, postcard::Error> {
-        postcard::from_bytes(bytes)
+        cordis_core::decode_postcard(bytes)
     }
 }
 
@@ -124,12 +124,12 @@ impl AclConfig {
 
     /// Serializes this config to binary `postcard` format.
     pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
-        postcard::to_allocvec(self)
+        cordis_core::encode_postcard(self)
     }
 
     /// Deserializes an [`AclConfig`] from binary `postcard` bytes.
     pub fn from_postcard(bytes: &[u8]) -> Result<Self, postcard::Error> {
-        postcard::from_bytes(bytes)
+        cordis_core::decode_postcard(bytes)
     }
 }
 
@@ -159,12 +159,12 @@ impl AclRouteOptions {
 
     /// Serializes these route options to binary `postcard` format.
     pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
-        postcard::to_allocvec(self)
+        cordis_core::encode_postcard(self)
     }
 
     /// Deserializes [`AclRouteOptions`] from binary `postcard` bytes.
     pub fn from_postcard(bytes: &[u8]) -> Result<Self, postcard::Error> {
-        postcard::from_bytes(bytes)
+        cordis_core::decode_postcard(bytes)
     }
 }
 

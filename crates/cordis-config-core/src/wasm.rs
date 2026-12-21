@@ -1,4 +1,4 @@
-use cordis_wasm_bridge::postcard_error;
+use cordis_core::wasm_bridge::postcard_error;
 use wasm_bindgen::prelude::*;
 
 use crate::wire::{self, ParsedYamlDocument};

@@ -16,6 +16,44 @@ use crate::event_stream::{parse_event_stream, EventStream};
 /// Boxed `Send` byte stream for streaming request/response bodies.
 pub type BoxByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, HttpError>> + Send>>;
 
+/// Serializes `value` directly to JSON bytes without intermediate DOM allocations
+/// (`sonic-rs` on native targets, `serde_json` fallback on `wasm32`).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn encode_json_bytes<T: Serialize + ?Sized>(value: &T) -> Result<Bytes, HttpError> {
+    sonic_rs::to_vec(value)
+        .map(Bytes::from)
+        .map_err(|e| HttpError::config_error(format!("JSON encode failed: {e}")).with_cause(e))
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn encode_json_bytes<T: Serialize + ?Sized>(value: &T) -> Result<Bytes, HttpError> {
+    serde_json::to_vec(value)
+        .map(Bytes::from)
+        .map_err(|e| HttpError::config_error(format!("JSON encode failed: {e}")).with_cause(e))
+}
+
+/// Deserializes `T` directly from JSON bytes without intermediate DOM allocations
+/// (`sonic-rs` on native targets, `serde_json` fallback on `wasm32`).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn decode_json_bytes<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, HttpError> {
+    sonic_rs::from_slice(bytes).map_err(|e| {
+        HttpError::decode_error(format!("failed to decode JSON response: {e}")).with_cause(e)
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn decode_json_bytes<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, HttpError> {
+    serde_json::from_slice(bytes).map_err(|e| {
+        HttpError::decode_error(format!("failed to decode JSON response: {e}")).with_cause(e)
+    })
+}
+
+/// Validates JSON syntax in `bytes` without allocating a DOM tree.
+pub(crate) fn validate_json_bytes(bytes: &[u8]) -> Result<(), HttpError> {
+    let _: serde::de::IgnoredAny = decode_json_bytes(bytes)?;
+    Ok(())
+}
+
 /// Outgoing HTTP request body.
 #[derive(Default)]
 pub enum RequestBody {
@@ -29,8 +67,8 @@ pub enum RequestBody {
     },
     /// UTF-8 text body.
     Text(String),
-    /// External HTTP `application/json` JSON payload (serialized via `serde_json`).
-    Json(serde_json::Value),
+    /// Pre-serialized external HTTP `application/json` payload bytes (zero DOM allocation).
+    Json(Bytes),
     /// Single-use streaming body (never retried automatically).
     Stream(Arc<Mutex<Option<BoxByteStream>>>),
 }
@@ -85,9 +123,10 @@ impl RequestBody {
         Self::Text(text.into())
     }
 
-    /// Creates a JSON body (for external HTTP `application/json` payloads).
-    pub fn json<T: Serialize>(value: &T) -> Result<Self, serde_json::Error> {
-        Ok(Self::Json(serde_json::to_value(value)?))
+    /// Creates a JSON body (for external HTTP `application/json` payloads) directly
+    /// serialized without intermediate DOM allocations.
+    pub fn json<T: Serialize + ?Sized>(value: &T) -> Result<Self, HttpError> {
+        Ok(Self::Json(encode_json_bytes(value)?))
     }
 
     /// Creates a single-use streaming body.
@@ -115,12 +154,7 @@ impl RequestBody {
             Self::Empty => Ok((None, Bytes::new())),
             Self::Bytes { data, .. } => Ok((None, data.clone())),
             Self::Text(s) => Ok((None, Bytes::copy_from_slice(s.as_bytes()))),
-            Self::Json(v) => {
-                let bytes = serde_json::to_vec(v).map_err(|e| {
-                    HttpError::config_error(format!("JSON encode failed: {e}")).with_cause(e)
-                })?;
-                Ok((Some("application/json"), Bytes::from(bytes)))
-            }
+            Self::Json(bytes) => Ok((Some("application/json"), bytes.clone())),
             Self::Stream(_) => Err(HttpError::config_error(
                 "cannot buffer a streaming RequestBody; consume via take_stream()",
             )),
@@ -166,12 +200,6 @@ impl From<Vec<u8>> for RequestBody {
 impl From<Bytes> for RequestBody {
     fn from(b: Bytes) -> Self {
         Self::bytes(b)
-    }
-}
-
-impl From<serde_json::Value> for RequestBody {
-    fn from(v: serde_json::Value) -> Self {
-        Self::Json(v)
     }
 }
 
@@ -368,12 +396,18 @@ impl HttpResponse {
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 
-    /// Reads and parses the response body as external HTTP `application/json`.
+    /// Reads and parses the response body as external HTTP `application/json` directly into `T`.
     pub async fn json<T: DeserializeOwned>(&self) -> Result<T, HttpError> {
         let bytes = self.body.read_all().await?;
-        serde_json::from_slice(&bytes).map_err(|e| {
-            HttpError::decode_error(format!("failed to decode JSON response: {e}")).with_cause(e)
-        })
+        decode_json_bytes(&bytes)
+    }
+
+    /// Reads and validates the response body as external HTTP `application/json` bytes
+    /// without allocating a DOM tree.
+    pub async fn json_bytes(&self) -> Result<Bytes, HttpError> {
+        let bytes = self.body.read_all().await?;
+        validate_json_bytes(&bytes)?;
+        Ok(bytes)
     }
 
     /// Consumes the response body as a raw byte stream.
@@ -394,7 +428,8 @@ impl HttpResponse {
 
 /// Decoded response value produced by shorthand methods when using default or built-in decoders.
 pub enum DecodedValue {
-    Json(serde_json::Value),
+    /// Validated raw `application/json` bytes (decoded lazily into typed structs without DOM allocation).
+    Json(Bytes),
     Text(String),
     Bytes(Bytes),
     Headers(HttpHeaders),
@@ -405,7 +440,7 @@ pub enum DecodedValue {
 impl fmt::Debug for DecodedValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Json(v) => f.debug_tuple("DecodedValue::Json").field(v).finish(),
+            Self::Json(b) => f.debug_tuple("DecodedValue::Json").field(&b.len()).finish(),
             Self::Text(s) => f.debug_tuple("DecodedValue::Text").field(s).finish(),
             Self::Bytes(b) => f
                 .debug_tuple("DecodedValue::Bytes")
@@ -419,6 +454,11 @@ impl fmt::Debug for DecodedValue {
 }
 
 impl DecodedValue {
+    /// Serializes a typed value into [`DecodedValue::Json`] bytes without DOM allocation.
+    pub fn from_json<T: Serialize + ?Sized>(value: &T) -> Result<Self, HttpError> {
+        Ok(Self::Json(encode_json_bytes(value)?))
+    }
+
     /// Extracts the decoded text string, if `Self::Text`.
     pub fn into_text(self) -> Result<String, HttpError> {
         match self {
@@ -429,10 +469,20 @@ impl DecodedValue {
         }
     }
 
-    /// Extracts the decoded JSON value, if `Self::Json`.
-    pub fn into_json(self) -> Result<serde_json::Value, HttpError> {
+    /// Deserializes the decoded JSON payload directly into `T`, if `Self::Json`.
+    pub fn into_json<T: DeserializeOwned>(self) -> Result<T, HttpError> {
         match self {
-            Self::Json(v) => Ok(v),
+            Self::Json(bytes) => decode_json_bytes(&bytes),
+            other => Err(HttpError::decode_error(format!(
+                "expected JSON response, got {other:?}"
+            ))),
+        }
+    }
+
+    /// Extracts the raw validated JSON bytes, if `Self::Json`.
+    pub fn into_json_bytes(self) -> Result<Bytes, HttpError> {
+        match self {
+            Self::Json(bytes) => Ok(bytes),
             other => Err(HttpError::decode_error(format!(
                 "expected JSON response, got {other:?}"
             ))),

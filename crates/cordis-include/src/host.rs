@@ -19,9 +19,6 @@ use url::Url;
 /// Shared map of active service isolation realms enforced by [`NativeSpecHost`] and [`SpecSpawner`].
 pub type ActiveIsolateMap = Arc<Mutex<BTreeMap<String, RealmId>>>;
 
-/// Native dynamic library extensions rejected by the WASM-only plugin policy.
-const DISALLOWED_NATIVE_EXTENSIONS: &[&str] = &[".node", ".so", ".dylib", ".dll", ".pyd", ".sl"];
-
 /// Optional pluggable WASM expression evaluator for `!!js` nodes.
 pub type WasmExprEvaluator = Arc<
     dyn Fn(&str, &[PathSegment], Option<&SourceLocation>) -> Result<ConfigValue, HostError>
@@ -252,20 +249,12 @@ impl ComponentMap {
 
 /// Returns whether `specifier` refers to a disallowed native dynamic library.
 pub fn is_native_dynamic_library(specifier: &str) -> bool {
-    // Strip optional query/fragment without regexes.
-    let without_frag = specifier.split('#').next().unwrap_or(specifier);
-    let path = without_frag.split('?').next().unwrap_or(without_frag);
-    let lower = path.to_ascii_lowercase();
-    DISALLOWED_NATIVE_EXTENSIONS
-        .iter()
-        .any(|ext| lower.ends_with(ext))
+    cordis_core::is_forbidden_native_extension(specifier)
 }
 
 /// Returns whether `specifier` refers to a WebAssembly module.
 pub fn is_wasm_specifier(specifier: &str) -> bool {
-    let without_frag = specifier.split('#').next().unwrap_or(specifier);
-    let path = without_frag.split('?').next().unwrap_or(without_frag);
-    path.to_ascii_lowercase().ends_with(".wasm")
+    cordis_core::is_wasm_path(specifier)
 }
 
 /// Native Rust implementation of [`SpecHostBoundary`] bridging `cordis-config-core`

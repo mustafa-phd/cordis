@@ -15,6 +15,41 @@ pub enum WatchFilter {
     Predicate(FilterPredicate),
 }
 
+/// Compiled watch filter shared across [`crate::local`] and [`crate::memory`] watchers.
+///
+/// Evaluates glob patterns via [`create_filter`] directly, and for custom predicates
+/// additionally prunes any path whose ancestor directory is excluded.
+pub enum CompiledWatchFilter {
+    Patterns(FilterPredicate),
+    Predicate(FilterPredicate),
+}
+
+impl CompiledWatchFilter {
+    /// Compiles a [`WatchFilter`] into a reusable [`CompiledWatchFilter`].
+    pub fn compile(filter: &WatchFilter) -> FsResult<Self> {
+        let pred = create_filter(filter)?;
+        Ok(match filter {
+            WatchFilter::Patterns(_) => Self::Patterns(pred),
+            WatchFilter::Predicate(_) => Self::Predicate(pred),
+        })
+    }
+
+    /// Returns `true` if `rel` (slash-separated relative path) passes the filter.
+    pub fn matches(&self, rel: &str, is_dir: bool) -> bool {
+        match self {
+            Self::Patterns(pred) => pred(rel, is_dir),
+            Self::Predicate(pred) => {
+                for (pos, _) in rel.match_indices('/') {
+                    if !pred(&rel[..pos], true) {
+                        return false;
+                    }
+                }
+                pred(rel, is_dir)
+            }
+        }
+    }
+}
+
 impl std::fmt::Debug for WatchFilter {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

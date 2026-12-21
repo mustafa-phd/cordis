@@ -9,7 +9,6 @@ license = "MIT"
 repository = "https://github.com/cordiverse/cordis"
 
 [workspace.dependencies]
-cordis-wasm-bridge = { path = "crates/cordis-wasm-bridge" }
 tokio = "1.54.2"
 serde = { version = "1.0.230", features = ["derive"] }
 futures-util = "0.3.34"

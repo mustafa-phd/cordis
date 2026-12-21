@@ -24,7 +24,6 @@ pub mod protocol;
 pub mod proxy_pool;
 pub mod retry;
 pub mod service;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod socks;
 pub mod transport;
 pub mod wire;
@@ -59,6 +58,11 @@ pub use retry::{
     DEFAULT_RETRY_STATUS_CODES,
 };
 pub use service::{DecoderFn, Http, WsOpenError};
+#[cfg(feature = "socks")]
+pub use socks::{
+    http_socks_component, register_http_socks, resolve_socks_descriptor,
+    resolve_socks_descriptor_with_timeout, DEFAULT_SOCKS_PORT, SOCKS_SCHEMES,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use socks::{
     negotiate_http_connect, negotiate_socks4, negotiate_socks5, open_http_connect_stream,

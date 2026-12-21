@@ -9,30 +9,78 @@
 //! - Explicit read-only introspection methods on [`Cli`] and [`Command`] for help rendering
 //! - Isolated `execute_argv` adapter on native targets keeping the core 100% pure and WASM-compatible.
 
+#[cfg(feature = "runtime")]
+pub mod cli;
 pub mod command;
 pub mod completions;
+#[cfg(feature = "runtime")]
+pub mod config;
+#[cfg(feature = "runtime")]
+pub mod diagnostics;
 pub mod help;
+#[cfg(feature = "runtime")]
+pub mod ipc;
 pub mod parser;
+#[cfg(feature = "runtime")]
+pub mod policy;
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+mod runtime;
 pub mod suggest;
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+pub mod supervisor;
 pub mod types;
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+pub mod worker;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "runtime")]
+pub use cli::{
+    build_cli, parse_args, parse_input, render_completions, CheckOptions, CliAction, DoctorOptions,
+    InfoOptions, RunOptions, CORDIS_VERSION,
+};
 pub use command::{
     camelize, hyphenate, parse_params, ActionFn, Argv, Command, CommandAlias, CommandConfig,
     DefinitionError, OptionConfig, OptionDef, Param, ParamKind, UnknownNegative, UnknownOption,
 };
 pub use completions::{generate_completions, Shell, SUPPORTED_SHELLS};
+#[cfg(feature = "runtime")]
+pub use config::{
+    validate_wasm_plugin_path, DaemonConfig, PluginPolicyError, SignalKind, WorkerConfig,
+    DEFAULT_CONFIG_PATH, EXIT_CODE_FATAL, EXIT_CODE_RELOAD,
+};
+#[cfg(feature = "runtime")]
+pub use diagnostics::{
+    check_yaml_content, collect_info, format_check_report, format_doctor_report, format_info,
+    format_log_level, run_check, run_doctor, CheckDiagnostic, CheckDiagnosticKind, CheckReport,
+    CheckStatus, DoctorCheck, DoctorReport, InfoReport, WASM_MAGIC_HEADER, WASM_POLICY_STATUS,
+};
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+pub use diagnostics::{run_check_file, run_doctor_with_env};
 pub use help::{
     create_unknown_help_error, format_error, format_help_not_found, intercept_help,
     resolve_command_name, show_command_help, show_command_list, strip_ansi,
 };
+#[cfg(feature = "runtime")]
+pub use ipc::{
+    decode_frame, encode_frame, ConfigBootstrap, ExitPayload, HeartbeatPayload, IpcError,
+    IpcMessage, SharedState, StartPayload, DEFAULT_MAX_FRAME_SIZE, FRAME_HEADER_LEN,
+};
 pub use parser::{ArgvInput, Input, StringInput, Token};
+#[cfg(feature = "runtime")]
+pub use policy::{ExitDecision, SupervisorPolicy, WorkerExitStatus};
 pub use suggest::{edit_distance, find_closest_match};
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+pub use supervisor::{Supervisor, SupervisorOutcome, WorkerLaunchSpec, WORKER_IPC_FLAG};
 pub use types::{builtin_types, parse_js_number, CliSyntaxError, ParamType, TypeParser, Value};
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+pub use worker::{
+    format_startup_error, run_in_process, run_supervised_worker, run_supervised_worker_default,
+    NativeRuntime, PreloadedWasmPlugin,
+};
 
 /// Configuration for [`Cli`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,11 +100,11 @@ impl Default for CliConfig {
 
 impl CliConfig {
     pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
-        postcard::to_allocvec(self)
+        cordis_core::encode_postcard(self)
     }
 
     pub fn from_postcard(bytes: &[u8]) -> Result<Self, postcard::Error> {
-        postcard::from_bytes(bytes)
+        cordis_core::decode_postcard_lenient(bytes)
     }
 }
 

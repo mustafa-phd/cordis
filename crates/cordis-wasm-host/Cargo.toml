@@ -13,9 +13,12 @@ ntex = ["dep:cordis-server"]
 [dependencies]
 cordis-core = { path = "../cordis-core" }
 cordis-fs = { path = "../cordis-fs" }
-cordis-wasm-bridge = { workspace = true }
+cordis-guest = { path = "../cordis-guest" }
 postcard = { workspace = true }
 serde = { workspace = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+cordis-core = { path = "../cordis-core", features = ["wasm-bridge"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 cordis-logger = { path = "../cordis-logger" }
@@ -27,8 +30,5 @@ url = { version = "2", features = ["serde"] }
 wasmtime = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-cordis-fs-local = { path = "../cordis-fs-local" }
-cordis-fs-memory = { path = "../cordis-fs-memory" }
-cordis-guest = { path = "../cordis-guest" }
 tokio = { workspace = true, features = ["macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
 wat = "1"

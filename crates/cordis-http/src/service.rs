@@ -693,15 +693,14 @@ impl Http {
                     .trim()
                     .to_ascii_lowercase();
                 if media_type == "application/json" || media_type.ends_with("+json") {
-                    let val: serde_json::Value = response.json().await?;
-                    Ok(DecodedValue::Json(val))
+                    Ok(DecodedValue::Json(response.json_bytes().await?))
                 } else if media_type.starts_with("text/") {
                     Ok(DecodedValue::Text(response.text().await?))
                 } else {
                     Ok(DecodedValue::Bytes(response.bytes().await?))
                 }
             }
-            Some(ResponseType::Json) => Ok(DecodedValue::Json(response.json().await?)),
+            Some(ResponseType::Json) => Ok(DecodedValue::Json(response.json_bytes().await?)),
             Some(ResponseType::Text) => Ok(DecodedValue::Text(response.text().await?)),
             Some(ResponseType::Bytes) => Ok(DecodedValue::Bytes(response.bytes().await?)),
             Some(ResponseType::Headers) => Ok(DecodedValue::Headers(response.headers)),
@@ -1109,7 +1108,7 @@ fn default_fs(ctx: &Context) -> Arc<Fs> {
     let fs = Fs::new();
     #[cfg(not(target_arch = "wasm32"))]
     {
-        if let Ok(guard) = fs.mount("file:", Arc::new(cordis_fs_local::LocalFs::new())) {
+        if let Ok(guard) = fs.mount("file:", Arc::new(cordis_fs::local::LocalFs::new())) {
             guard.detach();
         }
     }

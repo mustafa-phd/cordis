@@ -14,15 +14,13 @@ ntex = ["dep:ntex"]
 cordis-core = { path = "../cordis-core" }
 cordis-fs = { path = "../cordis-fs" }
 cordis-wasm-host = { path = "../cordis-wasm-host", default-features = false }
-postcard = { workspace = true }
 serde = { workspace = true }
-url = "2.5"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 ntex = { workspace = true, features = ["tokio"], optional = true }
 tokio = { workspace = true, features = ["fs", "rt", "sync", "time"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-cordis-fs-local = { path = "../cordis-fs-local" }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
+url = "2.5"
 wat = "1"

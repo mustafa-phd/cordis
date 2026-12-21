@@ -31,6 +31,7 @@ pub use alloc::vec::Vec;
 pub use codec::{decode, encode, GuestError};
 pub use runtime::{call_service, emit, has_service, on, on_dispose, on_reply, unsubscribe};
 pub use serde::{Deserialize, Serialize};
+pub use services::server::{HttpRequestEnvelope, HttpResponseEnvelope, POSTCARD_CONTENT_TYPE};
 pub use services::{
     env, http, logger, server, timer, SERVICE_ENV, SERVICE_HTTP, SERVICE_LOGGER, SERVICE_SERVER,
     SERVICE_TIMER,

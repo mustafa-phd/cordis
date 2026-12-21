@@ -144,29 +144,7 @@ impl Drop for CopyAcquireFuture {
     }
 }
 
-async fn sleep_ms(ms: u64) {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _ = ms;
-    }
-}
-
-fn is_scheme_prefix(prefix: &str) -> bool {
-    let Some(stem) = prefix.strip_suffix(':') else {
-        return false;
-    };
-    let bytes = stem.as_bytes();
-    if bytes.is_empty() || !bytes[0].is_ascii_alphabetic() {
-        return false;
-    }
-    bytes[1..]
-        .iter()
-        .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'.' | b'-'))
-}
+use cordis_core::{is_scheme_only as is_scheme_prefix, sleep_ms};
 
 fn normalize_prefix(prefix: &str) -> FsResult<String> {
     if prefix.is_empty() {

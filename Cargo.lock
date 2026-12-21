@@ -323,26 +323,16 @@ dependencies = [
 name = "cordis-cli"
 version = "0.1.0"
 dependencies = [
- "postcard",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "cordis-cli-cordis"
-version = "0.1.0"
-dependencies = [
- "cordis-cli",
  "cordis-config-core",
  "cordis-core",
  "cordis-fs",
- "cordis-fs-local",
  "cordis-include",
  "cordis-logger",
  "cordis-wasm-host",
  "futures-util",
  "postcard",
  "serde",
+ "serde_json",
  "tokio",
  "url",
  "wat",
@@ -352,7 +342,7 @@ dependencies = [
 name = "cordis-config-core"
 version = "0.1.0"
 dependencies = [
- "cordis-wasm-bridge",
+ "cordis-core",
  "postcard",
  "saphyr-parser",
  "serde",
@@ -364,16 +354,18 @@ name = "cordis-core"
 version = "0.1.0"
 dependencies = [
  "futures-util",
+ "js-sys",
  "postcard",
  "serde",
  "tokio",
+ "wasm-bindgen",
 ]
 
 [[package]]
 name = "cordis-env"
 version = "0.1.0"
 dependencies = [
- "cordis-wasm-bridge",
+ "cordis-core",
  "postcard",
  "serde",
  "serde_json",
@@ -384,43 +376,12 @@ dependencies = [
 name = "cordis-fs"
 version = "0.1.0"
 dependencies = [
- "futures-util",
- "postcard",
- "serde",
- "tokio",
- "url",
-]
-
-[[package]]
-name = "cordis-fs-conformance"
-version = "0.1.0"
-dependencies = [
- "cordis-fs",
- "futures-util",
- "serde",
- "url",
-]
-
-[[package]]
-name = "cordis-fs-local"
-version = "0.1.0"
-dependencies = [
- "cordis-fs",
- "cordis-fs-conformance",
+ "cordis-core",
+ "cordis-guest",
  "futures-util",
  "libc",
  "notify",
- "tokio",
- "url",
-]
-
-[[package]]
-name = "cordis-fs-memory"
-version = "0.1.0"
-dependencies = [
- "cordis-fs",
- "cordis-fs-conformance",
- "futures-util",
+ "postcard",
  "serde",
  "tokio",
  "url",
@@ -453,10 +414,8 @@ version = "0.1.0"
 dependencies = [
  "cordis-core",
  "cordis-fs",
- "cordis-fs-local",
  "cordis-wasm-host",
  "ntex",
- "postcard",
  "serde",
  "tokio",
  "url",
@@ -472,8 +431,6 @@ dependencies = [
  "cordis-config-core",
  "cordis-core",
  "cordis-fs",
- "cordis-fs-local",
- "cordis-fs-memory",
  "futures-util",
  "httpdate",
  "ntex",
@@ -481,17 +438,7 @@ dependencies = [
  "postcard",
  "serde",
  "serde_json",
- "tokio",
- "url",
-]
-
-[[package]]
-name = "cordis-http-socks"
-version = "0.1.0"
-dependencies = [
- "cordis-core",
- "cordis-http",
- "percent-encoding",
+ "sonic-rs",
  "tokio",
  "url",
 ]
@@ -503,10 +450,8 @@ dependencies = [
  "cordis-config-core",
  "cordis-core",
  "cordis-fs",
- "cordis-fs-memory",
  "cordis-group",
  "cordis-wasm-host",
- "futures-util",
  "postcard",
  "serde",
  "tokio",
@@ -527,7 +472,7 @@ dependencies = [
 name = "cordis-package-manager"
 version = "0.1.0"
 dependencies = [
- "cordis-wasm-bridge",
+ "cordis-core",
  "flate2",
  "futures-util",
  "libc",
@@ -547,11 +492,9 @@ dependencies = [
  "bytes",
  "cordis-core",
  "cordis-fs",
- "cordis-fs-local",
- "cordis-fs-memory",
+ "cordis-guest",
  "cordis-http",
  "cordis-ssr",
- "cordis-wasm-bridge",
  "flate2",
  "futures-util",
  "httpdate",
@@ -587,28 +530,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "cordis-wasm-bridge"
-version = "0.1.0"
-dependencies = [
- "js-sys",
- "postcard",
- "serde",
- "wasm-bindgen",
-]
-
-[[package]]
 name = "cordis-wasm-host"
 version = "0.1.0"
 dependencies = [
  "cordis-core",
  "cordis-fs",
- "cordis-fs-local",
- "cordis-fs-memory",
  "cordis-guest",
  "cordis-logger",
  "cordis-server",
  "cordis-timer",
- "cordis-wasm-bridge",
  "futures-util",
  "postcard",
  "serde",

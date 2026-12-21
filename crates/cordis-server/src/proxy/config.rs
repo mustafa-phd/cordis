@@ -101,12 +101,12 @@ impl ProxyConfig {
 
     /// Serializes this config to binary `postcard` format.
     pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
-        postcard::to_allocvec(self)
+        cordis_core::encode_postcard(self)
     }
 
     /// Deserializes a [`ProxyConfig`] from binary `postcard` bytes.
     pub fn from_postcard(bytes: &[u8]) -> Result<Self, postcard::Error> {
-        postcard::from_bytes(bytes)
+        cordis_core::decode_postcard(bytes)
     }
 }
 
@@ -148,15 +148,4 @@ pub fn is_valid_target(target: &str) -> bool {
 }
 
 /// Returns `true` if `s` is a valid RFC 3986 scheme with trailing colon (`[a-z][a-z0-9+.-]*:`).
-pub fn is_scheme_only(s: &str) -> bool {
-    let Some(stem) = s.strip_suffix(':') else {
-        return false;
-    };
-    let bytes = stem.as_bytes();
-    if bytes.is_empty() || !bytes[0].is_ascii_alphabetic() {
-        return false;
-    }
-    bytes[1..]
-        .iter()
-        .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'.' | b'-'))
-}
+pub use cordis_core::is_scheme_only;

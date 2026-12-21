@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use cordis_config_core::ConfigValue;
 use cordis_core::{Context, FiberState};
+use cordis_fs::memory::{MemoryFs, MemoryTree};
 use cordis_fs::{Fs, FsProvider};
-use cordis_fs_memory::{MemoryFs, MemoryTree};
 use cordis_include::{ComponentMap, Include, IncludeConfig};
 use cordis_wasm_host::WasmPluginLoader;
 

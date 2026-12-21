@@ -13,6 +13,7 @@
 //! compiled so workspace-wide `wasm32-unknown-unknown` builds succeed cleanly.
 
 pub mod abi;
+pub mod bridge;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod bridges;
 pub mod error;
