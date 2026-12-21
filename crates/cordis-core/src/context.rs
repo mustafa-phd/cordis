@@ -7,7 +7,7 @@ use crate::events::{
     EventEmitter, EventEmitterInner, EventKey, EventOptions, SupportsSyncListener, SyncMode,
 };
 use crate::fiber::{Disposable, EffectOutput, Fiber, FiberOptions, SleepFn};
-use crate::lock::{lock, read, write};
+use crate::lock::{FastHashMap, lock, read, write};
 use crate::reflect::{ServiceRegistry, ServiceRegistryInner};
 use crate::scheduler::{FlushFuture, Scheduler, Spawner, TickFuture, push_waker_dedup};
 use crate::scoped::Scoped;
@@ -22,8 +22,8 @@ use std::fmt;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::task::{Context as TaskContext, Poll, Waker};
 use std::time::Duration;
 
@@ -244,14 +244,17 @@ impl RootDeadlineCoordinator {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn default_sleep_fn() -> Option<SleepFn> {
-    Some(Arc::new(|duration: Duration| {
-        if tokio::runtime::Handle::try_current().is_ok()
-            && let Ok(sleep) = std::panic::catch_unwind(|| tokio::time::sleep(duration))
-        {
-            return Box::pin(sleep);
-        }
-        Box::pin(futures_util::future::pending())
-    }))
+    static DEFAULT_SLEEP: OnceLock<SleepFn> = OnceLock::new();
+    Some(Arc::clone(DEFAULT_SLEEP.get_or_init(|| {
+        Arc::new(|duration: Duration| {
+            if tokio::runtime::Handle::try_current().is_ok()
+                && let Ok(sleep) = std::panic::catch_unwind(|| tokio::time::sleep(duration))
+            {
+                return Box::pin(sleep);
+            }
+            Box::pin(futures_util::future::pending())
+        })
+    })))
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -317,16 +320,42 @@ pub(crate) struct IsolateEntry {
     pub(crate) version: u64,
 }
 
-pub(crate) type TypedIsolateMap = HashMap<TypeId, (&'static str, RealmId)>;
-pub(crate) type NamedIsolateMap = HashMap<String, IsolateEntry>;
+pub(crate) type TypedIsolateMap = FastHashMap<TypeId, (&'static str, RealmId)>;
+pub(crate) type NamedIsolateMap = FastHashMap<String, IsolateEntry>;
 pub(crate) type InterceptMap = HashMap<String, Arc<Vec<Arc<dyn Any + Send + Sync>>>>;
 pub(crate) type MetaMap = HashMap<String, Arc<dyn Any + Send + Sync>>;
+
+#[inline]
+fn empty_typed_isolate_map() -> Arc<TypedIsolateMap> {
+    static EMPTY: OnceLock<Arc<TypedIsolateMap>> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::new(FastHashMap::default())))
+}
+
+#[inline]
+fn empty_named_isolate_map() -> Arc<NamedIsolateMap> {
+    static EMPTY: OnceLock<Arc<NamedIsolateMap>> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::new(FastHashMap::default())))
+}
+
+#[inline]
+fn empty_intercept_map() -> Arc<InterceptMap> {
+    static EMPTY: OnceLock<Arc<InterceptMap>> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::new(HashMap::new())))
+}
+
+#[inline]
+fn empty_meta_map() -> Arc<MetaMap> {
+    static EMPTY: OnceLock<Arc<MetaMap>> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::new(HashMap::new())))
+}
 
 /// Shared state owned by the root [`Context`] and referenced by all derived contexts.
 pub(crate) struct RootState {
     pub(crate) scheduler: Scheduler,
-    pub(crate) root_realms: RwLock<HashMap<String, RealmId>>,
-    pub(crate) root_realms_typed: RwLock<HashMap<TypeId, RealmId>>,
+    pub(crate) has_root_realms: AtomicBool,
+    pub(crate) has_root_realms_typed: AtomicBool,
+    pub(crate) root_realms: RwLock<FastHashMap<String, RealmId>>,
+    pub(crate) root_realms_typed: RwLock<FastHashMap<TypeId, RealmId>>,
     pub(crate) service_epochs: RwLock<HashMap<String, HashMap<RealmId, Arc<AtomicU64>>>>,
     pub(crate) services: Arc<ServiceRegistryInner>,
     pub(crate) components: Arc<ComponentRegistryInner>,
@@ -366,24 +395,30 @@ impl RootState {
     }
 
     pub(crate) fn get_or_create_root_realm(&self, name: &str) -> RealmId {
-        {
+        if self.has_root_realms.load(Ordering::Acquire) {
             let realms = read(&self.root_realms);
             if let Some(&realm) = realms.get(name) {
                 return realm;
             }
         }
         let mut realms = write(&self.root_realms);
-        *realms.entry(name.to_owned()).or_default()
+        let realm = *realms.entry(name.to_owned()).or_default();
+        self.has_root_realms.store(true, Ordering::Release);
+        realm
     }
 
+    #[inline]
     pub(crate) fn get_root_realm(&self, name: &str) -> Option<RealmId> {
+        if !self.has_root_realms.load(Ordering::Acquire) {
+            return None;
+        }
         let realms = read(&self.root_realms);
         realms.get(name).copied()
     }
 
     pub(crate) fn get_or_create_root_realm_typed<S: Service>(&self) -> RealmId {
         let type_id = TypeId::of::<S>();
-        {
+        if self.has_root_realms_typed.load(Ordering::Acquire) {
             let typed = read(&self.root_realms_typed);
             if let Some(&realm) = typed.get(&type_id) {
                 return realm;
@@ -392,12 +427,17 @@ impl RootState {
         let realm = self.get_or_create_root_realm(S::NAME);
         let mut typed = write(&self.root_realms_typed);
         typed.insert(type_id, realm);
+        self.has_root_realms_typed.store(true, Ordering::Release);
         realm
     }
 
+    #[inline]
     pub(crate) fn get_root_realm_typed<S: Service>(&self) -> Option<RealmId> {
+        if !self.has_root_realms.load(Ordering::Acquire) {
+            return None;
+        }
         let type_id = TypeId::of::<S>();
-        {
+        if self.has_root_realms_typed.load(Ordering::Acquire) {
             let typed = read(&self.root_realms_typed);
             if let Some(&realm) = typed.get(&type_id) {
                 return Some(realm);
@@ -555,8 +595,10 @@ impl Context {
     ) -> Self {
         let root = Arc::new(RootState {
             scheduler: Scheduler::new(spawner),
-            root_realms: RwLock::new(HashMap::new()),
-            root_realms_typed: RwLock::new(HashMap::new()),
+            has_root_realms: AtomicBool::new(false),
+            has_root_realms_typed: AtomicBool::new(false),
+            root_realms: RwLock::new(FastHashMap::default()),
+            root_realms_typed: RwLock::new(FastHashMap::default()),
             service_epochs: RwLock::new(HashMap::new()),
             services,
             components: Arc::new(ComponentRegistryInner::new()),
@@ -580,12 +622,12 @@ impl Context {
                 root: Arc::clone(&root),
                 fiber: root_fiber.clone(),
                 generation: root_gen,
-                isolate_typed: Arc::new(HashMap::new()),
-                isolate_named: Arc::new(HashMap::new()),
-                intercept: Arc::new(HashMap::new()),
+                isolate_typed: empty_typed_isolate_map(),
+                isolate_named: empty_named_isolate_map(),
+                intercept: empty_intercept_map(),
                 shadow: None,
                 filter: None,
-                meta: Arc::new(HashMap::new()),
+                meta: empty_meta_map(),
             }),
         };
         root_fiber.attach_root_ctx(ctx.clone());
@@ -596,10 +638,6 @@ impl Context {
                 root_ctx.components().report_error(root_ctx.fiber(), err);
             }
         }));
-        // Register the built-in `std` namespace and clear initial root disposables
-        // (mirrors `packages/core/src/context.ts:L97-L98`).
-        let _ = ctx.services().namespace("std");
-        root_fiber.clear_disposables();
         ctx
     }
 
@@ -947,12 +985,13 @@ impl Context {
         };
 
         let (lower_bound, _) = iter.size_hint();
-        let mut isolate_named = HashMap::with_capacity(
+        let mut isolate_named = FastHashMap::with_capacity_and_hasher(
             self.inner
                 .isolate_named
                 .len()
                 .saturating_add(1)
                 .saturating_add(lower_bound),
+            Default::default(),
         );
         for (k, v) in self.inner.isolate_named.iter() {
             isolate_named.insert(k.clone(), *v);
@@ -1018,6 +1057,7 @@ impl Context {
     }
 
     /// Returns the effective [`RealmId`] for service `name` in this context, if any.
+    #[inline]
     pub fn realm_of(&self, name: &str) -> Option<RealmId> {
         if !self.inner.isolate_named.is_empty()
             && let Some(entry) = self.inner.isolate_named.get(name)
@@ -1831,8 +1871,9 @@ impl Context {
     }
 
     /// Gets a typed service without requiring `inject`, returning `Option<Scoped<S>>`.
+    #[inline]
     pub fn get_service<S: Service>(&self) -> Option<Scoped<S>> {
-        self.services().get::<S>()
+        self.inner.root.services.get_typed::<S>(self)
     }
 
     /// Gets a service by name without requiring `inject`.
@@ -1844,7 +1885,7 @@ impl Context {
     /// withdrawing it when the owning fiber unloads.
     #[track_caller]
     pub fn provide<S: Service>(&self, service: Arc<S>) -> Result<Disposable, CoreError> {
-        self.services().provide::<S>(service)
+        self.inner.root.services.provide_typed::<S>(self, service)
     }
 
     /// Registers a named service value on this context.
@@ -1912,6 +1953,9 @@ impl Context {
     where
         F: FnOnce() -> Result<EffectOutput, CoreError>,
     {
+        if self.inner.shadow.is_none() {
+            return self.inner.fiber.effect_in_context(self, setup, label);
+        }
         let owner = self.use_site();
         owner.fiber().effect_in_context(&owner, setup, label)
     }
@@ -1941,20 +1985,28 @@ impl Context {
     }
 
     /// Dispatches a [`SyncMode`] typed event synchronously to all matching listeners.
+    #[inline]
     pub fn emit<E: EventKey<Mode = SyncMode>>(
         &self,
         payload: &E::Payload,
     ) -> Result<(), crate::error::AggregateError> {
-        self.events().emit::<E>(payload)
+        self.inner
+            .root
+            .events
+            .emit_sync_filtered::<E>(None, None, payload)
     }
 
     /// Dispatches a [`SyncMode`] typed event synchronously with a filtering context.
+    #[inline]
     pub fn emit_with<E: EventKey<Mode = SyncMode>>(
         &self,
         source: &Context,
         payload: &E::Payload,
     ) -> Result<(), crate::error::AggregateError> {
-        self.events().emit_with::<E>(source, payload)
+        self.inner
+            .root
+            .events
+            .emit_sync_filtered::<E>(Some(source), None, payload)
     }
 }
 

@@ -32,6 +32,11 @@ struct SchedulerInner {
     waiters: Vec<Waker>,
 }
 
+struct SchedulerState {
+    inner: Mutex<SchedulerInner>,
+    panic_hook: OnceLock<PanicHook>,
+}
+
 /// Runtime-agnostic cooperative task scheduler shared across a root [`crate::Context`].
 ///
 /// Works identically on native targets and `wasm32-unknown-unknown` without
@@ -39,25 +44,26 @@ struct SchedulerInner {
 #[derive(Clone)]
 pub(crate) struct Scheduler {
     spawner: Option<Arc<dyn Spawner>>,
-    inner: Arc<Mutex<SchedulerInner>>,
-    panic_hook: Arc<OnceLock<PanicHook>>,
+    state: Arc<SchedulerState>,
 }
 
 impl Scheduler {
     pub(crate) fn new(spawner: Option<Arc<dyn Spawner>>) -> Self {
         Self {
             spawner,
-            inner: Arc::new(Mutex::new(SchedulerInner {
-                tasks: Vec::new(),
-                waiters: Vec::new(),
-            })),
-            panic_hook: Arc::new(OnceLock::new()),
+            state: Arc::new(SchedulerState {
+                inner: Mutex::new(SchedulerInner {
+                    tasks: Vec::new(),
+                    waiters: Vec::new(),
+                }),
+                panic_hook: OnceLock::new(),
+            }),
         }
     }
 
     /// Configures an optional hook invoked when a queued task panics during cooperative polling.
     pub(crate) fn set_panic_hook(&self, hook: PanicHook) {
-        let _ = self.panic_hook.set(hook);
+        let _ = self.state.panic_hook.set(hook);
     }
 
     /// Enqueue a lifecycle phase future for execution.
@@ -67,7 +73,7 @@ impl Scheduler {
             return;
         }
         let waiters = {
-            let mut inner = lock(&self.inner);
+            let mut inner = lock(&self.state.inner);
             inner.tasks.push(fut);
             std::mem::take(&mut inner.waiters)
         };
@@ -79,7 +85,7 @@ impl Scheduler {
     /// Wake any waiters waiting on scheduler progress.
     pub(crate) fn wake_all(&self) {
         let waiters = {
-            let mut inner = lock(&self.inner);
+            let mut inner = lock(&self.state.inner);
             std::mem::take(&mut inner.waiters)
         };
         for waker in waiters {
@@ -89,7 +95,7 @@ impl Scheduler {
 
     /// Register a waker to be notified when new tasks are scheduled or state changes.
     pub(crate) fn register_waker(&self, waker: &Waker) {
-        let mut inner = lock(&self.inner);
+        let mut inner = lock(&self.state.inner);
         push_waker_dedup(&mut inner.waiters, waker);
     }
 
@@ -104,7 +110,7 @@ impl Scheduler {
         let mut made_progress = false;
         loop {
             let batch = {
-                let mut inner = lock(&self.inner);
+                let mut inner = lock(&self.state.inner);
                 if inner.tasks.is_empty() {
                     break;
                 }
@@ -126,7 +132,7 @@ impl Scheduler {
                         batch_progress = true;
                         made_progress = true;
                         drop(task);
-                        if let Some(hook) = self.panic_hook.get() {
+                        if let Some(hook) = self.state.panic_hook.get() {
                             let err = CoreError::from_panic(payload, "scheduler task");
                             hook(err);
                         }
@@ -135,7 +141,7 @@ impl Scheduler {
             }
 
             let has_new_tasks = {
-                let mut inner = lock(&self.inner);
+                let mut inner = lock(&self.state.inner);
                 let new_tasks = !inner.tasks.is_empty();
                 // Preserve newly spawned tasks after existing pending tasks.
                 let newly_added = std::mem::take(&mut inner.tasks);
@@ -153,7 +159,7 @@ impl Scheduler {
 
     /// Returns true if there are queued tasks still pending.
     pub(crate) fn has_pending(&self) -> bool {
-        let inner = lock(&self.inner);
+        let inner = lock(&self.state.inner);
         !inner.tasks.is_empty()
     }
 
@@ -335,7 +341,7 @@ mod tests {
         for _ in 0..100 {
             scheduler.register_waker(&waker);
         }
-        assert_eq!(lock(&scheduler.inner).waiters.len(), 1);
+        assert_eq!(lock(&scheduler.state.inner).waiters.len(), 1);
     }
 
     #[test]
@@ -448,13 +454,13 @@ mod tests {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
         let scheduler = Scheduler::new(None);
-        let inner = Arc::clone(&scheduler.inner);
+        let state = Arc::clone(&scheduler.state);
         let poison_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-            let _guard = lock(&inner);
+            let _guard = lock(&state.inner);
             panic!("poison scheduler mutex");
         }));
         assert!(poison_res.is_err());
-        assert!(scheduler.inner.is_poisoned());
+        assert!(scheduler.state.inner.is_poisoned());
 
         let ran = Arc::new(AtomicBool::new(false));
         let ran_clone = Arc::clone(&ran);

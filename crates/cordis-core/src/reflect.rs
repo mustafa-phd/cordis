@@ -5,7 +5,7 @@ use crate::diagnostics::{Place, Timestamp};
 use crate::error::{AccessError, CoreError, FiberErrorCode};
 use crate::events::{EventEmitter, EventEmitterInner, EventKey, EventOptions, SyncMode};
 use crate::fiber::{Disposable, EffectOutput, Fiber, FiberState};
-use crate::lock::{lock, read, write};
+use crate::lock::{FastHashMap, lock, read, write};
 use crate::scheduler::push_waker_dedup;
 use crate::scoped::Scoped;
 use crate::service::Service;
@@ -13,7 +13,7 @@ use std::any::{Any, TypeId};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context as TaskContext, Poll, Waker};
 
@@ -334,21 +334,30 @@ impl TestOverrides {
 }
 
 pub(crate) struct ServiceRegistryInner {
-    pub(crate) store: RwLock<HashMap<RealmId, Arc<ServiceImpl>>>,
-    pub(crate) typed_store: RwLock<HashMap<(TypeId, RealmId), Arc<ServiceImpl>>>,
-    pub(crate) props: RwLock<HashMap<String, PropertyKind>>,
+    pub(crate) store: RwLock<FastHashMap<RealmId, Arc<ServiceImpl>>>,
+    pub(crate) typed_store: RwLock<FastHashMap<(TypeId, RealmId), Arc<ServiceImpl>>>,
+    pub(crate) props: RwLock<FastHashMap<String, PropertyKind>>,
     pub(crate) dependents: Mutex<HashMap<String, HashMap<u64, Fiber>>>,
+    pub(crate) dependent_count: AtomicUsize,
     pub(crate) events: Arc<EventEmitterInner>,
     pub(crate) test_overrides: Option<TestOverrides>,
 }
 
 impl ServiceRegistryInner {
+    fn initial_props() -> FastHashMap<String, PropertyKind> {
+        let mut props = FastHashMap::with_capacity_and_hasher(4, Default::default());
+        // Register the built-in `std` namespace directly (mirrors `packages/core/src/context.ts:L97-L98`).
+        props.insert("std".to_owned(), PropertyKind::Accessor);
+        props
+    }
+
     pub(crate) fn new() -> Self {
         Self {
-            store: RwLock::new(HashMap::new()),
-            typed_store: RwLock::new(HashMap::new()),
-            props: RwLock::new(HashMap::new()),
+            store: RwLock::new(FastHashMap::default()),
+            typed_store: RwLock::new(FastHashMap::default()),
+            props: RwLock::new(Self::initial_props()),
             dependents: Mutex::new(HashMap::new()),
+            dependent_count: AtomicUsize::new(0),
             events: Arc::new(EventEmitterInner::new("ctx[Context.services]")),
             test_overrides: None,
         }
@@ -356,10 +365,11 @@ impl ServiceRegistryInner {
 
     pub(crate) fn new_for_testing() -> Self {
         Self {
-            store: RwLock::new(HashMap::new()),
-            typed_store: RwLock::new(HashMap::new()),
-            props: RwLock::new(HashMap::new()),
+            store: RwLock::new(FastHashMap::default()),
+            typed_store: RwLock::new(FastHashMap::default()),
+            props: RwLock::new(Self::initial_props()),
             dependents: Mutex::new(HashMap::new()),
+            dependent_count: AtomicUsize::new(0),
             events: Arc::new(EventEmitterInner::new("ctx[Context.services]")),
             test_overrides: Some(TestOverrides::default()),
         }
@@ -512,18 +522,304 @@ impl ServiceRegistryInner {
         ))
     }
 
+    /// Direct typed `get` lookup without intermediate `ServiceRegistry` cloning or redundant normalization.
+    #[inline]
+    pub(crate) fn get_typed<S: Service>(&self, ctx: &Context) -> Option<Scoped<S>> {
+        let impl_ = self.get_impl_typed::<S>(ctx, false)?;
+        let shadow_opt = ctx.inner.shadow.as_ref();
+        if !impl_.ctx.fiber().is_ready() {
+            let def_site = ctx.def_site();
+            let located = locate(&def_site, S::NAME)?;
+            if located.impl_.as_ref().map(|i| i.id) != Some(impl_.id) {
+                return None;
+            }
+            let typed = impl_.value().downcast::<S>().ok()?;
+            return Some(Scoped::new_normalized(
+                typed,
+                impl_.ctx.clone(),
+                ctx.use_site(),
+                def_site,
+            ));
+        }
+        let typed = impl_.value().downcast::<S>().ok()?;
+        let (use_site, def_site) = if shadow_opt.is_none() {
+            (ctx.clone(), ctx.clone())
+        } else {
+            (ctx.use_site(), ctx.def_site())
+        };
+        Some(Scoped::new_normalized(
+            typed,
+            impl_.ctx.clone(),
+            use_site,
+            def_site,
+        ))
+    }
+
+    #[track_caller]
+    pub(crate) fn provide_typed<S: Service>(
+        self: &Arc<Self>,
+        ctx: &Context,
+        service: Arc<S>,
+    ) -> Result<Disposable, CoreError> {
+        let svc_for_check = Arc::clone(&service);
+        let check: CheckFn = Arc::new(move |dep_ctx: &Context| svc_for_check.check(dep_ctx));
+        let owner_ctx = ctx.use_site();
+        let key = owner_ctx.realm_of_or_init_typed::<S>();
+        self.provide_internal(
+            owner_ctx,
+            S::NAME.to_owned(),
+            service,
+            Some(check),
+            Some(key),
+        )
+    }
+
+    #[track_caller]
+    pub(crate) fn provide_internal<T: Any + Send + Sync + 'static>(
+        self: &Arc<Self>,
+        owner_ctx: Context,
+        name: String,
+        value: Arc<T>,
+        check: Option<CheckFn>,
+        resolved_key: Option<RealmId>,
+    ) -> Result<Disposable, CoreError> {
+        let caller_place = Place::caller();
+        let registered_at = Timestamp::now();
+        let label = format!("ctx.provide({name:?})");
+        let inner = Arc::clone(self);
+        let type_id = TypeId::of::<T>();
+
+        let owner_for_check = owner_ctx.clone();
+        owner_for_check.fiber().effect_in_context_owned(
+            &owner_for_check,
+            move || {
+                if !owner_ctx.fiber().is_root()
+                    && let Some(runtime) = owner_ctx.fiber().runtime()
+                {
+                    let declared = runtime.provide();
+                    if !declared.is_empty() && !declared.iter().any(|p| p == &name) {
+                        return Err(CoreError::custom(format!(
+                            "component <{}> attempted to provide undeclared service \"{name}\" (declared: {})",
+                            owner_ctx.fiber().name(),
+                            declared.join(", ")
+                        )));
+                    }
+                }
+
+                {
+                    let mut props = write(&inner.props);
+                    if let Some(existing) = props.get(&name) {
+                        if *existing != PropertyKind::Service {
+                            return Err(
+                                AccessError::already_declared(&name, existing.as_str()).into()
+                            );
+                        }
+                    } else {
+                        props.insert(name.clone(), PropertyKind::Service);
+                    }
+                }
+
+                let key = resolved_key.unwrap_or_else(|| owner_ctx.realm_of_or_init(&name));
+                owner_ctx
+                    .inner
+                    .root
+                    .components
+                    .validate_provide(owner_ctx.fiber(), key, &name)?;
+
+                let impl_ = Arc::new(ServiceImpl {
+                    id: NEXT_IMPL_ID.fetch_add(1, Ordering::Relaxed),
+                    name: name.clone(),
+                    type_id,
+                    ctx: owner_ctx.clone(),
+                    isolate: key,
+                    place: caller_place,
+                    registered_at,
+                    value: RwLock::new(value),
+                    value_epoch: AtomicU64::new(1),
+                    check,
+                    dependents: Mutex::new(HashMap::new()),
+                    contenders: Mutex::new(HashMap::new()),
+                    release_waiters: Mutex::new(Vec::new()),
+                });
+
+                let stale_typed = {
+                    let mut store = write(&inner.store);
+                    let stale = if let Some(existing) = store.get(&key) {
+                        let holder_state = existing.ctx.fiber().state();
+                        if matches!(holder_state, FiberState::Unloading | FiberState::Disposed) {
+                            let mut transferred =
+                                std::mem::take(&mut *lock(&existing.contenders));
+                            transferred.remove(&owner_ctx.fiber().id());
+                            if !transferred.is_empty() {
+                                lock(&impl_.contenders).extend(transferred);
+                            }
+                            (existing.type_id != type_id).then_some((existing.type_id, existing.id))
+                        } else {
+                            if existing.ctx.fiber().id() != owner_ctx.fiber().id() {
+                                lock(&existing.contenders)
+                                    .entry(owner_ctx.fiber().id())
+                                    .or_insert_with(|| owner_ctx.fiber().clone());
+                            }
+                            return Err(AccessError::already_registered_at(
+                                &name,
+                                &existing.ctx.fiber().name(),
+                                existing.place,
+                                existing.registered_at,
+                            )
+                            .with_place(caller_place)
+                            .into());
+                        }
+                    } else {
+                        None
+                    };
+                    store.insert(key, Arc::clone(&impl_));
+                    stale
+                };
+                {
+                    let mut typed_store = write(&inner.typed_store);
+                    if let Some((stale_type_id, stale_id)) = stale_typed
+                        && typed_store
+                            .get(&(stale_type_id, key))
+                            .is_some_and(|cur| cur.id == stale_id)
+                    {
+                        typed_store.remove(&(stale_type_id, key));
+                    }
+                    typed_store.insert((type_id, key), Arc::clone(&impl_));
+                }
+
+                owner_ctx.fiber().add_provision(Arc::clone(&impl_));
+                if owner_ctx.fiber().is_ready() {
+                    inner.notify_for_context(&owner_ctx, &[name.as_str()]);
+                }
+
+                let inner_dispose = Arc::clone(&inner);
+                let owner_dispose = owner_ctx.clone();
+                let impl_dispose = Arc::clone(&impl_);
+                Ok(EffectOutput::async_disposer(move || {
+                    Box::pin(async move {
+                        let removed_from_store = {
+                            let mut store = write(&inner_dispose.store);
+                            if store
+                                .get(&impl_dispose.isolate)
+                                .is_some_and(|cur| cur.id == impl_dispose.id)
+                            {
+                                store.remove(&impl_dispose.isolate);
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        {
+                            let mut typed_store = write(&inner_dispose.typed_store);
+                            if typed_store
+                                .get(&(impl_dispose.type_id, impl_dispose.isolate))
+                                .is_some_and(|cur| cur.id == impl_dispose.id)
+                            {
+                                typed_store.remove(&(impl_dispose.type_id, impl_dispose.isolate));
+                            }
+                        }
+                        let isolated = owner_dispose
+                            .isolate_named(&impl_dispose.name, Some(impl_dispose.isolate));
+                        inner_dispose.notify_for_context(&isolated, &[impl_dispose.name.as_str()]);
+                        impl_dispose.wait_until_released().await;
+                        owner_dispose.fiber().remove_provision(
+                            impl_dispose.id,
+                            &impl_dispose.name,
+                            impl_dispose.isolate,
+                        );
+                        if removed_from_store {
+                            let contenders: Vec<Fiber> = {
+                                let mut map = lock(&impl_dispose.contenders);
+                                map.drain().map(|(_, fiber)| fiber).collect()
+                            };
+                            for contender in contenders {
+                                if contender.state() == FiberState::Failed
+                                    && let Err(err) = contender.restart()
+                                {
+                                    debug_assert_eq!(err.code, FiberErrorCode::Disposed);
+                                }
+                            }
+                        }
+                        Ok(())
+                    })
+                }))
+            },
+            Some(label),
+        )
+    }
+
+    #[inline]
+    pub(crate) fn notify_for_context(&self, origin_ctx: &Context, names: &[&str]) {
+        if self.dependent_count.load(Ordering::Acquire) == 0 && !self.events.has_any_hooks() {
+            return;
+        }
+        self.notify_with_filter_for_context(origin_ctx, names, |target_ctx, name| {
+            target_ctx.realm_of(name) == origin_ctx.realm_of(name)
+        });
+    }
+
+    pub(crate) fn notify_with_filter_for_context<F>(&self, ctx: &Context, names: &[&str], filter: F)
+    where
+        F: Fn(&Context, &str) -> bool,
+    {
+        if self.dependent_count.load(Ordering::Acquire) > 0 {
+            let mut fibers: Vec<Fiber> = Vec::new();
+            {
+                let deps = lock(&self.dependents);
+                let mut seen = HashSet::new();
+                for &name in names {
+                    if let Some(map) = deps.get(name) {
+                        for (&fiber_id, fiber) in map {
+                            if seen.insert(fiber_id) {
+                                fibers.push(fiber.clone());
+                            }
+                        }
+                    }
+                }
+            }
+
+            for fiber in fibers {
+                fiber.notify(names, &filter);
+            }
+        }
+
+        if !self.events.has_any_hooks() {
+            return;
+        }
+
+        for &name in names {
+            let present = self.get_impl(ctx, name, false).is_some();
+            let payload = ServiceChangePayload {
+                name: name.to_owned(),
+                realm: ctx.realm_of(name),
+                present,
+            };
+            let filter_fn = |target: &Context| filter(target, name);
+            if let Err(err) =
+                self.events
+                    .emit_sync_filtered::<ServiceEvent>(None, Some(&filter_fn), &payload)
+            {
+                ctx.components()
+                    .report_error(ctx.fiber(), CoreError::Aggregate(err));
+            }
+        }
+    }
+
     pub(crate) fn track(&self, fiber: &Fiber, name: &str) {
         let mut deps = lock(&self.dependents);
-        deps.entry(name.to_owned())
-            .or_default()
-            .entry(fiber.id())
-            .or_insert_with(|| fiber.clone());
+        let map = deps.entry(name.to_owned()).or_default();
+        if let std::collections::hash_map::Entry::Vacant(slot) = map.entry(fiber.id()) {
+            slot.insert(fiber.clone());
+            self.dependent_count.fetch_add(1, Ordering::Release);
+        }
     }
 
     pub(crate) fn untrack(&self, fiber_id: u64, name: &str) {
         let mut deps = lock(&self.dependents);
         if let Some(map) = deps.get_mut(name) {
-            map.remove(&fiber_id);
+            if map.remove(&fiber_id).is_some() {
+                self.dependent_count.fetch_sub(1, Ordering::Release);
+            }
             if map.is_empty() {
                 deps.remove(name);
             }
@@ -616,18 +912,9 @@ impl ServiceRegistry {
     }
 
     /// Gets typed service `S` without requiring `inject`, returning `Option<Scoped<S>>`.
+    #[inline]
     pub fn get<S: Service>(&self) -> Option<Scoped<S>> {
-        let impl_ = self.inner.get_impl_typed::<S>(&self.ctx, false)?;
-        let def_site = self.ctx.def_site();
-        let use_site = self.ctx.use_site();
-        if !impl_.ctx.fiber().is_ready() {
-            let located = locate(&def_site, S::NAME)?;
-            if located.impl_.as_ref().map(|i| i.id) != Some(impl_.id) {
-                return None;
-            }
-        }
-        let typed = impl_.value().downcast::<S>().ok()?;
-        Some(Scoped::new(typed, impl_.ctx.clone(), use_site, def_site))
+        self.inner.get_typed::<S>(&self.ctx)
     }
 
     /// Gets service `name` without requiring `inject`.
@@ -810,11 +1097,7 @@ impl ServiceRegistry {
     /// Registers a typed [`Service`] implementation (automatically using [`Service::check`]).
     #[track_caller]
     pub fn provide<S: Service>(&self, service: Arc<S>) -> Result<Disposable, CoreError> {
-        let svc_for_check = Arc::clone(&service);
-        let check: CheckFn = Arc::new(move |dep_ctx: &Context| svc_for_check.check(dep_ctx));
-        let owner_ctx = self.ctx.use_site();
-        let key = owner_ctx.realm_of_or_init_typed::<S>();
-        self.provide_internal(S::NAME.to_owned(), service, Some(check), Some(key))
+        self.inner.provide_typed::<S>(&self.ctx, service)
     }
 
     /// Registers a named service value without a custom availability check.
@@ -835,181 +1118,9 @@ impl ServiceRegistry {
         value: Arc<T>,
         check: Option<CheckFn>,
     ) -> Result<Disposable, CoreError> {
-        self.provide_internal(name.into(), value, check, None)
-    }
-
-    #[track_caller]
-    fn provide_internal<T: Any + Send + Sync + 'static>(
-        &self,
-        name: String,
-        value: Arc<T>,
-        check: Option<CheckFn>,
-        resolved_key: Option<RealmId>,
-    ) -> Result<Disposable, CoreError> {
-        let caller_place = Place::caller();
-        let registered_at = Timestamp::now();
         let owner_ctx = self.ctx.use_site();
-        let label = format!("ctx.provide({name:?})");
-        let inner = Arc::clone(&self.inner);
-        let type_id = TypeId::of::<T>();
-
-        let owner_for_check = owner_ctx.clone();
-        owner_for_check.fiber().effect_in_context(
-            &owner_for_check,
-            move || {
-                if let Some(runtime) = owner_ctx.fiber().runtime() {
-                    let declared = runtime.provide();
-                    if !declared.is_empty() && !declared.iter().any(|p| p == &name) {
-                        return Err(CoreError::custom(format!(
-                            "component <{}> attempted to provide undeclared service \"{name}\" (declared: {})",
-                            owner_ctx.fiber().name(),
-                            declared.join(", ")
-                        )));
-                    }
-                }
-
-                {
-                    let mut props = write(&inner.props);
-                    if let Some(existing) = props.get(&name) {
-                        if *existing != PropertyKind::Service {
-                            return Err(
-                                AccessError::already_declared(&name, existing.as_str()).into()
-                            );
-                        }
-                    } else {
-                        props.insert(name.clone(), PropertyKind::Service);
-                    }
-                }
-
-                let key = resolved_key.unwrap_or_else(|| owner_ctx.realm_of_or_init(&name));
-                owner_ctx
-                    .inner
-                    .root
-                    .components
-                    .validate_provide(owner_ctx.fiber(), key, &name)?;
-
-                let impl_ = Arc::new(ServiceImpl {
-                    id: NEXT_IMPL_ID.fetch_add(1, Ordering::Relaxed),
-                    name: name.clone(),
-                    type_id,
-                    ctx: owner_ctx.clone(),
-                    isolate: key,
-                    place: caller_place,
-                    registered_at,
-                    value: RwLock::new(value),
-                    value_epoch: AtomicU64::new(1),
-                    check,
-                    dependents: Mutex::new(HashMap::new()),
-                    contenders: Mutex::new(HashMap::new()),
-                    release_waiters: Mutex::new(Vec::new()),
-                });
-
-                let stale_typed = {
-                    let mut store = write(&inner.store);
-                    let stale = if let Some(existing) = store.get(&key) {
-                        let holder_state = existing.ctx.fiber().state();
-                        if matches!(holder_state, FiberState::Unloading | FiberState::Disposed) {
-                            let mut transferred =
-                                std::mem::take(&mut *lock(&existing.contenders));
-                            transferred.remove(&owner_ctx.fiber().id());
-                            if !transferred.is_empty() {
-                                lock(&impl_.contenders).extend(transferred);
-                            }
-                            (existing.type_id != type_id).then_some((existing.type_id, existing.id))
-                        } else {
-                            if existing.ctx.fiber().id() != owner_ctx.fiber().id() {
-                                lock(&existing.contenders)
-                                    .entry(owner_ctx.fiber().id())
-                                    .or_insert_with(|| owner_ctx.fiber().clone());
-                            }
-                            return Err(AccessError::already_registered_at(
-                                &name,
-                                &existing.ctx.fiber().name(),
-                                existing.place,
-                                existing.registered_at,
-                            )
-                            .with_place(caller_place)
-                            .into());
-                        }
-                    } else {
-                        None
-                    };
-                    store.insert(key, Arc::clone(&impl_));
-                    stale
-                };
-                {
-                    let mut typed_store = write(&inner.typed_store);
-                    if let Some((stale_type_id, stale_id)) = stale_typed
-                        && typed_store
-                            .get(&(stale_type_id, key))
-                            .is_some_and(|cur| cur.id == stale_id)
-                    {
-                        typed_store.remove(&(stale_type_id, key));
-                    }
-                    typed_store.insert((type_id, key), Arc::clone(&impl_));
-                }
-
-                owner_ctx.fiber().add_provision(Arc::clone(&impl_));
-                if owner_ctx.fiber().is_ready() {
-                    let registry = ServiceRegistry::new(owner_ctx.clone(), Arc::clone(&inner));
-                    registry.notify(&[name.as_str()]);
-                }
-
-                let inner_dispose = Arc::clone(&inner);
-                let owner_dispose = owner_ctx.clone();
-                let impl_dispose = Arc::clone(&impl_);
-                Ok(EffectOutput::async_disposer(move || {
-                    Box::pin(async move {
-                        let removed_from_store = {
-                            let mut store = write(&inner_dispose.store);
-                            if store
-                                .get(&impl_dispose.isolate)
-                                .is_some_and(|cur| cur.id == impl_dispose.id)
-                            {
-                                store.remove(&impl_dispose.isolate);
-                                true
-                            } else {
-                                false
-                            }
-                        };
-                        {
-                            let mut typed_store = write(&inner_dispose.typed_store);
-                            if typed_store
-                                .get(&(impl_dispose.type_id, impl_dispose.isolate))
-                                .is_some_and(|cur| cur.id == impl_dispose.id)
-                            {
-                                typed_store.remove(&(impl_dispose.type_id, impl_dispose.isolate));
-                            }
-                        }
-                        let isolated = owner_dispose
-                            .isolate_named(&impl_dispose.name, Some(impl_dispose.isolate));
-                        ServiceRegistry::new(isolated, Arc::clone(&inner_dispose))
-                            .notify(&[impl_dispose.name.as_str()]);
-                        impl_dispose.wait_until_released().await;
-                        owner_dispose.fiber().remove_provision(
-                            impl_dispose.id,
-                            &impl_dispose.name,
-                            impl_dispose.isolate,
-                        );
-                        if removed_from_store {
-                            let contenders: Vec<Fiber> = {
-                                let mut map = lock(&impl_dispose.contenders);
-                                map.drain().map(|(_, fiber)| fiber).collect()
-                            };
-                            for contender in contenders {
-                                if contender.state() == FiberState::Failed
-                                    && let Err(err) = contender.restart()
-                                {
-                                    debug_assert_eq!(err.code, FiberErrorCode::Disposed);
-                                }
-                            }
-                        }
-                        Ok(())
-                    })
-                }))
-            },
-            Some(&label),
-        )
+        self.inner
+            .provide_internal(owner_ctx, name.into(), value, check, None)
     }
 
     /// Declares a namespace accessor (such as `"std"` or `"tools"`), removed when the fiber unloads.
@@ -1019,7 +1130,7 @@ impl ServiceRegistry {
         let label = format!("ctx.namespace({name:?})");
         let inner = Arc::clone(&self.inner);
 
-        owner_ctx.fiber().effect_in_context(
+        owner_ctx.fiber().effect_in_context_owned(
             &owner_ctx,
             move || {
                 {
@@ -1036,16 +1147,13 @@ impl ServiceRegistry {
                     Ok(())
                 }))
             },
-            Some(&label),
+            Some(label),
         )
     }
 
     /// Re-evaluates all fibers depending on `names` within isolation realms matching this context.
     pub fn notify(&self, names: &[&str]) {
-        let origin_ctx = self.ctx.clone();
-        self.notify_with_filter(names, |target_ctx, name| {
-            target_ctx.realm_of(name) == origin_ctx.realm_of(name)
-        });
+        self.inner.notify_for_context(&self.ctx, names);
     }
 
     /// Re-evaluates fibers depending on `names` whose context matches `filter`.
@@ -1053,42 +1161,8 @@ impl ServiceRegistry {
     where
         F: Fn(&Context, &str) -> bool,
     {
-        let mut fibers: Vec<Fiber> = Vec::new();
-        {
-            let deps = lock(&self.inner.dependents);
-            let mut seen = HashSet::new();
-            for &name in names {
-                if let Some(map) = deps.get(name) {
-                    for (&fiber_id, fiber) in map {
-                        if seen.insert(fiber_id) {
-                            fibers.push(fiber.clone());
-                        }
-                    }
-                }
-            }
-        }
-
-        for fiber in fibers {
-            fiber.notify(names, &filter);
-        }
-
-        let emitter = self.events();
-        for &name in names {
-            let present = self.inner.get_impl(&self.ctx, name, false).is_some();
-            let payload = ServiceChangePayload {
-                name: name.to_owned(),
-                realm: self.ctx.realm_of(name),
-                present,
-            };
-            let filter_fn = |target: &Context| filter(target, name);
-            if let Err(err) =
-                emitter.emit_filtered::<ServiceEvent>(None, Some(&filter_fn), &payload)
-            {
-                self.ctx
-                    .components()
-                    .report_error(self.ctx.fiber(), CoreError::Aggregate(err));
-            }
-        }
+        self.inner
+            .notify_with_filter_for_context(&self.ctx, names, filter);
     }
 }
 

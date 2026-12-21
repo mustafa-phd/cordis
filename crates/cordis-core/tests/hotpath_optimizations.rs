@@ -520,3 +520,167 @@ fn bench_context_batch_isolate_and_intercept_scaling() {
         }
     }
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SyncPingEvent;
+
+impl EventKey for SyncPingEvent {
+    const NAME: &'static str = "hotpath/sync-ping";
+    type Payload = u32;
+    type Output = ();
+    type Mode = SyncMode;
+}
+
+#[test]
+fn empty_emitter_short_circuit_and_total_hooks_accuracy_across_dispose_and_once() {
+    let ctx = Context::new();
+    // Fresh context has 0 hooks; emit must succeed immediately via empty short-circuit.
+    ctx.emit::<SyncPingEvent>(&1).unwrap();
+
+    let count = Arc::new(AtomicUsize::new(0));
+    let c1 = Arc::clone(&count);
+    let d1 = ctx
+        .on::<SyncPingEvent, _>(
+            move |v| {
+                c1.fetch_add(*v as usize, Ordering::SeqCst);
+                Ok(())
+            },
+            EventOptions::default(),
+        )
+        .unwrap();
+
+    ctx.emit::<SyncPingEvent>(&2).unwrap();
+    assert_eq!(count.load(Ordering::SeqCst), 2);
+
+    // Double-disposing the same handle must not underflow total_hooks.
+    d1.dispose_sync().unwrap();
+    d1.dispose_sync().unwrap();
+
+    ctx.emit::<SyncPingEvent>(&4).unwrap();
+    assert_eq!(count.load(Ordering::SeqCst), 2);
+
+    // Register a once listener, consume it, and verify subsequent emit + re-registration work.
+    let c2 = Arc::clone(&count);
+    ctx.events()
+        .once::<SyncPingEvent, _>(
+            move |v| {
+                c2.fetch_add(*v as usize, Ordering::SeqCst);
+                Ok(())
+            },
+            EventOptions::default(),
+        )
+        .unwrap();
+    ctx.emit::<SyncPingEvent>(&10).unwrap();
+    assert_eq!(count.load(Ordering::SeqCst), 12);
+    ctx.emit::<SyncPingEvent>(&10).unwrap();
+    assert_eq!(count.load(Ordering::SeqCst), 12);
+
+    // Register again after draining to 0 hooks.
+    let c3 = Arc::clone(&count);
+    let d2 = ctx
+        .on::<SyncPingEvent, _>(
+            move |v| {
+                c3.fetch_add(*v as usize, Ordering::SeqCst);
+                Ok(())
+            },
+            EventOptions::default(),
+        )
+        .unwrap();
+    ctx.emit::<SyncPingEvent>(&3).unwrap();
+    assert_eq!(count.load(Ordering::SeqCst), 15);
+    d2.dispose_sync().unwrap();
+}
+
+#[test]
+fn hook_bucket_single_slot_fast_path_and_invalidation_on_register_and_dispose() {
+    let ctx = Context::new();
+    let sum = Arc::new(AtomicUsize::new(0));
+
+    let s1 = Arc::clone(&sum);
+    let d1 = ctx
+        .on::<SyncPingEvent, _>(
+            move |v| {
+                s1.fetch_add(*v as usize, Ordering::SeqCst);
+                Ok(())
+            },
+            EventOptions::default(),
+        )
+        .unwrap();
+
+    // Populate single-slot typed cache and hit it repeatedly.
+    ctx.emit::<SyncPingEvent>(&1).unwrap();
+    ctx.emit::<SyncPingEvent>(&2).unwrap();
+    assert_eq!(sum.load(Ordering::SeqCst), 3);
+
+    // Register a second listener on the same event; cache must invalidate and include both.
+    let s2 = Arc::clone(&sum);
+    let d2 = ctx
+        .on::<SyncPingEvent, _>(
+            move |v| {
+                s2.fetch_add((*v as usize) * 10, Ordering::SeqCst);
+                Ok(())
+            },
+            EventOptions::default(),
+        )
+        .unwrap();
+    ctx.emit::<SyncPingEvent>(&1).unwrap();
+    assert_eq!(sum.load(Ordering::SeqCst), 14);
+
+    // Dispose the first listener; cache must invalidate and only fire the second.
+    d1.dispose_sync().unwrap();
+    ctx.emit::<SyncPingEvent>(&2).unwrap();
+    assert_eq!(sum.load(Ordering::SeqCst), 34);
+
+    d2.dispose_sync().unwrap();
+    ctx.emit::<SyncPingEvent>(&5).unwrap();
+    assert_eq!(sum.load(Ordering::SeqCst), 34);
+}
+
+#[test]
+fn root_realm_flag_transitions_from_empty_to_populated_and_builtin_std_namespace_is_seeded() {
+    let ctx = Context::new();
+
+    // Built-in "std" namespace is pre-seeded without registering a root disposable.
+    assert!(ctx.services().has_property("std"));
+
+    // Fresh context has no root realms yet (lock-free None fast path).
+    assert_eq!(ctx.realm_of(TargetService::NAME), None);
+    assert_eq!(ctx.realm_of("custom-service"), None);
+
+    // Providing a typed service populates root realms and flips has_root_realms.
+    let _d1 = ctx
+        .provide(Arc::new(TargetService {
+            label: "root".to_owned(),
+        }))
+        .unwrap();
+    assert!(ctx.realm_of(TargetService::NAME).is_some());
+    assert_eq!(ctx.realm_of("custom-service"), None);
+
+    // Providing a named service populates its root realm as well.
+    let _d2 = ctx
+        .provide_named("custom-service", Arc::new(99u32))
+        .unwrap();
+    assert!(ctx.realm_of("custom-service").is_some());
+}
+
+#[tokio::test]
+async fn lock_free_fiber_state_rejects_operations_after_disposal() {
+    let root = Context::new();
+    let comp = Component::new(|_| Ok(EffectOutput::None)).with_name("TempChild");
+    let fiber = root.use_component(comp).unwrap();
+    fiber.await_active().await.unwrap();
+    let child_ctx = fiber.ctx();
+
+    assert!(fiber.is_running());
+    fiber.dispose().await.unwrap();
+    assert!(!fiber.is_running());
+
+    // Registering an effect, listener, or service on the disposed child context must fail.
+    assert!(child_ctx.effect(|| Ok(EffectOutput::None), None).is_err());
+    assert!(
+        child_ctx
+            .on::<SyncPingEvent, _>(|_| Ok(()), EventOptions::default())
+            .is_err()
+    );
+    assert!(child_ctx.provide(Arc::new(SiblingService(1))).is_err());
+}
