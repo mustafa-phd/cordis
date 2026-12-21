@@ -16,6 +16,7 @@ runtime = [
   "dep:cordis-include",
   "dep:cordis-logger",
   "dep:cordis-wasm-host",
+  "dep:create-cordis",
   "dep:futures-util",
   "dep:sonic-rs",
   "dep:tokio",
@@ -55,6 +56,11 @@ path = "tests/runtime_bootstrap.rs"
 required-features = ["runtime"]
 
 [[test]]
+name = "scaffold_cli_tests"
+path = "tests/scaffold_cli_tests.rs"
+required-features = ["runtime"]
+
+[[test]]
 name = "supervisor_lifecycle"
 path = "tests/supervisor_lifecycle.rs"
 harness = false
@@ -70,6 +76,7 @@ cordis-config-core = { path = "../cordis-config-core", optional = true }
 cordis-core = { path = "../cordis-core" }
 cordis-env = { path = "../cordis-env", optional = true }
 cordis-logger = { path = "../cordis-logger", optional = true }
+create-cordis = { path = "../create-cordis", optional = true }
 futures-util = { workspace = true, optional = true }
 postcard = { workspace = true }
 serde = { workspace = true }

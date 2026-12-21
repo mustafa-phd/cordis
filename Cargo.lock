@@ -418,6 +418,7 @@ dependencies = [
  "cordis-ssr",
  "cordis-timer",
  "cordis-wasm-host",
+ "create-cordis",
  "futures-util",
  "postcard",
  "serde",
