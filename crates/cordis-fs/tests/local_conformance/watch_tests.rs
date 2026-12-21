@@ -8,6 +8,20 @@ use url::Url;
 
 use super::harness::TempDir;
 
+async fn wait_for_ready(watcher: &Arc<Watcher>) {
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let tx_cell = Arc::new(Mutex::new(Some(tx)));
+    let _unsub = watcher.on_ready(move || {
+        if let Some(tx) = tx_cell.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), rx)
+        .await
+        .expect("timed out waiting for watcher on_ready")
+        .expect("watcher on_ready channel");
+}
+
 #[tokio::test]
 async fn local_watch_trailing_negated_rule_and_custom_predicate_exclusions() {
     let dir = TempDir::new("watch-filters");
@@ -72,6 +86,8 @@ async fn local_watch_trailing_negated_rule_and_custom_predicate_exclusions() {
         }
     });
 
+    wait_for_ready(&watcher_pat).await;
+    wait_for_ready(&watcher_pred).await;
     tokio::time::sleep(Duration::from_millis(50)).await;
 
     fs.file(dir.url("node_modules/pkg/index.js"))
@@ -275,6 +291,7 @@ async fn local_watch_prunes_excluded_dirs_and_dynamically_watches_new_subdirs() 
     ));
 
     let mut session = start_watch(Arc::clone(&watcher), canonical_root.clone()).unwrap();
+    wait_for_ready(&watcher).await;
 
     // Verify excluded directories are NOT registered with notify
     let initial_dirs = session.watched_dirs();
@@ -493,6 +510,7 @@ async fn local_watch_filters_directory_modify_and_excludes_dirs_from_on_change()
         }
     });
 
+    wait_for_ready(&watcher).await;
     tokio::time::sleep(Duration::from_millis(50)).await;
 
     // Create and remove a new empty directory, and touch metadata on existing subdir
@@ -559,6 +577,7 @@ async fn local_watch_follows_directory_symlinks_and_file_to_symlink_replacements
     let root_url = Url::from_directory_path(&canonical_ws).unwrap();
     let watcher = Arc::new(Watcher::new(root_url, WatchOptions::default()));
     let mut session = start_watch(Arc::clone(&watcher), canonical_ws.clone()).unwrap();
+    wait_for_ready(&watcher).await;
 
     assert!(
         session.watched_dirs().contains(&linked),
@@ -635,4 +654,152 @@ async fn local_watch_follows_directory_symlinks_and_file_to_symlink_replacements
 
     session.dispose();
     watcher.dispose();
+}
+
+#[test]
+fn local_watch_zero_blocking_pool_starvation_above_max_blocking_threads() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(8)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    rt.block_on(async {
+        let dir = TempDir::new("watch-no-starve");
+        let fs = Fs::new();
+        fs.mount("file:", Arc::new(LocalFs::new()))
+            .unwrap()
+            .detach();
+
+        let mut watchers = Vec::new();
+        for i in 0..12usize {
+            let sub = dir.path().join(format!("w_{i:02}"));
+            std::fs::create_dir_all(&sub).unwrap();
+            let w = fs
+                .watch(dir.url(&format!("w_{i:02}")), WatchOptions::default())
+                .unwrap();
+            watchers.push(w);
+        }
+
+        for w in &watchers {
+            wait_for_ready(w).await;
+        }
+
+        let start = std::time::Instant::now();
+        let probe = tokio::time::timeout(
+            Duration::from_millis(200),
+            tokio::task::spawn_blocking(|| 42usize),
+        )
+        .await
+        .expect("spawn_blocking probe timed out due to blocking-pool starvation")
+        .expect("spawn_blocking probe panicked");
+        assert_eq!(probe, 42);
+        assert!(
+            start.elapsed() < Duration::from_millis(100),
+            "spawn_blocking probe was delayed by {:?}",
+            start.elapsed()
+        );
+
+        for w in watchers {
+            w.dispose();
+        }
+    });
+}
+
+#[tokio::test]
+async fn local_watch_directory_startup_is_non_blocking_and_emits_ready_after_scan() {
+    let dir = TempDir::new("watch-bg-scan");
+    for i in 0..200usize {
+        std::fs::create_dir_all(dir.path().join(format!("sub_{i:03}"))).unwrap();
+    }
+    std::fs::create_dir_all(dir.path().join("node_modules/ignored_pkg")).unwrap();
+
+    let canonical_root = std::fs::canonicalize(dir.path()).unwrap();
+    let root_url = Url::from_directory_path(&canonical_root).unwrap();
+    let watcher = Arc::new(Watcher::new(
+        root_url,
+        WatchOptions {
+            filter: Some(WatchFilter::Patterns(vec![
+                "**".to_owned(),
+                "!node_modules".to_owned(),
+            ])),
+            debounce_ms: None,
+        },
+    ));
+
+    let mut session = start_watch(Arc::clone(&watcher), canonical_root.clone()).unwrap();
+    assert!(
+        session.watched_dirs().contains(&canonical_root),
+        "root directory must be registered synchronously before start_watch returns"
+    );
+
+    wait_for_ready(&watcher).await;
+    assert!(watcher.is_ready());
+
+    let dirs = session.watched_dirs();
+    assert!(
+        dirs.len() >= 201,
+        "expected root + 200 subdirs to be watched on ready, got {}",
+        dirs.len()
+    );
+    for i in 0..200usize {
+        assert!(dirs.contains(&canonical_root.join(format!("sub_{i:03}"))));
+    }
+    assert!(
+        !dirs
+            .iter()
+            .any(|p| p.components().any(|c| c.as_os_str() == "node_modules")),
+        "excluded node_modules must not be watched"
+    );
+
+    session.dispose();
+    watcher.dispose();
+    assert!(session.watched_dirs().is_empty());
+}
+
+#[tokio::test]
+async fn local_watch_dispose_during_background_scan_emits_zero_events_and_drains_handles() {
+    let dir = TempDir::new("watch-dispose-bg-scan");
+    for i in 0..200usize {
+        std::fs::create_dir_all(dir.path().join(format!("sub_{i:03}"))).unwrap();
+    }
+
+    let canonical_root = std::fs::canonicalize(dir.path()).unwrap();
+    let root_url = Url::from_directory_path(&canonical_root).unwrap();
+    let watcher = Arc::new(Watcher::new(
+        root_url,
+        WatchOptions {
+            filter: None,
+            debounce_ms: Some(150),
+        },
+    ));
+
+    let events = Arc::new(Mutex::new(Vec::<WatchEvent>::new()));
+    let ev_cb = Arc::clone(&events);
+    let _unsub = watcher.on_event(move |ev| {
+        ev_cb.lock().unwrap().push(ev);
+    });
+
+    let mut session = start_watch(Arc::clone(&watcher), canonical_root.clone()).unwrap();
+    // Dispose immediately while the background tree scan is in flight
+    watcher.dispose();
+    session.dispose();
+    assert!(
+        session.watched_dirs().is_empty(),
+        "expected watched_dirs() to be empty immediately after dispose"
+    );
+
+    std::fs::write(canonical_root.join("after_dispose.txt"), "ignored").unwrap();
+    tokio::time::sleep(Duration::from_millis(220)).await;
+
+    assert!(
+        session.watched_dirs().is_empty(),
+        "expected watched_dirs() to remain empty after cancelled background scan"
+    );
+    assert!(
+        events.lock().unwrap().is_empty(),
+        "expected zero events after disposal, got {:?}",
+        events.lock().unwrap()
+    );
 }

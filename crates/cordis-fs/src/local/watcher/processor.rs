@@ -14,7 +14,9 @@ use super::error::{
     relative_posix,
 };
 use super::map_event_kind;
-use super::registry::{WatchRegistry, register_dir_tree, unwatch_dir_tree};
+use super::registry::{
+    WatchRegistry, register_dir_tree, register_dir_tree_with_canonical, unwatch_dir_tree,
+};
 
 pub(super) enum WatchMsg {
     Event(Event),
@@ -28,7 +30,7 @@ pub(super) struct EventProcessor {
     pub(super) canonical_root: PathBuf,
     pub(super) target_file: PathBuf,
     pub(super) is_file: bool,
-    pub(super) keep: Option<CompiledFilter>,
+    pub(super) keep: Option<Arc<CompiledFilter>>,
     pub(super) stop_flag: Arc<AtomicBool>,
 }
 
@@ -148,7 +150,7 @@ impl EventProcessor {
                             Ok(meta) if meta.is_dir() => {
                                 let kept = self
                                     .keep
-                                    .as_ref()
+                                    .as_deref()
                                     .is_none_or(|f| passes_filter(f, &rel, true));
                                 if !kept {
                                     continue;
@@ -171,18 +173,34 @@ impl EventProcessor {
                                         (None, _) => true,
                                     };
                                     if needs_register {
-                                        register_dir_tree(
-                                            &mut reg,
-                                            &self.canonical_root,
-                                            &path,
-                                            path.parent(),
-                                            self.keep.as_ref(),
-                                            &self.watcher,
-                                            false,
-                                            true,
-                                            &self.stop_flag,
-                                        )
-                                        .unwrap_or_default()
+                                        if let Some(canon) = canon_now {
+                                            register_dir_tree_with_canonical(
+                                                &mut reg,
+                                                &self.canonical_root,
+                                                &path,
+                                                canon,
+                                                path.parent(),
+                                                self.keep.as_deref(),
+                                                &self.watcher,
+                                                false,
+                                                true,
+                                                &self.stop_flag,
+                                            )
+                                            .unwrap_or_default()
+                                        } else {
+                                            register_dir_tree(
+                                                &mut reg,
+                                                &self.canonical_root,
+                                                &path,
+                                                path.parent(),
+                                                self.keep.as_deref(),
+                                                &self.watcher,
+                                                false,
+                                                true,
+                                                &self.stop_flag,
+                                            )
+                                            .unwrap_or_default()
+                                        }
                                     } else {
                                         Vec::new()
                                     }

@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, RwLock, Weak};
 
@@ -21,8 +22,9 @@ pub(super) struct WatchEntry {
 
 pub(super) struct FsState {
     pub(super) next_mount_id: u64,
+    pub(super) next_watcher_id: u64,
     pub(super) mounts: MountTable,
-    pub(super) watchers: Vec<WatchEntry>,
+    pub(super) watchers: HashMap<u64, WatchEntry>,
 }
 
 pub(super) struct FsInner {
@@ -85,8 +87,9 @@ impl Fs {
                 base_url: None,
                 state: RwLock::new(FsState {
                     next_mount_id: 1,
+                    next_watcher_id: 1,
                     mounts: MountTable::default(),
-                    watchers: Vec::new(),
+                    watchers: HashMap::new(),
                 }),
             }),
             base_url: None,
@@ -102,8 +105,9 @@ impl Fs {
                 base_url: Some(url),
                 state: RwLock::new(FsState {
                     next_mount_id: 1,
+                    next_watcher_id: 1,
                     mounts: MountTable::default(),
-                    watchers: Vec::new(),
+                    watchers: HashMap::new(),
                 }),
             }),
             base_url: None,

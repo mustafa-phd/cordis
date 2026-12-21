@@ -199,6 +199,37 @@ pub(super) fn register_dir_tree(
         }
     };
 
+    register_dir_tree_with_canonical(
+        registry,
+        watch_root,
+        start_logical,
+        start_canonical,
+        parent_logical,
+        filter,
+        watcher,
+        strict_start,
+        collect_files,
+        stop_flag,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn register_dir_tree_with_canonical(
+    registry: &mut WatchRegistry,
+    watch_root: &Path,
+    start_logical: &Path,
+    start_canonical: PathBuf,
+    parent_logical: Option<&Path>,
+    filter: Option<&CompiledFilter>,
+    watcher: &Watcher,
+    strict_start: bool,
+    collect_files: bool,
+    stop_flag: &AtomicBool,
+) -> FsResult<Vec<PathBuf>> {
+    if stop_flag.load(Ordering::Acquire) {
+        return Ok(Vec::new());
+    }
+
     let mut visited_ancestors = registry.ancestor_canonicals(parent_logical);
     if visited_ancestors.contains(&start_canonical) {
         return Ok(Vec::new());

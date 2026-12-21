@@ -924,3 +924,89 @@ async fn local_glob_missing_and_file_static_prefixes_and_symlink_checks() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn watch_dispose_removes_entries_in_o1_and_keeps_rerouting_live_only() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingWatchProvider {
+        watches: AtomicUsize,
+        disposes: Arc<AtomicUsize>,
+    }
+
+    impl FsProvider for CountingWatchProvider {
+        fn supported_ops(&self) -> SupportedOps {
+            SupportedOps {
+                watch: true,
+                ..SupportedOps::default()
+            }
+        }
+
+        fn watch(&self, _watcher: Arc<Watcher>) -> FsResult<WatchDisposer> {
+            self.watches.fetch_add(1, Ordering::Relaxed);
+            let disposes = Arc::clone(&self.disposes);
+            Ok(Box::new(move || {
+                disposes.fetch_add(1, Ordering::Relaxed);
+            }))
+        }
+    }
+
+    let disposes_a = Arc::new(AtomicUsize::new(0));
+    let provider_a = Arc::new(CountingWatchProvider {
+        watches: AtomicUsize::new(0),
+        disposes: Arc::clone(&disposes_a),
+    });
+
+    let fs = Fs::new();
+    let _guard_a = fs
+        .mount("mem:", Arc::clone(&provider_a) as Arc<dyn FsProvider>)
+        .unwrap();
+
+    // 50,000 watch + dispose/drop cycles must leave zero entries in FsState::watchers.
+    for i in 0..50_000usize {
+        let w = fs
+            .watch(format!("mem:///file_{i}.txt"), WatchOptions::default())
+            .unwrap();
+        if i % 2 == 0 {
+            w.dispose();
+        }
+        // odd iterations dispose via Drop
+    }
+
+    assert_eq!(disposes_a.load(Ordering::Relaxed), 50_000);
+    assert_eq!(
+        fs.inner.state.read().unwrap().watchers.len(),
+        0,
+        "FsState::watchers must hold zero entries after 50,000 dispose cycles"
+    );
+
+    // Live watchers are rerouted across unmount/remount, and their
+    // unregister hook stays intact across provider disposer swaps.
+    let live = fs
+        .watch("mem:///sub/live.txt", WatchOptions::default())
+        .unwrap();
+    assert_eq!(fs.inner.state.read().unwrap().watchers.len(), 1);
+
+    drop(_guard_a);
+    assert_eq!(disposes_a.load(Ordering::Relaxed), 50_001);
+    assert_eq!(fs.inner.state.read().unwrap().watchers.len(), 1);
+
+    let disposes_b = Arc::new(AtomicUsize::new(0));
+    let provider_b = Arc::new(CountingWatchProvider {
+        watches: AtomicUsize::new(0),
+        disposes: Arc::clone(&disposes_b),
+    });
+    let _guard_b = fs
+        .mount("mem:", Arc::clone(&provider_b) as Arc<dyn FsProvider>)
+        .unwrap();
+    assert_eq!(provider_b.watches.load(Ordering::Relaxed), 1);
+    assert_eq!(fs.inner.state.read().unwrap().watchers.len(), 1);
+
+    live.dispose();
+    assert_eq!(disposes_b.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        fs.inner.state.read().unwrap().watchers.len(),
+        0,
+        "unregister hook must remain intact after mount reroute disposer swap"
+    );
+}
