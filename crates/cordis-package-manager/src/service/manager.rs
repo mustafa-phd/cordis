@@ -89,6 +89,24 @@ impl PackageManager {
         invalidate_which_cache();
     }
 
+    pub(super) async fn set_cached_index(&self, index: Option<Arc<PackageIndex>>) {
+        {
+            let mut cache_guard = self.cached_index.write().await;
+            self.cache_epoch.fetch_add(1, Ordering::AcqRel);
+            *cache_guard = index;
+        }
+        let prev = {
+            let mut guard = self
+                .index_inflight
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.take()
+        };
+        if let Some(active) = prev {
+            let _ = active.tx.send(true);
+        }
+    }
+
     pub(super) async fn resolve_agent(
         &self,
         env: &crate::process::Env,
