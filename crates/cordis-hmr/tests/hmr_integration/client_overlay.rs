@@ -417,3 +417,227 @@ async fn publish_event_records_sequenced_replay_buffer_and_notifies_subscribers(
         Some("alpha")
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cross_port_loopback_client_js_and_credentialed_sse_succeed_with_cors_headers() {
+    let hmr = new_test_hmr();
+    let control = HmrHttpControl::new(hmr);
+
+    for (hmr_host, app_origin) in [
+        ("127.0.0.1:41234", "http://127.0.0.1:3000"),
+        ("localhost:41234", "http://localhost:3000"),
+        ("[::1]:41234", "http://[::1]:3000"),
+    ] {
+        // 1. GET /hmr/client.js with cross-port loopback Origin + Sec-Fetch-Site: same-site.
+        let client_req = TestRequest::get()
+            .uri(HMR_CLIENT_ROUTE)
+            .header("host", hmr_host)
+            .header("origin", app_origin)
+            .header("sec-fetch-site", "same-site")
+            .to_http_request();
+        let client_resp = control.handle_ntex_request(&client_req, Bytes::new()).await;
+        assert_eq!(
+            client_resp.status(),
+            StatusCode::OK,
+            "expected 200 for cross-port /hmr/client.js host={hmr_host} origin={app_origin}"
+        );
+        let set_cookie = client_resp
+            .headers()
+            .get("set-cookie")
+            .and_then(|v| v.to_str().ok())
+            .expect("expected Set-Cookie header on cross-port /hmr/client.js")
+            .to_owned();
+        let cookie_pair = set_cookie.split(';').next().unwrap().trim().to_owned();
+        let js =
+            String::from_utf8(extract_body_bytes(client_resp).to_vec()).expect("valid UTF-8 JS");
+        assert!(js.contains("document.currentScript"));
+        assert!(js.contains("new URL(\"/hmr/events\", scriptSrc)"));
+        assert!(js.contains("withCredentials: true"));
+
+        // 2. GET /hmr/client.js as a browser <script> load (Referer without Origin) + same-site.
+        let script_tag_req = TestRequest::get()
+            .uri(HMR_CLIENT_ROUTE)
+            .header("host", hmr_host)
+            .header("referer", format!("{app_origin}/index.html"))
+            .header("sec-fetch-site", "same-site")
+            .to_http_request();
+        let script_tag_resp = control
+            .handle_ntex_request(&script_tag_req, Bytes::new())
+            .await;
+        assert_eq!(
+            script_tag_resp.status(),
+            StatusCode::OK,
+            "expected 200 for cross-port <script> load host={hmr_host} referer={app_origin}/index.html"
+        );
+
+        // 3. GET /hmr/events with cross-port loopback Origin + same-site + session cookie.
+        let sse_req = TestRequest::get()
+            .uri(HMR_EVENTS_ROUTE)
+            .header("host", hmr_host)
+            .header("origin", app_origin)
+            .header("referer", format!("{app_origin}/index.html"))
+            .header("sec-fetch-site", "same-site")
+            .header("accept", SSE_CONTENT_TYPE)
+            .header("cookie", cookie_pair.as_str())
+            .to_http_request();
+        let mut sse_resp = control.handle_ntex_request(&sse_req, Bytes::new()).await;
+        assert_eq!(
+            sse_resp.status(),
+            StatusCode::OK,
+            "expected 200 for cross-port /hmr/events host={hmr_host} origin={app_origin}"
+        );
+        let acao = sse_resp
+            .headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok());
+        assert_eq!(acao, Some(app_origin));
+        assert_ne!(acao, Some("*"));
+        assert_eq!(
+            sse_resp
+                .headers()
+                .get("access-control-allow-credentials")
+                .and_then(|v| v.to_str().ok()),
+            Some("true")
+        );
+        assert_eq!(
+            sse_resp.headers().get("vary").and_then(|v| v.to_str().ok()),
+            Some("Origin")
+        );
+
+        let mut sse_body = sse_resp.take_body();
+        let connected = String::from_utf8(next_stream_chunk(&mut sse_body).await.to_vec()).unwrap();
+        assert!(connected.contains("event: connected\n"), "got: {connected}");
+    }
+
+    // Without an Origin header, /hmr/events must not emit CORS headers.
+    let no_origin_req = TestRequest::get()
+        .uri(HMR_EVENTS_ROUTE)
+        .header("host", "127.0.0.1:41234")
+        .header("accept", SSE_CONTENT_TYPE)
+        .header(
+            "cookie",
+            format!("{HMR_SESSION_COOKIE_NAME}={}", control.auth_token()),
+        )
+        .to_http_request();
+    let no_origin_resp = control
+        .handle_ntex_request(&no_origin_req, Bytes::new())
+        .await;
+    assert_eq!(no_origin_resp.status(), StatusCode::OK);
+    assert!(
+        no_origin_resp
+            .headers()
+            .get("access-control-allow-origin")
+            .is_none()
+    );
+    assert!(
+        no_origin_resp
+            .headers()
+            .get("access-control-allow-credentials")
+            .is_none()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cross_port_guard_blocks_non_loopback_origin_referer_cross_site_and_keeps_reload_strict() {
+    let hmr = new_test_hmr();
+    let control = HmrHttpControl::new(hmr);
+    let cookie = format!("{HMR_SESSION_COOKIE_NAME}={}", control.auth_token());
+    let bearer = format!("Bearer {}", control.auth_token());
+
+    for route in [HMR_CLIENT_ROUTE, HMR_EVENTS_ROUTE] {
+        // Non-loopback Origin with same-site -> 403.
+        let evil_origin = TestRequest::get()
+            .uri(route)
+            .header("host", "127.0.0.1:41234")
+            .header("origin", "https://evil.example")
+            .header("sec-fetch-site", "same-site")
+            .header("accept", SSE_CONTENT_TYPE)
+            .header("cookie", cookie.as_str())
+            .to_http_request();
+        let resp = control
+            .handle_ntex_request(&evil_origin, Bytes::new())
+            .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let env: HmrErrorEnvelope = decode_postcard(&extract_body_bytes(resp)).unwrap();
+        assert_eq!(env.code, "forbidden_origin");
+
+        // Loopback Origin with cross-site -> 403.
+        let cross_site = TestRequest::get()
+            .uri(route)
+            .header("host", "127.0.0.1:41234")
+            .header("origin", "http://127.0.0.1:3000")
+            .header("sec-fetch-site", "cross-site")
+            .header("accept", SSE_CONTENT_TYPE)
+            .header("cookie", cookie.as_str())
+            .to_http_request();
+        let resp = control.handle_ntex_request(&cross_site, Bytes::new()).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let env: HmrErrorEnvelope = decode_postcard(&extract_body_bytes(resp)).unwrap();
+        assert_eq!(env.code, "forbidden_origin");
+
+        // Non-loopback Referer with same-site -> 403.
+        let evil_referer = TestRequest::get()
+            .uri(route)
+            .header("host", "127.0.0.1:41234")
+            .header("referer", "https://evil.example/page")
+            .header("sec-fetch-site", "same-site")
+            .header("accept", SSE_CONTENT_TYPE)
+            .header("cookie", cookie.as_str())
+            .to_http_request();
+        let resp = control
+            .handle_ntex_request(&evil_referer, Bytes::new())
+            .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let env: HmrErrorEnvelope = decode_postcard(&extract_body_bytes(resp)).unwrap();
+        assert_eq!(env.code, "forbidden_origin");
+
+        // Valid loopback Origin paired with non-loopback Referer -> 403.
+        let mixed_referer = TestRequest::get()
+            .uri(route)
+            .header("host", "127.0.0.1:41234")
+            .header("origin", "http://127.0.0.1:3000")
+            .header("referer", "https://evil.example/page")
+            .header("sec-fetch-site", "same-site")
+            .header("accept", SSE_CONTENT_TYPE)
+            .header("cookie", cookie.as_str())
+            .to_http_request();
+        let resp = control
+            .handle_ntex_request(&mixed_referer, Bytes::new())
+            .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let env: HmrErrorEnvelope = decode_postcard(&extract_body_bytes(resp)).unwrap();
+        assert_eq!(env.code, "forbidden_origin");
+    }
+
+    // POST /hmr/reload MUST remain strict and reject Sec-Fetch-Site: same-site even with valid loopback Origin/Referer and Bearer auth.
+    let reload_same_site = TestRequest::post()
+        .uri(HMR_RELOAD_ROUTE)
+        .header("host", "127.0.0.1:41234")
+        .header("origin", "http://127.0.0.1:3000")
+        .header("referer", "http://127.0.0.1:3000/")
+        .header("sec-fetch-site", "same-site")
+        .header("authorization", bearer.as_str())
+        .header("content-type", POSTCARD_CONTENT_TYPE)
+        .to_http_request();
+    let resp = control
+        .handle_ntex_request(&reload_same_site, Bytes::new())
+        .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    let env: HmrErrorEnvelope = decode_postcard(&extract_body_bytes(resp)).unwrap();
+    assert_eq!(env.code, "forbidden_origin");
+
+    // GET /hmr/status MUST also remain strict and reject Sec-Fetch-Site: same-site.
+    let status_same_site = TestRequest::get()
+        .uri(HMR_STATUS_ROUTE)
+        .header("host", "127.0.0.1:41234")
+        .header("origin", "http://127.0.0.1:3000")
+        .header("sec-fetch-site", "same-site")
+        .header("authorization", bearer.as_str())
+        .to_http_request();
+    let resp = control
+        .handle_ntex_request(&status_same_site, Bytes::new())
+        .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    let env: HmrErrorEnvelope = decode_postcard(&extract_body_bytes(resp)).unwrap();
+    assert_eq!(env.code, "forbidden_origin");
+}
