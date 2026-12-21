@@ -163,11 +163,12 @@ impl PackageManager {
 
         match install_attempt {
             Ok((res, after)) => {
-                *self.cached_index.write().await = Some(Arc::new(PackageIndex::from_graph(after)));
+                self.set_cached_index(Some(Arc::new(PackageIndex::from_graph(after))))
+                    .await;
                 Ok(res)
             }
             Err(install_err) => {
-                *self.cached_index.write().await = None;
+                self.set_cached_index(None).await;
                 let (recover_args, recover_env_overrides) =
                     agent.adapter.resolve_recover_args(options.network_mode);
                 let mut recover_env = env;
@@ -182,16 +183,19 @@ impl PackageManager {
                     limit: DEFAULT_OUTPUT_LIMIT,
                     on_output: self.config.on_output.clone(),
                 };
-                if let Err(err) = backup.restore().await {
-                    return Err(PackageManagerError::RecoveryFailed {
-                        install_error: Box::new(install_err),
-                        recovery_error: err.to_string(),
-                    });
+                let recovery_result: Result<(), String> = async {
+                    backup.restore().await.map_err(|err| err.to_string())?;
+                    run(&agent.info.executable, recover_args, &recover_opts)
+                        .await
+                        .map_err(|err| err.to_string())?;
+                    Ok(())
                 }
-                if let Err(err) = run(&agent.info.executable, recover_args, &recover_opts).await {
+                .await;
+                self.set_cached_index(None).await;
+                if let Err(recovery_error) = recovery_result {
                     return Err(PackageManagerError::RecoveryFailed {
                         install_error: Box::new(install_err),
-                        recovery_error: err.to_string(),
+                        recovery_error,
                     });
                 }
                 Err(install_err)
