@@ -975,7 +975,8 @@ async fn proxy_21_forwards_to_scheme_followed_by_path() {
         )
         .unwrap();
 
-    let (scoped_ctx, scoped_srv, scoped_http, _h) = setup_scoped_proxy("http:", |c| c).await;
+    let (scoped_ctx, scoped_srv, scoped_http, _h) =
+        setup_scoped_proxy("http:", |c| c.with_allow_private_targets(true)).await;
     let authority = env.upstream.public_url();
     let authority_without_scheme = authority.strip_prefix("http://").unwrap();
     let res = scoped_http
@@ -1012,7 +1013,8 @@ async fn proxy_22_forwards_to_url_in_path_for_empty_target() {
         )
         .unwrap();
 
-    let (scoped_ctx, scoped_srv, scoped_http, _h) = setup_scoped_proxy("", |c| c).await;
+    let (scoped_ctx, scoped_srv, scoped_http, _h) =
+        setup_scoped_proxy("", |c| c.with_allow_private_targets(true)).await;
     let res = scoped_http
         .request(
             &format!(
@@ -1066,7 +1068,8 @@ async fn proxy_24_forwards_ws_to_http_and_ws_url_for_empty_target() {
         )
         .unwrap();
 
-    let (scoped_ctx, scoped_srv, scoped_http, _h) = setup_scoped_proxy("", |c| c).await;
+    let (scoped_ctx, scoped_srv, scoped_http, _h) =
+        setup_scoped_proxy("", |c| c.with_allow_private_targets(true)).await;
     let base = scoped_srv.public_url().replacen("http", "ws", 1);
 
     for target_url in [
@@ -1176,6 +1179,7 @@ async fn proxy_26_request_headers_explicit_sources_and_rejection_at_load_time() 
 
     let (scoped_ctx, scoped_srv, scoped_http, _h) = setup_scoped_proxy("", |c| {
         c.with_isolate_origin(true)
+            .with_allow_private_targets(true)
             .with_request_header("Authorization", "X-Upstream-Auth")
             .with_request_header("cookie", "x-upstream-cookie")
     })
@@ -2686,4 +2690,140 @@ async fn proxy_37_ws_auto_pong_keeps_heartbeat_server_alive_and_proxy_sends_sing
     client_ctx.fiber().dispose().await.unwrap();
     proxy_ctx.fiber().dispose().await.unwrap();
     hb_ctx.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn proxy_ssrf_and_encoded_dot_traversal_guards() {
+    let env = TestEnv::new().await;
+    env.upstream
+        .get(
+            &env.upstream_ctx,
+            "/secret",
+            Arc::new(|_, _, _| {
+                Box::pin(async move { Ok(Some(HttpResponseData::text(200, "top-secret"))) })
+            }),
+            RouteOptions::new(),
+        )
+        .unwrap();
+    env.upstream
+        .get(
+            &env.upstream_ctx,
+            "/api/v1/ok",
+            Arc::new(|_, _, _| {
+                Box::pin(async move { Ok(Some(HttpResponseData::text(200, "prefix-ok"))) })
+            }),
+            RouteOptions::new(),
+        )
+        .unwrap();
+    env.upstream
+        .ws(
+            &env.upstream_ctx,
+            "/ws",
+            Some(Arc::new(|_req, accept| {
+                Box::pin(async move {
+                    let ws = accept().await?;
+                    let ws_send = ws.clone();
+                    ws.on_message(move |msg| ws_send.send(msg));
+                    Ok(None)
+                })
+            })),
+            RouteOptions::new(),
+        )
+        .unwrap();
+
+    // 1. Prefix proxy blocks encoded and double-encoded dot traversal with 400 Bad Request.
+    {
+        let (ctx, srv, _http, _h) =
+            setup_scoped_proxy(format!("{}/api/v1/", env.upstream.public_url()), |c| c).await;
+        for payload in [
+            "/%2e%2e/%2e%2e/secret",
+            "/%2E%2e/%2e%2E/secret",
+            "/%2e%2e%2f%2e%2e%2fsecret",
+            "/%252e%252e/%252e%252e/secret",
+        ] {
+            let res = raw_request(srv.port(), "GET", payload, &[], None).await;
+            assert_eq!(res.status, 400, "expected 400 for traversal {payload}");
+            assert!(
+                res.body.is_empty(),
+                "error response must not leak details: {:?}",
+                res.body
+            );
+        }
+        let ok_res = raw_request(srv.port(), "GET", "/ok", &[], None).await;
+        assert_eq!(ok_res.status, 200);
+        assert_eq!(ok_res.body, "prefix-ok");
+        ctx.fiber().dispose().await.unwrap();
+    }
+
+    // 2. Open (`""`) and scheme (`"http:"`) modes block 127.0.0.1 and localhost by default
+    //    for both HTTP and WebSocket, and allow them when `allow_private_targets: true`.
+    let up_port = env.upstream.port();
+    for target in ["", "http:"] {
+        let http_127 = if target.is_empty() {
+            format!("/http://127.0.0.1:{up_port}/secret")
+        } else {
+            format!("///127.0.0.1:{up_port}/secret")
+        };
+        let http_localhost = if target.is_empty() {
+            format!("/http://localhost:{up_port}/secret")
+        } else {
+            format!("///localhost:{up_port}/secret")
+        };
+        let ws_127 = if target.is_empty() {
+            format!("/http://127.0.0.1:{up_port}/ws")
+        } else {
+            format!("///127.0.0.1:{up_port}/ws")
+        };
+        let ws_localhost = if target.is_empty() {
+            format!("/http://localhost:{up_port}/ws")
+        } else {
+            format!("///localhost:{up_port}/ws")
+        };
+
+        // Default (`allow_private_targets = false`) blocks HTTP and WS without leaking IP/URL.
+        let (ctx, srv, _http, handle) = setup_scoped_proxy(target, |c| c).await;
+        for path in [&http_127, &http_localhost] {
+            let res = raw_request(srv.port(), "GET", path, &[], None).await;
+            assert_eq!(
+                res.status, 400,
+                "expected 400 for blocked HTTP target {target:?} -> {path}"
+            );
+            assert!(res.body.is_empty());
+            assert!(!res.body.contains("127.0.0.1"));
+        }
+        for path in [&ws_127, &ws_localhost] {
+            let (status, body) = raw_upgrade(srv.port(), path).await;
+            assert_eq!(
+                status, 400,
+                "expected 400 for blocked WS target {target:?} -> {path}"
+            );
+            assert!(body.is_empty());
+            assert!(!body.contains("127.0.0.1"));
+        }
+
+        // Enabling `allow_private_targets = true` permits HTTP and WS forwarding.
+        handle
+            .update(ProxyConfig::new(target).with_allow_private_targets(true))
+            .unwrap();
+        for path in [&http_127, &http_localhost] {
+            let res = raw_request(srv.port(), "GET", path, &[], None).await;
+            assert_eq!(
+                res.status, 200,
+                "expected 200 when allow_private_targets=true for {target:?} -> {path}"
+            );
+            assert_eq!(res.body, "top-secret");
+        }
+        let ws_base = srv.public_url().replacen("http", "ws", 1);
+        let ws = _http.ws(&format!("{ws_base}{ws_127}"), None).unwrap();
+        ws.send(WsMessage::Text("ssrf-opt-in".to_owned())).unwrap();
+        assert_eq!(
+            ws.recv().await.unwrap().unwrap(),
+            WsMessage::Text("ssrf-opt-in".to_owned())
+        );
+        ws.close(1000, "");
+
+        ctx.fiber().dispose().await.unwrap();
+    }
+
+    env.dispose().await;
 }

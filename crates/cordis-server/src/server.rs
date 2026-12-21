@@ -23,7 +23,7 @@ use ntex::web::{self, App, HttpRequest, HttpResponse};
 use tokio::sync::{Notify, mpsc, oneshot};
 
 use cordis_core::{
-    Context, CoreError, Disposable, EffectOutput, EventOptions, Service, ValidationError,
+    Context, CoreError, Disposable, EffectOutput, EventKey, EventOptions, Service, ValidationError,
 };
 
 use crate::body::{
@@ -48,7 +48,7 @@ use crate::protocol::{
     RouteDescriptor, RouteKind, RouteOptions, RoutePatternDescriptor, SecurityHeadersConfig,
     ServerConfig, ServerIntercept, WsAcceptOptions,
 };
-use crate::route::{CompiledRoute, RouteIndex, RouteMatch, RouteParams, RoutePath, is_encoded};
+use crate::route::{CompiledRoute, RouteIndex, RouteParams, RoutePath, is_encoded};
 use crate::schema::{CompiledRouteSchema, RouteSchema};
 use crate::tls::build_ntex_tls_server_config;
 use crate::wasm::{WasmPluginHandler, decode_response_envelope, encode_request_envelope};
@@ -124,8 +124,13 @@ impl CheckedCandidates {
     }
 }
 
-struct HttpDispatchCandidates {
-    candidates: Vec<RouteMatch<Arc<HttpRoute>>>,
+pub(crate) struct HttpDispatchCandidate {
+    route: Arc<HttpRoute>,
+    params: Mutex<Option<RouteParams>>,
+}
+
+pub(crate) struct HttpDispatchCandidates {
+    candidates: Vec<HttpDispatchCandidate>,
     checked: CheckedCandidates,
 }
 
@@ -700,6 +705,32 @@ impl ServerState {
         self.http_snapshot_with_version().1
     }
 
+    fn http_dispatch_candidates(&self, req: &Request) -> (u64, Arc<HttpDispatchCandidates>) {
+        let ver = self.http_index_version.load(Ordering::Acquire);
+        let cache = req.http_dispatch_cache();
+        if let Some((cached_server_id, cached_ver, cached_dispatch)) = cache.get()
+            && *cached_server_id == self.id
+            && *cached_ver == ver
+        {
+            return (*cached_ver, Arc::clone(cached_dispatch));
+        }
+        let (actual_ver, snapshot) = self.http_snapshot_with_version();
+        let candidates = snapshot
+            .match_path(req.path())
+            .into_iter()
+            .map(|m| HttpDispatchCandidate {
+                route: m.route,
+                params: Mutex::new(Some(m.params)),
+            })
+            .collect();
+        let dispatch = Arc::new(HttpDispatchCandidates {
+            candidates,
+            checked: CheckedCandidates::new(),
+        });
+        let _ = cache.set((self.id, actual_ver, Arc::clone(&dispatch)));
+        (actual_ver, dispatch)
+    }
+
     fn ws_snapshot(&self) -> Arc<RouteIndex<Arc<WsRoute>>> {
         let ver = self.ws_index_version.load(Ordering::Acquire);
         if let Some(cached) = WS_INDEX_CACHE.with(|cell| {
@@ -772,13 +803,13 @@ impl ServerState {
         version.fetch_add(1, Ordering::Release);
     }
 
-    fn check_route_params(
+    fn check_route_params_owned(
         &self,
         req: &Request,
-        params: &RouteParams,
+        params: RouteParams,
         descriptor: &Arc<RouteDescriptor>,
     ) -> bool {
-        let matched = req.with_match(params.clone(), None);
+        let matched = req.with_match(params, None);
         let payload = ServerRouteCheckPayload {
             req: matched,
             route: Arc::clone(descriptor),
@@ -789,6 +820,29 @@ impl ServerState {
                 .bail::<ServerRouteCheckEvent, bool>(&payload),
             Ok(Some(true))
         )
+    }
+
+    fn check_route_params(
+        &self,
+        req: &Request,
+        params: &RouteParams,
+        descriptor: &Arc<RouteDescriptor>,
+    ) -> bool {
+        if !self.ctx.events().has_hooks(ServerRouteCheckEvent::NAME) {
+            return true;
+        }
+        self.check_route_params_owned(req, params.clone(), descriptor)
+    }
+
+    fn check_dispatch_candidate(&self, req: &Request, candidate: &HttpDispatchCandidate) -> bool {
+        if !self.ctx.events().has_hooks(ServerRouteCheckEvent::NAME) {
+            return true;
+        }
+        let params = lock(&candidate.params)
+            .as_ref()
+            .cloned()
+            .unwrap_or_default();
+        self.check_route_params_owned(req, params, &candidate.route.descriptor)
     }
 
     fn active_not_found_handler(&self) -> Option<NotFoundHandler> {
@@ -1043,11 +1097,7 @@ impl Server {
             move |payload, next| {
                 let state = Arc::clone(&dispatch_state);
                 Box::pin(async move {
-                    let (snapshot_version, snapshot) = state.http_snapshot_with_version();
-                    let dispatch = Arc::new(HttpDispatchCandidates {
-                        candidates: snapshot.match_path(payload.req.path()),
-                        checked: CheckedCandidates::new(),
-                    });
+                    let (snapshot_version, dispatch) = state.http_dispatch_candidates(&payload.req);
                     let response = match run_http_routes(
                         Arc::clone(&state),
                         Arc::clone(&dispatch),
@@ -1080,11 +1130,7 @@ impl Server {
                     if state.http_index_version.load(Ordering::Acquire) == snapshot_version {
                         for (idx, candidate) in dispatch.candidates.iter().enumerate() {
                             let accepted = dispatch.checked.get(idx).unwrap_or_else(|| {
-                                state.check_route_params(
-                                    &payload.req,
-                                    &candidate.params,
-                                    &candidate.route.descriptor,
-                                )
+                                state.check_dispatch_candidate(&payload.req, candidate)
                             });
                             if !accepted {
                                 continue;
@@ -1834,30 +1880,38 @@ impl Server {
     /// For `HEAD` requests, explicit `HEAD` and `ALL` routes take precedence over `GET` routes;
     /// if no explicit `HEAD`/`ALL` route matches, falls back to matching `GET` routes.
     pub fn match_http_route(&self, req: &Request, method: &str) -> Option<Arc<RouteDescriptor>> {
-        let snapshot = self.state.http_snapshot();
-        let candidates = snapshot.match_path(req.path());
-        for candidate in &candidates {
+        let (_, dispatch) = self.state.http_dispatch_candidates(req);
+        for (idx, candidate) in dispatch.candidates.iter().enumerate() {
             let route_method = candidate.route.method();
             if route_method != "all" && !method.eq_ignore_ascii_case(route_method) {
                 continue;
             }
-            if self
-                .state
-                .check_route_params(req, &candidate.params, &candidate.route.descriptor)
-            {
+            let accepted = match dispatch.checked.get(idx) {
+                Some(cached) => cached,
+                None => {
+                    let ok = self.state.check_dispatch_candidate(req, candidate);
+                    dispatch.checked.record(idx, ok);
+                    ok
+                }
+            };
+            if accepted {
                 return Some(Arc::clone(&candidate.route.descriptor));
             }
         }
         if method.eq_ignore_ascii_case("HEAD") {
-            for candidate in &candidates {
+            for (idx, candidate) in dispatch.candidates.iter().enumerate() {
                 if candidate.route.method() != "get" {
                     continue;
                 }
-                if self.state.check_route_params(
-                    req,
-                    &candidate.params,
-                    &candidate.route.descriptor,
-                ) {
+                let accepted = match dispatch.checked.get(idx) {
+                    Some(cached) => cached,
+                    None => {
+                        let ok = self.state.check_dispatch_candidate(req, candidate);
+                        dispatch.checked.record(idx, ok);
+                        ok
+                    }
+                };
+                if accepted {
                     return Some(Arc::clone(&candidate.route.descriptor));
                 }
             }
@@ -2531,7 +2585,7 @@ fn run_http_routes(
             let accepted = match dispatch.checked.get(i) {
                 Some(cached) => cached,
                 None => {
-                    let ok = state.check_route_params(&req, &candidate.params, &route.descriptor);
+                    let ok = state.check_dispatch_candidate(&req, candidate);
                     dispatch.checked.record(i, ok);
                     ok
                 }
@@ -2539,7 +2593,8 @@ fn run_http_routes(
             if !accepted {
                 continue;
             }
-            let matched = req.with_match(candidate.params.clone(), route.options().body_limit);
+            let params = lock(&candidate.params).take().unwrap_or_default();
+            let matched = req.with_match(params, route.options().body_limit);
             if let Some(ref comp) = route.options().compression {
                 res.apply_compression_override(comp);
             }
@@ -2595,6 +2650,10 @@ fn run_http_routes(
                     Arc::clone(&next_outer),
                 )
             });
+
+            if !state.ctx.events().has_hooks(ServerRouteRequestEvent::NAME) {
+                return (route.callback)(matched, res, route_next).await;
+            }
 
             let rr_payload = Arc::new(ServerRouteRequestPayload {
                 req: matched.clone(),
@@ -3923,5 +3982,149 @@ mod batch1_tests {
         // Close remaining clients outside locks.
         route.close_all_clients();
         assert_eq!(route.client_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn hookless_dispatch_moves_params_and_handles_head_405_options_fallbacks() {
+        let ctx = Context::new();
+        let server = Server::start(&ctx, ServerConfig::new(0)).await.unwrap();
+
+        server
+            .get(
+                &ctx,
+                "/items/:category/:id",
+                Arc::new(|req, _res, _next| {
+                    Box::pin(async move {
+                        let cat = req.params().get("category").unwrap_or("").to_owned();
+                        let id = req.params().get("id").unwrap_or("").to_owned();
+                        Ok(Some(HttpResponseData::text(200, format!("{cat}:{id}"))))
+                    })
+                }),
+                RouteOptions::new(),
+            )
+            .unwrap();
+
+        assert!(!ctx.events().has_hooks(ServerRouteCheckEvent::NAME));
+        assert!(!ctx.events().has_hooks(ServerRouteRequestEvent::NAME));
+
+        // Direct hookless GET dispatch with path parameters.
+        let get_resp = server.inject(InjectRequest::get("/items/books/42")).await;
+        assert_eq!(get_resp.status(), 200);
+        assert_eq!(get_resp.text(), "books:42");
+
+        // HEAD falls back to GET and still receives moved RouteParams.
+        let head_resp = server.inject(InjectRequest::head("/items/books/42")).await;
+        assert_eq!(head_resp.status(), 200);
+        assert!(head_resp.body().is_empty());
+
+        // POST on GET-only route returns 405 with Allow: GET, HEAD.
+        let post_resp = server.inject(InjectRequest::post("/items/books/42")).await;
+        assert_eq!(post_resp.status(), 405);
+        let allow = post_resp.header("allow").unwrap_or_default();
+        assert!(allow.contains("GET"), "expected GET in Allow: {allow}");
+        assert!(allow.contains("HEAD"), "expected HEAD in Allow: {allow}");
+
+        // OPTIONS returns 204 with Allow header.
+        let opt_resp = server
+            .inject(InjectRequest::options("/items/books/42"))
+            .await;
+        assert_eq!(opt_resp.status(), 204);
+        let opt_allow = opt_resp.header("allow").unwrap_or_default();
+        assert!(
+            opt_allow.contains("GET"),
+            "expected GET in OPTIONS Allow: {opt_allow}"
+        );
+
+        ctx.fiber().dispose().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn route_check_and_route_request_hooks_toggle_fast_path_on_register_and_dispose() {
+        let ctx = Context::new();
+        let server = Server::start(&ctx, ServerConfig::new(0)).await.unwrap();
+
+        server
+            .get(
+                &ctx,
+                "/secret/:name",
+                Arc::new(|req, _res, _next| {
+                    Box::pin(async move {
+                        let name = req.params().get("name").unwrap_or("").to_owned();
+                        Ok(Some(HttpResponseData::text(200, format!("hello:{name}"))))
+                    })
+                }),
+                RouteOptions::new(),
+            )
+            .unwrap();
+
+        // 1. Hookless fast path works initially.
+        let resp = server.inject(InjectRequest::get("/secret/alice")).await;
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.text(), "hello:alice");
+
+        // 2. Registering `server/route-check` immediately engages rejection; disposing restores fast path.
+        let check_disposable = ctx
+            .events()
+            .on::<ServerRouteCheckEvent, _>(
+                |payload| {
+                    let blocked = payload.req.params().get("name") == Some("blocked");
+                    Ok(if blocked { Some(true) } else { None })
+                },
+                EventOptions::default(),
+            )
+            .unwrap();
+        assert!(ctx.events().has_hooks(ServerRouteCheckEvent::NAME));
+
+        let blocked_resp = server.inject(InjectRequest::get("/secret/blocked")).await;
+        assert_eq!(blocked_resp.status(), 404);
+        let allowed_resp = server.inject(InjectRequest::get("/secret/bob")).await;
+        assert_eq!(allowed_resp.status(), 200);
+        assert_eq!(allowed_resp.text(), "hello:bob");
+
+        check_disposable.dispose_sync().unwrap();
+        assert!(!ctx.events().has_hooks(ServerRouteCheckEvent::NAME));
+        let restored_resp = server.inject(InjectRequest::get("/secret/blocked")).await;
+        assert_eq!(restored_resp.status(), 200);
+        assert_eq!(restored_resp.text(), "hello:blocked");
+
+        // 3. Registering `server/route-request` engages cascade interception; disposing restores fast path.
+        let rr_disposable = ctx
+            .events()
+            .on_cascade_async::<ServerRouteRequestEvent, _>(
+                |payload, next| {
+                    Box::pin(async move {
+                        if payload.req.params().get("name") == Some("intercept") {
+                            return Ok(Ok(Some(HttpResponseData::text(403, "intercepted"))));
+                        }
+                        let mut out = next().await?;
+                        if let Ok(Some(ref mut data)) = out {
+                            data.headers.set("x-route-hook", "active");
+                        }
+                        Ok(out)
+                    })
+                },
+                EventOptions::default(),
+            )
+            .unwrap();
+        assert!(ctx.events().has_hooks(ServerRouteRequestEvent::NAME));
+
+        let intercepted = server.inject(InjectRequest::get("/secret/intercept")).await;
+        assert_eq!(intercepted.status(), 403);
+        assert_eq!(intercepted.text(), "intercepted");
+
+        let decorated = server.inject(InjectRequest::get("/secret/carol")).await;
+        assert_eq!(decorated.status(), 200);
+        assert_eq!(decorated.text(), "hello:carol");
+        assert_eq!(decorated.header("x-route-hook").as_deref(), Some("active"));
+
+        rr_disposable.dispose_sync().unwrap();
+        assert!(!ctx.events().has_hooks(ServerRouteRequestEvent::NAME));
+
+        let after_dispose = server.inject(InjectRequest::get("/secret/intercept")).await;
+        assert_eq!(after_dispose.status(), 200);
+        assert_eq!(after_dispose.text(), "hello:intercept");
+        assert_eq!(after_dispose.header("x-route-hook"), None);
+
+        ctx.fiber().dispose().await.unwrap();
     }
 }

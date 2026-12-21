@@ -16,7 +16,6 @@ use cordis_core::{ValidationError, ValidationIssue};
 
 use crate::body::{Headers, Request};
 use crate::error::{HttpError, ServerError};
-use crate::http_util::JsonValue;
 use crate::route::RouteParams;
 
 /// Portable JSON-Schema / OpenAPI 3.1 compatible schema type descriptor.
@@ -707,29 +706,6 @@ impl CompiledRouteSchema {
             )))
         }
     }
-
-    /// Validates a parsed JSON body value against the configured `body` schema, appending
-    /// any [`ValidationIssue`]s to `issues`.
-    pub fn validate_body_value_into(&self, value: &JsonValue, issues: &mut Vec<ValidationIssue>) {
-        if let Some(ref body_schema) = self.body {
-            let path = PathNode::root("body");
-            validate_json_value(body_schema, value, &path, issues);
-        }
-    }
-
-    /// Validates a parsed JSON body value, returning a [`ValidationError`] on mismatch.
-    pub fn validate_body_value(&self, value: &JsonValue) -> Result<(), ValidationError> {
-        let mut issues = Vec::new();
-        self.validate_body_value_into(value, &mut issues);
-        if issues.is_empty() {
-            Ok(())
-        } else {
-            Err(ValidationError::with_prefix(
-                issues,
-                "request validation failed",
-            ))
-        }
-    }
 }
 
 /// Stack-allocated borrowed path segment; materialized into `Vec<String>` only when
@@ -1346,165 +1322,6 @@ impl<'de> Visitor<'de> for SchemaSeed<'_> {
     }
 }
 
-fn validate_json_value(
-    schema: &CompiledSchema,
-    value: &JsonValue,
-    path: &PathNode<'_>,
-    issues: &mut Vec<ValidationIssue>,
-) {
-    #[cfg(not(target_arch = "wasm32"))]
-    use sonic_rs::{JsonContainerTrait, JsonValueTrait};
-
-    match schema {
-        CompiledSchema::Any => {}
-        CompiledSchema::Nullable(inner) => {
-            if value.is_null() {
-                return;
-            }
-            validate_json_value(inner, value, path, issues);
-        }
-        CompiledSchema::String {
-            min_length,
-            max_length,
-            format,
-            enum_values,
-        } => {
-            if let Some(s) = value.as_str() {
-                validate_string_constraints(
-                    s,
-                    *min_length,
-                    *max_length,
-                    format.as_deref(),
-                    enum_values.as_ref(),
-                    path,
-                    issues,
-                );
-            } else {
-                issues.push(ValidationIssue::with_path(
-                    format!("expected string, got {}", json_type_name(value)),
-                    path.to_vec(),
-                ));
-            }
-        }
-        CompiledSchema::Integer { minimum, maximum } => {
-            if let Some(i) = value.as_i64() {
-                validate_int_constraints(i, *minimum, *maximum, path, issues);
-            } else if let Some(u) = value.as_u64() {
-                if let Ok(i) = i64::try_from(u) {
-                    validate_int_constraints(i, *minimum, *maximum, path, issues);
-                } else {
-                    issues.push(ValidationIssue::with_path(
-                        "integer value out of i64 range",
-                        path.to_vec(),
-                    ));
-                }
-            } else {
-                issues.push(ValidationIssue::with_path(
-                    format!("expected integer, got {}", json_type_name(value)),
-                    path.to_vec(),
-                ));
-            }
-        }
-        CompiledSchema::Number { minimum, maximum } => {
-            if let Some(n) = value.as_f64() {
-                if n.is_finite() {
-                    validate_num_constraints(n, *minimum, *maximum, path, issues);
-                } else {
-                    issues.push(ValidationIssue::with_path(
-                        "expected finite number",
-                        path.to_vec(),
-                    ));
-                }
-            } else {
-                issues.push(ValidationIssue::with_path(
-                    format!("expected number, got {}", json_type_name(value)),
-                    path.to_vec(),
-                ));
-            }
-        }
-        CompiledSchema::Boolean => {
-            if !value.is_boolean() {
-                issues.push(ValidationIssue::with_path(
-                    format!("expected boolean, got {}", json_type_name(value)),
-                    path.to_vec(),
-                ));
-            }
-        }
-        CompiledSchema::Array {
-            items,
-            min_items,
-            max_items,
-        } => {
-            let Some(arr) = value.as_array() else {
-                issues.push(ValidationIssue::with_path(
-                    format!("expected array, got {}", json_type_name(value)),
-                    path.to_vec(),
-                ));
-                return;
-            };
-            if let Some(min) = min_items
-                && arr.len() < *min
-            {
-                issues.push(ValidationIssue::with_path(
-                    format!("expected at least {min} item(s), got {}", arr.len()),
-                    path.to_vec(),
-                ));
-            }
-            if let Some(max) = max_items
-                && arr.len() > *max
-            {
-                issues.push(ValidationIssue::with_path(
-                    format!("expected at most {max} item(s), got {}", arr.len()),
-                    path.to_vec(),
-                ));
-            }
-            for (idx, item) in arr.iter().enumerate() {
-                let elem_path = path.child_index(idx);
-                validate_json_value(items, item, &elem_path, issues);
-            }
-        }
-        CompiledSchema::Object {
-            properties,
-            required,
-            additional_properties,
-            ..
-        } => {
-            let Some(obj) = value.as_object() else {
-                issues.push(ValidationIssue::with_path(
-                    format!("expected object, got {}", json_type_name(value)),
-                    path.to_vec(),
-                ));
-                return;
-            };
-            for req_key in required {
-                if !obj.contains_key(req_key) {
-                    issues.push(ValidationIssue::with_path(
-                        format!("missing required property '{req_key}'"),
-                        path.child_key(req_key).to_vec(),
-                    ));
-                }
-            }
-            for (key, prop_schema) in properties {
-                if let Some(val) = obj.get(key) {
-                    let field_path = path.child_key(key);
-                    validate_json_value(prop_schema, val, &field_path, issues);
-                }
-            }
-            if !additional_properties {
-                for (key, _) in obj.iter() {
-                    let key_str: &str = key;
-                    if !properties.contains_key(key_str) {
-                        issues.push(ValidationIssue::with_path(
-                            format!("unexpected property '{key_str}'"),
-                            path.child_key(key_str).to_vec(),
-                        ));
-                    }
-                }
-            }
-        }
-    }
-}
-
 fn validate_string_constraints(
     s: &str,
     min_length: Option<usize>,
@@ -1697,36 +1514,6 @@ fn is_valid_date_time(s: &str) -> bool {
     hour <= 23 && min <= 59 && sec <= 60
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-fn json_type_name(v: &JsonValue) -> &'static str {
-    use sonic_rs::JsonValueTrait;
-    if v.is_null() {
-        "null"
-    } else if v.is_boolean() {
-        "boolean"
-    } else if v.is_number() {
-        "number"
-    } else if v.is_str() {
-        "string"
-    } else if v.is_array() {
-        "array"
-    } else {
-        "object"
-    }
-}
-
-#[cfg(target_arch = "wasm32")]
-const fn json_type_name(v: &JsonValue) -> &'static str {
-    match v {
-        serde_json::Value::Null => "null",
-        serde_json::Value::Bool(_) => "boolean",
-        serde_json::Value::Number(_) => "number",
-        serde_json::Value::String(_) => "string",
-        serde_json::Value::Array(_) => "array",
-        serde_json::Value::Object(_) => "object",
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1842,15 +1629,9 @@ mod tests {
         let compiled = schema.compile();
 
         let valid_bytes = br#"{ "role": "admin", "age": 30, "bio": null }"#;
-        let valid: JsonValue = crate::http_util::from_json_slice(valid_bytes).unwrap();
-        assert!(compiled.validate_body_value(&valid).is_ok());
         assert!(compiled.validate_body_bytes(valid_bytes).is_ok());
 
         let invalid_bytes = br#"{ "role": "guest", "age": -5, "extra": true }"#;
-        let invalid: JsonValue = crate::http_util::from_json_slice(invalid_bytes).unwrap();
-        let err = compiled.validate_body_value(&invalid).unwrap_err();
-        assert_eq!(err.issues.len(), 3);
-
         let stream_err = compiled.validate_body_bytes(invalid_bytes).unwrap_err();
         match stream_err {
             ServerError::Validation(v_err) => assert_eq!(v_err.issues.len(), 3),
@@ -2023,37 +1804,37 @@ mod tests {
                 .any(|i| i.path == vec!["query", "extra"])
         );
 
-        // Nested body validation errors report exact deep paths for both streaming and value paths.
+        // Nested body validation errors report exact deep paths.
         let body_bytes =
             br#"{"groups":[{"name":"ok","scores":[1,"bad"]},{"name":"ab","extra":true}]}"#;
         let stream_err = match compiled.validate_body_bytes(body_bytes).unwrap_err() {
             ServerError::Validation(v) => v,
             other => panic!("expected validation error, got {other:?}"),
         };
-        let value: JsonValue = crate::http_util::from_json_slice(body_bytes).unwrap();
-        let val_err = compiled.validate_body_value(&value).unwrap_err();
 
-        for err in [&stream_err, &val_err] {
-            assert!(
-                err.issues
-                    .iter()
-                    .any(|i| i.path == vec!["body", "groups", "0", "name"])
-            );
-            assert!(
-                err.issues
-                    .iter()
-                    .any(|i| i.path == vec!["body", "groups", "0", "scores", "1"])
-            );
-            assert!(
-                err.issues
-                    .iter()
-                    .any(|i| i.path == vec!["body", "groups", "1", "name"])
-            );
-            assert!(
-                err.issues
-                    .iter()
-                    .any(|i| i.path == vec!["body", "groups", "1", "extra"])
-            );
-        }
+        assert!(
+            stream_err
+                .issues
+                .iter()
+                .any(|i| i.path == vec!["body", "groups", "0", "name"])
+        );
+        assert!(
+            stream_err
+                .issues
+                .iter()
+                .any(|i| i.path == vec!["body", "groups", "0", "scores", "1"])
+        );
+        assert!(
+            stream_err
+                .issues
+                .iter()
+                .any(|i| i.path == vec!["body", "groups", "1", "name"])
+        );
+        assert!(
+            stream_err
+                .issues
+                .iter()
+                .any(|i| i.path == vec!["body", "groups", "1", "extra"])
+        );
     }
 }

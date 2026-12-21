@@ -5,6 +5,8 @@ use cordis_core::lock::{lock, read, write};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::pin::Pin;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -684,6 +686,8 @@ struct RequestInner {
     cookies: RwLock<Option<Option<HashMap<String, String>>>>,
     body: futures_util::lock::Mutex<RequestBodyState>,
     body_limit: Mutex<BodyLimit>,
+    #[cfg(not(target_arch = "wasm32"))]
+    http_dispatch_cache: OnceLock<(u64, u64, Arc<crate::server::HttpDispatchCandidates>)>,
 }
 
 /// Incoming HTTP request wrapper exposing URL metadata, headers, content negotiation,
@@ -797,6 +801,8 @@ impl Request {
                 cookies: RwLock::new(None),
                 body: futures_util::lock::Mutex::new(body_state),
                 body_limit: Mutex::new(body_limit),
+                #[cfg(not(target_arch = "wasm32"))]
+                http_dispatch_cache: OnceLock::new(),
             }),
             params: RouteParams::default(),
             override_body_limit: None,
@@ -837,6 +843,14 @@ impl Request {
             params,
             override_body_limit: body_limit.or(self.override_body_limit),
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub(crate) fn http_dispatch_cache(
+        &self,
+    ) -> &OnceLock<(u64, u64, Arc<crate::server::HttpDispatchCandidates>)> {
+        &self.inner.http_dispatch_cache
     }
 
     /// Sets the default body limit on the underlying request.

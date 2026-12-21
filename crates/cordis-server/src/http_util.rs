@@ -33,18 +33,6 @@ pub(crate) fn to_json_vec<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, Str
     serde_json::to_vec(value).map_err(|err| err.to_string())
 }
 
-/// Converts a serializable value into a [`JsonValue`].
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn to_json_value<T: serde::Serialize>(value: &T) -> Result<JsonValue, String> {
-    sonic_rs::to_value(value).map_err(|err| err.to_string())
-}
-
-/// Converts a serializable value into a [`JsonValue`].
-#[cfg(target_arch = "wasm32")]
-pub(crate) fn to_json_value<T: serde::Serialize>(value: &T) -> Result<JsonValue, String> {
-    serde_json::to_value(value).map_err(|err| err.to_string())
-}
-
 /// Deserializes `T` directly from JSON UTF-8 bytes without an intermediate `String` copy.
 ///
 /// Uses SIMD-accelerated `sonic-rs` on native targets and `serde_json` on `wasm32`,

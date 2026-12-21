@@ -768,16 +768,7 @@ pub enum RouteOptionValue {
     Map(BTreeMap<String, RouteOptionValue>),
 }
 
-impl RouteOptionValue {
-    /// Converts this value into a [`crate::http_util::JsonValue`] for external HTTP JSON responses.
-    pub fn to_json_value(&self) -> crate::http_util::JsonValue {
-        crate::http_util::to_json_value(&UntaggedRouteOptionValue(self))
-            .unwrap_or_else(|_| crate::http_util::JsonValue::default())
-    }
-}
-
-/// Zero-allocation untagged JSON serializer for [`RouteOptionValue`], matching
-/// [`RouteOptionValue::to_json_value`] without building a JSON DOM.
+/// Zero-allocation untagged JSON serializer for [`RouteOptionValue`] without building a JSON DOM.
 pub(crate) struct UntaggedRouteOptionValue<'a>(pub(crate) &'a RouteOptionValue);
 
 impl Serialize for UntaggedRouteOptionValue<'_> {
@@ -1073,18 +1064,6 @@ impl ErrorEnvelope {
             self.code.as_deref(),
             self.details.as_ref(),
         )
-    }
-
-    /// Converts this envelope to an external HTTP JSON payload (`{ status, message, [code], [details] }`).
-    pub fn to_json_value(&self) -> crate::http_util::JsonValue {
-        let body = HttpErrorJsonBody {
-            status: self.status,
-            message: &self.message,
-            code: self.code.as_deref(),
-            details: self.details.as_ref().map(UntaggedRouteOptionValue),
-        };
-        crate::http_util::to_json_value(&body)
-            .unwrap_or_else(|_| crate::http_util::JsonValue::default())
     }
 }
 

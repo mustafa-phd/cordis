@@ -6993,3 +6993,66 @@ async fn route_schema_query_arrays_additional_properties_nested_body_and_invalid
 
     ctx.fiber().dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn match_http_route_and_dispatch_share_single_route_check_pass() {
+    let ctx = Context::new();
+    let server = Server::start(&ctx, ServerConfig::new(0)).await.unwrap();
+    let port = server.port();
+
+    let route_check_calls = Arc::new(AtomicUsize::new(0));
+    let route_check_counter = Arc::clone(&route_check_calls);
+    let _check_guard = ctx
+        .events()
+        .on::<ServerRouteCheckEvent, _>(
+            move |_| {
+                route_check_counter.fetch_add(1, Ordering::SeqCst);
+                Ok(None)
+            },
+            EventOptions::default(),
+        )
+        .unwrap();
+
+    // Simulate global middleware (such as rate-limit) calling `server.match_http_route`
+    // in `ServerRequestEvent` before the default route dispatcher runs.
+    let srv_for_mw = server.clone();
+    let _mw_guard = ctx
+        .events()
+        .on_cascade_async::<cordis_server::ServerRequestEvent, _>(
+            move |payload, next| {
+                let srv = srv_for_mw.clone();
+                Box::pin(async move {
+                    let matched = srv.match_http_route(&payload.req, payload.req.method());
+                    assert!(matched.is_some(), "expected middleware route match");
+                    next().await
+                })
+            },
+            EventOptions::default(),
+        )
+        .unwrap();
+
+    server
+        .get(
+            &ctx,
+            "/cached/:id",
+            Arc::new(|req, _res, _next| {
+                Box::pin(async move {
+                    let id = req.params().get("id").unwrap_or("").to_owned();
+                    Ok(Some(HttpResponseData::text(200, format!("id={id}"))))
+                })
+            }),
+            RouteOptions::new(),
+        )
+        .unwrap();
+
+    let resp = http_request(port, "GET", "/cached/99", &[], None).await;
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.text(), "id=99");
+    assert_eq!(
+        route_check_calls.load(Ordering::SeqCst),
+        1,
+        "expected ServerRouteCheckEvent to run once across match_http_route + dispatch"
+    );
+
+    ctx.fiber().dispose().await.unwrap();
+}

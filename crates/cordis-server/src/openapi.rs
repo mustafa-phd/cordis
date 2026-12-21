@@ -9,7 +9,6 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::http_util::JsonValue;
 use crate::protocol::{RouteDescriptor, RouteKind, RoutePatternDescriptor};
 use crate::schema::{RouteSchema, SchemaType};
 
@@ -333,12 +332,6 @@ fn build_openapi_schema(schema: &SchemaType) -> OpenApiSchema {
     }
 }
 
-/// Converts a [`SchemaType`] into an OpenAPI 3.1 / JSON Schema 2020-12 [`JsonValue`].
-pub fn schema_type_to_openapi(schema: &SchemaType) -> JsonValue {
-    let typed = build_openapi_schema(schema);
-    crate::http_util::to_json_value(&typed).unwrap_or_default()
-}
-
 fn build_openapi_document<'a>(
     info: &'a OpenApiInfo,
     routes: &[RouteDescriptor],
@@ -389,12 +382,6 @@ fn build_openapi_document<'a>(
         },
         paths,
     }
-}
-
-/// Builds an OpenAPI 3.1.0 JSON document as a [`JsonValue`] from registered routes.
-pub fn build_openapi_document_value(info: &OpenApiInfo, routes: &[RouteDescriptor]) -> JsonValue {
-    let doc = build_openapi_document(info, routes);
-    crate::http_util::to_json_value(&doc).unwrap_or_default()
 }
 
 /// Builds and serializes an OpenAPI 3.1.0 JSON document to UTF-8 bytes via
