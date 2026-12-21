@@ -5,6 +5,7 @@
 //! so `cordis-cli` stays cleanly buildable on `wasm32-unknown-unknown`.
 
 mod check;
+mod config;
 mod doctor;
 mod graph;
 mod info;
@@ -18,11 +19,18 @@ pub const WASM_MAGIC_HEADER: [u8; 4] = [0x00, 0x61, 0x73, 0x6d];
 pub const WASM_POLICY_STATUS: &str = "wasm-only (.wasm required; native addons rejected)";
 
 pub use check::{
-    CheckDiagnostic, CheckDiagnosticKind, CheckReport, check_yaml_content, format_check_report,
-    run_check,
+    CheckDiagnostic, CheckDiagnosticKind, CheckReport, ConfigLayerSource, ResolvedConfig,
+    check_yaml_content, format_check_report, run_check,
 };
 #[cfg(not(target_arch = "wasm32"))]
-pub use check::{run_check_file, run_check_file_with_mode};
+pub use check::{resolve_config_file_with_mode, run_check_file, run_check_file_with_mode};
+#[cfg(not(target_arch = "wasm32"))]
+pub use config::run_config_with_process_env;
+pub use config::{
+    ConfigEnvOrigin, ConfigOriginEntry, ConfigOriginReport, ConfigOutput, REDACTED_VALUE,
+    extract_referenced_env_vars, format_resolved_config, lookup_config_key, redact_config_value,
+    run_config,
+};
 pub use doctor::{
     CheckStatus, DoctorCheck, DoctorReport, build_env_doctor_check, format_doctor_report,
     run_doctor,

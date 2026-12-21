@@ -23,6 +23,8 @@ pub enum CliAction {
     Info(InfoOptions),
     /// Validate a Cordis configuration file (`cordis check [path]`).
     Check(CheckOptions),
+    /// Inspect effective merged configuration (`cordis config [path]`).
+    Config(ConfigOptions),
     /// Run non-destructive local diagnostics (`cordis doctor [path]`).
     Doctor(DoctorOptions),
     /// Generate a FIPS 204 ML-DSA-65 signing keypair (`cordis keygen`).
@@ -153,6 +155,51 @@ pub struct CheckOptions {
     pub env: EnvLoadOptions,
     pub json: bool,
     pub graph: Option<GraphFormat>,
+}
+
+/// Output format for `cordis config --format <yaml|json|postcard>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigFormat {
+    /// YAML output formatted via `cordis_config_core::dump_yaml` (default).
+    Yaml,
+    /// JSON output serialized via `sonic-rs`.
+    Json,
+    /// Binary `postcard` output encoded via `cordis_config_core::encode_wire`.
+    Postcard,
+}
+
+impl ConfigFormat {
+    /// Parses a `--format` string (`yaml`, `json`, or `postcard`).
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "yaml" | "yml" => Ok(Self::Yaml),
+            "json" => Ok(Self::Json),
+            "postcard" => Ok(Self::Postcard),
+            other => Err(format!(
+                "unsupported --format value \"{other}\" (expected one of: yaml, json, postcard)"
+            )),
+        }
+    }
+
+    /// Returns the canonical lowercase CLI name for this config format.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Yaml => "yaml",
+            Self::Json => "json",
+            Self::Postcard => "postcard",
+        }
+    }
+}
+
+/// Resolved options for the `cordis config [path]` command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigOptions {
+    pub path: String,
+    pub env: EnvLoadOptions,
+    pub format: ConfigFormat,
+    pub key: Option<String>,
+    pub show_origin: bool,
+    pub show_secrets: bool,
 }
 
 /// Resolved options for the `cordis doctor [path]` command.

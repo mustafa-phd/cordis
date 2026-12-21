@@ -58,9 +58,9 @@ pub use builder::{
 };
 #[cfg(feature = "runtime")]
 pub use cli::{
-    BuildOptions, CORDIS_VERSION, CheckOptions, CliAction, DevOptions, DoctorOptions, GraphFormat,
-    InfoOptions, KeygenOptions, RunOptions, ScaffoldActionOptions, SignWasmOptions,
-    VerifyWasmOptions, build_cli, parse_args, parse_input, render_completions,
+    BuildOptions, CORDIS_VERSION, CheckOptions, CliAction, ConfigFormat, ConfigOptions, DevOptions,
+    DoctorOptions, GraphFormat, InfoOptions, KeygenOptions, RunOptions, ScaffoldActionOptions,
+    SignWasmOptions, VerifyWasmOptions, build_cli, parse_args, parse_input, render_completions,
 };
 pub use command::{
     ActionFn, Argv, Command, CommandAlias, CommandConfig, DefinitionError, OptionConfig, OptionDef,
@@ -78,16 +78,19 @@ pub use config::{
 pub use config::{find_wasm_sidecar_manifest, load_wasm_manifest_file};
 #[cfg(feature = "runtime")]
 pub use diagnostics::{
-    CheckDiagnostic, CheckDiagnosticKind, CheckReport, CheckStatus, DoctorCheck, DoctorReport,
-    GraphOutput, InfoReport, WASM_MAGIC_HEADER, WASM_POLICY_STATUS,
-    build_dependency_graph_for_config, build_env_doctor_check, builtin_plugin_schema,
-    check_yaml_content, collect_info, format_check_report, format_dependency_graph,
-    format_doctor_report, format_info, format_log_level, run_check, run_doctor,
+    CheckDiagnostic, CheckDiagnosticKind, CheckReport, CheckStatus, ConfigEnvOrigin,
+    ConfigLayerSource, ConfigOriginEntry, ConfigOriginReport, ConfigOutput, DoctorCheck,
+    DoctorReport, GraphOutput, InfoReport, REDACTED_VALUE, ResolvedConfig, WASM_MAGIC_HEADER,
+    WASM_POLICY_STATUS, build_dependency_graph_for_config, build_env_doctor_check,
+    builtin_plugin_schema, check_yaml_content, collect_info, extract_referenced_env_vars,
+    format_check_report, format_dependency_graph, format_doctor_report, format_info,
+    format_log_level, format_resolved_config, lookup_config_key, redact_config_value, run_check,
+    run_config, run_doctor,
 };
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub use diagnostics::{
-    format_report_json, run_check_file, run_check_file_with_mode, run_doctor_with_env,
-    run_doctor_with_options,
+    format_report_json, resolve_config_file_with_mode, run_check_file, run_check_file_with_mode,
+    run_config_with_process_env, run_doctor_with_env, run_doctor_with_options,
 };
 #[cfg(feature = "runtime")]
 pub use env_loader::{
@@ -123,8 +126,10 @@ pub use supervisor::{Supervisor, SupervisorOutcome, WORKER_IPC_FLAG, WorkerLaunc
 pub use types::{CliSyntaxError, ParamType, TypeParser, Value, builtin_types, parse_js_number};
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub use worker::{
-    NativeRuntime, PreloadedWasmPlugin, StartupError, StartupErrorKind, format_startup_error,
+    NativeRuntime, PreloadedWasmPlugin, SHORTCUT_HELP_HINT, ShortcutCommand, StartupError,
+    StartupErrorKind, clear_terminal, format_shortcut_help, format_startup_error, parse_shortcut,
     run_in_process, run_in_process_with_env, run_supervised_worker, run_supervised_worker_default,
+    spawn_tty_shortcut_listener,
 };
 
 /// Configuration for [`Cli`].

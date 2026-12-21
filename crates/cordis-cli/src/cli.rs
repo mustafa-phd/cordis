@@ -11,7 +11,7 @@ pub(crate) use options::resolve_env_log_format;
 #[allow(unused_imports)]
 pub(crate) use options::resolve_env_log_format_from;
 pub use types::{
-    BuildOptions, CORDIS_VERSION, CheckOptions, CliAction, DevOptions, DoctorOptions, GraphFormat,
-    InfoOptions, KeygenOptions, RunOptions, ScaffoldActionOptions, SignWasmOptions,
-    VerifyWasmOptions,
+    BuildOptions, CORDIS_VERSION, CheckOptions, CliAction, ConfigFormat, ConfigOptions, DevOptions,
+    DoctorOptions, GraphFormat, InfoOptions, KeygenOptions, RunOptions, ScaffoldActionOptions,
+    SignWasmOptions, VerifyWasmOptions,
 };

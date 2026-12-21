@@ -2,7 +2,8 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
 use cordis_config_core::{
-    ConfigValue, GROUP_NAME, PathSegment, interpolate_env, parse_yaml, unresolved_aliases,
+    ConfigValue, GROUP_NAME, InterpolationIssue, ParsedDocument, PathSegment, interpolate_env,
+    parse_yaml, unresolved_aliases,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use cordis_config_core::{
@@ -99,17 +100,33 @@ impl CheckReport {
     }
 }
 
-/// Validates YAML content in memory using `cordis-config-core` (`parse_yaml`,
-/// `unresolved_aliases`, secret-safe `interpolate_env`) and `WorkerConfig::validate_plugins` /
-/// `validate_wasm_plugin_path`.
-pub fn check_yaml_content(
-    config_path: &str,
-    content: &str,
-    env: &BTreeMap<String, String>,
-    extra_plugins: &[String],
-) -> CheckReport {
-    let mut diagnostics = Vec::new();
-    let doc = parse_yaml(content);
+/// A single parsed configuration file layer (base or overlay) retained for origin tracking.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConfigLayerSource {
+    pub path: String,
+    pub value: ConfigValue,
+}
+
+/// Effective configuration produced by resolving overlays and running `interpolate_env`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedConfig {
+    pub config_path: String,
+    pub merged_before_env: ConfigValue,
+    pub value: ConfigValue,
+    pub layers: Vec<ConfigLayerSource>,
+    pub interpolation_issues: Vec<InterpolationIssue>,
+    pub root_pos: Option<(usize, usize)>,
+}
+
+fn collect_yaml_doc_diagnostics(
+    filename: Option<&str>,
+    doc: &ParsedDocument,
+    diagnostics: &mut Vec<CheckDiagnostic>,
+) {
+    let format_msg = |msg: &str| match filename {
+        Some(name) => format!("{name}: {msg}"),
+        None => msg.to_string(),
+    };
 
     // Explicitly collect unresolved aliases and deduplicate against `doc.errors` in O(1).
     let mut alias_error_keys: HashSet<(usize, usize, String)> = HashSet::new();
@@ -120,7 +137,7 @@ pub fn check_yaml_content(
                 let (line, col) = doc.lines.line_pos(err.range.start);
                 diagnostics.push(CheckDiagnostic {
                     kind: CheckDiagnosticKind::UnresolvedAlias,
-                    message: err.message,
+                    message: format_msg(&err.message),
                     line: Some(line),
                     column: Some(col),
                 });
@@ -142,11 +159,25 @@ pub fn check_yaml_content(
         };
         diagnostics.push(CheckDiagnostic {
             kind,
-            message: err.message.clone(),
+            message: format_msg(&err.message),
             line: Some(line),
             column: Some(col),
         });
     }
+}
+
+/// Validates YAML content in memory using `cordis-config-core` (`parse_yaml`,
+/// `unresolved_aliases`, secret-safe `interpolate_env`) and `WorkerConfig::validate_plugins` /
+/// `validate_wasm_plugin_path`.
+pub fn check_yaml_content(
+    config_path: &str,
+    content: &str,
+    env: &BTreeMap<String, String>,
+    extra_plugins: &[String],
+) -> CheckReport {
+    let mut diagnostics = Vec::new();
+    let doc = parse_yaml(content);
+    collect_yaml_doc_diagnostics(None, &doc, &mut diagnostics);
 
     if !diagnostics.is_empty() {
         return CheckReport {
@@ -171,11 +202,27 @@ pub(super) fn validate_parsed_config_value(
     env: &BTreeMap<String, String>,
     extra_plugins: &[String],
 ) -> CheckReport {
-    let mut diagnostics = Vec::new();
-
     // Secret-safe environment interpolation: `interpolate_env` never puts env values into issues.
     let interpolated = interpolate_env(root_value, env, &[]);
-    for issue in interpolated.issues {
+    validate_interpolated_config_value(
+        config_path,
+        &interpolated.value,
+        interpolated.issues,
+        root_pos,
+        extra_plugins,
+    )
+}
+
+fn validate_interpolated_config_value(
+    config_path: &str,
+    interpolated_value: &ConfigValue,
+    interpolation_issues: Vec<InterpolationIssue>,
+    root_pos: Option<(usize, usize)>,
+    extra_plugins: &[String],
+) -> CheckReport {
+    let mut diagnostics = Vec::new();
+
+    for issue in interpolation_issues {
         let path_display = format_config_path(&issue.path);
         diagnostics.push(CheckDiagnostic {
             kind: CheckDiagnosticKind::EnvInterpolation,
@@ -187,7 +234,7 @@ pub(super) fn validate_parsed_config_value(
 
     // Validate top-level array structure, root entry schemas, built-in plugin schemas,
     // and inline declarative `.wasm` `config_schema` blocks.
-    let unwrapped_root = unwrap_raw_config_value(&interpolated.value);
+    let unwrapped_root = unwrap_raw_config_value(interpolated_value);
     match unwrapped_root {
         ConfigValue::Array(items) => {
             validate_root_entries(items, "$", &mut diagnostics);
@@ -207,7 +254,7 @@ pub(super) fn validate_parsed_config_value(
     let mut extracted_plugins = Vec::new();
     let mut seen_plugins = HashSet::new();
     collect_plugin_paths(
-        &interpolated.value,
+        interpolated_value,
         false,
         &mut seen_plugins,
         &mut extracted_plugins,
@@ -246,7 +293,7 @@ pub(super) fn validate_parsed_config_value(
         .parent()
         .filter(|p| !p.as_os_str().is_empty());
     validate_builtin_service_configs(
-        &interpolated.value,
+        interpolated_value,
         #[cfg(not(target_arch = "wasm32"))]
         base_dir,
         &mut diagnostics,
@@ -365,41 +412,7 @@ fn parse_layer_for_check(
         None => msg.to_string(),
     };
 
-    let mut alias_error_keys: HashSet<(usize, usize, String)> = HashSet::new();
-    if let Some(ref root) = doc.root {
-        for err in unresolved_aliases(root) {
-            let key = (err.range.start, err.range.end, err.message.clone());
-            if alias_error_keys.insert(key) {
-                let (line, col) = doc.lines.line_pos(err.range.start);
-                diagnostics.push(CheckDiagnostic {
-                    kind: CheckDiagnosticKind::UnresolvedAlias,
-                    message: format_msg(&err.message),
-                    line: Some(line),
-                    column: Some(col),
-                });
-            }
-        }
-    }
-
-    let mut seen_yaml_errors: HashSet<(usize, usize, String)> = HashSet::new();
-    for err in &doc.errors {
-        let key = (err.range.start, err.range.end, err.message.clone());
-        if alias_error_keys.contains(&key) || !seen_yaml_errors.insert(key) {
-            continue;
-        }
-        let (line, col) = doc.lines.line_pos(err.range.start);
-        let kind = if err.message.to_ascii_lowercase().contains("alias") {
-            CheckDiagnosticKind::UnresolvedAlias
-        } else {
-            CheckDiagnosticKind::YamlSyntax
-        };
-        diagnostics.push(CheckDiagnostic {
-            kind,
-            message: format_msg(&err.message),
-            line: Some(line),
-            column: Some(col),
-        });
-    }
+    collect_yaml_doc_diagnostics(filename, &doc, diagnostics);
 
     if diagnostics.len() > initial_len {
         return None;
@@ -422,6 +435,142 @@ fn parse_layer_for_check(
             None
         }
     }
+}
+
+/// Resolves `path` together with any Vite-style mode overlay files beside it
+/// (`<stem>.local.<ext>`, `<stem>.<mode>.<ext>`, `<stem>.<mode>.local.<ext>`),
+/// merges layers via `overlay_layers_to_patches` + `apply_patches`, and runs
+/// secret-safe `interpolate_env`.
+///
+/// Shared by `cordis check` and `cordis config`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn resolve_config_file_with_mode(
+    path: &std::path::Path,
+    mode: Option<&str>,
+    env: &BTreeMap<String, String>,
+) -> Result<ResolvedConfig, Vec<CheckDiagnostic>> {
+    let display_path = path.display().to_string();
+    let validated_mode = match mode {
+        Some(raw) => match validate_mode_name(raw) {
+            Ok(m) => Some(m),
+            Err(err) => {
+                return Err(vec![CheckDiagnostic {
+                    kind: CheckDiagnosticKind::Schema,
+                    message: err.to_string(),
+                    line: None,
+                    column: None,
+                }]);
+            }
+        },
+        None => None,
+    };
+
+    let content = std::fs::read_to_string(path).map_err(|err| {
+        vec![CheckDiagnostic {
+            kind: CheckDiagnosticKind::Io,
+            message: format!("failed to read config file: {err}"),
+            line: None,
+            column: None,
+        }]
+    })?;
+
+    // Resolve up to 3 candidate overlay paths beside `path` using exact suffix splitting.
+    let mut overlay_files: Vec<(String, String)> = Vec::with_capacity(3);
+    let mut overlay_io_errors: Vec<CheckDiagnostic> = Vec::new();
+    if let Some(file_name) = path.file_name().and_then(|n| n.to_str())
+        && let Ok(candidates) = resolve_overlay_paths(file_name, validated_mode)
+    {
+        for candidate_name in candidates.into_iter().flatten() {
+            let candidate_path = path.with_file_name(&candidate_name);
+            match std::fs::read_to_string(&candidate_path) {
+                Ok(text) => overlay_files.push((candidate_path.display().to_string(), text)),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => overlay_io_errors.push(CheckDiagnostic {
+                    kind: CheckDiagnosticKind::Io,
+                    message: format!(
+                        "failed to read overlay config file {}: {err}",
+                        candidate_path.display()
+                    ),
+                    line: None,
+                    column: None,
+                }),
+            }
+        }
+    }
+
+    if overlay_files.is_empty() && overlay_io_errors.is_empty() {
+        let mut diagnostics = Vec::new();
+        let doc = parse_yaml(&content);
+        collect_yaml_doc_diagnostics(None, &doc, &mut diagnostics);
+        if !diagnostics.is_empty() {
+            return Err(diagnostics);
+        }
+        let root_pos = doc
+            .root
+            .as_ref()
+            .map(|n| doc.lines.line_pos(n.range().start));
+        let layers = vec![ConfigLayerSource {
+            path: display_path.clone(),
+            value: doc.value.clone(),
+        }];
+        let interpolated = interpolate_env(&doc.value, env, &[]);
+        return Ok(ResolvedConfig {
+            config_path: display_path,
+            merged_before_env: doc.value,
+            value: interpolated.value,
+            layers,
+            interpolation_issues: interpolated.issues,
+            root_pos,
+        });
+    }
+
+    let mut parse_diagnostics = overlay_io_errors;
+    let base_items = parse_layer_for_check(Some(&display_path), &content, &mut parse_diagnostics);
+    let mut parsed_overlays: Vec<(String, Vec<ConfigValue>)> =
+        Vec::with_capacity(overlay_files.len());
+    for (overlay_display, overlay_content) in &overlay_files {
+        if let Some(items) = parse_layer_for_check(
+            Some(overlay_display),
+            overlay_content,
+            &mut parse_diagnostics,
+        ) {
+            parsed_overlays.push((overlay_display.clone(), items));
+        }
+    }
+    if !parse_diagnostics.is_empty() {
+        return Err(parse_diagnostics);
+    }
+
+    let base_items = base_items.unwrap_or_default();
+    let mut layers = Vec::with_capacity(1 + parsed_overlays.len());
+    layers.push(ConfigLayerSource {
+        path: display_path.clone(),
+        value: ConfigValue::Array(base_items.clone()),
+    });
+    for (overlay_display, items) in &parsed_overlays {
+        layers.push(ConfigLayerSource {
+            path: overlay_display.clone(),
+            value: ConfigValue::Array(items.clone()),
+        });
+    }
+
+    let layer_slices: Vec<&[ConfigValue]> = parsed_overlays
+        .iter()
+        .map(|(_, items)| items.as_slice())
+        .collect();
+    let overlay_patches = overlay_layers_to_patches(&base_items, &layer_slices);
+    let merged = apply_patches(&base_items, &overlay_patches);
+    let merged_before_env = ConfigValue::Array(merged.data);
+    let interpolated = interpolate_env(&merged_before_env, env, &[]);
+
+    Ok(ResolvedConfig {
+        config_path: display_path,
+        merged_before_env,
+        value: interpolated.value,
+        layers,
+        interpolation_issues: interpolated.issues,
+        root_pos: None,
+    })
 }
 
 /// Reads and validates `path` with an explicit environment map (useful for deterministic tests).
@@ -451,98 +600,25 @@ pub fn run_check_file_with_mode(
     use std::io::Read;
 
     let display_path = path.display().to_string();
-    let validated_mode = match mode {
-        Some(raw) => match validate_mode_name(raw) {
-            Ok(m) => Some(m),
-            Err(err) => {
-                return CheckReport {
-                    config_path: display_path,
-                    diagnostics: vec![CheckDiagnostic {
-                        kind: CheckDiagnosticKind::Schema,
-                        message: err.to_string(),
-                        line: None,
-                        column: None,
-                    }],
-                    wasm_plugins: Vec::new(),
-                    files_verified: false,
-                };
-            }
-        },
-        None => None,
-    };
-
-    let content = match std::fs::read_to_string(path) {
-        Ok(c) => c,
-        Err(err) => {
+    let resolved = match resolve_config_file_with_mode(path, mode, env) {
+        Ok(res) => res,
+        Err(diagnostics) => {
             return CheckReport {
                 config_path: display_path,
-                diagnostics: vec![CheckDiagnostic {
-                    kind: CheckDiagnosticKind::Io,
-                    message: format!("failed to read config file: {err}"),
-                    line: None,
-                    column: None,
-                }],
+                diagnostics,
                 wasm_plugins: Vec::new(),
                 files_verified: false,
             };
         }
     };
 
-    // Resolve up to 3 candidate overlay paths beside `path` using exact suffix splitting.
-    let mut overlay_files: Vec<(String, String)> = Vec::with_capacity(3);
-    let mut overlay_io_errors: Vec<CheckDiagnostic> = Vec::new();
-    if let Some(file_name) = path.file_name().and_then(|n| n.to_str())
-        && let Ok(candidates) = resolve_overlay_paths(file_name, validated_mode)
-    {
-        for candidate_name in candidates.into_iter().flatten() {
-            let candidate_path = path.with_file_name(&candidate_name);
-            match std::fs::read_to_string(&candidate_path) {
-                Ok(text) => overlay_files.push((candidate_path.display().to_string(), text)),
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) => overlay_io_errors.push(CheckDiagnostic {
-                    kind: CheckDiagnosticKind::Io,
-                    message: format!(
-                        "failed to read overlay config file {}: {err}",
-                        candidate_path.display()
-                    ),
-                    line: None,
-                    column: None,
-                }),
-            }
-        }
-    }
-
-    let mut report = if overlay_files.is_empty() && overlay_io_errors.is_empty() {
-        check_yaml_content(&display_path, &content, env, extra_plugins)
-    } else {
-        let mut parse_diagnostics = overlay_io_errors;
-        let base_items =
-            parse_layer_for_check(Some(&display_path), &content, &mut parse_diagnostics);
-        let mut parsed_overlays: Vec<Vec<ConfigValue>> = Vec::with_capacity(overlay_files.len());
-        for (overlay_display, overlay_content) in &overlay_files {
-            if let Some(items) = parse_layer_for_check(
-                Some(overlay_display),
-                overlay_content,
-                &mut parse_diagnostics,
-            ) {
-                parsed_overlays.push(items);
-            }
-        }
-        if !parse_diagnostics.is_empty() {
-            return CheckReport {
-                config_path: display_path,
-                diagnostics: parse_diagnostics,
-                wasm_plugins: Vec::new(),
-                files_verified: false,
-            };
-        }
-        let base_items = base_items.unwrap_or_default();
-        let layer_slices: Vec<&[ConfigValue]> = parsed_overlays.iter().map(Vec::as_slice).collect();
-        let overlay_patches = overlay_layers_to_patches(&base_items, &layer_slices);
-        let merged = apply_patches(&base_items, &overlay_patches);
-        let merged_value = ConfigValue::Array(merged.data);
-        validate_parsed_config_value(&display_path, &merged_value, None, env, extra_plugins)
-    };
+    let mut report = validate_interpolated_config_value(
+        &resolved.config_path,
+        &resolved.value,
+        resolved.interpolation_issues,
+        resolved.root_pos,
+        extra_plugins,
+    );
 
     let base_dir = path.parent().filter(|p| !p.as_os_str().is_empty());
     let mut verified_plugins = Vec::with_capacity(report.wasm_plugins.len());
