@@ -1,11 +1,11 @@
-use crate::context::{Context, IsolateNode, RealmId};
+use crate::context::{Context, RealmId};
 use crate::error::{AccessError, CoreError};
 use crate::events::{EventEmitter, EventEmitterInner, EventKey, EventOptions, SyncMode};
 use crate::fiber::{Disposable, EffectOutput, Fiber};
 use crate::scheduler::push_waker_dedup;
 use crate::scoped::Scoped;
 use crate::service::Service;
-use std::any::Any;
+use std::any::{Any, TypeId};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
@@ -54,6 +54,7 @@ impl PropertyKind {
 pub struct ServiceImpl {
     pub(crate) id: u64,
     pub(crate) name: String,
+    pub(crate) type_id: TypeId,
     pub(crate) ctx: Context,
     pub(crate) isolate: RealmId,
     pub(crate) value: RwLock<Arc<dyn Any + Send + Sync>>,
@@ -139,15 +140,31 @@ pub struct Located {
     pub impl_: Option<Arc<ServiceImpl>>,
 }
 
-fn opt_arc_ptr_eq(a: &Option<Arc<IsolateNode>>, b: &Option<Arc<IsolateNode>>) -> bool {
-    match (a, b) {
-        (None, None) => true,
-        (Some(x), Some(y)) => Arc::ptr_eq(x, y),
-        _ => false,
+/// Precomputed admission entry cached per fiber for O(1) service resolution.
+#[derive(Clone)]
+pub(crate) struct AdmissionEntry {
+    pub(crate) fiber: Option<Fiber>,
+    pub(crate) impl_: Option<Arc<ServiceImpl>>,
+}
+
+impl AdmissionEntry {
+    #[inline]
+    pub(crate) fn to_located(&self) -> Located {
+        Located {
+            fiber: self.fiber.clone(),
+            impl_: self.impl_.clone(),
+        }
     }
 }
 
-/// Resolves an access to service `name` from the def-site `ctx` by walking up its fibers.
+/// Immutable copy-on-write admission snapshot maintained per [`Fiber`].
+#[derive(Clone, Default)]
+pub(crate) struct AdmissionSnapshot {
+    pub(crate) entries: HashMap<String, AdmissionEntry>,
+    pub(crate) typed_entries: HashMap<(TypeId, RealmId), AdmissionEntry>,
+}
+
+/// Resolves an access to service `name` from the def-site `ctx` in O(1) time.
 ///
 /// Mirrors `packages/core/src/reflect.ts:L119-L142`:
 /// - `Some(Located { fiber: None, impl_: Some(impl_) })`: a fiber provides the impl itself in the same isolation realm.
@@ -155,43 +172,27 @@ fn opt_arc_ptr_eq(a: &Option<Arc<IsolateNode>>, b: &Option<Arc<IsolateNode>>) ->
 /// - `Some(Located { fiber: Some(fiber), impl_: None })`: `fiber` declares the service but has no active execution.
 /// - `None`: no fiber declares the service, or the walk crosses an isolation boundary for `name`.
 pub fn locate(ctx: &Context, name: &str) -> Option<Located> {
-    let key = ctx.realm_of(name);
-    let mut table = ctx.inner.isolate.clone();
-    let mut fiber = ctx.fiber().clone();
+    let fiber = ctx.fiber();
+    let base_ctx = fiber.base_ctx();
+    let same_isolate = Arc::ptr_eq(&ctx.inner.isolate_named, &base_ctx.inner.isolate_named)
+        || ctx.isolate_version(name) == base_ctx.isolate_version(name);
 
-    loop {
-        if let Some(provision) = fiber.find_provision(name, key) {
-            return Some(Located {
-                fiber: None,
-                impl_: Some(provision),
-            });
-        }
-
-        let fiber_isolate = fiber.ctx().inner.isolate.clone();
-        while !opt_arc_ptr_eq(&table, &fiber_isolate) {
-            let node = table.as_ref()?;
-            if node.service == name {
-                return None;
-            }
-            table = node.parent.clone();
-        }
-
-        if let Some(found) = fiber.lookup_committed_or_inject(name) {
-            return Some(Located {
-                fiber: Some(fiber),
-                impl_: found,
-            });
-        }
-
-        if fiber.is_root() {
-            return None;
-        }
-        fiber = fiber.parent()?.fiber().clone();
+    if same_isolate {
+        return fiber.lookup_admission_named(name);
     }
+
+    // `ctx` introduced an isolation boundary for `name` relative to its own fiber:
+    // only own provisions matching `ctx`'s realm are visible; `inject` and ancestors are blocked.
+    let key = ctx.realm_of(name);
+    fiber.find_provision(name, key).map(|provision| Located {
+        fiber: None,
+        impl_: Some(provision),
+    })
 }
 
 pub(crate) struct ServiceRegistryInner {
     pub(crate) store: RwLock<HashMap<RealmId, Arc<ServiceImpl>>>,
+    pub(crate) typed_store: RwLock<HashMap<(TypeId, RealmId), Arc<ServiceImpl>>>,
     pub(crate) props: RwLock<HashMap<String, PropertyKind>>,
     pub(crate) dependents: Mutex<HashMap<String, HashMap<u64, Fiber>>>,
     pub(crate) events: Arc<EventEmitterInner>,
@@ -201,6 +202,7 @@ impl ServiceRegistryInner {
     pub(crate) fn new() -> Self {
         Self {
             store: RwLock::new(HashMap::new()),
+            typed_store: RwLock::new(HashMap::new()),
             props: RwLock::new(HashMap::new()),
             dependents: Mutex::new(HashMap::new()),
             events: Arc::new(EventEmitterInner::new("ctx[Context.services]")),
@@ -218,6 +220,26 @@ impl ServiceRegistryInner {
             let store = self.store.read().unwrap();
             store.get(&key).cloned()?
         };
+        if strict && !impl_.ctx.fiber().is_ready() {
+            return None;
+        }
+        Some(impl_)
+    }
+
+    pub(crate) fn get_impl_typed<S: Service>(
+        &self,
+        ctx: &Context,
+        strict: bool,
+    ) -> Option<Arc<ServiceImpl>> {
+        let key = ctx.realm_of_typed::<S>()?;
+        let impl_ = {
+            let typed = self.typed_store.read().unwrap();
+            typed.get(&(TypeId::of::<S>(), key)).cloned()
+        }
+        .or_else(|| {
+            let store = self.store.read().unwrap();
+            store.get(&key).cloned()
+        })?;
         if strict && !impl_.ctx.fiber().is_ready() {
             return None;
         }
@@ -272,7 +294,46 @@ impl ServiceRegistry {
 
     /// Resolves typed service `S` enforcing `inject` permissions, returning `Result<Scoped<S>, AccessError>`.
     pub fn service<S: Service>(&self) -> Result<Scoped<S>, AccessError> {
-        self.service_named::<S>(S::NAME)
+        let def_site = self.ctx.def_site();
+        let use_site = self.ctx.use_site();
+
+        if def_site.fiber().is_root() {
+            let impl_ = self
+                .inner
+                .get_impl_typed::<S>(&self.ctx, false)
+                .ok_or_else(|| AccessError::not_provided(S::NAME))?;
+            let typed = impl_
+                .value()
+                .downcast::<S>()
+                .map_err(|_| AccessError::type_mismatch(S::NAME, std::any::type_name::<S>()))?;
+            return Ok(Scoped::new(typed, impl_.ctx.clone(), use_site, def_site));
+        }
+
+        let fiber = def_site.fiber();
+        let base_ctx = fiber.base_ctx();
+        let same_isolate =
+            Arc::ptr_eq(&def_site.inner.isolate_named, &base_ctx.inner.isolate_named)
+                || def_site.isolate_version(S::NAME) == base_ctx.isolate_version(S::NAME);
+
+        let located = if same_isolate {
+            fiber.lookup_admission_typed::<S>(&def_site)
+        } else {
+            let key = def_site.realm_of_typed::<S>();
+            fiber.find_provision(S::NAME, key).map(|provision| Located {
+                fiber: None,
+                impl_: Some(provision),
+            })
+        };
+
+        let located = located.ok_or_else(|| AccessError::not_injected(S::NAME))?;
+        let impl_ = located
+            .impl_
+            .ok_or_else(|| AccessError::inactive_context(S::NAME))?;
+        let typed = impl_
+            .value()
+            .downcast::<S>()
+            .map_err(|_| AccessError::type_mismatch(S::NAME, std::any::type_name::<S>()))?;
+        Ok(Scoped::new(typed, impl_.ctx.clone(), use_site, def_site))
     }
 
     /// Resolves service `name` enforcing `inject` permissions and downcasting to `T`.
@@ -321,7 +382,17 @@ impl ServiceRegistry {
 
     /// Gets typed service `S` without requiring `inject`, returning `Option<Scoped<S>>`.
     pub fn get<S: Service>(&self) -> Option<Scoped<S>> {
-        self.get_named::<S>(S::NAME)
+        let impl_ = self.inner.get_impl_typed::<S>(&self.ctx, false)?;
+        let def_site = self.ctx.def_site();
+        let use_site = self.ctx.use_site();
+        if !impl_.ctx.fiber().is_ready() {
+            let located = locate(&def_site, S::NAME)?;
+            if located.impl_.as_ref().map(|i| i.id) != Some(impl_.id) {
+                return None;
+            }
+        }
+        let typed = impl_.value().downcast::<S>().ok()?;
+        Some(Scoped::new(typed, impl_.ctx.clone(), use_site, def_site))
     }
 
     /// Gets service `name` without requiring `inject`.
@@ -378,7 +449,9 @@ impl ServiceRegistry {
     pub fn provide<S: Service>(&self, service: Arc<S>) -> Result<Disposable, CoreError> {
         let svc_for_check = Arc::clone(&service);
         let check: CheckFn = Arc::new(move |dep_ctx: &Context| svc_for_check.check(dep_ctx));
-        self.provide_named_with_check(S::NAME, service, Some(check))
+        let owner_ctx = self.ctx.use_site();
+        let key = owner_ctx.realm_of_or_init_typed::<S>();
+        self.provide_internal(S::NAME.to_owned(), service, Some(check), Some(key))
     }
 
     /// Registers a named service value without a custom availability check.
@@ -397,10 +470,20 @@ impl ServiceRegistry {
         value: Arc<T>,
         check: Option<CheckFn>,
     ) -> Result<Disposable, CoreError> {
-        let name = name.into();
+        self.provide_internal(name.into(), value, check, None)
+    }
+
+    fn provide_internal<T: Any + Send + Sync + 'static>(
+        &self,
+        name: String,
+        value: Arc<T>,
+        check: Option<CheckFn>,
+        resolved_key: Option<RealmId>,
+    ) -> Result<Disposable, CoreError> {
         let owner_ctx = self.ctx.use_site();
         let label = format!("ctx.provide({name:?})");
         let inner = Arc::clone(&self.inner);
+        let type_id = TypeId::of::<T>();
 
         let owner_for_check = owner_ctx.clone();
         owner_for_check.fiber().effect_in_context(
@@ -419,10 +502,11 @@ impl ServiceRegistry {
                     }
                 }
 
-                let key = owner_ctx.realm_of_or_init(&name);
+                let key = resolved_key.unwrap_or_else(|| owner_ctx.realm_of_or_init(&name));
                 let impl_ = Arc::new(ServiceImpl {
                     id: NEXT_IMPL_ID.fetch_add(1, Ordering::Relaxed),
                     name: name.clone(),
+                    type_id,
                     ctx: owner_ctx.clone(),
                     isolate: key,
                     value: RwLock::new(value),
@@ -441,6 +525,10 @@ impl ServiceRegistry {
                         .into());
                     }
                     store.insert(key, Arc::clone(&impl_));
+                }
+                {
+                    let mut typed_store = inner.typed_store.write().unwrap();
+                    typed_store.insert((type_id, key), Arc::clone(&impl_));
                 }
 
                 owner_ctx.fiber().add_provision(Arc::clone(&impl_));
@@ -463,14 +551,25 @@ impl ServiceRegistry {
                                 store.remove(&impl_dispose.isolate);
                             }
                         }
+                        {
+                            let mut typed_store = inner_dispose.typed_store.write().unwrap();
+                            if typed_store
+                                .get(&(impl_dispose.type_id, impl_dispose.isolate))
+                                .is_some_and(|cur| cur.id == impl_dispose.id)
+                            {
+                                typed_store.remove(&(impl_dispose.type_id, impl_dispose.isolate));
+                            }
+                        }
                         let isolated = owner_dispose
                             .isolate_named(&impl_dispose.name, Some(impl_dispose.isolate));
                         ServiceRegistry::new(isolated, Arc::clone(&inner_dispose))
                             .notify(&[impl_dispose.name.as_str()]);
                         impl_dispose.wait_until_released().await;
-                        owner_dispose
-                            .fiber()
-                            .remove_provision(impl_dispose.id, &impl_dispose.name);
+                        owner_dispose.fiber().remove_provision(
+                            impl_dispose.id,
+                            &impl_dispose.name,
+                            impl_dispose.isolate,
+                        );
                         Ok(())
                     })
                 }))

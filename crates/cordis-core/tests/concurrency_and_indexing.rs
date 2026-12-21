@@ -362,3 +362,268 @@ fn concurrent_read_emit_and_service_resolution_safety() {
         d.dispose_sync().unwrap();
     }
 }
+
+#[tokio::test]
+async fn admission_snapshot_invalidates_across_provide_dispose_isolate_replace_and_update() {
+    use cordis_core::{AccessErrorKind, FiberOptions};
+
+    #[derive(Clone)]
+    struct Alpha {
+        tag: &'static str,
+    }
+    impl Service for Alpha {
+        const NAME: &'static str = "alpha";
+        type Metadata = ();
+    }
+
+    #[derive(Clone)]
+    struct Beta {
+        tag: &'static str,
+    }
+    impl Service for Beta {
+        const NAME: &'static str = "beta";
+        type Metadata = ();
+    }
+
+    let root = Context::new();
+    let alpha_provider = root
+        .use_component(Component::new(|c| {
+            let _ = c.provide(Arc::new(Alpha { tag: "a1" }))?;
+            Ok(EffectOutput::None)
+        }))
+        .unwrap();
+    let beta_provider = root
+        .use_component(Component::new(|c| {
+            let _ = c.provide(Arc::new(Beta { tag: "b1" }))?;
+            Ok(EffectOutput::None)
+        }))
+        .unwrap();
+    alpha_provider.await_active().await.unwrap();
+    beta_provider.await_active().await.unwrap();
+
+    // Parent injects `alpha`, child inherits admission via snapshot without declaring `inject`.
+    let child_ctx_slot: Arc<Mutex<Option<Context>>> = Arc::new(Mutex::new(None));
+    let child_ctx_slot_cb = Arc::clone(&child_ctx_slot);
+
+    let comp_v1 = Component::with_config::<usize, _>(move |ctx, _cfg| {
+        let slot = Arc::clone(&child_ctx_slot_cb);
+        let child = ctx.use_component(Component::new(move |c| {
+            *slot.lock().unwrap() = Some(c);
+            Ok(EffectOutput::None)
+        }))?;
+        // In-place update handler to verify snapshot stays valid across update transitions.
+        let _u = ctx
+            .fiber()
+            .on_update(|_next, _restart| Box::pin(async { Ok(()) }))?;
+        let _ = child;
+        Ok(EffectOutput::None)
+    })
+    .with_name("parent_holder")
+    .with_inject(["alpha"]);
+
+    let parent_fiber = root
+        .use_component_with(comp_v1.clone(), Arc::new(1usize), FiberOptions::default())
+        .unwrap();
+    parent_fiber.await_active().await.unwrap();
+    root.flush().await;
+
+    let child_ctx = child_ctx_slot.lock().unwrap().clone().unwrap();
+    assert_eq!(child_ctx.service::<Alpha>().unwrap().tag, "a1");
+    assert_eq!(
+        child_ctx.service::<Beta>().unwrap_err().kind,
+        AccessErrorKind::NotInjected
+    );
+
+    // 1. `update` lifecycle transition preserves admission snapshot.
+    parent_fiber.update(Arc::new(2usize)).await.unwrap();
+    parent_fiber.await_active().await.unwrap();
+    assert_eq!(child_ctx.service::<Alpha>().unwrap().tag, "a1");
+
+    // 2. `isolate` on derived context blocks inherited admission and returns NotInjected.
+    let isolated_child = child_ctx.isolate::<Alpha>(None);
+    assert_eq!(
+        isolated_child.service::<Alpha>().unwrap_err().kind,
+        AccessErrorKind::NotInjected
+    );
+
+    // 3. `provide` in isolated realm is immediately visible on `isolated_child` but not `child_ctx`.
+    let iso_disp = isolated_child
+        .provide(Arc::new(Alpha { tag: "iso" }))
+        .unwrap();
+    assert_eq!(isolated_child.service::<Alpha>().unwrap().tag, "iso");
+    assert_eq!(child_ctx.service::<Alpha>().unwrap().tag, "a1");
+    iso_disp.dispose().await.unwrap();
+    assert_eq!(
+        isolated_child.service::<Alpha>().unwrap_err().kind,
+        AccessErrorKind::NotInjected
+    );
+
+    // 4. `replace` component runtime changing `inject` from `alpha` to `beta` refreshes subtree.
+    let child_ctx_slot_v2: Arc<Mutex<Option<Context>>> = Arc::new(Mutex::new(None));
+    let child_ctx_slot_v2_cb = Arc::clone(&child_ctx_slot_v2);
+    let comp_v2 = Component::with_config::<usize, _>(move |ctx, _cfg| {
+        let slot = Arc::clone(&child_ctx_slot_v2_cb);
+        let _child = ctx.use_component(Component::new(move |c| {
+            *slot.lock().unwrap() = Some(c);
+            Ok(EffectOutput::None)
+        }))?;
+        Ok(EffectOutput::None)
+    })
+    .with_name("parent_holder")
+    .with_inject(["beta"]);
+
+    let replaced = root.components().replace(&comp_v1, comp_v2);
+    assert_eq!(replaced.len(), 1);
+    parent_fiber.await_active().await.unwrap();
+    root.flush().await;
+
+    let child_ctx_v2 = child_ctx_slot_v2.lock().unwrap().clone().unwrap();
+    assert_eq!(child_ctx_v2.service::<Beta>().unwrap().tag, "b1");
+    assert_eq!(
+        child_ctx_v2.service::<Alpha>().unwrap_err().kind,
+        AccessErrorKind::NotInjected
+    );
+
+    // 5. `dispose` of `beta` transitions parent to inactive -> `InactiveContext` error on lookup.
+    beta_provider.dispose().await.unwrap();
+    root.flush().await;
+    assert_eq!(
+        parent_fiber.ctx().service::<Beta>().unwrap_err().kind,
+        AccessErrorKind::InactiveContext
+    );
+
+    // Re-providing `beta` restores active admission snapshot.
+    let beta_provider_2 = root
+        .use_component(Component::new(|c| {
+            let _ = c.provide(Arc::new(Beta { tag: "b2" }))?;
+            Ok(EffectOutput::None)
+        }))
+        .unwrap();
+    beta_provider_2.await_active().await.unwrap();
+    parent_fiber.await_active().await.unwrap();
+    root.flush().await;
+    assert_eq!(parent_fiber.ctx().service::<Beta>().unwrap().tag, "b2");
+
+    // 6. Type mismatch error preserved through flat typed lookup.
+    let wrong_disp = root.provide_named("wrong_type", Arc::new(42u32)).unwrap();
+    let mismatch_fiber = root
+        .inject(["wrong_type"], |ctx| {
+            let err = ctx.service_named::<String>("wrong_type").unwrap_err();
+            assert_eq!(err.kind, AccessErrorKind::TypeMismatch);
+            Ok(EffectOutput::None)
+        })
+        .unwrap();
+    mismatch_fiber.await_active().await.unwrap();
+
+    wrong_disp.dispose().await.unwrap();
+    beta_provider_2.dispose().await.unwrap();
+    alpha_provider.dispose().await.unwrap();
+    parent_fiber.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn deep_fiber_tree_context_tables_and_multithreaded_reads() {
+    let root = Context::new();
+    let _svc = root.provide(Arc::new(SharedSvc { version: 77 })).unwrap();
+
+    // Build a 64-level deep fiber chain and 128-level deep meta/isolate/intercept tables.
+    let mut current_ctx = root.clone();
+    for i in 0..128usize {
+        current_ctx = current_ctx
+            .extend_with(format!("k{i}"), i)
+            .isolate_named(format!("other_svc_{i}"), None);
+    }
+    assert_eq!(*current_ctx.meta::<usize>("k0").unwrap(), 0);
+    assert_eq!(*current_ctx.meta::<usize>("k127").unwrap(), 127);
+
+    let top_fiber = current_ctx
+        .inject([SharedSvc::NAME], |_| Ok(EffectOutput::None))
+        .unwrap();
+    top_fiber.await_active().await.unwrap();
+
+    let mut leaf_ctx = top_fiber.ctx();
+    for _ in 0..64 {
+        let next = leaf_ctx
+            .use_component(Component::new(|_| Ok(EffectOutput::None)))
+            .unwrap();
+        next.await_active().await.unwrap();
+        leaf_ctx = next.ctx();
+    }
+
+    // 8 threads concurrently reading `ctx.service::<SharedSvc>()` on the depth-64 leaf fiber.
+    let barrier = Arc::new(Barrier::new(8));
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let ctx = leaf_ctx.clone();
+        let b = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            b.wait();
+            for _ in 0..2_000 {
+                let svc = ctx.service::<SharedSvc>().unwrap();
+                assert_eq!(svc.version, 77);
+                assert_eq!(*ctx.meta::<usize>("k0").unwrap(), 0);
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    root.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn context_spawn_drives_background_tasks_while_fiber_dispose_stays_lazy() {
+    use cordis_core::Spawner;
+    use futures_util::future::BoxFuture;
+    use std::sync::atomic::AtomicBool;
+
+    // 1. Cooperative mode: `Context::spawn` runs when `ctx.tick()` / `ctx.flush()` is polled.
+    let root = Context::new();
+    let ran = Arc::new(AtomicBool::new(false));
+    let ran_cb = Arc::clone(&ran);
+    root.spawn(Box::pin(async move {
+        ran_cb.store(true, Ordering::SeqCst);
+    }));
+    assert!(!ran.load(Ordering::SeqCst));
+    root.tick().await;
+    assert!(ran.load(Ordering::SeqCst));
+
+    // 2. `Fiber::dispose` remains lazy until polled.
+    let disposed = Arc::new(AtomicBool::new(false));
+    let disposed_cb = Arc::clone(&disposed);
+    let fiber = root
+        .use_component(Component::new(move |_| {
+            let d = Arc::clone(&disposed_cb);
+            Ok(EffectOutput::sync(move || {
+                d.store(true, Ordering::SeqCst);
+                Ok(())
+            }))
+        }))
+        .unwrap();
+    fiber.await_active().await.unwrap();
+
+    let dispose_fut = fiber.dispose();
+    root.flush().await;
+    assert!(
+        !disposed.load(Ordering::SeqCst),
+        "Fiber::dispose must stay lazy until polled"
+    );
+    dispose_fut.await.unwrap();
+    assert!(disposed.load(Ordering::SeqCst));
+
+    // 3. External Spawner mode: `Context::spawn` hands off immediately.
+    struct TokioSpawner(tokio::runtime::Handle);
+    impl Spawner for TokioSpawner {
+        fn spawn(&self, fut: BoxFuture<'static, ()>) {
+            self.0.spawn(fut);
+        }
+    }
+
+    let ext_root = Context::with_spawner(Arc::new(TokioSpawner(tokio::runtime::Handle::current())));
+    let (tx, rx) = tokio::sync::oneshot::channel::<usize>();
+    ext_root.spawn(Box::pin(async move {
+        let _ = tx.send(99);
+    }));
+    assert_eq!(rx.await.unwrap(), 99);
+}
