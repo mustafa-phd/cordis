@@ -118,7 +118,7 @@ impl HttpError {
     }
 
     /// Converts this error into an external HTTP `application/json` payload.
-    pub fn to_json(&self) -> serde_json::Value {
+    pub fn to_json(&self) -> crate::http_util::JsonValue {
         self.to_envelope().to_json_value()
     }
 }
@@ -227,8 +227,8 @@ mod tests {
             .with_details(RouteOptionValue::Map(nested));
 
         let bytes = err.to_json_bytes().expect("serialization succeeds");
-        let from_bytes: serde_json::Value =
-            serde_json::from_slice(&bytes).expect("valid JSON bytes");
+        let from_bytes: crate::http_util::JsonValue =
+            crate::http_util::from_json_slice(&bytes).expect("valid JSON bytes");
         assert_eq!(from_bytes, err.to_json());
     }
 
@@ -236,9 +236,11 @@ mod tests {
     fn http_error_to_json_bytes_omits_empty_details() {
         let err = HttpError::new(404, Some("missing"));
         let bytes = err.to_json_bytes().expect("serialization succeeds");
-        let from_bytes: serde_json::Value =
-            serde_json::from_slice(&bytes).expect("valid JSON bytes");
+        let from_bytes: crate::http_util::JsonValue =
+            crate::http_util::from_json_slice(&bytes).expect("valid JSON bytes");
         assert_eq!(from_bytes, err.to_json());
-        assert!(from_bytes.get("details").is_none());
+        let serde_val: serde_json::Value =
+            serde_json::from_slice(&bytes).expect("valid JSON bytes");
+        assert!(serde_val.get("details").is_none());
     }
 }

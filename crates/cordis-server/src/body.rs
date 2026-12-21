@@ -499,7 +499,7 @@ fn limit_byte_stream(stream: BoxByteStream, limit: Option<usize>) -> BoxByteStre
 
 enum RequestBodyState {
     Empty,
-    Buffered(Vec<u8>),
+    Buffered(Bytes),
     Stream(BoxByteStream),
     Lazy(Box<dyn FnOnce() -> BoxByteStream + Send>),
     Consumed,
@@ -535,7 +535,7 @@ impl Request {
         body_limit: BodyLimit,
     ) -> Self {
         let state = match body {
-            Some(bytes) => RequestBodyState::Buffered(bytes),
+            Some(bytes) => RequestBodyState::Buffered(Bytes::from(bytes)),
             None => RequestBodyState::Empty,
         };
         Self::from_body_state(method, url, headers, state, body_limit)
@@ -785,7 +785,7 @@ impl Request {
                 if bytes.is_empty() {
                     Ok(IncomingBody::Empty)
                 } else {
-                    Ok(IncomingBody::Buffered(bytes))
+                    Ok(IncomingBody::Buffered(Vec::from(bytes)))
                 }
             }
             RequestBodyState::Stream(stream) => {
@@ -829,12 +829,59 @@ impl Request {
         }
     }
 
-    /// Reads the entire request body (enforcing [`BodyLimit`]) and caches the buffered bytes
-    /// back onto this [`Request`] so subsequent handler calls to [`Self::json`],
-    /// [`Self::json_value`], [`Self::bytes`], or [`Self::text`] succeed without re-reading
-    /// the underlying network stream.
-    pub async fn read_and_cache_bytes(&self) -> Result<Vec<u8>, ServerError> {
-        let bytes = self.bytes().await?;
+    /// Consumes the incoming request body as shared [`Bytes`], avoiding buffer copies when
+    /// the body is already cached in memory.
+    async fn take_bytes_shared(&self) -> Result<Bytes, ServerError> {
+        let limit = self.body_limit().effective_bytes();
+
+        if let Err(err) = self.check_content_length() {
+            let mut guard = self.inner.body.lock().await;
+            *guard = RequestBodyState::Consumed;
+            return Err(err);
+        }
+
+        let state = {
+            let mut guard = self.inner.body.lock().await;
+            std::mem::replace(&mut *guard, RequestBodyState::Consumed)
+        };
+
+        match state {
+            RequestBodyState::Empty | RequestBodyState::Consumed => Ok(Bytes::new()),
+            RequestBodyState::Buffered(bytes) => {
+                if let Some(max_bytes) = limit
+                    && bytes.len() > max_bytes
+                {
+                    return Err(HttpError::payload_too_large().into());
+                }
+                Ok(bytes)
+            }
+            RequestBodyState::Stream(stream) => {
+                let mut limited = limit_byte_stream(stream, limit);
+                let mut out = Vec::new();
+                while let Some(chunk_res) = limited.next().await {
+                    let chunk = chunk_res?;
+                    out.extend_from_slice(&chunk);
+                }
+                Ok(Bytes::from(out))
+            }
+            RequestBodyState::Lazy(init) => {
+                let mut limited = limit_byte_stream(init(), limit);
+                let mut out = Vec::new();
+                while let Some(chunk_res) = limited.next().await {
+                    let chunk = chunk_res?;
+                    out.extend_from_slice(&chunk);
+                }
+                Ok(Bytes::from(out))
+            }
+        }
+    }
+
+    /// Reads the entire request body (enforcing [`BodyLimit`]) and caches the shared [`Bytes`]
+    /// buffer back onto this [`Request`] in O(1) without cloning payload bytes, so subsequent
+    /// handler calls to [`Self::json`], [`Self::json_value`], [`Self::bytes`], or [`Self::text`]
+    /// succeed without re-reading the underlying network stream.
+    pub async fn read_and_cache_bytes(&self) -> Result<Bytes, ServerError> {
+        let bytes = self.take_bytes_shared().await?;
         let mut guard = self.inner.body.lock().await;
         *guard = if bytes.is_empty() {
             RequestBodyState::Empty
@@ -846,20 +893,20 @@ impl Request {
 
     /// Reads the request body as UTF-8 text, enforcing [`BodyLimit`].
     pub async fn text(&self) -> Result<String, ServerError> {
-        let bytes = self.bytes().await?;
+        let bytes = self.take_bytes_shared().await?;
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 
-    /// Reads and parses the request body as JSON (`serde_json::Value`), enforcing [`BodyLimit`]
-    /// and returning `400 INVALID_JSON` on malformed, empty, or non-UTF-8 JSON.
-    pub async fn json_value(&self) -> Result<serde_json::Value, ServerError> {
-        let bytes = self.bytes().await?;
+    /// Reads and parses the request body as JSON ([`crate::http_util::JsonValue`]), enforcing
+    /// [`BodyLimit`] and returning `400 INVALID_JSON` on malformed, empty, or non-UTF-8 JSON.
+    pub async fn json_value(&self) -> Result<crate::http_util::JsonValue, ServerError> {
+        let bytes = self.take_bytes_shared().await?;
         crate::http_util::from_json_slice(&bytes).map_err(|_| HttpError::invalid_json().into())
     }
 
     /// Reads and deserializes the request body as JSON into `T`, returning `400 INVALID_JSON` on failure.
     pub async fn json<T: DeserializeOwned>(&self) -> Result<T, ServerError> {
-        let bytes = self.bytes().await?;
+        let bytes = self.take_bytes_shared().await?;
         crate::http_util::from_json_slice(&bytes).map_err(|_| HttpError::invalid_json().into())
     }
 
@@ -867,10 +914,22 @@ impl Request {
     /// with an async validator, returning `ValidationError` (`422`) on validation failure.
     pub async fn json_validated<T, F>(&self, validator: F) -> Result<T, ServerError>
     where
-        F: FnOnce(serde_json::Value) -> BoxFuture<'static, Result<T, ValidationError>>,
+        F: FnOnce(crate::http_util::JsonValue) -> BoxFuture<'static, Result<T, ValidationError>>,
     {
         let value = self.json_value().await?;
         validator(value).await.map_err(ServerError::Validation)
+    }
+
+    /// Validates the request body bytes against a compiled [`crate::schema::CompiledRouteSchema`]
+    /// using streaming `DeserializeSeed` validation (zero JSON DOM allocation) and deserializes
+    /// directly into `T`, returning `400 INVALID_JSON` on syntax errors or `422` on schema errors.
+    pub async fn json_validated_schema<T: DeserializeOwned>(
+        &self,
+        schema: &crate::schema::CompiledRouteSchema,
+    ) -> Result<T, ServerError> {
+        let bytes = self.take_bytes_shared().await?;
+        schema.validate_body_bytes(&bytes)?;
+        crate::http_util::from_json_slice(&bytes).map_err(|_| HttpError::invalid_json().into())
     }
 
     /// Parses the request body as `multipart/form-data`, enforcing [`BodyLimit`].
@@ -1310,7 +1369,8 @@ impl Response {
 
     /// Streams a `cordis_ssr::Html` document directly as zero-copy `bytes::Bytes` chunks
     /// using custom [`cordis_ssr::RenderOptions`], defaulting `content-type` to
-    /// `text/html; charset=utf-8` if not already set, and marks the response as claimed.
+    /// `text/html; charset=utf-8`, `x-content-type-options` to `nosniff`, and `cache-control`
+    /// to `no-store` if not already set, and marks the response as claimed.
     pub fn set_html_stream_with_options(
         &self,
         html: cordis_ssr::Html,
@@ -1322,6 +1382,12 @@ impl Response {
                 guard
                     .headers
                     .set("content-type", "text/html; charset=utf-8");
+            }
+            if !guard.headers.has("x-content-type-options") {
+                guard.headers.set("x-content-type-options", "nosniff");
+            }
+            if !guard.headers.has("cache-control") {
+                guard.headers.set("cache-control", "no-store");
             }
         }
         self.set_body_stream(cordis_ssr::into_box_byte_stream(html, options, |err| {
@@ -1554,6 +1620,14 @@ mod tests {
             res.headers().get("content-type").as_deref(),
             Some("text/html; charset=utf-8")
         );
+        assert_eq!(
+            res.headers().get("x-content-type-options").as_deref(),
+            Some("nosniff")
+        );
+        assert_eq!(
+            res.headers().get("cache-control").as_deref(),
+            Some("no-store")
+        );
         let rendered = res
             .read_text()
             .now_or_never()
@@ -1561,9 +1635,11 @@ mod tests {
             .expect("html stream read ok");
         assert_eq!(rendered, "<p>hello &lt;world&gt;</p>");
 
-        // Preserves an explicitly configured content-type header.
+        // Preserves explicitly configured content-type, x-content-type-options, and cache-control headers.
         let custom = Response::new();
         custom.set_header("content-type", "application/xhtml+xml; charset=utf-8");
+        custom.set_header("x-content-type-options", "custom");
+        custom.set_header("cache-control", "public, max-age=60");
         custom.set_html_stream_with_options(
             cordis_ssr::h("div").text("xhtml"),
             cordis_ssr::RenderOptions::new(),
@@ -1571,6 +1647,14 @@ mod tests {
         assert_eq!(
             custom.headers().get("content-type").as_deref(),
             Some("application/xhtml+xml; charset=utf-8")
+        );
+        assert_eq!(
+            custom.headers().get("x-content-type-options").as_deref(),
+            Some("custom")
+        );
+        assert_eq!(
+            custom.headers().get("cache-control").as_deref(),
+            Some("public, max-age=60")
         );
     }
 
@@ -1606,8 +1690,10 @@ mod tests {
             BodyLimit::default(),
         );
         let value = req_val.json_value().await.expect("valid json value");
-        assert_eq!(value["ok"], serde_json::json!(true));
-        assert_eq!(value["items"][2], serde_json::json!(3));
+        let encoded = crate::http_util::to_json_vec(&value).expect("re-encode json value");
+        let parsed: serde_json::Value = serde_json::from_slice(&encoded).expect("valid json");
+        assert_eq!(parsed["ok"], serde_json::json!(true));
+        assert_eq!(parsed["items"][2], serde_json::json!(3));
 
         // Invalid UTF-8 bytes must fail strictly with 400 INVALID_JSON.
         let bad_utf8 = Request::new(
@@ -1762,6 +1848,96 @@ mod tests {
                 content_type: "application/octet-stream".to_owned(),
                 bytes: payload_bytes,
             })
+        );
+    }
+
+    #[test]
+    fn request_json_validated_schema_and_shared_bytes_caching() {
+        use futures_util::FutureExt;
+
+        #[derive(Debug, PartialEq, serde::Deserialize)]
+        struct Payload {
+            name: String,
+            count: i64,
+        }
+
+        let schema = crate::schema::RouteSchema::new()
+            .with_body(
+                crate::schema::SchemaType::object()
+                    .required_property(
+                        "name",
+                        crate::schema::SchemaType::string().with_min_length(2),
+                    )
+                    .required_property(
+                        "count",
+                        crate::schema::SchemaType::integer().with_min_int(1),
+                    ),
+            )
+            .compile();
+
+        // Shared Bytes caching returns O(1) clone pointing to the same allocation.
+        let req = Request::new(
+            "POST",
+            "/items",
+            Headers::new(),
+            Some(br#"{"name":"widget","count":3}"#.to_vec()),
+            BodyLimit::default(),
+        );
+        let first = req
+            .read_and_cache_bytes()
+            .now_or_never()
+            .unwrap()
+            .expect("first read");
+        let second = req
+            .read_and_cache_bytes()
+            .now_or_never()
+            .unwrap()
+            .expect("second read");
+        assert_eq!(first.as_ptr(), second.as_ptr());
+
+        let decoded: Payload = req
+            .json_validated_schema(&schema)
+            .now_or_never()
+            .unwrap()
+            .expect("valid schema payload");
+        assert_eq!(
+            decoded,
+            Payload {
+                name: "widget".to_owned(),
+                count: 3,
+            }
+        );
+
+        // Schema violation -> 422 Validation error.
+        let bad_schema_req = Request::new(
+            "POST",
+            "/items",
+            Headers::new(),
+            Some(br#"{"name":"x","count":0}"#.to_vec()),
+            BodyLimit::default(),
+        );
+        let err = bad_schema_req
+            .json_validated_schema::<Payload>(&schema)
+            .now_or_never()
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(err, ServerError::Validation(ref v) if v.issues.len() == 2));
+
+        // Syntax error -> 400 INVALID_JSON.
+        let bad_json_req = Request::new(
+            "POST",
+            "/items",
+            Headers::new(),
+            Some(b"{broken".to_vec()),
+            BodyLimit::default(),
+        );
+        let err = bad_json_req
+            .json_validated_schema::<Payload>(&schema)
+            .now_or_never()
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            matches!(err, ServerError::Http(ref h) if h.status == 400 && h.code.as_deref() == Some("INVALID_JSON"))
         );
     }
 }

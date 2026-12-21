@@ -769,32 +769,15 @@ pub enum RouteOptionValue {
 }
 
 impl RouteOptionValue {
-    /// Converts this value into a [`serde_json::Value`] for external HTTP JSON responses.
-    pub fn to_json_value(&self) -> serde_json::Value {
-        match self {
-            Self::Null => serde_json::Value::Null,
-            Self::Bool(b) => serde_json::Value::Bool(*b),
-            Self::Int(i) => serde_json::Value::Number((*i).into()),
-            Self::Float(f) => serde_json::Number::from_f64(*f)
-                .map(serde_json::Value::Number)
-                .unwrap_or(serde_json::Value::Null),
-            Self::String(s) => serde_json::Value::String(s.clone()),
-            Self::Array(items) => {
-                serde_json::Value::Array(items.iter().map(Self::to_json_value).collect())
-            }
-            Self::Map(map) => {
-                let mut obj = serde_json::Map::new();
-                for (k, v) in map {
-                    obj.insert(k.clone(), v.to_json_value());
-                }
-                serde_json::Value::Object(obj)
-            }
-        }
+    /// Converts this value into a [`crate::http_util::JsonValue`] for external HTTP JSON responses.
+    pub fn to_json_value(&self) -> crate::http_util::JsonValue {
+        crate::http_util::to_json_value(&UntaggedRouteOptionValue(self))
+            .unwrap_or_else(|_| crate::http_util::JsonValue::default())
     }
 }
 
 /// Zero-allocation untagged JSON serializer for [`RouteOptionValue`], matching
-/// [`RouteOptionValue::to_json_value`] without building a `serde_json::Value` DOM.
+/// [`RouteOptionValue::to_json_value`] without building a JSON DOM.
 pub(crate) struct UntaggedRouteOptionValue<'a>(pub(crate) &'a RouteOptionValue);
 
 impl Serialize for UntaggedRouteOptionValue<'_> {
@@ -1093,20 +1076,15 @@ impl ErrorEnvelope {
     }
 
     /// Converts this envelope to an external HTTP JSON payload (`{ status, message, [code], [details] }`).
-    pub fn to_json_value(&self) -> serde_json::Value {
-        let mut obj = serde_json::Map::new();
-        obj.insert("status".to_owned(), serde_json::Value::from(self.status));
-        obj.insert(
-            "message".to_owned(),
-            serde_json::Value::String(self.message.clone()),
-        );
-        if let Some(code) = &self.code {
-            obj.insert("code".to_owned(), serde_json::Value::String(code.clone()));
-        }
-        if let Some(details) = &self.details {
-            obj.insert("details".to_owned(), details.to_json_value());
-        }
-        serde_json::Value::Object(obj)
+    pub fn to_json_value(&self) -> crate::http_util::JsonValue {
+        let body = HttpErrorJsonBody {
+            status: self.status,
+            message: &self.message,
+            code: self.code.as_deref(),
+            details: self.details.as_ref().map(UntaggedRouteOptionValue),
+        };
+        crate::http_util::to_json_value(&body)
+            .unwrap_or_else(|_| crate::http_util::JsonValue::default())
     }
 }
 

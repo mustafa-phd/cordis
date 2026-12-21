@@ -10,6 +10,7 @@
 //! - `decode_uri_component` parameter decoding and `is_encoded` path validation
 //! - O(1) static `HashMap` + O(segments) segment radix trie + zero-regex intra-segment fallback via [`RouteIndex`]
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::error::ServerError;
@@ -120,6 +121,15 @@ enum CompiledBranch {
     },
 }
 
+#[inline]
+fn ascii_lowercase_cow(s: &str) -> Cow<'_, str> {
+    if s.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(s.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(s)
+    }
+}
+
 /// Compiled zero-regex representation of a portable string route pattern.
 #[derive(Debug, Clone)]
 pub struct CompiledRoute {
@@ -143,8 +153,8 @@ impl CompiledRoute {
     /// Matches `pathname` against this route's compiled branches,
     /// decoding captured parameters with `decodeURIComponent`.
     pub fn match_path(&self, pathname: &str) -> Option<RouteParams> {
-        let lower_path = pathname.to_ascii_lowercase();
-        let trimmed_lower = strip_optional_trailing_slash(&lower_path);
+        let lower_path = ascii_lowercase_cow(pathname);
+        let trimmed_lower = strip_optional_trailing_slash(lower_path.as_ref());
 
         for branch in &self.branches {
             match branch {
@@ -152,7 +162,7 @@ impl CompiledRoute {
                     lower_path: target,
                     prefix,
                 } => {
-                    if target == &lower_path || trimmed_lower.is_some_and(|t| t == target) {
+                    if target == lower_path.as_ref() || trimmed_lower.is_some_and(|t| t == target) {
                         if let Some(pref) = prefix
                             && !pathname.starts_with(pref.as_str())
                         {
@@ -162,9 +172,12 @@ impl CompiledRoute {
                     }
                 }
                 CompiledBranch::Radix { segments, prefix } => {
-                    if let Some(params) =
-                        match_radix_branch(pathname, &lower_path, segments, prefix.as_deref())
-                    {
+                    if let Some(params) = match_radix_branch(
+                        pathname,
+                        lower_path.as_ref(),
+                        segments,
+                        prefix.as_deref(),
+                    ) {
                         return Some(params);
                     }
                 }
@@ -238,6 +251,20 @@ struct InternalMatch<T> {
     branch: usize,
 }
 
+#[derive(Debug, Clone)]
+enum RadixStep {
+    Static(String),
+    Param,
+}
+
+#[derive(Debug, Clone)]
+enum RouteLocation {
+    Static(String),
+    RadixLeaf(Vec<RadixStep>),
+    RadixWildcard(Vec<RadixStep>),
+    Fallback(usize),
+}
+
 /// Zero-regex route index combining an O(1) static `HashMap`, an O(segments) segment radix trie,
 /// and a compact intra-segment token-slice fallback while preserving registration sequence order.
 #[derive(Debug, Clone)]
@@ -245,6 +272,7 @@ pub struct RouteIndex<T> {
     static_map: HashMap<String, Vec<StaticEntry<T>>>,
     radix_root: Option<RadixNode<T>>,
     fallbacks: Vec<ComplexEntry<T>>,
+    locations: HashMap<usize, Vec<RouteLocation>>,
 }
 
 impl<T> Default for RouteIndex<T> {
@@ -260,6 +288,7 @@ impl<T> RouteIndex<T> {
             static_map: HashMap::new(),
             radix_root: None,
             fallbacks: Vec::new(),
+            locations: HashMap::new(),
         }
     }
 
@@ -268,6 +297,7 @@ impl<T> RouteIndex<T> {
     where
         T: Clone,
     {
+        let mut locs = Vec::with_capacity(compiled.branches.len());
         for (branch_idx, branch) in compiled.branches.iter().enumerate() {
             match branch {
                 CompiledBranch::Static { lower_path, prefix } => {
@@ -280,11 +310,15 @@ impl<T> RouteIndex<T> {
                             branch: branch_idx,
                             prefix: prefix.clone(),
                         });
+                    locs.push(RouteLocation::Static(lower_path.clone()));
                 }
                 CompiledBranch::Radix { segments, prefix } => {
-                    self.insert_radix(route.clone(), seq, branch_idx, segments, prefix.clone());
+                    let loc =
+                        self.insert_radix(route.clone(), seq, branch_idx, segments, prefix.clone());
+                    locs.push(loc);
                 }
                 CompiledBranch::Complex { tokens, prefix } => {
+                    let idx = self.fallbacks.len();
                     self.fallbacks.push(ComplexEntry {
                         route: route.clone(),
                         seq,
@@ -292,9 +326,77 @@ impl<T> RouteIndex<T> {
                         prefix: prefix.clone(),
                         tokens: tokens.clone(),
                     });
+                    locs.push(RouteLocation::Fallback(idx));
                 }
             }
         }
+        self.locations.entry(seq).or_default().extend(locs);
+    }
+
+    /// Removes all indexed branches associated with sequence number `seq` in O(branches) time.
+    ///
+    /// Returns `true` if `seq` was present in the index.
+    pub fn remove(&mut self, seq: usize) -> bool {
+        let Some(locs) = self.locations.remove(&seq) else {
+            return false;
+        };
+        let mut fallback_indices = Vec::new();
+        for loc in locs {
+            match loc {
+                RouteLocation::Static(key) => {
+                    if let Some(entries) = self.static_map.get_mut(&key) {
+                        entries.retain(|e| e.seq != seq);
+                        if entries.is_empty() {
+                            self.static_map.remove(&key);
+                        }
+                    }
+                }
+                RouteLocation::RadixLeaf(steps) => {
+                    if let Some(ref mut root) = self.radix_root {
+                        remove_radix_entry(root, &steps, seq, false);
+                        if root.is_empty() {
+                            self.radix_root = None;
+                        }
+                    }
+                }
+                RouteLocation::RadixWildcard(steps) => {
+                    if let Some(ref mut root) = self.radix_root {
+                        remove_radix_entry(root, &steps, seq, true);
+                        if root.is_empty() {
+                            self.radix_root = None;
+                        }
+                    }
+                }
+                RouteLocation::Fallback(idx) => {
+                    fallback_indices.push(idx);
+                }
+            }
+        }
+        if !fallback_indices.is_empty() {
+            fallback_indices.sort_unstable_by(|a, b| b.cmp(a));
+            fallback_indices.dedup();
+            for idx in fallback_indices {
+                if idx >= self.fallbacks.len() {
+                    continue;
+                }
+                let last_idx = self.fallbacks.len() - 1;
+                self.fallbacks.swap_remove(idx);
+                if idx < self.fallbacks.len() {
+                    let moved_seq = self.fallbacks[idx].seq;
+                    if let Some(moved_locs) = self.locations.get_mut(&moved_seq) {
+                        for l in moved_locs.iter_mut() {
+                            if let RouteLocation::Fallback(slot) = l
+                                && *slot == last_idx
+                            {
+                                *slot = idx;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        true
     }
 
     fn insert_radix(
@@ -304,16 +406,19 @@ impl<T> RouteIndex<T> {
         branch: usize,
         segments: &[RadixSegment],
         prefix: Option<String>,
-    ) {
+    ) -> RouteLocation {
         let mut node = self.radix_root.get_or_insert_with(RadixNode::default);
         let mut param_names = Vec::new();
+        let mut steps = Vec::with_capacity(segments.len());
         for seg in segments {
             match seg {
                 RadixSegment::Static(val) => {
+                    steps.push(RadixStep::Static(val.clone()));
                     let map = node.statics.get_or_insert_with(HashMap::new);
                     node = map.entry(val.clone()).or_default();
                 }
                 RadixSegment::Param(name) => {
+                    steps.push(RadixStep::Param);
                     param_names.push(name.clone());
                     node = node
                         .param
@@ -328,7 +433,7 @@ impl<T> RouteIndex<T> {
                         param_names,
                         prefix,
                     });
-                    return;
+                    return RouteLocation::RadixWildcard(steps);
                 }
             }
         }
@@ -339,6 +444,7 @@ impl<T> RouteIndex<T> {
             param_names,
             prefix,
         });
+        RouteLocation::RadixLeaf(steps)
     }
 
     /// Matches `pathname` against all indexed routes, returning deduplicated matches
@@ -347,11 +453,12 @@ impl<T> RouteIndex<T> {
     where
         T: Clone,
     {
-        let lower_path = pathname.to_ascii_lowercase();
+        let lower_path = ascii_lowercase_cow(pathname);
+        let lower_ref = lower_path.as_ref();
         let mut matches: Vec<InternalMatch<T>> = Vec::new();
 
         // 1. O(1) static HashMap lookup (exact + optional trailing '/')
-        if let Some(entries) = self.static_map.get(&lower_path) {
+        if let Some(entries) = self.static_map.get(lower_ref) {
             for entry in entries {
                 if let Some(pref) = &entry.prefix
                     && !pathname.starts_with(pref.as_str())
@@ -366,7 +473,7 @@ impl<T> RouteIndex<T> {
                 });
             }
         }
-        if let Some(trimmed) = strip_optional_trailing_slash(&lower_path)
+        if let Some(trimmed) = strip_optional_trailing_slash(lower_ref)
             && let Some(entries) = self.static_map.get(trimmed)
         {
             for entry in entries {
@@ -392,7 +499,7 @@ impl<T> RouteIndex<T> {
             walk_radix(
                 root,
                 pathname,
-                &lower_path,
+                lower_ref,
                 1,
                 false,
                 false,
@@ -439,6 +546,59 @@ impl<T> RouteIndex<T> {
             });
         }
         out
+    }
+}
+
+impl<T> RadixNode<T> {
+    fn is_empty(&self) -> bool {
+        self.leaves.is_empty()
+            && self.wildcards.is_empty()
+            && self.param.is_none()
+            && self.statics.as_ref().is_none_or(HashMap::is_empty)
+    }
+}
+
+fn remove_radix_entry<T>(
+    node: &mut RadixNode<T>,
+    steps: &[RadixStep],
+    seq: usize,
+    is_wildcard: bool,
+) {
+    let Some((first, rest)) = steps.split_first() else {
+        if is_wildcard {
+            node.wildcards.retain(|w| w.seq != seq);
+        } else {
+            node.leaves.retain(|l| l.seq != seq);
+        }
+        return;
+    };
+
+    match first {
+        RadixStep::Static(key) => {
+            if let Some(statics) = &mut node.statics {
+                let mut prune = false;
+                if let Some(child) = statics.get_mut(key) {
+                    remove_radix_entry(child, rest, seq, is_wildcard);
+                    prune = child.is_empty();
+                }
+                if prune {
+                    statics.remove(key);
+                }
+                if statics.is_empty() {
+                    node.statics = None;
+                }
+            }
+        }
+        RadixStep::Param => {
+            let mut prune = false;
+            if let Some(child) = &mut node.param {
+                remove_radix_entry(child, rest, seq, is_wildcard);
+                prune = child.is_empty();
+            }
+            if prune {
+                node.param = None;
+            }
+        }
     }
 }
 
@@ -1424,5 +1584,56 @@ mod tests {
         assert_eq!(m_dyn[0].params.get("id"), Some("abc 123"));
 
         assert!(index.match_path("/missing/path").is_empty());
+    }
+
+    #[test]
+    fn route_index_incremental_remove_preserves_order_and_case_insensitive_match() {
+        let mut index = RouteIndex::new();
+        index.add("wildcard", &compile("{/*path}"), 0);
+        index.add("complex-a", &compile("/files/:name.json"), 1);
+        index.add("param", &compile("/files/:file"), 2);
+        index.add("static", &compile("/files/config.json"), 3);
+        index.add("complex-b", &compile("/files/:prefix-config.json"), 4);
+        index.add("optional", &compile("/files/{config.json}{/:extra}"), 5);
+
+        // Mixed-case path matches identically to lowercase path.
+        let mixed: Vec<&str> = index
+            .match_path("/FILES/CONFIG.JSON")
+            .iter()
+            .map(|m| m.route)
+            .collect();
+        assert_eq!(
+            mixed,
+            vec!["wildcard", "complex-a", "param", "static", "optional"]
+        );
+
+        // Remove static, complex-a (triggers fallback swap-remove), and wildcard.
+        assert!(index.remove(3));
+        assert!(index.remove(1));
+        assert!(index.remove(0));
+        assert!(!index.remove(3)); // already removed
+        assert!(!index.remove(999)); // never existed
+
+        let after: Vec<&str> = index
+            .match_path("/files/config.json")
+            .iter()
+            .map(|m| m.route)
+            .collect();
+        assert_eq!(after, vec!["param", "optional"]);
+
+        // Ensure complex-b (swapped inside fallback) is still intact and removable.
+        let b_match: Vec<&str> = index
+            .match_path("/files/app-config.json")
+            .iter()
+            .map(|m| m.route)
+            .collect();
+        assert_eq!(b_match, vec!["param", "complex-b"]);
+        assert!(index.remove(4));
+        let b_after: Vec<&str> = index
+            .match_path("/files/app-config.json")
+            .iter()
+            .map(|m| m.route)
+            .collect();
+        assert_eq!(b_after, vec!["param"]);
     }
 }

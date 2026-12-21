@@ -3,7 +3,7 @@
 //! - Zero `unsafe` code (`#![forbid(unsafe_code)]`)
 //! - Zero regular expressions (fast ASCII byte/slice parsers)
 //! - Zero-overhead native Rust API for direct use with `ntex` HTTP middleware and `tokio` handlers
-//! - Binary `serde` + `postcard` (`1.2.0`) wire types with handle-based compiled CIDR policy caching
+//! - Binary `serde` + `postcard` (`1.2.0`) wire types with compiled CIDR policy evaluation
 
 pub mod ip;
 pub mod parse;
@@ -11,10 +11,9 @@ pub mod policy;
 
 pub use ip::{Cidr, IpParseError, expand_named_subnet, normalize_ip, parse_ip};
 pub use parse::{
-    ForwardedEvalRequest, ForwardedEvalResult, ForwardedInput, evaluate_raw, sanitize_host,
-    sanitize_protocol,
+    ForwardedEvalResult, ForwardedInput, evaluate_raw, sanitize_host, sanitize_protocol,
 };
-pub use policy::{CidrTrie, CompiledTrustProxy, PolicyStore, TrustProxyConfig};
+pub use policy::{CidrTrie, CompiledTrustProxy, TrustProxyConfig};
 
 /// Evaluate an arbitrary header iterator (such as `ntex::http::HeaderMap`) directly against a
 /// compiled [`CompiledTrustProxy`] with zero WASM overhead.
@@ -50,26 +49,6 @@ where
     }
 
     evaluate_raw(policy, &input)
-}
-
-/// Evaluate a [`ForwardedEvalRequest`] against a [`PolicyStore`].
-pub fn evaluate_with_store(
-    store: &PolicyStore,
-    req: &ForwardedEvalRequest,
-) -> Result<ForwardedEvalResult, String> {
-    let policy = store
-        .get(req.policy_handle)
-        .ok_or_else(|| format!("unknown trustProxy policy handle: {}", req.policy_handle))?;
-    let input = ForwardedInput {
-        remote_addr: req.remote_addr.as_deref(),
-        encrypted: req.encrypted,
-        host: req.host.as_deref(),
-        forwarded: req.forwarded.iter().map(String::as_str).collect(),
-        x_forwarded_for: req.x_forwarded_for.iter().map(String::as_str).collect(),
-        x_forwarded_host: req.x_forwarded_host.iter().map(String::as_str).collect(),
-        x_forwarded_proto: req.x_forwarded_proto.iter().map(String::as_str).collect(),
-    };
-    Ok(evaluate_raw(policy, &input))
 }
 
 #[cfg(test)]
@@ -277,32 +256,24 @@ mod tests {
     }
 
     #[test]
-    fn postcard_roundtrip_and_policy_store_handles() {
-        let mut store = PolicyStore::new();
-        let none_handle = store.insert(&TrustProxyConfig::None).unwrap();
-        assert_eq!(none_handle, 0);
-
+    fn postcard_roundtrip_config_and_eval_result() {
         let cfg = TrustProxyConfig::Ranges(vec!["loopback".into(), "10.0.0.0/8".into()]);
         let cfg_bytes = postcard::to_allocvec(&cfg).unwrap();
         let decoded_cfg: TrustProxyConfig = postcard::from_bytes(&cfg_bytes).unwrap();
         assert_eq!(decoded_cfg, cfg);
 
-        let handle = store.insert(&decoded_cfg).unwrap();
-        assert!(handle > 0);
-
-        let req = ForwardedEvalRequest {
-            policy_handle: handle,
-            remote_addr: Some("::ffff:127.0.0.1".into()),
-            encrypted: false,
-            host: Some("localhost:3000".into()),
-            forwarded: Vec::new(),
-            x_forwarded_for: vec!["198.51.100.25".into()],
-            x_forwarded_host: vec!["example.org".into()],
-            x_forwarded_proto: vec!["https".into()],
-        };
-        let req_bytes = postcard::to_allocvec(&req).unwrap();
-        let decoded_req: ForwardedEvalRequest = postcard::from_bytes(&req_bytes).unwrap();
-        let result = evaluate_with_store(&store, &decoded_req).unwrap();
+        let policy = CompiledTrustProxy::compile(&decoded_cfg).unwrap();
+        let result = evaluate(
+            &policy,
+            Some("::ffff:127.0.0.1"),
+            false,
+            [
+                ("host", "localhost:3000"),
+                ("x-forwarded-for", "198.51.100.25"),
+                ("x-forwarded-host", "example.org"),
+                ("x-forwarded-proto", "https"),
+            ],
+        );
 
         let res_bytes = postcard::to_allocvec(&result).unwrap();
         let decoded_res: ForwardedEvalResult = postcard::from_bytes(&res_bytes).unwrap();
@@ -310,8 +281,5 @@ mod tests {
         assert_eq!(decoded_res.ips, vec!["127.0.0.1", "198.51.100.25"]);
         assert_eq!(decoded_res.protocol, "https");
         assert_eq!(decoded_res.hostname, "example.org");
-
-        assert!(store.remove(handle));
-        assert!(evaluate_with_store(&store, &decoded_req).is_err());
     }
 }

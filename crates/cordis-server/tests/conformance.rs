@@ -18,6 +18,8 @@ use tokio::sync::{Notify, oneshot};
 use cordis_core::{
     Component, Context, CoreError, EffectOutput, EventOptions, ValidationError, ValidationIssue,
 };
+use sonic_rs::JsonValueTrait;
+
 use cordis_server::{
     BodyLimit, DEFAULT_BODY_LIMIT, DEFAULT_CLOSE_TIMEOUT_MS, ErrorEnvelope, ForceCloseConnections,
     FormData, FormEntry, Headers, HttpError, HttpMiddleware, HttpRequestEnvelope, HttpResponseData,
@@ -2634,7 +2636,7 @@ async fn http_error_json_parse_errors_logging_and_server_error_cascade() {
             Arc::new(move |req, res, _next| {
                 let vc = Arc::clone(&vc);
                 Box::pin(async move {
-                    let val: serde_json::Value = req
+                    let val: cordis_server::JsonValue = req
                         .json_validated(move |v| {
                             Box::pin(async move {
                                 vc.store(true, Ordering::SeqCst);

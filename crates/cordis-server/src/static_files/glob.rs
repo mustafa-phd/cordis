@@ -132,109 +132,69 @@ fn expand_braces(pattern: &str) -> Vec<String> {
     vec![pattern.to_owned()]
 }
 
-const STACK_SEGMENTS: usize = 32;
-
 fn match_segments(pat: &[GlobSegment], path: &str) -> bool {
-    let mut stack = [""; STACK_SEGMENTS];
-    let mut count = 0usize;
-    let mut overflow: Option<Vec<&str>> = None;
+    let mut pi = 0usize;
+    let mut pos = 0usize;
+    let mut at_end = false;
+    let mut star_pi: Option<usize> = None;
+    let mut star_pos = 0usize;
 
-    for seg in path.split('/') {
-        if let Some(ref mut vec) = overflow {
-            vec.push(seg);
-        } else if count < STACK_SEGMENTS {
-            stack[count] = seg;
-            count += 1;
+    while !at_end {
+        let (seg, next_pos, next_at_end) = match path[pos..].find('/') {
+            Some(rel) => (&path[pos..pos + rel], pos + rel + 1, false),
+            None => (&path[pos..], path.len(), true),
+        };
+
+        if pi < pat.len() {
+            match &pat[pi] {
+                GlobSegment::Globstar => {
+                    while pi < pat.len() && matches!(pat[pi], GlobSegment::Globstar) {
+                        pi += 1;
+                    }
+                    if pi == pat.len() {
+                        return true;
+                    }
+                    star_pi = Some(pi);
+                    star_pos = pos;
+                    continue;
+                }
+                GlobSegment::Literal(lit) => {
+                    if seg == lit.as_str() {
+                        pi += 1;
+                        pos = next_pos;
+                        at_end = next_at_end;
+                        continue;
+                    }
+                }
+                GlobSegment::Pattern(seg_pat) => {
+                    if match_segment(seg_pat.as_str(), seg) {
+                        pi += 1;
+                        pos = next_pos;
+                        at_end = next_at_end;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        if let Some(sp) = star_pi {
+            let (_, next_star_pos, next_star_end) = match path[star_pos..].find('/') {
+                Some(rel) => (&path[star_pos..star_pos + rel], star_pos + rel + 1, false),
+                None => (&path[star_pos..], path.len(), true),
+            };
+            star_pos = next_star_pos;
+            pos = star_pos;
+            at_end = next_star_end;
+            pi = sp;
         } else {
-            let mut vec = Vec::with_capacity(STACK_SEGMENTS * 2);
-            vec.extend_from_slice(&stack);
-            vec.push(seg);
-            overflow = Some(vec);
+            return false;
         }
     }
 
-    match overflow {
-        None => match_segments_dp_stack(pat, &stack[..count]),
-        Some(vec) => match_segments_dp_heap(pat, &vec),
+    while pi < pat.len() && matches!(pat[pi], GlobSegment::Globstar) {
+        pi += 1;
     }
-}
-
-fn match_segments_dp_stack(pat: &[GlobSegment], segs: &[&str]) -> bool {
-    let n = segs.len();
-    let mut prev = [false; STACK_SEGMENTS + 1];
-    let mut cur = [false; STACK_SEGMENTS + 1];
-    prev[0] = true;
-
-    for pat_seg in pat {
-        cur[..=n].fill(false);
-        match pat_seg {
-            GlobSegment::Globstar => {
-                let mut seen = false;
-                for j in 0..=n {
-                    seen |= prev[j];
-                    cur[j] = seen;
-                }
-            }
-            GlobSegment::Literal(lit) => {
-                let lit_str = lit.as_str();
-                for j in 0..n {
-                    if prev[j] && segs[j] == lit_str {
-                        cur[j + 1] = true;
-                    }
-                }
-            }
-            GlobSegment::Pattern(seg_pat) => {
-                let pat_str = seg_pat.as_str();
-                for j in 0..n {
-                    if prev[j] && match_segment(pat_str, segs[j]) {
-                        cur[j + 1] = true;
-                    }
-                }
-            }
-        }
-        std::mem::swap(&mut prev, &mut cur);
-    }
-
-    prev[n]
-}
-
-fn match_segments_dp_heap(pat: &[GlobSegment], segs: &[&str]) -> bool {
-    let n = segs.len();
-    let mut prev = vec![false; n + 1];
-    let mut cur = vec![false; n + 1];
-    prev[0] = true;
-
-    for pat_seg in pat {
-        cur.fill(false);
-        match pat_seg {
-            GlobSegment::Globstar => {
-                let mut seen = false;
-                for j in 0..=n {
-                    seen |= prev[j];
-                    cur[j] = seen;
-                }
-            }
-            GlobSegment::Literal(lit) => {
-                let lit_str = lit.as_str();
-                for j in 0..n {
-                    if prev[j] && segs[j] == lit_str {
-                        cur[j + 1] = true;
-                    }
-                }
-            }
-            GlobSegment::Pattern(seg_pat) => {
-                let pat_str = seg_pat.as_str();
-                for j in 0..n {
-                    if prev[j] && match_segment(pat_str, segs[j]) {
-                        cur[j + 1] = true;
-                    }
-                }
-            }
-        }
-        std::mem::swap(&mut prev, &mut cur);
-    }
-
-    prev[n]
+    pi == pat.len()
 }
 
 #[inline]

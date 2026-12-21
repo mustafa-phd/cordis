@@ -5,11 +5,11 @@
 //! serialized via [`crate::http_util::to_json_vec`] (`sonic-rs` on native targets,
 //! `serde_json` on `wasm32`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
 
+use crate::http_util::JsonValue;
 use crate::protocol::{RouteDescriptor, RouteKind, RoutePatternDescriptor};
 use crate::schema::{RouteSchema, SchemaType};
 
@@ -125,140 +125,225 @@ const fn is_param_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-/// Converts a [`SchemaType`] into an OpenAPI 3.1 / JSON Schema 2020-12 JSON value.
-pub fn schema_type_to_openapi(schema: &SchemaType) -> Value {
+#[derive(Debug, Clone, Serialize)]
+#[serde(untagged)]
+enum OpenApiType {
+    Single(&'static str),
+    Nullable([&'static str; 2]),
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(untagged)]
+enum OpenApiNumber {
+    Int(i64),
+    Float(f64),
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+struct OpenApiSchema {
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    ty: Option<OpenApiType>,
+    #[serde(rename = "minLength", skip_serializing_if = "Option::is_none")]
+    min_length: Option<usize>,
+    #[serde(rename = "maxLength", skip_serializing_if = "Option::is_none")]
+    max_length: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    format: Option<String>,
+    #[serde(rename = "enum", skip_serializing_if = "Option::is_none")]
+    enum_values: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    minimum: Option<OpenApiNumber>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    maximum: Option<OpenApiNumber>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    items: Option<Box<OpenApiSchema>>,
+    #[serde(rename = "minItems", skip_serializing_if = "Option::is_none")]
+    min_items: Option<usize>,
+    #[serde(rename = "maxItems", skip_serializing_if = "Option::is_none")]
+    max_items: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    properties: Option<BTreeMap<String, OpenApiSchema>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    required: Option<Vec<String>>,
+    #[serde(
+        rename = "additionalProperties",
+        skip_serializing_if = "Option::is_none"
+    )]
+    additional_properties: Option<bool>,
+    #[serde(rename = "anyOf", skip_serializing_if = "Option::is_none")]
+    any_of: Option<Vec<OpenApiSchema>>,
+}
+
+impl OpenApiSchema {
+    fn null() -> Self {
+        Self {
+            ty: Some(OpenApiType::Single("null")),
+            ..Self::default()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct OpenApiInfoDoc<'a> {
+    title: &'a str,
+    version: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<&'a str>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct OpenApiParameter {
+    name: String,
+    #[serde(rename = "in")]
+    location: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    required: Option<bool>,
+    schema: OpenApiSchema,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct OpenApiMediaType {
+    schema: OpenApiSchema,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct OpenApiRequestBody {
+    required: bool,
+    content: BTreeMap<String, OpenApiMediaType>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct OpenApiResponse {
+    description: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    content: Option<BTreeMap<String, OpenApiMediaType>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct OpenApiOperation {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    summary: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
+    #[serde(rename = "operationId", skip_serializing_if = "Option::is_none")]
+    operation_id: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    tags: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    parameters: Vec<OpenApiParameter>,
+    #[serde(rename = "requestBody", skip_serializing_if = "Option::is_none")]
+    request_body: Option<OpenApiRequestBody>,
+    responses: BTreeMap<String, OpenApiResponse>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct OpenApiDocument<'a> {
+    openapi: &'static str,
+    info: OpenApiInfoDoc<'a>,
+    paths: BTreeMap<String, BTreeMap<String, OpenApiOperation>>,
+}
+
+fn build_openapi_schema(schema: &SchemaType) -> OpenApiSchema {
     match schema {
         SchemaType::String {
             min_length,
             max_length,
             format,
             enum_values,
-        } => {
-            let mut obj = Map::new();
-            obj.insert("type".to_owned(), Value::String("string".to_owned()));
-            if let Some(min) = min_length {
-                obj.insert("minLength".to_owned(), Value::from(*min));
-            }
-            if let Some(max) = max_length {
-                obj.insert("maxLength".to_owned(), Value::from(*max));
-            }
-            if let Some(fmt) = format {
-                obj.insert("format".to_owned(), Value::String(fmt.clone()));
-            }
-            if let Some(vals) = enum_values {
-                obj.insert(
-                    "enum".to_owned(),
-                    Value::Array(vals.iter().cloned().map(Value::String).collect()),
-                );
-            }
-            Value::Object(obj)
-        }
-        SchemaType::Integer { minimum, maximum } => {
-            let mut obj = Map::new();
-            obj.insert("type".to_owned(), Value::String("integer".to_owned()));
-            if let Some(min) = minimum {
-                obj.insert("minimum".to_owned(), Value::from(*min));
-            }
-            if let Some(max) = maximum {
-                obj.insert("maximum".to_owned(), Value::from(*max));
-            }
-            Value::Object(obj)
-        }
-        SchemaType::Number { minimum, maximum } => {
-            let mut obj = Map::new();
-            obj.insert("type".to_owned(), Value::String("number".to_owned()));
-            if let Some(min) = minimum
-                && let Some(num) = serde_json::Number::from_f64(*min)
-            {
-                obj.insert("minimum".to_owned(), Value::Number(num));
-            }
-            if let Some(max) = maximum
-                && let Some(num) = serde_json::Number::from_f64(*max)
-            {
-                obj.insert("maximum".to_owned(), Value::Number(num));
-            }
-            Value::Object(obj)
-        }
-        SchemaType::Boolean => {
-            let mut obj = Map::new();
-            obj.insert("type".to_owned(), Value::String("boolean".to_owned()));
-            Value::Object(obj)
-        }
+        } => OpenApiSchema {
+            ty: Some(OpenApiType::Single("string")),
+            min_length: *min_length,
+            max_length: *max_length,
+            format: format.clone(),
+            enum_values: enum_values.clone(),
+            ..OpenApiSchema::default()
+        },
+        SchemaType::Integer { minimum, maximum } => OpenApiSchema {
+            ty: Some(OpenApiType::Single("integer")),
+            minimum: minimum.map(OpenApiNumber::Int),
+            maximum: maximum.map(OpenApiNumber::Int),
+            ..OpenApiSchema::default()
+        },
+        SchemaType::Number { minimum, maximum } => OpenApiSchema {
+            ty: Some(OpenApiType::Single("number")),
+            minimum: minimum.filter(|v| v.is_finite()).map(OpenApiNumber::Float),
+            maximum: maximum.filter(|v| v.is_finite()).map(OpenApiNumber::Float),
+            ..OpenApiSchema::default()
+        },
+        SchemaType::Boolean => OpenApiSchema {
+            ty: Some(OpenApiType::Single("boolean")),
+            ..OpenApiSchema::default()
+        },
         SchemaType::Array {
             items,
             min_items,
             max_items,
-        } => {
-            let mut obj = Map::new();
-            obj.insert("type".to_owned(), Value::String("array".to_owned()));
-            obj.insert("items".to_owned(), schema_type_to_openapi(items));
-            if let Some(min) = min_items {
-                obj.insert("minItems".to_owned(), Value::from(*min));
-            }
-            if let Some(max) = max_items {
-                obj.insert("maxItems".to_owned(), Value::from(*max));
-            }
-            Value::Object(obj)
-        }
+        } => OpenApiSchema {
+            ty: Some(OpenApiType::Single("array")),
+            items: Some(Box::new(build_openapi_schema(items))),
+            min_items: *min_items,
+            max_items: *max_items,
+            ..OpenApiSchema::default()
+        },
         SchemaType::Object {
             properties,
             required,
             additional_properties,
         } => {
-            let mut obj = Map::new();
-            obj.insert("type".to_owned(), Value::String("object".to_owned()));
-            if !properties.is_empty() {
-                let mut props = Map::new();
-                for (k, v) in properties {
-                    props.insert(k.clone(), schema_type_to_openapi(v));
-                }
-                obj.insert("properties".to_owned(), Value::Object(props));
+            let props = if properties.is_empty() {
+                None
+            } else {
+                Some(
+                    properties
+                        .iter()
+                        .map(|(k, v)| (k.clone(), build_openapi_schema(v)))
+                        .collect(),
+                )
+            };
+            let req = if required.is_empty() {
+                None
+            } else {
+                Some(required.clone())
+            };
+            let add_props = if *additional_properties {
+                None
+            } else {
+                Some(false)
+            };
+            OpenApiSchema {
+                ty: Some(OpenApiType::Single("object")),
+                properties: props,
+                required: req,
+                additional_properties: add_props,
+                ..OpenApiSchema::default()
             }
-            if !required.is_empty() {
-                obj.insert(
-                    "required".to_owned(),
-                    Value::Array(required.iter().cloned().map(Value::String).collect()),
-                );
-            }
-            if !additional_properties {
-                obj.insert("additionalProperties".to_owned(), Value::Bool(false));
-            }
-            Value::Object(obj)
         }
         SchemaType::Nullable(inner) => {
-            let mut inner_val = schema_type_to_openapi(inner);
-            if let Value::Object(ref mut map) = inner_val
-                && let Some(Value::String(ty)) = map.get("type").cloned()
-            {
-                map.insert(
-                    "type".to_owned(),
-                    Value::Array(vec![Value::String(ty), Value::String("null".to_owned())]),
-                );
-                return inner_val;
+            let mut inner_schema = build_openapi_schema(inner);
+            if let Some(OpenApiType::Single(ty)) = inner_schema.ty {
+                inner_schema.ty = Some(OpenApiType::Nullable([ty, "null"]));
+                return inner_schema;
             }
-            let mut null_obj = Map::new();
-            null_obj.insert("type".to_owned(), Value::String("null".to_owned()));
-            let mut wrap = Map::new();
-            wrap.insert(
-                "anyOf".to_owned(),
-                Value::Array(vec![inner_val, Value::Object(null_obj)]),
-            );
-            Value::Object(wrap)
+            OpenApiSchema {
+                any_of: Some(vec![inner_schema, OpenApiSchema::null()]),
+                ..OpenApiSchema::default()
+            }
         }
-        SchemaType::Any => Value::Object(Map::new()),
+        SchemaType::Any => OpenApiSchema::default(),
     }
 }
 
-/// Builds an OpenAPI 3.1.0 JSON document as a [`serde_json::Value`] from registered routes.
-pub fn build_openapi_document_value(info: &OpenApiInfo, routes: &[RouteDescriptor]) -> Value {
-    let mut info_obj = Map::new();
-    info_obj.insert("title".to_owned(), Value::String(info.title.clone()));
-    info_obj.insert("version".to_owned(), Value::String(info.version.clone()));
-    if let Some(ref desc) = info.description {
-        info_obj.insert("description".to_owned(), Value::String(desc.clone()));
-    }
+/// Converts a [`SchemaType`] into an OpenAPI 3.1 / JSON Schema 2020-12 [`JsonValue`].
+pub fn schema_type_to_openapi(schema: &SchemaType) -> JsonValue {
+    let typed = build_openapi_schema(schema);
+    crate::http_util::to_json_value(&typed).unwrap_or_default()
+}
 
-    let mut paths: BTreeMap<String, BTreeMap<String, Value>> = BTreeMap::new();
+fn build_openapi_document<'a>(
+    info: &'a OpenApiInfo,
+    routes: &[RouteDescriptor],
+) -> OpenApiDocument<'a> {
+    let mut paths: BTreeMap<String, BTreeMap<String, OpenApiOperation>> = BTreeMap::new();
 
     for route in routes {
         let RouteKind::Http { ref method } = route.kind else {
@@ -295,56 +380,35 @@ pub fn build_openapi_document_value(info: &OpenApiInfo, routes: &[RouteDescripto
         }
     }
 
-    let mut paths_obj = Map::new();
-    for (path, ops) in paths {
-        let mut item_obj = Map::new();
-        for (method, op) in ops {
-            item_obj.insert(method, op);
-        }
-        paths_obj.insert(path, Value::Object(item_obj));
+    OpenApiDocument {
+        openapi: "3.1.0",
+        info: OpenApiInfoDoc {
+            title: &info.title,
+            version: &info.version,
+            description: info.description.as_deref(),
+        },
+        paths,
     }
+}
 
-    let mut doc = Map::new();
-    doc.insert("openapi".to_owned(), Value::String("3.1.0".to_owned()));
-    doc.insert("info".to_owned(), Value::Object(info_obj));
-    doc.insert("paths".to_owned(), Value::Object(paths_obj));
-    Value::Object(doc)
+/// Builds an OpenAPI 3.1.0 JSON document as a [`JsonValue`] from registered routes.
+pub fn build_openapi_document_value(info: &OpenApiInfo, routes: &[RouteDescriptor]) -> JsonValue {
+    let doc = build_openapi_document(info, routes);
+    crate::http_util::to_json_value(&doc).unwrap_or_default()
 }
 
 /// Builds and serializes an OpenAPI 3.1.0 JSON document to UTF-8 bytes via
-/// [`crate::http_util::to_json_vec`] (`sonic-rs` on native, `serde_json` on `wasm32`).
+/// [`crate::http_util::to_json_vec`] (`sonic-rs` on native, `serde_json` on `wasm32`)
+/// without constructing an intermediate JSON DOM.
 pub fn build_openapi_document_bytes(
     info: &OpenApiInfo,
     routes: &[RouteDescriptor],
 ) -> Result<Vec<u8>, String> {
-    let doc = build_openapi_document_value(info, routes);
+    let doc = build_openapi_document(info, routes);
     crate::http_util::to_json_vec(&doc)
 }
 
-fn build_operation(schema: Option<&RouteSchema>, path_params: &[String]) -> Value {
-    let mut op = Map::new();
-
-    if let Some(s) = schema {
-        if let Some(ref summary) = s.summary {
-            op.insert("summary".to_owned(), Value::String(summary.clone()));
-        }
-        if let Some(ref description) = s.description {
-            op.insert("description".to_owned(), Value::String(description.clone()));
-        }
-        if let Some(ref operation_id) = s.operation_id {
-            op.insert(
-                "operationId".to_owned(),
-                Value::String(operation_id.clone()),
-            );
-        }
-        if !s.tags.is_empty() {
-            op.insert(
-                "tags".to_owned(),
-                Value::Array(s.tags.iter().cloned().map(Value::String).collect()),
-            );
-        }
-    }
-
+fn build_operation(schema: Option<&RouteSchema>, path_params: &[String]) -> OpenApiOperation {
     let mut parameters = Vec::new();
     let mut declared_path_params = BTreeSet::new();
 
@@ -361,8 +425,9 @@ fn build_operation(schema: Option<&RouteSchema>, path_params: &[String]) -> Valu
             ..
         }) = s.query
         {
+            let required_set: HashSet<&str> = required.iter().map(String::as_str).collect();
             for (name, prop_schema) in properties {
-                let is_req = required.iter().any(|r| r == name);
+                let is_req = required_set.contains(name.as_str());
                 parameters.push(build_parameter(name, "query", is_req, prop_schema));
             }
         }
@@ -372,8 +437,9 @@ fn build_operation(schema: Option<&RouteSchema>, path_params: &[String]) -> Valu
             ..
         }) = s.headers
         {
+            let required_set: HashSet<&str> = required.iter().map(String::as_str).collect();
             for (name, prop_schema) in properties {
-                let is_req = required.iter().any(|r| r == name);
+                let is_req = required_set.contains(name.as_str());
                 parameters.push(build_parameter(name, "header", is_req, prop_schema));
             }
         }
@@ -390,63 +456,80 @@ fn build_operation(schema: Option<&RouteSchema>, path_params: &[String]) -> Valu
         }
     }
 
-    if !parameters.is_empty() {
-        op.insert("parameters".to_owned(), Value::Array(parameters));
-    }
+    let request_body = schema.and_then(|s| s.body.as_ref()).map(|body_schema| {
+        let mut content = BTreeMap::new();
+        content.insert(
+            "application/json".to_owned(),
+            OpenApiMediaType {
+                schema: build_openapi_schema(body_schema),
+            },
+        );
+        OpenApiRequestBody {
+            required: true,
+            content,
+        }
+    });
 
-    if let Some(body_schema) = schema.and_then(|s| s.body.as_ref()) {
-        let mut media = Map::new();
-        media.insert("schema".to_owned(), schema_type_to_openapi(body_schema));
-        let mut content = Map::new();
-        content.insert("application/json".to_owned(), Value::Object(media));
-        let mut req_body = Map::new();
-        req_body.insert("required".to_owned(), Value::Bool(true));
-        req_body.insert("content".to_owned(), Value::Object(content));
-        op.insert("requestBody".to_owned(), Value::Object(req_body));
-    }
-
-    let mut responses = Map::new();
+    let mut responses = BTreeMap::new();
     if let Some(s) = schema {
         for (status, resp) in &s.responses {
-            let mut resp_obj = Map::new();
-            resp_obj.insert(
-                "description".to_owned(),
-                Value::String(resp.description.clone()),
-            );
-            if let Some(ref resp_schema) = resp.schema {
+            let content = resp.schema.as_ref().map(|resp_schema| {
                 let ct = resp
                     .content_type
                     .as_deref()
                     .unwrap_or("application/json")
                     .to_owned();
-                let mut media = Map::new();
-                media.insert("schema".to_owned(), schema_type_to_openapi(resp_schema));
-                let mut content = Map::new();
-                content.insert(ct, Value::Object(media));
-                resp_obj.insert("content".to_owned(), Value::Object(content));
-            }
-            responses.insert(status.to_string(), Value::Object(resp_obj));
+                let mut map = BTreeMap::new();
+                map.insert(
+                    ct,
+                    OpenApiMediaType {
+                        schema: build_openapi_schema(resp_schema),
+                    },
+                );
+                map
+            });
+            responses.insert(
+                status.to_string(),
+                OpenApiResponse {
+                    description: resp.description.clone(),
+                    content,
+                },
+            );
         }
     }
     if responses.is_empty() {
-        let mut default_ok = Map::new();
-        default_ok.insert("description".to_owned(), Value::String("OK".to_owned()));
-        responses.insert("200".to_owned(), Value::Object(default_ok));
+        responses.insert(
+            "200".to_owned(),
+            OpenApiResponse {
+                description: "OK".to_owned(),
+                content: None,
+            },
+        );
     }
-    op.insert("responses".to_owned(), Value::Object(responses));
 
-    Value::Object(op)
+    OpenApiOperation {
+        summary: schema.and_then(|s| s.summary.clone()),
+        description: schema.and_then(|s| s.description.clone()),
+        operation_id: schema.and_then(|s| s.operation_id.clone()),
+        tags: schema.map(|s| s.tags.clone()).unwrap_or_default(),
+        parameters,
+        request_body,
+        responses,
+    }
 }
 
-fn build_parameter(name: &str, location: &str, required: bool, schema: &SchemaType) -> Value {
-    let mut param = Map::new();
-    param.insert("name".to_owned(), Value::String(name.to_owned()));
-    param.insert("in".to_owned(), Value::String(location.to_owned()));
-    if required {
-        param.insert("required".to_owned(), Value::Bool(true));
+fn build_parameter(
+    name: &str,
+    location: &'static str,
+    required: bool,
+    schema: &SchemaType,
+) -> OpenApiParameter {
+    OpenApiParameter {
+        name: name.to_owned(),
+        location,
+        required: required.then_some(true),
+        schema: build_openapi_schema(schema),
     }
-    param.insert("schema".to_owned(), schema_type_to_openapi(schema));
-    Value::Object(param)
 }
 
 #[cfg(test)]
@@ -454,6 +537,7 @@ mod tests {
     use super::*;
     use crate::protocol::RouteOptions;
     use crate::schema::ResponseSchema;
+    use serde_json::Value;
 
     #[test]
     fn translates_route_patterns_without_regex() {
