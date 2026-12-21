@@ -1,9 +1,31 @@
 //! `#![no_std]` + `alloc` WebAssembly Component Model guest SDK for Cordis (`cordis:plugin@0.1.0`).
 //!
 //! Write a typed Cordis WASM plugin in under 40 lines using [`plugin!`] or [`CordisPlugin`] +
-//! [`export_plugin!`], with strict `postcard` binary framing (zero JSON, minimal dependencies),
-//! O(1) event dispatch, typed host service clients (`http`, `timer`, `logger`, `env`, `server`),
-//! and native host test stubs (`testing::TestHarness`) for running unit tests with `cargo test`.
+//! [`export_plugin!`], with strict bounded `postcard` binary framing (zero JSON, minimal dependencies),
+//! O(1) event subscription and dispatch, typed host service clients (`http`, `timer`, `logger`,
+//! `env`, `server`, `ssr`, `package_manager`, and `fs_ext` filesystem mutations), and native host
+//! test stubs (`testing::TestHarness`) for running unit tests with `cargo test`.
+//!
+//! # Quick Example
+//!
+//! ```
+//! use cordis_guest::prelude::*;
+//! use cordis_guest::testing::TestHarness;
+//!
+//! let harness = TestHarness::new();
+//! let resp = ServerResponse::text("hello from cordis-guest")
+//!     .with_status_text("OK");
+//! assert_eq!(resp.status, 200);
+//! assert_eq!(resp.body, b"hello from cordis-guest");
+//!
+//! harness.mock_service_typed::<timer::ScheduleTimerRequest, timer::ScheduleTimerResponse, _>(
+//!     SERVICE_TIMER,
+//!     "schedule",
+//!     |_req| Ok(timer::ScheduleTimerResponse { timer_id: 7 }),
+//! );
+//! let timer_id = timer::set_timeout(100, "job:run", &"payload").unwrap();
+//! assert_eq!(timer_id, 7);
+//! ```
 #![no_std]
 #![deny(unsafe_code)]
 
@@ -28,22 +50,30 @@ pub use alloc::format;
 pub use alloc::string::{String, ToString};
 pub use alloc::vec;
 pub use alloc::vec::Vec;
-pub use codec::{decode, encode, GuestError};
+pub use codec::{
+    decode, decode_bounded, encode, encode_bounded, GuestError, DEFAULT_MAX_WIRE_PAYLOAD_BYTES,
+    MAX_WIRE_PAYLOAD_BYTES,
+};
 pub use runtime::{call_service, emit, has_service, on, on_dispose, on_reply, unsubscribe};
 pub use serde::{Deserialize, Serialize};
-pub use services::server::{HttpRequestEnvelope, HttpResponseEnvelope, POSTCARD_CONTENT_TYPE};
+pub use services::server::{
+    HttpRequestEnvelope, HttpResponseEnvelope, ServerRequest, ServerResponse, POSTCARD_CONTENT_TYPE,
+};
 pub use services::{
-    env, http, logger, server, timer, SERVICE_ENV, SERVICE_HTTP, SERVICE_LOGGER, SERVICE_SERVER,
+    env, http, logger, package_manager, server, ssr, timer, SERVICE_ENV, SERVICE_FS_EXT,
+    SERVICE_HTTP, SERVICE_LOGGER, SERVICE_PACKAGE_MANAGER, SERVICE_SERVER, SERVICE_SSR,
     SERVICE_TIMER,
 };
 
 /// Convenient prelude re-exporting the most commonly used plugin SDK items.
 pub mod prelude {
     pub use crate::{
-        call_service, decode, emit, encode, env, export_plugin, format, fs, has_service, http,
-        logger, on, on_dispose, on_reply, plugin, server, timer, unsubscribe, vec, CordisPlugin,
-        Deserialize, GuestError, Serialize, String, ToString, Vec, SERVICE_ENV, SERVICE_HTTP,
-        SERVICE_LOGGER, SERVICE_SERVER, SERVICE_TIMER,
+        call_service, decode, decode_bounded, emit, encode, encode_bounded, env, export_plugin,
+        format, fs, has_service, http, logger, on, on_dispose, on_reply, package_manager, plugin,
+        server, ssr, timer, unsubscribe, vec, CordisPlugin, Deserialize, GuestError, Serialize,
+        ServerRequest, ServerResponse, String, ToString, Vec, DEFAULT_MAX_WIRE_PAYLOAD_BYTES,
+        MAX_WIRE_PAYLOAD_BYTES, SERVICE_ENV, SERVICE_FS_EXT, SERVICE_HTTP, SERVICE_LOGGER,
+        SERVICE_PACKAGE_MANAGER, SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER,
     };
 }
 

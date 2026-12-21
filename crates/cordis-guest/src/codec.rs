@@ -2,7 +2,15 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
+use postcard::ser_flavors::Flavor;
 use serde::{de::DeserializeOwned, Serialize};
+
+/// Default maximum `postcard` wire payload size in bytes (1 MiB), matching
+/// `cordis_wasm_host::DEFAULT_MAX_PAYLOAD_BYTES`.
+pub const DEFAULT_MAX_WIRE_PAYLOAD_BYTES: usize = 1024 * 1024;
+
+/// Maximum `postcard` wire payload size enforced by [`encode`] and [`decode`].
+pub const MAX_WIRE_PAYLOAD_BYTES: usize = DEFAULT_MAX_WIRE_PAYLOAD_BYTES;
 
 /// Errors produced by the Cordis WASM guest SDK.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -13,6 +21,13 @@ pub enum GuestError {
     TrailingBytes {
         /// Number of unconsumed trailing bytes.
         remaining: usize,
+    },
+    /// Wire payload exceeded the configured byte limit.
+    PayloadTooLarge {
+        /// Observed or attempted payload size in bytes.
+        size: usize,
+        /// Maximum permitted payload size in bytes.
+        limit: usize,
     },
     /// Host import returned an error string.
     Host(String),
@@ -26,6 +41,12 @@ impl fmt::Display for GuestError {
             Self::Postcard(err) => write!(f, "postcard codec error: {err}"),
             Self::TrailingBytes { remaining } => {
                 write!(f, "postcard trailing bytes rejected ({remaining} unread)")
+            }
+            Self::PayloadTooLarge { size, limit } => {
+                write!(
+                    f,
+                    "wire payload size {size} bytes exceeds limit of {limit} bytes"
+                )
             }
             Self::Host(msg) => f.write_str(msg),
             Self::HandlerNotFound(event) => {
@@ -47,13 +68,93 @@ impl From<GuestError> for String {
     }
 }
 
-/// Encodes any `Serialize` value into a `postcard` binary frame.
-pub fn encode<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, GuestError> {
-    postcard::to_allocvec(value).map_err(GuestError::from)
+struct BoundedAllocVec<'a> {
+    buf: Vec<u8>,
+    limit: usize,
+    overflow_size: &'a mut Option<usize>,
 }
 
-/// Decodes a `postcard` binary frame into `T`, rejecting any trailing unread bytes.
-pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, GuestError> {
+impl Flavor for BoundedAllocVec<'_> {
+    type Output = Vec<u8>;
+
+    fn try_push(&mut self, data: u8) -> Result<(), postcard::Error> {
+        let next_len = self.buf.len().saturating_add(1);
+        if next_len > self.limit {
+            *self.overflow_size = Some(next_len);
+            return Err(postcard::Error::SerializeBufferFull);
+        }
+        self.buf.push(data);
+        Ok(())
+    }
+
+    fn try_extend(&mut self, data: &[u8]) -> Result<(), postcard::Error> {
+        let next_len = self.buf.len().saturating_add(data.len());
+        if next_len > self.limit {
+            *self.overflow_size = Some(next_len);
+            return Err(postcard::Error::SerializeBufferFull);
+        }
+        self.buf.extend_from_slice(data);
+        Ok(())
+    }
+
+    fn finalize(self) -> Result<Self::Output, postcard::Error> {
+        Ok(self.buf)
+    }
+}
+
+/// Encodes any `Serialize` value into a `postcard` binary frame, rejecting payloads
+/// larger than `max_bytes` before allocating beyond the limit.
+///
+/// # Example
+///
+/// ```
+/// use cordis_guest::codec::{decode_bounded, encode_bounded, GuestError};
+///
+/// let bytes = encode_bounded(&42u32, 16).unwrap();
+/// assert_eq!(decode_bounded::<u32>(&bytes, 16).unwrap(), 42);
+/// assert!(matches!(
+///     encode_bounded(&[0u8; 32][..], 8),
+///     Err(GuestError::PayloadTooLarge { limit: 8, .. })
+/// ));
+/// ```
+pub fn encode_bounded<T: Serialize + ?Sized>(
+    value: &T,
+    max_bytes: usize,
+) -> Result<Vec<u8>, GuestError> {
+    let mut overflow_size = None;
+    let flavor = BoundedAllocVec {
+        buf: Vec::new(),
+        limit: max_bytes,
+        overflow_size: &mut overflow_size,
+    };
+    match postcard::serialize_with_flavor(value, flavor) {
+        Ok(bytes) => Ok(bytes),
+        Err(postcard::Error::SerializeBufferFull) => {
+            if let Some(size) = overflow_size {
+                Err(GuestError::PayloadTooLarge {
+                    size,
+                    limit: max_bytes,
+                })
+            } else {
+                Err(GuestError::Postcard(postcard::Error::SerializeBufferFull))
+            }
+        }
+        Err(err) => Err(GuestError::Postcard(err)),
+    }
+}
+
+/// Decodes a `postcard` binary frame into `T`, rejecting frames larger than `max_bytes`
+/// and rejecting any trailing unread bytes.
+pub fn decode_bounded<T: DeserializeOwned>(
+    bytes: &[u8],
+    max_bytes: usize,
+) -> Result<T, GuestError> {
+    if bytes.len() > max_bytes {
+        return Err(GuestError::PayloadTooLarge {
+            size: bytes.len(),
+            limit: max_bytes,
+        });
+    }
     let (value, trailing) = postcard::take_from_bytes(bytes).map_err(GuestError::from)?;
     if !trailing.is_empty() {
         return Err(GuestError::TrailingBytes {
@@ -61,4 +162,16 @@ pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, GuestError> {
         });
     }
     Ok(value)
+}
+
+/// Encodes any `Serialize` value into a `postcard` binary frame bounded by
+/// [`DEFAULT_MAX_WIRE_PAYLOAD_BYTES`].
+pub fn encode<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, GuestError> {
+    encode_bounded(value, DEFAULT_MAX_WIRE_PAYLOAD_BYTES)
+}
+
+/// Decodes a `postcard` binary frame bounded by [`DEFAULT_MAX_WIRE_PAYLOAD_BYTES`] into `T`,
+/// rejecting any trailing unread bytes.
+pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, GuestError> {
+    decode_bounded(bytes, DEFAULT_MAX_WIRE_PAYLOAD_BYTES)
 }

@@ -20,6 +20,12 @@ pub const SERVICE_LOGGER: &str = "logger";
 pub const SERVICE_ENV: &str = "env";
 /// Canonical host RPC service name for HTTP server route registration.
 pub const SERVICE_SERVER: &str = "server";
+/// Canonical host RPC service name for server-side rendering hooks and fragments.
+pub const SERVICE_SSR: &str = "ssr";
+/// Canonical host RPC service name for workspace package manager queries.
+pub const SERVICE_PACKAGE_MANAGER: &str = "package_manager";
+/// Canonical host RPC service name for extended virtual filesystem mutations (`mkdir`, `remove`, `rename`).
+pub const SERVICE_FS_EXT: &str = "fs_ext";
 
 /// Typed `postcard` client for the `http` host service.
 pub mod http {
@@ -117,8 +123,20 @@ pub mod timer {
         pub cancelled: bool,
     }
 
-    /// Schedules a one-shot timer that emits `event_name` with `payload` after `delay_ms`.
-    pub fn set_timeout(
+    /// Schedules a one-shot timer that emits `event_name` with a `postcard`-encoded `payload`
+    /// after `delay_ms`.
+    pub fn set_timeout<T: Serialize + ?Sized>(
+        delay_ms: u64,
+        event_name: &str,
+        payload: &T,
+    ) -> Result<u64, GuestError> {
+        let bytes = crate::codec::encode(payload)?;
+        set_timeout_raw(delay_ms, event_name, bytes)
+    }
+
+    /// Schedules a one-shot timer that emits `event_name` with pre-encoded raw `payload` bytes
+    /// after `delay_ms`.
+    pub fn set_timeout_raw(
         delay_ms: u64,
         event_name: &str,
         payload: Vec<u8>,
@@ -136,8 +154,20 @@ pub mod timer {
         Ok(resp.timer_id)
     }
 
-    /// Schedules a repeating interval timer that emits `event_name` with `payload` every `delay_ms`.
-    pub fn set_interval(
+    /// Schedules a repeating interval timer that emits `event_name` with a `postcard`-encoded
+    /// `payload` every `delay_ms`.
+    pub fn set_interval<T: Serialize + ?Sized>(
+        delay_ms: u64,
+        event_name: &str,
+        payload: &T,
+    ) -> Result<u64, GuestError> {
+        let bytes = crate::codec::encode(payload)?;
+        set_interval_raw(delay_ms, event_name, bytes)
+    }
+
+    /// Schedules a repeating interval timer that emits `event_name` with pre-encoded raw `payload`
+    /// bytes every `delay_ms`.
+    pub fn set_interval_raw(
         delay_ms: u64,
         event_name: &str,
         payload: Vec<u8>,
@@ -465,5 +495,261 @@ pub mod server {
             &UnregisterRouteRequest { route_id },
         )?;
         Ok(resp.removed)
+    }
+}
+
+/// Typed `postcard` client for the `ssr` host service.
+pub mod ssr {
+    use super::*;
+
+    /// Escaped head element contributed by a WASM plugin (wire-compatible with `cordis_ssr::HeadElement`).
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum HeadElement {
+        /// `<meta name="..." content="...">`
+        Meta {
+            /// Meta `name` attribute.
+            name: String,
+            /// Meta `content` attribute.
+            content: String,
+        },
+        /// `<link rel="..." href="...">`
+        Link {
+            /// Link `rel` attribute.
+            rel: String,
+            /// Link `href` attribute.
+            href: String,
+        },
+        /// `<style>...</style>` CSS text.
+        Style(String),
+    }
+
+    /// Fragment body payload returned by SSR fragment renderers (wire-compatible with `cordis_ssr::FragmentBody`).
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum FragmentBody {
+        /// Plain text to be HTML-escaped by the host.
+        Text(String),
+        /// Pre-escaped HTML markup.
+        Markup(String),
+        /// Render error message.
+        Error(String),
+    }
+
+    /// Deferred SSR fragment request envelope (wire-compatible with `cordis_ssr::FragmentRequest`).
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct FragmentRequest {
+        /// Suspense slot identifier assigned by the host renderer.
+        pub slot_id: u64,
+        /// Target WASM plugin name.
+        pub plugin: String,
+        /// Named fragment entrypoint exported by the plugin.
+        pub fragment: String,
+        /// Request path being rendered.
+        pub path: String,
+        /// Opaque binary `postcard`-encoded props payload.
+        pub props: Vec<u8>,
+    }
+
+    /// Deferred SSR fragment response envelope (wire-compatible with `cordis_ssr::FragmentResponse`).
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct FragmentResponse {
+        /// Matching suspense slot identifier.
+        pub slot_id: u64,
+        /// Optional head elements contributed by the guest.
+        pub head: Vec<HeadElement>,
+        /// Fragment body or error.
+        pub body: FragmentBody,
+    }
+
+    /// Request to render a named SSR fragment through the host `ssr` service (`ssr::render_fragment`).
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct RenderFragmentRequest {
+        /// Named fragment identifier.
+        pub fragment: String,
+        /// Request path being rendered.
+        pub path: String,
+        /// `postcard`-encoded props payload.
+        pub props: Vec<u8>,
+    }
+
+    /// Response returned by `ssr::render_fragment`.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct RenderFragmentResponse {
+        /// Head elements emitted while rendering the fragment.
+        pub head: Vec<HeadElement>,
+        /// Rendered fragment body or error.
+        pub body: FragmentBody,
+    }
+
+    /// Request to register a `<head>` rendering hook routed to a guest event (`ssr::register_head_hook`).
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct RegisterHeadHookRequest {
+        /// Event name delivered to `lifecycle.on-event` when rendering `<head>`.
+        pub event_name: String,
+        /// Ordering priority (lower values execute earlier).
+        pub priority: i32,
+    }
+
+    /// Response returned by `ssr::register_head_hook`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct RegisterHeadHookResponse {
+        /// Host-assigned head hook handle ID.
+        pub hook_id: u64,
+    }
+
+    /// Request to unregister a previously registered `<head>` hook (`ssr::unregister_head_hook`).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct UnregisterHeadHookRequest {
+        /// Hook ID returned by [`register_head_hook`].
+        pub hook_id: u64,
+    }
+
+    /// Response returned by `ssr::unregister_head_hook`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct UnregisterHeadHookResponse {
+        /// `true` if the hook existed and was removed.
+        pub removed: bool,
+    }
+
+    /// Renders a named SSR fragment with typed `postcard`-encoded `props`.
+    pub fn render_fragment<P: Serialize + ?Sized>(
+        fragment: &str,
+        path: &str,
+        props: &P,
+    ) -> Result<RenderFragmentResponse, GuestError> {
+        let props_bytes = crate::codec::encode(props)?;
+        call_service(
+            SERVICE_SSR,
+            "render_fragment",
+            &RenderFragmentRequest {
+                fragment: fragment.to_string(),
+                path: path.to_string(),
+                props: props_bytes,
+            },
+        )
+    }
+
+    /// Registers a `<head>` rendering hook routed to `event_name` with the given `priority`.
+    pub fn register_head_hook(event_name: &str, priority: i32) -> Result<u64, GuestError> {
+        let resp: RegisterHeadHookResponse = call_service(
+            SERVICE_SSR,
+            "register_head_hook",
+            &RegisterHeadHookRequest {
+                event_name: event_name.to_string(),
+                priority,
+            },
+        )?;
+        Ok(resp.hook_id)
+    }
+
+    /// Unregisters a previously registered `<head>` rendering hook by ID.
+    pub fn unregister_head_hook(hook_id: u64) -> Result<bool, GuestError> {
+        let resp: UnregisterHeadHookResponse = call_service(
+            SERVICE_SSR,
+            "unregister_head_hook",
+            &UnregisterHeadHookRequest { hook_id },
+        )?;
+        Ok(resp.removed)
+    }
+}
+
+/// Typed `postcard` client for the `package_manager` host service.
+pub mod package_manager {
+    use super::*;
+
+    /// Resolved workspace package metadata (wire-compatible with `cordis_package_manager::wire::WirePackageState`).
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct PackageInfo {
+        /// Package name (e.g. `"cordis"` or `"@cordisjs/core"`).
+        pub name: String,
+        /// Optional resolved version string.
+        pub version: Option<String>,
+        /// Resolution identifier or registry specifier.
+        pub resolution: String,
+        /// Whether this package is a local workspace package.
+        pub local: bool,
+        /// Canonical virtual or filesystem path to the package root.
+        pub realpath: String,
+    }
+
+    /// Request to inspect a single installed package (`package_manager::get`).
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct GetPackageRequest {
+        /// Package name to look up.
+        pub name: String,
+    }
+
+    /// Response returned by `package_manager::get`.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct GetPackageResponse {
+        /// Package metadata if installed/known.
+        pub package: Option<PackageInfo>,
+    }
+
+    /// Response returned by `package_manager::list`.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct ListPackagesResponse {
+        /// All installed/known packages visible to this workspace.
+        pub packages: Vec<PackageInfo>,
+    }
+
+    /// Request to resolve a package specifier (`package_manager::resolve`).
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct ResolvePackageRequest {
+        /// Package or module specifier to resolve.
+        pub specifier: String,
+        /// Optional base directory for relative resolution.
+        pub from_dir: Option<String>,
+    }
+
+    /// Response returned by `package_manager::resolve`.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct ResolvePackageResponse {
+        /// Resolved entry path if found.
+        pub resolved_path: Option<String>,
+    }
+
+    /// Active package manager agent metadata (`package_manager::agent`).
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct AgentInfoResponse {
+        /// Detected agent name (e.g. `"npm"`, `"pnpm"`, `"yarn"`).
+        pub name: String,
+        /// Detected agent version, if available.
+        pub version: Option<String>,
+    }
+
+    /// Looks up metadata for a single package by name.
+    pub fn get(name: &str) -> Result<Option<PackageInfo>, GuestError> {
+        let resp: GetPackageResponse = call_service(
+            SERVICE_PACKAGE_MANAGER,
+            "get",
+            &GetPackageRequest {
+                name: name.to_string(),
+            },
+        )?;
+        Ok(resp.package)
+    }
+
+    /// Lists all workspace/installed packages reported by the host `package_manager` service.
+    pub fn list() -> Result<Vec<PackageInfo>, GuestError> {
+        let resp: ListPackagesResponse = call_service(SERVICE_PACKAGE_MANAGER, "list", &())?;
+        Ok(resp.packages)
+    }
+
+    /// Resolves a package `specifier`, optionally relative to `from_dir`.
+    pub fn resolve(specifier: &str, from_dir: Option<&str>) -> Result<Option<String>, GuestError> {
+        let resp: ResolvePackageResponse = call_service(
+            SERVICE_PACKAGE_MANAGER,
+            "resolve",
+            &ResolvePackageRequest {
+                specifier: specifier.to_string(),
+                from_dir: from_dir.map(ToString::to_string),
+            },
+        )?;
+        Ok(resp.resolved_path)
+    }
+
+    /// Queries the active package manager agent name and version.
+    pub fn agent() -> Result<AgentInfoResponse, GuestError> {
+        call_service(SERVICE_PACKAGE_MANAGER, "agent", &())
     }
 }
