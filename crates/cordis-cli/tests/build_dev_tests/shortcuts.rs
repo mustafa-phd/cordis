@@ -88,8 +88,11 @@ async fn dev_coordinator_rebuild_all_clears_debounce_and_rebuilds_all_plugins() 
         PluginBuildConfig {
             id: Some("plugin-a".to_string()),
             source: "./plugin-a".to_string(),
+            toolchain: None,
+            sign_key: None,
             watch: Vec::new(),
             watch_ignore: Vec::new(),
+            ignore_dirs: Vec::new(),
             watch_extensions: Vec::new(),
             build: vec![p1_dir.join("build.sh").to_string_lossy().into_owned()],
             output: "./dist/plugin-a.wasm".to_string(),
@@ -98,8 +101,11 @@ async fn dev_coordinator_rebuild_all_clears_debounce_and_rebuilds_all_plugins() 
         PluginBuildConfig {
             id: Some("plugin-b".to_string()),
             source: "./plugin-b".to_string(),
+            toolchain: None,
+            sign_key: None,
             watch: Vec::new(),
             watch_ignore: Vec::new(),
+            ignore_dirs: Vec::new(),
             watch_extensions: Vec::new(),
             build: vec![p2_dir.join("build.sh").to_string_lossy().into_owned()],
             output: "./dist/plugin-b.wasm".to_string(),

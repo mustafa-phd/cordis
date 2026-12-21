@@ -14,13 +14,14 @@ use super::options::{
 };
 use super::types::{
     BuildOptions, CORDIS_VERSION, CheckOptions, CliAction, ConfigFormat, ConfigOptions, DevOptions,
-    DoctorOptions, InfoOptions, KeygenOptions, RunOptions, SignLedgerOptions, SignWasmOptions,
-    VerifyWasmOptions,
+    DoctorOptions, InfoOptions, KeygenOptions, ManifestAction, ManifestCompileOptions,
+    ManifestInspectOptions, ManifestValidateOptions, RunOptions, SignLedgerOptions,
+    SignWasmOptions, VerifyWasmOptions, WitOptions,
 };
 use crate::config::{DEFAULT_DEV_DEBOUNCE_MS, DEFAULT_DEV_HMR_PORT, WorkerConfig};
 use crate::{
-    ArgvInput, Cli, CliConfig, CliError, CommandConfig, Input, OptionConfig, SUPPORTED_SHELLS,
-    Shell, Value, generate_completions,
+    ArgvInput, Cli, CliConfig, CliError, CommandAlias, CommandConfig, Input, OptionConfig,
+    SUPPORTED_SHELLS, Shell, Value, generate_completions,
 };
 
 /// Registers the root `--version` option and `init`, `new`, `run`, `build`, `dev`, `info`,
@@ -578,6 +579,134 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
         Ok(None)
     });
 
+    // `cordis wit [--out <path>]` (and `cordis wit export [--out <path>]`)
+    let wit_cmd = cli
+        .command(
+            "wit",
+            "Export the embedded cordis:plugin@0.1.0 WIT contract to stdout or a file",
+            CommandConfig::default(),
+        )
+        .expect("wit command should register");
+    wit_cmd
+        .option(
+            "-o, --out [path:string]",
+            "Write the WIT contract to a file path instead of stdout",
+            OptionConfig::default(),
+        )
+        .expect("--out option should register");
+    wit_cmd.alias("wit.export", CommandAlias::default());
+    let wit_slot = Arc::clone(&pending_action);
+    wit_cmd.action(move |argv| {
+        let out_path = match argv.options.get("out") {
+            None => None,
+            Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+            Some(_) => return Err("--out requires a non-empty file path".to_string()),
+        };
+        *lock(&wit_slot) = Some(CliAction::Wit(WitOptions { out_path }));
+        Ok(None)
+    });
+
+    // `cordis manifest` parent command + `compile`, `inspect`, `validate` subcommands
+    let manifest_cmd = cli
+        .command(
+            "manifest",
+            "Compile, inspect, and validate binary .postcard WASM plugin manifests",
+            CommandConfig::default(),
+        )
+        .expect("manifest command should register");
+    manifest_cmd.action(|_| {
+        Err(
+            "manifest requires a subcommand (expected one of: compile, inspect, validate)"
+                .to_string(),
+        )
+    });
+
+    let manifest_compile_cmd = cli
+        .command(
+            "manifest.compile <input:string>",
+            "Compile a JSON plugin manifest into a validated binary .postcard sidecar",
+            CommandConfig::default(),
+        )
+        .expect("manifest.compile command should register");
+    manifest_compile_cmd.alias("manifest.build", CommandAlias::default());
+    manifest_compile_cmd
+        .option(
+            "-o, --out [path:string]",
+            "Output path for the binary .postcard manifest (defaults to <input>.postcard)",
+            OptionConfig::default(),
+        )
+        .expect("--out option should register");
+    let manifest_compile_slot = Arc::clone(&pending_action);
+    manifest_compile_cmd.action(move |argv| {
+        let input_path = argv
+            .args
+            .first()
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(ToString::to_string)
+            .ok_or_else(|| "manifest compile requires an <input> JSON manifest path".to_string())?;
+        let out_path = match argv.options.get("out") {
+            None => None,
+            Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+            Some(_) => return Err("--out requires a non-empty output file path".to_string()),
+        };
+        *lock(&manifest_compile_slot) = Some(CliAction::Manifest(ManifestAction::Compile(
+            ManifestCompileOptions {
+                input_path,
+                out_path,
+            },
+        )));
+        Ok(None)
+    });
+
+    let manifest_inspect_cmd = cli
+        .command(
+            "manifest.inspect <path:string>",
+            "Inspect a binary .postcard (or explicit .json) WASM plugin manifest",
+            CommandConfig::default(),
+        )
+        .expect("manifest.inspect command should register");
+    register_json_option(&manifest_inspect_cmd);
+    let manifest_inspect_slot = Arc::clone(&pending_action);
+    manifest_inspect_cmd.action(move |argv| {
+        let path = argv
+            .args
+            .first()
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(ToString::to_string)
+            .ok_or_else(|| "manifest inspect requires a <path> manifest file".to_string())?;
+        let json = extract_json_option(argv);
+        *lock(&manifest_inspect_slot) = Some(CliAction::Manifest(ManifestAction::Inspect(
+            ManifestInspectOptions { path, json },
+        )));
+        Ok(None)
+    });
+
+    let manifest_validate_cmd = cli
+        .command(
+            "manifest.validate <path:string>",
+            "Validate a binary .postcard (or explicit .json) WASM plugin manifest",
+            CommandConfig::default(),
+        )
+        .expect("manifest.validate command should register");
+    register_json_option(&manifest_validate_cmd);
+    let manifest_validate_slot = Arc::clone(&pending_action);
+    manifest_validate_cmd.action(move |argv| {
+        let path = argv
+            .args
+            .first()
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(ToString::to_string)
+            .ok_or_else(|| "manifest validate requires a <path> manifest file".to_string())?;
+        let json = extract_json_option(argv);
+        *lock(&manifest_validate_slot) = Some(CliAction::Manifest(ManifestAction::Validate(
+            ManifestValidateOptions { path, json },
+        )));
+        Ok(None)
+    });
+
     // `cordis completions <shell>`
     let completions_cmd = cli
         .command(
@@ -670,7 +799,7 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
     let build_cmd = cli
         .command(
             "build [path]",
-            "Compile declared Rust WASM plugin sources into .wasm modules",
+            "Compile declared polyglot WASM plugin sources (Rust, C/C++, Go/TinyGo, Python, JS/TS) into .wasm modules",
             CommandConfig::default(),
         )
         .expect("build command should register");
@@ -721,7 +850,7 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
     let dev_cmd = cli
         .command(
             "dev [path]",
-            "Build WASM plugins, start Cordis in watch mode, and rebuild/reload on source changes",
+            "Build polyglot WASM plugins, start Cordis in watch mode, and rebuild/reload on source changes",
             CommandConfig::default(),
         )
         .expect("dev command should register");

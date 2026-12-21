@@ -35,6 +35,10 @@ pub enum CliAction {
     SignLedger(SignLedgerOptions),
     /// Verify a `.wasm` plugin artifact against its detached `.wasm.sig` signature (`cordis verify-wasm <wasm>`).
     VerifyWasm(VerifyWasmOptions),
+    /// Export the embedded `cordis:plugin@0.1.0` WIT contract (`cordis wit [--out <path>]`).
+    Wit(WitOptions),
+    /// Compile, inspect, or validate binary `.postcard` WASM plugin manifests (`cordis manifest ...`).
+    Manifest(ManifestAction),
     /// Emit a shell completion script (`cordis completions <shell>`).
     Completions(Shell),
     /// No-op invocation (e.g. bare `cordis` with no flags).
@@ -250,4 +254,42 @@ pub struct VerifyWasmOptions {
     pub sig_path: Option<String>,
     pub trust_keys: Vec<String>,
     pub plugin_name: Option<String>,
+}
+
+/// Resolved options for the `cordis wit` command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WitOptions {
+    pub out_path: Option<String>,
+}
+
+/// Resolved subcommand action for `cordis manifest`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ManifestAction {
+    /// Compile a JSON manifest (parsed with `sonic-rs`) into a validated binary `.postcard` sidecar.
+    Compile(ManifestCompileOptions),
+    /// Inspect an existing `.postcard` (or explicit `.json`) plugin manifest.
+    Inspect(ManifestInspectOptions),
+    /// Validate an existing `.postcard` (or explicit `.json`) plugin manifest.
+    Validate(ManifestValidateOptions),
+}
+
+/// Resolved options for `cordis manifest compile <input>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManifestCompileOptions {
+    pub input_path: String,
+    pub out_path: Option<String>,
+}
+
+/// Resolved options for `cordis manifest inspect <path>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManifestInspectOptions {
+    pub path: String,
+    pub json: bool,
+}
+
+/// Resolved options for `cordis manifest validate <path>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManifestValidateOptions {
+    pub path: String,
+    pub json: bool,
 }

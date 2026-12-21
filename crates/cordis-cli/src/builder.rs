@@ -8,6 +8,7 @@ mod compile;
 mod dev;
 #[cfg(feature = "hmr")]
 mod hmr;
+mod toolchain;
 mod types;
 mod watch;
 
@@ -19,12 +20,17 @@ pub use compile::{
 pub use dev::{DevBuildEvent, DevWatchCoordinator, resolve_dev_signing_session, run_dev};
 #[cfg(feature = "hmr")]
 pub use hmr::{DevHmrServer, dev_build_event_to_reload_event};
+pub use toolchain::{
+    detect_plugin_toolchain, missing_toolchain_hint, preset_build_command, preset_watch_extensions,
+    preset_watch_filenames, resolve_plugin_toolchain,
+};
 pub use types::{
     BuildError, BuildRunOptions, BuildSummary, PluginBuildOutcome, PluginBuildSuccess,
     ResolvedPluginBuild, load_plugin_builds_from_file, resolve_plugin_builds,
 };
 pub use watch::{
-    SourceWatchIndex, compile_watch_ignore_matcher, matches_source_watch_path,
+    DEFAULT_IGNORED_WATCH_DIRS, SourceWatchIndex, compile_watch_ignore_matcher,
+    matches_source_watch_path, matches_source_watch_path_for_toolchain,
     matches_source_watch_path_with_filters, normalize_watch_extension, source_watch_filter,
-    try_source_watch_filter,
+    try_source_watch_filter, try_source_watch_filter_for_preset,
 };

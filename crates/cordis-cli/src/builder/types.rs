@@ -6,10 +6,11 @@ use std::time::Duration;
 
 use cordis_config_core::{interpolate_env, parse_yaml};
 
+use super::toolchain::{preset_build_command, resolve_plugin_toolchain};
 use super::watch::normalize_watch_extension;
 use crate::config::{
     DEFAULT_WASM_BUILD_TARGET, PluginBuildConfig, PluginBuildConfigError, PluginPolicyError,
-    extract_plugin_builds, validate_wasm_plugin_path,
+    PluginToolchain, extract_plugin_builds, validate_wasm_plugin_path,
 };
 
 static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -17,12 +18,14 @@ static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 /// Execution options shared by `cordis build` and `cordis dev`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BuildRunOptions {
-    /// Build with `--release` profile when using the default `cargo build` invocation.
+    /// Build with release optimizations enabled when using toolchain presets.
     pub release: bool,
-    /// Target triple for default `cargo build` invocations (defaults to `wasm32-wasip2`).
+    /// Target triple for presets that accept a target (Rust, C/C++, Go/TinyGo; defaults to `wasm32-wasip2`).
     pub target: String,
     /// Maximum number of independent plugins to compile concurrently.
     pub jobs: Option<usize>,
+    /// Optional ML-DSA-65 secret key path to sign built `.wasm` artifacts (`.wasm.sig`).
+    pub sign_key: Option<String>,
     /// Additional glob/path ignore patterns applied across all watched plugin roots.
     pub watch_ignore: Vec<String>,
     /// Additional file extensions applied across all watched plugin roots.
@@ -35,6 +38,7 @@ impl Default for BuildRunOptions {
             release: false,
             target: DEFAULT_WASM_BUILD_TARGET.to_string(),
             jobs: None,
+            sign_key: None,
             watch_ignore: Vec::new(),
             watch_extensions: Vec::new(),
         }
@@ -48,13 +52,19 @@ pub struct ResolvedPluginBuild {
     pub id: String,
     /// Canonical (best-effort) plugin source directory.
     pub source_dir: PathBuf,
+    /// Resolved polyglot toolchain preset (auto-detected or explicitly configured).
+    pub toolchain: PluginToolchain,
+    /// Optional resolved ML-DSA-65 secret key path for signing this plugin's `.wasm` output.
+    pub sign_key_path: Option<PathBuf>,
     /// Additional configured watch targets (files or directories, resolved to absolute paths).
     pub watch_targets: Vec<PathBuf>,
     /// Extra relative POSIX paths under `source_dir` explicitly allowed by the zero-regex watch filter.
     pub extra_watch_rel_paths: HashSet<String>,
     /// Merged ignore glob patterns (config + CLI) excluded from source watching.
     pub watch_ignore: Vec<String>,
-    /// Normalized lowercase file extensions (without leading `.`) that trigger rebuilds in O(1).
+    /// Extra directory component names excluded from source watching in O(1) via `HashSet`.
+    pub ignore_dirs: HashSet<String>,
+    /// Normalized lowercase extra file extensions (without leading `.`) that trigger rebuilds in O(1).
     pub watch_extensions: HashSet<String>,
     /// Destination `.wasm` artifact path (strictly validated).
     pub output_path: PathBuf,
@@ -64,9 +74,9 @@ pub struct ResolvedPluginBuild {
     pub command_argv: Vec<String>,
     /// Whether `command_argv` was synthesized as the default `cargo build` command.
     pub uses_default_cargo: bool,
-    /// Active target triple for default Cargo output discovery.
+    /// Active target triple for toolchain presets that accept a target triple.
     pub target: String,
-    /// Whether release profile is active for default Cargo output discovery.
+    /// Whether release profile is active for toolchain presets.
     pub release: bool,
 }
 
@@ -278,6 +288,14 @@ pub fn resolve_plugin_builds(
             }
         }
 
+        let mut ignore_dirs = HashSet::with_capacity(cfg.ignore_dirs.len());
+        for dir in &cfg.ignore_dirs {
+            let trimmed = dir.trim().trim_matches(['/', '\\']);
+            if !trimmed.is_empty() {
+                ignore_dirs.insert(trimmed.to_string());
+            }
+        }
+
         let mut watch_extensions =
             HashSet::with_capacity(cfg.watch_extensions.len() + options.watch_extensions.len());
         for ext in cfg.watch_extensions.iter().chain(&options.watch_extensions) {
@@ -286,27 +304,44 @@ pub fn resolve_plugin_builds(
             }
         }
 
-        let (command_argv, uses_default_cargo) = if cfg.build.is_empty() {
-            let mut argv = vec![
-                "cargo".to_string(),
-                "build".to_string(),
-                "--target".to_string(),
-                options.target.clone(),
-            ];
-            if options.release {
-                argv.push("--release".to_string());
-            }
-            (argv, true)
+        let toolchain = resolve_plugin_toolchain(cfg.toolchain, &source_dir);
+        let sign_key_path = options
+            .sign_key
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                cfg.sign_key
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|raw| resolve_relative_path(base_dir, Path::new(raw.trim())))
+            });
+
+        let (command_argv, uses_default_cargo, preset_artifact) = if cfg.build.is_empty() {
+            let (argv, preset_art) = preset_build_command(
+                toolchain,
+                &source_dir,
+                &output_path,
+                &options.target,
+                options.release,
+            );
+            let is_cargo = matches!(toolchain, PluginToolchain::Rust | PluginToolchain::Auto);
+            (argv, is_cargo, preset_art)
         } else {
-            (cfg.build.clone(), false)
+            (cfg.build.clone(), false, None)
         };
+
+        let artifact_path = artifact_path.or(preset_artifact);
 
         resolved.push(ResolvedPluginBuild {
             id,
             source_dir,
+            toolchain,
+            sign_key_path,
             watch_targets,
             extra_watch_rel_paths,
             watch_ignore,
+            ignore_dirs,
             watch_extensions,
             output_path,
             artifact_path,

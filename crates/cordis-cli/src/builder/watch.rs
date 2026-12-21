@@ -1,10 +1,41 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use cordis_fs::{GlobMatcher, WatchFilter};
 
+use super::toolchain::{preset_watch_extensions, preset_watch_filenames};
 use super::types::{BuildError, ResolvedPluginBuild};
+use crate::config::PluginToolchain;
+
+/// Default language build cache and VCS directory names excluded in O(1) via `HashSet`.
+pub const DEFAULT_IGNORED_WATCH_DIRS: &[&str] = &[
+    "target",
+    ".git",
+    "node_modules",
+    ".venv",
+    "__pycache__",
+    "zig-cache",
+    "dist",
+    "build",
+];
+
+static DEFAULT_IGNORED_DIR_SET: LazyLock<HashSet<&'static str>> =
+    LazyLock::new(|| DEFAULT_IGNORED_WATCH_DIRS.iter().copied().collect());
+
+static RUST_PRESET_EXT_SET: LazyLock<HashSet<String>> = LazyLock::new(|| {
+    preset_watch_extensions(PluginToolchain::Rust)
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
+});
+
+static RUST_PRESET_FILE_SET: LazyLock<HashSet<String>> = LazyLock::new(|| {
+    preset_watch_filenames(PluginToolchain::Rust)
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
+});
 
 /// Normalizes a configured watch extension by trimming whitespace, stripping leading `.`,
 /// and lowercasing ASCII characters (e.g. `".WIT"` -> `Some("wit")`).
@@ -123,6 +154,33 @@ pub fn try_source_watch_filter(
     )))
 }
 
+/// Builds a zero-regex [`WatchFilter::Predicate`] with compiled `watch_ignore` globs and
+/// O(1) `HashSet` extension, filename, and ignored-directory lookups for a resolved preset.
+pub fn try_source_watch_filter_for_preset(
+    extra_watch_rel_paths: HashSet<String>,
+    watch_ignore: &[String],
+    ignore_dirs: HashSet<String>,
+    preset_extensions: HashSet<String>,
+    preset_filenames: HashSet<String>,
+    watch_extensions: HashSet<String>,
+) -> Result<WatchFilter, BuildError> {
+    let ignore_matcher = compile_watch_ignore_matcher(watch_ignore)?;
+    Ok(WatchFilter::Predicate(Arc::new(
+        move |rel: &str, is_dir: bool| {
+            matches_source_watch_path_inner(
+                rel,
+                is_dir,
+                &extra_watch_rel_paths,
+                ignore_matcher.as_ref(),
+                &ignore_dirs,
+                &preset_extensions,
+                &preset_filenames,
+                &watch_extensions,
+            )
+        },
+    )))
+}
+
 /// Pure zero-regex predicate backing [`source_watch_filter`].
 pub fn matches_source_watch_path(
     rel: &str,
@@ -139,16 +197,72 @@ pub fn matches_source_watch_path(
     )
 }
 
+/// Pure zero-regex predicate evaluating O(1) `HashSet` watch rules for a specific [`PluginToolchain`].
+pub fn matches_source_watch_path_for_toolchain(
+    rel: &str,
+    is_dir: bool,
+    toolchain: PluginToolchain,
+    extra_watch_rel_paths: &HashSet<String>,
+    ignore_matcher: Option<&GlobMatcher>,
+    extra_ignore_dirs: &HashSet<String>,
+    watch_extensions: &HashSet<String>,
+) -> bool {
+    let preset_exts: HashSet<String> = preset_watch_extensions(toolchain)
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    let preset_files: HashSet<String> = preset_watch_filenames(toolchain)
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    matches_source_watch_path_inner(
+        rel,
+        is_dir,
+        extra_watch_rel_paths,
+        ignore_matcher,
+        extra_ignore_dirs,
+        &preset_exts,
+        &preset_files,
+        watch_extensions,
+    )
+}
+
 /// Pure zero-regex predicate backing [`try_source_watch_filter`].
 ///
-/// Rejects `target`, `.git`, and compiled `GlobMatcher` ignore matches first, always excludes
-/// `.wasm` outputs to prevent rebuild loops, and matches `extra_watch_rel_paths`, `Cargo.toml`,
-/// `Cargo.lock`, `.rs`, or any normalized extension in `watch_extensions` in O(1).
+/// Rejects default build cache directories (`target`, `.git`, `node_modules`, `.venv`,
+/// `__pycache__`, `zig-cache`, `dist`, `build`) via O(1) `HashSet` component checks and compiled
+/// `GlobMatcher` ignore matches first, always excludes `.wasm` and `.wasm.sig` outputs to prevent
+/// rebuild loops, always includes `.wit`, and matches `extra_watch_rel_paths`, Rust preset files,
+/// or any normalized extension in `watch_extensions` in O(1).
 pub fn matches_source_watch_path_with_filters(
     rel: &str,
     is_dir: bool,
     extra_watch_rel_paths: &HashSet<String>,
     ignore_matcher: Option<&GlobMatcher>,
+    watch_extensions: &HashSet<String>,
+) -> bool {
+    let empty_ignore_dirs = HashSet::new();
+    matches_source_watch_path_inner(
+        rel,
+        is_dir,
+        extra_watch_rel_paths,
+        ignore_matcher,
+        &empty_ignore_dirs,
+        &RUST_PRESET_EXT_SET,
+        &RUST_PRESET_FILE_SET,
+        watch_extensions,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn matches_source_watch_path_inner(
+    rel: &str,
+    is_dir: bool,
+    extra_watch_rel_paths: &HashSet<String>,
+    ignore_matcher: Option<&GlobMatcher>,
+    extra_ignore_dirs: &HashSet<String>,
+    preset_extensions: &HashSet<String>,
+    preset_filenames: &HashSet<String>,
     watch_extensions: &HashSet<String>,
 ) -> bool {
     let trimmed = rel.trim_matches(['/', '\\']);
@@ -157,7 +271,9 @@ pub fn matches_source_watch_path_with_filters(
     }
 
     for component in trimmed.split(['/', '\\']) {
-        if component == "target" || component == ".git" {
+        if DEFAULT_IGNORED_DIR_SET.contains(component)
+            || (!extra_ignore_dirs.is_empty() && extra_ignore_dirs.contains(component))
+        {
             return false;
         }
     }
@@ -178,9 +294,7 @@ pub fn matches_source_watch_path_with_filters(
     }
 
     let file_name = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
-    if let Some((_, ext)) = file_name.rsplit_once('.')
-        && ext.eq_ignore_ascii_case("wasm")
-    {
+    if is_excluded_wasm_output(file_name) {
         return false;
     }
 
@@ -188,25 +302,42 @@ pub fn matches_source_watch_path_with_filters(
         return true;
     }
 
-    if file_name == "Cargo.toml" || file_name == "Cargo.lock" {
+    if !preset_filenames.is_empty() && preset_filenames.contains(file_name) {
         return true;
     }
+
     if let Some((_, ext)) = file_name.rsplit_once('.') {
-        if ext.eq_ignore_ascii_case("rs") {
+        if ext.eq_ignore_ascii_case("wit") {
             return true;
         }
-        if !watch_extensions.is_empty() {
-            if watch_extensions.contains(ext) {
-                return true;
-            }
-            if ext.bytes().any(|b| b.is_ascii_uppercase())
-                && watch_extensions.contains(&ext.to_ascii_lowercase())
-            {
-                return true;
-            }
+        if matches_extension_set(ext, preset_extensions)
+            || matches_extension_set(ext, watch_extensions)
+        {
+            return true;
         }
     }
     false
+}
+
+fn is_excluded_wasm_output(file_name: &str) -> bool {
+    let bytes = file_name.as_bytes();
+    if bytes.len() >= 5 && bytes[bytes.len() - 5..].eq_ignore_ascii_case(b".wasm") {
+        return true;
+    }
+    if bytes.len() >= 9 && bytes[bytes.len() - 9..].eq_ignore_ascii_case(b".wasm.sig") {
+        return true;
+    }
+    false
+}
+
+fn matches_extension_set(ext: &str, set: &HashSet<String>) -> bool {
+    if set.is_empty() {
+        return false;
+    }
+    if set.contains(ext) {
+        return true;
+    }
+    ext.bytes().any(|b| b.is_ascii_uppercase()) && set.contains(&ext.to_ascii_lowercase())
 }
 
 fn matches_extra_watch(rel: &str, extra_watch_rel_paths: &HashSet<String>) -> bool {
@@ -233,6 +364,9 @@ pub struct SourceWatchIndex {
     exact_file_to_plugins: HashMap<PathBuf, Vec<usize>>,
     pub(super) root_extra_watch: HashMap<PathBuf, HashSet<String>>,
     root_watch_ignore: HashMap<PathBuf, Vec<String>>,
+    root_ignore_dirs: HashMap<PathBuf, HashSet<String>>,
+    root_preset_extensions: HashMap<PathBuf, HashSet<String>>,
+    root_preset_filenames: HashMap<PathBuf, HashSet<String>>,
     root_watch_extensions: HashMap<PathBuf, HashSet<String>>,
 }
 
@@ -244,8 +378,10 @@ impl SourceWatchIndex {
             index.register_dir(
                 spec.source_dir.clone(),
                 idx,
+                spec.toolchain,
                 &spec.extra_watch_rel_paths,
                 &spec.watch_ignore,
+                &spec.ignore_dirs,
                 &spec.watch_extensions,
             );
             for target in &spec.watch_targets {
@@ -255,8 +391,10 @@ impl SourceWatchIndex {
                     index.register_dir(
                         target.clone(),
                         idx,
+                        spec.toolchain,
                         &HashSet::new(),
                         &spec.watch_ignore,
+                        &spec.ignore_dirs,
                         &spec.watch_extensions,
                     );
                 }
@@ -265,12 +403,15 @@ impl SourceWatchIndex {
         index
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn register_dir(
         &mut self,
         dir: PathBuf,
         plugin_idx: usize,
+        toolchain: PluginToolchain,
         extra_rel: &HashSet<String>,
         watch_ignore: &[String],
+        ignore_dirs: &HashSet<String>,
         watch_extensions: &HashSet<String>,
     ) {
         let entry = self.root_to_plugins.entry(dir.clone()).or_default();
@@ -286,6 +427,23 @@ impl SourceWatchIndex {
                 ignores.push(pattern.clone());
             }
         }
+
+        let dir_ignores = self.root_ignore_dirs.entry(dir.clone()).or_default();
+        dir_ignores.extend(ignore_dirs.iter().cloned());
+
+        let preset_exts = self.root_preset_extensions.entry(dir.clone()).or_default();
+        preset_exts.extend(
+            preset_watch_extensions(toolchain)
+                .iter()
+                .map(|s| (*s).to_string()),
+        );
+
+        let preset_files = self.root_preset_filenames.entry(dir.clone()).or_default();
+        preset_files.extend(
+            preset_watch_filenames(toolchain)
+                .iter()
+                .map(|s| (*s).to_string()),
+        );
 
         let exts = self.root_watch_extensions.entry(dir).or_default();
         exts.extend(watch_extensions.iter().cloned());
@@ -309,6 +467,21 @@ impl SourceWatchIndex {
             .get(dir)
             .map(Vec::as_slice)
             .unwrap_or(&[])
+    }
+
+    /// Returns the merged extra `ignore_dirs` configured for `dir`.
+    pub fn ignore_dirs_for(&self, dir: &Path) -> Option<&HashSet<String>> {
+        self.root_ignore_dirs.get(dir)
+    }
+
+    /// Returns the merged preset watch extensions for `dir`.
+    pub fn preset_extensions_for(&self, dir: &Path) -> Option<&HashSet<String>> {
+        self.root_preset_extensions.get(dir)
+    }
+
+    /// Returns the merged preset watch filenames for `dir`.
+    pub fn preset_filenames_for(&self, dir: &Path) -> Option<&HashSet<String>> {
+        self.root_preset_filenames.get(dir)
     }
 
     /// Returns the merged normalized `watch_extensions` configured for `dir`.

@@ -17,7 +17,7 @@ use super::types::{
     BuildError, BuildRunOptions, PluginBuildOutcome, PluginBuildSuccess, ResolvedPluginBuild,
     canonicalize_best_effort, load_plugin_builds_from_file,
 };
-use super::watch::{SourceWatchIndex, try_source_watch_filter};
+use super::watch::{SourceWatchIndex, try_source_watch_filter_for_preset};
 use crate::cli::DevOptions;
 use crate::integrity_cli::load_secret_key;
 use crate::runtime::build_logger;
@@ -115,9 +115,21 @@ impl DevWatchCoordinator {
                 ))
             })?;
             let watch_ignore = index.watch_ignore_for(dir);
+            let ignore_dirs = index.ignore_dirs_for(dir).cloned().unwrap_or_default();
+            let preset_extensions = index
+                .preset_extensions_for(dir)
+                .cloned()
+                .unwrap_or_default();
+            let preset_filenames = index.preset_filenames_for(dir).cloned().unwrap_or_default();
             let watch_extensions = index.watch_extensions_for(dir).cloned().unwrap_or_default();
-            let filter =
-                try_source_watch_filter(extra_rel.clone(), watch_ignore, watch_extensions)?;
+            let filter = try_source_watch_filter_for_preset(
+                extra_rel.clone(),
+                watch_ignore,
+                ignore_dirs,
+                preset_extensions,
+                preset_filenames,
+                watch_extensions,
+            )?;
             compiled_dir_watches.push((dir.clone(), url, filter));
         }
 
@@ -468,6 +480,7 @@ pub async fn run_dev(
         release: options.release,
         target: options.target.clone(),
         jobs: options.jobs,
+        sign_key: options.sign_key.clone(),
         watch_ignore: options.watch_ignore.clone(),
         watch_extensions: options.watch_extensions.clone(),
     };

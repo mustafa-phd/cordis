@@ -37,6 +37,8 @@ mod runtime;
 pub mod suggest;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub mod supervisor;
+#[cfg(feature = "runtime")]
+pub mod tooling_cli;
 pub mod types;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub mod worker;
@@ -48,22 +50,26 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub use builder::{
-    BuildError, BuildRunOptions, BuildSummary, DevBuildEvent, DevWatchCoordinator,
-    PluginBuildOutcome, PluginBuildSuccess, ResolvedPluginBuild, SourceWatchIndex,
-    atomic_write_wasm, atomic_write_wasm_signature, build_all_plugins,
+    BuildError, BuildRunOptions, BuildSummary, DEFAULT_IGNORED_WATCH_DIRS, DevBuildEvent,
+    DevWatchCoordinator, PluginBuildOutcome, PluginBuildSuccess, ResolvedPluginBuild,
+    SourceWatchIndex, atomic_write_wasm, atomic_write_wasm_signature, build_all_plugins,
     build_all_plugins_with_signing, build_single_plugin, build_single_plugin_with_signing,
-    compile_watch_ignore_matcher, load_plugin_builds_from_file, matches_source_watch_path,
-    matches_source_watch_path_with_filters, normalize_watch_extension, resolve_dev_signing_session,
-    resolve_plugin_builds, run_build, run_dev, source_watch_filter, try_source_watch_filter,
+    compile_watch_ignore_matcher, detect_plugin_toolchain, load_plugin_builds_from_file,
+    matches_source_watch_path, matches_source_watch_path_for_toolchain,
+    matches_source_watch_path_with_filters, missing_toolchain_hint, normalize_watch_extension,
+    preset_build_command, preset_watch_extensions, preset_watch_filenames,
+    resolve_dev_signing_session, resolve_plugin_builds, resolve_plugin_toolchain, run_build,
+    run_dev, source_watch_filter, try_source_watch_filter, try_source_watch_filter_for_preset,
 };
 #[cfg(all(feature = "runtime", feature = "hmr", not(target_arch = "wasm32")))]
 pub use builder::{DevHmrServer, dev_build_event_to_reload_event};
 #[cfg(feature = "runtime")]
 pub use cli::{
     BuildOptions, CORDIS_VERSION, CheckOptions, CliAction, ConfigFormat, ConfigOptions, DevOptions,
-    DoctorOptions, GraphFormat, InfoOptions, KeygenOptions, RunOptions, ScaffoldActionOptions,
-    SignLedgerOptions, SignWasmOptions, VerifyWasmOptions, build_cli, parse_args, parse_input,
-    render_completions,
+    DoctorOptions, GraphFormat, InfoOptions, KeygenOptions, ManifestAction, ManifestCompileOptions,
+    ManifestInspectOptions, ManifestValidateOptions, RunOptions, ScaffoldActionOptions,
+    SignLedgerOptions, SignWasmOptions, VerifyWasmOptions, WitOptions, build_cli, parse_args,
+    parse_input, render_completions,
 };
 pub use command::{
     ActionFn, Argv, Command, CommandAlias, CommandConfig, DefinitionError, OptionConfig, OptionDef,
@@ -74,8 +80,8 @@ pub use completions::{SUPPORTED_SHELLS, Shell, generate_completions};
 pub use config::{
     DEFAULT_CONFIG_PATH, DEFAULT_DEV_DEBOUNCE_MS, DEFAULT_DEV_HMR_PORT, DEFAULT_WASM_BUILD_TARGET,
     DaemonConfig, EXIT_CODE_FATAL, EXIT_CODE_RELOAD, EnvLoadOptions, PluginBuildConfig,
-    PluginBuildConfigError, PluginPolicyError, SignalKind, WASM_MANIFEST_SIDECAR_EXT, WorkerConfig,
-    extract_plugin_builds, validate_wasm_plugin_path,
+    PluginBuildConfigError, PluginPolicyError, PluginToolchain, SignalKind,
+    WASM_MANIFEST_SIDECAR_EXT, WorkerConfig, extract_plugin_builds, validate_wasm_plugin_path,
 };
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub use config::{find_wasm_sidecar_manifest, load_wasm_manifest_file};
@@ -127,6 +133,15 @@ pub use policy::{ExitDecision, SupervisorPolicy, WorkerExitStatus};
 pub use suggest::{edit_distance, find_closest_match};
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub use supervisor::{Supervisor, SupervisorOutcome, WORKER_IPC_FLAG, WorkerLaunchSpec};
+#[cfg(feature = "runtime")]
+pub use tooling_cli::CORDIS_PLUGIN_WIT;
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+pub use tooling_cli::{
+    ManifestCompileOutput, ManifestInspectOutput, ManifestValidateOutput, WitExportOutput,
+    default_manifest_output_path, format_manifest_compile_output, format_manifest_inspect_output,
+    format_manifest_validate_output, run_manifest_compile, run_manifest_inspect,
+    run_manifest_validate, run_wit,
+};
 pub use types::{CliSyntaxError, ParamType, TypeParser, Value, builtin_types, parse_js_number};
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub use worker::{

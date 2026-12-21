@@ -167,8 +167,11 @@ fn postcard_ipc_roundtrips_all_message_types_and_enforces_frame_limits() {
                 plugin_builds: vec![cordis_cli::PluginBuildConfig {
                     id: Some("demo".to_string()),
                     source: "./plugins/demo".to_string(),
+                    toolchain: None,
+                    sign_key: None,
                     watch: vec!["src".to_string()],
                     watch_ignore: Vec::new(),
+                    ignore_dirs: Vec::new(),
                     watch_extensions: Vec::new(),
                     build: vec![
                         "cargo".to_string(),

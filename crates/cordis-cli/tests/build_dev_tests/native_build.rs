@@ -175,8 +175,11 @@ fn o1_source_watch_index_resolves_nested_paths_without_linear_scans() {
         PluginBuildConfig {
             id: Some("a".to_string()),
             source: "./plugins/a".to_string(),
+            toolchain: None,
+            sign_key: None,
             watch: vec!["../../shared/common.rs".to_string()],
             watch_ignore: Vec::new(),
+            ignore_dirs: Vec::new(),
             watch_extensions: Vec::new(),
             build: Vec::new(),
             output: "./dist/a.wasm".to_string(),
@@ -185,8 +188,11 @@ fn o1_source_watch_index_resolves_nested_paths_without_linear_scans() {
         PluginBuildConfig {
             id: Some("b".to_string()),
             source: "./plugins/b".to_string(),
+            toolchain: None,
+            sign_key: None,
             watch: vec!["../../shared/common.rs".to_string()],
             watch_ignore: Vec::new(),
+            ignore_dirs: Vec::new(),
             watch_extensions: Vec::new(),
             build: Vec::new(),
             output: "./dist/b.wasm".to_string(),
@@ -269,8 +275,11 @@ async fn build_all_plugins_compiles_in_parallel_and_reports_diagnostics_on_failu
         PluginBuildConfig {
             id: Some("a".to_string()),
             source: "./a".to_string(),
+            toolchain: None,
+            sign_key: None,
             watch: Vec::new(),
             watch_ignore: Vec::new(),
+            ignore_dirs: Vec::new(),
             watch_extensions: Vec::new(),
             build: vec![
                 "cp".to_string(),
@@ -283,8 +292,11 @@ async fn build_all_plugins_compiles_in_parallel_and_reports_diagnostics_on_failu
         PluginBuildConfig {
             id: Some("b".to_string()),
             source: "./b".to_string(),
+            toolchain: None,
+            sign_key: None,
             watch: Vec::new(),
             watch_ignore: Vec::new(),
+            ignore_dirs: Vec::new(),
             watch_extensions: Vec::new(),
             build: vec![
                 "cp".to_string(),
@@ -319,8 +331,11 @@ async fn build_all_plugins_compiles_in_parallel_and_reports_diagnostics_on_failu
     let fail_cfg = vec![PluginBuildConfig {
         id: Some("a".to_string()),
         source: "./a".to_string(),
+        toolchain: None,
+        sign_key: None,
         watch: Vec::new(),
         watch_ignore: Vec::new(),
+        ignore_dirs: Vec::new(),
         watch_extensions: Vec::new(),
         build: vec![fail_script.to_string_lossy().into_owned()],
         output: "./dist/a.wasm".to_string(),

@@ -9,6 +9,7 @@ use cordis_wasm_host::WasmSignatureEnvelope;
 use futures_util::stream::{self, StreamExt};
 use tokio::process::Command;
 
+use super::toolchain::missing_toolchain_hint;
 use super::types::{
     BuildError, BuildRunOptions, BuildSummary, PluginBuildOutcome, PluginBuildSuccess,
     ResolvedPluginBuild, canonicalize_best_effort, default_build_concurrency,
@@ -141,10 +142,18 @@ pub async fn build_single_plugin_with_signing(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    let output = cmd.output().await.map_err(|err| BuildError::Spawn {
-        plugin_id: spec.id.clone(),
-        program: program.clone(),
-        message: err.to_string(),
+    let output = cmd.output().await.map_err(|err| {
+        let message = if err.kind() == std::io::ErrorKind::NotFound {
+            let hint = missing_toolchain_hint(program, spec.toolchain);
+            format!("{err} (toolchain `{}`: {hint})", spec.toolchain)
+        } else {
+            err.to_string()
+        };
+        BuildError::Spawn {
+            plugin_id: spec.id.clone(),
+            program: program.clone(),
+            message,
+        }
     })?;
 
     if !output.status.success() {
@@ -156,7 +165,17 @@ pub async fn build_single_plugin_with_signing(
         });
     }
 
-    let bytes_written = finalize_wasm_artifact(spec, signing_key).await?;
+    let loaded_plugin_key = if signing_key.is_none() {
+        match spec.sign_key_path.as_deref() {
+            Some(key_path) => Some(load_secret_key(key_path).map_err(BuildError::Config)?),
+            None => None,
+        }
+    } else {
+        None
+    };
+    let effective_key = signing_key.or(loaded_plugin_key.as_ref());
+
+    let bytes_written = finalize_wasm_artifact(spec, effective_key).await?;
 
     Ok(PluginBuildSuccess {
         plugin_id: spec.id.clone(),
@@ -362,6 +381,7 @@ pub async fn run_build(
         release: options.release,
         target: options.target.clone(),
         jobs: options.jobs,
+        sign_key: options.sign_key.clone(),
         ..BuildRunOptions::default()
     };
     let specs = load_plugin_builds_from_file(Path::new(&options.path), env_map, &[], &run_opts)?;
