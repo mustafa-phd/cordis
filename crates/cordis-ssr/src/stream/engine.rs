@@ -21,7 +21,7 @@ use super::options::{ErrorMode, RenderOptions};
 use super::timeout::{RenderDeadline, await_with_timeout, effective_timeout};
 use super::write::{
     CLOSING_DOCUMENT_TAIL, Pending, SWAP_RUNTIME_BODY, StreamWriteCtx, build_script_open,
-    estimate_html_size, splice_head_markup, write_static_fallback, write_stream_node,
+    estimate_html_size, write_static_fallback, write_stream_node,
 };
 
 type InFlightFuture = BoxFuture<'static, (u64, Option<Box<Html>>, Result<Html, SsrError>)>;
@@ -33,7 +33,9 @@ type InFlightFuture = BoxFuture<'static, (u64, Option<Box<Html>>, Result<Html, S
 /// `<template>` + self-removing swap `<script>` chunks in completion order
 /// (supporting nested `Suspense` boundaries and deferred `<head>` injection).
 pub struct HtmlStream {
-    shell: Option<String>,
+    shell_prefix: Option<Bytes>,
+    shell_head: Option<Bytes>,
+    shell_suffix: Option<Bytes>,
     runtime: Option<String>,
     pending_error: Option<SsrError>,
     closing_tail: Option<String>,
@@ -88,8 +90,6 @@ impl HtmlStream {
                 write_stream_node(node, &mut head_buf, &mut ctx);
             }
         }
-        shell = splice_head_markup(shell, &head_buf, head_close_offset);
-
         let inflight = FuturesUnordered::new();
         let mut active: Vec<Option<Option<Box<Html>>>> = Vec::new();
         let deadline = RenderDeadline::new(options.render_timeout);
@@ -131,6 +131,27 @@ impl HtmlStream {
             (Some(open), Some(rt), tail)
         };
 
+        let (shell_prefix, shell_head, shell_suffix) = if head_buf.is_empty() {
+            let prefix = (!shell.is_empty()).then(|| Bytes::from(shell));
+            (prefix, None, None)
+        } else {
+            let pos = head_close_offset
+                .filter(|&p| p <= shell.len())
+                .or_else(|| shell.find("</head>"));
+            match pos {
+                Some(pos) => {
+                    let shell_bytes = Bytes::from(shell);
+                    let prefix = (pos > 0).then(|| shell_bytes.slice(..pos));
+                    let suffix = (pos < shell_bytes.len()).then(|| shell_bytes.slice(pos..));
+                    (prefix, Some(Bytes::from(head_buf)), suffix)
+                }
+                None => {
+                    let suffix = (!shell.is_empty()).then(|| Bytes::from(shell));
+                    (None, Some(Bytes::from(head_buf)), suffix)
+                }
+            }
+        };
+
         #[cfg(not(target_arch = "wasm32"))]
         let overall_sleep = if inflight.is_empty() {
             None
@@ -139,7 +160,9 @@ impl HtmlStream {
         };
 
         Self {
-            shell: Some(shell),
+            shell_prefix,
+            shell_head,
+            shell_suffix,
             runtime,
             pending_error: None,
             closing_tail,
@@ -303,25 +326,38 @@ impl HtmlStream {
         }
         chunk
     }
-}
-
-impl Stream for HtmlStream {
-    type Item = Result<String, SsrError>;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+    fn poll_next_bytes(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Bytes, SsrError>>> {
         if self.done {
             return Poll::Ready(None);
         }
 
-        if let Some(shell) = self.shell.take() {
+        if let Some(prefix) = self.shell_prefix.take() {
+            if self.shell_head.is_none()
+                && self.shell_suffix.is_none()
+                && self.runtime.is_none()
+                && self.inflight.is_empty()
+            {
+                self.done = true;
+            }
+            return Poll::Ready(Some(Ok(prefix)));
+        }
+
+        if let Some(head) = self.shell_head.take() {
+            if self.shell_suffix.is_none() && self.runtime.is_none() && self.inflight.is_empty() {
+                self.done = true;
+            }
+            return Poll::Ready(Some(Ok(head)));
+        }
+
+        if let Some(suffix) = self.shell_suffix.take() {
             if self.runtime.is_none() && self.inflight.is_empty() {
                 self.done = true;
             }
-            return Poll::Ready(Some(Ok(shell)));
+            return Poll::Ready(Some(Ok(suffix)));
         }
 
         if let Some(runtime) = self.runtime.take() {
-            return Poll::Ready(Some(Ok(runtime)));
+            return Poll::Ready(Some(Ok(Bytes::from(runtime))));
         }
 
         if let Some(err) = self.pending_error.take() {
@@ -342,7 +378,7 @@ impl Stream for HtmlStream {
                         ErrorMode::Strict => {
                             self.pending_error = Some(self.deadline.overall_timeout_error());
                             if !cleanup.is_empty() {
-                                return Poll::Ready(Some(Ok(cleanup)));
+                                return Poll::Ready(Some(Ok(Bytes::from(cleanup))));
                             }
                             let err = self.pending_error.take().expect("just set");
                             self.done = true;
@@ -351,7 +387,7 @@ impl Stream for HtmlStream {
                         ErrorMode::Fallback => {
                             self.done = true;
                             if !cleanup.is_empty() {
-                                return Poll::Ready(Some(Ok(cleanup)));
+                                return Poll::Ready(Some(Ok(Bytes::from(cleanup))));
                             }
                             return Poll::Ready(None);
                         }
@@ -362,7 +398,7 @@ impl Stream for HtmlStream {
             Poll::Ready(None) => {
                 self.done = true;
                 if let Some(tail) = self.closing_tail.take() {
-                    return Poll::Ready(Some(Ok(tail)));
+                    return Poll::Ready(Some(Ok(Bytes::from(tail))));
                 }
                 Poll::Ready(None)
             }
@@ -380,7 +416,7 @@ impl Stream for HtmlStream {
                             let cleanup =
                                 self.build_terminal_cleanup_chunk(Some((id, error_fallback)));
                             self.pending_error = Some(err);
-                            return Poll::Ready(Some(Ok(cleanup)));
+                            return Poll::Ready(Some(Ok(Bytes::from(cleanup))));
                         }
                         ErrorMode::Fallback => error_fallback
                             .map(|b| *b)
@@ -389,8 +425,25 @@ impl Stream for HtmlStream {
                 };
 
                 let chunk = self.build_deferred_chunk(id, island);
+                Poll::Ready(Some(Ok(Bytes::from(chunk))))
+            }
+        }
+    }
+}
+
+impl Stream for HtmlStream {
+    type Item = Result<String, SsrError>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        match self.poll_next_bytes(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Ready(Some(Ok(bytes))) => {
+                let chunk = String::from_utf8(Vec::from(bytes))
+                    .expect("HtmlStream only produces valid UTF-8 chunks");
                 Poll::Ready(Some(Ok(chunk)))
             }
+            Poll::Ready(Some(Err(err))) => Poll::Ready(Some(Err(err))),
         }
     }
 }
@@ -417,12 +470,7 @@ impl Stream for ByteStream {
 
     #[inline]
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        match Pin::new(&mut self.inner).poll_next(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(None) => Poll::Ready(None),
-            Poll::Ready(Some(Ok(chunk))) => Poll::Ready(Some(Ok(Bytes::from(chunk.into_bytes())))),
-            Poll::Ready(Some(Err(err))) => Poll::Ready(Some(Err(err))),
-        }
+        self.inner.poll_next_bytes(cx)
     }
 }
 
