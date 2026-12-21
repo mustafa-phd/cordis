@@ -1,9 +1,8 @@
 use std::sync::Arc;
 
-use cordis_config_core::{
-    ChangeValue, ConfigValue, DiagnosticWarning, GroupAction, ParentTarget, TreeIndex,
-    apply_changes,
-};
+use cordis_spec::{ConfigValue, DiagnosticWarning, GroupAction};
+
+use crate::journal::{ChangeValue, ParentTarget, TreeIndex, apply_changes};
 
 /// Outcome of an incremental mutation against [`ActiveTree`].
 #[derive(Debug, Clone, PartialEq)]

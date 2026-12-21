@@ -1,4 +1,4 @@
-use cordis_config_core::ConfigValue;
+use cordis_spec::ConfigValue;
 
 mod lifecycle;
 mod rollback;

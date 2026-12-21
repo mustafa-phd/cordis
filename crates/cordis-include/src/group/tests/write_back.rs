@@ -2,9 +2,9 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use cordis_config_core::{ConfigValue, GroupAction};
 use cordis_core::lock::lock;
 use cordis_core::{Component, Context, CoreError, EffectOutput, Fiber, FiberOptions};
+use cordis_spec::{ConfigValue, GroupAction};
 
 use super::make_decl;
 use crate::group::validation::decl_id;

@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
-use cordis_config_core::{ConfigValue, PathSegment, interpolate_env};
+use cordis_include::interpolate_env;
+use cordis_spec::{ConfigValue, PathSegment};
 
 #[test]
 fn interpolates_vars_defaults_required_and_literals() {
@@ -160,7 +161,7 @@ fn deeply_nested_fallback_scalar_returns_depth_limit_issue_without_stack_overflo
     }
     payload.push('"');
 
-    let parsed = cordis_config_core::parse_yaml(&payload);
+    let parsed = cordis_include::parse_yaml(&payload);
     assert!(
         parsed.errors.is_empty(),
         "unexpected YAML parse errors: {:?}",
@@ -200,7 +201,7 @@ fn deeply_nested_unclosed_braces_terminate_in_bounded_time_without_panic() {
 
 #[test]
 fn deeply_nested_array_returns_depth_limit_issue_without_stack_overflow() {
-    let depth = cordis_config_core::MAX_INTERPOLATION_DEPTH + 16;
+    let depth = cordis_include::MAX_INTERPOLATION_DEPTH + 16;
     let mut value = ConfigValue::String("${HOST}".into());
     for _ in 0..depth {
         value = ConfigValue::Array(vec![value]);
@@ -211,7 +212,7 @@ fn deeply_nested_array_returns_depth_limit_issue_without_stack_overflow() {
     assert!(resp.issues[0].message.contains("depth limit"));
     assert_eq!(
         resp.issues[0].path.len(),
-        1 + cordis_config_core::MAX_INTERPOLATION_DEPTH
+        1 + cordis_include::MAX_INTERPOLATION_DEPTH
     );
     assert_eq!(resp.issues[0].path[0], PathSegment::Key("cfg".into()));
 }

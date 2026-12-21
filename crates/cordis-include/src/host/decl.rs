@@ -2,10 +2,10 @@ use std::any::Any;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use cordis_config_core::{ConfigValue, IsolateSnapshot, IsolateTarget, plan_isolate};
 use cordis_core::lock::lock;
 use cordis_core::{Context, CoreError, Inject, RealmId, Service};
 use cordis_fs::{Fs, FsIntercept, FsPermissionSet, PathInput, resolve_path};
+use cordis_spec::{ConfigValue, IsolateSnapshot, IsolateTarget, plan_isolate};
 use url::Url;
 
 use super::types::{GlobalRealmMap, unwrap_raw};
@@ -124,12 +124,12 @@ fn parse_decl_isolate(decl: &ConfigValue) -> Result<BTreeMap<String, IsolateTarg
 
 pub(super) struct SpecIsolateState {
     global_realms: GlobalRealmMap,
-    local_plan_ids: BTreeMap<String, cordis_config_core::RealmId>,
-    global_plan_ids: BTreeMap<(String, String), cordis_config_core::RealmId>,
-    plan_to_core: HashMap<cordis_config_core::RealmId, RealmId>,
-    current_own_entries: BTreeMap<String, cordis_config_core::RealmId>,
-    spec_plan_realm_id: cordis_config_core::RealmId,
-    next_plan_realm_id: cordis_config_core::RealmId,
+    local_plan_ids: BTreeMap<String, cordis_spec::RealmId>,
+    global_plan_ids: BTreeMap<(String, String), cordis_spec::RealmId>,
+    plan_to_core: HashMap<cordis_spec::RealmId, RealmId>,
+    current_own_entries: BTreeMap<String, cordis_spec::RealmId>,
+    spec_plan_realm_id: cordis_spec::RealmId,
+    next_plan_realm_id: cordis_spec::RealmId,
 }
 
 impl SpecIsolateState {

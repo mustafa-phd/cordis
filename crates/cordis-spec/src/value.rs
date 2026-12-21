@@ -143,7 +143,7 @@ impl ConfigObject {
     /// Returns `(spec_id, group_members)` in a single pass for unindexed small
     /// objects (`<= 8` entries), or via O(1) indexed lookups for larger objects.
     #[inline]
-    pub(crate) fn spec_id_and_group_members(&self) -> (Option<&str>, Option<&[ConfigValue]>) {
+    pub fn spec_id_and_group_members(&self) -> (Option<&str>, Option<&[ConfigValue]>) {
         if let Some(ref map) = self.index {
             let id = map
                 .get("id")
@@ -472,7 +472,7 @@ impl ConfigValue {
 
     /// Returns `(spec_id, group_members)` in a single pass over the object fields.
     #[inline]
-    pub(crate) fn spec_id_and_group_members(&self) -> (Option<&str>, Option<&[ConfigValue]>) {
+    pub fn spec_id_and_group_members(&self) -> (Option<&str>, Option<&[ConfigValue]>) {
         match self.as_object_ref() {
             Some(obj) => obj.spec_id_and_group_members(),
             None => (None, None),

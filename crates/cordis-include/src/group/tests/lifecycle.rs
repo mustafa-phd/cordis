@@ -2,11 +2,11 @@ use std::any::Any;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use cordis_config_core::{ConfigValue, GroupAction};
 use cordis_core::lock::lock;
 use cordis_core::{
     Component, Context, CoreError, EffectOutput, FiberErrorCode, FiberOptions, Spawner,
 };
+use cordis_spec::{ConfigValue, GroupAction};
 use futures_util::future::BoxFuture;
 
 use super::make_decl;

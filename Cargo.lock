@@ -390,7 +390,6 @@ dependencies = [
 name = "cordis-cli"
 version = "0.1.0"
 dependencies = [
- "cordis-config-core",
  "cordis-core",
  "cordis-env",
  "cordis-fs",
@@ -400,6 +399,7 @@ dependencies = [
  "cordis-logger",
  "cordis-package-manager",
  "cordis-server",
+ "cordis-spec",
  "cordis-ssr",
  "cordis-template",
  "cordis-timer",
@@ -413,16 +413,6 @@ dependencies = [
  "tokio",
  "url",
  "wat",
-]
-
-[[package]]
-name = "cordis-config-core"
-version = "0.1.0"
-dependencies = [
- "cordis-core",
- "postcard",
- "saphyr-parser",
- "serde",
 ]
 
 [[package]]
@@ -495,9 +485,9 @@ version = "0.1.0"
 dependencies = [
  "brotli",
  "bytes",
- "cordis-config-core",
  "cordis-core",
  "cordis-fs",
+ "cordis-spec",
  "flate2",
  "futures-util",
  "getrandom 0.4.4",
@@ -519,12 +509,13 @@ dependencies = [
 name = "cordis-include"
 version = "0.1.0"
 dependencies = [
- "cordis-config-core",
  "cordis-core",
  "cordis-fs",
+ "cordis-spec",
  "cordis-wasm-host",
  "futures-util",
  "postcard",
+ "saphyr-parser",
  "serde",
  "tokio",
  "url",
@@ -584,6 +575,15 @@ dependencies = [
  "sonic-rs",
  "tokio",
  "url",
+]
+
+[[package]]
+name = "cordis-spec"
+version = "0.1.0"
+dependencies = [
+ "cordis-core",
+ "postcard",
+ "serde",
 ]
 
 [[package]]

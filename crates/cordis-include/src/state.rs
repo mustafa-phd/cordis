@@ -2,19 +2,20 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use cordis_config_core::{
-    ConfigEngine, ConfigValue, Conflict, DiagnosticWarning, JournalRecord, ParentTarget,
-    PatchOptions, merge_journal, resolve_overlay_paths,
-};
 use cordis_core::Context;
 use cordis_core::integrity::{Blake3Hash, IntegrityLedger, blake3_hash};
 use cordis_core::lock::lock;
 use cordis_fs::{Fs, Watcher};
+use cordis_spec::{ConfigValue, DiagnosticWarning};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+use crate::engine::ConfigEngine;
 use crate::error::IncludeError;
 use crate::host::NativeSpecHost;
+use crate::journal::{Conflict, JournalRecord, ParentTarget, merge_journal};
+use crate::overlay::resolve_overlay_paths;
+use crate::patch::PatchOptions;
 use crate::tree::{ActiveTree, IncrementalOutcome};
 
 /// Supported on-disk configuration file formats.
@@ -218,7 +219,7 @@ impl Drop for IncludeState {
     }
 }
 
-/// Native Rust `Include` orchestrator backed by `cordis-config-core::ConfigEngine`,
+/// Native Rust `Include` orchestrator backed by `crate::ConfigEngine`,
 /// `cordis-fs::Fs`, `crate::group::Group`, and `cordis-core::Context`.
 #[derive(Clone)]
 pub struct Include {

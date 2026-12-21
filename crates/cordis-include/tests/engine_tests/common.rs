@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use cordis_config_core::{
+use cordis_spec::{
     ConfigValue, DiagnosticWarning, GROUP_NAME, GroupAction, HostError, IsolatePlan, ModuleHandle,
     PathSegment, SourceLocation, SpecHostBoundary,
 };

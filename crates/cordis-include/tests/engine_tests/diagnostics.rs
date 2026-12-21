@@ -1,7 +1,5 @@
-use cordis_config_core::{
-    ConfigEngine, HostError, LoadReconcileError, SourceLocation, Utf16Range, YamlError,
-    decode_wire, encode_wire,
-};
+use cordis_include::{ConfigEngine, LoadReconcileError, Utf16Range, YamlError};
+use cordis_spec::{HostError, SourceLocation, decode_wire, encode_wire};
 
 use crate::common::MockNativeHost;
 

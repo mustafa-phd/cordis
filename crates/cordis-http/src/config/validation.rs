@@ -1,6 +1,6 @@
 use std::fmt;
 
-use cordis_config_core::{ConfigValue, SchemaError, SchemaType};
+use cordis_spec::{ConfigValue, SchemaError, SchemaType};
 use serde::{Deserialize, Serialize};
 
 use super::types::{HttpConfig, RedirectMode, RetryConfig};

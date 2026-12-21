@@ -62,12 +62,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
 
 [[package]]
-name = "arraydeque"
-version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7d902e3d592a523def97af8f317b08ce16b7ab854c1985a0c671e6f15cebc236"
-
-[[package]]
 name = "arrayvec"
 version = "0.7.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -346,16 +340,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cordis-config-core"
-version = "0.1.0"
-dependencies = [
- "cordis-core",
- "postcard",
- "saphyr-parser",
- "serde",
-]
-
-[[package]]
 name = "cordis-core"
 version = "0.1.0"
 dependencies = [
@@ -407,9 +391,9 @@ version = "0.1.0"
 dependencies = [
  "brotli",
  "bytes",
- "cordis-config-core",
  "cordis-core",
  "cordis-fs",
+ "cordis-spec",
  "flate2",
  "futures-util",
  "getrandom 0.4.4",
@@ -453,6 +437,15 @@ dependencies = [
  "sonic-rs",
  "tokio",
  "url",
+]
+
+[[package]]
+name = "cordis-spec"
+version = "0.1.0"
+dependencies = [
+ "cordis-core",
+ "postcard",
+ "serde",
 ]
 
 [[package]]
@@ -791,12 +784,6 @@ dependencies = [
 
 [[package]]
 name = "foldhash"
-version = "0.1.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d9c4f5dac5e15c24eb999c26181a6ca40b39fe946cbe4c263c7209467bc83af2"
-
-[[package]]
-name = "foldhash"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
@@ -914,33 +901,15 @@ dependencies = [
 
 [[package]]
 name = "hashbrown"
-version = "0.15.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9229cfe53dfd69f0609a49f65461bd93001ea1ef889cd5529dd176593f5338a1"
-dependencies = [
- "foldhash 0.1.5",
-]
-
-[[package]]
-name = "hashbrown"
 version = "0.17.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 dependencies = [
  "allocator-api2",
  "equivalent",
- "foldhash 0.2.0",
+ "foldhash",
  "serde",
  "serde_core",
-]
-
-[[package]]
-name = "hashlink"
-version = "0.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7382cf6263419f2d8df38c55d7da83da5c18aef87fc7a7fc1fb1e344edfe14c1"
-dependencies = [
- "hashbrown 0.15.5",
 ]
 
 [[package]]
@@ -1102,7 +1071,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "79f7d9f3c5adb32b20c91a75e49ba642d67cf8a0c3df7432e685f2bfefa14b78"
 dependencies = [
  "equivalent",
- "hashbrown 0.17.2",
+ "hashbrown",
 ]
 
 [[package]]
@@ -1483,7 +1452,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a5084e8e0fd1987da4222b70d882805cf07aa0e33cae247efe853ae7b7089231"
 dependencies = [
  "backtrace",
- "foldhash 0.2.0",
+ "foldhash",
  "ntex-bytes",
  "thiserror",
 ]
@@ -1496,8 +1465,8 @@ checksum = "d38892ae9c6f391083aa8f3d33244cb57db6807b16b63ac1d835c2ce088d61b9"
 dependencies = [
  "bitflags",
  "fastrand",
- "foldhash 0.2.0",
- "hashbrown 0.17.2",
+ "foldhash",
+ "hashbrown",
  "log",
  "ntex-bytes",
  "ntex-codec",
@@ -1518,7 +1487,7 @@ version = "2.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7420907018dce3632769f3382a19c9d12ae61ab67600defe6b25f4e11c84f45e"
 dependencies = [
- "foldhash 0.2.0",
+ "foldhash",
  "futures-core",
  "http",
  "itoa",
@@ -1644,7 +1613,7 @@ dependencies = [
  "crossbeam-channel",
  "crossbeam-queue",
  "ctrlc",
- "foldhash 0.2.0",
+ "foldhash",
  "futures-timer",
  "libc",
  "log",
@@ -1690,7 +1659,7 @@ version = "5.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "207a8932504926905365d5d8e87591a9d6b12be3e2e85ceb129f1f402572776c"
 dependencies = [
- "foldhash 0.2.0",
+ "foldhash",
  "log",
  "pin-project-lite",
  "slab",
@@ -1731,9 +1700,9 @@ checksum = "2136d415222a1f7a6b9ab8c7f7c3ab7ae0c14e374e211acd344062a968f5b1cc"
 dependencies = [
  "backoff",
  "bitflags",
- "foldhash 0.2.0",
+ "foldhash",
  "futures-core",
- "hashbrown 0.17.2",
+ "hashbrown",
  "log",
  "ntex-bytes",
  "ntex-error",
@@ -2108,7 +2077,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d9776093b7ca170454ab1406954f7b7d97a57c51dc6c0642957fb2ef25c2d399"
 dependencies = [
  "bytes",
- "hashbrown 0.17.2",
+ "hashbrown",
  "indexmap",
  "munge",
  "ptr_meta",
@@ -2242,16 +2211,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "93fc1dc3aaa9bfed95e02e6eadabb4baf7e3078b0bd1b4d7b6b0b68378900502"
 dependencies = [
  "winapi-util",
-]
-
-[[package]]
-name = "saphyr-parser"
-version = "0.0.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4fb771b59f6b1985d1406325ec28f97cfb14256abcec4fdfb37b36a1766d6af7"
-dependencies = [
- "arraydeque",
- "hashlink",
 ]
 
 [[package]]

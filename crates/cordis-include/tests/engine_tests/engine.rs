@@ -1,8 +1,10 @@
-use cordis_config_core::{
-    ChangeValue, ConfigEngine, ConfigValue, DiagnosticWarning, EntryOwner, GroupAction, HostError,
-    IsolatePlan, JournalRecord, LoadReconcileError, ModuleHandle, ParentTarget, PatchOptions,
-    PathSegment, SourceLocation, SpecHostBoundary, diff_options, merge_journal, parse_yaml,
-    seek_expr,
+use cordis_include::{
+    ChangeValue, ConfigEngine, EntryOwner, JournalRecord, LoadReconcileError, ParentTarget,
+    PatchOptions, diff_options, merge_journal, parse_yaml, seek_expr,
+};
+use cordis_spec::{
+    ConfigValue, DiagnosticWarning, GroupAction, HostError, IsolatePlan, ModuleHandle, PathSegment,
+    SourceLocation, SpecHostBoundary,
 };
 
 use crate::common::{MockNativeHost, component};

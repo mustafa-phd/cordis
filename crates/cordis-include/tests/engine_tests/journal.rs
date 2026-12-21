@@ -1,10 +1,12 @@
 use std::collections::BTreeMap;
 
-use cordis_config_core::{
-    ChangeValue, ConfigValue, Conflict, DiagnosticWarning, GroupAction, IsolatePlan,
-    IsolateSnapshot, IsolateTarget, Journal, JournalRecord, ParentTarget, ProviderSnapshot,
-    apply_journal, decode_wire, diff_group, encode_wire, flatten, merge_journal, plan_isolate,
-    reconcile,
+use cordis_include::{
+    ChangeValue, Conflict, Journal, JournalRecord, ParentTarget, apply_journal, flatten,
+    merge_journal, reconcile,
+};
+use cordis_spec::{
+    ConfigValue, DiagnosticWarning, GroupAction, IsolatePlan, IsolateSnapshot, IsolateTarget,
+    ProviderSnapshot, decode_wire, diff_group, encode_wire, plan_isolate,
 };
 
 use crate::common::{component, group, raw};

@@ -6,7 +6,7 @@ use cordis_core::integrity::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::value::{ConfigValue, DiagnosticWarning, PathSegment, deep_equal};
+use cordis_spec::value::{ConfigValue, DiagnosticWarning, PathSegment, deep_equal};
 
 const LTHASH_LANES: usize = 1024;
 const LTHASH_BYTES: usize = LTHASH_LANES * 2;
@@ -2168,7 +2168,7 @@ mod tests {
     use cordis_core::integrity::{Blake3Hash, IntegrityError, IntegrityLedger, LedgerEntry};
     use serde::Serialize;
 
-    use crate::value::ConfigValue;
+    use cordis_spec::value::ConfigValue;
 
     use super::*;
 
@@ -2390,7 +2390,7 @@ mod tests {
             let mut fields = vec![
                 (
                     "name".to_string(),
-                    ConfigValue::String(crate::value::GROUP_NAME.to_string()),
+                    ConfigValue::String(cordis_spec::value::GROUP_NAME.to_string()),
                 ),
                 (
                     "config".to_string(),
@@ -2771,7 +2771,7 @@ mod tests {
             ("id".to_string(), ConfigValue::String(id.to_string())),
             (
                 "name".to_string(),
-                ConfigValue::String(crate::value::GROUP_NAME.to_string()),
+                ConfigValue::String(cordis_spec::value::GROUP_NAME.to_string()),
             ),
             (
                 "config".to_string(),
@@ -2836,7 +2836,9 @@ mod tests {
                 changes: vec![
                     (
                         "name".to_string(),
-                        ChangeValue::Set(ConfigValue::String(crate::value::GROUP_NAME.to_string())),
+                        ChangeValue::Set(ConfigValue::String(
+                            cordis_spec::value::GROUP_NAME.to_string(),
+                        )),
                     ),
                     (
                         "config".to_string(),
@@ -3102,7 +3104,7 @@ mod tests {
                 ("id".to_string(), ConfigValue::String(id.to_string())),
                 (
                     "name".to_string(),
-                    ConfigValue::String(crate::value::GROUP_NAME.to_string()),
+                    ConfigValue::String(cordis_spec::value::GROUP_NAME.to_string()),
                 ),
                 ("config".to_string(), ConfigValue::Array(members)),
             ])

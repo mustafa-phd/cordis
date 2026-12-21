@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
-use cordis_config_core::ConfigValue;
 use cordis_core::Context;
 use cordis_fs::Fs;
+use cordis_spec::ConfigValue;
 #[cfg(feature = "template")]
 use cordis_template::TemplateService;
 use cordis_wasm_host::{ServerRouteRegistry, WasmPluginLoader};
@@ -29,8 +29,8 @@ fn test_service_context() -> BuiltinServiceContext {
 
 #[tokio::test]
 async fn builtin_registry_registers_fs_component_with_scoping_and_readonly() {
-    use cordis_config_core::ConfigObject;
     use cordis_fs::{MemoryFs, MkdirOptions, PathInput, WriteOptions};
+    use cordis_spec::ConfigObject;
 
     let mem = Arc::new(MemoryFs::new());
     let fs = Fs::with_base_url("memory:///").expect("memory base url");
@@ -106,7 +106,7 @@ async fn builtin_registry_registers_fs_component_with_scoping_and_readonly() {
 
 #[tokio::test]
 async fn builtin_fs_component_rejects_unknown_config_keys() {
-    use cordis_config_core::ConfigObject;
+    use cordis_spec::ConfigObject;
 
     let components = build_builtin_components(test_service_context());
     let comp = components
@@ -241,8 +241,8 @@ async fn builtin_registry_registers_feature_disabled_stub_when_template_feature_
 
 #[tokio::test]
 async fn root_fs_override_replaces_restores_and_rejects_duplicates() {
-    use cordis_config_core::ConfigObject;
     use cordis_fs::{MemoryFs, MkdirOptions, PathInput, WriteOptions};
+    use cordis_spec::ConfigObject;
 
     let mem = Arc::new(MemoryFs::new());
     let default_fs = Fs::with_base_url("memory:///").expect("memory base url");
@@ -368,8 +368,8 @@ async fn root_fs_override_replaces_restores_and_rejects_duplicates() {
 
 #[tokio::test]
 async fn root_logger_override_replaces_restores_and_rejects_duplicates() {
-    use cordis_config_core::ConfigObject;
     use cordis_logger::Logger;
+    use cordis_spec::ConfigObject;
 
     let mut svc_ctx = test_service_context();
     svc_ctx.logger_root_override = Some(BuiltinServiceContext::new_root_override_slot());
@@ -432,9 +432,9 @@ async fn root_logger_override_replaces_restores_and_rejects_duplicates() {
 
 #[tokio::test]
 async fn isolated_realm_provisions_fs_and_logger_without_mutating_root() {
-    use cordis_config_core::ConfigObject;
     use cordis_fs::{MemoryFs, MkdirOptions, PathInput, WriteOptions};
     use cordis_logger::Logger;
+    use cordis_spec::ConfigObject;
 
     let mem = Arc::new(MemoryFs::new());
     let default_fs = Fs::with_base_url("memory:///").expect("memory base url");

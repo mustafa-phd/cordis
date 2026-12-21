@@ -1,11 +1,11 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use cordis_config_core::ConfigValue;
 use cordis_core::{Context, FiberState};
 use cordis_fs::memory::{MemoryFs, MemoryTree};
 use cordis_fs::{Fs, FsProvider};
 use cordis_include::{ComponentMap, Include, IncludeConfig};
+use cordis_spec::ConfigValue;
 use cordis_wasm_host::{WasmPluginLoader, WasmTrustPolicy};
 
 use crate::helpers::{TempDir, build_config_echo_plugin_wasm};
@@ -237,9 +237,9 @@ async fn declarative_wasm_plugin_receives_declared_inject_capabilities() {
 
 #[tokio::test]
 async fn apply_isolate_plan_enforces_context_isolation_realms() {
-    use cordis_config_core::{GroupAction, IsolatePlan, NewLocalRealm, SpecHostBoundary as _};
     use cordis_core::{Component, EffectOutput, Inject};
     use cordis_include::{ActiveIsolateMap, NativeSpecHost};
+    use cordis_spec::{GroupAction, IsolatePlan, NewLocalRealm, SpecHostBoundary as _};
     use std::sync::Mutex;
 
     let root_ctx = Context::new();

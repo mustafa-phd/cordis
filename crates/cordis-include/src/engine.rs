@@ -1,57 +1,22 @@
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 
+use cordis_spec::group::{GroupAction, diff_group};
+#[cfg(test)]
+use cordis_spec::host::ModuleHandle;
+use cordis_spec::host::{HostError, SpecHostBoundary};
+use cordis_spec::isolate::{IsolatePlan, IsolateSnapshot, plan_isolate};
+use cordis_spec::value::{ConfigValue, DiagnosticWarning, PathSegment, SourceLocation};
 use serde::{Deserialize, Serialize};
 
-use crate::group::{GroupAction, diff_group};
-use crate::isolate::{IsolatePlan, IsolateSnapshot, plan_isolate};
 use crate::journal::{
     Conflict, Journal, apply_journal, flatten_ref, reconcile_ref, reconcile_same_base_ref,
 };
 use crate::patch::{PatchIndex, PatchOptions, RouteResult, apply_patches, route_journal};
-use crate::value::{ConfigValue, DiagnosticWarning, PathSegment, SourceLocation};
 use crate::yaml::{
     AnchorIndex, OffsetIndex, ParsedDocument, YamlError, parse_yaml_with_offsets, seek_expr,
     seek_expr_indexed,
 };
-
-/// Opaque handle returned by a host after importing a plugin/component module.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ModuleHandle {
-    pub id: String,
-    pub resolved_specifier: String,
-}
-
-/// Structured error returned across the `SpecHostBoundary`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HostError {
-    pub code: String,
-    pub message: String,
-    pub location: Option<SourceLocation>,
-}
-
-impl HostError {
-    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
-        Self {
-            code: code.into(),
-            message: message.into(),
-            location: None,
-        }
-    }
-
-    pub fn with_location(mut self, location: SourceLocation) -> Self {
-        self.location = Some(location);
-        self
-    }
-}
-
-impl fmt::Display for HostError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}: {}", self.code, self.message)
-    }
-}
-
-impl std::error::Error for HostError {}
 
 /// Error returned by [`ConfigEngine::load_and_reconcile`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,39 +62,6 @@ impl From<HostError> for LoadReconcileError {
     fn from(error: HostError) -> Self {
         Self::Host(error)
     }
-}
-
-/// Narrow host adapter trait separating pure Rust config state transitions from
-/// runtime-specific behaviors (JS `!!js` evaluation, dynamic ESM/CJS module loading,
-/// live `Context` isolate prototype rewiring, and group fiber lifecycle execution).
-///
-/// The JS runtime implements this boundary over WASM + `serde`, while future
-/// native-only runtimes can implement it directly in Rust with a sandboxed DSL
-/// and static plugin registry without modifying `cordis-config-core`.
-pub trait SpecHostBoundary {
-    /// Evaluate a `!!js` expression node against the host's live evaluation context.
-    fn evaluate_expr(
-        &mut self,
-        expr: &str,
-        path: &[PathSegment],
-        location: Option<&SourceLocation>,
-    ) -> Result<ConfigValue, HostError>;
-
-    /// Resolve and import a dynamic plugin/component module relative to `base_url`.
-    fn import_module(
-        &mut self,
-        specifier: &str,
-        base_url: Option<&str>,
-    ) -> Result<ModuleHandle, HostError>;
-
-    /// Execute keyed group lifecycle actions (`Create`, `Update`, `Remove`).
-    fn apply_group_actions(&mut self, actions: &[GroupAction]) -> Result<(), HostError>;
-
-    /// Apply an isolation map update plan to the host's live service registry.
-    fn apply_isolate_plan(&mut self, plan: &IsolatePlan) -> Result<(), HostError>;
-
-    /// Report a non-fatal diagnostic warning emitted by patching or journaling.
-    fn report_warning(&mut self, warning: &DiagnosticWarning);
 }
 
 mod arc_vec_serde {
@@ -1059,9 +991,9 @@ mod tests {
             vec!["a".to_owned()],
         ));
 
-        let encoded = crate::encode_wire(&res).expect("encode_wire should succeed");
+        let encoded = cordis_spec::encode_wire(&res).expect("encode_wire should succeed");
         let decoded: ApplySnapshotResult =
-            crate::decode_wire(&encoded).expect("decode_wire should succeed");
+            cordis_spec::decode_wire(&encoded).expect("decode_wire should succeed");
         assert_eq!(decoded, res);
 
         let legacy = LegacyApplySnapshotResult {
@@ -1070,7 +1002,8 @@ mod tests {
             conflicts: res.conflicts.clone(),
             warnings: res.warnings.clone(),
         };
-        let legacy_encoded = crate::encode_wire(&legacy).expect("legacy encode should succeed");
+        let legacy_encoded =
+            cordis_spec::encode_wire(&legacy).expect("legacy encode should succeed");
         assert_eq!(
             encoded, legacy_encoded,
             "ApplySnapshotResult postcard wire bytes must remain identical to Vec<ConfigValue>"

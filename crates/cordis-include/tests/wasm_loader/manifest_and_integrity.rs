@@ -248,10 +248,11 @@ async fn declarative_wasm_manifest_rejects_sha256_mismatch() {
 
 #[tokio::test]
 async fn include_ledger_records_reconcile_write_and_rejects_tampered_journal_postcard() {
-    use cordis_config_core::{ChangeValue, ConfigValue, ParentTarget};
     use cordis_core::integrity::blake3_hash;
     use cordis_core::{Component, EffectOutput};
     use cordis_include::IncludeError;
+    use cordis_include::{ChangeValue, ParentTarget};
+    use cordis_spec::ConfigValue;
 
     let yaml_v1 = "- id: svc\n  name: noop\n  config:\n    rev: 1\n";
     let mut tree = BTreeMap::new();

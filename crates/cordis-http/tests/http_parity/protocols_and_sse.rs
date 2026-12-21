@@ -234,7 +234,7 @@ fn config_validation_and_postcard_round_trips() {
     validate_http_config(&valid_cfg).unwrap();
 
     // Invalid raw ConfigValue configs
-    use cordis_config_core::ConfigValue;
+    use cordis_spec::ConfigValue;
     let err = validate_raw_config_json(
         &ConfigValue::object(vec![("timeout".into(), ConfigValue::Int(-1))]),
         true,

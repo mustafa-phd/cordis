@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use cordis_config_core::{ConfigValue, SchemaType};
+use cordis_spec::{ConfigValue, SchemaType};
 use url::Url;
 
 use super::headers::STACK_HEADER_KEY_LEN;

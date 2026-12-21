@@ -5,7 +5,7 @@ use cordis_cli::{
     PluginBuildConfig, Shell, WorkerConfig, check_yaml_content, extract_plugin_builds, parse_args,
     render_completions,
 };
-use cordis_config_core::parse_yaml;
+use cordis_include::parse_yaml;
 
 pub(crate) fn args(slice: &[&str]) -> Vec<String> {
     slice.iter().map(|s| (*s).to_string()).collect()

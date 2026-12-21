@@ -5,11 +5,11 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use crate::group::{CommitHook, Group, GroupCommitCallback, SpecSpawner};
-use cordis_config_core::{ConfigValue, GROUP_NAME};
 use cordis_core::lock::lock;
 use cordis_core::{
     Component, Context, CoreError, EffectOutput, Fiber, FiberOptions, FiberSnapshot, FiberState,
 };
+use cordis_spec::{ConfigValue, GROUP_NAME};
 #[cfg(not(target_arch = "wasm32"))]
 use cordis_wasm_host::{
     WasmConfigEntry, WasmConfigField, WasmConfigValue, WasmPluginAbiVersion, WasmPluginConfig,
@@ -881,7 +881,7 @@ mod v2_config_lowering_tests {
 
     #[test]
     fn lowers_nested_config_value_variants_to_typed_entries() {
-        let inner_obj = cordis_config_core::ConfigObject::from_entries(vec![
+        let inner_obj = cordis_spec::ConfigObject::from_entries(vec![
             ("flag".to_owned(), ConfigValue::Bool(true)),
             ("ratio".to_owned(), ConfigValue::Float(1.5)),
             ("empty".to_owned(), ConfigValue::Null),
@@ -892,7 +892,7 @@ mod v2_config_lowering_tests {
             ("expr".to_owned(), ConfigValue::JsExpr("1 + 1".to_owned())),
         ]);
 
-        let root = cordis_config_core::ConfigObject::from_entries(vec![
+        let root = cordis_spec::ConfigObject::from_entries(vec![
             ("name".to_owned(), ConfigValue::String("demo".to_owned())),
             ("count".to_owned(), ConfigValue::Int(42)),
             (
@@ -933,7 +933,7 @@ mod v2_config_lowering_tests {
 
     #[test]
     fn rejects_opaque_host_value_when_lowering() {
-        let root = cordis_config_core::ConfigObject::from_entries(vec![(
+        let root = cordis_spec::ConfigObject::from_entries(vec![(
             "bad".to_owned(),
             ConfigValue::Opaque(7),
         )]);
