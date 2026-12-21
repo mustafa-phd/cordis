@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -28,6 +29,53 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 
 #[cfg(target_os = "linux")]
 use super::super::sys::try_ficlone;
+
+/// Maximum number of directory entries read per `spawn_blocking` batch in [`LocalFs::readdir`].
+const READDIR_BATCH_SIZE: usize = 128;
+
+struct ReaddirState {
+    dir: Option<std::fs::ReadDir>,
+    buffer: VecDeque<FsResult<DirEntry>>,
+    url: Url,
+}
+
+fn read_dir_batch(
+    mut dir: std::fs::ReadDir,
+    url: &Url,
+    batch_size: usize,
+) -> (Option<std::fs::ReadDir>, VecDeque<FsResult<DirEntry>>) {
+    let mut batch = VecDeque::with_capacity(batch_size);
+    while batch.len() < batch_size {
+        match dir.next() {
+            Some(Ok(item)) => {
+                let name = match decode_os_str(&item.file_name(), url) {
+                    Ok(name) => name,
+                    Err(err) => {
+                        batch.push_back(Err(err));
+                        return (None, batch);
+                    }
+                };
+                let ft = match item.file_type() {
+                    Ok(ft) => ft,
+                    Err(err) => {
+                        batch.push_back(Err(to_fs_error(err, url, Operation::Readdir)));
+                        return (None, batch);
+                    }
+                };
+                batch.push_back(Ok(DirEntry {
+                    name,
+                    entry_type: entry_type_from_ft(ft),
+                }));
+            }
+            Some(Err(err)) => {
+                batch.push_back(Err(to_fs_error(err, url, Operation::Readdir)));
+                return (None, batch);
+            }
+            None => return (None, batch),
+        }
+    }
+    (Some(dir), batch)
+}
 
 /// Pure-Rust local OS filesystem provider on `tokio::fs` and `notify`.
 #[derive(Debug, Default, Clone)]
@@ -407,26 +455,50 @@ impl FsProvider for LocalFs {
     fn readdir(&self, url: Url) -> BoxFuture<'_, FsResult<DirEntryStream>> {
         Box::pin(async move {
             let resolved = to_path(&url)?;
-            let mut dir = tokio::fs::read_dir(&resolved.path)
+            let dir_path = resolved.path;
+            let dir = tokio::task::spawn_blocking(move || std::fs::read_dir(&dir_path))
                 .await
+                .map_err(|err| {
+                    FsError::new(FsErrorCode::Unknown, Some(url.clone()), err.to_string())
+                })?
                 .map_err(|err| to_fs_error(err, &url, Operation::Readdir))?;
-            let mut entries = Vec::new();
-            while let Some(item) = dir
-                .next_entry()
+
+            let state = ReaddirState {
+                dir: Some(dir),
+                buffer: VecDeque::new(),
+                url,
+            };
+
+            let s = stream::unfold(state, |mut state| async move {
+                if let Some(item) = state.buffer.pop_front() {
+                    return Some((item, state));
+                }
+
+                let dir = state.dir.take()?;
+                let batch_url = state.url.clone();
+                match tokio::task::spawn_blocking(move || {
+                    read_dir_batch(dir, &batch_url, READDIR_BATCH_SIZE)
+                })
                 .await
-                .map_err(|err| to_fs_error(err, &url, Operation::Readdir))?
-            {
-                let name = decode_os_str(&item.file_name(), &url)?;
-                let ft = item
-                    .file_type()
-                    .await
-                    .map_err(|err| to_fs_error(err, &url, Operation::Readdir))?;
-                entries.push(Ok(DirEntry {
-                    name,
-                    entry_type: entry_type_from_ft(ft),
-                }));
-            }
-            Ok(Box::pin(stream::iter(entries)) as DirEntryStream)
+                {
+                    Ok((next_dir, mut batch)) => {
+                        state.dir = next_dir;
+                        let item = batch.pop_front()?;
+                        state.buffer = batch;
+                        Some((item, state))
+                    }
+                    Err(err) => {
+                        let fs_err = FsError::new(
+                            FsErrorCode::Unknown,
+                            Some(state.url.clone()),
+                            err.to_string(),
+                        );
+                        Some((Err(fs_err), state))
+                    }
+                }
+            });
+
+            Ok(Box::pin(s) as DirEntryStream)
         })
     }
 
@@ -706,5 +778,95 @@ impl FsProvider for LocalFs {
         let resolved = to_path(watcher.url())?;
         let entry = to_entry(&resolved.path);
         watch_path(watcher, entry)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::*;
+
+    static UNIT_DIR_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+    struct UnitTempDir(PathBuf);
+
+    impl UnitTempDir {
+        fn new(prefix: &str) -> Self {
+            let id = UNIT_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "cordis-fs-ops-unit-{prefix}-{}-{id}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("create temp unit dir");
+            Self(path)
+        }
+    }
+
+    impl Drop for UnitTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn read_dir_batch_reads_bounded_chunks_until_eof() {
+        let dir = UnitTempDir::new("batch");
+        for i in 0..10 {
+            std::fs::write(dir.0.join(format!("f-{i:02}.txt")), b"x").unwrap();
+        }
+        let url = Url::from_directory_path(&dir.0).unwrap();
+        let rd = std::fs::read_dir(&dir.0).unwrap();
+
+        let (rd, b1) = read_dir_batch(rd, &url, 4);
+        assert!(rd.is_some());
+        assert_eq!(b1.len(), 4);
+
+        let (rd, b2) = read_dir_batch(rd.unwrap(), &url, 4);
+        assert!(rd.is_some());
+        assert_eq!(b2.len(), 4);
+
+        let (rd, b3) = read_dir_batch(rd.unwrap(), &url, 4);
+        assert!(rd.is_none());
+        assert_eq!(b3.len(), 2);
+
+        let names: HashSet<String> = b1
+            .into_iter()
+            .chain(b2)
+            .chain(b3)
+            .map(|r| r.unwrap().name)
+            .collect();
+        assert_eq!(names.len(), 10);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn read_dir_batch_mid_batch_error_preserves_preceding_entries_and_closes_dir() {
+        use std::ffi::OsStr;
+
+        let dir = UnitTempDir::new("mid-batch-err");
+        for i in 0..10 {
+            std::fs::write(dir.0.join(format!("good-{i:02}.txt")), b"ok").unwrap();
+        }
+        let bad_name = OsStr::from_bytes(&[b'b', b'a', b'd', b'-', 0x80, 0xfe]);
+        std::fs::write(dir.0.join(bad_name), b"bad").unwrap();
+
+        let url = Url::from_directory_path(&dir.0).unwrap();
+        let rd = std::fs::read_dir(&dir.0).unwrap();
+
+        // Batch size > total entries so the invalid UTF-8 entry is guaranteed to appear in batch 1.
+        let (next_dir, mut batch) = read_dir_batch(rd, &url, 32);
+        assert!(
+            next_dir.is_none(),
+            "ReadDir handle must be dropped immediately on error"
+        );
+        let last = batch.pop_back().expect("batch must contain the error");
+        assert_eq!(last.unwrap_err().code, FsErrorCode::InvalidPath);
+        for item in batch {
+            let entry = item.expect("all entries preceding the error must be Ok");
+            assert!(entry.name.starts_with("good-"));
+        }
     }
 }
