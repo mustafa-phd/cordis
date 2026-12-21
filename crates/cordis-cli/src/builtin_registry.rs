@@ -2,6 +2,8 @@
 //! [`WasmRpcService`] host bridges for the native Cordis CLI runtime.
 
 use std::collections::{BTreeMap, HashSet};
+#[cfg(feature = "server")]
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 #[cfg(any(feature = "hmr", feature = "package-manager"))]
@@ -20,12 +22,14 @@ use cordis_wasm_host::{
     env_rpc_service_process, logger_rpc_service_with_sink,
 };
 #[cfg(feature = "server")]
-use cordis_wasm_host::{SERVICE_SERVER, WasmHttpBridge, server_rpc_service};
+use cordis_wasm_host::{
+    SERVICE_SERVER, WasmHttpBridge, server_rpc_service, server_rpc_service_with_bridge,
+};
 
 #[cfg(feature = "http")]
-use cordis_http::{HeaderPatch, Http, HttpConfig, RequestBody, RequestConfig};
+use cordis_http::{Http, HttpConfig, RedirectMode, RetryConfig, validate_http_config};
 #[cfg(feature = "http")]
-use cordis_wasm_host::{HttpRpcResponse, SERVICE_HTTP, http_rpc_service};
+use cordis_wasm_host::{SERVICE_HTTP, http_client_rpc_service};
 
 #[cfg(feature = "timer")]
 use cordis_timer::{CancellationScope, TimerService};
@@ -37,10 +41,13 @@ use cordis_hmr::{HmrConfig, WasmHmr};
 
 #[cfg(feature = "package-manager")]
 use cordis_package_manager::{PackageManager, PackageManagerConfig};
+#[cfg(feature = "package-manager")]
+use cordis_wasm_host::{SERVICE_PACKAGE_MANAGER, package_manager_rpc_service};
 
 #[cfg(feature = "server")]
 use cordis_server::{
-    Server, ServerConfig,
+    BodyLimit, CompressionConfig, CompressionEncoding, ErrorFormat, ForceCloseConnections,
+    HealthProbeConfig, SecurityHeadersConfig, Server, ServerConfig, ServerTlsConfig,
     acl::{AclConfig, AllowedHosts},
     cors::{CorsConfig, OriginPolicy},
     echo::EchoConfig,
@@ -50,9 +57,14 @@ use cordis_server::{
 
 #[cfg(feature = "ssr")]
 use cordis_ssr::RenderHead;
+#[cfg(feature = "ssr")]
+use cordis_wasm_host::{SERVICE_SSR, SsrBridge, ssr_rpc_service};
 
 /// Named service key under which [`WasmHttpBridge`] is provided when `@cordisjs/server` starts.
 pub const WASM_HTTP_BRIDGE_SERVICE: &str = "std:wasm-http-bridge";
+
+/// Named service key under which [`SsrBridge`] is provided when `@cordisjs/ssr` starts.
+pub const SSR_BRIDGE_SERVICE: &str = "std:ssr-bridge";
 
 /// Shared runtime dependencies supplied to built-in `@cordisjs/*` component adapters.
 #[derive(Clone)]
@@ -139,66 +151,18 @@ pub fn register_wasm_rpc_bridges(
         Some(scope)
     };
 
-    // 4. HTTP RPC bridge backed lazily by cordis-http (feature-gated).
+    // 4. HTTP RPC bridge: coupled to @cordisjs/http's lifecycle; also provided on root ctx
+    //    if explicitly requested via `--wasm-inject http` before declarative config loads.
     #[cfg(feature = "http")]
-    {
-        let http_ctx = ctx.clone();
-        let http_svc = Arc::new(http_rpc_service(move |req| {
-            let ctx = http_ctx.clone();
-            Box::pin(async move {
-                let http = match ctx.get_service::<Http>() {
-                    Some(existing) => (*existing).clone(),
-                    None => Http::register(&ctx, HttpConfig::default())
-                        .map_err(|err| format!("failed to initialize std:http client: {err}"))?,
-                };
-
-                let mut headers = HeaderPatch::new();
-                for (name, value) in req.headers {
-                    headers.insert(name, Some(value));
-                }
-
-                let mut cfg = HttpConfig {
-                    headers,
-                    timeout: req.timeout_ms,
-                    ..HttpConfig::default()
-                };
-                cfg.precompile_no_proxy();
-
-                let body = if req.body.is_empty() {
-                    RequestBody::Empty
-                } else {
-                    RequestBody::Bytes {
-                        data: req.body.into(),
-                        content_type: None,
-                    }
-                };
-
-                let req_cfg = RequestConfig {
-                    method: Some(req.method),
-                    body,
-                    config: cfg,
-                    ..RequestConfig::default()
-                };
-
-                let resp = http
-                    .request(&req.url, req_cfg)
-                    .await
-                    .map_err(|err| err.to_string())?;
-                let status = resp.status;
-                let resp_headers = resp
-                    .headers
-                    .iter()
-                    .map(|(k, v)| (k.to_owned(), v.to_owned()))
-                    .collect();
-                let resp_body = resp.bytes().await.map_err(|err| err.to_string())?.to_vec();
-
-                Ok(HttpRpcResponse {
-                    status,
-                    headers: resp_headers,
-                    body: resp_body,
-                })
-            })
-        }));
+    if preload_inject.iter().any(|s| s == SERVICE_HTTP) {
+        let http = match ctx.get_service::<Http>() {
+            Some(existing) => Arc::new((*existing).clone()),
+            None => {
+                let isolated = Context::new();
+                Arc::new(Http::register(&isolated, HttpConfig::default())?)
+            }
+        };
+        let http_svc = Arc::new(http_client_rpc_service(http));
         ctx.provide_named(SERVICE_HTTP, http_svc)?;
     }
 
@@ -209,7 +173,7 @@ pub fn register_wasm_rpc_bridges(
         let server_svc = Arc::new(server_rpc_service(server_route_registry.clone()));
         ctx.provide_named(SERVICE_SERVER, server_svc)?;
     }
-    #[cfg(not(feature = "server"))]
+    #[cfg(not(any(feature = "server", feature = "http")))]
     let _ = preload_inject;
 
     Ok(WasmRpcBridges {
@@ -233,7 +197,7 @@ pub fn build_builtin_components(services: BuiltinServiceContext) -> ComponentMap
 
     // Feature-gated services.
     #[cfg(feature = "server")]
-    register_server_components(&map, services.server_route_registry.clone());
+    register_server_components(&map, services.base_dir.clone());
     #[cfg(not(feature = "server"))]
     {
         for (specifier, feature) in [
@@ -250,7 +214,7 @@ pub fn build_builtin_components(services: BuiltinServiceContext) -> ComponentMap
     }
 
     #[cfg(feature = "http")]
-    register_http_component(&map);
+    register_http_component(&map, services.base_dir.clone());
     #[cfg(not(feature = "http"))]
     map.register(
         "@cordisjs/http",
@@ -290,6 +254,7 @@ pub fn build_builtin_components(services: BuiltinServiceContext) -> ComponentMap
     );
 
     let _ = services.fs;
+    let _ = services.server_route_registry;
     map
 }
 
@@ -428,74 +393,711 @@ fn register_logger_component(map: &ComponentMap, logger: Logger) {
     map.register("@cordisjs/logger", comp);
 }
 
-#[cfg(feature = "server")]
-fn parse_server_config(decl: &ConfigValue) -> ServerConfig {
-    let mut cfg = ServerConfig::default();
-    let Some(raw) = unwrap_decl_config(decl) else {
-        return cfg;
-    };
-    if let Some(host) = cfg_str(raw, &["host"]) {
-        cfg.host = host.to_owned();
+#[cfg(any(feature = "server", feature = "http"))]
+fn unwrap_raw_value(value: &ConfigValue) -> &ConfigValue {
+    match value {
+        ConfigValue::RawValue(inner) => inner.as_ref(),
+        other => other,
     }
-    if let Some(port) = cfg_u64(raw, &["port"]).and_then(|v| u16::try_from(v).ok()) {
-        cfg.port = port;
+}
+
+#[cfg(any(feature = "server", feature = "http"))]
+fn parse_u64_strict(value: &ConfigValue, field: &str) -> Result<u64, CoreError> {
+    match unwrap_raw_value(value) {
+        ConfigValue::Int(n) if *n >= 0 => Ok(*n as u64),
+        ConfigValue::Float(f) if *f >= 0.0 && f.is_finite() && f.fract() == 0.0 => Ok(*f as u64),
+        ConfigValue::String(s) => s
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| CoreError::custom(format!("{field}: expected a non-negative integer"))),
+        _ => Err(CoreError::custom(format!(
+            "{field}: expected a non-negative integer"
+        ))),
     }
-    if let Some(max_port) =
-        cfg_u64(raw, &["max_port", "maxPort"]).and_then(|v| u16::try_from(v).ok())
-    {
-        cfg.max_port = Some(max_port);
+}
+
+#[cfg(any(feature = "server", feature = "http"))]
+fn parse_usize_strict(value: &ConfigValue, field: &str) -> Result<usize, CoreError> {
+    let raw = parse_u64_strict(value, field)?;
+    usize::try_from(raw)
+        .map_err(|_| CoreError::custom(format!("{field}: integer value exceeds platform usize")))
+}
+
+#[cfg(any(feature = "server", feature = "http"))]
+fn parse_u16_strict(value: &ConfigValue, field: &str) -> Result<u16, CoreError> {
+    let raw = parse_u64_strict(value, field)?;
+    u16::try_from(raw).map_err(|_| CoreError::custom(format!("{field}: expected u16 (0..=65535)")))
+}
+
+#[cfg(any(feature = "server", feature = "http"))]
+fn parse_bool_strict(value: &ConfigValue, field: &str) -> Result<bool, CoreError> {
+    match unwrap_raw_value(value) {
+        ConfigValue::Bool(b) => Ok(*b),
+        ConfigValue::String(s) if s.trim().eq_ignore_ascii_case("true") => Ok(true),
+        ConfigValue::String(s) if s.trim().eq_ignore_ascii_case("false") => Ok(false),
+        _ => Err(CoreError::custom(format!("{field}: expected a boolean"))),
     }
-    if let Some(public_url) = cfg_str(raw, &["public_url", "publicUrl", "selfUrl"]) {
-        cfg.public_url = Some(public_url.to_owned());
+}
+
+#[cfg(any(feature = "server", feature = "http"))]
+fn parse_string_strict(value: &ConfigValue, field: &str) -> Result<String, CoreError> {
+    match unwrap_raw_value(value) {
+        ConfigValue::String(s) => Ok(s.clone()),
+        _ => Err(CoreError::custom(format!("{field}: expected a string"))),
     }
-    if let Some(workers) = cfg_u64(raw, &["workers"]).and_then(|v| usize::try_from(v).ok()) {
-        cfg.workers = Some(workers);
+}
+
+#[cfg(any(feature = "server", feature = "http"))]
+fn parse_string_list_strict(value: &ConfigValue, field: &str) -> Result<Vec<String>, CoreError> {
+    match unwrap_raw_value(value) {
+        ConfigValue::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for (idx, item) in items.iter().enumerate() {
+                let s = parse_string_strict(item, &format!("{field}[{idx}]"))?;
+                out.push(s);
+            }
+            Ok(out)
+        }
+        ConfigValue::String(s) => Ok(vec![s.clone()]),
+        _ => Err(CoreError::custom(format!(
+            "{field}: expected a string or array of strings"
+        ))),
     }
-    if let Some(keep_alive) = cfg_u64(raw, &["keep_alive_ms", "keepAliveMs"]) {
-        cfg.keep_alive_ms = keep_alive;
-    }
-    if let Some(timeout) = cfg_u64(raw, &["request_timeout_ms", "requestTimeoutMs"]) {
-        cfg.request_timeout_ms = timeout;
-    }
-    if let Some(close_timeout) = cfg_u64(raw, &["close_timeout_ms", "closeTimeoutMs"]) {
-        cfg.close_timeout_ms = Some(close_timeout);
-    }
-    if let Some(max_conns) =
-        cfg_u64(raw, &["max_connections", "maxConnections"]).and_then(|v| usize::try_from(v).ok())
-    {
-        cfg.max_connections = max_conns;
-    }
-    if let Some(max_hdr) =
-        cfg_u64(raw, &["max_header_bytes", "maxHeaderBytes"]).and_then(|v| usize::try_from(v).ok())
-    {
-        cfg.max_header_bytes = max_hdr;
-    }
-    if let Some(ret_503) = cfg_bool(raw, &["return_503_on_closing", "return503OnClosing"]) {
-        cfg.return_503_on_closing = ret_503;
-    }
-    cfg
 }
 
 #[cfg(feature = "server")]
-fn register_server_components(map: &ComponentMap, route_registry: ServerRouteRegistry) {
+fn parse_byte_vec_strict(value: &ConfigValue, field: &str) -> Result<Vec<u8>, CoreError> {
+    match unwrap_raw_value(value) {
+        ConfigValue::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for (idx, item) in items.iter().enumerate() {
+                let byte = parse_u64_strict(item, &format!("{field}[{idx}]"))?;
+                let b = u8::try_from(byte).map_err(|_| {
+                    CoreError::custom(format!("{field}[{idx}]: expected byte value (0..=255)"))
+                })?;
+                out.push(b);
+            }
+            Ok(out)
+        }
+        _ => Err(CoreError::custom(format!(
+            "{field}: expected an array of bytes (0..=255)"
+        ))),
+    }
+}
+
+#[cfg(feature = "server")]
+fn parse_pem_bytes_strict(value: &ConfigValue, field: &str) -> Result<Vec<u8>, CoreError> {
+    match unwrap_raw_value(value) {
+        ConfigValue::String(s) => Ok(s.as_bytes().to_vec()),
+        ConfigValue::Array(_) => parse_byte_vec_strict(value, field),
+        _ => Err(CoreError::custom(format!(
+            "{field}: expected a PEM string or byte array"
+        ))),
+    }
+}
+
+#[cfg(feature = "server")]
+fn resolve_tls_file_path(raw_path: &str, base_dir: Option<&Path>) -> PathBuf {
+    let p = Path::new(raw_path);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else if let Some(base) = base_dir {
+        base.join(p)
+    } else {
+        p.to_path_buf()
+    }
+}
+
+#[cfg(feature = "server")]
+fn read_tls_material_file(
+    raw_path: &str,
+    base_dir: Option<&Path>,
+    field: &str,
+) -> Result<Vec<u8>, CoreError> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::custom(format!(
+            "{field}: file path must not be empty"
+        )));
+    }
+    let resolved = resolve_tls_file_path(trimmed, base_dir);
+    std::fs::read(&resolved).map_err(|err| {
+        CoreError::custom(format!(
+            "{field}: failed to read TLS material from `{}`: {err}",
+            resolved.display()
+        ))
+    })
+}
+
+#[cfg(feature = "server")]
+fn parse_body_limit(value: &ConfigValue, field: &str) -> Result<BodyLimit, CoreError> {
+    match unwrap_raw_value(value) {
+        ConfigValue::Null => Ok(BodyLimit::Unlimited),
+        ConfigValue::Int(_) | ConfigValue::Float(_) => {
+            Ok(BodyLimit::from_bytes(parse_usize_strict(value, field)?))
+        }
+        ConfigValue::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.eq_ignore_ascii_case("unlimited")
+                || trimmed.eq_ignore_ascii_case("none")
+                || trimmed.eq_ignore_ascii_case("infinity")
+            {
+                Ok(BodyLimit::Unlimited)
+            } else {
+                Err(CoreError::custom(format!(
+                    "{field}: expected a non-negative byte count or \"unlimited\""
+                )))
+            }
+        }
+        _ => Err(CoreError::custom(format!(
+            "{field}: expected a non-negative byte count, null, or \"unlimited\""
+        ))),
+    }
+}
+
+#[cfg(feature = "server")]
+fn parse_force_close_connections(
+    value: &ConfigValue,
+    field: &str,
+) -> Result<ForceCloseConnections, CoreError> {
+    match unwrap_raw_value(value) {
+        ConfigValue::Bool(true) => Ok(ForceCloseConnections::Force),
+        ConfigValue::Bool(false) => Ok(ForceCloseConnections::Wait),
+        ConfigValue::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.eq_ignore_ascii_case("idle") {
+                Ok(ForceCloseConnections::Idle)
+            } else if trimmed.eq_ignore_ascii_case("force") {
+                Ok(ForceCloseConnections::Force)
+            } else if trimmed.eq_ignore_ascii_case("wait") {
+                Ok(ForceCloseConnections::Wait)
+            } else {
+                Err(CoreError::custom(format!(
+                    "{field}: expected \"idle\", \"force\", \"wait\", or boolean"
+                )))
+            }
+        }
+        _ => Err(CoreError::custom(format!(
+            "{field}: expected \"idle\", \"force\", \"wait\", or boolean"
+        ))),
+    }
+}
+
+#[cfg(feature = "server")]
+fn parse_compression_config(
+    value: &ConfigValue,
+    field: &str,
+) -> Result<CompressionConfig, CoreError> {
+    match unwrap_raw_value(value) {
+        ConfigValue::Bool(true) => Ok(CompressionConfig::default()),
+        ConfigValue::Bool(false) => Ok(CompressionConfig::disabled()),
+        ConfigValue::Object(entries) => {
+            let mut cfg = CompressionConfig::default();
+            for (k, v) in entries {
+                match k.as_str() {
+                    "enabled" => cfg.enabled = parse_bool_strict(v, &format!("{field}.{k}"))?,
+                    "threshold" => cfg.threshold = parse_usize_strict(v, &format!("{field}.{k}"))?,
+                    "encodings" => {
+                        let raw_list = parse_string_list_strict(v, &format!("{field}.{k}"))?;
+                        let mut encs = Vec::with_capacity(raw_list.len());
+                        for token in raw_list {
+                            let enc = CompressionEncoding::parse(token.trim()).ok_or_else(|| {
+                                CoreError::custom(format!(
+                                    "{field}.{k}: unsupported encoding `{token}` (expected br, gzip, or deflate)"
+                                ))
+                            })?;
+                            encs.push(enc);
+                        }
+                        cfg.encodings = encs;
+                    }
+                    "mime_types" | "mimeTypes" => {
+                        cfg.mime_types = if matches!(unwrap_raw_value(v), ConfigValue::Null) {
+                            None
+                        } else {
+                            Some(parse_string_list_strict(v, &format!("{field}.{k}"))?)
+                        };
+                    }
+                    unknown => {
+                        return Err(CoreError::custom(format!(
+                            "{field}: unknown configuration key `{unknown}`"
+                        )));
+                    }
+                }
+            }
+            Ok(cfg)
+        }
+        _ => Err(CoreError::custom(format!(
+            "{field}: expected a boolean or configuration object"
+        ))),
+    }
+}
+
+#[cfg(feature = "server")]
+fn parse_security_headers_config(
+    value: &ConfigValue,
+    field: &str,
+) -> Result<SecurityHeadersConfig, CoreError> {
+    match unwrap_raw_value(value) {
+        ConfigValue::Bool(true) => Ok(SecurityHeadersConfig::default()),
+        ConfigValue::Bool(false) => Ok(SecurityHeadersConfig::disabled()),
+        ConfigValue::Object(entries) => {
+            let mut cfg = SecurityHeadersConfig::default();
+            for (k, v) in entries {
+                match k.as_str() {
+                    "enabled" => cfg.enabled = parse_bool_strict(v, &format!("{field}.{k}"))?,
+                    "x_content_type_options" | "xContentTypeOptions" => {
+                        cfg.x_content_type_options =
+                            parse_optional_header_string(v, &format!("{field}.{k}"))?;
+                    }
+                    "x_frame_options" | "xFrameOptions" => {
+                        cfg.x_frame_options =
+                            parse_optional_header_string(v, &format!("{field}.{k}"))?;
+                    }
+                    "referrer_policy" | "referrerPolicy" => {
+                        cfg.referrer_policy =
+                            parse_optional_header_string(v, &format!("{field}.{k}"))?;
+                    }
+                    "custom" => match unwrap_raw_value(v) {
+                        ConfigValue::Null => cfg.custom.clear(),
+                        ConfigValue::Object(map) => {
+                            let mut custom = Vec::with_capacity(map.len());
+                            for (hk, hv) in map {
+                                custom.push((
+                                    hk.clone(),
+                                    parse_string_strict(hv, &format!("{field}.custom.{hk}"))?,
+                                ));
+                            }
+                            cfg.custom = custom;
+                        }
+                        ConfigValue::Array(items) => {
+                            let mut custom = Vec::with_capacity(items.len());
+                            for (idx, item) in items.iter().enumerate() {
+                                match unwrap_raw_value(item) {
+                                    ConfigValue::Array(pair) if pair.len() == 2 => {
+                                        let name = parse_string_strict(
+                                            &pair[0],
+                                            &format!("{field}.custom[{idx}][0]"),
+                                        )?;
+                                        let val = parse_string_strict(
+                                            &pair[1],
+                                            &format!("{field}.custom[{idx}][1]"),
+                                        )?;
+                                        custom.push((name, val));
+                                    }
+                                    _ => {
+                                        return Err(CoreError::custom(format!(
+                                            "{field}.custom[{idx}]: expected [name, value] string pair"
+                                        )));
+                                    }
+                                }
+                            }
+                            cfg.custom = custom;
+                        }
+                        _ => {
+                            return Err(CoreError::custom(format!(
+                                "{field}.custom: expected an object or array of [name, value] pairs"
+                            )));
+                        }
+                    },
+                    unknown => {
+                        return Err(CoreError::custom(format!(
+                            "{field}: unknown configuration key `{unknown}`"
+                        )));
+                    }
+                }
+            }
+            Ok(cfg)
+        }
+        _ => Err(CoreError::custom(format!(
+            "{field}: expected a boolean or configuration object"
+        ))),
+    }
+}
+
+#[cfg(feature = "server")]
+fn parse_optional_header_string(
+    value: &ConfigValue,
+    field: &str,
+) -> Result<Option<String>, CoreError> {
+    match unwrap_raw_value(value) {
+        ConfigValue::Null | ConfigValue::Bool(false) => Ok(None),
+        ConfigValue::String(s) => {
+            if s.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(s.clone()))
+            }
+        }
+        _ => Err(CoreError::custom(format!(
+            "{field}: expected a string, null, or false"
+        ))),
+    }
+}
+
+#[cfg(feature = "server")]
+fn parse_health_probe_config(
+    value: &ConfigValue,
+    field: &str,
+) -> Result<HealthProbeConfig, CoreError> {
+    match unwrap_raw_value(value) {
+        ConfigValue::Bool(true) => Ok(HealthProbeConfig::default()),
+        ConfigValue::Bool(false) => Ok(HealthProbeConfig::disabled()),
+        ConfigValue::Object(entries) => {
+            let mut cfg = HealthProbeConfig::default();
+            for (k, v) in entries {
+                match k.as_str() {
+                    "enabled" => cfg.enabled = parse_bool_strict(v, &format!("{field}.{k}"))?,
+                    "liveness_path" | "livenessPath" => {
+                        cfg.liveness_path = parse_string_strict(v, &format!("{field}.{k}"))?;
+                    }
+                    "readiness_path" | "readinessPath" => {
+                        cfg.readiness_path = parse_string_strict(v, &format!("{field}.{k}"))?;
+                    }
+                    "indicator_timeout_ms" | "indicatorTimeoutMs" => {
+                        cfg.indicator_timeout_ms = parse_u64_strict(v, &format!("{field}.{k}"))?;
+                    }
+                    unknown => {
+                        return Err(CoreError::custom(format!(
+                            "{field}: unknown configuration key `{unknown}`"
+                        )));
+                    }
+                }
+            }
+            Ok(cfg)
+        }
+        _ => Err(CoreError::custom(format!(
+            "{field}: expected a boolean or configuration object"
+        ))),
+    }
+}
+
+#[cfg(feature = "server")]
+fn parse_error_format(value: &ConfigValue, field: &str) -> Result<ErrorFormat, CoreError> {
+    let raw = parse_string_strict(value, field)?;
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("legacy") {
+        Ok(ErrorFormat::Legacy)
+    } else if trimmed.eq_ignore_ascii_case("problem_details")
+        || trimmed.eq_ignore_ascii_case("problem-details")
+        || trimmed.eq_ignore_ascii_case("problemdetails")
+        || trimmed.eq_ignore_ascii_case("rfc9457")
+    {
+        Ok(ErrorFormat::ProblemDetails)
+    } else {
+        Err(CoreError::custom(format!(
+            "{field}: expected \"legacy\" or \"problem_details\""
+        )))
+    }
+}
+
+#[cfg(feature = "server")]
+fn parse_server_tls_config(
+    value: &ConfigValue,
+    base_dir: Option<&Path>,
+    field: &str,
+) -> Result<Option<ServerTlsConfig>, CoreError> {
+    match unwrap_raw_value(value) {
+        ConfigValue::Null | ConfigValue::Bool(false) => Ok(None),
+        ConfigValue::Object(entries) => {
+            let mut tls = ServerTlsConfig::default();
+            for (k, v) in entries {
+                let sub = format!("{field}.{k}");
+                match k.as_str() {
+                    "cert_path" | "certPath" | "cert_chain_path" | "certChainPath"
+                    | "cert_file" | "certFile" => {
+                        let path = parse_string_strict(v, &sub)?;
+                        tls.cert_chain_pem = Some(read_tls_material_file(&path, base_dir, &sub)?);
+                    }
+                    "key_path" | "keyPath" | "private_key_path" | "privateKeyPath" | "key_file"
+                    | "keyFile" => {
+                        let path = parse_string_strict(v, &sub)?;
+                        tls.private_key_pem = Some(read_tls_material_file(&path, base_dir, &sub)?);
+                    }
+                    "cert_der_paths"
+                    | "certDerPaths"
+                    | "cert_chain_der_paths"
+                    | "certChainDerPaths" => {
+                        let paths = parse_string_list_strict(v, &sub)?;
+                        for (idx, path) in paths.iter().enumerate() {
+                            tls.cert_chain_der.push(read_tls_material_file(
+                                path,
+                                base_dir,
+                                &format!("{sub}[{idx}]"),
+                            )?);
+                        }
+                    }
+                    "key_der_path"
+                    | "keyDerPath"
+                    | "private_key_der_path"
+                    | "privateKeyDerPath" => {
+                        let path = parse_string_strict(v, &sub)?;
+                        tls.private_key_der = Some(read_tls_material_file(&path, base_dir, &sub)?);
+                    }
+                    "client_ca_paths" | "clientCaPaths" | "client_ca_path" | "clientCaPath" => {
+                        let paths = parse_string_list_strict(v, &sub)?;
+                        for (idx, path) in paths.iter().enumerate() {
+                            tls.client_ca_pem.push(read_tls_material_file(
+                                path,
+                                base_dir,
+                                &format!("{sub}[{idx}]"),
+                            )?);
+                        }
+                    }
+                    "client_ca_der_paths" | "clientCaDerPaths" => {
+                        let paths = parse_string_list_strict(v, &sub)?;
+                        for (idx, path) in paths.iter().enumerate() {
+                            tls.client_ca_der.push(read_tls_material_file(
+                                path,
+                                base_dir,
+                                &format!("{sub}[{idx}]"),
+                            )?);
+                        }
+                    }
+                    "cert_chain_pem" | "certChainPem" | "cert_pem" | "certPem" => {
+                        tls.cert_chain_pem = Some(parse_pem_bytes_strict(v, &sub)?);
+                    }
+                    "private_key_pem" | "privateKeyPem" | "key_pem" | "keyPem" => {
+                        // Never include private key content in error messages.
+                        let bytes = match unwrap_raw_value(v) {
+                            ConfigValue::String(s) => s.as_bytes().to_vec(),
+                            ConfigValue::Array(_) => parse_byte_vec_strict(v, &sub)?,
+                            _ => {
+                                return Err(CoreError::custom(format!(
+                                    "{sub}: expected a PEM string or byte array"
+                                )));
+                            }
+                        };
+                        tls.private_key_pem = Some(bytes);
+                    }
+                    "cert_chain_der" | "certChainDer" => match unwrap_raw_value(v) {
+                        ConfigValue::Array(items) => {
+                            for (idx, item) in items.iter().enumerate() {
+                                tls.cert_chain_der
+                                    .push(parse_byte_vec_strict(item, &format!("{sub}[{idx}]"))?);
+                            }
+                        }
+                        _ => {
+                            return Err(CoreError::custom(format!(
+                                "{sub}: expected an array of DER byte arrays"
+                            )));
+                        }
+                    },
+                    "private_key_der" | "privateKeyDer" => {
+                        tls.private_key_der = Some(parse_byte_vec_strict(v, &sub)?);
+                    }
+                    "client_ca_pem" | "clientCaPem" => match unwrap_raw_value(v) {
+                        ConfigValue::String(s) => tls.client_ca_pem.push(s.as_bytes().to_vec()),
+                        ConfigValue::Array(items) => {
+                            for (idx, item) in items.iter().enumerate() {
+                                tls.client_ca_pem
+                                    .push(parse_pem_bytes_strict(item, &format!("{sub}[{idx}]"))?);
+                            }
+                        }
+                        _ => {
+                            return Err(CoreError::custom(format!(
+                                "{sub}: expected a PEM string or array of PEM entries"
+                            )));
+                        }
+                    },
+                    "client_ca_der" | "clientCaDer" => match unwrap_raw_value(v) {
+                        ConfigValue::Array(items) => {
+                            for (idx, item) in items.iter().enumerate() {
+                                tls.client_ca_der
+                                    .push(parse_byte_vec_strict(item, &format!("{sub}[{idx}]"))?);
+                            }
+                        }
+                        _ => {
+                            return Err(CoreError::custom(format!(
+                                "{sub}: expected an array of DER byte arrays"
+                            )));
+                        }
+                    },
+                    "require_client_cert" | "requireClientCert" => {
+                        tls.require_client_cert = parse_bool_strict(v, &sub)?;
+                    }
+                    "alpn_protocols" | "alpnProtocols" | "alpn" => {
+                        let protos = parse_string_list_strict(v, &sub)?;
+                        tls.alpn_protocols = protos.into_iter().map(String::into_bytes).collect();
+                    }
+                    "require_pq_kex" | "requirePqKex" => {
+                        tls.require_pq_kex = parse_bool_strict(v, &sub)?;
+                    }
+                    unknown => {
+                        return Err(CoreError::custom(format!(
+                            "{field}: unknown configuration key `{unknown}`"
+                        )));
+                    }
+                }
+            }
+
+            let has_cert = tls.cert_chain_pem.as_ref().is_some_and(|b| !b.is_empty())
+                || !tls.cert_chain_der.is_empty();
+            let has_key = tls.private_key_pem.as_ref().is_some_and(|b| !b.is_empty())
+                || tls.private_key_der.as_ref().is_some_and(|b| !b.is_empty());
+            if !has_cert || !has_key {
+                return Err(CoreError::custom(format!(
+                    "{field}: TLS configuration requires both a certificate chain and a private key"
+                )));
+            }
+            if tls.require_client_cert
+                && tls.client_ca_pem.is_empty()
+                && tls.client_ca_der.is_empty()
+            {
+                return Err(CoreError::custom(format!(
+                    "{field}: require_client_cert requires at least one client CA certificate"
+                )));
+            }
+
+            Ok(Some(tls))
+        }
+        _ => Err(CoreError::custom(format!(
+            "{field}: expected a TLS configuration object, null, or false"
+        ))),
+    }
+}
+
+/// Parses a raw `@cordisjs/server` configuration object supporting all 23 [`ServerConfig`] fields
+/// in both `snake_case` and `camelCase`, resolving relative TLS file paths against `base_dir`.
+#[cfg(feature = "server")]
+pub fn parse_server_config_value(
+    raw: &ConfigValue,
+    base_dir: Option<&Path>,
+) -> Result<ServerConfig, CoreError> {
+    let mut cfg = ServerConfig::default();
+    let raw = unwrap_raw_value(raw);
+    if matches!(raw, ConfigValue::Null) {
+        return Ok(cfg);
+    }
+    let Some(entries) = raw.as_object() else {
+        return Err(CoreError::custom(
+            "@cordisjs/server config must be a mapping object",
+        ));
+    };
+
+    for (k, v) in entries {
+        match k.as_str() {
+            "host" => cfg.host = parse_string_strict(v, k)?,
+            "port" => cfg.port = parse_u16_strict(v, k)?,
+            "max_port" | "maxPort" => {
+                cfg.max_port = if matches!(unwrap_raw_value(v), ConfigValue::Null) {
+                    None
+                } else {
+                    Some(parse_u16_strict(v, k)?)
+                };
+            }
+            "public_url" | "publicUrl" | "selfUrl" => {
+                cfg.public_url = if matches!(unwrap_raw_value(v), ConfigValue::Null) {
+                    None
+                } else {
+                    Some(parse_string_strict(v, k)?)
+                };
+            }
+            "body_limit" | "bodyLimit" => cfg.body_limit = parse_body_limit(v, k)?,
+            "force_close_connections" | "forceCloseConnections" => {
+                cfg.force_close_connections = parse_force_close_connections(v, k)?;
+            }
+            "return_503_on_closing" | "return503OnClosing" => {
+                cfg.return_503_on_closing = parse_bool_strict(v, k)?;
+            }
+            "close_timeout_ms" | "closeTimeoutMs" => {
+                cfg.close_timeout_ms = if matches!(unwrap_raw_value(v), ConfigValue::Null) {
+                    None
+                } else {
+                    Some(parse_u64_strict(v, k)?)
+                };
+            }
+            "workers" => {
+                cfg.workers = if matches!(unwrap_raw_value(v), ConfigValue::Null) {
+                    None
+                } else {
+                    Some(parse_usize_strict(v, k)?)
+                };
+            }
+            "compression" => cfg.compression = parse_compression_config(v, k)?,
+            "request_id_header" | "requestIdHeader" => {
+                cfg.request_id_header = parse_optional_header_string(v, k)?;
+            }
+            "max_payload" | "maxPayload" => cfg.max_payload = parse_usize_strict(v, k)?,
+            "heartbeat_interval_ms" | "heartbeatIntervalMs" => {
+                cfg.heartbeat_interval_ms = if matches!(unwrap_raw_value(v), ConfigValue::Null) {
+                    None
+                } else {
+                    Some(parse_u64_strict(v, k)?)
+                };
+            }
+            "heartbeat_timeout_ms" | "heartbeatTimeoutMs" => {
+                cfg.heartbeat_timeout_ms = if matches!(unwrap_raw_value(v), ConfigValue::Null) {
+                    None
+                } else {
+                    Some(parse_u64_strict(v, k)?)
+                };
+            }
+            "keep_alive_ms" | "keepAliveMs" => cfg.keep_alive_ms = parse_u64_strict(v, k)?,
+            "client_request_timeout_ms" | "clientRequestTimeoutMs" => {
+                cfg.client_request_timeout_ms = parse_u64_strict(v, k)?;
+            }
+            "request_timeout_ms" | "requestTimeoutMs" => {
+                cfg.request_timeout_ms = parse_u64_strict(v, k)?;
+            }
+            "max_connections" | "maxConnections" => {
+                cfg.max_connections = parse_usize_strict(v, k)?;
+            }
+            "max_header_bytes" | "maxHeaderBytes" => {
+                cfg.max_header_bytes = parse_usize_strict(v, k)?;
+            }
+            "security_headers" | "securityHeaders" => {
+                cfg.security_headers = parse_security_headers_config(v, k)?;
+            }
+            "health" => cfg.health = parse_health_probe_config(v, k)?,
+            "error_format" | "errorFormat" => cfg.error_format = parse_error_format(v, k)?,
+            "tls" => cfg.tls = parse_server_tls_config(v, base_dir, k)?,
+            unknown => {
+                return Err(CoreError::custom(format!(
+                    "@cordisjs/server: unknown configuration key `{unknown}`"
+                )));
+            }
+        }
+    }
+
+    Ok(cfg)
+}
+
+#[cfg(feature = "server")]
+fn parse_server_config(
+    decl: &ConfigValue,
+    base_dir: Option<&Path>,
+) -> Result<ServerConfig, CoreError> {
+    let Some(raw) = unwrap_decl_config(decl) else {
+        return Ok(ServerConfig::default());
+    };
+    parse_server_config_value(raw, base_dir)
+}
+
+#[cfg(feature = "server")]
+fn register_server_components(map: &ComponentMap, base_dir: Option<PathBuf>) {
     // @cordisjs/server
-    let server_registry = route_registry.clone();
+    let server_base_dir = base_dir;
     let server_comp = Component::from_executor(Arc::new(move |ctx, raw_config| {
-        let route_registry = server_registry.clone();
+        let base_dir = server_base_dir.clone();
         Box::pin(async move {
             let decl = raw_config
                 .downcast::<ConfigValue>()
                 .map_err(|_| CoreError::custom("@cordisjs/server config type mismatch"))?;
-            let cfg = parse_server_config(&decl);
+            let cfg = parse_server_config(&decl, base_dir.as_deref())?;
             let server = Server::start(&ctx, cfg)
                 .await
                 .map_err(|err| CoreError::custom(format!("@cordisjs/server failed: {err}")))?;
 
             let bridge = Arc::new(WasmHttpBridge::new(server));
-            ctx.provide_named(WASM_HTTP_BRIDGE_SERVICE, bridge)?;
+            ctx.provide_named(WASM_HTTP_BRIDGE_SERVICE, Arc::clone(&bridge))?;
 
-            let rpc_svc = Arc::new(server_rpc_service(route_registry));
-            ctx.provide_named(SERVICE_SERVER, rpc_svc)?;
+            let rpc_svc = Arc::new(server_rpc_service_with_bridge((*bridge).clone()));
+            if ctx
+                .get_named::<cordis_wasm_host::WasmRpcService>(SERVICE_SERVER)
+                .is_none()
+            {
+                ctx.provide_named(SERVICE_SERVER, rpc_svc)?;
+            }
 
             Ok(EffectOutput::None)
         })
@@ -680,41 +1282,225 @@ fn register_server_components(map: &ComponentMap, route_registry: ServerRouteReg
 }
 
 #[cfg(feature = "http")]
-fn register_http_component(map: &ComponentMap) {
-    let comp = Component::with_config::<ConfigValue, _>(|ctx, decl| {
-        let mut cfg = HttpConfig::default();
-        if let Some(c) = unwrap_decl_config(&decl) {
-            if let Some(v) = cfg_str(c, &["base_url", "baseUrl"]) {
-                cfg.base_url = Some(v.to_owned());
+fn parse_retry_config(value: &ConfigValue, field: &str) -> Result<Option<RetryConfig>, CoreError> {
+    match unwrap_raw_value(value) {
+        ConfigValue::Null | ConfigValue::Bool(false) => Ok(None),
+        ConfigValue::Object(entries) => {
+            let mut retry = RetryConfig::default();
+            for (k, v) in entries {
+                let sub = format!("{field}.{k}");
+                match k.as_str() {
+                    "max_retries" | "maxRetries" => {
+                        let raw = parse_u64_strict(v, &sub)?;
+                        retry.max_retries =
+                            Some(u32::try_from(raw).map_err(|_| {
+                                CoreError::custom(format!("{sub}: value exceeds u32"))
+                            })?);
+                    }
+                    "delay" => retry.delay = Some(parse_u64_strict(v, &sub)?),
+                    "max_delay" | "maxDelay" => retry.max_delay = Some(parse_u64_strict(v, &sub)?),
+                    "backoff_factor" | "backoffFactor" => {
+                        let factor = match unwrap_raw_value(v) {
+                            ConfigValue::Float(f) if f.is_finite() && *f > 0.0 => *f,
+                            ConfigValue::Int(n) if *n > 0 => *n as f64,
+                            _ => {
+                                return Err(CoreError::custom(format!(
+                                    "{sub}: expected a positive finite number"
+                                )));
+                            }
+                        };
+                        retry.backoff_factor = Some(factor);
+                    }
+                    "jitter" => retry.jitter = Some(parse_bool_strict(v, &sub)?),
+                    "methods" => retry.methods = Some(parse_string_list_strict(v, &sub)?),
+                    "status_codes" | "statusCodes" => match unwrap_raw_value(v) {
+                        ConfigValue::Array(items) => {
+                            let mut codes = Vec::with_capacity(items.len());
+                            for (idx, item) in items.iter().enumerate() {
+                                codes.push(parse_u16_strict(item, &format!("{sub}[{idx}]"))?);
+                            }
+                            retry.status_codes = Some(codes);
+                        }
+                        _ => {
+                            return Err(CoreError::custom(format!(
+                                "{sub}: expected an array of HTTP status codes"
+                            )));
+                        }
+                    },
+                    unknown => {
+                        return Err(CoreError::custom(format!(
+                            "{field}: unknown configuration key `{unknown}`"
+                        )));
+                    }
+                }
             }
-            if let Some(v) = cfg_u64(c, &["timeout"]) {
-                cfg.timeout = Some(v);
+            Ok(Some(retry))
+        }
+        _ => Err(CoreError::custom(format!(
+            "{field}: expected a retry configuration object, null, or false"
+        ))),
+    }
+}
+
+/// Parses and validates a raw `@cordisjs/http` configuration object supporting all
+/// [`HttpConfig`] fields in both `snake_case` and `camelCase`.
+#[cfg(feature = "http")]
+pub fn parse_http_config_value(raw: &ConfigValue) -> Result<HttpConfig, CoreError> {
+    let mut cfg = HttpConfig::default();
+    let raw = unwrap_raw_value(raw);
+    if matches!(raw, ConfigValue::Null) {
+        return Ok(cfg);
+    }
+    let Some(entries) = raw.as_object() else {
+        return Err(CoreError::custom(
+            "@cordisjs/http config must be a mapping object",
+        ));
+    };
+
+    for (k, v) in entries {
+        match k.as_str() {
+            "base_url" | "baseUrl" => {
+                cfg.base_url = if matches!(unwrap_raw_value(v), ConfigValue::Null) {
+                    None
+                } else {
+                    Some(parse_string_strict(v, k)?)
+                };
             }
-            if let Some(v) = cfg_u64(c, &["connect_timeout", "connectTimeout"]) {
-                cfg.connect_timeout = Some(v);
+            "headers" => match unwrap_raw_value(v) {
+                ConfigValue::Null => {}
+                ConfigValue::Object(hdrs) => {
+                    for (hk, hv) in hdrs {
+                        match unwrap_raw_value(hv) {
+                            ConfigValue::Null => cfg.headers.insert(hk.clone(), None),
+                            ConfigValue::String(s) => {
+                                cfg.headers.insert(hk.clone(), Some(s.clone()))
+                            }
+                            ConfigValue::Array(vals) => {
+                                for (idx, item) in vals.iter().enumerate() {
+                                    let s =
+                                        parse_string_strict(item, &format!("headers.{hk}[{idx}]"))?;
+                                    cfg.headers.push_append(hk.clone(), s);
+                                }
+                            }
+                            _ => {
+                                return Err(CoreError::custom(format!(
+                                    "headers.{hk}: expected a string, array of strings, or null"
+                                )));
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    return Err(CoreError::custom(
+                        "headers: expected an object mapping header names to values",
+                    ));
+                }
+            },
+            "timeout" => {
+                cfg.timeout = if matches!(unwrap_raw_value(v), ConfigValue::Null) {
+                    None
+                } else {
+                    Some(parse_u64_strict(v, k)?)
+                };
             }
-            if let Some(v) = cfg_u64(c, &["headers_timeout", "headersTimeout"]) {
-                cfg.headers_timeout = Some(v);
+            "connect_timeout" | "connectTimeout" => {
+                cfg.connect_timeout = if matches!(unwrap_raw_value(v), ConfigValue::Null) {
+                    None
+                } else {
+                    Some(parse_u64_strict(v, k)?)
+                };
             }
-            if let Some(v) = cfg_u64(c, &["body_timeout", "bodyTimeout"]) {
-                cfg.body_timeout = Some(v);
+            "headers_timeout" | "headersTimeout" => {
+                cfg.headers_timeout = if matches!(unwrap_raw_value(v), ConfigValue::Null) {
+                    None
+                } else {
+                    Some(parse_u64_strict(v, k)?)
+                };
             }
-            if let Some(v) =
-                cfg_u64(c, &["max_redirects", "maxRedirects"]).and_then(|n| usize::try_from(n).ok())
-            {
-                cfg.max_redirects = Some(v);
+            "body_timeout" | "bodyTimeout" => {
+                cfg.body_timeout = if matches!(unwrap_raw_value(v), ConfigValue::Null) {
+                    None
+                } else {
+                    Some(parse_u64_strict(v, k)?)
+                };
             }
-            if let Some(v) = cfg_bool(c, &["keep_alive", "keepAlive"]) {
-                cfg.keep_alive = Some(v);
+            "redirect" => {
+                cfg.redirect = if matches!(unwrap_raw_value(v), ConfigValue::Null) {
+                    None
+                } else {
+                    let s = parse_string_strict(v, k)?;
+                    let trimmed = s.trim();
+                    let mode = if trimmed.eq_ignore_ascii_case("follow") {
+                        RedirectMode::Follow
+                    } else if trimmed.eq_ignore_ascii_case("manual") {
+                        RedirectMode::Manual
+                    } else if trimmed.eq_ignore_ascii_case("error") {
+                        RedirectMode::Error
+                    } else {
+                        return Err(CoreError::custom(
+                            "redirect: expected one of \"follow\", \"manual\", or \"error\"",
+                        ));
+                    };
+                    Some(mode)
+                };
             }
-            if let Some(v) = cfg_str(c, &["proxy_agent", "proxyAgent"]) {
-                cfg.proxy_agent = Some(v.to_owned());
+            "max_redirects" | "maxRedirects" => {
+                cfg.max_redirects = if matches!(unwrap_raw_value(v), ConfigValue::Null) {
+                    None
+                } else {
+                    Some(parse_usize_strict(v, k)?)
+                };
             }
-            if let Some(v) = cfg_string_list(c, &["no_proxy", "noProxy"]) {
-                cfg.no_proxy = Some(v);
+            "keep_alive" | "keepAlive" => {
+                cfg.keep_alive = if matches!(unwrap_raw_value(v), ConfigValue::Null) {
+                    None
+                } else {
+                    Some(parse_bool_strict(v, k)?)
+                };
+            }
+            "proxy_agent" | "proxyAgent" => {
+                cfg.proxy_agent = if matches!(unwrap_raw_value(v), ConfigValue::Null) {
+                    None
+                } else {
+                    Some(parse_string_strict(v, k)?)
+                };
+            }
+            "no_proxy" | "noProxy" => {
+                cfg.no_proxy = if matches!(unwrap_raw_value(v), ConfigValue::Null) {
+                    None
+                } else {
+                    Some(parse_string_list_strict(v, k)?)
+                };
+            }
+            "retry" => cfg.retry = parse_retry_config(v, k)?,
+            unknown => {
+                return Err(CoreError::custom(format!(
+                    "@cordisjs/http: unknown configuration key `{unknown}`"
+                )));
             }
         }
-        let _http = Http::register(&ctx, cfg)?;
+    }
+
+    validate_http_config(&cfg)
+        .map_err(|err| CoreError::custom(format!("@cordisjs/http invalid config: {err}")))?;
+    Ok(cfg)
+}
+
+#[cfg(feature = "http")]
+fn register_http_component(map: &ComponentMap, _base_dir: Option<PathBuf>) {
+    let comp = Component::with_config::<ConfigValue, _>(|ctx, decl| {
+        let cfg = match unwrap_decl_config(&decl) {
+            Some(raw) => parse_http_config_value(raw)?,
+            None => HttpConfig::default(),
+        };
+        let http = Http::register(&ctx, cfg)?;
+        let rpc_svc = Arc::new(http_client_rpc_service(Arc::new(http)));
+        if ctx
+            .get_named::<cordis_wasm_host::WasmRpcService>(SERVICE_HTTP)
+            .is_none()
+        {
+            ctx.provide_named(SERVICE_HTTP, rpc_svc)?;
+        }
         Ok(EffectOutput::None)
     })
     .with_name("@cordisjs/http");
@@ -740,6 +1526,9 @@ fn register_timer_component(map: &ComponentMap) {
 fn register_ssr_component(map: &ComponentMap) {
     let comp = Component::with_config::<ConfigValue, _>(|ctx, _decl| {
         ctx.provide_named("std:ssr", Arc::new(RenderHead::new()))?;
+        let bridge = SsrBridge::new();
+        ctx.provide_named(SSR_BRIDGE_SERVICE, Arc::new(bridge.clone()))?;
+        ctx.provide_named(SERVICE_SSR, Arc::new(ssr_rpc_service(bridge)))?;
         Ok(EffectOutput::None)
     })
     .with_name("@cordisjs/ssr");
@@ -785,10 +1574,14 @@ fn register_package_manager_component(map: &ComponentMap, base_dir: Option<PathB
                     root = PathBuf::from(dir);
                 }
             }
-            let pm = PackageManager::new(&root, cfg).await.map_err(|err| {
+            let pm = Arc::new(PackageManager::new(&root, cfg).await.map_err(|err| {
                 CoreError::custom(format!("@cordisjs/package-manager failed: {err}"))
-            })?;
-            ctx.provide_named("std:package-manager", Arc::new(pm))?;
+            })?);
+            ctx.provide_named("std:package-manager", Arc::clone(&pm))?;
+            ctx.provide_named(
+                SERVICE_PACKAGE_MANAGER,
+                Arc::new(package_manager_rpc_service(pm)),
+            )?;
             Ok(EffectOutput::None)
         })
     }))

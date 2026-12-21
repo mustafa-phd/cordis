@@ -1,3 +1,4 @@
+#[cfg(feature = "hmr")]
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -7,11 +8,13 @@ use cordis_core::integrity::{Blake3Hash, IntegrityLedger};
 use cordis_core::{Component, Context, Fiber, FiberOptions, FiberSnapshot, Inject};
 use cordis_fs::local::LocalFs;
 use cordis_fs::{Fs, FsProvider, MountGuard, PathInput, WatchOptions, Watcher};
+#[cfg(feature = "hmr")]
+use cordis_hmr::{HmrConfig, HmrEventEnvelope, ReloadEvent, WasmHmr};
 use cordis_include::{Include, IncludeConfig};
 use cordis_logger::Logger;
 use cordis_wasm_host::{
     ServerRouteRegistry, WasmFsScope, WasmPluginConfig, WasmPluginLoader, WasmPluginManifest,
-    WasmPluginObserver, WasmSignatureEnvelope, WasmTrustPolicy,
+    WasmPluginObserver, WasmTrustPolicy,
 };
 use futures_util::future::join_all;
 use futures_util::stream::{self, StreamExt};
@@ -50,34 +53,6 @@ pub struct PreloadedWasmPlugin {
     pub fiber: Fiber,
 }
 
-/// Watched `.wasm` plugin state keyed by canonical path in O(1) `HashMap` inside [`NativeRuntime`].
-pub struct WatchedWasmEntry {
-    /// Canonical filesystem path of the watched `.wasm` artifact.
-    pub path: PathBuf,
-    /// Currently active `cordis-core` [`Component`] for this plugin.
-    pub component: Component,
-    /// Per-plugin [`WasmPluginManifest`] preserved across every `--watch` hot reload.
-    pub manifest: Arc<WasmPluginManifest>,
-    /// Observer exposing the live `WasmPluginHandle` and `StoreDropTracker`.
-    pub observer: WasmPluginObserver,
-    watcher: Arc<Watcher>,
-    unsub: Option<Box<dyn FnOnce() + Send>>,
-}
-
-impl WatchedWasmEntry {
-    fn dispose(&mut self) {
-        if let Some(unsub) = self.unsub.take() {
-            unsub();
-        }
-        self.watcher.dispose();
-    }
-}
-
-struct WasmReloadOutcome {
-    entry_path: PathBuf,
-    reloaded: Option<(Component, WasmPluginObserver)>,
-}
-
 /// Live native Rust Cordis runtime shared by both `run_in_process` and `run_supervised_worker`.
 pub struct NativeRuntime {
     ctx: Context,
@@ -87,17 +62,16 @@ pub struct NativeRuntime {
     loader: WasmPluginLoader,
     include: Include,
     preloaded: Vec<PreloadedWasmPlugin>,
+    #[cfg(feature = "hmr")]
     preloaded_paths: HashSet<PathBuf>,
-    watched_wasm: HashMap<PathBuf, WatchedWasmEntry>,
-    wasm_change_tx: Option<mpsc::UnboundedSender<PathBuf>>,
-    wasm_change_rx: Option<mpsc::UnboundedReceiver<PathBuf>>,
-    pending_wasm_reloads: HashSet<PathBuf>,
-    wasm_debounce_deadline: Option<tokio::time::Instant>,
-    in_flight_wasm_reload: Option<tokio::task::JoinHandle<WasmReloadOutcome>>,
-    wasm_reload_count: u64,
+    #[cfg(feature = "hmr")]
+    hmr: Option<WasmHmr>,
+    #[cfg(feature = "hmr")]
+    hmr_events_rx: Option<tokio::sync::broadcast::Receiver<HmrEventEnvelope>>,
     config_watcher: Option<Arc<Watcher>>,
     config_watch_unsub: Option<Box<dyn FnOnce() + Send>>,
     config_change_rx: Option<mpsc::UnboundedReceiver<()>>,
+    #[cfg(feature = "hmr")]
     synced_include_components: HashMap<PathBuf, u64>,
 }
 
@@ -370,6 +344,7 @@ impl NativeRuntime {
             ));
         }
 
+        #[cfg(feature = "hmr")]
         let preloaded_paths: HashSet<PathBuf> = preloaded.iter().map(|p| p.path.clone()).collect();
 
         let mut runtime = Self {
@@ -380,23 +355,21 @@ impl NativeRuntime {
             loader,
             include,
             preloaded,
+            #[cfg(feature = "hmr")]
             preloaded_paths,
-            watched_wasm: HashMap::new(),
-            wasm_change_tx: None,
-            wasm_change_rx: None,
-            pending_wasm_reloads: HashSet::new(),
-            wasm_debounce_deadline: None,
-            in_flight_wasm_reload: None,
-            wasm_reload_count: 0,
+            #[cfg(feature = "hmr")]
+            hmr: None,
+            #[cfg(feature = "hmr")]
+            hmr_events_rx: None,
             config_watcher: None,
             config_watch_unsub: None,
             config_change_rx: None,
+            #[cfg(feature = "hmr")]
             synced_include_components: HashMap::new(),
         };
 
         if config.watch {
             let (cfg_tx, cfg_rx) = mpsc::unbounded_channel();
-            let (wasm_tx, wasm_rx) = mpsc::unbounded_channel();
             let cfg_watcher = match fs.watch(
                 PathInput::from(runtime.include.url().clone()),
                 WatchOptions::default(),
@@ -417,8 +390,21 @@ impl NativeRuntime {
             runtime.config_watcher = Some(cfg_watcher);
             runtime.config_watch_unsub = Some(cfg_unsub);
             runtime.config_change_rx = Some(cfg_rx);
-            runtime.wasm_change_tx = Some(wasm_tx);
-            runtime.wasm_change_rx = Some(wasm_rx);
+
+            #[cfg(feature = "hmr")]
+            {
+                let hmr = WasmHmr::new(
+                    runtime.ctx.clone(),
+                    runtime.loader.clone(),
+                    HmrConfig {
+                        debounce: WATCH_DEBOUNCE,
+                        ..HmrConfig::default()
+                    },
+                );
+                let hmr_rx = hmr.subscribe();
+                runtime.hmr = Some(hmr);
+                runtime.hmr_events_rx = Some(hmr_rx);
+            }
 
             runtime.register_preloaded_wasm_watches(logger);
             runtime.sync_declarative_wasm_watches(logger);
@@ -449,34 +435,52 @@ impl NativeRuntime {
 
     /// Returns the number of successful in-place `.wasm` hot reloads performed by this runtime.
     pub fn wasm_reload_count(&self) -> u64 {
-        self.wasm_reload_count
+        #[cfg(feature = "hmr")]
+        {
+            self.hmr.as_ref().map_or(0, WasmHmr::reloaded_count)
+        }
+        #[cfg(not(feature = "hmr"))]
+        {
+            0
+        }
     }
 
     /// Returns the latest [`WasmPluginObserver`] for a watched `.wasm` plugin path, if tracked.
     pub fn latest_wasm_observer(&self, path: &Path) -> Option<WasmPluginObserver> {
-        if let Some(entry) = self.watched_wasm.get(path) {
-            return Some(entry.observer.clone());
+        #[cfg(feature = "hmr")]
+        {
+            self.hmr.as_ref().and_then(|hmr| hmr.latest_observer(path))
         }
-        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        self.watched_wasm
-            .get(&canonical)
-            .map(|entry| entry.observer.clone())
+        #[cfg(not(feature = "hmr"))]
+        {
+            let _ = path;
+            None
+        }
     }
 
     /// Returns the stored [`WasmPluginManifest`] for a watched `.wasm` plugin path, if tracked.
     pub fn watched_wasm_manifest(&self, path: &Path) -> Option<Arc<WasmPluginManifest>> {
-        if let Some(entry) = self.watched_wasm.get(path) {
-            return Some(Arc::clone(&entry.manifest));
+        #[cfg(feature = "hmr")]
+        {
+            self.hmr.as_ref().and_then(|hmr| hmr.get_manifest(path))
         }
-        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        self.watched_wasm
-            .get(&canonical)
-            .map(|entry| Arc::clone(&entry.manifest))
+        #[cfg(not(feature = "hmr"))]
+        {
+            let _ = path;
+            None
+        }
     }
 
     /// Returns the number of currently watched `.wasm` plugin paths.
     pub fn watched_wasm_count(&self) -> usize {
-        self.watched_wasm.len()
+        #[cfg(feature = "hmr")]
+        {
+            self.hmr.as_ref().map_or(0, WasmHmr::watched_plugin_count)
+        }
+        #[cfg(not(feature = "hmr"))]
+        {
+            0
+        }
     }
 
     /// Returns a cloned snapshot of the WASM loader's BLAKE3 [`IntegrityLedger`].
@@ -507,10 +511,10 @@ impl NativeRuntime {
     /// Drives one watch event (either a config file edit or a `.wasm` hot-reload event).
     ///
     /// Resolves only when a watch event is available; pends forever when watching is disabled.
-    /// Cancel-safe across `tokio::select!` polls: pending debounced `.wasm` reload paths,
-    /// their debounce deadline, and any in-flight Cranelift reload task live on `self` so
-    /// cancelling mid-debounce or mid-compile never drops a reload.
+    /// Cancel-safe across `tokio::select!` polls: `WasmHmr` owns background debouncing and
+    /// compilation while `next_watch_event` awaits `config_change_rx` and the broadcast receiver.
     pub async fn next_watch_event(&mut self, logger: &Logger) {
+        #[cfg(feature = "hmr")]
         loop {
             tokio::select! {
                 maybe_cfg = async {
@@ -525,142 +529,112 @@ impl NativeRuntime {
                     }
                     self.config_change_rx = None;
                 }
-                maybe_wasm = async {
-                    match self.wasm_change_rx.as_mut() {
+                maybe_hmr = async {
+                    match self.hmr_events_rx.as_mut() {
                         Some(rx) => rx.recv().await,
                         None => std::future::pending().await,
                     }
-                }, if self.wasm_change_rx.is_some() => {
-                    if let Some(path) = maybe_wasm {
-                        self.pending_wasm_reloads.insert(path);
-                        self.wasm_debounce_deadline =
-                            Some(tokio::time::Instant::now() + WATCH_DEBOUNCE);
-                    } else {
-                        self.wasm_change_rx = None;
-                        if self.in_flight_wasm_reload.is_none() && !self.pending_wasm_reloads.is_empty() {
-                            self.wasm_debounce_deadline = None;
-                            self.start_next_pending_wasm_reload(logger);
+                }, if self.hmr_events_rx.is_some() => {
+                    match maybe_hmr {
+                        Ok(envelope) => match envelope.event {
+                            ReloadEvent::Reloaded {
+                                path,
+                                plugin_name,
+                                replaced_fibers,
+                            } => {
+                                logger.info(vec![
+                                    format!(
+                                        "hot-reloaded wasm plugin {plugin_name} ({path}, replaced {replaced_fibers} fiber(s))"
+                                    )
+                                    .into(),
+                                ]);
+                                return;
+                            }
+                            ReloadEvent::Failed { path, error } => {
+                                logger.warn(vec![
+                                    format!("failed to hot-reload wasm plugin {path}: {error}")
+                                        .into(),
+                                ]);
+                                return;
+                            }
+                            ReloadEvent::Skipped { .. }
+                            | ReloadEvent::Connected { .. }
+                            | ReloadEvent::FullReload { .. } => {}
+                        },
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                            logger.warn(vec![
+                                format!("HMR event stream lagged behind by {skipped} event(s)")
+                                    .into(),
+                            ]);
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                            self.hmr_events_rx = None;
                         }
                     }
                 }
-                () = async {
-                    match self.wasm_debounce_deadline {
-                        Some(deadline) => tokio::time::sleep_until(deadline).await,
-                        None => std::future::pending().await,
-                    }
-                }, if self.wasm_debounce_deadline.is_some() && self.in_flight_wasm_reload.is_none() => {
-                    self.wasm_debounce_deadline = None;
-                    if !self.start_next_pending_wasm_reload(logger) {
+            }
+        }
+
+        #[cfg(not(feature = "hmr"))]
+        loop {
+            match self.config_change_rx.as_mut() {
+                Some(rx) => {
+                    if rx.recv().await.is_some() {
+                        self.handle_config_change(logger).await;
                         return;
                     }
+                    self.config_change_rx = None;
                 }
-                res = async {
-                    match self.in_flight_wasm_reload.as_mut() {
-                        Some(handle) => handle.await,
-                        None => std::future::pending().await,
-                    }
-                }, if self.in_flight_wasm_reload.is_some() => {
-                    self.in_flight_wasm_reload = None;
-                    if let Ok(outcome) = res {
-                        self.apply_wasm_reload_outcome(outcome);
-                    }
-                    if !self.pending_wasm_reloads.is_empty() && self.wasm_debounce_deadline.is_none() {
-                        self.start_next_pending_wasm_reload(logger);
-                    }
-                    return;
-                }
+                None => std::future::pending::<()>().await,
             }
-        }
-    }
-
-    fn start_next_pending_wasm_reload(&mut self, logger: &Logger) -> bool {
-        let mut paths: Vec<PathBuf> = self.pending_wasm_reloads.iter().cloned().collect();
-        paths.sort();
-        for path in paths {
-            self.pending_wasm_reloads.remove(&path);
-            let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-            let Some((entry_path, old_component, manifest)) = self
-                .watched_wasm
-                .get(&canonical)
-                .or_else(|| self.watched_wasm.get(&path))
-                .map(|entry| {
-                    (
-                        entry.path.clone(),
-                        entry.component.clone(),
-                        Arc::clone(&entry.manifest),
-                    )
-                })
-            else {
-                continue;
-            };
-            let loader = self.loader.clone();
-            let components = self.ctx.components();
-            let logger_clone = logger.clone();
-            self.in_flight_wasm_reload = Some(tokio::spawn(async move {
-                execute_wasm_reload(
-                    loader,
-                    components,
-                    entry_path,
-                    old_component,
-                    manifest,
-                    logger_clone,
-                )
-                .await
-            }));
-            return true;
-        }
-        false
-    }
-
-    fn apply_wasm_reload_outcome(&mut self, outcome: WasmReloadOutcome) -> bool {
-        if let Some((new_component, next_observer)) = outcome.reloaded {
-            if let Some(slot) = self.watched_wasm.get_mut(&outcome.entry_path) {
-                slot.component = new_component;
-                slot.observer = next_observer;
-            }
-            self.wasm_reload_count += 1;
-            true
-        } else {
-            false
         }
     }
 
     /// Hot-reloads a watched `.wasm` plugin in place while preserving its stored
     /// [`WasmPluginManifest`] (`inject`, `allowed_events`, `fs_scope`, clamped `limits`,
-    /// and integrity pins) via [`WasmPluginLoader::reload_with_manifest`].
+    /// and integrity pins) via [`WasmHmr::reload_path`].
     ///
-    /// If compilation, SHA-256/signature verification, or fiber settlement fails, the
-    /// previous live component remains active and untouched.
+    /// If compilation, SHA-256/signature verification, cycle detection, or fiber settlement
+    /// fails, the previous live component remains active and untouched.
     pub async fn reload_wasm_path(&mut self, path: &Path, logger: &Logger) -> bool {
-        let canonical = tokio::fs::canonicalize(path)
-            .await
-            .unwrap_or_else(|_| path.to_path_buf());
-
-        let Some((entry_path, old_component, manifest)) = self
-            .watched_wasm
-            .get(&canonical)
-            .or_else(|| self.watched_wasm.get(path))
-            .map(|entry| {
-                (
-                    entry.path.clone(),
-                    entry.component.clone(),
-                    Arc::clone(&entry.manifest),
-                )
-            })
-        else {
-            return false;
-        };
-
-        let outcome = execute_wasm_reload(
-            self.loader.clone(),
-            self.ctx.components(),
-            entry_path,
-            old_component,
-            manifest,
-            logger.clone(),
-        )
-        .await;
-        self.apply_wasm_reload_outcome(outcome)
+        #[cfg(feature = "hmr")]
+        {
+            let Some(hmr) = self.hmr.as_ref() else {
+                return false;
+            };
+            match hmr.reload_path(path).await {
+                ReloadEvent::Reloaded {
+                    path: reloaded_path,
+                    plugin_name,
+                    replaced_fibers,
+                } => {
+                    logger.info(vec![
+                        format!(
+                            "hot-reloaded wasm plugin {plugin_name} ({reloaded_path}, replaced {replaced_fibers} fiber(s))"
+                        )
+                        .into(),
+                    ]);
+                    true
+                }
+                ReloadEvent::Failed {
+                    path: failed_path,
+                    error,
+                } => {
+                    logger.warn(vec![
+                        format!("failed to hot-reload wasm plugin {failed_path}: {error}").into(),
+                    ]);
+                    false
+                }
+                ReloadEvent::Skipped { .. }
+                | ReloadEvent::Connected { .. }
+                | ReloadEvent::FullReload { .. } => false,
+            }
+        }
+        #[cfg(not(feature = "hmr"))]
+        {
+            let _ = (path, logger);
+            false
+        }
     }
 
     /// Coalesces rapid config file notifications, drives `Include::flush` + `Include::settle`,
@@ -707,66 +681,83 @@ impl NativeRuntime {
     }
 
     fn register_preloaded_wasm_watches(&mut self, logger: &Logger) {
-        let entries: Vec<(
-            PathBuf,
-            Component,
-            Arc<WasmPluginManifest>,
-            WasmPluginObserver,
-        )> = self
-            .preloaded
-            .iter()
-            .map(|plugin| {
-                (
-                    plugin.path.clone(),
-                    plugin.component.clone(),
-                    Arc::clone(&plugin.manifest),
-                    plugin.observer.clone(),
-                )
-            })
-            .collect();
-        for (path, component, manifest, observer) in entries {
-            self.watch_wasm_plugin(&path, component, manifest, observer, logger);
+        #[cfg(feature = "hmr")]
+        {
+            let entries: Vec<(
+                PathBuf,
+                Component,
+                Arc<WasmPluginManifest>,
+                WasmPluginObserver,
+            )> = self
+                .preloaded
+                .iter()
+                .map(|plugin| {
+                    (
+                        plugin.path.clone(),
+                        plugin.component.clone(),
+                        Arc::clone(&plugin.manifest),
+                        plugin.observer.clone(),
+                    )
+                })
+                .collect();
+            for (path, component, manifest, observer) in entries {
+                self.watch_wasm_plugin(&path, component, manifest, observer, logger);
+            }
+        }
+        #[cfg(not(feature = "hmr"))]
+        {
+            let _ = logger;
         }
     }
 
     fn sync_declarative_wasm_watches(&mut self, logger: &Logger) {
-        let active = self.include.wasm_plugins().all();
-        let mut active_paths: HashSet<PathBuf> = HashSet::with_capacity(active.len());
+        #[cfg(feature = "hmr")]
+        {
+            let active = self.include.wasm_plugins().all();
+            let mut active_paths: HashSet<PathBuf> = HashSet::with_capacity(active.len());
 
-        for plugin in active {
-            active_paths.insert(plugin.path.clone());
-            let comp_id = plugin.component.id();
-            let needs_update = self
+            for plugin in active {
+                active_paths.insert(plugin.path.clone());
+                let comp_id = plugin.component.id();
+                let needs_update = self
+                    .synced_include_components
+                    .get(&plugin.path)
+                    .is_none_or(|&prev_id| prev_id != comp_id);
+                if needs_update {
+                    self.watch_wasm_plugin(
+                        &plugin.path,
+                        plugin.component,
+                        plugin.manifest,
+                        plugin.observer,
+                        logger,
+                    );
+                    self.synced_include_components.insert(plugin.path, comp_id);
+                }
+            }
+
+            // Prune removed declarative plugins that are not preloaded and dispose their watchers in O(1).
+            let removed: Vec<PathBuf> = self
                 .synced_include_components
-                .get(&plugin.path)
-                .is_none_or(|&prev_id| prev_id != comp_id);
-            if needs_update {
-                self.watch_wasm_plugin(
-                    &plugin.path,
-                    plugin.component,
-                    plugin.manifest,
-                    plugin.observer,
-                    logger,
-                );
-                self.synced_include_components.insert(plugin.path, comp_id);
+                .keys()
+                .filter(|path| {
+                    !active_paths.contains(*path) && !self.preloaded_paths.contains(*path)
+                })
+                .cloned()
+                .collect();
+            for path in removed {
+                self.synced_include_components.remove(&path);
+                if let Some(hmr) = self.hmr.as_ref() {
+                    hmr.unregister(&path);
+                }
             }
         }
-
-        // Prune removed declarative plugins that are not preloaded and dispose their watchers in O(1).
-        let removed: Vec<PathBuf> = self
-            .synced_include_components
-            .keys()
-            .filter(|path| !active_paths.contains(*path) && !self.preloaded_paths.contains(*path))
-            .cloned()
-            .collect();
-        for path in removed {
-            self.synced_include_components.remove(&path);
-            if let Some(mut entry) = self.watched_wasm.remove(&path) {
-                entry.dispose();
-            }
+        #[cfg(not(feature = "hmr"))]
+        {
+            let _ = logger;
         }
     }
 
+    #[cfg(feature = "hmr")]
     fn watch_wasm_plugin(
         &mut self,
         canonical_path: &Path,
@@ -775,66 +766,41 @@ impl NativeRuntime {
         observer: WasmPluginObserver,
         logger: &Logger,
     ) {
-        if let Some(existing) = self.watched_wasm.get_mut(canonical_path) {
-            existing.component = component;
-            existing.manifest = manifest;
-            existing.observer = observer;
+        let Some(hmr) = self.hmr.as_ref() else {
+            return;
+        };
+        let already_watched = hmr.get_component(canonical_path).is_some();
+        if let Err(err) = hmr.register(
+            canonical_path,
+            component,
+            (*manifest).clone(),
+            Some(observer),
+        ) {
+            logger.warn(vec![
+                format!(
+                    "failed to register wasm plugin {} for HMR: {err}",
+                    canonical_path.display()
+                )
+                .into(),
+            ]);
             return;
         }
-
-        let Some(tx) = self.wasm_change_tx.as_ref().cloned() else {
+        if already_watched {
             return;
-        };
-        let watch_target = canonical_path.parent().unwrap_or(canonical_path);
-        let watch_input = match Url::from_file_path(watch_target) {
+        }
+        let watch_input = match Url::from_file_path(canonical_path) {
             Ok(url) => PathInput::from(url),
-            Err(()) => PathInput::from(watch_target.to_string_lossy().into_owned()),
+            Err(()) => PathInput::from(canonical_path.to_string_lossy().into_owned()),
         };
-        let watcher = match self.fs.watch(watch_input, WatchOptions::default()) {
-            Ok(w) => w,
-            Err(err) => {
-                logger.warn(vec![
-                    format!(
-                        "failed to watch wasm plugin {}: {err}",
-                        canonical_path.display()
-                    )
-                    .into(),
-                ]);
-                return;
-            }
-        };
-        let watched_path = canonical_path.to_path_buf();
-        let watched_sig_path = WasmSignatureEnvelope::sidecar_path_for(canonical_path);
-        let watched_name = canonical_path
-            .file_name()
-            .map(std::ffi::OsStr::to_os_string);
-        let watched_sig_name = watched_sig_path
-            .file_name()
-            .map(std::ffi::OsStr::to_os_string);
-        let unsub = watcher.on_change(move |changed_url| {
-            let matches = changed_url.to_file_path().ok().is_some_and(|changed| {
-                changed == watched_path
-                    || changed == watched_sig_path
-                    || (watched_name.is_some() && changed.file_name() == watched_name.as_deref())
-                    || (watched_sig_name.is_some()
-                        && changed.file_name() == watched_sig_name.as_deref())
-            });
-            if matches {
-                let _ = tx.send(watched_path.clone());
-            }
-        });
-
-        self.watched_wasm.insert(
-            canonical_path.to_path_buf(),
-            WatchedWasmEntry {
-                path: canonical_path.to_path_buf(),
-                component,
-                manifest,
-                observer,
-                watcher,
-                unsub: Some(unsub),
-            },
-        );
+        if let Err(err) = hmr.watch_file(&self.fs, watch_input) {
+            logger.warn(vec![
+                format!(
+                    "failed to watch wasm plugin {}: {err}",
+                    canonical_path.display()
+                )
+                .into(),
+            ]);
+        }
     }
 
     /// Cleanly disposes all watchers, `Include`, preloaded fibers, and root `Context`
@@ -847,133 +813,16 @@ impl NativeRuntime {
             watcher.dispose();
         }
         self.config_change_rx = None;
-        self.wasm_change_tx = None;
-        self.wasm_change_rx = None;
-        self.pending_wasm_reloads.clear();
-        self.wasm_debounce_deadline = None;
-        if let Some(handle) = self.in_flight_wasm_reload.take() {
-            handle.abort();
-        }
-        for (_, mut entry) in self.watched_wasm.drain() {
-            entry.dispose();
+        #[cfg(feature = "hmr")]
+        {
+            self.hmr_events_rx = None;
+            if let Some(hmr) = self.hmr.take() {
+                hmr.dispose();
+            }
         }
         let _ = self.include.dispose().await;
         dispose_preloaded_and_root(&self.preloaded, &self.ctx).await;
         self._rpc_bridges.dispose();
-    }
-}
-
-async fn execute_wasm_reload(
-    loader: WasmPluginLoader,
-    components: cordis_core::ComponentRegistry,
-    entry_path: PathBuf,
-    old_component: Component,
-    manifest: Arc<WasmPluginManifest>,
-    logger: Logger,
-) -> WasmReloadOutcome {
-    let compiled = match loader
-        .compile_file_with_manifest_async(&entry_path, &manifest)
-        .await
-    {
-        Ok(compiled) => compiled,
-        Err(err) => {
-            logger.warn(vec![
-                format!(
-                    "failed to hot-reload wasm plugin {}: {err}",
-                    entry_path.display()
-                )
-                .into(),
-            ]);
-            return WasmReloadOutcome {
-                entry_path,
-                reloaded: None,
-            };
-        }
-    };
-
-    let plugin_name = compiled.name().to_owned();
-    let next_observer = WasmPluginObserver::new();
-    let (new_component, replaced_fibers) = match loader.reload_with_manifest(
-        &components,
-        &old_component,
-        compiled,
-        &manifest,
-        Some(next_observer.clone()),
-    ) {
-        Ok(pair) => pair,
-        Err(err) => {
-            logger.warn(vec![
-                format!(
-                    "failed to hot-reload wasm plugin {}: {err}",
-                    entry_path.display()
-                )
-                .into(),
-            ]);
-            return WasmReloadOutcome {
-                entry_path,
-                reloaded: None,
-            };
-        }
-    };
-
-    let snapshots = join_all(replaced_fibers.iter().map(|fiber| fiber.settle())).await;
-    let mut settle_failures: Vec<String> = Vec::new();
-    for (fiber, snapshot) in replaced_fibers.iter().zip(snapshots) {
-        match snapshot {
-            FiberSnapshot::Active => {}
-            FiberSnapshot::Failed { reason } => {
-                settle_failures.push(format!(
-                    "fiber #{} failed to settle after reload: {reason}",
-                    fiber.id()
-                ));
-            }
-            FiberSnapshot::Pending { missing } => {
-                settle_failures.push(format!(
-                    "fiber #{} remained pending after reload (missing: {})",
-                    fiber.id(),
-                    missing.join(", ")
-                ));
-            }
-            FiberSnapshot::Disposed => {
-                settle_failures.push(format!("fiber #{} was disposed during reload", fiber.id()));
-            }
-            other => {
-                settle_failures.push(format!(
-                    "fiber #{} settled to unexpected state: {other:?}",
-                    fiber.id()
-                ));
-            }
-        }
-    }
-
-    if !settle_failures.is_empty() {
-        let restored = components.replace(&new_component, old_component);
-        let _ = join_all(restored.iter().map(|fiber| fiber.settle())).await;
-        logger.warn(vec![
-            format!(
-                "failed to hot-reload wasm plugin {}: {}",
-                entry_path.display(),
-                settle_failures.join("; ")
-            )
-            .into(),
-        ]);
-        return WasmReloadOutcome {
-            entry_path,
-            reloaded: None,
-        };
-    }
-
-    logger.info(vec![
-        format!(
-            "hot-reloaded wasm plugin {plugin_name} ({}, replaced {} fiber(s))",
-            entry_path.display(),
-            replaced_fibers.len()
-        )
-        .into(),
-    ]);
-    WasmReloadOutcome {
-        entry_path,
-        reloaded: Some((new_component, next_observer)),
     }
 }
 

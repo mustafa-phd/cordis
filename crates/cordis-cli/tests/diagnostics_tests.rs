@@ -163,7 +163,7 @@ fn check_yaml_validates_valid_config_with_wasm_plugins_and_env() {
 - id: server
   name: '@cordisjs/server'
   config:
-    token: ${API_TOKEN}
+    public_url: https://example.com/${API_TOKEN}
     port: ${PORT:-3000}
 - id: echo
   name: ./plugins/echo.wasm
@@ -558,7 +558,7 @@ mod native_tests {
         let cfg = dir.join("cordis.yml");
         std::fs::write(
             &cfg,
-            "- id: app\n  name: '@cordisjs/server'\n  config:\n    name: ${APP_NAME}\n    stage: ${STAGE_VAR}\n    key: ${API_KEY}\n    shell: ${SHELL_OVERRIDE}\n",
+            "- id: app\n  name: 'echo'\n  config:\n    name: ${APP_NAME}\n    stage: ${STAGE_VAR}\n    key: ${API_KEY}\n    shell: ${SHELL_OVERRIDE}\n",
         )
         .unwrap();
 
@@ -675,4 +675,65 @@ mod native_tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+#[test]
+fn check_yaml_flags_unknown_keys_invalid_types_and_partial_tls_without_leaking_secrets() {
+    let secret_key_marker = "PRIVATE-KEY-SUPER-SECRET-MATERIAL-XYZ";
+    let yaml = format!(
+        r#"
+- id: srv-unknown
+  name: '@cordisjs/server'
+  config:
+    host: 127.0.0.1
+    bogus_option: true
+- id: srv-bad-type
+  name: '@cordisjs/server'
+  config:
+    port: not-a-port
+- id: srv-partial-tls
+  name: '@cordisjs/server'
+  config:
+    tls:
+      private_key_pem: "{secret_key_marker}"
+      require_pq_kex: true
+- id: http-unknown
+  name: '@cordisjs/http'
+  config:
+    redirect: invalid-mode
+"#
+    );
+
+    let report = check_yaml_content("cordis.yml", &yaml, &BTreeMap::new(), &[]);
+    assert!(!report.is_ok(), "expected ServiceConfig diagnostics");
+    let service_diags: Vec<_> = report
+        .diagnostics
+        .iter()
+        .filter(|d| d.kind == CheckDiagnosticKind::ServiceConfig)
+        .collect();
+    assert!(
+        service_diags.len() >= 4,
+        "expected at least 4 ServiceConfig diagnostics, got: {service_diags:?}"
+    );
+    let rendered = format_check_report(&report);
+    assert!(
+        rendered.contains("bogus_option"),
+        "expected unknown server key diagnostic, got: {rendered}"
+    );
+    assert!(
+        rendered.contains("port"),
+        "expected invalid port diagnostic, got: {rendered}"
+    );
+    assert!(
+        rendered.contains("certificate chain and a private key"),
+        "expected partial TLS diagnostic, got: {rendered}"
+    );
+    assert!(
+        rendered.contains("redirect"),
+        "expected invalid http redirect diagnostic, got: {rendered}"
+    );
+    assert!(
+        !rendered.contains(secret_key_marker),
+        "private key material must never be exposed in diagnostics: {rendered}"
+    );
 }

@@ -7,10 +7,14 @@ use cordis_core::{Context, FiberOptions, FiberSnapshot, FiberState, Inject};
 use cordis_fs::local::LocalFs;
 use cordis_fs::{Fs, FsProvider, PathInput};
 use cordis_hmr::{
-    HmrConfig, HmrError, HmrReloadRequest, HmrReloadResponse, HmrStatusResponse,
-    POSTCARD_CONTENT_TYPE, ReloadEvent, WasmHmr, decode_postcard, encode_postcard,
+    HmrConfig, HmrError, HmrEventEnvelope, HmrReloadRequest, HmrReloadResponse, HmrStatusResponse,
+    POSTCARD_CONTENT_TYPE, ReloadErrorPhase, ReloadEvent, SSE_CONTENT_TYPE, WasmHmr,
+    decode_postcard, decode_postcard_frame, encode_postcard,
 };
-use cordis_wasm_host::{WasmPluginConfig, WasmPluginLoader, WasmPluginObserver, WasmTrustPolicy};
+use cordis_wasm_host::{
+    WasmManifestLimits, WasmPluginConfig, WasmPluginLoader, WasmPluginManifest, WasmPluginObserver,
+    WasmTrustPolicy, sha256_hex,
+};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -197,7 +201,7 @@ async fn auto_hot_reloads_wasm_v1_to_v2_and_drops_v1_store() {
         .register(
             &plugin_path,
             v1_comp,
-            Inject::empty(),
+            WasmPluginManifest::new("greeter"),
             Some(v1_observer.clone()),
         )
         .unwrap();
@@ -216,12 +220,12 @@ async fn auto_hot_reloads_wasm_v1_to_v2_and_drops_v1_store() {
     let v2_wasm = build_static_plugin_wasm(&v2_payload, &v2_payload);
     std::fs::write(&plugin_path, &v2_wasm).unwrap();
 
-    let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
+    let envelope = tokio::time::timeout(Duration::from_secs(5), events.recv())
         .await
         .expect("timed out waiting for automatic ReloadEvent")
         .expect("event channel closed");
 
-    match event {
+    match envelope.event {
         ReloadEvent::Reloaded {
             path,
             plugin_name,
@@ -298,13 +302,10 @@ async fn corrupted_wasm_keeps_v1_active_and_recovers_on_valid_v2() {
         },
     );
     let mut events = hmr.subscribe();
-    hmr.register(
-        &plugin_path,
-        v1_comp,
-        Inject::empty(),
-        Some(v1_observer.clone()),
-    )
-    .unwrap();
+    let mut manifest = WasmPluginManifest::new("resilient");
+    manifest.allowed_events.insert("ping".to_owned());
+    hmr.register(&plugin_path, v1_comp, manifest, Some(v1_observer.clone()))
+        .unwrap();
 
     let fs = setup_local_fs();
     let dir_url = Url::from_directory_path(temp.path()).unwrap();
@@ -317,10 +318,14 @@ async fn corrupted_wasm_keeps_v1_active_and_recovers_on_valid_v2() {
     let failed_event = tokio::time::timeout(Duration::from_secs(5), events.recv())
         .await
         .expect("timed out waiting for ReloadEvent::Failed")
-        .expect("event channel closed");
+        .expect("event channel closed")
+        .event;
     assert!(
-        matches!(failed_event, ReloadEvent::Failed { .. }),
-        "expected ReloadEvent::Failed on corrupted bytes, got: {failed_event:?}"
+        matches!(
+            &failed_event,
+            ReloadEvent::Failed { error, .. } if error.phase == ReloadErrorPhase::Compile
+        ),
+        "expected ReloadEvent::Failed (Compile) on corrupted bytes, got: {failed_event:?}"
     );
 
     // v1 must still be alive and serving valid responses.
@@ -345,7 +350,8 @@ async fn corrupted_wasm_keeps_v1_active_and_recovers_on_valid_v2() {
     let recovered_event = tokio::time::timeout(Duration::from_secs(5), events.recv())
         .await
         .expect("timed out waiting for recovery ReloadEvent::Reloaded")
-        .expect("event channel closed");
+        .expect("event channel closed")
+        .event;
     assert!(
         matches!(
             recovered_event,
@@ -389,7 +395,12 @@ async fn rejects_forbidden_native_addon_extensions() {
         let evil_path = temp.path().join(format!("addon{ext}"));
         std::fs::write(&evil_path, b"native-binary-bytes").unwrap();
 
-        let reg_err = hmr.register(&evil_path, dummy_comp.clone(), Inject::empty(), None);
+        let reg_err = hmr.register(
+            &evil_path,
+            dummy_comp.clone(),
+            WasmPluginManifest::new("addon"),
+            None,
+        );
         assert!(
             matches!(reg_err, Err(HmrError::ForbiddenNativeExtension(_))),
             "expected ForbiddenNativeExtension for {ext}, got: {reg_err:?}"
@@ -460,7 +471,7 @@ async fn ntex_control_endpoint_uses_postcard_framing_with_zero_json() {
         .register(
             &plugin_path,
             v1_comp,
-            Inject::empty(),
+            WasmPluginManifest::new("svc"),
             Some(v1_observer.clone()),
         )
         .unwrap();
@@ -684,7 +695,7 @@ async fn trapping_wasm_init_rolls_back_to_prior_component_and_emits_failed() {
         .register(
             &plugin_path,
             v1_comp.clone(),
-            Inject::empty(),
+            WasmPluginManifest::new("trappy"),
             Some(v1_observer.clone()),
         )
         .unwrap();
@@ -696,9 +707,15 @@ async fn trapping_wasm_init_rolls_back_to_prior_component_and_emits_failed() {
     match &outcome {
         ReloadEvent::Failed { path, error } => {
             assert_eq!(PathBuf::from(path), canonical);
+            assert_eq!(error.phase, ReloadErrorPhase::SettleRollback);
+            assert_eq!(error.plugin_name, "trappy");
             assert!(
-                !error.is_empty(),
+                !error.message.is_empty(),
                 "expected non-empty error reason on rollback"
+            );
+            assert!(
+                !error.fiber_ids.is_empty(),
+                "expected failed fiber IDs on rollback"
             );
         }
         other => panic!("expected ReloadEvent::Failed on trapping init, got: {other:?}"),
@@ -707,13 +724,19 @@ async fn trapping_wasm_init_rolls_back_to_prior_component_and_emits_failed() {
     let broadcast_ev = tokio::time::timeout(Duration::from_secs(2), events.recv())
         .await
         .expect("timed out waiting for broadcast ReloadEvent::Failed")
-        .expect("event channel closed");
+        .expect("event channel closed")
+        .event;
     assert_eq!(broadcast_ev, outcome);
 
     // Counters: reloaded_count must stay 0, failed_count must increment to 1.
     let status = hmr.status();
     assert_eq!(status.reloaded_count, 0);
     assert_eq!(status.failed_count, 1);
+    assert!(status.last_error.is_some());
+    assert_eq!(
+        status.last_error.as_ref().unwrap().phase,
+        ReloadErrorPhase::SettleRollback
+    );
 
     // Prior component must be restored, active, and serving v1 responses.
     assert_eq!(fiber.state(), FiberState::Active);
@@ -813,7 +836,8 @@ async fn non_file_watch_event_emits_reload_skipped() {
     let ev = tokio::time::timeout(Duration::from_secs(2), events.recv())
         .await
         .expect("timed out waiting for ReloadEvent::Skipped")
-        .expect("event channel closed");
+        .expect("event channel closed")
+        .event;
     match ev {
         ReloadEvent::Skipped { path, reason } => {
             assert_eq!(path, "mem:///plugins/demo.wasm");
@@ -891,10 +915,20 @@ async fn unregister_disposes_per_file_watcher_in_o1_time() {
     );
     let mut events = hmr.subscribe();
     let canonical_a = hmr
-        .register(&path_a, comp_a, Inject::empty(), Some(obs_a))
+        .register(
+            &path_a,
+            comp_a,
+            WasmPluginManifest::new("alpha"),
+            Some(obs_a),
+        )
         .unwrap();
     let canonical_b = hmr
-        .register(&path_b, comp_b, Inject::empty(), Some(obs_b))
+        .register(
+            &path_b,
+            comp_b,
+            WasmPluginManifest::new("beta"),
+            Some(obs_b),
+        )
         .unwrap();
 
     let fs = setup_local_fs();
@@ -947,7 +981,8 @@ async fn unregister_disposes_per_file_watcher_in_o1_time() {
     let ev = tokio::time::timeout(Duration::from_secs(5), events.recv())
         .await
         .expect("timed out waiting for path_b reload")
-        .expect("event channel closed");
+        .expect("event channel closed")
+        .event;
     match ev {
         ReloadEvent::Reloaded { path, .. } => assert_eq!(PathBuf::from(path), canonical_b),
         other => panic!("expected ReloadEvent::Reloaded for beta, got: {other:?}"),
@@ -1001,7 +1036,12 @@ async fn batch_reload_paths_preserves_order_and_isolates_failures_with_rollback(
             .unwrap();
         assert_eq!(fiber.settle().await, FiberSnapshot::Active);
         let canonical = hmr
-            .register(path, comp, Inject::empty(), Some(obs.clone()))
+            .register(
+                path,
+                comp,
+                WasmPluginManifest::new(names[idx]),
+                Some(obs.clone()),
+            )
             .unwrap();
         fibers.push(fiber);
         observers.push(obs);
@@ -1046,7 +1086,8 @@ async fn batch_reload_paths_preserves_order_and_isolates_failures_with_rollback(
     match &results[1] {
         ReloadEvent::Failed { path, error } => {
             assert_eq!(PathBuf::from(path), canonicals[1]);
-            assert!(!error.is_empty());
+            assert_eq!(error.phase, ReloadErrorPhase::SettleRollback);
+            assert!(!error.message.is_empty());
         }
         other => panic!("expected Failed for beta, got: {other:?}"),
     }
@@ -1068,7 +1109,8 @@ async fn batch_reload_paths_preserves_order_and_isolates_failures_with_rollback(
         let ev = tokio::time::timeout(Duration::from_secs(2), events_rx.recv())
             .await
             .expect("timed out waiting for batch broadcast event")
-            .expect("event channel closed");
+            .expect("event channel closed")
+            .event;
         assert_eq!(&ev, expected);
     }
 
@@ -1161,7 +1203,12 @@ async fn debounced_flush_pending_reloads_multiple_plugins_in_batch() {
             .unwrap();
         assert_eq!(fiber.settle().await, FiberSnapshot::Active);
         let canonical = hmr
-            .register(path, comp, Inject::empty(), Some(obs.clone()))
+            .register(
+                path,
+                comp,
+                WasmPluginManifest::new(names[idx]),
+                Some(obs.clone()),
+            )
             .unwrap();
         fibers.push(fiber);
         v1_observers.push(obs);
@@ -1191,7 +1238,8 @@ async fn debounced_flush_pending_reloads_multiple_plugins_in_batch() {
         let ev = tokio::time::timeout(remaining, events.recv())
             .await
             .expect("timed out waiting for debounced batch reload")
-            .expect("event channel closed");
+            .expect("event channel closed")
+            .event;
         if let ReloadEvent::Reloaded { path, .. } = ev {
             reloaded_paths.insert(PathBuf::from(path));
         }
@@ -1266,7 +1314,7 @@ async fn strict_hmr_verifies_ml_dsa_65_signature_records_blake3_ledger_and_rolls
         .register_with_digest(
             &wasm_path,
             comp_v1,
-            Inject::empty(),
+            WasmPluginManifest::new("signed_hmr"),
             Some(obs_v1),
             v1_digest,
         )
@@ -1325,5 +1373,531 @@ async fn strict_hmr_verifies_ml_dsa_65_signature_records_blake3_ledger_and_rolls
     assert_eq!(now_v2.version, "v2-signed");
 
     hmr.dispose();
+    fiber.dispose().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn manifest_enforcement_preserves_allowed_events_limits_and_sha256_pins_across_reload() {
+    let temp = TempDir::new("manifest-enforce");
+    let plugin_path = temp.path().join("sandboxed.wasm");
+
+    let v1_payload = encode_postcard(&PluginVersion {
+        version: "v1-pinned".to_owned(),
+        build: 1,
+    })
+    .unwrap();
+    let v1_bytes = build_static_plugin_wasm(&v1_payload, &v1_payload);
+    std::fs::write(&plugin_path, &v1_bytes).unwrap();
+
+    let ctx = Context::new();
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+
+    // Reject invalid manifest (empty name / escaping fs_root) on register.
+    let hmr = WasmHmr::with_defaults(ctx.clone(), loader.clone());
+    let dummy_comp = cordis_core::Component::with_config::<(), _>(|_ctx, _cfg| {
+        Ok(cordis_core::EffectOutput::None)
+    });
+    let mut bad_manifest = WasmPluginManifest::new("bad");
+    bad_manifest.fs_root = Some("../../etc".to_owned());
+    assert!(matches!(
+        hmr.register(&plugin_path, dummy_comp, bad_manifest, None),
+        Err(HmrError::WasmHost(_))
+    ));
+
+    // Build a manifest with deny-by-default allowed_events (only "allowed_ev"), custom limits, and SHA-256 pin.
+    let mut manifest = WasmPluginManifest::new("sandboxed");
+    manifest.allowed_events.insert("allowed_ev".to_owned());
+    manifest.limits = Some(WasmManifestLimits {
+        max_memory_bytes: Some(8 * 1024 * 1024),
+        max_payload_bytes: Some(1024 * 1024),
+        ..WasmManifestLimits::default()
+    });
+    manifest.expected_sha256 = Some(sha256_hex(&v1_bytes));
+
+    let v1_obs = WasmPluginObserver::new();
+    let v1_compiled = loader
+        .compile_file_with_manifest_async(&plugin_path, &manifest)
+        .await
+        .unwrap();
+    let v1_comp = loader
+        .into_component_with_manifest(v1_compiled, &manifest, Some(v1_obs.clone()))
+        .unwrap();
+    let fiber = ctx
+        .components()
+        .use_component_with(
+            v1_comp.clone(),
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+
+    let canonical = hmr
+        .register(&plugin_path, v1_comp, manifest.clone(), Some(v1_obs))
+        .unwrap();
+    assert_eq!(hmr.watched_plugin_count(), 1);
+    assert_eq!(
+        hmr.get_manifest(&canonical).unwrap().expected_sha256,
+        Some(sha256_hex(&v1_bytes))
+    );
+
+    // Write v2 without updating SHA-256 pin -> reload MUST fail and keep v1 active.
+    let v2_payload = encode_postcard(&PluginVersion {
+        version: "v2-pinned".to_owned(),
+        build: 2,
+    })
+    .unwrap();
+    let v2_bytes = build_static_plugin_wasm(&v2_payload, &v2_payload);
+    std::fs::write(&plugin_path, &v2_bytes).unwrap();
+
+    let tamper_ev = hmr.reload_path(&canonical).await;
+    assert!(
+        matches!(
+            &tamper_ev,
+            ReloadEvent::Failed { error, .. } if error.phase == ReloadErrorPhase::Compile
+        ),
+        "expected SHA-256 mismatch Compile failure, got: {tamper_ev:?}"
+    );
+    assert_eq!(hmr.reloaded_count(), 0);
+
+    // Atomically rotate SHA-256 pin via update_manifest -> reload succeeds and preserves allowed_events.
+    let mut updated_manifest = manifest;
+    updated_manifest.expected_sha256 = Some(sha256_hex(&v2_bytes));
+    hmr.update_manifest(&canonical, updated_manifest).unwrap();
+
+    let ok_ev = hmr.reload_path(&canonical).await;
+    assert!(
+        matches!(
+            ok_ev,
+            ReloadEvent::Reloaded {
+                replaced_fibers: 1,
+                ..
+            }
+        ),
+        "expected Reloaded after rotating SHA-256 pin, got: {ok_ev:?}"
+    );
+    assert_eq!(hmr.reloaded_count(), 1);
+
+    let v2_handle = hmr
+        .latest_observer(&canonical)
+        .unwrap()
+        .latest_handle()
+        .unwrap();
+    let allowed: PluginVersion = v2_handle
+        .call_event_typed("allowed_ev", &())
+        .await
+        .expect("allowed_ev must remain callable after reload");
+    assert_eq!(allowed.version, "v2-pinned");
+
+    let stored_manifest = hmr.get_manifest(&canonical).expect("manifest preserved");
+    assert!(stored_manifest.allowed_events.contains("allowed_ev"));
+    assert!(!stored_manifest.allowed_events.contains("forbidden_ev"));
+    assert_eq!(
+        stored_manifest
+            .limits
+            .as_ref()
+            .and_then(|l| l.max_payload_bytes),
+        Some(1024 * 1024)
+    );
+
+    fiber.dispose().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn atomic_batch_reload_coalesces_duplicate_paths_and_reloads_atomically() {
+    let temp = TempDir::new("batch-dedup");
+    let path_a = temp.path().join("batch_a.wasm");
+    let path_b = temp.path().join("batch_b.wasm");
+
+    let payload_a = encode_postcard(&PluginVersion {
+        version: "a-v1".to_owned(),
+        build: 1,
+    })
+    .unwrap();
+    let payload_b = encode_postcard(&PluginVersion {
+        version: "b-v1".to_owned(),
+        build: 1,
+    })
+    .unwrap();
+    std::fs::write(&path_a, build_static_plugin_wasm(&payload_a, &payload_a)).unwrap();
+    std::fs::write(&path_b, build_static_plugin_wasm(&payload_b, &payload_b)).unwrap();
+
+    let ctx = Context::new();
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+
+    let obs_a = WasmPluginObserver::new();
+    let comp_a = loader
+        .into_component_with_manifest(
+            loader.compile_file(&path_a).unwrap(),
+            &WasmPluginManifest::new("batch_a"),
+            Some(obs_a.clone()),
+        )
+        .unwrap();
+    let obs_b = WasmPluginObserver::new();
+    let comp_b = loader
+        .into_component_with_manifest(
+            loader.compile_file(&path_b).unwrap(),
+            &WasmPluginManifest::new("batch_b"),
+            Some(obs_b.clone()),
+        )
+        .unwrap();
+
+    let fiber_a = ctx
+        .components()
+        .use_component_with(
+            comp_a.clone(),
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    let fiber_b = ctx
+        .components()
+        .use_component_with(
+            comp_b.clone(),
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(fiber_a.settle().await, FiberSnapshot::Active);
+    assert_eq!(fiber_b.settle().await, FiberSnapshot::Active);
+
+    let hmr = WasmHmr::with_defaults(ctx.clone(), loader.clone());
+    let canon_a = hmr
+        .register(
+            &path_a,
+            comp_a.clone(),
+            WasmPluginManifest::new("batch_a"),
+            Some(obs_a.clone()),
+        )
+        .unwrap();
+    let canon_b = hmr
+        .register(
+            &path_b,
+            comp_b.clone(),
+            WasmPluginManifest::new("batch_b"),
+            Some(obs_b.clone()),
+        )
+        .unwrap();
+
+    let dup_results = hmr
+        .reload_paths(&[
+            canon_a.to_string_lossy().into_owned(),
+            canon_a.to_string_lossy().into_owned(),
+            canon_b.to_string_lossy().into_owned(),
+        ])
+        .await;
+    assert_eq!(dup_results.len(), 3);
+    assert!(matches!(dup_results[0], ReloadEvent::Skipped { .. }));
+    assert!(matches!(dup_results[1], ReloadEvent::Reloaded { .. }));
+    assert!(matches!(dup_results[2], ReloadEvent::Reloaded { .. }));
+    assert_eq!(hmr.reloaded_count(), 2);
+
+    fiber_a.dispose().await.unwrap();
+    fiber_b.dispose().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn watch_file_detects_atomic_rename_on_local_file() {
+    let temp = TempDir::new("atomic-rename");
+    let plugin_path = temp.path().join("renamed.wasm");
+    let staging_path = temp.path().join("renamed.wasm.tmp");
+
+    let v1_payload = encode_postcard(&PluginVersion {
+        version: "v1".to_owned(),
+        build: 1,
+    })
+    .unwrap();
+    std::fs::write(
+        &plugin_path,
+        build_static_plugin_wasm(&v1_payload, &v1_payload),
+    )
+    .unwrap();
+
+    let ctx = Context::new();
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+    let obs = WasmPluginObserver::new();
+    let comp = loader
+        .into_component_with_manifest(
+            loader.compile_file(&plugin_path).unwrap(),
+            &WasmPluginManifest::new("renamed"),
+            Some(obs.clone()),
+        )
+        .unwrap();
+    let fiber = ctx
+        .components()
+        .use_component_with(
+            comp.clone(),
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+
+    let hmr = WasmHmr::new(
+        ctx.clone(),
+        loader,
+        HmrConfig {
+            debounce: Duration::from_millis(50),
+            ..HmrConfig::default()
+        },
+    );
+    let mut events = hmr.subscribe();
+    let canonical = hmr
+        .register(
+            &plugin_path,
+            comp,
+            WasmPluginManifest::new("renamed"),
+            Some(obs),
+        )
+        .unwrap();
+
+    let fs = setup_local_fs();
+    let _watcher = hmr
+        .watch_file(
+            &fs,
+            PathInput::from(Url::from_file_path(&canonical).unwrap()),
+        )
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let v2_payload = encode_postcard(&PluginVersion {
+        version: "v2-atomic".to_owned(),
+        build: 2,
+    })
+    .unwrap();
+    std::fs::write(
+        &staging_path,
+        build_static_plugin_wasm(&v2_payload, &v2_payload),
+    )
+    .unwrap();
+    std::fs::rename(&staging_path, &plugin_path).unwrap();
+
+    let ev = tokio::time::timeout(Duration::from_secs(5), events.recv())
+        .await
+        .expect("timed out waiting for atomic rename reload")
+        .expect("channel closed")
+        .event;
+    assert!(matches!(
+        ev,
+        ReloadEvent::Reloaded {
+            replaced_fibers: 1,
+            ..
+        }
+    ));
+
+    let v2_meta: PluginVersion = hmr
+        .latest_observer(&canonical)
+        .unwrap()
+        .latest_handle()
+        .unwrap()
+        .decode_init_output()
+        .unwrap();
+    assert_eq!(v2_meta.version, "v2-atomic");
+
+    hmr.dispose();
+    fiber.dispose().await.unwrap();
+}
+
+#[cfg(feature = "ntex")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hmr_events_endpoint_streams_sse_postcard_replay_and_full_reload_on_eviction() {
+    use cordis_hmr::{HMR_EVENTS_ROUTE, HmrHttpControl};
+    use ntex::http::body::{Body, MessageBody, ResponseBody};
+    use ntex::util::Bytes;
+    use ntex::web::test::TestRequest;
+
+    async fn next_stream_chunk(body: &mut ResponseBody<Body>) -> Bytes {
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            futures_util::future::poll_fn(|cx| body.poll_next_chunk(cx)),
+        )
+        .await
+        .expect("timed out waiting for stream chunk")
+        .expect("stream ended unexpectedly")
+        .expect("stream chunk error")
+    }
+
+    let temp = TempDir::new("hmr-events");
+    let plugin_path = temp.path().join("streamed.wasm");
+    let v1_payload = encode_postcard(&PluginVersion {
+        version: "v1".to_owned(),
+        build: 1,
+    })
+    .unwrap();
+    std::fs::write(
+        &plugin_path,
+        build_static_plugin_wasm(&v1_payload, &v1_payload),
+    )
+    .unwrap();
+
+    let ctx = Context::new();
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+    let obs = WasmPluginObserver::new();
+    let comp = loader
+        .into_component_with_manifest(
+            loader.compile_file(&plugin_path).unwrap(),
+            &WasmPluginManifest::new("streamed"),
+            Some(obs.clone()),
+        )
+        .unwrap();
+    let fiber = ctx
+        .components()
+        .use_component_with(
+            comp.clone(),
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+
+    // Use tiny replay buffer (capacity = 2) to test both in-window replay and eviction FullReload.
+    let hmr = WasmHmr::new(
+        ctx.clone(),
+        loader,
+        HmrConfig {
+            replay_buffer_capacity: 2,
+            event_channel_capacity: 4,
+            ..HmrConfig::default()
+        },
+    );
+    let canonical = hmr
+        .register(
+            &plugin_path,
+            comp,
+            WasmPluginManifest::new("streamed"),
+            Some(obs),
+        )
+        .unwrap();
+    let control = HmrHttpControl::new(hmr.clone());
+
+    // 1. SSE stream with Accept: text/event-stream
+    let sse_req = TestRequest::get()
+        .uri(HMR_EVENTS_ROUTE)
+        .header("accept", SSE_CONTENT_TYPE)
+        .to_http_request();
+    let mut sse_resp = control.handle_ntex_request(&sse_req, Bytes::new()).await;
+    assert_eq!(sse_resp.status(), ntex::http::StatusCode::OK);
+    assert_eq!(
+        sse_resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some(SSE_CONTENT_TYPE)
+    );
+    let mut sse_body = sse_resp.take_body();
+    let first_sse = String::from_utf8(next_stream_chunk(&mut sse_body).await.to_vec()).unwrap();
+    assert!(first_sse.contains("event: connected\n"), "got: {first_sse}");
+    assert!(first_sse.contains("data: {"), "got: {first_sse}");
+
+    // 2. Binary postcard stream (default when no Accept header)
+    let bin_req = TestRequest::get().uri(HMR_EVENTS_ROUTE).to_http_request();
+    let mut bin_resp = control.handle_ntex_request(&bin_req, Bytes::new()).await;
+    assert_eq!(bin_resp.status(), ntex::http::StatusCode::OK);
+    assert_eq!(
+        bin_resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some(POSTCARD_CONTENT_TYPE)
+    );
+    let mut bin_body = bin_resp.take_body();
+    let first_bin = next_stream_chunk(&mut bin_body).await;
+    let (conn_env, consumed): (HmrEventEnvelope, usize) =
+        decode_postcard_frame(&first_bin).unwrap();
+    assert_eq!(consumed, first_bin.len());
+    assert!(matches!(
+        conn_env.event,
+        ReloadEvent::Connected { latest_seq: 0 }
+    ));
+
+    // Trigger 1 live reload and verify both SSE and postcard streams receive it.
+    let _ = hmr.reload_path(&canonical).await;
+    let sse_reload = String::from_utf8(next_stream_chunk(&mut sse_body).await.to_vec()).unwrap();
+    assert!(sse_reload.contains("id: 1\n"), "got: {sse_reload}");
+    assert!(
+        sse_reload.contains("event: reloaded\n"),
+        "got: {sse_reload}"
+    );
+    assert!(
+        sse_reload.contains("\"plugin_name\":\"streamed\""),
+        "got: {sse_reload}"
+    );
+
+    let bin_reload = next_stream_chunk(&mut bin_body).await;
+    let (reload_env, _): (HmrEventEnvelope, usize) = decode_postcard_frame(&bin_reload).unwrap();
+    assert_eq!(reload_env.seq, 1);
+    assert!(matches!(
+        reload_env.event,
+        ReloadEvent::Reloaded {
+            replaced_fibers: 1,
+            ..
+        }
+    ));
+
+    // Trigger a 2nd event (corrupted compile failure) -> seq 2.
+    std::fs::write(&plugin_path, b"BAD_WASM").unwrap();
+    let _ = hmr.reload_path(&canonical).await;
+    let sse_fail = String::from_utf8(next_stream_chunk(&mut sse_body).await.to_vec()).unwrap();
+    assert!(sse_fail.contains("id: 2\n"), "got: {sse_fail}");
+    assert!(sse_fail.contains("event: failed\n"), "got: {sse_fail}");
+    assert!(
+        sse_fail.contains("\"phase\":\"compile\""),
+        "got: {sse_fail}"
+    );
+
+    // 3. Reconnect with Last-Event-ID: 1 (within replay capacity=2) -> replays seq 2 in order.
+    let replay_req = TestRequest::get()
+        .uri(HMR_EVENTS_ROUTE)
+        .header("accept", POSTCARD_CONTENT_TYPE)
+        .header("last-event-id", "1")
+        .to_http_request();
+    let mut replay_body = control
+        .handle_ntex_request(&replay_req, Bytes::new())
+        .await
+        .take_body();
+    let (c_env, _): (HmrEventEnvelope, usize) =
+        decode_postcard_frame(&next_stream_chunk(&mut replay_body).await).unwrap();
+    assert!(matches!(
+        c_env.event,
+        ReloadEvent::Connected { latest_seq: 2 }
+    ));
+    let (r_env, _): (HmrEventEnvelope, usize) =
+        decode_postcard_frame(&next_stream_chunk(&mut replay_body).await).unwrap();
+    assert_eq!(r_env.seq, 2);
+    assert!(matches!(r_env.event, ReloadEvent::Failed { .. }));
+
+    // Produce 2 more events (seq 3, 4) so seq 1 & 2 are evicted from the capacity-2 ring buffer.
+    let _ = hmr.reload_path(&canonical).await;
+    let _ = hmr.reload_path(&canonical).await;
+    assert_eq!(hmr.status().latest_seq, 4);
+
+    // 4. Reconnect with evicted Last-Event-ID: 1 -> emits FullReload.
+    let evicted_req = TestRequest::get()
+        .uri(HMR_EVENTS_ROUTE)
+        .header("accept", POSTCARD_CONTENT_TYPE)
+        .header("last-event-id", "1")
+        .to_http_request();
+    let mut evicted_body = control
+        .handle_ntex_request(&evicted_req, Bytes::new())
+        .await
+        .take_body();
+    let (ec_env, _): (HmrEventEnvelope, usize) =
+        decode_postcard_frame(&next_stream_chunk(&mut evicted_body).await).unwrap();
+    assert!(matches!(
+        ec_env.event,
+        ReloadEvent::Connected { latest_seq: 4 }
+    ));
+    let (fr_env, _): (HmrEventEnvelope, usize) =
+        decode_postcard_frame(&next_stream_chunk(&mut evicted_body).await).unwrap();
+    assert!(matches!(fr_env.event, ReloadEvent::FullReload { .. }));
+
     fiber.dispose().await.unwrap();
 }
