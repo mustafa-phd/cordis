@@ -7,7 +7,7 @@ use std::io::Write;
 use std::task::Poll;
 
 use bytes::Bytes;
-use futures_util::{stream, StreamExt};
+use futures_util::{StreamExt, stream};
 
 use crate::body::{BoxByteStream, Headers};
 use crate::error::ServerError;
@@ -138,18 +138,18 @@ pub fn select_compression(
     if !is_compressible_status(status) {
         return None;
     }
-    if let Some(existing_ce) = response_headers.get_cow("content-encoding") {
-        if !existing_ce.trim().is_empty() {
-            return None;
-        }
+    if let Some(existing_ce) = response_headers.get_cow("content-encoding")
+        && !existing_ce.trim().is_empty()
+    {
+        return None;
     }
     if has_no_transform(response_headers) {
         return None;
     }
-    if let Some(len) = known_body_len {
-        if len < config.threshold as u64 {
-            return None;
-        }
+    if let Some(len) = known_body_len
+        && len < config.threshold as u64
+    {
+        return None;
     }
     let content_type = response_headers.get_cow("content-type");
     if !is_compressible_content_type(content_type.as_deref(), config.mime_types.as_deref()) {

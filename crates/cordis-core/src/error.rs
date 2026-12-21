@@ -1,4 +1,4 @@
-use crate::diagnostics::{format_pending_details, Place, Timestamp};
+use crate::diagnostics::{Place, Timestamp, format_pending_details};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;

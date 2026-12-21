@@ -13,14 +13,14 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
-use futures_util::future::{join_all, BoxFuture};
-use futures_util::stream::{FuturesUnordered, Stream, StreamExt};
 use futures_util::FutureExt;
+use futures_util::future::{BoxFuture, join_all};
+use futures_util::stream::{FuturesUnordered, Stream, StreamExt};
 
 use crate::escape::{
     is_void_tag, valid_name, write_escaped_attr, write_escaped_template, write_escaped_text,
 };
-use crate::html::{Html, SsrError, FALLBACK};
+use crate::html::{FALLBACK, Html, SsrError};
 
 /// Default per-boundary timeout for deferred `Suspense` futures (15 seconds).
 pub const DEFAULT_BOUNDARY_TIMEOUT: Duration = Duration::from_secs(15);
@@ -927,28 +927,28 @@ impl Stream for HtmlStream {
         match self.inflight.poll_next_unpin(cx) {
             Poll::Pending => {
                 #[cfg(not(target_arch = "wasm32"))]
-                if let Some(sleep) = self.overall_sleep.as_mut() {
-                    if sleep.as_mut().poll(cx).is_ready() {
-                        self.overall_sleep = None;
-                        self.inflight = FuturesUnordered::new();
-                        let cleanup = self.build_terminal_cleanup_chunk(None);
-                        match self.error_mode {
-                            ErrorMode::Strict => {
-                                self.pending_error = Some(self.deadline.overall_timeout_error());
-                                if !cleanup.is_empty() {
-                                    return Poll::Ready(Some(Ok(cleanup)));
-                                }
-                                let err = self.pending_error.take().expect("just set");
-                                self.done = true;
-                                return Poll::Ready(Some(Err(err)));
+                if let Some(sleep) = self.overall_sleep.as_mut()
+                    && sleep.as_mut().poll(cx).is_ready()
+                {
+                    self.overall_sleep = None;
+                    self.inflight = FuturesUnordered::new();
+                    let cleanup = self.build_terminal_cleanup_chunk(None);
+                    match self.error_mode {
+                        ErrorMode::Strict => {
+                            self.pending_error = Some(self.deadline.overall_timeout_error());
+                            if !cleanup.is_empty() {
+                                return Poll::Ready(Some(Ok(cleanup)));
                             }
-                            ErrorMode::Fallback => {
-                                self.done = true;
-                                if !cleanup.is_empty() {
-                                    return Poll::Ready(Some(Ok(cleanup)));
-                                }
-                                return Poll::Ready(None);
+                            let err = self.pending_error.take().expect("just set");
+                            self.done = true;
+                            return Poll::Ready(Some(Err(err)));
+                        }
+                        ErrorMode::Fallback => {
+                            self.done = true;
+                            if !cleanup.is_empty() {
+                                return Poll::Ready(Some(Ok(cleanup)));
                             }
+                            return Poll::Ready(None);
                         }
                     }
                 }

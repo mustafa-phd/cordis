@@ -2,12 +2,12 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::group::{diff_group, GroupAction};
-use crate::isolate::{plan_isolate, IsolatePlan, IsolateSnapshot};
-use crate::journal::{apply_journal, flatten, reconcile, Conflict, Journal};
-use crate::patch::{apply_patches, route_journal, PatchIndex, PatchOptions, RouteResult};
+use crate::group::{GroupAction, diff_group};
+use crate::isolate::{IsolatePlan, IsolateSnapshot, plan_isolate};
+use crate::journal::{Conflict, Journal, apply_journal, flatten, reconcile};
+use crate::patch::{PatchIndex, PatchOptions, RouteResult, apply_patches, route_journal};
 use crate::value::{ConfigValue, DiagnosticWarning, PathSegment, SourceLocation};
-use crate::yaml::{parse_yaml_with_offsets, seek_expr, ParsedDocument, YamlError};
+use crate::yaml::{ParsedDocument, YamlError, parse_yaml_with_offsets, seek_expr};
 
 /// Opaque handle returned by a host after importing a plugin/component module.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

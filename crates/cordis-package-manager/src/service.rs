@@ -8,18 +8,18 @@ use std::time::Duration;
 
 use tokio::sync::Mutex;
 
-use crate::agent::{detect_agent, Agent, AgentError, AgentInfo};
+use crate::agent::{Agent, AgentError, AgentInfo, detect_agent};
 use crate::backup::FileBackup;
 use crate::files::{realpath, resolve_path};
 use crate::manifest::{
-    apply_changes, normalize_changes, stringify_manifest, ManifestError, ManifestValue,
+    ManifestError, ManifestValue, apply_changes, normalize_changes, stringify_manifest,
 };
 use crate::process::{
-    create_env, invalidate_which_cache, run, CancellationToken, OutputCallback, RunError,
-    RunOptions, DEFAULT_OUTPUT_LIMIT,
+    CancellationToken, DEFAULT_OUTPUT_LIMIT, OutputCallback, RunError, RunOptions, create_env,
+    invalidate_which_cache, run,
 };
 use crate::readers::ReaderError;
-use crate::state::{diff_state_with_root, StateDiff};
+use crate::state::{StateDiff, diff_state_with_root};
 
 /// Default inactivity timeout for package manager install subprocesses (10 minutes).
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
@@ -298,10 +298,10 @@ impl PackageManager {
         changes: &[(String, Option<String>)],
         options: &InstallOptions,
     ) -> Result<InstallResult, PackageManagerError> {
-        if let Some(ref cancel) = options.cancel {
-            if let Some(reason) = cancel.reason() {
-                return Err(PackageManagerError::Cancelled(reason));
-            }
+        if let Some(ref cancel) = options.cancel
+            && let Some(reason) = cancel.reason()
+        {
+            return Err(PackageManagerError::Cancelled(reason));
         }
 
         let env = create_env(self.config.env.as_ref());
@@ -346,10 +346,10 @@ impl PackageManager {
         }
         let backup = FileBackup::create(&backup_paths).await?;
 
-        if let Some(ref cancel) = options.cancel {
-            if let Some(reason) = cancel.reason() {
-                return Err(PackageManagerError::Cancelled(reason));
-            }
+        if let Some(ref cancel) = options.cancel
+            && let Some(reason) = cancel.reason()
+        {
+            return Err(PackageManagerError::Cancelled(reason));
         }
 
         let run_opts = RunOptions {

@@ -3,6 +3,7 @@ name = "cordis-cli"
 description = "Command-line parser, command registry, help renderer, and native Cordis CLI/daemon supervisor with length-prefixed postcard IPC"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
@@ -72,3 +73,6 @@ serde_json = "1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 wat = "1"
+
+[lints]
+workspace = true

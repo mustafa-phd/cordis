@@ -23,21 +23,21 @@ mod html;
 mod stream;
 mod wasm;
 
-pub use escape::{escape_attr, escape_style, escape_template, escape_text, is_void_tag, VOID_TAGS};
-pub use head::{PageInfo, RenderHead, RenderHeadHook, RENDER_HEAD_EVENT};
+pub use escape::{VOID_TAGS, escape_attr, escape_style, escape_template, escape_text, is_void_tag};
+pub use head::{PageInfo, RENDER_HEAD_EVENT, RenderHead, RenderHeadHook};
 pub use html::{
-    document, fragment, h, raw, style, suspense, text, try_suspense,
-    try_suspense_with_error_fallback, Element, Html, SsrError, FALLBACK,
+    Element, FALLBACK, Html, SsrError, document, fragment, h, raw, style, suspense, text,
+    try_suspense, try_suspense_with_error_fallback,
 };
 pub use stream::{
-    into_box_byte_stream, render_byte_stream, render_byte_stream_with_options, render_stream,
-    render_stream_with_options, render_to_string, render_to_string_with_options, BoxByteStream,
-    ByteStream, ErrorMode, HtmlStream, RenderOptions, DEFAULT_BOUNDARY_TIMEOUT,
-    DEFAULT_RENDER_TIMEOUT,
+    BoxByteStream, ByteStream, DEFAULT_BOUNDARY_TIMEOUT, DEFAULT_RENDER_TIMEOUT, ErrorMode,
+    HtmlStream, RenderOptions, into_box_byte_stream, render_byte_stream,
+    render_byte_stream_with_options, render_stream, render_stream_with_options, render_to_string,
+    render_to_string_with_options,
 };
 pub use wasm::{
-    decode_fragment_request, decode_fragment_response, encode_fragment_request,
-    encode_fragment_response, FragmentBody, FragmentRequest, FragmentResponse, HeadElement,
+    FragmentBody, FragmentRequest, FragmentResponse, HeadElement, decode_fragment_request,
+    decode_fragment_response, encode_fragment_request, encode_fragment_response,
 };
 
 #[cfg(test)]
@@ -145,9 +145,11 @@ mod tests {
     fn render_head_hook_ordering_and_escaping() {
         let mut head = RenderHead::new();
         head.register_fn(|info| {
-            vec![h("meta")
-                .attr("name", "x-path")
-                .attr("content", info.path.clone())]
+            vec![
+                h("meta")
+                    .attr("name", "x-path")
+                    .attr("content", info.path.clone()),
+            ]
         })
         .register_fn(|_| vec![style("body{margin:0}</style>")])
         .register_fn(|_| vec![h("link").attr("rel", "canonical").attr("href", "/home")]);

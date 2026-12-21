@@ -17,10 +17,10 @@ fn main() {
     use std::path::PathBuf;
 
     use cordis_cli::{
+        Cli, CliAction, CliError, Supervisor, WORKER_IPC_FLAG, WorkerConfig, WorkerLaunchSpec,
         build_cli, collect_info, extra_env_pairs, format_check_report, format_doctor_report,
         format_error, format_info, format_startup_error, load_cli_env_for_config, parse_args,
         render_completions, run_check, run_doctor, run_in_process, run_supervised_worker_default,
-        Cli, CliAction, CliError, Supervisor, WorkerConfig, WorkerLaunchSpec, WORKER_IPC_FLAG,
     };
     use cordis_env::PopulateGuard;
 

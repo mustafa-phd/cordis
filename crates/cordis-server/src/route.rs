@@ -153,10 +153,10 @@ impl CompiledRoute {
                     prefix,
                 } => {
                     if target == &lower_path || trimmed_lower.is_some_and(|t| t == target) {
-                        if let Some(pref) = prefix {
-                            if !pathname.starts_with(pref.as_str()) {
-                                continue;
-                            }
+                        if let Some(pref) = prefix
+                            && !pathname.starts_with(pref.as_str())
+                        {
+                            continue;
                         }
                         return Some(RouteParams::default());
                     }
@@ -353,10 +353,10 @@ impl<T> RouteIndex<T> {
         // 1. O(1) static HashMap lookup (exact + optional trailing '/')
         if let Some(entries) = self.static_map.get(&lower_path) {
             for entry in entries {
-                if let Some(pref) = &entry.prefix {
-                    if !pathname.starts_with(pref.as_str()) {
-                        continue;
-                    }
+                if let Some(pref) = &entry.prefix
+                    && !pathname.starts_with(pref.as_str())
+                {
+                    continue;
                 }
                 matches.push(InternalMatch {
                     route: entry.route.clone(),
@@ -366,39 +366,39 @@ impl<T> RouteIndex<T> {
                 });
             }
         }
-        if let Some(trimmed) = strip_optional_trailing_slash(&lower_path) {
-            if let Some(entries) = self.static_map.get(trimmed) {
-                for entry in entries {
-                    if let Some(pref) = &entry.prefix {
-                        if !pathname.starts_with(pref.as_str()) {
-                            continue;
-                        }
-                    }
-                    matches.push(InternalMatch {
-                        route: entry.route.clone(),
-                        params: RouteParams::default(),
-                        seq: entry.seq,
-                        branch: entry.branch,
-                    });
+        if let Some(trimmed) = strip_optional_trailing_slash(&lower_path)
+            && let Some(entries) = self.static_map.get(trimmed)
+        {
+            for entry in entries {
+                if let Some(pref) = &entry.prefix
+                    && !pathname.starts_with(pref.as_str())
+                {
+                    continue;
                 }
+                matches.push(InternalMatch {
+                    route: entry.route.clone(),
+                    params: RouteParams::default(),
+                    seq: entry.seq,
+                    branch: entry.branch,
+                });
             }
         }
 
         // 2. O(segments) segment radix trie lookup
-        if let Some(root) = &self.radix_root {
-            if pathname.starts_with('/') {
-                let mut captured: Vec<&str> = Vec::new();
-                walk_radix(
-                    root,
-                    pathname,
-                    &lower_path,
-                    1,
-                    false,
-                    false,
-                    &mut captured,
-                    &mut matches,
-                );
-            }
+        if let Some(root) = &self.radix_root
+            && pathname.starts_with('/')
+        {
+            let mut captured: Vec<&str> = Vec::new();
+            walk_radix(
+                root,
+                pathname,
+                &lower_path,
+                1,
+                false,
+                false,
+                &mut captured,
+                &mut matches,
+            );
         }
 
         // 3. Compact zero-regex fallback list (intra-segment params & mid-path wildcards)
@@ -486,36 +486,36 @@ fn walk_radix<'a, T: Clone>(
     let next_pos = if next_at_end { len } else { end + 1 };
     let seg_is_empty = end == pos;
 
-    if let Some(statics) = &node.statics {
-        if let Some(child) = statics.get(&lower_path[pos..end]) {
-            walk_radix(
-                child,
-                pathname,
-                lower_path,
-                next_pos,
-                next_at_end,
-                seg_is_empty,
-                captured,
-                matches,
-            );
-        }
+    if let Some(statics) = &node.statics
+        && let Some(child) = statics.get(&lower_path[pos..end])
+    {
+        walk_radix(
+            child,
+            pathname,
+            lower_path,
+            next_pos,
+            next_at_end,
+            seg_is_empty,
+            captured,
+            matches,
+        );
     }
 
-    if let Some(param_child) = &node.param {
-        if end > pos {
-            captured.push(&pathname[pos..end]);
-            walk_radix(
-                param_child,
-                pathname,
-                lower_path,
-                next_pos,
-                next_at_end,
-                false,
-                captured,
-                matches,
-            );
-            captured.pop();
-        }
+    if let Some(param_child) = &node.param
+        && end > pos
+    {
+        captured.push(&pathname[pos..end]);
+        walk_radix(
+            param_child,
+            pathname,
+            lower_path,
+            next_pos,
+            next_at_end,
+            false,
+            captured,
+            matches,
+        );
+        captured.pop();
     }
 }
 
@@ -526,10 +526,10 @@ fn collect_radix_leaves<T: Clone>(
     matches: &mut Vec<InternalMatch<T>>,
 ) {
     for leaf in leaves {
-        if let Some(pref) = &leaf.prefix {
-            if !pathname.starts_with(pref.as_str()) {
-                continue;
-            }
+        if let Some(pref) = &leaf.prefix
+            && !pathname.starts_with(pref.as_str())
+        {
+            continue;
         }
         let mut named = BTreeMap::new();
         let mut ok = true;
@@ -570,10 +570,10 @@ fn match_radix_branch(
     segments: &[RadixSegment],
     prefix: Option<&str>,
 ) -> Option<RouteParams> {
-    if let Some(pref) = prefix {
-        if !pathname.starts_with(pref) {
-            return None;
-        }
+    if let Some(pref) = prefix
+        && !pathname.starts_with(pref)
+    {
+        return None;
     }
     if !pathname.starts_with('/') {
         return None;
@@ -674,27 +674,25 @@ impl<'a> ComplexMatcher<'a> {
                 if seg_end > pos {
                     match self.tokens.get(ti + 1) {
                         None => {
-                            if matches_end(self.rest, seg_end) {
-                                if let Some(decoded) =
+                            if matches_end(self.rest, seg_end)
+                                && let Some(decoded) =
                                     decode_uri_component(&self.rest[pos..seg_end])
-                                {
-                                    self.captures[ti] = Some(decoded);
-                                    return true;
-                                }
+                            {
+                                self.captures[ti] = Some(decoded);
+                                return true;
                             }
                         }
                         Some(FlatToken::Text { lower: needle }) => {
                             if needle.contains('/') {
-                                if seg_end < rest_len {
-                                    if let Some(decoded) =
+                                if seg_end < rest_len
+                                    && let Some(decoded) =
                                         decode_uri_component(&self.rest[pos..seg_end])
-                                    {
-                                        self.captures[ti] = Some(decoded);
-                                        if self.step(ti + 1, seg_end) {
-                                            return true;
-                                        }
-                                        self.captures[ti] = None;
+                                {
+                                    self.captures[ti] = Some(decoded);
+                                    if self.step(ti + 1, seg_end) {
+                                        return true;
                                     }
+                                    self.captures[ti] = None;
                                 }
                             } else if self.search_needle_rtl(ti, pos, seg_end, needle.as_str()) {
                                 return true;
@@ -749,14 +747,14 @@ impl<'a> ComplexMatcher<'a> {
             if hit <= pos {
                 break;
             }
-            if self.failed.is_empty() || !self.failed.contains(&(ti + 1, hit)) {
-                if let Some(decoded) = decode_uri_component(&self.rest[pos..hit]) {
-                    self.captures[ti] = Some(decoded);
-                    if self.step(ti + 1, hit) {
-                        return true;
-                    }
-                    self.captures[ti] = None;
+            if (self.failed.is_empty() || !self.failed.contains(&(ti + 1, hit)))
+                && let Some(decoded) = decode_uri_component(&self.rest[pos..hit])
+            {
+                self.captures[ti] = Some(decoded);
+                if self.step(ti + 1, hit) {
+                    return true;
                 }
+                self.captures[ti] = None;
             }
             // Move search_end before the end of this match so rfind finds earlier occurrences.
             let next_limit = hit + needle_len;
@@ -1069,13 +1067,13 @@ fn classify_branch(prefix: &str, tokens: Vec<FlatToken>) -> CompiledBranch {
             prefix: prefix_opt,
         };
     }
-    if tokens.len() == 1 {
-        if let FlatToken::Text { lower } = &tokens[0] {
-            return CompiledBranch::Static {
-                lower_path: format!("{prefix_lower}{lower}"),
-                prefix: prefix_opt,
-            };
-        }
+    if tokens.len() == 1
+        && let FlatToken::Text { lower } = &tokens[0]
+    {
+        return CompiledBranch::Static {
+            lower_path: format!("{prefix_lower}{lower}"),
+            prefix: prefix_opt,
+        };
     }
 
     // Build full token list with prefix prepended for radix classification.
@@ -1101,56 +1099,56 @@ fn classify_branch(prefix: &str, tokens: Vec<FlatToken>) -> CompiledBranch {
     // - Must start with '/'
     // - Every param must occupy an entire segment (preceded by '/' and followed by '/' or end)
     // - Any wildcard must be the final token and immediately preceded by '/'
-    if let Some(FlatToken::Text { lower: first_text }) = full.first() {
-        if first_text.starts_with('/') {
-            let mut segments = Vec::new();
-            let mut valid = true;
+    if let Some(FlatToken::Text { lower: first_text }) = full.first()
+        && first_text.starts_with('/')
+    {
+        let mut segments = Vec::new();
+        let mut valid = true;
 
-            for (i, tok) in full.iter().enumerate() {
-                match tok {
-                    FlatToken::Text { lower: text } => {
-                        let is_first = i == 0;
-                        let is_last = i + 1 == full.len();
-                        if !is_first && !text.starts_with('/') {
-                            valid = false;
-                            break;
-                        }
-                        if !is_last && !text.ends_with('/') {
-                            valid = false;
-                            break;
-                        }
-                        let start = 1;
-                        let end = if is_last { text.len() } else { text.len() - 1 };
-                        if start <= end {
-                            if is_last && !is_first && start == end {
-                                // Pattern ended with '/' right after a capture (e.g. `/users/:id/`).
-                                segments.push(RadixSegment::Static(String::new()));
-                            } else if start < end || (is_last && start == end) {
-                                for part in text[start..end].split('/') {
-                                    segments.push(RadixSegment::Static(part.to_owned()));
-                                }
+        for (i, tok) in full.iter().enumerate() {
+            match tok {
+                FlatToken::Text { lower: text } => {
+                    let is_first = i == 0;
+                    let is_last = i + 1 == full.len();
+                    if !is_first && !text.starts_with('/') {
+                        valid = false;
+                        break;
+                    }
+                    if !is_last && !text.ends_with('/') {
+                        valid = false;
+                        break;
+                    }
+                    let start = 1;
+                    let end = if is_last { text.len() } else { text.len() - 1 };
+                    if start <= end {
+                        if is_last && !is_first && start == end {
+                            // Pattern ended with '/' right after a capture (e.g. `/users/:id/`).
+                            segments.push(RadixSegment::Static(String::new()));
+                        } else if start < end || (is_last && start == end) {
+                            for part in text[start..end].split('/') {
+                                segments.push(RadixSegment::Static(part.to_owned()));
                             }
                         }
                     }
-                    FlatToken::Param(name) => {
-                        segments.push(RadixSegment::Param(name.clone()));
+                }
+                FlatToken::Param(name) => {
+                    segments.push(RadixSegment::Param(name.clone()));
+                }
+                FlatToken::Wildcard(name) => {
+                    if i + 1 != full.len() {
+                        valid = false;
+                        break;
                     }
-                    FlatToken::Wildcard(name) => {
-                        if i + 1 != full.len() {
-                            valid = false;
-                            break;
-                        }
-                        segments.push(RadixSegment::Wildcard(name.clone()));
-                    }
+                    segments.push(RadixSegment::Wildcard(name.clone()));
                 }
             }
+        }
 
-            if valid {
-                return CompiledBranch::Radix {
-                    segments,
-                    prefix: prefix_opt,
-                };
-            }
+        if valid {
+            return CompiledBranch::Radix {
+                segments,
+                prefix: prefix_opt,
+            };
         }
     }
 

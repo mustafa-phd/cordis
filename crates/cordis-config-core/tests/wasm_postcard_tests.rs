@@ -8,14 +8,14 @@ use cordis_config_core::patch::{
 };
 use cordis_config_core::value::{ConfigValue, PathSegment};
 use cordis_config_core::wire::{
-    apply_journal_bytes, apply_patches_bytes, diff_group_bytes, dump_yaml_bytes, parse_yaml_bytes,
-    plan_isolate_bytes, reconcile_journal_bytes, route_journal_bytes, seek_bytes, seek_expr_bytes,
     ApplyJournalRequest, ApplyJournalResponse, ApplyPatchesRequest, DiffGroupRequest,
     HandleSeekExprRequest, ParsedYamlDocument, ReconcileRequest, ReconcileResponse,
-    RouteJournalRequest, SeekExprRequest, SeekRequest,
+    RouteJournalRequest, SeekExprRequest, SeekRequest, apply_journal_bytes, apply_patches_bytes,
+    diff_group_bytes, dump_yaml_bytes, parse_yaml_bytes, plan_isolate_bytes,
+    reconcile_journal_bytes, route_journal_bytes, seek_bytes, seek_expr_bytes,
 };
 use cordis_config_core::yaml::{
-    parse_yaml, seek, seek_expr, ParsedDocument, Utf16Range, MAX_EVAL_DEPTH,
+    MAX_EVAL_DEPTH, ParsedDocument, Utf16Range, parse_yaml, seek, seek_expr,
 };
 use cordis_config_core::{decode_wire, encode_wire};
 

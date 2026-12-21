@@ -19,12 +19,12 @@ use tokio::sync::{broadcast, mpsc};
 use url::Url;
 
 use crate::builtin_registry::{
-    build_builtin_components, register_wasm_rpc_bridges, BuiltinServiceContext, WasmRpcBridges,
+    BuiltinServiceContext, WasmRpcBridges, build_builtin_components, register_wasm_rpc_bridges,
 };
 use crate::config::{SignalKind, WorkerConfig};
 use crate::ipc::async_io::{into_message_stream, read_frame, write_frame};
 use crate::ipc::{
-    ExitPayload, HeartbeatPayload, IpcError, IpcMessage, StartPayload, DEFAULT_MAX_FRAME_SIZE,
+    DEFAULT_MAX_FRAME_SIZE, ExitPayload, HeartbeatPayload, IpcError, IpcMessage, StartPayload,
 };
 use crate::runtime::{build_logger, now_epoch_ms};
 
@@ -448,24 +448,20 @@ impl NativeRuntime {
             self.include.refresh().await
         };
         if let Err(err) = flush_res {
-            logger.warn(vec![format!(
-                "config reload failed for {}: {err}",
-                self.include.url()
-            )
-            .into()]);
+            logger.warn(vec![
+                format!("config reload failed for {}: {err}", self.include.url()).into(),
+            ]);
             return;
         }
         if let Err(err) = self.include.settle().await {
-            logger.warn(vec![format!(
-                "config settle failed for {}: {err}",
-                self.include.url()
-            )
-            .into()]);
+            logger.warn(vec![
+                format!("config settle failed for {}: {err}", self.include.url()).into(),
+            ]);
             return;
         }
 
         logger.info(vec![
-            format!("reloaded config {}", self.include.url()).into()
+            format!("reloaded config {}", self.include.url()).into(),
         ]);
         self.sync_declarative_wasm_watches(logger);
     }
@@ -532,21 +528,25 @@ impl NativeRuntime {
             .hmr
             .register(canonical_path, component, inject, Some(observer))
         {
-            logger.warn(vec![format!(
-                "failed to register wasm plugin {} for hot reload: {err}",
-                canonical_path.display()
-            )
-            .into()]);
+            logger.warn(vec![
+                format!(
+                    "failed to register wasm plugin {} for hot reload: {err}",
+                    canonical_path.display()
+                )
+                .into(),
+            ]);
             return;
         }
         if !already_watched {
             let path_str = canonical_path.to_string_lossy();
             if let Err(err) = self.hmr.watch_file(&self.fs, path_str.as_ref()) {
-                logger.warn(vec![format!(
-                    "failed to watch wasm plugin {}: {err}",
-                    canonical_path.display()
-                )
-                .into()]);
+                logger.warn(vec![
+                    format!(
+                        "failed to watch wasm plugin {}: {err}",
+                        canonical_path.display()
+                    )
+                    .into(),
+                ]);
             }
         }
     }
@@ -574,19 +574,19 @@ impl NativeRuntime {
 pub async fn run_in_process(config: WorkerConfig) -> Result<i32, IpcError> {
     let logger_service = build_logger(config.log_level.as_deref());
     let logger = logger_service.logger("app");
-    logger.info(vec![format!(
-        "starting cordis in-process (path: {})",
-        config.path
-    )
-    .into()]);
+    logger.info(vec![
+        format!("starting cordis in-process (path: {})", config.path).into(),
+    ]);
 
     let mut runtime = NativeRuntime::boot(&config, &logger).await?;
-    logger.info(vec![format!(
-        "cordis runtime ready (config: {}, watch: {})",
-        runtime.include().url(),
-        config.watch
-    )
-    .into()]);
+    logger.info(vec![
+        format!(
+            "cordis runtime ready (config: {}, watch: {})",
+            runtime.include().url(),
+            config.watch
+        )
+        .into(),
+    ]);
 
     loop {
         tokio::select! {
@@ -640,12 +640,14 @@ pub async fn run_supervised_worker(
     let logger = logger_service.logger("worker");
 
     let mut runtime = NativeRuntime::boot(&bootstrap.config, &logger).await?;
-    logger.info(vec![format!(
-        "worker booted (path: {}, watch: {})",
-        runtime.include().url(),
-        bootstrap.config.watch
-    )
-    .into()]);
+    logger.info(vec![
+        format!(
+            "worker booted (path: {}, watch: {})",
+            runtime.include().url(),
+            bootstrap.config.watch
+        )
+        .into(),
+    ]);
 
     // Announce startup completion to the supervisor only after Include::start + settle succeeded.
     if let Err(err) = write_frame(
@@ -912,7 +914,7 @@ async fn dispose_preloaded_and_root(preloaded: &[PreloadedWasmPlugin], ctx: &Con
 async fn wait_for_termination_signal() -> SignalKind {
     #[cfg(unix)]
     {
-        use tokio::signal::unix::{signal, SignalKind as TokioSignalKind};
+        use tokio::signal::unix::{SignalKind as TokioSignalKind, signal};
         let mut sigint = signal(TokioSignalKind::interrupt()).ok();
         let mut sigterm = signal(TokioSignalKind::terminate()).ok();
         tokio::select! {

@@ -13,24 +13,24 @@ use crate::{
 };
 use cordis_core::Context;
 use cordis_http::{
-    merge_headers, Http, HttpConfig, HttpError as ClientHttpError, HttpErrorCode, RedirectMode,
-    RequestBody, RequestConfig,
+    Http, HttpConfig, HttpError as ClientHttpError, HttpErrorCode, RedirectMode, RequestBody,
+    RequestConfig, merge_headers,
 };
 use futures_util::StreamExt;
+use ntex::SharedCfg;
 use ntex::http::header::{HeaderName, HeaderValue, SEC_WEBSOCKET_PROTOCOL};
 use ntex::util::Bytes as NtexBytes;
 use ntex::ws::{
-    error::{ProtocolError, WsError},
     CloseCode, CloseReason, Frame, Message, WsClient, WsClientConfig,
+    error::{ProtocolError, WsError},
 };
-use ntex::SharedCfg;
 use tokio::sync::{mpsc, oneshot};
 use url::Url;
 
 use super::config::{ProxyConfig, ProxyError};
 use super::headers::{
-    filter_response_headers, forward_request_headers, sanitize_ws_close_code,
-    RESERVED_REQUEST_HEADERS, WS_HANDSHAKE_HEADERS,
+    RESERVED_REQUEST_HEADERS, WS_HANDSHAKE_HEADERS, filter_response_headers,
+    forward_request_headers, sanitize_ws_close_code,
 };
 use super::policy::Policy;
 
@@ -167,10 +167,9 @@ pub fn register(ctx: &Context, config: ProxyConfig) -> Result<ProxyHandle, Proxy
                 filter_response_headers(&upstream_resp.headers, policy.isolate_origin);
             if upstream_resp.headers.get("content-encoding").is_none()
                 && upstream_resp.headers.get("transfer-encoding").is_none()
+                && let Some(cl) = upstream_resp.headers.get("content-length")
             {
-                if let Some(cl) = upstream_resp.headers.get("content-length") {
-                    headers.set("content-length", cl);
-                }
+                headers.set("content-length", cl);
             }
 
             res.set_status(status);

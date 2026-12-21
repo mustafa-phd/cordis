@@ -7,7 +7,7 @@
 use serde::de::value::{Error as DeError, MapDeserializer};
 use serde::de::{self, DeserializeOwned, IntoDeserializer, Visitor};
 
-use crate::loader::{is_sensitive_key, parse_bool, EnvError, EnvMap, EnvValueSource, LoadedEnv};
+use crate::loader::{EnvError, EnvMap, EnvValueSource, LoadedEnv, is_sensitive_key, parse_bool};
 
 type Parsed<T> = std::result::Result<T, DeError>;
 
@@ -234,7 +234,7 @@ mod tests {
     use serde::Deserialize;
 
     use super::*;
-    use crate::loader::{load_env_with_reader, MemoryFileReader};
+    use crate::loader::{MemoryFileReader, load_env_with_reader};
 
     fn default_retries() -> u32 {
         3
@@ -356,21 +356,28 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
+    #[allow(unsafe_code)]
     fn from_env_reads_prefixed_process_variables() {
         const PREFIX: &str = "CORDIS_ENV_TEST_TYPED_";
-        std::env::set_var(format!("{PREFIX}HOST"), "env.local");
-        std::env::set_var(format!("{PREFIX}PORT"), "7070");
-        std::env::set_var(format!("{PREFIX}DEBUG"), "yes");
-        std::env::set_var(format!("{PREFIX}RATIO"), "3.5");
-        std::env::set_var(format!("{PREFIX}OFFSET"), "42");
+        // SAFETY: Test-only unique prefix; no other test reads or writes these variables.
+        unsafe {
+            std::env::set_var(format!("{PREFIX}HOST"), "env.local");
+            std::env::set_var(format!("{PREFIX}PORT"), "7070");
+            std::env::set_var(format!("{PREFIX}DEBUG"), "yes");
+            std::env::set_var(format!("{PREFIX}RATIO"), "3.5");
+            std::env::set_var(format!("{PREFIX}OFFSET"), "42");
+        }
 
         let result: Result<ServiceConfig, EnvError> = from_env(PREFIX);
 
-        std::env::remove_var(format!("{PREFIX}HOST"));
-        std::env::remove_var(format!("{PREFIX}PORT"));
-        std::env::remove_var(format!("{PREFIX}DEBUG"));
-        std::env::remove_var(format!("{PREFIX}RATIO"));
-        std::env::remove_var(format!("{PREFIX}OFFSET"));
+        // SAFETY: Test-only unique prefix; cleaning up variables set above.
+        unsafe {
+            std::env::remove_var(format!("{PREFIX}HOST"));
+            std::env::remove_var(format!("{PREFIX}PORT"));
+            std::env::remove_var(format!("{PREFIX}DEBUG"));
+            std::env::remove_var(format!("{PREFIX}RATIO"));
+            std::env::remove_var(format!("{PREFIX}OFFSET"));
+        }
 
         let cfg = result.expect("deserialize from process env");
         assert_eq!(cfg.host, "env.local");

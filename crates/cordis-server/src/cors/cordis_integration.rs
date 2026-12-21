@@ -8,7 +8,7 @@ use crate::{Response, RouteDescriptor, RouteOptionValue, Server, ServerError};
 use cordis_core::{Context, Disposable};
 
 use super::config::{CorsConfig, CorsRouteOverride, ROUTE_OPTION_CORS};
-use super::core::{merge_vary, CompiledCorsPolicy, CorsDecision, CorsRequestInfo};
+use super::core::{CompiledCorsPolicy, CorsDecision, CorsRequestInfo, merge_vary};
 
 /// Upper bound on cached per-route compiled custom CORS policies to prevent unbounded growth
 /// across dynamic route registration/disposal cycles.

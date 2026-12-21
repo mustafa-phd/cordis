@@ -100,12 +100,12 @@ pub fn append_slice(slices: &[SliceRange], start: i64, end: Option<i64>) -> Vec<
             end: Some(0),
         }];
     }
-    if let Some(last_slice) = last {
-        if let Some(merged) = merge(last_slice, start, end) {
-            let mut out = slices[..slices.len() - 1].to_vec();
-            out.push(merged);
-            return out;
-        }
+    if let Some(last_slice) = last
+        && let Some(merged) = merge(last_slice, start, end)
+    {
+        let mut out = slices[..slices.len() - 1].to_vec();
+        out.push(merged);
+        return out;
     }
     let mut out = slices.to_vec();
     out.push(next);
@@ -157,10 +157,10 @@ impl ByteQueue {
         let prefix = excess.saturating_sub(self.length);
         let mut emitted = emit;
         self.drain(excess, emitted.as_deref_mut());
-        if prefix > 0 {
-            if let Some(out) = emitted {
-                out.push(bytes[..prefix].to_vec());
-            }
+        if prefix > 0
+            && let Some(out) = emitted
+        {
+            out.push(bytes[..prefix].to_vec());
         }
         if prefix < bytes.len() {
             let tail = bytes[prefix..].to_vec();
@@ -283,10 +283,10 @@ impl Stream for SlicedStream {
                         this.tail.retain_last(slice, keep, None);
                     }
 
-                    if let Some(lim) = this.limit {
-                        if this.size >= lim {
-                            this.finished = true;
-                        }
+                    if let Some(lim) = this.limit
+                        && this.size >= lim
+                    {
+                        this.finished = true;
                     }
                 }
             }

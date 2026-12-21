@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::journal::{apply_changes, ChangeValue, Journal, JournalRecord, ParentTarget, TreeIndex};
+use crate::journal::{ChangeValue, Journal, JournalRecord, ParentTarget, TreeIndex, apply_changes};
 use crate::value::{ConfigValue, DiagnosticWarning};
 
 /// A declarative patch entry matching `PatchOptions` in `packages/include/src/patch.ts`.
@@ -412,16 +412,14 @@ fn apply_patches_with_index(
         }
 
         let overrides_config = patch.overrides.iter().any(|(k, _)| k == "config");
-        if overrides_config {
-            if let Some(replaced) = target.group_members() {
-                unmount_list(
-                    replaced,
-                    Some(id.as_str()),
-                    &mut owners,
-                    &mut keys,
-                    &mut tree_index,
-                );
-            }
+        if overrides_config && let Some(replaced) = target.group_members() {
+            unmount_list(
+                replaced,
+                Some(id.as_str()),
+                &mut owners,
+                &mut keys,
+                &mut tree_index,
+            );
         }
 
         let overridden = keys.entry(id.clone()).or_default();
@@ -430,26 +428,24 @@ fn apply_patches_with_index(
             overridden.insert(key.clone(), index);
         }
 
-        if overrides_config {
-            if let Some(supplied) = target.group_members() {
-                let cloned = supplied.to_vec();
-                mount_list(
-                    &cloned,
-                    Some(id.as_str()),
-                    0,
-                    EntryOwner::Embedded {
-                        index,
-                        key: EmbeddedKey::Config,
-                    },
-                    &mut owners,
-                    &mut keys,
-                    &mut tree_index,
-                );
-                target.set_field(
-                    "config",
-                    ConfigValue::RawValue(Box::new(ConfigValue::Array(cloned))),
-                );
-            }
+        if overrides_config && let Some(supplied) = target.group_members() {
+            let cloned = supplied.to_vec();
+            mount_list(
+                &cloned,
+                Some(id.as_str()),
+                0,
+                EntryOwner::Embedded {
+                    index,
+                    key: EmbeddedKey::Config,
+                },
+                &mut owners,
+                &mut keys,
+                &mut tree_index,
+            );
+            target.set_field(
+                "config",
+                ConfigValue::RawValue(Box::new(ConfigValue::Array(cloned))),
+            );
         }
     }
 
@@ -599,10 +595,10 @@ impl RouteState {
     }
 
     fn subtree_collides_tree(&self, options: &ConfigValue) -> bool {
-        if let Some(id) = options.spec_id() {
-            if self.tree_index.contains(id) {
-                return true;
-            }
+        if let Some(id) = options.spec_id()
+            && self.tree_index.contains(id)
+        {
+            return true;
         }
         if let Some(children) = options.group_members() {
             return children
@@ -658,10 +654,10 @@ fn insert_subtree_ids(options: &ConfigValue, ids: &mut HashSet<String>) {
 }
 
 fn remove_subtree_ids(options: &ConfigValue, ids: &mut HashSet<String>, keep: &HashSet<String>) {
-    if let Some(id) = options.spec_id() {
-        if !keep.contains(id) {
-            ids.remove(id);
-        }
+    if let Some(id) = options.spec_id()
+        && !keep.contains(id)
+    {
+        ids.remove(id);
     }
     if let Some(children) = options.group_members() {
         for child in children {
@@ -671,10 +667,10 @@ fn remove_subtree_ids(options: &ConfigValue, ids: &mut HashSet<String>, keep: &H
 }
 
 fn subtree_touches(options: &ConfigValue, ids: &HashSet<String>) -> bool {
-    if let Some(id) = options.spec_id() {
-        if ids.contains(id) {
-            return true;
-        }
+    if let Some(id) = options.spec_id()
+        && ids.contains(id)
+    {
+        return true;
     }
     if let Some(children) = options.group_members() {
         return list_touches(children, ids);
@@ -1002,35 +998,32 @@ pub fn route_journal(
                             .map(str::to_string);
                         if let Some(list) =
                             embedded_list_mut_indexed(&mut patches, &override_indexes, p_idx, key)
+                            && let Some(emb_idx) = state.embedded_indexes.get_mut(&(p_idx, key))
+                            && let Some(entry) = emb_idx.get_entry_mut(list, id)
                         {
-                            if let Some(emb_idx) = state.embedded_indexes.get_mut(&(p_idx, key)) {
-                                if let Some(entry) = emb_idx.get_entry_mut(list, id) {
-                                    let had_members = if may_change_members {
-                                        if let Some(old_m) = entry.group_members() {
-                                            old_members_touch_patch =
-                                                list_touches(old_m, &state.patch_referenced_ids);
-                                            emb_idx.unindex_list(old_m, Some(id));
-                                            true
-                                        } else {
-                                            false
-                                        }
-                                    } else {
-                                        false
-                                    };
-                                    apply_changes(entry, &container_changes, |_| true);
-                                    if may_change_members {
-                                        let has_members = if let Some(new_m) = entry.group_members()
-                                        {
-                                            new_members_touch_patch =
-                                                list_touches(new_m, &state.patch_referenced_ids);
-                                            emb_idx.index_list(new_m, Some(id));
-                                            true
-                                        } else {
-                                            false
-                                        };
-                                        members_changed = had_members || has_members;
-                                    }
+                            let had_members = if may_change_members {
+                                if let Some(old_m) = entry.group_members() {
+                                    old_members_touch_patch =
+                                        list_touches(old_m, &state.patch_referenced_ids);
+                                    emb_idx.unindex_list(old_m, Some(id));
+                                    true
+                                } else {
+                                    false
                                 }
+                            } else {
+                                false
+                            };
+                            apply_changes(entry, &container_changes, |_| true);
+                            if may_change_members {
+                                let has_members = if let Some(new_m) = entry.group_members() {
+                                    new_members_touch_patch =
+                                        list_touches(new_m, &state.patch_referenced_ids);
+                                    emb_idx.index_list(new_m, Some(id));
+                                    true
+                                } else {
+                                    false
+                                };
+                                members_changed = had_members || has_members;
                             }
                         }
                         parent_id

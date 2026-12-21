@@ -8,7 +8,7 @@ use url::Url;
 use crate::entry::{EntryType, Stats, TransferOptions};
 use crate::error::{FsError, FsErrorCode, FsResult};
 use crate::path::{is_hierarchical, percent_decode_segment};
-use crate::provider::{empty_stream, FsProvider};
+use crate::provider::{FsProvider, empty_stream};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -159,10 +159,10 @@ pub async fn reserve_file(
             return Err(err);
         }
         let mut retained = matches!(err.code, FsErrorCode::Busy | FsErrorCode::PermissionDenied);
-        if stats.ino.is_some() {
-            if let Ok(entry) = provider.stat(url.clone(), false).await {
-                retained = entry.ino == stats.ino && entry.dev == stats.dev;
-            }
+        if stats.ino.is_some()
+            && let Ok(entry) = provider.stat(url.clone(), false).await
+        {
+            retained = entry.ino == stats.ino && entry.dev == stats.dev;
         }
         if retained {
             let _ = provider.remove(url.clone(), false).await;
@@ -275,25 +275,24 @@ pub async fn file_target(
     }
 
     let mut dest = provider.realpath(url.clone()).await?.url;
-    if !owns(&dest) && at_path {
-        if let Ok(prefix_url) = Url::parse(prefix) {
-            if prefix_url.path() != "/" {
-                let base_resolved = provider.realpath(prefix_url).await?.url;
-                let base = base_resolved.as_str().trim_end_matches('/');
-                if dest.as_str() == base {
-                    if let Ok(u) = Url::parse(prefix) {
-                        dest = u;
-                    }
-                } else if let Some(rest) = dest
-                    .as_str()
-                    .strip_prefix(base)
-                    .and_then(|s| s.strip_prefix('/'))
-                {
-                    if let Ok(u) = Url::parse(&format!("{prefix}{rest}")) {
-                        dest = u;
-                    }
-                }
+    if !owns(&dest)
+        && at_path
+        && let Ok(prefix_url) = Url::parse(prefix)
+        && prefix_url.path() != "/"
+    {
+        let base_resolved = provider.realpath(prefix_url).await?.url;
+        let base = base_resolved.as_str().trim_end_matches('/');
+        if dest.as_str() == base {
+            if let Ok(u) = Url::parse(prefix) {
+                dest = u;
             }
+        } else if let Some(rest) = dest
+            .as_str()
+            .strip_prefix(base)
+            .and_then(|s| s.strip_prefix('/'))
+            && let Ok(u) = Url::parse(&format!("{prefix}{rest}"))
+        {
+            dest = u;
         }
     }
 

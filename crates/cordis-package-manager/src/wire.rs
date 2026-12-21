@@ -5,9 +5,9 @@ use std::cmp::Ordering;
 use serde::{Deserialize, Serialize};
 
 pub use crate::manifest::ManifestValue;
-use crate::manifest::{apply_changes, normalize_changes, stringify_manifest, ManifestError};
-use crate::pnpm_path::{parse_dep_path, ParsedDepPath};
-use crate::state::{name_of_str, split_name, PackageState, RawPackageChange, RawStateDiff};
+use crate::manifest::{ManifestError, apply_changes, normalize_changes, stringify_manifest};
+use crate::pnpm_path::{ParsedDepPath, parse_dep_path};
+use crate::state::{PackageState, RawPackageChange, RawStateDiff, name_of_str, split_name};
 use crate::yarn_classic::parse_lock_versions_pairs;
 
 /// Positional wire representation of [`ParsedDepPath`] compatible with binary `postcard`.

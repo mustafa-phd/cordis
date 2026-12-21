@@ -2,24 +2,24 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use std::io;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
 use cordis_core::Context;
 use cordis_http::{
-    bypass_proxy, negotiate_http_connect, negotiate_socks4, open_http_connect_stream,
-    open_socks_stream, proxy_cache_key, AbortController, HeaderPatch, Http, HttpConfig,
-    HttpProxyScope, HttpTransport, LruProxyPool, NtexHttpTransport, ProxyConnector,
-    ProxyDescriptor, RequestBody, RequestConfig, SocksDnsMode, SocksProxyDescriptor, SocksVersion,
-    PROXY_DISPATCHER_CACHE_LIMIT,
+    AbortController, HeaderPatch, Http, HttpConfig, HttpProxyScope, HttpTransport, LruProxyPool,
+    NtexHttpTransport, PROXY_DISPATCHER_CACHE_LIMIT, ProxyConnector, ProxyDescriptor, RequestBody,
+    RequestConfig, SocksDnsMode, SocksProxyDescriptor, SocksVersion, bypass_proxy,
+    negotiate_http_connect, negotiate_socks4, open_http_connect_stream, open_socks_stream,
+    proxy_cache_key,
 };
 use futures_util::stream::StreamExt;
 use percent_encoding::percent_decode_str;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{oneshot, Barrier};
+use tokio::sync::{Barrier, oneshot};
 use url::Url;
 
 #[test]
@@ -205,10 +205,10 @@ async fn http_forward_proxy_sends_absolute_form_and_proxy_auth_and_respects_no_p
                 let req_line = lines.next().unwrap_or("").to_string();
                 let mut proxy_auth = None;
                 for line in lines {
-                    if let Some((k, v)) = line.split_once(':') {
-                        if k.eq_ignore_ascii_case("proxy-authorization") {
-                            proxy_auth = Some(v.trim().to_string());
-                        }
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.eq_ignore_ascii_case("proxy-authorization")
+                    {
+                        proxy_auth = Some(v.trim().to_string());
                     }
                 }
                 seen_srv
@@ -320,10 +320,10 @@ async fn http_connect_tunnel_handshake_and_bidirectional_relay() {
         let req_line = lines.next().unwrap_or("").to_string();
         let mut auth = None;
         for l in lines {
-            if let Some((k, v)) = l.split_once(':') {
-                if k.eq_ignore_ascii_case("proxy-authorization") {
-                    auth = Some(v.trim().to_string());
-                }
+            if let Some((k, v)) = l.split_once(':')
+                && k.eq_ignore_ascii_case("proxy-authorization")
+            {
+                auth = Some(v.trim().to_string());
             }
         }
         *connect_seen_srv.lock().unwrap() = Some((req_line.clone(), auth));
@@ -512,17 +512,19 @@ async fn http_forward_proxy_rejects_crlf_nul_in_headers_and_method_without_taint
         "x-test",
         "ok\r\nX-Injected: marker\r\n\r\nGET http://example.invalid/smuggled HTTP/1.1\r\nHost: example.invalid",
     );
-    assert!(http
-        .request("http://example.invalid/ping", smuggle_cfg)
-        .await
-        .is_err());
+    assert!(
+        http.request("http://example.invalid/ping", smuggle_cfg)
+            .await
+            .is_err()
+    );
 
     // 2. NUL and control bytes in header value must be rejected.
     let nul_val_cfg = RequestConfig::default().header("x-nul", "bad\0value");
-    assert!(http
-        .request("http://example.invalid/ping", nul_val_cfg)
-        .await
-        .is_err());
+    assert!(
+        http.request("http://example.invalid/ping", nul_val_cfg)
+            .await
+            .is_err()
+    );
 
     // 3. CRLF, NUL, and invalid token characters in header name must be rejected.
     for bad_name in ["X-Bad\r\nInjected", "X-Bad\0Name", "X-Bad Name", ""] {
@@ -554,10 +556,11 @@ async fn http_forward_proxy_rejects_crlf_nul_in_headers_and_method_without_taint
 
     // 5. Invalid custom Host header value must be rejected.
     let bad_host_cfg = RequestConfig::default().header("Host", "example.invalid/path");
-    assert!(http
-        .request("http://example.invalid/ping", bad_host_cfg)
-        .await
-        .is_err());
+    assert!(
+        http.request("http://example.invalid/ping", bad_host_cfg)
+            .await
+            .is_err()
+    );
 
     // Subsequent valid request still succeeds cleanly over the untainted pool.
     let second = http

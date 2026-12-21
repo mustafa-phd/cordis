@@ -2,8 +2,8 @@ use crate::context::{Context, ContextFilter};
 use crate::error::{AggregateError, CoreError};
 use crate::fiber::{AbortSignal, Disposable, EffectOutput};
 use crate::lock::{lock, read, write};
-use futures_util::future::{join_all, BoxFuture};
 use futures_util::FutureExt;
+use futures_util::future::{BoxFuture, join_all};
 use serde::{Deserialize, Serialize};
 use std::any::Any;
 use std::collections::{BTreeMap, HashMap};
@@ -520,15 +520,15 @@ where
     if hook.options.global {
         return true;
     }
-    if let Some(f) = custom_filter {
-        if !f(&hook.ctx) {
-            return false;
-        }
+    if let Some(f) = custom_filter
+        && !f(&hook.ctx)
+    {
+        return false;
     }
-    if let Some(f) = source_filter {
-        if !f(&hook.ctx) {
-            return false;
-        }
+    if let Some(f) = source_filter
+        && !f(&hook.ctx)
+    {
+        return false;
     }
     true
 }

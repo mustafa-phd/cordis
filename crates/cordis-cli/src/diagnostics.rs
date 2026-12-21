@@ -8,14 +8,14 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
 use cordis_config_core::{
-    interpolate_env, parse_yaml, unresolved_aliases, ConfigValue, PathSegment, GROUP_NAME,
+    ConfigValue, GROUP_NAME, PathSegment, interpolate_env, parse_yaml, unresolved_aliases,
 };
 use cordis_logger::{LogLevelFilter, LoggerLevel};
 
 use crate::cli::{
-    resolve_env_log_filter_spec, CheckOptions, DoctorOptions, InfoOptions, CORDIS_VERSION,
+    CORDIS_VERSION, CheckOptions, DoctorOptions, InfoOptions, resolve_env_log_filter_spec,
 };
-use crate::config::{validate_wasm_plugin_path, WorkerConfig};
+use crate::config::{WorkerConfig, validate_wasm_plugin_path};
 
 /// Expected 4-byte WebAssembly binary magic header (`\0asm`).
 pub const WASM_MAGIC_HEADER: [u8; 4] = [0x00, 0x61, 0x73, 0x6d];
@@ -545,10 +545,10 @@ fn collect_plugin_paths(
                         }
                     }
                     "name" => {
-                        if let Some(s) = val.as_str() {
-                            if strict_list || looks_like_plugin_file_path(s) {
-                                push_unique_plugin(s, seen, out);
-                            }
+                        if let Some(s) = val.as_str()
+                            && (strict_list || looks_like_plugin_file_path(s))
+                        {
+                            push_unique_plugin(s, seen, out);
                         }
                     }
                     _ => {}
@@ -890,7 +890,10 @@ fn verify_wasm_plugin_file(configured: &str, resolved: &std::path::Path) -> Doct
         Err(err) => DoctorCheck {
             name: label,
             status: CheckStatus::Fail,
-            detail: format!("failed to read 4-byte WASM header from {}: {err}", resolved.display()),
+            detail: format!(
+                "failed to read 4-byte WASM header from {}: {err}",
+                resolved.display()
+            ),
             fix: Some(format!(
                 "Ensure {} is a non-empty, valid WebAssembly module.",
                 resolved.display()

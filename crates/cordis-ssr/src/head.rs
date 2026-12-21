@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::html::{document, h, Html};
+use crate::html::{Html, document, h};
 
 /// Event name for the `RenderHead` hook.
 pub const RENDER_HEAD_EVENT: &str = "ssr/head";

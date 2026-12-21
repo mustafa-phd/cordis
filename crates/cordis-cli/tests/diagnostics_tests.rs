@@ -1,10 +1,10 @@
 use std::collections::BTreeMap;
 
 use cordis_cli::{
+    CORDIS_VERSION, CheckDiagnosticKind, CheckOptions, CheckStatus, CliAction, DoctorOptions,
+    EnvLoadOptions, InfoOptions, WASM_MAGIC_HEADER, WASM_POLICY_STATUS, WorkerConfig,
     check_yaml_content, collect_info, format_check_report, format_doctor_report, format_info,
-    parse_args, render_completions, validate_wasm_plugin_path, CheckDiagnosticKind, CheckOptions,
-    CheckStatus, CliAction, DoctorOptions, EnvLoadOptions, InfoOptions, WorkerConfig,
-    CORDIS_VERSION, WASM_MAGIC_HEADER, WASM_POLICY_STATUS,
+    parse_args, render_completions, validate_wasm_plugin_path,
 };
 use cordis_cli::{CliError, Shell};
 
@@ -188,10 +188,12 @@ fn check_yaml_reports_syntax_errors_with_line_positions() {
     let yaml = "a: [1, 2\nb: 3\n";
     let report = check_yaml_content("bad.yml", yaml, &BTreeMap::new(), &[]);
     assert!(!report.is_ok());
-    assert!(report
-        .diagnostics
-        .iter()
-        .any(|d| d.kind == CheckDiagnosticKind::YamlSyntax && d.line.is_some()));
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.kind == CheckDiagnosticKind::YamlSyntax && d.line.is_some())
+    );
     let formatted = format_check_report(&report);
     assert!(formatted.contains("line "));
 }
@@ -201,10 +203,12 @@ fn check_yaml_reports_unresolved_aliases() {
     let yaml = "items:\n  - *missing_anchor\n";
     let report = check_yaml_content("alias.yml", yaml, &BTreeMap::new(), &[]);
     assert!(!report.is_ok());
-    assert!(report
-        .diagnostics
-        .iter()
-        .any(|d| d.kind == CheckDiagnosticKind::UnresolvedAlias && d.line == Some(2)));
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.kind == CheckDiagnosticKind::UnresolvedAlias && d.line == Some(2))
+    );
 }
 
 #[test]
@@ -374,10 +378,12 @@ mod native_tests {
 
         let report = run_doctor_with_env(&missing, &BTreeMap::new(), &[], &dir);
         assert!(report.has_failures());
-        assert!(report
-            .checks
-            .iter()
-            .any(|c| c.name == "Config file" && c.status == CheckStatus::Fail));
+        assert!(
+            report
+                .checks
+                .iter()
+                .any(|c| c.name == "Config file" && c.status == CheckStatus::Fail)
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

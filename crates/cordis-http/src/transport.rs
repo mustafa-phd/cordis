@@ -78,12 +78,12 @@ mod native {
     use bytes::Bytes;
     use cordis_core::lock::lock;
     use futures_util::future::BoxFuture;
-    use futures_util::{stream, StreamExt};
+    use futures_util::{StreamExt, stream};
     use ntex::client::error::{ClientError, ConnectError as NtexClientConnectError};
     use ntex::client::{Client, ClientConfig};
     use ntex::connect::{Connect, ConnectError};
-    use ntex::http::header::{HeaderName, HeaderValue};
     use ntex::http::Method;
+    use ntex::http::header::{HeaderName, HeaderValue};
     use ntex::io::{Base, Io, IoConfig};
     use ntex::service::{Ctx, Service};
     use ntex::time::Millis;
@@ -94,12 +94,12 @@ mod native {
     use ntex::{Error as NtexError, SharedCfg};
     use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpStream;
-    use tokio::sync::{mpsc, oneshot, Notify};
+    use tokio::sync::{Notify, mpsc, oneshot};
     use url::Url;
 
     use crate::body::HttpResponse;
     use crate::config::{
-        sanitize_parsed_url, sanitize_url, HttpHeaders, HttpProxyScope, ProxyDescriptor,
+        HttpHeaders, HttpProxyScope, ProxyDescriptor, sanitize_parsed_url, sanitize_url,
     };
     use crate::error::{HttpError, HttpErrorCode};
     use crate::events::{
@@ -107,12 +107,11 @@ mod native {
     };
     use crate::proxy_pool::{LruProxyPool, PROXY_DISPATCHER_CACHE_LIMIT};
     use crate::socks::{
-        ConnectTimeoutRegistry, ProxyConnector, DEFAULT_PROXY_HANDSHAKE_TIMEOUT_MS,
+        ConnectTimeoutRegistry, DEFAULT_PROXY_HANDSHAKE_TIMEOUT_MS, ProxyConnector,
     };
     use crate::wire::{
-        is_valid_http_field_value, is_valid_http_host, is_valid_http_token,
-        is_valid_request_target, read_line_bounded, MAX_HTTP1_HEADERS, MAX_HTTP1_HEADER_BYTES,
-        MAX_HTTP1_LINE_BYTES,
+        MAX_HTTP1_HEADER_BYTES, MAX_HTTP1_HEADERS, MAX_HTTP1_LINE_BYTES, is_valid_http_field_value,
+        is_valid_http_host, is_valid_http_token, is_valid_request_target, read_line_bounded,
     };
 
     use super::HttpTransport;
@@ -728,35 +727,30 @@ mod native {
         init: FetchInit,
         scope: Option<HttpProxyScope>,
     ) -> Result<HttpResponse, HttpError> {
-        if let Some(ref sig) = init.signal {
-            if sig.is_aborted() {
-                return Err(HttpError::aborted(
-                    sig.reason().unwrap_or_else(|| "aborted".to_owned()),
-                ));
-            }
+        if let Some(ref sig) = init.signal
+            && sig.is_aborted()
+        {
+            return Err(HttpError::aborted(
+                sig.reason().unwrap_or_else(|| "aborted".to_owned()),
+            ));
         }
 
         // Plain HTTP through an HTTP forward proxy sends absolute-form request-target
         // with keep-alive connection reuse on the pooled proxy connection.
-        if let Some(ProxyDescriptor::Http { .. }) = init.proxy.as_ref() {
-            if url.scheme() == "http" {
-                let fwd = {
-                    let mut p = pool.borrow_mut();
-                    let entry = p.get_or_insert_with(
-                        init.proxy.as_ref().unwrap(),
-                        scope.as_ref(),
-                        || {
-                            build_cached_proxy_client(
-                                init.proxy.as_ref().unwrap(),
-                                connect_timeouts,
-                            )
-                        },
-                        |evicted| evicted.close(),
-                    )?;
-                    entry.http_forward.clone().unwrap()
-                };
-                return execute_http_forward_proxy(&fwd, &url, &init).await;
-            }
+        if let Some(ProxyDescriptor::Http { .. }) = init.proxy.as_ref()
+            && url.scheme() == "http"
+        {
+            let fwd = {
+                let mut p = pool.borrow_mut();
+                let entry = p.get_or_insert_with(
+                    init.proxy.as_ref().unwrap(),
+                    scope.as_ref(),
+                    || build_cached_proxy_client(init.proxy.as_ref().unwrap(), connect_timeouts),
+                    |evicted| evicted.close(),
+                )?;
+                entry.http_forward.clone().unwrap()
+            };
+            return execute_http_forward_proxy(&fwd, &url, &init).await;
         }
 
         let client = if let Some(ref proxy) = init.proxy {
@@ -1024,12 +1018,12 @@ mod native {
             return Err(HttpError::config_error("invalid HTTP request-target"));
         }
 
-        if let Some(ref auth) = fwd.proxy_auth {
-            if !is_valid_http_field_value(auth) || HeaderValue::from_str(auth).is_err() {
-                return Err(HttpError::config_error(
-                    "invalid Proxy-Authorization header value",
-                ));
-            }
+        if let Some(ref auth) = fwd.proxy_auth
+            && (!is_valid_http_field_value(auth) || HeaderValue::from_str(auth).is_err())
+        {
+            return Err(HttpError::config_error(
+                "invalid Proxy-Authorization header value",
+            ));
         }
 
         let _ = validate_request_headers(&init.headers)?;
@@ -1059,10 +1053,10 @@ mod native {
         if !init.headers.contains("host") {
             raw_req.push_str(&format!("Host: {host_header}\r\n"));
         }
-        if let Some(ref auth) = fwd.proxy_auth {
-            if !init.headers.contains("proxy-authorization") {
-                raw_req.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
-            }
+        if let Some(ref auth) = fwd.proxy_auth
+            && !init.headers.contains("proxy-authorization")
+        {
+            raw_req.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
         }
         if !init.headers.contains("connection") {
             if req_conn_close {
@@ -2409,16 +2403,18 @@ mod native {
             );
 
             // Unexpected Continue / Last without First fails cleanly.
-            assert!(r
-                .push(WsContinuationItem::Continue(
+            assert!(
+                r.push(WsContinuationItem::Continue(
                     ntex::util::Bytes::from_static(b"x")
                 ))
-                .is_err());
-            assert!(r
-                .push(WsContinuationItem::Last(ntex::util::Bytes::from_static(
+                .is_err()
+            );
+            assert!(
+                r.push(WsContinuationItem::Last(ntex::util::Bytes::from_static(
                     b"x"
                 )))
-                .is_err());
+                .is_err()
+            );
 
             // Nested First while active fails cleanly and resets state.
             assert_eq!(
@@ -2428,11 +2424,12 @@ mod native {
                 .unwrap(),
                 None
             );
-            assert!(r
-                .push(WsContinuationItem::FirstBinary(
+            assert!(
+                r.push(WsContinuationItem::FirstBinary(
                     ntex::util::Bytes::from_static(b"b")
                 ))
-                .is_err());
+                .is_err()
+            );
 
             // Invalid UTF-8 in fragmented text fails cleanly.
             assert_eq!(
@@ -2442,11 +2439,12 @@ mod native {
                 .unwrap(),
                 None
             );
-            assert!(r
-                .push(WsContinuationItem::Last(ntex::util::Bytes::from_static(&[
+            assert!(
+                r.push(WsContinuationItem::Last(ntex::util::Bytes::from_static(&[
                     0xfe
                 ])))
-                .is_err());
+                .is_err()
+            );
 
             // Strict size cap enforced across fragments.
             let mut capped = WsContinuationReassembler::new(8);

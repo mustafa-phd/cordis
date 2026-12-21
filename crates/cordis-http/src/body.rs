@@ -6,13 +6,13 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
-use futures_util::{stream, Stream, StreamExt};
-use serde::de::DeserializeOwned;
+use futures_util::{Stream, StreamExt, stream};
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 
 use crate::config::HttpHeaders;
 use crate::error::HttpError;
-use crate::event_stream::{parse_event_stream, EventStream};
+use crate::event_stream::{EventStream, parse_event_stream};
 
 /// Boxed `Send` byte stream for streaming request/response bodies.
 pub type BoxByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, HttpError>> + Send>>;

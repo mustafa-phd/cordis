@@ -23,15 +23,15 @@ pub mod service;
 pub mod wasm_bridge;
 pub mod wasm_policy;
 
-pub use codec::{decode_postcard, decode_postcard_lenient, encode_postcard, PostcardCodec};
+pub use codec::{PostcardCodec, decode_postcard, decode_postcard_lenient, encode_postcard};
 pub use component::{
     Component, ComponentExecutor, ComponentRegistry, ComponentRuntime, ConfigValidator, ErrorEvent,
     FiberErrorReport, FiberLifecycleEvent, Inject, ReplaceEvent, StatusChange, StatusEvent,
 };
 pub use context::{
-    Context, ContextFilter, RealmId, DEFAULT_APPLY_TIMEOUT, DEFAULT_DISPOSE_TIMEOUT,
+    Context, ContextFilter, DEFAULT_APPLY_TIMEOUT, DEFAULT_DISPOSE_TIMEOUT, RealmId,
 };
-pub use diagnostics::{format_pending_details, format_utc, PendingDiagnostic, Place, Timestamp};
+pub use diagnostics::{PendingDiagnostic, Place, Timestamp, format_pending_details, format_utc};
 pub use error::{
     AccessError, AccessErrorKind, AggregateError, CoreError, ErrorOrigin, FiberError,
     FiberErrorCode, FiberErrorDetails, FiberTimeoutDetails, UpdateSupersededError, ValidationError,
@@ -47,19 +47,19 @@ pub use fiber::{
     FiberUpdateEvent, SleepFn, TimeoutPolicy,
 };
 pub use http_util::{
-    collect_blocked_headers, collect_connection_tokens, decode_percent_lenient,
+    HOP_BY_HOP_HEADERS, collect_blocked_headers, collect_connection_tokens, decode_percent_lenient,
     decode_percent_strict, decode_query_component, hex_nibble, is_scheme_only,
-    is_valid_header_value, is_valid_http_token, HOP_BY_HOP_HEADERS,
+    is_valid_header_value, is_valid_http_token,
 };
 pub use reflect::{
-    locate, CheckFn, Located, ServiceChangePayload, ServiceEvent, ServiceImpl, ServiceRegistry,
+    CheckFn, Located, ServiceChangePayload, ServiceEvent, ServiceImpl, ServiceRegistry, locate,
 };
 pub use scheduler::Spawner;
 pub use scoped::Scoped;
 pub use service::{CallableService, Service};
 pub use wasm_policy::{
-    find_forbidden_native_extension, is_forbidden_native_extension, is_wasm_path,
-    strip_query_and_fragment, FORBIDDEN_NATIVE_EXTENSIONS, FORBIDDEN_NATIVE_EXTENSION_STEMS,
+    FORBIDDEN_NATIVE_EXTENSION_STEMS, FORBIDDEN_NATIVE_EXTENSIONS, find_forbidden_native_extension,
+    is_forbidden_native_extension, is_wasm_path, strip_query_and_fragment,
 };
 
 /// Sleeps asynchronously for `ms` milliseconds on native targets (no-op on `wasm32`).

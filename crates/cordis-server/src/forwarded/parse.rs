@@ -132,11 +132,7 @@ fn parse_rfc7239_forwarded(headers: &[&str]) -> Vec<ParsedForwardedElement> {
                     while i < len && bytes[i] != b';' && bytes[i] != b',' {
                         i += 1;
                     }
-                    if closed {
-                        Some(out)
-                    } else {
-                        None
-                    }
+                    if closed { Some(out) } else { None }
                 } else {
                     let val_start = i;
                     while i < len && bytes[i] != b';' && bytes[i] != b',' {

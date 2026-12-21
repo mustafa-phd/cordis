@@ -2,18 +2,18 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use std::io;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use cordis_core::Context;
 use cordis_http::socks::{
-    http_socks_component, register_http_socks, resolve_socks_descriptor, DEFAULT_SOCKS_PORT,
-    SOCKS_SCHEMES,
+    DEFAULT_SOCKS_PORT, SOCKS_SCHEMES, http_socks_component, register_http_socks,
+    resolve_socks_descriptor,
 };
 use cordis_http::{
-    from_postcard_bytes, open_socks_stream, to_postcard_bytes, Http, HttpConfig, ProxyDescriptor,
-    RequestConfig, SocksDnsMode, SocksVersion,
+    Http, HttpConfig, ProxyDescriptor, RequestConfig, SocksDnsMode, SocksVersion,
+    from_postcard_bytes, open_socks_stream, to_postcard_bytes,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};

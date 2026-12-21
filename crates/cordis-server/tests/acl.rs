@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use cordis_core::Context;
-use cordis_server::acl::{register, AclConfig, AclRouteOptions, AllowedHosts};
+use cordis_server::acl::{AclConfig, AclRouteOptions, AllowedHosts, register};
 use cordis_server::{
     HttpMiddleware, HttpResponseData, RouteOptions, Server, ServerConfig, ServerIntercept,
     WsHandler,
@@ -56,11 +56,7 @@ async fn try_ws_with_host(port: u16, path: &str, host: &str) -> &'static str {
         .and_then(|line| line.split_whitespace().nth(1))
         .and_then(|code| code.parse::<u16>().ok())
         .unwrap_or(0);
-    if status == 101 {
-        "open"
-    } else {
-        "denied"
-    }
+    if status == 101 { "open" } else { "denied" }
 }
 
 fn text_handler(body: &'static str) -> HttpMiddleware {

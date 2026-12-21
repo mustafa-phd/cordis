@@ -3,6 +3,7 @@ name = "cordis-fs"
 description = "Virtual filesystem core, local/memory providers, conformance suite, path normalization, range slicing, atomic writes, conditional versioning, and watcher routing for Cordis"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
@@ -31,3 +32,9 @@ postcard = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "rt", "rt-multi-thread", "sync", "time"] }
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

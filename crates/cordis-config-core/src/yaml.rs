@@ -104,10 +104,10 @@ impl fmt::Display for YamlError {
                 write!(f, "{}", self.message)?;
             }
         }
-        if let Some(frame) = self.code_frame.as_deref() {
-            if !frame.is_empty() {
-                write!(f, "\n{frame}")?;
-            }
+        if let Some(frame) = self.code_frame.as_deref()
+            && !frame.is_empty()
+        {
+            write!(f, "\n{frame}")?;
         }
         Ok(())
     }
@@ -424,11 +424,7 @@ fn extract_sigil_name(slice: &str, sigil: char) -> Option<String> {
         .chars()
         .take_while(|c| !c.is_whitespace() && !matches!(c, ',' | '[' | ']' | '{' | '}'))
         .collect();
-    if name.is_empty() {
-        None
-    } else {
-        Some(name)
-    }
+    if name.is_empty() { None } else { Some(name) }
 }
 
 /// Extract the anchor name that immediately precedes or is inside `span` in `content`.
@@ -651,16 +647,18 @@ pub fn resolve_core_scalar(text: &str) -> ConfigValue {
 
     // YAML 1.2 core schema integers: decimal, 0o octal, 0x hex (no 0b binary, no leading-0 octal).
     if let Some(oct) = text.strip_prefix("0o") {
-        if !oct.is_empty() && oct.chars().all(|c| ('0'..='7').contains(&c)) {
-            if let Ok(v) = i64::from_str_radix(oct, 8) {
-                return ConfigValue::Int(v);
-            }
+        if !oct.is_empty()
+            && oct.chars().all(|c| ('0'..='7').contains(&c))
+            && let Ok(v) = i64::from_str_radix(oct, 8)
+        {
+            return ConfigValue::Int(v);
         }
     } else if let Some(hex) = text.strip_prefix("0x") {
-        if !hex.is_empty() && hex.chars().all(|c| c.is_ascii_hexdigit()) {
-            if let Ok(v) = i64::from_str_radix(hex, 16) {
-                return ConfigValue::Int(v);
-            }
+        if !hex.is_empty()
+            && hex.chars().all(|c| c.is_ascii_hexdigit())
+            && let Ok(v) = i64::from_str_radix(hex, 16)
+        {
+            return ConfigValue::Int(v);
         }
     } else if is_yaml12_decimal_int(text) {
         if let Ok(v) = text.parse::<i64>() {
@@ -669,10 +667,10 @@ pub fn resolve_core_scalar(text: &str) -> ConfigValue {
         if let Ok(v) = text.parse::<f64>() {
             return ConfigValue::Float(v);
         }
-    } else if is_yaml12_float(text) {
-        if let Ok(v) = text.parse::<f64>() {
-            return ConfigValue::Float(v);
-        }
+    } else if is_yaml12_float(text)
+        && let Ok(v) = text.parse::<f64>()
+    {
+        return ConfigValue::Float(v);
     }
 
     ConfigValue::String(text.to_string())
@@ -1389,13 +1387,12 @@ fn walk<'a>(
     for seg in path {
         node = resolve_alias(node, &mut resolver);
         let key_str = seg.as_str_key();
-        if let YamlNode::Map { entries, .. } = node {
-            if key_str != "__rawValue"
-                && entries.len() == 1
-                && entries[0].0.scalar_key_string() == "__rawValue"
-            {
-                node = resolve_alias(&entries[0].1, &mut resolver);
-            }
+        if let YamlNode::Map { entries, .. } = node
+            && key_str != "__rawValue"
+            && entries.len() == 1
+            && entries[0].0.scalar_key_string() == "__rawValue"
+        {
+            node = resolve_alias(&entries[0].1, &mut resolver);
         }
         match node {
             YamlNode::Map { entries, .. } => {
@@ -1686,15 +1683,13 @@ fn seek_expr_inner(
     if !complete {
         return None;
     }
-    if let Some(YamlNode::Map { entries, .. }) = node {
-        if let Some((_, v)) = entries
+    if let Some(YamlNode::Map { entries, .. }) = node
+        && let Some((_, v)) = entries
             .iter()
             .find(|(k, _)| k.scalar_key_string() == "__jsExpr")
-        {
-            if matches!(v, YamlNode::Scalar { .. }) {
-                node = Some(v);
-            }
-        }
+        && matches!(v, YamlNode::Scalar { .. })
+    {
+        node = Some(v);
     }
     let Some(YamlNode::Scalar {
         value,

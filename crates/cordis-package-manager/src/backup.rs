@@ -238,11 +238,13 @@ mod tests {
         tokio::fs::write(&target, b"also changed\n").await.unwrap();
 
         backup.restore().await.unwrap();
-        assert!(tokio::fs::symlink_metadata(&link)
-            .await
-            .unwrap()
-            .file_type()
-            .is_symlink());
+        assert!(
+            tokio::fs::symlink_metadata(&link)
+                .await
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
         assert_eq!(
             tokio::fs::read_link(&link).await.unwrap(),
             PathBuf::from("shared.npmrc")

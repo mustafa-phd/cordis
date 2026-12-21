@@ -11,26 +11,26 @@ use cordis_config_core::ConfigValue;
 #[cfg(feature = "server")]
 use cordis_core::Inject;
 use cordis_core::{Component, Context, CoreError, EffectOutput};
-use cordis_env::{load_env_with_config, EnvConfig, FsFileReader};
+use cordis_env::{EnvConfig, FsFileReader, load_env_with_config};
 use cordis_fs::Fs;
 use cordis_include::ComponentMap;
 use cordis_logger::Logger;
 use cordis_wasm_host::{
-    env_rpc_service_process, logger_rpc_service_with_sink, LogRpcLevel, ServerRouteRegistry,
-    WasmPluginLoader, SERVICE_ENV, SERVICE_LOGGER,
+    LogRpcLevel, SERVICE_ENV, SERVICE_LOGGER, ServerRouteRegistry, WasmPluginLoader,
+    env_rpc_service_process, logger_rpc_service_with_sink,
 };
 #[cfg(feature = "server")]
-use cordis_wasm_host::{server_rpc_service, WasmHttpBridge, SERVICE_SERVER};
+use cordis_wasm_host::{SERVICE_SERVER, WasmHttpBridge, server_rpc_service};
 
 #[cfg(feature = "http")]
 use cordis_http::{HeaderPatch, Http, HttpConfig, RequestBody, RequestConfig};
 #[cfg(feature = "http")]
-use cordis_wasm_host::{http_rpc_service, HttpRpcResponse, SERVICE_HTTP};
+use cordis_wasm_host::{HttpRpcResponse, SERVICE_HTTP, http_rpc_service};
 
 #[cfg(feature = "timer")]
 use cordis_timer::{CancellationScope, TimerService};
 #[cfg(feature = "timer")]
-use cordis_wasm_host::{timer_rpc_service, SERVICE_TIMER};
+use cordis_wasm_host::{SERVICE_TIMER, timer_rpc_service};
 
 #[cfg(feature = "hmr")]
 use cordis_hmr::{HmrConfig, WasmHmr};
@@ -40,12 +40,12 @@ use cordis_package_manager::{PackageManager, PackageManagerConfig};
 
 #[cfg(feature = "server")]
 use cordis_server::{
+    Server, ServerConfig,
     acl::{AclConfig, AllowedHosts},
     cors::{CorsConfig, OriginPolicy},
     echo::EchoConfig,
     proxy::ProxyConfig,
     static_files::StaticConfig,
-    Server, ServerConfig,
 };
 
 #[cfg(feature = "ssr")]
@@ -652,13 +652,13 @@ fn register_server_components(map: &ComponentMap, route_registry: ServerRouteReg
     // @cordisjs/server-acl
     let acl_comp = Component::with_config::<ConfigValue, _>(|ctx, decl| {
         let mut cfg = AclConfig::default();
-        if let Some(c) = unwrap_decl_config(&decl) {
-            if let Some(hosts) = cfg_string_list(c, &["allowed_hosts", "allowedHosts"]) {
-                if hosts.len() == 1 && hosts[0] == "*" {
-                    cfg.allowed_hosts = Some(AllowedHosts::Any);
-                } else {
-                    cfg.allowed_hosts = Some(AllowedHosts::List(hosts));
-                }
+        if let Some(c) = unwrap_decl_config(&decl)
+            && let Some(hosts) = cfg_string_list(c, &["allowed_hosts", "allowedHosts"])
+        {
+            if hosts.len() == 1 && hosts[0] == "*" {
+                cfg.allowed_hosts = Some(AllowedHosts::Any);
+            } else {
+                cfg.allowed_hosts = Some(AllowedHosts::List(hosts));
             }
         }
         let _disposable = cordis_server::acl::register(&ctx, cfg)?;
@@ -750,10 +750,10 @@ fn register_ssr_component(map: &ComponentMap) {
 fn register_hmr_component(map: &ComponentMap, loader: WasmPluginLoader) {
     let comp = Component::with_config::<ConfigValue, _>(move |ctx, decl| {
         let mut cfg = HmrConfig::default();
-        if let Some(c) = unwrap_decl_config(&decl) {
-            if let Some(ms) = cfg_u64(c, &["debounce_ms", "debounceMs", "debounce"]) {
-                cfg.debounce = Duration::from_millis(ms);
-            }
+        if let Some(c) = unwrap_decl_config(&decl)
+            && let Some(ms) = cfg_u64(c, &["debounce_ms", "debounceMs", "debounce"])
+        {
+            cfg.debounce = Duration::from_millis(ms);
         }
         let hmr = WasmHmr::new(ctx.clone(), loader.clone(), cfg);
         let hmr_for_dispose = hmr.clone();

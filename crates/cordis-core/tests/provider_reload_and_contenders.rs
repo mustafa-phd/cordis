@@ -1,8 +1,8 @@
 use cordis_core::{
     AccessErrorKind, Component, Context, CoreError, EffectOutput, FiberState, Service,
 };
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::Notify;
 
 #[derive(Debug)]

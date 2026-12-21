@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use cordis_config_core::{
-    ConfigValue, DiagnosticWarning, GroupAction, HostError, IsolatePlan, ModuleHandle, PathSegment,
-    SourceLocation, SpecHostBoundary, GROUP_NAME,
+    ConfigValue, DiagnosticWarning, GROUP_NAME, GroupAction, HostError, IsolatePlan, ModuleHandle,
+    PathSegment, SourceLocation, SpecHostBoundary,
 };
 use cordis_core::{Component, Context, CoreError, EffectOutput, Fiber, FiberOptions, RealmId};
 #[cfg(not(target_arch = "wasm32"))]
@@ -207,11 +207,11 @@ fn decrement_path_slot(
     by_path: &mut HashMap<PathBuf, WasmPluginSlot>,
     path: &Path,
 ) -> Option<ActiveWasmPlugin> {
-    if let Some(slot) = by_path.get_mut(path) {
-        if slot.ref_count > 1 {
-            slot.ref_count -= 1;
-            return None;
-        }
+    if let Some(slot) = by_path.get_mut(path)
+        && slot.ref_count > 1
+    {
+        slot.ref_count -= 1;
+        return None;
     }
     by_path.remove(path).map(|slot| slot.plugin)
 }
@@ -651,10 +651,10 @@ fn parse_decl_inject(decl: &ConfigValue) -> Inject {
         }
         ConfigValue::Array(items) => {
             for item in items {
-                if let Some(name) = item.as_str() {
-                    if !name.is_empty() {
-                        inject = inject.with_name(name.to_owned());
-                    }
+                if let Some(name) = item.as_str()
+                    && !name.is_empty()
+                {
+                    inject = inject.with_name(name.to_owned());
                 }
             }
         }

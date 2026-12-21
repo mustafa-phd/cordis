@@ -1,7 +1,7 @@
 use cordis_config_core::{
-    apply_journal, apply_patches, deep_equal, flatten, merge_journal, merge_records, reconcile,
-    route_journal, ChangeValue, ConfigValue, Conflict, DiagnosticWarning, EmbeddedKey, EntryOwner,
-    Journal, JournalRecord, ParentTarget, PatchOptions, RouteResult, GROUP_NAME,
+    ChangeValue, ConfigValue, Conflict, DiagnosticWarning, EmbeddedKey, EntryOwner, GROUP_NAME,
+    Journal, JournalRecord, ParentTarget, PatchOptions, RouteResult, apply_journal, apply_patches,
+    deep_equal, flatten, merge_journal, merge_records, reconcile, route_journal,
 };
 
 fn raw(val: ConfigValue) -> ConfigValue {

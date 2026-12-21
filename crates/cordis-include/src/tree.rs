@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use cordis_config_core::{
-    apply_changes, ChangeValue, ConfigValue, DiagnosticWarning, GroupAction, ParentTarget,
+    ChangeValue, ConfigValue, DiagnosticWarning, GroupAction, ParentTarget, apply_changes,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,10 +49,10 @@ impl TreeIndex {
     }
 
     fn remove_node(&mut self, id: &str, parent: Option<&str>) {
-        if let Some(loc) = self.nodes.get(id) {
-            if loc.parent.as_deref() == parent {
-                self.nodes.remove(id);
-            }
+        if let Some(loc) = self.nodes.get(id)
+            && loc.parent.as_deref() == parent
+        {
+            self.nodes.remove(id);
         }
     }
 
@@ -87,10 +87,10 @@ impl TreeIndex {
         if let Some(id_str) = id {
             self.remove_node(id_str, parent);
         }
-        if let Some(children) = item.group_members() {
-            if id.is_some() {
-                self.unindex_list(children, id);
-            }
+        if let Some(children) = item.group_members()
+            && id.is_some()
+        {
+            self.unindex_list(children, id);
         }
     }
 
@@ -101,12 +101,11 @@ impl TreeIndex {
         start_pos: usize,
     ) {
         for (offset, sib) in siblings.iter().enumerate() {
-            if let Some(sib_id) = sib.spec_id() {
-                if let Some(loc) = self.nodes.get_mut(sib_id) {
-                    if loc.parent.as_deref() == parent {
-                        loc.pos = start_pos + offset;
-                    }
-                }
+            if let Some(sib_id) = sib.spec_id()
+                && let Some(loc) = self.nodes.get_mut(sib_id)
+                && loc.parent.as_deref() == parent
+            {
+                loc.pos = start_pos + offset;
             }
         }
     }
@@ -258,10 +257,10 @@ impl ActiveTree {
     /// Look up the declared component `name` for a top-level entry by `id` in O(1) time
     /// (falling back to a linear scan only if `has_unindexed_groups` is set).
     pub(crate) fn root_decl_name(&self, id: &str) -> Option<&str> {
-        if let Some(loc) = self.index.nodes.get(id) {
-            if loc.parent.is_none() {
-                return self.entries.get(loc.pos)?.spec_name();
-            }
+        if let Some(loc) = self.index.nodes.get(id)
+            && loc.parent.is_none()
+        {
+            return self.entries.get(loc.pos)?.spec_name();
         }
         if self.index.has_unindexed_groups {
             return self
@@ -349,16 +348,12 @@ impl ActiveTree {
             let Some(entry) = self.index.get_mut(&mut self.entries, id) else {
                 return IncrementalOutcome::Fallback;
             };
-            if may_change_members {
-                if let Some(old_children) = entry.group_members() {
-                    self.index.unindex_list(old_children, Some(id));
-                }
+            if may_change_members && let Some(old_children) = entry.group_members() {
+                self.index.unindex_list(old_children, Some(id));
             }
             let changed = apply_changes_checked(entry, changes);
-            if may_change_members {
-                if let Some(new_children) = entry.group_members() {
-                    self.index.index_list(new_children, Some(id));
-                }
+            if may_change_members && let Some(new_children) = entry.group_members() {
+                self.index.index_list(new_children, Some(id));
             }
             changed
         };

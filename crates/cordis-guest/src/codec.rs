@@ -3,7 +3,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 use postcard::ser_flavors::Flavor;
-use serde::{de::DeserializeOwned, Serialize};
+use serde::{Serialize, de::DeserializeOwned};
 
 /// Default maximum `postcard` wire payload size in bytes (1 MiB), matching
 /// `cordis_wasm_host::DEFAULT_MAX_PAYLOAD_BYTES`.

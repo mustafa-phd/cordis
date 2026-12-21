@@ -3,9 +3,9 @@ use url::Url;
 use crate::entry::{EntryRefData, EntryType, WriteOptions, WriteResult};
 use crate::error::{FsError, FsErrorCode, FsResult};
 use crate::fs::Fs;
-use crate::path::{assert_location, is_hierarchical, percent_decode_segment, PathInput};
-use crate::provider::{collect_stream, ByteStream};
-use crate::slice::{append_slice, SliceRange};
+use crate::path::{PathInput, assert_location, is_hierarchical, percent_decode_segment};
+use crate::provider::{ByteStream, collect_stream};
+use crate::slice::{SliceRange, append_slice};
 
 /// Input data accepted by [`FileRef::write`].
 pub enum WriteSource {

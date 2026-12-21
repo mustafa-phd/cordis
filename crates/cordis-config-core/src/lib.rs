@@ -13,37 +13,37 @@ pub mod yaml;
 #[cfg(target_arch = "wasm32")]
 pub mod wasm;
 
-pub use group::{diff_group, GroupAction};
+pub use group::{GroupAction, diff_group};
 pub use host::{
     ApplySnapshotResult, ConfigEngine, HostError, LoadReconcileError, ModuleHandle,
     SpecHostBoundary,
 };
 pub use interpolate::{
-    interpolate_env, InterpolateEnvResponse, InterpolationIssue, MAX_INTERPOLATION_DEPTH,
+    InterpolateEnvResponse, InterpolationIssue, MAX_INTERPOLATION_DEPTH, interpolate_env,
 };
 pub use isolate::{
-    plan_isolate, IsolateNotification, IsolatePlan, IsolateSnapshot, IsolateTarget, NewGlobalRealm,
-    NewLocalRealm, ProviderSnapshot, RealmId, RealmTransfer,
+    IsolateNotification, IsolatePlan, IsolateSnapshot, IsolateTarget, NewGlobalRealm,
+    NewLocalRealm, ProviderSnapshot, RealmId, RealmTransfer, plan_isolate,
 };
 pub use journal::{
-    apply_changes, apply_journal, detach, diff_options, find_entry, flatten, merge_journal,
-    merge_records, place, reconcile, ChangeValue, Conflict, FlatEntry, Journal, JournalRecord,
-    ParentTarget,
+    ChangeValue, Conflict, FlatEntry, Journal, JournalRecord, ParentTarget, apply_changes,
+    apply_journal, detach, diff_options, find_entry, flatten, merge_journal, merge_records, place,
+    reconcile,
 };
 pub use json::dump_json;
 pub use patch::{
-    apply_patches, embedded_list, route_journal, EmbeddedKey, EntryOwner, OverrideIndex,
-    PatchIndex, PatchOptions, PatchResult, RouteResult,
+    EmbeddedKey, EntryOwner, OverrideIndex, PatchIndex, PatchOptions, PatchResult, RouteResult,
+    apply_patches, embedded_list, route_journal,
 };
 pub use schema::{Field, ObjectBuilder, Schema, SchemaError, SchemaType};
 pub use value::{
-    deep_equal, ConfigObject, ConfigValue, DiagnosticWarning, PathSegment, SourceLocation,
-    GROUP_NAME,
+    ConfigObject, ConfigValue, DiagnosticWarning, GROUP_NAME, PathSegment, SourceLocation,
+    deep_equal,
 };
 pub use yaml::{
-    dump_yaml, parse_yaml, resolve_core_scalar, scan_scalar_utf16, seek, seek_expr,
-    unresolved_aliases, LineCounter, ParsedDocument, Utf16Range, YamlError, YamlNode,
-    YamlScalarStyle, MAX_EVAL_DEPTH, MAX_EVAL_NODES,
+    LineCounter, MAX_EVAL_DEPTH, MAX_EVAL_NODES, ParsedDocument, Utf16Range, YamlError, YamlNode,
+    YamlScalarStyle, dump_yaml, parse_yaml, resolve_core_scalar, scan_scalar_utf16, seek,
+    seek_expr, unresolved_aliases,
 };
 
 /// Encode any serializable config engine payload using the workspace binary `postcard` format.

@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use super::config::{is_valid_header_value, CorsConfig, CorsError, OriginPolicy};
+use super::config::{CorsConfig, CorsError, OriginPolicy, is_valid_header_value};
 
 /// Trim ASCII space (`0x20`) and horizontal tab (`0x09`) bytes from both ends.
 #[inline]
@@ -239,10 +239,11 @@ impl CompiledCorsPolicy {
                     if !allowed.is_empty() {
                         headers.push(("access-control-allow-headers", allowed.clone()));
                     }
-                } else if let Some(req_headers) = req.request_headers {
-                    if !req_headers.is_empty() && is_valid_header_value(req_headers) {
-                        headers.push(("access-control-allow-headers", req_headers.to_owned()));
-                    }
+                } else if let Some(req_headers) = req.request_headers
+                    && !req_headers.is_empty()
+                    && is_valid_header_value(req_headers)
+                {
+                    headers.push(("access-control-allow-headers", req_headers.to_owned()));
                 }
                 if let Some(ref max_age) = self.max_age_header {
                     headers.push(("access-control-max-age", max_age.clone()));

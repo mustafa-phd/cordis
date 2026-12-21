@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use ntex::connect::{Connect, ConnectError};
 use ntex::io::{Base, Io};
 use ntex::service::{Ctx, Service};
@@ -23,8 +23,8 @@ use url::Url;
 
 use crate::config::{SocksDnsMode, SocksProxyDescriptor, SocksVersion};
 use crate::wire::{
-    is_valid_http_field_value, is_valid_http_host, MAX_HTTP1_HEADERS, MAX_HTTP1_HEADER_BYTES,
-    MAX_HTTP1_LINE_BYTES,
+    MAX_HTTP1_HEADER_BYTES, MAX_HTTP1_HEADERS, MAX_HTTP1_LINE_BYTES, is_valid_http_field_value,
+    is_valid_http_host,
 };
 
 pub(crate) const DEFAULT_PROXY_HANDSHAKE_TIMEOUT_MS: u64 = 10_000;
@@ -311,13 +311,13 @@ fn validate_connect_inputs(dest_host: &str, proxy_auth: Option<&str>) -> Result<
             "invalid HTTP CONNECT destination host",
         ));
     }
-    if let Some(auth) = proxy_auth {
-        if !is_valid_http_field_value(auth) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid HTTP CONNECT Proxy-Authorization value",
-            ));
-        }
+    if let Some(auth) = proxy_auth
+        && !is_valid_http_field_value(auth)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid HTTP CONNECT Proxy-Authorization value",
+        ));
     }
     Ok(())
 }
@@ -951,27 +951,28 @@ mod tests {
             let addr = listener.local_addr().unwrap();
             let pipelined_payload = b"PIPELINED-TLS-OR-BANNER-BYTES-0123456789";
 
-            let server = tokio::spawn(async move {
-                let (mut sock, _) = listener.accept().await.unwrap();
-                let mut req_buf = Vec::new();
-                let mut tmp = [0u8; 512];
-                while !req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
-                    let n = sock.read(&mut tmp).await.unwrap();
-                    if n == 0 {
-                        return;
+            let server =
+                tokio::spawn(async move {
+                    let (mut sock, _) = listener.accept().await.unwrap();
+                    let mut req_buf = Vec::new();
+                    let mut tmp = [0u8; 512];
+                    while !req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        let n = sock.read(&mut tmp).await.unwrap();
+                        if n == 0 {
+                            return;
+                        }
+                        req_buf.extend_from_slice(&tmp[..n]);
                     }
-                    req_buf.extend_from_slice(&tmp[..n]);
-                }
-                let mut combined =
+                    let mut combined =
                     format!(
                     "HTTP/1.1 200 Connection Established{sep}Proxy-Agent: cordis-test{terminator}",
                     sep = if terminator == "\r\n\r\n" { "\r\n" } else { "\n" },
                 )
                     .into_bytes();
-                combined.extend_from_slice(pipelined_payload);
-                sock.write_all(&combined).await.unwrap();
-                sock.flush().await.unwrap();
-            });
+                    combined.extend_from_slice(pipelined_payload);
+                    sock.write_all(&combined).await.unwrap();
+                    sock.flush().await.unwrap();
+                });
 
             let stream = TcpStream::connect(addr).await.unwrap();
             let mut tunneled = negotiate_http_connect(stream, None, "example.invalid", 443)

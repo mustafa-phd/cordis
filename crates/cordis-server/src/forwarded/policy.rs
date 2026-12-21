@@ -5,7 +5,7 @@ use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
 
-use super::ip::{expand_named_subnet, normalize_ip, Cidr, IpParseError};
+use super::ip::{Cidr, IpParseError, expand_named_subnet, normalize_ip};
 
 /// Serializable trust-proxy policy configuration shared across native Rust and WASM (`postcard`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

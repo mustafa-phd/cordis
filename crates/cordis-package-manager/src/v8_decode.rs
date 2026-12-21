@@ -473,20 +473,20 @@ impl<'a> V8Reader<'a> {
                     }
                     let key = self.read_value(next_depth)?;
                     let val = self.read_value(next_depth)?;
-                    if let V8Value::Int(i) = key {
-                        if let Ok(idx) = usize::try_from(i) {
-                            if idx >= MAX_ARRAY_LEN {
-                                return Err(V8DecodeError::AllocationLimitExceeded);
-                            }
-                            if idx < len {
-                                if idx >= items.len() {
-                                    if idx - items.len() >= MAX_SPARSE_ARRAY_GAP {
-                                        return Err(V8DecodeError::AllocationLimitExceeded);
-                                    }
-                                    items.resize(idx + 1, V8Value::Undefined);
+                    if let V8Value::Int(i) = key
+                        && let Ok(idx) = usize::try_from(i)
+                    {
+                        if idx >= MAX_ARRAY_LEN {
+                            return Err(V8DecodeError::AllocationLimitExceeded);
+                        }
+                        if idx < len {
+                            if idx >= items.len() {
+                                if idx - items.len() >= MAX_SPARSE_ARRAY_GAP {
+                                    return Err(V8DecodeError::AllocationLimitExceeded);
                                 }
-                                items[idx] = val;
+                                items.resize(idx + 1, V8Value::Undefined);
                             }
+                            items[idx] = val;
                         }
                     }
                 }
@@ -546,8 +546,8 @@ impl<'a> V8Reader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use flate2::write::GzEncoder;
     use flate2::Compression;
+    use flate2::write::GzEncoder;
     use std::io::Write;
 
     #[test]
@@ -555,9 +555,10 @@ mod tests {
         let bad_v99 = [0xFF, 99, b'0'];
         let err = decode_v8(&bad_v99).unwrap_err();
         assert!(matches!(err, V8DecodeError::UnsupportedVersion(99)));
-        assert!(err
-            .to_string()
-            .contains("unsupported V8 serialization format version 99"));
+        assert!(
+            err.to_string()
+                .contains("unsupported V8 serialization format version 99")
+        );
 
         let bad_v12 = [0xFF, 12, b'0'];
         let err = decode_v8(&bad_v12).unwrap_err();
@@ -571,7 +572,7 @@ mod tests {
         let mut buf = Vec::new();
         buf.extend_from_slice(&[0xFF, 15]); // version 15
         buf.push(b'o'); // BeginJSObject (id = 0)
-                        // "name": "yarn"
+        // "name": "yarn"
         buf.extend_from_slice(&[b'"', 4]);
         buf.extend_from_slice(b"name");
         buf.extend_from_slice(&[b'"', 4]);
@@ -582,7 +583,7 @@ mod tests {
         buf.push(b'\''); // BeginJSSet (id = 1)
         buf.extend_from_slice(&[b'"', 1, b'a']);
         buf.extend_from_slice(&[b',', 1]); // EndJSSet
-                                           // "map": Map([["k", ref(1)]])
+        // "map": Map([["k", ref(1)]])
         buf.extend_from_slice(&[b'"', 3]);
         buf.extend_from_slice(b"map");
         buf.push(b';'); // BeginJSMap (id = 2)

@@ -8,13 +8,13 @@ use std::sync::Arc;
 use tokio::sync::{Mutex, OnceCell};
 
 use crate::files::{
-    is_missing, normalize_lexical, read_text, realpath, resolve_path, run_bounded, run_bounded_map,
-    Locator, ManifestReader, CONCURRENCY_LIMIT,
+    CONCURRENCY_LIMIT, Locator, ManifestReader, is_missing, normalize_lexical, read_text, realpath,
+    resolve_path, run_bounded, run_bounded_map,
 };
 use crate::readers::ReaderError;
-use crate::state::{insert_isolated_target, split_name, InstallState, PackageState, Target};
-use crate::v8_decode::{decode_gzip_v8, V8Document};
-use crate::yaml::{parse_yaml, YamlValue};
+use crate::state::{InstallState, PackageState, Target, insert_isolated_target, split_name};
+use crate::v8_decode::{V8Document, decode_gzip_v8};
+use crate::yaml::{YamlValue, parse_yaml};
 
 /// Supported Yarn Berry version range `[min, max)` for the pnpm linker.
 pub const YARN_PNPM_LINKER_VERSIONS: (&str, &str) = ("3.2.0", "5.0.0");
@@ -24,10 +24,10 @@ const PNPM_INSTALLER_KEY: &str = r#"{"name":"PnpmInstaller","version":2}"#;
 
 /// Strip `virtual:<hash>#` prefix from a Yarn virtual reference without regex.
 fn devirtualize(reference: &str) -> &str {
-    if let Some(rest) = reference.strip_prefix("virtual:") {
-        if let Some(hash_idx) = rest.find('#') {
-            return &rest[hash_idx + 1..];
-        }
+    if let Some(rest) = reference.strip_prefix("virtual:")
+        && let Some(hash_idx) = rest.find('#')
+    {
+        return &rest[hash_idx + 1..];
     }
     reference
 }
@@ -200,64 +200,63 @@ fn extract_pnpm_linker_data(
     install_state_path: &Path,
 ) -> Result<(HashMap<String, YarnPackagePaths>, bool), ReaderError> {
     let linkers = doc.get_field(&doc.root, "linkersCustomData");
-    if let Some(linkers_val) = linkers {
-        if let Some(linker) = doc.get_map_str(linkers_val, PNPM_LINKER_KEY) {
-            let mut paths = HashMap::new();
-            if let Some(by_loc) = doc
-                .get_field(linker, "pathsByLocator")
-                .and_then(|v| doc.as_map(v))
-            {
-                for (k, v) in by_loc {
-                    let Some(locator_hash) = doc.as_str(k) else {
-                        continue;
-                    };
-                    let Some(pkg_loc) = doc
-                        .get_field(v, "packageLocation")
-                        .and_then(|x| doc.as_str(x))
-                    else {
-                        continue;
-                    };
-                    let deps_loc = doc
-                        .get_field(v, "dependenciesLocation")
-                        .and_then(|x| doc.as_str(x))
-                        .map(str::to_string);
-                    paths.insert(
-                        locator_hash.to_string(),
-                        YarnPackagePaths {
-                            package_location: pkg_loc.to_string(),
-                            dependencies_location: deps_loc,
-                        },
-                    );
-                }
+    if let Some(linkers_val) = linkers
+        && let Some(linker) = doc.get_map_str(linkers_val, PNPM_LINKER_KEY)
+    {
+        let mut paths = HashMap::new();
+        if let Some(by_loc) = doc
+            .get_field(linker, "pathsByLocator")
+            .and_then(|v| doc.as_map(v))
+        {
+            for (k, v) in by_loc {
+                let Some(locator_hash) = doc.as_str(k) else {
+                    continue;
+                };
+                let Some(pkg_loc) = doc
+                    .get_field(v, "packageLocation")
+                    .and_then(|x| doc.as_str(x))
+                else {
+                    continue;
+                };
+                let deps_loc = doc
+                    .get_field(v, "dependenciesLocation")
+                    .and_then(|x| doc.as_str(x))
+                    .map(str::to_string);
+                paths.insert(
+                    locator_hash.to_string(),
+                    YarnPackagePaths {
+                        package_location: pkg_loc.to_string(),
+                        dependencies_location: deps_loc,
+                    },
+                );
             }
-            return Ok((paths, true));
         }
+        return Ok((paths, true));
     }
 
     let installers = doc.get_field(&doc.root, "installersCustomData");
-    if let Some(installers_val) = installers {
-        if let Some(installer) = doc.get_map_str(installers_val, PNPM_INSTALLER_KEY) {
-            let mut paths = HashMap::new();
-            if let Some(by_loc) = doc
-                .get_field(installer, "pathByLocator")
-                .and_then(|v| doc.as_map(v))
-            {
-                for (k, v) in by_loc {
-                    let (Some(locator_hash), Some(location)) = (doc.as_str(k), doc.as_str(v))
-                    else {
-                        continue;
-                    };
-                    paths.insert(
-                        locator_hash.to_string(),
-                        YarnPackagePaths {
-                            package_location: location.to_string(),
-                            dependencies_location: Some(format!("{location}/node_modules")),
-                        },
-                    );
-                }
+    if let Some(installers_val) = installers
+        && let Some(installer) = doc.get_map_str(installers_val, PNPM_INSTALLER_KEY)
+    {
+        let mut paths = HashMap::new();
+        if let Some(by_loc) = doc
+            .get_field(installer, "pathByLocator")
+            .and_then(|v| doc.as_map(v))
+        {
+            for (k, v) in by_loc {
+                let (Some(locator_hash), Some(location)) = (doc.as_str(k), doc.as_str(v)) else {
+                    continue;
+                };
+                paths.insert(
+                    locator_hash.to_string(),
+                    YarnPackagePaths {
+                        package_location: location.to_string(),
+                        dependencies_location: Some(format!("{location}/node_modules")),
+                    },
+                );
             }
-            return Ok((paths, false));
         }
+        return Ok((paths, false));
     }
 
     let mut keys = Vec::new();
@@ -578,8 +577,8 @@ pub async fn read_yarn_berry_isolated_state(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use flate2::write::GzEncoder;
     use flate2::Compression;
+    use flate2::write::GzEncoder;
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -626,9 +625,10 @@ mod tests {
         let err = read_yarn_berry_isolated_state(&dir, &state_path)
             .await
             .unwrap_err();
-        assert!(err
-            .to_string()
-            .contains("unsupported V8 serialization format version 99"));
+        assert!(
+            err.to_string()
+                .contains("unsupported V8 serialization format version 99")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

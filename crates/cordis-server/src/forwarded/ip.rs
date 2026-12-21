@@ -80,10 +80,11 @@ pub fn parse_ip(raw: &str) -> Option<IpAddr> {
     if let Some(pct) = s.find('%') {
         let addr_part = &s[..pct];
         let zone = &s[pct + 1..];
-        if !zone.is_empty() && zone.bytes().all(|b| b.is_ascii_graphic() && b != b']') {
-            if let Ok(v6) = Ipv6Addr::from_str(addr_part) {
-                return Some(normalize_ip(IpAddr::V6(v6)));
-            }
+        if !zone.is_empty()
+            && zone.bytes().all(|b| b.is_ascii_graphic() && b != b']')
+            && let Ok(v6) = Ipv6Addr::from_str(addr_part)
+        {
+            return Some(normalize_ip(IpAddr::V6(v6)));
         }
         return None;
     }
@@ -92,10 +93,11 @@ pub fn parse_ip(raw: &str) -> Option<IpAddr> {
     if let Some(colon) = s.rfind(':') {
         let host_part = &s[..colon];
         let port_part = &s[colon + 1..];
-        if !host_part.contains(':') && is_valid_port(port_part) {
-            if let Ok(v4) = Ipv4Addr::from_str(host_part) {
-                return Some(IpAddr::V4(v4));
-            }
+        if !host_part.contains(':')
+            && is_valid_port(port_part)
+            && let Ok(v4) = Ipv4Addr::from_str(host_part)
+        {
+            return Some(IpAddr::V4(v4));
         }
     }
 
@@ -197,10 +199,10 @@ impl Cidr {
                             reason: "IPv6 CIDR prefix must be <= 128",
                         });
                     }
-                    if let Some(v4) = v6.to_ipv4_mapped() {
-                        if prefix >= 96 {
-                            return Ok(Self::v4(v4, prefix - 96));
-                        }
+                    if let Some(v4) = v6.to_ipv4_mapped()
+                        && prefix >= 96
+                    {
+                        return Ok(Self::v4(v4, prefix - 96));
                     }
                     Ok(Self::v6(v6, prefix))
                 }

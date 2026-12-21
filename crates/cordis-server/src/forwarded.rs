@@ -10,10 +10,10 @@ pub mod ip;
 pub mod parse;
 pub mod policy;
 
-pub use ip::{expand_named_subnet, normalize_ip, parse_ip, Cidr, IpParseError};
+pub use ip::{Cidr, IpParseError, expand_named_subnet, normalize_ip, parse_ip};
 pub use parse::{
-    evaluate_raw, sanitize_host, sanitize_protocol, ForwardedEvalRequest, ForwardedEvalResult,
-    ForwardedInput,
+    ForwardedEvalRequest, ForwardedEvalResult, ForwardedInput, evaluate_raw, sanitize_host,
+    sanitize_protocol,
 };
 pub use policy::{CidrTrie, CompiledTrustProxy, PolicyStore, TrustProxyConfig};
 
@@ -80,7 +80,7 @@ mod wasm {
     use cordis_core::wasm_bridge::{js_type_error, postcard_error};
     use wasm_bindgen::prelude::*;
 
-    use super::{evaluate_with_store, ForwardedEvalRequest, PolicyStore, TrustProxyConfig};
+    use super::{ForwardedEvalRequest, PolicyStore, TrustProxyConfig, evaluate_with_store};
 
     thread_local! {
         static POLICY_STORE: RefCell<PolicyStore> = RefCell::new(PolicyStore::new());

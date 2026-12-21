@@ -4,13 +4,13 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use cordis_core::{Context, ValidationError, ValidationIssue};
-use cordis_server::cors::{register, CorsConfig, CorsMiddleware, CorsRouteOverride, OriginPolicy};
+use cordis_server::cors::{CorsConfig, CorsMiddleware, CorsRouteOverride, OriginPolicy, register};
 use cordis_server::{
     HttpError, HttpMiddleware, HttpResponseData, RouteOptions, Server, ServerConfig, ServerError,
     ServerIntercept,
 };
 use ntex::http::Method;
-use ntex::web::{self, test as ntex_test, App, HttpResponse};
+use ntex::web::{self, App, HttpResponse, test as ntex_test};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -212,12 +212,16 @@ async fn cordis_cors_explicit_config_and_disallowed_origin() {
     )
     .await;
     assert_eq!(preflight_bad.status, 204);
-    assert!(!preflight_bad
-        .headers
-        .contains_key("access-control-allow-origin"));
-    assert!(!preflight_bad
-        .headers
-        .contains_key("access-control-allow-credentials"));
+    assert!(
+        !preflight_bad
+            .headers
+            .contains_key("access-control-allow-origin")
+    );
+    assert!(
+        !preflight_bad
+            .headers
+            .contains_key("access-control-allow-credentials")
+    );
 
     // Allowed actual request merges Vary
     let actual_ok = send_raw(
@@ -264,9 +268,11 @@ async fn cordis_cors_explicit_config_and_disallowed_origin() {
     )
     .await;
     assert_eq!(actual_bad.status, 200);
-    assert!(!actual_bad
-        .headers
-        .contains_key("access-control-allow-origin"));
+    assert!(
+        !actual_bad
+            .headers
+            .contains_key("access-control-allow-origin")
+    );
     assert_eq!(
         actual_bad.headers.get("vary").map(String::as_str),
         Some("Accept-Encoding, Origin")
@@ -347,9 +353,11 @@ async fn cordis_cors_per_route_overrides_and_intercepts() {
     )
     .await;
     assert_eq!(no_cors_pre.status, 204);
-    assert!(!no_cors_pre
-        .headers
-        .contains_key("access-control-allow-origin"));
+    assert!(
+        !no_cors_pre
+            .headers
+            .contains_key("access-control-allow-origin")
+    );
     assert_eq!(
         no_cors_pre.headers.get("allow").map(String::as_str),
         Some("GET, HEAD")
@@ -371,9 +379,11 @@ async fn cordis_cors_per_route_overrides_and_intercepts() {
             .map(String::as_str),
         Some("*")
     );
-    assert!(!pub_res
-        .headers
-        .contains_key("access-control-allow-credentials"));
+    assert!(
+        !pub_res
+            .headers
+            .contains_key("access-control-allow-credentials")
+    );
 
     // Intercept override
     let scoped_res = send_raw(

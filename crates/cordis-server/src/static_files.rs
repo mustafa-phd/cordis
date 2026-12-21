@@ -22,18 +22,18 @@ pub mod service;
 pub use config::{Disposition, DotfilesPolicy, StaticConfig};
 pub use glob::GlobMatcher;
 pub use http::{
-    build_cache_control, build_redirect_location, collapse_slashes, compute_etag,
-    compute_etag_with_encoding, decode_uri_component, encode_path, encode_uri_component,
-    format_http_date, fs_error_status, has_dotfile_segment, is_fresh, is_spa_route,
-    normalize_route_prefix, parse_accept_encoding, parse_range, ParsedRange, PrecompressedEncoding,
+    ParsedRange, PrecompressedEncoding, build_cache_control, build_redirect_location,
+    collapse_slashes, compute_etag, compute_etag_with_encoding, decode_uri_component, encode_path,
+    encode_uri_component, format_http_date, fs_error_status, has_dotfile_segment, is_fresh,
+    is_spa_route, normalize_route_prefix, parse_accept_encoding, parse_range,
 };
 pub use mime::{
-    content_type, create_replay_stream, probe_stream_mime, sniff_magic_bytes, SniffDecision,
-    StreamProbeResult, MAX_PROBE_BYTES,
+    MAX_PROBE_BYTES, SniffDecision, StreamProbeResult, content_type, create_replay_stream,
+    probe_stream_mime, sniff_magic_bytes,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use service::{register, StaticError, StaticHandle, MAX_PROBE_CONCURRENCY};
+pub use service::{MAX_PROBE_CONCURRENCY, StaticError, StaticHandle, register};
 
 #[cfg(test)]
 mod tests {

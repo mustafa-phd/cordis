@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::value::{deep_equal, ConfigValue, DiagnosticWarning, PathSegment};
+use crate::value::{ConfigValue, DiagnosticWarning, PathSegment, deep_equal};
 
 /// Target parent group for an upsert journal record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -330,14 +330,14 @@ pub fn find_entry(list: &[ConfigValue], id: &str) -> Option<Vec<PathSegment>> {
         if options.spec_id() == Some(id) {
             return Some(vec![PathSegment::Index(index)]);
         }
-        if let Some(children) = options.group_members() {
-            if let Some(mut sub) = find_entry(children, id) {
-                let mut path = Vec::with_capacity(sub.len() + 2);
-                path.push(PathSegment::Index(index));
-                path.push(PathSegment::Key("config".to_string()));
-                path.append(&mut sub);
-                return Some(path);
-            }
+        if let Some(children) = options.group_members()
+            && let Some(mut sub) = find_entry(children, id)
+        {
+            let mut path = Vec::with_capacity(sub.len() + 2);
+            path.push(PathSegment::Index(index));
+            path.push(PathSegment::Key("config".to_string()));
+            path.append(&mut sub);
+            return Some(path);
         }
     }
     None
@@ -382,10 +382,10 @@ fn detach_in_list(
             return Some((removed, parent.map(|s| s.to_string()), idx));
         }
         let child_parent = list[idx].spec_id().map(|s| s.to_string());
-        if let Some(children) = list[idx].group_members_mut() {
-            if let Some(found) = detach_in_list(children, id, child_parent.as_deref()) {
-                return Some(found);
-            }
+        if let Some(children) = list[idx].group_members_mut()
+            && let Some(found) = detach_in_list(children, id, child_parent.as_deref())
+        {
+            return Some(found);
         }
     }
     None
@@ -402,10 +402,10 @@ pub fn find_entry_mut<'a>(
             return Some((item, parent.map(|s| s.to_string())));
         }
         let child_parent = item.spec_id().map(|s| s.to_string());
-        if let Some(children) = item.group_members_mut() {
-            if let Some(found) = find_entry_mut(children, id, child_parent.as_deref()) {
-                return Some(found);
-            }
+        if let Some(children) = item.group_members_mut()
+            && let Some(found) = find_entry_mut(children, id, child_parent.as_deref())
+        {
+            return Some(found);
         }
     }
     None
@@ -420,10 +420,10 @@ pub fn find_group_members_mut<'a>(
         if item.spec_id() == Some(group_id) {
             return item.group_members_mut();
         }
-        if let Some(children) = item.group_members_mut() {
-            if let Some(found) = find_group_members_mut(children, group_id) {
-                return Some(found);
-            }
+        if let Some(children) = item.group_members_mut()
+            && let Some(found) = find_group_members_mut(children, group_id)
+        {
+            return Some(found);
         }
     }
     None
@@ -472,10 +472,10 @@ fn find_entry_ref<'a>(list: &'a [ConfigValue], id: &str) -> Option<&'a ConfigVal
         if item.spec_id() == Some(id) {
             return Some(item);
         }
-        if let Some(children) = item.group_members() {
-            if let Some(found) = find_entry_ref(children, id) {
-                return Some(found);
-            }
+        if let Some(children) = item.group_members()
+            && let Some(found) = find_entry_ref(children, id)
+        {
+            return Some(found);
         }
     }
     None
@@ -523,10 +523,10 @@ impl TreeIndex {
     }
 
     pub(crate) fn remove_node(&mut self, id: &str, parent: Option<&str>) {
-        if let Some(loc) = self.nodes.get(id) {
-            if loc.parent.as_deref() == parent {
-                self.nodes.remove(id);
-            }
+        if let Some(loc) = self.nodes.get(id)
+            && loc.parent.as_deref() == parent
+        {
+            self.nodes.remove(id);
         }
     }
 
@@ -561,10 +561,10 @@ impl TreeIndex {
         if let Some(id_str) = id {
             self.remove_node(id_str, parent);
         }
-        if let Some(children) = item.group_members() {
-            if id.is_some() {
-                self.unindex_list(children, id);
-            }
+        if let Some(children) = item.group_members()
+            && id.is_some()
+        {
+            self.unindex_list(children, id);
         }
     }
 
@@ -654,12 +654,11 @@ impl TreeIndex {
         start_pos: usize,
     ) {
         for (offset, sib) in siblings.iter().enumerate() {
-            if let Some(sib_id) = sib.spec_id() {
-                if let Some(loc) = self.nodes.get_mut(sib_id) {
-                    if loc.parent.as_deref() == parent {
-                        loc.pos = start_pos + offset;
-                    }
-                }
+            if let Some(sib_id) = sib.spec_id()
+                && let Some(loc) = self.nodes.get_mut(sib_id)
+                && loc.parent.as_deref() == parent
+            {
+                loc.pos = start_pos + offset;
             }
         }
     }
@@ -752,16 +751,12 @@ where
                 if let Some((entry, current_parent)) = entry_opt {
                     let may_change_members =
                         changes.iter().any(|(k, _)| k == "config" || k == "name");
-                    if may_change_members {
-                        if let Some(old_children) = entry.group_members() {
-                            tree_index.unindex_list(old_children, Some(id));
-                        }
+                    if may_change_members && let Some(old_children) = entry.group_members() {
+                        tree_index.unindex_list(old_children, Some(id));
                     }
                     apply_changes(entry, changes, |key| filter(id, Some(key)));
-                    if may_change_members {
-                        if let Some(new_children) = entry.group_members() {
-                            tree_index.index_list(new_children, Some(id));
-                        }
+                    if may_change_members && let Some(new_children) = entry.group_members() {
+                        tree_index.index_list(new_children, Some(id));
                     }
                     let target_parent = parent.as_option().unwrap_or(current_parent.as_deref());
                     let parent_changed = current_parent.as_deref() != target_parent;
@@ -769,23 +764,17 @@ where
                         (*position, tree_index.position_of(id)),
                         (Some(pos), Some(cur)) if pos != cur
                     );
-                    if parent_changed || position_changed {
-                        if let Some((detached, old_parent, old_pos)) = tree_index.detach(data, id) {
-                            if let Err(detached) =
-                                tree_index.place(data, detached, target_parent, *position)
-                            {
-                                warnings.push(DiagnosticWarning::new(
-                                    "cannot transfer entry %C: group %C not found",
-                                    vec![id.clone(), target_parent.unwrap_or("null").to_string()],
-                                ));
-                                let _ = tree_index.place(
-                                    data,
-                                    detached,
-                                    old_parent.as_deref(),
-                                    Some(old_pos),
-                                );
-                            }
-                        }
+                    if (parent_changed || position_changed)
+                        && let Some((detached, old_parent, old_pos)) = tree_index.detach(data, id)
+                        && let Err(detached) =
+                            tree_index.place(data, detached, target_parent, *position)
+                    {
+                        warnings.push(DiagnosticWarning::new(
+                            "cannot transfer entry %C: group %C not found",
+                            vec![id.clone(), target_parent.unwrap_or("null").to_string()],
+                        ));
+                        let _ =
+                            tree_index.place(data, detached, old_parent.as_deref(), Some(old_pos));
                     }
                 } else {
                     let mut options = ConfigValue::object(vec![(
@@ -913,19 +902,17 @@ where
                     false
                 });
 
-                if let Some(target_parent) = parent.as_option() {
-                    if let Some(b_entry) = b {
-                        if t_entry.parent != b_entry.parent
-                            && t_entry.parent.as_deref() != target_parent
-                        {
-                            conflicts.push(Conflict {
-                                id: id.clone(),
-                                reason: "transferred both in file and at runtime".to_string(),
-                            });
-                            parent = ParentTarget::Unchanged;
-                            position = None;
-                        }
-                    }
+                if let Some(target_parent) = parent.as_option()
+                    && let Some(b_entry) = b
+                    && t_entry.parent != b_entry.parent
+                    && t_entry.parent.as_deref() != target_parent
+                {
+                    conflicts.push(Conflict {
+                        id: id.clone(),
+                        reason: "transferred both in file and at runtime".to_string(),
+                    });
+                    parent = ParentTarget::Unchanged;
+                    position = None;
                 }
 
                 let transferred = match parent.as_option() {
@@ -933,21 +920,17 @@ where
                     None => false,
                 };
 
-                if !transferred {
-                    if let Some(target_pos) = position {
-                        if let Some(b_entry) = b {
-                            if (t_entry.parent != b_entry.parent
-                                || t_entry.position != b_entry.position)
-                                && t_entry.position != target_pos
-                            {
-                                conflicts.push(Conflict {
-                                    id: id.clone(),
-                                    reason: "reordered both in file and at runtime".to_string(),
-                                });
-                                position = None;
-                            }
-                        }
-                    }
+                if !transferred
+                    && let Some(target_pos) = position
+                    && let Some(b_entry) = b
+                    && (t_entry.parent != b_entry.parent || t_entry.position != b_entry.position)
+                    && t_entry.position != target_pos
+                {
+                    conflicts.push(Conflict {
+                        id: id.clone(),
+                        reason: "reordered both in file and at runtime".to_string(),
+                    });
+                    position = None;
                 }
 
                 let reordered = position.is_some_and(|target_pos| target_pos != t_entry.position);

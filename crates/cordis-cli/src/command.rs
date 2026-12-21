@@ -3,10 +3,10 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::CliError;
 use crate::parser::Input;
 use crate::suggest::find_closest_match;
-use crate::types::{parse_js_number, CliSyntaxError, ParamType, Value};
-use crate::CliError;
+use crate::types::{CliSyntaxError, ParamType, Value, parse_js_number};
 
 /// How unknown negative numeric tokens (e.g. `-5`) are interpreted.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -540,15 +540,15 @@ impl Command {
                                 quotes = next_tok.quotes;
                                 has_value = true;
                             }
-                        } else if !input.is_empty() {
-                            if let Some(next_tok) = input.next_token() {
-                                if is_param(&next_tok.content, &next_tok.quotes) {
-                                    content = next_tok.content;
-                                    quotes = next_tok.quotes;
-                                    has_value = true;
-                                } else {
-                                    input.unshift(next_tok);
-                                }
+                        } else if !input.is_empty()
+                            && let Some(next_tok) = input.next_token()
+                        {
+                            if is_param(&next_tok.content, &next_tok.quotes) {
+                                content = next_tok.content;
+                                quotes = next_tok.quotes;
+                                has_value = true;
+                            } else {
+                                input.unshift(next_tok);
                             }
                         }
                     }
@@ -559,15 +559,16 @@ impl Command {
                         parsed_options.insert(opt.source.clone(), None);
                         continue;
                     }
-                } else if !input.is_empty() && self.config.unknown_option == UnknownOption::Allow {
-                    if let Some(next_tok) = input.next_token() {
-                        if is_param(&next_tok.content, &next_tok.quotes) {
-                            content = next_tok.content;
-                            quotes = next_tok.quotes;
-                            has_value = true;
-                        } else {
-                            input.unshift(next_tok);
-                        }
+                } else if !input.is_empty()
+                    && self.config.unknown_option == UnknownOption::Allow
+                    && let Some(next_tok) = input.next_token()
+                {
+                    if is_param(&next_tok.content, &next_tok.quotes) {
+                        content = next_tok.content;
+                        quotes = next_tok.quotes;
+                        has_value = true;
+                    } else {
+                        input.unshift(next_tok);
                     }
                 }
             }

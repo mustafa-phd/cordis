@@ -1,4 +1,4 @@
-use crate::abi::{decode_postcard, encode_postcard, WasmPluginConfig};
+use crate::abi::{WasmPluginConfig, decode_postcard, encode_postcard};
 use crate::error::{WasmErrorContext, WasmHostError, WasmLifecycleStage, WasmTrapKind};
 use crate::host::{Plugin, PluginPre, SharedWasmEvent, WasmFsScope, WasmStoreState};
 use crate::limits::{StoreDropTracker, WasmResourceLimits};
@@ -6,14 +6,14 @@ use cordis_core::{
     Component, ComponentRegistry, Context, CoreError, EffectOutput, ErrorEvent, EventKey, Fiber,
     FiberErrorReport, Inject,
 };
-use serde::{de::DeserializeOwned, Serialize};
+use serde::{Serialize, de::DeserializeOwned};
 use std::any::Any;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
-use tokio::sync::{mpsc, Semaphore};
+use tokio::sync::{Semaphore, mpsc};
 use wasmtime::component::{Component as WasmComponent, Linker};
 use wasmtime::{
     Config, Engine, InstanceAllocationStrategy, PoolingAllocationConfig, Store, Trap,
@@ -1282,13 +1282,15 @@ fn spawn_epoch_ticker(engine: &Engine, tick_epoch: Arc<AtomicU64>, interval: Dur
     let engine_weak = engine.weak();
     let _ = std::thread::Builder::new()
         .name("cordis-wasm-epoch-ticker".to_owned())
-        .spawn(move || loop {
-            std::thread::sleep(interval);
-            let Some(engine) = engine_weak.upgrade() else {
-                break;
-            };
-            tick_epoch.fetch_add(1, Ordering::Release);
-            engine.increment_epoch();
+        .spawn(move || {
+            loop {
+                std::thread::sleep(interval);
+                let Some(engine) = engine_weak.upgrade() else {
+                    break;
+                };
+                tick_epoch.fetch_add(1, Ordering::Release);
+                engine.increment_epoch();
+            }
         });
 }
 

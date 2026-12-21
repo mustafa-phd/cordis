@@ -449,15 +449,15 @@ fn match_bracket(p: &str, ch: char) -> Option<(bool, usize)> {
         }
         has_item = true;
         let mut lookahead = chars.clone();
-        if let (Some((_, '-')), Some((_, end))) = (lookahead.next(), lookahead.next()) {
-            if end != ']' {
-                if c <= ch && ch <= end {
-                    matched = true;
-                }
-                chars.next();
-                chars.next();
-                continue;
+        if let (Some((_, '-')), Some((_, end))) = (lookahead.next(), lookahead.next())
+            && end != ']'
+        {
+            if c <= ch && ch <= end {
+                matched = true;
             }
+            chars.next();
+            chars.next();
+            continue;
         }
         if c == ch {
             matched = true;

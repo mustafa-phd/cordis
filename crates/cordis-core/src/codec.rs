@@ -1,7 +1,7 @@
 //! Shared binary `postcard` serialization helpers and [`PostcardCodec`] trait.
 
-use serde::de::DeserializeOwned;
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 
 /// Encodes any `Serialize` value into a compact binary `postcard` byte vector.
 #[inline]

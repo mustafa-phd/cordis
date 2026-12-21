@@ -116,10 +116,10 @@ fn build_brace_matches(bytes: &[u8]) -> HashMap<usize, usize> {
             i += 2;
             continue;
         }
-        if bytes[i] == b'}' {
-            if let Some(open) = stack.pop() {
-                matches.insert(open, i);
-            }
+        if bytes[i] == b'}'
+            && let Some(open) = stack.pop()
+        {
+            matches.insert(open, i);
         }
         i += 1;
     }
@@ -164,16 +164,15 @@ impl<'a> StringInterpolator<'a> {
             }
 
             // Braced expression: `${VAR}`, `${VAR:-default}`, `${VAR:?message}`.
-            if i + 1 < end && bytes[i + 1] == b'{' {
-                if let Some(&close) = self.brace_matches.get(&i) {
-                    if close < end {
-                        if let Some(resolved) = self.resolve_braced_expr(i + 2, close, depth) {
-                            out.push_str(&resolved);
-                            i = close + 1;
-                            continue;
-                        }
-                    }
-                }
+            if i + 1 < end
+                && bytes[i + 1] == b'{'
+                && let Some(&close) = self.brace_matches.get(&i)
+                && close < end
+                && let Some(resolved) = self.resolve_braced_expr(i + 2, close, depth)
+            {
+                out.push_str(&resolved);
+                i = close + 1;
+                continue;
             }
 
             out.push('$');

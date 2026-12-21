@@ -272,22 +272,21 @@ fn parse_plain_scalar(raw: &str) -> YamlValue {
             if let Ok(i) = raw.parse::<i64>() {
                 return YamlValue::Int(i);
             }
-            if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
-                if let Ok(i) = i64::from_str_radix(hex, 16) {
-                    return YamlValue::Int(i);
-                }
+            if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X"))
+                && let Ok(i) = i64::from_str_radix(hex, 16)
+            {
+                return YamlValue::Int(i);
             }
-            if let Some(oct) = raw.strip_prefix("0o").or_else(|| raw.strip_prefix("0O")) {
-                if let Ok(i) = i64::from_str_radix(oct, 8) {
-                    return YamlValue::Int(i);
-                }
+            if let Some(oct) = raw.strip_prefix("0o").or_else(|| raw.strip_prefix("0O"))
+                && let Ok(i) = i64::from_str_radix(oct, 8)
+            {
+                return YamlValue::Int(i);
             }
-            if raw.contains('.') || raw.contains('e') || raw.contains('E') {
-                if let Ok(f) = raw.parse::<f64>() {
-                    if f.is_finite() {
-                        return YamlValue::Float(f);
-                    }
-                }
+            if (raw.contains('.') || raw.contains('e') || raw.contains('E'))
+                && let Ok(f) = raw.parse::<f64>()
+                && f.is_finite()
+            {
+                return YamlValue::Float(f);
             }
             YamlValue::String(raw.to_string())
         }

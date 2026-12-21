@@ -158,7 +158,7 @@ pub mod async_io {
     use futures_util::stream::{self, Stream};
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-    use super::{encode_frame, IpcError, IpcMessage, FRAME_HEADER_LEN};
+    use super::{FRAME_HEADER_LEN, IpcError, IpcMessage, encode_frame};
 
     /// Writes a length-prefixed `postcard` IPC frame to an async writer and flushes it.
     pub async fn write_frame<W>(

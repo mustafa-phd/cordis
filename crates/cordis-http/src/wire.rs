@@ -4,7 +4,7 @@
 //! zero `regex` dependencies, `#![forbid(unsafe_code)]`, and full `wasm32`
 //! compatibility.
 
-pub use cordis_core::{is_valid_http_token, HOP_BY_HOP_HEADERS};
+pub use cordis_core::{HOP_BY_HOP_HEADERS, is_valid_http_token};
 
 /// Returns `true` if `b` is allowed in an HTTP `Host` header or `CONNECT`
 /// destination host: ASCII graphic (`0x21..=0x7E`) excluding `/`, `?`, `#`,

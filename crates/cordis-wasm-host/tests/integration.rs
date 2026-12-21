@@ -4,8 +4,8 @@ use cordis_core::{Context, FiberOptions, FiberSnapshot, FiberState, Inject};
 use cordis_fs::memory::MemoryFs;
 use cordis_fs::{Fs, WriteOptions, WriteSource};
 use cordis_wasm_host::{
-    decode_postcard, encode_postcard, WasmFsScope, WasmHostError, WasmPluginConfig,
-    WasmPluginLoader, WasmPluginObserver, WasmRpcService,
+    WasmFsScope, WasmHostError, WasmPluginConfig, WasmPluginLoader, WasmPluginObserver,
+    WasmRpcService, decode_postcard, encode_postcard,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -568,7 +568,7 @@ async fn send_raw_http_request(
 #[tokio::test]
 async fn ntex_bridge_exchanges_postcard_http_envelopes() {
     use cordis_server::{RouteOptions, Server, ServerConfig};
-    use cordis_wasm_host::{HttpResponseEnvelope, WasmHttpBridge, POSTCARD_CONTENT_TYPE};
+    use cordis_wasm_host::{HttpResponseEnvelope, POSTCARD_CONTENT_TYPE, WasmHttpBridge};
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     struct ApiReply {
@@ -624,9 +624,11 @@ async fn ntex_bridge_exchanges_postcard_http_envelopes() {
     )
     .await;
     assert_eq!(status, 200);
-    assert!(headers
-        .iter()
-        .any(|(k, v)| k == "content-type" && v == POSTCARD_CONTENT_TYPE));
+    assert!(
+        headers
+            .iter()
+            .any(|(k, v)| k == "content-type" && v == POSTCARD_CONTENT_TYPE)
+    );
     let body: ApiReply = decode_postcard(&resp_body).unwrap();
     assert_eq!(
         body,
@@ -652,8 +654,8 @@ async fn ntex_bridge_sanitizes_http_500_and_reports_full_error_to_host_hook() {
     use cordis_server::{RouteOptions, Server, ServerConfig, ServerErrorEvent};
     use cordis_wasm_host::{WasmHttpBridge, WasmLifecycleStage, WasmTrapKind};
     use std::error::Error as StdError;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     let ctx = Context::new();
     let server = Server::start(&ctx, ServerConfig::new(0)).await.unwrap();
@@ -758,8 +760,8 @@ async fn ntex_bridge_sanitizes_http_500_and_reports_full_error_to_host_hook() {
 
 #[cfg(feature = "ntex")]
 #[tokio::test]
-async fn wasm_plugin_route_on_cordis_server_honors_params_headers_status_text_acl_body_limit_and_disposal(
-) {
+async fn wasm_plugin_route_on_cordis_server_honors_params_headers_status_text_acl_body_limit_and_disposal()
+ {
     use cordis_core::EventOptions;
     use cordis_server::{
         BodyLimit, RouteOptions, Server, ServerConfig, ServerRequestEvent, ServerRouteCheckEvent,
@@ -889,9 +891,11 @@ async fn wasm_plugin_route_on_cordis_server_honors_params_headers_status_text_ac
     )
     .await;
     assert_eq!(status, 201);
-    assert!(headers
-        .iter()
-        .any(|(k, v)| k == "x-wasm-plugin" && v == "active"));
+    assert!(
+        headers
+            .iter()
+            .any(|(k, v)| k == "x-wasm-plugin" && v == "active")
+    );
     assert_eq!(
         String::from_utf8(body).unwrap(),
         "user:42:role:admin:client:integration:body:hello-wasm"

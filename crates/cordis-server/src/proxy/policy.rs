@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use super::config::{is_scheme_only, ProxyConfig, ProxyError};
+use super::config::{ProxyConfig, ProxyError, is_scheme_only};
 use super::headers::RESERVED_REQUEST_HEADERS;
 
 /// Compiled target matching mode.

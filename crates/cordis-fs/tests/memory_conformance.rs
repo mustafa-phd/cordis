@@ -10,9 +10,9 @@ use cordis_fs::conformance::{
 use cordis_fs::define_conformance_tests;
 use cordis_fs::memory::{MemoryFs, MemoryTree};
 use cordis_fs::{
-    bytes_stream, AccessMode, BoxFuture, Capabilities, ConditionalCapabilities, CopyOptions,
-    EntryType, Fs, FsErrorCode, FsProvider, RangeCapability, ReadOptions, RemoveOptions,
-    StatOptions, TransferOptions, WatchFilter, WatchOptions, WriteOptions,
+    AccessMode, BoxFuture, Capabilities, ConditionalCapabilities, CopyOptions, EntryType, Fs,
+    FsErrorCode, FsProvider, RangeCapability, ReadOptions, RemoveOptions, StatOptions,
+    TransferOptions, WatchFilter, WatchOptions, WriteOptions, bytes_stream,
 };
 use futures_util::TryStreamExt;
 use url::Url;

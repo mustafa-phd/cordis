@@ -1,13 +1,14 @@
 use std::collections::{BTreeMap, HashMap};
 
 use cordis_config_core::{
-    apply_journal, apply_patches, decode_wire, diff_group, diff_options, dump_yaml, encode_wire,
-    flatten, merge_journal, parse_yaml, plan_isolate, reconcile, route_journal, scan_scalar_utf16,
-    seek, seek_expr, ChangeValue, ConfigEngine, ConfigValue, Conflict, DiagnosticWarning,
-    EmbeddedKey, EntryOwner, GroupAction, HostError, IsolatePlan, IsolateSnapshot, IsolateTarget,
-    Journal, JournalRecord, LineCounter, LoadReconcileError, ModuleHandle, OverrideIndex,
+    ChangeValue, ConfigEngine, ConfigValue, Conflict, DiagnosticWarning, EmbeddedKey, EntryOwner,
+    GROUP_NAME, GroupAction, HostError, IsolatePlan, IsolateSnapshot, IsolateTarget, Journal,
+    JournalRecord, LineCounter, LoadReconcileError, MAX_EVAL_DEPTH, ModuleHandle, OverrideIndex,
     ParentTarget, ParsedDocument, PatchOptions, PathSegment, ProviderSnapshot, SourceLocation,
-    SpecHostBoundary, Utf16Range, YamlError, YamlNode, YamlScalarStyle, GROUP_NAME, MAX_EVAL_DEPTH,
+    SpecHostBoundary, Utf16Range, YamlError, YamlNode, YamlScalarStyle, apply_journal,
+    apply_patches, decode_wire, diff_group, diff_options, dump_yaml, encode_wire, flatten,
+    merge_journal, parse_yaml, plan_isolate, reconcile, route_journal, scan_scalar_utf16, seek,
+    seek_expr,
 };
 
 fn raw(val: ConfigValue) -> ConfigValue {
@@ -227,10 +228,12 @@ fn yaml_unknown_tags_on_scalar_sequence_and_mapping_report_messages_and_ranges()
     );
     assert_eq!(doc.errors[1].line, Some(3));
     assert_eq!(doc.errors[1].column, Some(25));
-    assert!(doc.errors[1]
-        .code_frame
-        .as_deref()
-        .is_some_and(|f| f.contains("3 | scalarQuoted: !!unknown \"hi\"") && f.contains('^')));
+    assert!(
+        doc.errors[1]
+            .code_frame
+            .as_deref()
+            .is_some_and(|f| f.contains("3 | scalarQuoted: !!unknown \"hi\"") && f.contains('^'))
+    );
 
     // 3. Sequence with unknown tag uses container event UTF-16 range
     let seq_start = utf16_offset("[1, 2]");
@@ -244,10 +247,12 @@ fn yaml_unknown_tags_on_scalar_sequence_and_mapping_report_messages_and_ranges()
     );
     assert_eq!(doc.errors[2].line, Some(4));
     assert_eq!(doc.errors[2].column, Some(14));
-    assert!(doc.errors[2]
-        .code_frame
-        .as_deref()
-        .is_some_and(|f| f.contains("4 | seq: !badseq [1, 2]") && f.contains('^')));
+    assert!(
+        doc.errors[2]
+            .code_frame
+            .as_deref()
+            .is_some_and(|f| f.contains("4 | seq: !badseq [1, 2]") && f.contains('^'))
+    );
 
     // 4. Mapping with unknown tag uses container event UTF-16 range (`{ ` span from saphyr-parser)
     let map_start = utf16_offset("{ a: 1 }");
@@ -261,10 +266,12 @@ fn yaml_unknown_tags_on_scalar_sequence_and_mapping_report_messages_and_ranges()
     );
     assert_eq!(doc.errors[3].line, Some(5));
     assert_eq!(doc.errors[3].column, Some(14));
-    assert!(doc.errors[3]
-        .code_frame
-        .as_deref()
-        .is_some_and(|f| f.contains("5 | map: !badmap { a: 1 }") && f.contains('^')));
+    assert!(
+        doc.errors[3]
+            .code_frame
+            .as_deref()
+            .is_some_and(|f| f.contains("5 | map: !badmap { a: 1 }") && f.contains('^'))
+    );
 }
 
 #[test]
@@ -1545,15 +1552,17 @@ fn yaml_quoted_scalars_with_multibyte_utf8_and_surrogate_pairs() {
         ),
         vec![2, 3, 4]
     );
-    assert!(scan_scalar_utf16(
-        emoji_str,
-        Utf16Range {
-            start: 50,
-            end: 100
-        },
-        YamlScalarStyle::Plain
-    )
-    .is_empty());
+    assert!(
+        scan_scalar_utf16(
+            emoji_str,
+            Utf16Range {
+                start: 50,
+                end: 100
+            },
+            YamlScalarStyle::Plain
+        )
+        .is_empty()
+    );
     assert!(
         scan_scalar_utf16("", Utf16Range { start: 0, end: 5 }, YamlScalarStyle::Plain).is_empty()
     );

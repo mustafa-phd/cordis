@@ -39,7 +39,11 @@ impl PopulateGuard {
             }
             previous.insert(key.clone(), current);
             assigned.insert(key.clone(), target.to_string());
-            std::env::set_var(key, target);
+            #[allow(unsafe_code)]
+            // SAFETY: Caller guarantees no concurrent environment reads/writes per `PopulateGuard::apply` contract.
+            unsafe {
+                std::env::set_var(key, target);
+            }
         }
 
         Self { assigned, previous }
@@ -62,9 +66,13 @@ impl Drop for PopulateGuard {
                 // Keep external modification made after assignment.
                 continue;
             }
-            match prev {
-                Some(old) => std::env::set_var(key, old),
-                None => std::env::remove_var(key),
+            #[allow(unsafe_code)]
+            // SAFETY: Caller guarantees no concurrent environment reads/writes while the guard is dropped.
+            unsafe {
+                match prev {
+                    Some(old) => std::env::set_var(key, old),
+                    None => std::env::remove_var(key),
+                }
             }
         }
     }

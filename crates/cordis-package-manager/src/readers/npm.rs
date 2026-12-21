@@ -6,10 +6,10 @@ use std::path::Path;
 use serde::Deserialize;
 
 use crate::files::{
-    read_text, resolve_path, run_bounded_map, Locator, ManifestReader, CONCURRENCY_LIMIT,
+    CONCURRENCY_LIMIT, Locator, ManifestReader, read_text, resolve_path, run_bounded_map,
 };
 use crate::readers::ReaderError;
-use crate::state::{name_of, InstallState, PackageState};
+use crate::state::{InstallState, PackageState, name_of};
 
 #[derive(Debug, Deserialize)]
 struct NpmHiddenLockfile {

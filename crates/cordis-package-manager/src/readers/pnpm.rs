@@ -9,16 +9,16 @@ use serde::Deserialize;
 use tokio::sync::{Mutex, OnceCell};
 
 use crate::files::{
-    is_within, normalize_lexical, posix_join, read_text, realpath, resolve_path, run_bounded,
-    run_bounded_map, Locator, ManifestReader, RootSpelling, CONCURRENCY_LIMIT,
+    CONCURRENCY_LIMIT, Locator, ManifestReader, RootSpelling, is_within, normalize_lexical,
+    posix_join, read_text, realpath, resolve_path, run_bounded, run_bounded_map,
 };
 use crate::pnpm_path::{
     dep_path_to_filename, may_be_file_directory, parse_dep_path, ref_to_relative,
 };
 use crate::readers::ReaderError;
-use crate::state::{insert_isolated_target, split_name, InstallState, PackageState, Target};
+use crate::state::{InstallState, PackageState, Target, insert_isolated_target, split_name};
 use crate::version::{compare_versions, is_in_range};
-use crate::yaml::{parse_yaml, YamlValue};
+use crate::yaml::{YamlValue, parse_yaml};
 
 /// Supported pnpm version range `[min, max)` for isolated layout reading.
 pub const PNPM_ISOLATED_VERSIONS: (&str, &str) = ("10.0.0", "12.0.0");
@@ -655,62 +655,61 @@ pub async fn read_pnpm_isolated_state(root: &Path) -> Result<InstallState, Reade
         HoistType::Private => store_dir.join("node_modules"),
     };
 
-    if let Some(ref ver) = version {
-        if compare_versions(ver, "11.0.0") < 0.0
-            && workspace_state.settings.hoist_workspace_packages
-        {
-            let public_patterns = string_vec(settings.get("publicHoistPattern"));
-            let private_patterns = string_vec(settings.get("hoistPattern"));
+    if let Some(ref ver) = version
+        && compare_versions(ver, "11.0.0") < 0.0
+        && workspace_state.settings.hoist_workspace_packages
+    {
+        let public_patterns = string_vec(settings.get("publicHoistPattern"));
+        let private_patterns = string_vec(settings.get("hoistPattern"));
 
-            let mut taken: HashSet<String> = HashSet::new();
-            if let Some((_, root_importer)) = importers.iter().find(|(id, _)| id == ".") {
-                for field in DEPENDENCY_FIELDS {
-                    if let Some(deps) = root_importer.get(field).and_then(YamlValue::as_map) {
-                        for (alias, dep_val) in deps {
-                            if !reference_of(dep_val).is_some_and(|r| r.starts_with("link:")) {
-                                taken.insert(alias.to_lowercase());
-                            }
-                        }
-                    }
-                }
-            }
-            if let Some(hd) = settings
-                .get("hoistedDependencies")
-                .and_then(YamlValue::as_map)
-            {
-                for (_, aliases) in hd {
-                    if let Some(alias_map) = aliases.as_map() {
-                        for (alias, _) in alias_map {
+        let mut taken: HashSet<String> = HashSet::new();
+        if let Some((_, root_importer)) = importers.iter().find(|(id, _)| id == ".") {
+            for field in DEPENDENCY_FIELDS {
+                if let Some(deps) = root_importer.get(field).and_then(YamlValue::as_map) {
+                    for (alias, dep_val) in deps {
+                        if !reference_of(dep_val).is_some_and(|r| r.starts_with("link:")) {
                             taken.insert(alias.to_lowercase());
                         }
                     }
                 }
             }
+        }
+        if let Some(hd) = settings
+            .get("hoistedDependencies")
+            .and_then(YamlValue::as_map)
+        {
+            for (_, aliases) in hd {
+                if let Some(alias_map) = aliases.as_map() {
+                    for (alias, _) in alias_map {
+                        taken.insert(alias.to_lowercase());
+                    }
+                }
+            }
+        }
 
-            for (dir, name) in &projects {
-                if dir == &real_root || taken.contains(&name.to_lowercase()) {
-                    continue;
-                }
-                let Some(ht) = hoist_type_for(&public_patterns, &private_patterns, name) else {
-                    continue;
-                };
-                let location = hoist_folder(ht).join(name);
-                if filtered {
-                    pending.push((
-                        location,
-                        LinkSpec::FromLink {
-                            alias: name.clone(),
-                        },
-                    ));
-                } else {
-                    pending.push((
-                        location,
-                        LinkSpec::Linked {
-                            target_path: dir.clone(),
-                            alias: name.clone(),
-                        },
-                    ));
-                }
+        for (dir, name) in &projects {
+            if dir == &real_root || taken.contains(&name.to_lowercase()) {
+                continue;
+            }
+            let Some(ht) = hoist_type_for(&public_patterns, &private_patterns, name) else {
+                continue;
+            };
+            let location = hoist_folder(ht).join(name);
+            if filtered {
+                pending.push((
+                    location,
+                    LinkSpec::FromLink {
+                        alias: name.clone(),
+                    },
+                ));
+            } else {
+                pending.push((
+                    location,
+                    LinkSpec::Linked {
+                        target_path: dir.clone(),
+                        alias: name.clone(),
+                    },
+                ));
             }
         }
     }

@@ -10,6 +10,8 @@ pub mod error;
 #[cfg(not(target_arch = "wasm32"))]
 mod provider;
 #[cfg(not(target_arch = "wasm32"))]
+mod sys;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod watcher;
 
 #[cfg(not(target_arch = "wasm32"))]

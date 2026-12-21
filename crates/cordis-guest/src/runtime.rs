@@ -2,9 +2,9 @@ use alloc::boxed::Box;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use hashbrown::HashMap;
-use serde::{de::DeserializeOwned, Serialize};
+use serde::{Serialize, de::DeserializeOwned};
 
-use crate::codec::{decode, encode, GuestError};
+use crate::codec::{GuestError, decode, encode};
 use crate::host;
 
 type EventHandler = Box<dyn FnMut(&[u8]) -> Result<Vec<u8>, String> + Send>;
@@ -58,10 +58,10 @@ impl RuntimeState {
             if let Some(next_node) = self.nodes.get_mut(&next_id) {
                 next_node.prev = node.prev;
             }
-        } else if let Some(prev_id) = node.prev {
-            if let Some(list) = self.event_lists.get_mut(&node.event_name) {
-                list.tail = prev_id;
-            }
+        } else if let Some(prev_id) = node.prev
+            && let Some(list) = self.event_lists.get_mut(&node.event_name)
+        {
+            list.tail = prev_id;
         }
 
         true

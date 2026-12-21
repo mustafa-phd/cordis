@@ -6,11 +6,12 @@
 //! and relies on [`crate::host::WasmStoreState`] `Inject` capability enforcement.
 
 use crate::abi::{
-    decode_postcard, encode_postcard, CancelTimerRequest, CancelTimerResponse, EnvGetRequest,
-    EnvGetResponse, EnvListResponse, HttpRequestEnvelope, HttpResponseEnvelope, HttpRpcRequest,
-    HttpRpcResponse, LogRpcLevel, LogRpcRequest, RegisterRouteRequest, RegisterRouteResponse,
-    ScheduleTimerRequest, ScheduleTimerResponse, UnregisterRouteRequest, UnregisterRouteResponse,
-    WasmEventEnvelope, SERVICE_ENV, SERVICE_HTTP, SERVICE_LOGGER, SERVICE_SERVER, SERVICE_TIMER,
+    CancelTimerRequest, CancelTimerResponse, EnvGetRequest, EnvGetResponse, EnvListResponse,
+    HttpRequestEnvelope, HttpResponseEnvelope, HttpRpcRequest, HttpRpcResponse, LogRpcLevel,
+    LogRpcRequest, RegisterRouteRequest, RegisterRouteResponse, SERVICE_ENV, SERVICE_HTTP,
+    SERVICE_LOGGER, SERVICE_SERVER, SERVICE_TIMER, ScheduleTimerRequest, ScheduleTimerResponse,
+    UnregisterRouteRequest, UnregisterRouteResponse, WasmEventEnvelope, decode_postcard,
+    encode_postcard,
 };
 use crate::error::{WasmErrorContext, WasmHostError, WasmLifecycleStage};
 use crate::host::{WasmEvent, WasmRpcCallerContext, WasmRpcService};
@@ -223,17 +224,17 @@ impl TimerRegistryState {
 
     fn remove_fired(&self, timer_id: u64) {
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(entry) = guard.by_id.remove(&timer_id) {
-            if let Some(oid) = entry.owner_id {
-                let empty = if let Some(set) = guard.by_owner.get_mut(&oid) {
-                    set.remove(&timer_id);
-                    set.is_empty()
-                } else {
-                    false
-                };
-                if empty {
-                    guard.by_owner.remove(&oid);
-                }
+        if let Some(entry) = guard.by_id.remove(&timer_id)
+            && let Some(oid) = entry.owner_id
+        {
+            let empty = if let Some(set) = guard.by_owner.get_mut(&oid) {
+                set.remove(&timer_id);
+                set.is_empty()
+            } else {
+                false
+            };
+            if empty {
+                guard.by_owner.remove(&oid);
             }
         }
     }
@@ -671,19 +672,18 @@ impl ServerRouteRegistry {
         };
         let mut guard = self.inner.write().unwrap_or_else(|p| p.into_inner());
         let key = (route.method.clone(), route.path.clone());
-        if let Some(prev_id) = guard.by_key.insert(key, route_id) {
-            if let Some(prev) = guard.by_id.remove(&prev_id) {
-                if let Some(prev_owner) = prev.owner_id {
-                    let empty = if let Some(set) = guard.by_owner.get_mut(&prev_owner) {
-                        set.remove(&prev_id);
-                        set.is_empty()
-                    } else {
-                        false
-                    };
-                    if empty {
-                        guard.by_owner.remove(&prev_owner);
-                    }
-                }
+        if let Some(prev_id) = guard.by_key.insert(key, route_id)
+            && let Some(prev) = guard.by_id.remove(&prev_id)
+            && let Some(prev_owner) = prev.owner_id
+        {
+            let empty = if let Some(set) = guard.by_owner.get_mut(&prev_owner) {
+                set.remove(&prev_id);
+                set.is_empty()
+            } else {
+                false
+            };
+            if empty {
+                guard.by_owner.remove(&prev_owner);
             }
         }
         guard.by_id.insert(route_id, route);
@@ -710,12 +710,13 @@ impl ServerRouteRegistry {
         let key = (method.clone(), path.clone());
 
         let replacing_id = if let Some(&existing_id) = guard.by_key.get(&key) {
-            if let Some(existing) = guard.by_id.get(&existing_id) {
-                if owner_id.is_some() && existing.owner_id != owner_id {
-                    return Err(format!(
-                        "permission denied: route \"{method} {path}\" is already owned by another plugin"
-                    ));
-                }
+            if let Some(existing) = guard.by_id.get(&existing_id)
+                && owner_id.is_some()
+                && existing.owner_id != owner_id
+            {
+                return Err(format!(
+                    "permission denied: route \"{method} {path}\" is already owned by another plugin"
+                ));
             }
             Some(existing_id)
         } else {
@@ -745,19 +746,18 @@ impl ServerRouteRegistry {
         }
 
         let route_id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        if let Some(prev_id) = replacing_id {
-            if let Some(prev) = guard.by_id.remove(&prev_id) {
-                if let Some(prev_owner) = prev.owner_id {
-                    let empty = if let Some(set) = guard.by_owner.get_mut(&prev_owner) {
-                        set.remove(&prev_id);
-                        set.is_empty()
-                    } else {
-                        false
-                    };
-                    if empty {
-                        guard.by_owner.remove(&prev_owner);
-                    }
-                }
+        if let Some(prev_id) = replacing_id
+            && let Some(prev) = guard.by_id.remove(&prev_id)
+            && let Some(prev_owner) = prev.owner_id
+        {
+            let empty = if let Some(set) = guard.by_owner.get_mut(&prev_owner) {
+                set.remove(&prev_id);
+                set.is_empty()
+            } else {
+                false
+            };
+            if empty {
+                guard.by_owner.remove(&prev_owner);
             }
         }
 

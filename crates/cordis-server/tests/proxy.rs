@@ -10,7 +10,7 @@ use cordis_http::{
     HeaderPatch, Http, HttpConfig, HttpIntercept, RedirectMode, RequestBody, RequestConfig,
     WsMessage,
 };
-use cordis_server::proxy::{register, Policy, ProxyConfig, ProxyHandle};
+use cordis_server::proxy::{Policy, ProxyConfig, ProxyHandle, register};
 use cordis_server::{
     BodyLimit, HttpMiddleware, HttpResponseData, RouteOptions, Server, ServerConfig,
     ServerIntercept, WsHandler,

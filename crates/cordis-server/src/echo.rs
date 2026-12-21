@@ -32,10 +32,10 @@ impl EchoConfig {
 /// Builds an HTTP echo response preserving `content-type` if provided.
 pub fn build_echo_response(content_type: Option<&str>, body: Vec<u8>) -> HttpResponseData {
     let mut resp = HttpResponseData::new(200, body);
-    if let Some(ct) = content_type {
-        if !ct.is_empty() {
-            resp.headers.set("content-type", ct);
-        }
+    if let Some(ct) = content_type
+        && !ct.is_empty()
+    {
+        resp.headers.set("content-type", ct);
     }
     resp
 }
@@ -47,7 +47,7 @@ mod native {
     use crate::{HttpMiddleware, HttpRoute, RouteOptions, Server, ServerError, WsHandler, WsRoute};
     use cordis_core::Context;
 
-    use super::{build_echo_response, EchoConfig};
+    use super::{EchoConfig, build_echo_response};
 
     /// Handle owning the registered HTTP and WebSocket echo routes.
     pub struct EchoHandle {
@@ -98,7 +98,7 @@ mod native {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use native::{register, EchoHandle};
+pub use native::{EchoHandle, register};
 
 #[cfg(test)]
 mod tests {

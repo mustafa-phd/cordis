@@ -346,10 +346,8 @@ impl<'de> Parser<'de> {
             if let Ok(i) = slice.parse::<i64>() {
                 return Ok(ParsedNumber::Int(i));
             }
-            if !is_neg {
-                if let Ok(u) = slice.parse::<u64>() {
-                    return Ok(ParsedNumber::Uint(u));
-                }
+            if !is_neg && let Ok(u) = slice.parse::<u64>() {
+                return Ok(ParsedNumber::Uint(u));
             }
         }
         let f = slice

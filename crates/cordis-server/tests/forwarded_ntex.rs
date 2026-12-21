@@ -1,6 +1,6 @@
 #![cfg(all(not(target_arch = "wasm32"), feature = "forwarded"))]
 
-use cordis_server::forwarded::{evaluate, CompiledTrustProxy, TrustProxyConfig};
+use cordis_server::forwarded::{CompiledTrustProxy, TrustProxyConfig, evaluate};
 use ntex::web::test::TestRequest;
 
 #[tokio::test]

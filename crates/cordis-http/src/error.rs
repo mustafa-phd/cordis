@@ -437,7 +437,9 @@ mod tests {
         assert!(!display.contains("topsecret"));
 
         let debug = format!("{err:?}");
-        assert!(debug.contains("cause: Some(\"failed to dial http://proxy.internal:8080/tunnel\")"));
+        assert!(
+            debug.contains("cause: Some(\"failed to dial http://proxy.internal:8080/tunnel\")")
+        );
         assert!(!debug.contains("has_cause"));
         assert!(!debug.contains("s3cr3t"));
         assert!(!debug.contains("topsecret"));

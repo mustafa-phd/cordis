@@ -1,4 +1,4 @@
-use crate::abi::{encode_postcard, WasmEventEnvelope};
+use crate::abi::{WasmEventEnvelope, encode_postcard};
 use crate::error::WasmHostError;
 use crate::limits::{StoreDropGuard, StoreDropTracker, WasmResourceLimits};
 use crate::loader::WasmPluginObserver;
@@ -6,15 +6,15 @@ use cordis_core::{
     Context, CoreError, Disposable, EffectOutput, EventKey, EventOptions, Inject, SyncMode,
 };
 use cordis_fs::{
-    assert_location, resolve_path, DirEntry, Fs, StatOptions, WriteOptions, WriteSource,
+    DirEntry, Fs, StatOptions, WriteOptions, WriteSource, assert_location, resolve_path,
 };
-use futures_util::future::BoxFuture;
 use futures_util::StreamExt;
+use futures_util::future::BoxFuture;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
 use tokio::sync::mpsc::error::TrySendError;
-use tokio::sync::{mpsc, OnceCell};
+use tokio::sync::{OnceCell, mpsc};
 use url::Url;
 use wasmtime::StoreLimits;
 
@@ -366,12 +366,12 @@ impl WasmRpcCallerContext {
     /// Checks whether the caller is permitted to emit or schedule `event_name` using
     /// deny-by-default event allowlist enforcement for plugin callers.
     pub fn check_event_capability(&self, event_name: &str) -> Result<(), String> {
-        if let Some(allowed) = &self.allowed_events {
-            if !allowed.contains(event_name) {
-                return Err(format!(
-                    "capability denied: event \"{event_name}\" is not permitted"
-                ));
-            }
+        if let Some(allowed) = &self.allowed_events
+            && !allowed.contains(event_name)
+        {
+            return Err(format!(
+                "capability denied: event \"{event_name}\" is not permitted"
+            ));
         }
         Ok(())
     }

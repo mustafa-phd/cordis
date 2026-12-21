@@ -669,9 +669,11 @@ async fn lazy_admission_scales_with_hundreds_of_child_fibers_and_preserves_isola
         AccessErrorKind::NotProvided
     );
     assert!(non_isolated_contexts[0].service::<SharedSvc>().is_err());
-    assert!(iso_with_provider_children[0]
-        .service::<SharedSvc>()
-        .is_err());
+    assert!(
+        iso_with_provider_children[0]
+            .service::<SharedSvc>()
+            .is_err()
+    );
 
     // Register on root and on iso_with_provider.
     let root_disp = root.provide(Arc::new(SharedSvc { version: 1 })).unwrap();

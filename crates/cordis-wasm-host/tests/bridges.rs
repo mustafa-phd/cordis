@@ -7,15 +7,15 @@ use cordis_fs::{DirEntry as HostDirEntry, EntryType as HostEntryType, Stats as H
 use cordis_logger::LoggerService;
 use cordis_timer::CancellationScope;
 use cordis_wasm_host::{
-    decode_postcard, encode_postcard, env_rpc_service_from_map, http_rpc_service,
-    logger_rpc_service, logger_rpc_service_with_sink, server_rpc_service, timer_rpc_service,
-    timer_rpc_service_with_global_limit, CancelTimerRequest, CancelTimerResponse, EnvGetRequest,
-    EnvGetResponse, EnvListResponse, HttpRequestEnvelope, HttpResponseEnvelope, HttpRpcRequest,
-    HttpRpcResponse, LogRpcLevel, LogRpcRequest, RegisterRouteRequest, RegisterRouteResponse,
-    ScheduleTimerRequest, ScheduleTimerResponse, ServerRouteRegistry, UnregisterRouteRequest,
-    UnregisterRouteResponse, WasmEvent, WasmEventEnvelope, WasmPluginConfig, WasmPluginLoader,
-    WasmPluginObserver, WasmResourceLimits, WasmRpcCallerContext, SERVICE_ENV, SERVICE_HTTP,
-    SERVICE_LOGGER, SERVICE_SERVER, SERVICE_TIMER,
+    CancelTimerRequest, CancelTimerResponse, EnvGetRequest, EnvGetResponse, EnvListResponse,
+    HttpRequestEnvelope, HttpResponseEnvelope, HttpRpcRequest, HttpRpcResponse, LogRpcLevel,
+    LogRpcRequest, RegisterRouteRequest, RegisterRouteResponse, SERVICE_ENV, SERVICE_HTTP,
+    SERVICE_LOGGER, SERVICE_SERVER, SERVICE_TIMER, ScheduleTimerRequest, ScheduleTimerResponse,
+    ServerRouteRegistry, UnregisterRouteRequest, UnregisterRouteResponse, WasmEvent,
+    WasmEventEnvelope, WasmPluginConfig, WasmPluginLoader, WasmPluginObserver, WasmResourceLimits,
+    WasmRpcCallerContext, decode_postcard, encode_postcard, env_rpc_service_from_map,
+    http_rpc_service, logger_rpc_service, logger_rpc_service_with_sink, server_rpc_service,
+    timer_rpc_service, timer_rpc_service_with_global_limit,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};

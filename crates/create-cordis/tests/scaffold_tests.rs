@@ -6,8 +6,8 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use create_cordis::{
-    is_valid_cargo_name, parse_args, to_valid_cargo_name, try_parse_args,
-    validate_template_rel_path, ScaffoldOptions,
+    ScaffoldOptions, is_valid_cargo_name, parse_args, to_valid_cargo_name, try_parse_args,
+    validate_template_rel_path,
 };
 
 fn bin_path() -> &'static str {
@@ -64,10 +64,10 @@ fn run_cli_with(opts: CliRunOptions<'_>) -> CliRunResult {
     }
 
     let mut child = cmd.spawn().unwrap();
-    if let Some(mut stdin) = child.stdin.take() {
-        if let Some(data) = opts.stdin_data {
-            let _ = stdin.write_all(data.as_bytes());
-        }
+    if let Some(mut stdin) = child.stdin.take()
+        && let Some(data) = opts.stdin_data
+    {
+        let _ = stdin.write_all(data.as_bytes());
     }
     let out = child.wait_with_output().unwrap();
     let code = out.status.code().unwrap_or(1);
@@ -100,9 +100,10 @@ fn help_and_version_flags_document_offline_rust_and_wasm_cli() {
     for flag in ["--help", "-h"] {
         let r = run_cli(&[flag], None);
         assert_eq!(r.code, 0, "output: {}", r.output);
-        assert!(r
-            .stdout
-            .contains("Usage: create-cordis [options] [project-name]"));
+        assert!(
+            r.stdout
+                .contains("Usage: create-cordis [options] [project-name]")
+        );
         for opt in [
             "--dry-run",
             "--forced",
@@ -219,15 +220,17 @@ fn scaffolds_rust_app_default_and_wasm_plugin_offline() {
     assert!(!r2.cwd.join("my-plugin/package.json").exists());
     assert!(r2.stdout.contains("  cd my-plugin"));
     assert!(r2.stdout.contains("  cargo test"));
-    assert!(r2
-        .stdout
-        .contains("  cargo build --target wasm32-wasip2 --release"));
+    assert!(
+        r2.stdout
+            .contains("  cargo build --target wasm32-wasip2 --release")
+    );
     assert!(r2.stdout.contains("  cordis check"));
     assert!(r2.stdout.contains("  cordis doctor"));
     assert!(r2.stdout.contains("  cordis run"));
-    assert!(r2
-        .stdout
-        .contains("  cordis run --wasm ./target/wasm32-wasip2/release/my_plugin.wasm"));
+    assert!(
+        r2.stdout
+            .contains("  cordis run --wasm ./target/wasm32-wasip2/release/my_plugin.wasm")
+    );
 }
 
 #[test]
@@ -304,9 +307,10 @@ fn interactive_template_picker_selects_templates_and_handles_retry() {
     assert!(r1.stdout.contains("wasm-plugin"));
     assert!(r1.cwd.join("demo/src/lib.rs").exists());
     assert!(r1.cwd.join("demo/cordis.yml").exists());
-    assert!(r1
-        .stdout
-        .contains("  cargo build --target wasm32-wasip2 --release"));
+    assert!(
+        r1.stdout
+            .contains("  cargo build --target wasm32-wasip2 --release")
+    );
     assert!(r1.stdout.contains("  cordis run"));
 
     // 2. Invalid input followed by valid template name (rust-app)

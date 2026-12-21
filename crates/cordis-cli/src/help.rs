@@ -1,8 +1,8 @@
+use crate::Cli;
 use crate::command::{Command, OptionDef, Param};
 use crate::parser::{Input, Token};
 use crate::suggest::find_closest_match;
 use crate::types::{CliSyntaxError, Value};
-use crate::Cli;
 
 fn style_bold_green(text: &str, ansi: bool) -> String {
     if ansi {
@@ -312,19 +312,19 @@ pub fn format_error(cli: &Cli, command: &str, message: &str) -> String {
     let mut output = format!("{} {message}", style_bold_red("Error:", ansi));
 
     let parts: Vec<&str> = command.split('.').collect();
-    if let Some((first, rest)) = parts.split_first() {
-        if let Some((cmd, resolved_name)) = resolve_command_name(cli, first, rest, false) {
-            let display_name = get_display_name(cli, command);
-            let subcommands = cli.subcommands(&resolved_name, false);
-            output.push_str("\n\n");
-            output.push_str(&format_usage_line(
-                &display_name,
-                true,
-                !subcommands.is_empty(),
-                cmd.arguments(),
-                ansi,
-            ));
-        }
+    if let Some((first, rest)) = parts.split_first()
+        && let Some((cmd, resolved_name)) = resolve_command_name(cli, first, rest, false)
+    {
+        let display_name = get_display_name(cli, command);
+        let subcommands = cli.subcommands(&resolved_name, false);
+        output.push_str("\n\n");
+        output.push_str(&format_usage_line(
+            &display_name,
+            true,
+            !subcommands.is_empty(),
+            cmd.arguments(),
+            ansi,
+        ));
     }
 
     if !message.contains("--help") {

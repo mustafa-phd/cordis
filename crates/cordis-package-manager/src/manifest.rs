@@ -205,12 +205,12 @@ pub fn normalize_changes(
         if !is_valid_package_name(&name) {
             return Err(format!("invalid package name \"{name}\""));
         }
-        if let Some(ref s) = spec {
-            if s.trim().is_empty() {
-                return Err(format!(
-                    "invalid spec for \"{name}\", expected a non-empty string or null"
-                ));
-            }
+        if let Some(ref s) = spec
+            && s.trim().is_empty()
+        {
+            return Err(format!(
+                "invalid spec for \"{name}\", expected a non-empty string or null"
+            ));
         }
         result.push((name, spec));
     }
@@ -238,11 +238,7 @@ fn en_primary_weight(c: char) -> u32 {
 
 /// Tertiary weight: lowercase before uppercase (`a` < `A`) matching `localeCompare(b, 'en')`.
 fn en_tertiary_weight(c: char) -> u8 {
-    if c.is_ascii_uppercase() {
-        1
-    } else {
-        0
-    }
+    if c.is_ascii_uppercase() { 1 } else { 0 }
 }
 
 /// Compare two dependency keys in `en` locale order.
@@ -274,10 +270,10 @@ pub fn en_locale_cmp(a: &str, b: &str) -> Ordering {
 fn is_sorted(entries: &[(String, ManifestValue)]) -> bool {
     let mut prev: Option<&str> = None;
     for (key, _) in entries {
-        if let Some(p) = prev {
-            if en_locale_cmp(p, key) == Ordering::Greater {
-                return false;
-            }
+        if let Some(p) = prev
+            && en_locale_cmp(p, key) == Ordering::Greater
+        {
+            return false;
         }
         prev = Some(key.as_str());
     }
