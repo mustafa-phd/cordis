@@ -24,21 +24,12 @@ use tokio::sync::{mpsc, oneshot, Notify};
 
 use crate::body::HttpResponseData;
 use crate::error::{default_status_message, HttpError, ServerError};
+use crate::http_util::{collect_connection_tokens, HOP_BY_HOP_HEADERS};
 use crate::protocol::{WsAcceptOptions, DEFAULT_WS_MAX_PAYLOAD};
 
-static NEXT_WS_ID: AtomicU64 = AtomicU64::new(1);
+pub use crate::http_util::is_valid_http_token;
 
-const UPGRADE_HOP_BY_HOP_HEADERS: &[&str] = &[
-    "connection",
-    "keep-alive",
-    "proxy-authenticate",
-    "proxy-authorization",
-    "proxy-connection",
-    "te",
-    "trailer",
-    "transfer-encoding",
-    "upgrade",
-];
+static NEXT_WS_ID: AtomicU64 = AtomicU64::new(1);
 
 const RESERVED_WS_HANDSHAKE_HEADERS: &[&str] = &[
     "content-length",
@@ -285,40 +276,13 @@ impl ServerWebSocket {
     }
 }
 
-/// Returns `true` if `s` is a valid non-empty RFC 9110 HTTP token (`tchar+`).
-pub fn is_valid_http_token(s: &str) -> bool {
-    !s.is_empty()
-        && s.bytes().all(|b| {
-            matches!(
-                b,
-                b'!' | b'#'
-                    | b'$'
-                    | b'%'
-                    | b'&'
-                    | b'\''
-                    | b'*'
-                    | b'+'
-                    | b'-'
-                    | b'.'
-                    | b'^'
-                    | b'_'
-                    | b'`'
-                    | b'|'
-                    | b'~'
-                    | b'0'..=b'9'
-                    | b'A'..=b'Z'
-                    | b'a'..=b'z'
-            )
-        })
-}
-
 /// Sanitizes custom `WsAcceptOptions` handshake headers:
 /// - strips `\r` and `\n` characters from names and values
 /// - drops empty or syntactically invalid header names
 /// - blocks hop-by-hop headers (including tokens named in any `Connection` header)
 /// - blocks reserved WebSocket handshake headers (`Sec-WebSocket-*`, `Upgrade`, `Connection`, `Content-Length`)
 pub fn sanitize_ws_accept_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
-    let mut blocked: HashSet<String> = UPGRADE_HOP_BY_HOP_HEADERS
+    let mut blocked: HashSet<String> = HOP_BY_HOP_HEADERS
         .iter()
         .chain(RESERVED_WS_HANDSHAKE_HEADERS.iter())
         .map(|s| (*s).to_owned())
@@ -332,17 +296,7 @@ pub fn sanitize_ws_accept_headers(headers: &[(String, String)]) -> Vec<(String, 
             .trim()
             .to_ascii_lowercase();
         if clean_name == "connection" {
-            for field in raw_value.split(',') {
-                let normalized: String = field
-                    .chars()
-                    .filter(|&c| c != '\r' && c != '\n')
-                    .collect::<String>()
-                    .trim()
-                    .to_ascii_lowercase();
-                if !normalized.is_empty() {
-                    blocked.insert(normalized);
-                }
-            }
+            collect_connection_tokens(raw_value, &mut blocked);
         }
     }
 
@@ -388,24 +342,11 @@ pub fn format_upgrade_rejection(response: &HttpResponseData) -> Vec<u8> {
         lines.push(format!("HTTP/1.1 {status} {status_text}"));
     }
 
-    let mut blocked: HashSet<String> = UPGRADE_HOP_BY_HOP_HEADERS
-        .iter()
-        .map(|s| (*s).to_owned())
-        .collect();
+    let mut blocked: HashSet<String> = HOP_BY_HOP_HEADERS.iter().map(|s| (*s).to_owned()).collect();
     blocked.insert("content-length".to_owned());
 
     if let Some(conn) = response.headers.get("connection") {
-        for field in conn.split(',') {
-            let normalized: String = field
-                .chars()
-                .filter(|&c| c != '\r' && c != '\n')
-                .collect::<String>()
-                .trim()
-                .to_ascii_lowercase();
-            if !normalized.is_empty() {
-                blocked.insert(normalized);
-            }
-        }
+        collect_connection_tokens(&conn, &mut blocked);
     }
 
     for (raw_name, raw_value) in response.headers.iter() {

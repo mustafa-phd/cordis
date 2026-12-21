@@ -184,7 +184,7 @@ pub fn encode_health_report(
         let bytes = report.to_postcard().unwrap_or_default();
         (POSTCARD_CONTENT_TYPE, bytes)
     } else {
-        let bytes = serde_json::to_vec(report)
+        let bytes = crate::http_util::to_json_vec(report)
             .unwrap_or_else(|_| b"{\"status\":\"error\",\"indicators\":[]}".to_vec());
         ("application/json", bytes)
     }

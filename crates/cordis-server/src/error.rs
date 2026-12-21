@@ -105,6 +105,18 @@ impl HttpError {
         }
     }
 
+    /// Serializes this error directly to external HTTP `application/json` bytes
+    /// without intermediate `serde_json::Value` DOM allocations.
+    pub fn to_json_bytes(&self) -> Result<Vec<u8>, ServerError> {
+        crate::protocol::serialize_error_json(
+            self.status,
+            &self.message,
+            self.code.as_deref(),
+            self.details.as_ref(),
+        )
+        .map_err(|err| ServerError::internal(format!("json encode failed: {err}")))
+    }
+
     /// Converts this error into an external HTTP `application/json` payload.
     pub fn to_json(&self) -> serde_json::Value {
         self.to_envelope().to_json_value()
@@ -189,3 +201,44 @@ impl fmt::Display for ServerError {
 }
 
 impl std::error::Error for ServerError {}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+
+    #[test]
+    fn http_error_to_json_bytes_matches_to_json_with_nested_details() {
+        let mut nested = BTreeMap::new();
+        nested.insert("flag".to_owned(), RouteOptionValue::Bool(true));
+        nested.insert("count".to_owned(), RouteOptionValue::Int(42));
+        nested.insert("ratio".to_owned(), RouteOptionValue::Float(1.5));
+        nested.insert("empty".to_owned(), RouteOptionValue::Null);
+        nested.insert(
+            "items".to_owned(),
+            RouteOptionValue::Array(vec![
+                RouteOptionValue::String("a".to_owned()),
+                RouteOptionValue::Int(2),
+            ]),
+        );
+
+        let err = HttpError::new(422, Some("invalid payload"))
+            .with_details(RouteOptionValue::Map(nested));
+
+        let bytes = err.to_json_bytes().expect("serialization succeeds");
+        let from_bytes: serde_json::Value =
+            serde_json::from_slice(&bytes).expect("valid JSON bytes");
+        assert_eq!(from_bytes, err.to_json());
+    }
+
+    #[test]
+    fn http_error_to_json_bytes_omits_empty_details() {
+        let err = HttpError::new(404, Some("missing"));
+        let bytes = err.to_json_bytes().expect("serialization succeeds");
+        let from_bytes: serde_json::Value =
+            serde_json::from_slice(&bytes).expect("valid JSON bytes");
+        assert_eq!(from_bytes, err.to_json());
+        assert!(from_bytes.get("details").is_none());
+    }
+}

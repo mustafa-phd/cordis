@@ -17,9 +17,23 @@ pub mod body;
 pub mod error;
 pub mod events;
 pub mod health;
+pub mod http_util;
 pub mod protocol;
 pub mod route;
 pub mod wasm;
+
+#[cfg(feature = "acl")]
+pub mod acl;
+#[cfg(feature = "cors")]
+pub mod cors;
+#[cfg(feature = "echo")]
+pub mod echo;
+#[cfg(feature = "forwarded")]
+pub mod forwarded;
+#[cfg(feature = "proxy")]
+pub mod proxy;
+#[cfg(feature = "static-files")]
+pub mod static_files;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod compression;
