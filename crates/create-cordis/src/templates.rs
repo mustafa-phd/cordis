@@ -12,25 +12,23 @@ pub struct TemplateFile {
 /// Built-in offline starter templates bundled into `create-cordis`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BuiltinTemplate {
-    RustServer,
+    RustApp,
     WasmPlugin,
-    TsApp,
 }
 
 /// All built-in offline templates in interactive selection order.
-pub const BUILTIN_TEMPLATES: &[BuiltinTemplate] = &[
-    BuiltinTemplate::RustServer,
-    BuiltinTemplate::WasmPlugin,
-    BuiltinTemplate::TsApp,
-];
+pub const BUILTIN_TEMPLATES: &[BuiltinTemplate] =
+    &[BuiltinTemplate::RustApp, BuiltinTemplate::WasmPlugin];
+
+/// Comma-separated list of supported built-in template names.
+pub const SUPPORTED_TEMPLATE_NAMES: &str = "rust-app, wasm-plugin";
 
 impl BuiltinTemplate {
     /// O(1) lookup of a built-in template by its canonical CLI name.
     pub fn from_name(name: &str) -> Option<Self> {
         match name {
-            "rust-server" => Some(Self::RustServer),
+            "rust-app" => Some(Self::RustApp),
             "wasm-plugin" => Some(Self::WasmPlugin),
-            "ts-app" => Some(Self::TsApp),
             _ => None,
         }
     }
@@ -38,46 +36,56 @@ impl BuiltinTemplate {
     /// Canonical CLI name of the template.
     pub const fn name(self) -> &'static str {
         match self {
-            Self::RustServer => "rust-server",
+            Self::RustApp => "rust-app",
             Self::WasmPlugin => "wasm-plugin",
-            Self::TsApp => "ts-app",
         }
     }
 
     /// Short human-readable summary shown in the interactive template picker.
     pub const fn description(self) -> &'static str {
         match self {
-            Self::RustServer => "Cordis Rust server (ntex, tokio, postcard, wasmtime)",
-            Self::WasmPlugin => "Cordis WASM plugin (wasm32-unknown-unknown, serde, postcard)",
-            Self::TsApp => "Offline TypeScript Cordis starter (package.json)",
+            Self::RustApp => "Cordis Rust app (ntex, tokio, serde, futures-util, postcard)",
+            Self::WasmPlugin => {
+                "Cordis WASM plugin (wasm32-unknown-unknown, serde, postcard, wasm-bindgen)"
+            }
         }
-    }
-
-    /// Returns `true` when the template is a Cargo/Rust project (no `package.json`).
-    pub const fn is_rust(self) -> bool {
-        matches!(self, Self::RustServer | Self::WasmPlugin)
     }
 
     /// Static slice of embedded files for this template.
     pub const fn files(self) -> &'static [TemplateFile] {
         match self {
-            Self::RustServer => RUST_SERVER_FILES,
+            Self::RustApp => RUST_APP_FILES,
             Self::WasmPlugin => WASM_PLUGIN_FILES,
-            Self::TsApp => TS_APP_FILES,
         }
     }
 }
 
+/// Returns `true` if `name` is a valid Cargo package name using O(n) ASCII byte checks
+/// (zero `regex`).
+pub fn is_valid_cargo_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 /// Sanitizes an arbitrary project directory name into a valid Cargo package name
-/// using plain ASCII character scanning (zero `regex`).
+/// using O(n) ASCII byte scanning (zero `regex`).
 pub fn to_valid_cargo_name(project_name: &str) -> String {
-    let lowered = project_name.trim().to_ascii_lowercase();
-    let mut sanitized = String::with_capacity(lowered.len());
+    let trimmed_input = project_name.trim();
+    let mut sanitized = String::with_capacity(trimmed_input.len());
     let mut prev_dash = false;
 
-    for ch in lowered.chars() {
-        if ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_' {
-            sanitized.push(ch);
+    for b in trimmed_input.bytes() {
+        let lower = b.to_ascii_lowercase();
+        if lower.is_ascii_lowercase() || lower.is_ascii_digit() || lower == b'_' {
+            sanitized.push(lower as char);
             prev_dash = false;
         } else if !prev_dash && !sanitized.is_empty() {
             sanitized.push('-');
@@ -102,10 +110,11 @@ pub fn render_template_contents(contents: &str, project_name: &str, crate_name: 
         .replace("{{crate_name}}", crate_name)
 }
 
-/// Validates that an embedded template path is strictly relative, free of traversal
-/// or platform prefix components, and never targets `.git`.
+/// Validates that a template relative path is strictly relative, free of traversal,
+/// NUL bytes, backslashes, or platform prefix components, and never contains a `.git`
+/// path component (checked case-insensitively) at any depth.
 pub fn validate_template_rel_path(rel_path: &str) -> Result<PathBuf, String> {
-    if rel_path.is_empty() || rel_path.contains('\\') || rel_path.contains('\0') {
+    if rel_path.is_empty() || rel_path.bytes().any(|b| b == 0 || b == b'\\') {
         return Err(format!("unsafe template path \"{rel_path}\""));
     }
 
@@ -113,7 +122,10 @@ pub fn validate_template_rel_path(rel_path: &str) -> Result<PathBuf, String> {
     for comp in Path::new(rel_path).components() {
         match comp {
             Component::Normal(part) => {
-                if clean.as_os_str().is_empty() && part == ".git" {
+                if part
+                    .to_str()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(".git"))
+                {
                     return Err(format!("unsafe template path \"{rel_path}\""));
                 }
                 clean.push(part);
@@ -131,7 +143,7 @@ pub fn validate_template_rel_path(rel_path: &str) -> Result<PathBuf, String> {
     Ok(clean)
 }
 
-const RUST_SERVER_FILES: &[TemplateFile] = &[
+const RUST_APP_FILES: &[TemplateFile] = &[
     TemplateFile {
         path: "rust-toolchain.toml",
         contents: r#"[toolchain]
@@ -141,7 +153,9 @@ components = ["rustfmt", "clippy"]
     },
     TemplateFile {
         path: "Cargo.toml",
-        contents: r#"[package]
+        contents: r#"[workspace]
+
+[package]
 name = "{{project_name}}"
 version = "0.1.0"
 edition = "2021"
@@ -153,7 +167,6 @@ ntex = { version = "4.13.2", features = ["tokio"] }
 postcard = { version = "1.2.0", features = ["alloc"] }
 serde = { version = "1.0.230", features = ["derive"] }
 tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros"] }
-wasmtime = { version = "51.0.2", default-features = false, features = ["cranelift", "runtime", "std"] }
 "#,
     },
     TemplateFile {
@@ -163,21 +176,23 @@ wasmtime = { version = "51.0.2", default-features = false, features = ["cranelif
 use futures_util::future;
 use ntex::web;
 use serde::{Deserialize, Serialize};
-use wasmtime::Engine;
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct HealthPayload {
     service: String,
-    wasm_host_ready: bool,
+    status: String,
+}
+
+fn build_health_payload() -> HealthPayload {
+    HealthPayload {
+        service: "{{project_name}}".to_string(),
+        status: "ok".to_string(),
+    }
 }
 
 #[web::get("/health")]
-async fn health(engine: web::types::State<Engine>) -> web::HttpResponse {
-    let payload = future::ready(HealthPayload {
-        service: "{{project_name}}".to_string(),
-        wasm_host_ready: engine.precompile_module(b"\0asm\x01\0\0\0").is_ok(),
-    })
-    .await;
+async fn health() -> web::HttpResponse {
+    let payload = future::ready(build_health_payload()).await;
 
     match postcard::to_allocvec(&payload) {
         Ok(bytes) => web::HttpResponse::Ok()
@@ -189,18 +204,28 @@ async fn health(engine: web::types::State<Engine>) -> web::HttpResponse {
 
 #[ntex::main]
 async fn main() -> std::io::Result<()> {
-    let engine = Engine::default();
     let bind_addr = std::env::var("CORDIS_BIND").unwrap_or_else(|_| "127.0.0.1:8080".to_string());
     println!("Starting {{project_name}} on http://{bind_addr}");
 
-    web::HttpServer::new(move || {
-        web::App::new()
-            .state(engine.clone())
-            .service(health)
-    })
-    .bind(bind_addr)?
-    .run()
-    .await
+    web::HttpServer::new(async |_| web::App::new().service(health))
+        .bind(bind_addr, ntex::SharedCfg::default())?
+        .run()
+        .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn health_payload_postcard_round_trip() {
+        let payload = build_health_payload();
+        let encoded = postcard::to_allocvec(&payload).expect("encode payload");
+        let decoded: HealthPayload = postcard::from_bytes(&encoded).expect("decode payload");
+        assert_eq!(decoded, payload);
+        assert_eq!(decoded.service, "{{project_name}}");
+        assert_eq!(decoded.status, "ok");
+    }
 }
 "#,
     },
@@ -212,11 +237,13 @@ async fn main() -> std::io::Result<()> {
         path: "README.md",
         contents: r#"# {{project_name}}
 
-Minimal Cordis Rust server starter targeting Rust `1.99.1` with `ntex`, `tokio`, `serde`, `futures-util`, `postcard`, and `wasmtime`.
+Minimal Cordis Rust application starter targeting Rust `1.99.1` with `ntex`, `tokio`, `serde`, `futures-util`, and `postcard` (zero `regex` dependencies).
 
-## Run
+## Development
 
 ```bash
+cargo check
+cargo test
 cargo run
 ```
 "#,
@@ -234,7 +261,9 @@ targets = ["wasm32-unknown-unknown"]
     },
     TemplateFile {
         path: "Cargo.toml",
-        contents: r#"[package]
+        contents: r#"[workspace]
+
+[package]
 name = "{{project_name}}"
 version = "0.1.0"
 edition = "2021"
@@ -246,20 +275,30 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 postcard = { version = "1.2.0", features = ["alloc"] }
 serde = { version = "1.0.230", features = ["derive"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = "0.3"
+serde-wasm-bindgen = "0.6.5"
+wasm-bindgen = "0.2"
 "#,
     },
     TemplateFile {
         path: "src/lib.rs",
         contents: r#"#![forbid(unsafe_code)]
 
+//! Minimal WASM-only Cordis plugin using `serde`, `postcard`, `wasm-bindgen`,
+//! and `serde-wasm-bindgen` with zero JSON wire serialization and zero `regex`.
+
 use serde::{Deserialize, Serialize};
 
+/// Typed plugin request payload exchanged over binary `postcard` or `serde-wasm-bindgen`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginRequest {
     pub name: String,
     pub count: u32,
 }
 
+/// Typed plugin response payload returned over binary `postcard` or `serde-wasm-bindgen`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginResponse {
     pub greeting: String,
@@ -267,6 +306,7 @@ pub struct PluginResponse {
     pub plugin: String,
 }
 
+/// Pure Rust request handler runnable on both native and `wasm32-unknown-unknown` targets.
 pub fn handle_request(req: &PluginRequest) -> PluginResponse {
     let target = req.name.trim();
     let name = if target.is_empty() { "world" } else { target };
@@ -277,10 +317,62 @@ pub fn handle_request(req: &PluginRequest) -> PluginResponse {
     }
 }
 
+/// Binary `postcard` round-trip handler (zero JSON wire strings).
 pub fn handle_request_bytes(input: &[u8]) -> Result<Vec<u8>, postcard::Error> {
     let req: PluginRequest = postcard::from_bytes(input)?;
     let res = handle_request(&req);
     postcard::to_allocvec(&res)
+}
+
+#[cfg(target_arch = "wasm32")]
+mod wasm {
+    use serde::Serialize;
+    use wasm_bindgen::prelude::*;
+
+    use crate::{handle_request, handle_request_bytes, PluginRequest, PluginResponse};
+
+    fn js_type_error(op: &str, err: impl std::fmt::Display) -> JsValue {
+        js_sys::TypeError::new(&format!("{op}: {err}")).into()
+    }
+
+    fn js_error(op: &str, err: impl std::fmt::Display) -> JsValue {
+        js_sys::Error::new(&format!("{op}: {err}")).into()
+    }
+
+    /// Direct `serde-wasm-bindgen` request/response round-trip.
+    #[wasm_bindgen]
+    pub fn handle_request_wasm(request: JsValue) -> Result<JsValue, JsValue> {
+        let req: PluginRequest = serde_wasm_bindgen::from_value(request)
+            .map_err(|err| js_type_error("handle_request_wasm", err))?;
+        let res = handle_request(&req);
+        let serializer = serde_wasm_bindgen::Serializer::new().serialize_maps_as_objects(true);
+        res.serialize(&serializer)
+            .map_err(|err| js_error("handle_request_wasm", err))
+    }
+
+    /// Binary `postcard` request/response round-trip across the WASM boundary.
+    #[wasm_bindgen]
+    pub fn handle_request_bytes_wasm(input: &[u8]) -> Result<Vec<u8>, JsValue> {
+        handle_request_bytes(input).map_err(|err| js_type_error("handle_request_bytes_wasm", err))
+    }
+
+    /// Encode a JS request object into compact `postcard` bytes for binary transport.
+    #[wasm_bindgen]
+    pub fn encode_request_bytes_wasm(request: JsValue) -> Result<Vec<u8>, JsValue> {
+        let req: PluginRequest = serde_wasm_bindgen::from_value(request)
+            .map_err(|err| js_type_error("encode_request_bytes_wasm", err))?;
+        postcard::to_allocvec(&req).map_err(|err| js_error("encode_request_bytes_wasm", err))
+    }
+
+    /// Decode compact `postcard` response bytes into a JS object.
+    #[wasm_bindgen]
+    pub fn decode_response_bytes_wasm(bytes: &[u8]) -> Result<JsValue, JsValue> {
+        let res: PluginResponse = postcard::from_bytes(bytes)
+            .map_err(|err| js_type_error("decode_response_bytes_wasm", err))?;
+        let serializer = serde_wasm_bindgen::Serializer::new().serialize_maps_as_objects(true);
+        res.serialize(&serializer)
+            .map_err(|err| js_error("decode_response_bytes_wasm", err))
+    }
 }
 
 #[cfg(test)]
@@ -288,17 +380,50 @@ mod tests {
     use super::*;
 
     #[test]
-    fn postcard_round_trip() {
+    fn handles_request_and_increments_count() {
         let req = PluginRequest {
-            name: "cordis".to_string(),
-            count: 1,
+            name: "  Cordis  ".to_string(),
+            count: 41,
         };
-        let encoded = postcard::to_allocvec(&req).unwrap();
-        let out = handle_request_bytes(&encoded).unwrap();
-        let decoded: PluginResponse = postcard::from_bytes(&out).unwrap();
-        assert_eq!(decoded.greeting, "Hello, cordis!");
-        assert_eq!(decoded.count, 2);
-        assert_eq!(decoded.plugin, "{{project_name}}");
+        let res = handle_request(&req);
+        assert_eq!(res.greeting, "Hello, Cordis!");
+        assert_eq!(res.count, 42);
+        assert_eq!(res.plugin, "{{project_name}}");
+    }
+
+    #[test]
+    fn handles_blank_name_with_default() {
+        let req = PluginRequest {
+            name: "   ".to_string(),
+            count: 0,
+        };
+        let res = handle_request(&req);
+        assert_eq!(res.greeting, "Hello, world!");
+        assert_eq!(res.count, 1);
+    }
+
+    #[test]
+    fn postcard_binary_round_trip() {
+        let req = PluginRequest {
+            name: "wasm".to_string(),
+            count: 7,
+        };
+        let encoded = postcard::to_allocvec(&req).expect("encode request");
+        let out = handle_request_bytes(&encoded).expect("handle postcard bytes");
+        let decoded: PluginResponse = postcard::from_bytes(&out).expect("decode response");
+        assert_eq!(
+            decoded,
+            PluginResponse {
+                greeting: "Hello, wasm!".to_string(),
+                count: 8,
+                plugin: "{{project_name}}".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn postcard_rejects_empty_payload() {
+        assert!(handle_request_bytes(&[]).is_err());
     }
 }
 "#,
@@ -311,81 +436,14 @@ mod tests {
         path: "README.md",
         contents: r#"# {{project_name}}
 
-Minimal Cordis WASM plugin starter targeting `wasm32-unknown-unknown` with `serde` and `postcard` binary framing.
+Minimal Cordis WASM plugin starter targeting `wasm32-unknown-unknown` with `serde`, `postcard`, `wasm-bindgen`, and `serde-wasm-bindgen`.
 
-## Build
+## Development
 
 ```bash
+cargo test
 cargo build --target wasm32-unknown-unknown --release
 ```
-"#,
-    },
-];
-
-const TS_APP_FILES: &[TemplateFile] = &[
-    TemplateFile {
-        path: "package.json",
-        contents: r#"{
-  "name": "{{project_name}}",
-  "version": "0.1.0",
-  "private": true,
-  "type": "module",
-  "scripts": {
-    "start": "cordis start",
-    "build": "tsc"
-  },
-  "dependencies": {
-    "cordis": "^4.0.0"
-  },
-  "devDependencies": {
-    "typescript": "^5.8.0"
-  }
-}
-"#,
-    },
-    TemplateFile {
-        path: "tsconfig.json",
-        contents: r#"{
-  "compilerOptions": {
-    "target": "ES2022",
-    "module": "ESNext",
-    "moduleResolution": "Bundler",
-    "strict": true,
-    "outDir": "dist",
-    "rootDir": "src",
-    "skipLibCheck": true
-  },
-  "include": ["src"]
-}
-"#,
-    },
-    TemplateFile {
-        path: "src/index.ts",
-        contents: r#"import { Context } from 'cordis'
-
-export const name = '{{project_name}}'
-
-export function apply(ctx: Context) {
-  ctx.on('ready', () => {
-    console.log('{{project_name}} is ready')
-  })
-}
-"#,
-    },
-    TemplateFile {
-        path: ".gitignore",
-        contents: "node_modules\ndist\n",
-    },
-    TemplateFile {
-        path: "README.md",
-        contents: r#"# {{project_name}}
-
-Offline TypeScript Cordis starter project.
-
-## Scripts
-
-- `npm install` (or `yarn` / `pnpm install`)
-- `npm run start`
 "#,
     },
 ];
@@ -397,18 +455,15 @@ mod tests {
     #[test]
     fn builtin_template_lookup_and_metadata() {
         assert_eq!(
-            BuiltinTemplate::from_name("rust-server"),
-            Some(BuiltinTemplate::RustServer)
+            BuiltinTemplate::from_name("rust-app"),
+            Some(BuiltinTemplate::RustApp)
         );
         assert_eq!(
             BuiltinTemplate::from_name("wasm-plugin"),
             Some(BuiltinTemplate::WasmPlugin)
         );
-        assert_eq!(
-            BuiltinTemplate::from_name("ts-app"),
-            Some(BuiltinTemplate::TsApp)
-        );
         assert_eq!(BuiltinTemplate::from_name("@cordisjs/boilerplate"), None);
+        assert_eq!(BuiltinTemplate::from_name("ts-app"), None);
         assert_eq!(BuiltinTemplate::from_name(""), None);
 
         for &tpl in BUILTIN_TEMPLATES {
@@ -426,17 +481,24 @@ mod tests {
     }
 
     #[test]
-    fn cargo_name_sanitization() {
+    fn cargo_name_validation_and_sanitization() {
+        assert!(is_valid_cargo_name("demo"));
+        assert!(is_valid_cargo_name("my-app_1"));
+        assert!(!is_valid_cargo_name(""));
+        assert!(!is_valid_cargo_name("123app"));
+        assert!(!is_valid_cargo_name("-bad"));
+        assert!(!is_valid_cargo_name("my app"));
+
         assert_eq!(to_valid_cargo_name("demo"), "demo");
-        assert_eq!(to_valid_cargo_name("my-server"), "my-server");
-        assert_eq!(to_valid_cargo_name("My Server!"), "my-server");
+        assert_eq!(to_valid_cargo_name("my-app"), "my-app");
+        assert_eq!(to_valid_cargo_name("My App!"), "my-app");
         assert_eq!(to_valid_cargo_name("123app"), "cordis-123app");
         assert_eq!(to_valid_cargo_name("___"), "cordis-app");
         assert_eq!(to_valid_cargo_name(""), "cordis-app");
     }
 
     #[test]
-    fn rejects_unsafe_template_paths() {
+    fn rejects_unsafe_template_paths_including_case_insensitive_git() {
         for bad in [
             "",
             "../escape.txt",
@@ -446,6 +508,10 @@ mod tests {
             "src/main.rs\0",
             ".git/HEAD",
             ".git",
+            ".GIT/config",
+            ".Git/hooks/post-checkout",
+            "nested/.git/HEAD",
+            "nested/.GIT/config",
         ] {
             assert!(
                 validate_template_rel_path(bad).is_err(),

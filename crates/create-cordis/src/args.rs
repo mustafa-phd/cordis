@@ -2,8 +2,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-/// Supported package managers for `--pm` / `--package-manager`.
-pub const SUPPORTED_PACKAGE_MANAGERS: &[&str] = &["npm", "yarn", "pnpm", "bun"];
+use crate::templates::{BuiltinTemplate, SUPPORTED_TEMPLATE_NAMES};
 
 /// Error returned when CLI argument parsing or validation fails.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,12 +23,6 @@ pub struct CreateArgs {
     pub forced: bool,
     pub git: bool,
     pub help: bool,
-    pub has_mirror: bool,
-    pub mirror: Option<String>,
-    pub package_manager: Option<String>,
-    pub prod: bool,
-    pub ref_tag: Option<String>,
-    pub skip_install: bool,
     pub template: Option<String>,
     pub version: bool,
     pub yes: bool,
@@ -42,7 +35,6 @@ pub struct ScaffoldOptions {
     pub name: String,
     pub version: String,
     pub template: String,
-    pub timeout_ms: Option<u64>,
 }
 
 impl Default for ScaffoldOptions {
@@ -50,8 +42,7 @@ impl Default for ScaffoldOptions {
         Self {
             name: "cordis".to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
-            template: "@cordisjs/boilerplate".to_string(),
-            timeout_ms: None,
+            template: BuiltinTemplate::RustApp.name().to_string(),
         }
     }
 }
@@ -66,11 +57,10 @@ impl ScaffoldOptions {
     }
 }
 
-/// Parses command-line arguments matching `packages/create/src/index.ts`,
-/// ignoring unknown flags for backward compatibility with existing callers.
+/// Parses command-line arguments leniently, falling back to defaults on error.
 ///
-/// Prefer [`try_parse_args`] when unknown flags and invalid `--pm` values
-/// should be rejected with an error.
+/// Prefer [`try_parse_args`] when unknown flags, missing flag values, or invalid
+/// template names should be rejected with an error.
 pub fn parse_args<I, S>(args: I) -> CreateArgs
 where
     I: IntoIterator<Item = S>,
@@ -79,8 +69,8 @@ where
     parse_args_inner(args, false).unwrap_or_default()
 }
 
-/// Parses and validates command-line arguments, rejecting unknown flags and
-/// unsupported `--pm` / `--package-manager` values.
+/// Parses and validates command-line arguments, rejecting unknown flags, missing
+/// or flag-prefixed option values, and unsupported template names.
 pub fn try_parse_args<I, S>(args: I) -> Result<CreateArgs, ArgParseError>
 where
     I: IntoIterator<Item = S>,
@@ -125,25 +115,10 @@ where
                 "forced" | "force" | "overwrite" => parsed.forced = true,
                 "git" => parsed.git = true,
                 "help" => parsed.help = true,
-                "prod" => parsed.prod = true,
-                "skip-install" => parsed.skip_install = true,
                 "version" => parsed.version = true,
                 "yes" => parsed.yes = true,
-                "mirror" => {
-                    parsed.has_mirror = true;
-                    let val = consume_string_value(&items, &mut i, inline_val);
-                    parsed.mirror = Some(val);
-                }
-                "pm" | "package-manager" => {
-                    let val = consume_string_value(&items, &mut i, inline_val);
-                    parsed.package_manager = Some(val);
-                }
-                "ref" => {
-                    let val = consume_string_value(&items, &mut i, inline_val);
-                    parsed.ref_tag = Some(val);
-                }
                 "template" => {
-                    let val = consume_string_value(&items, &mut i, inline_val);
+                    let val = consume_required_value(&items, &mut i, inline_val, "--template")?;
                     parsed.template = Some(val);
                 }
                 _ => {
@@ -170,20 +145,16 @@ where
                     'f' => parsed.forced = true,
                     'g' => parsed.git = true,
                     'h' => parsed.help = true,
-                    'p' => parsed.prod = true,
                     'v' => parsed.version = true,
                     'y' => parsed.yes = true,
-                    'm' if is_last => {
-                        parsed.has_mirror = true;
-                        let val = consume_string_value(&items, &mut i, inline_val.clone());
-                        parsed.mirror = Some(val);
-                    }
-                    'r' if is_last => {
-                        let val = consume_string_value(&items, &mut i, inline_val.clone());
-                        parsed.ref_tag = Some(val);
-                    }
-                    't' if is_last => {
-                        let val = consume_string_value(&items, &mut i, inline_val.clone());
+                    't' => {
+                        if !is_last {
+                            return Err(ArgParseError(
+                                "missing value for -t (must be followed by a template name)"
+                                    .to_string(),
+                            ));
+                        }
+                        let val = consume_required_value(&items, &mut i, inline_val.clone(), "-t")?;
                         parsed.template = Some(val);
                     }
                     _ => {
@@ -203,42 +174,43 @@ where
         i += 1;
     }
 
-    if let Some(raw_pm) = parsed.package_manager.take() {
-        let pm = raw_pm.trim().to_string();
-        if strict
-            && !parsed.help
-            && !parsed.version
-            && !SUPPORTED_PACKAGE_MANAGERS.contains(&pm.as_str())
-        {
-            let detail = if pm.is_empty() {
-                String::new()
-            } else {
-                format!(" {pm}")
-            };
-            return Err(ArgParseError(format!(
-                "unsupported package manager{detail}. Supported: {}",
-                SUPPORTED_PACKAGE_MANAGERS.join(", ")
-            )));
+    if strict && !parsed.help && !parsed.version {
+        if let Some(ref tpl) = parsed.template {
+            if BuiltinTemplate::from_name(tpl).is_none() {
+                return Err(ArgParseError(format!(
+                    "unknown template \"{tpl}\". Supported templates: {SUPPORTED_TEMPLATE_NAMES}"
+                )));
+            }
         }
-        parsed.package_manager = Some(pm);
     }
 
     Ok(parsed)
 }
 
-fn consume_string_value(items: &[String], index: &mut usize, inline: Option<String>) -> String {
+fn consume_required_value(
+    items: &[String],
+    index: &mut usize,
+    inline: Option<String>,
+    flag_name: &str,
+) -> Result<String, ArgParseError> {
     if let Some(v) = inline {
-        return v;
+        let trimmed = v.trim();
+        if trimmed.is_empty() || trimmed.starts_with('-') {
+            return Err(ArgParseError(format!("missing value for {flag_name}")));
+        }
+        return Ok(trimmed.to_string());
     }
-    if *index + 1 < items.len() && !items[*index + 1].starts_with('-') {
-        *index += 1;
-        items[*index].clone()
-    } else {
-        String::new()
+    if *index + 1 < items.len() {
+        let next = items[*index + 1].trim();
+        if !next.is_empty() && !next.starts_with('-') {
+            *index += 1;
+            return Ok(next.to_string());
+        }
     }
+    Err(ArgParseError(format!("missing value for {flag_name}")))
 }
 
-/// Renders CLI usage text matching `packages/create/src/index.ts:L552-L572`.
+/// Renders CLI usage text for the offline Rust & WASM scaffolder.
 pub fn format_help(name: Option<&str>) -> String {
     let cmd = match name {
         Some(n) if !n.is_empty() => format!("create-{n}"),
@@ -247,6 +219,8 @@ pub fn format_help(name: Option<&str>) -> String {
     [
         format!("Usage: {cmd} [options] [project-name]"),
         String::new(),
+        "Offline Rust and WASM scaffolder for Cordis applications and plugins.".to_string(),
+        String::new(),
         "Options:".to_string(),
         "  -d, --dry-run                     Preview planned actions and files without writing"
             .to_string(),
@@ -254,18 +228,15 @@ pub fn format_help(name: Option<&str>) -> String {
         "                                    Overwrite target directory if it exists".to_string(),
         "  -g, --git                         Initialize a git repository".to_string(),
         "  -h, --help                        Display this help message".to_string(),
-        "  -m, --mirror <url>                Specify a custom npm registry mirror".to_string(),
-        "  -p, --prod                        Remove devDependencies and workspaces from package.json"
-            .to_string(),
-        "      --pm, --package-manager <pm>  Specify package manager (npm, yarn, pnpm, bun)"
-            .to_string(),
-        "  -r, --ref <tag>                   Specify a template dist-tag (default: latest)"
-            .to_string(),
-        "      --skip-install                Skip dependency installation".to_string(),
-        "  -t, --template <name|pkg>         Built-in template (rust-server, wasm-plugin, ts-app) or npm package"
-            .to_string(),
+        format!(
+            "  -t, --template <name>             Built-in offline template ({SUPPORTED_TEMPLATE_NAMES}; default: rust-app)"
+        ),
         "  -v, --version                     Display version number".to_string(),
-        "  -y, --yes                         Skip interactive prompts and skip installation"
+        "  -y, --yes                         Skip interactive prompts and use defaults".to_string(),
+        String::new(),
+        "Next steps after scaffolding:".to_string(),
+        "  rust-app:    cargo check && cargo test && cargo run".to_string(),
+        "  wasm-plugin: cargo test && cargo build --target wasm32-unknown-unknown --release"
             .to_string(),
     ]
     .join("\n")
@@ -276,19 +247,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_pm_package_manager_and_skip_install() {
-        let args = try_parse_args(["my-app", "--pm", "pnpm", "--skip-install"]).unwrap();
+    fn parses_template_and_flags() {
+        let args = try_parse_args(["my-app", "--template", "wasm-plugin", "--yes"]).unwrap();
         assert_eq!(args.project.as_deref(), Some("my-app"));
-        assert_eq!(args.package_manager.as_deref(), Some("pnpm"));
-        assert!(args.skip_install);
+        assert_eq!(args.template.as_deref(), Some("wasm-plugin"));
+        assert!(args.yes);
 
-        let args2 = try_parse_args(["--package-manager=bun"]).unwrap();
-        assert_eq!(args2.package_manager.as_deref(), Some("bun"));
-        assert!(!args2.skip_install);
+        let args2 = try_parse_args(["--template=rust-app"]).unwrap();
+        assert_eq!(args2.template.as_deref(), Some("rust-app"));
 
-        // Last --pm wins
-        let args3 = try_parse_args(["--pm", "yarn", "--package-manager", "npm"]).unwrap();
-        assert_eq!(args3.package_manager.as_deref(), Some("npm"));
+        let args3 = try_parse_args(["-t", "wasm-plugin", "demo"]).unwrap();
+        assert_eq!(args3.template.as_deref(), Some("wasm-plugin"));
+        assert_eq!(args3.project.as_deref(), Some("demo"));
     }
 
     #[test]
@@ -309,36 +279,53 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unknown_flags_and_invalid_package_managers() {
+    fn rejects_missing_flag_values_and_flag_prefixed_values() {
+        for bad in [
+            vec!["--template"],
+            vec!["--template", "--yes"],
+            vec!["--template", "-y"],
+            vec!["--template="],
+            vec!["--template=-y"],
+            vec!["-t"],
+            vec!["-t", "--yes"],
+            vec!["-t="],
+            vec!["-ty"],
+        ] {
+            let err = try_parse_args(bad.clone()).unwrap_err();
+            assert!(
+                err.to_string().contains("missing value"),
+                "expected missing value error for {bad:?}, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_unknown_flags_and_unknown_templates() {
         let err = try_parse_args(["--unknown-flag"]).unwrap_err();
         assert_eq!(err.to_string(), "unknown option --unknown-flag");
 
         let err = try_parse_args(["-z"]).unwrap_err();
         assert_eq!(err.to_string(), "unknown option -z");
 
-        let err = try_parse_args(["--pm", "invalid"]).unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "unsupported package manager invalid. Supported: npm, yarn, pnpm, bun"
-        );
-
-        let err = try_parse_args(["--pm"]).unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "unsupported package manager. Supported: npm, yarn, pnpm, bun"
-        );
+        let err = try_parse_args(["--template", "@cordisjs/boilerplate"]).unwrap_err();
+        assert!(err.to_string().contains("unknown template"));
+        assert!(err.to_string().contains("rust-app, wasm-plugin"));
     }
 
     #[test]
-    fn create_args_postcard_round_trip() {
+    fn default_options_use_rust_app_and_round_trip_postcard() {
+        let opts = ScaffoldOptions::default();
+        assert_eq!(opts.template, "rust-app");
+        let bytes = opts.to_postcard().unwrap();
+        assert_eq!(ScaffoldOptions::from_postcard(&bytes).unwrap(), opts);
+
         let args = try_parse_args([
             "demo",
             "--yes",
             "--dry-run",
             "--overwrite",
-            "--pm",
-            "pnpm",
-            "--skip-install",
+            "--template",
+            "wasm-plugin",
         ])
         .unwrap();
         let bytes = postcard::to_allocvec(&args).unwrap();
