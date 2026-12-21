@@ -1,9 +1,12 @@
+use std::any::Any;
 use std::collections::BTreeSet;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use cordis_core::lock::lock;
-use cordis_core::{Context, EventKey, EventOptions, ValidationError};
+use cordis_core::{Context, CoreError, EventKey, EventOptions, ValidationError};
+use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
 
 use crate::body::{HttpResponseData, Request, Response};
@@ -300,6 +303,20 @@ fn run_http_routes(
     })
 }
 
+pub(super) fn panic_payload_message(payload: Box<dyn Any + Send>) -> String {
+    match payload.downcast::<&'static str>() {
+        Ok(msg) => (*msg).to_owned(),
+        Err(payload) => match payload.downcast::<String>() {
+            Ok(msg) => *msg,
+            Err(_) => "non-string panic payload".to_owned(),
+        },
+    }
+}
+
+fn panic_to_server_error(context: &str, payload: Box<dyn Any + Send>) -> ServerError {
+    ServerError::Internal(format!("{context}: {}", panic_payload_message(payload)))
+}
+
 pub(super) async fn handle_request_error(
     state: &Arc<ServerState>,
     req: &Request,
@@ -315,21 +332,35 @@ pub(super) async fn handle_request_error(
         req: req.clone(),
         res: res.clone(),
     });
-    let cascade_res = state
-        .ctx
-        .events()
-        .cascade_async::<ServerErrorEvent, _>(err_payload, move || {
-            Box::pin(async move {
-                err_state.handle_error(&req_clone, &err_clone, &res_clone);
-                Ok(Ok(()))
+    let cascade_res = AssertUnwindSafe(async {
+        state
+            .ctx
+            .events()
+            .cascade_async::<ServerErrorEvent, _>(err_payload, move || {
+                Box::pin(async move {
+                    err_state.handle_error(&req_clone, &err_clone, &res_clone);
+                    Ok(Ok(()))
+                })
             })
-        })
-        .await;
+            .await
+    })
+    .catch_unwind()
+    .await;
 
     match cascade_res {
-        Ok(Ok(())) => {}
-        Ok(Err(handler_err)) => state.handle_error(req, &handler_err, res),
-        Err(core_err) => state.handle_error(req, &ServerError::from(core_err), res),
+        Ok(Ok(Ok(()))) => {}
+        Ok(Ok(Err(handler_err))) => state.handle_error(req, &handler_err, res),
+        Ok(Err(CoreError::Panic(msg))) => {
+            res.reset();
+            let panic_err = ServerError::Internal(msg);
+            state.handle_error(req, &panic_err, res);
+        }
+        Ok(Err(core_err)) => state.handle_error(req, &ServerError::from(core_err), res),
+        Err(panic_payload) => {
+            res.reset();
+            let panic_err = panic_to_server_error("server/error handler panicked", panic_payload);
+            state.handle_error(req, &panic_err, res);
+        }
     }
 }
 
@@ -339,14 +370,33 @@ pub(super) async fn dispatch_http_request(state: &Arc<ServerState>, req: &Reques
             req: req.clone(),
             res: res.clone(),
         });
-        match state
-            .ctx
-            .events()
-            .cascade_async::<ServerRequestEvent, _>(payload, || Box::pin(async { Ok(Ok(())) }))
-            .await
+        match AssertUnwindSafe(async {
+            state
+                .ctx
+                .events()
+                .cascade_async::<ServerRequestEvent, _>(payload, || Box::pin(async { Ok(Ok(())) }))
+                .await
+        })
+        .catch_unwind()
+        .await
         {
-            Ok(inner) => inner,
-            Err(core_err) => Err(ServerError::from(core_err)),
+            Ok(Ok(Err(ServerError::Core(CoreError::Panic(msg))))) => {
+                res.reset();
+                Err(ServerError::Internal(msg))
+            }
+            Ok(Ok(inner)) => inner,
+            Ok(Err(CoreError::Panic(msg))) => {
+                res.reset();
+                Err(ServerError::Internal(msg))
+            }
+            Ok(Err(core_err)) => Err(ServerError::from(core_err)),
+            Err(panic_payload) => {
+                res.reset();
+                Err(panic_to_server_error(
+                    "request handler panicked",
+                    panic_payload,
+                ))
+            }
         }
     } else {
         res.set_status(400);
@@ -358,10 +408,24 @@ pub(super) async fn dispatch_http_request(state: &Arc<ServerState>, req: &Reques
         && let Some(hooks) = res.matched_hooks()
     {
         for hook in &hooks.on_send {
-            if let Err(err) = hook(req.clone(), res.clone()).await {
-                res.reset();
-                request_result = Err(err);
-                break;
+            match AssertUnwindSafe(async { hook(req.clone(), res.clone()).await })
+                .catch_unwind()
+                .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    res.reset();
+                    request_result = Err(err);
+                    break;
+                }
+                Err(panic_payload) => {
+                    res.reset();
+                    request_result = Err(panic_to_server_error(
+                        "on_send hook panicked",
+                        panic_payload,
+                    ));
+                    break;
+                }
             }
         }
     }
@@ -369,15 +433,25 @@ pub(super) async fn dispatch_http_request(state: &Arc<ServerState>, req: &Reques
     if let Err(mut err) = request_result {
         if let Some(hooks) = res.matched_hooks() {
             for hook in &hooks.on_error {
-                match hook(err.clone(), req.clone(), res.clone()).await {
-                    Ok(()) => {
+                match AssertUnwindSafe(async { hook(err.clone(), req.clone(), res.clone()).await })
+                    .catch_unwind()
+                    .await
+                {
+                    Ok(Ok(())) => {
                         if res.claimed() {
                             return;
                         }
                     }
-                    Err(hook_err) => {
+                    Ok(Err(hook_err)) => {
                         err = hook_err;
                         break;
+                    }
+                    Err(panic_payload) => {
+                        res.reset();
+                        let panic_err =
+                            panic_to_server_error("on_error hook panicked", panic_payload);
+                        state.handle_error(req, &panic_err, res);
+                        return;
                     }
                 }
             }
