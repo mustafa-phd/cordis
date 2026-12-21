@@ -17,6 +17,7 @@ use crate::error::HttpError;
 use crate::events::{ClientWebSocket, FetchInit, WebSocketInit, WsMessage};
 use crate::proxy_pool::{LruProxyPool, PROXY_DISPATCHER_CACHE_LIMIT};
 use crate::socks::ConnectTimeoutRegistry;
+use crate::ssrf::SsrfDnsCache;
 use crate::tls::{HttpTlsConfig, build_rustls_client_config};
 
 use super::HttpTransport;
@@ -131,11 +132,13 @@ impl NtexHttpTransport {
         let count = worker_count.clamp(MIN_WORKERS, MAX_WORKERS);
         let mut workers = Vec::with_capacity(count);
         let mut threads = Vec::with_capacity(count);
+        let shared_dns_cache = SsrfDnsCache::new();
 
         for idx in 0..count {
             let (tx, mut rx) = mpsc::unbounded_channel::<WorkerCmd>();
             let worker_http_tls = Arc::clone(&http_tls);
             let worker_ws_tls = Arc::clone(&ws_tls);
+            let worker_dns_cache = shared_dns_cache.clone();
             let handle = std::thread::Builder::new()
                 .name(format!("cordis-http-ntex-{idx}"))
                 .spawn(move || {
@@ -148,6 +151,8 @@ impl NtexHttpTransport {
                         let direct_connector = DirectConnector {
                             connect_timeouts: connect_timeouts.clone(),
                             pinned_addrs: PinnedAddrRegistry::new(),
+                            block_private_ips: false,
+                            dns_cache: None,
                         };
                         let default_client = Client::builder()
                             .connector(direct_connector.clone())
@@ -156,6 +161,19 @@ impl NtexHttpTransport {
                                     .connector(direct_connector),
                             )
                             .build(build_shared_client_cfg("CORDIS-HTTP"));
+                        let guarded_connector = DirectConnector {
+                            connect_timeouts: connect_timeouts.clone(),
+                            pinned_addrs: PinnedAddrRegistry::new(),
+                            block_private_ips: true,
+                            dns_cache: Some(worker_dns_cache.clone()),
+                        };
+                        let guarded_client = Client::builder()
+                            .connector(guarded_connector.clone())
+                            .tls_connector(
+                                RustlsTlsConnector::from(Arc::clone(&worker_http_tls))
+                                    .connector(guarded_connector),
+                            )
+                            .build(build_shared_client_cfg("CORDIS-HTTP-GUARDED"));
                         let pool = Rc::new(RefCell::new(
                             LruProxyPool::<CachedProxyClient>::with_capacity(max_proxy_entries),
                         ));
@@ -169,15 +187,19 @@ impl NtexHttpTransport {
                                     reply,
                                 } => {
                                     let default_client = default_client.clone();
+                                    let guarded_client = guarded_client.clone();
                                     let pool = Rc::clone(&pool);
                                     let connect_timeouts = connect_timeouts.clone();
                                     let http_tls = Arc::clone(&worker_http_tls);
+                                    let dns_cache = worker_dns_cache.clone();
                                     ntex::rt::spawn(async move {
                                         let res = execute_fetch(
                                             &default_client,
+                                            &guarded_client,
                                             &pool,
                                             &connect_timeouts,
                                             &http_tls,
+                                            &dns_cache,
                                             url,
                                             init,
                                             scope,
@@ -198,12 +220,14 @@ impl NtexHttpTransport {
                                     let connect_timeouts = connect_timeouts.clone();
                                     let http_tls = Arc::clone(&worker_http_tls);
                                     let ws_tls = Arc::clone(&worker_ws_tls);
+                                    let dns_cache = worker_dns_cache.clone();
                                     ntex::rt::spawn(async move {
                                         execute_websocket(
                                             &pool,
                                             &connect_timeouts,
                                             &http_tls,
                                             &ws_tls,
+                                            &dns_cache,
                                             url,
                                             init,
                                             scope,
@@ -415,6 +439,7 @@ mod tests {
                     signal: None,
                     proxy: None,
                     pinned_addrs: None,
+                    block_private_ips: false,
                 },
                 None,
             )

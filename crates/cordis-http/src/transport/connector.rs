@@ -23,6 +23,7 @@ use tokio::net::TcpStream;
 use crate::config::{HttpHeaders, ProxyDescriptor};
 use crate::error::HttpError;
 use crate::socks::{ConnectTimeoutRegistry, DEFAULT_PROXY_HANDSHAKE_TIMEOUT_MS, ProxyConnector};
+use crate::ssrf::{SsrfDnsCache, is_private_ip};
 use crate::wire::{is_valid_http_field_value, is_valid_http_host, is_valid_http_token};
 
 use super::forward_proxy::HttpForwardProxyConn;
@@ -30,6 +31,7 @@ use super::forward_proxy::HttpForwardProxyConn;
 pub(super) const DEFAULT_CONNECT_TIMEOUT_MS: u64 = DEFAULT_PROXY_HANDSHAKE_TIMEOUT_MS;
 pub(super) const DEFAULT_HEADERS_TIMEOUT_MS: u64 = 300_000;
 pub(super) const INLINE_BUFFER_MAX_BYTES: usize = 64 * 1024;
+pub(super) const SSRF_BLOCKED_PREFIX: &str = "SSRF blocked:";
 
 /// Validates all outgoing request headers using RFC 9110 byte-level checks and `ntex`
 /// header parsers so direct, proxied, and WebSocket paths reject malformed headers
@@ -150,12 +152,35 @@ impl PinnedAddrRegistry {
 }
 
 /// Direct TCP connector for `ntex::client::Client` that enforces per-request
-/// `connect_timeout` overrides and optional pinned `SocketAddr` dialing without
-/// a second DNS lookup.
+/// `connect_timeout` overrides, optional pinned `SocketAddr` dialing without
+/// a second DNS lookup, and optional fail-closed SSRF IP filtering.
 #[derive(Clone)]
 pub(super) struct DirectConnector {
     pub(super) connect_timeouts: ConnectTimeoutRegistry,
     pub(super) pinned_addrs: PinnedAddrRegistry,
+    pub(super) block_private_ips: bool,
+    pub(super) dns_cache: Option<SsrfDnsCache>,
+}
+
+async fn connect_socket_addrs(
+    addrs: &[SocketAddr],
+    timeout_ms: u64,
+) -> Result<TcpStream, NtexError<ConnectError>> {
+    if timeout_ms == 0 {
+        TcpStream::connect(addrs)
+            .await
+            .map_err(|e| NtexError::from(ConnectError::Io(e)))
+    } else {
+        tokio::time::timeout(Duration::from_millis(timeout_ms), TcpStream::connect(addrs))
+            .await
+            .map_err(|_| {
+                NtexError::from(ConnectError::Io(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("connect timed out after {timeout_ms}ms"),
+                )))
+            })?
+            .map_err(|e| NtexError::from(ConnectError::Io(e)))
+    }
 }
 
 impl Service<SharedCfg, Connect<ntex::url::Url>> for DirectConnector {
@@ -187,24 +212,28 @@ impl Service<SharedCfg, Connect<ntex::url::Url>> for DirectConnector {
                         "pinned address list is empty",
                     ))));
                 }
-                if timeout_ms == 0 {
-                    TcpStream::connect(addrs.as_slice())
-                        .await
-                        .map_err(|e| NtexError::from(ConnectError::Io(e)))?
-                } else {
-                    tokio::time::timeout(
-                        Duration::from_millis(timeout_ms),
-                        TcpStream::connect(addrs.as_slice()),
-                    )
-                    .await
-                    .map_err(|_| {
-                        NtexError::from(ConnectError::Io(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            format!("connect timed out after {timeout_ms}ms"),
-                        )))
-                    })?
-                    .map_err(|e| NtexError::from(ConnectError::Io(e)))?
+                if self.block_private_ips
+                    && let Some(bad) = addrs.iter().find(|addr| is_private_ip(addr.ip()))
+                {
+                    return Err(NtexError::from(ConnectError::Io(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("{SSRF_BLOCKED_PREFIX} blocked IP address {}", bad.ip()),
+                    ))));
                 }
+                connect_socket_addrs(addrs.as_slice(), timeout_ms).await?
+            }
+            None if self.block_private_ips => {
+                let cache = self.dns_cache.clone().unwrap_or_default();
+                let validated = cache
+                    .resolve_host_port(clean_host, port)
+                    .await
+                    .map_err(|err| {
+                        NtexError::from(ConnectError::Io(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            format!("{SSRF_BLOCKED_PREFIX} {err}"),
+                        )))
+                    })?;
+                connect_socket_addrs(validated.as_ref(), timeout_ms).await?
             }
             None => {
                 if timeout_ms == 0 {
@@ -413,6 +442,7 @@ mod tests {
                     signal: None,
                     proxy: None,
                     pinned_addrs: Some(vec![addr_a]),
+                    block_private_ips: false,
                 },
                 None,
             )
@@ -441,6 +471,7 @@ mod tests {
                     signal: None,
                     proxy: None,
                     pinned_addrs: Some(vec![addr_b]),
+                    block_private_ips: false,
                 },
                 None,
             )
@@ -469,6 +500,7 @@ mod tests {
                     signal: None,
                     proxy: None,
                     pinned_addrs: Some(Vec::new()),
+                    block_private_ips: false,
                 },
                 None,
             )
@@ -517,6 +549,7 @@ mod tests {
                     signal: None,
                     proxy: None,
                     pinned_addrs: Some(vec![addr]),
+                    block_private_ips: false,
                 },
                 None,
             )
@@ -528,5 +561,222 @@ mod tests {
 
         transport.close();
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn block_private_ips_isolates_pool_and_fails_closed() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    loop {
+                        let n = match sock.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => n,
+                        };
+                        let _ = n;
+                        let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok";
+                        if sock.write_all(resp.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let transport = NtexHttpTransport::with_workers(1);
+        let loopback_url = Url::parse(&format!("http://127.0.0.1:{}/probe", addr.port())).unwrap();
+
+        // 1. Unguarded keep-alive request populates `default_client`'s pool.
+        let ok_resp = transport
+            .fetch(
+                loopback_url.clone(),
+                FetchInit {
+                    method: "GET".to_owned(),
+                    headers: HttpHeaders::new(),
+                    body: RequestBody::Empty,
+                    keep_alive: Some(true),
+                    redirect: RedirectMode::Manual,
+                    max_redirects: None,
+                    connect_timeout: Some(2_000),
+                    headers_timeout: Some(2_000),
+                    body_timeout: None,
+                    signal: None,
+                    proxy: None,
+                    pinned_addrs: None,
+                    block_private_ips: false,
+                },
+                None,
+            )
+            .await
+            .expect("unguarded loopback request must succeed");
+        assert_eq!(ok_resp.text().await.unwrap(), "ok");
+
+        // 2. Guarded request to the exact same URL must NOT reuse the unguarded keep-alive socket.
+        for blocked_url in [
+            loopback_url.clone(),
+            Url::parse(&format!("http://localhost:{}/probe", addr.port())).unwrap(),
+            Url::parse(&format!(
+                "http://nonexistent.cordis.invalid:{}/probe",
+                addr.port()
+            ))
+            .unwrap(),
+        ] {
+            let err = transport
+                .fetch(
+                    blocked_url.clone(),
+                    FetchInit {
+                        method: "GET".to_owned(),
+                        headers: HttpHeaders::new(),
+                        body: RequestBody::Empty,
+                        keep_alive: Some(true),
+                        redirect: RedirectMode::Manual,
+                        max_redirects: None,
+                        connect_timeout: Some(2_000),
+                        headers_timeout: Some(2_000),
+                        body_timeout: None,
+                        signal: None,
+                        proxy: None,
+                        pinned_addrs: None,
+                        block_private_ips: true,
+                    },
+                    None,
+                )
+                .await
+                .expect_err("guarded request must fail closed");
+            assert_eq!(
+                err.code(),
+                Some(crate::error::HttpErrorCode::ConfigError),
+                "expected ConfigError for {blocked_url}, got {err:?}"
+            );
+            assert!(
+                err.message().contains(SSRF_BLOCKED_PREFIX),
+                "expected SSRF error message for {blocked_url}, got: {}",
+                err.message()
+            );
+        }
+
+        // 3. Defense-in-depth: pinned private addr with block_private_ips=true also fails closed.
+        let pinned_err = transport
+            .fetch(
+                Url::parse(&format!("http://example.com:{}/probe", addr.port())).unwrap(),
+                FetchInit {
+                    method: "GET".to_owned(),
+                    headers: HttpHeaders::new(),
+                    body: RequestBody::Empty,
+                    keep_alive: None,
+                    redirect: RedirectMode::Manual,
+                    max_redirects: None,
+                    connect_timeout: Some(2_000),
+                    headers_timeout: Some(2_000),
+                    body_timeout: None,
+                    signal: None,
+                    proxy: None,
+                    pinned_addrs: Some(vec![addr]),
+                    block_private_ips: true,
+                },
+                None,
+            )
+            .await
+            .expect_err("pinned private addr with block_private_ips=true must fail closed");
+        assert_eq!(
+            pinned_err.code(),
+            Some(crate::error::HttpErrorCode::ConfigError)
+        );
+        assert!(pinned_err.message().contains(SSRF_BLOCKED_PREFIX));
+
+        transport.close();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn websocket_pinned_addrs_and_block_private_ips() {
+        use crate::events::WebSocketInit;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_host = Arc::new(Mutex::new(String::new()));
+        let seen_host_srv = Arc::clone(&seen_host);
+        let server = tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = [0u8; 4096];
+            let Ok(n) = sock.read(&mut buf).await else {
+                return;
+            };
+            let req = String::from_utf8_lossy(&buf[..n]);
+            for line in req.lines() {
+                if let Some((k, v)) = line.split_once(':')
+                    && k.eq_ignore_ascii_case("host")
+                {
+                    *lock(&seen_host_srv) = v.trim().to_owned();
+                }
+            }
+            // Reject upgrade with 403 after recording Host header so we prove TCP dial + Host preservation.
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+            let _ = sock.shutdown().await;
+        });
+
+        let transport = NtexHttpTransport::with_workers(1);
+
+        // 1. Pinned WebSocket dials `addr` directly without DNS and preserves original Host header.
+        let ws = transport
+            .open_websocket(
+                Url::parse(&format!("ws://ws-pin.cordis.invalid:{}/ws", addr.port())).unwrap(),
+                WebSocketInit {
+                    timeout: Some(2_000),
+                    pinned_addrs: Some(vec![addr]),
+                    ..WebSocketInit::default()
+                },
+                None,
+            )
+            .unwrap();
+        let _ = ws.ready().await;
+        server.await.unwrap();
+        assert_eq!(
+            *lock(&seen_host),
+            format!("ws-pin.cordis.invalid:{}", addr.port())
+        );
+
+        // 2. Guarded WebSocket rejects loopback and unresolvable domains fail-closed.
+        for blocked_url in [
+            format!("ws://127.0.0.1:{}/ws", addr.port()),
+            format!("ws://localhost:{}/ws", addr.port()),
+            format!("ws://nonexistent.cordis.invalid:{}/ws", addr.port()),
+        ] {
+            let ws_blocked = transport
+                .open_websocket(
+                    Url::parse(&blocked_url).unwrap(),
+                    WebSocketInit {
+                        timeout: Some(2_000),
+                        block_private_ips: true,
+                        ..WebSocketInit::default()
+                    },
+                    None,
+                )
+                .unwrap();
+            let err = ws_blocked
+                .ready()
+                .await
+                .expect_err("guarded WS must fail closed");
+            assert_eq!(
+                err.code(),
+                Some(crate::error::HttpErrorCode::ConfigError),
+                "expected ConfigError for {blocked_url}, got {err:?}"
+            );
+            assert!(err.message().contains(SSRF_BLOCKED_PREFIX));
+        }
+
+        transport.close();
     }
 }

@@ -29,6 +29,7 @@ pub mod proxy_pool;
 pub mod retry;
 pub mod service;
 pub mod socks;
+pub mod ssrf;
 pub mod tls;
 pub mod transport;
 pub mod wire;
@@ -83,6 +84,15 @@ pub use socks::{
 pub use socks::{
     ProxyConnector, ProxyConnectorKind, negotiate_http_connect, negotiate_socks4, negotiate_socks5,
     open_http_connect_stream, open_socks_stream,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use ssrf::{
+    DEFAULT_ALLOWED_TTL, DEFAULT_BLOCKED_TTL, DEFAULT_DNS_CACHE_CAPACITY, DEFAULT_LOOKUP_TIMEOUT,
+    DnsCacheConfig, SsrfDnsCache,
+};
+pub use ssrf::{
+    SsrfError, is_blocked_hostname, is_private_ip, is_private_ipv4, is_private_ipv6,
+    normalize_hostname,
 };
 pub use tls::{DEFAULT_TLS_SESSION_CACHE_CAPACITY, HttpTlsConfig};
 #[cfg(not(target_arch = "wasm32"))]

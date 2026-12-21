@@ -139,6 +139,8 @@ pub struct FetchInit {
     /// Optional pre-resolved socket addresses to dial directly on direct connections,
     /// preserving the request URL hostname for HTTP `Host` and TLS SNI.
     pub pinned_addrs: Option<Vec<SocketAddr>>,
+    /// When `true`, enforce fail-closed SSRF private-IP filtering and pool isolation on direct connections.
+    pub block_private_ips: bool,
 }
 
 /// Outgoing WebSocket handshake parameters passed through `http/websocket` cascade listeners and transports.
@@ -154,6 +156,11 @@ pub struct WebSocketInit {
     /// Optional bounded capacity for incoming/outgoing WebSocket message channels
     /// (`None` uses the transport default).
     pub channel_capacity: Option<usize>,
+    /// Optional pre-resolved socket addresses to dial directly on direct connections,
+    /// preserving the request URL hostname for HTTP `Host` and TLS SNI.
+    pub pinned_addrs: Option<Vec<SocketAddr>>,
+    /// When `true`, enforce fail-closed SSRF private-IP filtering on direct connections.
+    pub block_private_ips: bool,
 }
 
 /// Payload for the `http/fetch` async cascade event.

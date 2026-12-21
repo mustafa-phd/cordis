@@ -26,10 +26,11 @@ use crate::error::HttpError;
 use crate::events::{WebSocketInit, WsMessage, WsOpenInfo};
 use crate::proxy_pool::LruProxyPool;
 use crate::socks::ConnectTimeoutRegistry;
+use crate::ssrf::SsrfDnsCache;
 
 use super::connector::{
     CachedProxyClient, DEFAULT_CONNECT_TIMEOUT_MS, DirectConnector, PinnedAddrRegistry,
-    build_cached_proxy_client, millis_from_u64, validate_request_headers,
+    SSRF_BLOCKED_PREFIX, build_cached_proxy_client, millis_from_u64, validate_request_headers,
 };
 use super::ws_handle::{NtexWsState, WsContinuationReassembler, WsOutCmd};
 
@@ -42,6 +43,7 @@ pub(super) async fn execute_websocket(
     connect_timeouts: &ConnectTimeoutRegistry,
     http_tls: &Arc<RustlsClientConfig>,
     ws_tls: &Arc<RustlsClientConfig>,
+    dns_cache: &SsrfDnsCache,
     url: Url,
     init: WebSocketInit,
     scope: Option<HttpProxyScope>,
@@ -138,6 +140,31 @@ pub(super) async fn execute_websocket(
     });
 
     let map_ws_err = |e: NtexError<ntex::ws::error::WsClientError>| -> HttpError {
+        let ssrf_io = match &*e {
+            ntex::ws::error::WsClientError::Connect(ConnectError::Io(io_err))
+            | ntex::ws::error::WsClientError::Disconnected(Some(io_err))
+                if io_err.kind() == io::ErrorKind::PermissionDenied =>
+            {
+                let io_msg = io_err.to_string();
+                io_msg.contains(SSRF_BLOCKED_PREFIX).then_some(io_msg)
+            }
+            _ => None,
+        };
+        if let Some(ssrf_msg) = ssrf_io {
+            return HttpError::config_error(ssrf_msg);
+        }
+        let msg = e.to_string();
+        if msg.contains(SSRF_BLOCKED_PREFIX) {
+            return HttpError::config_error(msg);
+        }
+        let mut src = std::error::Error::source(&*e);
+        while let Some(cause) = src {
+            let cause_msg = cause.to_string();
+            if cause_msg.contains(SSRF_BLOCKED_PREFIX) {
+                return HttpError::config_error(cause_msg);
+            }
+            src = cause.source();
+        }
         let is_timeout = matches!(&*e, ntex::ws::error::WsClientError::Timeout)
             || matches!(
                 &*e,
@@ -156,11 +183,7 @@ pub(super) async fn execute_websocket(
                 ws_timeout_ms.unwrap_or(DEFAULT_CONNECT_TIMEOUT_MS),
             )
         } else {
-            HttpError::network(
-                "GET",
-                url.as_str(),
-                Some(Arc::new(io::Error::other(e.to_string()))),
-            )
+            HttpError::network("GET", url.as_str(), Some(Arc::new(io::Error::other(msg))))
         }
     };
 
@@ -211,9 +234,17 @@ pub(super) async fn execute_websocket(
             Err(err) => Err(err),
         }
     } else {
+        let pinned_registry = PinnedAddrRegistry::new();
+        let _pinned_addr_guard = init.pinned_addrs.as_ref().and_then(|addrs| {
+            let host = url.host_str()?;
+            let port = url.port_or_known_default()?;
+            Some(pinned_registry.register(host, port, addrs.clone()))
+        });
         let direct = DirectConnector {
             connect_timeouts: connect_timeouts.clone(),
-            pinned_addrs: PinnedAddrRegistry::new(),
+            pinned_addrs: pinned_registry,
+            block_private_ips: init.block_private_ips,
+            dns_cache: Some(dns_cache.clone()),
         };
         if is_tls {
             let tls_connector = RustlsTlsConnector::from(Arc::clone(ws_tls)).connector(direct);

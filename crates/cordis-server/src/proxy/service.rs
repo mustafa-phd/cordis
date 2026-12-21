@@ -12,7 +12,8 @@ use crate::{
 use cordis_core::Context;
 use cordis_http::{
     BodyChunk as ClientBodyChunk, Http, HttpConfig, HttpError as ClientHttpError, HttpErrorCode,
-    RedirectMode, RequestBody, RequestConfig, WebSocketInit, WsMessage as ClientWsMessage,
+    RedirectMode, RequestBody, RequestConfig, SsrfDnsCache, WebSocketInit,
+    WsMessage as ClientWsMessage,
 };
 use futures_util::StreamExt;
 use url::Url;
@@ -22,7 +23,7 @@ use super::headers::{
     RESERVED_REQUEST_HEADERS, WS_HANDSHAKE_HEADERS, filter_response_headers,
     forward_request_headers, sanitize_ws_close_code,
 };
-use super::policy::{Policy, TargetKind, is_blocked_hostname, is_private_ip};
+use super::policy::{Policy, TargetKind};
 
 /// Handle owning the registered HTTP and WebSocket proxy routes and live policy cell.
 pub struct ProxyHandle {
@@ -67,15 +68,18 @@ pub fn register(ctx: &Context, config: ProxyConfig) -> Result<ProxyHandle, Proxy
     let http = http_base.for_context(ctx);
 
     let prefix = server.resolve_intercept().path.unwrap_or_default();
+    let dns_cache = SsrfDnsCache::new();
 
     // HTTP reverse proxy route: `ALL {/*path}`
     let http_policy = Arc::clone(&policy_cell);
     let http_prefix = prefix.clone();
     let http_client = http.clone();
+    let http_dns_cache = dns_cache.clone();
     let http_handler: HttpMiddleware = Arc::new(move |req, res, _next| {
         let policy_cell = Arc::clone(&http_policy);
         let prefix = http_prefix.clone();
         let http = http_client.clone();
+        let dns_cache = http_dns_cache.clone();
         Box::pin(async move {
             let policy = Arc::clone(&read(&policy_cell));
             let Some(url) = policy.locate(req.path(), req.url(), &prefix, &["http", "https"])
@@ -84,11 +88,20 @@ pub fn register(ctx: &Context, config: ProxyConfig) -> Result<ProxyHandle, Proxy
                     HttpResponseData::empty(400).with_status_text("Bad Request"),
                 ));
             };
-            if is_ssrf_blocked(&policy, &url).await {
-                return Ok(Some(
-                    HttpResponseData::empty(400).with_status_text("Bad Request"),
-                ));
-            }
+            let enforce_ssrf = !policy.allow_private_targets
+                && !matches!(policy.target_kind, TargetKind::Prefix { .. });
+            let pinned_addrs = if enforce_ssrf {
+                match dns_cache.resolve_url(&url).await {
+                    Ok(addrs) => Some(addrs.to_vec()),
+                    Err(_) => {
+                        return Ok(Some(
+                            HttpResponseData::empty(400).with_status_text("Bad Request"),
+                        ));
+                    }
+                }
+            } else {
+                None
+            };
 
             let method = req.method().to_owned();
             let body_limit_exceeded = Arc::new(AtomicBool::new(false));
@@ -130,6 +143,8 @@ pub fn register(ctx: &Context, config: ProxyConfig) -> Result<ProxyHandle, Proxy
             req_cfg.method = Some(method);
             req_cfg.redirect = RedirectMode::Manual;
             req_cfg.body = body;
+            req_cfg.pinned_addrs = pinned_addrs;
+            req_cfg.block_private_ips = enforce_ssrf;
             req_cfg.config = HttpConfig {
                 headers: forwarded,
                 ..HttpConfig::default()
@@ -145,6 +160,11 @@ pub fn register(ctx: &Context, config: ProxyConfig) -> Result<ProxyHandle, Proxy
                 Err(err) => {
                     if body_limit_exceeded.load(Ordering::Acquire) {
                         return Err(crate::HttpError::payload_too_large().into());
+                    }
+                    if is_ssrf_http_error(&err) {
+                        return Ok(Some(
+                            HttpResponseData::empty(400).with_status_text("Bad Request"),
+                        ));
                     }
                     if err.code() == Some(HttpErrorCode::Timeout) {
                         return Ok(Some(
@@ -198,11 +218,13 @@ pub fn register(ctx: &Context, config: ProxyConfig) -> Result<ProxyHandle, Proxy
     let ws_policy = Arc::clone(&policy_cell);
     let ws_prefix = prefix;
     let ws_http = http;
+    let ws_dns_cache = dns_cache;
     let ws_max_payload = server.ws_config().max_payload;
     let ws_handler: WsOptionsHandler = Arc::new(move |req, accept| {
         let policy_cell = Arc::clone(&ws_policy);
         let prefix = ws_prefix.clone();
         let http = ws_http.clone();
+        let dns_cache = ws_dns_cache.clone();
         Box::pin(async move {
             let policy = Arc::clone(&read(&policy_cell));
             let Some(mut ws_url) = policy.locate(
@@ -215,12 +237,21 @@ pub fn register(ctx: &Context, config: ProxyConfig) -> Result<ProxyHandle, Proxy
                     HttpResponseData::empty(400).with_status_text("Bad Request"),
                 ));
             };
-            if is_ssrf_blocked(&policy, &ws_url).await {
-                return Ok(Some(
-                    HttpResponseData::empty(400).with_status_text("Bad Request"),
-                ));
-            }
             convert_http_to_ws_scheme(&mut ws_url);
+            let enforce_ssrf = !policy.allow_private_targets
+                && !matches!(policy.target_kind, TargetKind::Prefix { .. });
+            let pinned_addrs = if enforce_ssrf {
+                match dns_cache.resolve_url(&ws_url).await {
+                    Ok(addrs) => Some(addrs.to_vec()),
+                    Err(_) => {
+                        return Ok(Some(
+                            HttpResponseData::empty(400).with_status_text("Bad Request"),
+                        ));
+                    }
+                }
+            } else {
+                None
+            };
 
             let forwarded_patch = req.with_headers(|incoming_headers| {
                 forward_request_headers(incoming_headers, &policy, WS_HANDSHAKE_HEADERS)
@@ -229,6 +260,8 @@ pub fn register(ctx: &Context, config: ProxyConfig) -> Result<ProxyHandle, Proxy
             let ws_init = WebSocketInit {
                 max_payload: Some(ws_max_payload),
                 channel_capacity: Some(WS_RELAY_CHANNEL_CAPACITY),
+                pinned_addrs,
+                block_private_ips: enforce_ssrf,
                 ..WebSocketInit::default()
             };
             let override_cfg = HttpConfig {
@@ -250,6 +283,11 @@ pub fn register(ctx: &Context, config: ProxyConfig) -> Result<ProxyHandle, Proxy
             let open_info = match upstream.ready().await {
                 Ok(info) => info,
                 Err(err) => {
+                    if is_ssrf_http_error(&err) {
+                        return Ok(Some(
+                            HttpResponseData::empty(400).with_status_text("Bad Request"),
+                        ));
+                    }
                     if err.code() == Some(HttpErrorCode::Timeout) {
                         return Ok(Some(
                             HttpResponseData::empty(504).with_status_text("Gateway Timeout"),
@@ -362,31 +400,6 @@ fn convert_http_to_ws_scheme(url: &mut Url) {
     }
 }
 
-/// Checks whether `url` resolves to a private/internal IP address when `policy` uses
-/// [`TargetKind::Any`] or [`TargetKind::Scheme`] and `allow_private_targets` is `false`.
-async fn is_ssrf_blocked(policy: &Policy, url: &Url) -> bool {
-    if policy.allow_private_targets || matches!(policy.target_kind, TargetKind::Prefix { .. }) {
-        return false;
-    }
-    match url.host() {
-        Some(url::Host::Ipv4(v4)) => is_private_ip(std::net::IpAddr::V4(v4)),
-        Some(url::Host::Ipv6(v6)) => is_private_ip(std::net::IpAddr::V6(v6)),
-        Some(url::Host::Domain(domain)) => {
-            if is_blocked_hostname(domain) {
-                return true;
-            }
-            let host = domain.to_owned();
-            let port = url.port_or_known_default().unwrap_or(80);
-            tokio::task::spawn_blocking(move || {
-                use std::net::ToSocketAddrs;
-                match (host.as_str(), port).to_socket_addrs() {
-                    Ok(addrs) => addrs.into_iter().any(|addr| is_private_ip(addr.ip())),
-                    Err(_) => false,
-                }
-            })
-            .await
-            .unwrap_or(false)
-        }
-        None => true,
-    }
+fn is_ssrf_http_error(err: &ClientHttpError) -> bool {
+    err.code() == Some(HttpErrorCode::ConfigError) && err.message().contains("SSRF blocked:")
 }
