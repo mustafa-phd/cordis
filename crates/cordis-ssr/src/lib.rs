@@ -25,7 +25,8 @@ mod wasm;
 
 pub use escape::{
     VOID_TAGS, escape_attr, escape_script_json, escape_style, escape_template, escape_text,
-    is_void_tag, sanitize_url_attr,
+    is_void_tag, sanitize_url_attr, write_escaped_attr, write_escaped_script_json,
+    write_escaped_style, write_escaped_template, write_escaped_text,
 };
 pub use head::{
     PageInfo, RENDER_HEAD_EVENT, RenderHead, RenderHeadHook, dedupe_head_elements,

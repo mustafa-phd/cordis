@@ -61,7 +61,7 @@ pub fn escape_text(s: &str) -> Cow<'_, str> {
 
 /// Appends HTML-escaped text directly into `out` without intermediate allocations.
 #[inline]
-pub(crate) fn write_escaped_text(s: &str, out: &mut String) {
+pub fn write_escaped_text(s: &str, out: &mut String) {
     let bytes = s.as_bytes();
     let Some(first) = bytes.iter().position(|&b| matches!(b, b'&' | b'<' | b'>')) else {
         out.push_str(s);
@@ -114,7 +114,7 @@ pub fn escape_attr(s: &str) -> Cow<'_, str> {
 
 /// Appends HTML-escaped attribute text directly into `out` without intermediate allocations.
 #[inline]
-pub(crate) fn write_escaped_attr(s: &str, out: &mut String) {
+pub fn write_escaped_attr(s: &str, out: &mut String) {
     let bytes = s.as_bytes();
     let Some(first) = bytes
         .iter()
@@ -163,6 +163,23 @@ pub fn escape_style(css: &str) -> Cow<'_, str> {
         return Cow::Borrowed(css);
     };
     let mut out = String::with_capacity(css.len() + 8);
+    write_escaped_style_from(css, first, &mut out);
+    Cow::Owned(out)
+}
+
+/// Appends `<style>`-escaped CSS directly into `out` without intermediate allocations.
+#[inline]
+pub fn write_escaped_style(css: &str, out: &mut String) {
+    let bytes = css.as_bytes();
+    let Some(first) = find_close_seq(bytes, 0) else {
+        out.push_str(css);
+        return;
+    };
+    write_escaped_style_from(css, first, out);
+}
+
+fn write_escaped_style_from(css: &str, first: usize, out: &mut String) {
+    let bytes = css.as_bytes();
     let mut last = 0;
     let mut pos = first;
     loop {
@@ -179,7 +196,6 @@ pub fn escape_style(css: &str) -> Cow<'_, str> {
     if last < css.len() {
         out.push_str(&css[last..]);
     }
-    Cow::Owned(out)
 }
 
 #[inline]
@@ -229,7 +245,7 @@ pub fn escape_template(s: &str) -> Cow<'_, str> {
 /// Appends markup into `out` while escaping any case-insensitive `</template`
 /// sequences without intermediate allocations when none are present.
 #[inline]
-pub(crate) fn write_escaped_template(s: &str, out: &mut String) {
+pub fn write_escaped_template(s: &str, out: &mut String) {
     let bytes = s.as_bytes();
     let Some(first) = find_template_close(bytes, 0) else {
         out.push_str(s);
@@ -291,6 +307,25 @@ pub fn escape_script_json(json: &str) -> Cow<'_, str> {
     };
     let mut out = String::with_capacity(json.len() + 16);
     out.push_str(&json[..first]);
+    write_escaped_script_json_from(json, first, &mut out);
+    Cow::Owned(out)
+}
+
+/// Appends `<script>`-safe JSON directly into `out` without intermediate allocations.
+#[inline]
+pub fn write_escaped_script_json(json: &str, out: &mut String) {
+    let Some((first, _)) = json
+        .char_indices()
+        .find(|&(_, ch)| matches!(ch, '<' | '>' | '&' | '\u{2028}' | '\u{2029}'))
+    else {
+        out.push_str(json);
+        return;
+    };
+    out.push_str(&json[..first]);
+    write_escaped_script_json_from(json, first, out);
+}
+
+fn write_escaped_script_json_from(json: &str, first: usize, out: &mut String) {
     let mut last = first;
     for (offset, ch) in json[first..].char_indices() {
         let esc = match ch {
@@ -311,7 +346,6 @@ pub fn escape_script_json(json: &str) -> Cow<'_, str> {
     if last < json.len() {
         out.push_str(&json[last..]);
     }
-    Cow::Owned(out)
 }
 
 /// Sanitizes a URL attribute value (such as `href`, `src`, `action`, `formaction`,
@@ -420,6 +454,46 @@ mod tests {
                 "about:blank",
                 "expected about:blank for {unsafe_url:?}"
             );
+        }
+    }
+
+    #[test]
+    fn write_escaped_helpers_match_cow_escapers_across_all_contexts() {
+        let samples = [
+            "",
+            "plain text 12345",
+            "café 🚀 日本語",
+            "a & b < c > d \"e\" 'f'",
+            "<script>alert('xss')</script>",
+            "body { color: red; } </style></STYLE><script>",
+            "<div></template><span></TeMpLaTe ></span></template",
+            "{\"html\":\"</script>&<>\",\"sep\":\"\u{2028}\u{2029}\",\"utf8\":\"é<\u{2028}>\"}",
+        ];
+
+        for s in samples {
+            let mut buf = String::from("prefix:");
+            write_escaped_text(s, &mut buf);
+            assert_eq!(buf, format!("prefix:{}", escape_text(s)));
+
+            buf.clear();
+            buf.push_str("prefix:");
+            write_escaped_attr(s, &mut buf);
+            assert_eq!(buf, format!("prefix:{}", escape_attr(s)));
+
+            buf.clear();
+            buf.push_str("prefix:");
+            write_escaped_style(s, &mut buf);
+            assert_eq!(buf, format!("prefix:{}", escape_style(s)));
+
+            buf.clear();
+            buf.push_str("prefix:");
+            write_escaped_template(s, &mut buf);
+            assert_eq!(buf, format!("prefix:{}", escape_template(s)));
+
+            buf.clear();
+            buf.push_str("prefix:");
+            write_escaped_script_json(s, &mut buf);
+            assert_eq!(buf, format!("prefix:{}", escape_script_json(s)));
         }
     }
 }
