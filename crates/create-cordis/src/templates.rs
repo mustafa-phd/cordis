@@ -189,7 +189,7 @@ const RUST_APP_FILES: &[TemplateFile] = &[
     TemplateFile {
         path: "rust-toolchain.toml",
         contents: r#"[toolchain]
-channel = "1.99.1"
+channel = "1.100.1"
 components = ["rustfmt", "clippy"]
 "#,
     },
@@ -202,7 +202,7 @@ resolver = "3"
 name = "{{project_name}}"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.99.1"
+rust-version = "1.100.1"
 publish = false
 
 [dependencies]
@@ -400,7 +400,7 @@ mod tests {
         path: "README.md",
         contents: r#"# {{project_name}}
 
-Minimal Cordis Rust application starter targeting Rust `1.99.1` with `cordis-core`, `cordis-server`, `ntex`, `tokio`, `serde`, `futures-util`, and `postcard` (zero `regex` dependencies).
+Minimal Cordis Rust application starter targeting Rust `1.100.1` with `cordis-core`, `cordis-server`, `ntex`, `tokio`, `serde`, `futures-util`, and `postcard` (zero `regex` dependencies).
 
 ## Development
 
@@ -420,7 +420,7 @@ const WASM_PLUGIN_FILES: &[TemplateFile] = &[
     TemplateFile {
         path: "rust-toolchain.toml",
         contents: r#"[toolchain]
-channel = "1.99.1"
+channel = "1.100.1"
 components = ["rustfmt", "clippy"]
 targets = ["wasm32-wasip2"]
 "#,
@@ -434,7 +434,7 @@ resolver = "3"
 name = "{{project_name}}"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.99.1"
+rust-version = "1.100.1"
 publish = false
 
 [lib]
@@ -1697,7 +1697,7 @@ mod tests {
             .contents;
         assert!(rust_cargo.contains("resolver = \"3\""));
         assert!(rust_cargo.contains("edition = \"2024\""));
-        assert!(rust_cargo.contains("rust-version = \"1.99.1\""));
+        assert!(rust_cargo.contains("rust-version = \"1.100.1\""));
         assert!(rust_cargo.contains("cordis-core"));
         assert!(rust_cargo.contains("cordis-server"));
         assert!(!rust_cargo.contains("regex"));
@@ -1710,7 +1710,7 @@ mod tests {
             .contents;
         assert!(wasm_cargo.contains("resolver = \"3\""));
         assert!(wasm_cargo.contains("edition = \"2024\""));
-        assert!(wasm_cargo.contains("rust-version = \"1.99.1\""));
+        assert!(wasm_cargo.contains("rust-version = \"1.100.1\""));
 
         let wasm_yml = BuiltinTemplate::WasmPlugin
             .files()

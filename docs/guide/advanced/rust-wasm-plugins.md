@@ -93,7 +93,7 @@ pub struct PluginResponse {
 
 ### Rust (`cordis-guest` + `wasm32-wasip2`)
 
-Prerequisites: Rust `1.99.1` (pinned in `rust-toolchain.toml`) with `rustfmt`, `clippy`, and the `wasm32-wasip2` target (`rustup target add wasm32-wasip2`).
+Prerequisites: Rust `1.100.1` (pinned in `rust-toolchain.toml`) with `rustfmt`, `clippy`, and the `wasm32-wasip2` target (`rustup target add wasm32-wasip2`).
 
 ```toml
 [lib]

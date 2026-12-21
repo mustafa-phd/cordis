@@ -237,6 +237,7 @@ fn builtin_plugin_wiring(specifier: &str) -> (&'static [&'static str], &'static 
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn collect_configured_plugin_names(
     value: &ConfigValue,
     seen: &mut HashSet<String>,
@@ -354,26 +355,39 @@ pub fn build_dependency_graph_for_config(
 
     for specifier in plugins {
         let (builtin_provides, builtin_injects) = builtin_plugin_wiring(&specifier);
-        let mut display_name = specifier.clone();
         let provides: Vec<String> = builtin_provides.iter().map(|s| (*s).to_string()).collect();
-        let mut injects: Vec<String> = builtin_injects.iter().map(|s| (*s).to_string()).collect();
 
         #[cfg(not(target_arch = "wasm32"))]
-        if looks_like_plugin_file_path(&specifier) {
-            let resolved = resolve_plugin_disk_path(&specifier, base_dir);
-            if let Some(manifest_path) = crate::config::find_wasm_sidecar_manifest(&resolved)
-                && let Ok(manifest) = crate::config::load_wasm_manifest_file(&manifest_path)
-            {
-                if !manifest.name.trim().is_empty() {
-                    display_name = manifest.name;
-                }
-                for dep in manifest.inject {
-                    if !injects.contains(&dep) {
-                        injects.push(dep);
+        let (display_name, injects) = {
+            let mut display_name = specifier.clone();
+            let mut injects: Vec<String> =
+                builtin_injects.iter().map(|s| (*s).to_string()).collect();
+            if looks_like_plugin_file_path(&specifier) {
+                let resolved = resolve_plugin_disk_path(&specifier, base_dir);
+                if let Some(manifest_path) = crate::config::find_wasm_sidecar_manifest(&resolved)
+                    && let Ok(manifest) = crate::config::load_wasm_manifest_file(&manifest_path)
+                {
+                    if !manifest.name.trim().is_empty() {
+                        display_name = manifest.name;
+                    }
+                    for dep in manifest.inject {
+                        if !injects.contains(&dep) {
+                            injects.push(dep);
+                        }
                     }
                 }
             }
-        }
+            (display_name, injects)
+        };
+
+        #[cfg(target_arch = "wasm32")]
+        let (display_name, injects) = (
+            specifier.clone(),
+            builtin_injects
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect::<Vec<String>>(),
+        );
 
         let mut comp = Component::new(|_ctx| Ok(EffectOutput::None)).with_name(display_name);
         if !provides.is_empty() {

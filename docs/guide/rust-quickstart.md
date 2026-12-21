@@ -8,14 +8,14 @@ Cordis provides a native Rust runtime built around `cordis-core`, `cordis-server
 
 ## Prerequisites
 
-- **Rust `1.99.1`** (pinned in the repository root `rust-toolchain.toml`) with `rustfmt`, `clippy`, and the **`wasm32-wasip2`** target:
+- **Rust `1.100.1`** (pinned in the repository root `rust-toolchain.toml`) with `rustfmt`, `clippy`, and the **`wasm32-wasip2`** target:
 
 ```bash
 rustc --version
-# rustc 1.99.1 (...)
+# rustc 1.100.1 (...)
 ```
 
-If you are working inside a clone of the Cordis repository, `rustup` automatically selects `1.99.1` from `rust-toolchain.toml`.
+If you are working inside a clone of the Cordis repository, `rustup` automatically selects `1.100.1` from `rust-toolchain.toml`.
 
 ## 1. Run the Native HTTP Server (`cordis-server`)
 

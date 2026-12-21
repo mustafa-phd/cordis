@@ -1,12 +1,12 @@
 # Rust WebAssembly Component Model Plugin Example (`cordis-guest`)
 
-A minimal, standalone Rust `1.99.1` WebAssembly Component Model plugin (`cordis:plugin@0.1.0`) targeting `wasm32-wasip2` with `cordis-guest`, `serde`, and compact binary `postcard` (zero JSON wire serialization, zero `regex`).
+A minimal, standalone Rust `1.100.1` WebAssembly Component Model plugin (`cordis:plugin@0.1.0`) targeting `wasm32-wasip2` with `cordis-guest`, `serde`, and compact binary `postcard` (zero JSON wire serialization, zero `regex`).
 
 Cordis enforces a **WASM-only plugin policy**: plugins compile to WebAssembly Component Model (`.wasm`) artifacts loaded by `cordis-wasm-host` (Wasmtime) and exchange typed binary `postcard` payloads.
 
 ## Prerequisites
 
-- Rust `1.99.1` (pinned in repository `rust-toolchain.toml`) with `rustfmt`, `clippy`, and the `wasm32-wasip2` target (`rustup target add wasm32-wasip2`)
+- Rust `1.100.1` (pinned in repository `rust-toolchain.toml`) with `rustfmt`, `clippy`, and the `wasm32-wasip2` target (`rustup target add wasm32-wasip2`)
 
 ## Build and Test
 

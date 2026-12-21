@@ -1,10 +1,10 @@
 # Wasmtime Component Model Plugin Example (`cordis-wasm-host`)
 
-A minimal, standalone Rust `1.99.1` host example demonstrating how `cordis-wasm-host` loads a `cordis:plugin@0.1.0` WebAssembly Component Model plugin under `WasmTrustPolicy::Strict` with FIPS 204 ML-DSA-65 + BLAKE3 signature verification, passes binary `postcard`-encoded configuration, mediates capability-scoped `WasmRpcService` calls, dispatches `lifecycle.on-event`, and deterministically drops the Wasmtime store on `Fiber::dispose()`.
+A minimal, standalone Rust `1.100.1` host example demonstrating how `cordis-wasm-host` loads a `cordis:plugin@0.1.0` WebAssembly Component Model plugin under `WasmTrustPolicy::Strict` with FIPS 204 ML-DSA-65 + BLAKE3 signature verification, passes binary `postcard`-encoded configuration, mediates capability-scoped `WasmRpcService` calls, dispatches `lifecycle.on-event`, and deterministically drops the Wasmtime store on `Fiber::dispose()`.
 
 ## Prerequisites
 
-- **Rust `1.99.1`** (pinned in the repository root `rust-toolchain.toml`) with `rustfmt`, `clippy`, and the `wasm32-wasip2` target.
+- **Rust `1.100.1`** (pinned in the repository root `rust-toolchain.toml`) with `rustfmt`, `clippy`, and the `wasm32-wasip2` target.
 
 ## Run Locally
 

@@ -154,7 +154,7 @@ fn scaffolds_rust_app_default_and_wasm_plugin_offline() {
     assert!(cargo1.contains("resolver = \"3\""));
     assert!(cargo1.contains("name = \"demo\""));
     assert!(cargo1.contains("edition = \"2024\""));
-    assert!(cargo1.contains("rust-version = \"1.99.1\""));
+    assert!(cargo1.contains("rust-version = \"1.100.1\""));
     assert!(cargo1.contains("cordis-core"));
     assert!(cargo1.contains("cordis-server"));
     assert!(cargo1.contains("ntex"));
@@ -168,7 +168,7 @@ fn scaffolds_rust_app_default_and_wasm_plugin_offline() {
     assert!(main1.contains("cordis_server"));
     assert!(main1.contains("POSTCARD_CONTENT_TYPE"));
     assert!(main1.contains("demo"));
-    assert!(tc1.contains("1.99.1"));
+    assert!(tc1.contains("1.100.1"));
     assert!(yml1.contains("demo"));
     assert!(yml1.contains("[]"));
     assert!(!r1.cwd.join("demo/package.json").exists());
@@ -199,7 +199,7 @@ fn scaffolds_rust_app_default_and_wasm_plugin_offline() {
     assert!(cargo2.contains("resolver = \"3\""));
     assert!(cargo2.contains("name = \"my-plugin\""));
     assert!(cargo2.contains("edition = \"2024\""));
-    assert!(cargo2.contains("rust-version = \"1.99.1\""));
+    assert!(cargo2.contains("rust-version = \"1.100.1\""));
     assert!(cargo2.contains("cdylib"));
     assert!(cargo2.contains("cordis-guest"));
     assert!(cargo2.contains("serde"));
