@@ -329,7 +329,7 @@ fn canonical_encoding_name(token: &str) -> String {
     }
 }
 
-fn parse_accept_encoding(header: &str) -> (Vec<(String, f32, usize)>, Option<f32>) {
+pub(crate) fn parse_accept_encoding(header: &str) -> (Vec<(String, f32, usize)>, Option<f32>) {
     let mut explicit: Vec<(String, f32, usize)> = Vec::new();
     let mut wildcard_q: Option<f32> = None;
 

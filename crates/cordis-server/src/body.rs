@@ -791,43 +791,16 @@ fn parse_query_string(raw: &str) -> Vec<(String, String)> {
     raw.split('&')
         .filter(|pair| !pair.is_empty())
         .map(|pair| match pair.split_once('=') {
-            Some((k, v)) => (decode_query_component(k), decode_query_component(v)),
-            None => (decode_query_component(pair), String::new()),
+            Some((k, v)) => (
+                crate::http_util::decode_query_component(k),
+                crate::http_util::decode_query_component(v),
+            ),
+            None => (
+                crate::http_util::decode_query_component(pair),
+                String::new(),
+            ),
         })
         .collect()
-}
-
-fn decode_query_component(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'+' {
-            out.push(b' ');
-            i += 1;
-        } else if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
-                out.push((hi << 4) | lo);
-                i += 3;
-                continue;
-            }
-            out.push(bytes[i]);
-            i += 1;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
 }
 
 /// Shared replayable stream buffer so concurrent reads (`res.text()`, `res.bytes()`, `res.body_stream()`)
@@ -956,7 +929,7 @@ impl HttpResponseData {
 
     /// Creates a JSON [`HttpResponseData`] with `status` and `content-type: application/json`.
     pub fn json<T: Serialize>(status: u16, value: &T) -> Result<Self, ServerError> {
-        let body = serde_json::to_vec(value)
+        let body = crate::http_util::to_json_vec(value)
             .map_err(|err| ServerError::internal(format!("json encode failed: {err}")))?;
         let mut headers = Headers::new();
         headers.set("content-type", "application/json");
@@ -1141,7 +1114,7 @@ impl Response {
     /// Serializes `data` as JSON, defaulting `content-type` to `application/json`,
     /// sets the response body, and marks the response as claimed.
     pub fn json<T: Serialize>(&self, data: &T) -> Result<&Self, ServerError> {
-        let encoded = serde_json::to_vec(data)
+        let encoded = crate::http_util::to_json_vec(data)
             .map_err(|err| ServerError::internal(format!("json encode failed: {err}")))?;
         let mut guard = self.inner.lock().unwrap();
         if !guard.headers.has("content-type") {

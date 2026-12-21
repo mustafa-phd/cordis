@@ -429,11 +429,26 @@ impl ServerState {
     }
 
     fn map_error(&self, req: &Request, error: &ServerError) -> (HttpResponseData, u16, String) {
+        #[derive(serde::Serialize)]
+        struct ValidationErrorBody<'a> {
+            issues: &'a [cordis_core::ValidationIssue],
+        }
+
+        #[derive(serde::Serialize)]
+        struct InternalErrorBody {
+            status: u16,
+            message: &'static str,
+        }
+
         match error {
             ServerError::Validation(err) => {
-                let resp =
-                    HttpResponseData::json(422, &serde_json::json!({ "issues": err.issues }))
-                        .unwrap_or_else(|_| HttpResponseData::empty(422));
+                let resp = HttpResponseData::json(
+                    422,
+                    &ValidationErrorBody {
+                        issues: &err.issues,
+                    },
+                )
+                .unwrap_or_else(|_| HttpResponseData::empty(422));
                 (resp, 1008, "Policy Violation".to_owned())
             }
             ServerError::Http(err) => {
@@ -446,8 +461,14 @@ impl ServerState {
                         message: err.to_string(),
                     });
                 }
-                let mut resp = HttpResponseData::json(err.status, &err.to_json())
-                    .unwrap_or_else(|_| HttpResponseData::empty(err.status));
+                let mut resp = match err.to_json_bytes() {
+                    Ok(body) => {
+                        let mut data = HttpResponseData::new(err.status, body);
+                        data.headers.set("content-type", "application/json");
+                        data
+                    }
+                    Err(_) => HttpResponseData::empty(err.status),
+                };
                 if err
                     .headers
                     .iter()
@@ -471,10 +492,10 @@ impl ServerState {
                 });
                 let resp = HttpResponseData::json(
                     500,
-                    &serde_json::json!({
-                        "status": 500,
-                        "message": "Internal Server Error",
-                    }),
+                    &InternalErrorBody {
+                        status: 500,
+                        message: "Internal Server Error",
+                    },
                 )
                 .unwrap_or_else(|_| HttpResponseData::empty(500));
                 (resp, 1011, "Internal Error".to_owned())

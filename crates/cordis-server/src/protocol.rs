@@ -561,6 +561,70 @@ impl RouteOptionValue {
     }
 }
 
+/// Zero-allocation untagged JSON serializer for [`RouteOptionValue`], matching
+/// [`RouteOptionValue::to_json_value`] without building a `serde_json::Value` DOM.
+pub(crate) struct UntaggedRouteOptionValue<'a>(pub(crate) &'a RouteOptionValue);
+
+impl Serialize for UntaggedRouteOptionValue<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.0 {
+            RouteOptionValue::Null => serializer.serialize_unit(),
+            RouteOptionValue::Bool(b) => serializer.serialize_bool(*b),
+            RouteOptionValue::Int(i) => serializer.serialize_i64(*i),
+            RouteOptionValue::Float(f) => {
+                if f.is_finite() {
+                    serializer.serialize_f64(*f)
+                } else {
+                    serializer.serialize_unit()
+                }
+            }
+            RouteOptionValue::String(s) => serializer.serialize_str(s),
+            RouteOptionValue::Array(items) => {
+                use serde::ser::SerializeSeq;
+                let mut seq = serializer.serialize_seq(Some(items.len()))?;
+                for item in items {
+                    seq.serialize_element(&UntaggedRouteOptionValue(item))?;
+                }
+                seq.end()
+            }
+            RouteOptionValue::Map(map) => {
+                use serde::ser::SerializeMap;
+                let mut m = serializer.serialize_map(Some(map.len()))?;
+                for (k, v) in map {
+                    m.serialize_entry(k, &UntaggedRouteOptionValue(v))?;
+                }
+                m.end()
+            }
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct HttpErrorJsonBody<'a> {
+    status: u16,
+    message: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    code: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    details: Option<UntaggedRouteOptionValue<'a>>,
+}
+
+/// Serializes HTTP error fields directly to JSON bytes without intermediate DOM allocations.
+pub(crate) fn serialize_error_json(
+    status: u16,
+    message: &str,
+    code: Option<&str>,
+    details: Option<&RouteOptionValue>,
+) -> Result<Vec<u8>, String> {
+    let body = HttpErrorJsonBody {
+        status,
+        message,
+        code,
+        details: details.map(UntaggedRouteOptionValue),
+    };
+    crate::http_util::to_json_vec(&body)
+}
+
 impl From<&str> for RouteOptionValue {
     fn from(value: &str) -> Self {
         Self::String(value.to_owned())
@@ -770,6 +834,17 @@ impl ErrorEnvelope {
     /// Deserializes an [`ErrorEnvelope`] from binary `postcard` bytes.
     pub fn from_postcard(bytes: &[u8]) -> Result<Self, postcard::Error> {
         postcard::from_bytes(bytes)
+    }
+
+    /// Serializes this envelope directly to external HTTP JSON bytes without intermediate
+    /// `serde_json::Value` DOM allocations.
+    pub fn to_json_bytes(&self) -> Result<Vec<u8>, String> {
+        serialize_error_json(
+            self.status,
+            &self.message,
+            self.code.as_deref(),
+            self.details.as_ref(),
+        )
     }
 
     /// Converts this envelope to an external HTTP JSON payload (`{ status, message, [code], [details] }`).
