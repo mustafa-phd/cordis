@@ -8,19 +8,20 @@ repository.workspace = true
 
 [features]
 default = ["ntex"]
-ntex = ["dep:ntex"]
+ntex = ["dep:cordis-server"]
 
 [dependencies]
 cordis-core = { path = "../cordis-core" }
 cordis-fs = { path = "../cordis-fs" }
+cordis-wasm-bridge = { workspace = true }
 postcard = { workspace = true }
 serde = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 cordis-logger = { path = "../cordis-logger" }
+cordis-server = { path = "../cordis-server", optional = true }
 cordis-timer = { path = "../cordis-timer" }
 futures-util = { workspace = true }
-ntex = { workspace = true, features = ["tokio"], optional = true }
 tokio = { workspace = true, features = ["fs", "rt", "sync"] }
 url = { version = "2", features = ["serde"] }
 wasmtime = { workspace = true }
@@ -29,5 +30,5 @@ wasmtime = { workspace = true }
 cordis-fs-local = { path = "../cordis-fs-local" }
 cordis-fs-memory = { path = "../cordis-fs-memory" }
 cordis-guest = { path = "../cordis-guest" }
-tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
+tokio = { workspace = true, features = ["macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
 wat = "1"

@@ -46,17 +46,19 @@ pub use events::{
 };
 pub use protocol::{
     BodyLimit, CompressionConfig, CompressionEncoding, CompressionOptions, ErrorEnvelope,
-    ForceCloseConnections, RouteDescriptor, RouteKind, RouteOptionValue, RouteOptions,
-    RoutePatternDescriptor, ServerConfig, ServerIntercept, WasmRequestEnvelope,
-    WasmResponseEnvelope, WsAcceptOptions, DEFAULT_BODY_LIMIT, DEFAULT_CLOSE_TIMEOUT_MS,
-    DEFAULT_COMPRESSION_THRESHOLD, DEFAULT_REQUEST_ID_HEADER, DEFAULT_WS_MAX_PAYLOAD,
+    ForceCloseConnections, HttpRequestEnvelope, HttpResponseEnvelope, RouteDescriptor, RouteKind,
+    RouteOptionValue, RouteOptions, RoutePatternDescriptor, ServerConfig, ServerIntercept,
+    WasmRequestEnvelope, WasmResponseEnvelope, WsAcceptOptions, DEFAULT_BODY_LIMIT,
+    DEFAULT_CLOSE_TIMEOUT_MS, DEFAULT_COMPRESSION_THRESHOLD, DEFAULT_REQUEST_ID_HEADER,
+    DEFAULT_WS_MAX_PAYLOAD, POSTCARD_CONTENT_TYPE,
 };
 pub use route::{
     decode_uri_component, is_encoded, CompiledRoute, RouteIndex, RouteMatch, RouteParams,
     RoutePath, MAX_COMBINATIONS,
 };
 pub use wasm::{
-    decode_response_envelope, encode_request_envelope, wrap_wasm_handler, WasmPluginHandler,
+    decode_response_envelope, encode_request_envelope, wrap_async_wasm_handler, wrap_wasm_handler,
+    WasmPluginHandler,
 };
 
 #[cfg(not(target_arch = "wasm32"))]

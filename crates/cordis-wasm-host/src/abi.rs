@@ -1,8 +1,7 @@
 use crate::error::WasmHostError;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
-/// Canonical MIME content type for `postcard`-encoded binary envelopes.
-pub const POSTCARD_CONTENT_TYPE: &str = "application/x-postcard";
+pub use cordis_wasm_bridge::{HttpRequestEnvelope, HttpResponseEnvelope, POSTCARD_CONTENT_TYPE};
 
 /// Encodes any `Serialize` value into a `postcard` binary frame.
 pub fn encode_postcard<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, WasmHostError> {
@@ -74,52 +73,6 @@ pub struct WasmEventEnvelope {
     /// Number of host/guest hops this event has already traversed.
     #[serde(default)]
     pub hops: u8,
-}
-
-/// Binary HTTP request envelope exchanged between `ntex` and WASM route handlers.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HttpRequestEnvelope {
-    /// HTTP method (e.g. `"GET"`, `"POST"`).
-    pub method: String,
-    /// Request path (e.g. `"/api/v1/echo"`).
-    pub path: String,
-    /// Request query string, if any.
-    pub query: String,
-    /// Request headers as `(name, value)` pairs.
-    pub headers: Vec<(String, String)>,
-    /// Raw or `postcard`-encoded request body bytes.
-    pub body: Vec<u8>,
-}
-
-/// Binary HTTP response envelope returned by WASM route handlers to `ntex`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HttpResponseEnvelope {
-    /// HTTP status code (e.g. `200`, `404`, `500`).
-    pub status: u16,
-    /// Response headers as `(name, value)` pairs.
-    pub headers: Vec<(String, String)>,
-    /// Raw or `postcard`-encoded response body bytes.
-    pub body: Vec<u8>,
-}
-
-impl HttpResponseEnvelope {
-    /// Constructs a `200 OK` response carrying a `postcard`-encoded value.
-    pub fn ok_postcard<T: Serialize + ?Sized>(value: &T) -> Result<Self, WasmHostError> {
-        Ok(Self {
-            status: 200,
-            headers: vec![("content-type".to_owned(), POSTCARD_CONTENT_TYPE.to_owned())],
-            body: encode_postcard(value)?,
-        })
-    }
-
-    /// Constructs a response with an explicit status code and raw body bytes.
-    pub fn new(status: u16, body: Vec<u8>) -> Self {
-        Self {
-            status,
-            headers: vec![("content-type".to_owned(), POSTCARD_CONTENT_TYPE.to_owned())],
-            body,
-        }
-    }
 }
 
 /// Sanitized binary HTTP error envelope returned in HTTP 500 responses when a

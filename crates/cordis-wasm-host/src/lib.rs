@@ -43,7 +43,10 @@ pub use error::{WasmErrorContext, WasmHostError, WasmLifecycleStage, WasmTrapKin
 #[cfg(not(target_arch = "wasm32"))]
 pub use host::{WasmEvent, WasmFsScope, WasmRpcHandler, WasmRpcService, WasmStoreState};
 #[cfg(all(not(target_arch = "wasm32"), feature = "ntex"))]
-pub use http::{WasmHttpBridge, WasmHttpErrorHook, WasmRouteHandler};
+pub use http::{
+    wasm_plugin_handler, wasm_route_event_name, WasmHttpBridge, WasmHttpErrorHook,
+    HTTP_ROUTE_EVENT_PREFIX,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use limits::{StoreDropTracker, WasmResourceLimits};
 #[cfg(not(target_arch = "wasm32"))]

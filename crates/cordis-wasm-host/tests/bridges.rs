@@ -327,6 +327,7 @@ async fn server_bridge_registers_dispatches_and_unregisters_routes() {
 
     let static_http_resp = encode_postcard(&HttpResponseEnvelope {
         status: 200,
+        status_text: "OK".to_owned(),
         headers: vec![("x-route".to_owned(), "ok".to_owned())],
         body: b"pong".to_vec(),
     })
@@ -369,9 +370,11 @@ async fn server_bridge_registers_dispatches_and_unregisters_routes() {
             &handle,
             &HttpRequestEnvelope {
                 method: "GET".to_owned(),
+                url: "/api/ping".to_owned(),
                 path: "/api/ping".to_owned(),
-                query: String::new(),
+                query: Vec::new(),
                 headers: Vec::new(),
+                params: std::collections::BTreeMap::new(),
                 body: Vec::new(),
             },
         )
@@ -400,9 +403,11 @@ async fn server_bridge_registers_dispatches_and_unregisters_routes() {
             &handle,
             &HttpRequestEnvelope {
                 method: "GET".to_owned(),
+                url: "/api/ping".to_owned(),
                 path: "/api/ping".to_owned(),
-                query: String::new(),
+                query: Vec::new(),
                 headers: Vec::new(),
+                params: std::collections::BTreeMap::new(),
                 body: Vec::new(),
             },
         )
@@ -613,18 +618,34 @@ fn guest_sdk_and_host_envelopes_have_exact_postcard_wire_parity() {
 
     let host_req = HttpRequestEnvelope {
         method: "POST".to_owned(),
-        path: "/webhook".to_owned(),
-        query: "a=1".to_owned(),
+        url: "/webhook/42?a=1".to_owned(),
+        path: "/webhook/42".to_owned(),
+        query: vec![("a".to_owned(), "1".to_owned())],
         headers: vec![(
             "content-type".to_owned(),
             "application/x-postcard".to_owned(),
         )],
+        params: std::collections::BTreeMap::from([("id".to_owned(), "42".to_owned())]),
         body: vec![7, 7],
     };
     let req_bytes = encode_postcard(&host_req).unwrap();
     let guest_req: cordis_guest::server::ServerRequest = cordis_guest::decode(&req_bytes).unwrap();
-    assert_eq!(guest_req.query, "a=1");
+    assert_eq!(guest_req.url, "/webhook/42?a=1");
+    assert_eq!(guest_req.query, vec![("a".to_owned(), "1".to_owned())]);
+    assert_eq!(guest_req.params.get("id").map(String::as_str), Some("42"));
     assert_eq!(guest_req.body, vec![7, 7]);
+
+    let guest_resp = cordis_guest::server::ServerResponse {
+        status: 201,
+        status_text: "Created".to_owned(),
+        headers: vec![("x-guest".to_owned(), "yes".to_owned())],
+        body: b"ok".to_vec(),
+    };
+    let resp_bytes = cordis_guest::encode(&guest_resp).unwrap();
+    let host_resp: HttpResponseEnvelope = decode_postcard(&resp_bytes).unwrap();
+    assert_eq!(host_resp.status, 201);
+    assert_eq!(host_resp.status_text, "Created");
+    assert_eq!(host_resp.body, b"ok");
 
     // 6. cordis-fs Stats & DirEntry wire parity
     let host_stats = HostStats {

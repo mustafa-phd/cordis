@@ -591,70 +591,10 @@ impl ErrorEnvelope {
     }
 }
 
-/// `postcard`-encoded HTTP request envelope passed into WASM plugins.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WasmRequestEnvelope {
-    pub method: String,
-    pub url: String,
-    pub path: String,
-    pub query: Vec<(String, String)>,
-    pub headers: Vec<(String, String)>,
-    pub params: BTreeMap<String, String>,
-    pub body: Vec<u8>,
-}
+pub use cordis_wasm_bridge::{HttpRequestEnvelope, HttpResponseEnvelope, POSTCARD_CONTENT_TYPE};
 
-impl WasmRequestEnvelope {
-    /// Serializes this request envelope to binary `postcard` bytes.
-    pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
-        postcard::to_allocvec(self)
-    }
+/// Backwards-compatible alias for the canonical [`HttpRequestEnvelope`].
+pub type WasmRequestEnvelope = HttpRequestEnvelope;
 
-    /// Deserializes a [`WasmRequestEnvelope`] from binary `postcard` bytes.
-    pub fn from_postcard(bytes: &[u8]) -> Result<Self, postcard::Error> {
-        postcard::from_bytes(bytes)
-    }
-}
-
-/// `postcard`-encoded HTTP response envelope returned from WASM plugins.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WasmResponseEnvelope {
-    pub status: u16,
-    pub status_text: String,
-    pub headers: Vec<(String, String)>,
-    pub body: Vec<u8>,
-}
-
-impl WasmResponseEnvelope {
-    /// Creates a `200 OK` UTF-8 text response envelope.
-    pub fn text(body: impl Into<String>) -> Self {
-        Self {
-            status: 200,
-            status_text: String::new(),
-            headers: vec![(
-                "content-type".to_owned(),
-                "text/plain;charset=UTF-8".to_owned(),
-            )],
-            body: body.into().into_bytes(),
-        }
-    }
-
-    /// Creates a response envelope with the given status and raw body bytes.
-    pub fn with_status(status: u16, body: Vec<u8>) -> Self {
-        Self {
-            status,
-            status_text: String::new(),
-            headers: Vec::new(),
-            body,
-        }
-    }
-
-    /// Serializes this response envelope to binary `postcard` bytes.
-    pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
-        postcard::to_allocvec(self)
-    }
-
-    /// Deserializes a [`WasmResponseEnvelope`] from binary `postcard` bytes.
-    pub fn from_postcard(bytes: &[u8]) -> Result<Self, postcard::Error> {
-        postcard::from_bytes(bytes)
-    }
-}
+/// Backwards-compatible alias for the canonical [`HttpResponseEnvelope`].
+pub type WasmResponseEnvelope = HttpResponseEnvelope;

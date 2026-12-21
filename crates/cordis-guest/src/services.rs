@@ -310,26 +310,32 @@ pub mod server {
         pub removed: bool,
     }
 
-    /// Incoming HTTP request envelope wire-identical to `cordis_wasm_host::HttpRequestEnvelope`.
+    /// Incoming HTTP request envelope wire-identical to `cordis_wasm_bridge::HttpRequestEnvelope`.
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     pub struct ServerRequest {
         /// HTTP method.
         pub method: String,
+        /// Full request target URL (path + optional `?query`).
+        pub url: String,
         /// Request path.
         pub path: String,
-        /// Query string without leading `?`.
-        pub query: String,
+        /// Parsed query string `(key, value)` pairs.
+        pub query: Vec<(String, String)>,
         /// Request headers as `(name, value)` pairs.
         pub headers: Vec<(String, String)>,
+        /// Named route parameters extracted by the router.
+        pub params: alloc::collections::BTreeMap<String, String>,
         /// Raw request body bytes.
         pub body: Vec<u8>,
     }
 
-    /// Outgoing HTTP response envelope wire-identical to `cordis_wasm_host::HttpResponseEnvelope`.
+    /// Outgoing HTTP response envelope wire-identical to `cordis_wasm_bridge::HttpResponseEnvelope`.
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     pub struct ServerResponse {
         /// HTTP status code.
         pub status: u16,
+        /// Optional HTTP reason phrase (empty string uses the default reason phrase).
+        pub status_text: String,
         /// Response headers as `(name, value)` pairs.
         pub headers: Vec<(String, String)>,
         /// Raw response body bytes.
