@@ -58,6 +58,43 @@ pub enum EncodedRecord {
 pub type FormatterFn =
     Arc<dyn Fn(&LogValue, &ExporterConfig, &Message) -> Result<String, String> + Send + Sync>;
 
+struct LevelEntry(u8);
+
+impl<'de> serde::Deserialize<'de> for LevelEntry {
+    fn deserialize<D2>(deserializer: D2) -> Result<Self, D2::Error>
+    where
+        D2: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = LevelEntry;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a numeric log level (0-255) or level name (error, warn, info, debug)")
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                u8::try_from(v)
+                    .map(LevelEntry)
+                    .map_err(|_| E::custom(format!("log level out of u8 range: {v}")))
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                u8::try_from(v)
+                    .map(LevelEntry)
+                    .map_err(|_| E::custom(format!("log level out of u8 range: {v}")))
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                parse_log_level(v)
+                    .map(LevelEntry)
+                    .ok_or_else(|| E::custom(format!("invalid log level: {v:?}")))
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
 fn deserialize_levels<'de, D>(deserializer: D) -> Result<Option<BTreeMap<String, u8>>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -66,47 +103,70 @@ where
         return Option::<BTreeMap<String, u8>>::deserialize(deserializer);
     }
 
-    struct LevelEntry(u8);
+    let opt = Option::<BTreeMap<String, LevelEntry>>::deserialize(deserializer)?;
+    Ok(opt.map(|m| m.into_iter().map(|(k, v)| (k, v.0)).collect()))
+}
 
-    impl<'de> serde::Deserialize<'de> for LevelEntry {
-        fn deserialize<D2>(deserializer: D2) -> Result<Self, D2::Error>
-        where
-            D2: serde::Deserializer<'de>,
-        {
-            struct Visitor;
-            impl serde::de::Visitor<'_> for Visitor {
-                type Value = LevelEntry;
+fn deserialize_optional_level<'de, D>(deserializer: D) -> Result<Option<u8>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    if !deserializer.is_human_readable() {
+        return Option::<u8>::deserialize(deserializer);
+    }
 
-                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                    f.write_str(
-                        "a numeric log level (0-255) or level name (error, warn, info, debug)",
-                    )
-                }
+    let opt = Option::<LevelEntry>::deserialize(deserializer)?;
+    Ok(opt.map(|entry| entry.0))
+}
 
-                fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
-                    u8::try_from(v)
-                        .map(LevelEntry)
-                        .map_err(|_| E::custom(format!("log level out of u8 range: {v}")))
-                }
+/// Declarative per-exporter burst sampling policy modeled on Uber Zap's
+/// `NewSamplerWithOptions`.
+///
+/// Within each `tick_ms` time window, for each `(logger_name, level)` bucket,
+/// the first `initial` events are emitted, and after that 1 of every
+/// `thereafter` events is emitted (if `thereafter == 0`, all subsequent events
+/// in the window are dropped).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SamplingPolicy {
+    /// Sampling window duration in milliseconds. A value of `0` disables sampling.
+    pub tick_ms: u64,
+    /// Number of events emitted unconditionally per `(logger_name, level)` bucket per window.
+    pub initial: u64,
+    /// After `initial` events in a window, emit every `thereafter`-th event (`0` drops all subsequent events).
+    pub thereafter: u64,
+    /// Optional minimum severity level subject to sampling.
+    /// Events strictly more severe than `min_level` (`level < min_level`, where `Error = 0 < Warn = 1 < Info = 2 < Debug = 3`)
+    /// always bypass sampling.
+    /// Accepts numeric integers or string level names (`error`, `warn`, `info`, `debug`) in human-readable formats.
+    #[serde(default, deserialize_with = "deserialize_optional_level")]
+    pub min_level: Option<u8>,
+}
 
-                fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
-                    u8::try_from(v)
-                        .map(LevelEntry)
-                        .map_err(|_| E::custom(format!("log level out of u8 range: {v}")))
-                }
-
-                fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
-                    parse_log_level(v)
-                        .map(LevelEntry)
-                        .ok_or_else(|| E::custom(format!("invalid log level: {v:?}")))
-                }
-            }
-            deserializer.deserialize_any(Visitor)
+impl SamplingPolicy {
+    /// Creates a new sampling policy with the given window duration, initial burst allowance,
+    /// and steady-state sampling interval.
+    pub const fn new(tick_ms: u64, initial: u64, thereafter: u64) -> Self {
+        Self {
+            tick_ms,
+            initial,
+            thereafter,
+            min_level: None,
         }
     }
 
-    let opt = Option::<BTreeMap<String, LevelEntry>>::deserialize(deserializer)?;
-    Ok(opt.map(|m| m.into_iter().map(|(k, v)| (k, v.0)).collect()))
+    /// Sets the minimum severity level subject to sampling. Events strictly more severe
+    /// (`level < min_level`) bypass sampling.
+    pub fn with_min_level(mut self, level: impl Into<u8>) -> Self {
+        self.min_level = Some(level.into());
+        self
+    }
+
+    /// Sets the minimum severity level by name (`error`, `warn`, `info`, `debug`) or numeric string.
+    pub fn with_min_level_name(self, level: &str) -> Result<Self, String> {
+        let parsed =
+            parse_log_level(level).ok_or_else(|| format!("invalid log level: {level:?}"))?;
+        Ok(self.with_min_level(parsed))
+    }
 }
 
 /// Serializable configuration subset for an exporter.
@@ -126,6 +186,9 @@ pub struct ExporterMeta {
     /// Optional declarative path-based redaction configuration.
     #[serde(default)]
     pub redact: Option<RedactConfig>,
+    /// Optional declarative burst sampling policy.
+    #[serde(default)]
+    pub sampling: Option<SamplingPolicy>,
 }
 
 /// Full exporter configuration including optional custom placeholder formatters.
@@ -202,6 +265,12 @@ impl ExporterConfig {
     pub fn with_redact(mut self, redact: RedactConfig) -> Self {
         self.compiled_redact = CompiledRedact::from_config(&redact).map(Arc::new);
         self.meta.redact = Some(redact);
+        self
+    }
+
+    /// Configures a per-exporter burst sampling policy.
+    pub fn with_sampling(mut self, sampling: SamplingPolicy) -> Self {
+        self.meta.sampling = Some(sampling);
         self
     }
 

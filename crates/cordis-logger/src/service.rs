@@ -1,4 +1,5 @@
 mod dispatch;
+mod sampler;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -16,6 +17,7 @@ use crate::redact::{ActiveNodes, CompiledRedact, RedactConfig, redact_error_cow}
 use crate::value::{LogError, LogValue, LoggerType, Message, TraceContext};
 
 use dispatch::{push_ring_buffer, reject_entry};
+use sampler::BurstSampler;
 
 /// Default bounded buffer capacity in [`LoggerService`].
 pub const DEFAULT_BUFFER_SIZE: usize = 1_000;
@@ -69,6 +71,8 @@ struct RegisteredExporter {
     exporter: Arc<dyn Exporter>,
     static_config: Option<Arc<ExporterConfig>>,
     static_redact: Option<Arc<CompiledRedact>>,
+    sampler: Option<Box<BurstSampler>>,
+    dropped: AtomicU64,
     is_buffer: bool,
     success: AtomicU64,
     reported: Mutex<Option<u64>>,
@@ -315,6 +319,16 @@ impl LoggerService {
         self.state.sn_message.load(Ordering::Acquire)
     }
 
+    /// Returns the number of log events shed by burst sampling for the given exporter ID,
+    /// or `None` if no exporter with that ID is currently registered.
+    pub fn exporter_dropped_count(&self, exporter_id: u64) -> Option<u64> {
+        let guard = read(&self.state.registry);
+        guard
+            .exporter_index
+            .get(&exporter_id)
+            .map(|entry| entry.dropped.load(Ordering::Acquire))
+    }
+
     /// Registers an exporter and returns its numeric ID (pass to [`Self::remove_exporter`]).
     pub fn register_exporter(&self, exporter: Arc<dyn Exporter>) -> u64 {
         self.register_exporter_inner(exporter, false)
@@ -332,6 +346,12 @@ impl LoggerService {
                 })
         });
 
+        let needs_sampler = match &static_config {
+            Some(cfg) => cfg.meta.sampling.is_some(),
+            None => true,
+        };
+        let sampler = needs_sampler.then(|| Box::new(BurstSampler::new()));
+
         let (id, registered) = {
             let mut guard = write(&self.state.registry);
             guard.sn_exporter += 1;
@@ -341,6 +361,8 @@ impl LoggerService {
                 exporter: Arc::clone(&exporter),
                 static_config,
                 static_redact,
+                sampler,
+                dropped: AtomicU64::new(0),
                 is_buffer,
                 success: AtomicU64::new(0),
                 reported: Mutex::new(None),
