@@ -23,8 +23,8 @@ pub use config::{
 pub use config::{from_env, from_env_with_options};
 pub use loader::{
     EnvCoercedValue, EnvConfig, EnvError, EnvFieldSchema, EnvMap, EnvSchema, EnvValidationIssue,
-    EnvValueSource, EnvValueType, FileReader, LoadedEnv, MemoryFileReader, is_sensitive_key,
-    load_env_with_config, load_env_with_reader, resolve_env_files, validate_env,
+    EnvValueSource, EnvValueType, FileReader, LoadedEnv, MemoryFileReader, SecretString,
+    is_sensitive_key, load_env_with_config, load_env_with_reader, resolve_env_files, validate_env,
     validate_env_with_sources,
 };
 #[cfg(not(target_arch = "wasm32"))]
