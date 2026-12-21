@@ -1,5 +1,7 @@
 use crate::error::{SourceSpan, TemplateError};
 
+use super::scan::ScriptScanState;
+
 /// Result of splitting an Astro-style template into optional `--- ... ---` frontmatter
 /// and the HTML/component body.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,10 +68,11 @@ pub fn split_frontmatter(source: &str) -> Result<FrontmatterSplit<'_>, TemplateE
     let fm_start = advance_past_line(bytes, probe);
     let fm_span = SourceSpan::from_offset(source, fm_start);
 
-    // Scan line by line for closing `---`.
+    // Scan line by line for closing `---` outside block comments and multiline strings.
+    let mut state = ScriptScanState::Code;
     let mut cursor = fm_start;
     while cursor < bytes.len() {
-        if is_fence_line(bytes, cursor) {
+        if state.is_code() && is_fence_line(bytes, cursor) {
             let fm_end = cursor;
             let body_start = advance_past_line(bytes, cursor);
             return Ok(FrontmatterSplit {
@@ -79,7 +82,7 @@ pub fn split_frontmatter(source: &str) -> Result<FrontmatterSplit<'_>, TemplateE
                 body_offset: body_start,
             });
         }
-        cursor = advance_past_line(bytes, cursor);
+        cursor = state.advance_line(bytes, cursor);
     }
 
     Err(TemplateError::parse(

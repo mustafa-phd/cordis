@@ -206,3 +206,157 @@ fn strict_equality_and_right_associative_short_circuit_ternary() {
         }
     ));
 }
+
+#[test]
+fn branching_field_access_skips_peephole_fusion_while_direct_access_fuses() {
+    let mut slots = HashMap::new();
+    slots.insert("a".to_owned(), 0u16);
+    slots.insert("b".to_owned(), 1u16);
+    slots.insert("truthy".to_owned(), 2u16);
+    slots.insert("falsy".to_owned(), 3u16);
+    slots.insert("empty".to_owned(), 4u16);
+
+    let mut map_a = HashMap::new();
+    map_a.insert("foo".to_owned(), TemplateValue::from("from_a"));
+    let mut map_b = HashMap::new();
+    map_b.insert("foo".to_owned(), TemplateValue::from("from_b"));
+
+    let locals = vec![
+        TemplateValue::Map(map_a),
+        TemplateValue::Map(map_b),
+        TemplateValue::Bool(true),
+        TemplateValue::Bool(false),
+        TemplateValue::Null,
+    ];
+    let hosts = HostRegistry::new();
+    let limits = VmLimits::default();
+    let mut stack = VmStack::with_capacity(8);
+
+    let eval_res = |expr: &str, stack: &mut VmStack| {
+        let chunk =
+            compile_expression(expr, &slots, SourceSpan::default(), &limits).expect("compile");
+        eval_expression_with_stack(&chunk, &locals, &hosts, &limits, stack)
+    };
+    let eval = |expr: &str, stack: &mut VmStack| eval_res(expr, stack).expect("eval");
+
+    // Ternary branches
+    assert_eq!(
+        eval("(true ? a : b).foo", &mut stack),
+        TemplateValue::from("from_a")
+    );
+    assert_eq!(
+        eval("(false ? a : b).foo", &mut stack),
+        TemplateValue::from("from_b")
+    );
+    assert_eq!(
+        eval("(truthy ? a : b).foo", &mut stack),
+        TemplateValue::from("from_a")
+    );
+    assert_eq!(
+        eval("(falsy ? a : b).foo", &mut stack),
+        TemplateValue::from("from_b")
+    );
+
+    // Logical OR branches
+    assert_eq!(
+        eval("(a || b).foo", &mut stack),
+        TemplateValue::from("from_a")
+    );
+    assert_eq!(
+        eval("(falsy || b).foo", &mut stack),
+        TemplateValue::from("from_b")
+    );
+    assert_eq!(
+        eval("(empty || b).foo", &mut stack),
+        TemplateValue::from("from_b")
+    );
+
+    // Logical AND branches
+    assert_eq!(
+        eval("(a && b).foo", &mut stack),
+        TemplateValue::from("from_b")
+    );
+    assert_eq!(eval("(empty && b).foo", &mut stack), TemplateValue::Null);
+    // Short-circuited `Bool(false)` still executes `GetField`, producing `TypeMismatch`.
+    assert!(matches!(
+        eval_res("(falsy && b).foo", &mut stack),
+        Err(TemplateError::Vm {
+            kind: VmErrorKind::TypeMismatch(_),
+            ..
+        })
+    ));
+
+    // Direct `a.foo` still compiles to fused `Op::LoadLocalField`
+    let direct =
+        compile_expression("a.foo", &slots, SourceSpan::default(), &limits).expect("compile a.foo");
+    assert!(
+        direct
+            .ops
+            .iter()
+            .any(|op| matches!(op, Op::LoadLocalField { slot: 0, .. })),
+        "expected direct `a.foo` to fuse into Op::LoadLocalField, got {:?}",
+        direct.ops
+    );
+    assert!(
+        !direct
+            .ops
+            .iter()
+            .any(|op| matches!(op, Op::LoadLocal(_) | Op::GetField(_))),
+        "expected no unfused LoadLocal/GetField for direct `a.foo`"
+    );
+
+    // Direct `a.foo` following a branch still fuses
+    let after_branch = compile_frontmatter_with_prebound(
+        "const x = (true ? a : b).foo; const y = a.foo;",
+        &["a".to_owned(), "b".to_owned()],
+        &limits,
+    )
+    .expect("compile frontmatter");
+    assert!(
+        after_branch
+            .ops
+            .iter()
+            .any(|op| matches!(op, Op::LoadLocalField { slot: 0, .. })),
+        "expected `a.foo` after branch to fuse into Op::LoadLocalField"
+    );
+    let frame = execute_chunk(&after_branch, locals[..2].to_vec(), &hosts, &limits)
+        .expect("execute frontmatter");
+    assert_eq!(
+        frame.get_slot(after_branch.slot_map["x"]).cloned(),
+        Some(TemplateValue::from("from_a"))
+    );
+    assert_eq!(
+        frame.get_slot(after_branch.slot_map["y"]).cloned(),
+        Some(TemplateValue::from("from_a"))
+    );
+}
+
+#[test]
+fn frontmatter_cache_key_is_collision_resistant_and_aligned_with_hash_frontmatter() {
+    use super::cache::compute_frontmatter_cache_key;
+
+    // Embedded NUL bytes in source cannot mimic prebound_locals boundaries
+    let k1 = compute_frontmatter_cache_key("a\0b", &["c".to_owned()]);
+    let k2 = compute_frontmatter_cache_key("a", &["b".to_owned(), "c".to_owned()]);
+    assert_ne!(k1, k2);
+
+    // Empty vs non-empty prebound_locals with NUL-crafted source cannot collide
+    let k_empty = compute_frontmatter_cache_key("a\0b\0", &[]);
+    let k_nonempty = compute_frontmatter_cache_key("a", &["b".to_owned()]);
+    assert_ne!(k_empty, k_nonempty);
+
+    // Embedded NUL inside a prebound local name cannot mimic two separate locals
+    let k_single = compute_frontmatter_cache_key("const x = 1;", &["a\0b".to_owned()]);
+    let k_pair = compute_frontmatter_cache_key("const x = 1;", &["a".to_owned(), "b".to_owned()]);
+    assert_ne!(k_single, k_pair);
+
+    // `BytecodeCache::get(&hash_frontmatter(src))` stays aligned with `get_or_compile`
+    let cache = BytecodeCache::new();
+    let limits = VmLimits::default();
+    let src = "const x = 1;\r\nconst y = x + 2;";
+    let compiled = cache.get_or_compile(src, &limits).expect("compile");
+    let hash = hash_frontmatter("const x = 1;\nconst y = x + 2;");
+    assert_eq!(compiled.hash, hash);
+    let fetched = cache.get(&hash).expect("cache hit via hash_frontmatter");
+    assert!(std::sync::Arc::ptr_eq(&compiled, &fetched));
+}

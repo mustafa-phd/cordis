@@ -21,6 +21,7 @@ pub(super) struct IrBuilder<'a> {
     pub(super) slot_schema: &'a mut SlotSchema,
     pub(super) limits: VmLimits,
     pub(super) in_template_depth: usize,
+    pub(super) foreign_depth: usize,
     pub(super) depth: usize,
     pub(super) scope_attr: Option<String>,
 }
@@ -533,19 +534,39 @@ impl<'a> IrBuilder<'a> {
                     Self::push_static(ops, " ");
                     Self::push_static(ops, scope);
                 }
-                Self::push_static(ops, ">");
-
-                if is_void_tag(tag) || *self_closing {
+                if is_void_tag(tag) {
+                    Self::push_static(ops, ">");
                     return Ok(());
                 }
+
+                if *self_closing {
+                    if self.foreign_depth > 0 {
+                        Self::push_static(ops, " />");
+                    } else {
+                        Self::push_static(ops, "></");
+                        Self::push_static(ops, tag);
+                        Self::push_static(ops, ">");
+                    }
+                    return Ok(());
+                }
+
+                Self::push_static(ops, ">");
 
                 let is_template_el = tag.eq_ignore_ascii_case("template");
                 if is_template_el {
                     self.in_template_depth += 1;
                 }
+                let is_foreign_root =
+                    tag.eq_ignore_ascii_case("svg") || tag.eq_ignore_ascii_case("math");
+                if is_foreign_root {
+                    self.foreign_depth += 1;
+                }
                 self.enter_depth(*span)?;
                 let child_res = self.lower_nodes(children, ops);
                 self.exit_depth();
+                if is_foreign_root {
+                    self.foreign_depth -= 1;
+                }
                 if is_template_el {
                     self.in_template_depth -= 1;
                 }
