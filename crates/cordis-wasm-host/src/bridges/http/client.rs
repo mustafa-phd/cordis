@@ -107,6 +107,7 @@ pub fn http_client_rpc_service_with_policy(
                     cfg.redirect = cordis_http::RedirectMode::Manual;
                     cfg.pinned_addrs = Some(pinned_addrs);
                     cfg.block_private_ips = !policy.allow_private_ips;
+                    cfg.allow_loopback = policy.allow_loopback;
                     for (name, value) in &current_headers {
                         cfg.config.headers.push_append(name.clone(), value.clone());
                     }

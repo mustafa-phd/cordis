@@ -130,6 +130,7 @@ impl Http {
                 proxy: resolved_proxy.as_ref().map(|(p, _)| p.clone()),
                 pinned_addrs: req_cfg.pinned_addrs.clone(),
                 block_private_ips: req_cfg.block_private_ips,
+                allow_loopback: req_cfg.allow_loopback,
             };
 
             let events = self.ctx.events();
@@ -231,6 +232,7 @@ impl Http {
                         proxy: resolved_proxy.as_ref().map(|(p, _)| p.clone()),
                         pinned_addrs: req_cfg.pinned_addrs.clone(),
                         block_private_ips: req_cfg.block_private_ips,
+                        allow_loopback: req_cfg.allow_loopback,
                     });
                     let mut cur_scope: Option<HttpProxyScope>;
                     let mut hops = 0usize;

@@ -202,6 +202,7 @@ pub(super) async fn execute_websocket(
                 connect_timeouts,
                 Some(pinned_registry),
                 init.block_private_ips,
+                false,
                 Some(dns_cache),
             )
         } else {
@@ -272,6 +273,7 @@ pub(super) async fn execute_websocket(
             connect_timeouts: connect_timeouts.clone(),
             pinned_addrs: pinned_registry,
             block_private_ips: init.block_private_ips,
+            allow_loopback: false,
             dns_cache: Some(dns_cache.clone()),
         };
         if is_tls {

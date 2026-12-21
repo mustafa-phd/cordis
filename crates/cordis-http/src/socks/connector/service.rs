@@ -14,7 +14,7 @@ use ntex::{Error as NtexError, SharedCfg};
 use tokio::net::TcpStream;
 
 use crate::config::{SocksProxyDescriptor, SocksVersion};
-use crate::ssrf::{SSRF_BLOCKED_PREFIX, SsrfDnsCache, is_private_ip};
+use crate::ssrf::{SSRF_BLOCKED_PREFIX, SsrfDnsCache, is_blocked_ip};
 use crate::transport::PinnedAddrRegistry;
 
 use super::handshake::{
@@ -109,6 +109,7 @@ pub struct ProxyConnector {
     connect_timeouts: Option<ConnectTimeoutRegistry>,
     pinned_addrs: Option<PinnedAddrRegistry>,
     block_private_ips: bool,
+    allow_loopback: bool,
     dns_cache: Option<SsrfDnsCache>,
 }
 
@@ -126,6 +127,7 @@ impl ProxyConnector {
             connect_timeouts: None,
             pinned_addrs: None,
             block_private_ips: false,
+            allow_loopback: false,
             dns_cache: None,
         })
     }
@@ -137,6 +139,7 @@ impl ProxyConnector {
             connect_timeouts: None,
             pinned_addrs: None,
             block_private_ips: false,
+            allow_loopback: false,
             dns_cache: None,
         }
     }
@@ -156,6 +159,12 @@ impl ProxyConnector {
     /// Enables or disables fail-closed SSRF private-IP blocking before proxy tunneling.
     pub(crate) fn with_block_private_ips(mut self, block: bool) -> Self {
         self.block_private_ips = block;
+        self
+    }
+
+    /// Permits native loopback targets (`127.0.0.0/8`, `::1`) when `block_private_ips` is enabled.
+    pub(crate) fn with_allow_loopback(mut self, allow: bool) -> Self {
+        self.allow_loopback = allow;
         self
     }
 
@@ -211,7 +220,11 @@ impl ProxyConnector {
                         "pinned address list is empty",
                     ));
                 }
-                if self.block_private_ips && addrs.iter().any(|addr| is_private_ip(addr.ip())) {
+                if self.block_private_ips
+                    && addrs
+                        .iter()
+                        .any(|addr| is_blocked_ip(addr.ip(), self.allow_loopback))
+                {
                     return Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
                         format!("{SSRF_BLOCKED_PREFIX} blocked IP address"),
@@ -223,7 +236,7 @@ impl ProxyConnector {
                 let clean_host = strip_ipv6_brackets(dest_host);
                 let cache = self.dns_cache.clone().unwrap_or_default();
                 let validated = cache
-                    .resolve_host_port(clean_host, dest_port)
+                    .resolve_host_port_with_loopback(clean_host, dest_port, self.allow_loopback)
                     .await
                     .map_err(|err| {
                         io::Error::new(

@@ -640,29 +640,35 @@ async fn http_client_rpc_service_blocks_loopback_and_private_even_with_configure
         );
     }
 
-    // 2. Defense-in-depth: even when policy allows loopback in validate_and_resolve_url while
-    //    `allow_private_ips == false`, `cfg.block_private_ips = true` causes the proxied
-    //    cordis-http transport to fail closed before dialing the proxy.
-    let defense_svc = http_client_rpc_service_with_policy(
+    // 2. Defense-in-depth: with `allow_loopback(true)` and `allow_private_ips == false`,
+    //    private and metadata targets must still be blocked before dialing the proxy,
+    //    while explicit loopback `127.0.0.1` is permitted.
+    let loopback_svc = http_client_rpc_service_with_policy(
         http,
         WasmHttpPolicy::default().with_allow_loopback(true),
     );
-    let req = encode_postcard(&HttpRpcRequest {
-        method: "GET".to_owned(),
-        url: format!("http://127.0.0.1:{}/secret", target_addr.port()),
-        headers: Vec::new(),
-        body: Vec::new(),
-        timeout_ms: Some(2_000),
-    })
-    .unwrap();
-    let err = defense_svc
-        .call("request", req)
-        .await
-        .expect_err("proxied cordis-http must fail closed with block_private_ips=true");
-    assert!(
-        err.contains("SSRF blocked:"),
-        "expected transport SSRF block, got: {err}"
-    );
+    for blocked in [
+        "http://169.254.169.254/latest/meta-data/".to_owned(),
+        "http://10.0.0.1/secret".to_owned(),
+        format!("http://[fec0::1]:{}/secret", target_addr.port()),
+    ] {
+        let req = encode_postcard(&HttpRpcRequest {
+            method: "GET".to_owned(),
+            url: blocked.clone(),
+            headers: Vec::new(),
+            body: Vec::new(),
+            timeout_ms: Some(2_000),
+        })
+        .unwrap();
+        let err = loopback_svc
+            .call("request", req)
+            .await
+            .expect_err("allow_loopback policy must still block private/metadata targets");
+        assert!(
+            err.contains("ssrf protection denied") || err.contains("SSRF blocked:"),
+            "{blocked} -> {err}"
+        );
+    }
 
     assert_eq!(
         proxy_hits.load(Ordering::SeqCst),
@@ -672,7 +678,28 @@ async fn http_client_rpc_service_blocks_loopback_and_private_even_with_configure
     assert_eq!(
         target_hits.load(Ordering::SeqCst),
         0,
-        "loopback target must never be reached"
+        "loopback target must never be reached for blocked WASM requests"
+    );
+
+    let loopback_req = encode_postcard(&HttpRpcRequest {
+        method: "GET".to_owned(),
+        url: format!("http://127.0.0.1:{}/secret", target_addr.port()),
+        headers: Vec::new(),
+        body: Vec::new(),
+        timeout_ms: Some(2_000),
+    })
+    .unwrap();
+    let raw_resp = loopback_svc
+        .call("request", loopback_req)
+        .await
+        .expect("explicit loopback 127.0.0.1 must succeed when allow_loopback=true");
+    let resp: HttpRpcResponse = decode_postcard(&raw_resp).unwrap();
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.body, b"proxied");
+    assert_eq!(
+        proxy_hits.load(Ordering::SeqCst),
+        1,
+        "explicit loopback request should reach configured proxy once"
     );
 
     transport.close();

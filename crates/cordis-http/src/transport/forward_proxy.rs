@@ -20,7 +20,7 @@ use crate::body::HttpResponse;
 use crate::config::sanitize_parsed_url;
 use crate::error::HttpError;
 use crate::events::{AbortSignal, FetchInit};
-use crate::ssrf::{SSRF_BLOCKED_PREFIX, SsrfDnsCache, is_private_ip};
+use crate::ssrf::{SSRF_BLOCKED_PREFIX, SsrfDnsCache, is_blocked_ip};
 use crate::wire::{
     is_valid_http_field_value, is_valid_http_host, is_valid_http_token, is_valid_request_target,
 };
@@ -167,7 +167,11 @@ pub(super) async fn execute_http_forward_proxy(
                     "pinned address list is empty".to_owned()
                 }));
             }
-            if init.block_private_ips && addrs.iter().any(|addr| is_private_ip(addr.ip())) {
+            if init.block_private_ips
+                && addrs
+                    .iter()
+                    .any(|addr| is_blocked_ip(addr.ip(), init.allow_loopback))
+            {
                 return Err(HttpError::config_error(format!(
                     "{SSRF_BLOCKED_PREFIX} blocked IP address"
                 )));
@@ -179,9 +183,15 @@ pub(super) async fn execute_http_forward_proxy(
             rewritten
         }
         None if init.block_private_ips => {
-            let validated = dns_cache.resolve_url(url).await.map_err(|err| {
-                HttpError::config_error(format!("{SSRF_BLOCKED_PREFIX} {}", err.sanitized_reason()))
-            })?;
+            let validated = dns_cache
+                .resolve_url_with_loopback(url, init.allow_loopback)
+                .await
+                .map_err(|err| {
+                    HttpError::config_error(format!(
+                        "{SSRF_BLOCKED_PREFIX} {}",
+                        err.sanitized_reason()
+                    ))
+                })?;
             let rewritten = rewrite_request_target_to_ip(url, validated[0])?;
             if !is_valid_request_target(&rewritten) {
                 return Err(HttpError::config_error("invalid HTTP request-target"));

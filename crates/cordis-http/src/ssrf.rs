@@ -66,6 +66,25 @@ pub const fn is_private_ip(ip: IpAddr) -> bool {
     }
 }
 
+/// Returns `true` if `ip` is a native loopback address (`127.0.0.0/8` or `::1`) only.
+///
+/// IPv6 transition and embedded representations (such as `::ffff:127.0.0.1`, `::127.0.0.1`,
+/// NAT64, 6to4, and Teredo) intentionally return `false` so they remain blocked even when
+/// `allow_loopback` is enabled.
+#[inline]
+pub const fn is_loopback_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => v6.is_loopback(),
+    }
+}
+
+/// Returns `true` if `ip` is blocked under SSRF filtering with optional native loopback opt-in.
+#[inline]
+pub const fn is_blocked_ip(ip: IpAddr, allow_loopback: bool) -> bool {
+    is_private_ip(ip) && !(allow_loopback && is_loopback_ip(ip))
+}
+
 /// Returns `true` if `ip` is a blocked IPv4 SSRF target (O(1) `const fn` bitmask check):
 /// - `0.0.0.0/8` (unspecified / "this network")
 /// - `10.0.0.0/8` (RFC 1918)
