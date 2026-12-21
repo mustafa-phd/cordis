@@ -8,15 +8,15 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant as StdInstant};
 
 use crate::{
-    is_temporary_file, CompiledWatchFilter, FsError, FsErrorCode, FsResult, WatchDisposer,
-    WatchEvent, WatchEventKind, Watcher,
+    CompiledWatchFilter, FsError, FsErrorCode, FsResult, WatchDisposer, WatchEvent, WatchEventKind,
+    Watcher, is_temporary_file,
 };
 use notify::{
     Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher as NotifyWatcher,
 };
 use url::Url;
 
-use super::error::{classify_io_error, to_fs_error, Operation};
+use super::error::{Operation, classify_io_error, to_fs_error};
 
 /// Default capacity of the bounded watch event channel between `notify` and the worker thread.
 const WATCH_CHANNEL_CAPACITY: usize = 4096;
@@ -210,14 +210,14 @@ impl WatchRegistry {
             .or_default()
             .insert(logical_dir.clone());
 
-        if let Some(parent) = parent_logical {
-            if parent != logical_dir {
-                self.children
-                    .entry(parent.to_path_buf())
-                    .or_default()
-                    .insert(logical_dir.clone());
-                self.parent_of.insert(logical_dir, parent.to_path_buf());
-            }
+        if let Some(parent) = parent_logical
+            && parent != logical_dir
+        {
+            self.children
+                .entry(parent.to_path_buf())
+                .or_default()
+                .insert(logical_dir.clone());
+            self.parent_of.insert(logical_dir, parent.to_path_buf());
         }
 
         Ok(true)
@@ -242,11 +242,11 @@ impl WatchRegistry {
     /// Map a canonical OS event path to all logical paths aliasing it in O(1) per alias.
     fn map_canonical_event_path(&self, event_path: &Path) -> Vec<PathBuf> {
         let mut out = Vec::new();
-        if let (Some(parent), Some(file_name)) = (event_path.parent(), event_path.file_name()) {
-            if let Some(parent_aliases) = self.canonical_to_logicals.get(parent) {
-                for logical_parent in parent_aliases {
-                    out.push(logical_parent.join(file_name));
-                }
+        if let (Some(parent), Some(file_name)) = (event_path.parent(), event_path.file_name())
+            && let Some(parent_aliases) = self.canonical_to_logicals.get(parent)
+        {
+            for logical_parent in parent_aliases {
+                out.push(logical_parent.join(file_name));
             }
         }
         if let Some(self_aliases) = self.canonical_to_logicals.get(event_path) {
@@ -497,12 +497,12 @@ fn unwatch_dir_tree(registry: &mut WatchRegistry, logical_path: &Path) -> bool {
     }
 
     // Detach from parent in O(1)
-    if let Some(parent) = registry.parent_of.remove(logical_path) {
-        if let Some(siblings) = registry.children.get_mut(&parent) {
-            siblings.remove(logical_path);
-            if siblings.is_empty() {
-                registry.children.remove(&parent);
-            }
+    if let Some(parent) = registry.parent_of.remove(logical_path)
+        && let Some(siblings) = registry.children.get_mut(&parent)
+    {
+        siblings.remove(logical_path);
+        if siblings.is_empty() {
+            registry.children.remove(&parent);
         }
     }
 
@@ -653,10 +653,10 @@ impl EventProcessor {
                                 event.kind,
                                 EventKind::Remove(notify::event::RemoveKind::Folder)
                             );
-                        if let Some(ref filter) = self.keep {
-                            if !passes_filter(filter, &rel, is_dir) {
-                                continue;
-                            }
+                        if let Some(ref filter) = self.keep
+                            && !passes_filter(filter, &rel, is_dir)
+                        {
+                            continue;
                         }
                         if is_dir {
                             WatchEventKind::RemoveDir
@@ -739,10 +739,10 @@ impl EventProcessor {
                                         unwatch_dir_tree(&mut reg, &path);
                                     }
                                 }
-                                if let Some(ref filter) = self.keep {
-                                    if !passes_filter(filter, &rel, false) {
-                                        continue;
-                                    }
+                                if let Some(ref filter) = self.keep
+                                    && !passes_filter(filter, &rel, false)
+                                {
+                                    continue;
                                 }
                                 kind
                             }
@@ -758,10 +758,10 @@ impl EventProcessor {
                                         EventKind::Create(notify::event::CreateKind::Folder)
                                             | EventKind::Remove(notify::event::RemoveKind::Folder)
                                     );
-                                if let Some(ref filter) = self.keep {
-                                    if !passes_filter(filter, &rel, is_dir) {
-                                        continue;
-                                    }
+                                if let Some(ref filter) = self.keep
+                                    && !passes_filter(filter, &rel, is_dir)
+                                {
+                                    continue;
                                 }
                                 if is_dir {
                                     if kind == WatchEventKind::Create {
@@ -895,13 +895,11 @@ impl DebounceQueue {
                 .pending
                 .get(&item.path)
                 .is_some_and(|entry| entry.generation == item.generation);
-            if is_current {
-                if let Some(entry) = self.pending.remove(&item.path) {
-                    out.push(WatchEvent {
-                        url: entry.url,
-                        kind: entry.kind,
-                    });
-                }
+            if is_current && let Some(entry) = self.pending.remove(&item.path) {
+                out.push(WatchEvent {
+                    url: entry.url,
+                    kind: entry.kind,
+                });
             }
         }
     }
@@ -1555,12 +1553,16 @@ mod tests {
         }
         assert_eq!(registry.watched_logical_dirs().len(), 1 + 999);
         assert!(!registry.watched_logical_dirs().contains(&target));
-        assert!(registry
-            .watched_logical_dirs()
-            .contains(&root.join("sib_0499")));
-        assert!(registry
-            .watched_logical_dirs()
-            .contains(&root.join("sib_0501")));
+        assert!(
+            registry
+                .watched_logical_dirs()
+                .contains(&root.join("sib_0499"))
+        );
+        assert!(
+            registry
+                .watched_logical_dirs()
+                .contains(&root.join("sib_0501"))
+        );
     }
 
     #[test]
@@ -1633,7 +1635,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         // Skip if running as root (UID 0 bypasses 0o000 permissions).
-        if unsafe { libc::geteuid() } == 0 {
+        if crate::local::sys::is_root() {
             return;
         }
 
@@ -1806,9 +1808,11 @@ mod tests {
         // Removing second alias drops refcount to 0 and unwatches OS handle
         assert!(unwatch_dir_tree(&mut registry, &alias2));
         assert_eq!(lock(&unwatched).as_slice(), &[target]);
-        assert!(!registry
-            .watched_canonical_dirs()
-            .contains(&PathBuf::from("/external/shared")));
+        assert!(
+            !registry
+                .watched_canonical_dirs()
+                .contains(&PathBuf::from("/external/shared"))
+        );
     }
 
     #[cfg(unix)]

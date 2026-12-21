@@ -1,6 +1,6 @@
 use cordis_cli::{
-    generate_completions, Cli, CliConfig, CommandAlias, CommandConfig, OptionConfig, ParamType,
-    Shell, SUPPORTED_SHELLS,
+    Cli, CliConfig, CommandAlias, CommandConfig, OptionConfig, ParamType, SUPPORTED_SHELLS, Shell,
+    generate_completions,
 };
 
 fn build_sample_cli() -> Cli {
@@ -153,8 +153,11 @@ fn fish_completions_include_commands_aliases_subcommands_and_flags() {
     assert!(script.contains("__fish_seen_subcommand_from run start"));
     assert!(script.contains("-s d -l 'daemon'"));
     assert!(script.contains("-l 'in-process'"));
-    assert!(script
-        .contains("__fish_seen_subcommand_from plugin plug; and __fish_seen_subcommand_from list"));
+    assert!(
+        script.contains(
+            "__fish_seen_subcommand_from plugin plug; and __fish_seen_subcommand_from list"
+        )
+    );
     assert!(script.contains("-l 'all'"));
     assert!(script.contains("-a 'bash'"));
     assert!(script.contains("-a 'zsh'"));

@@ -4,13 +4,14 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use cordis_logger::{
-    detect_color_depth_from, encode_message_postcard, expand_error, format_duration_ms,
-    format_timestamp_template, hyphenate, parse_log_level, parse_log_level_filter, redact_message,
-    redact_message_postcard, redact_value, redact_value_postcard, resolve_env_log_filter_from,
-    resolve_env_log_level_from, sanitize_for_json, ConsoleExporter, EncodedRecord, ExportOutcome,
+    ConsoleExporter, DEFAULT_REDACT_MAX_DEPTH, DEFAULT_SHOW_TIME, EncodedRecord, ExportOutcome,
     Exporter, ExporterConfig, ExporterMeta, LabelAlign, LabelStyle, LogError, LogLevelFilter,
     LogValue, Logger, LoggerLevel, LoggerService, LoggerType, Message, OutputFormat, RedactConfig,
-    SanitizeOptions, DEFAULT_REDACT_MAX_DEPTH, DEFAULT_SHOW_TIME,
+    SanitizeOptions, detect_color_depth_from, encode_message_postcard, expand_error,
+    format_duration_ms, format_timestamp_template, hyphenate, parse_log_level,
+    parse_log_level_filter, redact_message, redact_message_postcard, redact_value,
+    redact_value_postcard, resolve_env_log_filter_from, resolve_env_log_level_from,
+    sanitize_for_json,
 };
 
 struct CaptureExporter {
@@ -1781,10 +1782,12 @@ fn leaves_atomic_values_intact_and_handles_cycles_and_depth_limits_safely() {
         very_deep = LogValue::object([("nest", very_deep)]);
     }
     let deep_redacted = redact_value(&very_deep, &redact);
-    assert!(!deep_redacted
-        .stringify()
-        .unwrap()
-        .contains("TOO_DEEP_SECRET"));
+    assert!(
+        !deep_redacted
+            .stringify()
+            .unwrap()
+            .contains("TOO_DEEP_SECRET")
+    );
 }
 
 #[test]
@@ -1845,8 +1848,8 @@ fn postcard_redaction_helpers_round_trip_tagged_objects_and_messages() {
 
 #[test]
 fn console_exporter_backpressure_never_blocks_and_counts_drops() {
-    use std::sync::atomic::AtomicBool;
     use std::sync::Condvar;
+    use std::sync::atomic::AtomicBool;
     use std::time::{Duration, Instant};
 
     struct BlockingWriter {

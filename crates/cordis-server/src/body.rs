@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex, RwLock};
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use futures_util::stream::{Stream, StreamExt};
-use serde::de::DeserializeOwned;
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 
 use cordis_core::ValidationError;
 
@@ -779,10 +779,10 @@ impl Request {
         match state {
             RequestBodyState::Empty | RequestBodyState::Consumed => Ok(IncomingBody::Empty),
             RequestBodyState::Buffered(bytes) => {
-                if let Some(max_bytes) = limit {
-                    if bytes.len() > max_bytes {
-                        return Err(HttpError::payload_too_large().into());
-                    }
+                if let Some(max_bytes) = limit
+                    && bytes.len() > max_bytes
+                {
+                    return Err(HttpError::payload_too_large().into());
                 }
                 if bytes.is_empty() {
                     Ok(IncomingBody::Empty)
@@ -946,11 +946,12 @@ impl TeeBodyStream {
     /// uninspected stream and without cloning an already-buffered payload.
     pub async fn into_body(self) -> FinalizedBody {
         let mut guard = self.state.lock().await;
-        if !guard.done && guard.buffer.is_empty() {
-            if let Some(stream) = guard.source.take() {
-                guard.done = true;
-                return FinalizedBody::Stream(stream);
-            }
+        if !guard.done
+            && guard.buffer.is_empty()
+            && let Some(stream) = guard.source.take()
+        {
+            guard.done = true;
+            return FinalizedBody::Stream(stream);
         }
         let buf = std::mem::take(&mut guard.buffer);
         if buf.is_empty() {
@@ -1280,10 +1281,10 @@ impl Response {
     pub fn form_data(&self, data: &FormData) -> &Self {
         let (ct, encoded) = encode_form_data(data);
         let mut guard = lock(&self.inner);
-        if let Some(prev) = &guard.form_type {
-            if guard.headers.get("content-type").as_deref() == Some(prev.as_str()) {
-                guard.headers.delete("content-type");
-            }
+        if let Some(prev) = &guard.form_type
+            && guard.headers.get("content-type").as_deref() == Some(prev.as_str())
+        {
+            guard.headers.delete("content-type");
         }
         if !guard.headers.has("content-type") {
             guard.headers.set("content-type", ct.clone());

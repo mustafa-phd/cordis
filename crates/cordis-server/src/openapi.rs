@@ -167,15 +167,15 @@ pub fn schema_type_to_openapi(schema: &SchemaType) -> Value {
         SchemaType::Number { minimum, maximum } => {
             let mut obj = Map::new();
             obj.insert("type".to_owned(), Value::String("number".to_owned()));
-            if let Some(min) = minimum {
-                if let Some(num) = serde_json::Number::from_f64(*min) {
-                    obj.insert("minimum".to_owned(), Value::Number(num));
-                }
+            if let Some(min) = minimum
+                && let Some(num) = serde_json::Number::from_f64(*min)
+            {
+                obj.insert("minimum".to_owned(), Value::Number(num));
             }
-            if let Some(max) = maximum {
-                if let Some(num) = serde_json::Number::from_f64(*max) {
-                    obj.insert("maximum".to_owned(), Value::Number(num));
-                }
+            if let Some(max) = maximum
+                && let Some(num) = serde_json::Number::from_f64(*max)
+            {
+                obj.insert("maximum".to_owned(), Value::Number(num));
             }
             Value::Object(obj)
         }
@@ -227,14 +227,14 @@ pub fn schema_type_to_openapi(schema: &SchemaType) -> Value {
         }
         SchemaType::Nullable(inner) => {
             let mut inner_val = schema_type_to_openapi(inner);
-            if let Value::Object(ref mut map) = inner_val {
-                if let Some(Value::String(ty)) = map.get("type").cloned() {
-                    map.insert(
-                        "type".to_owned(),
-                        Value::Array(vec![Value::String(ty), Value::String("null".to_owned())]),
-                    );
-                    return inner_val;
-                }
+            if let Value::Object(ref mut map) = inner_val
+                && let Some(Value::String(ty)) = map.get("type").cloned()
+            {
+                map.insert(
+                    "type".to_owned(),
+                    Value::Array(vec![Value::String(ty), Value::String("null".to_owned())]),
+                );
+                return inner_val;
             }
             let mut null_obj = Map::new();
             null_obj.insert("type".to_owned(), Value::String("null".to_owned()));
@@ -529,8 +529,7 @@ mod tests {
         assert_eq!(post_op["summary"], "Update user");
         assert_eq!(post_op["operationId"], "updateUser");
         assert_eq!(
-            post_op["requestBody"]["content"]["application/json"]["schema"]["properties"]["bio"]
-                ["type"],
+            post_op["requestBody"]["content"]["application/json"]["schema"]["properties"]["bio"]["type"],
             serde_json::json!(["string", "null"])
         );
     }

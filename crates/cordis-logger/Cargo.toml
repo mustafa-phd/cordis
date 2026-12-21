@@ -3,6 +3,7 @@ name = "cordis-logger"
 description = "Structured logging service with deterministic ANSI palette hashing, printf formatting, bounded buffering, and exporter failure suppression"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
@@ -12,3 +13,6 @@ serde = { workspace = true }
 
 [dev-dependencies]
 serde_json = "1"
+
+[lints]
+workspace = true

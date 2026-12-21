@@ -1,18 +1,18 @@
 use std::collections::BTreeMap;
 
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use crate::group::{diff_group, GroupAction};
-use crate::interpolate::{interpolate_env, InterpolateEnvResponse};
-use crate::isolate::{plan_isolate, IsolatePlan, IsolateSnapshot};
-use crate::journal::{apply_journal, flatten, reconcile, Conflict, Journal};
+use crate::group::{GroupAction, diff_group};
+use crate::interpolate::{InterpolateEnvResponse, interpolate_env};
+use crate::isolate::{IsolatePlan, IsolateSnapshot, plan_isolate};
+use crate::journal::{Conflict, Journal, apply_journal, flatten, reconcile};
 use crate::patch::{
-    apply_patches, route_journal, PatchIndex, PatchOptions, PatchResult, RouteResult,
+    PatchIndex, PatchOptions, PatchResult, RouteResult, apply_patches, route_journal,
 };
 use crate::value::{ConfigValue, DiagnosticWarning, PathSegment};
 use crate::yaml::{
-    dump_yaml, parse_yaml, parse_yaml_with_offsets, seek, seek_expr_indexed,
-    seek_expr_with_offsets, seek_indexed, AnchorIndex, OffsetIndex, ParsedDocument, Utf16Range,
+    AnchorIndex, OffsetIndex, ParsedDocument, Utf16Range, dump_yaml, parse_yaml,
+    parse_yaml_with_offsets, seek, seek_expr_indexed, seek_expr_with_offsets, seek_indexed,
 };
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -306,9 +306,10 @@ mod tests {
 
         let doc = ParsedYamlDocument::new("a: 1\n".to_owned());
         let path = vec![PathSegment::Key("a".to_owned())];
-        assert!(doc
-            .seek_bytes(&postcard::to_allocvec(&path).unwrap())
-            .is_ok());
+        assert!(
+            doc.seek_bytes(&postcard::to_allocvec(&path).unwrap())
+                .is_ok()
+        );
         assert_eq!(
             doc.seek_bytes(&with_trailing(&path)),
             Err(postcard::Error::DeserializeBadEncoding)
@@ -319,18 +320,20 @@ mod tests {
             expr: "1".to_owned(),
             offset: 0,
         };
-        assert!(doc
-            .seek_expr_bytes(&postcard::to_allocvec(&expr_req).unwrap())
-            .is_ok());
+        assert!(
+            doc.seek_expr_bytes(&postcard::to_allocvec(&expr_req).unwrap())
+                .is_ok()
+        );
         assert_eq!(
             doc.seek_expr_bytes(&with_trailing(&expr_req)),
             Err(postcard::Error::DeserializeBadEncoding)
         );
 
         let batch = vec![expr_req];
-        assert!(doc
-            .seek_expr_batch_bytes(&postcard::to_allocvec(&batch).unwrap())
-            .is_ok());
+        assert!(
+            doc.seek_expr_batch_bytes(&postcard::to_allocvec(&batch).unwrap())
+                .is_ok()
+        );
         assert_eq!(
             doc.seek_expr_batch_bytes(&with_trailing(&batch)),
             Err(postcard::Error::DeserializeBadEncoding)

@@ -32,16 +32,16 @@ pub use body::{
     BoxByteStream, DecodedValue, HttpRequestMeta, HttpResponse, RequestBody, ResponseBody,
 };
 pub use config::{
-    bypass_proxy, compile_no_proxy, default_port, default_validate_status, from_postcard_bytes,
-    http_config_schema, merge_headers, normalize_method, resolve_url, sanitize_parsed_url,
-    sanitize_url, to_postcard_bytes, validate_http_config, validate_raw_config_json,
     CompiledNoProxy, CompiledNoProxyRule, ConfigValidationError, HeaderPatch, HeaderPatchOp,
     HttpConfig, HttpHeaders, HttpIntercept, HttpProxyScope, ProxyDescriptor, ProxyResolver,
     RedirectMode, RequestConfig, ResponseType, RetryConfig, SocksDnsMode, SocksProxyDescriptor,
-    SocksVersion, StatusValidator,
+    SocksVersion, StatusValidator, bypass_proxy, compile_no_proxy, default_port,
+    default_validate_status, from_postcard_bytes, http_config_schema, merge_headers,
+    normalize_method, resolve_url, sanitize_parsed_url, sanitize_url, to_postcard_bytes,
+    validate_http_config, validate_raw_config_json,
 };
 pub use error::{HttpError, HttpErrorCode, HttpErrorMeta};
-pub use event_stream::{parse_event_stream, EventStream, ServerSentEvent};
+pub use event_stream::{EventStream, ServerSentEvent, parse_event_stream};
 pub use events::{
     AbortController, AbortFuture, AbortSignal, ClientWebSocket, FetchInit, HttpFetchEvent,
     HttpFetchPayload, HttpWebSocketEvent, HttpWebSocketPayload, WebSocketInit, WsHandleBackend,
@@ -49,24 +49,24 @@ pub use events::{
 };
 pub use protocol::{handle_data_url, handle_file_url};
 pub use proxy_pool::{
-    proxy_cache_key, LruProxyPool, ProxyKey, ProxyScopeKey, PROXY_DISPATCHER_CACHE_LIMIT,
+    LruProxyPool, PROXY_DISPATCHER_CACHE_LIMIT, ProxyKey, ProxyScopeKey, proxy_cache_key,
 };
 pub use retry::{
-    compute_backoff_delay, compute_backoff_delay_with_random, parse_retry_after,
-    parse_retry_after_at, resolve_retry_policy, ResolvedRetryPolicy, DEFAULT_RETRY_BACKOFF_FACTOR,
-    DEFAULT_RETRY_DELAY, DEFAULT_RETRY_JITTER, DEFAULT_RETRY_MAX_DELAY, DEFAULT_RETRY_METHODS,
-    DEFAULT_RETRY_STATUS_CODES,
+    DEFAULT_RETRY_BACKOFF_FACTOR, DEFAULT_RETRY_DELAY, DEFAULT_RETRY_JITTER,
+    DEFAULT_RETRY_MAX_DELAY, DEFAULT_RETRY_METHODS, DEFAULT_RETRY_STATUS_CODES,
+    ResolvedRetryPolicy, compute_backoff_delay, compute_backoff_delay_with_random,
+    parse_retry_after, parse_retry_after_at, resolve_retry_policy,
 };
 pub use service::{DecoderFn, Http, WsOpenError};
 #[cfg(feature = "socks")]
 pub use socks::{
-    http_socks_component, register_http_socks, resolve_socks_descriptor,
-    resolve_socks_descriptor_with_timeout, DEFAULT_SOCKS_PORT, SOCKS_SCHEMES,
+    DEFAULT_SOCKS_PORT, SOCKS_SCHEMES, http_socks_component, register_http_socks,
+    resolve_socks_descriptor, resolve_socks_descriptor_with_timeout,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use socks::{
-    negotiate_http_connect, negotiate_socks4, negotiate_socks5, open_http_connect_stream,
-    open_socks_stream, ProxyConnector, ProxyConnectorKind,
+    ProxyConnector, ProxyConnectorKind, negotiate_http_connect, negotiate_socks4, negotiate_socks5,
+    open_http_connect_stream, open_socks_stream,
 };
 pub use transport::HttpTransport;
 #[cfg(not(target_arch = "wasm32"))]

@@ -13,11 +13,11 @@ pub mod scaffold;
 pub mod templates;
 
 pub use args::{
-    format_help, parse_args, try_parse_args, ArgParseError, CreateArgs, ScaffoldOptions,
+    ArgParseError, CreateArgs, ScaffoldOptions, format_help, parse_args, try_parse_args,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use scaffold::run_scaffold;
 pub use templates::{
+    BUILTIN_TEMPLATES, BuiltinTemplate, SUPPORTED_TEMPLATE_NAMES, TemplateFile,
     is_valid_cargo_name, render_template_contents, to_valid_cargo_name, validate_template_rel_path,
-    BuiltinTemplate, TemplateFile, BUILTIN_TEMPLATES, SUPPORTED_TEMPLATE_NAMES,
 };

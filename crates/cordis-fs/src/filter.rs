@@ -375,15 +375,15 @@ fn match_bracket(p: &str, ch: char) -> Option<(bool, usize)> {
         }
         has_item = true;
         let mut lookahead = chars.clone();
-        if let (Some((_, '-')), Some((_, end))) = (lookahead.next(), lookahead.next()) {
-            if end != ']' {
-                if c <= ch && ch <= end {
-                    matched = true;
-                }
-                chars.next();
-                chars.next();
-                continue;
+        if let (Some((_, '-')), Some((_, end))) = (lookahead.next(), lookahead.next())
+            && end != ']'
+        {
+            if c <= ch && ch <= end {
+                matched = true;
             }
+            chars.next();
+            chars.next();
+            continue;
         }
         if c == ch {
             matched = true;
@@ -433,10 +433,10 @@ pub fn create_filter(filter: &WatchFilter) -> FsResult<FilterPredicate> {
                         break;
                     }
                 }
-                if let Some(idx) = matched_index {
-                    if !rules[idx].negated {
-                        return true;
-                    }
+                if let Some(idx) = matched_index
+                    && !rules[idx].negated
+                {
+                    return true;
                 }
                 let after = matched_index.map(|i| i + 1).unwrap_or(0);
                 is_directory

@@ -15,11 +15,10 @@ use cordis_core::{
     Component, Context, CoreError, EffectOutput, EventOptions, ValidationError, ValidationIssue,
 };
 use cordis_server::{
-    wrap_wasm_handler, BodyLimit, CompressionConfig, ErrorFormat, HttpError, HttpMiddleware,
-    HttpResponseData, HttpResponseEnvelope, OpenApiInfo, ProblemDetails, ResponseSchema,
-    RouteHooks, RouteOptions, RouteSchema, SchemaType, Server, ServerConfig, ServerError,
-    ServerErrorEvent, ServerIntercept, ServerRequestEvent, ServerRouteCheckEvent,
-    ServerRouteRequestEvent,
+    BodyLimit, CompressionConfig, ErrorFormat, HttpError, HttpMiddleware, HttpResponseData,
+    HttpResponseEnvelope, OpenApiInfo, ProblemDetails, ResponseSchema, RouteHooks, RouteOptions,
+    RouteSchema, SchemaType, Server, ServerConfig, ServerError, ServerErrorEvent, ServerIntercept,
+    ServerRequestEvent, ServerRouteCheckEvent, ServerRouteRequestEvent, wrap_wasm_handler,
 };
 
 #[derive(Debug, Clone)]
@@ -74,10 +73,10 @@ async fn http_request(
         }
         req.push_str(&format!("{k}: {v}\r\n"));
     }
-    if let Some(b) = body {
-        if !has_cl {
-            req.push_str(&format!("Content-Length: {}\r\n", b.len()));
-        }
+    if let Some(b) = body
+        && !has_cl
+    {
+        req.push_str(&format!("Content-Length: {}\r\n", b.len()));
     }
     req.push_str("\r\n");
     stream.write_all(req.as_bytes()).await.expect("write head");
@@ -358,14 +357,14 @@ async fn custom_fallback_and_error_handlers_with_disposal_and_forwarding() {
     let err_disposable = server
         .set_error_handler(&ctx, |err, req, res| {
             Box::pin(async move {
-                if let ServerError::Http(ref http_err) = err {
-                    if http_err.status == 418 {
-                        let problem = ProblemDetails::new(418, "Custom Teapot")
-                            .with_detail(http_err.message.clone())
-                            .with_instance(req.path());
-                        res.problem_json(&problem)?;
-                        return Ok(());
-                    }
+                if let ServerError::Http(ref http_err) = err
+                    && http_err.status == 418
+                {
+                    let problem = ProblemDetails::new(418, "Custom Teapot")
+                        .with_detail(http_err.message.clone())
+                        .with_instance(req.path());
+                    res.problem_json(&problem)?;
+                    return Ok(());
                 }
                 // Leave unclaimed to delegate to default error mapper
                 Ok(())
@@ -726,11 +725,11 @@ async fn scoped_on_error_hook_and_fallback_to_server_error_event() {
 
     let grp = server.group(&ctx, "/err").on_error(|err, _req, res| {
         Box::pin(async move {
-            if let ServerError::Http(ref http_err) = err {
-                if http_err.status == 409 {
-                    res.set_status(409).text("handled by group on_error");
-                    return Ok(());
-                }
+            if let ServerError::Http(ref http_err) = err
+                && http_err.status == 409
+            {
+                res.set_status(409).text("handled by group on_error");
+                return Ok(());
             }
             // Unclaimed -> falls back to ServerErrorEvent
             Ok(())

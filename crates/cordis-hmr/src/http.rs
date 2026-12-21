@@ -5,8 +5,8 @@ use ntex::util::Bytes;
 use ntex::web;
 
 use crate::protocol::{
-    decode_postcard, encode_postcard, HmrErrorEnvelope, HmrReloadRequest, HmrReloadResponse,
-    POSTCARD_CONTENT_TYPE,
+    HmrErrorEnvelope, HmrReloadRequest, HmrReloadResponse, POSTCARD_CONTENT_TYPE, decode_postcard,
+    encode_postcard,
 };
 use crate::watcher::WasmHmr;
 

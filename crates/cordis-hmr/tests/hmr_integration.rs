@@ -1,14 +1,14 @@
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use cordis_core::{Context, FiberOptions, FiberSnapshot, FiberState, Inject};
 use cordis_fs::local::LocalFs;
 use cordis_fs::{Fs, FsProvider, PathInput};
 use cordis_hmr::{
-    decode_postcard, encode_postcard, HmrConfig, HmrError, HmrReloadRequest, HmrReloadResponse,
-    HmrStatusResponse, ReloadEvent, WasmHmr, POSTCARD_CONTENT_TYPE,
+    HmrConfig, HmrError, HmrReloadRequest, HmrReloadResponse, HmrStatusResponse,
+    POSTCARD_CONTENT_TYPE, ReloadEvent, WasmHmr, decode_postcard, encode_postcard,
 };
 use cordis_wasm_host::{WasmPluginConfig, WasmPluginLoader, WasmPluginObserver};
 use serde::{Deserialize, Serialize};
@@ -405,7 +405,7 @@ async fn rejects_forbidden_native_addon_extensions() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ntex_control_endpoint_uses_postcard_framing_with_zero_json() {
     use cordis_hmr::{
-        loopback_bind_addr, HmrErrorEnvelope, HmrHttpControl, HMR_RELOAD_ROUTE, HMR_STATUS_ROUTE,
+        HMR_RELOAD_ROUTE, HMR_STATUS_ROUTE, HmrErrorEnvelope, HmrHttpControl, loopback_bind_addr,
     };
     use ntex::util::Bytes;
     use ntex::web::test::TestRequest;

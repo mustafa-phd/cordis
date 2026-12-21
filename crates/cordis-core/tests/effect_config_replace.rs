@@ -66,17 +66,21 @@ async fn effect_trees_leak_and_reverse_disposal_order() {
     assert!(effects[0].registered_at.is_some());
     assert_eq!(effects[0].children.len(), 2);
     assert_eq!(effects[0].children[0].label.as_deref(), Some("effect-a"));
-    assert!(effects[0].children[0]
-        .place
-        .as_deref()
-        .is_some_and(|p| p.contains("effect_config_replace.rs")));
+    assert!(
+        effects[0].children[0]
+            .place
+            .as_deref()
+            .is_some_and(|p| p.contains("effect_config_replace.rs"))
+    );
     assert!(effects[0].children[0].registered_at.is_some());
     assert!(effects[0].children[0].children.is_empty());
     assert_eq!(effects[0].children[1].label.as_deref(), Some("effect-b"));
-    assert!(effects[0].children[1]
-        .place
-        .as_deref()
-        .is_some_and(|p| p.contains("effect_config_replace.rs")));
+    assert!(
+        effects[0].children[1]
+            .place
+            .as_deref()
+            .is_some_and(|p| p.contains("effect_config_replace.rs"))
+    );
     assert!(effects[0].children[1].registered_at.is_some());
     assert!(effects[0].children[1].children.is_empty());
 

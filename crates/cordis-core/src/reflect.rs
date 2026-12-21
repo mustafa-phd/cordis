@@ -606,14 +606,13 @@ impl ServiceRegistry {
                 };
                 {
                     let mut typed_store = write(&inner.typed_store);
-                    if let Some((stale_type_id, stale_id)) = stale_typed {
-                        if typed_store
+                    if let Some((stale_type_id, stale_id)) = stale_typed
+                        && typed_store
                             .get(&(stale_type_id, key))
                             .is_some_and(|cur| cur.id == stale_id)
                         {
                             typed_store.remove(&(stale_type_id, key));
                         }
-                    }
                     typed_store.insert((type_id, key), Arc::clone(&impl_));
                 }
 
@@ -665,11 +664,10 @@ impl ServiceRegistry {
                                 map.drain().map(|(_, fiber)| fiber).collect()
                             };
                             for contender in contenders {
-                                if contender.state() == FiberState::Failed {
-                                    if let Err(err) = contender.restart() {
+                                if contender.state() == FiberState::Failed
+                                    && let Err(err) = contender.restart() {
                                         debug_assert_eq!(err.code, FiberErrorCode::Disposed);
                                     }
-                                }
                             }
                         }
                         Ok(())

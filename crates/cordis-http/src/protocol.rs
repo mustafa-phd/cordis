@@ -2,11 +2,11 @@
 
 use std::sync::Arc;
 
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use bytes::Bytes;
 use cordis_fs::{Fs, FsError, FsErrorCode};
-use futures_util::{stream, StreamExt};
+use futures_util::{StreamExt, stream};
 use percent_encoding::percent_decode_str;
 use url::Url;
 

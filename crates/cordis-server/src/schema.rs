@@ -622,21 +622,21 @@ fn validate_query_schema(
                 min_items,
                 max_items,
             } => {
-                if let Some(min) = min_items {
-                    if matching.len() < *min {
-                        issues.push(ValidationIssue::with_path(
-                            format!("expected at least {min} item(s), got {}", matching.len()),
-                            path.clone(),
-                        ));
-                    }
+                if let Some(min) = min_items
+                    && matching.len() < *min
+                {
+                    issues.push(ValidationIssue::with_path(
+                        format!("expected at least {min} item(s), got {}", matching.len()),
+                        path.clone(),
+                    ));
                 }
-                if let Some(max) = max_items {
-                    if matching.len() > *max {
-                        issues.push(ValidationIssue::with_path(
-                            format!("expected at most {max} item(s), got {}", matching.len()),
-                            path.clone(),
-                        ));
-                    }
+                if let Some(max) = max_items
+                    && matching.len() > *max
+                {
+                    issues.push(ValidationIssue::with_path(
+                        format!("expected at most {max} item(s), got {}", matching.len()),
+                        path.clone(),
+                    ));
                 }
                 for (idx, val) in matching.iter().enumerate() {
                     path.push(idx.to_string());
@@ -755,21 +755,21 @@ fn validate_coerced_scalar(
             } else {
                 raw.split(',').map(str::trim).collect()
             };
-            if let Some(min) = min_items {
-                if parts.len() < *min {
-                    issues.push(ValidationIssue::with_path(
-                        format!("expected at least {min} item(s), got {}", parts.len()),
-                        path.clone(),
-                    ));
-                }
+            if let Some(min) = min_items
+                && parts.len() < *min
+            {
+                issues.push(ValidationIssue::with_path(
+                    format!("expected at least {min} item(s), got {}", parts.len()),
+                    path.clone(),
+                ));
             }
-            if let Some(max) = max_items {
-                if parts.len() > *max {
-                    issues.push(ValidationIssue::with_path(
-                        format!("expected at most {max} item(s), got {}", parts.len()),
-                        path.clone(),
-                    ));
-                }
+            if let Some(max) = max_items
+                && parts.len() > *max
+            {
+                issues.push(ValidationIssue::with_path(
+                    format!("expected at most {max} item(s), got {}", parts.len()),
+                    path.clone(),
+                ));
             }
             for (idx, part) in parts.iter().enumerate() {
                 path.push(idx.to_string());
@@ -879,21 +879,21 @@ fn validate_json_value(
                 ));
                 return;
             };
-            if let Some(min) = min_items {
-                if arr.len() < *min {
-                    issues.push(ValidationIssue::with_path(
-                        format!("expected at least {min} item(s), got {}", arr.len()),
-                        path.clone(),
-                    ));
-                }
+            if let Some(min) = min_items
+                && arr.len() < *min
+            {
+                issues.push(ValidationIssue::with_path(
+                    format!("expected at least {min} item(s), got {}", arr.len()),
+                    path.clone(),
+                ));
             }
-            if let Some(max) = max_items {
-                if arr.len() > *max {
-                    issues.push(ValidationIssue::with_path(
-                        format!("expected at most {max} item(s), got {}", arr.len()),
-                        path.clone(),
-                    ));
-                }
+            if let Some(max) = max_items
+                && arr.len() > *max
+            {
+                issues.push(ValidationIssue::with_path(
+                    format!("expected at most {max} item(s), got {}", arr.len()),
+                    path.clone(),
+                ));
             }
             for (idx, item) in arr.iter().enumerate() {
                 path.push(idx.to_string());
@@ -956,37 +956,37 @@ fn validate_string_constraints(
     issues: &mut Vec<ValidationIssue>,
 ) {
     let char_len = s.chars().count();
-    if let Some(min) = min_length {
-        if char_len < min {
-            issues.push(ValidationIssue::with_path(
-                format!("string length must be at least {min}, got {char_len}"),
-                path.to_vec(),
-            ));
-        }
+    if let Some(min) = min_length
+        && char_len < min
+    {
+        issues.push(ValidationIssue::with_path(
+            format!("string length must be at least {min}, got {char_len}"),
+            path.to_vec(),
+        ));
     }
-    if let Some(max) = max_length {
-        if char_len > max {
-            issues.push(ValidationIssue::with_path(
-                format!("string length must be at most {max}, got {char_len}"),
-                path.to_vec(),
-            ));
-        }
+    if let Some(max) = max_length
+        && char_len > max
+    {
+        issues.push(ValidationIssue::with_path(
+            format!("string length must be at most {max}, got {char_len}"),
+            path.to_vec(),
+        ));
     }
-    if let Some(allowed) = enum_values {
-        if !allowed.iter().any(|v| v == s) {
-            issues.push(ValidationIssue::with_path(
-                format!("value '{s}' is not one of allowed values"),
-                path.to_vec(),
-            ));
-        }
+    if let Some(allowed) = enum_values
+        && !allowed.iter().any(|v| v == s)
+    {
+        issues.push(ValidationIssue::with_path(
+            format!("value '{s}' is not one of allowed values"),
+            path.to_vec(),
+        ));
     }
-    if let Some(fmt) = format {
-        if !matches_string_format(fmt, s) {
-            issues.push(ValidationIssue::with_path(
-                format!("string does not match format '{fmt}'"),
-                path.to_vec(),
-            ));
-        }
+    if let Some(fmt) = format
+        && !matches_string_format(fmt, s)
+    {
+        issues.push(ValidationIssue::with_path(
+            format!("string does not match format '{fmt}'"),
+            path.to_vec(),
+        ));
     }
 }
 
@@ -997,21 +997,21 @@ fn validate_int_constraints(
     path: &[String],
     issues: &mut Vec<ValidationIssue>,
 ) {
-    if let Some(min) = minimum {
-        if val < min {
-            issues.push(ValidationIssue::with_path(
-                format!("value must be >= {min}, got {val}"),
-                path.to_vec(),
-            ));
-        }
+    if let Some(min) = minimum
+        && val < min
+    {
+        issues.push(ValidationIssue::with_path(
+            format!("value must be >= {min}, got {val}"),
+            path.to_vec(),
+        ));
     }
-    if let Some(max) = maximum {
-        if val > max {
-            issues.push(ValidationIssue::with_path(
-                format!("value must be <= {max}, got {val}"),
-                path.to_vec(),
-            ));
-        }
+    if let Some(max) = maximum
+        && val > max
+    {
+        issues.push(ValidationIssue::with_path(
+            format!("value must be <= {max}, got {val}"),
+            path.to_vec(),
+        ));
     }
 }
 
@@ -1022,21 +1022,21 @@ fn validate_num_constraints(
     path: &[String],
     issues: &mut Vec<ValidationIssue>,
 ) {
-    if let Some(min) = minimum {
-        if val < min {
-            issues.push(ValidationIssue::with_path(
-                format!("value must be >= {min}, got {val}"),
-                path.to_vec(),
-            ));
-        }
+    if let Some(min) = minimum
+        && val < min
+    {
+        issues.push(ValidationIssue::with_path(
+            format!("value must be >= {min}, got {val}"),
+            path.to_vec(),
+        ));
     }
-    if let Some(max) = maximum {
-        if val > max {
-            issues.push(ValidationIssue::with_path(
-                format!("value must be <= {max}, got {val}"),
-                path.to_vec(),
-            ));
-        }
+    if let Some(max) = maximum
+        && val > max
+    {
+        issues.push(ValidationIssue::with_path(
+            format!("value must be <= {max}, got {val}"),
+            path.to_vec(),
+        ));
     }
 }
 

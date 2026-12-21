@@ -1,11 +1,11 @@
 use std::collections::BTreeMap;
 
 use cordis_config_core::journal::{
-    diff_options, merge_records, ChangeValue, Journal, JournalRecord, ParentTarget,
+    ChangeValue, Journal, JournalRecord, ParentTarget, diff_options, merge_records,
 };
-use cordis_config_core::patch::{route_journal, PatchOptions, RouteResult};
+use cordis_config_core::patch::{PatchOptions, RouteResult, route_journal};
 use cordis_config_core::schema::{Schema, SchemaType};
-use cordis_config_core::value::{deep_equal, ConfigObject, ConfigValue, GROUP_NAME};
+use cordis_config_core::value::{ConfigObject, ConfigValue, GROUP_NAME, deep_equal};
 use cordis_config_core::{decode_wire, encode_wire};
 
 fn make_plugin(id: &str, name: &str, extra: Vec<(&str, ConfigValue)>) -> ConfigValue {
@@ -324,9 +324,11 @@ fn lazy_schema_path_stack_formats_nested_errors_accurately() {
     let errs = root_schema.validate_all_at(&invalid, "$cfg").unwrap_err();
     assert_eq!(errs.len(), 3);
     assert_eq!(errs[0].path, "$cfg.mode");
-    assert!(errs[0]
-        .message
-        .contains("$cfg.mode.level: expected number, got string"));
+    assert!(
+        errs[0]
+            .message
+            .contains("$cfg.mode.level: expected number, got string")
+    );
     assert_eq!(errs[1].path, "$cfg.services[0].meta.bad");
     assert_eq!(errs[1].message, "expected string, got boolean");
     assert_eq!(errs[2].path, "$cfg.services[0].ports[1]");

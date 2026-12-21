@@ -8,11 +8,11 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, RwLock};
 
 use crate::{
-    bytes_stream, collect_stream, now_millis, percent_decode_segment, resolve_path, AccessMode,
-    BoxFuture, ByteStream, Capabilities, CompiledWatchFilter, ConditionalCapabilities, DirEntry,
-    DirEntryStream, EntryType, FsError, FsErrorCode, FsProvider, FsResult, RangeCapability,
-    ReadOptions, ReadResult, Stats, SupportedOps, TransferOptions, WatchDisposer, Watcher,
-    WriteResult,
+    AccessMode, BoxFuture, ByteStream, Capabilities, CompiledWatchFilter, ConditionalCapabilities,
+    DirEntry, DirEntryStream, EntryType, FsError, FsErrorCode, FsProvider, FsResult,
+    RangeCapability, ReadOptions, ReadResult, Stats, SupportedOps, TransferOptions, WatchDisposer,
+    Watcher, WriteResult, bytes_stream, collect_stream, now_millis, percent_decode_segment,
+    resolve_path,
 };
 use futures_util::stream;
 use serde::{Deserialize, Serialize};
@@ -243,21 +243,20 @@ impl Scope {
                 kind: ScopeKind::Any,
             });
         }
-        if let Some(stem) = mount.strip_suffix(':') {
-            if !stem.is_empty()
-                && stem.as_bytes()[0].is_ascii_alphabetic()
-                && stem[1..]
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'.' | b'-'))
-            {
-                let scheme = stem.to_ascii_lowercase();
-                let base = Url::parse(&format!("{scheme}:///")).ok();
-                return Ok(Self {
-                    base,
-                    prefix: format!("{scheme}:"),
-                    kind: ScopeKind::Scheme(scheme),
-                });
-            }
+        if let Some(stem) = mount.strip_suffix(':')
+            && !stem.is_empty()
+            && stem.as_bytes()[0].is_ascii_alphabetic()
+            && stem[1..]
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'.' | b'-'))
+        {
+            let scheme = stem.to_ascii_lowercase();
+            let base = Url::parse(&format!("{scheme}:///")).ok();
+            return Ok(Self {
+                base,
+                prefix: format!("{scheme}:"),
+                kind: ScopeKind::Scheme(scheme),
+            });
         }
         let url = Url::parse(mount).map_err(|err| {
             FsError::new(
@@ -1028,14 +1027,15 @@ impl FsProvider for MemoryFs {
                     format!("cannot remove the root {url}"),
                 ));
             }
-            if let EntryRef::Directory(d) = entry {
-                if !d.children.is_empty() && !recursive {
-                    return Err(FsError::new(
-                        FsErrorCode::DirectoryNotEmpty,
-                        Some(url.clone()),
-                        format!("directory not empty: {url}"),
-                    ));
-                }
+            if let EntryRef::Directory(d) = entry
+                && !d.children.is_empty()
+                && !recursive
+            {
+                return Err(FsError::new(
+                    FsErrorCode::DirectoryNotEmpty,
+                    Some(url.clone()),
+                    format!("directory not empty: {url}"),
+                ));
             }
             let (parent, name) = state
                 .lookup_parent_mut(&location, false, now)?
@@ -1258,8 +1258,8 @@ impl FsProvider for MemoryFs {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use cordis_core::lock::{lock, read};
-    use std::sync::atomic::{AtomicI64, Ordering};
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicI64, Ordering};
 
     use crate::{Fs, WatchFilter, WatchOptions, WriteOptions};
     use futures_util::TryStreamExt;

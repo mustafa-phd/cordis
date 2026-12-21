@@ -1,6 +1,6 @@
 use crate::context::{Context, RealmId};
 use crate::diagnostics::{
-    collect_pending_diagnostic, collect_pending_diagnostics, PendingDiagnostic,
+    PendingDiagnostic, collect_pending_diagnostic, collect_pending_diagnostics,
 };
 use crate::error::{AggregateError, CoreError, FiberError};
 use crate::events::{EventEmitter, EventEmitterInner, EventKey, EventOptions, SyncMode};

@@ -492,9 +492,11 @@ async fn watch_mode_reloads_wasm_modules_and_config_edits_with_clean_store_drop(
 
     let children = runtime.include().children();
     assert_eq!(children.len(), 2);
-    assert!(children
-        .iter()
-        .all(|(_, f)| f.state() == FiberState::Active));
+    assert!(
+        children
+            .iter()
+            .all(|(_, f)| f.state() == FiberState::Active)
+    );
     assert_eq!(runtime.watched_wasm_count(), 2);
 
     let canonical_second = std::fs::canonicalize(&second_path).unwrap();
@@ -605,9 +607,11 @@ async fn supervised_worker_receives_extra_env_from_dotenv_cascade_and_log_filter
     )
     .expect("load .env cascade");
     let pairs = cordis_cli::extra_env_pairs(&env_res.loaded);
-    assert!(pairs
-        .iter()
-        .any(|(k, v)| k == "CORDIS_SUPERVISED_TAG" && v == "from-staging"));
+    assert!(
+        pairs
+            .iter()
+            .any(|(k, v)| k == "CORDIS_SUPERVISED_TAG" && v == "from-staging")
+    );
 
     let (tx, rx) = mpsc::unbounded_channel();
     tokio::spawn(async move {

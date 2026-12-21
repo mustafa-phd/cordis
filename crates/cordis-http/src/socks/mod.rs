@@ -7,16 +7,16 @@ mod connector;
 mod resolver;
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use connector::{
-    negotiate_http_connect, negotiate_socks4, negotiate_socks5, open_http_connect_stream,
-    open_socks_stream, ProxyConnector, ProxyConnectorKind,
+pub(crate) use connector::{
+    ConnectTimeoutRegistry, DEFAULT_PROXY_HANDSHAKE_TIMEOUT_MS, parse_http_proxy_url,
 };
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use connector::{
-    parse_http_proxy_url, ConnectTimeoutRegistry, DEFAULT_PROXY_HANDSHAKE_TIMEOUT_MS,
+pub use connector::{
+    ProxyConnector, ProxyConnectorKind, negotiate_http_connect, negotiate_socks4, negotiate_socks5,
+    open_http_connect_stream, open_socks_stream,
 };
 #[cfg(feature = "socks")]
 pub use resolver::{
-    http_socks_component, register_http_socks, resolve_socks_descriptor,
-    resolve_socks_descriptor_with_timeout, DEFAULT_SOCKS_PORT, SOCKS_SCHEMES,
+    DEFAULT_SOCKS_PORT, SOCKS_SCHEMES, http_socks_component, register_http_socks,
+    resolve_socks_descriptor, resolve_socks_descriptor_with_timeout,
 };

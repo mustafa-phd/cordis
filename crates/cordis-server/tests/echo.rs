@@ -2,7 +2,7 @@
 
 use cordis_core::Context;
 use cordis_http::{Http, HttpConfig, RequestBody, RequestConfig, WsMessage};
-use cordis_server::echo::{register, EchoConfig};
+use cordis_server::echo::{EchoConfig, register};
 use cordis_server::{Server, ServerConfig};
 
 #[tokio::test]

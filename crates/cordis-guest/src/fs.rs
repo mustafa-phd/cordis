@@ -2,7 +2,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
 
-use crate::codec::{decode, GuestError};
+use crate::codec::{GuestError, decode};
 use crate::host;
 use crate::runtime::call_service;
 use crate::services::SERVICE_FS_EXT;

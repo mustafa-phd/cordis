@@ -18,12 +18,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use cordis_config_core::{
-    apply_journal, apply_patches, dump_json, dump_yaml, merge_journal, ChangeValue, ConfigEngine,
-    ConfigValue, Conflict, DiagnosticWarning, HostError, Journal, JournalRecord,
-    LoadReconcileError, ParentTarget, PatchOptions, SpecHostBoundary as _, GROUP_NAME,
+    ChangeValue, ConfigEngine, ConfigValue, Conflict, DiagnosticWarning, GROUP_NAME, HostError,
+    Journal, JournalRecord, LoadReconcileError, ParentTarget, PatchOptions, SpecHostBoundary as _,
+    apply_journal, apply_patches, dump_json, dump_yaml, merge_journal,
 };
 use cordis_core::{
-    format_pending_details, AggregateError, Context, CoreError, FiberState, PendingDiagnostic,
+    AggregateError, Context, CoreError, FiberState, PendingDiagnostic, format_pending_details,
 };
 use cordis_fs::{
     AccessMode, Fs, FsError, FsErrorCode, PathInput, StatOptions, WatchOptions, Watcher,
@@ -33,11 +33,11 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 pub use host::{
-    build_spec_spawner, is_native_dynamic_library, is_wasm_specifier, ActiveIsolateMap,
-    ComponentMap, NativeSpecHost, WasmExprEvaluator,
+    ActiveIsolateMap, ComponentMap, NativeSpecHost, WasmExprEvaluator, build_spec_spawner,
+    is_native_dynamic_library, is_wasm_specifier,
 };
 #[cfg(not(target_arch = "wasm32"))]
-pub use host::{build_spec_spawner_with_wasm, ActiveWasmPlugin, WasmPluginTable};
+pub use host::{ActiveWasmPlugin, WasmPluginTable, build_spec_spawner_with_wasm};
 use tree::{ActiveTree, IncrementalOutcome};
 
 /// Supported on-disk configuration file formats.
@@ -814,13 +814,13 @@ impl Include {
         match outcome {
             IncrementalOutcome::Applied { actions, warnings } => {
                 inner.warnings.extend(warnings);
-                if !actions.is_empty() {
-                    if let Err(err) = inner.host.apply_group_actions(&actions) {
-                        // Resync active_tree from live group state so state never drifts.
-                        let live_tree = inner.host.group().config();
-                        inner.active_tree.rebuild(live_tree);
-                        return Err(err.into());
-                    }
+                if !actions.is_empty()
+                    && let Err(err) = inner.host.apply_group_actions(&actions)
+                {
+                    // Resync active_tree from live group state so state never drifts.
+                    let live_tree = inner.host.group().config();
+                    inner.active_tree.rebuild(live_tree);
+                    return Err(err.into());
                 }
                 Ok(())
             }
@@ -838,12 +838,12 @@ impl Include {
         inner.warnings.extend(journal_warnings);
         let prev_tree = inner.host.group().config();
         let actions = cordis_config_core::diff_group(&prev_tree, &next_tree);
-        if !actions.is_empty() {
-            if let Err(err) = inner.host.apply_group_actions(&actions) {
-                let live_tree = inner.host.group().config();
-                inner.active_tree.rebuild(live_tree);
-                return Err(err.into());
-            }
+        if !actions.is_empty()
+            && let Err(err) = inner.host.apply_group_actions(&actions)
+        {
+            let live_tree = inner.host.group().config();
+            inner.active_tree.rebuild(live_tree);
+            return Err(err.into());
         }
         inner.active_tree.rebuild(next_tree);
         Ok(())
@@ -1081,12 +1081,11 @@ mod tests {
             ctx.fiber().on_update(move |next_cfg, _restart| {
                 let values_update = Arc::clone(&values_update);
                 Box::pin(async move {
-                    if let Ok(decl) = next_cfg.downcast::<ConfigValue>() {
-                        if let Some(ConfigValue::Int(v)) =
+                    if let Ok(decl) = next_cfg.downcast::<ConfigValue>()
+                        && let Some(ConfigValue::Int(v)) =
                             decl.get("config").and_then(|c| c.get("value"))
-                        {
-                            lock(&values_update).push(*v);
-                        }
+                    {
+                        lock(&values_update).push(*v);
                     }
                     Ok(())
                 })
@@ -2007,12 +2006,16 @@ mod tests {
             .unwrap();
         let warnings = include.warnings();
         assert_eq!(warnings.len(), warnings_before + 2);
-        assert!(warnings[warnings_before]
-            .format
-            .contains("cannot place entry"));
-        assert!(warnings[warnings_before + 1]
-            .format
-            .contains("cannot transfer entry"));
+        assert!(
+            warnings[warnings_before]
+                .format
+                .contains("cannot place entry")
+        );
+        assert!(
+            warnings[warnings_before + 1]
+                .format
+                .contains("cannot transfer entry")
+        );
         assert_eq!(include.effective_tree(), full_replay_tree(&include));
 
         // 9. Nested remove + flat remove
@@ -2207,16 +2210,14 @@ mod tests {
                     == 0;
             Box::pin(async move {
                 self.inner.access(url, mode).await?;
-                if should_inject {
-                    if let Some(ref content) = self.concurrent_content {
-                        self.inner
-                            .write(
-                                self.target.clone(),
-                                cordis_fs::bytes_stream(content.as_bytes().to_vec()),
-                                cordis_fs::TransferOptions::default(),
-                            )
-                            .await?;
-                    }
+                if should_inject && let Some(ref content) = self.concurrent_content {
+                    self.inner
+                        .write(
+                            self.target.clone(),
+                            cordis_fs::bytes_stream(content.as_bytes().to_vec()),
+                            cordis_fs::TransferOptions::default(),
+                        )
+                        .await?;
                 }
                 Ok(())
             })

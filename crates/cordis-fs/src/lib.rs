@@ -1,5 +1,3 @@
-#![deny(unsafe_code)]
-
 //! Pure-Rust virtual filesystem core and built-in providers (`local`, `memory`, `conformance`) for Cordis.
 //!
 //! Defines the 13-method [`FsProvider`] trait, [`Capabilities`] flags, all 15 [`FsErrorCode`]
@@ -13,7 +11,6 @@ pub mod error;
 pub mod filter;
 pub mod fs;
 #[cfg(feature = "local")]
-#[allow(unsafe_code)]
 pub mod local;
 #[cfg(feature = "memory")]
 pub mod memory;
@@ -26,27 +23,27 @@ pub mod watcher;
 pub mod write;
 
 pub use entry::{
-    now_millis, AccessMode, CopyOptions, DirEntry, EntryRefData, EntryType, MkdirOptions,
-    ReadOptions, ReadlinkResult, RealpathResult, RemoveOptions, StatOptions, Stats,
-    TransferOptions, WriteOptions, WriteResult,
+    AccessMode, CopyOptions, DirEntry, EntryRefData, EntryType, MkdirOptions, ReadOptions,
+    ReadlinkResult, RealpathResult, RemoveOptions, StatOptions, Stats, TransferOptions,
+    WriteOptions, WriteResult, now_millis,
 };
 pub use error::{FsError, FsErrorCode, FsResult};
-pub use filter::{create_filter, CompiledWatchFilter, FilterPredicate, WatchFilter};
+pub use filter::{CompiledWatchFilter, FilterPredicate, WatchFilter, create_filter};
 pub use fs::{Fs, MountGuard};
 #[cfg(feature = "local")]
 pub use local::LocalFs;
 #[cfg(feature = "memory")]
 pub use memory::{ClockFn, MemoryFs, MemoryTree};
 pub use path::{
-    assert_location, encode_name, is_hierarchical, is_url, percent_decode_segment, resolve_path,
-    PathInput,
+    PathInput, assert_location, encode_name, is_hierarchical, is_url, percent_decode_segment,
+    resolve_path,
 };
 pub use provider::{
-    bytes_stream, collect_stream, empty_stream, BoxFuture, ByteStream, Capabilities,
-    ConditionalCapabilities, DirEntryStream, FsProvider, RangeCapability, ReadResult, SupportedOps,
+    BoxFuture, ByteStream, Capabilities, ConditionalCapabilities, DirEntryStream, FsProvider,
+    RangeCapability, ReadResult, SupportedOps, bytes_stream, collect_stream, empty_stream,
 };
 pub use ref_::{DirEntryRef, DirRef, EntryRef, FileRef, WriteSource};
-pub use slice::{append_slice, resolve_slices, slice_stream, SliceRange};
+pub use slice::{SliceRange, append_slice, resolve_slices, slice_stream};
 pub use version::match_version;
 pub use watcher::{
     ChangeListener, ErrorListener, EventListener, ReadyListener, WatchDisposer, WatchEvent,

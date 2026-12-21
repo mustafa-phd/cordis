@@ -2,22 +2,22 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
 use cordis_core::{Context, EffectOutput, EventOptions, Service};
-use cordis_fs::memory::{MemoryFs, MemoryTree};
 use cordis_fs::Fs;
+use cordis_fs::memory::{MemoryFs, MemoryTree};
 use cordis_http::{
-    compute_backoff_delay, from_postcard_bytes, merge_headers, parse_event_stream,
-    parse_retry_after, parse_retry_after_at, resolve_retry_policy, resolve_url, sanitize_url,
-    to_postcard_bytes, validate_http_config, validate_raw_config_json, AbortController,
-    DecodedValue, HeaderPatch, Http, HttpConfig, HttpError, HttpErrorCode, HttpErrorMeta,
-    HttpFetchEvent, HttpResponse, HttpTransport, NtexHttpTransport, ProxyDescriptor, RedirectMode,
-    RequestBody, RequestConfig, ResponseType, RetryConfig, ServerSentEvent, SocksDnsMode,
-    SocksProxyDescriptor, SocksVersion, WsMessage,
+    AbortController, DecodedValue, HeaderPatch, Http, HttpConfig, HttpError, HttpErrorCode,
+    HttpErrorMeta, HttpFetchEvent, HttpResponse, HttpTransport, NtexHttpTransport, ProxyDescriptor,
+    RedirectMode, RequestBody, RequestConfig, ResponseType, RetryConfig, ServerSentEvent,
+    SocksDnsMode, SocksProxyDescriptor, SocksVersion, WsMessage, compute_backoff_delay,
+    from_postcard_bytes, merge_headers, parse_event_stream, parse_retry_after,
+    parse_retry_after_at, resolve_retry_policy, resolve_url, sanitize_url, to_postcard_bytes,
+    validate_http_config, validate_raw_config_json,
 };
 use futures_util::stream::{self, StreamExt};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1905,7 +1905,7 @@ async fn configurable_redirect_mode_and_max_redirects_including_zero() {
 #[tokio::test]
 async fn multi_value_headers_patch_merge_postcard_and_transport() {
     use cordis_http::{
-        from_postcard_bytes, merge_headers, to_postcard_bytes, HeaderPatch, HttpHeaders,
+        HeaderPatch, HttpHeaders, from_postcard_bytes, merge_headers, to_postcard_bytes,
     };
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 

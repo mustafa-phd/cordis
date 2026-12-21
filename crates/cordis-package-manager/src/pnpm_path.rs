@@ -276,15 +276,14 @@ pub fn may_be_file_directory(directory: &str, max_length: usize) -> bool {
         let split = directory.len() - HASH_SUFFIX_LENGTH;
         if directory.is_char_boundary(split) {
             let suffix = &directory[split..];
-            if let Some(hex) = suffix.strip_prefix('_') {
-                if hex.len() == 32
-                    && hex
-                        .bytes()
-                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-                {
-                    let prefix_utf16_len = directory[..split].encode_utf16().count();
-                    return prefix_utf16_len >= max_length.saturating_sub(HASH_SUFFIX_LENGTH);
-                }
+            if let Some(hex) = suffix.strip_prefix('_')
+                && hex.len() == 32
+                && hex
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            {
+                let prefix_utf16_len = directory[..split].encode_utf16().count();
+                return prefix_utf16_len >= max_length.saturating_sub(HASH_SUFFIX_LENGTH);
             }
         }
     }

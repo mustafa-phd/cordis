@@ -311,10 +311,10 @@ pub fn expand_env(
     for (key, raw_value) in parsed {
         // If process_env has a non-empty value, dotenv-expand keeps it;
         // if process_env has an empty value, we still re-apply process_env at the end.
-        if let Some(existing) = process_env.get(key) {
-            if !existing.is_empty() {
-                continue;
-            }
+        if let Some(existing) = process_env.get(key)
+            && !existing.is_empty()
+        {
+            continue;
         }
         let mut visiting = HashSet::new();
         visiting.insert(key.clone());
@@ -357,14 +357,15 @@ fn expand_value(
         }
 
         // Braced form: ${VAR}, ${VAR:-default}, ${VAR-default}, ${VAR:+alt}, ${VAR+alt}
-        if i + 1 < len && chars[i + 1] == '{' {
-            if let Some(close) = find_matching_brace(&chars, i + 2) {
-                let expr: String = chars[i + 2..close].iter().collect();
-                let resolved = resolve_braced_expr(&expr, env, parsed, visiting);
-                out.push_str(&resolved);
-                i = close + 1;
-                continue;
-            }
+        if i + 1 < len
+            && chars[i + 1] == '{'
+            && let Some(close) = find_matching_brace(&chars, i + 2)
+        {
+            let expr: String = chars[i + 2..close].iter().collect();
+            let resolved = resolve_braced_expr(&expr, env, parsed, visiting);
+            out.push_str(&resolved);
+            i = close + 1;
+            continue;
         }
 
         // Unbraced form: $VAR

@@ -2,10 +2,10 @@ use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use crate::args::{format_help, try_parse_args, CreateArgs, ScaffoldOptions};
+use crate::args::{CreateArgs, ScaffoldOptions, format_help, try_parse_args};
 use crate::templates::{
-    render_template_contents, to_valid_cargo_name, validate_template_rel_path, BuiltinTemplate,
-    BUILTIN_TEMPLATES, SUPPORTED_TEMPLATE_NAMES,
+    BUILTIN_TEMPLATES, BuiltinTemplate, SUPPORTED_TEMPLATE_NAMES, render_template_contents,
+    to_valid_cargo_name, validate_template_rel_path,
 };
 
 enum StepError {
@@ -96,11 +96,11 @@ pub(crate) fn run_scaffold_with_reader<R: BufRead>(
         }
     };
 
-    if matches!(target_state, TargetState::NonEmptyDir) {
-        if let Err(msg) = ensure_safe_overwrite_target(&root_dir, cwd, &project) {
-            eprintln!("error {msg}");
-            return 1;
-        }
+    if matches!(target_state, TargetState::NonEmptyDir)
+        && let Err(msg) = ensure_safe_overwrite_target(&root_dir, cwd, &project)
+    {
+        eprintln!("error {msg}");
+        return 1;
     }
 
     if args.dry_run {

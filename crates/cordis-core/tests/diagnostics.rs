@@ -1,11 +1,11 @@
 use cordis_core::diagnostics::{find_closest_services, levenshtein};
 use cordis_core::{
-    format_pending_details, Component, Context, CoreError, EffectOutput, FiberError,
-    FiberErrorCode, FiberState, PendingDiagnostic,
+    Component, Context, CoreError, EffectOutput, FiberError, FiberErrorCode, FiberState,
+    PendingDiagnostic, format_pending_details,
 };
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[test]
 fn computes_bounded_levenshtein_distance_and_sorted_suggestions() {
@@ -221,9 +221,10 @@ async fn detects_three_node_cycle_with_explicit_provide_metadata() {
                     "GammaPlugin".to_owned(),
                 ])
             );
-            assert!(fe
-                .message
-                .contains("GammaPlugin -> AlphaPlugin -> BetaPlugin -> GammaPlugin"));
+            assert!(
+                fe.message
+                    .contains("GammaPlugin -> AlphaPlugin -> BetaPlugin -> GammaPlugin")
+            );
         }
         other => panic!("expected CircularDependency FiberError, got {other:?}"),
     }
@@ -484,7 +485,7 @@ async fn pending_diagnostics_handles_lollipop_cycle_and_deterministic_provider_o
 
 #[test]
 fn place_timestamp_and_provenance_on_errors_effects_and_duplicate_services() {
-    use cordis_core::{format_utc, AccessError, Place, Timestamp};
+    use cordis_core::{AccessError, Place, Timestamp, format_utc};
 
     // 1. Place captures caller file, line, column.
     let here = Place::caller();

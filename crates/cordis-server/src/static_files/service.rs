@@ -21,12 +21,12 @@ use crate::{
 use super::config::{Disposition, DotfilesPolicy, StaticConfig};
 use super::glob::GlobMatcher;
 use super::http::{
-    build_cache_control, build_redirect_location, collapse_slashes, compute_etag_with_encoding,
-    decode_uri_component, encode_path, encode_uri_component, format_http_date, fs_error_status,
-    has_dotfile_segment, is_fresh, is_spa_route, parse_accept_encoding, parse_range, ParsedRange,
-    PrecompressedEncoding,
+    ParsedRange, PrecompressedEncoding, build_cache_control, build_redirect_location,
+    collapse_slashes, compute_etag_with_encoding, decode_uri_component, encode_path,
+    encode_uri_component, format_http_date, fs_error_status, has_dotfile_segment, is_fresh,
+    is_spa_route, parse_accept_encoding, parse_range,
 };
-use super::mime::{content_type, create_replay_stream, probe_stream_mime, MAX_PROBE_BYTES};
+use super::mime::{MAX_PROBE_BYTES, content_type, create_replay_stream, probe_stream_mime};
 
 /// Maximum number of concurrent filesystem metadata probes per request.
 pub const MAX_PROBE_CONCURRENCY: usize = 8;
@@ -657,10 +657,10 @@ impl StaticState {
             {
                 return Some((canonical.clone(), stats.clone(), enc));
             }
-            if let Some(ref entry) = cached_entry {
-                if let SidecarSlot::Present { canonical, stats } = entry.slot(enc) {
-                    return Some((canonical.clone(), stats.clone(), enc));
-                }
+            if let Some(ref entry) = cached_entry
+                && let SidecarSlot::Present { canonical, stats } = entry.slot(enc)
+            {
+                return Some((canonical.clone(), stats.clone(), enc));
             }
         }
         None
@@ -766,10 +766,10 @@ impl StaticState {
             } else {
                 None
             };
-            if self.config.last_modified {
-                if let Some(lm) = format_http_date(serve_stats.mtime_ms) {
-                    headers.set("last-modified", lm);
-                }
+            if self.config.last_modified
+                && let Some(lm) = format_http_date(serve_stats.mtime_ms)
+            {
+                headers.set("last-modified", lm);
             }
             if let Some(cc) = &self.cache_control_header {
                 headers.set("cache-control", cc.clone());
@@ -912,11 +912,11 @@ impl StaticState {
             None => None,
         };
 
-        if !options.head {
-            if let Some(err) = probe.as_mut().and_then(|p| p.error.take()) {
-                drop(fs_stream);
-                return Err(err);
-            }
+        if !options.head
+            && let Some(err) = probe.as_mut().and_then(|p| p.error.take())
+        {
+            drop(fs_stream);
+            return Err(err);
         }
 
         let mime = probe
@@ -1080,8 +1080,8 @@ impl StaticState {
                 Some(o) => o,
                 None => self.probe_candidate(candidate.clone(), true).await,
             };
-            if let ProbeOutcome::File { canonical, stats } = ext_outcome {
-                if self
+            if let ProbeOutcome::File { canonical, stats } = ext_outcome
+                && self
                     .serve_file(
                         &canonical,
                         &stats,
@@ -1097,15 +1097,14 @@ impl StaticState {
                     )
                     .await
                     .is_ok()
-                {
-                    return TryFileResult {
-                        response: Some(()),
-                        error: None,
-                        excluded: false,
-                        denied: false,
-                        spa_fallback_outcome: None,
-                    };
-                }
+            {
+                return TryFileResult {
+                    response: Some(()),
+                    error: None,
+                    excluded: false,
+                    denied: false,
+                    spa_fallback_outcome: None,
+                };
             }
         }
 
@@ -1299,8 +1298,8 @@ impl StaticState {
                                 Some(o) => o,
                                 None => self.probe_candidate(probe_url.clone(), true).await,
                             };
-                            if let ProbeOutcome::File { canonical, stats } = ext_outcome {
-                                if self
+                            if let ProbeOutcome::File { canonical, stats } = ext_outcome
+                                && self
                                     .serve_file(
                                         &canonical,
                                         &stats,
@@ -1316,9 +1315,8 @@ impl StaticState {
                                     )
                                     .await
                                     .is_ok()
-                                {
-                                    return Ok(None);
-                                }
+                            {
+                                return Ok(None);
                             }
                         }
                         if !group_excluded {
@@ -1372,33 +1370,34 @@ impl StaticState {
             }
         }
 
-        if status == 404 && !excluded && can_spa_route {
-            if let Some(spa_loc) = &self.spa_fallback_location {
-                let fallback_outcome = match spa_fallback_outcome {
-                    Some(o) => o,
-                    None => self.probe_candidate(spa_loc.clone(), true).await,
-                };
-                if let ProbeOutcome::File { canonical, stats } = fallback_outcome {
-                    if self
-                        .serve_file(
-                            &canonical,
-                            &stats,
-                            &req,
-                            &res,
-                            ReadOptions {
-                                disposition: None,
-                                head: is_head,
-                                cache: true,
-                                range: true,
-                            },
-                            None,
-                        )
-                        .await
-                        .is_ok()
-                    {
-                        return Ok(None);
-                    }
-                }
+        if status == 404
+            && !excluded
+            && can_spa_route
+            && let Some(spa_loc) = &self.spa_fallback_location
+        {
+            let fallback_outcome = match spa_fallback_outcome {
+                Some(o) => o,
+                None => self.probe_candidate(spa_loc.clone(), true).await,
+            };
+            if let ProbeOutcome::File { canonical, stats } = fallback_outcome
+                && self
+                    .serve_file(
+                        &canonical,
+                        &stats,
+                        &req,
+                        &res,
+                        ReadOptions {
+                            disposition: None,
+                            head: is_head,
+                            cache: true,
+                            range: true,
+                        },
+                        None,
+                    )
+                    .await
+                    .is_ok()
+            {
+                return Ok(None);
             }
         }
 
@@ -1406,32 +1405,28 @@ impl StaticState {
             return next().await;
         }
 
-        if let Some(error_page_path) = self.config.error_pages.get(&status) {
-            if let Some(error_page_loc) = self.locate(error_page_path, None) {
-                if let ProbeOutcome::File { canonical, stats } =
-                    self.probe_candidate(error_page_loc, false).await
-                {
-                    if self
-                        .serve_file(
-                            &canonical,
-                            &stats,
-                            &req,
-                            &res,
-                            ReadOptions {
-                                disposition: None,
-                                head: is_head,
-                                cache: false,
-                                range: false,
-                            },
-                            Some((status, status_text)),
-                        )
-                        .await
-                        .is_ok()
-                    {
-                        return Ok(None);
-                    }
-                }
-            }
+        if let Some(error_page_path) = self.config.error_pages.get(&status)
+            && let Some(error_page_loc) = self.locate(error_page_path, None)
+            && let ProbeOutcome::File { canonical, stats } =
+                self.probe_candidate(error_page_loc, false).await
+            && self
+                .serve_file(
+                    &canonical,
+                    &stats,
+                    &req,
+                    &res,
+                    ReadOptions {
+                        disposition: None,
+                        head: is_head,
+                        cache: false,
+                        range: false,
+                    },
+                    Some((status, status_text)),
+                )
+                .await
+                .is_ok()
+        {
+            return Ok(None);
         }
 
         Ok(Some(
@@ -1494,12 +1489,12 @@ pub fn register(ctx: &Context, config: StaticConfig) -> Result<StaticHandle, Sta
         sidecar_cache: RwLock::new(SidecarCache::default()),
     };
 
-    if let Some(spa) = state.config.spa_fallback.clone() {
-        if let Some(loc) = state.locate(&spa, None) {
-            let rel = state.relative_path(&loc, None);
-            state.spa_fallback_eligible = !state.is_blocked_path(&rel);
-            state.spa_fallback_location = Some(loc);
-        }
+    if let Some(spa) = state.config.spa_fallback.clone()
+        && let Some(loc) = state.locate(&spa, None)
+    {
+        let rel = state.relative_path(&loc, None);
+        state.spa_fallback_eligible = !state.is_blocked_path(&rel);
+        state.spa_fallback_location = Some(loc);
     }
 
     let shared_state = Arc::new(state);

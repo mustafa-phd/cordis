@@ -8,8 +8,8 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::str::FromStr;
 
-use crate::command::{hyphenate, Command, OptionDef};
 use crate::Cli;
+use crate::command::{Command, OptionDef, hyphenate};
 
 /// Supported target shells for completion script generation.
 pub const SUPPORTED_SHELLS: [&str; 3] = ["bash", "zsh", "fish"];

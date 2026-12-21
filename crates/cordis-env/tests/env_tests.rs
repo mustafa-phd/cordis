@@ -2,14 +2,14 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 
 use cordis_env::{
-    expand_env_bytes, load_env_bytes, load_env_with_config, load_env_with_reader, parse_dotenv,
-    parse_dotenv_bytes, parse_dotenv_with_diagnostics, parse_dotenv_with_diagnostics_bytes,
-    resolve_env_files, resolve_env_files_bytes, validate_env_bytes, validate_env_with_sources,
     EnvCoercedValue, EnvConfig, EnvError, EnvFieldSchema, EnvMap, EnvParseDiagnostic,
     EnvParseDiagnosticKind, EnvSchema, EnvValidationIssue, EnvValueSource, EnvValueType,
     ExpandEnvRequest, FileReader, LoadEnvRequest, LoadedEnv, MemoryFileReader, ParseDotenvRequest,
     ParsedDotenv, ParsedEnvEntry, PopulateGuard, ResolveEnvFilesRequest, ValidateEnvRequest,
-    ValidateEnvResponse,
+    ValidateEnvResponse, expand_env_bytes, load_env_bytes, load_env_with_config,
+    load_env_with_reader, parse_dotenv, parse_dotenv_bytes, parse_dotenv_with_diagnostics,
+    parse_dotenv_with_diagnostics_bytes, resolve_env_files, resolve_env_files_bytes,
+    validate_env_bytes, validate_env_with_sources,
 };
 
 // Serialize tests that mutate process-wide std::env.
@@ -138,10 +138,14 @@ fn fails_on_error_other_than_not_found() {
 }
 
 #[test]
+#[allow(unsafe_code)]
 fn populate_assigns_and_restores_on_drop() {
     let _lock = ENV_MUTEX.lock().unwrap();
-    std::env::remove_var("CORDIS_RUST_ENV_A");
-    std::env::set_var("CORDIS_RUST_ENV_B", "process");
+    // SAFETY: Serialized by `ENV_MUTEX` with test-unique variable names.
+    unsafe {
+        std::env::remove_var("CORDIS_RUST_ENV_A");
+        std::env::set_var("CORDIS_RUST_ENV_B", "process");
+    }
 
     let mut reader = MemoryFileReader::new();
     reader.insert(".env", "CORDIS_RUST_ENV_A=env\nCORDIS_RUST_ENV_B=env\n");
@@ -167,13 +171,20 @@ fn populate_assigns_and_restores_on_drop() {
         Some("process")
     );
 
-    std::env::remove_var("CORDIS_RUST_ENV_B");
+    // SAFETY: Serialized by `ENV_MUTEX`; cleaning up test variable.
+    unsafe {
+        std::env::remove_var("CORDIS_RUST_ENV_B");
+    }
 }
 
 #[test]
+#[allow(unsafe_code)]
 fn populate_keeps_variable_changed_by_others() {
     let _lock = ENV_MUTEX.lock().unwrap();
-    std::env::remove_var("CORDIS_RUST_ENV_OTHER");
+    // SAFETY: Serialized by `ENV_MUTEX` with test-unique variable name.
+    unsafe {
+        std::env::remove_var("CORDIS_RUST_ENV_OTHER");
+    }
 
     let mut reader = MemoryFileReader::new();
     reader.insert(".env", "CORDIS_RUST_ENV_OTHER=env\n");
@@ -185,14 +196,20 @@ fn populate_keeps_variable_changed_by_others() {
         Some("env")
     );
 
-    std::env::set_var("CORDIS_RUST_ENV_OTHER", "other");
+    // SAFETY: Serialized by `ENV_MUTEX`.
+    unsafe {
+        std::env::set_var("CORDIS_RUST_ENV_OTHER", "other");
+    }
     guard.dispose();
     assert_eq!(
         std::env::var("CORDIS_RUST_ENV_OTHER").ok().as_deref(),
         Some("other")
     );
 
-    std::env::remove_var("CORDIS_RUST_ENV_OTHER");
+    // SAFETY: Serialized by `ENV_MUTEX`; cleaning up test variable.
+    unsafe {
+        std::env::remove_var("CORDIS_RUST_ENV_OTHER");
+    }
 }
 
 #[test]

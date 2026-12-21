@@ -25,26 +25,26 @@ pub mod yaml;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use agent::{
-    adapter_for, detect_agent, Adapter, Agent, AgentError, AgentInfo, AgentKind, AgentLayout,
-    AgentName, StateReaderKind,
+    Adapter, Agent, AgentError, AgentInfo, AgentKind, AgentLayout, AgentName, StateReaderKind,
+    adapter_for, detect_agent,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use backup::FileBackup;
 #[cfg(not(target_arch = "wasm32"))]
 pub use process::{
-    create_env, invalidate_which_cache, run, which, CancellationToken, Env, OutputCallback,
-    RunError, RunOptions, RunResult,
+    CancellationToken, Env, OutputCallback, RunError, RunOptions, RunResult, create_env,
+    invalidate_which_cache, run, which,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use readers::{
-    read_npm_state, read_pnpm_hoisted_state, read_pnpm_isolated_state,
-    read_yarn_berry_hoisted_state, read_yarn_berry_isolated_state, read_yarn_classic_state,
-    ReaderError, PNPM_ISOLATED_VERSIONS, YARN_PNPM_LINKER_VERSIONS,
+    PNPM_ISOLATED_VERSIONS, ReaderError, YARN_PNPM_LINKER_VERSIONS, read_npm_state,
+    read_pnpm_hoisted_state, read_pnpm_isolated_state, read_yarn_berry_hoisted_state,
+    read_yarn_berry_isolated_state, read_yarn_classic_state,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use service::{
-    find_workspace_root, InstallOptions, InstallResult, PackageManager, PackageManagerConfig,
-    PackageManagerError,
+    InstallOptions, InstallResult, PackageManager, PackageManagerConfig, PackageManagerError,
+    find_workspace_root,
 };
 
 #[cfg(target_arch = "wasm32")]

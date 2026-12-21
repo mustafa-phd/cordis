@@ -3,6 +3,7 @@ name = "cordis-server"
 description = "Native Rust HTTP and WebSocket server for Cordis built on ntex with dynamic fiber-scoped routing, postcard protocol envelopes, and built-in middleware (forwarded, static files, reverse proxy, CORS, echo, ACL)"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
@@ -45,3 +46,6 @@ tokio = { workspace = true, features = ["io-util", "macros", "rt", "sync", "time
 cordis-fs = { path = "../cordis-fs" }
 cordis-http = { path = "../cordis-http" }
 tokio = { workspace = true, features = ["net", "rt-multi-thread"] }
+
+[lints]
+workspace = true

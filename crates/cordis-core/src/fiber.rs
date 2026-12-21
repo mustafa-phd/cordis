@@ -9,10 +9,10 @@ use crate::lock::{lock, read, write};
 use crate::reflect::{
     AdmissionCache, AdmissionEntry, LocalAdmission, Located, ServiceImpl, ServiceRegistry,
 };
-use crate::scheduler::{oneshot, push_waker_dedup, OneshotReceiver, OneshotSender, YieldNow};
+use crate::scheduler::{OneshotReceiver, OneshotSender, YieldNow, oneshot, push_waker_dedup};
 use crate::service::Service;
-use futures_util::future::{join_all, select, BoxFuture, Either};
 use futures_util::FutureExt;
+use futures_util::future::{BoxFuture, Either, join_all, select};
 use serde::{Deserialize, Serialize};
 use std::any::{Any, TypeId};
 use std::collections::{BTreeMap, HashMap};
@@ -195,10 +195,10 @@ impl EffectEntry {
         let children: Vec<Arc<EffectEntry>> = std::mem::take(&mut *lock(&self.children));
         let mut first_err: Option<CoreError> = None;
         for child in children.into_iter().rev() {
-            if let Err(err) = child.dispose_sync_only() {
-                if first_err.is_none() {
-                    first_err = Some(err);
-                }
+            if let Err(err) = child.dispose_sync_only()
+                && first_err.is_none()
+            {
+                first_err = Some(err);
             }
         }
         let disposer = lock(&self.disposer).take();
@@ -207,10 +207,10 @@ impl EffectEntry {
                 Ok(res) => res,
                 Err(payload) => Err(CoreError::from_panic(payload, "sync disposer")),
             };
-            if let Err(err) = res {
-                if first_err.is_none() {
-                    first_err = Some(err);
-                }
+            if let Err(err) = res
+                && first_err.is_none()
+            {
+                first_err = Some(err);
             }
         }
         if let Some(fin) = finalize {
@@ -232,10 +232,10 @@ impl EffectEntry {
             let mut first_err: Option<CoreError> = None;
             // Dispose children in reverse registration order (LIFO).
             for child in children.into_iter().rev() {
-                if let Err(err) = child.dispose_async().await {
-                    if first_err.is_none() {
-                        first_err = Some(err);
-                    }
+                if let Err(err) = child.dispose_async().await
+                    && first_err.is_none()
+                {
+                    first_err = Some(err);
                 }
             }
             let disposer = lock(&self.disposer).take();
@@ -253,10 +253,10 @@ impl EffectEntry {
                         Err(payload) => Err(CoreError::from_panic(payload, "async disposer")),
                     },
                 };
-                if let Err(err) = res {
-                    if first_err.is_none() {
-                        first_err = Some(err);
-                    }
+                if let Err(err) = res
+                    && first_err.is_none()
+                {
+                    first_err = Some(err);
                 }
             }
             if let Some(fin) = finalize {
@@ -750,7 +750,7 @@ async fn run_with_timeout<T>(
 enum ValidationState {
     Pending {
         raw: Arc<dyn Any + Send + Sync>,
-        gen: u64,
+        generation: u64,
     },
     Fulfilled {
         raw: Arc<dyn Any + Send + Sync>,
@@ -926,7 +926,7 @@ impl Fiber {
                     runtime: Some(Arc::clone(&runtime)),
                     validation: ValidationState::Pending {
                         raw: Arc::clone(&config),
-                        gen: 1,
+                        generation: 1,
                     },
                     validation_gen: 1,
                     pending_updates: Vec::new(),
@@ -1015,10 +1015,10 @@ impl Fiber {
             }
             self.emit_fiber_event();
             self.bump();
-            if let Some(cb) = &self.inner.options.dispose {
-                if let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(|| cb(self))) {
-                    self.report_error(CoreError::from_panic(payload, "fiber dispose hook"));
-                }
+            if let Some(cb) = &self.inner.options.dispose
+                && let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(|| cb(self)))
+            {
+                self.report_error(CoreError::from_panic(payload, "fiber dispose hook"));
             }
         }
 
@@ -1072,10 +1072,10 @@ impl Fiber {
     pub fn name(&self) -> String {
         let mut cursor = self.clone();
         loop {
-            if let Some(rt) = cursor.runtime() {
-                if let Some(name) = rt.name() {
-                    return name.to_owned();
-                }
+            if let Some(rt) = cursor.runtime()
+                && let Some(name) = rt.name()
+            {
+                return name.to_owned();
             }
             match cursor.parent() {
                 Some(parent) => cursor = parent.fiber().clone(),
@@ -1312,21 +1312,21 @@ impl Fiber {
         }
 
         let update_id = NEXT_UPDATE_ID.fetch_add(1, Ordering::Relaxed);
-        let gen = {
+        let generation = {
             let mut data = write(&self.inner.data);
             data.validation_gen += 1;
-            let gen = data.validation_gen;
+            let generation = data.validation_gen;
             data.pending_updates.push(PendingUpdate {
                 id: update_id,
                 validation: ValidationState::Pending {
                     raw: Arc::clone(&config),
-                    gen,
+                    generation,
                 },
                 tx: Some(tx),
             });
-            gen
+            generation
         };
-        self.validate_update(update_id, gen, config);
+        self.validate_update(update_id, generation, config);
         UpdateFuture {
             rx,
             root: Arc::clone(&self.inner.root),
@@ -1355,11 +1355,11 @@ impl Fiber {
             let mut data = write(&self.inner.data);
             data.runtime.replace(Arc::clone(&runtime))
         };
-        if let Some(old) = old_runtime {
-            if old.id() != runtime.id() {
-                old.remove_fiber(self.id());
-                runtime.add_fiber(self.clone());
-            }
+        if let Some(old) = old_runtime
+            && old.id() != runtime.id()
+        {
+            old.remove_fiber(self.id());
+            runtime.add_fiber(self.clone());
         }
         self.inner
             .root
@@ -1375,7 +1375,7 @@ impl Fiber {
             let cfg_gen = data.validation_gen;
             data.validation = ValidationState::Pending {
                 raw: Arc::clone(&raw_cfg),
-                gen: cfg_gen,
+                generation: cfg_gen,
             };
             let mut list = Vec::new();
             let mut next_gen = data.validation_gen;
@@ -1385,7 +1385,7 @@ impl Fiber {
                 let uraw = upd.validation.raw();
                 upd.validation = ValidationState::Pending {
                     raw: Arc::clone(&uraw),
-                    gen: ugen,
+                    generation: ugen,
                 };
                 list.push((upd.id, ugen, uraw));
             }
@@ -1587,10 +1587,10 @@ impl Fiber {
         let epoch_before = self.inner.root.admission_epoch();
         {
             let cache = read(&self.inner.admission_cache);
-            if cache.epoch == epoch_before {
-                if let Some(entry_opt) = cache.named.get(name) {
-                    return entry_opt.as_ref().map(AdmissionEntry::to_located);
-                }
+            if cache.epoch == epoch_before
+                && let Some(entry_opt) = cache.named.get(name)
+            {
+                return entry_opt.as_ref().map(AdmissionEntry::to_located);
             }
         }
 
@@ -1621,10 +1621,10 @@ impl Fiber {
         let epoch_before = self.inner.root.admission_epoch();
         {
             let cache = read(&self.inner.admission_cache);
-            if cache.epoch == epoch_before {
-                if let Some(entry_opt) = cache.typed.get(&key) {
-                    return entry_opt.as_ref().map(AdmissionEntry::to_located);
-                }
+            if cache.epoch == epoch_before
+                && let Some(entry_opt) = cache.typed.get(&key)
+            {
+                return entry_opt.as_ref().map(AdmissionEntry::to_located);
             }
         }
 
@@ -1862,10 +1862,9 @@ impl Fiber {
     pub(crate) fn collect_timeout_missing(&self) -> Option<Vec<String>> {
         if let Some(diag) =
             crate::diagnostics::collect_pending_diagnostic(&self.inner.root.components, self)
+            && !diag.missing.is_empty()
         {
-            if !diag.missing.is_empty() {
-                return Some(diag.missing);
-            }
+            return Some(diag.missing);
         }
         let data = read(&self.inner.data);
         let mut missing: Vec<String> = data
@@ -1977,10 +1976,10 @@ impl Fiber {
     fn resolve_impl(&self, name: &str) -> Option<Arc<ServiceImpl>> {
         let ctx = self.ctx();
         let impl_ = self.inner.root.services.get_impl(&ctx, name, true)?;
-        if let Some(check) = &impl_.check {
-            if !check(&ctx) {
-                return None;
-            }
+        if let Some(check) = &impl_.check
+            && !check(&ctx)
+        {
+            return None;
         }
         Some(impl_)
     }
@@ -1992,10 +1991,10 @@ impl Fiber {
                 let Some(impl_) = data.staged.get(&name) else {
                     return false;
                 };
-                if let Some(committed) = &data.committed {
-                    if committed.get(&name).map(|c| c.id) != Some(impl_.id) {
-                        return false;
-                    }
+                if let Some(committed) = &data.committed
+                    && committed.get(&name).map(|c| c.id) != Some(impl_.id)
+                {
+                    return false;
                 }
             }
             let next = data.staged.clone();
@@ -2432,12 +2431,11 @@ impl Fiber {
                 )));
             }
         }
-        if let Some(cb) = &self.inner.options.commit {
-            if let Err(payload) =
+        if let Some(cb) = &self.inner.options.commit
+            && let Err(payload) =
                 std::panic::catch_unwind(AssertUnwindSafe(|| cb(self, &committed_raw)))
-            {
-                self.report_error(CoreError::from_panic(payload, "fiber commit hook"));
-            }
+        {
+            self.report_error(CoreError::from_panic(payload, "fiber commit hook"));
         }
         if let Some(tx) = winning_tx {
             let _ = tx.send(Ok(()));
@@ -2446,10 +2444,10 @@ impl Fiber {
     }
 
     fn validate_config(&self) {
-        let (raw, gen) = {
+        let (raw, generation) = {
             let data = read(&self.inner.data);
             match &data.validation {
-                ValidationState::Pending { raw, gen } => (Arc::clone(raw), *gen),
+                ValidationState::Pending { raw, generation } => (Arc::clone(raw), *generation),
                 _ => return,
             }
         };
@@ -2459,7 +2457,7 @@ impl Fiber {
             let waker = {
                 let mut data = write(&fiber.inner.data);
                 let still_same = !data.disposed
-                    && matches!(data.validation, ValidationState::Pending { gen: g, .. } if g == gen);
+                    && matches!(data.validation, ValidationState::Pending { generation: g, .. } if g == generation);
                 if !still_same {
                     return;
                 }
@@ -2479,7 +2477,7 @@ impl Fiber {
         }));
     }
 
-    fn validate_update(&self, update_id: u64, gen: u64, raw: Arc<dyn Any + Send + Sync>) {
+    fn validate_update(&self, update_id: u64, generation: u64, raw: Arc<dyn Any + Send + Sync>) {
         let fiber = self.clone();
         self.inner.root.scheduler.spawn(Box::pin(async move {
             let result = fiber.run_validation(Arc::clone(&raw)).await;
@@ -2493,7 +2491,7 @@ impl Fiber {
                 };
                 let same_gen = matches!(
                     data.pending_updates[pos].validation,
-                    ValidationState::Pending { gen: g, .. } if g == gen
+                    ValidationState::Pending { generation: g, .. } if g == generation
                 );
                 if !same_gen {
                     return;

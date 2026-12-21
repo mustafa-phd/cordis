@@ -16,12 +16,12 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context as TaskContext, Poll, Waker};
 
-use cordis_config_core::{diff_group, ConfigValue, GroupAction};
+use cordis_config_core::{ConfigValue, GroupAction, diff_group};
 use cordis_core::{
     AggregateError, Component, Context, CoreError, EffectOutput, Fiber, FiberError, FiberErrorCode,
     FiberSnapshot,
 };
-use futures_util::future::{join_all, select, Either};
+use futures_util::future::{Either, join_all, select};
 use serde::{Deserialize, Serialize};
 
 fn decl_id(decl: &ConfigValue) -> Option<&str> {
@@ -55,10 +55,10 @@ pub fn validate_group_config(declarations: &[ConfigValue]) -> Vec<GroupValidatio
     let mut counts: HashMap<&str, usize> = HashMap::with_capacity(declarations.len());
 
     for decl in declarations {
-        if let Some(id) = decl_id(decl) {
-            if !id.is_empty() {
-                *counts.entry(id).or_insert(0) += 1;
-            }
+        if let Some(id) = decl_id(decl)
+            && !id.is_empty()
+        {
+            *counts.entry(id).or_insert(0) += 1;
         }
     }
 
@@ -360,12 +360,11 @@ impl Group {
                     GroupAction::Remove { id } => {
                         if let Some(idx) = state.config_index.remove(id) {
                             state.config.swap_remove(idx);
-                            if idx < state.config.len() {
-                                if let Some(moved_id) =
+                            if idx < state.config.len()
+                                && let Some(moved_id) =
                                     decl_id(&state.config[idx]).map(str::to_owned)
-                                {
-                                    state.config_index.insert(moved_id, idx);
-                                }
+                            {
+                                state.config_index.insert(moved_id, idx);
                             }
                         }
                     }
@@ -403,10 +402,10 @@ impl Group {
                             {
                                 let mut guard = lock(&update_state);
                                 guard.pending_updates.remove(&update_id);
-                                if let Err(err) = result {
-                                    if !matches!(err, CoreError::UpdateSuperseded(_)) {
-                                        guard.update_errors.push(format!("{child_id}: {err}"));
-                                    }
+                                if let Err(err) = result
+                                    && !matches!(err, CoreError::UpdateSuperseded(_))
+                                {
+                                    guard.update_errors.push(format!("{child_id}: {err}"));
                                 }
                             }
                             signal.complete();

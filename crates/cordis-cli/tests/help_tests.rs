@@ -1,6 +1,6 @@
 use cordis_cli::{
-    format_error, strip_ansi, ArgvInput, Cli, CliConfig, CliError, CommandConfig, OptionConfig,
-    ParamType, StringInput,
+    ArgvInput, Cli, CliConfig, CliError, CommandConfig, OptionConfig, ParamType, StringInput,
+    format_error, strip_ansi,
 };
 
 #[test]

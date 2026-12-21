@@ -13,20 +13,20 @@ use std::time::{Duration, Instant};
 use futures_util::stream;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::{oneshot, Notify};
+use tokio::sync::{Notify, oneshot};
 
 use cordis_core::{
     Component, Context, CoreError, EffectOutput, EventOptions, ValidationError, ValidationIssue,
 };
 use cordis_server::{
-    bind_port_range_with, encode_form_data, parse_form_data, wrap_async_wasm_handler,
-    wrap_wasm_handler, BodyLimit, ErrorEnvelope, ForceCloseConnections, FormData, FormEntry,
-    Headers, HttpError, HttpMiddleware, HttpRequestEnvelope, HttpResponseData,
+    BodyLimit, DEFAULT_BODY_LIMIT, DEFAULT_CLOSE_TIMEOUT_MS, ErrorEnvelope, ForceCloseConnections,
+    FormData, FormEntry, Headers, HttpError, HttpMiddleware, HttpRequestEnvelope, HttpResponseData,
     HttpResponseEnvelope, Request, RouteDescriptor, RouteKind, RouteOptionValue, RouteOptions,
     RoutePath, RoutePatternDescriptor, Server, ServerConfig, ServerError, ServerErrorEvent,
     ServerIntercept, ServerLogger, ServerRouteCheckEvent, ServerRouteRequestEvent,
     ServerUpgradeEvent, ServerWebSocket, WasmRequestEnvelope, WasmResponseEnvelope,
-    WsAcceptOptions, WsMessage, WsReadyState, DEFAULT_BODY_LIMIT, DEFAULT_CLOSE_TIMEOUT_MS,
+    WsAcceptOptions, WsMessage, WsReadyState, bind_port_range_with, encode_form_data,
+    parse_form_data, wrap_async_wasm_handler, wrap_wasm_handler,
 };
 
 // ============================================================================
@@ -94,10 +94,10 @@ async fn http_request(
         }
         req.push_str(&format!("{k}: {v}\r\n"));
     }
-    if let Some(b) = body {
-        if !has_cl {
-            req.push_str(&format!("Content-Length: {}\r\n", b.len()));
-        }
+    if let Some(b) = body
+        && !has_cl
+    {
+        req.push_str(&format!("Content-Length: {}\r\n", b.len()));
     }
     req.push_str("\r\n");
     stream.write_all(req.as_bytes()).await.expect("write head");
@@ -913,8 +913,8 @@ async fn middleware_order_short_circuit_and_next_propagation() {
             let order = Arc::clone(&order_mw);
             Box::pin(async move {
                 order.lock().unwrap().push("middleware".to_owned());
-                let res = next().await.map_err(ServerError::from)?;
-                res
+
+                next().await.map_err(ServerError::from)?
             })
         })
         .unwrap();
@@ -996,10 +996,11 @@ async fn middleware_order_short_circuit_and_next_propagation() {
 
     let r = http_request(p, "GET", "/api/thing", &[], None).await;
     assert_eq!(r.status, 200);
-    assert!(r
-        .header("content-type")
-        .unwrap_or_default()
-        .contains("application/json"));
+    assert!(
+        r.header("content-type")
+            .unwrap_or_default()
+            .contains("application/json")
+    );
     assert_eq!(r.json(), serde_json::json!({ "ok": true }));
 
     ctx.fiber().dispose().await.unwrap();
@@ -1133,10 +1134,11 @@ async fn request_body_parsing_and_validation() {
     )
     .await;
     assert_eq!(r.status, 422);
-    assert!(r
-        .header("content-type")
-        .unwrap_or_default()
-        .contains("application/json"));
+    assert!(
+        r.header("content-type")
+            .unwrap_or_default()
+            .contains("application/json")
+    );
     let body = r.json();
     assert_eq!(body["issues"][0]["message"], "expected string");
 
@@ -1445,10 +1447,11 @@ async fn response_headers_and_multiple_set_cookie() {
     assert_eq!(r.text(), "hi");
 
     let r = http_request(p, "GET", "/j", &[], None).await;
-    assert!(r
-        .header("content-type")
-        .unwrap()
-        .starts_with("application/json"));
+    assert!(
+        r.header("content-type")
+            .unwrap()
+            .starts_with("application/json")
+    );
     assert_eq!(r.json(), serde_json::json!({ "a": 1 }));
 
     let r = http_request(p, "GET", "/ct-before", &[], None).await;
@@ -1971,10 +1974,11 @@ async fn websocket_handlers_rejections_and_upgrade_cascade() {
         .unwrap();
     let r = WsClient::connect(p, "/ws-msg").await.err().unwrap();
     assert_eq!(r.status, 422);
-    assert!(r
-        .header("content-type")
-        .unwrap_or_default()
-        .contains("application/json"));
+    assert!(
+        r.header("content-type")
+            .unwrap_or_default()
+            .contains("application/json")
+    );
     assert_eq!(
         r.json()["issues"][0]["message"],
         "invalid upgrade parameter"
@@ -4789,11 +4793,10 @@ async fn websocket_heartbeat_ping_pong_and_timeout_termination() {
                 .await
                 .ok()
                 .flatten()
+            && op == 0x9
         {
-            if op == 0x9 {
-                pings_seen += 1;
-                good.send_pong(&payload).await;
-            }
+            pings_seen += 1;
+            good.send_pong(&payload).await;
         }
     }
     assert!(pings_seen >= 2, "expected at least 2 heartbeat pings");
@@ -5426,8 +5429,8 @@ async fn multipart_file_content_type_sanitizes_crlf_and_control_bytes() {
 
 #[tokio::test]
 async fn compression_offloads_large_bodies_and_coalesces_streams() {
-    use cordis_server::compression::{compress_bytes_async, compress_stream};
     use cordis_server::CompressionEncoding;
+    use cordis_server::compression::{compress_bytes_async, compress_stream};
     use futures_util::StreamExt;
     use std::io::Read;
 
@@ -5703,8 +5706,10 @@ async fn ssr_html_stream_out_of_order_suspense_and_strict_error_mapping() {
     let nonce_body = nonce_resp.text();
     assert!(nonce_body.contains("<script nonce=\"nonce-42\">window.$cordisRC="));
     assert!(nonce_body.contains("<script nonce=\"nonce-42\">$cordisRC(0)</script>"));
-    assert!(nonce_body
-        .contains("<template id=\"cordis-c-0\" data-cordis-c=\"0\"><em>NONCED</em></template>"));
+    assert!(
+        nonce_body
+            .contains("<template id=\"cordis-c-0\" data-cordis-c=\"0\"><em>NONCED</em></template>")
+    );
     assert!(nonce_body.ends_with("</body></html>"));
 
     // 3. Strict mode maps SsrError cleanly into ServerError::Internal after emitting

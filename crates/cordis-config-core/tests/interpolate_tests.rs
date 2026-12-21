@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
-use cordis_config_core::wire::{interpolate_env_bytes, InterpolateEnvRequest};
-use cordis_config_core::{interpolate_env, ConfigValue, InterpolateEnvResponse, PathSegment};
+use cordis_config_core::wire::{InterpolateEnvRequest, interpolate_env_bytes};
+use cordis_config_core::{ConfigValue, InterpolateEnvResponse, PathSegment, interpolate_env};
 
 #[test]
 fn interpolates_vars_defaults_required_and_literals() {

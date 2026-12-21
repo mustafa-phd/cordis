@@ -44,32 +44,32 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "runtime")]
 pub use cli::{
-    build_cli, parse_args, parse_input, render_completions, CheckOptions, CliAction, DoctorOptions,
-    InfoOptions, RunOptions, CORDIS_VERSION,
+    CORDIS_VERSION, CheckOptions, CliAction, DoctorOptions, InfoOptions, RunOptions, build_cli,
+    parse_args, parse_input, render_completions,
 };
 pub use command::{
-    camelize, hyphenate, parse_params, ActionFn, Argv, Command, CommandAlias, CommandConfig,
-    DefinitionError, OptionConfig, OptionDef, Param, ParamKind, UnknownNegative, UnknownOption,
+    ActionFn, Argv, Command, CommandAlias, CommandConfig, DefinitionError, OptionConfig, OptionDef,
+    Param, ParamKind, UnknownNegative, UnknownOption, camelize, hyphenate, parse_params,
 };
-pub use completions::{generate_completions, Shell, SUPPORTED_SHELLS};
+pub use completions::{SUPPORTED_SHELLS, Shell, generate_completions};
 #[cfg(feature = "runtime")]
 pub use config::{
-    validate_wasm_plugin_path, DaemonConfig, EnvLoadOptions, PluginPolicyError, SignalKind,
-    WorkerConfig, DEFAULT_CONFIG_PATH, EXIT_CODE_FATAL, EXIT_CODE_RELOAD,
+    DEFAULT_CONFIG_PATH, DaemonConfig, EXIT_CODE_FATAL, EXIT_CODE_RELOAD, EnvLoadOptions,
+    PluginPolicyError, SignalKind, WorkerConfig, validate_wasm_plugin_path,
 };
 #[cfg(feature = "runtime")]
 pub use diagnostics::{
-    build_env_doctor_check, check_yaml_content, collect_info, format_check_report,
-    format_doctor_report, format_info, format_log_level, run_check, run_doctor, CheckDiagnostic,
-    CheckDiagnosticKind, CheckReport, CheckStatus, DoctorCheck, DoctorReport, InfoReport,
-    WASM_MAGIC_HEADER, WASM_POLICY_STATUS,
+    CheckDiagnostic, CheckDiagnosticKind, CheckReport, CheckStatus, DoctorCheck, DoctorReport,
+    InfoReport, WASM_MAGIC_HEADER, WASM_POLICY_STATUS, build_env_doctor_check, check_yaml_content,
+    collect_info, format_check_report, format_doctor_report, format_info, format_log_level,
+    run_check, run_doctor,
 };
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub use diagnostics::{run_check_file, run_doctor_with_env};
 #[cfg(feature = "runtime")]
 pub use env_loader::{
-    build_env_config, extra_env_pairs, load_cli_env_with_reader, resolve_effective_mode,
-    CliEnvResult,
+    CliEnvResult, build_env_config, extra_env_pairs, load_cli_env_with_reader,
+    resolve_effective_mode,
 };
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub use env_loader::{
@@ -81,20 +81,20 @@ pub use help::{
 };
 #[cfg(feature = "runtime")]
 pub use ipc::{
-    decode_frame, encode_frame, ConfigBootstrap, ExitPayload, HeartbeatPayload, IpcError,
-    IpcMessage, SharedState, StartPayload, DEFAULT_MAX_FRAME_SIZE, FRAME_HEADER_LEN,
+    ConfigBootstrap, DEFAULT_MAX_FRAME_SIZE, ExitPayload, FRAME_HEADER_LEN, HeartbeatPayload,
+    IpcError, IpcMessage, SharedState, StartPayload, decode_frame, encode_frame,
 };
 pub use parser::{ArgvInput, Input, StringInput, Token};
 #[cfg(feature = "runtime")]
 pub use policy::{ExitDecision, SupervisorPolicy, WorkerExitStatus};
 pub use suggest::{edit_distance, find_closest_match};
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-pub use supervisor::{Supervisor, SupervisorOutcome, WorkerLaunchSpec, WORKER_IPC_FLAG};
-pub use types::{builtin_types, parse_js_number, CliSyntaxError, ParamType, TypeParser, Value};
+pub use supervisor::{Supervisor, SupervisorOutcome, WORKER_IPC_FLAG, WorkerLaunchSpec};
+pub use types::{CliSyntaxError, ParamType, TypeParser, Value, builtin_types, parse_js_number};
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub use worker::{
-    format_startup_error, run_in_process, run_supervised_worker, run_supervised_worker_default,
-    NativeRuntime, PreloadedWasmPlugin,
+    NativeRuntime, PreloadedWasmPlugin, format_startup_error, run_in_process,
+    run_supervised_worker, run_supervised_worker_default,
 };
 
 /// Configuration for [`Cli`].
@@ -381,10 +381,11 @@ impl Cli {
                     if !alias.contains('.') {
                         names.insert(alias.clone());
                     }
-                } else if let Some(rest) = alias.strip_prefix(&prefix) {
-                    if !rest.is_empty() && !rest.contains('.') {
-                        names.insert(rest.to_string());
-                    }
+                } else if let Some(rest) = alias.strip_prefix(&prefix)
+                    && !rest.is_empty()
+                    && !rest.contains('.')
+                {
+                    names.insert(rest.to_string());
                 }
             }
         }

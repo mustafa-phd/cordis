@@ -2,10 +2,10 @@ mod common;
 
 use cordis_core::{Context, FiberOptions, FiberSnapshot, FiberState, Inject};
 use cordis_wasm_host::{
-    encode_postcard, WasmPluginConfig, WasmPluginLoader, WasmPluginObserver, WasmResourceLimits,
+    WasmPluginConfig, WasmPluginLoader, WasmPluginObserver, WasmResourceLimits, encode_postcard,
 };
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[tokio::test]
 async fn isolates_trapping_and_infinite_loop_plugins_while_sibling_keeps_running() {
@@ -160,7 +160,7 @@ async fn isolates_trapping_and_infinite_loop_plugins_while_sibling_keeps_running
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn isolates_epoch_abort_between_concurrent_plugins_and_runs_dispose() {
-    use cordis_wasm_host::{decode_postcard, WasmRpcService};
+    use cordis_wasm_host::{WasmRpcService, decode_postcard};
     use std::sync::atomic::AtomicBool;
     use std::time::Duration;
     use tokio::sync::{Mutex as AsyncMutex, Notify};
@@ -528,8 +528,8 @@ async fn enforces_event_hop_limit_and_prevents_infinite_bounce() {
 
 #[tokio::test]
 async fn enforces_payload_size_limits_across_service_events_and_fs() {
-    use cordis_fs::memory::MemoryFs;
     use cordis_fs::Fs;
+    use cordis_fs::memory::MemoryFs;
     use cordis_wasm_host::{WasmFsScope, WasmRpcService};
     use url::Url;
 
@@ -1045,15 +1045,21 @@ async fn surfaces_async_delivery_traps_and_guest_errors_while_keeping_plugin_res
     );
 
     let obs_errs = observer_errors.lock().unwrap().clone();
-    assert!(obs_errs
-        .iter()
-        .any(|(msg, _)| msg.contains("guest-app-error")));
-    assert!(obs_errs
-        .iter()
-        .any(|(_, trap)| matches!(trap, Some(WasmTrapKind::Unreachable))));
-    assert!(obs_errs
-        .iter()
-        .any(|(_, trap)| matches!(trap, Some(WasmTrapKind::OutOfFuel { .. }))));
+    assert!(
+        obs_errs
+            .iter()
+            .any(|(msg, _)| msg.contains("guest-app-error"))
+    );
+    assert!(
+        obs_errs
+            .iter()
+            .any(|(_, trap)| matches!(trap, Some(WasmTrapKind::Unreachable)))
+    );
+    assert!(
+        obs_errs
+            .iter()
+            .any(|(_, trap)| matches!(trap, Some(WasmTrapKind::OutOfFuel { .. })))
+    );
 
     let host_errs = host_error_reports.lock().unwrap().clone();
     assert!(

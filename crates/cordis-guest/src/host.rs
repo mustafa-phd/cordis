@@ -52,7 +52,7 @@ mod imp {
     extern crate std;
 
     use super::*;
-    use crate::codec::{decode, encode, GuestError};
+    use crate::codec::{GuestError, decode, encode};
     use crate::fs::{DirEntry, EntryType, Stats};
     use crate::runtime;
     use alloc::boxed::Box;
@@ -60,7 +60,7 @@ mod imp {
     use alloc::string::ToString;
     use core::cell::RefCell;
     use hashbrown::{HashMap, HashSet};
-    use serde::{de::DeserializeOwned, Serialize};
+    use serde::{Serialize, de::DeserializeOwned};
     use std::rc::Rc;
 
     pub(crate) type MockServiceFn = Rc<dyn Fn(&str, &[u8]) -> Result<Vec<u8>, String>>;

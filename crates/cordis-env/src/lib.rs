@@ -25,21 +25,21 @@ pub mod wire;
 pub use config::from_env;
 pub use config::{from_loaded, from_map, from_pairs};
 pub use loader::{
-    is_sensitive_key, load_env_with_config, load_env_with_reader, resolve_env_files, validate_env,
-    validate_env_with_sources, EnvCoercedValue, EnvConfig, EnvError, EnvFieldSchema, EnvMap,
-    EnvSchema, EnvValidationIssue, EnvValueSource, EnvValueType, FileReader, LoadedEnv,
-    MemoryFileReader,
+    EnvCoercedValue, EnvConfig, EnvError, EnvFieldSchema, EnvMap, EnvSchema, EnvValidationIssue,
+    EnvValueSource, EnvValueType, FileReader, LoadedEnv, MemoryFileReader, is_sensitive_key,
+    load_env_with_config, load_env_with_reader, resolve_env_files, validate_env,
+    validate_env_with_sources,
 };
 #[cfg(not(target_arch = "wasm32"))]
-pub use loader::{load_env, FsFileReader};
+pub use loader::{FsFileReader, load_env};
 pub use parser::{
-    expand_env, parse_dotenv, parse_dotenv_with_diagnostics, EnvParseDiagnostic,
-    EnvParseDiagnosticKind, ParsedDotenv, ParsedEnvEntry,
+    EnvParseDiagnostic, EnvParseDiagnosticKind, ParsedDotenv, ParsedEnvEntry, expand_env,
+    parse_dotenv, parse_dotenv_with_diagnostics,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use populate::PopulateGuard;
 pub use wire::{
-    expand_env_bytes, load_env_bytes, parse_dotenv_bytes, parse_dotenv_with_diagnostics_bytes,
-    resolve_env_files_bytes, validate_env_bytes, ExpandEnvRequest, LoadEnvRequest,
-    ParseDotenvRequest, ResolveEnvFilesRequest, ValidateEnvRequest, ValidateEnvResponse,
+    ExpandEnvRequest, LoadEnvRequest, ParseDotenvRequest, ResolveEnvFilesRequest,
+    ValidateEnvRequest, ValidateEnvResponse, expand_env_bytes, load_env_bytes, parse_dotenv_bytes,
+    parse_dotenv_with_diagnostics_bytes, resolve_env_files_bytes, validate_env_bytes,
 };

@@ -3,6 +3,7 @@ name = "cordis-group"
 description = "Native Rust Group component for Cordis managing keyed child spec fibers"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
@@ -14,3 +15,6 @@ serde = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt"] }
+
+[lints]
+workspace = true

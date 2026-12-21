@@ -8,12 +8,12 @@ use cordis_fs::{Fs, PathInput, WatchFilter, WatchOptions, Watcher};
 use cordis_wasm_host::{CompiledWasmPlugin, WasmPluginLoader, WasmPluginObserver};
 use futures_util::future::join_all;
 use futures_util::stream::{self, StreamExt};
-use tokio::sync::{broadcast, mpsc, Mutex as AsyncMutex};
+use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc};
 use tokio::task::JoinHandle;
 
 use crate::protocol::{
-    is_forbidden_native_extension, is_wasm_path, validate_wasm_path, HmrConfig, HmrError,
-    HmrStatusResponse, ReloadEvent,
+    HmrConfig, HmrError, HmrStatusResponse, ReloadEvent, is_forbidden_native_extension,
+    is_wasm_path, validate_wasm_path,
 };
 
 /// A registered `.wasm` plugin entry managed by [`WasmHmr`].
@@ -312,11 +312,11 @@ impl WasmHmr {
         let (tx, rx) = mpsc::unbounded_channel::<PathBuf>();
         let weak_for_cb = Arc::downgrade(&self.inner);
         let unsub = watcher.on_change(move |url| {
-            if url.scheme() == "file" {
-                if let Ok(path) = url.to_file_path() {
-                    let _ = tx.send(path);
-                    return;
-                }
+            if url.scheme() == "file"
+                && let Ok(path) = url.to_file_path()
+            {
+                let _ = tx.send(path);
+                return;
             }
             if let Some(inner) = weak_for_cb.upgrade() {
                 let hmr = WasmHmr { inner };

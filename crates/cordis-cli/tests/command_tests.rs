@@ -1,6 +1,6 @@
 use cordis_cli::{
-    edit_distance, find_closest_match, ArgvInput, Cli, CliConfig, CliError, CliSyntaxError,
-    CommandAlias, CommandConfig, OptionConfig, ParamType, StringInput, UnknownOption, Value,
+    ArgvInput, Cli, CliConfig, CliError, CliSyntaxError, CommandAlias, CommandConfig, OptionConfig,
+    ParamType, StringInput, UnknownOption, Value, edit_distance, find_closest_match,
 };
 
 #[test]
@@ -20,38 +20,42 @@ fn builtin_types_validate_values_and_errors() {
         cli.builtin_type("number").unwrap().parse("-3.14").unwrap(),
         Value::Number(-3.14)
     );
-    assert!(cli
-        .builtin_type("number")
-        .unwrap()
-        .parse("abc")
-        .unwrap_err()
-        .message
-        .contains("invalid number"));
-    assert!(cli
-        .builtin_type("integer")
-        .unwrap()
-        .parse("3.14")
-        .unwrap_err()
-        .message
-        .contains("invalid integer"));
-    assert!(cli
-        .builtin_type("posint")
-        .unwrap()
-        .parse("0")
-        .unwrap_err()
-        .message
-        .contains("invalid positive integer"));
+    assert!(
+        cli.builtin_type("number")
+            .unwrap()
+            .parse("abc")
+            .unwrap_err()
+            .message
+            .contains("invalid number")
+    );
+    assert!(
+        cli.builtin_type("integer")
+            .unwrap()
+            .parse("3.14")
+            .unwrap_err()
+            .message
+            .contains("invalid integer")
+    );
+    assert!(
+        cli.builtin_type("posint")
+            .unwrap()
+            .parse("0")
+            .unwrap_err()
+            .message
+            .contains("invalid positive integer")
+    );
     assert_eq!(
         cli.builtin_type("natural").unwrap().parse("0").unwrap(),
         Value::Number(0.0)
     );
-    assert!(cli
-        .builtin_type("natural")
-        .unwrap()
-        .parse("-1")
-        .unwrap_err()
-        .message
-        .contains("invalid natural number"));
+    assert!(
+        cli.builtin_type("natural")
+            .unwrap()
+            .parse("-1")
+            .unwrap_err()
+            .message
+            .contains("invalid natural number")
+    );
     assert_eq!(
         cli.builtin_type("date")
             .unwrap()
@@ -59,21 +63,24 @@ fn builtin_types_validate_values_and_errors() {
             .unwrap(),
         Value::Date("2026-01-01".into())
     );
-    assert!(cli
-        .builtin_type("date")
-        .unwrap()
-        .parse("not-a-date")
-        .unwrap_err()
-        .message
-        .contains("invalid date"));
+    assert!(
+        cli.builtin_type("date")
+            .unwrap()
+            .parse("not-a-date")
+            .unwrap_err()
+            .message
+            .contains("invalid date")
+    );
 
     let enum_t = ParamType::from_enum(vec!["foo".into(), "bar".into(), "baz".into()]);
     assert_eq!(enum_t.parse("foo").unwrap(), Value::String("foo".into()));
-    assert!(enum_t
-        .parse("qux")
-        .unwrap_err()
-        .message
-        .contains("expected one of: foo, bar, baz"));
+    assert!(
+        enum_t
+            .parse("qux")
+            .unwrap_err()
+            .message
+            .contains("expected one of: foo, bar, baz")
+    );
 
     let err = cli
         .command("demo <x:bogus>", "", CommandConfig::default())
@@ -93,30 +100,34 @@ fn command_registration_and_option_validation() {
 
     cmd.option("-v, --verbose", "", OptionConfig::default())
         .unwrap();
-    assert!(cmd
-        .option("-v", "", OptionConfig::default())
-        .unwrap_err()
-        .0
-        .contains("duplicate option"));
-    assert!(cmd
-        .option("-verbose", "", OptionConfig::default())
-        .unwrap_err()
-        .0
-        .contains("invalid option name"));
-    assert!(cmd
-        .option("--range <start> <end>", "", OptionConfig::default())
-        .unwrap_err()
-        .0
-        .contains("option accepts at most one argument"));
-    assert!(cmd
-        .option(
+    assert!(
+        cmd.option("-v", "", OptionConfig::default())
+            .unwrap_err()
+            .0
+            .contains("duplicate option")
+    );
+    assert!(
+        cmd.option("-verbose", "", OptionConfig::default())
+            .unwrap_err()
+            .0
+            .contains("invalid option name")
+    );
+    assert!(
+        cmd.option("--range <start> <end>", "", OptionConfig::default())
+            .unwrap_err()
+            .0
+            .contains("option accepts at most one argument")
+    );
+    assert!(
+        cmd.option(
             "--typed-flag",
             "",
             OptionConfig::default().with_type_name("number")
         )
         .unwrap_err()
         .0
-        .contains("option with type requires argument"));
+        .contains("option with type requires argument")
+    );
 
     cmd.alias("fb", CommandAlias::default());
     cmd.alias(".hidden", CommandAlias::default());
@@ -182,11 +193,13 @@ fn command_parsing_options_args_negatives_and_negation() {
     trailing
         .option("--port <port:number>", "", OptionConfig::default())
         .unwrap();
-    assert!(trailing
-        .parse(&mut ArgvInput::new(["--port"]))
-        .unwrap_err()
-        .message
-        .contains("requires a value"));
+    assert!(
+        trailing
+            .parse(&mut ArgvInput::new(["--port"]))
+            .unwrap_err()
+            .message
+            .contains("requires a value")
+    );
 
     // Variadic option
     let var_opt = cli
@@ -526,9 +539,11 @@ fn single_dash_long_flag_typo_suggestions_and_help_pointer() {
 
     // Close typo of a long flag typed with a single dash (`-dry-rn`)
     let err_typo = run.parse(&mut StringInput::new("-dry-rn")).unwrap_err();
-    assert!(err_typo
-        .message
-        .contains("tip: a similar argument exists: '--dry-run'"));
+    assert!(
+        err_typo
+            .message
+            .contains("tip: a similar argument exists: '--dry-run'")
+    );
     assert!(err_typo.message.contains("--help"));
     assert_eq!(err_typo.token.as_deref(), Some("-dry-rn"));
 

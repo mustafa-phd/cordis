@@ -27,18 +27,19 @@ pub mod limits;
 pub mod loader;
 
 pub use abi::{
-    decode_postcard, encode_postcard, CancelTimerRequest, CancelTimerResponse, EnvGetRequest,
-    EnvGetResponse, EnvListResponse, HttpErrorEnvelope, HttpRequestEnvelope, HttpResponseEnvelope,
-    HttpRpcRequest, HttpRpcResponse, LogRpcLevel, LogRpcRequest, RegisterRouteRequest,
-    RegisterRouteResponse, ScheduleTimerRequest, ScheduleTimerResponse, UnregisterRouteRequest,
-    UnregisterRouteResponse, WasmEventEnvelope, WasmPluginConfig, POSTCARD_CONTENT_TYPE,
-    SERVICE_ENV, SERVICE_HTTP, SERVICE_LOGGER, SERVICE_SERVER, SERVICE_TIMER,
+    CancelTimerRequest, CancelTimerResponse, EnvGetRequest, EnvGetResponse, EnvListResponse,
+    HttpErrorEnvelope, HttpRequestEnvelope, HttpResponseEnvelope, HttpRpcRequest, HttpRpcResponse,
+    LogRpcLevel, LogRpcRequest, POSTCARD_CONTENT_TYPE, RegisterRouteRequest, RegisterRouteResponse,
+    SERVICE_ENV, SERVICE_HTTP, SERVICE_LOGGER, SERVICE_SERVER, SERVICE_TIMER, ScheduleTimerRequest,
+    ScheduleTimerResponse, UnregisterRouteRequest, UnregisterRouteResponse, WasmEventEnvelope,
+    WasmPluginConfig, decode_postcard, encode_postcard,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use bridges::{
-    env_rpc_service, env_rpc_service_from_map, env_rpc_service_process, http_rpc_service,
-    logger_rpc_service, logger_rpc_service_with_sink, server_rpc_service, timer_rpc_service,
-    timer_rpc_service_with_global_limit, HttpRpcExecutor, RegisteredWasmRoute, ServerRouteRegistry,
+    HttpRpcExecutor, RegisteredWasmRoute, ServerRouteRegistry, env_rpc_service,
+    env_rpc_service_from_map, env_rpc_service_process, http_rpc_service, logger_rpc_service,
+    logger_rpc_service_with_sink, server_rpc_service, timer_rpc_service,
+    timer_rpc_service_with_global_limit,
 };
 pub use error::{WasmErrorContext, WasmHostError, WasmLifecycleStage, WasmTrapKind};
 #[cfg(not(target_arch = "wasm32"))]
@@ -48,19 +49,19 @@ pub use host::{
 };
 #[cfg(all(not(target_arch = "wasm32"), feature = "ntex"))]
 pub use http::{
-    wasm_plugin_handler, wasm_route_event_name, WasmHttpBridge, WasmHttpErrorHook,
-    HTTP_ROUTE_EVENT_PREFIX,
+    HTTP_ROUTE_EVENT_PREFIX, WasmHttpBridge, WasmHttpErrorHook, wasm_plugin_handler,
+    wasm_route_event_name,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use limits::{
-    StoreDropTracker, WasmResourceLimits, DEFAULT_EVENT_QUEUE_CAPACITY, DEFAULT_MAX_ACTIVE_TIMERS,
-    DEFAULT_MAX_CACHED_COMPONENTS, DEFAULT_MAX_CONCURRENT_INSTANCES,
-    DEFAULT_MAX_GLOBAL_ACTIVE_TIMERS, DEFAULT_MAX_GLOBAL_ROUTES, DEFAULT_MAX_ROUTES_PER_PLUGIN,
-    DEFAULT_MIN_TIMER_INTERVAL_MS, DEFAULT_POOL_TOTAL_COMPONENT_INSTANCES,
-    DEFAULT_POOL_TOTAL_MEMORIES, DEFAULT_POOL_TOTAL_TABLES,
+    DEFAULT_EVENT_QUEUE_CAPACITY, DEFAULT_MAX_ACTIVE_TIMERS, DEFAULT_MAX_CACHED_COMPONENTS,
+    DEFAULT_MAX_CONCURRENT_INSTANCES, DEFAULT_MAX_GLOBAL_ACTIVE_TIMERS, DEFAULT_MAX_GLOBAL_ROUTES,
+    DEFAULT_MAX_ROUTES_PER_PLUGIN, DEFAULT_MIN_TIMER_INTERVAL_MS,
+    DEFAULT_POOL_TOTAL_COMPONENT_INSTANCES, DEFAULT_POOL_TOTAL_MEMORIES, DEFAULT_POOL_TOTAL_TABLES,
+    StoreDropTracker, WasmResourceLimits,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use loader::{
-    CompiledWasmPlugin, WasmEventDropHook, WasmPluginErrorHook, WasmPluginHandle, WasmPluginLoader,
-    WasmPluginObserver, FORBIDDEN_NATIVE_EXTENSIONS,
+    CompiledWasmPlugin, FORBIDDEN_NATIVE_EXTENSIONS, WasmEventDropHook, WasmPluginErrorHook,
+    WasmPluginHandle, WasmPluginLoader, WasmPluginObserver,
 };

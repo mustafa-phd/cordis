@@ -18,9 +18,9 @@ use url::Url;
 
 use crate::body::{DecodedValue, HttpRequestMeta, HttpResponse, RequestBody};
 use crate::config::{
-    default_validate_status, merge_headers, normalize_method, resolve_url, sanitize_parsed_url,
-    sanitize_url, HttpConfig, HttpIntercept, HttpProxyScope, ProxyDescriptor, ProxyResolver,
-    RedirectMode, RequestConfig, ResponseType,
+    HttpConfig, HttpIntercept, HttpProxyScope, ProxyDescriptor, ProxyResolver, RedirectMode,
+    RequestConfig, ResponseType, default_validate_status, merge_headers, normalize_method,
+    resolve_url, sanitize_parsed_url, sanitize_url,
 };
 use crate::error::{HttpError, HttpErrorCode};
 use crate::events::{
@@ -354,11 +354,11 @@ impl Http {
                 {
                     let mut proxies = lock(&shared.proxies);
                     for key in &scheme_names {
-                        if let Some(prev) = proxies.get(key) {
-                            if prev.id != reg.id {
-                                shared.evict_proxy_cache(prev.id, Some(key));
-                                shared.transport.evict_proxy(prev.id, Some(key));
-                            }
+                        if let Some(prev) = proxies.get(key)
+                            && prev.id != reg.id
+                        {
+                            shared.evict_proxy_cache(prev.id, Some(key));
+                            shared.transport.evict_proxy(prev.id, Some(key));
                         }
                         proxies.insert(key.clone(), reg.clone());
                     }
@@ -429,12 +429,12 @@ impl Http {
         let display_url = sanitize_parsed_url(&url);
         let method = normalize_method(req_cfg.method.as_deref().unwrap_or("GET"));
 
-        if let Some(ref sig) = req_cfg.signal {
-            if sig.is_aborted() {
-                return Err(HttpError::aborted(
-                    sig.reason().unwrap_or_else(|| "aborted".to_owned()),
-                ));
-            }
+        if let Some(ref sig) = req_cfg.signal
+            && sig.is_aborted()
+        {
+            return Err(HttpError::aborted(
+                sig.reason().unwrap_or_else(|| "aborted".to_owned()),
+            ));
         }
 
         let retry_policy =
@@ -443,19 +443,19 @@ impl Http {
 
         let mut attempt: u32 = 0;
         loop {
-            if let Some(ref sig) = req_cfg.signal {
-                if sig.is_aborted() {
-                    return Err(HttpError::aborted(
-                        sig.reason().unwrap_or_else(|| "aborted".to_owned()),
-                    ));
-                }
+            if let Some(ref sig) = req_cfg.signal
+                && sig.is_aborted()
+            {
+                return Err(HttpError::aborted(
+                    sig.reason().unwrap_or_else(|| "aborted".to_owned()),
+                ));
             }
 
             let mut headers = merge_headers([&config.headers]);
-            if let Some(default_ct) = req_cfg.body.default_content_type() {
-                if !headers.contains("content-type") {
-                    headers.set("content-type", default_ct);
-                }
+            if let Some(default_ct) = req_cfg.body.default_content_type()
+                && !headers.contains("content-type")
+            {
+                headers.set("content-type", default_ct);
             }
 
             // Combine caller signal with per-attempt timeout signal if timeout is configured.
@@ -1029,12 +1029,12 @@ where
     match raw {
         Ok(Ok(resp)) => Ok(resp),
         Ok(Err(err)) => {
-            if let Some(sig) = caller_signal {
-                if sig.is_aborted() {
-                    return Err(HttpError::aborted(
-                        sig.reason().unwrap_or_else(|| "aborted".to_owned()),
-                    ));
-                }
+            if let Some(sig) = caller_signal
+                && sig.is_aborted()
+            {
+                return Err(HttpError::aborted(
+                    sig.reason().unwrap_or_else(|| "aborted".to_owned()),
+                ));
             }
             if err.code().is_some() {
                 Err(err)
@@ -1043,12 +1043,12 @@ where
             }
         }
         Err(core_err) => {
-            if let Some(sig) = caller_signal {
-                if sig.is_aborted() {
-                    return Err(HttpError::aborted(
-                        sig.reason().unwrap_or_else(|| "aborted".to_owned()),
-                    ));
-                }
+            if let Some(sig) = caller_signal
+                && sig.is_aborted()
+            {
+                return Err(HttpError::aborted(
+                    sig.reason().unwrap_or_else(|| "aborted".to_owned()),
+                ));
             }
             Err(HttpError::network(
                 method,
@@ -1060,12 +1060,12 @@ where
 }
 
 async fn sleep_with_signal(ms: u64, signal: Option<&AbortSignal>) -> Result<(), HttpError> {
-    if let Some(sig) = signal {
-        if sig.is_aborted() {
-            return Err(HttpError::aborted(
-                sig.reason().unwrap_or_else(|| "aborted".to_owned()),
-            ));
-        }
+    if let Some(sig) = signal
+        && sig.is_aborted()
+    {
+        return Err(HttpError::aborted(
+            sig.reason().unwrap_or_else(|| "aborted".to_owned()),
+        ));
     }
     if ms == 0 {
         return Ok(());
@@ -1218,11 +1218,12 @@ mod tests {
         );
 
         let bypassed = Url::parse("https://svc.bypass.local/").unwrap();
-        assert!(http
-            .shared
-            .resolve_proxy(&bypassed, &http.config)
-            .unwrap()
-            .is_none());
+        assert!(
+            http.shared
+                .resolve_proxy(&bypassed, &http.config)
+                .unwrap()
+                .is_none()
+        );
 
         // Direct mutation of no_proxy on a cloned config takes effect immediately.
         let mut mutated = http.config.clone();
@@ -1231,10 +1232,11 @@ mod tests {
             .as_mut()
             .unwrap()
             .push("api.example.com".to_owned());
-        assert!(http
-            .shared
-            .resolve_proxy(&target, &mutated)
-            .unwrap()
-            .is_none());
+        assert!(
+            http.shared
+                .resolve_proxy(&target, &mutated)
+                .unwrap()
+                .is_none()
+        );
     }
 }

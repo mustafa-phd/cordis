@@ -1,17 +1,17 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use cordis_package_manager::manifest::ManifestValue;
 use cordis_package_manager::wire::{
-    apply_changes_bytes, stringify_manifest_bytes, ApplyChangesRequest, StringifyManifestRequest,
+    ApplyChangesRequest, StringifyManifestRequest, apply_changes_bytes, stringify_manifest_bytes,
 };
 use cordis_package_manager::{
-    create_env, detect_agent, AgentError, AgentKind, AgentLayout, InstallOptions, PackageManager,
-    PackageManagerConfig,
+    AgentError, AgentKind, AgentLayout, InstallOptions, PackageManager, PackageManagerConfig,
+    create_env, detect_agent,
 };
 
 static SEQ: AtomicU64 = AtomicU64::new(0);

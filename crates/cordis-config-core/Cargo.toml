@@ -3,6 +3,7 @@ name = "cordis-config-core"
 description = "Hybrid Rust configuration engine for Cordis (YAML/JSON AST with !!js and !!raw tags, 3-way journal reconciliation, patch routing, keyed group diffing, isolate planning, and WASM + serde host boundary)"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
@@ -17,3 +18,6 @@ serde = { workspace = true }
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 cordis-core = { path = "../cordis-core", features = ["wasm-bridge"] }
 wasm-bindgen = { workspace = true }
+
+[lints]
+workspace = true

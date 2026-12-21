@@ -187,15 +187,15 @@ impl SchemaType {
             (SchemaType::Boolean, ConfigValue::Bool(_)) => {}
             (SchemaType::Number { min, max, .. }, ConfigValue::Int(i)) => {
                 let n = *i as f64;
-                if let Some(min) = min {
-                    if n < *min {
-                        push_err(path, errors, format!("{i} is below the minimum {min}"));
-                    }
+                if let Some(min) = min
+                    && n < *min
+                {
+                    push_err(path, errors, format!("{i} is below the minimum {min}"));
                 }
-                if let Some(max) = max {
-                    if n > *max {
-                        push_err(path, errors, format!("{i} is above the maximum {max}"));
-                    }
+                if let Some(max) = max
+                    && n > *max
+                {
+                    push_err(path, errors, format!("{i} is above the maximum {max}"));
                 }
             }
             (SchemaType::Number { min, max, integer }, ConfigValue::Float(n)) => {
@@ -206,15 +206,15 @@ impl SchemaType {
                 if *integer && n.fract() != 0.0 {
                     push_err(path, errors, format!("expected integer, got {n}"));
                 }
-                if let Some(min) = min {
-                    if n < min {
-                        push_err(path, errors, format!("{n} is below the minimum {min}"));
-                    }
+                if let Some(min) = min
+                    && n < min
+                {
+                    push_err(path, errors, format!("{n} is below the minimum {min}"));
                 }
-                if let Some(max) = max {
-                    if n > max {
-                        push_err(path, errors, format!("{n} is above the maximum {max}"));
-                    }
+                if let Some(max) = max
+                    && n > max
+                {
+                    push_err(path, errors, format!("{n} is above the maximum {max}"));
                 }
             }
             (
@@ -226,33 +226,33 @@ impl SchemaType {
                 ConfigValue::String(s),
             ) => {
                 let len = s.chars().count();
-                if let Some(min) = min_len {
-                    if len < *min {
-                        push_err(path, errors, format!("string shorter than {min} chars"));
-                    }
+                if let Some(min) = min_len
+                    && len < *min
+                {
+                    push_err(path, errors, format!("string shorter than {min} chars"));
                 }
-                if let Some(max) = max_len {
-                    if len > *max {
-                        push_err(path, errors, format!("string longer than {max} chars"));
-                    }
+                if let Some(max) = max_len
+                    && len > *max
+                {
+                    push_err(path, errors, format!("string longer than {max} chars"));
                 }
-                if let Some(allowed) = one_of {
-                    if !allowed.iter().any(|a| a == s) {
-                        let hint =
-                            format_did_you_mean(s, allowed.iter().map(std::string::String::as_str));
-                        push_err(
-                            path,
-                            errors,
-                            format!("value must be one of {allowed:?}{hint}"),
-                        );
-                    }
+                if let Some(allowed) = one_of
+                    && !allowed.iter().any(|a| a == s)
+                {
+                    let hint =
+                        format_did_you_mean(s, allowed.iter().map(std::string::String::as_str));
+                    push_err(
+                        path,
+                        errors,
+                        format!("value must be one of {allowed:?}{hint}"),
+                    );
                 }
             }
             (SchemaType::Array { items, max_items }, ConfigValue::Array(a)) => {
-                if let Some(max) = max_items {
-                    if a.len() > *max {
-                        push_err(path, errors, format!("more than {max} items"));
-                    }
+                if let Some(max) = max_items
+                    && a.len() > *max
+                {
+                    push_err(path, errors, format!("more than {max} items"));
                 }
                 for (i, v) in a.iter().enumerate() {
                     path.push_index(i);
@@ -644,9 +644,11 @@ mod tests {
         assert_eq!(err.path, "$");
         assert_eq!(err.message, "expected null, got boolean");
 
-        assert!(SchemaType::Boolean
-            .validate(&ConfigValue::Bool(false))
-            .is_ok());
+        assert!(
+            SchemaType::Boolean
+                .validate(&ConfigValue::Bool(false))
+                .is_ok()
+        );
         let err = SchemaType::Boolean
             .validate(&ConfigValue::String("true".into()))
             .unwrap_err();
@@ -693,12 +695,16 @@ mod tests {
             max_len: Some(5),
             one_of: Some(vec!["dev".into(), "prod".into()]),
         };
-        assert!(s_schema
-            .validate(&ConfigValue::String("dev".into()))
-            .is_ok());
-        assert!(s_schema
-            .validate(&ConfigValue::String("prod".into()))
-            .is_ok());
+        assert!(
+            s_schema
+                .validate(&ConfigValue::String("dev".into()))
+                .is_ok()
+        );
+        assert!(
+            s_schema
+                .validate(&ConfigValue::String("prod".into()))
+                .is_ok()
+        );
 
         let err = s_schema
             .validate(&ConfigValue::String("a".into()))
@@ -726,12 +732,14 @@ mod tests {
             }),
             max_items: Some(2),
         };
-        assert!(arr_schema
-            .validate(&ConfigValue::Array(vec![
-                ConfigValue::String("a".into()),
-                ConfigValue::String("b".into()),
-            ]))
-            .is_ok());
+        assert!(
+            arr_schema
+                .validate(&ConfigValue::Array(vec![
+                    ConfigValue::String("a".into()),
+                    ConfigValue::String("b".into()),
+                ]))
+                .is_ok()
+        );
 
         let err = arr_schema
             .validate(&ConfigValue::Array(vec![
@@ -954,26 +962,31 @@ mod tests {
 
         let errs = schema.validate_all(&invalid).unwrap_err();
         assert!(errs.len() >= 6, "expected all errors, got: {errs:?}");
-        assert!(errs
-            .iter()
-            .any(|e| e.path == "$" && e.message.contains("missing required field \"host\"")));
-        assert!(errs
-            .iter()
-            .any(|e| e.path == "$.port" && e.message.contains("below the minimum")));
-        assert!(errs
-            .iter()
-            .any(|e| e.path == "$.tags" && e.message.contains("more than 2 items")));
+        assert!(
+            errs.iter()
+                .any(|e| e.path == "$" && e.message.contains("missing required field \"host\""))
+        );
+        assert!(
+            errs.iter()
+                .any(|e| e.path == "$.port" && e.message.contains("below the minimum"))
+        );
+        assert!(
+            errs.iter()
+                .any(|e| e.path == "$.tags" && e.message.contains("more than 2 items"))
+        );
         assert!(errs.iter().any(|e| e.path == "$.tags[1]"));
         assert!(errs.iter().any(|e| e.path == "$.tags[2]"));
-        assert!(errs
-            .iter()
-            .any(|e| e.path == "$.headers.X-Bad" && e.message == "expected string, got number"));
+        assert!(
+            errs.iter()
+                .any(|e| e.path == "$.headers.X-Bad" && e.message == "expected string, got number")
+        );
         assert!(errs.iter().any(|e| e.path == "$"
             && e.message.contains("unknown field \"hosst\"")
             && e.message.contains("did you mean \"host\"?")));
-        assert!(errs
-            .iter()
-            .any(|e| e.path == "$" && e.message == "unknown field \"unknown_key\""));
+        assert!(
+            errs.iter()
+                .any(|e| e.path == "$" && e.message == "unknown field \"unknown_key\"")
+        );
 
         // validate() remains backward-compatible and returns the first collected error.
         let first = schema.validate(&invalid).unwrap_err();
@@ -1002,12 +1015,14 @@ mod tests {
     fn validates_btreemap_and_hashmap_values_with_map_schema() {
         let port_map = BTreeMap::<String, u16>::schema();
         assert!(matches!(port_map, SchemaType::Map { .. }));
-        assert!(port_map
-            .validate(&ConfigValue::object(vec![
-                ("http".into(), ConfigValue::Int(80)),
-                ("https".into(), ConfigValue::Int(443)),
-            ]))
-            .is_ok());
+        assert!(
+            port_map
+                .validate(&ConfigValue::object(vec![
+                    ("http".into(), ConfigValue::Int(80)),
+                    ("https".into(), ConfigValue::Int(443)),
+                ]))
+                .is_ok()
+        );
 
         let errs = port_map
             .validate_all(&ConfigValue::object(vec![

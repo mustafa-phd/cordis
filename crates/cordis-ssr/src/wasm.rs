@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::escape::escape_template;
-use crate::html::{fragment, h, raw, style, text, Html, SsrError};
+use crate::html::{Html, SsrError, fragment, h, raw, style, text};
 
 /// Host-to-WASM-guest request to render a deferred SSR fragment.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

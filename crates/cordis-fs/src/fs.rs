@@ -4,7 +4,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::task::{Context as TaskContext, Poll, Waker};
 
-use futures_util::{stream, StreamExt};
+use futures_util::{StreamExt, stream};
 use url::Url;
 
 use crate::entry::{
@@ -12,15 +12,15 @@ use crate::entry::{
     Stats, TransferOptions, WriteOptions, WriteResult,
 };
 use crate::error::{FsError, FsErrorCode, FsResult};
-use crate::path::{assert_location, is_hierarchical, resolve_path, PathInput};
+use crate::path::{PathInput, assert_location, is_hierarchical, resolve_path};
 use crate::provider::{
-    bytes_stream, empty_stream, BoxFuture, ByteStream, FsProvider, RangeCapability, SupportedOps,
+    BoxFuture, ByteStream, FsProvider, RangeCapability, SupportedOps, bytes_stream, empty_stream,
 };
 use crate::ref_::{DirEntryRef, DirRef, EntryRef, FileRef, WriteSource};
-use crate::slice::{resolve_slices, slice_stream, SliceRange};
+use crate::slice::{SliceRange, resolve_slices, slice_stream};
 use crate::version::match_version;
 use crate::watcher::{WatchOptions, Watcher};
-use crate::write::{create_temporary, file_target, reserve_file, Attempts};
+use crate::write::{Attempts, create_temporary, file_target, reserve_file};
 
 /// Number of retries of an atomic rename that fails with `Busy`.
 const RENAME_RETRIES: usize = 10;
@@ -89,10 +89,10 @@ impl Future for CopyAcquireFuture {
         let this = self.get_mut();
         let mut state = this.limiter.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.available > 0 {
-            if let Some(my_id) = this.id.take() {
-                if let Some(pos) = state.waiters.iter().position(|(id, _)| *id == my_id) {
-                    state.waiters.remove(pos);
-                }
+            if let Some(my_id) = this.id.take()
+                && let Some(pos) = state.waiters.iter().position(|(id, _)| *id == my_id)
+            {
+                state.waiters.remove(pos);
             }
             state.available -= 1;
             this.acquired = true;
@@ -395,10 +395,8 @@ impl MountTable {
                     break;
                 }
             }
-            if reached {
-                if let Some(existing) = node.first_mount() {
-                    return Err(existing.prefix.clone());
-                }
+            if reached && let Some(existing) = node.first_mount() {
+                return Err(existing.prefix.clone());
             }
         }
 
@@ -973,10 +971,10 @@ impl Fs {
         let target = match file_target(url, &mount.prefix, provider, &owns, staged).await {
             Ok(t) => t,
             Err(err) => {
-                if let Some(ref expected) = options.if_match {
-                    if err.code == FsErrorCode::NotFound {
-                        match_version(url, None, expected, &mount.prefix)?;
-                    }
+                if let Some(ref expected) = options.if_match
+                    && err.code == FsErrorCode::NotFound
+                {
+                    match_version(url, None, expected, &mount.prefix)?;
                 }
                 return Err(err);
             }
@@ -1846,27 +1844,29 @@ mod tests {
                 let prefix = format!("{}/", resolved.trim_end_matches('/'));
                 let mut items = Vec::new();
                 for (k, v) in &state.entries {
-                    if let Some(rest) = k.strip_prefix(&prefix) {
-                        if !rest.is_empty() && !rest.contains('/') {
-                            items.push(Ok(crate::entry::DirEntry {
-                                name: rest.to_owned(),
-                                entry_type: if v.is_none() {
-                                    EntryType::Directory
-                                } else {
-                                    EntryType::File
-                                },
-                            }));
-                        }
+                    if let Some(rest) = k.strip_prefix(&prefix)
+                        && !rest.is_empty()
+                        && !rest.contains('/')
+                    {
+                        items.push(Ok(crate::entry::DirEntry {
+                            name: rest.to_owned(),
+                            entry_type: if v.is_none() {
+                                EntryType::Directory
+                            } else {
+                                EntryType::File
+                            },
+                        }));
                     }
                 }
                 for k in state.links.keys() {
-                    if let Some(rest) = k.strip_prefix(&prefix) {
-                        if !rest.is_empty() && !rest.contains('/') {
-                            items.push(Ok(crate::entry::DirEntry {
-                                name: rest.to_owned(),
-                                entry_type: EntryType::Symlink,
-                            }));
-                        }
+                    if let Some(rest) = k.strip_prefix(&prefix)
+                        && !rest.is_empty()
+                        && !rest.contains('/')
+                    {
+                        items.push(Ok(crate::entry::DirEntry {
+                            name: rest.to_owned(),
+                            entry_type: EntryType::Symlink,
+                        }));
                     }
                 }
                 items.sort_by(|a, b| a.as_ref().unwrap().name.cmp(&b.as_ref().unwrap().name));

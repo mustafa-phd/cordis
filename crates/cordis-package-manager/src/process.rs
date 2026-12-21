@@ -206,10 +206,10 @@ pub fn create_env(base: Option<&Env>) -> Env {
     if let Some(path_val) = env.get(&path_key).cloned() {
         let filtered: Vec<PathBuf> = std::env::split_paths(&path_val)
             .filter(|dir| {
-                if let Some(ref berry) = berry_bin {
-                    if dir.as_os_str() == OsStr::new(berry) {
-                        return false;
-                    }
+                if let Some(ref berry) = berry_bin
+                    && dir.as_os_str() == OsStr::new(berry)
+                {
+                    return false;
                 }
                 !is_berry_bin(dir)
             })
@@ -272,10 +272,10 @@ pub fn which(command: &str, env: &Env) -> Option<PathBuf> {
     };
 
     let cache_key = (command.to_string(), path_val.clone(), pathext.clone());
-    if let Ok(guard) = which_cache().lock() {
-        if let Some(cached) = guard.get(&cache_key) {
-            return cached.clone();
-        }
+    if let Ok(guard) = which_cache().lock()
+        && let Some(cached) = guard.get(&cache_key)
+    {
+        return cached.clone();
     }
 
     let exts: Vec<&str> = if cfg!(windows) {
@@ -321,8 +321,9 @@ fn push_tail(buf: &mut String, chunk: &str, limit: usize) {
 }
 
 #[cfg(unix)]
+#[allow(unsafe_code)]
 fn has_process_group(pid: i32) -> bool {
-    // Safety: kill(-pid, 0) only probes whether any process exists in process group `pid`.
+    // SAFETY: kill(-pid, 0) only probes whether any process exists in process group `pid`.
     unsafe {
         libc::kill(-pid, 0) == 0
             || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
@@ -349,8 +350,12 @@ async fn kill_tree(pid: u32) {
         if pgid <= 0 {
             return;
         }
-        // Safety: child called `setsid()` in `pre_exec`, so it leads process group `pgid`.
-        if unsafe { libc::kill(-pgid, libc::SIGTERM) } != 0 {
+        #[allow(unsafe_code)]
+        let sigterm_rc = {
+            // SAFETY: child called `setsid()` in `pre_exec`, so it leads process group `pgid`.
+            unsafe { libc::kill(-pgid, libc::SIGTERM) }
+        };
+        if sigterm_rc != 0 {
             return;
         }
         let start = Instant::now();
@@ -362,8 +367,12 @@ async fn kill_tree(pid: u32) {
             }
             if !killed && elapsed >= KILL_DELAY {
                 killed = true;
-                unsafe {
-                    libc::kill(-pgid, libc::SIGKILL);
+                #[allow(unsafe_code)]
+                {
+                    // SAFETY: `pgid` is a positive process group ID created via `setsid()`.
+                    unsafe {
+                        libc::kill(-pgid, libc::SIGKILL);
+                    }
                 }
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -387,16 +396,16 @@ pub async fn run<S: AsRef<str>>(
     args: &[S],
     options: &RunOptions,
 ) -> Result<RunResult, RunError> {
-    if let Some(ref cancel) = options.cancel {
-        if let Some(reason) = cancel.reason() {
-            return Err(RunError {
-                message: reason,
-                output: String::new(),
-                code: None,
-                cancelled: true,
-                timed_out: false,
-            });
-        }
+    if let Some(ref cancel) = options.cancel
+        && let Some(reason) = cancel.reason()
+    {
+        return Err(RunError {
+            message: reason,
+            output: String::new(),
+            code: None,
+            cancelled: true,
+            timed_out: false,
+        });
     }
 
     let arg_list: Vec<&str> = args.iter().map(AsRef::as_ref).collect();
@@ -419,8 +428,9 @@ pub async fn run<S: AsRef<str>>(
         .stderr(Stdio::piped());
 
     #[cfg(unix)]
+    #[allow(unsafe_code)]
     {
-        // Safety: `setsid()` is async-signal-safe and puts the child in its own process group.
+        // SAFETY: `setsid()` is async-signal-safe and puts the child in its own process group.
         unsafe {
             cmd.pre_exec(|| {
                 if libc::setsid() == -1 {

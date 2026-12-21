@@ -3,6 +3,7 @@ name = "cordis-env"
 description = "Environment file loader (.env cascade, variable expansion, and scoped process env population) for Cordis"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
@@ -19,3 +20,9 @@ wasm-bindgen = { workspace = true }
 
 [dev-dependencies]
 serde_json = "1"
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

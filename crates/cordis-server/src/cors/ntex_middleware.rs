@@ -2,13 +2,13 @@
 
 use std::rc::Rc;
 
-use ntex::http::header::{HeaderName, HeaderValue, VARY};
 use ntex::http::StatusCode;
+use ntex::http::header::{HeaderName, HeaderValue, VARY};
 use ntex::service::{Ctx, Middleware, Service};
 use ntex::web::{HttpResponse, WebRequest, WebResponse};
 
 use super::config::{CorsConfig, CorsError};
-use super::core::{merge_vary, CompiledCorsPolicy, CorsDecision, CorsRequestInfo};
+use super::core::{CompiledCorsPolicy, CorsDecision, CorsRequestInfo, merge_vary};
 
 /// Native `ntex` HTTP middleware enforcing CORS and preflight `OPTIONS` handling.
 ///
@@ -82,10 +82,10 @@ fn apply_headers_to_ntex_response(
         } else {
             Some(existing_values.join(", "))
         };
-        if let Some(merged) = merge_vary(existing_joined.as_deref(), vary) {
-            if let Ok(hval) = HeaderValue::from_str(&merged) {
-                header_map.insert(VARY, hval);
-            }
+        if let Some(merged) = merge_vary(existing_joined.as_deref(), vary)
+            && let Ok(hval) = HeaderValue::from_str(&merged)
+        {
+            header_map.insert(VARY, hval);
         }
     }
 }

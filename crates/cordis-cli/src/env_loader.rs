@@ -8,7 +8,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 use cordis_env::{
-    load_env_with_config, EnvConfig, EnvError, EnvMap, EnvValueSource, FileReader, LoadedEnv,
+    EnvConfig, EnvError, EnvMap, EnvValueSource, FileReader, LoadedEnv, load_env_with_config,
 };
 
 use crate::config::EnvLoadOptions;

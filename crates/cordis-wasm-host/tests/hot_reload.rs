@@ -1,10 +1,10 @@
 mod common;
 
 use cordis_core::{Context, FiberOptions, FiberSnapshot, FiberState, Inject};
-use cordis_wasm_host::{encode_postcard, WasmPluginConfig, WasmPluginLoader, WasmPluginObserver};
+use cordis_wasm_host::{WasmPluginConfig, WasmPluginLoader, WasmPluginObserver, encode_postcard};
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct PluginVersion {

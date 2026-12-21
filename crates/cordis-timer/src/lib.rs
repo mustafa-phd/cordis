@@ -23,7 +23,7 @@ mod lock {
 use lock::lock;
 
 use std::fmt;
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -316,14 +316,14 @@ impl CancellationScope {
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
     use std::collections::VecDeque;
-    use std::future::{poll_fn, Future};
+    use std::future::{Future, poll_fn};
     use std::pin::pin;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, PoisonError};
     use std::task::Poll;
     use std::time::Duration;
 
-    use tokio::sync::{oneshot, Notify};
+    use tokio::sync::{Notify, oneshot};
     use tokio::task::AbortHandle;
     use tokio::time::Instant;
 

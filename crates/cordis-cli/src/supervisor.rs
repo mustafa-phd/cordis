@@ -17,7 +17,7 @@ use tokio::time::{Instant, Sleep};
 use crate::config::{DaemonConfig, SignalKind, WorkerConfig};
 use crate::ipc::async_io::{into_message_stream, write_frame};
 use crate::ipc::{
-    ConfigBootstrap, ExitPayload, IpcError, IpcMessage, SharedState, DEFAULT_MAX_FRAME_SIZE,
+    ConfigBootstrap, DEFAULT_MAX_FRAME_SIZE, ExitPayload, IpcError, IpcMessage, SharedState,
 };
 use crate::policy::{ExitDecision, SupervisorPolicy, WorkerExitStatus};
 use crate::runtime::{build_logger, now_epoch_ms};
@@ -134,30 +134,28 @@ impl MonitorIpcState {
                 *shared = next_shared;
             }
             Some(Ok(IpcMessage::Heartbeat(_))) => {
-                if child.is_some() {
-                    if let (Some(ms), Some(sleep)) = (
+                if child.is_some()
+                    && let (Some(ms), Some(sleep)) = (
                         self.active_heartbeat_timeout_ms,
                         self.heartbeat_sleep.as_mut(),
-                    ) {
-                        sleep
-                            .as_mut()
-                            .reset(Instant::now() + Duration::from_millis(ms));
-                    }
+                    )
+                {
+                    sleep
+                        .as_mut()
+                        .reset(Instant::now() + Duration::from_millis(ms));
                 }
             }
             Some(Ok(IpcMessage::Exit(_))) => {
                 let already_exiting = self.exiting;
                 self.exiting = true;
                 self.heartbeat_sleep = None;
-                if !already_exiting {
-                    if let Some(child) = child.as_mut() {
-                        if daemon.exit_timeout_ms == 0 {
-                            let _ = child.start_kill();
-                        } else {
-                            self.shutdown_sleep = Some(Box::pin(tokio::time::sleep(
-                                Duration::from_millis(daemon.exit_timeout_ms),
-                            )));
-                        }
+                if !already_exiting && let Some(child) = child.as_mut() {
+                    if daemon.exit_timeout_ms == 0 {
+                        let _ = child.start_kill();
+                    } else {
+                        self.shutdown_sleep = Some(Box::pin(tokio::time::sleep(
+                            Duration::from_millis(daemon.exit_timeout_ms),
+                        )));
                     }
                 }
             }
@@ -266,13 +264,13 @@ fn verify_peer_cred(
     let cred = stream
         .peer_cred()
         .map_err(|err| format!("failed to read peer credentials: {err}"))?;
-    if let Some(uid) = expected_uid {
-        if cred.uid() != uid {
-            return Err(format!(
-                "peer UID {} does not match expected UID {uid}",
-                cred.uid()
-            ));
-        }
+    if let Some(uid) = expected_uid
+        && cred.uid() != uid
+    {
+        return Err(format!(
+            "peer UID {} does not match expected UID {uid}",
+            cred.uid()
+        ));
     }
     match cred.pid() {
         Some(pid) if pid >= 0 && u32::try_from(pid).ok() == Some(expected_pid) => Ok(()),
@@ -503,10 +501,9 @@ impl Supervisor {
             drop(writer);
             let _ = child.start_kill();
             let _ = child.wait().await;
-            logger.error(vec![format!(
-                "daemon: failed to send ConfigBootstrap: {err}"
-            )
-            .into()]);
+            logger.error(vec![
+                format!("daemon: failed to send ConfigBootstrap: {err}").into(),
+            ]);
             return Err(err);
         }
 
@@ -628,7 +625,7 @@ fn spawn_os_signal_forwarder() -> mpsc::UnboundedReceiver<SignalKind> {
     let (tx, rx) = mpsc::unbounded_channel();
     #[cfg(unix)]
     {
-        use tokio::signal::unix::{signal, SignalKind as TokioSignalKind};
+        use tokio::signal::unix::{SignalKind as TokioSignalKind, signal};
         let tx_int = tx.clone();
         if let Ok(mut sigint) = signal(TokioSignalKind::interrupt()) {
             tokio::spawn(async move {

@@ -38,7 +38,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::io::Write;
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use serde::{Deserialize, Serialize};
@@ -660,10 +660,10 @@ fn redact_value_cow<'a>(
             }
         }
         LogValue::Error(err) => {
-            if let Some(id) = err.id {
-                if error_ancestors.contains(&id) {
-                    return Cow::Owned(LogValue::Circular);
-                }
+            if let Some(id) = err.id
+                && error_ancestors.contains(&id)
+            {
+                return Cow::Owned(LogValue::Circular);
             }
             match redact_error_cow(err, patterns, censor, remove, depth + 1, error_ancestors) {
                 Cow::Borrowed(_) => Cow::Borrowed(value),
@@ -1188,10 +1188,10 @@ fn sanitize_error_for_json(
     max_depth: usize,
     ancestors: &mut Vec<u64>,
 ) -> LogValue {
-    if let Some(id) = err.id {
-        if ancestors.contains(&id) {
-            return LogValue::String("[Circular]".to_string());
-        }
+    if let Some(id) = err.id
+        && ancestors.contains(&id)
+    {
+        return LogValue::String("[Circular]".to_string());
     }
     if depth >= max_depth {
         return LogValue::String("[Object]".to_string());
@@ -1213,10 +1213,10 @@ fn sanitize_error_for_json(
         }),
     );
     out.insert("message".to_string(), LogValue::String(err.message.clone()));
-    if let Some(stack) = &err.stack {
-        if !stack.is_empty() {
-            out.insert("stack".to_string(), LogValue::String(stack.clone()));
-        }
+    if let Some(stack) = &err.stack
+        && !stack.is_empty()
+    {
+        out.insert("stack".to_string(), LogValue::String(stack.clone()));
     }
     if let Some(cause) = &err.cause {
         out.insert(
@@ -1788,10 +1788,10 @@ impl LogError {
     }
 
     pub fn display_text(&self) -> String {
-        if let Some(stack) = &self.stack {
-            if !stack.is_empty() {
-                return stack.clone();
-            }
+        if let Some(stack) = &self.stack
+            && !stack.is_empty()
+        {
+            return stack.clone();
         }
         if self.message.is_empty() {
             self.name.clone()
@@ -2416,10 +2416,10 @@ impl ExporterConfig {
         if redact.paths.is_empty() {
             return None;
         }
-        if let Some(compiled) = &self.compiled_redact {
-            if compiled.source == *redact {
-                return Some(Cow::Borrowed(compiled.as_ref()));
-            }
+        if let Some(compiled) = &self.compiled_redact
+            && compiled.source == *redact
+        {
+            return Some(Cow::Borrowed(compiled.as_ref()));
         }
         CompiledRedact::from_config(redact).map(Cow::Owned)
     }
@@ -3087,10 +3087,10 @@ impl BackgroundConsoleWriter {
             let _ = tx.try_send(ConsoleWriteOp::Shutdown);
             drop(tx);
         }
-        if let Some(handle) = lock(&self.worker).take() {
-            if handle.thread().id() != std::thread::current().id() {
-                let _ = handle.join();
-            }
+        if let Some(handle) = lock(&self.worker).take()
+            && handle.thread().id() != std::thread::current().id()
+        {
+            let _ = handle.join();
         }
     }
 }
@@ -4229,11 +4229,11 @@ impl TextSink for LineTruncatingWriter<'_> {
 }
 
 fn write_error_display_text<S: TextSink>(out: &mut S, err: &LogError) {
-    if let Some(stack) = &err.stack {
-        if !stack.is_empty() {
-            out.push_str(stack);
-            return;
-        }
+    if let Some(stack) = &err.stack
+        && !stack.is_empty()
+    {
+        out.push_str(stack);
+        return;
     }
     out.push_str(&err.name);
     if !err.message.is_empty() {
@@ -4291,10 +4291,10 @@ pub fn expand_error(error: &LogError) -> Vec<LogError> {
 }
 
 fn expand_error_inner(error: &LogError, visited: &mut HashSet<u64>, out: &mut Vec<LogError>) {
-    if let Some(id) = error.id {
-        if !visited.insert(id) {
-            return;
-        }
+    if let Some(id) = error.id
+        && !visited.insert(id)
+    {
+        return;
     }
 
     if let Some(cause) = &error.cause {
@@ -4310,12 +4310,12 @@ fn expand_error_inner(error: &LogError, visited: &mut HashSet<u64>, out: &mut Ve
             }
             return;
         }
-    } else if error.name == "SuppressedError" {
-        if let Some((suppressed, err)) = &error.suppressed {
-            expand_error_inner(suppressed, visited, out);
-            expand_error_inner(err, visited, out);
-            return;
-        }
+    } else if error.name == "SuppressedError"
+        && let Some((suppressed, err)) = &error.suppressed
+    {
+        expand_error_inner(suppressed, visited, out);
+        expand_error_inner(err, visited, out);
+        return;
     }
 
     out.push(error.clone());
@@ -4776,38 +4776,38 @@ impl LoggerService {
         fiber: Option<&str>,
         bindings: &BTreeMap<String, LogValue>,
     ) {
-        if args.len() == 1 {
-            if let LogValue::Error(err) = &args[0] {
-                let service_redact = read(&self.state.registry).redact.clone();
-                let effective_err = match &service_redact {
-                    Some(compiled) => {
-                        let refs = compiled.pattern_refs();
-                        let mut ancestors = Vec::new();
-                        redact_error_cow(
-                            err,
-                            &refs,
-                            &compiled.source.censor,
-                            compiled.source.remove,
-                            0,
-                            &mut ancestors,
-                        )
-                    }
-                    None => Cow::Borrowed(err),
-                };
-                for expanded in expand_error(effective_err.as_ref()) {
-                    self.dispatch(
-                        kind,
-                        level,
-                        vec![LogValue::Error(expanded)],
-                        false,
-                        name,
-                        logger_level,
-                        fiber,
-                        bindings,
-                    );
+        if args.len() == 1
+            && let LogValue::Error(err) = &args[0]
+        {
+            let service_redact = read(&self.state.registry).redact.clone();
+            let effective_err = match &service_redact {
+                Some(compiled) => {
+                    let refs = compiled.pattern_refs();
+                    let mut ancestors = Vec::new();
+                    redact_error_cow(
+                        err,
+                        &refs,
+                        &compiled.source.censor,
+                        compiled.source.remove,
+                        0,
+                        &mut ancestors,
+                    )
                 }
-                return;
+                None => Cow::Borrowed(err),
+            };
+            for expanded in expand_error(effective_err.as_ref()) {
+                self.dispatch(
+                    kind,
+                    level,
+                    vec![LogValue::Error(expanded)],
+                    false,
+                    name,
+                    logger_level,
+                    fiber,
+                    bindings,
+                );
             }
+            return;
         }
         self.dispatch(
             kind,
@@ -5028,10 +5028,10 @@ fn push_ring_buffer(buffer: &Mutex<RingBuffer>, message: Arc<Message>) {
 fn reject_entry(entry: &RegisteredExporter, sn: u64) -> bool {
     let mut reported_guard = lock(&entry.reported);
     let success = entry.success.load(Ordering::Acquire);
-    if let Some(reported) = *reported_guard {
-        if !(reported < success && success < sn) {
-            return false;
-        }
+    if let Some(reported) = *reported_guard
+        && !(reported < success && success < sn)
+    {
+        return false;
     }
     *reported_guard = Some(sn);
     true

@@ -10,7 +10,7 @@ use crate::{
     AccessMode, BoxFuture, ByteStream, CopyOptions, DirEntryRef, DirRef, EntryType, Fs, FsError,
     FsErrorCode, FsResult, MkdirOptions, RemoveOptions, StatOptions, WriteOptions,
 };
-use futures_util::{future, stream, StreamExt};
+use futures_util::{StreamExt, future, stream};
 use serde::{Deserialize, Serialize};
 use url::Url;
 

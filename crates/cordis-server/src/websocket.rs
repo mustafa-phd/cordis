@@ -4,7 +4,7 @@
 
 use cordis_core::lock::lock;
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -15,18 +15,18 @@ use ntex::io::{DispatchItem, Dispatcher, IoBoxed, IoRef, Reason};
 use ntex::service::{Ctx, Pipeline, Service};
 use ntex::time::Seconds;
 use ntex::util::Bytes as NtexBytes;
-use ntex::web::{ws, HttpRequest};
+use ntex::web::{HttpRequest, ws};
 use ntex::ws::{
-    self as ntex_ws, error::ProtocolError, CloseCode, CloseReason, Codec as WsCodec, Frame, Item,
-    Message,
+    self as ntex_ws, CloseCode, CloseReason, Codec as WsCodec, Frame, Item, Message,
+    error::ProtocolError,
 };
 use tokio::io::AsyncWriteExt;
-use tokio::sync::{mpsc, oneshot, Notify};
+use tokio::sync::{Notify, mpsc, oneshot};
 
 use crate::body::HttpResponseData;
-use crate::error::{default_status_message, HttpError, ServerError};
-use crate::http_util::{collect_connection_tokens, HOP_BY_HOP_HEADERS};
-use crate::protocol::{WsAcceptOptions, DEFAULT_WS_MAX_PAYLOAD};
+use crate::error::{HttpError, ServerError, default_status_message};
+use crate::http_util::{HOP_BY_HOP_HEADERS, collect_connection_tokens};
+use crate::protocol::{DEFAULT_WS_MAX_PAYLOAD, WsAcceptOptions};
 
 pub use crate::http_util::is_valid_http_token;
 

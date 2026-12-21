@@ -449,10 +449,10 @@ impl HttpConfig {
         if entries.is_empty() {
             return false;
         }
-        if let Some(ref cached) = self.compiled_no_proxy {
-            if cached.matches_source(entries) {
-                return cached.compiled().matches(url);
-            }
+        if let Some(ref cached) = self.compiled_no_proxy
+            && cached.matches_source(entries)
+        {
+            return cached.compiled().matches(url);
         }
         compile_no_proxy(entries).matches(url)
     }
@@ -538,15 +538,14 @@ impl std::error::Error for ConfigValidationError {}
 
 /// Validates an [`HttpConfig`] against the static/instance schema constraints.
 pub fn validate_http_config(config: &HttpConfig) -> Result<(), ConfigValidationError> {
-    if let Some(ref retry) = config.retry {
-        if let Some(factor) = retry.backoff_factor {
-            if !factor.is_finite() || factor < 1.0 {
-                return Err(ConfigValidationError {
-                    field: "retry.backoffFactor".to_owned(),
-                    message: "backoffFactor must be a finite number >= 1".to_owned(),
-                });
-            }
-        }
+    if let Some(ref retry) = config.retry
+        && let Some(factor) = retry.backoff_factor
+        && (!factor.is_finite() || factor < 1.0)
+    {
+        return Err(ConfigValidationError {
+            field: "retry.backoffFactor".to_owned(),
+            message: "backoffFactor must be a finite number >= 1".to_owned(),
+        });
     }
     if let Some(ref no_proxy) = config.no_proxy {
         for entry in no_proxy {
@@ -708,10 +707,8 @@ pub fn validate_raw_config_json(
 
     let mut cfg = HttpConfig::default();
 
-    if allow_base_url {
-        if let Some(s) = value.get("baseUrl").and_then(ConfigValue::as_str) {
-            cfg.base_url = Some(s.to_owned());
-        }
+    if allow_base_url && let Some(s) = value.get("baseUrl").and_then(ConfigValue::as_str) {
+        cfg.base_url = Some(s.to_owned());
     }
 
     if let Some(entries) = value.get("headers").and_then(ConfigValue::as_object) {
@@ -779,40 +776,40 @@ pub fn validate_raw_config_json(
         cfg.precompile_no_proxy();
     }
 
-    if let Some(v) = value.get("retry") {
-        if !matches!(v, ConfigValue::Null) {
-            let mut retry = RetryConfig::default();
-            if let Some(mr) = v.get("maxRetries") {
-                retry.max_retries = Some(parse_natural_u64(mr, "retry.maxRetries")? as u32);
-            }
-            if let Some(d) = v.get("delay") {
-                retry.delay = Some(parse_natural_u64(d, "retry.delay")?);
-            }
-            if let Some(md) = v.get("maxDelay") {
-                retry.max_delay = Some(parse_natural_u64(md, "retry.maxDelay")?);
-            }
-            if let Some(bf) = v.get("backoffFactor") {
-                retry.backoff_factor = Some(parse_finite_f64(bf, "retry.backoffFactor")?);
-            }
-            if let Some(ConfigValue::Bool(j)) = v.get("jitter") {
-                retry.jitter = Some(*j);
-            }
-            if let Some(arr) = v.get("methods").and_then(ConfigValue::as_array) {
-                retry.methods = Some(
-                    arr.iter()
-                        .filter_map(|item| item.as_str().map(str::to_owned))
-                        .collect(),
-                );
-            }
-            if let Some(arr) = v.get("statusCodes").and_then(ConfigValue::as_array) {
-                let mut codes = Vec::with_capacity(arr.len());
-                for item in arr {
-                    codes.push(parse_natural_u64(item, "retry.statusCodes")? as u16);
-                }
-                retry.status_codes = Some(codes);
-            }
-            cfg.retry = Some(retry);
+    if let Some(v) = value.get("retry")
+        && !matches!(v, ConfigValue::Null)
+    {
+        let mut retry = RetryConfig::default();
+        if let Some(mr) = v.get("maxRetries") {
+            retry.max_retries = Some(parse_natural_u64(mr, "retry.maxRetries")? as u32);
         }
+        if let Some(d) = v.get("delay") {
+            retry.delay = Some(parse_natural_u64(d, "retry.delay")?);
+        }
+        if let Some(md) = v.get("maxDelay") {
+            retry.max_delay = Some(parse_natural_u64(md, "retry.maxDelay")?);
+        }
+        if let Some(bf) = v.get("backoffFactor") {
+            retry.backoff_factor = Some(parse_finite_f64(bf, "retry.backoffFactor")?);
+        }
+        if let Some(ConfigValue::Bool(j)) = v.get("jitter") {
+            retry.jitter = Some(*j);
+        }
+        if let Some(arr) = v.get("methods").and_then(ConfigValue::as_array) {
+            retry.methods = Some(
+                arr.iter()
+                    .filter_map(|item| item.as_str().map(str::to_owned))
+                    .collect(),
+            );
+        }
+        if let Some(arr) = v.get("statusCodes").and_then(ConfigValue::as_array) {
+            let mut codes = Vec::with_capacity(arr.len());
+            for item in arr {
+                codes.push(parse_natural_u64(item, "retry.statusCodes")? as u16);
+            }
+            retry.status_codes = Some(codes);
+        }
+        cfg.retry = Some(retry);
     }
 
     validate_http_config(&cfg)?;

@@ -40,12 +40,11 @@ pub trait Service: Any + Send + Sync + 'static {
         let mut values: Vec<Self::Metadata> =
             use_site.collect_intercepts::<Self::Metadata>(Self::NAME);
         let lookup_site = caller.unwrap_or(use_site);
-        if let Some(located) = locate(lookup_site, Self::NAME) {
-            if let Some(fiber) = located.fiber {
-                if let Some(meta) = fiber.inject_metadata::<Self::Metadata>(Self::NAME) {
-                    values.insert(0, meta);
-                }
-            }
+        if let Some(located) = locate(lookup_site, Self::NAME)
+            && let Some(fiber) = located.fiber
+            && let Some(meta) = fiber.inject_metadata::<Self::Metadata>(Self::NAME)
+        {
+            values.insert(0, meta);
         }
         self.merge_intercept(&values)
     }

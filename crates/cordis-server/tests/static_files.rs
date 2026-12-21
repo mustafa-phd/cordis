@@ -15,7 +15,7 @@ use cordis_fs::{
     ReadOptions, ReadResult, RealpathResult, Stats, SupportedOps,
 };
 use cordis_http::{Http, HttpConfig, RedirectMode, RequestConfig};
-use cordis_server::static_files::{register, Disposition, DotfilesPolicy, StaticConfig};
+use cordis_server::static_files::{Disposition, DotfilesPolicy, StaticConfig, register};
 use cordis_server::{
     HttpResponseData, RouteOptions, Server, ServerConfig, ServerIntercept, ServerLogger,
 };
@@ -912,11 +912,12 @@ async fn static_37_attachment_disposition() {
     let env = TestEnv::setup(cfg).await;
     let res = env.get("/hello.html").await;
     assert_eq!(res.status, 200);
-    assert!(res
-        .headers
-        .get("content-disposition")
-        .unwrap()
-        .contains("attachment"));
+    assert!(
+        res.headers
+            .get("content-disposition")
+            .unwrap()
+            .contains("attachment")
+    );
     env.dispose().await;
 }
 
@@ -927,11 +928,12 @@ async fn static_38_inline_disposition() {
     let env = TestEnv::setup(cfg).await;
     let res = env.get("/hello.html").await;
     assert_eq!(res.status, 200);
-    assert!(res
-        .headers
-        .get("content-disposition")
-        .unwrap()
-        .contains("inline"));
+    assert!(
+        res.headers
+            .get("content-disposition")
+            .unwrap()
+            .contains("inline")
+    );
     env.dispose().await;
 }
 
@@ -2781,8 +2783,8 @@ async fn static_70_dotfiles_policy_enforced_after_symlink_realpath() {
 
 #[tokio::test]
 async fn static_71_sidecar_cache_reuses_stats_and_invalidates_on_base_change() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::RwLock as StdRwLock;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct CountingSidecarFs {
         inner: StdRwLock<Arc<MemoryFs>>,

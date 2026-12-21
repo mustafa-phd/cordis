@@ -8,9 +8,9 @@ use std::sync::Arc;
 use serde::Deserialize;
 use tokio::sync::{Mutex, Semaphore};
 
-use crate::files::{is_missing, posix_join, read_text, resolve_path, Locator, CONCURRENCY_LIMIT};
+use crate::files::{CONCURRENCY_LIMIT, Locator, is_missing, posix_join, read_text, resolve_path};
 use crate::readers::ReaderError;
-use crate::state::{name_of, split_name, InstallState, PackageState};
+use crate::state::{InstallState, PackageState, name_of, split_name};
 use crate::yarn_classic::parse_lock_versions;
 
 #[derive(Debug, Deserialize)]
@@ -456,7 +456,12 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         // Root bypasses directory read permission bits on Unix.
-        if unsafe { libc::geteuid() } == 0 {
+        #[allow(unsafe_code)]
+        let is_root = {
+            // SAFETY: `geteuid` has no preconditions.
+            unsafe { libc::geteuid() == 0 }
+        };
+        if is_root {
             return;
         }
 

@@ -179,21 +179,19 @@ pub fn plan_isolate(snapshot: &IsolateSnapshot) -> IsolatePlan {
 
         if let Some((old_r, new_r, inside)) = diff_entry {
             // step 4: plan service impl transfer if inside && impl exists at old_r && not at new_r
-            if inside {
-                if let (Some(from_realm), Some(to_realm)) = (old_r, new_r) {
-                    let has_from = snapshot
-                        .providers
-                        .contains_key(&(name.to_string(), from_realm));
-                    let has_to = snapshot
-                        .providers
-                        .contains_key(&(name.to_string(), to_realm));
-                    if has_from && !has_to {
-                        transfers.push(RealmTransfer {
-                            name: name.to_string(),
-                            from_realm,
-                            to_realm,
-                        });
-                    }
+            if inside && let (Some(from_realm), Some(to_realm)) = (old_r, new_r) {
+                let has_from = snapshot
+                    .providers
+                    .contains_key(&(name.to_string(), from_realm));
+                let has_to = snapshot
+                    .providers
+                    .contains_key(&(name.to_string(), to_realm));
+                if has_from && !has_to {
+                    transfers.push(RealmTransfer {
+                        name: name.to_string(),
+                        from_realm,
+                        to_realm,
+                    });
                 }
             }
 

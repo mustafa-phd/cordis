@@ -2,8 +2,8 @@ use cordis_core::lock::lock;
 use std::sync::{Arc, Mutex};
 
 use crate::{
-    generate_completions, Argv, ArgvInput, Cli, CliConfig, CliError, CliSyntaxError, CommandConfig,
-    CommandHandle, Input, OptionConfig, ParamType, Shell, Value, SUPPORTED_SHELLS,
+    Argv, ArgvInput, Cli, CliConfig, CliError, CliSyntaxError, CommandConfig, CommandHandle, Input,
+    OptionConfig, ParamType, SUPPORTED_SHELLS, Shell, Value, generate_completions,
 };
 use cordis_logger::LogLevelFilter;
 
@@ -464,10 +464,10 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
             extract_string_list(env_allow_opt, "--env-allow", &mut worker_config.env_allow)?;
         }
 
-        if let Some(url) = argv.args.first().and_then(Value::as_str) {
-            if !url.is_empty() {
-                worker_config.path = url.to_string();
-            }
+        if let Some(url) = argv.args.first().and_then(Value::as_str)
+            && !url.is_empty()
+        {
+            worker_config.path = url.to_string();
         }
 
         worker_config

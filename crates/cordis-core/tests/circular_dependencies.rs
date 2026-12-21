@@ -1,8 +1,8 @@
 use cordis_core::{
     Component, Context, CoreError, EffectOutput, FiberError, FiberErrorCode, FiberState,
 };
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[tokio::test]
 async fn rejects_direct_two_node_cycle_eagerly_without_orphaned_fiber() {

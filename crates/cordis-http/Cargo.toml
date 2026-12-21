@@ -3,6 +3,7 @@ name = "cordis-http"
 description = "Pure-Rust HTTP, WebSocket, SSE, and proxy client service (std:http) for Cordis built on ntex, with built-in SOCKS4/4a/5/5h descriptors"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
@@ -36,3 +37,6 @@ serde_json = "1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 tokio = { workspace = true, features = ["rt", "rt-multi-thread"] }
+
+[lints]
+workspace = true

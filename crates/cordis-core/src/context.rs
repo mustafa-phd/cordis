@@ -27,10 +27,10 @@ pub const DEFAULT_DISPOSE_TIMEOUT: Duration = Duration::from_millis(10_000);
 #[cfg(not(target_arch = "wasm32"))]
 fn default_sleep_fn() -> Option<SleepFn> {
     Some(Arc::new(|duration: Duration| {
-        if tokio::runtime::Handle::try_current().is_ok() {
-            if let Ok(sleep) = std::panic::catch_unwind(|| tokio::time::sleep(duration)) {
-                return Box::pin(sleep);
-            }
+        if tokio::runtime::Handle::try_current().is_ok()
+            && let Ok(sleep) = std::panic::catch_unwind(|| tokio::time::sleep(duration))
+        {
+            return Box::pin(sleep);
         }
         Box::pin(futures_util::future::pending())
     }))
@@ -579,10 +579,10 @@ impl Context {
 
     /// Returns the effective [`RealmId`] for service `name` in this context, if any.
     pub fn realm_of(&self, name: &str) -> Option<RealmId> {
-        if !self.inner.isolate_named.is_empty() {
-            if let Some(entry) = self.inner.isolate_named.get(name) {
-                return Some(entry.realm);
-            }
+        if !self.inner.isolate_named.is_empty()
+            && let Some(entry) = self.inner.isolate_named.get(name)
+        {
+            return Some(entry.realm);
         }
         self.inner.root.get_root_realm(name)
     }
@@ -590,40 +590,40 @@ impl Context {
     /// Returns the effective [`RealmId`] for typed service `S` in this context, if any.
     #[inline]
     pub(crate) fn realm_of_typed<S: Service>(&self) -> Option<RealmId> {
-        if !self.inner.isolate_typed.is_empty() {
-            if let Some(&(_, realm)) = self.inner.isolate_typed.get(&TypeId::of::<S>()) {
-                return Some(realm);
-            }
+        if !self.inner.isolate_typed.is_empty()
+            && let Some(&(_, realm)) = self.inner.isolate_typed.get(&TypeId::of::<S>())
+        {
+            return Some(realm);
         }
-        if !self.inner.isolate_named.is_empty() {
-            if let Some(entry) = self.inner.isolate_named.get(S::NAME) {
-                return Some(entry.realm);
-            }
+        if !self.inner.isolate_named.is_empty()
+            && let Some(entry) = self.inner.isolate_named.get(S::NAME)
+        {
+            return Some(entry.realm);
         }
         self.inner.root.get_root_realm_typed::<S>()
     }
 
     /// Returns the effective [`RealmId`] for service `name`, allocating a root realm if none exists yet.
     pub(crate) fn realm_of_or_init(&self, name: &str) -> RealmId {
-        if !self.inner.isolate_named.is_empty() {
-            if let Some(entry) = self.inner.isolate_named.get(name) {
-                return entry.realm;
-            }
+        if !self.inner.isolate_named.is_empty()
+            && let Some(entry) = self.inner.isolate_named.get(name)
+        {
+            return entry.realm;
         }
         self.inner.root.get_or_create_root_realm(name)
     }
 
     /// Returns the effective [`RealmId`] for typed service `S`, allocating a root realm if none exists yet.
     pub(crate) fn realm_of_or_init_typed<S: Service>(&self) -> RealmId {
-        if !self.inner.isolate_typed.is_empty() {
-            if let Some(&(_, realm)) = self.inner.isolate_typed.get(&TypeId::of::<S>()) {
-                return realm;
-            }
+        if !self.inner.isolate_typed.is_empty()
+            && let Some(&(_, realm)) = self.inner.isolate_typed.get(&TypeId::of::<S>())
+        {
+            return realm;
         }
-        if !self.inner.isolate_named.is_empty() {
-            if let Some(entry) = self.inner.isolate_named.get(S::NAME) {
-                return entry.realm;
-            }
+        if !self.inner.isolate_named.is_empty()
+            && let Some(entry) = self.inner.isolate_named.get(S::NAME)
+        {
+            return entry.realm;
         }
         self.inner.root.get_or_create_root_realm_typed::<S>()
     }

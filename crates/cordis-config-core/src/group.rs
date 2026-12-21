@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::value::{deep_equal, ConfigValue};
+use crate::value::{ConfigValue, deep_equal};
 
 /// Explicit lifecycle action emitted by keyed group reconciliation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

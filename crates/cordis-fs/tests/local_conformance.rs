@@ -9,8 +9,8 @@ use cordis_fs::conformance::{
     ConformanceCapabilities, ConformanceConditional, ConformanceFixture, ConformanceHarness,
 };
 use cordis_fs::define_conformance_tests;
-use cordis_fs::local::watcher::start_watch;
 use cordis_fs::local::LocalFs;
+use cordis_fs::local::watcher::start_watch;
 use cordis_fs::{
     AccessMode, BoxFuture, CopyOptions, Fs, FsErrorCode, StatOptions, WatchEvent, WatchEventKind,
     WatchFilter, WatchOptions, Watcher, WriteOptions,
@@ -333,8 +333,12 @@ async fn local_permissions_and_cross_mount_copy_and_host_rejection() {
     assert!(stats.dev.is_some());
 
     // Read-only file access check (skip if running as root)
-    // SAFETY: `geteuid` has no preconditions.
-    if unsafe { libc::geteuid() } != 0 {
+    #[allow(unsafe_code)]
+    let is_root = {
+        // SAFETY: `geteuid` has no preconditions.
+        unsafe { libc::geteuid() == 0 }
+    };
+    if !is_root {
         let ro_path = dir.path().join("a/ro.txt");
         std::fs::write(&ro_path, "ro").unwrap();
         std::fs::set_permissions(&ro_path, std::fs::Permissions::from_mode(0o444)).unwrap();
@@ -398,10 +402,8 @@ async fn local_watch_trailing_negated_rule_and_custom_predicate_exclusions() {
         let s = url.to_string();
         let done = s.ends_with("/src/index.ts");
         seen_pat_cb.lock().unwrap().push(s);
-        if done {
-            if let Some(tx) = tx_pat_cell.lock().unwrap().take() {
-                let _ = tx.send(());
-            }
+        if done && let Some(tx) = tx_pat_cell.lock().unwrap().take() {
+            let _ = tx.send(());
         }
     });
 
@@ -425,10 +427,8 @@ async fn local_watch_trailing_negated_rule_and_custom_predicate_exclusions() {
         let s = url.to_string();
         let done = s.ends_with("/kept/sub/ok.txt");
         seen_pred_cb.lock().unwrap().push(s);
-        if done {
-            if let Some(tx) = tx_pred_cell.lock().unwrap().take() {
-                let _ = tx.send(());
-            }
+        if done && let Some(tx) = tx_pred_cell.lock().unwrap().take() {
+            let _ = tx.send(());
         }
     });
 
@@ -580,10 +580,11 @@ async fn local_watch_reports_file_removal_to_on_event_and_on_change() {
     let ev_cb = Arc::clone(&events);
     let _unsub_ev = watcher.on_event(move |ev| {
         ev_cb.lock().unwrap().push(ev.clone());
-        if ev.kind == WatchEventKind::Remove && ev.url.as_str().ends_with("/delete_me.txt") {
-            if let Some(tx) = tx_cell.lock().unwrap().take() {
-                let _ = tx.send(ev);
-            }
+        if ev.kind == WatchEventKind::Remove
+            && ev.url.as_str().ends_with("/delete_me.txt")
+            && let Some(tx) = tx_cell.lock().unwrap().take()
+        {
+            let _ = tx.send(ev);
         }
     });
     let ch_cb = Arc::clone(&changes);
@@ -662,10 +663,10 @@ async fn local_watch_prunes_excluded_dirs_and_dynamically_watches_new_subdirs() 
     let (tx, rx) = tokio::sync::oneshot::channel::<WatchEvent>();
     let tx_cell = Arc::new(Mutex::new(Some(tx)));
     let _unsub = watcher.on_event(move |ev| {
-        if ev.url.as_str().ends_with("/src/dynamic/hello.ts") {
-            if let Some(tx) = tx_cell.lock().unwrap().take() {
-                let _ = tx.send(ev);
-            }
+        if ev.url.as_str().ends_with("/src/dynamic/hello.ts")
+            && let Some(tx) = tx_cell.lock().unwrap().take()
+        {
+            let _ = tx.send(ev);
         }
     });
 
@@ -768,10 +769,10 @@ async fn local_watch_keeps_tokio_responsive_during_large_directory_creation() {
     let (tx, rx) = tokio::sync::oneshot::channel::<Url>();
     let tx_cell = Arc::new(Mutex::new(Some(tx)));
     let _unsub = watcher.on_change(move |url| {
-        if url.as_str().ends_with("/sentinel.txt") {
-            if let Some(tx) = tx_cell.lock().unwrap().take() {
-                let _ = tx.send(url);
-            }
+        if url.as_str().ends_with("/sentinel.txt")
+            && let Some(tx) = tx_cell.lock().unwrap().take()
+        {
+            let _ = tx.send(url);
         }
     });
 
@@ -845,10 +846,10 @@ async fn local_watch_filters_directory_modify_and_excludes_dirs_from_on_change()
     let ch_cb = Arc::clone(&changes);
     let _unsub_ch = watcher.on_change(move |url| {
         ch_cb.lock().unwrap().push(url.clone());
-        if url.as_str().ends_with("/marker.txt") {
-            if let Some(tx) = tx_cell.lock().unwrap().take() {
-                let _ = tx.send(());
-            }
+        if url.as_str().ends_with("/marker.txt")
+            && let Some(tx) = tx_cell.lock().unwrap().take()
+        {
+            let _ = tx.send(());
         }
     });
 
@@ -942,10 +943,10 @@ async fn local_watch_follows_directory_symlinks_and_file_to_symlink_replacements
             if let Some(tx) = tx_swap_inside.lock().unwrap().take() {
                 let _ = tx.send(url);
             }
-        } else if s.ends_with("/swap/next.txt") {
-            if let Some(tx) = tx_swap_next.lock().unwrap().take() {
-                let _ = tx.send(url);
-            }
+        } else if s.ends_with("/swap/next.txt")
+            && let Some(tx) = tx_swap_next.lock().unwrap().take()
+        {
+            let _ = tx.send(url);
         }
     });
 

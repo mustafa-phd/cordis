@@ -174,14 +174,15 @@ where
         i += 1;
     }
 
-    if strict && !parsed.help && !parsed.version {
-        if let Some(ref tpl) = parsed.template {
-            if BuiltinTemplate::from_name(tpl).is_none() {
-                return Err(ArgParseError(format!(
-                    "unknown template \"{tpl}\". Supported templates: {SUPPORTED_TEMPLATE_NAMES}"
-                )));
-            }
-        }
+    if strict
+        && !parsed.help
+        && !parsed.version
+        && let Some(ref tpl) = parsed.template
+        && BuiltinTemplate::from_name(tpl).is_none()
+    {
+        return Err(ArgParseError(format!(
+            "unknown template \"{tpl}\". Supported templates: {SUPPORTED_TEMPLATE_NAMES}"
+        )));
     }
 
     Ok(parsed)

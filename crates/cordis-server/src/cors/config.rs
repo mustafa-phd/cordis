@@ -278,10 +278,10 @@ impl CorsConfig {
         if self.methods.iter().any(|m| !is_valid_header_value(m)) {
             return Err(CorsError::InvalidHeaderValue);
         }
-        if let Some(ref headers) = self.allowed_headers {
-            if headers.iter().any(|h| !is_valid_header_value(h)) {
-                return Err(CorsError::InvalidHeaderValue);
-            }
+        if let Some(ref headers) = self.allowed_headers
+            && headers.iter().any(|h| !is_valid_header_value(h))
+        {
+            return Err(CorsError::InvalidHeaderValue);
         }
         if self
             .exposed_headers
@@ -418,15 +418,16 @@ impl CorsConfig {
         if let Some(RouteOptionValue::Bool(b)) = map.get("credentials") {
             cfg.credentials = *b;
         }
-        if let Some(RouteOptionValue::Int(n)) = map.get("maxAge") {
-            if *n >= 0 && *n <= u32::MAX as i64 {
-                cfg.max_age = Some(*n as u32);
-            }
+        if let Some(RouteOptionValue::Int(n)) = map.get("maxAge")
+            && *n >= 0
+            && *n <= u32::MAX as i64
+        {
+            cfg.max_age = Some(*n as u32);
         }
-        if let Some(RouteOptionValue::Int(n)) = map.get("optionsSuccessStatus") {
-            if (200..=599).contains(n) {
-                cfg.options_success_status = *n as u16;
-            }
+        if let Some(RouteOptionValue::Int(n)) = map.get("optionsSuccessStatus")
+            && (200..=599).contains(n)
+        {
+            cfg.options_success_status = *n as u16;
         }
         if let Some(RouteOptionValue::Bool(b)) = map.get("preflightContinue") {
             cfg.preflight_continue = *b;

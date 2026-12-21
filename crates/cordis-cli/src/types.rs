@@ -191,11 +191,7 @@ pub fn parse_js_number(source: &str) -> Option<f64> {
         return Some(0.0);
     }
     let val = trimmed.parse::<f64>().ok()?;
-    if val.is_finite() {
-        Some(val)
-    } else {
-        None
-    }
+    if val.is_finite() { Some(val) } else { None }
 }
 
 /// Returns the default built-in parameter types matching `packages/cli/src/index.ts:L110-L142`.

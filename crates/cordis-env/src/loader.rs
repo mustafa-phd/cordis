@@ -3,7 +3,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::parser::{expand_env, parse_dotenv_with_diagnostics, EnvParseDiagnostic};
+use crate::parser::{EnvParseDiagnostic, expand_env, parse_dotenv_with_diagnostics};
 
 /// Supported value types for schema-validated environment variables.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

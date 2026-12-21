@@ -5,9 +5,8 @@
 //! - Direct typed JSON serialization (`sonic-rs` on native targets, `serde_json` on `wasm32`)
 
 pub use cordis_core::http_util::{
-    collect_blocked_headers, collect_connection_tokens, decode_percent_lenient,
+    HOP_BY_HOP_HEADERS, collect_blocked_headers, collect_connection_tokens, decode_percent_lenient,
     decode_percent_strict, decode_query_component, is_valid_header_value, is_valid_http_token,
-    HOP_BY_HOP_HEADERS,
 };
 
 /// Serializes `value` directly to JSON bytes without intermediate DOM allocations.

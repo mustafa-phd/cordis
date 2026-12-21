@@ -1,5 +1,5 @@
 use crate::error::WasmHostError;
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 pub use cordis_guest::services::env::{EnvGetRequest, EnvGetResponse, EnvListResponse};
 pub use cordis_guest::services::http::{
@@ -7,8 +7,8 @@ pub use cordis_guest::services::http::{
 };
 pub use cordis_guest::services::logger::{LogEntry as LogRpcRequest, LogLevel as LogRpcLevel};
 pub use cordis_guest::services::server::{
-    HttpRequestEnvelope, HttpResponseEnvelope, RegisterRouteRequest, RegisterRouteResponse,
-    UnregisterRouteRequest, UnregisterRouteResponse, POSTCARD_CONTENT_TYPE,
+    HttpRequestEnvelope, HttpResponseEnvelope, POSTCARD_CONTENT_TYPE, RegisterRouteRequest,
+    RegisterRouteResponse, UnregisterRouteRequest, UnregisterRouteResponse,
 };
 pub use cordis_guest::services::timer::{
     CancelTimerRequest, CancelTimerResponse, ScheduleTimerRequest, ScheduleTimerResponse,

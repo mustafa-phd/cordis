@@ -348,14 +348,14 @@ pub(crate) fn parse_accept_encoding(header: &str) -> (Vec<(String, f32, usize)>,
         let mut valid_q = true;
         for param in parts {
             let param = param.trim();
-            if let Some((k, v)) = param.split_once('=') {
-                if k.trim().eq_ignore_ascii_case("q") {
-                    match parse_qvalue(v.trim()) {
-                        Some(parsed) => q = parsed,
-                        None => {
-                            valid_q = false;
-                            break;
-                        }
+            if let Some((k, v)) = param.split_once('=')
+                && k.trim().eq_ignore_ascii_case("q")
+            {
+                match parse_qvalue(v.trim()) {
+                    Some(parsed) => q = parsed,
+                    None => {
+                        valid_q = false;
+                        break;
                     }
                 }
             }
@@ -393,10 +393,10 @@ pub fn negotiate_encodings_all(accept_encoding: Option<&str>) -> Vec<String> {
     let (mut explicit, wildcard_q) = parse_accept_encoding(header);
     let mut result: Vec<(String, f32, usize)> =
         explicit.drain(..).filter(|(_, q, _)| *q > 0.0).collect();
-    if let Some(wq) = wildcard_q {
-        if wq > 0.0 {
-            result.push(("*".to_owned(), wq, usize::MAX));
-        }
+    if let Some(wq) = wildcard_q
+        && wq > 0.0
+    {
+        result.push(("*".to_owned(), wq, usize::MAX));
     }
     result.sort_by(|a, b| {
         b.1.partial_cmp(&a.1)

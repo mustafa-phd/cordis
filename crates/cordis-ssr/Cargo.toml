@@ -3,6 +3,7 @@ name = "cordis-ssr"
 description = "Escaped-by-default streaming server-side HTML renderer with out-of-order Suspense and WASM postcard fragment envelopes"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
@@ -17,3 +18,6 @@ tokio = { workspace = true, features = ["time"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt", "time"] }
+
+[lints]
+workspace = true

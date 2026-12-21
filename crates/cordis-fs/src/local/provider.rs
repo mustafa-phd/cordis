@@ -11,11 +11,11 @@ use crate::{
     ReadOptions, ReadResult, ReadlinkResult, RealpathResult, Stats, SupportedOps, TransferOptions,
     WatchDisposer, Watcher, WriteResult,
 };
-use futures_util::{stream, StreamExt};
+use futures_util::{StreamExt, stream};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use url::Url;
 
-use super::error::{to_fs_error, Operation};
+use super::error::{Operation, to_fs_error};
 use super::watcher::watch_path;
 
 /// Maximum number of symbolic links followed by `realpath()` to a missing entry (Linux `SYMLOOP_MAX`).
@@ -53,14 +53,15 @@ fn to_path(url: &Url) -> FsResult<ResolvedFilePath> {
         ));
     }
     #[cfg(not(windows))]
-    if let Some(host) = url.host_str() {
-        if !host.is_empty() && host != "localhost" {
-            return Err(FsError::new(
-                FsErrorCode::InvalidPath,
-                Some(url.clone()),
-                format!("invalid file URL {:?}", url.as_str()),
-            ));
-        }
+    if let Some(host) = url.host_str()
+        && !host.is_empty()
+        && host != "localhost"
+    {
+        return Err(FsError::new(
+            FsErrorCode::InvalidPath,
+            Some(url.clone()),
+            format!("invalid file URL {:?}", url.as_str()),
+        ));
     }
     let path = url.to_file_path().map_err(|()| {
         FsError::new(
@@ -352,18 +353,7 @@ async fn open_matching_write(path: &Path, url: &Url, if_match: &str) -> FsResult
 }
 
 #[cfg(target_os = "linux")]
-fn try_ficlone(src: &std::fs::File, dest: &std::fs::File) -> io::Result<()> {
-    use std::os::unix::io::AsRawFd;
-    // Linux FICLONE ioctl constant: _IOW(0x94, 9, int) = 0x40049409
-    const FICLONE: libc::c_ulong = 0x4004_9409;
-    // SAFETY: Both descriptors are valid open files owned for the duration of the ioctl call.
-    let rc = unsafe { libc::ioctl(dest.as_raw_fd(), FICLONE as _, src.as_raw_fd()) };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
-}
+use super::sys::try_ficlone;
 
 /// Pure-Rust local OS filesystem provider on `tokio::fs` and `notify`.
 #[derive(Debug, Default, Clone)]
@@ -444,13 +434,13 @@ impl FsProvider for LocalFs {
                 ));
             }
 
-            if let Some(e) = end {
-                if e <= start {
-                    return Ok(ReadResult {
-                        stream: crate::empty_stream(),
-                        version: None,
-                    });
-                }
+            if let Some(e) = end
+                && e <= start
+            {
+                return Ok(ReadResult {
+                    stream: crate::empty_stream(),
+                    version: None,
+                });
             }
 
             if meta.is_file() && start >= meta.len() {
@@ -594,10 +584,11 @@ impl FsProvider for LocalFs {
                 if let Some((created_dev, created_ino)) = created_id {
                     #[cfg(unix)]
                     {
-                        if let Ok(entry) = tokio::fs::symlink_metadata(&resolved.path).await {
-                            if entry.dev() == created_dev && entry.ino() == created_ino {
-                                let _ = tokio::fs::remove_file(&resolved.path).await;
-                            }
+                        if let Ok(entry) = tokio::fs::symlink_metadata(&resolved.path).await
+                            && entry.dev() == created_dev
+                            && entry.ino() == created_ino
+                        {
+                            let _ = tokio::fs::remove_file(&resolved.path).await;
                         }
                     }
                     #[cfg(not(unix))]
@@ -635,15 +626,8 @@ impl FsProvider for LocalFs {
                                 format!("path contains NUL byte: {url}"),
                             )
                         })?;
-                        // SAFETY: `c_path` is a valid NUL-terminated string.
-                        let rc = unsafe { libc::access(c_path.as_ptr(), libc::W_OK) };
-                        if rc != 0 {
-                            return Err(to_fs_error(
-                                io::Error::last_os_error(),
-                                &url,
-                                Operation::Access,
-                            ));
-                        }
+                        super::sys::check_write_access(&c_path)
+                            .map_err(|err| to_fs_error(err, &url, Operation::Access))?;
                         Ok(())
                     }
                     #[cfg(not(unix))]

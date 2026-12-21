@@ -1,7 +1,7 @@
 use cordis_core::{
-    AsyncCascadeMode, AsyncMode, CascadeMode, Component, Context, CoreError, EffectOutput,
-    EventKey, EventOptions, FiberError, FiberErrorCode, FiberOptions, FiberSnapshot, FiberState,
-    SleepFn, SyncMode, TimeoutPolicy, DEFAULT_APPLY_TIMEOUT, DEFAULT_DISPOSE_TIMEOUT,
+    AsyncCascadeMode, AsyncMode, CascadeMode, Component, Context, CoreError, DEFAULT_APPLY_TIMEOUT,
+    DEFAULT_DISPOSE_TIMEOUT, EffectOutput, EventKey, EventOptions, FiberError, FiberErrorCode,
+    FiberOptions, FiberSnapshot, FiberState, SleepFn, SyncMode, TimeoutPolicy,
 };
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -113,9 +113,11 @@ async fn panicking_sync_plugin_rolls_back_partial_effects_and_transitions_to_fai
     // Reported error must be a structured CoreError::Panic.
     {
         let errs = reported.lock().unwrap();
-        assert!(errs
-            .iter()
-            .any(|e| matches!(e, CoreError::Panic(msg) if msg.contains("sync plugin explosion"))));
+        assert!(
+            errs.iter().any(
+                |e| matches!(e, CoreError::Panic(msg) if msg.contains("sync plugin explosion"))
+            )
+        );
     }
 
     // Runtime remains healthy and unpoisoned for sibling plugins.

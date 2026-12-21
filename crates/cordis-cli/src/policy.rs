@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-use crate::config::{DaemonConfig, SignalKind, EXIT_CODE_FATAL, EXIT_CODE_RELOAD};
+use crate::config::{DaemonConfig, EXIT_CODE_FATAL, EXIT_CODE_RELOAD, SignalKind};
 
 /// Observed termination status of a supervised worker process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,10 +80,10 @@ impl SupervisorPolicy {
         }
 
         // Reset crash history if the worker stayed healthy past `stability_threshold_ms`.
-        if let Some(uptime) = status.uptime_ms {
-            if uptime >= self.config.stability_threshold_ms {
-                self.crash_timestamps.clear();
-            }
+        if let Some(uptime) = status.uptime_ms
+            && uptime >= self.config.stability_threshold_ms
+        {
+            self.crash_timestamps.clear();
         }
 
         // Exit code 51 is an intentional reload and restarts immediately without backoff.

@@ -63,8 +63,8 @@ async fn run_scripted_worker(socket_path: std::path::PathBuf, scenario: String) 
 
     use cordis_cli::ipc::async_io::{read_frame, write_frame};
     use cordis_cli::{
-        ExitPayload, HeartbeatPayload, IpcMessage, StartPayload, DEFAULT_MAX_FRAME_SIZE,
-        EXIT_CODE_FATAL, EXIT_CODE_RELOAD,
+        DEFAULT_MAX_FRAME_SIZE, EXIT_CODE_FATAL, EXIT_CODE_RELOAD, ExitPayload, HeartbeatPayload,
+        IpcMessage, StartPayload,
     };
     use tokio::net::UnixStream;
 
@@ -317,10 +317,10 @@ fn write_pid_file_from_env() {
 #[cfg(not(target_arch = "wasm32"))]
 async fn wait_for_pid_file(path: &std::path::Path) -> u32 {
     for _ in 0..200 {
-        if let Ok(contents) = std::fs::read_to_string(path) {
-            if let Ok(pid) = contents.trim().parse::<u32>() {
-                return pid;
-            }
+        if let Ok(contents) = std::fs::read_to_string(path)
+            && let Ok(pid) = contents.trim().parse::<u32>()
+        {
+            return pid;
         }
         tokio::time::sleep(std::time::Duration::from_millis(15)).await;
     }
@@ -413,7 +413,7 @@ async fn test_exit_51_immediate_reload_and_shared_state() {
 
 #[cfg(not(target_arch = "wasm32"))]
 async fn test_exit_52_fatal_stop_no_restart() {
-    use cordis_cli::{DaemonConfig, Supervisor, WorkerConfig, EXIT_CODE_FATAL};
+    use cordis_cli::{DaemonConfig, EXIT_CODE_FATAL, Supervisor, WorkerConfig};
 
     let config = WorkerConfig {
         daemon: DaemonConfig {
@@ -598,7 +598,7 @@ async fn test_cordis_binary_version_and_supervised_worker() {
     use std::time::Duration;
 
     use cordis_cli::{
-        DaemonConfig, SignalKind, Supervisor, WorkerConfig, WorkerLaunchSpec, CORDIS_VERSION,
+        CORDIS_VERSION, DaemonConfig, SignalKind, Supervisor, WorkerConfig, WorkerLaunchSpec,
     };
     use tokio::process::Command;
     use tokio::sync::mpsc;

@@ -5,7 +5,7 @@
 use std::time::{Duration, UNIX_EPOCH};
 
 use cordis_fs::{FsError, FsErrorCode, Stats};
-use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use url::Url;
 
 use crate::{Headers, Request};
@@ -163,16 +163,14 @@ pub fn is_fresh(req_headers: &Headers, etag: Option<&str>, mtime_ms: Option<i64>
 
     if let (Some(if_modified_since), Some(mtime_ms)) =
         (req_headers.get_cow("if-modified-since"), mtime_ms)
+        && mtime_ms >= 0
+        && let Ok(since_time) = httpdate::parse_http_date(if_modified_since.trim())
     {
-        if mtime_ms >= 0 {
-            if let Ok(since_time) = httpdate::parse_http_date(if_modified_since.trim()) {
-                let since_secs = since_time
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_secs() as i64)
-                    .unwrap_or(0);
-                return (mtime_ms / 1000) <= since_secs;
-            }
-        }
+        let since_secs = since_time
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        return (mtime_ms / 1000) <= since_secs;
     }
 
     false

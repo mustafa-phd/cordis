@@ -3,6 +3,7 @@ name = "cordis-hmr"
 description = "Automatic WASM plugin hot reload for Cordis backed by cordis-fs and cordis-wasm-host"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
@@ -25,3 +26,6 @@ tokio = { workspace = true, features = ["fs", "rt", "sync", "time"] }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
 url = "2.5"
 wat = "1"
+
+[lints]
+workspace = true

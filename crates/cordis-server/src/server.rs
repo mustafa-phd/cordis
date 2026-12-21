@@ -14,44 +14,44 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use futures_util::stream::StreamExt;
+use ntex::SharedCfg;
 use ntex::http::header::{HeaderName, HeaderValue};
 use ntex::http::{ConnectionType, HttpServiceConfig, KeepAlive, Method, StatusCode};
 use ntex::time::Seconds;
 use ntex::web::types::Payload;
 use ntex::web::{self, App, HttpRequest, HttpResponse};
-use ntex::SharedCfg;
-use tokio::sync::{mpsc, oneshot, Notify};
+use tokio::sync::{Notify, mpsc, oneshot};
 
 use cordis_core::{
     Context, CoreError, Disposable, EffectOutput, EventOptions, Service, ValidationError,
 };
 
 use crate::body::{
-    generate_request_id, BoxByteStream, FinalizedBody, Headers, HttpResponseData, Request,
-    Response, ResponseBody,
+    BoxByteStream, FinalizedBody, Headers, HttpResponseData, Request, Response, ResponseBody,
+    generate_request_id,
 };
 use crate::compression::{
     apply_compression_headers, compress_bytes_async, compress_stream, select_compression,
 };
-use crate::error::{default_status_message, HttpError, ServerError};
+use crate::error::{HttpError, ServerError, default_status_message};
 use crate::events::{
     ServerErrorEvent, ServerErrorPayload, ServerRequestEvent, ServerRequestPayload,
     ServerRouteCheckEvent, ServerRouteCheckPayload, ServerRouteRequestEvent,
     ServerRouteRequestPayload, ServerUpgradeEvent, ServerUpgradePayload,
 };
-use crate::health::{encode_health_report, HealthIndicatorFn, HealthRegistry};
-use crate::listen::{bind_port_range, BindError};
-use crate::openapi::{build_openapi_document_bytes, OpenApiInfo};
+use crate::health::{HealthIndicatorFn, HealthRegistry, encode_health_report};
+use crate::listen::{BindError, bind_port_range};
+use crate::openapi::{OpenApiInfo, build_openapi_document_bytes};
 use crate::protocol::{
     ErrorFormat, ForceCloseConnections, HealthReport, HealthStatus, ProblemDetails,
     RouteDescriptor, RouteKind, RouteOptions, RoutePatternDescriptor, SecurityHeadersConfig,
     ServerConfig, ServerIntercept, WsAcceptOptions,
 };
-use crate::route::{is_encoded, CompiledRoute, RouteIndex, RouteMatch, RouteParams, RoutePath};
+use crate::route::{CompiledRoute, RouteIndex, RouteMatch, RouteParams, RoutePath, is_encoded};
 use crate::schema::{CompiledRouteSchema, RouteSchema};
-use crate::wasm::{decode_response_envelope, encode_request_envelope, WasmPluginHandler};
+use crate::wasm::{WasmPluginHandler, decode_response_envelope, encode_request_envelope};
 use crate::websocket::{
-    accept_ntex_websocket_with_shutdown, write_upgrade_rejection, ServerWebSocket, WsConfig,
+    ServerWebSocket, WsConfig, accept_ntex_websocket_with_shutdown, write_upgrade_rejection,
 };
 
 static NEXT_ROUTE_ID: AtomicU64 = AtomicU64::new(1);
@@ -1882,10 +1882,11 @@ impl Server {
         let ver = self.state.http_index_version.load(Ordering::Acquire);
         {
             let guard = read(&self.state.openapi_cache);
-            if let Some((cached_ver, cached_info, cached_bytes)) = guard.as_ref() {
-                if *cached_ver == ver && cached_info == info {
-                    return Ok(cached_bytes.clone());
-                }
+            if let Some((cached_ver, cached_info, cached_bytes)) = guard.as_ref()
+                && *cached_ver == ver
+                && cached_info == info
+            {
+                return Ok(cached_bytes.clone());
             }
         }
         let routes = self.http_routes();
@@ -2586,24 +2587,24 @@ where
     let mut payload = Some(payload);
 
     std::future::poll_fn(|cx| {
-        if let Some(rx) = demand_rx.as_mut() {
-            if let std::task::Poll::Ready(res) = std::pin::Pin::new(rx).poll(cx) {
-                demand_rx = None;
-                if let (Ok(tx), Some(p)) = (res, payload.take()) {
-                    spawn_payload_pump(p, tx);
-                }
+        if let Some(rx) = demand_rx.as_mut()
+            && let std::task::Poll::Ready(res) = std::pin::Pin::new(rx).poll(cx)
+        {
+            demand_rx = None;
+            if let (Ok(tx), Some(p)) = (res, payload.take()) {
+                spawn_payload_pump(p, tx);
             }
         }
         let poll = fut.as_mut().poll(cx);
         if poll.is_ready() {
             return poll;
         }
-        if let Some(rx) = demand_rx.as_mut() {
-            if let std::task::Poll::Ready(res) = std::pin::Pin::new(rx).poll(cx) {
-                demand_rx = None;
-                if let (Ok(tx), Some(p)) = (res, payload.take()) {
-                    spawn_payload_pump(p, tx);
-                }
+        if let Some(rx) = demand_rx.as_mut()
+            && let std::task::Poll::Ready(res) = std::pin::Pin::new(rx).poll(cx)
+        {
+            demand_rx = None;
+            if let (Ok(tx), Some(p)) = (res, payload.take()) {
+                spawn_payload_pump(p, tx);
             }
         }
         std::task::Poll::Pending
@@ -2697,14 +2698,14 @@ async fn dispatch_http_request(state: &Arc<ServerState>, req: &Request, res: &Re
     };
 
     // Run scoped `on_send` hooks before `build_ntex_response` compression/finalization.
-    if request_result.is_ok() {
-        if let Some(hooks) = res.matched_hooks() {
-            for hook in &hooks.on_send {
-                if let Err(err) = hook(req.clone(), res.clone()).await {
-                    res.reset();
-                    request_result = Err(err);
-                    break;
-                }
+    if request_result.is_ok()
+        && let Some(hooks) = res.matched_hooks()
+    {
+        for hook in &hooks.on_send {
+            if let Err(err) = hook(req.clone(), res.clone()).await {
+                res.reset();
+                request_result = Err(err);
+                break;
             }
         }
     }
@@ -2753,20 +2754,23 @@ fn apply_security_headers(cfg: &SecurityHeadersConfig, headers: &mut Headers) {
     if !cfg.enabled {
         return;
     }
-    if let Some(ref val) = cfg.x_content_type_options {
-        if !val.trim().is_empty() && !headers.has("x-content-type-options") {
-            headers.set("x-content-type-options", val.as_str());
-        }
+    if let Some(ref val) = cfg.x_content_type_options
+        && !val.trim().is_empty()
+        && !headers.has("x-content-type-options")
+    {
+        headers.set("x-content-type-options", val.as_str());
     }
-    if let Some(ref val) = cfg.x_frame_options {
-        if !val.trim().is_empty() && !headers.has("x-frame-options") {
-            headers.set("x-frame-options", val.as_str());
-        }
+    if let Some(ref val) = cfg.x_frame_options
+        && !val.trim().is_empty()
+        && !headers.has("x-frame-options")
+    {
+        headers.set("x-frame-options", val.as_str());
     }
-    if let Some(ref val) = cfg.referrer_policy {
-        if !val.trim().is_empty() && !headers.has("referrer-policy") {
-            headers.set("referrer-policy", val.as_str());
-        }
+    if let Some(ref val) = cfg.referrer_policy
+        && !val.trim().is_empty()
+        && !headers.has("referrer-policy")
+    {
+        headers.set("referrer-policy", val.as_str());
     }
     for (name, val) in &cfg.custom {
         if !name.trim().is_empty() && !val.trim().is_empty() && !headers.has(name) {
@@ -3024,19 +3028,19 @@ async fn handle_ntex_request(
         status,
         latency,
     });
-    if let Some(hooks) = res.matched_hooks() {
-        if !hooks.on_response.is_empty() {
-            let info = ResponseHookInfo {
-                req_id,
-                method,
-                path,
-                status,
-                latency,
-                route: res.matched_route(),
-            };
-            for hook in &hooks.on_response {
-                hook(info.clone()).await;
-            }
+    if let Some(hooks) = res.matched_hooks()
+        && !hooks.on_response.is_empty()
+    {
+        let info = ResponseHookInfo {
+            req_id,
+            method,
+            path,
+            status,
+            latency,
+            route: res.matched_route(),
+        };
+        for hook in &hooks.on_response {
+            hook(info.clone()).await;
         }
     }
     resp
@@ -3060,10 +3064,10 @@ async fn build_ntex_response(
     request_id_header: Option<(&str, &str)>,
 ) -> HttpResponse {
     let (status, _status_text, mut headers, raw_body, compression_override) = res.take_raw_parts();
-    if let Some((header_name, req_id)) = request_id_header {
-        if !headers.has(header_name) {
-            headers.set(header_name, req_id);
-        }
+    if let Some((header_name, req_id)) = request_id_header
+        && !headers.has(header_name)
+    {
+        headers.set(header_name, req_id);
     }
     apply_security_headers(&state.config.security_headers, &mut headers);
     let status_code = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
@@ -3167,39 +3171,38 @@ async fn build_ntex_response(
         FinalizedBody::Empty => builder.build(),
         FinalizedBody::Bytes(bytes) => builder.body(ntex::util::Bytes::from(bytes)),
         FinalizedBody::Stream(mut stream) => {
-            if !is_compressed {
-                if let Some(len) = headers
+            if !is_compressed
+                && let Some(len) = headers
                     .get("content-length")
                     .and_then(|v| v.trim().parse::<u64>().ok())
-                {
-                    if len == 0 {
-                        // Poll once so lazy 0-byte streams (e.g. cordis-fs) open and close cleanly.
-                        if let Some(Err(_)) = stream.next().await {
-                            let mut resp =
-                                HttpResponse::InternalServerError().body("Internal Server Error");
-                            if wants_close {
-                                resp.head_mut().set_connection_type(ConnectionType::Close);
-                            }
-                            return resp;
-                        }
-                        let mut resp = builder.build();
+            {
+                if len == 0 {
+                    // Poll once so lazy 0-byte streams (e.g. cordis-fs) open and close cleanly.
+                    if let Some(Err(_)) = stream.next().await {
+                        let mut resp =
+                            HttpResponse::InternalServerError().body("Internal Server Error");
                         if wants_close {
                             resp.head_mut().set_connection_type(ConnectionType::Close);
                         }
                         return resp;
                     }
-                    let ntex_stream = box_stream_to_ntex(stream);
-                    let sized_stream = ntex_stream.map(|item| {
-                        item.map_err(|e| std::rc::Rc::new(e) as std::rc::Rc<dyn std::error::Error>)
-                    });
-                    let mut resp = builder.body(ntex::http::body::Body::from_message(
-                        ntex::http::body::SizedStream::new(len, sized_stream),
-                    ));
+                    let mut resp = builder.build();
                     if wants_close {
                         resp.head_mut().set_connection_type(ConnectionType::Close);
                     }
                     return resp;
                 }
+                let ntex_stream = box_stream_to_ntex(stream);
+                let sized_stream = ntex_stream.map(|item| {
+                    item.map_err(|e| std::rc::Rc::new(e) as std::rc::Rc<dyn std::error::Error>)
+                });
+                let mut resp = builder.body(ntex::http::body::Body::from_message(
+                    ntex::http::body::SizedStream::new(len, sized_stream),
+                ));
+                if wants_close {
+                    resp.head_mut().set_connection_type(ConnectionType::Close);
+                }
+                return resp;
             }
             builder.streaming(box_stream_to_ntex(stream))
         }
@@ -3287,10 +3290,8 @@ async fn handle_upgrade(state: Arc<ServerState>, ntex_req: HttpRequest) {
                     }
                 }
                 UpgradeAction::Respond(resp, reply) => {
-                    if !consumed {
-                        if let Some((io, _codec)) = ntex_req_clone.head().take_io() {
-                            write_upgrade_rejection(io, &resp).await;
-                        }
+                    if !consumed && let Some((io, _codec)) = ntex_req_clone.head().take_io() {
+                        write_upgrade_rejection(io, &resp).await;
                     }
                     let _ = reply.send(());
                     break;

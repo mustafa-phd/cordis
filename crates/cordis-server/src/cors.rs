@@ -16,13 +16,13 @@ pub mod cordis_integration;
 pub mod ntex_middleware;
 
 pub use config::{
-    is_valid_header_value, CorsConfig, CorsError, CorsRouteOverride, OriginPolicy,
-    DEFAULT_CORS_METHODS, DEFAULT_OPTIONS_SUCCESS_STATUS, ROUTE_OPTION_CORS,
+    CorsConfig, CorsError, CorsRouteOverride, DEFAULT_CORS_METHODS, DEFAULT_OPTIONS_SUCCESS_STATUS,
+    OriginPolicy, ROUTE_OPTION_CORS, is_valid_header_value,
 };
-pub use core::{merge_vary, CompiledCorsPolicy, CorsDecision, CorsRequestInfo};
+pub use core::{CompiledCorsPolicy, CorsDecision, CorsRequestInfo, merge_vary};
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use cordis_integration::{register, CorsHandle};
+pub use cordis_integration::{CorsHandle, register};
 #[cfg(not(target_arch = "wasm32"))]
 pub use ntex_middleware::{CorsMiddleware, CorsMiddlewareService};
 
