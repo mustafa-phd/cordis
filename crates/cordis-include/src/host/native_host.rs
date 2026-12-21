@@ -1,0 +1,335 @@
+use std::collections::{BTreeMap, HashMap};
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use cordis_config_core::{
+    ConfigValue, DiagnosticWarning, GROUP_NAME, GroupAction, HostError, IsolatePlan, ModuleHandle,
+    PathSegment, SourceLocation, SpecHostBoundary,
+};
+use cordis_core::{Context, RealmId};
+use cordis_group::Group;
+#[cfg(not(target_arch = "wasm32"))]
+use cordis_wasm_host::{WasmPluginLoader, WasmResourceLimits};
+
+#[cfg(not(target_arch = "wasm32"))]
+use super::manifest::{parse_decl_wasm_manifest, validate_decl_wasm_config};
+use super::types::{
+    ActiveIsolateMap, ComponentMap, WasmExprEvaluator, is_native_dynamic_library, is_wasm_specifier,
+};
+#[cfg(not(target_arch = "wasm32"))]
+use super::types::{extract_group_items, unwrap_raw};
+#[cfg(not(target_arch = "wasm32"))]
+use super::wasm_table::WasmPluginTable;
+
+/// Native Rust implementation of [`SpecHostBoundary`] bridging `cordis-config-core`
+/// to `cordis-core` and `cordis-group`.
+///
+/// Enforces WASM-only plugin loading in [`SpecHostBoundary::import_module`] and returns
+/// a structured [`HostError`] from [`SpecHostBoundary::evaluate_expr`] when a `!!js`
+/// expression is encountered without a configured WASM evaluator.
+pub struct NativeSpecHost {
+    group: Group,
+    base_ctx: Context,
+    effective_ctx: Context,
+    active_isolates: ActiveIsolateMap,
+    local_realms: HashMap<cordis_config_core::RealmId, RealmId>,
+    global_realms: HashMap<(String, String), RealmId>,
+    components: ComponentMap,
+    expr_evaluator: Option<WasmExprEvaluator>,
+    #[cfg(not(target_arch = "wasm32"))]
+    wasm_loader: Option<WasmPluginLoader>,
+    #[cfg(not(target_arch = "wasm32"))]
+    wasm_plugins: WasmPluginTable,
+    #[cfg(not(target_arch = "wasm32"))]
+    base_dir: Option<PathBuf>,
+    warnings: Vec<DiagnosticWarning>,
+    applied_isolates: Vec<IsolatePlan>,
+}
+
+impl NativeSpecHost {
+    /// Creates a new [`NativeSpecHost`] managing child fibers through `group`.
+    pub fn new(group: Group, components: ComponentMap) -> Self {
+        let base_ctx = group.ctx().clone();
+        let effective_ctx = base_ctx.clone();
+        Self {
+            group,
+            base_ctx,
+            effective_ctx,
+            active_isolates: Arc::new(Mutex::new(BTreeMap::new())),
+            local_realms: HashMap::new(),
+            global_realms: HashMap::new(),
+            components,
+            expr_evaluator: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            wasm_loader: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            wasm_plugins: WasmPluginTable::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            base_dir: None,
+            warnings: Vec::new(),
+            applied_isolates: Vec::new(),
+        }
+    }
+
+    /// Attach a shared [`ActiveIsolateMap`] synchronized with the group's [`cordis_group::SpecSpawner`].
+    pub fn with_active_isolates(mut self, isolates: ActiveIsolateMap) -> Self {
+        self.active_isolates = isolates;
+        self
+    }
+
+    /// Returns the effective [`Context`] with all applied [`IsolatePlan`] realms enforced.
+    pub fn effective_ctx(&self) -> &Context {
+        &self.effective_ctx
+    }
+
+    /// Returns the enforced [`RealmId`] for `service`, if isolated by an applied [`IsolatePlan`].
+    pub fn isolated_realm(&self, service: &str) -> Option<RealmId> {
+        self.active_isolates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(service)
+            .copied()
+    }
+
+    /// Attach an optional WASM-backed evaluator for `!!js` expressions.
+    pub fn with_expr_evaluator(mut self, evaluator: WasmExprEvaluator) -> Self {
+        self.expr_evaluator = Some(evaluator);
+        self
+    }
+
+    /// Attach a [`WasmPluginLoader`] for compiling and running declarative `.wasm` plugins.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn with_wasm_loader(mut self, loader: WasmPluginLoader) -> Self {
+        self.wasm_loader = Some(loader);
+        self
+    }
+
+    /// Attach a shared [`WasmPluginTable`] recording canonical paths of active `.wasm` plugins.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn with_wasm_plugins(mut self, table: WasmPluginTable) -> Self {
+        self.wasm_plugins = table;
+        self
+    }
+
+    /// Attach a base directory for resolving relative `.wasm` specifiers.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn with_base_dir(mut self, base_dir: impl Into<PathBuf>) -> Self {
+        self.base_dir = Some(base_dir.into());
+        self
+    }
+
+    /// Returns the managed [`Group`].
+    pub fn group(&self) -> &Group {
+        &self.group
+    }
+
+    /// Returns the registered [`ComponentMap`].
+    pub fn components(&self) -> &ComponentMap {
+        &self.components
+    }
+
+    /// Returns the configured [`WasmPluginLoader`], if any.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn wasm_loader(&self) -> Option<&WasmPluginLoader> {
+        self.wasm_loader.as_ref()
+    }
+
+    /// Returns the active [`WasmPluginTable`] recording spawned `.wasm` plugins.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn wasm_plugins(&self) -> &WasmPluginTable {
+        &self.wasm_plugins
+    }
+
+    /// Returns the configured base directory for relative `.wasm` specifiers, if any.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn base_dir(&self) -> Option<&Path> {
+        self.base_dir.as_deref()
+    }
+
+    /// Returns all warnings reported through [`SpecHostBoundary::report_warning`].
+    pub fn warnings(&self) -> &[DiagnosticWarning] {
+        &self.warnings
+    }
+
+    /// Drain and return all accumulated warnings.
+    pub fn take_warnings(&mut self) -> Vec<DiagnosticWarning> {
+        std::mem::take(&mut self.warnings)
+    }
+
+    /// Returns all isolate plans applied through [`SpecHostBoundary::apply_isolate_plan`].
+    pub fn applied_isolates(&self) -> &[IsolatePlan] {
+        &self.applied_isolates
+    }
+
+    /// Validates all declarative `.wasm` manifest entries and their typed configs across
+    /// `actions` (including nested `@cordisjs/group` declarations) BEFORE spawning the first plugin.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn validate_wasm_group_actions(&self, actions: &[GroupAction]) -> Result<(), HostError> {
+        for action in actions {
+            match action {
+                GroupAction::Create { config, .. } | GroupAction::Update { config, .. } => {
+                    self.validate_decl_tree(config)?;
+                }
+                GroupAction::Remove { .. } => {}
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn validate_decl_tree(&self, decl: &ConfigValue) -> Result<(), HostError> {
+        let decl = unwrap_raw(decl);
+        let name = decl
+            .get("name")
+            .and_then(ConfigValue::as_str)
+            .unwrap_or_default();
+
+        if matches!(decl.get("disabled"), Some(ConfigValue::Bool(true))) {
+            return Ok(());
+        }
+
+        if name == GROUP_NAME {
+            for item in extract_group_items(decl) {
+                self.validate_decl_tree(&item)?;
+            }
+            return Ok(());
+        }
+
+        if !is_wasm_specifier(name) {
+            return Ok(());
+        }
+
+        let manifest = parse_decl_wasm_manifest(decl)
+            .map_err(|err| HostError::new("INVALID_WASM_MANIFEST", err.to_string()))?;
+
+        if let Some(ref schema) = manifest.config_schema {
+            validate_decl_wasm_config(name, decl.get("config"), schema)
+                .map_err(|err| HostError::new("INVALID_WASM_CONFIG", err.to_string()))?;
+        }
+
+        if let Some(ref loader) = self.wasm_loader {
+            loader
+                .resolve_manifest_limits(&manifest)
+                .map_err(|err| HostError::new("INVALID_WASM_MANIFEST", err.to_string()))?;
+            loader
+                .resolve_manifest_fs_scope(&manifest)
+                .map_err(|err| HostError::new("INVALID_WASM_MANIFEST", err.to_string()))?;
+        } else if let Some(ref overrides) = manifest.limits {
+            WasmResourceLimits::default()
+                .apply_manifest_limits(overrides)
+                .map_err(|err| HostError::new("INVALID_WASM_MANIFEST", err.to_string()))?;
+        }
+
+        Ok(())
+    }
+}
+
+impl SpecHostBoundary for NativeSpecHost {
+    fn evaluate_expr(
+        &mut self,
+        expr: &str,
+        path: &[PathSegment],
+        location: Option<&SourceLocation>,
+    ) -> Result<ConfigValue, HostError> {
+        if let Some(ref evaluator) = self.expr_evaluator {
+            return evaluator(expr, path, location);
+        }
+        let mut err = HostError::new(
+            "UNSUPPORTED_JS_EXPR",
+            format!(
+                "dynamic !!js expression `{expr}` requires a WASM evaluator in native Rust mode"
+            ),
+        );
+        if let Some(loc) = location {
+            err = err.with_location(loc.clone());
+        }
+        Err(err)
+    }
+
+    fn import_module(
+        &mut self,
+        specifier: &str,
+        base_url: Option<&str>,
+    ) -> Result<ModuleHandle, HostError> {
+        if specifier.trim().is_empty() {
+            return Err(HostError::new(
+                "INVALID_SPECIFIER",
+                "module specifier must not be empty",
+            ));
+        }
+
+        if is_native_dynamic_library(specifier) {
+            return Err(HostError::new(
+                "NATIVE_MODULE_REJECTED",
+                format!(
+                    "native dynamic library `{specifier}` is forbidden; only WASM or statically registered components are allowed"
+                ),
+            ));
+        }
+
+        if specifier == GROUP_NAME
+            || self.components.contains(specifier)
+            || is_wasm_specifier(specifier)
+        {
+            let resolved_specifier = match base_url {
+                Some(base) if specifier.starts_with("./") || specifier.starts_with("../") => {
+                    format!("{base}{specifier}")
+                }
+                _ => specifier.to_owned(),
+            };
+            return Ok(ModuleHandle {
+                id: specifier.to_owned(),
+                resolved_specifier,
+            });
+        }
+
+        Err(HostError::new(
+            "MODULE_NOT_FOUND",
+            format!(
+                "component `{specifier}` is not registered and is not a .wasm module specifier"
+            ),
+        ))
+    }
+
+    fn apply_group_actions(&mut self, actions: &[GroupAction]) -> Result<(), HostError> {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.validate_wasm_group_actions(actions)?;
+        self.group
+            .apply_actions(actions)
+            .map_err(|err| HostError::new("GROUP_APPLY_FAILED", err.to_string()))
+    }
+
+    fn apply_isolate_plan(&mut self, plan: &IsolatePlan) -> Result<(), HostError> {
+        for local in &plan.new_local_realms {
+            self.local_realms.entry(local.realm_id).or_default();
+        }
+        for global in &plan.new_global_realms {
+            let core_realm = *self
+                .global_realms
+                .entry((global.name.clone(), global.label.clone()))
+                .or_default();
+            self.local_realms.insert(global.realm_id, core_realm);
+        }
+
+        let mut next_isolates = BTreeMap::new();
+        let mut next_ctx = self.base_ctx.clone();
+        for (service, plan_realm_id) in &plan.new_own_entries {
+            let core_realm = *self.local_realms.entry(*plan_realm_id).or_default();
+            next_ctx = next_ctx.isolate_named(service.clone(), Some(core_realm));
+            next_isolates.insert(service.clone(), core_realm);
+        }
+
+        self.effective_ctx = next_ctx;
+        *self
+            .active_isolates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = next_isolates;
+        self.applied_isolates.push(plan.clone());
+        Ok(())
+    }
+
+    fn report_warning(&mut self, warning: &DiagnosticWarning) {
+        self.warnings.push(warning.clone());
+    }
+}
