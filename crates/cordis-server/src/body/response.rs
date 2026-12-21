@@ -638,7 +638,7 @@ impl Response {
     /// Reads the current response body as UTF-8 text (teeing if backed by a stream).
     pub async fn read_text(&self) -> Result<String, ServerError> {
         let bytes = self.read_bytes().await?;
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
+        Ok(super::request::bytes_to_utf8_lossy_owned(bytes))
     }
 
     /// Finalizes this response into `(status, status_text, headers, body_bytes)`.

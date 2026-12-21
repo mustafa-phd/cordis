@@ -1143,3 +1143,195 @@ fn request_query_as_and_query_all_handle_typed_empty_encoded_and_repeated_params
         }
     }
 }
+
+#[test]
+fn headers_with_capacity_from_pairs_and_append_lowercase_preserve_semantics() {
+    let mut h = Headers::with_capacity(8);
+    h.append_lowercase("content-type", "application/json");
+    h.append_lowercase("x-custom", "one");
+    h.append_lowercase("x-custom", "two");
+    h.append_lowercase("set-cookie", "a=1");
+    h.append_lowercase("set-cookie", "b=2");
+
+    assert_eq!(h.get("CONTENT-TYPE").as_deref(), Some("application/json"));
+    assert_eq!(h.get("X-Custom").as_deref(), Some("one, two"));
+    assert_eq!(h.get_set_cookie(), vec!["a=1".to_owned(), "b=2".to_owned()]);
+
+    let from_pairs = Headers::from_pairs([
+        ("Host", "example.com"),
+        ("X-Tag", "alpha"),
+        ("x-tag", "beta"),
+    ]);
+    assert_eq!(from_pairs.get("host").as_deref(), Some("example.com"));
+    assert_eq!(from_pairs.get("X-TAG").as_deref(), Some("alpha, beta"));
+}
+
+#[test]
+fn request_path_and_raw_query_slice_zero_copy() {
+    let cases = [
+        ("/api/v1/users", "/api/v1/users", ""),
+        (
+            "/api/v1/users?page=2&sort=asc",
+            "/api/v1/users",
+            "page=2&sort=asc",
+        ),
+        ("/trailing?", "/trailing", ""),
+        ("?only=query", "", "only=query"),
+        ("", "", ""),
+    ];
+    for (url, expected_path, expected_query) in cases {
+        let req = Request::new("GET", url, Headers::new(), None, BodyLimit::default());
+        assert_eq!(req.url(), url);
+        assert_eq!(req.path(), expected_path);
+        assert_eq!(req.raw_query(), expected_query);
+    }
+}
+
+#[tokio::test]
+async fn request_bytes_and_text_single_chunk_multi_chunk_and_spoofed_content_length() {
+    // 1. Single-chunk stream (with surrounding empty chunks) hits zero-copy fast path.
+    let single_payload = b"hello single chunk utf8 \xe2\x9c\x93".to_vec();
+    let single_stream: BoxByteStream = Box::pin(futures_util::stream::iter(vec![
+        Ok(Bytes::new()),
+        Ok(Bytes::from(single_payload.clone())),
+        Ok(Bytes::new()),
+    ]));
+    let single_req = Request::from_stream(
+        "POST",
+        "/single",
+        Headers::new(),
+        single_stream,
+        BodyLimit::default(),
+    );
+    assert_eq!(
+        single_req.bytes().await.expect("single chunk bytes"),
+        single_payload
+    );
+
+    // 2. Multi-chunk stream with spoofed huge Content-Length and unlimited BodyLimit
+    //    must cap pre-allocation safely without panicking/OOM.
+    let mut spoofed_headers = Headers::new();
+    spoofed_headers.set("content-length", "999999999999999");
+    let multi_stream: BoxByteStream = Box::pin(futures_util::stream::iter(vec![
+        Ok(Bytes::from_static(b"part-1-")),
+        Ok(Bytes::new()),
+        Ok(Bytes::from_static(b"part-2-")),
+        Ok(Bytes::from_static(b"part-3")),
+    ]));
+    let multi_req = Request::from_stream(
+        "POST",
+        "/multi",
+        spoofed_headers,
+        multi_stream,
+        BodyLimit::Unlimited,
+    );
+    assert_eq!(
+        multi_req.text().await.expect("multi chunk text"),
+        "part-1-part-2-part-3"
+    );
+
+    // 3. Multi-chunk stream exceeding BodyLimit still returns 413 Payload Too Large.
+    let over_stream: BoxByteStream = Box::pin(futures_util::stream::iter(vec![
+        Ok(Bytes::from_static(b"12345")),
+        Ok(Bytes::from_static(b"67890")),
+    ]));
+    let over_req = Request::from_stream(
+        "POST",
+        "/over",
+        Headers::new(),
+        over_stream,
+        BodyLimit::Bytes(8),
+    );
+    match over_req.bytes().await.unwrap_err() {
+        ServerError::Http(err) => assert_eq!(err.status, 413),
+        other => panic!("expected 413, got {other:?}"),
+    }
+
+    // 4. Native lazy chunk stream single-chunk and multi-chunk paths on non-wasm32.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let native_single = Request::from_lazy_chunk_stream(
+            "POST",
+            "/native-single",
+            Headers::new(),
+            || {
+                Box::pin(futures_util::stream::iter(vec![Ok(BodyChunk::Ntex(
+                    ntex::util::Bytes::from_static(b"native-fast"),
+                ))]))
+            },
+            BodyLimit::default(),
+        );
+        let cached = native_single
+            .read_and_cache_bytes()
+            .await
+            .expect("native single read");
+        assert_eq!(cached.as_ref(), b"native-fast");
+        assert_eq!(
+            native_single.text().await.expect("cached text"),
+            "native-fast"
+        );
+
+        let mut cl_headers = Headers::new();
+        cl_headers.set("content-length", "12");
+        let native_multi = Request::from_lazy_chunk_stream(
+            "POST",
+            "/native-multi",
+            cl_headers,
+            || {
+                Box::pin(futures_util::stream::iter(vec![
+                    Ok(BodyChunk::Ntex(ntex::util::Bytes::from_static(b"hello "))),
+                    Ok(BodyChunk::Bytes(Bytes::from_static(b"native"))),
+                ]))
+            },
+            BodyLimit::default(),
+        );
+        assert_eq!(
+            native_multi.text().await.expect("native multi text"),
+            "hello native"
+        );
+    }
+}
+
+#[tokio::test]
+async fn request_text_and_response_read_text_handle_valid_and_invalid_utf8() {
+    let valid = "hello world — 世界 🚀";
+    let invalid: Vec<u8> = vec![b'a', b'b', 0xff, 0xfe, b'c'];
+    let expected_lossy = String::from_utf8_lossy(&invalid).into_owned();
+
+    // Request::text valid + invalid UTF-8
+    let req_valid = Request::new(
+        "POST",
+        "/utf8",
+        Headers::new(),
+        Some(valid.as_bytes().to_vec()),
+        BodyLimit::default(),
+    );
+    assert_eq!(req_valid.text().await.expect("valid request text"), valid);
+
+    let req_invalid = Request::new(
+        "POST",
+        "/utf8-bad",
+        Headers::new(),
+        Some(invalid.clone()),
+        BodyLimit::default(),
+    );
+    assert_eq!(
+        req_invalid.text().await.expect("lossy request text"),
+        expected_lossy
+    );
+
+    // Response::read_text valid + invalid UTF-8
+    let res_valid = Response::new();
+    res_valid.bytes(valid.as_bytes().to_vec());
+    assert_eq!(
+        res_valid.read_text().await.expect("valid response text"),
+        valid
+    );
+
+    let res_invalid = Response::new();
+    res_invalid.bytes(invalid);
+    assert_eq!(
+        res_invalid.read_text().await.expect("lossy response text"),
+        expected_lossy
+    );
+}

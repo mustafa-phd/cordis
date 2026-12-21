@@ -440,3 +440,92 @@ async fn inject_lazy_logging_and_on_response_hooks_preserve_fields_and_early_ret
 
     ctx.fiber().dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn dispatch_multi_hop_middleware_and_iterative_head_fallback() {
+    let ctx = Context::new();
+    let server = Server::start(&ctx, ServerConfig::new(0)).await.unwrap();
+
+    // Register 16 middleware hops + 1 terminal GET handler on /chain.
+    for hop in 0..16u8 {
+        let header_name = format!("x-hop-{hop}");
+        server
+            .all(
+                &ctx,
+                "/chain",
+                Arc::new(move |_req, res, next| {
+                    let header_name = header_name.clone();
+                    Box::pin(async move {
+                        res.set_header(header_name, "1");
+                        next().await
+                    })
+                }),
+                RouteOptions::new(),
+            )
+            .unwrap();
+    }
+    server
+        .get(
+            &ctx,
+            "/chain",
+            Arc::new(|_req, res, _next| {
+                Box::pin(async move {
+                    res.set_header("x-terminal", "yes");
+                    Ok(Some(HttpResponseData::text(200, "chain-ok")))
+                })
+            }),
+            RouteOptions::new(),
+        )
+        .unwrap();
+
+    // Terminal route that calls next() when no downstream route candidate exists.
+    server
+        .get(
+            &ctx,
+            "/terminal-next",
+            Arc::new(|_req, res, next| {
+                Box::pin(async move {
+                    let downstream = next().await?;
+                    assert!(downstream.is_none());
+                    res.text("after-terminal-next");
+                    Ok(None)
+                })
+            }),
+            RouteOptions::new(),
+        )
+        .unwrap();
+
+    // GET through 16 middleware hops -> terminal handler.
+    let get_resp = server.inject(InjectRequest::get("/chain")).await;
+    assert_eq!(get_resp.status(), 200);
+    assert_eq!(get_resp.text(), "chain-ok");
+    assert_eq!(get_resp.header("x-terminal").as_deref(), Some("yes"));
+    for hop in 0..16u8 {
+        assert_eq!(
+            get_resp.header(&format!("x-hop-{hop}")).as_deref(),
+            Some("1"),
+            "missing middleware hop {hop}"
+        );
+    }
+
+    // HEAD through 16 ALL middleware hops -> iterative fallback to GET handler.
+    let head_resp = server.inject(InjectRequest::head("/chain")).await;
+    assert_eq!(head_resp.status(), 200);
+    assert!(head_resp.body().is_empty());
+    assert_eq!(head_resp.header("x-terminal").as_deref(), Some("yes"));
+    assert_eq!(head_resp.header("content-length").as_deref(), Some("8"));
+    for hop in 0..16u8 {
+        assert_eq!(
+            head_resp.header(&format!("x-hop-{hop}")).as_deref(),
+            Some("1"),
+            "missing middleware hop {hop} on HEAD"
+        );
+    }
+
+    // Terminal route invoking next() succeeds cleanly via terminal_next.
+    let term_resp = server.inject(InjectRequest::get("/terminal-next")).await;
+    assert_eq!(term_resp.status(), 200);
+    assert_eq!(term_resp.text(), "after-terminal-next");
+
+    ctx.fiber().dispose().await.unwrap();
+}

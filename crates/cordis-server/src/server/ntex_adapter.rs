@@ -143,10 +143,11 @@ pub(super) async fn spawn_ntex_server(
 }
 
 pub(super) fn ntex_headers_to_headers(req: &HttpRequest) -> Headers {
-    let mut headers = Headers::new();
-    for (name, value) in req.headers() {
+    let raw_headers = req.headers();
+    let mut headers = Headers::with_capacity(raw_headers.len());
+    for (name, value) in raw_headers {
         if let Ok(val_str) = value.to_str() {
-            headers.append(name.as_str(), val_str);
+            headers.append_lowercase(name.as_str(), val_str);
         }
     }
     headers
@@ -633,7 +634,7 @@ async fn build_ntex_response(
                     apply_compression_headers(&mut headers, encoding);
                     (NativeFinalizedBody::Bytes(compressed), true)
                 }
-                Err(_) => (NativeFinalizedBody::Bytes(raw_bytes.to_vec()), false),
+                Err(_) => (NativeFinalizedBody::Bytes(Vec::from(raw_bytes)), false),
             }
         }
         (NativeFinalizedBody::Stream(stream), Some(encoding)) => {
