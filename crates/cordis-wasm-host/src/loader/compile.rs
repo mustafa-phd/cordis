@@ -3,8 +3,9 @@ use super::cache::{
 };
 use super::helpers::{
     default_plugin_name_from_path, extract_manifest_signer_key_id, hash_bytes_async,
-    map_sidecar_read_error, resolve_manifest_plugin_name, validate_wasm_file_path,
-    validate_wasm_magic, verify_manifest_integrity_with_digest,
+    map_sidecar_read_error, read_file_bounded, read_file_bounded_async,
+    resolve_manifest_plugin_name, validate_wasm_file_path, validate_wasm_magic,
+    verify_manifest_integrity_with_digest,
 };
 use super::runtime::WasmPluginLoader;
 use crate::error::{WasmErrorContext, WasmHostError, WasmLifecycleStage};
@@ -342,11 +343,15 @@ impl WasmPluginLoader {
         digest: Option<Blake3Hash>,
     ) -> Result<WasmSignatureEnvelope, WasmHostError> {
         let sig_path = WasmSignatureEnvelope::sidecar_path_for(path);
-        let sig_bytes = std::fs::read(&sig_path).map_err(|err| {
-            let digest = digest.unwrap_or_else(|| blake3_hash(bytes));
-            self.record_ledger_event("wasm.rejected", name, digest, None);
-            map_sidecar_read_error(sig_path, err)
-        })?;
+        let sig_bytes =
+            read_file_bounded(&sig_path, self.limits.max_signature_bytes).map_err(|err| {
+                let digest = digest.unwrap_or_else(|| blake3_hash(bytes));
+                self.record_ledger_event("wasm.rejected", name, digest, None);
+                match err {
+                    WasmHostError::Io { path, source } => map_sidecar_read_error(path, source),
+                    other => other,
+                }
+            })?;
         WasmSignatureEnvelope::from_postcard(&sig_bytes).inspect_err(|_| {
             let digest = digest.unwrap_or_else(|| blake3_hash(bytes));
             self.record_ledger_event("wasm.rejected", name, digest, None);
@@ -361,17 +366,21 @@ impl WasmPluginLoader {
         digest: Option<Blake3Hash>,
     ) -> Result<(Vec<u8>, WasmSignatureEnvelope), WasmHostError> {
         let sig_path = WasmSignatureEnvelope::sidecar_path_for(path);
-        let sig_bytes = match tokio::fs::read(&sig_path).await {
-            Ok(sig_bytes) => sig_bytes,
-            Err(err) => {
-                let digest = match digest {
-                    Some(digest) => digest,
-                    None => hash_bytes_async(name, bytes).await?.1,
-                };
-                self.record_ledger_event("wasm.rejected", name, digest, None);
-                return Err(map_sidecar_read_error(sig_path, err));
-            }
-        };
+        let sig_bytes =
+            match read_file_bounded_async(&sig_path, self.limits.max_signature_bytes).await {
+                Ok(sig_bytes) => sig_bytes,
+                Err(err) => {
+                    let digest = match digest {
+                        Some(digest) => digest,
+                        None => hash_bytes_async(name, bytes).await?.1,
+                    };
+                    self.record_ledger_event("wasm.rejected", name, digest, None);
+                    return Err(match err {
+                        WasmHostError::Io { path, source } => map_sidecar_read_error(path, source),
+                        other => other,
+                    });
+                }
+            };
         match WasmSignatureEnvelope::from_postcard(&sig_bytes) {
             Ok(envelope) => Ok((bytes, envelope)),
             Err(err) => {
@@ -531,10 +540,7 @@ impl WasmPluginLoader {
     ) -> Result<CompiledWasmPlugin, WasmHostError> {
         let path = self.resolve_confined_file_path(path.as_ref())?;
 
-        let bytes = std::fs::read(&path).map_err(|source| WasmHostError::Io {
-            path: path.clone(),
-            source,
-        })?;
+        let bytes = read_file_bounded(&path, self.limits.max_wasm_module_bytes)?;
         validate_wasm_magic(&path, &bytes)?;
 
         let name = default_plugin_name_from_path(&path);
@@ -556,12 +562,7 @@ impl WasmPluginLoader {
     ) -> Result<CompiledWasmPlugin, WasmHostError> {
         let path = self.resolve_confined_file_path_async(path.as_ref()).await?;
 
-        let bytes = tokio::fs::read(&path)
-            .await
-            .map_err(|source| WasmHostError::Io {
-                path: path.clone(),
-                source,
-            })?;
+        let bytes = read_file_bounded_async(&path, self.limits.max_wasm_module_bytes).await?;
         validate_wasm_magic(&path, &bytes)?;
 
         let name = default_plugin_name_from_path(&path);
@@ -619,10 +620,7 @@ impl WasmPluginLoader {
     ) -> Result<CompiledWasmPlugin, WasmHostError> {
         let path = self.resolve_confined_file_path(path.as_ref())?;
 
-        let bytes = std::fs::read(&path).map_err(|source| WasmHostError::Io {
-            path: path.clone(),
-            source,
-        })?;
+        let bytes = read_file_bounded(&path, self.limits.max_wasm_module_bytes)?;
         validate_wasm_magic(&path, &bytes)?;
 
         let digest = self.verify_manifest_integrity_sync(manifest, &bytes)?;
@@ -647,12 +645,7 @@ impl WasmPluginLoader {
     ) -> Result<CompiledWasmPlugin, WasmHostError> {
         let path = self.resolve_confined_file_path_async(path.as_ref()).await?;
 
-        let bytes = tokio::fs::read(&path)
-            .await
-            .map_err(|source| WasmHostError::Io {
-                path: path.clone(),
-                source,
-            })?;
+        let bytes = read_file_bounded_async(&path, self.limits.max_wasm_module_bytes).await?;
         validate_wasm_magic(&path, &bytes)?;
 
         let name = resolve_manifest_plugin_name(manifest, Some(&path));

@@ -301,14 +301,30 @@ impl cordis::plugin::fs::Host for WasmStoreState {
             .readdir(url)
             .await
             .map_err(|err| err.to_string())?;
-        let raw_entries: Vec<DirEntry> = entries
-            .into_iter()
-            .map(|entry| DirEntry {
-                name: entry.name(),
+        // Each postcard-encoded DirEntry requires at least 2 bytes (name length varint + entry_type discriminant).
+        self.check_payload_size(entries.len().saturating_mul(2))?;
+        let mut raw_entries = Vec::with_capacity(entries.len());
+        let mut cumulative_bytes = 0usize;
+        for entry in entries {
+            let name = entry.name();
+            let entry_min_bytes = name.len().saturating_add(2);
+            cumulative_bytes = cumulative_bytes
+                .checked_add(entry_min_bytes)
+                .ok_or_else(|| {
+                    format!(
+                        "payload size exceeds maximum allowed {} bytes",
+                        self.max_payload_bytes
+                    )
+                })?;
+            self.check_payload_size(cumulative_bytes)?;
+            raw_entries.push(DirEntry {
+                name,
                 entry_type: entry.entry_type(),
-            })
-            .collect();
-        encode_postcard(&raw_entries).map_err(|err| err.to_string())
+            });
+        }
+        let encoded = encode_postcard(&raw_entries).map_err(|err| err.to_string())?;
+        self.check_payload_size(encoded.len())?;
+        Ok(encoded)
     }
 
     async fn mkdir(&mut self, virtual_path: String, recursive: bool) -> Result<(), String> {

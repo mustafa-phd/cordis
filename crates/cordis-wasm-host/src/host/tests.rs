@@ -319,3 +319,101 @@ async fn cached_caller_context_updates_active_event_hops_in_place() {
     state.set_active_event_hops(0);
     assert_eq!(state.caller_context.active_event_hops(), 0);
 }
+
+#[tokio::test]
+async fn read_dir_enforces_max_payload_bytes() {
+    use crate::abi::decode_postcard;
+    use crate::host::cordis::plugin::fs::Host as _;
+    use cordis_fs::{DirEntry, MemoryFs, MkdirOptions, WriteOptions, WriteSource};
+
+    let fs = Fs::new();
+    let _mount = fs
+        .mount("memory:///", Arc::new(MemoryFs::new()))
+        .expect("mount memory fs");
+    fs.mkdir(
+        Url::parse("memory:///dir").unwrap(),
+        MkdirOptions { recursive: true },
+    )
+    .await
+    .unwrap();
+
+    for name in [
+        "alpha-entry-001.txt",
+        "beta-entry-002.txt",
+        "gamma-entry-003.txt",
+        "delta-entry-004.txt",
+    ] {
+        let file = fs
+            .file(Url::parse(&format!("memory:///dir/{name}")).unwrap())
+            .unwrap();
+        file.write(WriteSource::Bytes(b"x".to_vec()), WriteOptions::default())
+            .await
+            .unwrap();
+    }
+
+    let scope = WasmFsScope::new(fs, Url::parse("memory:///").unwrap()).unwrap();
+
+    let make_state = |max_payload_bytes: usize| {
+        let ctx = Context::new();
+        let limits = WasmResourceLimits {
+            max_payload_bytes,
+            ..WasmResourceLimits::default()
+        };
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let resources = PluginResourceRegistry::new(ctx.fiber().id(), limits.max_subscriptions);
+        WasmStoreState::new(
+            Arc::from("fs-plugin"),
+            ctx,
+            Inject::empty(),
+            &limits,
+            Some(scope.clone()),
+            Arc::new(HashSet::new()),
+            None,
+            None,
+            None,
+            None,
+            event_tx,
+            None,
+            None,
+            resources,
+            None,
+        )
+    };
+
+    // Generous limit succeeds and returns valid postcard-encoded DirEntry list.
+    let mut generous = make_state(4096);
+    let encoded = generous.read_dir("dir".to_owned()).await.unwrap();
+    let decoded: Vec<DirEntry> = decode_postcard(&encoded).unwrap();
+    assert_eq!(decoded.len(), 4);
+
+    // 1. Limit smaller than entries.len() * 2 fails fast before mapping.
+    let mut tiny = make_state(4);
+    let err = tiny.read_dir("dir".to_owned()).await.unwrap_err();
+    assert!(
+        err.contains("payload size") && err.contains("exceeds maximum allowed 4 bytes"),
+        "unexpected error: {err}"
+    );
+
+    // 2. Limit larger than entries.len() * 2 but smaller than cumulative raw entry bytes fails during mapping.
+    let mut mid = make_state(32);
+    let err = mid.read_dir("dir".to_owned()).await.unwrap_err();
+    assert!(
+        err.contains("payload size") && err.contains("exceeds maximum allowed 32 bytes"),
+        "unexpected error: {err}"
+    );
+
+    // 3. Limit equal to encoded.len() - 1 fails on final check_payload_size(encoded.len()).
+    let tight_limit = encoded.len().saturating_sub(1);
+    let mut tight = make_state(tight_limit);
+    let err = tight.read_dir("dir".to_owned()).await.unwrap_err();
+    assert!(
+        err.contains("payload size")
+            && err.contains(&format!("exceeds maximum allowed {tight_limit} bytes")),
+        "unexpected error: {err}"
+    );
+
+    // 4. Exact encoded.len() limit succeeds.
+    let mut exact = make_state(encoded.len());
+    let ok = exact.read_dir("dir".to_owned()).await.unwrap();
+    assert_eq!(ok.len(), encoded.len());
+}
