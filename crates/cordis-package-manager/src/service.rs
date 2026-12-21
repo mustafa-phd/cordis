@@ -286,6 +286,24 @@ impl PackageManager {
     /// Return the cached [`PackageIndex`] for this workspace, loading and indexing lockfile state
     /// on cache misses via double-checked locking.
     pub async fn package_index(&self) -> Result<Arc<PackageIndex>, PackageManagerError> {
+        self.package_index_with(
+            READ_STATE_MAX_RETRIES,
+            READ_STATE_RETRY_BASE_DELAY,
+            |agent| async move { agent.read_state().await },
+        )
+        .await
+    }
+
+    async fn package_index_with<F, Fut>(
+        &self,
+        max_retries: usize,
+        base_delay: Duration,
+        mut read_agent_state: F,
+    ) -> Result<Arc<PackageIndex>, PackageManagerError>
+    where
+        F: FnMut(Agent) -> Fut,
+        Fut: std::future::Future<Output = Result<InstallState, ReaderError>>,
+    {
         if let Some(index) = self.cached_index.read().await.as_ref() {
             return Ok(Arc::clone(index));
         }
@@ -296,16 +314,34 @@ impl PackageManager {
         }
 
         let env = create_env(self.config.env.as_ref());
-        let state = match self.resolve_agent(&env).await {
-            Ok(agent) => match agent.read_state().await {
-                Ok(state) => state,
-                Err(_) => read_npm_state(self.root()).await?,
-            },
-            Err(_) => read_npm_state(self.root()).await?,
-        };
-        let index = Arc::new(PackageIndex::from_state(state));
-        *guard = Some(Arc::clone(&index));
-        Ok(index)
+        match self.resolve_agent(&env).await {
+            Ok(agent) => {
+                let state = retry_transient_lock(max_retries, base_delay, || {
+                    read_agent_state(agent.clone())
+                })
+                .await?;
+                let index = Arc::new(PackageIndex::from_state(state));
+                *guard = Some(Arc::clone(&index));
+                Ok(index)
+            }
+            Err(
+                err @ PackageManagerError::Agent(
+                    AgentError::NotFound(_) | AgentError::InvalidSpec(_),
+                ),
+            ) => {
+                let npm_lock = resolve_path(self.root(), "node_modules/.package-lock.json");
+                if tokio::fs::try_exists(&npm_lock).await.unwrap_or(false) {
+                    let state = retry_transient_lock(max_retries, base_delay, || {
+                        read_npm_state(self.root())
+                    })
+                    .await?;
+                    Ok(Arc::new(PackageIndex::from_state(state)))
+                } else {
+                    Err(err)
+                }
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Apply dependency changes to `package.json` and run the package manager install.
@@ -848,6 +884,394 @@ mod tests {
             .get_by_name("alpha")
             .expect("alpha should be loaded via npm fallback");
         assert_eq!(alpha.version.as_deref(), Some("1.0.0"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn package_index_propagates_pnpm_reader_error_without_poisoning_cache() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "cordis-pm-pnpm-reader-err-{}-{seq}",
+            std::process::id()
+        ));
+        let bin_dir = dir.join("bin");
+        let nm_dir = dir.join("node_modules");
+        let pkg_a_dir = nm_dir.join("alpha");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&pkg_a_dir).unwrap();
+
+        std::fs::write(
+            dir.join("package.json"),
+            r#"{"name":"demo","packageManager":"pnpm@10.33.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            pkg_a_dir.join("package.json"),
+            r#"{"name":"alpha","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        // Malformed YAML forces read_pnpm_hoisted_state to return ReaderError::Yaml.
+        std::fs::write(nm_dir.join(".modules.yaml"), "hoistedLocations: [\n").unwrap();
+
+        let mock_pnpm = bin_dir.join("pnpm");
+        std::fs::write(
+            &mock_pnpm,
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"--version\" ]; then echo '10.33.0'; exit 0; fi\n\
+             if [ \"$1\" = \"config\" ] && [ \"$2\" = \"get\" ] && [ \"$3\" = \"node-linker\" ]; then echo 'hoisted'; exit 0; fi\n\
+             if [ \"$1\" = \"config\" ] && [ \"$2\" = \"get\" ] && [ \"$3\" = \"enable-global-virtual-store\" ]; then echo 'false'; exit 0; fi\n\
+             exit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&mock_pnpm, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut env = create_env(None);
+        env.insert("PATH".into(), bin_dir.to_string_lossy().into_owned());
+        invalidate_which_cache();
+
+        let config = PackageManagerConfig {
+            env: Some(env),
+            ..PackageManagerConfig::default()
+        };
+        let pm = PackageManager::new(&dir, config).await.unwrap();
+
+        let err = pm.package_index().await.unwrap_err();
+        assert!(
+            matches!(err, PackageManagerError::Reader(ReaderError::Yaml(_))),
+            "expected ReaderError::Yaml, got {err:?}"
+        );
+        assert!(
+            pm.cached_index.read().await.is_none(),
+            "failed pnpm read must not poison cached_index"
+        );
+
+        // Once the lockfile is repaired, the next call succeeds without needing invalidate_cache().
+        std::fs::write(
+            nm_dir.join(".modules.yaml"),
+            "hoistedLocations:\n  alpha@1.0.0:\n    - node_modules/alpha\n",
+        )
+        .unwrap();
+        let idx = pm.package_index().await.unwrap();
+        let alpha = idx
+            .get_by_name("alpha")
+            .expect("alpha should load once .modules.yaml is valid");
+        assert_eq!(alpha.version.as_deref(), Some("1.0.0"));
+        assert!(pm.cached_index.read().await.is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn package_index_propagates_yarn_reader_error_without_poisoning_cache() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "cordis-pm-yarn-reader-err-{}-{seq}",
+            std::process::id()
+        ));
+        let bin_dir = dir.join("bin");
+        let nm_dir = dir.join("node_modules");
+        let pkg_a_dir = nm_dir.join("alpha");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&pkg_a_dir).unwrap();
+
+        std::fs::write(
+            dir.join("package.json"),
+            r#"{"name":"demo","packageManager":"yarn@4.14.1"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            pkg_a_dir.join("package.json"),
+            r#"{"name":"alpha","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        // Malformed YAML forces read_yarn_berry_hoisted_state to return ReaderError::Yaml.
+        std::fs::write(nm_dir.join(".yarn-state.yml"), "\"alpha@npm:1.0.0\": [\n").unwrap();
+
+        let mock_yarn = bin_dir.join("yarn");
+        std::fs::write(
+            &mock_yarn,
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"--version\" ]; then echo '4.14.1'; exit 0; fi\n\
+             if [ \"$1\" = \"config\" ] && [ \"$2\" = \"get\" ] && [ \"$3\" = \"nodeLinker\" ]; then echo 'node-modules'; exit 0; fi\n\
+             if [ \"$1\" = \"config\" ] && [ \"$2\" = \"get\" ] && [ \"$3\" = \"installStatePath\" ]; then echo '.yarn/install-state.gz'; exit 0; fi\n\
+             exit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&mock_yarn, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut env = create_env(None);
+        env.insert("PATH".into(), bin_dir.to_string_lossy().into_owned());
+        invalidate_which_cache();
+
+        let config = PackageManagerConfig {
+            env: Some(env),
+            ..PackageManagerConfig::default()
+        };
+        let pm = PackageManager::new(&dir, config).await.unwrap();
+
+        let err = pm.package_index().await.unwrap_err();
+        assert!(
+            matches!(err, PackageManagerError::Reader(ReaderError::Yaml(_))),
+            "expected ReaderError::Yaml, got {err:?}"
+        );
+        assert!(
+            pm.cached_index.read().await.is_none(),
+            "failed yarn read must not poison cached_index"
+        );
+
+        // Once the state file is valid, the next call succeeds without needing invalidate_cache().
+        std::fs::write(
+            nm_dir.join(".yarn-state.yml"),
+            "\"alpha@npm:1.0.0\":\n  locations:\n    - \"node_modules/alpha\"\n",
+        )
+        .unwrap();
+        let idx = pm.package_index().await.unwrap();
+        let alpha = idx
+            .get_by_name("alpha")
+            .expect("alpha should load once .yarn-state.yml is valid");
+        assert_eq!(alpha.version.as_deref(), Some("1.0.0"));
+        assert!(pm.cached_index.read().await.is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn package_index_retries_transient_lock_and_recovers_without_poisoning_cache() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "cordis-pm-index-retry-{}-{seq}",
+            std::process::id()
+        ));
+        let bin_dir = dir.join("bin");
+        let nm_dir = dir.join("node_modules");
+        let pkg_a_dir = nm_dir.join("alpha");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&pkg_a_dir).unwrap();
+
+        std::fs::write(
+            dir.join("package.json"),
+            r#"{"name":"demo","packageManager":"pnpm@10.33.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            pkg_a_dir.join("package.json"),
+            r#"{"name":"alpha","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            nm_dir.join(".modules.yaml"),
+            "hoistedLocations:\n  alpha@1.0.0:\n    - node_modules/alpha\n",
+        )
+        .unwrap();
+
+        let mock_pnpm = bin_dir.join("pnpm");
+        std::fs::write(
+            &mock_pnpm,
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"--version\" ]; then echo '10.33.0'; exit 0; fi\n\
+             if [ \"$1\" = \"config\" ] && [ \"$2\" = \"get\" ] && [ \"$3\" = \"node-linker\" ]; then echo 'hoisted'; exit 0; fi\n\
+             if [ \"$1\" = \"config\" ] && [ \"$2\" = \"get\" ] && [ \"$3\" = \"enable-global-virtual-store\" ]; then echo 'false'; exit 0; fi\n\
+             exit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&mock_pnpm, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut env = create_env(None);
+        env.insert("PATH".into(), bin_dir.to_string_lossy().into_owned());
+        invalidate_which_cache();
+
+        let config = PackageManagerConfig {
+            env: Some(env),
+            ..PackageManagerConfig::default()
+        };
+        let pm = PackageManager::new(&dir, config).await.unwrap();
+
+        // 1. Exhausted transient lock errors return PackageManagerError::Reader and leave cache empty.
+        let mut exhausted_attempts = 0usize;
+        let err = pm
+            .package_index_with(2, Duration::from_millis(1), |_agent| {
+                exhausted_attempts += 1;
+                async move {
+                    Err(ReaderError::Io(std::io::Error::from_raw_os_error(
+                        libc::EBUSY,
+                    )))
+                }
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            PackageManagerError::Reader(ReaderError::Io(_))
+        ));
+        assert_eq!(exhausted_attempts, 3);
+        assert!(
+            pm.cached_index.read().await.is_none(),
+            "exhausted retries must not poison cached_index"
+        );
+
+        // 2. Transient lock that clears within retry budget succeeds and caches the real index.
+        let mut recovery_attempts = 0usize;
+        let idx = pm
+            .package_index_with(3, Duration::from_millis(1), |agent| {
+                recovery_attempts += 1;
+                let should_fail = recovery_attempts < 3;
+                async move {
+                    if should_fail {
+                        Err(ReaderError::Io(std::io::Error::from_raw_os_error(
+                            libc::EBUSY,
+                        )))
+                    } else {
+                        agent.read_state().await
+                    }
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(recovery_attempts, 3);
+        let alpha = idx
+            .get_by_name("alpha")
+            .expect("alpha should load after transient lock clears");
+        assert_eq!(alpha.version.as_deref(), Some("1.0.0"));
+
+        // Cached index is now served directly on subsequent calls.
+        let idx_cached = pm.package_index().await.unwrap();
+        assert!(Arc::ptr_eq(&idx, &idx_cached));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn package_index_fails_closed_when_agent_missing_without_npm_lockfile() {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "cordis-pm-fail-closed-{}-{seq}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(dir.join("node_modules")).unwrap();
+
+        // 1. Missing binary in a pnpm workspace without node_modules/.package-lock.json.
+        std::fs::write(
+            dir.join("package.json"),
+            r#"{"name":"demo","packageManager":"pnpm@10.33.0"}"#,
+        )
+        .unwrap();
+
+        let mut env = create_env(None);
+        env.insert("PATH".into(), String::new());
+        invalidate_which_cache();
+
+        let pm = PackageManager::new(
+            &dir,
+            PackageManagerConfig {
+                env: Some(env.clone()),
+                ..PackageManagerConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        let err = pm.package_index().await.unwrap_err();
+        assert!(
+            matches!(err, PackageManagerError::Agent(AgentError::NotFound(_))),
+            "expected AgentError::NotFound, got {err:?}"
+        );
+        assert!(pm.cached_index.read().await.is_none());
+
+        // 2. Missing packageManager spec without node_modules/.package-lock.json.
+        std::fs::write(dir.join("package.json"), r#"{"name":"demo"}"#).unwrap();
+        let pm_no_spec = PackageManager::new(
+            &dir,
+            PackageManagerConfig {
+                env: Some(env),
+                ..PackageManagerConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        let err = pm_no_spec.package_index().await.unwrap_err();
+        assert!(
+            matches!(err, PackageManagerError::Agent(AgentError::InvalidSpec(_))),
+            "expected AgentError::InvalidSpec, got {err:?}"
+        );
+        assert!(pm_no_spec.cached_index.read().await.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn package_index_npm_fallback_does_not_cache_degraded_result() {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "cordis-pm-fallback-nocache-{}-{seq}",
+            std::process::id()
+        ));
+        let nm_dir = dir.join("node_modules");
+        let pkg_a_dir = nm_dir.join("alpha");
+        std::fs::create_dir_all(&pkg_a_dir).unwrap();
+
+        std::fs::write(
+            dir.join("package.json"),
+            r#"{"name":"demo","packageManager":"npm@10.9.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            pkg_a_dir.join("package.json"),
+            r#"{"name":"alpha","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            nm_dir.join(".package-lock.json"),
+            r#"{
+  "lockfileVersion": 3,
+  "packages": {
+    "node_modules/alpha": {
+      "version": "1.0.0",
+      "resolved": "https://registry.npmjs.org/alpha/-/alpha-1.0.0.tgz",
+      "integrity": "sha512-alpha1"
+    }
+  }
+}"#,
+        )
+        .unwrap();
+
+        let mut env = create_env(None);
+        env.insert("PATH".into(), String::new());
+        invalidate_which_cache();
+
+        let pm = PackageManager::new(
+            &dir,
+            PackageManagerConfig {
+                env: Some(env),
+                ..PackageManagerConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let idx1 = pm.package_index().await.unwrap();
+        assert_eq!(
+            idx1.get_by_name("alpha").and_then(|p| p.version.as_deref()),
+            Some("1.0.0")
+        );
+        assert!(
+            pm.cached_index.read().await.is_none(),
+            "degraded npm fallback result must not be cached"
+        );
+
+        let idx2 = pm.package_index().await.unwrap();
+        assert!(!Arc::ptr_eq(&idx1, &idx2));
+        assert!(pm.cached_index.read().await.is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
