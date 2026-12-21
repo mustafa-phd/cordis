@@ -582,3 +582,109 @@ fn manifest_postcard_roundtrip_and_default_events_are_empty() {
     let default_manifest = WasmPluginManifest::default();
     assert!(default_manifest.allowed_events.is_empty());
 }
+
+#[tokio::test]
+async fn guest_config_schema_roundtrips_and_inspect_guest_schema_works_with_legacy_compat() {
+    use cordis_guest::{ConfigFieldType, ConfigSchema};
+    use cordis_wasm_host::{WasmConfigFieldType, WasmConfigSchema, WasmResourceLimits};
+
+    // 1. Wire compatibility between cordis_guest::ConfigSchema and WasmConfigSchema.
+    let guest_schema = ConfigSchema::new()
+        .with_field("api_key", ConfigFieldType::String, true)
+        .with_field("timeout_ms", ConfigFieldType::Int, false)
+        .with_field("ratio", ConfigFieldType::Float, false)
+        .with_field("count", ConfigFieldType::Number, false)
+        .with_field("enabled", ConfigFieldType::Bool, false)
+        .with_field("hosts", ConfigFieldType::Array, false)
+        .with_field("extra", ConfigFieldType::Object, false)
+        .with_field("anything", ConfigFieldType::Any, false)
+        .with_strict(true);
+
+    let encoded_schema = encode_postcard(&guest_schema).expect("encode guest schema");
+    let host_schema: WasmConfigSchema =
+        decode_postcard(&encoded_schema).expect("decode guest schema into host WasmConfigSchema");
+    host_schema
+        .validate()
+        .expect("decoded host schema validates");
+    assert!(host_schema.strict);
+    assert_eq!(host_schema.fields.len(), 8);
+    assert_eq!(
+        host_schema.fields["api_key"].field_type,
+        WasmConfigFieldType::String
+    );
+    assert!(host_schema.fields["api_key"].required);
+    assert_eq!(
+        host_schema.fields["hosts"].field_type,
+        WasmConfigFieldType::Array
+    );
+    assert_eq!(
+        host_schema.fields["anything"].field_type,
+        WasmConfigFieldType::Any
+    );
+
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+
+    // 2. Guest exporting valid config-schema returns Ok(Some(schema)).
+    let schema_wasm = common::build_schema_plugin_wasm(&encoded_schema);
+    let compiled = loader.compile_bytes("schema-valid", &schema_wasm).unwrap();
+    let inspected = loader
+        .inspect_guest_schema(&compiled)
+        .await
+        .expect("inspect valid schema")
+        .expect("expected Some(schema)");
+    assert_eq!(inspected, host_schema);
+
+    // 3. Guest exporting config-schema with empty bytes returns Ok(None).
+    let empty_schema_wasm = common::build_schema_plugin_wasm(&[]);
+    let compiled_empty = loader
+        .compile_bytes("schema-empty", &empty_schema_wasm)
+        .unwrap();
+    assert!(
+        loader
+            .inspect_guest_schema(&compiled_empty)
+            .await
+            .expect("empty schema should succeed")
+            .is_none()
+    );
+
+    // 4. Guest exporting invalid postcard bytes fails with Postcard error.
+    let bad_schema_wasm = common::build_schema_plugin_wasm(&[0xff, 0xff, 0xff]);
+    let compiled_bad = loader
+        .compile_bytes("schema-invalid", &bad_schema_wasm)
+        .unwrap();
+    assert!(matches!(
+        loader.inspect_guest_schema(&compiled_bad).await,
+        Err(WasmHostError::Postcard(_))
+    ));
+
+    // 5. Guest exporting oversized schema bytes (> max_payload_bytes) fails with InvalidManifest.
+    let small_loader = WasmPluginLoader::new(WasmResourceLimits {
+        max_payload_bytes: 16,
+        ..WasmResourceLimits::default()
+    })
+    .unwrap()
+    .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+    let big_schema_wasm = common::build_schema_plugin_wasm(&encoded_schema);
+    let compiled_big = small_loader
+        .compile_bytes("schema-oversized", &big_schema_wasm)
+        .unwrap();
+    assert!(matches!(
+        small_loader.inspect_guest_schema(&compiled_big).await,
+        Err(WasmHostError::InvalidManifest(_))
+    ));
+
+    // 6. Legacy plugin omitting config-schema@0.1.0 returns Ok(None).
+    let legacy_wasm = common::build_static_plugin_wasm(&[], &[]);
+    let compiled_legacy = loader
+        .compile_bytes("legacy-no-schema", &legacy_wasm)
+        .unwrap();
+    assert!(
+        loader
+            .inspect_guest_schema(&compiled_legacy)
+            .await
+            .expect("legacy plugin without config-schema must succeed")
+            .is_none()
+    );
+}

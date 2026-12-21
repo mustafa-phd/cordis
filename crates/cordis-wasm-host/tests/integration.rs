@@ -1660,3 +1660,176 @@ async fn bounded_instance_pool_runs_concurrent_calls_in_parallel_and_drops_all_s
     );
     assert_eq!(observer.drop_tracker().dropped_count(), concurrency);
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct NativeBridgeMsg {
+    text: String,
+    seq: u32,
+}
+
+struct NativeToWasmTopic;
+impl cordis_core::EventKey for NativeToWasmTopic {
+    const NAME: &'static str = "bridge:to-wasm";
+    type Mode = cordis_core::SyncMode;
+    type Payload = NativeBridgeMsg;
+    type Output = ();
+}
+
+struct WasmToNativeTopic;
+impl cordis_core::EventKey for WasmToNativeTopic {
+    const NAME: &'static str = "bridge:to-native";
+    type Mode = cordis_core::SyncMode;
+    type Payload = NativeBridgeMsg;
+    type Output = ();
+}
+
+#[tokio::test]
+async fn bidirectional_native_and_wasm_typed_events_bridge_via_register_codec() {
+    use cordis_core::EventOptions;
+    use cordis_wasm_host::WasmPluginManifest;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    let ctx = Context::new();
+    ctx.events().register_codec::<NativeToWasmTopic>();
+    ctx.events().register_codec::<WasmToNativeTopic>();
+
+    // 1. Native -> WASM: typed `ctx.events().emit::<NativeToWasmTopic>` delivers to WASM subscriber.
+    let wasm_received = Arc::new(Mutex::new(Vec::<NativeBridgeMsg>::new()));
+    let wasm_received_for_svc = Arc::clone(&wasm_received);
+    ctx.provide_named(
+        "recorder",
+        Arc::new(WasmRpcService::new_sync(
+            "recorder",
+            move |_method, payload| {
+                let decoded: NativeBridgeMsg =
+                    decode_postcard(&payload).map_err(|e| e.to_string())?;
+                wasm_received_for_svc.lock().unwrap().push(decoded);
+                Ok(Vec::new())
+            },
+        )),
+    )
+    .unwrap();
+
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+
+    let sub_manifest = WasmPluginManifest::new("wasm-typed-sub")
+        .with_inject(["recorder"])
+        .with_allowed_events(["bridge:to-wasm"]);
+    let sub_wasm = common::build_event_pubsub_plugin_wasm("bridge:to-wasm", "recorder");
+    let sub_comp = loader
+        .into_component_with_manifest(
+            loader
+                .compile_bytes_with_manifest(&sub_manifest, &sub_wasm)
+                .unwrap(),
+            &sub_manifest,
+            None,
+        )
+        .unwrap();
+    let sub_fiber = ctx
+        .components()
+        .use_component_with(
+            sub_comp,
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(sub_fiber.settle().await, FiberSnapshot::Active);
+
+    let outbound = NativeBridgeMsg {
+        text: "hello-wasm".to_owned(),
+        seq: 1,
+    };
+    ctx.events()
+        .emit::<NativeToWasmTopic>(&outbound)
+        .expect("typed native emit");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while wasm_received.lock().unwrap().is_empty() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(*wasm_received.lock().unwrap(), vec![outbound]);
+
+    // 2. WASM -> Native: WASM `events::emit("bridge:to-native", postcard_bytes)` delivers to
+    //    native typed listener without any `WasmEvent` wrapper.
+    let native_received = Arc::new(Mutex::new(Vec::<NativeBridgeMsg>::new()));
+    let native_received_cb = Arc::clone(&native_received);
+    let _native_disp = ctx
+        .events()
+        .on::<WasmToNativeTopic, _>(
+            move |msg| {
+                native_received_cb.lock().unwrap().push(msg.clone());
+                Ok(())
+            },
+            EventOptions::default(),
+        )
+        .unwrap();
+
+    let inbound = NativeBridgeMsg {
+        text: "hello-native".to_owned(),
+        seq: 2,
+    };
+    let emit_manifest =
+        WasmPluginManifest::new("wasm-typed-emitter").with_allowed_events(["bridge:to-native"]);
+    let emit_wasm = common::build_event_emit_plugin_wasm("bridge:to-native");
+    let emit_comp = loader
+        .into_component_with_manifest(
+            loader
+                .compile_bytes_with_manifest(&emit_manifest, &emit_wasm)
+                .unwrap(),
+            &emit_manifest,
+            None,
+        )
+        .unwrap();
+    let emit_fiber = ctx
+        .components()
+        .use_component_with(
+            emit_comp,
+            Arc::new(WasmPluginConfig::from_value(&inbound).unwrap()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(emit_fiber.settle().await, FiberSnapshot::Active);
+    assert_eq!(*native_received.lock().unwrap(), vec![inbound]);
+
+    // 3. Unauthorized WASM emitter is blocked by capability check and never reaches native listener.
+    let denied_manifest = WasmPluginManifest::new("wasm-denied-emitter");
+    let denied_comp = loader
+        .into_component_with_manifest(
+            loader
+                .compile_bytes_with_manifest(&denied_manifest, &emit_wasm)
+                .unwrap(),
+            &denied_manifest,
+            None,
+        )
+        .unwrap();
+    let denied_fiber = ctx
+        .components()
+        .use_component_with(
+            denied_comp,
+            Arc::new(
+                WasmPluginConfig::from_value(&NativeBridgeMsg {
+                    text: "blocked".to_owned(),
+                    seq: 99,
+                })
+                .unwrap(),
+            ),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        denied_fiber.settle().await,
+        FiberSnapshot::Failed {
+            reason: match denied_fiber.settle().await {
+                FiberSnapshot::Failed { reason } => reason,
+                other => panic!("expected Failed, got {other:?}"),
+            }
+        }
+    );
+    assert_eq!(native_received.lock().unwrap().len(), 1);
+
+    let _ = sub_fiber.dispose().await;
+    let _ = emit_fiber.dispose().await;
+}

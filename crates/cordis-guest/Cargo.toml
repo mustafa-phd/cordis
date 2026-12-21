@@ -7,13 +7,17 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = ["runtime"]
+runtime = ["dep:hashbrown", "dep:wit-bindgen"]
+
 [dependencies]
-hashbrown = { version = "0.15", default-features = false, features = ["default-hasher"] }
+hashbrown = { version = "0.15", default-features = false, features = ["default-hasher"], optional = true }
 postcard = { version = "1.2.0", default-features = false, features = ["alloc"] }
 serde = { version = "1.0.230", default-features = false, features = ["alloc", "derive"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-wit-bindgen = { version = "0.61.1", default-features = false, features = ["macros", "realloc"] }
+wit-bindgen = { version = "0.61.1", default-features = false, features = ["macros", "realloc"], optional = true }
 
 [lints.rust]
 unsafe_code = "deny"

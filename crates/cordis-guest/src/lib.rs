@@ -33,19 +33,22 @@ extern crate alloc;
 
 pub mod codec;
 pub mod fs;
+#[cfg(feature = "runtime")]
 mod host;
+#[cfg(feature = "runtime")]
 pub mod runtime;
 pub mod services;
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(feature = "runtime", target_arch = "wasm32"))]
 #[doc(hidden)]
 pub mod wit;
 
 /// Native host testing harness available on non-`wasm32` targets for `cargo test`.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub mod testing {
     pub use crate::host::TestHarness;
 }
 
+pub use alloc::collections::BTreeMap;
 pub use alloc::format;
 pub use alloc::string::{String, ToString};
 pub use alloc::vec;
@@ -54,6 +57,7 @@ pub use codec::{
     DEFAULT_MAX_WIRE_PAYLOAD_BYTES, GuestError, MAX_WIRE_PAYLOAD_BYTES, decode, decode_bounded,
     encode, encode_bounded,
 };
+#[cfg(feature = "runtime")]
 pub use runtime::{call_service, emit, has_service, on, on_dispose, on_reply, unsubscribe};
 pub use serde::{Deserialize, Serialize};
 pub use services::server::{
@@ -65,22 +69,129 @@ pub use services::{
     timer,
 };
 
+/// Supported scalar/structural field types in a self-declared guest [`ConfigSchema`].
+///
+/// Wire-compatible via `postcard` with `cordis_wasm_host::WasmConfigFieldType`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ConfigFieldType {
+    /// UTF-8 string value.
+    String,
+    /// Signed/unsigned integer value.
+    Int,
+    /// Floating-point number value.
+    Float,
+    /// Any numeric value (integer or float).
+    Number,
+    /// Boolean value.
+    Bool,
+    /// Sequence/array value.
+    Array,
+    /// Key-value map/object value.
+    Object,
+    /// Any value type.
+    Any,
+}
+
+/// Per-field type and requirement specification inside [`ConfigSchema`].
+///
+/// Wire-compatible via `postcard` with `cordis_wasm_host::WasmConfigFieldSchema`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigFieldSchema {
+    /// Expected configuration value type.
+    #[serde(rename = "type")]
+    pub field_type: ConfigFieldType,
+    /// Whether this field must be present and non-null.
+    #[serde(default)]
+    pub required: bool,
+}
+
+impl ConfigFieldSchema {
+    /// Creates an optional field schema of the given type.
+    pub const fn optional(field_type: ConfigFieldType) -> Self {
+        Self {
+            field_type,
+            required: false,
+        }
+    }
+
+    /// Creates a required field schema of the given type.
+    pub const fn required(field_type: ConfigFieldType) -> Self {
+        Self {
+            field_type,
+            required: true,
+        }
+    }
+}
+
+/// Declarative typed configuration schema returned by [`CordisPlugin::schema`].
+///
+/// Backed by `BTreeMap` for deterministic `#![no_std]` serialization and wire-compatible via
+/// `postcard` with `cordis_wasm_host::WasmConfigSchema`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigSchema {
+    /// Expected configuration fields keyed by name.
+    #[serde(default)]
+    pub fields: BTreeMap<String, ConfigFieldSchema>,
+    /// When `true`, reject unknown configuration keys not declared in `fields`.
+    #[serde(default)]
+    pub strict: bool,
+}
+
+impl ConfigSchema {
+    /// Creates an empty, non-strict [`ConfigSchema`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Inserts a field schema definition.
+    pub fn with_field(
+        mut self,
+        name: impl Into<String>,
+        field_type: ConfigFieldType,
+        required: bool,
+    ) -> Self {
+        self.fields.insert(
+            name.into(),
+            ConfigFieldSchema {
+                field_type,
+                required,
+            },
+        );
+        self
+    }
+
+    /// Enables or disables strict mode (rejecting undeclared config fields).
+    pub fn with_strict(mut self, strict: bool) -> Self {
+        self.strict = strict;
+        self
+    }
+}
+
 /// Convenient prelude re-exporting the most commonly used plugin SDK items.
+#[cfg(feature = "runtime")]
 pub mod prelude {
     pub use crate::{
-        CordisPlugin, DEFAULT_MAX_WIRE_PAYLOAD_BYTES, Deserialize, GuestError,
-        MAX_WIRE_PAYLOAD_BYTES, SERVICE_ENV, SERVICE_FS_EXT, SERVICE_HTTP, SERVICE_LOGGER,
-        SERVICE_PACKAGE_MANAGER, SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER, Serialize,
-        ServerRequest, ServerResponse, String, ToString, Vec, call_service, decode, decode_bounded,
-        emit, encode, encode_bounded, env, export_plugin, format, fs, has_service, http, logger,
-        on, on_dispose, on_reply, package_manager, plugin, server, ssr, timer, unsubscribe, vec,
+        ConfigFieldSchema, ConfigFieldType, ConfigSchema, CordisPlugin,
+        DEFAULT_MAX_WIRE_PAYLOAD_BYTES, Deserialize, GuestError, MAX_WIRE_PAYLOAD_BYTES,
+        SERVICE_ENV, SERVICE_FS_EXT, SERVICE_HTTP, SERVICE_LOGGER, SERVICE_PACKAGE_MANAGER,
+        SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER, Serialize, ServerRequest, ServerResponse,
+        String, ToString, Vec, call_service, decode, decode_bounded, emit, encode, encode_bounded,
+        env, export_plugin, format, fs, has_service, http, logger, on, on_dispose, on_reply,
+        package_manager, plugin, server, ssr, timer, unsubscribe, vec,
     };
 }
 
 /// Trait-based lifecycle interface for Cordis WASM plugins exported via [`export_plugin!`].
+#[cfg(feature = "runtime")]
 pub trait CordisPlugin {
     /// Plugin configuration decoded from `postcard` bytes during `lifecycle.init`.
     type Config: serde::de::DeserializeOwned;
+
+    /// Optionally declares a typed configuration schema validated by the host before `init`.
+    fn schema() -> Option<ConfigSchema> {
+        None
+    }
 
     /// Initializes the plugin with its decoded configuration.
     ///
@@ -100,16 +211,27 @@ pub trait CordisPlugin {
     }
 }
 
+#[cfg(feature = "runtime")]
 #[doc(hidden)]
 pub fn __init_trait_plugin<P: CordisPlugin>(config_bytes: &[u8]) -> Result<Vec<u8>, String> {
     let config: P::Config = codec::decode(config_bytes).map_err(String::from)?;
     P::init(config)
 }
 
+#[cfg(feature = "runtime")]
+#[doc(hidden)]
+pub fn __schema_trait_plugin<P: CordisPlugin>() -> Result<Vec<u8>, String> {
+    match P::schema() {
+        Some(schema) => codec::encode(&schema).map_err(String::from),
+        None => Ok(Vec::new()),
+    }
+}
+
 /// Exports a function-based Cordis WASM plugin for `cordis:plugin@0.1.0`.
 ///
 /// `$config` is the `DeserializeOwned` configuration type and `$apply` is
 /// `fn(Config) -> Result<(), String>`.
+#[cfg(feature = "runtime")]
 #[macro_export]
 macro_rules! plugin {
     ($config:ty, $apply:expr) => {
@@ -136,6 +258,12 @@ macro_rules! plugin {
                 }
             }
 
+            impl $crate::wit::exports::cordis::plugin::config_schema::Guest for __CordisPluginGuest {
+                fn schema() -> Result<$crate::Vec<u8>, $crate::String> {
+                    Ok($crate::Vec::new())
+                }
+            }
+
             $crate::wit::export_wit_plugin!(__CordisPluginGuest with_types_in $crate::wit);
         }
 
@@ -143,6 +271,10 @@ macro_rules! plugin {
         #[allow(dead_code)]
         pub mod __cordis_plugin_native {
             use super::*;
+
+            pub fn schema() -> Result<$crate::Vec<u8>, $crate::String> {
+                Ok($crate::Vec::new())
+            }
 
             pub fn init(config: &[$crate::u8_alias]) -> Result<$crate::Vec<u8>, $crate::String> {
                 $crate::runtime::init_with_config::<$config, _>(config, $apply)
@@ -163,6 +295,7 @@ macro_rules! plugin {
 }
 
 /// Exports a [`CordisPlugin`] trait implementation for `cordis:plugin@0.1.0`.
+#[cfg(feature = "runtime")]
 #[macro_export]
 macro_rules! export_plugin {
     ($plugin:ty) => {
@@ -189,6 +322,12 @@ macro_rules! export_plugin {
                 }
             }
 
+            impl $crate::wit::exports::cordis::plugin::config_schema::Guest for __CordisTraitGuest {
+                fn schema() -> Result<$crate::Vec<u8>, $crate::String> {
+                    $crate::__schema_trait_plugin::<$plugin>()
+                }
+            }
+
             $crate::wit::export_wit_plugin!(__CordisTraitGuest with_types_in $crate::wit);
         }
 
@@ -196,6 +335,10 @@ macro_rules! export_plugin {
         #[allow(dead_code)]
         pub mod __cordis_plugin_native {
             use super::*;
+
+            pub fn schema() -> Result<$crate::Vec<u8>, $crate::String> {
+                $crate::__schema_trait_plugin::<$plugin>()
+            }
 
             pub fn init(config: &[u8]) -> Result<$crate::Vec<u8>, $crate::String> {
                 $crate::__init_trait_plugin::<$plugin>(config)

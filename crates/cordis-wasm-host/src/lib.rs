@@ -13,7 +13,6 @@
 //! compiled so workspace-wide `wasm32-unknown-unknown` builds succeed cleanly.
 
 pub mod abi;
-pub mod bridge;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod bridges;
 pub mod error;
@@ -31,7 +30,7 @@ pub mod signature;
 pub use abi::{
     AgentInfoResponse, CancelTimerRequest, CancelTimerResponse, EnvGetRequest, EnvGetResponse,
     EnvListResponse, FsWatchEvent, FsWatchEventKind, GetPackageRequest, GetPackageResponse,
-    HttpErrorEnvelope, HttpRequestEnvelope, HttpResponseEnvelope, HttpRpcRequest, HttpRpcResponse,
+    HttpRequestEnvelope, HttpResponseEnvelope, HttpRpcRequest, HttpRpcResponse,
     ListPackagesResponse, LogRpcLevel, LogRpcRequest, POSTCARD_CONTENT_TYPE, PackageInfo,
     RegisterHeadHookRequest, RegisterHeadHookResponse, RegisterRouteRequest, RegisterRouteResponse,
     RenderFragmentRequest, RenderFragmentResponse, ResolvePackageRequest, ResolvePackageResponse,
@@ -39,7 +38,7 @@ pub use abi::{
     SERVICE_SSR, SERVICE_TIMER, ScheduleTimerRequest, ScheduleTimerResponse, SsrFragmentBody,
     SsrFragmentRequest, SsrFragmentResponse, SsrHeadElement, UnregisterHeadHookRequest,
     UnregisterHeadHookResponse, UnregisterRouteRequest, UnregisterRouteResponse, WasmEventEnvelope,
-    WasmPluginConfig, decode_postcard, encode_postcard, format_op_error,
+    WasmPluginConfig, decode_postcard, encode_postcard,
 };
 #[cfg(all(not(target_arch = "wasm32"), feature = "http-bridge"))]
 pub use bridges::http_client_rpc_service;
@@ -69,11 +68,11 @@ pub use http::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use limits::{
-    DEFAULT_EVENT_QUEUE_CAPACITY, DEFAULT_MAX_ACTIVE_TIMERS, DEFAULT_MAX_CACHED_COMPONENTS,
-    DEFAULT_MAX_CONCURRENT_INSTANCES, DEFAULT_MAX_GLOBAL_ACTIVE_TIMERS, DEFAULT_MAX_GLOBAL_ROUTES,
-    DEFAULT_MAX_ROUTES_PER_PLUGIN, DEFAULT_MIN_TIMER_INTERVAL_MS,
-    DEFAULT_POOL_TOTAL_COMPONENT_INSTANCES, DEFAULT_POOL_TOTAL_MEMORIES, DEFAULT_POOL_TOTAL_TABLES,
-    StoreDropTracker, WasmResourceLimits,
+    DEFAULT_EPOCH_DEADLINE, DEFAULT_EPOCH_TICK_INTERVAL, DEFAULT_EVENT_QUEUE_CAPACITY,
+    DEFAULT_MAX_ACTIVE_TIMERS, DEFAULT_MAX_CACHED_COMPONENTS, DEFAULT_MAX_CONCURRENT_INSTANCES,
+    DEFAULT_MAX_GLOBAL_ACTIVE_TIMERS, DEFAULT_MAX_GLOBAL_ROUTES, DEFAULT_MAX_ROUTES_PER_PLUGIN,
+    DEFAULT_MIN_TIMER_INTERVAL_MS, DEFAULT_POOL_TOTAL_COMPONENT_INSTANCES,
+    DEFAULT_POOL_TOTAL_MEMORIES, DEFAULT_POOL_TOTAL_TABLES, StoreDropTracker, WasmResourceLimits,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use loader::{

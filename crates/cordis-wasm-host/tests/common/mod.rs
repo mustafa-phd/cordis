@@ -2031,6 +2031,100 @@ pub fn build_timer_hop_loop_plugin_wasm(topic: &str) -> Vec<u8> {
     wat::parse_str(&wat).expect("valid timer-hop-loop component WAT")
 }
 
+/// Builds a Component Model `.wasm` binary exporting both `cordis:plugin/lifecycle@0.1.0`
+/// and `cordis:plugin/config-schema@0.1.0`, whose `schema()` returns `Ok(schema_bytes)`.
+pub fn build_schema_plugin_wasm(schema_bytes: &[u8]) -> Vec<u8> {
+    let schema_hex = escape_wat_bytes(schema_bytes);
+    let schema_len = schema_bytes.len();
+    let pages = (schema_len / 65536) + 2;
+
+    let wat = format!(
+        r#"
+(component
+  (core module $mem_mod
+    (memory (export "memory") {pages})
+    (global $bump (mut i32) (i32.const 4096))
+    (func (export "realloc") (param $old_ptr i32) (param $old_size i32) (param $align i32) (param $new_size i32) (result i32)
+      (local $ptr i32)
+      (local $mask i32)
+      (local.set $mask (i32.sub (local.get $align) (i32.const 1)))
+      (local.set $ptr (i32.and (i32.add (global.get $bump) (local.get $mask)) (i32.xor (local.get $mask) (i32.const -1))))
+      (global.set $bump (i32.add (local.get $ptr) (local.get $new_size)))
+      (local.get $ptr)
+    )
+  )
+  (core instance $mem_inst (instantiate $mem_mod))
+  (alias core export $mem_inst "memory" (core memory $memory))
+  (alias core export $mem_inst "realloc" (core func $realloc))
+
+  (core module $impl_mod
+    (import "env" "memory" (memory {pages}))
+    (data (i32.const 1024) "{schema_hex}")
+
+    (func (export "init") (param $cfg_ptr i32) (param $cfg_len i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.store (i32.const 260) (i32.const 0))
+      (i32.store (i32.const 264) (i32.const 0))
+      (i32.const 256)
+    )
+
+    (func (export "on-event") (param $ev_ptr i32) (param $ev_len i32) (param $payload_ptr i32) (param $payload_len i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.store (i32.const 260) (i32.const 0))
+      (i32.store (i32.const 264) (i32.const 0))
+      (i32.const 256)
+    )
+
+    (func (export "dispose") (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.const 256)
+    )
+
+    (func (export "schema") (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.store (i32.const 260) (i32.const 1024))
+      (i32.store (i32.const 264) (i32.const {schema_len}))
+      (i32.const 256)
+    )
+  )
+
+  (core instance $impl_inst (instantiate $impl_mod
+    (with "env" (instance
+      (export "memory" (memory $memory))
+    ))
+  ))
+
+  (func $lifted_init (param "config" (list u8)) (result (result (list u8) (error string)))
+    (canon lift (core func $impl_inst "init") (memory $memory) (realloc $realloc))
+  )
+  (func $lifted_on_event (param "event-name" string) (param "payload" (list u8)) (result (result (list u8) (error string)))
+    (canon lift (core func $impl_inst "on-event") (memory $memory) (realloc $realloc))
+  )
+  (func $lifted_dispose (result (result (error string)))
+    (canon lift (core func $impl_inst "dispose") (memory $memory) (realloc $realloc))
+  )
+  (func $lifted_schema (result (result (list u8) (error string)))
+    (canon lift (core func $impl_inst "schema") (memory $memory) (realloc $realloc))
+  )
+
+  (instance $lifecycle_inst
+    (export "init" (func $lifted_init))
+    (export "on-event" (func $lifted_on_event))
+    (export "dispose" (func $lifted_dispose))
+  )
+  (export "cordis:plugin/lifecycle@0.1.0" (instance $lifecycle_inst))
+
+  (instance $schema_inst
+    (export "schema" (func $lifted_schema))
+  )
+  (export "cordis:plugin/config-schema@0.1.0" (instance $schema_inst))
+)
+"#
+    );
+
+    wat::parse_str(&wat).expect("valid config-schema component WAT")
+}
+
 fn escape_wat_bytes(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 3);
     for &b in bytes {
