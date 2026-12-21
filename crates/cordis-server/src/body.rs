@@ -30,6 +30,9 @@ pub use crate::multipart::{FormData, FormEntry, encode_form_data, parse_form_dat
 use crate::multipart::{Multipart, MultipartLimits, extract_multipart_boundary};
 use crate::protocol::{BodyLimit, CompressionOptions, ProblemDetails, RouteDescriptor};
 use crate::route::RouteParams;
+use crate::sse::{SSE_CONTENT_TYPE, SseEvent};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::sse::{SseKeepAlive, SseStream};
 
 static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -660,6 +663,13 @@ impl Request {
     /// Gets a single request header value (case-insensitive).
     pub fn header(&self, name: &str) -> Option<String> {
         read(&self.inner.headers).get(name)
+    }
+
+    /// Returns the `Last-Event-ID` request header value in O(1) time, if present.
+    ///
+    /// Used by Server-Sent Events handlers to resume streams after a client reconnect.
+    pub fn last_event_id(&self) -> Option<String> {
+        self.header("last-event-id")
     }
 
     /// Mutates the request headers (for example removing `Accept` in middleware/handlers).
@@ -1593,6 +1603,53 @@ impl Response {
         self
     }
 
+    fn set_sse_default_headers(&self) {
+        let mut guard = lock(&self.inner);
+        if !guard.headers.has("content-type") {
+            guard.headers.set("content-type", SSE_CONTENT_TYPE);
+        }
+        if !guard.headers.has("cache-control") {
+            guard.headers.set("cache-control", "no-cache");
+        }
+        if !guard.headers.has("x-accel-buffering") {
+            guard.headers.set("x-accel-buffering", "no");
+        }
+    }
+
+    /// Streams Server-Sent Events (`text/event-stream`) from `stream`, defaulting
+    /// `content-type` to `text/event-stream`, `cache-control` to `no-cache`, and
+    /// `x-accel-buffering` to `no` without overwriting caller-supplied headers,
+    /// then delegates to [`Self::set_body_stream`].
+    pub fn sse<S, E>(&self, stream: S) -> &Self
+    where
+        S: Stream<Item = Result<SseEvent, E>> + Send + 'static,
+        E: Into<ServerError> + 'static,
+    {
+        self.set_sse_default_headers();
+        let byte_stream: BoxByteStream = Box::pin(stream.map(|item| match item {
+            Ok(event) => Ok(event.into_bytes()),
+            Err(err) => Err(err.into()),
+        }));
+        self.set_body_stream(byte_stream)
+    }
+
+    /// Streams Server-Sent Events (`text/event-stream`) from `stream` with periodic
+    /// keep-alive comment heartbeats configured by `keep_alive`, defaulting
+    /// `content-type` to `text/event-stream`, `cache-control` to `no-cache`, and
+    /// `x-accel-buffering` to `no` without overwriting caller-supplied headers,
+    /// then delegates to [`Self::set_body_stream`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn sse_with_keep_alive<S, E>(&self, stream: S, keep_alive: SseKeepAlive) -> &Self
+    where
+        S: Stream<Item = Result<SseEvent, E>> + Send + 'static,
+        E: Into<ServerError> + 'static,
+    {
+        self.set_sse_default_headers();
+        let sse_stream = SseStream::new(stream, keep_alive);
+        let byte_stream: BoxByteStream = Box::pin(sse_stream.map(|item| item.map_err(Into::into)));
+        self.set_body_stream(byte_stream)
+    }
+
     /// Sets a buffered UTF-8 HTML response body, defaulting `content-type` to
     /// `text/html; charset=utf-8` when absent (preserving any caller-set `content-type`),
     /// and marks the response as claimed.
@@ -2162,5 +2219,68 @@ mod tests {
             }
             _ => panic!("expected NativeFinalizedBody::Stream"),
         }
+    }
+
+    #[test]
+    fn request_last_event_id_reads_case_insensitively_in_o1() {
+        let mut hdrs = Headers::new();
+        hdrs.set("Last-Event-ID", "evt-99");
+        let req = Request::new("GET", "/events", hdrs, None, BodyLimit::default());
+        assert_eq!(req.last_event_id().as_deref(), Some("evt-99"));
+
+        let empty_req = Request::new("GET", "/events", Headers::new(), None, BodyLimit::default());
+        assert_eq!(empty_req.last_event_id(), None);
+    }
+
+    #[test]
+    fn response_sse_sets_default_headers_and_preserves_caller_overrides() {
+        use futures_util::FutureExt;
+        use std::convert::Infallible;
+
+        let res = Response::new();
+        res.sse(futures_util::stream::iter([Ok::<_, Infallible>(
+            SseEvent::new().id("1").unwrap().data("hello"),
+        )]));
+        assert!(res.claimed());
+        assert_eq!(
+            res.headers().get("content-type").as_deref(),
+            Some("text/event-stream")
+        );
+        assert_eq!(
+            res.headers().get("cache-control").as_deref(),
+            Some("no-cache")
+        );
+        assert_eq!(
+            res.headers().get("x-accel-buffering").as_deref(),
+            Some("no")
+        );
+        let body = res
+            .read_text()
+            .now_or_never()
+            .expect("sync iter stream resolves immediately")
+            .expect("sse read ok");
+        assert_eq!(body, "id: 1\ndata: hello\n\n");
+
+        // Preserves caller-supplied headers.
+        let custom = Response::new();
+        custom
+            .set_header("content-type", "text/event-stream; charset=utf-8")
+            .set_header("cache-control", "no-store")
+            .set_header("x-accel-buffering", "yes");
+        custom.sse(futures_util::stream::iter([Ok::<_, Infallible>(
+            SseEvent::new().data("override"),
+        )]));
+        assert_eq!(
+            custom.headers().get("content-type").as_deref(),
+            Some("text/event-stream; charset=utf-8")
+        );
+        assert_eq!(
+            custom.headers().get("cache-control").as_deref(),
+            Some("no-store")
+        );
+        assert_eq!(
+            custom.headers().get("x-accel-buffering").as_deref(),
+            Some("yes")
+        );
     }
 }

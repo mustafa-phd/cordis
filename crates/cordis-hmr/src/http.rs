@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cordis_core::integrity::blake3_hash;
+use cordis_server::sse::SseEvent;
 use cordis_wasm_host::manifest::constant_time_eq_32;
 use futures_util::stream;
 use ntex::http::StatusCode;
@@ -356,13 +357,12 @@ fn encode_event_chunk(format: EventWireFormat, env: &HmrEventEnvelope) -> Bytes 
         EventWireFormat::Sse => {
             let json = format_envelope_json(env);
             let event_type = env.event.event_type();
-            let mut frame = String::with_capacity(json.len() + 48);
-            let _ = write!(
-                frame,
-                "id: {}\nevent: {}\ndata: {}\n\n",
-                env.seq, event_type, json
-            );
-            Bytes::from(frame)
+            let frame = SseEvent::with_capacity(json.len() + 48)
+                .id(env.seq.to_string())
+                .and_then(|ev| ev.event(event_type))
+                .map(|ev| ev.data(json).into_bytes())
+                .unwrap_or_default();
+            Bytes::from(Vec::from(frame))
         }
         EventWireFormat::Postcard => Bytes::from(encode_postcard_frame(env).unwrap_or_default()),
     }
@@ -746,5 +746,25 @@ mod tests {
                 "expected Sec-Fetch-Site to be rejected: {invalid}"
             );
         }
+    }
+
+    #[test]
+    fn encode_event_chunk_formats_sse_frames_via_cordis_server_sse_event() {
+        let env = HmrEventEnvelope {
+            seq: 7,
+            timestamp_ms: 1_700_000_000_000,
+            event: ReloadEvent::Reloaded {
+                path: "/plugins/demo.wasm".to_owned(),
+                plugin_name: "demo".to_owned(),
+                replaced_fibers: 2,
+            },
+        };
+        let chunk = encode_event_chunk(EventWireFormat::Sse, &env);
+        let text = std::str::from_utf8(&chunk).expect("valid utf8");
+        let expected_json = format_envelope_json(&env);
+        assert_eq!(
+            text,
+            format!("id: 7\nevent: reloaded\ndata: {expected_json}\n\n")
+        );
     }
 }

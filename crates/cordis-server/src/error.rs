@@ -182,6 +182,12 @@ impl From<postcard::Error> for ServerError {
     }
 }
 
+impl From<std::convert::Infallible> for ServerError {
+    fn from(value: std::convert::Infallible) -> Self {
+        match value {}
+    }
+}
+
 impl fmt::Display for ServerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
