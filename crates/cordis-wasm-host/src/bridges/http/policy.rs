@@ -56,10 +56,7 @@ impl Default for WasmHttpPolicy {
             allowed_hosts: None,
             dns_cache_ttl: DEFAULT_DNS_CACHE_TTL,
             dns_cache_max_entries: DEFAULT_DNS_CACHE_MAX_ENTRIES,
-            dns_cache: Arc::new(DnsCache::new(
-                DEFAULT_DNS_CACHE_TTL,
-                DEFAULT_DNS_CACHE_MAX_ENTRIES,
-            )),
+            dns_cache: Arc::new(DnsCache::new()),
         }
     }
 }
@@ -110,14 +107,14 @@ impl WasmHttpPolicy {
     /// Sets the TTL for cached validated DNS lookups (`Duration::ZERO` disables caching).
     pub fn with_dns_cache_ttl(mut self, ttl: Duration) -> Self {
         self.dns_cache_ttl = ttl;
-        self.dns_cache = Arc::new(DnsCache::new(ttl, self.dns_cache_max_entries));
+        self.dns_cache = Arc::new(DnsCache::new());
         self
     }
 
     /// Sets the maximum number of `(host, port)` entries in the bounded DNS cache (`0` disables caching).
     pub fn with_dns_cache_max_entries(mut self, max_entries: usize) -> Self {
         self.dns_cache_max_entries = max_entries;
-        self.dns_cache = Arc::new(DnsCache::new(self.dns_cache_ttl, max_entries));
+        self.dns_cache = Arc::new(DnsCache::new());
         self
     }
 
@@ -204,7 +201,13 @@ impl WasmHttpPolicy {
                     ));
                 }
                 let now = Instant::now();
-                if let Some(cached) = self.dns_cache.get(normalized_domain.as_ref(), port, now) {
+                if let Some(cached) = self.dns_cache.get(
+                    normalized_domain.as_ref(),
+                    port,
+                    now,
+                    self.dns_cache_ttl,
+                    self.dns_cache_max_entries,
+                ) {
                     for addr in &cached {
                         self.check_ip(addr.ip())?;
                     }
@@ -230,6 +233,8 @@ impl WasmHttpPolicy {
                         port,
                         &resolved,
                         Instant::now(),
+                        self.dns_cache_ttl,
+                        self.dns_cache_max_entries,
                     );
                     resolved
                 }
