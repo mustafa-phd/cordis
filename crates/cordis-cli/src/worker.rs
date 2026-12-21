@@ -461,7 +461,7 @@ impl NativeRuntime {
             ) {
                 Ok(w) => w,
                 Err(err) => {
-                    runtime.shutdown().await;
+                    runtime.shutdown(None).await;
                     return Err(io_err(
                         std::io::ErrorKind::Other,
                         format!("failed to watch config file: {err}"),
@@ -1031,9 +1031,11 @@ impl NativeRuntime {
         }
     }
 
-    /// Cleanly disposes all watchers, active reload tasks, `Include`, preloaded fibers, and root
-    /// `Context` fibers so all Wasmtime `Store` instances drop deterministically before exit.
-    pub async fn shutdown(mut self) {
+    /// Cleanly disposes all watchers and active reload tasks, runs `before_shutdown` hooks with
+    /// the optional termination signal name, disposes `Include`, preloaded fibers, and root
+    /// `Context` fibers so all Wasmtime `Store` instances drop deterministically, and finally runs
+    /// `on_shutdown` hooks.
+    pub async fn shutdown(mut self, signal: Option<SignalKind>) {
         if let Some(unsub) = self.config_watch_unsub.take() {
             unsub();
         }
@@ -1051,9 +1053,20 @@ impl NativeRuntime {
         while self.in_flight_reloads.join_next().await.is_some() {}
         self.in_flight_paths.clear();
         self.watched_plugins.clear();
-        let _ = self.include.dispose().await;
-        dispose_preloaded_and_root(&self.preloaded, &self.ctx).await;
-        self._rpc_bridges.dispose();
+
+        let signal_name = signal.map(SignalKind::as_str);
+        let include = &self.include;
+        let preloaded = &self.preloaded;
+        let ctx = &self.ctx;
+        let rpc_bridges = &self._rpc_bridges;
+        let _ = ctx
+            .shutdown_with_teardown(signal_name, || async move {
+                let _ = include.dispose().await;
+                dispose_preloaded_and_root(preloaded, ctx).await;
+                rpc_bridges.dispose();
+                Ok(())
+            })
+            .await;
     }
 }
 
@@ -1136,17 +1149,17 @@ pub async fn run_in_process_with_env(
         .into(),
     ]);
 
-    loop {
+    let shutdown_signal = loop {
         tokio::select! {
             sig = wait_for_termination_signal() => {
                 logger.info(vec![format!("shutting down cordis in-process ({sig})").into()]);
-                break;
+                break Some(sig);
             }
             () = runtime.next_watch_event(&logger), if config.watch => {}
         }
-    }
+    };
 
-    runtime.shutdown().await;
+    runtime.shutdown(shutdown_signal).await;
     Ok(0)
 }
 
@@ -1220,7 +1233,7 @@ pub async fn run_supervised_worker(
     )
     .await
     {
-        runtime.shutdown().await;
+        runtime.shutdown(None).await;
         return Err(err);
     }
 
@@ -1235,24 +1248,24 @@ pub async fn run_supervised_worker(
 
     let mut ipc_stream = Box::pin(into_message_stream(reader, max_frame_size));
 
-    loop {
+    let shutdown_signal = loop {
         tokio::select! {
             maybe_msg = ipc_stream.next() => {
                 match maybe_msg {
                     Some(Ok(IpcMessage::Exit(payload))) => {
                         let sig = payload.signal.unwrap_or(SignalKind::SigTerm);
                         logger.info(vec![format!("terminated by {sig}").into()]);
-                        break;
+                        break Some(sig);
                     }
                     Some(Ok(_)) => {}
                     Some(Err(err)) => {
                         logger.warn(vec![format!("worker IPC error: {err}").into()]);
-                        break;
+                        break None;
                     }
                     None => {
                         // Parent process disconnected; exit cleanly without requesting reload.
                         logger.info(vec!["parent process disconnected".into()]);
-                        break;
+                        break None;
                     }
                 }
             }
@@ -1265,7 +1278,7 @@ pub async fn run_supervised_worker(
                     timestamp_ms: now_epoch_ms(),
                 });
                 if write_frame(&mut writer, &hb, max_frame_size).await.is_err() {
-                    break;
+                    break None;
                 }
             }
             () = runtime.next_watch_event(&logger), if watch_enabled => {}
@@ -1280,12 +1293,12 @@ pub async fn run_supervised_worker(
                 )
                 .await;
                 logger.info(vec![format!("terminated by {sig}").into()]);
-                break;
+                break Some(sig);
             }
         }
-    }
+    };
 
-    runtime.shutdown().await;
+    runtime.shutdown(shutdown_signal).await;
     Ok(0)
 }
 

@@ -1366,19 +1366,19 @@ pub async fn run_dev(
         .into(),
     ]);
 
-    loop {
+    let shutdown_signal = loop {
         tokio::select! {
             sig = wait_for_termination_signal() => {
                 logger.info(vec![format!("shutting down cordis dev ({sig})").into()]);
-                break;
+                break Some(sig);
             }
             () = runtime.next_watch_event(&logger) => {}
             _event = coordinator.next_event(&logger) => {}
         }
-    }
+    };
 
     coordinator.shutdown().await;
-    runtime.shutdown().await;
+    runtime.shutdown(shutdown_signal).await;
     Ok(0)
 }
 

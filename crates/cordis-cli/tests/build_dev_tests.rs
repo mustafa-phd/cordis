@@ -862,7 +862,7 @@ fi
         );
 
         coordinator.shutdown().await;
-        runtime.shutdown().await;
+        runtime.shutdown(None).await;
     }
 
     #[test]
@@ -1027,6 +1027,6 @@ fi
         );
 
         coordinator.shutdown().await;
-        runtime.shutdown().await;
+        runtime.shutdown(None).await;
     }
 }
