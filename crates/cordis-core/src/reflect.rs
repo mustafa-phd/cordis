@@ -191,7 +191,7 @@ impl AdmissionEntry {
 /// Per-fiber local admission overrides (no inherited ancestor entries).
 #[derive(Default)]
 pub(crate) struct LocalAdmission {
-    /// Own provisions matching `base_ctx.realm_of(name)`.
+    /// Own provisions matching `base_scope.realm_of(root, name)`.
     pub(crate) own_provisions: HashMap<String, AdmissionEntry>,
     /// Own `committed` (when active) or `inject` (when inactive) entries.
     pub(crate) own_inject: HashMap<String, AdmissionEntry>,
@@ -241,9 +241,9 @@ pub(crate) struct AdmissionCache {
 /// - `None`: no fiber declares the service, or the walk crosses an isolation boundary for `name`.
 pub fn locate(ctx: &Context, name: &str) -> Option<Located> {
     let fiber = ctx.fiber();
-    let base_ctx = fiber.base_ctx();
-    let same_isolate = Arc::ptr_eq(&ctx.inner.isolate_named, &base_ctx.inner.isolate_named)
-        || ctx.isolate_version(name) == base_ctx.isolate_version(name);
+    let base_scope = fiber.base_scope();
+    let same_isolate = Arc::ptr_eq(&ctx.inner.isolate_named, base_scope.isolate_named())
+        || ctx.isolate_version(name) == base_scope.isolate_version(name);
 
     if same_isolate {
         return fiber.lookup_admission_named(name);
@@ -450,17 +450,17 @@ impl ServiceRegistryInner {
             ));
         }
 
-        let base_ctx = def_fiber.base_ctx();
+        let base_scope = def_fiber.base_scope();
         let (same_isolate, def_ctx_owned) = match shadow_opt {
             None => {
-                let same = Arc::ptr_eq(&ctx.inner.isolate_named, &base_ctx.inner.isolate_named)
-                    || ctx.isolate_version(S::NAME) == base_ctx.isolate_version(S::NAME);
+                let same = Arc::ptr_eq(&ctx.inner.isolate_named, base_scope.isolate_named())
+                    || ctx.isolate_version(S::NAME) == base_scope.isolate_version(S::NAME);
                 (same, None)
             }
             Some(_) => {
                 let def_ctx = ctx.def_site();
-                let same = Arc::ptr_eq(&def_ctx.inner.isolate_named, &base_ctx.inner.isolate_named)
-                    || def_ctx.isolate_version(S::NAME) == base_ctx.isolate_version(S::NAME);
+                let same = Arc::ptr_eq(&def_ctx.inner.isolate_named, base_scope.isolate_named())
+                    || def_ctx.isolate_version(S::NAME) == base_scope.isolate_version(S::NAME);
                 (same, Some(def_ctx))
             }
         };

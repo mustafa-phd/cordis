@@ -1,7 +1,7 @@
 use crate::component::{
     ComponentRuntime, FiberLifecycleEvent, Inject, ReplaceEvent, StatusChange, StatusEvent,
 };
-use crate::context::{Context, RealmId, RootState};
+use crate::context::{BaseContextScope, Context, RealmId, RootState};
 use crate::diagnostics::{Place, Timestamp};
 use crate::error::{CoreError, FiberError, FiberErrorCode, UpdateSupersededError};
 use crate::events::{AsyncCascadeMode, EventEmitter, EventEmitterInner, EventKey, EventOptions};
@@ -1127,7 +1127,7 @@ pub(crate) struct FiberInner {
     events: Arc<EventEmitterInner>,
     options: FiberOptions,
     use_root_deadlines: bool,
-    base_ctx: OnceLock<Context>,
+    base_scope: OnceLock<BaseContextScope>,
     parent: OnceLock<Context>,
     local_admission: RwLock<LocalAdmission>,
     admission_cache: RwLock<AdmissionCache>,
@@ -1150,7 +1150,7 @@ impl Fiber {
             events: Arc::new(EventEmitterInner::new("ctx.fiber")),
             options: FiberOptions::default(),
             use_root_deadlines: cfg!(not(target_arch = "wasm32")),
-            base_ctx: OnceLock::new(),
+            base_scope: OnceLock::new(),
             parent: OnceLock::new(),
             local_admission: RwLock::new(LocalAdmission::default()),
             admission_cache: RwLock::new(AdmissionCache::default()),
@@ -1188,7 +1188,10 @@ impl Fiber {
     }
 
     pub(crate) fn attach_root_ctx(&self, ctx: Context) {
-        let _ = self.inner.base_ctx.set(ctx.clone());
+        let _ = self
+            .inner
+            .base_scope
+            .set(BaseContextScope::from_context(&ctx));
         {
             let mut data = write(&self.inner.data);
             data.ctx = Some(ctx.clone());
@@ -1220,7 +1223,7 @@ impl Fiber {
                 events: Arc::new(EventEmitterInner::new("ctx.fiber")),
                 options,
                 use_root_deadlines,
-                base_ctx: OnceLock::new(),
+                base_scope: OnceLock::new(),
                 parent: parent_cell,
                 local_admission: RwLock::new(LocalAdmission::default()),
                 admission_cache: RwLock::new(AdmissionCache::default()),
@@ -1257,7 +1260,10 @@ impl Fiber {
         };
 
         let fiber_ctx = parent.with_fiber(fiber.clone());
-        let _ = fiber.inner.base_ctx.set(fiber_ctx.clone());
+        let _ = fiber
+            .inner
+            .base_scope
+            .set(BaseContextScope::from_context(&fiber_ctx));
         write(&fiber.inner.data).ctx = Some(fiber_ctx);
 
         let fiber_for_setup = fiber.clone();
@@ -1332,7 +1338,40 @@ impl Fiber {
         }
 
         self.wait_inertia().await;
-        write(&self.inner.data).failure = None;
+        let dropped_data = {
+            let initial_cfg: Arc<dyn Any + Send + Sync> = Arc::new(());
+            let mut data = write(&self.inner.data);
+            (
+                data.ctx.take(),
+                data.root_ctx.take(),
+                data.runtime.take(),
+                data.parent_disposer.take(),
+                std::mem::take(&mut data.staged),
+                data.committed.take(),
+                std::mem::take(&mut data.provisions),
+                std::mem::take(&mut data.disposables),
+                data.signal.take(),
+                data.failure.take(),
+                std::mem::replace(
+                    &mut data.validation,
+                    ValidationState::Fulfilled {
+                        raw: Arc::clone(&initial_cfg),
+                        value: initial_cfg,
+                    },
+                ),
+            )
+        };
+        let dropped_local = {
+            let mut local = write(&self.inner.local_admission);
+            std::mem::take(&mut *local)
+        };
+        let dropped_cache = {
+            let mut cache = write(&self.inner.admission_cache);
+            std::mem::take(&mut *cache)
+        };
+        drop(dropped_cache);
+        drop(dropped_local);
+        drop(dropped_data);
     }
 
     /// Unique identifier within the component registry (`0` for the root fiber).
@@ -1345,21 +1384,34 @@ impl Fiber {
         self.inner.id == 0
     }
 
-    /// Returns the immutable base context of this fiber without locking.
+    /// Returns the immutable acyclic base scope of this fiber without locking.
     #[inline]
-    pub(crate) fn base_ctx(&self) -> &Context {
+    pub(crate) fn base_scope(&self) -> &BaseContextScope {
         self.inner
-            .base_ctx
+            .base_scope
             .get()
-            .expect("fiber base_ctx not initialized")
+            .expect("fiber base_scope not initialized")
+    }
+
+    #[inline]
+    pub(crate) fn root_state(&self) -> &RootState {
+        &self.inner.root
     }
 
     /// Returns the context owned by this fiber.
     pub fn ctx(&self) -> Context {
-        read(&self.inner.data)
-            .ctx
-            .clone()
-            .expect("fiber ctx not initialized")
+        let data = read(&self.inner.data);
+        if let Some(ctx) = &data.ctx {
+            return ctx.clone();
+        }
+        let generation = data.generation;
+        drop(data);
+        Context::from_base_scope(
+            self.base_scope(),
+            Arc::clone(&self.inner.root),
+            self.clone(),
+            generation,
+        )
     }
 
     pub(crate) fn root_ctx(&self) -> Option<Context> {
@@ -1763,7 +1815,7 @@ impl Fiber {
         };
 
         let id = NEXT_EFFECT_ID.fetch_add(1, Ordering::Relaxed);
-        let fiber_for_finalize = self.clone();
+        let weak_fiber: Weak<FiberInner> = Arc::downgrade(&self.inner);
         let entry = Arc::new(EffectEntry {
             id,
             label,
@@ -1773,9 +1825,9 @@ impl Fiber {
             disposer: Mutex::new(disposer),
             disposed: AtomicBool::new(false),
             on_finalize: Mutex::new(Some(Box::new(move || {
-                write(&fiber_for_finalize.inner.data)
-                    .disposables
-                    .remove(&id);
+                if let Some(inner) = weak_fiber.upgrade() {
+                    write(&inner.data).disposables.remove(&id);
+                }
             }))),
         });
 
@@ -1798,6 +1850,7 @@ impl Fiber {
         write(&self.inner.data)
             .disposables
             .remove(&disposable.entry.id);
+        let _ = lock(&disposable.entry.on_finalize).take();
     }
 
     /// Returns diagnostic [`EffectMetadata`] trees for all effects currently registered on this fiber.
@@ -2015,17 +2068,14 @@ impl Fiber {
         let Some(parent_ctx) = self.parent() else {
             return HashMap::new();
         };
-        let base_ctx = self.base_ctx();
-        let parent_base = parent_ctx.fiber().base_ctx();
-        if Arc::ptr_eq(
-            &base_ctx.inner.isolate_named,
-            &parent_base.inner.isolate_named,
-        ) {
+        let base_scope = self.base_scope();
+        let parent_base = parent_ctx.fiber().base_scope();
+        if Arc::ptr_eq(base_scope.isolate_named(), parent_base.isolate_named()) {
             return HashMap::new();
         }
         let mut isolated = HashMap::new();
-        for (name, f_entry) in base_ctx.inner.isolate_named.iter() {
-            let p_ver = parent_base.inner.isolate_named.get(name).map(|e| e.version);
+        for (name, f_entry) in base_scope.isolate_named().iter() {
+            let p_ver = parent_base.isolate_named().get(name).map(|e| e.version);
             if p_ver != Some(f_entry.version) {
                 isolated.insert(name.clone(), f_entry.realm);
             }
@@ -2034,7 +2084,7 @@ impl Fiber {
     }
 
     fn rebuild_local_admission(&self) {
-        let base_ctx = self.base_ctx();
+        let base_scope = self.base_scope();
         let isolated_from_parent = self.compute_isolated_from_parent();
 
         let (committed, inject_names, own_provisions_raw) = {
@@ -2085,7 +2135,7 @@ impl Fiber {
 
         let mut own_provisions = HashMap::new();
         for (name, realm, impl_) in own_provisions_raw {
-            if base_ctx.realm_of(&name) == Some(realm) {
+            if base_scope.realm_of(&self.inner.root, &name) == Some(realm) {
                 own_provisions.insert(
                     name,
                     AdmissionEntry {
@@ -2129,7 +2179,7 @@ impl Fiber {
                 .or_default()
                 .push(Arc::clone(&impl_));
         }
-        if self.base_ctx().realm_of(&name) == Some(realm) {
+        if self.base_scope().realm_of(&self.inner.root, &name) == Some(realm) {
             let mut local = write(&self.inner.local_admission);
             local.own_provisions.insert(
                 name.clone(),
@@ -2164,7 +2214,7 @@ impl Fiber {
             }
             next_last
         };
-        if self.base_ctx().realm_of(name) == Some(isolate) {
+        if self.base_scope().realm_of(&self.inner.root, name) == Some(isolate) {
             let mut local = write(&self.inner.local_admission);
             if let Some(impl_) = remaining {
                 local.own_provisions.insert(

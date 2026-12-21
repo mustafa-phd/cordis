@@ -392,7 +392,8 @@ impl PendingProviderIndex {
         let mut by_lower_name: HashMap<String, Vec<usize>> = HashMap::new();
 
         for (idx, (fiber, missing)) in pending.into_iter().enumerate() {
-            let base_ctx = fiber.base_ctx();
+            let base_scope = fiber.base_scope();
+            let root = fiber.root_state();
 
             // Index live provisions under a single read lock.
             for (svc_name, realm) in fiber.live_provisions() {
@@ -409,7 +410,7 @@ impl PendingProviderIndex {
             // Index declared `runtime.provide()` entries and lowercased `runtime.name()`.
             if let Some(runtime) = fiber.runtime() {
                 for svc_name in runtime.provide() {
-                    let realm = base_ctx.realm_of(svc_name);
+                    let realm = base_scope.realm_of(root, svc_name);
                     let list = by_realm_service
                         .entry(realm)
                         .or_default()
@@ -446,7 +447,10 @@ impl PendingProviderIndex {
     /// for `service_name` visible in `consumer_idx`'s isolation realm.
     fn candidates_for(&self, consumer_idx: usize, service_name: &str, out: &mut Vec<usize>) {
         out.clear();
-        let consumer_realm = self.fibers[consumer_idx].base_ctx().realm_of(service_name);
+        let consumer = &self.fibers[consumer_idx];
+        let consumer_realm = consumer
+            .base_scope()
+            .realm_of(consumer.root_state(), service_name);
         let exact: &[usize] = self
             .by_realm_service
             .get(&consumer_realm)
@@ -476,7 +480,12 @@ impl PendingProviderIndex {
                 out.push(a);
                 i += 1;
             } else if b < a {
-                if self.fibers[b].base_ctx().realm_of(service_name) == consumer_realm {
+                let candidate = &self.fibers[b];
+                if candidate
+                    .base_scope()
+                    .realm_of(candidate.root_state(), service_name)
+                    == consumer_realm
+                {
                     out.push(b);
                 }
                 j += 1;
@@ -491,7 +500,12 @@ impl PendingProviderIndex {
         }
         while j < by_name.len() {
             let b = by_name[j];
-            if self.fibers[b].base_ctx().realm_of(service_name) == consumer_realm {
+            let candidate = &self.fibers[b];
+            if candidate
+                .base_scope()
+                .realm_of(candidate.root_state(), service_name)
+                == consumer_realm
+            {
                 out.push(b);
             }
             j += 1;
@@ -618,7 +632,7 @@ fn collect_pending_state(registry: &ComponentRegistryInner) -> Vec<(Fiber, Vec<S
 
 #[inline]
 fn realm_cache_key(fiber: &Fiber) -> usize {
-    let isolate_named = &fiber.base_ctx().inner.isolate_named;
+    let isolate_named = fiber.base_scope().isolate_named();
     if isolate_named.is_empty() {
         0
     } else {
@@ -653,10 +667,11 @@ impl<'a> SuggestionBatchCache<'a> {
         }
         let key = realm_cache_key(fiber);
         if !self.realm_services.contains_key(&key) {
-            let base_ctx = fiber.base_ctx();
+            let base_scope = fiber.base_scope();
+            let root = fiber.root_state();
             let mut names: BTreeSet<&'a str> = BTreeSet::new();
             for (name, isolate) in self.snapshot {
-                if base_ctx.realm_of(name) == Some(*isolate) {
+                if base_scope.realm_of(root, name) == Some(*isolate) {
                     names.insert(name.as_str());
                 }
             }
