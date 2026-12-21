@@ -37,7 +37,10 @@ pub use host::{
     is_native_dynamic_library, is_wasm_specifier,
 };
 #[cfg(not(target_arch = "wasm32"))]
-pub use host::{ActiveWasmPlugin, WasmPluginTable, build_spec_spawner_with_wasm};
+pub use host::{
+    ActiveWasmPlugin, WasmPluginTable, build_spec_spawner_with_wasm, parse_decl_wasm_manifest,
+    validate_decl_wasm_config,
+};
 use tree::{ActiveTree, IncrementalOutcome};
 
 /// Supported on-disk configuration file formats.

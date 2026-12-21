@@ -611,6 +611,73 @@ impl WasmFsScope {
     pub fn root_url(&self) -> &Url {
         &self.root_url
     }
+
+    /// Derives a child [`WasmFsScope`] confined strictly inside `self.root_url`.
+    ///
+    /// Rejects absolute host paths, URL schemes, `..` traversal escapes, and (when both
+    /// directories exist on a `file://` mount) symlink escapes outside the workspace root.
+    pub fn sub_scope(&self, sub_root: &str) -> Result<Self, WasmHostError> {
+        let trimmed = sub_root.trim();
+        if trimmed.is_empty() {
+            return Err(WasmHostError::InvalidManifest(
+                "manifest fs_root cannot be empty".to_owned(),
+            ));
+        }
+        if trimmed == "." || trimmed == "./" {
+            return Ok(self.clone());
+        }
+        if trimmed.contains("://") {
+            return Err(WasmHostError::CapabilityDenied(format!(
+                "fs_root {sub_root:?} cannot specify a URL scheme; must be relative to workspace root"
+            )));
+        }
+        if trimmed.starts_with('/') || trimmed.starts_with('\\') {
+            return Err(WasmHostError::CapabilityDenied(format!(
+                "fs_root {sub_root:?} cannot be an absolute path; must be relative to workspace root"
+            )));
+        }
+        // Reject Windows drive-letter prefixes (e.g., `C:...`), NUL bytes, and any `..` segment
+        // before URL resolution (RFC 3986 clamps `..` at `/` for root URLs like `memory:///`).
+        if trimmed.contains('\0')
+            || trimmed.split(['/', '\\']).any(|seg| seg == "..")
+            || (trimmed.len() >= 2
+                && trimmed.as_bytes()[0].is_ascii_alphabetic()
+                && trimmed.as_bytes()[1] == b':')
+        {
+            return Err(WasmHostError::CapabilityDenied(format!(
+                "fs_root {sub_root:?} contains forbidden path traversal, prefix, or NUL byte"
+            )));
+        }
+        let resolved = resolve_path(trimmed, Some(&self.root_url)).map_err(|err| {
+            WasmHostError::CapabilityDenied(format!("invalid fs_root {sub_root:?}: {err}"))
+        })?;
+        assert_location(&resolved).map_err(|err| {
+            WasmHostError::CapabilityDenied(format!("invalid fs_root {sub_root:?}: {err}"))
+        })?;
+        if !resolved.as_str().starts_with(self.root_url.as_str()) {
+            return Err(WasmHostError::CapabilityDenied(format!(
+                "access denied: fs_root {sub_root:?} escapes workspace root"
+            )));
+        }
+
+        // If backed by local `file://` URLs and the target already exists, verify canonical
+        // containment immediately to reject symlinked `fs_root` escapes.
+        if self.root_url.scheme() == "file"
+            && let (Ok(parent_path), Ok(child_path)) =
+                (self.root_url.to_file_path(), resolved.to_file_path())
+            && let (Ok(canon_parent), Ok(canon_child)) = (
+                std::fs::canonicalize(&parent_path),
+                std::fs::canonicalize(&child_path),
+            )
+            && !canon_child.starts_with(&canon_parent)
+        {
+            return Err(WasmHostError::CapabilityDenied(format!(
+                "access denied: fs_root {sub_root:?} symlink escapes workspace root"
+            )));
+        }
+
+        Self::new(self.fs.clone(), resolved)
+    }
 }
 
 /// Per-store state held inside each `wasmtime::Store<WasmStoreState>`.

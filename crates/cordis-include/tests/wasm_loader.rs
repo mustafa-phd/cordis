@@ -386,3 +386,236 @@ async fn apply_isolate_plan_enforces_context_isolation_realms() {
     .unwrap();
     assert_eq!(host.applied_isolates().len(), 1);
 }
+
+#[tokio::test]
+async fn declarative_wasm_manifest_enforces_fields_and_stores_arc_manifest() {
+    let temp = TempDir::new("wasm-manifest-ok");
+    let wasm_bytes = build_config_echo_plugin_wasm();
+    let wasm_hash = cordis_wasm_host::sha256_hex(&wasm_bytes);
+    let wasm_path = temp.path.join("manifest-echo.wasm");
+    std::fs::write(&wasm_path, &wasm_bytes).unwrap();
+    let canonical_path = std::fs::canonicalize(&wasm_path).unwrap();
+
+    let yaml = format!(
+        r#"- id: echo-manifest
+  name: {wasm}
+  events:
+    - "demo:ping"
+  fs_root: "sub-a"
+  sha256: "{hash}"
+  limits:
+    max_payload_bytes: 1024
+    max_subscriptions: 4
+  config_schema:
+    strict: true
+    fields:
+      greeting:
+        type: string
+        required: true
+      retries:
+        type: int
+        required: false
+  config:
+    greeting: "hello-manifest"
+    retries: 2
+"#,
+        wasm = wasm_path.display(),
+        hash = wasm_hash,
+    );
+
+    let mut tree = BTreeMap::new();
+    tree.insert("cordis.yml".to_owned(), MemoryTree::text(yaml));
+    tree.insert("sub-a/readme.txt".to_owned(), MemoryTree::text("ok"));
+    let mem = Arc::new(MemoryFs::new());
+    mem.populate("memory:///", &tree).unwrap();
+    let fs = Fs::new();
+    let guard = fs.mount("memory:", Arc::clone(&mem) as Arc<dyn FsProvider>);
+    std::mem::forget(guard);
+
+    let ws_scope =
+        cordis_wasm_host::WasmFsScope::new(fs.clone(), url::Url::parse("memory:///").unwrap())
+            .unwrap();
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_fs_scope(ws_scope);
+
+    let ctx = Context::new();
+    let include = Include::start_with_wasm_loader(
+        ctx,
+        fs,
+        IncludeConfig {
+            path: "memory:///cordis.yml".to_owned(),
+            watch: false,
+            ..IncludeConfig::default()
+        },
+        ComponentMap::new(),
+        loader,
+        None,
+    )
+    .await
+    .unwrap();
+    include.settle().await.unwrap();
+
+    let table = include.wasm_plugins();
+    let active = table
+        .get(&canonical_path)
+        .expect("active wasm plugin recorded");
+    assert!(active.manifest.allowed_events.contains("demo:ping"));
+    assert_eq!(active.manifest.fs_root.as_deref(), Some("sub-a"));
+    let limits = active
+        .manifest
+        .limits
+        .as_ref()
+        .expect("limits must be recorded");
+    assert_eq!(limits.max_payload_bytes, Some(1024));
+    assert_eq!(limits.max_subscriptions, Some(4));
+    assert_eq!(
+        active.manifest.expected_sha256.as_deref(),
+        Some(wasm_hash.as_str())
+    );
+
+    include.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn declarative_wasm_manifest_fails_fast_before_spawning_first_plugin() {
+    let temp = TempDir::new("wasm-manifest-fail-fast");
+    let wasm_bytes = build_config_echo_plugin_wasm();
+    let good_wasm = temp.path.join("good.wasm");
+    let bad_wasm = temp.path.join("bad.wasm");
+    std::fs::write(&good_wasm, &wasm_bytes).unwrap();
+    std::fs::write(&bad_wasm, &wasm_bytes).unwrap();
+
+    // Case 1: second entry has escaping fs_root -> fails before first plugin spawns.
+    let yaml_escape = format!(
+        r#"- id: first-good
+  name: {good}
+- id: second-bad-fs
+  name: {bad}
+  fs_root: "../escape"
+"#,
+        good = good_wasm.display(),
+        bad = bad_wasm.display(),
+    );
+
+    // Case 2: second entry violates config_schema -> fails before first plugin spawns.
+    let yaml_bad_cfg = format!(
+        r#"- id: first-good
+  name: {good}
+- id: second-bad-cfg
+  name: {bad}
+  config_schema:
+    allow_unknown: false
+    fields:
+      port:
+        type: int
+        required: true
+  config:
+    port: "not-an-int"
+"#,
+        good = good_wasm.display(),
+        bad = bad_wasm.display(),
+    );
+
+    // Case 3: second entry has zero limit -> fails before first plugin spawns.
+    let yaml_zero_limit = format!(
+        r#"- id: first-good
+  name: {good}
+- id: second-zero-limit
+  name: {bad}
+  limits:
+    max_payload_bytes: 0
+"#,
+        good = good_wasm.display(),
+        bad = bad_wasm.display(),
+    );
+
+    for (label, yaml) in [
+        ("escaping fs_root", yaml_escape),
+        ("config_schema mismatch", yaml_bad_cfg),
+        ("zero limit", yaml_zero_limit),
+    ] {
+        let mut tree = BTreeMap::new();
+        tree.insert("cordis.yml".to_owned(), MemoryTree::text(yaml));
+        let mem = Arc::new(MemoryFs::new());
+        mem.populate("memory:///", &tree).unwrap();
+        let fs = Fs::new();
+        let guard = fs.mount("memory:", Arc::clone(&mem) as Arc<dyn FsProvider>);
+        std::mem::forget(guard);
+
+        let ws_scope =
+            cordis_wasm_host::WasmFsScope::new(fs.clone(), url::Url::parse("memory:///").unwrap())
+                .unwrap();
+        let loader = WasmPluginLoader::with_defaults()
+            .unwrap()
+            .with_fs_scope(ws_scope);
+
+        let res = Include::start_with_wasm_loader(
+            Context::new(),
+            fs,
+            IncludeConfig {
+                path: "memory:///cordis.yml".to_owned(),
+                watch: false,
+                ..IncludeConfig::default()
+            },
+            ComponentMap::new(),
+            loader,
+            None,
+        )
+        .await;
+        assert!(res.is_err(), "expected fail-fast error for case: {label}");
+    }
+}
+
+#[tokio::test]
+async fn declarative_wasm_manifest_rejects_sha256_mismatch() {
+    let temp = TempDir::new("wasm-manifest-sha-mismatch");
+    let wasm_path = temp.path.join("tampered.wasm");
+    std::fs::write(&wasm_path, build_config_echo_plugin_wasm()).unwrap();
+
+    let yaml = format!(
+        r#"- id: tampered
+  name: {wasm}
+  sha256: "{wrong}"
+"#,
+        wasm = wasm_path.display(),
+        wrong = "0".repeat(64),
+    );
+
+    let mut tree = BTreeMap::new();
+    tree.insert("cordis.yml".to_owned(), MemoryTree::text(yaml));
+    let mem = Arc::new(MemoryFs::new());
+    mem.populate("memory:///", &tree).unwrap();
+    let fs = Fs::new();
+    let guard = fs.mount("memory:", Arc::clone(&mem) as Arc<dyn FsProvider>);
+    std::mem::forget(guard);
+
+    let loader = WasmPluginLoader::with_defaults().unwrap();
+    let include = Include::start_with_wasm_loader(
+        Context::new(),
+        fs,
+        IncludeConfig {
+            path: "memory:///cordis.yml".to_owned(),
+            watch: false,
+            ..IncludeConfig::default()
+        },
+        ComponentMap::new(),
+        loader,
+        None,
+    )
+    .await
+    .unwrap();
+    let _ = include.settle().await;
+    let children = include.children();
+    assert_eq!(children.len(), 1);
+    assert_eq!(
+        children[0].1.state(),
+        FiberState::Failed,
+        "declarative .wasm plugin with mismatched sha256 must fail to activate"
+    );
+    assert!(
+        include.wasm_plugins().is_empty(),
+        "tampered .wasm plugin must not be recorded as active"
+    );
+    include.dispose().await.unwrap();
+}

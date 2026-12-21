@@ -455,6 +455,13 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
         .expect("--wasm option should register");
     run_cmd
         .option(
+            "--wasm-manifest [...path:string]",
+            "Attach a binary postcard (or explicit .json) manifest to a --wasm plugin (repeatable)",
+            OptionConfig::default(),
+        )
+        .expect("--wasm-manifest option should register");
+    run_cmd
+        .option(
             "--wasm-inject [...service:string]",
             "Grant host service capabilities to preloaded --wasm plugins (repeatable)",
             OptionConfig::default(),
@@ -506,6 +513,14 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
 
         if let Some(wasm_opt) = argv.options.get("wasm") {
             extract_wasm_paths(wasm_opt, &mut worker_config.wasm_plugins)?;
+        }
+
+        if let Some(manifest_opt) = argv.options.get("wasmManifest") {
+            extract_string_list(
+                manifest_opt,
+                "--wasm-manifest",
+                &mut worker_config.wasm_manifests,
+            )?;
         }
 
         if let Some(inject_opt) = argv.options.get("wasmInject") {
@@ -651,6 +666,13 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
         .expect("--wasm option should register");
     dev_cmd
         .option(
+            "--wasm-manifest [...path:string]",
+            "Attach a binary postcard (or explicit .json) manifest to a --wasm plugin (repeatable)",
+            OptionConfig::default(),
+        )
+        .expect("--wasm-manifest option should register");
+    dev_cmd
+        .option(
             "--wasm-inject [...service:string]",
             "Grant host service capabilities to preloaded --wasm plugins (repeatable)",
             OptionConfig::default(),
@@ -699,6 +721,14 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
 
         if let Some(wasm_opt) = argv.options.get("wasm") {
             extract_wasm_paths(wasm_opt, &mut worker_config.wasm_plugins)?;
+        }
+
+        if let Some(manifest_opt) = argv.options.get("wasmManifest") {
+            extract_string_list(
+                manifest_opt,
+                "--wasm-manifest",
+                &mut worker_config.wasm_manifests,
+            )?;
         }
 
         if let Some(inject_opt) = argv.options.get("wasmInject") {

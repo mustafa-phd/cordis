@@ -257,6 +257,7 @@ fn postcard_ipc_roundtrips_all_message_types_and_enforces_frame_limits() {
                 watch: true,
                 log_level: Some("info,http=debug,http:client=warn".to_string()),
                 wasm_plugins: vec!["plugin.wasm".to_string()],
+                wasm_manifests: Vec::new(),
                 wasm_inject: vec!["logger".to_string(), "env".to_string()],
                 env_allow: vec!["PUBLIC_API".to_string()],
                 plugin_builds: vec![cordis_cli::PluginBuildConfig {
@@ -767,4 +768,53 @@ fn env_loader_cascade_precedence_and_extra_env_pairs() {
     assert!(disabled_res.loaded_files.is_empty());
     assert_eq!(disabled_res.loaded.env.get("A"), None);
     assert_eq!(disabled_res.loaded.env.get("E"), Some("shell"));
+}
+
+#[test]
+fn cli_parses_wasm_manifest_flag_on_run_and_dev() {
+    let run_parsed = parse_args(
+        &args(&[
+            "run",
+            "--wasm",
+            "./a.wasm",
+            "--wasm-manifest",
+            "./a.manifest.postcard",
+        ]),
+        WorkerConfig::default(),
+        false,
+    )
+    .unwrap();
+    match run_parsed {
+        CliAction::Run(run) => {
+            assert_eq!(run.config.wasm_plugins, vec!["./a.wasm".to_owned()]);
+            assert_eq!(
+                run.config.wasm_manifests,
+                vec!["./a.manifest.postcard".to_owned()]
+            );
+        }
+        other => panic!("expected Run, got {other:?}"),
+    }
+
+    let dev_parsed = parse_args(
+        &args(&[
+            "dev",
+            "--wasm",
+            "./b.wasm",
+            "--wasm-manifest",
+            "./b.manifest.json",
+        ]),
+        WorkerConfig::default(),
+        false,
+    )
+    .unwrap();
+    match dev_parsed {
+        CliAction::Dev(dev) => {
+            assert_eq!(dev.config.wasm_plugins, vec!["./b.wasm".to_owned()]);
+            assert_eq!(
+                dev.config.wasm_manifests,
+                vec!["./b.manifest.json".to_owned()]
+            );
+        }
+        other => panic!("expected Dev, got {other:?}"),
+    }
 }

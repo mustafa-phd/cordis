@@ -54,6 +54,7 @@ cordis-server = { path = "../cordis-server", optional = true }
 cordis-ssr = { path = "../cordis-ssr", optional = true }
 cordis-timer = { path = "../cordis-timer", optional = true }
 cordis-wasm-host = { path = "../cordis-wasm-host", default-features = false }
+sonic-rs = "0.5"
 tokio = { workspace = true, features = [
   "fs",
   "io-util",
