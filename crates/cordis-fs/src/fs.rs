@@ -1,7 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::task::{Context as TaskContext, Poll, Waker};
 
 use futures_util::{stream, StreamExt};
@@ -192,34 +192,6 @@ fn normalize_prefix(prefix: &str) -> FsResult<String> {
     }
 }
 
-fn serves(prefix: &str, url: &Url) -> bool {
-    if prefix.is_empty() {
-        return true;
-    }
-    if let Some(scheme) = prefix.strip_suffix(':') {
-        return url.scheme() == scheme;
-    }
-    let href = url.as_str();
-    href.starts_with(prefix)
-        || (href.len() + 1 == prefix.len() && prefix.starts_with(href) && prefix.ends_with('/'))
-}
-
-fn overlaps(a: &str, b: &str) -> bool {
-    if a.is_empty() || b.is_empty() {
-        return true;
-    }
-    if a.ends_with(':') && b.ends_with(':') {
-        return a == b;
-    }
-    if let Some(scheme_a) = a.strip_suffix(':') {
-        return Url::parse(b).is_ok_and(|u| u.scheme() == scheme_a);
-    }
-    if let Some(scheme_b) = b.strip_suffix(':') {
-        return Url::parse(a).is_ok_and(|u| u.scheme() == scheme_b);
-    }
-    a.starts_with(b) || b.starts_with(a)
-}
-
 fn to_key(url: &Url) -> &str {
     let mut s = url.as_str();
     if let Some(pos) = s.find('#') {
@@ -340,6 +312,164 @@ impl Mount {
     }
 }
 
+#[derive(Default)]
+struct PrefixTrieNode {
+    mount: Option<Mount>,
+    children: HashMap<String, PrefixTrieNode>,
+}
+
+impl PrefixTrieNode {
+    fn first_mount(&self) -> Option<&Mount> {
+        if let Some(ref mount) = self.mount {
+            return Some(mount);
+        }
+        for child in self.children.values() {
+            if let Some(mount) = child.first_mount() {
+                return Some(mount);
+            }
+        }
+        None
+    }
+
+    fn is_empty(&self) -> bool {
+        self.mount.is_none() && self.children.is_empty()
+    }
+
+    fn remove_segments<'a>(&mut self, mut segments: impl Iterator<Item = &'a str>) {
+        if let Some(seg) = segments.next() {
+            if let Some(child) = self.children.get_mut(seg) {
+                child.remove_segments(segments);
+                if child.is_empty() {
+                    self.children.remove(seg);
+                }
+            }
+        } else {
+            self.mount = None;
+        }
+    }
+}
+
+#[derive(Default)]
+struct MountTable {
+    catch_all: Option<Mount>,
+    schemes: HashMap<String, Mount>,
+    url_tries: HashMap<String, PrefixTrieNode>,
+}
+
+impl MountTable {
+    fn any_mount(&self) -> Option<&Mount> {
+        if let Some(ref mount) = self.catch_all {
+            return Some(mount);
+        }
+        if let Some(mount) = self.schemes.values().next() {
+            return Some(mount);
+        }
+        for trie in self.url_tries.values() {
+            if let Some(mount) = trie.first_mount() {
+                return Some(mount);
+            }
+        }
+        None
+    }
+
+    fn insert(&mut self, mount: Mount) -> Result<(), String> {
+        if mount.prefix.is_empty() {
+            if let Some(existing) = self.any_mount() {
+                return Err(existing.prefix.clone());
+            }
+            self.catch_all = Some(mount);
+            return Ok(());
+        }
+
+        if let Some(scheme) = mount.prefix.strip_suffix(':') {
+            if let Some(ref existing) = self.catch_all {
+                return Err(existing.prefix.clone());
+            }
+            if let Some(existing) = self.schemes.get(scheme) {
+                return Err(existing.prefix.clone());
+            }
+            if let Some(existing) = self.url_tries.get(scheme).and_then(|t| t.first_mount()) {
+                return Err(existing.prefix.clone());
+            }
+            self.schemes.insert(scheme.to_owned(), mount);
+            return Ok(());
+        }
+
+        let scheme = mount.prefix.split(':').next().unwrap_or("");
+        if let Some(ref existing) = self.catch_all {
+            return Err(existing.prefix.clone());
+        }
+        if let Some(existing) = self.schemes.get(scheme) {
+            return Err(existing.prefix.clone());
+        }
+
+        let body = mount.prefix.strip_suffix('/').unwrap_or(&mount.prefix);
+        if let Some(mut node) = self.url_tries.get(scheme) {
+            let mut reached = true;
+            for seg in body.split('/') {
+                if let Some(ref existing) = node.mount {
+                    return Err(existing.prefix.clone());
+                }
+                if let Some(child) = node.children.get(seg) {
+                    node = child;
+                } else {
+                    reached = false;
+                    break;
+                }
+            }
+            if reached {
+                if let Some(existing) = node.first_mount() {
+                    return Err(existing.prefix.clone());
+                }
+            }
+        }
+
+        let mut node = self.url_tries.entry(scheme.to_owned()).or_default();
+        for seg in body.split('/') {
+            node = node.children.entry(seg.to_owned()).or_default();
+        }
+        node.mount = Some(mount);
+        Ok(())
+    }
+
+    fn remove(&mut self, prefix: &str) {
+        if prefix.is_empty() {
+            self.catch_all = None;
+            return;
+        }
+        if let Some(scheme) = prefix.strip_suffix(':') {
+            self.schemes.remove(scheme);
+            return;
+        }
+        let scheme = prefix.split(':').next().unwrap_or("");
+        let body = prefix.strip_suffix('/').unwrap_or(prefix);
+        if let Some(root) = self.url_tries.get_mut(scheme) {
+            root.remove_segments(body.split('/'));
+            if root.is_empty() {
+                self.url_tries.remove(scheme);
+            }
+        }
+    }
+
+    fn match_url(&self, url: &Url) -> Option<Mount> {
+        if let Some(ref mount) = self.catch_all {
+            return Some(mount.clone());
+        }
+        let scheme = url.scheme();
+        if let Some(mount) = self.schemes.get(scheme) {
+            return Some(mount.clone());
+        }
+        let mut node = self.url_tries.get(scheme)?;
+        for seg in url.as_str().split('/') {
+            node = node.children.get(seg)?;
+            if let Some(ref mount) = node.mount {
+                return Some(mount.clone());
+            }
+        }
+        None
+    }
+}
+
 struct WatchEntry {
     watcher: Weak<Watcher>,
     mount_id: Option<u64>,
@@ -347,13 +477,13 @@ struct WatchEntry {
 
 struct FsState {
     next_mount_id: u64,
-    mounts: HashMap<String, Mount>,
+    mounts: MountTable,
     watchers: Vec<WatchEntry>,
 }
 
 struct FsInner {
     base_url: Option<Url>,
-    state: Mutex<FsState>,
+    state: RwLock<FsState>,
 }
 
 /// RAII guard returned by [`Fs::mount`]. Dropping it unmounts the provider unless [`MountGuard::detach`] is called.
@@ -403,9 +533,9 @@ impl Fs {
         Self {
             inner: Arc::new(FsInner {
                 base_url: None,
-                state: Mutex::new(FsState {
+                state: RwLock::new(FsState {
                     next_mount_id: 1,
-                    mounts: HashMap::new(),
+                    mounts: MountTable::default(),
                     watchers: Vec::new(),
                 }),
             }),
@@ -433,9 +563,9 @@ impl Fs {
         Ok(Self {
             inner: Arc::new(FsInner {
                 base_url: Some(url),
-                state: Mutex::new(FsState {
+                state: RwLock::new(FsState {
                     next_mount_id: 1,
-                    mounts: HashMap::new(),
+                    mounts: MountTable::default(),
                     watchers: Vec::new(),
                 }),
             }),
@@ -453,26 +583,20 @@ impl Fs {
     pub fn mount(&self, prefix: &str, provider: Arc<dyn FsProvider>) -> FsResult<MountGuard> {
         let key = normalize_prefix(prefix)?;
         {
-            let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-            for other in state.mounts.keys() {
-                if overlaps(&key, other) {
-                    return Err(FsError::new(
-                        FsErrorCode::AlreadyExists,
-                        None,
-                        format!("cannot mount at {key}, which overlaps the mount at {other}"),
-                    ));
-                }
-            }
+            let mut state = self.inner.state.write().unwrap_or_else(|e| e.into_inner());
             let id = state.next_mount_id;
+            if let Err(other) = state.mounts.insert(Mount {
+                id,
+                prefix: key.clone(),
+                provider,
+            }) {
+                return Err(FsError::new(
+                    FsErrorCode::AlreadyExists,
+                    None,
+                    format!("cannot mount at {key}, which overlaps the mount at {other}"),
+                ));
+            }
             state.next_mount_id += 1;
-            state.mounts.insert(
-                key.clone(),
-                Mount {
-                    id,
-                    prefix: key.clone(),
-                    provider,
-                },
-            );
         }
         self.reroute_watchers();
         Ok(MountGuard {
@@ -483,19 +607,15 @@ impl Fs {
 
     fn unmount_prefix(&self, prefix: &str) {
         {
-            let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = self.inner.state.write().unwrap_or_else(|e| e.into_inner());
             state.mounts.remove(prefix);
         }
         self.reroute_watchers();
     }
 
     fn match_mount(&self, url: &Url) -> Option<Mount> {
-        let state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        state
-            .mounts
-            .values()
-            .find(|mount| serves(&mount.prefix, url))
-            .cloned()
+        let state = self.inner.state.read().unwrap_or_else(|e| e.into_inner());
+        state.mounts.match_url(url)
     }
 
     fn route(&self, url: &Url) -> FsResult<Mount> {
@@ -512,19 +632,18 @@ impl Fs {
         let mut to_dispose = Vec::new();
         let mut to_connect: Vec<(Arc<Watcher>, Mount)> = Vec::new();
         {
-            let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-            let mounts: Vec<Mount> = state.mounts.values().cloned().collect();
-            state.watchers.retain_mut(|entry| {
+            let mut state = self.inner.state.write().unwrap_or_else(|e| e.into_inner());
+            let FsState {
+                mounts, watchers, ..
+            } = &mut *state;
+            watchers.retain_mut(|entry| {
                 let Some(watcher) = entry.watcher.upgrade() else {
                     return false;
                 };
                 if watcher.is_closed() {
                     return false;
                 }
-                let matched = mounts
-                    .iter()
-                    .find(|m| serves(&m.prefix, watcher.url()))
-                    .cloned();
+                let matched = mounts.match_url(watcher.url());
                 let new_id = matched.as_ref().map(|m| m.id);
                 if new_id == entry.mount_id {
                     return true;
@@ -707,25 +826,52 @@ impl Fs {
 
         match source {
             WriteSource::Bytes(bytes) => {
-                let bytes = Arc::new(bytes);
-                self.write_file(
-                    url,
-                    &options,
-                    true,
-                    move |dest_mount, dest, transfer_opts| {
-                        let bytes = Arc::clone(&bytes);
-                        Box::pin(async move {
-                            dest_mount.require_op(FsOp::Write, &dest)?;
-                            let body = bytes_stream((*bytes).clone());
-                            dest_mount.provider.write(dest, body, transfer_opts).await
-                        })
-                    },
-                )
-                .await
+                let staged = options.atomic && !mount.provider.capabilities().atomic;
+                if staged {
+                    let bytes = Arc::new(bytes);
+                    self.write_file(
+                        mount,
+                        url,
+                        &options,
+                        true,
+                        move |dest_mount, dest, transfer_opts| {
+                            let bytes = Arc::clone(&bytes);
+                            Box::pin(async move {
+                                dest_mount.require_op(FsOp::Write, &dest)?;
+                                let body = bytes_stream((*bytes).clone());
+                                dest_mount.provider.write(dest, body, transfer_opts).await
+                            })
+                        },
+                    )
+                    .await
+                } else {
+                    let bytes_cell = Arc::new(Mutex::new(Some(bytes)));
+                    self.write_file(
+                        mount,
+                        url,
+                        &options,
+                        false,
+                        move |dest_mount, dest, transfer_opts| {
+                            let bytes_cell = Arc::clone(&bytes_cell);
+                            Box::pin(async move {
+                                dest_mount.require_op(FsOp::Write, &dest)?;
+                                let body = bytes_cell
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .take()
+                                    .map(bytes_stream)
+                                    .unwrap_or_else(empty_stream);
+                                dest_mount.provider.write(dest, body, transfer_opts).await
+                            })
+                        },
+                    )
+                    .await
+                }
             }
             WriteSource::Stream(body) => {
                 let body_cell = Arc::new(Mutex::new(Some(body)));
                 self.write_file(
+                    mount,
                     url,
                     &options,
                     false,
@@ -749,6 +895,7 @@ impl Fs {
 
     async fn write_file<F>(
         &self,
+        mount: Mount,
         url: &Url,
         options: &WriteOptions,
         retryable: bool,
@@ -759,7 +906,6 @@ impl Fs {
             + Send
             + Sync,
     {
-        let mount = self.route(url)?;
         let provider = mount.provider.as_ref();
         let caps = provider.capabilities();
         let ops = provider.supported_ops();
@@ -1185,35 +1331,41 @@ impl Fs {
 
         let fs = self.clone();
         let src_mode = stats.as_ref().and_then(|s| s.mode);
-        self.write_file(&to, &write_opts, retryable, move |mount, dest, transfer| {
-            let source = source.clone();
-            let from = from.clone();
-            let fs = fs.clone();
-            Box::pin(async move {
-                if mount.id == source.id && mount.provider.supported_ops().copy {
-                    mount
-                        .provider
-                        .copy(from, dest, transfer.exclusive, transfer.atomic)
-                        .await?;
-                    return Ok(WriteResult::default());
-                }
-                mount.require_op(FsOp::Write, &dest)?;
-                let effective_mode = match src_mode {
-                    Some(m) => Some(m),
-                    None => fs
-                        .stat(from.clone(), StatOptions::default())
-                        .await
-                        .ok()
-                        .and_then(|s| s.mode)
-                        .or(transfer.mode),
-                };
-                let read_res = source.provider.read(from, ReadOptions::default()).await?;
-                let body = primed(read_res.stream).await?;
-                let mut opts = transfer;
-                opts.mode = effective_mode;
-                mount.provider.write(dest, body, opts).await
-            })
-        })
+        self.write_file(
+            dest_mount,
+            &to,
+            &write_opts,
+            retryable,
+            move |mount, dest, transfer| {
+                let source = source.clone();
+                let from = from.clone();
+                let fs = fs.clone();
+                Box::pin(async move {
+                    if mount.id == source.id && mount.provider.supported_ops().copy {
+                        mount
+                            .provider
+                            .copy(from, dest, transfer.exclusive, transfer.atomic)
+                            .await?;
+                        return Ok(WriteResult::default());
+                    }
+                    mount.require_op(FsOp::Write, &dest)?;
+                    let effective_mode = match src_mode {
+                        Some(m) => Some(m),
+                        None => fs
+                            .stat(from.clone(), StatOptions::default())
+                            .await
+                            .ok()
+                            .and_then(|s| s.mode)
+                            .or(transfer.mode),
+                    };
+                    let read_res = source.provider.read(from, ReadOptions::default()).await?;
+                    let body = primed(read_res.stream).await?;
+                    let mut opts = transfer;
+                    opts.mode = effective_mode;
+                    mount.provider.write(dest, body, opts).await
+                })
+            },
+        )
         .await?;
         Ok(())
     }
@@ -1345,7 +1497,7 @@ impl Fs {
         let watcher = Arc::new(Watcher::new(url, options));
         let disposer = mount.provider.watch(Arc::clone(&watcher))?;
         watcher.set_disposer(Some(disposer));
-        let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.inner.state.write().unwrap_or_else(|e| e.into_inner());
         state.watchers.push(WatchEntry {
             watcher: Arc::downgrade(&watcher),
             mount_id: Some(mount.id),
@@ -2042,5 +2194,370 @@ mod tests {
             0,
             "in-flight count must return to 0 after fail-fast drop"
         );
+    }
+
+    struct TaggedProvider {
+        tag: &'static str,
+    }
+
+    impl TaggedProvider {
+        fn new(tag: &'static str) -> Arc<Self> {
+            Arc::new(Self { tag })
+        }
+    }
+
+    impl FsProvider for TaggedProvider {
+        fn supported_ops(&self) -> SupportedOps {
+            SupportedOps {
+                stat: true,
+                ..SupportedOps::default()
+            }
+        }
+
+        fn stat(&self, _url: Url, _follow: bool) -> BoxFuture<'_, FsResult<Stats>> {
+            let tag = self.tag;
+            Box::pin(async move {
+                Ok(Stats {
+                    entry_type: EntryType::File,
+                    size: tag.len() as u64,
+                    mtime_ms: 0,
+                    mode: None,
+                    ino: None,
+                    dev: None,
+                    version: Some(tag.to_owned()),
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn mount_table_routes_catch_all_scheme_and_nested_url_prefixes_with_boundaries() {
+        let fs = Fs::new();
+
+        // Catch-all matches everything and blocks any overlapping mount.
+        let catch_all = fs.mount("", TaggedProvider::new("catch-all")).unwrap();
+        assert_eq!(
+            fs.stat("alpha:///x", StatOptions::default())
+                .await
+                .unwrap()
+                .version
+                .as_deref(),
+            Some("catch-all")
+        );
+        assert_eq!(
+            fs.mount("alpha:", TaggedProvider::new("a"))
+                .err()
+                .unwrap()
+                .code,
+            FsErrorCode::AlreadyExists
+        );
+        assert_eq!(
+            fs.mount("alpha://host/a/", TaggedProvider::new("a"))
+                .err()
+                .unwrap()
+                .code,
+            FsErrorCode::AlreadyExists
+        );
+        catch_all.unmount();
+
+        // Scheme mount + disjoint URL mounts on another scheme.
+        let scheme_guard = fs.mount("mem:", TaggedProvider::new("mem-scheme")).unwrap();
+        let url_a = fs.mount("app://host/a", TaggedProvider::new("a")).unwrap();
+        let url_a2 = fs
+            .mount("app://host/a2/", TaggedProvider::new("a2"))
+            .unwrap();
+        let url_sub = fs
+            .mount("app://host/b/sub/", TaggedProvider::new("b-sub"))
+            .unwrap();
+        let opaque = fs.mount("urn:ns", TaggedProvider::new("urn-ns")).unwrap();
+
+        // Routing checks
+        assert_eq!(
+            fs.stat("mem:///anything", StatOptions::default())
+                .await
+                .unwrap()
+                .version
+                .as_deref(),
+            Some("mem-scheme")
+        );
+        // Trailing-slash boundary: "app://host/a/" matches "app://host/a", "app://host/a/", and descendants.
+        for target in ["app://host/a", "app://host/a/", "app://host/a/nested/file"] {
+            assert_eq!(
+                fs.stat(target, StatOptions::default())
+                    .await
+                    .unwrap()
+                    .version
+                    .as_deref(),
+                Some("a"),
+                "failed for {target}"
+            );
+        }
+        assert_eq!(
+            fs.stat("app://host/a2", StatOptions::default())
+                .await
+                .unwrap()
+                .version
+                .as_deref(),
+            Some("a2")
+        );
+        assert_eq!(
+            fs.stat("app://host/b/sub/file", StatOptions::default())
+                .await
+                .unwrap()
+                .version
+                .as_deref(),
+            Some("b-sub")
+        );
+        assert_eq!(
+            fs.stat("app://host/b/other", StatOptions::default())
+                .await
+                .unwrap_err()
+                .code,
+            FsErrorCode::NoProvider
+        );
+        assert_eq!(
+            fs.stat("urn:ns", StatOptions::default())
+                .await
+                .unwrap()
+                .version
+                .as_deref(),
+            Some("urn-ns")
+        );
+        assert_eq!(
+            fs.stat("urn:ns/item", StatOptions::default())
+                .await
+                .unwrap()
+                .version
+                .as_deref(),
+            Some("urn-ns")
+        );
+        assert_eq!(
+            fs.stat("urn:ns2", StatOptions::default())
+                .await
+                .unwrap_err()
+                .code,
+            FsErrorCode::NoProvider
+        );
+
+        // Overlap rejections: catch-all, scheme, ancestor, descendant, exact duplicate.
+        for overlapping in [
+            "",
+            "mem:",
+            "mem://host/x/",
+            "app:",
+            "app://host/",
+            "app://host/a/",
+            "app://host/a/child/",
+            "app://host/b/",
+            "urn:",
+            "urn:ns/child/",
+        ] {
+            assert_eq!(
+                fs.mount(overlapping, TaggedProvider::new("dup"))
+                    .err()
+                    .unwrap_or_else(|| panic!("expected overlap for {overlapping}"))
+                    .code,
+                FsErrorCode::AlreadyExists,
+                "expected AlreadyExists for {overlapping}"
+            );
+        }
+
+        // Unmounting all `app:` URL prefixes prunes the trie so `app:` can be mounted.
+        url_a.unmount();
+        url_a2.unmount();
+        url_sub.unmount();
+        let app_scheme = fs.mount("app:", TaggedProvider::new("app-all")).unwrap();
+        assert_eq!(
+            fs.stat("app://host/b/other", StatOptions::default())
+                .await
+                .unwrap()
+                .version
+                .as_deref(),
+            Some("app-all")
+        );
+        app_scheme.unmount();
+        scheme_guard.unmount();
+        opaque.unmount();
+
+        // Catch-all can be mounted again once all mounts are removed.
+        let _catch_all_again = fs.mount("", TaggedProvider::new("again")).unwrap();
+    }
+
+    struct StagingWriteProvider {
+        atomic: bool,
+        collisions_left: std::sync::atomic::AtomicUsize,
+        files: Mutex<HashMap<String, Vec<u8>>>,
+        write_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl StagingWriteProvider {
+        fn new(atomic: bool, collisions: usize) -> Arc<Self> {
+            Arc::new(Self {
+                atomic,
+                collisions_left: std::sync::atomic::AtomicUsize::new(collisions),
+                files: Mutex::new(HashMap::new()),
+                write_calls: std::sync::atomic::AtomicUsize::new(0),
+            })
+        }
+    }
+
+    impl FsProvider for StagingWriteProvider {
+        fn capabilities(&self) -> crate::provider::Capabilities {
+            crate::provider::Capabilities {
+                atomic: self.atomic,
+                exclusive: true,
+                ..crate::provider::Capabilities::default()
+            }
+        }
+
+        fn supported_ops(&self) -> SupportedOps {
+            SupportedOps {
+                write: true,
+                rename: true,
+                remove: true,
+                stat: true,
+                ..SupportedOps::default()
+            }
+        }
+
+        fn stat(&self, url: Url, _follow: bool) -> BoxFuture<'_, FsResult<Stats>> {
+            Box::pin(async move {
+                let files = self.files.lock().unwrap();
+                match files.get(url.path()) {
+                    Some(bytes) => Ok(Stats {
+                        entry_type: EntryType::File,
+                        size: bytes.len() as u64,
+                        mtime_ms: 0,
+                        mode: None,
+                        ino: None,
+                        dev: None,
+                        version: None,
+                    }),
+                    None => Err(FsError::new(FsErrorCode::NotFound, Some(url), "not found")),
+                }
+            })
+        }
+
+        fn write(
+            &self,
+            url: Url,
+            body: ByteStream,
+            options: TransferOptions,
+        ) -> BoxFuture<'_, FsResult<WriteResult>> {
+            Box::pin(async move {
+                self.write_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if options.exclusive {
+                    let prev = self.collisions_left.try_update(
+                        std::sync::atomic::Ordering::SeqCst,
+                        std::sync::atomic::Ordering::SeqCst,
+                        |n| n.checked_sub(1),
+                    );
+                    if prev.is_ok() {
+                        return Err(FsError::new(
+                            FsErrorCode::AlreadyExists,
+                            Some(url),
+                            "simulated temp collision",
+                        ));
+                    }
+                }
+                let data = crate::provider::collect_stream(body).await?;
+                self.files
+                    .lock()
+                    .unwrap()
+                    .insert(url.path().to_owned(), data);
+                Ok(WriteResult::default())
+            })
+        }
+
+        fn rename(&self, src: Url, dest: Url) -> BoxFuture<'_, FsResult<()>> {
+            Box::pin(async move {
+                let mut files = self.files.lock().unwrap();
+                let data = files
+                    .remove(src.path())
+                    .ok_or_else(|| FsError::new(FsErrorCode::NotFound, Some(src), "missing"))?;
+                files.insert(dest.path().to_owned(), data);
+                Ok(())
+            })
+        }
+
+        fn remove(&self, url: Url, _recursive: bool) -> BoxFuture<'_, FsResult<()>> {
+            Box::pin(async move {
+                self.files.lock().unwrap().remove(url.path());
+                Ok(())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn write_source_bytes_non_staged_and_staged_atomic_fallback() {
+        let payload = b"direct-and-staged-bytes-payload".to_vec();
+
+        // 1. Non-staged direct write (atomic: false) moves Vec<u8> directly.
+        let direct = StagingWriteProvider::new(false, 0);
+        let fs = Fs::new();
+        let _g1 = fs
+            .mount("direct:", Arc::clone(&direct) as Arc<dyn FsProvider>)
+            .unwrap();
+        fs.file("direct:///out.bin")
+            .unwrap()
+            .write(payload.clone(), WriteOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            direct.write_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert_eq!(direct.files.lock().unwrap().get("/out.bin"), Some(&payload));
+
+        // 2. Native atomic write (caps.atomic == true) is also non-staged.
+        let native_atomic = StagingWriteProvider::new(true, 0);
+        let _g2 = fs
+            .mount("native:", Arc::clone(&native_atomic) as Arc<dyn FsProvider>)
+            .unwrap();
+        fs.file("native:///out.bin")
+            .unwrap()
+            .write(
+                payload.clone(),
+                WriteOptions {
+                    atomic: true,
+                    ..WriteOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            native_atomic
+                .write_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert_eq!(
+            native_atomic.files.lock().unwrap().get("/out.bin"),
+            Some(&payload)
+        );
+
+        // 3. Staged atomic fallback (options.atomic && !caps.atomic) retries a collision and preserves payload.
+        let staged = StagingWriteProvider::new(false, 1);
+        let _g3 = fs
+            .mount("staged:", Arc::clone(&staged) as Arc<dyn FsProvider>)
+            .unwrap();
+        fs.file("staged:///out.bin")
+            .unwrap()
+            .write(
+                payload.clone(),
+                WriteOptions {
+                    atomic: true,
+                    ..WriteOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            staged.write_calls.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "expected 1 simulated collision + 1 successful staged write"
+        );
+        assert_eq!(staged.files.lock().unwrap().get("/out.bin"), Some(&payload));
     }
 }
