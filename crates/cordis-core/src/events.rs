@@ -417,26 +417,26 @@ impl<P, O> std::future::Future for AsyncDispatchSlot<P, O> {
     }
 }
 
-enum ErasedAsyncDispatchSlot {
+enum ErasedAsyncDispatchSlot<'a> {
     Async {
         fut: BoxFuture<'static, Result<Box<dyn Any + Send + Sync>, CoreError>>,
-        event_name: &'static str,
+        event_name: &'a str,
     },
     Sync {
         cb: Option<SyncCallback>,
         payload: Option<Arc<dyn Any + Send + Sync>>,
-        event_name: &'static str,
+        event_name: &'a str,
     },
     Raw {
         cb: Option<RawCallback>,
         bytes: Option<Arc<[u8]>>,
-        event_name: &'static str,
+        event_name: &'a str,
     },
 }
 
-impl Unpin for ErasedAsyncDispatchSlot {}
+impl Unpin for ErasedAsyncDispatchSlot<'_> {}
 
-impl std::future::Future for ErasedAsyncDispatchSlot {
+impl std::future::Future for ErasedAsyncDispatchSlot<'_> {
     type Output = Result<(), CoreError>;
 
     fn poll(
@@ -1911,7 +1911,7 @@ impl EventEmitter {
                 }
             }
             Err(snap) => {
-                let mut futs: Vec<ErasedAsyncDispatchSlot> = Vec::new();
+                let mut futs: Vec<ErasedAsyncDispatchSlot<'_>> = Vec::new();
                 let raw_bytes = match self.inner.encode_for_raw(E::NAME, &snap, &*payload) {
                     Ok(bytes) => bytes,
                     Err(err) => {
@@ -2213,76 +2213,94 @@ impl EventEmitter {
                 None
             }
         };
-        let mut async_hooks: Vec<(Arc<HookEntry>, AsyncCallback)> = Vec::new();
+        let mut futs: Vec<ErasedAsyncDispatchSlot<'_>> = Vec::new();
         for hook in snap.entries.iter() {
             if !hook_matches(hook, source_filter, filter) {
                 continue;
             }
             match &hook.callback {
                 HookCallback::Raw(cb) => {
-                    let res = match std::panic::catch_unwind(AssertUnwindSafe(|| {
-                        cb(Arc::clone(&payload))
-                    })) {
-                        Ok(res) => res,
-                        Err(panic_payload) => Err(CoreError::from_panic(
-                            panic_payload,
-                            &format!("raw listener for event {name:?}"),
-                        )),
-                    };
-                    if let Err(err) = res {
-                        errors.push(err.to_string());
+                    if futs.is_empty() {
+                        let res = match std::panic::catch_unwind(AssertUnwindSafe(|| {
+                            cb(Arc::clone(&payload))
+                        })) {
+                            Ok(res) => res,
+                            Err(panic_payload) => Err(CoreError::from_panic(
+                                panic_payload,
+                                &format!("raw listener for event {name:?}"),
+                            )),
+                        };
+                        if let Err(err) = res
+                            && !is_once_skip(&err)
+                        {
+                            errors.push(err.to_string());
+                        }
+                    } else {
+                        futs.push(ErasedAsyncDispatchSlot::Raw {
+                            cb: Some(Arc::clone(cb)),
+                            bytes: Some(Arc::clone(&payload)),
+                            event_name: name,
+                        });
                     }
                 }
                 HookCallback::Sync(cb) => {
                     let Some(typed) = typed_payload.as_ref() else {
                         continue;
                     };
-                    let res = match std::panic::catch_unwind(AssertUnwindSafe(|| {
-                        (cb.erased)(&**typed)
-                    })) {
-                        Ok(res) => res.map(|_| ()),
-                        Err(panic_payload) => Err(CoreError::from_panic(
-                            panic_payload,
-                            &format!("sync listener for raw event {name:?}"),
-                        )),
-                    };
-                    if let Err(err) = res
-                        && !is_once_skip(&err)
-                    {
-                        errors.push(err.to_string());
+                    if futs.is_empty() {
+                        let res = match std::panic::catch_unwind(AssertUnwindSafe(|| {
+                            (cb.erased)(&**typed)
+                        })) {
+                            Ok(res) => res.map(|_| ()),
+                            Err(panic_payload) => Err(CoreError::from_panic(
+                                panic_payload,
+                                &format!("sync listener for event {name:?}"),
+                            )),
+                        };
+                        if let Err(err) = res
+                            && !is_once_skip(&err)
+                        {
+                            errors.push(err.to_string());
+                        }
+                    } else {
+                        futs.push(ErasedAsyncDispatchSlot::Sync {
+                            cb: Some(Arc::clone(&cb.erased)),
+                            payload: Some(Arc::clone(typed)),
+                            event_name: name,
+                        });
                     }
                 }
-                HookCallback::Async(cb) if typed_payload.is_some() => {
-                    async_hooks.push((Arc::clone(hook), Arc::clone(&cb.erased)));
+                HookCallback::Async(cb) => {
+                    let Some(typed) = typed_payload.as_ref() else {
+                        continue;
+                    };
+                    match std::panic::catch_unwind(AssertUnwindSafe(|| {
+                        (cb.erased)(Arc::clone(typed))
+                    })) {
+                        Ok(fut) => {
+                            futs.push(ErasedAsyncDispatchSlot::Async {
+                                fut,
+                                event_name: name,
+                            });
+                        }
+                        Err(panic_payload) => {
+                            let err = CoreError::from_panic(
+                                panic_payload,
+                                &format!("async listener for event {name:?}"),
+                            );
+                            errors.push(err.to_string());
+                        }
+                    }
                 }
                 _ => {}
             }
         }
-        if let Some(typed) = typed_payload {
-            for (hook, cb) in async_hooks {
-                if hook.removed.load(Ordering::Acquire) {
-                    continue;
-                }
-                let res =
-                    match std::panic::catch_unwind(AssertUnwindSafe(|| cb(Arc::clone(&typed)))) {
-                        Ok(fut) => match AssertUnwindSafe(fut).catch_unwind().await {
-                            Ok(res) => res.map(|_| ()),
-                            Err(panic_payload) => Err(CoreError::from_panic(
-                                panic_payload,
-                                &format!("async listener for raw event {name:?}"),
-                            )),
-                        },
-                        Err(panic_payload) => Err(CoreError::from_panic(
-                            panic_payload,
-                            &format!("async listener for raw event {name:?}"),
-                        )),
-                    };
-                if let Err(err) = res
-                    && !is_once_skip(&err)
-                {
-                    errors.push(err.to_string());
-                }
-            }
+        if !futs.is_empty() {
+            let results = join_all(futs).await;
+            errors.extend(results.into_iter().filter_map(|r| match r {
+                Err(err) if !is_once_skip(&err) => Some(err.to_string()),
+                _ => None,
+            }));
         }
         if errors.is_empty() {
             Ok(())
@@ -3486,5 +3504,342 @@ mod tests {
             .emit_raw("unregistered/topic", Arc::from(&b"raw-bytes"[..]))
             .unwrap();
         assert_eq!(*lock(&raw_seen), vec![b"raw-bytes".to_vec()]);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn emit_raw_async_runs_async_listeners_concurrently() {
+        let ctx = Context::new();
+        ctx.events().register_codec::<WireNoteAsyncEvent>();
+
+        let listener_count = 4usize;
+        let barrier = Arc::new(tokio::sync::Barrier::new(listener_count));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let mut disposables = Vec::with_capacity(listener_count);
+
+        for _ in 0..listener_count {
+            let barrier = Arc::clone(&barrier);
+            let in_flight = Arc::clone(&in_flight);
+            let max_in_flight = Arc::clone(&max_in_flight);
+            disposables.push(
+                ctx.events()
+                    .on_async::<WireNoteAsyncEvent, _>(
+                        move |_| {
+                            let barrier = Arc::clone(&barrier);
+                            let in_flight = Arc::clone(&in_flight);
+                            let max_in_flight = Arc::clone(&max_in_flight);
+                            Box::pin(async move {
+                                let current = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                                max_in_flight.fetch_max(current, Ordering::SeqCst);
+                                // A barrier wait can only complete if all listeners are polled
+                                // concurrently by `join_all`; sequential awaiting would time out.
+                                barrier.wait().await;
+                                in_flight.fetch_sub(1, Ordering::SeqCst);
+                                Ok(())
+                            })
+                        },
+                        EventOptions::default(),
+                    )
+                    .unwrap(),
+            );
+        }
+
+        let note = WireNote {
+            text: "concurrent".to_owned(),
+            code: 201,
+        };
+        let encoded: Arc<[u8]> = Arc::from(crate::codec::encode_postcard(&note).unwrap());
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            ctx.events()
+                .emit_raw_async(WireNoteAsyncEvent::NAME, encoded),
+        )
+        .await
+        .expect("emit_raw_async must fan out async listeners concurrently")
+        .unwrap();
+
+        assert_eq!(max_in_flight.load(Ordering::SeqCst), listener_count);
+        assert_eq!(in_flight.load(Ordering::SeqCst), 0);
+        drop(disposables);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn emit_raw_async_mixed_dispatch_error_order_and_inline_disposal() {
+        let ctx = Context::new();
+        ctx.events().register_codec::<WireNoteAsyncEvent>();
+
+        let log = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let victim_disposable: Arc<Mutex<Option<Disposable>>> = Arc::new(Mutex::new(None));
+
+        // 1. Pre-async Raw listener (runs inline) disposes listener #4 and returns an error.
+        let log1 = Arc::clone(&log);
+        let victim_holder = Arc::clone(&victim_disposable);
+        let _d1 = ctx
+            .events()
+            .on_raw(
+                WireNoteAsyncEvent::NAME,
+                move |_| {
+                    lock(&log1).push("raw-before");
+                    if let Some(d) = lock(&victim_holder).take() {
+                        let _ = d.dispose_sync();
+                    }
+                    Err(CoreError::custom("err-1-raw-before"))
+                },
+                EventOptions::default(),
+            )
+            .unwrap();
+
+        // 2. Pre-async Sync listener (runs inline) returns an error.
+        let log2 = Arc::clone(&log);
+        let _d2 = ctx
+            .events()
+            .on::<WireNoteAsyncEvent, _>(
+                move |note| {
+                    assert_eq!(note.code, 42);
+                    lock(&log2).push("sync-before");
+                    Err(CoreError::custom("err-2-sync-before"))
+                },
+                EventOptions::default(),
+            )
+            .unwrap();
+
+        // 3. First Async listener yields before returning an error.
+        let log3 = Arc::clone(&log);
+        let _d3 = ctx
+            .events()
+            .on_async::<WireNoteAsyncEvent, _>(
+                move |note| {
+                    let log3 = Arc::clone(&log3);
+                    Box::pin(async move {
+                        assert_eq!(note.text, "mixed");
+                        tokio::task::yield_now().await;
+                        lock(&log3).push("async-1");
+                        Err(CoreError::custom("err-3-async-1"))
+                    })
+                },
+                EventOptions::default(),
+            )
+            .unwrap();
+
+        // 4. Victim Async listener disposed by #1 before its slot is constructed.
+        let log4 = Arc::clone(&log);
+        let victim = ctx
+            .events()
+            .on_async::<WireNoteAsyncEvent, _>(
+                move |_| {
+                    let log4 = Arc::clone(&log4);
+                    Box::pin(async move {
+                        lock(&log4).push("victim-should-not-run");
+                        Err(CoreError::custom("err-victim"))
+                    })
+                },
+                EventOptions::default(),
+            )
+            .unwrap();
+        *lock(&victim_disposable) = Some(victim);
+
+        // 5. Post-async Raw listener (queued into `futs`) returns an error.
+        let log5 = Arc::clone(&log);
+        let _d5 = ctx
+            .events()
+            .on_raw(
+                WireNoteAsyncEvent::NAME,
+                move |_| {
+                    lock(&log5).push("raw-after");
+                    Err(CoreError::custom("err-4-raw-after"))
+                },
+                EventOptions::default(),
+            )
+            .unwrap();
+
+        // 6. Post-async Sync listener (queued into `futs`) returns an error.
+        let log6 = Arc::clone(&log);
+        let _d6 = ctx
+            .events()
+            .on::<WireNoteAsyncEvent, _>(
+                move |note| {
+                    assert_eq!(note.code, 42);
+                    lock(&log6).push("sync-after");
+                    Err(CoreError::custom("err-5-sync-after"))
+                },
+                EventOptions::default(),
+            )
+            .unwrap();
+
+        // 7. Second Async listener completes immediately with an error.
+        let log7 = Arc::clone(&log);
+        let _d7 = ctx
+            .events()
+            .on_async::<WireNoteAsyncEvent, _>(
+                move |_| {
+                    let log7 = Arc::clone(&log7);
+                    Box::pin(async move {
+                        lock(&log7).push("async-2");
+                        Err(CoreError::custom("err-6-async-2"))
+                    })
+                },
+                EventOptions::default(),
+            )
+            .unwrap();
+
+        let note = WireNote {
+            text: "mixed".to_owned(),
+            code: 42,
+        };
+        let encoded: Arc<[u8]> = Arc::from(crate::codec::encode_postcard(&note).unwrap());
+        let agg = ctx
+            .events()
+            .emit_raw_async(WireNoteAsyncEvent::NAME, encoded)
+            .await
+            .unwrap_err();
+
+        let recorded = lock(&log).clone();
+        assert!(!recorded.contains(&"victim-should-not-run"));
+        assert_eq!(recorded.len(), 6);
+        assert_eq!(recorded[0], "raw-before");
+        assert_eq!(recorded[1], "sync-before");
+
+        // Error order follows deterministic registration order regardless of async completion timing.
+        assert_eq!(agg.event, WireNoteAsyncEvent::NAME);
+        let expected_prefixes = [
+            "err-1-raw-before",
+            "err-2-sync-before",
+            "err-3-async-1",
+            "err-4-raw-after",
+            "err-5-sync-after",
+            "err-6-async-2",
+        ];
+        assert_eq!(agg.errors.len(), expected_prefixes.len());
+        for (actual, prefix) in agg.errors.iter().zip(expected_prefixes) {
+            assert!(
+                actual.starts_with(prefix),
+                "expected error starting with {prefix:?}, got {actual:?}"
+            );
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn emit_raw_async_isolates_creation_and_poll_panics() {
+        let ctx = Context::new();
+        ctx.events().register_codec::<WireNoteAsyncEvent>();
+
+        let survivor_ran = Arc::new(AtomicBool::new(false));
+
+        // 1. Panics while constructing the future.
+        let _d1 = ctx
+            .events()
+            .on_async::<WireNoteAsyncEvent, _>(
+                move |_| -> BoxFuture<'static, Result<(), CoreError>> {
+                    panic!("raw-async-create-panic");
+                },
+                EventOptions::default(),
+            )
+            .unwrap();
+
+        // 2. Panics while polling the future after a yield.
+        let _d2 = ctx
+            .events()
+            .on_async::<WireNoteAsyncEvent, _>(
+                move |_| {
+                    Box::pin(async move {
+                        tokio::task::yield_now().await;
+                        panic!("raw-async-poll-panic");
+                    })
+                },
+                EventOptions::default(),
+            )
+            .unwrap();
+
+        // 3. Sibling listener must still run to completion.
+        let survivor = Arc::clone(&survivor_ran);
+        let _d3 = ctx
+            .events()
+            .on_async::<WireNoteAsyncEvent, _>(
+                move |_| {
+                    let survivor = Arc::clone(&survivor);
+                    Box::pin(async move {
+                        tokio::task::yield_now().await;
+                        survivor.store(true, Ordering::SeqCst);
+                        Ok(())
+                    })
+                },
+                EventOptions::default(),
+            )
+            .unwrap();
+
+        let note = WireNote {
+            text: "panic".to_owned(),
+            code: 500,
+        };
+        let encoded: Arc<[u8]> = Arc::from(crate::codec::encode_postcard(&note).unwrap());
+        let agg = ctx
+            .events()
+            .emit_raw_async(WireNoteAsyncEvent::NAME, encoded)
+            .await
+            .unwrap_err();
+
+        assert!(survivor_ran.load(Ordering::SeqCst));
+        assert_eq!(agg.errors.len(), 2);
+        assert!(agg.errors[0].contains("raw-async-create-panic"));
+        assert!(agg.errors[1].contains("raw-async-poll-panic"));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn emit_raw_async_ignores_once_skip_errors() {
+        let ctx = Context::new();
+        ctx.events().register_codec::<WireNoteAsyncEvent>();
+
+        let once_count = Arc::new(AtomicUsize::new(0));
+        let once_count_clone = Arc::clone(&once_count);
+        let _d_once = ctx
+            .events()
+            .once_async::<WireNoteAsyncEvent, _>(
+                move |_| {
+                    let once_count_clone = Arc::clone(&once_count_clone);
+                    Box::pin(async move {
+                        once_count_clone.fetch_add(1, Ordering::SeqCst);
+                        Ok(())
+                    })
+                },
+                EventOptions::default(),
+            )
+            .unwrap();
+
+        // Explicit `__cordis_once_skip__` sentinel from both async and queued sync listeners
+        // must be filtered out rather than aggregated as errors.
+        let _d_skip_async = ctx
+            .events()
+            .on_async::<WireNoteAsyncEvent, _>(
+                move |_| {
+                    Box::pin(async { Err(CoreError::Custom("__cordis_once_skip__".to_owned())) })
+                },
+                EventOptions::default(),
+            )
+            .unwrap();
+        let _d_skip_sync = ctx
+            .events()
+            .on::<WireNoteAsyncEvent, _>(
+                move |_| Err(CoreError::Custom("__cordis_once_skip__".to_owned())),
+                EventOptions::default(),
+            )
+            .unwrap();
+
+        let note = WireNote {
+            text: "once".to_owned(),
+            code: 1,
+        };
+        let encoded: Arc<[u8]> = Arc::from(crate::codec::encode_postcard(&note).unwrap());
+        let events = ctx.events();
+        let (r1, r2) = tokio::join!(
+            events.emit_raw_async(WireNoteAsyncEvent::NAME, Arc::clone(&encoded)),
+            events.emit_raw_async(WireNoteAsyncEvent::NAME, Arc::clone(&encoded)),
+        );
+        r1.unwrap();
+        r2.unwrap();
+        assert_eq!(once_count.load(Ordering::SeqCst), 1);
     }
 }
