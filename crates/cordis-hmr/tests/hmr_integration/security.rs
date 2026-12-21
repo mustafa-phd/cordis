@@ -289,3 +289,194 @@ async fn manifest_enforcement_preserves_allowed_events_limits_and_sha256_pins_ac
 
     fiber.dispose().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn strict_debounced_reload_skips_unchanged_without_sig_or_compile_and_enforces_forced_and_changed_reloads()
+ {
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    use cordis_core::integrity::{MlDsa65Keypair, blake3_hash};
+    use cordis_fs::PathInput;
+    use cordis_hmr::HmrConfig;
+    use cordis_wasm_host::{WasmSignatureEnvelope, WasmTrustStore};
+    use url::Url;
+
+    use super::common::setup_local_fs;
+
+    let temp = TempDir::new("strict-precheck-debounced");
+    let wasm_path = temp.path().join("precheck_debounced.wasm");
+    let sig_path = WasmSignatureEnvelope::sidecar_path_for(&wasm_path);
+
+    let kp = MlDsa65Keypair::generate().unwrap();
+    let mut store = WasmTrustStore::new();
+    store.insert(kp.public_key().clone());
+
+    let v1_payload = encode_postcard(&PluginVersion {
+        version: "v1-precheck".to_owned(),
+        build: 1,
+    })
+    .unwrap();
+    let v1_bytes = build_static_plugin_wasm(&v1_payload, &v1_payload);
+    let v1_digest = blake3_hash(&v1_bytes);
+    let v1_env = WasmSignatureEnvelope::sign(kp.secret_key(), &v1_bytes, None).unwrap();
+    std::fs::write(&wasm_path, &v1_bytes).unwrap();
+    std::fs::write(&sig_path, v1_env.to_postcard().unwrap()).unwrap();
+
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_store(store);
+    let compiled_v1 = loader.compile_file(&wasm_path).unwrap();
+    assert_eq!(compiled_v1.digest(), v1_digest);
+
+    let ctx = Context::new();
+    let obs_v1 = WasmPluginObserver::new();
+    let comp_v1 =
+        loader.into_component_with_observer(compiled_v1, Inject::empty(), Some(obs_v1.clone()));
+    let fiber = ctx
+        .components()
+        .use_component_with(
+            comp_v1.clone(),
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+
+    let hmr = WasmHmr::new(
+        ctx.clone(),
+        loader.clone(),
+        HmrConfig {
+            debounce: Duration::from_millis(50),
+            ..HmrConfig::default()
+        },
+    );
+    let canonical = hmr
+        .register_with_digest(
+            &wasm_path,
+            comp_v1,
+            WasmPluginManifest::new("precheck_debounced"),
+            Some(obs_v1),
+            v1_digest,
+        )
+        .unwrap();
+
+    let mut events = hmr.subscribe();
+    let fs = setup_local_fs();
+    let _watcher = hmr
+        .watch_file(
+            &fs,
+            PathInput::from(Url::from_file_path(&canonical).unwrap()),
+        )
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // 1. Evict cache and delete `.wasm.sig`, then rewrite identical v1 bytes to trigger
+    //    debounced `flush_pending` (`skip_unchanged = true`). Must skip without reading
+    //    `.wasm.sig`, running ML-DSA-65, or compiling.
+    loader.clear_component_cache();
+    assert_eq!(loader.cached_component_count(), 0);
+    std::fs::remove_file(&sig_path).unwrap();
+    std::fs::write(&wasm_path, &v1_bytes).unwrap();
+
+    let skipped_ev = tokio::time::timeout(Duration::from_secs(5), events.recv())
+        .await
+        .expect("timed out waiting for unchanged debounced reload event")
+        .expect("event channel closed")
+        .event;
+    match skipped_ev {
+        ReloadEvent::Skipped { path, reason } => {
+            assert_eq!(PathBuf::from(path), canonical);
+            assert_eq!(reason, "artifact digest unchanged");
+        }
+        other => panic!("expected ReloadEvent::Skipped for unchanged artifact, got: {other:?}"),
+    }
+    assert_eq!(loader.cached_component_count(), 0);
+    assert_eq!(hmr.reloaded_count(), 0);
+
+    // 2. Forced reload (`reload_path`, `skip_unchanged = false`) must still verify and fail
+    //    closed when `.wasm.sig` is missing, then succeed when restored.
+    let forced_fail = hmr.reload_path(&canonical).await;
+    assert!(matches!(
+        forced_fail,
+        ReloadEvent::Failed { error, .. } if error.phase == ReloadErrorPhase::Compile
+    ));
+    assert_eq!(loader.cached_component_count(), 0);
+
+    std::fs::write(&sig_path, v1_env.to_postcard().unwrap()).unwrap();
+    let forced_ok = hmr.reload_path(&canonical).await;
+    assert!(matches!(
+        forced_ok,
+        ReloadEvent::Reloaded {
+            replaced_fibers: 1,
+            ..
+        }
+    ));
+    assert_eq!(loader.cached_component_count(), 1);
+
+    // Drain any buffered events from forced reloads and sidecar write before testing v2.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    while events.try_recv().is_ok() {}
+
+    // 3. Overwrite with changed v2 bytes while leaving stale v1 `.wasm.sig` -> debounced reload
+    //    must fail closed under WasmTrustPolicy::Strict and keep v1 active.
+    let v2_payload = encode_postcard(&PluginVersion {
+        version: "v2-precheck".to_owned(),
+        build: 2,
+    })
+    .unwrap();
+    let v2_bytes = build_static_plugin_wasm(&v2_payload, &v2_payload);
+    std::fs::write(&wasm_path, &v2_bytes).unwrap();
+
+    let bad_sig_ev = tokio::time::timeout(Duration::from_secs(5), events.recv())
+        .await
+        .expect("timed out waiting for strict failure on changed artifact")
+        .expect("event channel closed")
+        .event;
+    assert!(
+        matches!(
+            &bad_sig_ev,
+            ReloadEvent::Failed { error, .. } if error.phase == ReloadErrorPhase::Compile
+        ),
+        "expected Compile failure on stale signature, got: {bad_sig_ev:?}"
+    );
+    let still_v1: PluginVersion = hmr
+        .latest_observer(&canonical)
+        .unwrap()
+        .latest_handle()
+        .unwrap()
+        .decode_init_output()
+        .unwrap();
+    assert_eq!(still_v1.version, "v1-precheck");
+
+    // 4. Write valid ML-DSA-65 signature for v2 -> debounced reload succeeds and activates v2.
+    let v2_env = WasmSignatureEnvelope::sign(kp.secret_key(), &v2_bytes, None).unwrap();
+    std::fs::write(&sig_path, v2_env.to_postcard().unwrap()).unwrap();
+
+    let ok_ev = tokio::time::timeout(Duration::from_secs(5), events.recv())
+        .await
+        .expect("timed out waiting for valid v2 debounced reload")
+        .expect("event channel closed")
+        .event;
+    assert!(
+        matches!(
+            ok_ev,
+            ReloadEvent::Reloaded {
+                replaced_fibers: 1,
+                ..
+            }
+        ),
+        "expected Reloaded for valid v2 signature, got: {ok_ev:?}"
+    );
+    let now_v2: PluginVersion = hmr
+        .latest_observer(&canonical)
+        .unwrap()
+        .latest_handle()
+        .unwrap()
+        .decode_init_output()
+        .unwrap();
+    assert_eq!(now_v2.version, "v2-precheck");
+
+    hmr.dispose();
+    fiber.dispose().await.unwrap();
+}
