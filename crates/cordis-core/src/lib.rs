@@ -31,12 +31,13 @@ pub use error::{
     FiberTimeoutDetails, UpdateSupersededError, ValidationError, ValidationIssue,
 };
 pub use events::{
-    AsyncCascadeMode, AsyncMode, CascadeMode, EventEmitter, EventKey, EventMode, EventOptions,
-    SupportsSyncListener, SyncMode,
+    AsyncCascadeMode, AsyncMode, CascadeMode, CascadeOptions, EventEmitter, EventKey, EventMode,
+    EventOptions, SupportsSyncListener, SyncMode,
 };
 pub use fiber::{
-    AbortSignal, Disposable, DisposerFn, EffectMetadata, EffectOutput, Fiber, FiberConfigHook,
-    FiberOptions, FiberSnapshot, FiberState, FiberUpdateEvent, SleepFn, TimeoutPolicy,
+    AbortController, AbortSignal, Disposable, DisposerFn, EffectMetadata, EffectOutput, Fiber,
+    FiberConfigHook, FiberOptions, FiberSnapshot, FiberState, FiberUpdateEvent, SleepFn,
+    TimeoutPolicy,
 };
 pub use reflect::{
     locate, CheckFn, Located, ServiceChangePayload, ServiceEvent, ServiceImpl, ServiceRegistry,
