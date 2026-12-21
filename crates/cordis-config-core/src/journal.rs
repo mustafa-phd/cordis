@@ -41,9 +41,15 @@ pub enum JournalRecord {
     Upsert {
         /// The entry was created at runtime and is not in the file yet.
         created: bool,
-        /// The group to place the entry in, or `Unchanged` when it stays in place.
+        /// The group to place the entry in, or `Unchanged` when it stays in its current parent.
         parent: ParentTarget,
-        /// The index within `parent` (`None` represents `Infinity` / append at end).
+        /// Target sibling index within `parent`.
+        ///
+        /// When `parent` is `ParentTarget::Unchanged` (or matches the entry's current parent),
+        /// `None` means no position change, while `Some(pos)` triggers a same-parent sibling
+        /// reorder to index `pos` (clamped to the sibling list; use `Some(usize::MAX)` to move
+        /// to the end). When transferring to a different parent or creating a new entry, `None`
+        /// appends at the end.
         position: Option<usize>,
         /// Ordered changed keys.
         changes: Vec<(String, ChangeValue)>,
@@ -266,7 +272,7 @@ pub fn merge_records(older: Option<JournalRecord>, newer: JournalRecord) -> Opti
                 } else {
                     older_parent
                 },
-                position: if relocated {
+                position: if relocated || newer_position.is_some() {
                     newer_position
                 } else {
                     older_position
@@ -492,6 +498,10 @@ impl TreeIndex {
 
     pub(crate) fn parent_of(&self, id: &str) -> Option<Option<&str>> {
         self.nodes.get(id).map(|loc| loc.parent.as_deref())
+    }
+
+    pub(crate) fn position_of(&self, id: &str) -> Option<usize> {
+        self.nodes.get(id).map(|loc| loc.pos)
     }
 
     pub(crate) fn ids(&self) -> impl Iterator<Item = &String> {
@@ -753,28 +763,27 @@ where
                             tree_index.index_list(new_children, Some(id));
                         }
                     }
-                    if let Some(target_parent) = parent.as_option() {
-                        if current_parent.as_deref() != target_parent {
-                            if let Some((detached, old_parent, old_pos)) =
-                                tree_index.detach(data, id)
+                    let target_parent = parent.as_option().unwrap_or(current_parent.as_deref());
+                    let parent_changed = current_parent.as_deref() != target_parent;
+                    let position_changed = matches!(
+                        (*position, tree_index.position_of(id)),
+                        (Some(pos), Some(cur)) if pos != cur
+                    );
+                    if parent_changed || position_changed {
+                        if let Some((detached, old_parent, old_pos)) = tree_index.detach(data, id) {
+                            if let Err(detached) =
+                                tree_index.place(data, detached, target_parent, *position)
                             {
-                                if let Err(detached) =
-                                    tree_index.place(data, detached, target_parent, *position)
-                                {
-                                    warnings.push(DiagnosticWarning::new(
-                                        "cannot transfer entry %C: group %C not found",
-                                        vec![
-                                            id.clone(),
-                                            target_parent.unwrap_or("null").to_string(),
-                                        ],
-                                    ));
-                                    let _ = tree_index.place(
-                                        data,
-                                        detached,
-                                        old_parent.as_deref(),
-                                        Some(old_pos),
-                                    );
-                                }
+                                warnings.push(DiagnosticWarning::new(
+                                    "cannot transfer entry %C: group %C not found",
+                                    vec![id.clone(), target_parent.unwrap_or("null").to_string()],
+                                ));
+                                let _ = tree_index.place(
+                                    data,
+                                    detached,
+                                    old_parent.as_deref(),
+                                    Some(old_pos),
+                                );
                             }
                         }
                     }
@@ -850,7 +859,7 @@ where
             JournalRecord::Upsert {
                 mut created,
                 mut parent,
-                position,
+                mut position,
                 mut changes,
             } => {
                 let Some(t_entry) = t else {
@@ -914,6 +923,7 @@ where
                                 reason: "transferred both in file and at runtime".to_string(),
                             });
                             parent = ParentTarget::Unchanged;
+                            position = None;
                         }
                     }
                 }
@@ -922,7 +932,26 @@ where
                     Some(target_parent) => target_parent != t_entry.parent.as_deref(),
                     None => false,
                 };
-                if !changes.is_empty() || transferred {
+
+                if !transferred {
+                    if let Some(target_pos) = position {
+                        if let Some(b_entry) = b {
+                            if (t_entry.parent != b_entry.parent
+                                || t_entry.position != b_entry.position)
+                                && t_entry.position != target_pos
+                            {
+                                conflicts.push(Conflict {
+                                    id: id.clone(),
+                                    reason: "reordered both in file and at runtime".to_string(),
+                                });
+                                position = None;
+                            }
+                        }
+                    }
+                }
+
+                let reordered = position.is_some_and(|target_pos| target_pos != t_entry.position);
+                if !changes.is_empty() || transferred || reordered {
                     next_entries.push((
                         id,
                         JournalRecord::Upsert {
