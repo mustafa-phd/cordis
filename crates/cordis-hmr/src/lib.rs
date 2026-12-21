@@ -6,7 +6,7 @@
 //! - A registry of watched `.wasm` plugins mapping canonical paths to active `cordis-core`
 //!   [`cordis_core::Component`]s, [`cordis_core::Inject`] capabilities, and optional
 //!   [`cordis_wasm_host::WasmPluginObserver`] instances.
-//! - Filesystem watching via [`cordis_fs::Fs::watch`] (`cordis-fs-local` `notify` watcher +
+//! - Filesystem watching via [`cordis_fs::Fs::watch`] (`cordis_fs::local` `notify` watcher +
 //!   `WatchFilter::Patterns`) with configurable `tokio::time` debouncing and serialized reload
 //!   transactions.
 //! - WASM-only enforcement rejecting forbidden native addon extensions (`.node`, `.so`, `.dylib`,

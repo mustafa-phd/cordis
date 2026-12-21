@@ -1,4 +1,4 @@
-//! Zero-regex HTTP helpers for `cordis-server-static`: path normalization, safe redirect
+//! Zero-regex HTTP helpers for `cordis_server::static_files`: path normalization, safe redirect
 //! Location building, weak ETags, RFC 9110 conditional freshness, single byte-range parsing,
 //! and SPA route eligibility.
 

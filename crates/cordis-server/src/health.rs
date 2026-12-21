@@ -176,7 +176,8 @@ pub fn wants_postcard(accept_header: Option<&str>) -> bool {
 /// Serializes `report` according to the `Accept` header, returning `(content_type, body_bytes)`.
 ///
 /// Uses binary `postcard` when `Accept` prefers `application/x-postcard`, and typed JSON
-/// serialization (`serde_json::to_vec`, zero intermediate DOM allocations) otherwise.
+/// serialization (`crate::http_util::to_json_vec` via `sonic-rs` on native targets, zero
+/// intermediate DOM allocations) otherwise.
 pub fn encode_health_report(
     report: &HealthReport,
     accept_header: Option<&str>,

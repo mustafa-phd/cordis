@@ -1,4 +1,4 @@
-//! Serializable configuration types for `cordis-server-static`.
+//! Serializable configuration types for `cordis_server::static_files`.
 
 use std::collections::BTreeMap;
 

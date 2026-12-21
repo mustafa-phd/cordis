@@ -1,4 +1,4 @@
-//! Native `ntex` HTTP middleware implementation for `cordis-server-cors`.
+//! Native `ntex` HTTP middleware implementation for `cordis_server::cors`.
 
 use std::rc::Rc;
 
