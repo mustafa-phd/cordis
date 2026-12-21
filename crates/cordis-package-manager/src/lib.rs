@@ -23,6 +23,8 @@ pub mod v8_decode;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod yaml;
 
+pub use state::PackageIndex;
+
 #[cfg(not(target_arch = "wasm32"))]
 pub use agent::{
     Adapter, Agent, AgentError, AgentInfo, AgentKind, AgentLayout, AgentName, StateReaderKind,
