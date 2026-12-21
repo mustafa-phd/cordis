@@ -729,3 +729,84 @@ async fn optimistic_flush_recovers_from_external_edit_via_version_mismatch() {
     );
     include.dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn cache_hit_read_empty_flush_and_sequential_updates_preserve_full_ledger_integrity() {
+    let yaml_v1 = "- id: a\n  name: demo\n  config:\n    value: 1\n";
+    let mem = Arc::new(MemoryFs::new());
+    let tree: BTreeMap<String, MemoryTree> = [("cordis.yml".to_owned(), MemoryTree::text(yaml_v1))]
+        .into_iter()
+        .collect();
+    mem.populate("memory:///", &tree).unwrap();
+    let counting = Arc::new(CountingFs::new(Arc::clone(&mem), false, false));
+    let fs = Fs::new();
+    let _guard = fs.mount("memory:", Arc::clone(&counting) as Arc<dyn FsProvider>);
+    std::mem::forget(_guard);
+
+    let components = ComponentMap::new();
+    components.register(
+        "demo",
+        Component::with_config::<ConfigValue, _>(|_ctx, _cfg| Ok(EffectOutput::None))
+            .with_name("demo"),
+    );
+
+    let ctx = Context::new();
+    let include = Include::start(
+        ctx,
+        fs.clone(),
+        IncludeConfig {
+            path: "memory:///cordis.yml".to_owned(),
+            ..IncludeConfig::default()
+        },
+        components,
+    )
+    .await
+    .unwrap();
+    include.settle().await.unwrap();
+
+    // Empty flush returns immediately with zero disk writes and leaves ledger unchanged.
+    counting.reset_counts();
+    let ledger_len_before = include.ledger_snapshot().len();
+    include.flush().await.unwrap();
+    assert_eq!(counting.write_count(), 0);
+    assert_eq!(include.ledger_snapshot().len(), ledger_len_before);
+    include.verify_ledger().unwrap();
+
+    // Repeated cache-hit read_and_reconcile on unchanged file leaves ledger unchanged.
+    for _ in 0..5 {
+        include.read_and_reconcile().await.unwrap();
+    }
+    assert_eq!(include.ledger_snapshot().len(), ledger_len_before);
+    include.verify_ledger().unwrap();
+
+    // Sequential updates + flush + cache-hit read all preserve full ledger integrity.
+    for val in 2..=25i64 {
+        include
+            .update(
+                "a",
+                vec![(
+                    "config".to_owned(),
+                    ChangeValue::Set(ConfigValue::object(vec![(
+                        "value".to_owned(),
+                        ConfigValue::Int(val),
+                    )])),
+                )],
+                ParentTarget::Unchanged,
+                None,
+            )
+            .unwrap();
+    }
+    // Cache-hit read with a populated pending journal also uses O(1) head verification.
+    include.read_and_reconcile().await.unwrap();
+    include.flush().await.unwrap();
+    include.verify_ledger().unwrap();
+
+    let persisted = fs
+        .file(PathInput::from("memory:///cordis.yml"))
+        .unwrap()
+        .text(None)
+        .await
+        .unwrap();
+    assert!(persisted.contains("value: 25"), "persisted:\n{persisted}");
+    include.dispose().await.unwrap();
+}

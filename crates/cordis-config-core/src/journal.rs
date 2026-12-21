@@ -544,6 +544,36 @@ impl Journal {
         self.take_entries()
     }
 
+    /// Verify the journal's incremental `LtHash16` accumulator against the integrity ledger head
+    /// in O(1) time without re-hashing historical ledger entries or re-serializing live entries.
+    pub fn verify_head(&self) -> Result<(), IntegrityError> {
+        match self.ledger.head_entry() {
+            None => {
+                if self.len > 0 || self.acc.count > 0 {
+                    return Err(IntegrityError::Serialization(
+                        "non-empty journal has empty integrity ledger".to_string(),
+                    ));
+                }
+            }
+            Some(head) => {
+                let actual = self.acc.state_hash();
+                if actual != head.payload_hash || self.acc.count != self.len as u64 {
+                    let reported = if actual == head.payload_hash {
+                        Blake3Hash::ZERO
+                    } else {
+                        actual
+                    };
+                    return Err(IntegrityError::DigestMismatch {
+                        label: "journal entries".to_string(),
+                        expected: head.payload_hash,
+                        actual: reported,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Verify the journal's BLAKE3 hash-chain ledger and canonical entries state digest in O(n) time.
     pub fn verify_ledger(&self) -> Result<(), IntegrityError> {
         verify_journal_entries(
@@ -1500,8 +1530,9 @@ where
     warnings
 }
 
-/// Overlay `journal` onto `data` in place, verifying the journal's integrity ledger first
-/// and appending a BLAKE3 hash-chained `"journal.apply"` transition to the ledger in O(1).
+/// Overlay `journal` onto `data` in place, verifying the journal's accumulator against
+/// its integrity ledger head in O(1) and appending a BLAKE3 hash-chained `"journal.apply"`
+/// transition to the ledger in O(1).
 pub fn apply_journal_with_ledger<F>(
     data: &mut Vec<ConfigValue>,
     journal: &mut Journal,
@@ -1510,7 +1541,7 @@ pub fn apply_journal_with_ledger<F>(
 where
     F: FnMut(&str, Option<&str>) -> bool,
 {
-    journal.verify_ledger()?;
+    journal.verify_head()?;
     let warnings = apply_journal(data, journal, filter);
     journal.append_ledger_state("journal.apply");
     Ok(warnings)
@@ -2186,5 +2217,103 @@ mod tests {
             assert_eq!(restored.len(), 2);
             restored.verify_ledger().unwrap();
         }
+    }
+
+    #[test]
+    fn verify_head_accepts_valid_states_and_rejects_mismatched_accumulator_or_empty_ledger() {
+        // 1. Fresh empty journal passes O(1) verify_head.
+        let mut journal = Journal::new();
+        journal.verify_head().unwrap();
+
+        // 2. Populated, applied, reconciled, and emptied journals pass verify_head.
+        journal.set("a", sample_upsert(10));
+        journal.set("b", sample_upsert(20));
+        journal.verify_head().unwrap();
+
+        let mut data = vec![sample_entry("a", 80), sample_entry("b", 81)];
+        apply_journal_with_ledger(&mut data, &mut journal, |_, _| true).unwrap();
+        journal.verify_head().unwrap();
+
+        assert!(journal.delete("a"));
+        assert!(journal.delete("b"));
+        assert!(journal.is_empty());
+        assert!(!journal.ledger().is_empty());
+        journal.verify_head().unwrap();
+        journal.verify_ledger().unwrap();
+
+        // 3. Non-empty journal with empty ledger is rejected with Serialization error.
+        let orphan =
+            Journal::from_parts(vec![("a".into(), sample_upsert(1))], IntegrityLedger::new())
+                .unwrap();
+        assert!(matches!(
+            orphan.verify_head(),
+            Err(IntegrityError::Serialization(_))
+        ));
+
+        // 4. Mismatched accumulator vs head payload_hash is rejected in O(1) by both
+        // verify_head and apply_journal_with_ledger without mutating data or ledger.
+        let mut valid = Journal::new();
+        for i in 0..100u64 {
+            valid.set(format!("k{i}"), sample_upsert(i as i64));
+        }
+        let mut mismatched = Journal::from_parts(
+            vec![("tampered".into(), sample_upsert(999))],
+            valid.ledger().clone(),
+        )
+        .unwrap();
+        let expected_hash = valid.ledger().head_entry().unwrap().payload_hash;
+        match mismatched.verify_head() {
+            Err(IntegrityError::DigestMismatch {
+                label,
+                expected,
+                actual,
+            }) => {
+                assert_eq!(label, "journal entries");
+                assert_eq!(expected, expected_hash);
+                assert_ne!(actual, expected_hash);
+            }
+            other => panic!("expected DigestMismatch, got {other:?}"),
+        }
+
+        let ledger_len_before = mismatched.ledger().len();
+        let mut untouched = vec![sample_entry("tampered", 80)];
+        let snapshot = untouched.clone();
+        assert!(matches!(
+            apply_journal_with_ledger(&mut untouched, &mut mismatched, |_, _| true),
+            Err(IntegrityError::DigestMismatch { .. })
+        ));
+        assert_eq!(untouched, snapshot);
+        assert_eq!(mismatched.ledger().len(), ledger_len_before);
+    }
+
+    #[test]
+    fn sequential_set_and_apply_journal_with_ledger_scales_linearly() {
+        let mut journal = Journal::new();
+        let mut data = vec![sample_entry("a", 80)];
+
+        for i in 0..1_000i64 {
+            journal.set(
+                "a",
+                JournalRecord::Upsert {
+                    created: false,
+                    parent: ParentTarget::Unchanged,
+                    position: None,
+                    changes: vec![(
+                        "config".to_string(),
+                        ChangeValue::Set(ConfigValue::object(vec![(
+                            "port".to_string(),
+                            ConfigValue::Int(80 + i),
+                        )])),
+                    )],
+                },
+            );
+            let warnings = apply_journal_with_ledger(&mut data, &mut journal, |_, _| true).unwrap();
+            assert!(warnings.is_empty());
+        }
+
+        assert_eq!(journal.len(), 1);
+        assert_eq!(journal.ledger().len(), 2_000);
+        journal.verify_head().unwrap();
+        journal.verify_ledger().unwrap();
     }
 }

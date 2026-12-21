@@ -86,7 +86,7 @@ impl Include {
         let composite_digest = compute_composite_digest(base_digest, &overlay_digests);
         let should_write_after = {
             let mut inner = lock(&self.state.inner);
-            inner.engine.journal().verify_ledger()?;
+            inner.engine.journal().verify_head()?;
             if inner.cached_digest == Some(composite_digest)
                 && inner.cached_base_digest == Some(base_digest)
                 && inner.cached_content.as_deref() == Some(content.as_str())
@@ -209,10 +209,10 @@ impl Include {
     pub(crate) async fn write_pending_journal(&self) -> Result<(), IncludeError> {
         let (expected, expected_base_digest, expected_version) = {
             let inner = lock(&self.state.inner);
-            inner.engine.journal().verify_ledger()?;
             if inner.engine.journal().is_empty() {
                 return Ok(());
             }
+            inner.engine.journal().verify_head()?;
             (
                 inner.cached_content.clone(),
                 inner.cached_base_digest,
