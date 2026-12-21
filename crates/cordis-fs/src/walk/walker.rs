@@ -156,13 +156,12 @@ impl WalkState {
             };
             self.check_mount_boundary(&canonical, &next.url)?;
 
-            if self.follow_symlinks && !self.root_recorded {
-                self.root_recorded = true;
-                let _ = self.record_visited_dir(&canonical, &next.url).await?;
-            }
-
-            match self.mount.provider.readdir(canonical).await {
+            match self.mount.provider.readdir(canonical.clone()).await {
                 Ok(stream) => {
+                    if self.follow_symlinks && !self.root_recorded {
+                        self.root_recorded = true;
+                        let _ = self.record_visited_dir(&canonical, &next.url).await?;
+                    }
                     return Ok(Some(ActiveDir {
                         url: next.url,
                         rel_prefix: next.rel_prefix,
