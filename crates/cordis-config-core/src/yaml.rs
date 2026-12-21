@@ -113,6 +113,72 @@ impl fmt::Display for YamlError {
     }
 }
 
+const MAP_INDEX_THRESHOLD: usize = 8;
+
+/// O(1) key-to-entry-index lookup table for `YamlNode::Map`.
+///
+/// Skipped during serialization and ignored in `PartialEq` so parsed and
+/// deserialized syntax trees remain wire-compatible and equal.
+#[derive(Debug, Clone, Default)]
+pub struct MapKeyIndex(HashMap<String, usize>);
+
+impl PartialEq for MapKeyIndex {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl MapKeyIndex {
+    fn build(entries: &[(YamlNode, YamlNode)]) -> Self {
+        if entries.len() < MAP_INDEX_THRESHOLD {
+            return Self(HashMap::new());
+        }
+        let mut map = HashMap::with_capacity(entries.len());
+        for (idx, (k, _)) in entries.iter().enumerate() {
+            map.entry(k.scalar_key_string()).or_insert(idx);
+        }
+        Self(map)
+    }
+
+    fn get(&self, key: &str) -> Option<usize> {
+        self.0.get(key).copied()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+struct StackFmtBuf<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> StackFmtBuf<N> {
+    fn new() -> Self {
+        Self {
+            buf: [0u8; N],
+            len: 0,
+        }
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+impl<const N: usize> fmt::Write for StackFmtBuf<N> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let bytes = s.as_bytes();
+        if self.len + bytes.len() > N {
+            return Err(fmt::Error);
+        }
+        self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+        self.len += bytes.len();
+        Ok(())
+    }
+}
+
 /// A syntax tree node preserving source ranges, anchors, aliases, and scalar styles.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum YamlNode {
@@ -131,6 +197,8 @@ pub enum YamlNode {
     },
     Map {
         entries: Vec<(YamlNode, YamlNode)>,
+        #[serde(skip)]
+        key_index: MapKeyIndex,
         raw: bool,
         anchor: Option<String>,
         range: Utf16Range,
@@ -175,6 +243,45 @@ impl YamlNode {
             _ => String::new(),
         }
     }
+
+    /// Compare this node's scalar key representation against `target` without
+    /// allocating a `String` on the common paths.
+    pub fn scalar_key_eq(&self, target: &str) -> bool {
+        match self {
+            YamlNode::Scalar {
+                value, raw_text, ..
+            } => match value {
+                ConfigValue::String(s) => s == target,
+                ConfigValue::Int(i) => {
+                    let mut buf = StackFmtBuf::<24>::new();
+                    write!(&mut buf, "{i}").is_ok() && buf.as_bytes() == target.as_bytes()
+                }
+                ConfigValue::Float(f) => {
+                    let mut buf = StackFmtBuf::<64>::new();
+                    if write!(&mut buf, "{f}").is_ok() {
+                        buf.as_bytes() == target.as_bytes()
+                    } else {
+                        f.to_string() == target
+                    }
+                }
+                ConfigValue::Bool(b) => target == if *b { "true" } else { "false" },
+                ConfigValue::Null => target == "null",
+                _ => raw_text == target,
+            },
+            _ => target.is_empty(),
+        }
+    }
+}
+
+fn find_map_entry<'a>(
+    entries: &'a [(YamlNode, YamlNode)],
+    key_index: &MapKeyIndex,
+    key: &str,
+) -> Option<&'a (YamlNode, YamlNode)> {
+    if !key_index.is_empty() {
+        return key_index.get(key).and_then(|idx| entries.get(idx));
+    }
+    entries.iter().find(|(k, _)| k.scalar_key_eq(key))
 }
 
 /// Line-start index in UTF-16 code units, matching `yaml`'s `LineCounter`.
@@ -220,13 +327,21 @@ pub struct ParsedDocument {
 
 /// Helper to convert char index -> UTF-16 code unit offset and UTF-8 byte offset.
 #[derive(Debug, Clone)]
-pub(crate) struct OffsetIndex {
-    char_to_utf16: Vec<usize>,
-    char_to_byte: Vec<usize>,
+pub(crate) enum OffsetIndex {
+    Ascii {
+        len: usize,
+    },
+    Utf8 {
+        char_to_utf16: Vec<usize>,
+        char_to_byte: Vec<usize>,
+    },
 }
 
 impl OffsetIndex {
     fn new(content: &str) -> Self {
+        if content.is_ascii() {
+            return Self::Ascii { len: content.len() };
+        }
         let mut char_to_utf16 = Vec::with_capacity(content.len() + 1);
         let mut char_to_byte = Vec::with_capacity(content.len() + 1);
         let mut utf16 = 0usize;
@@ -237,69 +352,108 @@ impl OffsetIndex {
         }
         char_to_utf16.push(utf16);
         char_to_byte.push(content.len());
-        Self {
+        Self::Utf8 {
             char_to_utf16,
             char_to_byte,
         }
     }
 
     fn utf16_len(&self) -> usize {
-        *self.char_to_utf16.last().unwrap_or(&0)
+        match self {
+            Self::Ascii { len } => *len,
+            Self::Utf8 { char_to_utf16, .. } => *char_to_utf16.last().unwrap_or(&0),
+        }
     }
 
     fn utf16_of_char(&self, char_idx: usize) -> usize {
-        self.char_to_utf16
-            .get(char_idx)
-            .copied()
-            .unwrap_or_else(|| self.utf16_len())
+        match self {
+            Self::Ascii { len } => char_idx.min(*len),
+            Self::Utf8 { char_to_utf16, .. } => char_to_utf16
+                .get(char_idx)
+                .copied()
+                .unwrap_or_else(|| self.utf16_len()),
+        }
     }
 
     fn byte_of_char(&self, char_idx: usize) -> usize {
-        self.char_to_byte
-            .get(char_idx)
-            .copied()
-            .unwrap_or_else(|| *self.char_to_byte.last().unwrap_or(&0))
+        match self {
+            Self::Ascii { len } => char_idx.min(*len),
+            Self::Utf8 { char_to_byte, .. } => char_to_byte
+                .get(char_idx)
+                .copied()
+                .unwrap_or_else(|| *char_to_byte.last().unwrap_or(&0)),
+        }
     }
 
     fn utf16_of_byte(&self, byte_idx: usize) -> usize {
-        match self.char_to_byte.binary_search(&byte_idx) {
-            Ok(char_idx) => self.char_to_utf16[char_idx],
-            Err(insert_idx) => {
-                if insert_idx >= self.char_to_utf16.len() {
-                    self.utf16_len()
-                } else {
-                    self.char_to_utf16[insert_idx.saturating_sub(1)]
+        match self {
+            Self::Ascii { len } => byte_idx.min(*len),
+            Self::Utf8 {
+                char_to_utf16,
+                char_to_byte,
+            } => match char_to_byte.binary_search(&byte_idx) {
+                Ok(char_idx) => char_to_utf16[char_idx],
+                Err(insert_idx) => {
+                    if insert_idx >= char_to_utf16.len() {
+                        self.utf16_len()
+                    } else {
+                        char_to_utf16[insert_idx.saturating_sub(1)]
+                    }
                 }
-            }
+            },
         }
     }
 
     fn byte_of_utf16(&self, utf16_offset: usize) -> usize {
-        let clamped = utf16_offset.min(self.utf16_len());
-        let char_idx = match self.char_to_utf16.binary_search(&clamped) {
-            Ok(i) => i,
-            Err(i) => i.saturating_sub(1),
-        };
-        self.char_to_byte[char_idx]
+        match self {
+            Self::Ascii { len } => utf16_offset.min(*len),
+            Self::Utf8 {
+                char_to_utf16,
+                char_to_byte,
+            } => {
+                let clamped = utf16_offset.min(self.utf16_len());
+                let char_idx = match char_to_utf16.binary_search(&clamped) {
+                    Ok(i) => i,
+                    Err(i) => i.saturating_sub(1),
+                };
+                char_to_byte[char_idx]
+            }
+        }
     }
 
     fn byte_range_of_utf16(&self, range: Utf16Range) -> (usize, usize) {
-        let total = self.utf16_len();
-        let start_u = range.start.min(total);
-        let end_u = range.end.min(total);
-        let start_char = match self.char_to_utf16.binary_search(&start_u) {
-            Ok(i) => i,
-            Err(i) => i.saturating_sub(1),
-        };
-        let byte_start = self.char_to_byte[start_char];
-        if start_u >= end_u {
-            return (byte_start, byte_start);
+        match self {
+            Self::Ascii { len } => {
+                let start = range.start.min(*len);
+                let end = range.end.min(*len);
+                if start >= end {
+                    (start, start)
+                } else {
+                    (start, end)
+                }
+            }
+            Self::Utf8 {
+                char_to_utf16,
+                char_to_byte,
+            } => {
+                let total = self.utf16_len();
+                let start_u = range.start.min(total);
+                let end_u = range.end.min(total);
+                let start_char = match char_to_utf16.binary_search(&start_u) {
+                    Ok(i) => i,
+                    Err(i) => i.saturating_sub(1),
+                };
+                let byte_start = char_to_byte[start_char];
+                if start_u >= end_u {
+                    return (byte_start, byte_start);
+                }
+                let end_char = match char_to_utf16.binary_search(&end_u) {
+                    Ok(i) => i,
+                    Err(i) => i.min(char_to_byte.len() - 1),
+                };
+                (byte_start, char_to_byte[end_char])
+            }
         }
-        let end_char = match self.char_to_utf16.binary_search(&end_u) {
-            Ok(i) => i,
-            Err(i) => i.min(self.char_to_byte.len() - 1),
-        };
-        (byte_start, self.char_to_byte[end_char])
     }
 
     fn utf16_range(&self, span: Span) -> Utf16Range {
@@ -1015,8 +1169,10 @@ pub(crate) fn parse_yaml_with_offsets(content: &str) -> (ParsedDocument, OffsetI
                     ..
                 }) = stack.pop()
                 {
+                    let key_index = MapKeyIndex::build(&entries);
                     let node = YamlNode::Map {
                         entries,
+                        key_index,
                         raw,
                         anchor,
                         range: Utf16Range {
@@ -1390,16 +1546,15 @@ fn walk<'a>(
         if let YamlNode::Map { entries, .. } = node
             && key_str != "__rawValue"
             && entries.len() == 1
-            && entries[0].0.scalar_key_string() == "__rawValue"
+            && entries[0].0.scalar_key_eq("__rawValue")
         {
             node = resolve_alias(&entries[0].1, &mut resolver);
         }
         match node {
-            YamlNode::Map { entries, .. } => {
-                if let Some((k, v)) = entries
-                    .iter()
-                    .find(|(k, _)| k.scalar_key_string() == key_str)
-                {
+            YamlNode::Map {
+                entries, key_index, ..
+            } => {
+                if let Some((k, v)) = find_map_entry(entries, key_index, key_str.as_ref()) {
                     node = v;
                     anchor = Some(k.range());
                 } else {
@@ -1683,10 +1838,10 @@ fn seek_expr_inner(
     if !complete {
         return None;
     }
-    if let Some(YamlNode::Map { entries, .. }) = node
-        && let Some((_, v)) = entries
-            .iter()
-            .find(|(k, _)| k.scalar_key_string() == "__jsExpr")
+    if let Some(YamlNode::Map {
+        entries, key_index, ..
+    }) = node
+        && let Some((_, v)) = find_map_entry(entries, key_index, "__jsExpr")
         && matches!(v, YamlNode::Scalar { .. })
     {
         node = Some(v);
@@ -2153,6 +2308,229 @@ mod tests {
         assert_eq!(
             frame,
             "1 | key: \"🚀\" [unclosed\n  |           ^\n2 | next: 2"
+        );
+    }
+
+    #[test]
+    fn scalar_key_eq_matches_scalar_key_string_for_all_variants() {
+        let make_scalar = |value: ConfigValue, raw: &str| YamlNode::Scalar {
+            value,
+            raw_text: raw.to_string(),
+            style: YamlScalarStyle::Plain,
+            anchor: None,
+            range: Utf16Range { start: 0, end: 1 },
+        };
+        let nodes = vec![
+            make_scalar(ConfigValue::String("alpha".into()), "alpha"),
+            make_scalar(ConfigValue::Int(0), "0"),
+            make_scalar(ConfigValue::Int(-42), "-42"),
+            make_scalar(ConfigValue::Int(i64::MIN), "-9223372036854775808"),
+            make_scalar(ConfigValue::Float(3.5), "3.5"),
+            make_scalar(ConfigValue::Float(1e308), "1e308"),
+            make_scalar(ConfigValue::Bool(true), "true"),
+            make_scalar(ConfigValue::Bool(false), "false"),
+            make_scalar(ConfigValue::Null, "null"),
+            make_scalar(ConfigValue::JsExpr("a + b".into()), "a + b"),
+            YamlNode::Seq {
+                items: Vec::new(),
+                raw: false,
+                anchor: None,
+                range: Utf16Range { start: 0, end: 2 },
+            },
+        ];
+
+        for node in &nodes {
+            let expected = node.scalar_key_string();
+            assert!(
+                node.scalar_key_eq(&expected),
+                "expected match for {expected:?}"
+            );
+            assert!(
+                !node.scalar_key_eq(&format!("{expected}_mismatch")),
+                "unexpected match for {expected:?}"
+            );
+        }
+        // Leading zeros / signs must not falsely match canonical integer formatting.
+        let one = make_scalar(ConfigValue::Int(1), "1");
+        assert!(one.scalar_key_eq("1"));
+        assert!(!one.scalar_key_eq("01"));
+        assert!(!one.scalar_key_eq("+1"));
+    }
+
+    #[test]
+    fn duplicate_map_keys_preserve_first_match_wins_with_and_without_index() {
+        // Below threshold (unindexed linear scan)
+        let small_src = "dup: first\nother: 1\ndup: second\n";
+        let small_doc = parse_yaml(small_src);
+        let first_val_start = small_src.find("first").unwrap();
+        let small_range = seek(&small_doc, &[PathSegment::Key("dup".into())]).unwrap();
+        assert_eq!(small_range.start, first_val_start);
+
+        // Above threshold (indexed HashMap lookup)
+        let mut large_src = String::new();
+        large_src.push_str("dup: first_value\n");
+        for i in 0..16 {
+            large_src.push_str(&format!("k{i}: {i}\n"));
+        }
+        large_src.push_str("dup: second_value\n");
+        let large_doc = parse_yaml(&large_src);
+        if let Some(YamlNode::Map { key_index, .. }) = &large_doc.root {
+            assert!(!key_index.is_empty());
+        } else {
+            panic!("expected root map");
+        }
+        let expected_start = large_src.find("first_value").unwrap();
+        let large_range = seek(&large_doc, &[PathSegment::Key("dup".into())]).unwrap();
+        assert_eq!(large_range.start, expected_start);
+
+        // Deserialized (empty key_index) fallback preserves exact same first-match-wins result.
+        let wire = postcard::to_allocvec(&large_doc).unwrap();
+        let restored: ParsedDocument = postcard::from_bytes(&wire).unwrap();
+        assert_eq!(restored.root, large_doc.root);
+        if let Some(YamlNode::Map { key_index, .. }) = &restored.root {
+            assert!(key_index.is_empty());
+        } else {
+            panic!("expected restored root map");
+        }
+        let restored_range = seek(&restored, &[PathSegment::Key("dup".into())]).unwrap();
+        assert_eq!(restored_range, large_range);
+    }
+
+    #[test]
+    fn large_map_seek_and_seek_expr_work_with_indexed_and_deserialized_ast() {
+        let mut src = String::new();
+        for i in 0..64 {
+            src.push_str(&format!("key_{i}: !!js item_{i} + 1\n"));
+        }
+        let (doc, offsets) = parse_yaml_with_offsets(&src);
+        assert!(matches!(offsets, OffsetIndex::Ascii { .. }));
+        let anchors = AnchorIndex::from_doc(&doc);
+
+        let wire = postcard::to_allocvec(&doc).unwrap();
+        let deserialized: ParsedDocument = postcard::from_bytes(&wire).unwrap();
+        assert_eq!(deserialized, doc);
+
+        for i in [0usize, 7, 31, 63] {
+            let key = format!("key_{i}");
+            let expr = format!("item_{i} + 1");
+            let path = [PathSegment::Key(key)];
+
+            let indexed_range = seek_indexed(&doc, &path, &anchors);
+            let fallback_range = seek(&deserialized, &path);
+            assert_eq!(indexed_range, fallback_range);
+            assert!(indexed_range.is_some());
+
+            let indexed_pos = seek_expr_indexed(&src, &doc, &path, &expr, 0, &anchors, &offsets);
+            let fallback_pos = seek_expr(&src, &deserialized, &path, &expr, 0);
+            assert_eq!(indexed_pos, fallback_pos);
+            assert_eq!(indexed_pos, src.find(&expr));
+        }
+
+        assert_eq!(
+            seek_indexed(&doc, &[PathSegment::Key("missing".into())], &anchors),
+            Some(doc.root.as_ref().unwrap().range())
+        );
+        assert_eq!(
+            seek_expr_indexed(
+                &src,
+                &doc,
+                &[PathSegment::Key("missing".into())],
+                "x",
+                0,
+                &anchors,
+                &offsets
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn offset_index_ascii_and_utf8_parity_including_clamping_and_surrogates() {
+        fn build_utf8_reference(content: &str) -> OffsetIndex {
+            let mut char_to_utf16 = Vec::with_capacity(content.len() + 1);
+            let mut char_to_byte = Vec::with_capacity(content.len() + 1);
+            let mut utf16 = 0usize;
+            for (byte_idx, ch) in content.char_indices() {
+                char_to_utf16.push(utf16);
+                char_to_byte.push(byte_idx);
+                utf16 += ch.len_utf16();
+            }
+            char_to_utf16.push(utf16);
+            char_to_byte.push(content.len());
+            OffsetIndex::Utf8 {
+                char_to_utf16,
+                char_to_byte,
+            }
+        }
+
+        // Empty and pure-ASCII inputs take the zero-allocation Ascii variant
+        // and match the Utf8 table variant on every lookup, out-of-bounds index,
+        // and inverted range.
+        for sample in ["", "a: 1\nb: hello\n"] {
+            let ascii = OffsetIndex::new(sample);
+            assert!(matches!(ascii, OffsetIndex::Ascii { len } if len == sample.len()));
+            let reference = build_utf8_reference(sample);
+
+            assert_eq!(ascii.utf16_len(), reference.utf16_len());
+            for idx in 0..=(sample.len() + 4) {
+                assert_eq!(ascii.utf16_of_char(idx), reference.utf16_of_char(idx));
+                assert_eq!(ascii.byte_of_char(idx), reference.byte_of_char(idx));
+                assert_eq!(ascii.utf16_of_byte(idx), reference.utf16_of_byte(idx));
+                assert_eq!(ascii.byte_of_utf16(idx), reference.byte_of_utf16(idx));
+            }
+            let ranges = [
+                Utf16Range { start: 0, end: 0 },
+                Utf16Range {
+                    start: 0,
+                    end: sample.len(),
+                },
+                Utf16Range { start: 2, end: 5 },
+                Utf16Range { start: 5, end: 2 },
+                Utf16Range {
+                    start: 100,
+                    end: 200,
+                },
+                Utf16Range {
+                    start: 200,
+                    end: 100,
+                },
+            ];
+            for r in ranges {
+                assert_eq!(
+                    ascii.byte_range_of_utf16(r),
+                    reference.byte_range_of_utf16(r)
+                );
+            }
+        }
+
+        // Non-ASCII input with multibyte chars and UTF-16 surrogate pairs uses Utf8.
+        let unicode = "é🚀z";
+        let idx = OffsetIndex::new(unicode);
+        assert!(matches!(idx, OffsetIndex::Utf8 { .. }));
+        // 'é': 2 UTF-8 bytes, 1 UTF-16 unit
+        // '🚀': 4 UTF-8 bytes, 2 UTF-16 units
+        // 'z': 1 UTF-8 byte, 1 UTF-16 unit
+        assert_eq!(idx.utf16_len(), 4);
+        assert_eq!(idx.utf16_of_char(0), 0);
+        assert_eq!(idx.utf16_of_char(1), 1);
+        assert_eq!(idx.utf16_of_char(2), 3);
+        assert_eq!(idx.utf16_of_char(3), 4);
+        assert_eq!(idx.utf16_of_char(99), 4);
+        assert_eq!(idx.byte_of_utf16(0), 0);
+        assert_eq!(idx.byte_of_utf16(1), 2);
+        // Mid-surrogate clamps back to start of '🚀'
+        assert_eq!(idx.byte_of_utf16(2), 2);
+        assert_eq!(idx.byte_of_utf16(3), 6);
+        assert_eq!(idx.byte_of_utf16(99), 7);
+        // Mid-surrogate end expands to include full '🚀'
+        assert_eq!(
+            idx.byte_range_of_utf16(Utf16Range { start: 1, end: 2 }),
+            (2, 6)
+        );
+        // Inverted range returns empty slice at start
+        assert_eq!(
+            idx.byte_range_of_utf16(Utf16Range { start: 3, end: 1 }),
+            (6, 6)
         );
     }
 }
