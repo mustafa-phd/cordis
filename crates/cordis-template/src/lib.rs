@@ -40,8 +40,8 @@ pub use cache::{
     CacheUpdateOutcome, SignedTemplateBundle, TEMPLATE_BUNDLE_CONTEXT, TemplateCache, TemplateId,
 };
 pub use cordis_ssr::{
-    VOID_TAGS, escape_attr, escape_script_json, escape_style, escape_template, escape_text,
-    is_void_tag,
+    ClientDirective, VOID_TAGS, escape_attr, escape_script_json, escape_style, escape_template,
+    escape_text, is_void_tag,
 };
 pub use css::{derive_scope_attr, scope_css};
 pub use error::{SourceSpan, TemplateError, VmErrorKind};
@@ -50,9 +50,9 @@ pub use ir::{
     PropBinding, PropSchema, SlotSchema, TemplateCompiler,
 };
 pub use parser::{
-    AttrPart, DEFAULT_MAX_PARSE_DEPTH, FrontmatterSplit, IfBranch, ParsedAttr, RawTextPart,
-    TemplateNode, is_component_tag, parse_template_body, split_frontmatter, valid_name,
-    valid_tag_name,
+    AttrPart, DEFAULT_MAX_HTML_DEPTH, DEFAULT_MAX_PARSE_DEPTH, FrontmatterSplit, IfBranch,
+    ParsedAttr, RawTextPart, TemplateNode, is_component_tag, parse_template_body,
+    parse_template_body_with_limit, split_frontmatter, valid_name, valid_tag_name,
 };
 pub use render::{
     AsyncSlotProducer, DEFAULT_MAX_COMPONENT_DEPTH, RenderContext, TemplateStream, render_stream,

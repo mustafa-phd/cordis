@@ -6,14 +6,16 @@ use std::sync::Arc;
 
 use cordis_core::integrity::{IntegrityError, MlDsa65Keypair, blake3_hash};
 use cordis_core::{Context, Service};
-use cordis_ssr::{ErrorMode, FALLBACK, RenderOptions, VOID_TAGS};
+use cordis_ssr::{ErrorMode, FALLBACK, RenderOptions, VOID_TAGS, decode_island_props};
 use cordis_template::{
-    BytecodeCache, CacheUpdateOutcome, CompiledTemplate, ComponentLibrary, HostRegistry,
-    PropSchema, RenderContext, SignedTemplateBundle, TEMPLATE_SERVICE_NAME, TemplateCache,
-    TemplateCompiler, TemplateError, TemplateInterceptMeta, TemplateRequest, TemplateResponse,
-    TemplateService, TemplateValue, VmErrorKind, VmLimits, compile_frontmatter, execute_chunk,
-    is_void_tag, parse_template_body, render_stream, render_to_string, render_to_string_async,
-    split_frontmatter, template_component, valid_name,
+    BytecodeCache, CacheUpdateOutcome, CompiledTemplate, ComponentLibrary, DEFAULT_MAX_HTML_DEPTH,
+    HostRegistry, PropSchema, RenderContext, SignedTemplateBundle, TEMPLATE_SERVICE_NAME,
+    TemplateCache, TemplateCompiler, TemplateConfig, TemplateError, TemplateInterceptMeta,
+    TemplateRequest, TemplateResponse, TemplateService, TemplateValue, VmErrorKind, VmLimits,
+    compile_frontmatter, execute_chunk, is_void_tag, parse_template_body,
+    parse_template_body_with_limit, render_stream, render_to_string, render_to_string_async,
+    render_via_ssr_stream, render_via_ssr_string, split_frontmatter, template_component,
+    valid_name,
 };
 use futures_util::StreamExt;
 
@@ -639,13 +641,72 @@ fn ml_dsa_65_signed_postcard_bundle_verification_and_tamper_rejection() {
 
     // 4. Reject tampered payload with recomputed digest (ML-DSA-65 signature invalid)
     let mut forged_digest = tampered_payload;
-    forged_digest.digest = blake3_hash(&forged_digest.payload);
+    forged_digest.digest =
+        SignedTemplateBundle::compute_digest(&forged_digest.path, &forged_digest.payload);
     assert!(matches!(
         cache.load_signed_bundle(&forged_digest),
         Err(TemplateError::Integrity(IntegrityError::VerificationFailed))
     ));
 
-    // 5. Reject bundle signed by wrong keypair
+    // 5. Reject path-substitution attack: mutating `bundle.path` alone triggers DigestMismatch
+    let mut substituted_path = decoded.clone();
+    substituted_path.path = "pages/admin.cordis".to_owned();
+    assert!(matches!(
+        cache.load_signed_bundle(&substituted_path),
+        Err(TemplateError::Integrity(
+            IntegrityError::DigestMismatch { .. }
+        ))
+    ));
+
+    // 6. Reject path-substitution with recomputed digest: triggers VerificationFailed
+    let mut substituted_forged = substituted_path;
+    substituted_forged.digest =
+        SignedTemplateBundle::compute_digest(&substituted_forged.path, &substituted_forged.payload);
+    assert!(matches!(
+        cache.load_signed_bundle(&substituted_forged),
+        Err(TemplateError::Integrity(IntegrityError::VerificationFailed))
+    ));
+
+    // 7. Existing cached target path remains intact after rejected path-substitution on both
+    // TemplateCache and TemplateService
+    let admin_compiled = compiler
+        .compile("<main>ADMIN-ONLY</main>")
+        .expect("compile admin");
+    let admin_bundle = SignedTemplateBundle::sign("pages/admin.cordis", &admin_compiled, &keypair)
+        .expect("sign admin");
+    cache
+        .load_signed_bundle(&admin_bundle)
+        .expect("load valid admin bundle");
+    let before_hash = cache
+        .get_by_path(Path::new("pages/admin.cordis"))
+        .expect("admin cached")
+        .hash;
+    assert!(cache.load_signed_bundle(&substituted_forged).is_err());
+    assert_eq!(
+        cache
+            .get_by_path(Path::new("pages/admin.cordis"))
+            .expect("admin still cached")
+            .hash,
+        before_hash
+    );
+
+    let service = TemplateService::with_config(TemplateConfig {
+        public_key: Some(keypair.public_key().clone()),
+        ..TemplateConfig::default()
+    });
+    service
+        .load_signed_bundle(&admin_bundle)
+        .expect("service loads admin bundle");
+    assert!(matches!(
+        service.load_signed_bundle(&substituted_forged),
+        Err(TemplateError::Integrity(IntegrityError::VerificationFailed))
+    ));
+    let admin_html = service
+        .render(Path::new("pages/admin.cordis"), &HashMap::new())
+        .expect("render intact admin");
+    assert_eq!(admin_html.html, "<main>ADMIN-ONLY</main>");
+
+    // 8. Reject bundle signed by wrong keypair
     let wrong_sig_bundle =
         SignedTemplateBundle::sign("pages/prod.cordis", &compiled, &other_keypair)
             .expect("sign with other key");
@@ -1075,4 +1136,423 @@ fn control_flow_parser_diagnostics_and_depth_limit() {
         + &"{/if}".repeat(cordis_template::DEFAULT_MAX_PARSE_DEPTH + 2);
     let err = parse_template_body(&deep, 0).unwrap_err();
     assert!(matches!(err, TemplateError::Parse { .. }));
+}
+
+// ===========================================================================
+// Security, Performance, Streaming SSR & Partial Hydration Islands Tests
+// ===========================================================================
+
+#[test]
+fn html_nesting_depth_limit_prevents_stack_overflow_and_respects_custom_limit() {
+    // 1. 2048 nested <div> elements on a constrained stack thread must return Err(Parse)
+    //    without overflowing the stack (256 KiB in release; 1 MiB in unoptimized debug builds
+    //    where each of the 64 allowed frames is ~9 KiB while 2048 unguarded frames need ~18 MiB).
+    let stack_size = if cfg!(debug_assertions) {
+        1024 * 1024
+    } else {
+        256 * 1024
+    };
+    let handle = std::thread::Builder::new()
+        .stack_size(stack_size)
+        .spawn(|| {
+            let depth = 2048;
+            let deep = format!("{}{}", "<div>".repeat(depth), "</div>".repeat(depth));
+            let err = TemplateCompiler::new().compile(&deep).unwrap_err();
+            assert!(
+                matches!(err, TemplateError::Parse { .. }),
+                "expected Parse error, got {err:?}"
+            );
+            let parse_err = parse_template_body(&deep, 0).unwrap_err();
+            assert!(matches!(parse_err, TemplateError::Parse { .. }));
+        })
+        .expect("spawn thread");
+    handle.join().expect("thread must not overflow stack");
+
+    // 2. Custom VmLimits::max_depth is enforced during compilation and parsing
+    let shallow_limits = VmLimits {
+        max_depth: 4,
+        ..VmLimits::default()
+    };
+    let compiler = TemplateCompiler::new().with_limits(shallow_limits);
+    let ok_src = "<div><div><div><div>ok</div></div></div></div>";
+    let compiled = compiler.compile(ok_src).expect("depth 4 succeeds");
+    assert_eq!(
+        render_to_string(&compiled, &HashMap::new(), &RenderContext::new()).unwrap(),
+        ok_src
+    );
+    let too_deep = "<div><div><div><div><div>nope</div></div></div></div></div>";
+    let err = compiler.compile(too_deep).unwrap_err();
+    assert!(matches!(err, TemplateError::Parse { .. }));
+
+    // 3. Direct parse_template_body_with_limit respects explicit limit and default constant
+    assert_eq!(DEFAULT_MAX_HTML_DEPTH, 64);
+    assert!(parse_template_body_with_limit(ok_src, 0, 4).is_ok());
+    assert!(parse_template_body_with_limit(too_deep, 0, 4).is_err());
+
+    // 4. Void tags, self-closing tags, and raw-text <script>/<style> do not leak depth
+    let wide_siblings = format!(
+        "<div>{}{}<script>const a = '<div><div>';</script><style>.x {{ color: red; }}</style></div>",
+        "<br><input type=\"text\">".repeat(100),
+        "<span />".repeat(100),
+    );
+    let compiled_wide = TemplateCompiler::new()
+        .with_limits(VmLimits {
+            max_depth: 4,
+            ..VmLimits::default()
+        })
+        .compile(&wide_siblings)
+        .expect("siblings/void/self-closing/raw-text do not accumulate depth");
+    assert!(
+        render_to_string(&compiled_wide, &HashMap::new(), &RenderContext::new())
+            .unwrap()
+            .contains("<script>const a = '<div><div>';</script>")
+    );
+}
+
+#[test]
+fn vm_deep_allocation_accounting_blocks_exponential_list_map_and_host_amplification() {
+    let limits = VmLimits {
+        max_allocations: 512,
+        ..VmLimits::default()
+    };
+    let compiler = TemplateCompiler::new().with_limits(limits);
+
+    // 1. Nested list doubling (`a = [a, a]`) must trip AllocationLimitExceeded quickly
+    let list_bomb = r#"---
+let a = [1, 2, 3, 4];
+for i in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12] {
+    a = [a, a];
+}
+---
+<p>{a.length}</p>"#;
+    let compiled = compiler.compile(list_bomb).expect("compile list bomb");
+    let ctx = RenderContext::new().with_limits(limits);
+    let err = render_to_string(&compiled, &HashMap::new(), &ctx).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            TemplateError::Vm {
+                kind: VmErrorKind::AllocationLimitExceeded { limit: 512 },
+                ..
+            }
+        ),
+        "expected AllocationLimitExceeded for list doubling, got {err:?}"
+    );
+
+    // 2. Nested map doubling (`m = { a: m, b: m }`) must trip AllocationLimitExceeded
+    let map_bomb = r#"---
+let m = { k: "seed" };
+for i in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10] {
+    m = { a: m, b: m };
+}
+---
+<p>{m.k}</p>"#;
+    let compiled_map = compiler.compile(map_bomb).expect("compile map bomb");
+    let err = render_to_string(&compiled_map, &HashMap::new(), &ctx).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            TemplateError::Vm {
+                kind: VmErrorKind::AllocationLimitExceeded { limit: 512 },
+                ..
+            }
+        ),
+        "expected AllocationLimitExceeded for map doubling, got {err:?}"
+    );
+
+    // 3. Host function returning a large nested structure must trip AllocationLimitExceeded
+    let mut hosts = HostRegistry::new();
+    hosts.register("big_payload", |_args| {
+        let mut outer = Vec::with_capacity(64);
+        for _ in 0..64 {
+            outer.push(TemplateValue::List(vec![TemplateValue::Int(1); 16]));
+        }
+        Ok(TemplateValue::List(outer))
+    });
+    let host_tpl = r#"---
+const x = big_payload();
+---
+<p>{x.length}</p>"#;
+    let compiled_host = compiler.compile(host_tpl).expect("compile host tpl");
+    let host_ctx = RenderContext::new()
+        .with_hosts(Arc::new(hosts))
+        .with_limits(limits);
+    let err = render_to_string(&compiled_host, &HashMap::new(), &host_ctx).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            TemplateError::Vm {
+                kind: VmErrorKind::AllocationLimitExceeded { limit: 512 },
+                ..
+            }
+        ),
+        "expected AllocationLimitExceeded for host nested return, got {err:?}"
+    );
+}
+
+#[test]
+fn line_index_preserves_exact_spans_on_large_template_with_frontmatter() {
+    let mut src = String::from("---\nconst title = props.title;\n---\n<main>\n");
+    for i in 0..250 {
+        src.push_str(&format!(
+            "  <section data-idx=\"{i}\"><p>{{title}}</p></section>\n"
+        ));
+    }
+    // Line 1: ---
+    // Line 2: const title = props.title;
+    // Line 3: ---
+    // Line 4: <main>
+    // Lines 5..=254: 250 sections
+    // Line 255: broken unclosed tag inside {#if}
+    src.push_str("  {#if title}<span>oops{/if}\n</main>");
+
+    let err = TemplateCompiler::new().compile(&src).unwrap_err();
+    let span = err.span().expect("parse error has span");
+    assert_eq!(span.line, 255);
+}
+
+#[test]
+fn service_cow_registries_share_arc_and_isolate_snapshots_across_mutations() {
+    let service = TemplateService::new();
+    let ctx1 = service.render_context();
+    let ctx2 = service.render_context();
+
+    // Concurrent reads share the exact same Arc without cloning the underlying tables
+    assert!(Arc::ptr_eq(&ctx1.components, &ctx2.components));
+    assert!(Arc::ptr_eq(&ctx1.hosts, &ctx2.hosts));
+
+    // Mutating via register_component triggers copy-on-write, leaving earlier snapshots isolated
+    service
+        .register_component(
+            "Badge",
+            "components/Badge.cordis",
+            "<b>{props.label}</b>",
+            PropSchema::new(),
+        )
+        .expect("register badge");
+
+    let ctx3 = service.render_context();
+    assert!(!Arc::ptr_eq(&ctx1.components, &ctx3.components));
+    assert!(ctx1.components.get("Badge").is_none());
+    assert!(ctx3.components.get("Badge").is_some());
+    // Unmodified host registry is still shared
+    assert!(Arc::ptr_eq(&ctx1.hosts, &ctx3.hosts));
+
+    // Mutating via register_host_fn triggers copy-on-write on hosts only
+    service.register_host_fn("ping", |_| Ok(TemplateValue::from("pong")));
+    let ctx4 = service.render_context();
+    assert!(!Arc::ptr_eq(&ctx3.hosts, &ctx4.hosts));
+    assert!(Arc::ptr_eq(&ctx3.components, &ctx4.components));
+    assert!(ctx3.hosts.get("ping").is_none());
+    assert!(ctx4.hosts.get("ping").is_some());
+}
+
+#[tokio::test]
+async fn streaming_ssr_flushes_ready_html_before_pending_slots_and_honors_options() {
+    let compiler = TemplateCompiler::new();
+    let tpl = compiler
+        .compile("<main><header>Ready</header><slot name=\"feed\" /><footer>Tail</footer></main>")
+        .expect("compile streaming tpl");
+
+    // 1. Ready HTML flushes BEFORE the pending async slot resolves
+    let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+    let rx = Arc::new(tokio::sync::Mutex::new(Some(rx)));
+    let rx_clone = Arc::clone(&rx);
+    let ctx = RenderContext::new()
+        .with_options(RenderOptions::default().with_nonce("csp-nonce-123"))
+        .with_async_slot("feed", move || {
+            let rx_inner = Arc::clone(&rx_clone);
+            async move {
+                let receiver = rx_inner.lock().await.take().expect("oneshot receiver");
+                let html = receiver.await.expect("sender sends");
+                Ok(html)
+            }
+        });
+
+    let mut stream = render_via_ssr_stream(&tpl, &HashMap::new(), &ctx).expect("ssr stream");
+    let first_chunk = stream
+        .next()
+        .await
+        .expect("initial shell chunk")
+        .expect("shell ok");
+    assert!(first_chunk.contains("<header>Ready</header>"));
+    assert!(first_chunk.contains("<footer>Tail</footer>"));
+    assert!(!first_chunk.contains("ASYNC-FEED-READY"));
+
+    // Resolve the deferred slot AFTER verifying the first chunk already flushed
+    tx.send("<article>ASYNC-FEED-READY</article>".to_owned())
+        .expect("send deferred html");
+
+    let mut rest = String::new();
+    while let Some(chunk) = stream.next().await {
+        rest.push_str(&chunk.expect("deferred chunk ok"));
+    }
+    assert!(rest.contains("<article>ASYNC-FEED-READY</article>"));
+    assert!(rest.contains("nonce=\"csp-nonce-123\""));
+
+    // 2. ErrorMode::Fallback renders FALLBACK in both stream and string modes
+    let fallback_ctx = RenderContext::new()
+        .with_options(RenderOptions::default().with_error_mode(ErrorMode::Fallback))
+        .with_async_slot("feed", || async {
+            Err(TemplateError::Render("boom".to_owned()))
+        });
+    let mut fb_stream =
+        render_via_ssr_stream(&tpl, &HashMap::new(), &fallback_ctx).expect("fallback stream");
+    let mut fb_stream_out = String::new();
+    while let Some(chunk) = fb_stream.next().await {
+        fb_stream_out.push_str(&chunk.expect("fallback chunk ok"));
+    }
+    assert!(fb_stream_out.contains(FALLBACK));
+
+    let fb_str = render_via_ssr_string(&tpl, &HashMap::new(), &fallback_ctx)
+        .await
+        .expect("fallback string ok");
+    assert!(fb_str.contains(FALLBACK));
+
+    // 3. ErrorMode::Strict propagates error in both stream and string modes
+    let strict_ctx = RenderContext::new()
+        .with_options(RenderOptions::default().with_error_mode(ErrorMode::Strict))
+        .with_async_slot("feed", || async {
+            Err(TemplateError::Render("strict-boom".to_owned()))
+        });
+    let mut strict_stream =
+        render_via_ssr_stream(&tpl, &HashMap::new(), &strict_ctx).expect("strict stream");
+    let mut saw_err = false;
+    while let Some(chunk) = strict_stream.next().await {
+        if chunk.is_err() {
+            saw_err = true;
+            break;
+        }
+    }
+    assert!(saw_err, "strict stream must yield an error");
+
+    let strict_err = render_via_ssr_string(&tpl, &HashMap::new(), &strict_ctx)
+        .await
+        .unwrap_err();
+    assert!(matches!(strict_err, TemplateError::Render(_)));
+}
+
+#[test]
+fn client_directives_emit_shared_cordis_island_with_binary_postcard_props_and_diagnostics() {
+    let compiler = TemplateCompiler::new();
+    let counter = compiler
+        .compile("---\nconst initial = props.initial;\nconst hasClient = props[\"client:load\"];\n---\n<button data-has-client={hasClient}>Count: {initial}</button>")
+        .expect("compile Counter");
+
+    let mut lib = ComponentLibrary::new();
+    lib.register("Counter", Arc::new(counter));
+    let ctx = RenderContext::new().with_components(Arc::new(lib));
+
+    let extract_props = |html: &str| -> HashMap<String, TemplateValue> {
+        let marker = "data-cordis-props=\"";
+        let start = html.find(marker).expect("data-cordis-props present") + marker.len();
+        let end = html[start..].find('"').expect("closing quote") + start;
+        decode_island_props::<HashMap<String, TemplateValue>>(&html[start..end])
+            .expect("decode postcard island props")
+    };
+
+    // 1. client:load
+    let load_tpl = compiler
+        .compile("<Counter initial={42} label=\"Clicks\" client:load />")
+        .expect("compile client:load");
+    let load_html = render_to_string(&load_tpl, &HashMap::new(), &ctx).expect("render client:load");
+    assert!(load_html.starts_with(
+        "<cordis-island data-cordis-island=\"Counter\" data-cordis-client=\"load\" data-cordis-props=\""
+    ));
+    assert!(load_html.contains("<button>Count: 42</button></cordis-island>"));
+    let decoded_props = extract_props(&load_html);
+    assert_eq!(decoded_props.get("initial"), Some(&TemplateValue::Int(42)));
+    assert_eq!(
+        decoded_props.get("label"),
+        Some(&TemplateValue::from("Clicks"))
+    );
+    assert!(!decoded_props.contains_key("client:load"));
+
+    // 2. client:idle
+    let idle_tpl = compiler
+        .compile("<Counter initial={1} client:idle />")
+        .expect("compile client:idle");
+    let idle_html = render_to_string(&idle_tpl, &HashMap::new(), &ctx).expect("render client:idle");
+    assert!(idle_html.contains("data-cordis-client=\"idle\""));
+    assert!(idle_html.contains("<button>Count: 1</button></cordis-island>"));
+
+    // 3. client:visible
+    let vis_tpl = compiler
+        .compile("<Counter initial={2} client:visible />")
+        .expect("compile client:visible");
+    let vis_html =
+        render_to_string(&vis_tpl, &HashMap::new(), &ctx).expect("render client:visible");
+    assert!(vis_html.contains("data-cordis-client=\"visible\""));
+    assert!(vis_html.contains("<button>Count: 2</button></cordis-island>"));
+
+    // 4. client:media
+    let media_tpl = compiler
+        .compile("<Counter initial={3} client:media=\"(max-width: 768px)\" />")
+        .expect("compile client:media");
+    let media_html =
+        render_to_string(&media_tpl, &HashMap::new(), &ctx).expect("render client:media");
+    assert!(media_html.contains("data-cordis-client=\"media\""));
+    assert!(media_html.contains("data-cordis-media=\"(max-width: 768px)\""));
+    assert!(media_html.contains("<button>Count: 3</button></cordis-island>"));
+
+    // 5. client:only (bare and framework-hinted) skips SSR lookup/body even when unregistered
+    let only_bare = compiler
+        .compile("<UnregisteredChart series={props.series} client:only />")
+        .expect("compile client:only bare");
+    let mut props = HashMap::new();
+    props.insert(
+        "series".to_owned(),
+        TemplateValue::List(vec![TemplateValue::Int(10), TemplateValue::Int(20)]),
+    );
+    let only_bare_html =
+        render_to_string(&only_bare, &props, &ctx).expect("render client:only bare");
+    assert!(only_bare_html.contains("data-cordis-island=\"UnregisteredChart\""));
+    assert!(only_bare_html.contains("data-cordis-client=\"only\""));
+    assert!(!only_bare_html.contains("data-cordis-only="));
+    assert!(only_bare_html.ends_with("\"></cordis-island>"));
+    assert_eq!(
+        extract_props(&only_bare_html).get("series"),
+        Some(&TemplateValue::List(vec![
+            TemplateValue::Int(10),
+            TemplateValue::Int(20)
+        ]))
+    );
+
+    let only_hinted = compiler
+        .compile("<UnregisteredChart client:only=\"react\" />")
+        .expect("compile client:only hinted");
+    let only_hinted_html =
+        render_to_string(&only_hinted, &HashMap::new(), &ctx).expect("render client:only hinted");
+    assert!(only_hinted_html.contains("data-cordis-client=\"only\""));
+    assert!(only_hinted_html.contains("data-cordis-only=\"react\""));
+    assert!(only_hinted_html.ends_with("\"></cordis-island>"));
+
+    // 6. Static component without client:* renders unchanged (no <cordis-island>)
+    let static_tpl = compiler
+        .compile("<Counter initial={9} />")
+        .expect("compile static Counter");
+    let static_html =
+        render_to_string(&static_tpl, &HashMap::new(), &ctx).expect("render static Counter");
+    assert_eq!(static_html, "<button>Count: 9</button>");
+    assert!(!static_html.contains("cordis-island"));
+
+    // 7. Compile-time diagnostics with SourceSpan for invalid, duplicate, and bare media directives
+    let unknown_err = compiler.compile("<Counter client:bogus />").unwrap_err();
+    assert!(matches!(unknown_err, TemplateError::Compile { .. }));
+    assert_eq!(unknown_err.span().unwrap().line, 1);
+
+    let dup_err = compiler
+        .compile("\n<Counter client:load client:idle />")
+        .unwrap_err();
+    assert!(matches!(dup_err, TemplateError::Compile { .. }));
+    assert_eq!(dup_err.span().unwrap().line, 2);
+
+    let bare_media_err = compiler.compile("<Counter client:media />").unwrap_err();
+    assert!(matches!(bare_media_err, TemplateError::Compile { .. }));
+    assert_eq!(bare_media_err.span().unwrap().line, 1);
+
+    let empty_media_err = compiler
+        .compile("<Counter client:media=\"   \" />")
+        .unwrap_err();
+    assert!(matches!(empty_media_err, TemplateError::Compile { .. }));
 }

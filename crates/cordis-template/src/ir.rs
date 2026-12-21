@@ -4,17 +4,19 @@
 //! with coalesced static HTML slices, context-aware escaping opcodes, O(1) prop tables,
 //! and O(1) default/named/fallback `<slot>` outlets.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use cordis_core::integrity::{Blake3Hash, blake3_hash, blake3_hash_postcard};
-use cordis_ssr::{escape_attr, is_void_tag};
+use cordis_ssr::{ClientDirective, escape_attr, is_void_tag};
 use serde::{Deserialize, Serialize};
 
 use crate::css::{CssScoper, derive_scope_attr};
 use crate::error::{SourceSpan, TemplateError};
 use crate::parser::{
-    AttrPart, ParsedAttr, RawTextPart, TemplateNode, parse_template_body, split_frontmatter,
+    AttrPart, ParsedAttr, RawTextPart, TemplateNode, parse_template_body_with_limit,
+    split_frontmatter,
 };
 use crate::value::TemplateValue;
 use crate::vm::{
@@ -177,12 +179,15 @@ pub enum IrOp {
     StyleBlock { id: Blake3Hash, ops: Vec<IrOp> },
     /// Dynamic expression inside `<script type="application/json">` (serialized as JSON and escaped via `escape_script_json`).
     ScriptJsonExpr(BytecodeChunk),
-    /// Nested component invocation with prop bindings and O(1) named/default slot projections.
+    /// Nested component invocation with prop bindings, O(1) named/default slot projections,
+    /// and optional partial hydration [`ClientDirective`].
     ComponentCall {
         name: String,
         props: Vec<PropBinding>,
         /// O(1) map from slot name (`""` for default slot) to compiled slot IR.
         slots: HashMap<String, Vec<IrOp>>,
+        /// Optional `client:*` partial hydration directive (`None` = static server HTML).
+        client: Option<ClientDirective>,
     },
     /// `<slot />` or `<slot name="...">` outlet with dense O(1) `slot_index` and nested fallback IR.
     SlotOutlet {
@@ -367,7 +372,8 @@ impl TemplateCompiler {
             (None, slots, Vec::new())
         };
 
-        let nodes = parse_template_body(source, split.body_offset)?;
+        let nodes =
+            parse_template_body_with_limit(source, split.body_offset, self.limits.max_depth)?;
         let scope_attr = has_scoped_style(&nodes).then(|| derive_scope_attr(&hash));
         let initial_next_slot = frontmatter
             .as_ref()
@@ -387,6 +393,7 @@ impl TemplateCompiler {
             slot_schema: &mut slot_schema,
             limits: self.limits,
             in_template_depth: 0,
+            depth: 0,
             scope_attr,
         };
         let mut ops = Vec::new();
@@ -414,10 +421,28 @@ struct IrBuilder<'a> {
     slot_schema: &'a mut SlotSchema,
     limits: VmLimits,
     in_template_depth: usize,
+    depth: usize,
     scope_attr: Option<String>,
 }
 
 impl<'a> IrBuilder<'a> {
+    fn enter_depth(&mut self, span: SourceSpan) -> Result<(), TemplateError> {
+        if self.depth >= self.limits.max_depth {
+            return Err(TemplateError::compile(
+                format!(
+                    "maximum template nesting depth ({}) exceeded",
+                    self.limits.max_depth
+                ),
+                span,
+            ));
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
+    fn exit_depth(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
+    }
     fn alloc_slot(&mut self, span: SourceSpan) -> Result<u16, TemplateError> {
         let slot = self.next_slot;
         self.next_slot = self.next_slot.checked_add(1).ok_or_else(|| {
@@ -584,31 +609,37 @@ impl<'a> IrBuilder<'a> {
             TemplateNode::If {
                 branches,
                 else_branch,
-                ..
+                span,
             } => {
-                let mut compiled_branches = Vec::with_capacity(branches.len());
-                for branch in branches {
-                    let condition = compile_expression(
-                        &branch.condition,
-                        &self.slot_map,
-                        branch.span,
-                        &self.limits,
-                    )?;
-                    let mut branch_ops = Vec::new();
-                    self.lower_nodes(&branch.body, &mut branch_ops)?;
-                    compiled_branches.push(ConditionalBranch {
-                        condition,
-                        ops: branch_ops,
+                self.enter_depth(*span)?;
+                let res: Result<(), TemplateError> = (|| {
+                    let mut compiled_branches = Vec::with_capacity(branches.len());
+                    for branch in branches {
+                        let condition = compile_expression(
+                            &branch.condition,
+                            &self.slot_map,
+                            branch.span,
+                            &self.limits,
+                        )?;
+                        let mut branch_ops = Vec::new();
+                        self.lower_nodes(&branch.body, &mut branch_ops)?;
+                        compiled_branches.push(ConditionalBranch {
+                            condition,
+                            ops: branch_ops,
+                        });
+                    }
+                    let mut else_ops = Vec::new();
+                    if let Some(else_nodes) = else_branch {
+                        self.lower_nodes(else_nodes, &mut else_ops)?;
+                    }
+                    ops.push(IrOp::Conditional {
+                        branches: compiled_branches,
+                        else_ops,
                     });
-                }
-                let mut else_ops = Vec::new();
-                if let Some(else_nodes) = else_branch {
-                    self.lower_nodes(else_nodes, &mut else_ops)?;
-                }
-                ops.push(IrOp::Conditional {
-                    branches: compiled_branches,
-                    else_ops,
-                });
+                    Ok(())
+                })();
+                self.exit_depth();
+                res?;
             }
             TemplateNode::Each {
                 iterable,
@@ -619,60 +650,66 @@ impl<'a> IrBuilder<'a> {
                 else_branch,
                 span,
             } => {
-                let compiled_iterable =
-                    compile_expression(iterable, &self.slot_map, *iterable_span, &self.limits)?;
-                let item_slot = self.alloc_slot(*span)?;
-                let index_slot = match index_name {
-                    Some(_) => Some(self.alloc_slot(*span)?),
-                    None => None,
-                };
+                self.enter_depth(*span)?;
+                let res: Result<(), TemplateError> = (|| {
+                    let compiled_iterable =
+                        compile_expression(iterable, &self.slot_map, *iterable_span, &self.limits)?;
+                    let item_slot = self.alloc_slot(*span)?;
+                    let index_slot = match index_name {
+                        Some(_) => Some(self.alloc_slot(*span)?),
+                        None => None,
+                    };
 
-                // Shadow outer bindings safely for the loop body, then restore.
-                let prev_item = self.slot_map.insert(item_name.clone(), item_slot);
-                let prev_index = match (index_name, index_slot) {
-                    (Some(name), Some(slot)) => {
-                        Some((name.clone(), self.slot_map.insert(name.clone(), slot)))
+                    // Shadow outer bindings safely for the loop body, then restore.
+                    let prev_item = self.slot_map.insert(item_name.clone(), item_slot);
+                    let prev_index = match (index_name, index_slot) {
+                        (Some(name), Some(slot)) => {
+                            Some((name.clone(), self.slot_map.insert(name.clone(), slot)))
+                        }
+                        _ => None,
+                    };
+
+                    let mut body_ops = Vec::new();
+                    let body_result = self.lower_nodes(body, &mut body_ops);
+
+                    // Always restore shadowed bindings even if lowering failed.
+                    if let Some((idx_name, prev)) = prev_index {
+                        match prev {
+                            Some(old_slot) => {
+                                self.slot_map.insert(idx_name, old_slot);
+                            }
+                            None => {
+                                self.slot_map.remove(&idx_name);
+                            }
+                        }
                     }
-                    _ => None,
-                };
-
-                let mut body_ops = Vec::new();
-                let body_result = self.lower_nodes(body, &mut body_ops);
-
-                // Always restore shadowed bindings even if lowering failed.
-                if let Some((idx_name, prev)) = prev_index {
-                    match prev {
+                    match prev_item {
                         Some(old_slot) => {
-                            self.slot_map.insert(idx_name, old_slot);
+                            self.slot_map.insert(item_name.clone(), old_slot);
                         }
                         None => {
-                            self.slot_map.remove(&idx_name);
+                            self.slot_map.remove(item_name);
                         }
                     }
-                }
-                match prev_item {
-                    Some(old_slot) => {
-                        self.slot_map.insert(item_name.clone(), old_slot);
-                    }
-                    None => {
-                        self.slot_map.remove(item_name);
-                    }
-                }
-                body_result?;
+                    body_result?;
 
-                let mut else_ops = Vec::new();
-                if let Some(else_nodes) = else_branch {
-                    self.lower_nodes(else_nodes, &mut else_ops)?;
-                }
+                    let mut else_ops = Vec::new();
+                    if let Some(else_nodes) = else_branch {
+                        self.lower_nodes(else_nodes, &mut else_ops)?;
+                    }
 
-                ops.push(IrOp::Loop {
-                    iterable: compiled_iterable,
-                    item_slot,
-                    index_slot,
-                    span: *span,
-                    body: body_ops,
-                    else_ops,
-                });
+                    ops.push(IrOp::Loop {
+                        iterable: compiled_iterable,
+                        item_slot,
+                        index_slot,
+                        span: *span,
+                        body: body_ops,
+                        else_ops,
+                    });
+                    Ok(())
+                })();
+                self.exit_depth();
+                res?;
             }
             TemplateNode::Element {
                 tag,
@@ -681,14 +718,19 @@ impl<'a> IrBuilder<'a> {
                 self_closing,
                 is_component,
                 is_slot,
-                ..
+                span,
             } => {
                 if *is_slot {
                     let slot_name = extract_static_attr(attrs, "name");
                     let key = slot_name.as_deref().unwrap_or(DEFAULT_SLOT);
                     let slot_index = self.slot_schema.register(key);
                     let mut fallback = Vec::new();
-                    self.lower_nodes(children, &mut fallback)?;
+                    if !children.is_empty() {
+                        self.enter_depth(*span)?;
+                        let res = self.lower_nodes(children, &mut fallback);
+                        self.exit_depth();
+                        res?;
+                    }
                     ops.push(IrOp::SlotOutlet {
                         name: slot_name,
                         slot_index,
@@ -699,7 +741,21 @@ impl<'a> IrBuilder<'a> {
 
                 if *is_component {
                     let mut props = Vec::with_capacity(attrs.len());
+                    let mut client: Option<ClientDirective> = None;
                     for attr in attrs {
+                        if let Some(suffix) = attr.name().strip_prefix("client:") {
+                            if client.is_some() {
+                                return Err(TemplateError::compile(
+                                    format!(
+                                        "duplicate `client:*` directive `{}` on `<{tag}>`",
+                                        attr.name()
+                                    ),
+                                    attr.span(),
+                                ));
+                            }
+                            client = Some(parse_client_directive(suffix, attr, tag)?);
+                            continue;
+                        }
                         match attr {
                             ParsedAttr::Flag { name, .. } => {
                                 props.push(PropBinding {
@@ -740,20 +796,31 @@ impl<'a> IrBuilder<'a> {
 
                     // Project children into O(1) named/default slot map
                     let mut slots: HashMap<String, Vec<IrOp>> = HashMap::new();
-                    for child in children {
-                        if let Some((slot_name, stripped_child)) = strip_slot_projection(child) {
-                            let entry = slots.entry(slot_name).or_default();
-                            self.lower_node(&stripped_child, entry)?;
-                        } else {
-                            let entry = slots.entry(DEFAULT_SLOT.to_owned()).or_default();
-                            self.lower_node(child, entry)?;
-                        }
+                    if !children.is_empty() {
+                        self.enter_depth(*span)?;
+                        let res: Result<(), TemplateError> = (|| {
+                            for child in children {
+                                if let Some((slot_name, stripped_child)) =
+                                    strip_slot_projection(child)
+                                {
+                                    let entry = slots.entry(slot_name).or_default();
+                                    self.lower_node(&stripped_child, entry)?;
+                                } else {
+                                    let entry = slots.entry(DEFAULT_SLOT.to_owned()).or_default();
+                                    self.lower_node(child, entry)?;
+                                }
+                            }
+                            Ok(())
+                        })();
+                        self.exit_depth();
+                        res?;
                     }
 
                     ops.push(IrOp::ComponentCall {
                         name: tag.clone(),
                         props,
                         slots,
+                        client,
                     });
                     return Ok(());
                 }
@@ -778,10 +845,13 @@ impl<'a> IrBuilder<'a> {
                 if is_template_el {
                     self.in_template_depth += 1;
                 }
-                self.lower_nodes(children, ops)?;
+                self.enter_depth(*span)?;
+                let child_res = self.lower_nodes(children, ops);
+                self.exit_depth();
                 if is_template_el {
                     self.in_template_depth -= 1;
                 }
+                child_res?;
 
                 Self::push_static(ops, "</");
                 Self::push_static(ops, tag);
@@ -930,6 +1000,74 @@ fn build_interpolated_expr(parts: &[AttrPart]) -> String {
     out
 }
 
+fn parse_client_directive(
+    suffix: &str,
+    attr: &ParsedAttr,
+    tag: &str,
+) -> Result<ClientDirective, TemplateError> {
+    match suffix {
+        "load" => match attr {
+            ParsedAttr::Flag { .. } => Ok(ClientDirective::Load),
+            _ => Err(TemplateError::compile(
+                format!("`client:load` on `<{tag}>` does not accept a value"),
+                attr.span(),
+            )),
+        },
+        "idle" => match attr {
+            ParsedAttr::Flag { .. } => Ok(ClientDirective::Idle),
+            _ => Err(TemplateError::compile(
+                format!("`client:idle` on `<{tag}>` does not accept a value"),
+                attr.span(),
+            )),
+        },
+        "visible" => match attr {
+            ParsedAttr::Flag { .. } => Ok(ClientDirective::Visible),
+            _ => Err(TemplateError::compile(
+                format!("`client:visible` on `<{tag}>` does not accept a value"),
+                attr.span(),
+            )),
+        },
+        "media" => match attr {
+            ParsedAttr::Static { value, .. } if !value.trim().is_empty() => {
+                Ok(ClientDirective::Media(Cow::Owned(value.clone())))
+            }
+            ParsedAttr::Flag { .. } => Err(TemplateError::compile(
+                format!("`client:media` on `<{tag}>` requires a non-empty media query string"),
+                attr.span(),
+            )),
+            ParsedAttr::Static { .. } => Err(TemplateError::compile(
+                format!("`client:media` on `<{tag}>` requires a non-empty media query string"),
+                attr.span(),
+            )),
+            ParsedAttr::Expr { .. } | ParsedAttr::Interpolated { .. } => {
+                Err(TemplateError::compile(
+                    format!("`client:media` on `<{tag}>` must be a static media query string"),
+                    attr.span(),
+                ))
+            }
+        },
+        "only" => match attr {
+            ParsedAttr::Flag { .. } => Ok(ClientDirective::Only(None)),
+            ParsedAttr::Static { value, .. } => {
+                let trimmed = value.trim();
+                Ok(ClientDirective::Only(
+                    (!trimmed.is_empty()).then(|| Cow::Owned(trimmed.to_owned())),
+                ))
+            }
+            ParsedAttr::Expr { .. } | ParsedAttr::Interpolated { .. } => {
+                Err(TemplateError::compile(
+                    format!("`client:only` on `<{tag}>` must be a flag or static string hint"),
+                    attr.span(),
+                ))
+            }
+        },
+        _ => Err(TemplateError::compile(
+            format!("unknown client directive `client:{suffix}` on `<{tag}>`"),
+            attr.span(),
+        )),
+    }
+}
+
 fn has_is_global_attr(attrs: &[ParsedAttr]) -> bool {
     attrs
         .iter()
@@ -937,41 +1075,50 @@ fn has_is_global_attr(attrs: &[ParsedAttr]) -> bool {
 }
 
 fn has_scoped_style(nodes: &[TemplateNode]) -> bool {
-    for node in nodes {
-        match node {
-            TemplateNode::RawTextElement {
-                is_style: true,
-                attrs,
-                ..
-            } if !has_is_global_attr(attrs) => return true,
-            TemplateNode::Element { children, .. } => {
-                if has_scoped_style(children) {
-                    return true;
+    let mut worklist: Vec<&[TemplateNode]> = vec![nodes];
+    while let Some(slice) = worklist.pop() {
+        for node in slice {
+            match node {
+                TemplateNode::RawTextElement {
+                    is_style: true,
+                    attrs,
+                    ..
+                } if !has_is_global_attr(attrs) => return true,
+                TemplateNode::Element { children, .. } => {
+                    if !children.is_empty() {
+                        worklist.push(children);
+                    }
                 }
+                TemplateNode::If {
+                    branches,
+                    else_branch,
+                    ..
+                } => {
+                    for b in branches {
+                        if !b.body.is_empty() {
+                            worklist.push(&b.body);
+                        }
+                    }
+                    if let Some(else_nodes) = else_branch.as_deref()
+                        && !else_nodes.is_empty()
+                    {
+                        worklist.push(else_nodes);
+                    }
+                }
+                TemplateNode::Each {
+                    body, else_branch, ..
+                } => {
+                    if !body.is_empty() {
+                        worklist.push(body);
+                    }
+                    if let Some(else_nodes) = else_branch.as_deref()
+                        && !else_nodes.is_empty()
+                    {
+                        worklist.push(else_nodes);
+                    }
+                }
+                _ => {}
             }
-            TemplateNode::If {
-                branches,
-                else_branch,
-                ..
-            } => {
-                if branches.iter().any(|b| has_scoped_style(&b.body)) {
-                    return true;
-                }
-                if else_branch.as_deref().is_some_and(has_scoped_style) {
-                    return true;
-                }
-            }
-            TemplateNode::Each {
-                body, else_branch, ..
-            } => {
-                if has_scoped_style(body) {
-                    return true;
-                }
-                if else_branch.as_deref().is_some_and(has_scoped_style) {
-                    return true;
-                }
-            }
-            _ => {}
         }
     }
     false
@@ -991,31 +1138,52 @@ fn is_unscoped_metadata_tag(tag: &str) -> bool {
 
 fn estimate_ir_size(ops: &[IrOp]) -> usize {
     let mut size = 0usize;
-    for op in ops {
-        match op {
-            IrOp::StaticHtml(s) => size += s.len(),
-            IrOp::TextExpr { .. }
-            | IrOp::AttrExpr { .. }
-            | IrOp::StyleExpr(_)
-            | IrOp::ScriptJsonExpr(_)
-            | IrOp::RawExpr { .. } => size += 32,
-            IrOp::StyleBlock { ops, .. } => size += estimate_ir_size(ops),
-            IrOp::ComponentCall { slots, .. } => {
-                size += 64 + slots.values().map(|v| estimate_ir_size(v)).sum::<usize>();
-            }
-            IrOp::SlotOutlet { fallback, .. } => size += 32 + estimate_ir_size(fallback),
-            IrOp::Conditional { branches, else_ops } => {
-                let max_branch = branches
-                    .iter()
-                    .map(|b| estimate_ir_size(&b.ops))
-                    .max()
-                    .unwrap_or(0);
-                size += max_branch.max(estimate_ir_size(else_ops));
-            }
-            IrOp::Loop { body, else_ops, .. } => {
-                size += estimate_ir_size(body)
-                    .saturating_mul(2)
-                    .max(estimate_ir_size(else_ops));
+    let mut worklist: Vec<&[IrOp]> = vec![ops];
+    while let Some(slice) = worklist.pop() {
+        for op in slice {
+            match op {
+                IrOp::StaticHtml(s) => size = size.saturating_add(s.len()),
+                IrOp::TextExpr { .. }
+                | IrOp::AttrExpr { .. }
+                | IrOp::StyleExpr(_)
+                | IrOp::ScriptJsonExpr(_)
+                | IrOp::RawExpr { .. } => size = size.saturating_add(32),
+                IrOp::StyleBlock { ops, .. } => {
+                    if !ops.is_empty() {
+                        worklist.push(ops);
+                    }
+                }
+                IrOp::ComponentCall { slots, client, .. } => {
+                    size = size.saturating_add(if client.is_some() { 160 } else { 64 });
+                    for slot_ops in slots.values() {
+                        if !slot_ops.is_empty() {
+                            worklist.push(slot_ops);
+                        }
+                    }
+                }
+                IrOp::SlotOutlet { fallback, .. } => {
+                    size = size.saturating_add(32);
+                    if !fallback.is_empty() {
+                        worklist.push(fallback);
+                    }
+                }
+                IrOp::Conditional { branches, else_ops } => {
+                    if let Some(first) = branches.first()
+                        && !first.ops.is_empty()
+                    {
+                        worklist.push(&first.ops);
+                    } else if !else_ops.is_empty() {
+                        worklist.push(else_ops);
+                    }
+                }
+                IrOp::Loop { body, else_ops, .. } => {
+                    if !body.is_empty() {
+                        worklist.push(body);
+                    }
+                    if !else_ops.is_empty() {
+                        worklist.push(else_ops);
+                    }
+                }
             }
         }
     }

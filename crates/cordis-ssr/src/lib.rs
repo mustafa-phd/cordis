@@ -32,15 +32,16 @@ pub use head::{
     dedupe_head_nodes,
 };
 pub use html::{
-    Element, FALLBACK, Html, SsrError, decode_island_props, document, encode_island_props,
-    fragment, h, island, island_raw, raw, script_json, script_json_raw, style, suspense, text,
-    try_suspense, try_suspense_with_error_fallback,
+    ClientDirective, Element, FALLBACK, Html, SsrError, decode_island_props, document,
+    encode_island_props, fragment, h, island, island_raw, island_raw_with_directive,
+    island_with_directive, raw, script_json, script_json_raw, style, suspense, text, try_suspense,
+    try_suspense_with_error_fallback,
 };
 pub use stream::{
     BoxByteStream, ByteStream, DEFAULT_BOUNDARY_TIMEOUT, DEFAULT_RENDER_TIMEOUT, ErrorMode,
     HtmlStream, RenderOptions, into_box_byte_stream, render_byte_stream,
     render_byte_stream_with_options, render_stream, render_stream_with_options, render_to_string,
-    render_to_string_with_options,
+    render_to_string_with_options, write_island_open, write_island_open_with_encoded_props,
 };
 pub use wasm::{
     FragmentBody, FragmentRequest, FragmentResponse, HeadElement, decode_fragment_request,
@@ -1079,6 +1080,59 @@ mod tests {
             decode_island_props::<CounterProps>("not-valid-b64!"),
             Err(SsrError::Codec(_))
         ));
+
+        // ClientDirective variants emit canonical hydration attributes with escaping.
+        let load_node = island_with_directive(
+            "Counter",
+            &props,
+            ClientDirective::Load,
+            h("span").text("7"),
+        )
+        .expect("load island");
+        assert_eq!(
+            render_sync(load_node),
+            format!(
+                "<cordis-island data-cordis-island=\"Counter\" data-cordis-client=\"load\" data-cordis-props=\"{encoded}\"><span>7</span></cordis-island>"
+            )
+        );
+
+        let media_node = island_with_directive(
+            "Sidebar",
+            &props,
+            ClientDirective::Media(Cow::Borrowed("(max-width: 50em) & \"print\"")),
+            Html::Empty,
+        )
+        .expect("media island");
+        assert_eq!(
+            render_sync(media_node),
+            format!(
+                "<cordis-island data-cordis-island=\"Sidebar\" data-cordis-client=\"media\" data-cordis-media=\"(max-width: 50em) &amp; &quot;print&quot;\" data-cordis-props=\"{encoded}\"></cordis-island>"
+            )
+        );
+
+        let only_hint = island_with_directive(
+            "Chart",
+            &props,
+            ClientDirective::Only(Some(Cow::Borrowed("wasm<1>"))),
+            Html::Empty,
+        )
+        .expect("only island with hint");
+        assert_eq!(
+            render_sync(only_hint),
+            format!(
+                "<cordis-island data-cordis-island=\"Chart\" data-cordis-client=\"only\" data-cordis-only=\"wasm&lt;1&gt;\" data-cordis-props=\"{encoded}\"></cordis-island>"
+            )
+        );
+
+        let only_bare =
+            island_with_directive("Chart", &props, ClientDirective::Only(None), Html::Empty)
+                .expect("bare only island");
+        assert_eq!(
+            render_sync(only_bare),
+            format!(
+                "<cordis-island data-cordis-island=\"Chart\" data-cordis-client=\"only\" data-cordis-props=\"{encoded}\"></cordis-island>"
+            )
+        );
     }
 
     #[test]

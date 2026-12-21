@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use cordis_core::integrity::{
-    Blake3Hash, IntegrityError, IntegrityLedger, MlDsa65Keypair, MlDsa65PublicKey,
+    Blake3Hash, Blake3Hasher, IntegrityError, IntegrityLedger, MlDsa65Keypair, MlDsa65PublicKey,
     MlDsa65Signature, blake3_hash,
 };
 use serde::{Deserialize, Serialize};
@@ -84,26 +84,38 @@ pub struct SignedTemplateBundle {
     pub path: String,
     /// Raw `postcard`-serialized [`CompiledTemplate`] bytes.
     pub payload: Vec<u8>,
-    /// BLAKE3 digest of `payload`.
+    /// Canonical domain-separated BLAKE3 digest binding `path` and `payload`.
     pub digest: Blake3Hash,
-    /// FIPS 204 ML-DSA-65 signature over `payload` with [`TEMPLATE_BUNDLE_CONTEXT`].
+    /// FIPS 204 ML-DSA-65 signature over `digest` with [`TEMPLATE_BUNDLE_CONTEXT`].
     pub signature: MlDsa65Signature,
 }
 
 impl SignedTemplateBundle {
+    /// Computes the canonical domain-separated, length-prefixed BLAKE3 digest
+    /// binding `path` and `payload` together.
+    pub fn compute_digest(path: &str, payload: &[u8]) -> Blake3Hash {
+        let mut hasher = Blake3Hasher::new();
+        hasher.update(TEMPLATE_BUNDLE_CONTEXT);
+        hasher.update(&[0u8]);
+        hasher.update_len_prefixed(path.as_bytes());
+        hasher.update_len_prefixed(payload);
+        hasher.finalize()
+    }
+
     /// Signs a [`CompiledTemplate`] into a [`SignedTemplateBundle`] using `keypair`.
     pub fn sign(
         path: impl Into<String>,
         template: &CompiledTemplate,
         keypair: &MlDsa65Keypair,
     ) -> Result<Self, TemplateError> {
+        let path = path.into();
         let payload = template.to_postcard()?;
-        let digest = blake3_hash(&payload);
+        let digest = Self::compute_digest(&path, &payload);
         let signature = keypair
             .secret_key()
-            .sign_deterministic(&payload, TEMPLATE_BUNDLE_CONTEXT)?;
+            .sign_deterministic(digest.as_bytes(), TEMPLATE_BUNDLE_CONTEXT)?;
         Ok(Self {
-            path: path.into(),
+            path,
             payload,
             digest,
             signature,
@@ -113,7 +125,7 @@ impl SignedTemplateBundle {
     /// Verifies the BLAKE3 digest and FIPS 204 ML-DSA-65 signature via
     /// [`MlDsa65PublicKey::verify_strict`] before decoding the [`CompiledTemplate`].
     pub fn verify(&self, public_key: &MlDsa65PublicKey) -> Result<CompiledTemplate, TemplateError> {
-        let actual_digest = blake3_hash(&self.payload);
+        let actual_digest = Self::compute_digest(&self.path, &self.payload);
         if actual_digest != self.digest {
             return Err(TemplateError::Integrity(IntegrityError::DigestMismatch {
                 label: self.path.clone(),
@@ -121,7 +133,11 @@ impl SignedTemplateBundle {
                 actual: actual_digest,
             }));
         }
-        public_key.verify_strict(&self.payload, &self.signature, TEMPLATE_BUNDLE_CONTEXT)?;
+        public_key.verify_strict(
+            actual_digest.as_bytes(),
+            &self.signature,
+            TEMPLATE_BUNDLE_CONTEXT,
+        )?;
         CompiledTemplate::from_postcard(&self.payload)
     }
 

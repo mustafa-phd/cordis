@@ -90,8 +90,8 @@ impl TemplateResponse {
 /// `IntegrityLedger`.
 pub struct TemplateService {
     cache: Arc<RwLock<TemplateCache>>,
-    components: RwLock<ComponentLibrary>,
-    hosts: RwLock<HostRegistry>,
+    components: RwLock<Arc<ComponentLibrary>>,
+    hosts: RwLock<Arc<HostRegistry>>,
     bytecode_cache: Arc<BytecodeCache>,
     limits: VmLimits,
     render_options: RenderOptions,
@@ -121,8 +121,8 @@ impl TemplateService {
         }
         Self {
             cache: Arc::new(RwLock::new(cache)),
-            components: RwLock::new(ComponentLibrary::new()),
-            hosts: RwLock::new(HostRegistry::new()),
+            components: RwLock::new(Arc::new(ComponentLibrary::new())),
+            hosts: RwLock::new(Arc::new(HostRegistry::new())),
             bytecode_cache,
             limits: config.limits,
             render_options: config.render_options,
@@ -146,10 +146,8 @@ impl TemplateService {
     where
         F: Fn(&[TemplateValue]) -> Result<TemplateValue, String> + Send + Sync + 'static,
     {
-        self.hosts
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .register(name, func);
+        let mut guard = self.hosts.write().unwrap_or_else(|e| e.into_inner());
+        Arc::make_mut(&mut *guard).register(name, func);
     }
 
     /// Compiles and caches a template under `path` in O(1) time.
@@ -177,10 +175,8 @@ impl TemplateService {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .compile_and_insert_with_props(path, source, prop_schema)?;
-        self.components
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .register(name, Arc::clone(outcome.template()));
+        let mut guard = self.components.write().unwrap_or_else(|e| e.into_inner());
+        Arc::make_mut(&mut *guard).register(name, Arc::clone(outcome.template()));
         Ok(outcome)
     }
 
@@ -221,13 +217,8 @@ impl TemplateService {
 
     /// Builds a snapshot [`RenderContext`] from the service's registered components, hosts, and limits.
     pub fn render_context(&self) -> RenderContext {
-        let components = Arc::new(
-            self.components
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone(),
-        );
-        let hosts = Arc::new(self.hosts.read().unwrap_or_else(|e| e.into_inner()).clone());
+        let components = Arc::clone(&*self.components.read().unwrap_or_else(|e| e.into_inner()));
+        let hosts = Arc::clone(&*self.hosts.read().unwrap_or_else(|e| e.into_inner()));
         RenderContext::new()
             .with_components(components)
             .with_hosts(hosts)

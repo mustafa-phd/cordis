@@ -5,8 +5,8 @@ use std::fmt;
 use std::future::Future;
 
 use futures_util::future::BoxFuture;
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 
 use crate::escape::{escape_script_json, escape_style};
 
@@ -73,6 +73,35 @@ impl From<postcard::Error> for SsrError {
     }
 }
 
+/// Partial hydration strategy emitted on `<cordis-island>` boundaries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ClientDirective {
+    /// Hydrate immediately on page load (`client:load`).
+    Load,
+    /// Hydrate once the browser main thread is idle (`client:idle`).
+    Idle,
+    /// Hydrate when the island enters the viewport (`client:visible`).
+    Visible,
+    /// Hydrate when the given CSS media query matches (`client:media="..."`).
+    Media(Cow<'static, str>),
+    /// Skip server rendering and render only on the client (`client:only` or `client:only="..."`).
+    Only(Option<Cow<'static, str>>),
+}
+
+impl ClientDirective {
+    /// Returns the canonical `data-cordis-client` attribute value for this directive.
+    #[inline]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Load => "load",
+            Self::Idle => "idle",
+            Self::Visible => "visible",
+            Self::Media(_) => "media",
+            Self::Only(_) => "only",
+        }
+    }
+}
+
 /// An HTML node in the SSR tree.
 ///
 /// Plain text is always escaped on output. Verbatim HTML requires explicit
@@ -110,6 +139,8 @@ pub enum Html {
         name: Cow<'static, str>,
         /// Binary `postcard`-encoded island state (no JSON).
         props: Vec<u8>,
+        /// Optional partial hydration strategy (`data-cordis-client`).
+        directive: Option<ClientDirective>,
         /// Server-rendered initial children inside the island boundary.
         children: Box<Html>,
     },
@@ -207,6 +238,24 @@ pub fn island<T: Serialize>(
     Ok(island_raw(name, bytes, children))
 }
 
+/// Creates an [`Html::Island`] hydration boundary with an explicit [`ClientDirective`],
+/// binary `postcard`-encoded state (no JSON), and server-rendered initial `children`.
+#[inline]
+pub fn island_with_directive<T: Serialize>(
+    name: impl Into<Cow<'static, str>>,
+    props: &T,
+    directive: ClientDirective,
+    children: impl Into<Html>,
+) -> Result<Html, SsrError> {
+    let bytes = postcard::to_allocvec(props).map_err(SsrError::from)?;
+    Ok(island_raw_with_directive(
+        name,
+        bytes,
+        Some(directive),
+        children,
+    ))
+}
+
 /// Creates an [`Html::Island`] hydration boundary from pre-encoded binary
 /// `postcard` bytes and server-rendered initial `children`.
 #[inline]
@@ -215,9 +264,22 @@ pub fn island_raw(
     props: Vec<u8>,
     children: impl Into<Html>,
 ) -> Html {
+    island_raw_with_directive(name, props, None, children)
+}
+
+/// Creates an [`Html::Island`] hydration boundary from pre-encoded binary
+/// `postcard` bytes, an optional [`ClientDirective`], and server-rendered initial `children`.
+#[inline]
+pub fn island_raw_with_directive(
+    name: impl Into<Cow<'static, str>>,
+    props: Vec<u8>,
+    directive: Option<ClientDirective>,
+    children: impl Into<Html>,
+) -> Html {
     Html::Island {
         name: name.into(),
         props,
+        directive,
         children: Box::new(children.into()),
     }
 }

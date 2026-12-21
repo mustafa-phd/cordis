@@ -60,6 +60,8 @@ pub enum Op {
     LoadConst(u16),
     /// Push `locals[slot]` onto the operand stack in O(1) time.
     LoadLocal(u16),
+    /// Borrow `locals[slot]` directly and push field `constants[name_const]` without cloning the local.
+    LoadLocalField { slot: u16, name_const: u16 },
     /// Pop top of stack and store into `locals[slot]` in O(1) time.
     StoreLocal(u16),
     /// Discard top of stack.
@@ -385,6 +387,22 @@ pub fn compile_expression(
     Ok(compiler.finish(blake3_hash(source.as_bytes())))
 }
 
+/// Reusable operand stack buffer for zero-allocation expression evaluation across template ops.
+#[derive(Debug, Default)]
+pub(crate) struct VmStack(Vec<TrackedValue>);
+
+impl VmStack {
+    #[inline]
+    pub(crate) fn with_capacity(cap: usize) -> Self {
+        Self(Vec::with_capacity(cap))
+    }
+
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
 /// Executes a compiled frontmatter [`BytecodeChunk`] with initial local slot values.
 pub fn execute_chunk(
     chunk: &BytecodeChunk,
@@ -392,29 +410,71 @@ pub fn execute_chunk(
     hosts: &HostRegistry,
     limits: &VmLimits,
 ) -> Result<VmFrame, TemplateError> {
-    let mut locals = initial_locals;
-    let needed = usize::from(chunk.local_count);
-    if locals.len() < needed {
-        locals.resize(needed, TemplateValue::Null);
+    let needed = usize::from(chunk.local_count).max(initial_locals.len());
+    let mut tracked_locals = Vec::with_capacity(needed);
+    let weight_cap = limits.max_allocations;
+    for value in initial_locals {
+        let weight = value
+            .alloc_weight_bounded(weight_cap)
+            .unwrap_or_else(|over| over);
+        tracked_locals.push(TrackedValue { value, weight });
     }
-    let mut vm = Vm::new(chunk, locals, hosts, *limits);
+    while tracked_locals.len() < needed {
+        tracked_locals.push(TrackedValue::scalar(TemplateValue::Null));
+    }
+    let mut stack = VmStack::with_capacity(16);
+    let mut vm = Vm::new(
+        chunk,
+        VmLocals::Owned(tracked_locals),
+        &mut stack.0,
+        hosts,
+        *limits,
+    );
     vm.run()?;
-    Ok(VmFrame {
-        locals: vm.locals,
-        fuel_used: limits.max_fuel.saturating_sub(vm.fuel),
-    })
+    let fuel_used = limits.max_fuel.saturating_sub(vm.fuel);
+    let locals = match vm.locals {
+        VmLocals::Owned(tracked) => tracked.into_iter().map(|t| t.value).collect(),
+        VmLocals::Borrowed(_) => unreachable!("execute_chunk always uses owned locals"),
+    };
+    Ok(VmFrame { locals, fuel_used })
 }
 
-/// Evaluates a compiled expression [`BytecodeChunk`] against an active [`VmFrame`]'s locals.
+/// Evaluates a compiled expression [`BytecodeChunk`] against an active [`VmFrame`]'s locals
+/// without cloning the locals table.
 pub fn eval_expression(
     chunk: &BytecodeChunk,
     locals: &[TemplateValue],
     hosts: &HostRegistry,
     limits: &VmLimits,
 ) -> Result<TemplateValue, TemplateError> {
-    let mut vm = Vm::new(chunk, locals.to_vec(), hosts, *limits);
+    let mut stack = VmStack::with_capacity(16);
+    eval_expression_with_stack(chunk, locals, hosts, limits, &mut stack)
+}
+
+/// Evaluates a compiled expression [`BytecodeChunk`] against read-only borrowed locals,
+/// reusing the caller-owned [`VmStack`] operand buffer across expressions.
+pub(crate) fn eval_expression_with_stack(
+    chunk: &BytecodeChunk,
+    locals: &[TemplateValue],
+    hosts: &HostRegistry,
+    limits: &VmLimits,
+    stack: &mut VmStack,
+) -> Result<TemplateValue, TemplateError> {
+    stack.clear();
+    let mut vm = Vm::new(
+        chunk,
+        VmLocals::Borrowed(locals),
+        &mut stack.0,
+        hosts,
+        *limits,
+    );
     vm.run()?;
-    Ok(vm.stack.pop().unwrap_or(TemplateValue::Null))
+    let result = stack
+        .0
+        .pop()
+        .map_or(TemplateValue::Null, |tracked| tracked.value);
+    stack.clear();
+    Ok(result)
 }
 
 // ---------------------------------------------------------------------------
@@ -1359,7 +1419,19 @@ impl<'a> Compiler<'a> {
                         }
                     };
                     let idx = self.add_const(TemplateValue::String(field), span)?;
-                    self.emit(Op::GetField(idx), span);
+                    if let Some(&Op::LoadLocal(slot)) = self.ops.last() {
+                        self.ops.pop();
+                        self.spans.pop();
+                        self.emit(
+                            Op::LoadLocalField {
+                                slot,
+                                name_const: idx,
+                            },
+                            span,
+                        );
+                    } else {
+                        self.emit(Op::GetField(idx), span);
+                    }
                 }
                 TokenKind::LBracket => {
                     let span = self.bump().span;
@@ -1502,10 +1574,47 @@ impl<'a> Compiler<'a> {
 // Stack-Based Bytecode VM
 // ---------------------------------------------------------------------------
 
-struct Vm<'a> {
+#[derive(Debug, Clone)]
+struct TrackedValue {
+    value: TemplateValue,
+    weight: usize,
+}
+
+impl TrackedValue {
+    #[inline]
+    const fn scalar(value: TemplateValue) -> Self {
+        Self { value, weight: 1 }
+    }
+
+    #[inline]
+    fn string(s: String) -> Self {
+        let weight = s.len().max(1);
+        Self {
+            value: TemplateValue::String(s),
+            weight,
+        }
+    }
+}
+
+enum VmLocals<'a> {
+    Owned(Vec<TrackedValue>),
+    Borrowed(&'a [TemplateValue]),
+}
+
+impl<'a> VmLocals<'a> {
+    #[inline]
+    fn get_value(&self, slot: usize) -> Option<&TemplateValue> {
+        match self {
+            Self::Owned(v) => v.get(slot).map(|t| &t.value),
+            Self::Borrowed(s) => s.get(slot),
+        }
+    }
+}
+
+struct Vm<'a, 's> {
     chunk: &'a BytecodeChunk,
-    locals: Vec<TemplateValue>,
-    stack: Vec<TemplateValue>,
+    locals: VmLocals<'a>,
+    stack: &'s mut Vec<TrackedValue>,
     hosts: &'a HostRegistry,
     limits: VmLimits,
     fuel: u64,
@@ -1513,23 +1622,29 @@ struct Vm<'a> {
     allocations: usize,
 }
 
-impl<'a> Vm<'a> {
+impl<'a, 's> Vm<'a, 's> {
     fn new(
         chunk: &'a BytecodeChunk,
-        locals: Vec<TemplateValue>,
+        locals: VmLocals<'a>,
+        stack: &'s mut Vec<TrackedValue>,
         hosts: &'a HostRegistry,
         limits: VmLimits,
     ) -> Self {
         Self {
             chunk,
             locals,
-            stack: Vec::with_capacity(16),
+            stack,
             hosts,
             limits,
             fuel: limits.max_fuel,
             loop_iterations: 0,
             allocations: 0,
         }
+    }
+
+    #[inline]
+    fn remaining_alloc_budget(&self) -> usize {
+        self.limits.max_allocations.saturating_sub(self.allocations)
     }
 
     #[inline]
@@ -1547,7 +1662,26 @@ impl<'a> Vm<'a> {
     }
 
     #[inline]
-    fn push(&mut self, val: TemplateValue, span: SourceSpan) -> Result<(), TemplateError> {
+    fn charge_value_weight(
+        &mut self,
+        val: &TemplateValue,
+        span: SourceSpan,
+    ) -> Result<usize, TemplateError> {
+        let remaining = self.remaining_alloc_budget();
+        let weight = val.alloc_weight_bounded(remaining).map_err(|_| {
+            TemplateError::vm(
+                VmErrorKind::AllocationLimitExceeded {
+                    limit: self.limits.max_allocations,
+                },
+                span,
+            )
+        })?;
+        self.charge_alloc(weight, span)?;
+        Ok(weight)
+    }
+
+    #[inline]
+    fn push(&mut self, val: TrackedValue, span: SourceSpan) -> Result<(), TemplateError> {
         if self.stack.len() >= self.limits.max_depth {
             return Err(TemplateError::vm(
                 VmErrorKind::DepthExceeded {
@@ -1561,7 +1695,7 @@ impl<'a> Vm<'a> {
     }
 
     #[inline]
-    fn pop(&mut self, span: SourceSpan) -> Result<TemplateValue, TemplateError> {
+    fn pop(&mut self, span: SourceSpan) -> Result<TrackedValue, TemplateError> {
         self.stack.pop().ok_or_else(|| {
             TemplateError::vm(
                 VmErrorKind::InvalidBytecode("operand stack underflow".to_owned()),
@@ -1589,40 +1723,151 @@ impl<'a> Vm<'a> {
 
             match *op {
                 Op::LoadConst(idx) => {
-                    let val = self
-                        .chunk
-                        .constants
-                        .get(usize::from(idx))
-                        .ok_or_else(|| {
+                    let const_ref =
+                        self.chunk.constants.get(usize::from(idx)).ok_or_else(|| {
                             TemplateError::vm(
                                 VmErrorKind::InvalidBytecode(format!(
                                     "constant index {idx} out of bounds"
                                 )),
                                 span,
                             )
-                        })?
-                        .clone();
-                    self.push(val, span)?;
+                        })?;
+                    let weight = self.charge_value_weight(const_ref, span)?;
+                    self.push(
+                        TrackedValue {
+                            value: const_ref.clone(),
+                            weight,
+                        },
+                        span,
+                    )?;
                 }
                 Op::LoadLocal(slot) => {
-                    let val = self
-                        .locals
-                        .get(usize::from(slot))
-                        .ok_or_else(|| {
-                            TemplateError::vm(
-                                VmErrorKind::InvalidBytecode(format!(
-                                    "local slot {slot} out of bounds"
+                    let idx = usize::from(slot);
+                    let remaining = self.remaining_alloc_budget();
+                    let (value, weight) = match &self.locals {
+                        VmLocals::Owned(locals) => {
+                            let entry = locals.get(idx).ok_or_else(|| {
+                                TemplateError::vm(
+                                    VmErrorKind::InvalidBytecode(format!(
+                                        "local slot {slot} out of bounds"
+                                    )),
+                                    span,
+                                )
+                            })?;
+                            let weight = entry.weight;
+                            if weight > remaining {
+                                return Err(TemplateError::vm(
+                                    VmErrorKind::AllocationLimitExceeded {
+                                        limit: self.limits.max_allocations,
+                                    },
+                                    span,
+                                ));
+                            }
+                            (entry.value.clone(), weight)
+                        }
+                        VmLocals::Borrowed(locals) => {
+                            let val_ref = locals.get(idx).ok_or_else(|| {
+                                TemplateError::vm(
+                                    VmErrorKind::InvalidBytecode(format!(
+                                        "local slot {slot} out of bounds"
+                                    )),
+                                    span,
+                                )
+                            })?;
+                            let weight = val_ref.alloc_weight_bounded(remaining).map_err(|_| {
+                                TemplateError::vm(
+                                    VmErrorKind::AllocationLimitExceeded {
+                                        limit: self.limits.max_allocations,
+                                    },
+                                    span,
+                                )
+                            })?;
+                            (val_ref.clone(), weight)
+                        }
+                    };
+                    self.charge_alloc(weight, span)?;
+                    self.push(TrackedValue { value, weight }, span)?;
+                }
+                Op::LoadLocalField { slot, name_const } => {
+                    let field = match self.chunk.constants.get(usize::from(name_const)) {
+                        Some(TemplateValue::String(s)) => s.as_str(),
+                        _ => {
+                            return Err(TemplateError::vm(
+                                VmErrorKind::InvalidBytecode("invalid field constant".to_owned()),
+                                span,
+                            ));
+                        }
+                    };
+                    let remaining = self.remaining_alloc_budget();
+                    let target = self.locals.get_value(usize::from(slot)).ok_or_else(|| {
+                        TemplateError::vm(
+                            VmErrorKind::InvalidBytecode(format!(
+                                "local slot {slot} out of bounds"
+                            )),
+                            span,
+                        )
+                    })?;
+                    let tracked = match target {
+                        TemplateValue::Map(map) => {
+                            if let Some(val_ref) = map.get(field) {
+                                let weight =
+                                    val_ref.alloc_weight_bounded(remaining).map_err(|_| {
+                                        TemplateError::vm(
+                                            VmErrorKind::AllocationLimitExceeded {
+                                                limit: self.limits.max_allocations,
+                                            },
+                                            span,
+                                        )
+                                    })?;
+                                let cloned = val_ref.clone();
+                                self.charge_alloc(weight, span)?;
+                                TrackedValue {
+                                    value: cloned,
+                                    weight,
+                                }
+                            } else {
+                                self.charge_alloc(1, span)?;
+                                TrackedValue::scalar(TemplateValue::Null)
+                            }
+                        }
+                        TemplateValue::List(list) if field == "length" => {
+                            let len = list.len() as i64;
+                            self.charge_alloc(1, span)?;
+                            TrackedValue::scalar(TemplateValue::Int(len))
+                        }
+                        TemplateValue::String(s) if field == "length" => {
+                            let len = s.len() as i64;
+                            self.charge_alloc(1, span)?;
+                            TrackedValue::scalar(TemplateValue::Int(len))
+                        }
+                        TemplateValue::Null => {
+                            self.charge_alloc(1, span)?;
+                            TrackedValue::scalar(TemplateValue::Null)
+                        }
+                        other => {
+                            let type_name = other.type_name();
+                            return Err(TemplateError::vm(
+                                VmErrorKind::TypeMismatch(format!(
+                                    "cannot access field `{field}` on {type_name}"
                                 )),
                                 span,
-                            )
-                        })?
-                        .clone();
-                    self.push(val, span)?;
+                            ));
+                        }
+                    };
+                    self.push(tracked, span)?;
                 }
                 Op::StoreLocal(slot) => {
                     let val = self.pop(span)?;
                     let idx = usize::from(slot);
-                    if idx >= self.locals.len() {
+                    let VmLocals::Owned(locals) = &mut self.locals else {
+                        return Err(TemplateError::vm(
+                            VmErrorKind::InvalidBytecode(
+                                "StoreLocal is not allowed on read-only borrowed locals".to_owned(),
+                            ),
+                            span,
+                        ));
+                    };
+                    if idx >= locals.len() {
                         return Err(TemplateError::vm(
                             VmErrorKind::InvalidBytecode(format!(
                                 "local slot {slot} out of bounds"
@@ -1630,7 +1875,7 @@ impl<'a> Vm<'a> {
                             span,
                         ));
                     }
-                    self.locals[idx] = val;
+                    locals[idx] = val;
                 }
                 Op::Pop => {
                     self.pop(span)?;
@@ -1645,8 +1890,19 @@ impl<'a> Vm<'a> {
                         ));
                     }
                     let start = self.stack.len() - n;
-                    let items: Vec<TemplateValue> = self.stack.drain(start..).collect();
-                    self.push(TemplateValue::List(items), span)?;
+                    let mut total_weight = 1usize;
+                    let mut items = Vec::with_capacity(n);
+                    for tracked in self.stack.drain(start..) {
+                        total_weight = total_weight.saturating_add(tracked.weight);
+                        items.push(tracked.value);
+                    }
+                    self.push(
+                        TrackedValue {
+                            value: TemplateValue::List(items),
+                            weight: total_weight,
+                        },
+                        span,
+                    )?;
                 }
                 Op::BuildMap(count) => {
                     let n = usize::from(count);
@@ -1658,19 +1914,32 @@ impl<'a> Vm<'a> {
                         ));
                     }
                     let start = self.stack.len() - n * 2;
-                    let mut drained = self.stack.drain(start..);
+                    let drained: Vec<TrackedValue> = self.stack.drain(start..).collect();
+                    let mut total_weight = 1usize;
                     let mut map = HashMap::with_capacity(n);
+                    let mut iter = drained.into_iter();
                     for _ in 0..n {
-                        let k = match drained.next() {
-                            Some(TemplateValue::String(s)) => s,
-                            Some(other) => other.to_display_string(),
-                            None => unreachable!(),
+                        let k_tracked = iter.next().unwrap();
+                        let v_tracked = iter.next().unwrap();
+                        let k = match k_tracked.value {
+                            TemplateValue::String(s) => s,
+                            other => {
+                                self.charge_alloc(k_tracked.weight, span)?;
+                                other.to_display_string()
+                            }
                         };
-                        let v = drained.next().unwrap_or(TemplateValue::Null);
-                        map.insert(k, v);
+                        total_weight = total_weight
+                            .saturating_add(k.len().max(1))
+                            .saturating_add(v_tracked.weight);
+                        map.insert(k, v_tracked.value);
                     }
-                    drop(drained);
-                    self.push(TemplateValue::Map(map), span)?;
+                    self.push(
+                        TrackedValue {
+                            value: TemplateValue::Map(map),
+                            weight: total_weight,
+                        },
+                        span,
+                    )?;
                 }
                 Op::GetField(name_const) => {
                     let target = self.pop(span)?;
@@ -1683,17 +1952,31 @@ impl<'a> Vm<'a> {
                             ));
                         }
                     };
-                    let val = match target {
+                    let tracked = match target.value {
                         TemplateValue::Map(ref map) => {
-                            map.get(field).cloned().unwrap_or(TemplateValue::Null)
+                            if let Some(val_ref) = map.get(field) {
+                                let weight = self.charge_value_weight(val_ref, span)?;
+                                TrackedValue {
+                                    value: val_ref.clone(),
+                                    weight,
+                                }
+                            } else {
+                                self.charge_alloc(1, span)?;
+                                TrackedValue::scalar(TemplateValue::Null)
+                            }
                         }
                         TemplateValue::List(ref list) if field == "length" => {
-                            TemplateValue::Int(list.len() as i64)
+                            self.charge_alloc(1, span)?;
+                            TrackedValue::scalar(TemplateValue::Int(list.len() as i64))
                         }
                         TemplateValue::String(ref s) if field == "length" => {
-                            TemplateValue::Int(s.len() as i64)
+                            self.charge_alloc(1, span)?;
+                            TrackedValue::scalar(TemplateValue::Int(s.len() as i64))
                         }
-                        TemplateValue::Null => TemplateValue::Null,
+                        TemplateValue::Null => {
+                            self.charge_alloc(1, span)?;
+                            TrackedValue::scalar(TemplateValue::Null)
+                        }
                         other => {
                             return Err(TemplateError::vm(
                                 VmErrorKind::TypeMismatch(format!(
@@ -1704,23 +1987,43 @@ impl<'a> Vm<'a> {
                             ));
                         }
                     };
-                    self.push(val, span)?;
+                    self.push(tracked, span)?;
                 }
                 Op::GetIndex => {
                     let index = self.pop(span)?;
                     let target = self.pop(span)?;
-                    let val = match (target, index) {
+                    let tracked = match (target.value, index.value) {
                         (TemplateValue::List(list), TemplateValue::Int(i)) => {
                             if i < 0 {
-                                TemplateValue::Null
+                                self.charge_alloc(1, span)?;
+                                TrackedValue::scalar(TemplateValue::Null)
+                            } else if let Some(val_ref) = list.get(i as usize) {
+                                let weight = self.charge_value_weight(val_ref, span)?;
+                                TrackedValue {
+                                    value: val_ref.clone(),
+                                    weight,
+                                }
                             } else {
-                                list.get(i as usize).cloned().unwrap_or(TemplateValue::Null)
+                                self.charge_alloc(1, span)?;
+                                TrackedValue::scalar(TemplateValue::Null)
                             }
                         }
                         (TemplateValue::Map(map), TemplateValue::String(key)) => {
-                            map.get(&key).cloned().unwrap_or(TemplateValue::Null)
+                            if let Some(val_ref) = map.get(&key) {
+                                let weight = self.charge_value_weight(val_ref, span)?;
+                                TrackedValue {
+                                    value: val_ref.clone(),
+                                    weight,
+                                }
+                            } else {
+                                self.charge_alloc(1, span)?;
+                                TrackedValue::scalar(TemplateValue::Null)
+                            }
                         }
-                        (TemplateValue::Null, _) => TemplateValue::Null,
+                        (TemplateValue::Null, _) => {
+                            self.charge_alloc(1, span)?;
+                            TrackedValue::scalar(TemplateValue::Null)
+                        }
                         (t, idx) => {
                             return Err(TemplateError::vm(
                                 VmErrorKind::TypeMismatch(format!(
@@ -1732,35 +2035,45 @@ impl<'a> Vm<'a> {
                             ));
                         }
                     };
-                    self.push(val, span)?;
+                    self.push(tracked, span)?;
                 }
                 Op::Add => {
                     let rhs = self.pop(span)?;
                     let lhs = self.pop(span)?;
-                    let res = match (lhs, rhs) {
+                    let res = match (lhs.value, rhs.value) {
                         (TemplateValue::Int(a), TemplateValue::Int(b)) => {
-                            TemplateValue::Int(a.wrapping_add(b))
+                            TrackedValue::scalar(TemplateValue::Int(a.wrapping_add(b)))
                         }
                         (TemplateValue::Float(a), TemplateValue::Float(b)) => {
-                            TemplateValue::Float(a + b)
+                            TrackedValue::scalar(TemplateValue::Float(a + b))
                         }
                         (TemplateValue::Int(a), TemplateValue::Float(b)) => {
-                            TemplateValue::Float(a as f64 + b)
+                            TrackedValue::scalar(TemplateValue::Float(a as f64 + b))
                         }
                         (TemplateValue::Float(a), TemplateValue::Int(b)) => {
-                            TemplateValue::Float(a + b as f64)
+                            TrackedValue::scalar(TemplateValue::Float(a + b as f64))
                         }
                         (TemplateValue::String(mut a), b) => {
+                            let pre_charge = a.len().saturating_add(rhs.weight);
+                            self.charge_alloc(pre_charge, span)?;
                             let bs = b.to_display_string();
-                            self.charge_alloc(a.len() + bs.len(), span)?;
+                            let actual = a.len().saturating_add(bs.len());
+                            if actual > pre_charge {
+                                self.charge_alloc(actual - pre_charge, span)?;
+                            }
                             a.push_str(&bs);
-                            TemplateValue::String(a)
+                            TrackedValue::string(a)
                         }
                         (a, TemplateValue::String(b)) => {
+                            let pre_charge = lhs.weight.saturating_add(b.len());
+                            self.charge_alloc(pre_charge, span)?;
                             let mut s = a.to_display_string();
-                            self.charge_alloc(s.len() + b.len(), span)?;
+                            let actual = s.len().saturating_add(b.len());
+                            if actual > pre_charge {
+                                self.charge_alloc(actual - pre_charge, span)?;
+                            }
                             s.push_str(&b);
-                            TemplateValue::String(s)
+                            TrackedValue::string(s)
                         }
                         (a, b) => {
                             return Err(TemplateError::vm(
@@ -1778,21 +2091,33 @@ impl<'a> Vm<'a> {
                 Op::Sub => {
                     let rhs = self.pop(span)?;
                     let lhs = self.pop(span)?;
-                    let res =
-                        numeric_binop(lhs, rhs, |a, b| a.wrapping_sub(b), |a, b| a - b, "-", span)?;
-                    self.push(res, span)?;
+                    let res = numeric_binop(
+                        lhs.value,
+                        rhs.value,
+                        |a, b| a.wrapping_sub(b),
+                        |a, b| a - b,
+                        "-",
+                        span,
+                    )?;
+                    self.push(TrackedValue::scalar(res), span)?;
                 }
                 Op::Mul => {
                     let rhs = self.pop(span)?;
                     let lhs = self.pop(span)?;
-                    let res =
-                        numeric_binop(lhs, rhs, |a, b| a.wrapping_mul(b), |a, b| a * b, "*", span)?;
-                    self.push(res, span)?;
+                    let res = numeric_binop(
+                        lhs.value,
+                        rhs.value,
+                        |a, b| a.wrapping_mul(b),
+                        |a, b| a * b,
+                        "*",
+                        span,
+                    )?;
+                    self.push(TrackedValue::scalar(res), span)?;
                 }
                 Op::Div => {
                     let rhs = self.pop(span)?;
                     let lhs = self.pop(span)?;
-                    let res = match (lhs, rhs) {
+                    let res = match (lhs.value, rhs.value) {
                         (TemplateValue::Int(_), TemplateValue::Int(0)) => {
                             return Err(TemplateError::vm(VmErrorKind::DivisionByZero, span));
                         }
@@ -1828,12 +2153,12 @@ impl<'a> Vm<'a> {
                             ));
                         }
                     };
-                    self.push(res, span)?;
+                    self.push(TrackedValue::scalar(res), span)?;
                 }
                 Op::Mod => {
                     let rhs = self.pop(span)?;
                     let lhs = self.pop(span)?;
-                    let res = match (lhs, rhs) {
+                    let res = match (lhs.value, rhs.value) {
                         (TemplateValue::Int(_), TemplateValue::Int(0)) => {
                             return Err(TemplateError::vm(VmErrorKind::DivisionByZero, span));
                         }
@@ -1851,11 +2176,11 @@ impl<'a> Vm<'a> {
                             ));
                         }
                     };
-                    self.push(res, span)?;
+                    self.push(TrackedValue::scalar(res), span)?;
                 }
                 Op::Neg => {
                     let val = self.pop(span)?;
-                    let res = match val {
+                    let res = match val.value {
                         TemplateValue::Int(n) => TemplateValue::Int(n.wrapping_neg()),
                         TemplateValue::Float(f) => TemplateValue::Float(-f),
                         other => {
@@ -1868,52 +2193,65 @@ impl<'a> Vm<'a> {
                             ));
                         }
                     };
-                    self.push(res, span)?;
+                    self.push(TrackedValue::scalar(res), span)?;
                 }
                 Op::Not => {
                     let val = self.pop(span)?;
-                    self.push(TemplateValue::Bool(!val.is_truthy()), span)?;
+                    self.push(
+                        TrackedValue::scalar(TemplateValue::Bool(!val.value.is_truthy())),
+                        span,
+                    )?;
                 }
                 Op::Eq => {
                     let rhs = self.pop(span)?;
                     let lhs = self.pop(span)?;
-                    self.push(TemplateValue::Bool(values_equal(&lhs, &rhs)), span)?;
+                    self.push(
+                        TrackedValue::scalar(TemplateValue::Bool(values_equal(
+                            &lhs.value, &rhs.value,
+                        ))),
+                        span,
+                    )?;
                 }
                 Op::Ne => {
                     let rhs = self.pop(span)?;
                     let lhs = self.pop(span)?;
-                    self.push(TemplateValue::Bool(!values_equal(&lhs, &rhs)), span)?;
+                    self.push(
+                        TrackedValue::scalar(TemplateValue::Bool(!values_equal(
+                            &lhs.value, &rhs.value,
+                        ))),
+                        span,
+                    )?;
                 }
                 Op::Lt => {
                     let rhs = self.pop(span)?;
                     let lhs = self.pop(span)?;
-                    let ord = compare_values(&lhs, &rhs, span)?;
-                    self.push(TemplateValue::Bool(ord.is_lt()), span)?;
+                    let ord = compare_values(&lhs.value, &rhs.value, span)?;
+                    self.push(TrackedValue::scalar(TemplateValue::Bool(ord.is_lt())), span)?;
                 }
                 Op::Le => {
                     let rhs = self.pop(span)?;
                     let lhs = self.pop(span)?;
-                    let ord = compare_values(&lhs, &rhs, span)?;
-                    self.push(TemplateValue::Bool(ord.is_le()), span)?;
+                    let ord = compare_values(&lhs.value, &rhs.value, span)?;
+                    self.push(TrackedValue::scalar(TemplateValue::Bool(ord.is_le())), span)?;
                 }
                 Op::Gt => {
                     let rhs = self.pop(span)?;
                     let lhs = self.pop(span)?;
-                    let ord = compare_values(&lhs, &rhs, span)?;
-                    self.push(TemplateValue::Bool(ord.is_gt()), span)?;
+                    let ord = compare_values(&lhs.value, &rhs.value, span)?;
+                    self.push(TrackedValue::scalar(TemplateValue::Bool(ord.is_gt())), span)?;
                 }
                 Op::Ge => {
                     let rhs = self.pop(span)?;
                     let lhs = self.pop(span)?;
-                    let ord = compare_values(&lhs, &rhs, span)?;
-                    self.push(TemplateValue::Bool(ord.is_ge()), span)?;
+                    let ord = compare_values(&lhs.value, &rhs.value, span)?;
+                    self.push(TrackedValue::scalar(TemplateValue::Bool(ord.is_ge())), span)?;
                 }
                 Op::Jump(target) => {
                     pc = target as usize;
                 }
                 Op::JumpIfFalse(target) => {
                     let cond = self.pop(span)?;
-                    if !cond.is_truthy() {
+                    if !cond.value.is_truthy() {
                         pc = target as usize;
                     }
                 }
@@ -1926,7 +2264,7 @@ impl<'a> Vm<'a> {
                             span,
                         ));
                     };
-                    if !cond.is_truthy() {
+                    if !cond.value.is_truthy() {
                         pc = target as usize;
                     }
                 }
@@ -1939,7 +2277,7 @@ impl<'a> Vm<'a> {
                             span,
                         ));
                     };
-                    if cond.is_truthy() {
+                    if cond.value.is_truthy() {
                         pc = target as usize;
                     }
                 }
@@ -1948,11 +2286,25 @@ impl<'a> Vm<'a> {
                     idx_slot,
                 } => {
                     let iterable = self.pop(span)?;
-                    let items = match iterable {
-                        TemplateValue::List(items) => items,
+                    if matches!(self.locals, VmLocals::Borrowed(_)) {
+                        return Err(TemplateError::vm(
+                            VmErrorKind::InvalidBytecode(
+                                "IterInit is not allowed on read-only borrowed locals".to_owned(),
+                            ),
+                            span,
+                        ));
+                    }
+                    let (items, iter_weight) = match iterable.value {
+                        TemplateValue::List(items) => (items, iterable.weight),
                         TemplateValue::Map(map) => {
                             self.charge_alloc(map.len(), span)?;
-                            map.into_keys().map(TemplateValue::String).collect()
+                            let mut w = 1usize;
+                            let mut keys = Vec::with_capacity(map.len());
+                            for k in map.into_keys() {
+                                w = w.saturating_add(k.len().max(1));
+                                keys.push(TemplateValue::String(k));
+                            }
+                            (keys, w)
                         }
                         other => {
                             return Err(TemplateError::vm(
@@ -1964,8 +2316,14 @@ impl<'a> Vm<'a> {
                             ));
                         }
                     };
-                    self.locals[usize::from(iter_slot)] = TemplateValue::List(items);
-                    self.locals[usize::from(idx_slot)] = TemplateValue::Int(0);
+                    let VmLocals::Owned(locals) = &mut self.locals else {
+                        unreachable!()
+                    };
+                    locals[usize::from(iter_slot)] = TrackedValue {
+                        value: TemplateValue::List(items),
+                        weight: iter_weight,
+                    };
+                    locals[usize::from(idx_slot)] = TrackedValue::scalar(TemplateValue::Int(0));
                 }
                 Op::IterNext {
                     iter_slot,
@@ -1973,25 +2331,56 @@ impl<'a> Vm<'a> {
                     item_slot,
                     jump_end,
                 } => {
-                    let idx = match self.locals[usize::from(idx_slot)] {
-                        TemplateValue::Int(n) if n >= 0 => n as usize,
-                        _ => {
-                            return Err(TemplateError::vm(
-                                VmErrorKind::InvalidBytecode("corrupted loop index".to_owned()),
-                                span,
-                            ));
-                        }
+                    if matches!(self.locals, VmLocals::Borrowed(_)) {
+                        return Err(TemplateError::vm(
+                            VmErrorKind::InvalidBytecode(
+                                "IterNext is not allowed on read-only borrowed locals".to_owned(),
+                            ),
+                            span,
+                        ));
+                    }
+                    let remaining = self.remaining_alloc_budget();
+                    let (idx, next_item) = {
+                        let VmLocals::Owned(locals) = &self.locals else {
+                            unreachable!()
+                        };
+                        let idx = match locals[usize::from(idx_slot)].value {
+                            TemplateValue::Int(n) if n >= 0 => n as usize,
+                            _ => {
+                                return Err(TemplateError::vm(
+                                    VmErrorKind::InvalidBytecode("corrupted loop index".to_owned()),
+                                    span,
+                                ));
+                            }
+                        };
+                        let next = match &locals[usize::from(iter_slot)].value {
+                            TemplateValue::List(items) => match items.get(idx) {
+                                Some(item_ref) => {
+                                    let weight =
+                                        item_ref.alloc_weight_bounded(remaining).map_err(|_| {
+                                            TemplateError::vm(
+                                                VmErrorKind::AllocationLimitExceeded {
+                                                    limit: self.limits.max_allocations,
+                                                },
+                                                span,
+                                            )
+                                        })?;
+                                    Some((item_ref.clone(), weight))
+                                }
+                                None => None,
+                            },
+                            _ => {
+                                return Err(TemplateError::vm(
+                                    VmErrorKind::InvalidBytecode(
+                                        "corrupted loop iterable".to_owned(),
+                                    ),
+                                    span,
+                                ));
+                            }
+                        };
+                        (idx, next)
                     };
-                    let next_item = match &self.locals[usize::from(iter_slot)] {
-                        TemplateValue::List(items) => items.get(idx).cloned(),
-                        _ => {
-                            return Err(TemplateError::vm(
-                                VmErrorKind::InvalidBytecode("corrupted loop iterable".to_owned()),
-                                span,
-                            ));
-                        }
-                    };
-                    if let Some(item) = next_item {
+                    if let Some((item, weight)) = next_item {
                         self.loop_iterations += 1;
                         if self.loop_iterations > self.limits.max_loop_iterations {
                             return Err(TemplateError::vm(
@@ -2001,8 +2390,16 @@ impl<'a> Vm<'a> {
                                 span,
                             ));
                         }
-                        self.locals[usize::from(item_slot)] = item;
-                        self.locals[usize::from(idx_slot)] = TemplateValue::Int((idx + 1) as i64);
+                        self.charge_alloc(weight, span)?;
+                        let VmLocals::Owned(locals) = &mut self.locals else {
+                            unreachable!()
+                        };
+                        locals[usize::from(item_slot)] = TrackedValue {
+                            value: item,
+                            weight,
+                        };
+                        locals[usize::from(idx_slot)] =
+                            TrackedValue::scalar(TemplateValue::Int((idx + 1) as i64));
                     } else {
                         pc = jump_end as usize;
                     }
@@ -2025,7 +2422,8 @@ impl<'a> Vm<'a> {
                         ));
                     }
                     let start = self.stack.len() - n;
-                    let args: Vec<TemplateValue> = self.stack.drain(start..).collect();
+                    let args: Vec<TemplateValue> =
+                        self.stack.drain(start..).map(|t| t.value).collect();
                     let Some(func) = self.hosts.get(name) else {
                         return Err(TemplateError::vm(
                             VmErrorKind::UnknownHostFunction(name.to_owned()),
@@ -2034,8 +2432,8 @@ impl<'a> Vm<'a> {
                     };
                     let ret = func(&args)
                         .map_err(|msg| TemplateError::vm(VmErrorKind::HostCallFailed(msg), span))?;
-                    self.charge_alloc(ret.alloc_weight(), span)?;
-                    self.push(ret, span)?;
+                    let weight = self.charge_value_weight(&ret, span)?;
+                    self.push(TrackedValue { value: ret, weight }, span)?;
                 }
             }
         }
@@ -2119,5 +2517,143 @@ fn compare_values(
             )),
             span,
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compiler_fuses_load_local_and_field_into_load_local_field() {
+        let mut slots = HashMap::new();
+        slots.insert("props".to_owned(), 0u16);
+        let chunk = compile_expression(
+            "props.title",
+            &slots,
+            SourceSpan::default(),
+            &VmLimits::default(),
+        )
+        .expect("compile props.title");
+        assert!(
+            chunk
+                .ops
+                .iter()
+                .any(|op| matches!(op, Op::LoadLocalField { slot: 0, .. })),
+            "expected fused Op::LoadLocalField, got {:?}",
+            chunk.ops
+        );
+        assert!(
+            !chunk
+                .ops
+                .iter()
+                .any(|op| matches!(op, Op::LoadLocal(_) | Op::GetField(_))),
+            "expected no unfused LoadLocal/GetField"
+        );
+    }
+
+    #[test]
+    fn load_local_field_handles_map_list_string_null_and_type_mismatch() {
+        let mut slots = HashMap::new();
+        slots.insert("m".to_owned(), 0u16);
+        slots.insert("list".to_owned(), 1u16);
+        slots.insert("s".to_owned(), 2u16);
+        slots.insert("n".to_owned(), 3u16);
+        slots.insert("num".to_owned(), 4u16);
+
+        let mut map = HashMap::new();
+        map.insert("title".to_owned(), TemplateValue::from("Cordis"));
+        let locals = vec![
+            TemplateValue::Map(map),
+            TemplateValue::List(vec![TemplateValue::Int(1), TemplateValue::Int(2)]),
+            TemplateValue::from("héllo"),
+            TemplateValue::Null,
+            TemplateValue::Int(42),
+        ];
+        let hosts = HostRegistry::new();
+        let limits = VmLimits::default();
+        let mut stack = VmStack::with_capacity(8);
+
+        let eval = |expr: &str, stack: &mut VmStack| {
+            let chunk =
+                compile_expression(expr, &slots, SourceSpan::default(), &limits).expect("compile");
+            eval_expression_with_stack(&chunk, &locals, &hosts, &limits, stack)
+        };
+
+        assert_eq!(
+            eval("m.title", &mut stack).unwrap(),
+            TemplateValue::from("Cordis")
+        );
+        assert_eq!(eval("m.missing", &mut stack).unwrap(), TemplateValue::Null);
+        assert_eq!(
+            eval("list.length", &mut stack).unwrap(),
+            TemplateValue::Int(2)
+        );
+        assert_eq!(eval("s.length", &mut stack).unwrap(), TemplateValue::Int(6));
+        assert_eq!(eval("n.anything", &mut stack).unwrap(), TemplateValue::Null);
+        assert!(matches!(
+            eval("num.bad", &mut stack),
+            Err(TemplateError::Vm {
+                kind: VmErrorKind::TypeMismatch(_),
+                ..
+            })
+        ));
+        // Stack remains clean and reusable after an error
+        assert_eq!(
+            eval("m.title", &mut stack).unwrap(),
+            TemplateValue::from("Cordis")
+        );
+    }
+
+    #[test]
+    fn borrowed_locals_reject_mutating_opcodes_with_invalid_bytecode() {
+        let locals = vec![TemplateValue::List(vec![TemplateValue::Int(1)])];
+        let hosts = HostRegistry::new();
+        let limits = VmLimits::default();
+        let mut stack = VmStack::with_capacity(8);
+
+        for bad_op in [
+            Op::StoreLocal(0),
+            Op::IterInit {
+                iter_slot: 0,
+                idx_slot: 0,
+            },
+            Op::IterNext {
+                iter_slot: 0,
+                idx_slot: 0,
+                item_slot: 0,
+                jump_end: 1,
+            },
+        ] {
+            let mut ops = Vec::new();
+            let mut spans = Vec::new();
+            if matches!(bad_op, Op::StoreLocal(_) | Op::IterInit { .. }) {
+                ops.push(Op::LoadConst(0));
+                spans.push(SourceSpan::default());
+            }
+            ops.push(bad_op);
+            spans.push(SourceSpan::default());
+            let chunk = BytecodeChunk {
+                hash: blake3_hash(b"test"),
+                ops,
+                spans,
+                constants: vec![TemplateValue::List(vec![TemplateValue::Int(1)])],
+                local_count: 1,
+                slot_map: HashMap::new(),
+                imports: Vec::new(),
+            };
+            let err = eval_expression_with_stack(&chunk, &locals, &hosts, &limits, &mut stack)
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    TemplateError::Vm {
+                        kind: VmErrorKind::InvalidBytecode(_),
+                        ..
+                    }
+                ),
+                "expected InvalidBytecode, got {err:?}"
+            );
+        }
     }
 }
