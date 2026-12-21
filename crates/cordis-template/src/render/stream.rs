@@ -1,0 +1,313 @@
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
+use cordis_ssr::{
+    ErrorMode, FALLBACK, Html, HtmlStream, PageInfo, RenderHead, SsrError, fragment, h, raw,
+    render_stream_with_options, render_to_string_with_options as ssr_render_to_string_with_options,
+    try_suspense,
+};
+use futures_util::future::BoxFuture;
+use futures_util::stream::{FuturesOrdered, Stream, StreamExt};
+
+use crate::error::TemplateError;
+use crate::ir::CompiledTemplate;
+use crate::value::TemplateValue;
+use crate::vm::{VmBudget, VmStack};
+
+use super::context::{OutputSegment, RenderContext, RenderSink};
+use super::eval::eval_template_into;
+
+/// Evaluates a [`CompiledTemplate`] into a pre-sized buffered `String` synchronously.
+///
+/// Use [`render_to_string_async`] or [`render_stream`] when [`RenderContext::async_slots`]
+/// contains asynchronous slot producers.
+pub fn render_to_string(
+    template: &CompiledTemplate,
+    props: &HashMap<String, TemplateValue>,
+    ctx: &RenderContext,
+) -> Result<String, TemplateError> {
+    let mut out = String::with_capacity(template.estimated_size);
+    let mut emitted_styles = HashSet::new();
+    let mut budget = VmBudget::new(ctx.limits);
+    let mut stack = VmStack::with_capacity(16);
+    let mut sink = RenderSink::Direct(&mut out);
+    eval_template_into(
+        template,
+        props,
+        &HashMap::new(),
+        &mut emitted_styles,
+        &mut budget,
+        ctx,
+        0,
+        &mut stack,
+        &mut sink,
+    )?;
+    Ok(out)
+}
+
+/// Evaluates a [`CompiledTemplate`] (including any async slots) into a single buffered `String`.
+pub async fn render_to_string_async(
+    template: &CompiledTemplate,
+    props: &HashMap<String, TemplateValue>,
+    ctx: &RenderContext,
+) -> Result<String, TemplateError> {
+    let mut stream = render_stream(template, props, ctx)?;
+    let mut out = String::with_capacity(template.estimated_size);
+    while let Some(chunk) = stream.next().await {
+        out.push_str(&chunk?);
+    }
+    Ok(out)
+}
+
+/// In-order HTML stream backed by [`FuturesOrdered`], compatible with [`cordis_ssr::RenderOptions`].
+pub struct TemplateStream {
+    queue: VecDeque<StreamEntry>,
+    error_mode: ErrorMode,
+    failed: bool,
+}
+
+enum StreamEntry {
+    Ready(String),
+    Batch(FuturesOrdered<BoxFuture<'static, Result<String, TemplateError>>>),
+}
+
+impl Stream for TemplateStream {
+    type Item = Result<String, TemplateError>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if self.failed {
+            return Poll::Ready(None);
+        }
+        loop {
+            let Some(front) = self.queue.front_mut() else {
+                return Poll::Ready(None);
+            };
+            match front {
+                StreamEntry::Ready(_) => {
+                    if let Some(StreamEntry::Ready(chunk)) = self.queue.pop_front() {
+                        if chunk.is_empty() {
+                            continue;
+                        }
+                        return Poll::Ready(Some(Ok(chunk)));
+                    }
+                }
+                StreamEntry::Batch(ordered) => match ordered.poll_next_unpin(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(None) => {
+                        self.queue.pop_front();
+                    }
+                    Poll::Ready(Some(Ok(chunk))) => {
+                        if chunk.is_empty() {
+                            continue;
+                        }
+                        return Poll::Ready(Some(Ok(chunk)));
+                    }
+                    Poll::Ready(Some(Err(err))) => match self.error_mode {
+                        ErrorMode::Fallback => {
+                            return Poll::Ready(Some(Ok(FALLBACK.to_owned())));
+                        }
+                        ErrorMode::Strict => {
+                            self.failed = true;
+                            return Poll::Ready(Some(Err(err)));
+                        }
+                    },
+                },
+            }
+        }
+    }
+}
+
+/// Compiles runtime segments of a [`CompiledTemplate`] into an in-order [`TemplateStream`]
+/// backed by [`FuturesOrdered`].
+pub fn render_stream(
+    template: &CompiledTemplate,
+    props: &HashMap<String, TemplateValue>,
+    ctx: &RenderContext,
+) -> Result<TemplateStream, TemplateError> {
+    let mut segments = Vec::new();
+    let mut emitted_styles = HashSet::new();
+    let mut budget = VmBudget::new(ctx.limits);
+    let mut stack = VmStack::with_capacity(16);
+    let mut sink = RenderSink::Segments(&mut segments);
+    eval_template_into(
+        template,
+        props,
+        &HashMap::new(),
+        &mut emitted_styles,
+        &mut budget,
+        ctx,
+        0,
+        &mut stack,
+        &mut sink,
+    )?;
+
+    let mut queue = VecDeque::new();
+    let mut current_ready = String::new();
+    let mut current_batch: Option<
+        FuturesOrdered<BoxFuture<'static, Result<String, TemplateError>>>,
+    > = None;
+
+    for seg in segments {
+        match seg {
+            OutputSegment::Ready(s) => {
+                if let Some(batch) = current_batch.take() {
+                    queue.push_back(StreamEntry::Batch(batch));
+                }
+                current_ready.push_str(&s);
+            }
+            OutputSegment::Pending { fut, .. } => {
+                if !current_ready.is_empty() {
+                    queue.push_back(StreamEntry::Ready(std::mem::take(&mut current_ready)));
+                }
+                current_batch
+                    .get_or_insert_with(FuturesOrdered::new)
+                    .push_back(fut);
+            }
+        }
+    }
+    if let Some(batch) = current_batch {
+        queue.push_back(StreamEntry::Batch(batch));
+    }
+    if !current_ready.is_empty() {
+        queue.push_back(StreamEntry::Ready(current_ready));
+    }
+
+    Ok(TemplateStream {
+        queue,
+        error_mode: ctx.options.error_mode,
+        failed: false,
+    })
+}
+
+/// Converts a [`CompiledTemplate`] into a streaming-capable [`cordis_ssr::Html`] tree,
+/// mapping ready chunks to [`cordis_ssr::raw`] and async slots to [`cordis_ssr::try_suspense`]
+/// boundaries so ready HTML flushes immediately via [`cordis_ssr::render_stream_with_options`].
+pub fn render_to_ssr_html(
+    template: &CompiledTemplate,
+    props: &HashMap<String, TemplateValue>,
+    ctx: &RenderContext,
+) -> Result<Html, TemplateError> {
+    let mut segments = Vec::new();
+    let mut emitted_styles = HashSet::new();
+    let mut budget = VmBudget::new(ctx.limits);
+    let mut stack = VmStack::with_capacity(16);
+    let mut sink = RenderSink::Segments(&mut segments);
+    eval_template_into(
+        template,
+        props,
+        &HashMap::new(),
+        &mut emitted_styles,
+        &mut budget,
+        ctx,
+        0,
+        &mut stack,
+        &mut sink,
+    )?;
+
+    if segments.is_empty() {
+        return Ok(Html::Empty);
+    }
+
+    let mut nodes = Vec::with_capacity(segments.len());
+    for seg in segments {
+        match seg {
+            OutputSegment::Ready(s) => {
+                if !s.is_empty() {
+                    nodes.push(raw(s));
+                }
+            }
+            OutputSegment::Pending { fallback, fut } => {
+                let fallback_html = match fallback {
+                    Some(fb) if !fb.is_empty() => raw(fb),
+                    _ => Html::Empty,
+                };
+                nodes.push(try_suspense(fallback_html, async move {
+                    fut.await
+                        .map(raw)
+                        .map_err(|e| SsrError::Deferred(e.to_string()))
+                }));
+            }
+        }
+    }
+
+    match nodes.len() {
+        0 => Ok(Html::Empty),
+        1 => Ok(nodes.pop().unwrap_or(Html::Empty)),
+        _ => Ok(fragment(nodes)),
+    }
+}
+
+/// Converts a [`CompiledTemplate`] into a [`cordis_ssr::Html`] fragment that also
+/// carries deduplicated `<head>` contributions from [`RenderHead`] hooks for `page`.
+///
+/// When composed inside a [`cordis_ssr::document`], `cordis-ssr` automatically hoists
+/// the collected `Html::Head` nodes into the document `<head>` while preserving
+/// out-of-order `Suspense` streaming for any async slots.
+pub fn render_to_ssr_html_with_head(
+    template: &CompiledTemplate,
+    props: &HashMap<String, TemplateValue>,
+    ctx: &RenderContext,
+    page: &PageInfo,
+    head: &RenderHead,
+) -> Result<Html, TemplateError> {
+    let body = render_to_ssr_html(template, props, ctx)?;
+    let head_nodes = head.collect(page);
+    if head_nodes.is_empty() {
+        Ok(body)
+    } else {
+        Ok(fragment([Html::Head(head_nodes), body]))
+    }
+}
+
+/// Converts a [`CompiledTemplate`] into a complete HTML5 [`cordis_ssr::Html`] document
+/// with standard UTF-8/viewport metadata, escaped `<title>`, deduplicated [`RenderHead`]
+/// hook contributions for `page`, and out-of-order `Suspense` streaming for async slots.
+pub fn render_to_ssr_document(
+    template: &CompiledTemplate,
+    props: &HashMap<String, TemplateValue>,
+    ctx: &RenderContext,
+    lang: &'static str,
+    page: &PageInfo,
+    head: &RenderHead,
+) -> Result<Html, TemplateError> {
+    let body_content = render_to_ssr_html(template, props, ctx)?;
+    Ok(head.document(lang, page, h("body").child(body_content)))
+}
+
+/// Renders a [`CompiledTemplate`] as a full HTML5 [`HtmlStream`] through [`RenderHead`]
+/// hooks and [`cordis_ssr::render_stream_with_options`], preserving out-of-order
+/// `Suspense` fallbacks and swaps.
+pub fn render_via_ssr_document_stream(
+    template: &CompiledTemplate,
+    props: &HashMap<String, TemplateValue>,
+    ctx: &RenderContext,
+    lang: &'static str,
+    page: &PageInfo,
+    head: &RenderHead,
+) -> Result<HtmlStream, TemplateError> {
+    let doc = render_to_ssr_document(template, props, ctx, lang, page, head)?;
+    Ok(render_stream_with_options(doc, ctx.options.clone()))
+}
+
+/// Renders a template through [`cordis_ssr::render_stream_with_options`] returning a native [`HtmlStream`].
+pub fn render_via_ssr_stream(
+    template: &CompiledTemplate,
+    props: &HashMap<String, TemplateValue>,
+    ctx: &RenderContext,
+) -> Result<HtmlStream, TemplateError> {
+    let html = render_to_ssr_html(template, props, ctx)?;
+    Ok(render_stream_with_options(html, ctx.options.clone()))
+}
+
+/// Renders a template through [`cordis_ssr::render_to_string_with_options`].
+pub async fn render_via_ssr_string(
+    template: &CompiledTemplate,
+    props: &HashMap<String, TemplateValue>,
+    ctx: &RenderContext,
+) -> Result<String, TemplateError> {
+    let html = render_to_ssr_html(template, props, ctx)?;
+    ssr_render_to_string_with_options(html, &ctx.options)
+        .await
+        .map_err(|e| TemplateError::Render(e.to_string()))
+}

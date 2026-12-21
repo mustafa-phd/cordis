@@ -1,0 +1,8 @@
+//! Comprehensive integration and security tests for `crates/cordis-template`.
+
+mod cache_watcher;
+mod components_css;
+mod control_flow;
+mod core_vm;
+mod hardening;
+mod security_ssr;
