@@ -10,7 +10,7 @@ use cordis_core::{Context, FiberState};
 use cordis_fs::memory::{MemoryFs, MemoryTree};
 use cordis_fs::{Fs, FsProvider};
 use cordis_include::{ComponentMap, Include, IncludeConfig};
-use cordis_wasm_host::WasmPluginLoader;
+use cordis_wasm_host::{WasmPluginLoader, WasmTrustPolicy};
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -118,7 +118,9 @@ async fn include_compiles_declarative_wasm_plugin_passes_postcard_config_and_rea
     std::mem::forget(guard);
 
     let ctx = Context::new();
-    let loader = WasmPluginLoader::with_defaults().unwrap();
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
     let include = Include::start_with_wasm_loader(
         ctx,
         fs,
@@ -197,7 +199,9 @@ async fn disabling_or_removing_declarative_wasm_plugin_evicts_table_entry_with_r
     std::mem::forget(guard);
 
     let ctx = Context::new();
-    let loader = WasmPluginLoader::with_defaults().unwrap();
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
     let include = Include::start_with_wasm_loader(
         ctx,
         fs.clone(),
@@ -270,7 +274,9 @@ async fn declarative_wasm_plugin_receives_declared_inject_capabilities() {
     std::mem::forget(guard);
 
     let ctx = Context::new();
-    let loader = WasmPluginLoader::with_defaults().unwrap();
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
     let include = Include::start_with_wasm_loader(
         ctx.clone(),
         fs,
@@ -437,6 +443,7 @@ async fn declarative_wasm_manifest_enforces_fields_and_stores_arc_manifest() {
             .unwrap();
     let loader = WasmPluginLoader::with_defaults()
         .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
         .with_fs_scope(ws_scope);
 
     let ctx = Context::new();
@@ -548,6 +555,7 @@ async fn declarative_wasm_manifest_fails_fast_before_spawning_first_plugin() {
                 .unwrap();
         let loader = WasmPluginLoader::with_defaults()
             .unwrap()
+            .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
             .with_fs_scope(ws_scope);
 
         let res = Include::start_with_wasm_loader(
@@ -590,7 +598,9 @@ async fn declarative_wasm_manifest_rejects_sha256_mismatch() {
     let guard = fs.mount("memory:", Arc::clone(&mem) as Arc<dyn FsProvider>);
     std::mem::forget(guard);
 
-    let loader = WasmPluginLoader::with_defaults().unwrap();
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
     let include = Include::start_with_wasm_loader(
         Context::new(),
         fs,
@@ -618,4 +628,174 @@ async fn declarative_wasm_manifest_rejects_sha256_mismatch() {
         "tampered .wasm plugin must not be recorded as active"
     );
     include.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn include_ledger_records_reconcile_write_and_rejects_tampered_journal_postcard() {
+    use cordis_config_core::{ChangeValue, ConfigValue, ParentTarget};
+    use cordis_core::integrity::blake3_hash;
+    use cordis_core::{Component, EffectOutput};
+    use cordis_include::IncludeError;
+
+    let yaml_v1 = "- id: svc\n  name: noop\n  config:\n    rev: 1\n";
+    let mut tree = BTreeMap::new();
+    tree.insert("cordis.yml".to_owned(), MemoryTree::text(yaml_v1));
+    let mem = Arc::new(MemoryFs::new());
+    mem.populate("memory:///", &tree).unwrap();
+    let fs = Fs::new();
+    let guard = fs.mount("memory:", Arc::clone(&mem) as Arc<dyn FsProvider>);
+    std::mem::forget(guard);
+
+    let components = ComponentMap::new();
+    components.register(
+        "noop",
+        Component::with_config::<ConfigValue, _>(|_ctx, _cfg| Ok(EffectOutput::None))
+            .with_name("noop"),
+    );
+
+    let include = Include::start(
+        Context::new(),
+        fs,
+        IncludeConfig {
+            path: "memory:///cordis.yml".to_owned(),
+            watch: false,
+            ..IncludeConfig::default()
+        },
+        components,
+    )
+    .await
+    .unwrap();
+    include.settle().await.unwrap();
+
+    assert_eq!(
+        include.cached_digest(),
+        Some(blake3_hash(yaml_v1.as_bytes()))
+    );
+    assert!(include.verify_ledger().is_ok());
+    assert_eq!(include.ledger_snapshot().len(), 1);
+    assert_eq!(
+        include.ledger_snapshot().entries()[0].kind,
+        "include.reconcile"
+    );
+
+    // Mutate via journal, export postcard, then verify a tampered copy is rejected cleanly.
+    include
+        .update(
+            "svc",
+            vec![(
+                "config".to_owned(),
+                ChangeValue::Set(ConfigValue::object(vec![(
+                    "rev".to_owned(),
+                    ConfigValue::Int(2),
+                )])),
+            )],
+            ParentTarget::Unchanged,
+            None,
+        )
+        .unwrap();
+    let mut journal_bytes = include.export_journal_postcard().unwrap();
+    assert!(!journal_bytes.is_empty());
+    // Flip a bit in the serialized journal ledger so verification fails.
+    let last = journal_bytes.len() - 1;
+    journal_bytes[last] ^= 0xff;
+    let err = include.import_journal_postcard(&journal_bytes).unwrap_err();
+    assert!(
+        matches!(err, IncludeError::Integrity(_)),
+        "expected IncludeError::Integrity on tampered journal, got: {err:?}"
+    );
+
+    // Flush valid pending mutation and verify include.write is recorded in the ledger.
+    include.settle().await.unwrap();
+    assert!(include.verify_ledger().is_ok());
+    assert!(
+        include
+            .ledger_snapshot()
+            .entries()
+            .iter()
+            .any(|e| e.kind == "include.write")
+    );
+    include.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn declarative_wasm_plugin_verifies_ml_dsa_65_signature_and_blake3_pin_and_records_ledger() {
+    use cordis_core::integrity::{MlDsa65Keypair, blake3_hash};
+    use cordis_wasm_host::{WasmSignatureEnvelope, WasmTrustStore};
+
+    let temp = TempDir::new("wasm-signed-decl");
+    let wasm_bytes = build_config_echo_plugin_wasm();
+    let wasm_digest = blake3_hash(&wasm_bytes);
+    let wasm_path = temp.path.join("signed_decl.wasm");
+    let sig_path = WasmSignatureEnvelope::sidecar_path_for(&wasm_path);
+    std::fs::write(&wasm_path, &wasm_bytes).unwrap();
+
+    let kp = MlDsa65Keypair::generate().unwrap();
+    let envelope = WasmSignatureEnvelope::sign(kp.secret_key(), &wasm_bytes, None).unwrap();
+    std::fs::write(&sig_path, envelope.to_postcard().unwrap()).unwrap();
+
+    let mut trust_store = WasmTrustStore::new();
+    let expected_key_id = trust_store.insert(kp.public_key().clone());
+
+    let yaml = format!(
+        r#"- id: signed-decl
+  name: {wasm}
+  blake3: "{digest}"
+  config:
+    ok: true
+"#,
+        wasm = wasm_path.display(),
+        digest = wasm_digest.to_hex(),
+    );
+
+    let mut tree = BTreeMap::new();
+    tree.insert("cordis.yml".to_owned(), MemoryTree::text(yaml));
+    let mem = Arc::new(MemoryFs::new());
+    mem.populate("memory:///", &tree).unwrap();
+    let fs = Fs::new();
+    let guard = fs.mount("memory:", Arc::clone(&mem) as Arc<dyn FsProvider>);
+    std::mem::forget(guard);
+
+    // Strict loader (default policy) with trusted key accepts the signed & BLAKE3-pinned plugin.
+    let strict_loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_store(trust_store);
+    let include = Include::start_with_wasm_loader(
+        Context::new(),
+        fs,
+        IncludeConfig {
+            path: "memory:///cordis.yml".to_owned(),
+            watch: false,
+            ..IncludeConfig::default()
+        },
+        ComponentMap::new(),
+        strict_loader,
+        None,
+    )
+    .await
+    .unwrap();
+    include.settle().await.unwrap();
+
+    let active = include.wasm_plugins().get(&wasm_path).unwrap();
+    assert_eq!(active.digest, wasm_digest);
+    assert_eq!(active.signer_key_id, Some(expected_key_id));
+    assert!(include.wasm_plugins().verify_ledger().is_ok());
+    assert!(
+        include
+            .wasm_plugins()
+            .ledger_snapshot()
+            .entries()
+            .iter()
+            .any(|e| e.kind == "include.wasm.load")
+    );
+
+    let table = include.wasm_plugins();
+    include.dispose().await.unwrap();
+    assert!(table.verify_ledger().is_ok());
+    assert!(
+        table
+            .ledger_snapshot()
+            .entries()
+            .iter()
+            .any(|e| e.kind == "include.wasm.unload")
+    );
 }

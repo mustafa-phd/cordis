@@ -218,6 +218,7 @@ async fn native_runtime_boots_declarative_and_preloaded_wasm_and_drops_stores_on
         path: "./cordis.yml".to_owned(),
         watch: false,
         wasm_plugins: vec!["./preload.wasm".to_owned()],
+        allow_unsigned_wasm: true,
         ..WorkerConfig::default()
     };
 
@@ -425,6 +426,7 @@ async fn watch_mode_reloads_wasm_modules_and_config_edits_with_clean_store_drop(
         base_url: Some(ws.path().to_string_lossy().into_owned()),
         path: "./cordis.yml".to_owned(),
         watch: true,
+        allow_unsigned_wasm: true,
         ..WorkerConfig::default()
     };
 
@@ -557,6 +559,7 @@ async fn supervised_binary_boots_wasm_plugins_and_shuts_down_cleanly_on_signal()
         path: "./cordis.yml".to_owned(),
         watch: true,
         wasm_plugins: vec!["./preload.wasm".to_owned()],
+        allow_unsigned_wasm: true,
         daemon: DaemonConfig {
             enabled: true,
             auto_restart: false,
@@ -623,6 +626,7 @@ async fn supervised_worker_receives_extra_env_from_dotenv_cascade_and_log_filter
         base_url: Some(ws.path().to_string_lossy().into_owned()),
         path: "./cordis.yml".to_owned(),
         log_level: Some("info,worker=debug,http:client=warn".to_owned()),
+        allow_unsigned_wasm: true,
         daemon: DaemonConfig {
             enabled: true,
             auto_restart: false,
@@ -915,6 +919,7 @@ async fn wasm_rpc_bridges_enforce_capabilities_env_allowlist_and_preserve_inject
         base_url: Some(ws.path().to_string_lossy().into_owned()),
         path: "./cordis.yml".to_owned(),
         wasm_plugins: vec!["./logger_caller.wasm".to_owned()],
+        allow_unsigned_wasm: true,
         ..WorkerConfig::default()
     };
     let denied_err = match NativeRuntime::boot(&denied_cfg, &logger).await {
@@ -949,6 +954,7 @@ async fn wasm_rpc_bridges_enforce_capabilities_env_allowlist_and_preserve_inject
         path: "./cordis.yml".to_owned(),
         wasm_plugins: vec!["./env_caller.wasm".to_owned()],
         wasm_inject: vec!["env".to_owned()],
+        allow_unsigned_wasm: true,
         env_allow: Vec::new(),
         ..WorkerConfig::default()
     };
@@ -969,6 +975,7 @@ async fn wasm_rpc_bridges_enforce_capabilities_env_allowlist_and_preserve_inject
         path: "./cordis.yml".to_owned(),
         wasm_plugins: vec!["./env_caller.wasm".to_owned()],
         wasm_inject: vec!["env".to_owned()],
+        allow_unsigned_wasm: true,
         env_allow: vec!["PATH".to_owned()],
         ..WorkerConfig::default()
     };
@@ -996,6 +1003,7 @@ async fn wasm_rpc_bridges_enforce_capabilities_env_allowlist_and_preserve_inject
         watch: true,
         wasm_plugins: vec!["./logger_caller.wasm".to_owned()],
         wasm_inject: vec!["logger".to_owned()],
+        allow_unsigned_wasm: true,
         ..WorkerConfig::default()
     };
     let mut rt_watch = NativeRuntime::boot(&watch_cfg, &watch_logger)
@@ -1071,6 +1079,7 @@ async fn failing_wasm_hot_reload_rolls_back_keeps_reload_count_and_logs_warning(
         path: "./cordis.yml".to_owned(),
         watch: true,
         wasm_plugins: vec!["./plugin.wasm".to_owned()],
+        allow_unsigned_wasm: true,
         ..WorkerConfig::default()
     };
 
@@ -1152,6 +1161,7 @@ async fn removing_declarative_wasm_plugin_disposes_watcher_and_single_debounced_
         base_url: Some(ws.path().to_string_lossy().into_owned()),
         path: "./cordis.yml".to_owned(),
         watch: true,
+        allow_unsigned_wasm: true,
         ..WorkerConfig::default()
     };
 
@@ -1224,6 +1234,7 @@ async fn multi_plugin_parallel_boot_preserves_order_and_disposes_on_failure() {
         path: "./cordis.yml".to_owned(),
         watch: true,
         wasm_plugins: specs,
+        allow_unsigned_wasm: true,
         ..WorkerConfig::default()
     };
 
@@ -1339,6 +1350,7 @@ async fn cli_loads_postcard_sidecar_and_json_manifests_and_preserves_manifest_ac
         path: "./cordis.yml".to_owned(),
         watch: true,
         wasm_plugins: vec!["./sidecar.wasm".to_owned()],
+        allow_unsigned_wasm: true,
         ..WorkerConfig::default()
     };
 
@@ -1385,6 +1397,7 @@ async fn cli_loads_postcard_sidecar_and_json_manifests_and_preserves_manifest_ac
         watch: true,
         wasm_plugins: vec!["./explicit.wasm".to_owned()],
         wasm_manifests: vec!["./explicit.manifest.json".to_owned()],
+        allow_unsigned_wasm: true,
         ..WorkerConfig::default()
     };
     let mut rt_json = NativeRuntime::boot(&config_json, &logger)

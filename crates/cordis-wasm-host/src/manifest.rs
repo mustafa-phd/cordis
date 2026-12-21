@@ -296,6 +296,9 @@ pub struct WasmPluginManifest {
     /// Optional expected SHA-256 hex digest (64 hex characters) of the `.wasm` binary.
     #[serde(default)]
     pub expected_sha256: Option<String>,
+    /// Optional expected BLAKE3 hex digest (64 hex characters) of the `.wasm` binary.
+    #[serde(default)]
+    pub expected_blake3: Option<String>,
     /// Optional post-quantum signature metadata verified before compiling or reloading.
     #[serde(default)]
     pub signature: Option<WasmManifestSignature>,
@@ -356,6 +359,12 @@ impl WasmPluginManifest {
         self
     }
 
+    /// Pins the expected BLAKE3 hex digest of the `.wasm` binary.
+    pub fn with_expected_blake3(mut self, blake3: impl Into<String>) -> Self {
+        self.expected_blake3 = Some(blake3.into());
+        self
+    }
+
     /// Pins a post-quantum detached signature over the `.wasm` binary.
     pub fn with_signature(mut self, signature: WasmManifestSignature) -> Self {
         self.signature = Some(signature);
@@ -399,11 +408,22 @@ impl WasmPluginManifest {
         if let Some(ref sha256) = self.expected_sha256 {
             parse_sha256_hex(sha256)?;
         }
+        if let Some(ref blake3) = self.expected_blake3 {
+            parse_blake3_hex(blake3)?;
+        }
         if let Some(ref sig) = self.signature {
             sig.validate()?;
         }
         Ok(())
     }
+}
+
+/// Parses a 64-character hexadecimal BLAKE3 digest string into a [`cordis_core::integrity::Blake3Hash`].
+pub fn parse_blake3_hex(hex: &str) -> Result<cordis_core::integrity::Blake3Hash, WasmHostError> {
+    let trimmed = hex.trim();
+    let trimmed = trimmed.strip_prefix("blake3:").unwrap_or(trimmed);
+    cordis_core::integrity::Blake3Hash::from_hex(trimmed)
+        .map_err(|err| WasmHostError::InvalidManifest(format!("invalid expected_blake3: {err}")))
 }
 
 /// Parses a 64-character hexadecimal SHA-256 digest string into 32 raw bytes.

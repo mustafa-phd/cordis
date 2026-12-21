@@ -717,11 +717,14 @@ pub fn run_doctor(options: &DoctorOptions) -> DoctorReport {
             Ok(env_res) => env_res.loaded.env.as_map(),
             Err(_) => &fallback_env,
         };
-        let mut report = run_doctor_with_env(
+        let mut report = run_doctor_with_options(
             std::path::Path::new(&options.path),
             env_map,
             &options.extra_plugins,
             &temp_dir,
+            options.allow_unsigned_wasm,
+            &options.trust_keys,
+            &options.ledgers,
         );
         report.checks.insert(0, env_check);
         report
@@ -743,7 +746,8 @@ pub fn run_doctor(options: &DoctorOptions) -> DoctorReport {
     }
 }
 
-/// Runs `cordis doctor` with explicit config path, environment map, and IPC temp directory.
+/// Runs `cordis doctor` with explicit config path, environment map, and IPC temp directory
+/// using the default strict ML-DSA-65 verification policy.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn run_doctor_with_env(
     config_path: &std::path::Path,
@@ -751,8 +755,24 @@ pub fn run_doctor_with_env(
     extra_plugins: &[String],
     temp_dir: &std::path::Path,
 ) -> DoctorReport {
+    run_doctor_with_options(config_path, env, extra_plugins, temp_dir, false, &[], &[])
+}
+
+/// Runs `cordis doctor` with explicit trust policy, trusted ML-DSA-65 public keys, and optional
+/// `postcard`-encoded BLAKE3 integrity ledger files to verify.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn run_doctor_with_options(
+    config_path: &std::path::Path,
+    env: &BTreeMap<String, String>,
+    extra_plugins: &[String],
+    temp_dir: &std::path::Path,
+    allow_unsigned_wasm: bool,
+    trust_keys: &[String],
+    ledgers: &[String],
+) -> DoctorReport {
     let mut checks = Vec::new();
     let display_path = config_path.display().to_string();
+    let base_dir = config_path.parent().filter(|p| !p.as_os_str().is_empty());
 
     // 1. Config file existence & readability.
     let config_content = match std::fs::read_to_string(config_path) {
@@ -824,7 +844,39 @@ pub fn run_doctor_with_env(
         });
     }
 
-    // 3. Configured `.wasm` plugin files: existence and `\0asm` 4-byte magic header check.
+    // 2b. Load configured ML-DSA-65 trust store (if any `--trust-key` paths were supplied).
+    let trust_store = match crate::integrity_cli::load_trust_store_from_paths(trust_keys, base_dir)
+    {
+        Ok(store) => {
+            if !trust_keys.is_empty() {
+                checks.push(DoctorCheck {
+                    name: "ML-DSA-65 trust store".to_string(),
+                    status: CheckStatus::Pass,
+                    detail: format!(
+                        "loaded {} trusted ML-DSA-65 public key(s) from {} path(s)",
+                        store.len(),
+                        trust_keys.len()
+                    ),
+                    fix: None,
+                });
+            }
+            store
+        }
+        Err(err) => {
+            checks.push(DoctorCheck {
+                name: "ML-DSA-65 trust store".to_string(),
+                status: CheckStatus::Fail,
+                detail: err,
+                fix: Some(
+                    "Verify `--trust-key` paths point to valid postcard-encoded ML-DSA-65 public keys or trust bundles."
+                        .to_string(),
+                ),
+            });
+            cordis_wasm_host::WasmTrustStore::new()
+        }
+    };
+
+    // 3. Configured `.wasm` plugin files: `\0asm` header, BLAKE3 digest, and ML-DSA-65 signature.
     if valid_wasm_plugins.is_empty() {
         checks.push(DoctorCheck {
             name: "WASM plugins".to_string(),
@@ -836,7 +888,6 @@ pub fn run_doctor_with_env(
             ),
         });
     } else {
-        let base_dir = config_path.parent().filter(|p| !p.as_os_str().is_empty());
         for plugin in &valid_wasm_plugins {
             let plugin_path = std::path::Path::new(plugin);
             let resolved = if plugin_path.is_absolute() {
@@ -846,23 +897,55 @@ pub fn run_doctor_with_env(
             } else {
                 plugin_path.to_path_buf()
             };
-            checks.push(verify_wasm_plugin_file(plugin, &resolved));
+            checks.push(verify_wasm_plugin_file(
+                plugin,
+                &resolved,
+                allow_unsigned_wasm,
+                &trust_store,
+            ));
         }
     }
 
-    // 4. Writability of the system temp directory used for supervisor IPC sockets.
+    // 4. Verify explicit `--ledger` files and any adjacent `<config>.ledger.postcard`.
+    let mut ledger_paths: Vec<std::path::PathBuf> = ledgers
+        .iter()
+        .map(|raw| {
+            let p = std::path::Path::new(raw);
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else if let Some(dir) = base_dir {
+                dir.join(p)
+            } else {
+                p.to_path_buf()
+            }
+        })
+        .collect();
+    let mut adjacent_ledger = config_path.as_os_str().to_os_string();
+    adjacent_ledger.push(".ledger.postcard");
+    let adjacent_ledger_path = std::path::PathBuf::from(adjacent_ledger);
+    if adjacent_ledger_path.is_file() && !ledger_paths.contains(&adjacent_ledger_path) {
+        ledger_paths.push(adjacent_ledger_path);
+    }
+    for ledger_path in &ledger_paths {
+        checks.push(verify_ledger_file(ledger_path));
+    }
+
+    // 5. Writability of the system temp directory used for supervisor IPC sockets.
     checks.push(verify_ipc_temp_dir(temp_dir));
 
     DoctorReport { checks }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn verify_wasm_plugin_file(configured: &str, resolved: &std::path::Path) -> DoctorCheck {
-    use std::io::Read;
-
+fn verify_wasm_plugin_file(
+    configured: &str,
+    resolved: &std::path::Path,
+    allow_unsigned_wasm: bool,
+    trust_store: &cordis_wasm_host::WasmTrustStore,
+) -> DoctorCheck {
     let label = format!("WASM plugin ({configured})");
-    let mut file = match std::fs::File::open(resolved) {
-        Ok(f) => f,
+    let bytes = match std::fs::read(resolved) {
+        Ok(b) => b,
         Err(err) => {
             return DoctorCheck {
                 name: label,
@@ -876,38 +959,200 @@ fn verify_wasm_plugin_file(configured: &str, resolved: &std::path::Path) -> Doct
         }
     };
 
-    let mut magic = [0u8; 4];
-    match file.read_exact(&mut magic) {
-        Ok(()) if magic == WASM_MAGIC_HEADER => DoctorCheck {
-            name: label,
-            status: CheckStatus::Pass,
-            detail: format!("{} has valid \\0asm magic header", resolved.display()),
-            fix: None,
-        },
-        Ok(()) => DoctorCheck {
+    if bytes.len() < 4 {
+        return DoctorCheck {
             name: label,
             status: CheckStatus::Fail,
             detail: format!(
-                "{} has invalid WASM magic header (got {:02x?}, expected \\0asm)",
+                "failed to read 4-byte WASM header from {} (file too short: {} bytes)",
                 resolved.display(),
-                magic
-            ),
-            fix: Some(format!(
-                "Rebuild {} as a valid WebAssembly binary (`cargo build --target wasm32-unknown-unknown`).",
-                resolved.display()
-            )),
-        },
-        Err(err) => DoctorCheck {
-            name: label,
-            status: CheckStatus::Fail,
-            detail: format!(
-                "failed to read 4-byte WASM header from {}: {err}",
-                resolved.display()
+                bytes.len()
             ),
             fix: Some(format!(
                 "Ensure {} is a non-empty, valid WebAssembly module.",
                 resolved.display()
             )),
+        };
+    }
+
+    if bytes[..4] != WASM_MAGIC_HEADER {
+        return DoctorCheck {
+            name: label,
+            status: CheckStatus::Fail,
+            detail: format!(
+                "{} has invalid WASM magic header (got {:02x?}, expected \\0asm)",
+                resolved.display(),
+                &bytes[..4]
+            ),
+            fix: Some(format!(
+                "Rebuild {} as a valid WebAssembly binary (`cargo build --target wasm32-unknown-unknown`).",
+                resolved.display()
+            )),
+        };
+    }
+
+    let digest = cordis_core::integrity::blake3_hash(&bytes);
+    let sig_path = cordis_wasm_host::WasmSignatureEnvelope::sidecar_path_for(resolved);
+    if !sig_path.is_file() {
+        if allow_unsigned_wasm {
+            return DoctorCheck {
+                name: label,
+                status: CheckStatus::Warn,
+                detail: format!(
+                    "{} has valid \\0asm header (blake3={}) but is unsigned (missing {}; permitted by --allow-unsigned-wasm)",
+                    resolved.display(),
+                    digest.to_hex(),
+                    sig_path.display()
+                ),
+                fix: Some(format!(
+                    "Sign with `cordis sign-wasm {} --key <secret-key.sk>` before production deployment.",
+                    resolved.display()
+                )),
+            };
+        }
+        return DoctorCheck {
+            name: label,
+            status: CheckStatus::Fail,
+            detail: format!(
+                "{} has valid \\0asm header (blake3={}) but is missing detached ML-DSA-65 signature {}",
+                resolved.display(),
+                digest.to_hex(),
+                sig_path.display()
+            ),
+            fix: Some(format!(
+                "Sign with `cordis sign-wasm {} --key <secret-key.sk>` or pass `--allow-unsigned-wasm` for local dev.",
+                resolved.display()
+            )),
+        };
+    }
+
+    let sig_bytes = match std::fs::read(&sig_path) {
+        Ok(b) => b,
+        Err(err) => {
+            return DoctorCheck {
+                name: label,
+                status: CheckStatus::Fail,
+                detail: format!(
+                    "cannot read signature sidecar {}: {err}",
+                    sig_path.display()
+                ),
+                fix: Some(format!(
+                    "Check read permissions on {} or re-sign with `cordis sign-wasm`.",
+                    sig_path.display()
+                )),
+            };
+        }
+    };
+
+    let envelope = match cordis_wasm_host::WasmSignatureEnvelope::from_postcard(&sig_bytes) {
+        Ok(env) => env,
+        Err(err) => {
+            return DoctorCheck {
+                name: label,
+                status: CheckStatus::Fail,
+                detail: format!(
+                    "invalid ML-DSA-65 signature sidecar {}: {err}",
+                    sig_path.display()
+                ),
+                fix: Some(format!(
+                    "Re-sign {} with `cordis sign-wasm {} --key <secret-key.sk>`.",
+                    resolved.display(),
+                    resolved.display()
+                )),
+            };
+        }
+    };
+
+    if trust_store.is_empty() {
+        let status = if allow_unsigned_wasm {
+            CheckStatus::Warn
+        } else {
+            CheckStatus::Fail
+        };
+        return DoctorCheck {
+            name: label,
+            status,
+            detail: format!(
+                "{} has signature sidecar {} (key_id={}, blake3={}) but no trusted ML-DSA-65 public keys were configured",
+                resolved.display(),
+                sig_path.display(),
+                envelope.key_id.to_hex(),
+                digest.to_hex()
+            ),
+            fix: Some(
+                "Pass `--trust-key <public-key.pk>` to verify the ML-DSA-65 signature against a trusted key."
+                    .to_string(),
+            ),
+        };
+    }
+
+    match trust_store.verify_envelope_with_digest(digest, &envelope) {
+        Ok(verified) => DoctorCheck {
+            name: label,
+            status: CheckStatus::Pass,
+            detail: format!(
+                "{} verified (\\0asm, blake3={}, ML-DSA-65 key_id={})",
+                resolved.display(),
+                verified.digest.to_hex(),
+                verified.signer_key_id.unwrap_or(envelope.key_id).to_hex()
+            ),
+            fix: None,
+        },
+        Err(err) => DoctorCheck {
+            name: label,
+            status: CheckStatus::Fail,
+            detail: format!(
+                "ML-DSA-65 signature verification failed for {}: {err}",
+                resolved.display()
+            ),
+            fix: Some(format!(
+                "Ensure {} was not modified and is signed by a trusted key (`cordis sign-wasm`).",
+                resolved.display()
+            )),
+        },
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn verify_ledger_file(path: &std::path::Path) -> DoctorCheck {
+    let label = format!("Integrity ledger ({})", path.display());
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(err) => {
+            return DoctorCheck {
+                name: label,
+                status: CheckStatus::Fail,
+                detail: format!("cannot read ledger {}: {err}", path.display()),
+                fix: Some(format!(
+                    "Verify the ledger path {} exists and is readable.",
+                    path.display()
+                )),
+            };
+        }
+    };
+    match cordis_core::integrity::IntegrityLedger::from_postcard_verified(&bytes) {
+        Ok(ledger) => DoctorCheck {
+            name: label,
+            status: CheckStatus::Pass,
+            detail: format!(
+                "{} hash chain verified ({} entry(ies), head={})",
+                path.display(),
+                ledger.len(),
+                ledger.head().to_hex()
+            ),
+            fix: None,
+        },
+        Err(err) => DoctorCheck {
+            name: label,
+            status: CheckStatus::Fail,
+            detail: format!(
+                "integrity ledger verification failed for {}: {err}",
+                path.display()
+            ),
+            fix: Some(
+                "The BLAKE3 hash chain is corrupted or tampered; investigate before trusting runtime state."
+                    .to_string(),
+            ),
         },
     }
 }

@@ -452,6 +452,13 @@ pub struct WorkerConfig {
     /// Optional declarative source-to-WASM plugin build configurations.
     #[serde(default)]
     pub plugin_builds: Vec<PluginBuildConfig>,
+    /// Explicit development opt-out allowing unsigned `.wasm` plugins to load.
+    /// Defaults to `false` (strict ML-DSA-65 signature verification).
+    #[serde(default)]
+    pub allow_unsigned_wasm: bool,
+    /// File paths to trusted ML-DSA-65 public keys or `postcard` trust bundles.
+    #[serde(default)]
+    pub trust_keys: Vec<String>,
 }
 
 impl Default for WorkerConfig {
@@ -467,6 +474,8 @@ impl Default for WorkerConfig {
             wasm_inject: Vec::new(),
             env_allow: Vec::new(),
             plugin_builds: Vec::new(),
+            allow_unsigned_wasm: false,
+            trust_keys: Vec::new(),
         }
     }
 }

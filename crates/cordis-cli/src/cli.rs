@@ -31,6 +31,12 @@ pub enum CliAction {
     Check(CheckOptions),
     /// Run non-destructive local diagnostics (`cordis doctor [path]`).
     Doctor(DoctorOptions),
+    /// Generate a FIPS 204 ML-DSA-65 signing keypair (`cordis keygen`).
+    Keygen(KeygenOptions),
+    /// Sign a `.wasm` plugin artifact with an ML-DSA-65 secret key (`cordis sign-wasm <wasm>`).
+    SignWasm(SignWasmOptions),
+    /// Verify a `.wasm` plugin artifact against its detached `.wasm.sig` signature (`cordis verify-wasm <wasm>`).
+    VerifyWasm(VerifyWasmOptions),
     /// Emit a shell completion script (`cordis completions <shell>`).
     Completions(Shell),
     /// No-op invocation (e.g. bare `cordis` with no flags).
@@ -87,6 +93,34 @@ pub struct DoctorOptions {
     pub path: String,
     pub extra_plugins: Vec<String>,
     pub env: EnvLoadOptions,
+    pub allow_unsigned_wasm: bool,
+    pub trust_keys: Vec<String>,
+    pub ledgers: Vec<String>,
+}
+
+/// Resolved options for the `cordis keygen` command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeygenOptions {
+    pub out_secret: String,
+    pub out_public: String,
+    pub force: bool,
+}
+
+/// Resolved options for the `cordis sign-wasm <wasm>` command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignWasmOptions {
+    pub wasm_path: String,
+    pub secret_key_path: String,
+    pub out_path: Option<String>,
+    pub plugin_name: Option<String>,
+}
+
+/// Resolved options for the `cordis verify-wasm <wasm>` command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifyWasmOptions {
+    pub wasm_path: String,
+    pub sig_path: Option<String>,
+    pub trust_keys: Vec<String>,
 }
 
 pub(crate) fn resolve_env_log_filter_spec() -> Option<String> {
@@ -364,14 +398,37 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
     let doctor_cmd = cli
         .command(
             "doctor [path]",
-            "Diagnose local configuration, WASM plugins, and IPC temp directory",
+            "Diagnose local configuration, WASM plugins, ML-DSA-65 signatures, ledgers, and IPC temp directory",
             CommandConfig::default(),
         )
         .expect("doctor command should register");
+    doctor_cmd
+        .option(
+            "--allow-unsigned-wasm",
+            "Downgrade missing WASM ML-DSA-65 signatures from FAIL to WARN (dev only)",
+            OptionConfig::default(),
+        )
+        .expect("--allow-unsigned-wasm option should register");
+    doctor_cmd
+        .option(
+            "--trust-key [...path:string]",
+            "Path to a trusted ML-DSA-65 public key or postcard trust bundle (repeatable)",
+            OptionConfig::default(),
+        )
+        .expect("--trust-key option should register");
+    doctor_cmd
+        .option(
+            "--ledger [...path:string]",
+            "Path to a postcard-encoded BLAKE3 IntegrityLedger file to verify (repeatable)",
+            OptionConfig::default(),
+        )
+        .expect("--ledger option should register");
     register_env_options(&doctor_cmd);
     let doctor_slot = Arc::clone(&pending_action);
     let doctor_default_path = base_config.path.clone();
     let doctor_extra_plugins = base_config.wasm_plugins.clone();
+    let doctor_base_allow_unsigned = base_config.allow_unsigned_wasm;
+    let doctor_base_trust_keys = base_config.trust_keys.clone();
     doctor_cmd.action(move |argv| {
         let path = argv
             .args
@@ -381,10 +438,199 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
             .map(ToString::to_string)
             .unwrap_or_else(|| doctor_default_path.clone());
         let env = extract_env_options(argv)?;
+        let allow_unsigned_wasm = argv
+            .options
+            .get("allowUnsignedWasm")
+            .and_then(Value::as_bool)
+            .unwrap_or(doctor_base_allow_unsigned);
+        let mut trust_keys = doctor_base_trust_keys.clone();
+        if let Some(opt) = argv.options.get("trustKey") {
+            extract_string_list(opt, "--trust-key", &mut trust_keys)?;
+        }
+        let mut ledgers = Vec::new();
+        if let Some(opt) = argv.options.get("ledger") {
+            extract_string_list(opt, "--ledger", &mut ledgers)?;
+        }
         *lock(&doctor_slot) = Some(CliAction::Doctor(DoctorOptions {
             path,
             extra_plugins: doctor_extra_plugins.clone(),
             env,
+            allow_unsigned_wasm,
+            trust_keys,
+            ledgers,
+        }));
+        Ok(None)
+    });
+
+    // `cordis keygen`
+    let keygen_cmd = cli
+        .command(
+            "keygen",
+            "Generate a FIPS 204 ML-DSA-65 signing keypair in postcard format",
+            CommandConfig::default(),
+        )
+        .expect("keygen command should register");
+    keygen_cmd
+        .option(
+            "--out-secret [path:string]",
+            "Output path for the ML-DSA-65 secret key (defaults to ./cordis.ml-dsa-65.sk)",
+            OptionConfig::default(),
+        )
+        .expect("--out-secret option should register");
+    keygen_cmd
+        .option(
+            "--out-public [path:string]",
+            "Output path for the ML-DSA-65 public key (defaults to ./cordis.ml-dsa-65.pk)",
+            OptionConfig::default(),
+        )
+        .expect("--out-public option should register");
+    keygen_cmd
+        .option(
+            "-f, --force",
+            "Overwrite existing key files if they already exist",
+            OptionConfig::default(),
+        )
+        .expect("--force option should register");
+    let keygen_slot = Arc::clone(&pending_action);
+    keygen_cmd.action(move |argv| {
+        let out_secret = argv
+            .options
+            .get("outSecret")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| "./cordis.ml-dsa-65.sk".to_string());
+        let out_public = argv
+            .options
+            .get("outPublic")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| "./cordis.ml-dsa-65.pk".to_string());
+        let force = argv
+            .options
+            .get("force")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        *lock(&keygen_slot) = Some(CliAction::Keygen(KeygenOptions {
+            out_secret,
+            out_public,
+            force,
+        }));
+        Ok(None)
+    });
+
+    // `cordis sign-wasm <wasm>`
+    let sign_wasm_cmd = cli
+        .command(
+            "sign-wasm <wasm:string>",
+            "Sign a .wasm plugin artifact with an ML-DSA-65 secret key (.wasm.sig)",
+            CommandConfig::default(),
+        )
+        .expect("sign-wasm command should register");
+    sign_wasm_cmd
+        .option(
+            "-k, --key [path:string]",
+            "Path to the ML-DSA-65 secret key file (required)",
+            OptionConfig::default(),
+        )
+        .expect("--key option should register");
+    sign_wasm_cmd
+        .option(
+            "-o, --out [path:string]",
+            "Output path for the detached postcard signature (defaults to <wasm>.sig)",
+            OptionConfig::default(),
+        )
+        .expect("--out option should register");
+    sign_wasm_cmd
+        .option(
+            "--name [name:string]",
+            "Optional logical plugin name embedded in the signature envelope",
+            OptionConfig::default(),
+        )
+        .expect("--name option should register");
+    let sign_slot = Arc::clone(&pending_action);
+    sign_wasm_cmd.action(move |argv| {
+        let wasm_path = argv
+            .args
+            .first()
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(ToString::to_string)
+            .ok_or_else(|| "sign-wasm requires a <wasm> file path".to_string())?;
+        let secret_key_path = argv
+            .options
+            .get("key")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(ToString::to_string)
+            .ok_or_else(|| "sign-wasm requires --key <secret-key-path>".to_string())?;
+        let out_path = argv
+            .options
+            .get("out")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(ToString::to_string);
+        let plugin_name = argv
+            .options
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(ToString::to_string);
+        *lock(&sign_slot) = Some(CliAction::SignWasm(SignWasmOptions {
+            wasm_path,
+            secret_key_path,
+            out_path,
+            plugin_name,
+        }));
+        Ok(None)
+    });
+
+    // `cordis verify-wasm <wasm>`
+    let verify_wasm_cmd = cli
+        .command(
+            "verify-wasm <wasm:string>",
+            "Verify a .wasm plugin artifact against its detached ML-DSA-65 .wasm.sig signature",
+            CommandConfig::default(),
+        )
+        .expect("verify-wasm command should register");
+    verify_wasm_cmd
+        .option(
+            "--sig [path:string]",
+            "Path to the detached postcard signature file (defaults to <wasm>.sig)",
+            OptionConfig::default(),
+        )
+        .expect("--sig option should register");
+    verify_wasm_cmd
+        .option(
+            "--trust-key [...path:string]",
+            "Path to a trusted ML-DSA-65 public key or postcard trust bundle (repeatable)",
+            OptionConfig::default(),
+        )
+        .expect("--trust-key option should register");
+    let verify_slot = Arc::clone(&pending_action);
+    verify_wasm_cmd.action(move |argv| {
+        let wasm_path = argv
+            .args
+            .first()
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(ToString::to_string)
+            .ok_or_else(|| "verify-wasm requires a <wasm> file path".to_string())?;
+        let sig_path = argv
+            .options
+            .get("sig")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(ToString::to_string);
+        let mut trust_keys = Vec::new();
+        if let Some(opt) = argv.options.get("trustKey") {
+            extract_string_list(opt, "--trust-key", &mut trust_keys)?;
+        }
+        *lock(&verify_slot) = Some(CliAction::VerifyWasm(VerifyWasmOptions {
+            wasm_path,
+            sig_path,
+            trust_keys,
         }));
         Ok(None)
     });
@@ -474,6 +720,20 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
             OptionConfig::default(),
         )
         .expect("--env-allow option should register");
+    run_cmd
+        .option(
+            "--allow-unsigned-wasm",
+            "Allow unsigned .wasm plugins to load (development opt-out; strict ML-DSA-65 verification is enabled by default)",
+            OptionConfig::default(),
+        )
+        .expect("--allow-unsigned-wasm option should register");
+    run_cmd
+        .option(
+            "--trust-key [...path:string]",
+            "Path to a trusted ML-DSA-65 public key or postcard trust bundle (repeatable)",
+            OptionConfig::default(),
+        )
+        .expect("--trust-key option should register");
     register_env_options(&run_cmd);
 
     let run_slot = Arc::clone(&pending_action);
@@ -529,6 +789,18 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
 
         if let Some(env_allow_opt) = argv.options.get("envAllow") {
             extract_string_list(env_allow_opt, "--env-allow", &mut worker_config.env_allow)?;
+        }
+
+        if let Some(allow_unsigned) = argv
+            .options
+            .get("allowUnsignedWasm")
+            .and_then(Value::as_bool)
+        {
+            worker_config.allow_unsigned_wasm = allow_unsigned;
+        }
+
+        if let Some(trust_key_opt) = argv.options.get("trustKey") {
+            extract_string_list(trust_key_opt, "--trust-key", &mut worker_config.trust_keys)?;
         }
 
         if let Some(url) = argv.args.first().and_then(Value::as_str)
@@ -685,6 +957,20 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
             OptionConfig::default(),
         )
         .expect("--env-allow option should register");
+    dev_cmd
+        .option(
+            "--allow-unsigned-wasm",
+            "Allow unsigned .wasm plugins to load (development opt-out; strict ML-DSA-65 verification is enabled by default)",
+            OptionConfig::default(),
+        )
+        .expect("--allow-unsigned-wasm option should register");
+    dev_cmd
+        .option(
+            "--trust-key [...path:string]",
+            "Path to a trusted ML-DSA-65 public key or postcard trust bundle (repeatable)",
+            OptionConfig::default(),
+        )
+        .expect("--trust-key option should register");
     register_env_options(&dev_cmd);
 
     let dev_slot = Arc::clone(&pending_action);
@@ -737,6 +1023,18 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
 
         if let Some(env_allow_opt) = argv.options.get("envAllow") {
             extract_string_list(env_allow_opt, "--env-allow", &mut worker_config.env_allow)?;
+        }
+
+        if let Some(allow_unsigned) = argv
+            .options
+            .get("allowUnsignedWasm")
+            .and_then(Value::as_bool)
+        {
+            worker_config.allow_unsigned_wasm = allow_unsigned;
+        }
+
+        if let Some(trust_key_opt) = argv.options.get("trustKey") {
+            extract_string_list(trust_key_opt, "--trust-key", &mut worker_config.trust_keys)?;
         }
 
         if let Some(path) = argv.args.first().and_then(Value::as_str)

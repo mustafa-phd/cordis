@@ -2,7 +2,8 @@ mod common;
 
 use cordis_core::{Context, FiberOptions, FiberSnapshot, FiberState, Inject};
 use cordis_wasm_host::{
-    WasmPluginConfig, WasmPluginLoader, WasmPluginObserver, WasmResourceLimits, encode_postcard,
+    WasmPluginConfig, WasmPluginLoader, WasmPluginObserver, WasmResourceLimits, WasmTrustPolicy,
+    encode_postcard,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -27,7 +28,9 @@ async fn isolates_trapping_and_infinite_loop_plugins_while_sibling_keeps_running
         max_memory_bytes: 512 * 1024, // 512 KiB
         ..WasmResourceLimits::default()
     };
-    let loader = WasmPluginLoader::new(limits).unwrap();
+    let loader = WasmPluginLoader::new(limits)
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
 
     // 1. Healthy sibling plugin.
     let ok_bytes = encode_postcard(&"healthy-sibling").unwrap();
@@ -221,7 +224,9 @@ async fn isolates_epoch_abort_between_concurrent_plugins_and_runs_dispose() {
         epoch_deadline: Some(1),
         ..WasmResourceLimits::default()
     };
-    let loader = WasmPluginLoader::new(limits).unwrap();
+    let loader = WasmPluginLoader::new(limits)
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
 
     // Plugin A: enters an infinite loop in `on-event` and reports `dispose()` via host RPC.
     let spin_wasm = common::build_spin_and_dispose_tracker_plugin_wasm("ready", "dispose_tracker");
@@ -337,7 +342,9 @@ async fn enforces_epoch_tick_interval_timeout_without_fuel_limit() {
         epoch_tick_interval: Some(Duration::from_millis(10)),
         ..WasmResourceLimits::default()
     };
-    let loader = WasmPluginLoader::new(limits).unwrap();
+    let loader = WasmPluginLoader::new(limits)
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
 
     // Healthy plugin completes well within 3 ticks.
     let ok_bytes = encode_postcard(&"fast-ok").unwrap();
@@ -403,7 +410,9 @@ async fn enforces_stack_overflow_limit_while_sibling_keeps_running() {
         initial_fuel: None,
         ..WasmResourceLimits::default()
     };
-    let loader = WasmPluginLoader::new(limits).unwrap();
+    let loader = WasmPluginLoader::new(limits)
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
 
     let ok_bytes = encode_postcard(&"stack-sibling").unwrap();
     let sibling_wasm = common::build_static_plugin_wasm(&ok_bytes, &ok_bytes);
@@ -480,6 +489,7 @@ async fn enforces_event_hop_limit_and_prevents_infinite_bounce() {
     };
     let loader = WasmPluginLoader::new(limits)
         .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
         .with_allowed_events(["topic:bounce"]);
 
     let wasm = common::build_event_bounce_plugin_wasm("topic:bounce", "recorder");
@@ -558,6 +568,7 @@ async fn enforces_payload_size_limits_across_service_events_and_fs() {
     };
     let loader = WasmPluginLoader::new(limits)
         .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
         .with_fs_scope(scope)
         .with_allowed_events(["topic:payload"]);
 
@@ -665,7 +676,9 @@ async fn enforces_subscription_cap_and_deny_by_default_event_gating() {
     let ctx = Context::new();
 
     // 1. Default loader denies both events::subscribe and events::emit.
-    let default_loader = WasmPluginLoader::with_defaults().unwrap();
+    let default_loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
 
     let sub_wasm = common::build_event_multi_subscribe_plugin_wasm("topic:secret", 1);
     let denied_sub = ctx
@@ -718,6 +731,7 @@ async fn enforces_subscription_cap_and_deny_by_default_event_gating() {
     };
     let capped_loader = WasmPluginLoader::new(limits)
         .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
         .with_allowed_events(["topic:capped"]);
 
     let ok_sub_wasm = common::build_event_multi_subscribe_plugin_wasm("topic:capped", 3);
@@ -763,7 +777,9 @@ async fn preserves_wasmtime_error_source_and_structured_event_trap_context() {
     use cordis_wasm_host::{WasmLifecycleStage, WasmTrapKind};
     use std::error::Error as StdError;
 
-    let loader = WasmPluginLoader::with_defaults().unwrap();
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
 
     // 1. Compilation error carries plugin name, Compile stage, and `Error::source() == Some`.
     let compile_err = loader
@@ -864,6 +880,7 @@ async fn tracks_event_queue_overflow_drops_via_observer_counter_and_callback() {
     };
     let loader = WasmPluginLoader::new(limits)
         .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
         .with_allowed_events(["topic:burst"]);
 
     let dropped_topics: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
@@ -979,6 +996,7 @@ async fn surfaces_async_delivery_traps_and_guest_errors_while_keeping_plugin_res
     };
     let loader = WasmPluginLoader::new(limits)
         .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
         .with_allowed_events(["topic:test"]);
 
     let wasm = common::build_subscribed_conditional_trap_plugin_wasm("topic:test", "delivery_rec");

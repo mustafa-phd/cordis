@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use cordis_core::integrity::{Blake3Hash, IntegrityLedger};
 use cordis_core::{Component, Context, Fiber, FiberOptions, FiberSnapshot, Inject};
 use cordis_fs::local::LocalFs;
 use cordis_fs::{Fs, FsProvider, MountGuard, PathInput, WatchOptions, Watcher};
@@ -10,7 +11,7 @@ use cordis_include::{Include, IncludeConfig};
 use cordis_logger::Logger;
 use cordis_wasm_host::{
     ServerRouteRegistry, WasmFsScope, WasmPluginConfig, WasmPluginLoader, WasmPluginManifest,
-    WasmPluginObserver,
+    WasmPluginObserver, WasmSignatureEnvelope, WasmTrustPolicy,
 };
 use futures_util::future::join_all;
 use futures_util::stream::{self, StreamExt};
@@ -135,6 +136,20 @@ impl NativeRuntime {
                 format!("failed to initialize WasmFsScope: {err}"),
             )
         })?;
+        let trust_store = crate::integrity_cli::load_trust_store_from_paths(
+            &config.trust_keys,
+            workspace_root_dir.as_deref(),
+        )
+        .map_err(|err| io_err(std::io::ErrorKind::InvalidInput, err))?;
+        let trust_policy = if config.allow_unsigned_wasm {
+            logger.warn(vec![
+                "--allow-unsigned-wasm enabled: unsigned .wasm plugins are permitted (development mode only)"
+                    .into(),
+            ]);
+            WasmTrustPolicy::AllowUnsigned
+        } else {
+            WasmTrustPolicy::Strict
+        };
         let loader = WasmPluginLoader::with_defaults()
             .map_err(|err| {
                 io_err(
@@ -142,7 +157,9 @@ impl NativeRuntime {
                     format!("failed to initialize WasmPluginLoader: {err}"),
                 )
             })?
-            .with_fs_scope(fs_scope);
+            .with_fs_scope(fs_scope)
+            .with_trust_store(trust_store)
+            .with_trust_policy(trust_policy);
 
         // Register binary postcard WASM RPC host bridges on the root Context.
         let server_route_registry = ServerRouteRegistry::new();
@@ -462,6 +479,31 @@ impl NativeRuntime {
         self.watched_wasm.len()
     }
 
+    /// Returns a cloned snapshot of the WASM loader's BLAKE3 [`IntegrityLedger`].
+    pub fn wasm_ledger_snapshot(&self) -> IntegrityLedger {
+        self.loader.ledger_snapshot()
+    }
+
+    /// Returns the current head hash of the WASM loader's [`IntegrityLedger`] in O(1) time.
+    pub fn wasm_ledger_head(&self) -> Blake3Hash {
+        self.loader.ledger_head()
+    }
+
+    /// Verifies the WASM loader, declarative `Include`, and `WasmPluginTable` integrity ledgers.
+    pub fn verify_ledgers(&self) -> Result<(), String> {
+        self.loader
+            .verify_ledger()
+            .map_err(|err| format!("wasm loader ledger verification failed: {err}"))?;
+        self.include
+            .verify_ledger()
+            .map_err(|err| format!("include config ledger verification failed: {err}"))?;
+        self.include
+            .wasm_plugins()
+            .verify_ledger()
+            .map_err(|err| format!("wasm plugin table ledger verification failed: {err}"))?;
+        Ok(())
+    }
+
     /// Drives one watch event (either a config file edit or a `.wasm` hot-reload event).
     ///
     /// Resolves only when a watch event is available; pends forever when watching is disabled.
@@ -762,13 +804,20 @@ impl NativeRuntime {
             }
         };
         let watched_path = canonical_path.to_path_buf();
+        let watched_sig_path = WasmSignatureEnvelope::sidecar_path_for(canonical_path);
         let watched_name = canonical_path
+            .file_name()
+            .map(std::ffi::OsStr::to_os_string);
+        let watched_sig_name = watched_sig_path
             .file_name()
             .map(std::ffi::OsStr::to_os_string);
         let unsub = watcher.on_change(move |changed_url| {
             let matches = changed_url.to_file_path().ok().is_some_and(|changed| {
                 changed == watched_path
+                    || changed == watched_sig_path
                     || (watched_name.is_some() && changed.file_name() == watched_name.as_deref())
+                    || (watched_sig_name.is_some()
+                        && changed.file_name() == watched_sig_name.as_deref())
             });
             if matches {
                 let _ = tx.send(watched_path.clone());

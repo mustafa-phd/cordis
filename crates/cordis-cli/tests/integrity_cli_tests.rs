@@ -1,0 +1,576 @@
+//! Integration tests for Post-Quantum (ML-DSA-65) CLI commands (`keygen`, `sign-wasm`,
+//! `verify-wasm`), `cordis doctor` signature + BLAKE3 ledger checks, and strict `--watch`
+//! verification rollback.
+
+use cordis_cli::{
+    CliAction, DoctorOptions, KeygenOptions, SignWasmOptions, VerifyWasmOptions, WorkerConfig,
+    parse_args,
+};
+
+fn args(items: &[&str]) -> Vec<String> {
+    items.iter().map(|s| (*s).to_string()).collect()
+}
+
+#[test]
+fn cli_parses_keygen_sign_verify_and_trust_flags() {
+    let keygen = parse_args(
+        &args(&[
+            "keygen",
+            "--out-secret",
+            "./keys/dev.sk",
+            "--out-public",
+            "./keys/dev.pk",
+            "--force",
+        ]),
+        WorkerConfig::default(),
+        false,
+    )
+    .expect("parse keygen");
+    assert_eq!(
+        keygen,
+        CliAction::Keygen(KeygenOptions {
+            out_secret: "./keys/dev.sk".to_string(),
+            out_public: "./keys/dev.pk".to_string(),
+            force: true,
+        })
+    );
+
+    let sign = parse_args(
+        &args(&[
+            "sign-wasm",
+            "./plugins/echo.wasm",
+            "--key",
+            "./keys/dev.sk",
+            "--out",
+            "./plugins/echo.wasm.sig",
+            "--name",
+            "echo",
+        ]),
+        WorkerConfig::default(),
+        false,
+    )
+    .expect("parse sign-wasm");
+    assert_eq!(
+        sign,
+        CliAction::SignWasm(SignWasmOptions {
+            wasm_path: "./plugins/echo.wasm".to_string(),
+            secret_key_path: "./keys/dev.sk".to_string(),
+            out_path: Some("./plugins/echo.wasm.sig".to_string()),
+            plugin_name: Some("echo".to_string()),
+        })
+    );
+
+    let verify = parse_args(
+        &args(&[
+            "verify-wasm",
+            "./plugins/echo.wasm",
+            "--sig",
+            "./plugins/echo.wasm.sig",
+            "--trust-key",
+            "./keys/dev.pk",
+            "--trust-key",
+            "./keys/extra.pk",
+        ]),
+        WorkerConfig::default(),
+        false,
+    )
+    .expect("parse verify-wasm");
+    assert_eq!(
+        verify,
+        CliAction::VerifyWasm(VerifyWasmOptions {
+            wasm_path: "./plugins/echo.wasm".to_string(),
+            sig_path: Some("./plugins/echo.wasm.sig".to_string()),
+            trust_keys: vec!["./keys/dev.pk".to_string(), "./keys/extra.pk".to_string()],
+        })
+    );
+
+    let run = parse_args(
+        &args(&[
+            "run",
+            "./cordis.yml",
+            "--allow-unsigned-wasm",
+            "--trust-key",
+            "./keys/dev.pk",
+        ]),
+        WorkerConfig::default(),
+        false,
+    )
+    .expect("parse run with trust flags");
+    match run {
+        CliAction::Run(run_opts) => {
+            assert!(run_opts.config.allow_unsigned_wasm);
+            assert_eq!(
+                run_opts.config.trust_keys,
+                vec!["./keys/dev.pk".to_string()]
+            );
+        }
+        other => panic!("expected Run, got {other:?}"),
+    }
+
+    let doctor = parse_args(
+        &args(&[
+            "doctor",
+            "./cordis.yml",
+            "--allow-unsigned-wasm",
+            "--trust-key",
+            "./keys/dev.pk",
+            "--ledger",
+            "./cordis.ledger.postcard",
+        ]),
+        WorkerConfig::default(),
+        false,
+    )
+    .expect("parse doctor with integrity flags");
+    assert_eq!(
+        doctor,
+        CliAction::Doctor(DoctorOptions {
+            path: "./cordis.yml".to_string(),
+            extra_plugins: Vec::new(),
+            env: Default::default(),
+            allow_unsigned_wasm: true,
+            trust_keys: vec!["./keys/dev.pk".to_string()],
+            ledgers: vec!["./cordis.ledger.postcard".to_string()],
+        })
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+mod native {
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+    use std::process::Command;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use cordis_cli::{
+        CheckStatus, KeygenOptions, NativeRuntime, SignWasmOptions, VerifyWasmOptions,
+        WorkerConfig, format_doctor_report, run_doctor_with_options, run_keygen, run_sign_wasm,
+        run_verify_wasm,
+    };
+    use cordis_core::integrity::{IntegrityLedger, blake3_hash};
+    use cordis_logger::LoggerService;
+    use cordis_wasm_host::WasmSignatureEnvelope;
+    use serde::{Deserialize, Serialize};
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir(prefix: &str) -> PathBuf {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "cordis-integrity-cli-{prefix}-{}-{seq}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    struct RevPayload {
+        rev: u32,
+    }
+
+    /// Minimal WebAssembly Component Model plugin implementing `cordis:plugin/lifecycle@0.1.0`
+    /// that returns a postcard-encoded `RevPayload { rev }` from `init`.
+    fn compile_rev_wasm(rev: u32) -> Vec<u8> {
+        let payload = postcard::to_allocvec(&RevPayload { rev }).unwrap();
+        let hex_data: String = payload.iter().map(|b| format!("\\{b:02x}")).collect();
+        let len = payload.len();
+        let wat = format!(
+            r#"
+(component
+  (core module $impl_mod
+    (memory (export "memory") 1)
+    (global $bump (mut i32) (i32.const 4096))
+    (func (export "realloc") (param $old_ptr i32) (param $old_size i32) (param $align i32) (param $new_size i32) (result i32)
+      (local $ptr i32)
+      (local $mask i32)
+      (local.set $mask (i32.sub (local.get $align) (i32.const 1)))
+      (local.set $ptr (i32.and (i32.add (global.get $bump) (local.get $mask)) (i32.xor (local.get $mask) (i32.const -1))))
+      (global.set $bump (i32.add (local.get $ptr) (local.get $new_size)))
+      (local.get $ptr)
+    )
+
+    (data (i32.const 512) "{hex_data}")
+
+    (func (export "init") (param $cfg_ptr i32) (param $cfg_len i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.store (i32.const 260) (i32.const 512))
+      (i32.store (i32.const 264) (i32.const {len}))
+      (i32.const 256)
+    )
+
+    (func (export "on-event") (param $ev_ptr i32) (param $ev_len i32) (param $payload_ptr i32) (param $payload_len i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.store (i32.const 260) (local.get $payload_ptr))
+      (i32.store (i32.const 264) (local.get $payload_len))
+      (i32.const 256)
+    )
+
+    (func (export "dispose") (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.const 256)
+    )
+  )
+
+  (core instance $impl_inst (instantiate $impl_mod))
+  (alias core export $impl_inst "memory" (core memory $memory))
+  (alias core export $impl_inst "realloc" (core func $realloc))
+
+  (func $lifted_init (param "config" (list u8)) (result (result (list u8) (error string)))
+    (canon lift (core func $impl_inst "init") (memory $memory) (realloc $realloc))
+  )
+  (func $lifted_on_event (param "event-name" string) (param "payload" (list u8)) (result (result (list u8) (error string)))
+    (canon lift (core func $impl_inst "on-event") (memory $memory) (realloc $realloc))
+  )
+  (func $lifted_dispose (result (result (error string)))
+    (canon lift (core func $impl_inst "dispose") (memory $memory) (realloc $realloc))
+  )
+
+  (instance $lifecycle_inst
+    (export "init" (func $lifted_init))
+    (export "on-event" (func $lifted_on_event))
+    (export "dispose" (func $lifted_dispose))
+  )
+  (export "cordis:plugin/lifecycle@0.1.0" (instance $lifecycle_inst))
+)
+"#
+        );
+        wat::parse_str(&wat).expect("parse component WAT")
+    }
+
+    #[test]
+    fn keygen_sign_verify_roundtrip_permissions_and_tamper_rejection() {
+        let dir = temp_dir("keygen-sign-verify");
+        let sk_path = dir.join("publisher.sk");
+        let pk_path = dir.join("publisher.pk");
+
+        let keygen = run_keygen(&KeygenOptions {
+            out_secret: sk_path.to_string_lossy().into_owned(),
+            out_public: pk_path.to_string_lossy().into_owned(),
+            force: false,
+        })
+        .expect("keygen succeeds");
+        assert!(sk_path.exists());
+        assert!(pk_path.exists());
+
+        // Refuses to overwrite existing keys unless `--force` is set.
+        let overwrite_err = run_keygen(&KeygenOptions {
+            out_secret: sk_path.to_string_lossy().into_owned(),
+            out_public: pk_path.to_string_lossy().into_owned(),
+            force: false,
+        })
+        .unwrap_err();
+        assert!(overwrite_err.contains("refusing to overwrite"));
+
+        // Verify restrictive 0o600 permissions on secret key on Unix.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&sk_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "secret key must have 0o600 permissions");
+        }
+
+        // Write a minimal valid WASM module and sign it.
+        let wasm_path = dir.join("plugin.wasm");
+        let wasm_bytes = compile_rev_wasm(1);
+        std::fs::write(&wasm_path, &wasm_bytes).unwrap();
+
+        let sign_out = run_sign_wasm(&SignWasmOptions {
+            wasm_path: wasm_path.to_string_lossy().into_owned(),
+            secret_key_path: sk_path.to_string_lossy().into_owned(),
+            out_path: None,
+            plugin_name: Some("plugin".to_string()),
+        })
+        .expect("sign-wasm succeeds");
+        assert_eq!(sign_out.signer_key_id, keygen.key_id);
+        assert_eq!(sign_out.digest, blake3_hash(&wasm_bytes));
+        assert_eq!(
+            sign_out.signature_path,
+            WasmSignatureEnvelope::sidecar_path_for(&wasm_path)
+        );
+        assert!(sign_out.signature_path.exists());
+
+        // Verify succeeds with the matching trusted public key.
+        let verify_out = run_verify_wasm(&VerifyWasmOptions {
+            wasm_path: wasm_path.to_string_lossy().into_owned(),
+            sig_path: None,
+            trust_keys: vec![pk_path.to_string_lossy().into_owned()],
+        })
+        .expect("verify-wasm succeeds");
+        assert_eq!(verify_out.digest, sign_out.digest);
+        assert_eq!(verify_out.signer_key_id, keygen.key_id);
+        assert_eq!(verify_out.plugin_name.as_deref(), Some("plugin"));
+
+        // Verify fails with an untrusted key.
+        let other_sk = dir.join("other.sk");
+        let other_pk = dir.join("other.pk");
+        run_keygen(&KeygenOptions {
+            out_secret: other_sk.to_string_lossy().into_owned(),
+            out_public: other_pk.to_string_lossy().into_owned(),
+            force: false,
+        })
+        .unwrap();
+        let untrusted_err = run_verify_wasm(&VerifyWasmOptions {
+            wasm_path: wasm_path.to_string_lossy().into_owned(),
+            sig_path: None,
+            trust_keys: vec![other_pk.to_string_lossy().into_owned()],
+        })
+        .unwrap_err();
+        assert!(untrusted_err.contains("untrusted"));
+
+        // Tamper with 1 byte of the WASM binary -> verify must fail.
+        let mut tampered = wasm_bytes.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0xff;
+        std::fs::write(&wasm_path, &tampered).unwrap();
+        let tamper_err = run_verify_wasm(&VerifyWasmOptions {
+            wasm_path: wasm_path.to_string_lossy().into_owned(),
+            sig_path: None,
+            trust_keys: vec![pk_path.to_string_lossy().into_owned()],
+        })
+        .unwrap_err();
+        assert!(tamper_err.contains("mismatch") || tamper_err.contains("verification failed"));
+
+        // Restore WASM, corrupt `.wasm.sig` -> verify must fail.
+        std::fs::write(&wasm_path, &wasm_bytes).unwrap();
+        std::fs::write(&sign_out.signature_path, b"corrupted-sig-bytes").unwrap();
+        let corrupt_err = run_verify_wasm(&VerifyWasmOptions {
+            wasm_path: wasm_path.to_string_lossy().into_owned(),
+            sig_path: None,
+            trust_keys: vec![pk_path.to_string_lossy().into_owned()],
+        })
+        .unwrap_err();
+        assert!(corrupt_err.contains("invalid signature sidecar"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn binary_keygen_sign_verify_and_doctor_with_ledger_verification() {
+        let bin = env!("CARGO_BIN_EXE_cordis");
+        let dir = temp_dir("bin-doctor-ledger");
+        let sk_path = dir.join("rel.sk");
+        let pk_path = dir.join("rel.pk");
+        let wasm_path = dir.join("svc.wasm");
+        let cfg_path = dir.join("cordis.yml");
+        let ledger_path = dir.join("cordis.ledger.postcard");
+
+        std::fs::write(&wasm_path, compile_rev_wasm(7)).unwrap();
+        std::fs::write(&cfg_path, "- id: svc\n  name: ./svc.wasm\n").unwrap();
+
+        // 1. `cordis keygen`
+        let keygen_cmd = Command::new(bin)
+            .args([
+                "keygen",
+                "--out-secret",
+                sk_path.to_str().unwrap(),
+                "--out-public",
+                pk_path.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            keygen_cmd.status.success(),
+            "keygen stderr: {}",
+            String::from_utf8_lossy(&keygen_cmd.stderr)
+        );
+
+        // 2. Unsigned doctor fails in strict mode, warns with `--allow-unsigned-wasm`.
+        let strict_fail =
+            run_doctor_with_options(&cfg_path, &BTreeMap::new(), &[], &dir, false, &[], &[]);
+        assert!(strict_fail.has_failures());
+
+        let dev_warn =
+            run_doctor_with_options(&cfg_path, &BTreeMap::new(), &[], &dir, true, &[], &[]);
+        assert!(
+            !dev_warn.has_failures(),
+            "expected allow_unsigned_wasm to warn instead of fail:\n{}",
+            format_doctor_report(&dev_warn)
+        );
+        assert!(
+            dev_warn
+                .checks
+                .iter()
+                .any(|c| c.status == CheckStatus::Warn && c.name.contains("./svc.wasm"))
+        );
+
+        // 3. `cordis sign-wasm` and `cordis verify-wasm`
+        let sign_cmd = Command::new(bin)
+            .args([
+                "sign-wasm",
+                wasm_path.to_str().unwrap(),
+                "--key",
+                sk_path.to_str().unwrap(),
+                "--name",
+                "svc",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            sign_cmd.status.success(),
+            "sign-wasm stderr: {}",
+            String::from_utf8_lossy(&sign_cmd.stderr)
+        );
+
+        let verify_cmd = Command::new(bin)
+            .args([
+                "verify-wasm",
+                wasm_path.to_str().unwrap(),
+                "--trust-key",
+                pk_path.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            verify_cmd.status.success(),
+            "verify-wasm stderr: {}",
+            String::from_utf8_lossy(&verify_cmd.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&verify_cmd.stdout).contains("ML-DSA-65 signature verified")
+        );
+
+        // 4. Write a valid hash-chained `IntegrityLedger` and verify `cordis doctor --ledger` passes.
+        let mut ledger = IntegrityLedger::new();
+        ledger.append(
+            "wasm.load",
+            blake3_hash(&std::fs::read(&wasm_path).unwrap()),
+        );
+        ledger.append("config.reconcile", blake3_hash(b"v1"));
+        let ledger_bytes = ledger.to_postcard().unwrap();
+        std::fs::write(&ledger_path, &ledger_bytes).unwrap();
+
+        let doctor_ok = Command::new(bin)
+            .args([
+                "doctor",
+                cfg_path.to_str().unwrap(),
+                "--trust-key",
+                pk_path.to_str().unwrap(),
+                "--ledger",
+                ledger_path.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            doctor_ok.status.success(),
+            "doctor stdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&doctor_ok.stdout),
+            String::from_utf8_lossy(&doctor_ok.stderr)
+        );
+        let doctor_stdout = String::from_utf8_lossy(&doctor_ok.stdout);
+        assert!(doctor_stdout.contains("hash chain verified"));
+
+        // 5. Tamper with the ledger -> `cordis doctor --ledger` must fail with exit code 1.
+        let mut tampered_ledger = ledger_bytes.clone();
+        let mid = tampered_ledger.len() / 2;
+        tampered_ledger[mid] ^= 0x5a;
+        std::fs::write(&ledger_path, &tampered_ledger).unwrap();
+
+        let doctor_tampered = Command::new(bin)
+            .args([
+                "doctor",
+                cfg_path.to_str().unwrap(),
+                "--trust-key",
+                pk_path.to_str().unwrap(),
+                "--ledger",
+                ledger_path.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(doctor_tampered.status.code(), Some(1));
+        assert!(
+            String::from_utf8_lossy(&doctor_tampered.stdout)
+                .contains("integrity ledger verification failed")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn watch_mode_strict_verifies_signatures_and_preserves_live_fiber_on_failure() {
+        let dir = temp_dir("watch-strict-rollback");
+        let sk_path = dir.join("trusted.sk");
+        let pk_path = dir.join("trusted.pk");
+        let wasm_path = dir.join("counter.wasm");
+        let cfg_path = dir.join("cordis.yml");
+
+        run_keygen(&KeygenOptions {
+            out_secret: sk_path.to_string_lossy().into_owned(),
+            out_public: pk_path.to_string_lossy().into_owned(),
+            force: false,
+        })
+        .unwrap();
+
+        // Write and sign v1.
+        std::fs::write(&wasm_path, compile_rev_wasm(1)).unwrap();
+        run_sign_wasm(&SignWasmOptions {
+            wasm_path: wasm_path.to_string_lossy().into_owned(),
+            secret_key_path: sk_path.to_string_lossy().into_owned(),
+            out_path: None,
+            plugin_name: Some("counter".to_string()),
+        })
+        .unwrap();
+        std::fs::write(&cfg_path, "- id: counter\n  name: ./counter.wasm\n").unwrap();
+
+        let logger_service = LoggerService::new();
+        let logger = logger_service.logger("watch-strict");
+        let worker_cfg = WorkerConfig {
+            base_url: Some(dir.to_string_lossy().into_owned()),
+            path: "./cordis.yml".to_string(),
+            watch: true,
+            allow_unsigned_wasm: false,
+            trust_keys: vec![pk_path.to_string_lossy().into_owned()],
+            ..WorkerConfig::default()
+        };
+
+        let mut runtime = NativeRuntime::boot(&worker_cfg, &logger)
+            .await
+            .expect("strict boot with signed v1 should succeed");
+        let canon = std::fs::canonicalize(&wasm_path).unwrap();
+
+        let active_rev = |rt: &NativeRuntime| -> u32 {
+            let obs = rt.latest_wasm_observer(&canon).expect("tracked observer");
+            let payload: RevPayload = obs
+                .latest_handle()
+                .expect("live handle")
+                .decode_init_output()
+                .expect("decode RevPayload");
+            payload.rev
+        };
+        assert_eq!(active_rev(&runtime), 1);
+        runtime
+            .verify_ledgers()
+            .expect("ledgers verified after boot");
+        assert!(!runtime.wasm_ledger_snapshot().is_empty());
+
+        // Overwrite with v2 WITHOUT updating `.wasm.sig` (signature/digest mismatch).
+        std::fs::write(&wasm_path, compile_rev_wasm(2)).unwrap();
+        let reloaded_bad = runtime.reload_wasm_path(&canon, &logger).await;
+        assert!(
+            !reloaded_bad,
+            "reload with mismatched ML-DSA-65 signature must fail"
+        );
+        // Live v1 fiber must remain untouched!
+        assert_eq!(active_rev(&runtime), 1);
+        runtime
+            .verify_ledgers()
+            .expect("ledgers remain valid after rejected reload");
+
+        // Now properly sign v2 with the trusted key and reload -> v2 activates.
+        run_sign_wasm(&SignWasmOptions {
+            wasm_path: wasm_path.to_string_lossy().into_owned(),
+            secret_key_path: sk_path.to_string_lossy().into_owned(),
+            out_path: None,
+            plugin_name: Some("counter".to_string()),
+        })
+        .unwrap();
+        let reloaded_ok = runtime.reload_wasm_path(&canon, &logger).await;
+        assert!(reloaded_ok, "reload with validly signed v2 must succeed");
+        assert_eq!(active_rev(&runtime), 2);
+        runtime
+            .verify_ledgers()
+            .expect("ledgers verified after signed v2 reload");
+
+        runtime.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

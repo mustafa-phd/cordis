@@ -72,6 +72,9 @@ fn cli_parses_info_check_doctor_and_completions() {
             path: "./custom.yml".to_string(),
             extra_plugins: Vec::new(),
             env: EnvLoadOptions::default(),
+            allow_unsigned_wasm: false,
+            trust_keys: Vec::new(),
+            ledgers: Vec::new(),
         })
     );
 
@@ -327,16 +330,47 @@ mod native_tests {
         let cfg_path = dir.join("cordis.yml");
         std::fs::write(&cfg_path, "- id: echo\n  name: ./echo.wasm\n").unwrap();
 
-        let report = run_doctor_with_env(&cfg_path, &BTreeMap::new(), &[], &dir);
+        // Strict mode rejects unsigned plugin by default.
+        let strict_unsigned = run_doctor_with_env(&cfg_path, &BTreeMap::new(), &[], &dir);
+        assert!(strict_unsigned.has_failures());
+
+        // Sign the plugin with ML-DSA-65 and verify with `--trust-key`.
+        let sk_path = dir.join("publisher.sk");
+        let pk_path = dir.join("publisher.pk");
+        cordis_cli::run_keygen(&cordis_cli::KeygenOptions {
+            out_secret: sk_path.to_string_lossy().into_owned(),
+            out_public: pk_path.to_string_lossy().into_owned(),
+            force: true,
+        })
+        .unwrap();
+        cordis_cli::run_sign_wasm(&cordis_cli::SignWasmOptions {
+            wasm_path: plugin_path.to_string_lossy().into_owned(),
+            secret_key_path: sk_path.to_string_lossy().into_owned(),
+            out_path: None,
+            plugin_name: Some("echo".to_string()),
+        })
+        .unwrap();
+
+        let trust_keys = vec![pk_path.to_string_lossy().into_owned()];
+        let report = cordis_cli::run_doctor_with_options(
+            &cfg_path,
+            &BTreeMap::new(),
+            &[],
+            &dir,
+            false,
+            &trust_keys,
+            &[],
+        );
         assert!(
             !report.has_failures(),
-            "expected doctor to pass, got:\n{}",
+            "expected doctor to pass for signed plugin, got:\n{}",
             format_doctor_report(&report)
         );
         let formatted = format_doctor_report(&report);
         assert!(formatted.contains("[PASS] Config file"));
         assert!(formatted.contains("[PASS] Config validation"));
         assert!(formatted.contains("[PASS] WASM plugin (./echo.wasm)"));
+        assert!(formatted.contains("ML-DSA-65"));
         assert!(formatted.contains("[PASS] IPC temp directory"));
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -436,9 +470,39 @@ mod native_tests {
         let check_stderr = String::from_utf8_lossy(&check_fail.stderr);
         assert!(check_stderr.contains(".node"));
 
-        // 5. `cordis doctor` passes on valid config + valid wasm
+        // 5. `cordis keygen` + `cordis sign-wasm` + `cordis doctor --trust-key` passes on signed wasm
+        let sk_file = dir.join("e2e.sk");
+        let pk_file = dir.join("e2e.pk");
+        let keygen_ok = Command::new(bin)
+            .args([
+                "keygen",
+                "--out-secret",
+                sk_file.to_str().unwrap(),
+                "--out-public",
+                pk_file.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(keygen_ok.status.success());
+
+        let sign_ok = Command::new(bin)
+            .args([
+                "sign-wasm",
+                wasm_file.to_str().unwrap(),
+                "--key",
+                sk_file.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(sign_ok.status.success());
+
         let doctor_ok = Command::new(bin)
-            .args(["doctor", valid_cfg.to_str().unwrap()])
+            .args([
+                "doctor",
+                valid_cfg.to_str().unwrap(),
+                "--trust-key",
+                pk_file.to_str().unwrap(),
+            ])
             .output()
             .unwrap();
         assert!(doctor_ok.status.success());

@@ -1,4 +1,5 @@
 use cordis_core::CoreError;
+use cordis_core::integrity::Blake3Hash;
 use std::fmt;
 use std::path::PathBuf;
 
@@ -144,8 +145,23 @@ pub enum WasmHostError {
     CapabilityDenied(String),
     /// A per-plugin [`crate::WasmPluginManifest`] is malformed or contains out-of-range fields.
     InvalidManifest(String),
-    /// A `.wasm` binary failed manifest SHA-256 digest or post-quantum signature verification.
+    /// A `.wasm` binary failed manifest digest or post-quantum signature verification.
     IntegrityMismatch { plugin_name: String, reason: String },
+    /// Required detached `.wasm.sig` signature sidecar file was not found.
+    MissingSignature { path: PathBuf },
+    /// A detached `.wasm.sig` signature envelope could not be decoded or is malformed.
+    InvalidSignatureEnvelope { reason: String },
+    /// The signing key ID in `.wasm.sig` is not present in the configured [`crate::WasmTrustStore`].
+    UntrustedKey { key_id: Blake3Hash },
+    /// The computed BLAKE3 digest of `.wasm` bytes did not match the signed or pinned digest.
+    DigestMismatch {
+        expected: Blake3Hash,
+        actual: Blake3Hash,
+    },
+    /// The FIPS 204 ML-DSA-65 signature failed cryptographic verification.
+    InvalidSignature { key_id: Blake3Hash },
+    /// Unsigned `.wasm` plugin rejected under [`crate::WasmTrustPolicy::Strict`].
+    UnsignedPluginRejected { plugin_name: String },
     /// A background host task (such as blocking WASM compilation) failed to join.
     TaskJoin(String),
     /// A `cordis-core` runtime error occurred.
@@ -228,6 +244,28 @@ impl fmt::Display for WasmHostError {
             } => write!(
                 f,
                 "integrity verification failed for plugin \"{plugin_name}\": {reason}"
+            ),
+            Self::MissingSignature { path } => write!(
+                f,
+                "missing detached ML-DSA-65 signature sidecar: {}",
+                path.display()
+            ),
+            Self::InvalidSignatureEnvelope { reason } => {
+                write!(f, "invalid ML-DSA-65 signature envelope: {reason}")
+            }
+            Self::UntrustedKey { key_id } => {
+                write!(f, "untrusted ML-DSA-65 signing key: {key_id}")
+            }
+            Self::DigestMismatch { expected, actual } => write!(
+                f,
+                "BLAKE3 artifact digest mismatch: expected {expected}, got {actual}"
+            ),
+            Self::InvalidSignature { key_id } => {
+                write!(f, "invalid ML-DSA-65 signature for key {key_id}")
+            }
+            Self::UnsignedPluginRejected { plugin_name } => write!(
+                f,
+                "unsigned WASM plugin \"{plugin_name}\" rejected under strict trust policy (sign with `cordis sign-wasm` or pass `--allow-unsigned-wasm` for development)"
             ),
             Self::TaskJoin(msg) => write!(f, "wasm host task join error: {msg}"),
             Self::Core(err) => write!(f, "cordis core error: {err}"),

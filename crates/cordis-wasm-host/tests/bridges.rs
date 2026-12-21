@@ -13,9 +13,9 @@ use cordis_wasm_host::{
     SERVICE_LOGGER, SERVICE_SERVER, SERVICE_TIMER, ScheduleTimerRequest, ScheduleTimerResponse,
     ServerRouteRegistry, UnregisterRouteRequest, UnregisterRouteResponse, WasmEvent,
     WasmEventEnvelope, WasmPluginConfig, WasmPluginLoader, WasmPluginObserver, WasmResourceLimits,
-    WasmRpcCallerContext, decode_postcard, encode_postcard, env_rpc_service_from_map,
-    http_rpc_service, logger_rpc_service, logger_rpc_service_with_sink, server_rpc_service,
-    timer_rpc_service, timer_rpc_service_with_global_limit,
+    WasmRpcCallerContext, WasmTrustPolicy, decode_postcard, encode_postcard,
+    env_rpc_service_from_map, http_rpc_service, logger_rpc_service, logger_rpc_service_with_sink,
+    server_rpc_service, timer_rpc_service, timer_rpc_service_with_global_limit,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -37,7 +37,9 @@ async fn http_bridge_round_trips_postcard_through_wasm_plugin() {
     ctx.provide_named(SERVICE_HTTP, http_svc).unwrap();
 
     let wasm = common::build_service_calling_plugin_wasm(SERVICE_HTTP, "request", None);
-    let loader = WasmPluginLoader::with_defaults().unwrap();
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
     let compiled = loader.compile_bytes("http-caller", &wasm).unwrap();
     let observer = WasmPluginObserver::new();
     let component = loader.into_component_with_observer(
@@ -99,6 +101,7 @@ async fn timer_bridge_fires_cancels_and_cleans_up_on_scope_disposal() {
     let wasm = common::build_service_calling_plugin_wasm(SERVICE_TIMER, "schedule", None);
     let loader = WasmPluginLoader::with_defaults()
         .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
         .with_allowed_events(["timer:ping"]);
     let compiled = loader.compile_bytes("timer-caller", &wasm).unwrap();
     let observer = WasmPluginObserver::new();
@@ -190,7 +193,9 @@ async fn logger_bridge_emits_structured_logs_from_wasm_plugin() {
     ctx.provide_named(SERVICE_LOGGER, logger_svc).unwrap();
 
     let wasm = common::build_service_calling_plugin_wasm(SERVICE_LOGGER, "log", None);
-    let loader = WasmPluginLoader::with_defaults().unwrap();
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
     let compiled = loader.compile_bytes("logger-caller", &wasm).unwrap();
     let observer = WasmPluginObserver::new();
     let component = loader.into_component_with_observer(
@@ -257,7 +262,9 @@ async fn env_bridge_enforces_explicit_allowlist_and_blocks_host_secrets() {
         .unwrap();
 
     let wasm = common::build_service_calling_plugin_wasm(SERVICE_ENV, "get", None);
-    let loader = WasmPluginLoader::with_defaults().unwrap();
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
     let compiled = loader.compile_bytes("env-caller", &wasm).unwrap();
 
     // Allowed key succeeds.
@@ -342,7 +349,9 @@ async fn server_bridge_registers_dispatches_and_unregisters_routes() {
         "register_route",
         Some(&static_http_resp),
     );
-    let loader = WasmPluginLoader::with_defaults().unwrap();
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
     let compiled = loader.compile_bytes("server-caller", &wasm).unwrap();
     let observer = WasmPluginObserver::new();
     let component = loader.into_component_with_observer(
@@ -459,7 +468,9 @@ async fn inject_capability_denies_all_five_bridges_when_not_declared() {
     ctx.provide_named(SERVICE_SERVER, Arc::new(server_rpc_service(registry)))
         .unwrap();
 
-    let loader = WasmPluginLoader::with_defaults().unwrap();
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
 
     let cases = [
         (
@@ -685,7 +696,9 @@ async fn server_bridge_prevents_cross_plugin_route_hijack_and_deletion() {
     ctx.provide_named(SERVICE_SERVER, server_svc).unwrap();
 
     let wasm = common::build_service_dispatch_plugin_wasm(SERVICE_SERVER);
-    let loader = WasmPluginLoader::with_defaults().unwrap();
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
     let compiled_a = loader.compile_bytes("plugin-a", &wasm).unwrap();
     let compiled_b = loader.compile_bytes("plugin-b", &wasm).unwrap();
 
@@ -867,7 +880,8 @@ async fn server_bridge_enforces_route_caps_and_cleans_up_on_fiber_disposal() {
         max_routes_per_plugin: 3,
         ..WasmResourceLimits::default()
     })
-    .unwrap();
+    .unwrap()
+    .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
     let compiled = loader.compile_bytes("route-cap-plugin", &wasm).unwrap();
     let observer = WasmPluginObserver::new();
     let comp = loader.into_component_with_observer(
@@ -996,7 +1010,9 @@ async fn timer_bridge_enforces_event_allowlist_for_empty_and_restricted_plugins(
     let wasm = common::build_service_dispatch_plugin_wasm(SERVICE_TIMER);
 
     // 1. Plugin with empty allowed_events cannot schedule any timer event.
-    let empty_loader = WasmPluginLoader::with_defaults().unwrap();
+    let empty_loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
     let compiled_empty = empty_loader.compile_bytes("timer-empty", &wasm).unwrap();
     let obs_empty = WasmPluginObserver::new();
     let comp_empty = empty_loader.into_component_with_observer(
@@ -1036,6 +1052,7 @@ async fn timer_bridge_enforces_event_allowlist_for_empty_and_restricted_plugins(
     // 2. Plugin with restricted allowlist can schedule allowed events only.
     let restricted_loader = WasmPluginLoader::with_defaults()
         .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
         .with_allowed_events(["timer:allowed"]);
     let compiled_res = restricted_loader
         .compile_bytes("timer-restricted", &wasm)
@@ -1156,6 +1173,7 @@ async fn timer_bridge_propagates_event_hops_and_terminates_recursive_timer_loop(
     let wasm = common::build_timer_hop_loop_plugin_wasm("timer:loop");
     let loader = WasmPluginLoader::new(limits)
         .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
         .with_allowed_events(["timer:loop"]);
     let compiled = loader.compile_bytes("timer-hop-loop", &wasm).unwrap();
     let comp = loader.into_component_with_observer(
@@ -1326,6 +1344,7 @@ async fn timer_bridge_enforces_quotas_min_interval_ownership_and_fiber_teardown(
         ..WasmResourceLimits::default()
     })
     .unwrap()
+    .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
     .with_allowed_events(["timer:a", "timer:leaked"]);
 
     let compiled_a = loader.compile_bytes("timer-plugin-a", &wasm).unwrap();

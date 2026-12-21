@@ -1,7 +1,9 @@
 mod common;
 
 use cordis_core::{Context, FiberOptions, FiberSnapshot, FiberState, Inject};
-use cordis_wasm_host::{WasmPluginConfig, WasmPluginLoader, WasmPluginObserver, encode_postcard};
+use cordis_wasm_host::{
+    WasmPluginConfig, WasmPluginLoader, WasmPluginObserver, WasmTrustPolicy, encode_postcard,
+};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -26,7 +28,9 @@ async fn hot_reloads_wasm_v1_to_v2_fires_replace_event_and_drops_old_store() {
         })
         .unwrap();
 
-    let loader = WasmPluginLoader::with_defaults().unwrap();
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
 
     // Start an unrelated sibling plugin that must stay online during hot reload.
     let sibling_payload = encode_postcard(&PluginVersion {
@@ -171,7 +175,9 @@ async fn propagates_failing_and_fuel_exhausted_dispose_errors_while_dropping_sto
         dispose_fuel: Some(25_000),
         ..WasmResourceLimits::default()
     };
-    let loader = WasmPluginLoader::new(limits).unwrap();
+    let loader = WasmPluginLoader::new(limits)
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
 
     // 1. Guest returns an error string from `lifecycle.dispose()` during `fiber.dispose().await`.
     let fail_dispose_wasm = common::build_failing_dispose_plugin_wasm("flush-buffer-failed");

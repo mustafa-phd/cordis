@@ -10,7 +10,7 @@ use cordis_hmr::{
     HmrConfig, HmrError, HmrReloadRequest, HmrReloadResponse, HmrStatusResponse,
     POSTCARD_CONTENT_TYPE, ReloadEvent, WasmHmr, decode_postcard, encode_postcard,
 };
-use cordis_wasm_host::{WasmPluginConfig, WasmPluginLoader, WasmPluginObserver};
+use cordis_wasm_host::{WasmPluginConfig, WasmPluginLoader, WasmPluginObserver, WasmTrustPolicy};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -151,7 +151,9 @@ async fn auto_hot_reloads_wasm_v1_to_v2_and_drops_v1_store() {
     std::fs::write(&plugin_path, &v1_wasm).unwrap();
 
     let ctx = Context::new();
-    let loader = WasmPluginLoader::with_defaults().unwrap();
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
 
     let v1_observer = WasmPluginObserver::new();
     let v1_compiled = loader.compile_file(&plugin_path).unwrap();
@@ -268,7 +270,9 @@ async fn corrupted_wasm_keeps_v1_active_and_recovers_on_valid_v2() {
     std::fs::write(&plugin_path, &v1_wasm).unwrap();
 
     let ctx = Context::new();
-    let loader = WasmPluginLoader::with_defaults().unwrap();
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
     let v1_observer = WasmPluginObserver::new();
     let v1_comp = loader.into_component_with_observer(
         loader.compile_file(&plugin_path).unwrap(),
@@ -372,7 +376,9 @@ async fn corrupted_wasm_keeps_v1_active_and_recovers_on_valid_v2() {
 async fn rejects_forbidden_native_addon_extensions() {
     let temp = TempDir::new("security");
     let ctx = Context::new();
-    let loader = WasmPluginLoader::with_defaults().unwrap();
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
     let hmr = WasmHmr::with_defaults(ctx, loader);
 
     let dummy_comp = cordis_core::Component::with_config::<(), _>(|_ctx, _cfg| {
@@ -430,7 +436,9 @@ async fn ntex_control_endpoint_uses_postcard_framing_with_zero_json() {
     .unwrap();
 
     let ctx = Context::new();
-    let loader = WasmPluginLoader::with_defaults().unwrap();
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
     let v1_observer = WasmPluginObserver::new();
     let v1_comp = loader.into_component_with_observer(
         loader.compile_file(&plugin_path).unwrap(),
@@ -617,7 +625,9 @@ fn build_trapping_init_plugin_wasm() -> Vec<u8> {
 async fn watch_dir_sets_debounce_ms_to_none() {
     let temp = TempDir::new("watch-dir-opts");
     let ctx = Context::new();
-    let loader = WasmPluginLoader::with_defaults().unwrap();
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
     let hmr = WasmHmr::with_defaults(ctx, loader);
     let fs = setup_local_fs();
     let dir_url = Url::from_directory_path(temp.path()).unwrap();
@@ -649,7 +659,9 @@ async fn trapping_wasm_init_rolls_back_to_prior_component_and_emits_failed() {
     .unwrap();
 
     let ctx = Context::new();
-    let loader = WasmPluginLoader::with_defaults().unwrap();
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
     let v1_observer = WasmPluginObserver::new();
     let v1_comp = loader.into_component_with_observer(
         loader.compile_file(&plugin_path).unwrap(),
@@ -726,7 +738,9 @@ async fn trapping_wasm_init_rolls_back_to_prior_component_and_emits_failed() {
 async fn dropping_wasm_hmr_without_dispose_releases_watcher_and_stops_loop() {
     let temp = TempDir::new("drop-lifecycle");
     let ctx = Context::new();
-    let loader = WasmPluginLoader::with_defaults().unwrap();
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
     let hmr = WasmHmr::with_defaults(ctx, loader);
     let mut events = hmr.subscribe();
 
@@ -781,7 +795,9 @@ impl FsProvider for MockNonFileWatchFs {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn non_file_watch_event_emits_reload_skipped() {
     let ctx = Context::new();
-    let loader = WasmPluginLoader::with_defaults().unwrap();
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
     let hmr = WasmHmr::with_defaults(ctx, loader);
     let mut events = hmr.subscribe();
 
@@ -829,7 +845,9 @@ async fn unregister_disposes_per_file_watcher_in_o1_time() {
     std::fs::write(&path_b, &v1_wasm).unwrap();
 
     let ctx = Context::new();
-    let loader = WasmPluginLoader::with_defaults().unwrap();
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
 
     let obs_a = WasmPluginObserver::new();
     let comp_a = loader.into_component_with_observer(
@@ -950,7 +968,9 @@ async fn batch_reload_paths_preserves_order_and_isolates_failures_with_rollback(
         .collect();
 
     let ctx = Context::new();
-    let loader = WasmPluginLoader::with_defaults().unwrap();
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
     let hmr = WasmHmr::with_defaults(ctx.clone(), loader.clone());
 
     let mut fibers = Vec::new();
@@ -1101,7 +1121,9 @@ async fn debounced_flush_pending_reloads_multiple_plugins_in_batch() {
         .collect();
 
     let ctx = Context::new();
-    let loader = WasmPluginLoader::with_defaults().unwrap();
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
     let hmr = WasmHmr::new(
         ctx.clone(),
         loader.clone(),
@@ -1192,4 +1214,116 @@ async fn debounced_flush_pending_reloads_multiple_plugins_in_batch() {
     for fiber in fibers {
         fiber.dispose().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn strict_hmr_verifies_ml_dsa_65_signature_records_blake3_ledger_and_rolls_back_on_bad_sig() {
+    use cordis_core::integrity::{Blake3Hash, MlDsa65Keypair, blake3_hash};
+    use cordis_wasm_host::{WasmSignatureEnvelope, WasmTrustStore};
+
+    let temp = TempDir::new("strict-sig-ledger");
+    let wasm_path = temp.path().join("signed_hmr.wasm");
+    let sig_path = WasmSignatureEnvelope::sidecar_path_for(&wasm_path);
+
+    let kp = MlDsa65Keypair::generate().unwrap();
+    let mut store = WasmTrustStore::new();
+    store.insert(kp.public_key().clone());
+
+    let v1_payload = encode_postcard(&PluginVersion {
+        version: "v1-signed".to_owned(),
+        build: 1,
+    })
+    .unwrap();
+    let v1_bytes = build_static_plugin_wasm(&v1_payload, &v1_payload);
+    let v1_env = WasmSignatureEnvelope::sign(kp.secret_key(), &v1_bytes, None).unwrap();
+    std::fs::write(&wasm_path, &v1_bytes).unwrap();
+    std::fs::write(&sig_path, v1_env.to_postcard().unwrap()).unwrap();
+
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_store(store);
+    let compiled_v1 = loader.compile_file(&wasm_path).unwrap();
+    let v1_digest = compiled_v1.digest();
+    assert_eq!(v1_digest, blake3_hash(&v1_bytes));
+
+    let ctx = Context::new();
+    let obs_v1 = WasmPluginObserver::new();
+    let comp_v1 =
+        loader.into_component_with_observer(compiled_v1, Inject::empty(), Some(obs_v1.clone()));
+    let fiber = ctx
+        .components()
+        .use_component_with(
+            comp_v1.clone(),
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    fiber.settle().await;
+    assert_eq!(fiber.state(), FiberState::Active);
+
+    let hmr = WasmHmr::with_defaults(ctx.clone(), loader.clone());
+    let canonical = hmr
+        .register_with_digest(
+            &wasm_path,
+            comp_v1,
+            Inject::empty(),
+            Some(obs_v1),
+            v1_digest,
+        )
+        .unwrap();
+    assert_eq!(hmr.ledger_head(), Blake3Hash::ZERO);
+    assert_eq!(hmr.status().ledger_len, 0);
+
+    // 1. Overwrite .wasm with unsigned/tampered v2 (leaving v1 .wasm.sig) -> reload MUST fail,
+    //    keeping v1 active and leaving the HMR ledger untouched.
+    let v2_payload = encode_postcard(&PluginVersion {
+        version: "v2-signed".to_owned(),
+        build: 2,
+    })
+    .unwrap();
+    let v2_bytes = build_static_plugin_wasm(&v2_payload, &v2_payload);
+    std::fs::write(&wasm_path, &v2_bytes).unwrap();
+
+    let failed_ev = hmr.reload_path(&canonical).await;
+    assert!(
+        matches!(failed_ev, ReloadEvent::Failed { .. }),
+        "expected Failed reload on tampered/mismatched signature, got: {failed_ev:?}"
+    );
+    assert_eq!(hmr.status().ledger_len, 0);
+    assert_eq!(hmr.ledger_head(), Blake3Hash::ZERO);
+    let still_v1: PluginVersion = hmr
+        .latest_observer(&canonical)
+        .unwrap()
+        .latest_handle()
+        .unwrap()
+        .decode_init_output()
+        .unwrap();
+    assert_eq!(still_v1.version, "v1-signed");
+
+    // 2. Write valid ML-DSA-65 signature for v2 -> reload succeeds and appends to BLAKE3 ledger.
+    let v2_env = WasmSignatureEnvelope::sign(kp.secret_key(), &v2_bytes, None).unwrap();
+    std::fs::write(&sig_path, v2_env.to_postcard().unwrap()).unwrap();
+
+    let ok_ev = hmr.reload_path(&canonical).await;
+    assert!(
+        matches!(ok_ev, ReloadEvent::Reloaded { .. }),
+        "expected Reloaded with valid ML-DSA-65 signature, got: {ok_ev:?}"
+    );
+    assert!(hmr.verify_ledger().is_ok());
+    let status = hmr.status();
+    assert_eq!(status.ledger_len, 1);
+    assert_ne!(status.ledger_head, Blake3Hash::ZERO);
+    assert_eq!(hmr.ledger_snapshot().entries()[0].kind, "hmr.reload");
+
+    let now_v2: PluginVersion = hmr
+        .latest_observer(&canonical)
+        .unwrap()
+        .latest_handle()
+        .unwrap()
+        .decode_init_output()
+        .unwrap();
+    assert_eq!(now_v2.version, "v2-signed");
+
+    hmr.dispose();
+    fiber.dispose().await.unwrap();
 }

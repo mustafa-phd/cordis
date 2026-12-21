@@ -10,7 +10,7 @@ use cordis_fs::memory::MemoryFs;
 use cordis_fs::{Fs, MkdirOptions, WriteOptions, WriteSource};
 use cordis_wasm_host::{
     FsWatchEvent, WasmFsScope, WasmPluginConfig, WasmPluginLoader, WasmPluginObserver,
-    decode_postcard, encode_postcard,
+    WasmTrustPolicy, decode_postcard, encode_postcard,
 };
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -205,6 +205,7 @@ async fn e2e_wasm32_wasip2_live_server_routes_acls_body_limit_and_disposal() {
     let wasm_path = compiled_e2e_guest_wasm();
     let loader = WasmPluginLoader::with_defaults()
         .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
         .with_allowed_events(e2e_allowed_events());
     let compiled = loader.compile_file_async(&wasm_path).await.unwrap();
     let observer = WasmPluginObserver::new();
@@ -425,6 +426,7 @@ async fn e2e_wasm32_wasip2_builtin_http_ssr_and_package_manager_bridges() {
     };
     let loader = WasmPluginLoader::new(limits)
         .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
         .with_allowed_events(e2e_allowed_events());
     let compiled = loader.compile_file_async(&wasm_path).await.unwrap();
     let observer = WasmPluginObserver::new();
@@ -554,6 +556,7 @@ async fn e2e_wasm32_wasip2_wit_fs_mutations_watch_unwatch_and_escape_rejection()
     let scope = WasmFsScope::new(fs.clone(), Url::parse("memory:///sandbox/").unwrap()).unwrap();
     let loader = WasmPluginLoader::with_defaults()
         .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
         .with_fs_scope(scope)
         .with_allowed_events(e2e_allowed_events());
     let compiled = loader.compile_file_async(&wasm_path).await.unwrap();
@@ -710,6 +713,7 @@ async fn e2e_wasm32_wasip2_wit_fs_mutations_watch_unwatch_and_escape_rejection()
 
         let local_loader = WasmPluginLoader::with_defaults()
             .unwrap()
+            .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
             .with_fs_scope(local_scope)
             .with_allowed_events(e2e_allowed_events());
         let compiled_local = local_loader.compile_file_async(&wasm_path).await.unwrap();

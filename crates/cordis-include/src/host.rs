@@ -8,6 +8,8 @@ use cordis_config_core::{
     ConfigValue, DiagnosticWarning, GROUP_NAME, GroupAction, HostError, IsolatePlan, ModuleHandle,
     PathSegment, SourceLocation, SpecHostBoundary,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use cordis_core::integrity::{Blake3Hash, IntegrityError, IntegrityLedger};
 use cordis_core::{Component, Context, CoreError, EffectOutput, Fiber, FiberOptions, RealmId};
 #[cfg(not(target_arch = "wasm32"))]
 use cordis_core::{FiberSnapshot, Inject};
@@ -45,6 +47,10 @@ pub struct ActiveWasmPlugin {
     pub manifest: Arc<WasmPluginManifest>,
     /// Observer exposing the live `WasmPluginHandle` and `StoreDropTracker`.
     pub observer: WasmPluginObserver,
+    /// BLAKE3 digest of the compiled `.wasm` bytes.
+    pub digest: Blake3Hash,
+    /// BLAKE3 key ID of the verified ML-DSA-65 signer, if signed.
+    pub signer_key_id: Option<Blake3Hash>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -58,6 +64,7 @@ struct WasmPluginSlot {
 struct WasmPluginTableInner {
     by_path: HashMap<PathBuf, WasmPluginSlot>,
     by_fiber: HashMap<u64, PathBuf>,
+    ledger: IntegrityLedger,
 }
 
 /// Thread-safe table mapping canonical `.wasm` file paths to active declarative plugins
@@ -79,6 +86,9 @@ impl WasmPluginTable {
     pub fn record(&self, plugin: ActiveWasmPlugin) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let path = plugin.path.clone();
+        let path_str = path.to_string_lossy().into_owned();
+        let digest = plugin.digest;
+        let signer_key_id = plugin.signer_key_id;
         match inner.by_path.get_mut(&path) {
             Some(slot) => {
                 slot.plugin = plugin;
@@ -94,6 +104,9 @@ impl WasmPluginTable {
                 );
             }
         }
+        let _ = inner
+            .ledger
+            .append_postcard("include.wasm.load", &(path_str, digest, signer_key_id));
     }
 
     /// Records an active `.wasm` plugin associated with `fiber_id` in O(1) time,
@@ -101,15 +114,24 @@ impl WasmPluginTable {
     pub fn record_for_fiber(&self, fiber_id: u64, plugin: ActiveWasmPlugin) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let path = plugin.path.clone();
+        let path_str = path.to_string_lossy().into_owned();
+        let digest = plugin.digest;
+        let signer_key_id = plugin.signer_key_id;
 
         if let Some(prev_path) = inner.by_fiber.insert(fiber_id, path.clone()) {
             if prev_path == path {
                 if let Some(slot) = inner.by_path.get_mut(&path) {
                     slot.plugin = plugin;
+                    let _ = inner
+                        .ledger
+                        .append_postcard("include.wasm.load", &(path_str, digest, signer_key_id));
                     return;
                 }
-            } else {
-                decrement_path_slot(&mut inner.by_path, &prev_path);
+            } else if let Some(evicted) = decrement_path_slot(&mut inner.by_path, &prev_path) {
+                let evicted_path = evicted.path.to_string_lossy().into_owned();
+                let _ = inner
+                    .ledger
+                    .append_postcard("include.wasm.unload", &(evicted_path, evicted.digest));
             }
         }
 
@@ -128,6 +150,9 @@ impl WasmPluginTable {
                 );
             }
         }
+        let _ = inner
+            .ledger
+            .append_postcard("include.wasm.load", &(path_str, digest, signer_key_id));
     }
 
     /// Removes the association for `fiber_id` in O(1) time, decrementing its path's
@@ -135,7 +160,14 @@ impl WasmPluginTable {
     pub fn remove_by_fiber(&self, fiber_id: u64) -> Option<ActiveWasmPlugin> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let path = inner.by_fiber.remove(&fiber_id)?;
-        decrement_path_slot(&mut inner.by_path, &path)
+        let evicted = decrement_path_slot(&mut inner.by_path, &path);
+        if let Some(ref plugin) = evicted {
+            let evicted_path = plugin.path.to_string_lossy().into_owned();
+            let _ = inner
+                .ledger
+                .append_postcard("include.wasm.unload", &(evicted_path, plugin.digest));
+        }
+        evicted
     }
 
     /// Decrements the reference count for `path` in O(1) time and evicts the entry
@@ -143,11 +175,18 @@ impl WasmPluginTable {
     pub fn remove(&self, path: &Path) -> Option<ActiveWasmPlugin> {
         let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if inner.by_path.contains_key(&canonical) {
+        let evicted = if inner.by_path.contains_key(&canonical) {
             decrement_path_slot(&mut inner.by_path, &canonical)
         } else {
             decrement_path_slot(&mut inner.by_path, path)
+        };
+        if let Some(ref plugin) = evicted {
+            let evicted_path = plugin.path.to_string_lossy().into_owned();
+            let _ = inner
+                .ledger
+                .append_postcard("include.wasm.unload", &(evicted_path, plugin.digest));
         }
+        evicted
     }
 
     /// Looks up an active `.wasm` plugin by canonical or raw path in O(1) time.
@@ -205,6 +244,33 @@ impl WasmPluginTable {
     /// Returns `true` if no `.wasm` plugins are currently recorded.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// Returns a cloned snapshot of the plugin lifecycle [`IntegrityLedger`].
+    pub fn ledger_snapshot(&self) -> IntegrityLedger {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .ledger
+            .clone()
+    }
+
+    /// Returns the current head hash of the plugin lifecycle [`IntegrityLedger`] in O(1) time.
+    pub fn ledger_head(&self) -> Blake3Hash {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .ledger
+            .head()
+    }
+
+    /// Verifies the hash chain of the plugin lifecycle [`IntegrityLedger`].
+    pub fn verify_ledger(&self) -> Result<(), IntegrityError> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .ledger
+            .verify()
     }
 }
 
@@ -826,6 +892,21 @@ pub fn parse_decl_wasm_manifest(decl: &ConfigValue) -> Result<WasmPluginManifest
         }
     }
 
+    if let Some(blake3_raw) = decl.get("blake3").or_else(|| decl.get("expected_blake3")) {
+        let blake3_val = unwrap_raw(blake3_raw);
+        match blake3_val {
+            ConfigValue::Null => {}
+            ConfigValue::String(hex) => {
+                manifest.expected_blake3 = Some(hex.trim().to_ascii_lowercase());
+            }
+            _ => {
+                return Err(CoreError::custom(format!(
+                    "wasm plugin `{specifier}`: `blake3` must be a 64-character hex string"
+                )));
+            }
+        }
+    }
+
     if let Some(sha_raw) = decl.get("sha256").or_else(|| decl.get("expected_sha256")) {
         let sha_val = unwrap_raw(sha_raw);
         match sha_val {
@@ -1410,6 +1491,8 @@ fn spawn_decl_fiber(
                     .compile_file_with_manifest_async(&resolved_path, &manifest)
                     .await
                     .map_err(|err| CoreError::custom(format!("WASM_COMPILE_FAILED: {err}")))?;
+                let digest = compiled.digest();
+                let signer_key_id = compiled.signer_key_id();
 
                 let wasm_config = match current_decl.get("config") {
                     Some(cfg_val) => {
@@ -1446,6 +1529,8 @@ fn spawn_decl_fiber(
                                 component: inner_component,
                                 manifest,
                                 observer,
+                                digest,
+                                signer_key_id,
                             },
                         );
                     }

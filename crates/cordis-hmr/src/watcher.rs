@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
+use cordis_core::integrity::{Blake3Hash, IntegrityError, IntegrityLedger};
 use cordis_core::{Component, Context, FiberSnapshot, Inject};
 use cordis_fs::{Fs, PathInput, WatchFilter, WatchOptions, Watcher};
 use cordis_wasm_host::{CompiledWasmPlugin, WasmPluginLoader, WasmPluginObserver};
@@ -27,6 +28,8 @@ pub struct WatchedPlugin {
     pub inject: Inject,
     /// Optional observer tracking live handles and `wasmtime::Store` drops.
     pub observer: Option<WasmPluginObserver>,
+    /// BLAKE3 digest of the currently active `.wasm` artifact.
+    pub digest: Blake3Hash,
 }
 
 struct WatchBinding {
@@ -57,6 +60,7 @@ struct WasmHmrInner {
     skipped_count: AtomicU64,
     dir_watches: Mutex<Vec<WatchBinding>>,
     file_watches: Mutex<HashMap<PathBuf, WatchBinding>>,
+    ledger: Mutex<IntegrityLedger>,
 }
 
 impl Drop for WasmHmrInner {
@@ -103,6 +107,7 @@ impl WasmHmr {
                 skipped_count: AtomicU64::new(0),
                 dir_watches: Mutex::new(Vec::new()),
                 file_watches: Mutex::new(HashMap::new()),
+                ledger: Mutex::new(IntegrityLedger::new()),
             }),
         }
     }
@@ -128,6 +133,18 @@ impl WasmHmr {
         inject: Inject,
         observer: Option<WasmPluginObserver>,
     ) -> Result<PathBuf, HmrError> {
+        self.register_with_digest(path, component, inject, observer, Blake3Hash::ZERO)
+    }
+
+    /// Registers a live `.wasm` plugin path with its initial BLAKE3 digest for automatic hot reload.
+    pub fn register_with_digest(
+        &self,
+        path: impl AsRef<Path>,
+        component: Component,
+        inject: Inject,
+        observer: Option<WasmPluginObserver>,
+        digest: Blake3Hash,
+    ) -> Result<PathBuf, HmrError> {
         let path = path.as_ref();
         validate_wasm_path(path)?;
         let canonical = canonicalize_best_effort(path);
@@ -136,6 +153,7 @@ impl WasmHmr {
             component,
             inject,
             observer,
+            digest,
         };
         self.inner
             .plugins
@@ -240,6 +258,33 @@ impl WasmHmr {
             .and_then(|entry| entry.observer.clone())
     }
 
+    /// Returns a cloned snapshot of the HMR transition [`IntegrityLedger`].
+    pub fn ledger_snapshot(&self) -> IntegrityLedger {
+        self.inner
+            .ledger
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Returns the current head hash of the HMR transition [`IntegrityLedger`] in O(1) time.
+    pub fn ledger_head(&self) -> Blake3Hash {
+        self.inner
+            .ledger
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .head()
+    }
+
+    /// Verifies the hash chain of the HMR transition [`IntegrityLedger`].
+    pub fn verify_ledger(&self) -> Result<(), IntegrityError> {
+        self.inner
+            .ledger
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .verify()
+    }
+
     /// Returns a `postcard`-serializable snapshot of HMR status and counters.
     pub fn status(&self) -> HmrStatusResponse {
         let watched_plugins = self
@@ -247,11 +292,17 @@ impl WasmHmr {
             .into_iter()
             .map(|p| p.to_string_lossy().into_owned())
             .collect();
+        let (ledger_head, ledger_len) = {
+            let ledger = self.inner.ledger.lock().unwrap_or_else(|e| e.into_inner());
+            (ledger.head(), ledger.len() as u64)
+        };
         HmrStatusResponse {
             watched_plugins,
             reloaded_count: self.inner.reloaded_count.load(Ordering::Relaxed),
             failed_count: self.inner.failed_count.load(Ordering::Relaxed),
             skipped_count: self.inner.skipped_count.load(Ordering::Relaxed),
+            ledger_head,
+            ledger_len,
         }
     }
 
@@ -425,7 +476,7 @@ impl WasmHmr {
                     entry,
                     compiled,
                 } => {
-                    results.push(self.commit_reload(canonical_str, entry, compiled).await);
+                    results.push(self.commit_reload(canonical_str, *entry, compiled).await);
                 }
             }
         }
@@ -471,7 +522,7 @@ impl WasmHmr {
         match self.inner.loader.compile_file_async(&entry.path).await {
             Ok(compiled) => PreparedReload::Ready {
                 canonical_str,
-                entry,
+                entry: Box::new(entry),
                 compiled,
             },
             Err(err) => PreparedReload::Immediate(ReloadEvent::Failed {
@@ -501,6 +552,8 @@ impl WasmHmr {
         };
 
         let plugin_name = compiled.name().to_owned();
+        let new_digest = compiled.digest();
+        let prev_digest = current.digest;
         // Create a fresh observer for the new generation so the previous generation's
         // StoreDropTracker deterministically reaches `all_dropped() == true`.
         let next_observer = current.observer.as_ref().map(|_| WasmPluginObserver::new());
@@ -564,7 +617,15 @@ impl WasmHmr {
             if let Some(slot) = plugins.get_mut(&current.path) {
                 slot.component = new_component;
                 slot.observer = next_observer;
+                slot.digest = new_digest;
             }
+        }
+        {
+            let mut ledger = self.inner.ledger.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = ledger.append_postcard(
+                "hmr.reload",
+                &(canonical_str.as_str(), prev_digest, new_digest),
+            );
         }
 
         self.emit_event(ReloadEvent::Reloaded {
@@ -640,7 +701,7 @@ enum PreparedReload {
     Immediate(ReloadEvent),
     Ready {
         canonical_str: String,
-        entry: WatchedPlugin,
+        entry: Box<WatchedPlugin>,
         compiled: CompiledWasmPlugin,
     },
 }
