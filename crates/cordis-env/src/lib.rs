@@ -15,9 +15,12 @@ pub mod loader;
 pub mod parser;
 pub mod wire;
 
+pub use config::{
+    EnvDeserializeOptions, from_loaded, from_loaded_with_options, from_map, from_map_with_options,
+    from_pairs, from_pairs_with_options,
+};
 #[cfg(not(target_arch = "wasm32"))]
-pub use config::from_env;
-pub use config::{from_loaded, from_map, from_pairs};
+pub use config::{from_env, from_env_with_options};
 pub use loader::{
     EnvCoercedValue, EnvConfig, EnvError, EnvFieldSchema, EnvMap, EnvSchema, EnvValidationIssue,
     EnvValueSource, EnvValueType, FileReader, LoadedEnv, MemoryFileReader, is_sensitive_key,
