@@ -88,7 +88,12 @@ async fn strict_policy_accepts_valid_signed_wasm_and_rejects_unsigned_tampered_a
     assert!(matches!(err, WasmHostError::UnsignedPluginRejected { .. }));
 
     // 3. Valid detached ML-DSA-65 signature -> succeeds (sync and async) + BLAKE3 cache hit.
-    let envelope = WasmSignatureEnvelope::sign(trusted_kp.secret_key(), &wasm_bytes, None).unwrap();
+    let envelope = WasmSignatureEnvelope::sign(
+        trusted_kp.secret_key(),
+        &wasm_bytes,
+        Some("signed".to_owned()),
+    )
+    .unwrap();
     std::fs::write(&sig_path, envelope.to_postcard().unwrap()).unwrap();
 
     let compiled_sync = loader.compile_file(&wasm_path).unwrap();
@@ -103,8 +108,12 @@ async fn strict_policy_accepts_valid_signed_wasm_and_rejects_unsigned_tampered_a
     assert_eq!(loader.cached_component_count(), 1);
 
     // 4. Signed with an untrusted key -> UntrustedKey.
-    let untrusted_env =
-        WasmSignatureEnvelope::sign(untrusted_kp.secret_key(), &wasm_bytes, None).unwrap();
+    let untrusted_env = WasmSignatureEnvelope::sign(
+        untrusted_kp.secret_key(),
+        &wasm_bytes,
+        Some("signed".to_owned()),
+    )
+    .unwrap();
     std::fs::write(&sig_path, untrusted_env.to_postcard().unwrap()).unwrap();
     let err = loader.compile_file_async(&wasm_path).await.err().unwrap();
     assert!(
@@ -236,7 +245,9 @@ async fn allow_unsigned_opt_out_and_manifest_blake3_pin_and_ledger_lifecycle() {
         .unwrap()
         .with_trust_store(store.clone())
         .with_signature_verifier(ml_dsa_65_signature_verifier(Arc::new(store)));
-    let env_v1 = WasmSignatureEnvelope::sign(kp.secret_key(), &wasm_v1, None).unwrap();
+    let env_v1 =
+        WasmSignatureEnvelope::sign(kp.secret_key(), &wasm_v1, Some("signed-async".to_owned()))
+            .unwrap();
     let compiled_signed = strict_loader
         .compile_signed_bytes_async("signed-async", wasm_v1, env_v1)
         .await
@@ -381,7 +392,12 @@ async fn compile_file_with_manifest_sync_and_async_validation_sidecar_and_name_f
     );
 
     // 6. Valid sidecar .wasm.sig -> blank manifest name falls back to file stem.
-    let envelope = WasmSignatureEnvelope::sign(kp.secret_key(), &wasm_bytes, None).unwrap();
+    let envelope = WasmSignatureEnvelope::sign(
+        kp.secret_key(),
+        &wasm_bytes,
+        Some("stem-fallback".to_owned()),
+    )
+    .unwrap();
     std::fs::write(&sig_path, envelope.to_postcard().unwrap()).unwrap();
 
     let compiled_sync = loader
@@ -478,5 +494,146 @@ async fn compile_bytes_with_manifest_async_strict_rejection_name_fallback_and_si
     assert_eq!(compiled_dev.name(), "wasm-plugin");
     assert_eq!(compiled_dev.digest(), digest);
     assert_eq!(compiled_dev.signer_key_id(), None);
+    assert!(dev_loader.verify_ledger().is_ok());
+}
+
+#[tokio::test]
+async fn compile_signed_bytes_enforces_plugin_name_binding_and_records_ledger_rejection() {
+    let wasm_bytes = build_plugin(30);
+    let kp = MlDsa65Keypair::generate().unwrap();
+    let store = WasmTrustStore::new().with_key(kp.public_key().clone());
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_store(store);
+
+    // 1. Valid signature for "plugin-a" compiles under "plugin-a".
+    let env_a =
+        WasmSignatureEnvelope::sign(kp.secret_key(), &wasm_bytes, Some("plugin-a".to_owned()))
+            .unwrap();
+    assert!(
+        loader
+            .compile_signed_bytes("plugin-a", &wasm_bytes, &env_a)
+            .is_ok()
+    );
+
+    // 2. Loading "plugin-a"'s valid signature under "plugin-b" fails with PluginNameMismatch
+    //    and records a wasm.rejected ledger entry (both sync and async).
+    let before = loader.ledger_snapshot().len();
+    let sync_err = loader
+        .compile_signed_bytes("plugin-b", &wasm_bytes, &env_a)
+        .err()
+        .expect("mismatched plugin name must fail sync");
+    assert!(
+        matches!(
+            sync_err,
+            WasmHostError::PluginNameMismatch {
+                ref expected,
+                actual: Some(ref actual),
+            } if expected == "plugin-b" && actual == "plugin-a"
+        ),
+        "expected PluginNameMismatch, got: {sync_err:?}"
+    );
+    assert!(sync_err.to_string().contains("cordis sign-wasm"));
+    assert!(sync_err.to_string().contains("--plugin-name plugin-b"));
+
+    let async_err = loader
+        .compile_signed_bytes_async("plugin-b", wasm_bytes.clone(), env_a.clone())
+        .await
+        .err()
+        .expect("mismatched plugin name must fail async");
+    assert!(
+        matches!(
+            async_err,
+            WasmHostError::PluginNameMismatch {
+                ref expected,
+                actual: Some(ref actual),
+            } if expected == "plugin-b" && actual == "plugin-a"
+        ),
+        "expected PluginNameMismatch async, got: {async_err:?}"
+    );
+
+    // 3. Signature with plugin_name = None fails with PluginNameMismatch and records wasm.rejected.
+    let unnamed_env = WasmSignatureEnvelope::sign(kp.secret_key(), &wasm_bytes, None).unwrap();
+    let unnamed_sync_err = loader
+        .compile_signed_bytes("plugin-a", &wasm_bytes, &unnamed_env)
+        .err()
+        .expect("missing plugin_name must fail sync");
+    assert!(
+        matches!(
+            unnamed_sync_err,
+            WasmHostError::PluginNameMismatch {
+                ref expected,
+                actual: None,
+            } if expected == "plugin-a"
+        ),
+        "expected PluginNameMismatch(None), got: {unnamed_sync_err:?}"
+    );
+    assert!(
+        unnamed_sync_err
+            .to_string()
+            .contains("--plugin-name plugin-a")
+    );
+
+    let unnamed_async_err = loader
+        .compile_signed_bytes_async("plugin-a", wasm_bytes, unnamed_env)
+        .await
+        .err()
+        .expect("missing plugin_name must fail async");
+    assert!(matches!(
+        unnamed_async_err,
+        WasmHostError::PluginNameMismatch {
+            ref expected,
+            actual: None,
+        } if expected == "plugin-a"
+    ));
+
+    let snap = loader.ledger_snapshot();
+    assert_eq!(snap.len(), before + 4);
+    for entry in &snap.entries()[before..] {
+        assert_eq!(entry.kind, "wasm.rejected");
+    }
+    assert!(loader.verify_ledger().is_ok());
+}
+
+#[tokio::test]
+async fn manifest_signature_requires_trusted_key_even_under_allow_unsigned() {
+    let dir = TempDir::new("allow-unsigned-manifest-sig");
+    let wasm_bytes = build_plugin(40);
+    let wasm_path = dir.path().join("pinned.wasm");
+    std::fs::write(&wasm_path, &wasm_bytes).unwrap();
+
+    let kp = MlDsa65Keypair::generate().unwrap();
+    let signed_manifest =
+        WasmPluginManifest::new("pinned").with_signature(sign_manifest_inline(&kp, &wasm_bytes));
+
+    // Empty trust store + AllowUnsigned MUST still reject explicit manifest.signature pins.
+    let dev_loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+
+    let sync_err = dev_loader
+        .compile_bytes_with_manifest(&signed_manifest, &wasm_bytes)
+        .err()
+        .expect("manifest.signature with empty trust store must fail sync");
+    assert!(
+        matches!(
+            sync_err,
+            WasmHostError::IntegrityMismatch { ref reason, .. } if reason.contains("untrusted")
+        ),
+        "expected untrusted-key IntegrityMismatch, got: {sync_err:?}"
+    );
+
+    let async_err = dev_loader
+        .compile_file_with_manifest_async(&wasm_path, &signed_manifest)
+        .await
+        .err()
+        .expect("manifest.signature with empty trust store must fail async");
+    assert!(
+        matches!(
+            async_err,
+            WasmHostError::IntegrityMismatch { ref reason, .. } if reason.contains("untrusted")
+        ),
+        "expected untrusted-key IntegrityMismatch async, got: {async_err:?}"
+    );
     assert!(dev_loader.verify_ledger().is_ok());
 }

@@ -560,7 +560,23 @@ fn verify_wasm_plugin_file(
         };
     }
 
-    match trust_store.verify_envelope_with_digest(digest, &envelope) {
+    let expected_plugin_name = crate::config::find_wasm_sidecar_manifest(resolved)
+        .and_then(|manifest_path| crate::config::load_wasm_manifest_file(&manifest_path).ok())
+        .map(|manifest| manifest.name)
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| {
+            resolved
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(configured)
+                .to_string()
+        });
+
+    match trust_store.verify_envelope_with_digest(
+        digest,
+        &envelope,
+        Some(expected_plugin_name.as_str()),
+    ) {
         Ok(verified) => DoctorCheck {
             name: label,
             status: CheckStatus::Pass,
@@ -572,6 +588,19 @@ fn verify_wasm_plugin_file(
             ),
             fix: None,
         },
+        Err(err @ cordis_wasm_host::WasmHostError::PluginNameMismatch { .. }) => DoctorCheck {
+            name: label,
+            status: CheckStatus::Fail,
+            detail: format!(
+                "ML-DSA-65 signature verification failed for {}: {err}",
+                resolved.display()
+            ),
+            fix: Some(format!(
+                "Re-sign {} for plugin \"{expected_plugin_name}\" with `cordis sign-wasm {} --key <secret-key.sk> --plugin-name {expected_plugin_name}`.",
+                resolved.display(),
+                resolved.display()
+            )),
+        },
         Err(err) => DoctorCheck {
             name: label,
             status: CheckStatus::Fail,
@@ -580,7 +609,8 @@ fn verify_wasm_plugin_file(
                 resolved.display()
             ),
             fix: Some(format!(
-                "Ensure {} was not modified and is signed by a trusted key (`cordis sign-wasm`).",
+                "Ensure {} was not modified and is signed by a trusted key (`cordis sign-wasm {} --key <secret-key.sk> --plugin-name {expected_plugin_name}`).",
+                resolved.display(),
                 resolved.display()
             )),
         },

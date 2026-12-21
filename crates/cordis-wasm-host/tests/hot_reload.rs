@@ -460,7 +460,9 @@ async fn compile_file_with_manifest_if_changed_async_prechecks_digest_before_sig
     .unwrap();
     let v1_bytes = common::build_static_plugin_wasm(&v1_payload, &v1_payload);
     let v1_digest = blake3_hash(&v1_bytes);
-    let v1_env = WasmSignatureEnvelope::sign(kp.secret_key(), &v1_bytes, None).unwrap();
+    let v1_env =
+        WasmSignatureEnvelope::sign(kp.secret_key(), &v1_bytes, Some("precheck".to_owned()))
+            .unwrap();
     std::fs::write(&wasm_path, &v1_bytes).unwrap();
     std::fs::write(&sig_path, v1_env.to_postcard().unwrap()).unwrap();
 
@@ -544,7 +546,9 @@ async fn compile_file_with_manifest_if_changed_async_prechecks_digest_before_sig
     ));
 
     // Writing valid v2 .wasm.sig succeeds and compiles v2.
-    let v2_env = WasmSignatureEnvelope::sign(kp.secret_key(), &v2_bytes, None).unwrap();
+    let v2_env =
+        WasmSignatureEnvelope::sign(kp.secret_key(), &v2_bytes, Some("precheck".to_owned()))
+            .unwrap();
     std::fs::write(&sig_path, v2_env.to_postcard().unwrap()).unwrap();
     let compiled_v2 = loader
         .compile_file_with_manifest_if_changed_async(&wasm_path, &manifest, Some(v1_digest))

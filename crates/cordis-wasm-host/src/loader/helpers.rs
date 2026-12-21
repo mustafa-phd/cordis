@@ -5,7 +5,7 @@ use crate::manifest::{
     WasmManifestSignature, WasmPluginManifest, constant_time_eq_32, format_sha256_hex,
     parse_blake3_hex, parse_sha256_hex,
 };
-use crate::signature::{WasmTrustPolicy, WasmTrustStore, verify_manifest_ml_dsa_65_signature};
+use crate::signature::{WasmTrustStore, verify_manifest_ml_dsa_65_signature};
 use cordis_core::{
     Blake3Hash, Blake3Hasher, Context, CoreError, ErrorEvent, EventKey, FiberErrorReport,
     IntegrityLedger, MlDsa65PublicKey, blake3_hash,
@@ -228,7 +228,6 @@ pub(super) fn verify_manifest_integrity_with_digest(
     wasm_bytes: &[u8],
     signature_verifier: Option<&WasmSignatureVerifier>,
     trust_store: &WasmTrustStore,
-    trust_policy: WasmTrustPolicy,
     ledger: &Mutex<IntegrityLedger>,
 ) -> Result<Blake3Hash, WasmHostError> {
     manifest.validate()?;
@@ -268,19 +267,15 @@ pub(super) fn verify_manifest_integrity_with_digest(
                 }
             })?;
         } else if sig.algorithm.eq_ignore_ascii_case("ml-dsa-65") {
-            let store = if trust_store.is_empty() && trust_policy == WasmTrustPolicy::AllowUnsigned
-            {
-                None
-            } else {
-                Some(trust_store)
-            };
-            verify_manifest_ml_dsa_65_signature(wasm_bytes, sig, store).map_err(|reason| {
-                record_wasm_ledger_event(ledger, "wasm.rejected", &manifest.name, digest, None);
-                WasmHostError::IntegrityMismatch {
-                    plugin_name: manifest.name.clone(),
-                    reason,
-                }
-            })?;
+            verify_manifest_ml_dsa_65_signature(wasm_bytes, sig, Some(trust_store)).map_err(
+                |reason| {
+                    record_wasm_ledger_event(ledger, "wasm.rejected", &manifest.name, digest, None);
+                    WasmHostError::IntegrityMismatch {
+                        plugin_name: manifest.name.clone(),
+                        reason,
+                    }
+                },
+            )?;
         } else {
             record_wasm_ledger_event(ledger, "wasm.rejected", &manifest.name, digest, None);
             return Err(WasmHostError::IntegrityMismatch {

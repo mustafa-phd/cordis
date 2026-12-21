@@ -310,7 +310,7 @@ pub fn run_verify_wasm(options: &VerifyWasmOptions) -> Result<VerifyWasmOutput, 
     })?;
     let trust_store = load_trust_store_from_paths(&options.trust_keys, None)?;
     let verified = trust_store
-        .verify_envelope(&wasm_bytes, &envelope)
+        .verify_envelope(&wasm_bytes, &envelope, options.plugin_name.as_deref())
         .map_err(|err| format!("verification failed for {}: {err}", wasm_path.display()))?;
 
     Ok(VerifyWasmOutput {

@@ -166,6 +166,11 @@ pub enum WasmHostError {
     },
     /// The FIPS 204 ML-DSA-65 signature failed cryptographic verification.
     InvalidSignature { key_id: Blake3Hash },
+    /// The signed `plugin_name` in `.wasm.sig` is missing or does not match the expected plugin name.
+    PluginNameMismatch {
+        expected: String,
+        actual: Option<String>,
+    },
     /// Unsigned `.wasm` plugin rejected under [`crate::WasmTrustPolicy::Strict`].
     UnsignedPluginRejected { plugin_name: String },
     /// A background host task (such as blocking WASM compilation) failed to join.
@@ -278,6 +283,20 @@ impl fmt::Display for WasmHostError {
             Self::InvalidSignature { key_id } => {
                 write!(f, "invalid ML-DSA-65 signature for key {key_id}")
             }
+            Self::PluginNameMismatch {
+                expected,
+                actual: Some(actual),
+            } => write!(
+                f,
+                "WASM signature plugin_name mismatch: expected \"{expected}\", got \"{actual}\" (re-sign with `cordis sign-wasm <plugin>.wasm --key <secret-key.sk> --plugin-name {expected}`)"
+            ),
+            Self::PluginNameMismatch {
+                expected,
+                actual: None,
+            } => write!(
+                f,
+                "WASM signature is missing bound plugin_name (expected \"{expected}\"; re-sign with `cordis sign-wasm <plugin>.wasm --key <secret-key.sk> --plugin-name {expected}`)"
+            ),
             Self::UnsignedPluginRejected { plugin_name } => write!(
                 f,
                 "unsigned WASM plugin \"{plugin_name}\" rejected under strict trust policy (sign with `cordis sign-wasm` or pass `--allow-unsigned-wasm` for development)"
