@@ -96,6 +96,13 @@ pub(crate) fn run_scaffold_with_reader<R: BufRead>(
         }
     };
 
+    if matches!(target_state, TargetState::NonEmptyDir) {
+        if let Err(msg) = ensure_safe_overwrite_target(&root_dir, cwd, &project) {
+            eprintln!("error {msg}");
+            return 1;
+        }
+    }
+
     if args.dry_run {
         return match run_dry_run(&target_state, &project, &name, template, &args) {
             Ok(()) => 0,
@@ -117,7 +124,7 @@ pub(crate) fn run_scaffold_with_reader<R: BufRead>(
         };
     }
 
-    if let Err(msg) = prepare_dir(&root_dir, &project, &target_state) {
+    if let Err(msg) = prepare_dir(&root_dir, cwd, &project, &target_state) {
         eprintln!("error {msg}");
         return 1;
     }
@@ -387,7 +394,30 @@ fn confirm_overwrite_if_needed<R: BufRead>(
     Ok(())
 }
 
-fn prepare_dir(root_dir: &Path, project: &str, target_state: &TargetState) -> Result<(), String> {
+fn ensure_safe_overwrite_target(root_dir: &Path, cwd: &Path, project: &str) -> Result<(), String> {
+    let canonical_root = std::fs::canonicalize(root_dir).map_err(|err| {
+        format!("refusing to overwrite target \"{project}\": failed to resolve target path: {err}")
+    })?;
+    let canonical_cwd = std::fs::canonicalize(cwd).map_err(|err| {
+        format!(
+            "refusing to overwrite target \"{project}\": failed to resolve current working directory: {err}"
+        )
+    })?;
+    if canonical_cwd.starts_with(&canonical_root) {
+        return Err(format!(
+            "refusing to overwrite current working directory or ancestor directory \"{project}\" ({})",
+            canonical_root.display()
+        ));
+    }
+    Ok(())
+}
+
+fn prepare_dir(
+    root_dir: &Path,
+    cwd: &Path,
+    project: &str,
+    target_state: &TargetState,
+) -> Result<(), String> {
     match target_state {
         TargetState::NotFound => {
             std::fs::create_dir_all(root_dir)
@@ -395,6 +425,7 @@ fn prepare_dir(root_dir: &Path, project: &str, target_state: &TargetState) -> Re
         }
         TargetState::EmptyDir => {}
         TargetState::NonEmptyDir => {
+            ensure_safe_overwrite_target(root_dir, cwd, project)?;
             for entry_res in std::fs::read_dir(root_dir)
                 .map_err(|e| format!("failed to read target directory \"{project}\": {e}"))?
             {
@@ -571,13 +602,19 @@ fn print_next_steps(root_dir: &Path, cwd: &Path, template: BuiltinTemplate) {
             println!("  cargo check");
             println!("  cargo test");
             println!("  cargo run");
+            println!("  cordis check");
+            println!("  cordis doctor");
+            println!("  cordis run");
             println!();
         }
         BuiltinTemplate::WasmPlugin => {
-            println!("  You can test and build it with:\n");
+            println!("  You can test, build, and run it with:\n");
             print_cd_step(root_dir, cwd);
             println!("  cargo test");
-            println!("  cargo build --target wasm32-unknown-unknown --release");
+            println!("  cargo build --target wasm32-wasip2 --release");
+            println!("  cordis check");
+            println!("  cordis doctor");
+            println!("  cordis run");
             println!();
         }
     }
@@ -644,6 +681,69 @@ mod tests {
         );
         assert!(!outside.join("main.rs").exists());
         assert!(!target.join("Cargo.toml").exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ensure_safe_overwrite_target_blocks_cwd_and_ancestors_and_allows_siblings() {
+        let base = temp_test_dir("overwrite-ancestry");
+        let app = base.join("app");
+        let app2 = base.join("app2");
+        let nested = app.join("nested");
+        let child = nested.join("child");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::create_dir_all(&app2).unwrap();
+
+        // Current working directory and ancestors must be rejected.
+        assert!(ensure_safe_overwrite_target(&nested, &nested, ".").is_err());
+        assert!(ensure_safe_overwrite_target(&nested.join(".."), &nested, "..").is_err());
+        assert!(ensure_safe_overwrite_target(&app, &nested, "app").is_err());
+        assert!(ensure_safe_overwrite_target(&base, &nested, "base").is_err());
+
+        #[cfg(unix)]
+        {
+            let err = ensure_safe_overwrite_target(Path::new("/"), &nested, "/").unwrap_err();
+            assert!(err.contains("ancestor directory"), "got: {err}");
+        }
+
+        // Fail closed when canonicalization returns an I/O error.
+        let missing = base.join("does-not-exist");
+        assert!(ensure_safe_overwrite_target(&missing, &nested, "does-not-exist").is_err());
+        assert!(ensure_safe_overwrite_target(&child, &missing, "child").is_err());
+
+        // Child and sibling directories (including shared-prefix sibling `/tmp/.../app` vs `app2`) are allowed.
+        assert!(ensure_safe_overwrite_target(&child, &nested, "child").is_ok());
+        assert!(ensure_safe_overwrite_target(&app, &app2, "app").is_ok());
+        assert!(ensure_safe_overwrite_target(&app2, &app, "app2").is_ok());
+
+        // Defense in depth: prepare_dir refuses to wipe cwd even if called directly.
+        std::fs::write(nested.join("keep.txt"), "safe").unwrap();
+        let err = prepare_dir(&nested, &nested, ".", &TargetState::NonEmptyDir).unwrap_err();
+        assert!(err.contains("ancestor directory"), "got: {err}");
+        assert_eq!(
+            std::fs::read_to_string(nested.join("keep.txt")).unwrap(),
+            "safe"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_safe_overwrite_target_resolves_symlinked_cwd_and_parent() {
+        use std::os::unix::fs::symlink;
+
+        let base = temp_test_dir("overwrite-symlink-ancestry");
+        let real_parent = base.join("real");
+        let real_sub = real_parent.join("sub");
+        let linked_parent = base.join("linked");
+        std::fs::create_dir_all(&real_sub).unwrap();
+        symlink(&real_parent, &linked_parent).unwrap();
+
+        let symlinked_cwd = linked_parent.join("sub");
+        assert!(ensure_safe_overwrite_target(&real_sub, &symlinked_cwd, "sub").is_err());
+        assert!(ensure_safe_overwrite_target(&real_parent, &symlinked_cwd, "real").is_err());
 
         let _ = std::fs::remove_dir_all(&base);
     }

@@ -235,8 +235,9 @@ pub fn format_help(name: Option<&str>) -> String {
         "  -y, --yes                         Skip interactive prompts and use defaults".to_string(),
         String::new(),
         "Next steps after scaffolding:".to_string(),
-        "  rust-app:    cargo check && cargo test && cargo run".to_string(),
-        "  wasm-plugin: cargo test && cargo build --target wasm32-unknown-unknown --release"
+        "  rust-app:    cargo check && cargo test && cargo run && cordis check && cordis doctor && cordis run"
+            .to_string(),
+        "  wasm-plugin: cargo test && cargo build --target wasm32-wasip2 --release && cordis check && cordis doctor && cordis run"
             .to_string(),
     ]
     .join("\n")

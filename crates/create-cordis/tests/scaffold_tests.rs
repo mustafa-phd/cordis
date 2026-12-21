@@ -116,7 +116,10 @@ fn help_and_version_flags_document_offline_rust_and_wasm_cli() {
             "cargo check",
             "cargo test",
             "cargo run",
-            "cargo build --target wasm32-unknown-unknown",
+            "cargo build --target wasm32-wasip2",
+            "cordis check",
+            "cordis doctor",
+            "cordis run",
         ] {
             assert!(
                 r.stdout.contains(opt),
@@ -137,12 +140,13 @@ fn help_and_version_flags_document_offline_rust_and_wasm_cli() {
 
 #[test]
 fn scaffolds_rust_app_default_and_wasm_plugin_offline() {
-    // 1. Default template with --yes creates rust-app offline
+    // 1. Default template with --yes creates rust-app offline with runnable cordis.yml
     let r1 = run_cli(&["demo", "--yes"], None);
     assert_eq!(r1.code, 0, "output: {}", r1.output);
     let cargo1 = std::fs::read_to_string(r1.cwd.join("demo/Cargo.toml")).unwrap();
     let main1 = std::fs::read_to_string(r1.cwd.join("demo/src/main.rs")).unwrap();
     let tc1 = std::fs::read_to_string(r1.cwd.join("demo/rust-toolchain.toml")).unwrap();
+    let yml1 = std::fs::read_to_string(r1.cwd.join("demo/cordis.yml")).unwrap();
     assert!(cargo1.contains("name = \"demo\""));
     assert!(cargo1.contains("ntex"));
     assert!(cargo1.contains("tokio"));
@@ -153,43 +157,69 @@ fn scaffolds_rust_app_default_and_wasm_plugin_offline() {
     assert!(main1.contains("#![forbid(unsafe_code)]"));
     assert!(main1.contains("demo"));
     assert!(tc1.contains("1.99.1"));
+    assert!(yml1.contains("demo"));
+    assert!(yml1.contains("[]"));
     assert!(!r1.cwd.join("demo/package.json").exists());
     assert!(!r1.cwd.join("demo/.yarn").exists());
     assert!(r1.stdout.contains("  cd demo"));
     assert!(r1.stdout.contains("  cargo check"));
     assert!(r1.stdout.contains("  cargo test"));
     assert!(r1.stdout.contains("  cargo run"));
+    assert!(r1.stdout.contains("  cordis check"));
+    assert!(r1.stdout.contains("  cordis doctor"));
+    assert!(r1.stdout.contains("  cordis run"));
 
     // 2. Explicit --template rust-app
     let r_explicit = run_cli(&["my-svc", "--template", "rust-app", "--yes"], None);
     assert_eq!(r_explicit.code, 0, "output: {}", r_explicit.output);
     assert!(r_explicit.cwd.join("my-svc/Cargo.toml").exists());
     assert!(r_explicit.cwd.join("my-svc/src/main.rs").exists());
+    assert!(r_explicit.cwd.join("my-svc/cordis.yml").exists());
 
-    // 3. Explicit --template wasm-plugin
+    // 3. Explicit --template wasm-plugin (Wasmtime Component Model via cordis-guest)
     let r2 = run_cli(&["my-plugin", "--template", "wasm-plugin", "--yes"], None);
     assert_eq!(r2.code, 0, "output: {}", r2.output);
     let cargo2 = std::fs::read_to_string(r2.cwd.join("my-plugin/Cargo.toml")).unwrap();
     let lib2 = std::fs::read_to_string(r2.cwd.join("my-plugin/src/lib.rs")).unwrap();
     let tc2 = std::fs::read_to_string(r2.cwd.join("my-plugin/rust-toolchain.toml")).unwrap();
+    let yml2 = std::fs::read_to_string(r2.cwd.join("my-plugin/cordis.yml")).unwrap();
+    let readme2 = std::fs::read_to_string(r2.cwd.join("my-plugin/README.md")).unwrap();
     assert!(cargo2.contains("name = \"my-plugin\""));
     assert!(cargo2.contains("cdylib"));
+    assert!(cargo2.contains("cordis-guest"));
     assert!(cargo2.contains("serde"));
     assert!(cargo2.contains("postcard"));
-    assert!(cargo2.contains("wasm-bindgen"));
-    assert!(cargo2.contains("serde-wasm-bindgen"));
     assert!(!cargo2.contains("regex"));
     assert!(lib2.contains("#![forbid(unsafe_code)]"));
+    assert!(lib2.contains("cordis_guest::prelude::*"));
+    assert!(lib2.contains("plugin!(PluginConfig, apply)"));
     assert!(lib2.contains("postcard::from_bytes"));
-    assert!(lib2.contains("wasm_bindgen"));
     assert!(lib2.contains("my-plugin"));
-    assert!(tc2.contains("wasm32-unknown-unknown"));
+    assert!(tc2.contains("wasm32-wasip2"));
+    assert!(yml2.contains("- id: my-plugin"));
+    assert!(yml2.contains("name: ./target/wasm32-wasip2/release/my_plugin.wasm"));
+    for content in [&cargo2, &lib2, &tc2, &yml2, &readme2] {
+        for forbidden in [
+            "wasm-bindgen",
+            "wasm_bindgen",
+            "js-sys",
+            "serde-wasm-bindgen",
+        ] {
+            assert!(
+                !content.contains(forbidden),
+                "wasm-plugin must not contain {forbidden}:\n{content}"
+            );
+        }
+    }
     assert!(!r2.cwd.join("my-plugin/package.json").exists());
     assert!(r2.stdout.contains("  cd my-plugin"));
     assert!(r2.stdout.contains("  cargo test"));
     assert!(r2
         .stdout
-        .contains("  cargo build --target wasm32-unknown-unknown --release"));
+        .contains("  cargo build --target wasm32-wasip2 --release"));
+    assert!(r2.stdout.contains("  cordis check"));
+    assert!(r2.stdout.contains("  cordis doctor"));
+    assert!(r2.stdout.contains("  cordis run"));
 }
 
 #[test]
@@ -265,9 +295,11 @@ fn interactive_template_picker_selects_templates_and_handles_retry() {
     assert!(r1.stdout.contains("rust-app"));
     assert!(r1.stdout.contains("wasm-plugin"));
     assert!(r1.cwd.join("demo/src/lib.rs").exists());
+    assert!(r1.cwd.join("demo/cordis.yml").exists());
     assert!(r1
         .stdout
-        .contains("  cargo build --target wasm32-unknown-unknown --release"));
+        .contains("  cargo build --target wasm32-wasip2 --release"));
+    assert!(r1.stdout.contains("  cordis run"));
 
     // 2. Invalid input followed by valid template name (rust-app)
     let r2 = run_cli(&["my-app"], Some("unknown\nrust-app\n"));
@@ -295,6 +327,7 @@ fn dry_run_prints_planned_actions_and_leaves_disk_untouched() {
     assert!(r1.stdout.contains("Template: rust-app (built-in offline)"));
     assert!(r1.stdout.contains("demo/Cargo.toml"));
     assert!(r1.stdout.contains("demo/src/main.rs"));
+    assert!(r1.stdout.contains("demo/cordis.yml"));
     assert!(r1.stdout.contains("Planned git: git init"));
     assert!(!r1.cwd.join("demo").exists());
 
@@ -387,6 +420,150 @@ fn refuses_symlink_target_directory() {
         std::fs::read_to_string(r.cwd.join("real-dir/keep.txt")).unwrap(),
         "untouched"
     );
+}
+
+#[test]
+fn refuses_to_overwrite_non_empty_cwd_or_ancestors_in_all_modes() {
+    let base = make_temp_dir("refuse-ancestors");
+    let parent = base.join("workspace");
+    let workdir = parent.join("app");
+    std::fs::create_dir_all(&workdir).unwrap();
+    std::fs::write(parent.join("parent-keep.txt"), "parent-safe").unwrap();
+    std::fs::write(workdir.join("keep.txt"), "cwd-safe").unwrap();
+
+    let ancestor_abs = parent.to_string_lossy().into_owned();
+    let targets = [
+        ".",
+        "..",
+        "../app",
+        ancestor_abs.as_str(),
+        #[cfg(unix)]
+        "/",
+    ];
+
+    for target in targets {
+        // 1. --forced + --yes must fail with exit code 1
+        let r_forced = run_cli_with(CliRunOptions {
+            cwd: workdir.clone(),
+            cleanup: false,
+            args: &[target, "--template", "rust-app", "--yes", "--forced"],
+            stdin_data: None,
+            extra_env: &[],
+        });
+        assert_eq!(
+            r_forced.code, 1,
+            "expected exit 1 for --forced target {target:?}, output: {}",
+            r_forced.output
+        );
+        assert!(
+            r_forced.stderr.contains("ancestor directory"),
+            "stderr for {target:?}: {}",
+            r_forced.stderr
+        );
+
+        // 2. --dry-run + --forced must also fail with exit code 1
+        let r_dry = run_cli_with(CliRunOptions {
+            cwd: workdir.clone(),
+            cleanup: false,
+            args: &[target, "--template", "rust-app", "--dry-run", "--forced"],
+            stdin_data: None,
+            extra_env: &[],
+        });
+        assert_eq!(
+            r_dry.code, 1,
+            "expected exit 1 for --dry-run target {target:?}, output: {}",
+            r_dry.output
+        );
+        assert!(
+            r_dry.stderr.contains("ancestor directory"),
+            "stderr for --dry-run {target:?}: {}",
+            r_dry.stderr
+        );
+
+        // 3. Interactive confirmation ("y\n") must fail BEFORE prompting/deleting
+        let r_interactive = run_cli_with(CliRunOptions {
+            cwd: workdir.clone(),
+            cleanup: false,
+            args: &[target, "--template", "rust-app"],
+            stdin_data: Some("y\n"),
+            extra_env: &[],
+        });
+        assert_eq!(
+            r_interactive.code, 1,
+            "expected exit 1 for interactive target {target:?}, output: {}",
+            r_interactive.output
+        );
+        assert!(
+            r_interactive.stderr.contains("ancestor directory"),
+            "stderr for interactive {target:?}: {}",
+            r_interactive.stderr
+        );
+        assert!(
+            !r_interactive
+                .stdout
+                .contains("Remove existing files and continue?"),
+            "must reject unsafe target before interactive prompt for {target:?}"
+        );
+    }
+
+    // All existing files in cwd and parent must remain completely untouched.
+    assert_eq!(
+        std::fs::read_to_string(workdir.join("keep.txt")).unwrap(),
+        "cwd-safe"
+    );
+    assert_eq!(
+        std::fs::read_to_string(parent.join("parent-keep.txt")).unwrap(),
+        "parent-safe"
+    );
+    assert!(!workdir.join("Cargo.toml").exists());
+    assert!(!parent.join("Cargo.toml").exists());
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn allows_scaffolding_into_empty_cwd_and_non_empty_sibling() {
+    // 1. Scaffolding into an empty current directory (`.`) still succeeds.
+    let empty_cwd = make_temp_dir("empty-dot");
+    let r_dot = run_cli_with(CliRunOptions {
+        cwd: empty_cwd,
+        cleanup: true,
+        args: &[".", "--template", "rust-app", "--yes"],
+        stdin_data: None,
+        extra_env: &[],
+    });
+    assert_eq!(r_dot.code, 0, "output: {}", r_dot.output);
+    assert!(r_dot.cwd.join("Cargo.toml").exists());
+    assert!(r_dot.cwd.join("cordis.yml").exists());
+    assert!(r_dot.cwd.join("src/main.rs").exists());
+
+    // 2. Overwriting a non-empty sibling directory (including shared-prefix `app` from `app2`) succeeds.
+    let base = make_temp_dir("sibling-overwrite");
+    let sibling = base.join("app");
+    let workdir = base.join("app2");
+    std::fs::create_dir_all(&sibling).unwrap();
+    std::fs::create_dir_all(&workdir).unwrap();
+    std::fs::write(sibling.join("old.txt"), "stale").unwrap();
+    std::fs::write(workdir.join("cwd.txt"), "keep-me").unwrap();
+
+    let r_sib = run_cli_with(CliRunOptions {
+        cwd: workdir.clone(),
+        cleanup: false,
+        args: &["../app", "--template", "wasm-plugin", "--yes", "--forced"],
+        stdin_data: None,
+        extra_env: &[],
+    });
+    assert_eq!(r_sib.code, 0, "output: {}", r_sib.output);
+    assert!(!sibling.join("old.txt").exists());
+    assert!(sibling.join("Cargo.toml").exists());
+    assert!(sibling.join("cordis.yml").exists());
+    assert!(sibling.join("src/lib.rs").exists());
+    assert_eq!(
+        std::fs::read_to_string(workdir.join("cwd.txt")).unwrap(),
+        "keep-me"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
 }
 
 #[cfg(unix)]
