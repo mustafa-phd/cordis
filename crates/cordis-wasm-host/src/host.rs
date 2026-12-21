@@ -252,12 +252,151 @@ pub type WasmRpcHandler = Arc<
     dyn Fn(&str, Vec<u8>) -> BoxFuture<'static, Result<Vec<u8>, String>> + Send + Sync + 'static,
 >;
 
+/// Context-aware async handler callback for a binary RPC host service exposed to WASM plugins.
+///
+/// Receives a lightweight [`WasmRpcCallerContext`] carrying the caller's plugin/fiber identity,
+/// deny-by-default event allowlist, event hop depth, teardown context, and per-plugin quotas.
+pub type WasmRpcContextHandler = Arc<
+    dyn Fn(&WasmRpcCallerContext, &str, Vec<u8>) -> BoxFuture<'static, Result<Vec<u8>, String>>
+        + Send
+        + Sync
+        + 'static,
+>;
+
+/// Lightweight caller identity, capability, hop-depth, and quota context propagated from
+/// [`WasmStoreState`] to [`WasmRpcService`] handlers.
+#[derive(Clone)]
+pub struct WasmRpcCallerContext {
+    owner_id: Option<u64>,
+    ctx: Option<Context>,
+    allowed_events: Option<Arc<HashSet<String>>>,
+    active_event_hops: u8,
+    max_event_hops: u8,
+    max_routes_per_plugin: usize,
+    max_active_timers: usize,
+    min_timer_interval_ms: u64,
+}
+
+impl WasmRpcCallerContext {
+    /// Creates a trusted direct host caller context (not bound to a sandboxed plugin fiber).
+    pub fn host() -> Self {
+        Self {
+            owner_id: None,
+            ctx: None,
+            allowed_events: None,
+            active_event_hops: 0,
+            max_event_hops: crate::limits::DEFAULT_MAX_EVENT_HOPS,
+            max_routes_per_plugin: crate::limits::DEFAULT_MAX_ROUTES_PER_PLUGIN,
+            max_active_timers: crate::limits::DEFAULT_MAX_ACTIVE_TIMERS,
+            min_timer_interval_ms: crate::limits::DEFAULT_MIN_TIMER_INTERVAL_MS,
+        }
+    }
+
+    /// Creates a sandboxed plugin caller context with explicit owner ID, event allowlist,
+    /// and resource limits.
+    pub fn for_plugin(
+        owner_id: u64,
+        allowed_events: Arc<HashSet<String>>,
+        limits: &WasmResourceLimits,
+    ) -> Self {
+        Self {
+            owner_id: Some(owner_id),
+            ctx: None,
+            allowed_events: Some(allowed_events),
+            active_event_hops: 0,
+            max_event_hops: limits.max_event_hops,
+            max_routes_per_plugin: limits.max_routes_per_plugin,
+            max_active_timers: limits.max_active_timers,
+            min_timer_interval_ms: limits.min_timer_interval_ms,
+        }
+    }
+
+    /// Attaches the owning plugin fiber [`Context`] for registering fiber-scoped teardown effects.
+    pub fn with_context(mut self, ctx: Context) -> Self {
+        self.ctx = Some(ctx);
+        self
+    }
+
+    /// Sets the current event propagation hop depth for this RPC invocation.
+    pub fn with_active_event_hops(mut self, hops: u8) -> Self {
+        self.active_event_hops = hops;
+        self
+    }
+
+    /// Returns the owning plugin fiber ID, or `None` for trusted direct host calls.
+    pub fn owner_id(&self) -> Option<u64> {
+        self.owner_id
+    }
+
+    /// Returns `true` if this call originates directly from trusted host code.
+    pub fn is_host(&self) -> bool {
+        self.owner_id.is_none()
+    }
+
+    /// Returns the owning plugin fiber [`Context`], if available.
+    pub fn ctx(&self) -> Option<&Context> {
+        self.ctx.as_ref()
+    }
+
+    /// Returns the current event propagation hop depth of the active invocation.
+    pub fn active_event_hops(&self) -> u8 {
+        self.active_event_hops
+    }
+
+    /// Returns the maximum permitted event propagation hop depth.
+    pub fn max_event_hops(&self) -> u8 {
+        self.max_event_hops
+    }
+
+    /// Returns the maximum concurrent HTTP routes permitted for this plugin.
+    pub fn max_routes_per_plugin(&self) -> usize {
+        self.max_routes_per_plugin
+    }
+
+    /// Returns the maximum concurrent active timers permitted for this plugin.
+    pub fn max_active_timers(&self) -> usize {
+        self.max_active_timers
+    }
+
+    /// Returns the minimum repeating timer interval in milliseconds permitted for this plugin.
+    pub fn min_timer_interval_ms(&self) -> u64 {
+        self.min_timer_interval_ms
+    }
+
+    /// Checks whether the caller is permitted to emit or schedule `event_name` using
+    /// deny-by-default event allowlist enforcement for plugin callers.
+    pub fn check_event_capability(&self, event_name: &str) -> Result<(), String> {
+        if let Some(allowed) = &self.allowed_events {
+            if !allowed.contains(event_name) {
+                return Err(format!(
+                    "capability denied: event \"{event_name}\" is not permitted"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Computes the next event hop count (`active_event_hops + 1`) and rejects if it exceeds
+    /// `max_event_hops`.
+    pub fn next_event_hops(&self, event_name: &str) -> Result<u8, String> {
+        self.active_event_hops
+            .checked_add(1)
+            .filter(|&hops| hops <= self.max_event_hops)
+            .ok_or_else(|| {
+                format!(
+                    "event hop limit exceeded: max {} hops allowed for \"{event_name}\"",
+                    self.max_event_hops
+                )
+            })
+    }
+}
+
 /// A host service registered in `cordis-core::ServiceRegistry` via `ctx.provide_named`
 /// that handles capability-scoped binary `postcard` RPC calls from WASM plugins.
 #[derive(Clone)]
 pub struct WasmRpcService {
     name: String,
-    handler: WasmRpcHandler,
+    handler: WasmRpcContextHandler,
 }
 
 impl WasmRpcService {
@@ -265,6 +404,21 @@ impl WasmRpcService {
     pub fn new<F>(name: impl Into<String>, handler: F) -> Self
     where
         F: Fn(&str, Vec<u8>) -> BoxFuture<'static, Result<Vec<u8>, String>> + Send + Sync + 'static,
+    {
+        let handler = Arc::new(handler);
+        Self {
+            name: name.into(),
+            handler: Arc::new(move |_caller, method, payload| handler(method, payload)),
+        }
+    }
+
+    /// Creates a new [`WasmRpcService`] backed by a context-aware async handler closure.
+    pub fn new_with_context<F>(name: impl Into<String>, handler: F) -> Self
+    where
+        F: Fn(&WasmRpcCallerContext, &str, Vec<u8>) -> BoxFuture<'static, Result<Vec<u8>, String>>
+            + Send
+            + Sync
+            + 'static,
     {
         Self {
             name: name.into(),
@@ -280,7 +434,7 @@ impl WasmRpcService {
         let handler = Arc::new(handler);
         Self {
             name: name.into(),
-            handler: Arc::new(move |method, payload| {
+            handler: Arc::new(move |_caller, method, payload| {
                 let handler = Arc::clone(&handler);
                 let method = method.to_owned();
                 Box::pin(async move { handler(&method, payload) })
@@ -293,9 +447,21 @@ impl WasmRpcService {
         &self.name
     }
 
-    /// Invokes a method on this host service with `postcard`-encoded bytes.
+    /// Invokes a method on this host service with `postcard`-encoded bytes using a
+    /// trusted host [`WasmRpcCallerContext`].
     pub async fn call(&self, method: &str, payload: Vec<u8>) -> Result<Vec<u8>, String> {
-        (self.handler)(method, payload).await
+        self.call_with_context(&WasmRpcCallerContext::host(), method, payload)
+            .await
+    }
+
+    /// Invokes a method on this host service with an explicit [`WasmRpcCallerContext`].
+    pub async fn call_with_context(
+        &self,
+        caller: &WasmRpcCallerContext,
+        method: &str,
+        payload: Vec<u8>,
+    ) -> Result<Vec<u8>, String> {
+        (self.handler)(caller, method, payload).await
     }
 }
 
@@ -413,6 +579,9 @@ pub struct WasmStoreState {
     max_subscriptions: usize,
     max_event_hops: u8,
     active_event_hops: u8,
+    max_routes_per_plugin: usize,
+    max_active_timers: usize,
+    min_timer_interval_ms: u64,
     event_tx: mpsc::Sender<SharedWasmEvent>,
     observer: Option<WasmPluginObserver>,
     next_sub_id: AtomicU64,
@@ -444,6 +613,9 @@ impl WasmStoreState {
             max_subscriptions: limits.max_subscriptions,
             max_event_hops: limits.max_event_hops,
             active_event_hops: 0,
+            max_routes_per_plugin: limits.max_routes_per_plugin,
+            max_active_timers: limits.max_active_timers,
+            min_timer_interval_ms: limits.min_timer_interval_ms,
             event_tx,
             observer,
             next_sub_id: AtomicU64::new(1),
@@ -481,6 +653,19 @@ impl WasmStoreState {
         Ok(())
     }
 
+    fn rpc_caller_context(&self) -> WasmRpcCallerContext {
+        WasmRpcCallerContext {
+            owner_id: Some(self.ctx.fiber().id()),
+            ctx: Some(self.ctx.clone()),
+            allowed_events: Some(Arc::clone(&self.allowed_events)),
+            active_event_hops: self.active_event_hops,
+            max_event_hops: self.max_event_hops,
+            max_routes_per_plugin: self.max_routes_per_plugin,
+            max_active_timers: self.max_active_timers,
+            min_timer_interval_ms: self.min_timer_interval_ms,
+        }
+    }
+
     /// Returns the plugin's `cordis-core` [`Context`].
     pub fn ctx(&self) -> &Context {
         &self.ctx
@@ -511,7 +696,8 @@ impl cordis::plugin::service::Host for WasmStoreState {
             .service_named::<WasmRpcService>(&service_name)
             .map_err(|err| format!("service \"{service_name}\" unavailable: {err}"))?;
 
-        scoped.call(&method, payload).await
+        let caller = self.rpc_caller_context();
+        scoped.call_with_context(&caller, &method, payload).await
     }
 
     async fn has_service(&mut self, service_name: String) -> bool {

@@ -14,6 +14,16 @@ pub const DEFAULT_MAX_PAYLOAD_BYTES: usize = 1024 * 1024;
 pub const DEFAULT_MAX_SUBSCRIPTIONS: usize = 256;
 /// Default maximum event propagation hop depth before rejecting re-emits.
 pub const DEFAULT_MAX_EVENT_HOPS: u8 = 8;
+/// Default maximum HTTP routes a single WASM plugin may register concurrently.
+pub const DEFAULT_MAX_ROUTES_PER_PLUGIN: usize = 64;
+/// Default global maximum HTTP routes across all plugins in a [`crate::ServerRouteRegistry`].
+pub const DEFAULT_MAX_GLOBAL_ROUTES: usize = 1024;
+/// Default maximum active timers a single WASM plugin may hold concurrently.
+pub const DEFAULT_MAX_ACTIVE_TIMERS: usize = 64;
+/// Default global maximum active timers across all plugins in a `timer` RPC bridge.
+pub const DEFAULT_MAX_GLOBAL_ACTIVE_TIMERS: usize = 1024;
+/// Default minimum repeating timer interval in milliseconds (prevents 0ms interval DoS).
+pub const DEFAULT_MIN_TIMER_INTERVAL_MS: u64 = 10;
 /// Default maximum compiled `PluginPre` entries retained in the content-addressed LRU cache.
 pub const DEFAULT_MAX_CACHED_COMPONENTS: usize = 64;
 /// Default maximum concurrent live instances per mounted plugin handle.
@@ -42,6 +52,12 @@ pub struct WasmResourceLimits {
     pub max_subscriptions: usize,
     /// Maximum event hop depth before `events::emit` rejects re-entrant/bouncing emits (default: 8).
     pub max_event_hops: u8,
+    /// Maximum concurrent HTTP routes a single plugin may register via the `server` RPC bridge (default: 64).
+    pub max_routes_per_plugin: usize,
+    /// Maximum concurrent active timers a single plugin may hold via the `timer` RPC bridge (default: 64).
+    pub max_active_timers: usize,
+    /// Minimum repeating timer interval in milliseconds permitted via the `timer` RPC bridge (default: 10).
+    pub min_timer_interval_ms: u64,
     /// Bounded capacity for each plugin's asynchronous event delivery queue (default: 256).
     pub event_queue_capacity: usize,
     /// Maximum compiled `PluginPre` entries kept in the loader's O(1) LRU cache (default: 64).
@@ -84,6 +100,9 @@ impl Default for WasmResourceLimits {
             max_payload_bytes: DEFAULT_MAX_PAYLOAD_BYTES,
             max_subscriptions: DEFAULT_MAX_SUBSCRIPTIONS,
             max_event_hops: DEFAULT_MAX_EVENT_HOPS,
+            max_routes_per_plugin: DEFAULT_MAX_ROUTES_PER_PLUGIN,
+            max_active_timers: DEFAULT_MAX_ACTIVE_TIMERS,
+            min_timer_interval_ms: DEFAULT_MIN_TIMER_INTERVAL_MS,
             event_queue_capacity: DEFAULT_EVENT_QUEUE_CAPACITY,
             max_cached_components: DEFAULT_MAX_CACHED_COMPONENTS,
             max_concurrent_instances: DEFAULT_MAX_CONCURRENT_INSTANCES,
