@@ -38,6 +38,7 @@ pub use body::{BodyChunk, BoxChunkStream};
 pub use body::{
     BoxByteStream, DecodedValue, HttpRequestMeta, HttpResponse, RequestBody, ResponseBody,
 };
+pub use bytes::Bytes;
 pub use config::{
     CompiledNoProxy, CompiledNoProxyRule, ConfigValidationError, DEFAULT_MAX_BODY_BYTES,
     DEFAULT_MAX_DECOMPRESSION_RATIO, DEFAULT_MAX_SSE_EVENT_BYTES, HeaderPatch, HeaderPatchOp,

@@ -24,7 +24,10 @@ mod timer;
 mod variables;
 
 pub use env::{env_rpc_service, env_rpc_service_from_map, env_rpc_service_process};
-pub use http::{DEFAULT_MAX_HTTP_REDIRECTS, HttpRpcExecutor, WasmHttpPolicy, http_rpc_service};
+pub use http::{
+    DEFAULT_DNS_CACHE_MAX_ENTRIES, DEFAULT_DNS_CACHE_TTL, DEFAULT_MAX_HTTP_REDIRECTS,
+    HttpRpcExecutor, WasmHttpPolicy, http_rpc_service,
+};
 #[cfg(feature = "http-bridge")]
 pub use http::{http_client_rpc_service, http_client_rpc_service_with_policy};
 pub use kv::{KvStore, KvStoreLimits, kv_rpc_service};

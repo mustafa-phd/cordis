@@ -676,6 +676,7 @@ impl Http {
                 body_timeout: config.body_timeout,
                 signal: attempt_signal.as_ref().map(|s| s.signal.clone()),
                 proxy: resolved_proxy.as_ref().map(|(p, _)| p.clone()),
+                pinned_addrs: req_cfg.pinned_addrs.clone(),
             };
 
             let events = self.ctx.events();
@@ -775,6 +776,7 @@ impl Http {
                         body_timeout: config.body_timeout,
                         signal: attempt_signal.as_ref().map(|s| s.signal.clone()),
                         proxy: resolved_proxy.as_ref().map(|(p, _)| p.clone()),
+                        pinned_addrs: req_cfg.pinned_addrs.clone(),
                     });
                     let mut cur_scope: Option<HttpProxyScope>;
                     let mut hops = 0usize;
@@ -799,6 +801,11 @@ impl Http {
                             init_mut.headers.remove("cookie");
                             init_mut.headers.remove("proxy-authorization");
                             explicit_cookie_on_origin = false;
+                        }
+                        if next_url.host_str() != cur_url.host_str()
+                            || next_url.port_or_known_default() != cur_url.port_or_known_default()
+                        {
+                            init_mut.pinned_addrs = None;
                         }
                         if !explicit_cookie_on_origin && let Some(ref store) = config.cookie_store {
                             init_mut.headers.remove("cookie");

@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use cordis_config_core::{ConfigValue, SchemaError, SchemaType};
@@ -1277,6 +1278,9 @@ pub struct RequestConfig {
     pub response_type: Option<ResponseType>,
     /// Optional status predicate; when returning `false`, decoding fails with `HttpError(StatusError)`.
     pub validate_status: Option<StatusValidator>,
+    /// Optional pre-resolved socket addresses to dial directly (bypassing a second DNS lookup)
+    /// while preserving the request URL hostname for the HTTP `Host` header and TLS SNI.
+    pub pinned_addrs: Option<Vec<SocketAddr>>,
 }
 
 impl RequestConfig {
@@ -1337,6 +1341,11 @@ impl RequestConfig {
 
     pub fn body_timeout(mut self, timeout_ms: u64) -> Self {
         self.config.body_timeout = Some(timeout_ms);
+        self
+    }
+
+    pub fn pinned_addrs(mut self, addrs: Vec<SocketAddr>) -> Self {
+        self.pinned_addrs = Some(addrs);
         self
     }
 
