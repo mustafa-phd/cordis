@@ -798,3 +798,103 @@ fn public_helpers_and_postcard_round_trip() {
     let bytes = opts.to_postcard().unwrap();
     assert_eq!(ScaffoldOptions::from_postcard(&bytes).unwrap(), opts);
 }
+
+#[test]
+fn scaffolds_all_non_rust_wasm_language_templates_with_exact_wit_parity() {
+    let canonical_wit = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../cordis-wasm-host/wit/cordis-plugin.wit"),
+    )
+    .expect("read canonical cordis-plugin.wit");
+
+    let cases: &[(&str, &str, &str)] = &[
+        ("wasm-plugin-c", "my-c-plugin", "src/plugin.c"),
+        ("wasm-plugin-go", "my-go-plugin", "main.go"),
+        ("wasm-plugin-python", "my-py-plugin", "app.py"),
+        ("wasm-plugin-js", "my-js-plugin", "src/plugin.js"),
+    ];
+
+    for &(template, project, guest_file) in cases {
+        let crate_ident = project.replace('-', "_");
+
+        // 1. --dry-run lists planned files without writing to disk
+        let dry = run_cli(&[project, "--template", template, "--dry-run"], None);
+        assert_eq!(dry.code, 0, "dry-run {template} failed: {}", dry.output);
+        assert!(
+            dry.stdout
+                .contains(&format!("Template: {template} (built-in offline)"))
+        );
+        assert!(
+            dry.stdout
+                .contains(&format!("{project}/wit/cordis-plugin.wit"))
+        );
+        assert!(dry.stdout.contains(&format!("{project}/{guest_file}")));
+        assert!(!dry.cwd.join(project).exists());
+
+        // 2. Real scaffold writes files with rendered placeholders and exact WIT parity
+        let res = run_cli(&[project, "--template", template, "--yes"], None);
+        assert_eq!(res.code, 0, "scaffold {template} failed: {}", res.output);
+
+        let wit = std::fs::read_to_string(res.cwd.join(project).join("wit/cordis-plugin.wit"))
+            .expect("read scaffolded wit/cordis-plugin.wit");
+        assert_eq!(
+            wit, canonical_wit,
+            "template {template} wit/cordis-plugin.wit must match canonical host WIT"
+        );
+
+        let guest_src = std::fs::read_to_string(res.cwd.join(project).join(guest_file))
+            .expect("read scaffolded guest source");
+        assert!(guest_src.contains(project));
+        assert!(!guest_src.contains("{{project_name}}"));
+        assert!(!guest_src.contains("{{crate_name}}"));
+
+        let yml = std::fs::read_to_string(res.cwd.join(project).join("cordis.yml"))
+            .expect("read scaffolded cordis.yml");
+        assert!(yml.contains(&format!("- id: {project}")));
+        assert!(yml.contains(&format!("./build/{crate_ident}.wasm")));
+
+        let readme = std::fs::read_to_string(res.cwd.join(project).join("README.md"))
+            .expect("read scaffolded README.md");
+        assert!(readme.contains("cordis sign-wasm"));
+        assert!(readme.contains("cordis verify-wasm"));
+        assert!(readme.contains("postcard"));
+        assert!(res.stdout.contains("cordis sign-wasm"));
+    }
+}
+
+#[test]
+fn interactive_template_picker_lists_and_selects_all_six_templates() {
+    // Numeric selection 3 -> wasm-plugin-c
+    let r_c = run_cli(&["c-demo"], Some("3\n"));
+    assert_eq!(r_c.code, 0, "output: {}", r_c.output);
+    for expected in [
+        "rust-app",
+        "wasm-plugin",
+        "wasm-plugin-c",
+        "wasm-plugin-go",
+        "wasm-plugin-python",
+        "wasm-plugin-js",
+    ] {
+        assert!(
+            r_c.stdout.contains(expected),
+            "interactive picker must list {expected}:\n{}",
+            r_c.stdout
+        );
+    }
+    assert!(r_c.cwd.join("c-demo/src/plugin.c").exists());
+    assert!(r_c.cwd.join("c-demo/wit/cordis-plugin.wit").exists());
+
+    // Numeric selection 4 -> wasm-plugin-go
+    let r_go = run_cli(&["go-demo"], Some("4\n"));
+    assert_eq!(r_go.code, 0, "output: {}", r_go.output);
+    assert!(r_go.cwd.join("go-demo/main.go").exists());
+
+    // Numeric selection 5 -> wasm-plugin-python
+    let r_py = run_cli(&["py-demo"], Some("5\n"));
+    assert_eq!(r_py.code, 0, "output: {}", r_py.output);
+    assert!(r_py.cwd.join("py-demo/app.py").exists());
+
+    // Numeric selection 6 -> wasm-plugin-js
+    let r_js = run_cli(&["js-demo"], Some("6\n"));
+    assert_eq!(r_js.code, 0, "output: {}", r_js.output);
+    assert!(r_js.cwd.join("js-demo/src/plugin.js").exists());
+}

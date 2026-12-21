@@ -1,0 +1,87 @@
+package cordis:plugin@0.1.0;
+
+/// Capability-scoped host service invocation over postcard binary payloads.
+interface service {
+    /// Invoke a method on a host service declared in the plugin's `Inject`.
+    /// Both `payload` and the returned buffer are `postcard`-encoded binary data.
+    call: func(service-name: string, method: string, payload: list<u8>) -> result<list<u8>, string>;
+
+    /// Query whether a service is declared in `Inject` and currently available.
+    has-service: func(service-name: string) -> bool;
+}
+
+/// Binary event bus bridged to `cordis-core::EventEmitter`.
+interface events {
+    /// Emit a named event with a `postcard`-encoded binary payload.
+    emit: func(event-name: string, payload: list<u8>) -> result<_, string>;
+
+    /// Subscribe the current plugin fiber to a named event.
+    subscribe: func(event-name: string) -> result<u64, string>;
+
+    /// Remove a previously registered event subscription.
+    unsubscribe: func(subscription-id: u64) -> result<_, string>;
+}
+
+/// Virtual filesystem access mediated strictly through `cordis-fs`.
+interface fs {
+    /// Read a virtual file's raw bytes.
+    read-file: func(virtual-path: string) -> result<list<u8>, string>;
+
+    /// Write raw bytes to a virtual file.
+    write-file: func(virtual-path: string, data: list<u8>) -> result<_, string>;
+
+    /// Return `postcard`-encoded `cordis_fs::Stats` for a virtual path.
+    stat: func(virtual-path: string) -> result<list<u8>, string>;
+
+    /// Return `postcard`-encoded `Vec<cordis_fs::DirEntry>` for a virtual directory.
+    read-dir: func(virtual-path: string) -> result<list<u8>, string>;
+
+    /// Create a virtual directory (and missing parent directories when `recursive` is true).
+    mkdir: func(virtual-path: string, recursive: bool) -> result<_, string>;
+
+    /// Remove a virtual file or directory.
+    remove: func(virtual-path: string, recursive: bool, force: bool) -> result<_, string>;
+
+    /// Rename or move a virtual file or directory within the sandbox root.
+    rename: func(from-path: string, to-path: string) -> result<_, string>;
+
+    /// Watch a virtual path and bridge filesystem change events onto `event-name`
+    /// as `postcard`-encoded `WatchEvent` payloads. Returns a host-assigned watch ID.
+    watch: func(virtual-path: string, event-name: string) -> result<u64, string>;
+
+    /// Stop an active filesystem watch by ID.
+    unwatch: func(watch-id: u64) -> result<_, string>;
+}
+
+/// Guest plugin lifecycle exported by every Cordis WebAssembly plugin component.
+interface lifecycle {
+    /// Initialize the plugin with `postcard`-encoded configuration bytes.
+    /// Returns optional `postcard`-encoded initialization metadata/result bytes.
+    init: func(config: list<u8>) -> result<list<u8>, string>;
+
+    /// Handle an incoming host event or RPC envelope with `postcard`-encoded payload.
+    on-event: func(event-name: string, payload: list<u8>) -> result<list<u8>, string>;
+
+    /// Cleanly dispose plugin state before the Wasmtime store is dropped.
+    dispose: func() -> result<_, string>;
+}
+
+/// Optional guest configuration schema exported by plugins that self-declare config validation.
+interface config-schema {
+    /// Return `postcard`-encoded `ConfigSchema` bytes, or empty bytes when no schema is declared.
+    schema: func() -> result<list<u8>, string>;
+}
+
+/// Complete Component Model world for a sandboxed Cordis plugin.
+world plugin {
+    import service;
+    import events;
+    import fs;
+    export lifecycle;
+}
+
+/// Extended Component Model world for plugins that also export `config-schema`.
+world plugin-with-schema {
+    include plugin;
+    export config-schema;
+}

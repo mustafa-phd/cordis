@@ -355,9 +355,11 @@ pub fn format_help(name: Option<&str>) -> String {
         "  -y, --yes                         Skip interactive prompts and use defaults".to_string(),
         String::new(),
         "Next steps after scaffolding:".to_string(),
-        "  rust-app:    cargo check && cargo test && cargo run && cordis check && cordis doctor && cordis run"
+        "  rust-app:           cargo check && cargo test && cargo run && cordis check && cordis doctor && cordis run"
             .to_string(),
-        "  wasm-plugin: cargo test && cordis dev  (or: cordis keygen && cordis build --release --sign-key ./cordis.key && cordis run --trust-key ./cordis.pub)"
+        "  wasm-plugin:        cargo test && cordis dev  (or: cordis keygen && cordis build --release --sign-key ./cordis.key && cordis run --trust-key ./cordis.pub)"
+            .to_string(),
+        "  wasm-plugin-c/go/python/js: build WASI Preview 2 component, then cordis keygen && cordis sign-wasm <plugin.wasm> --key ./cordis.ml-dsa-65.sk && cordis run --trust-key ./cordis.ml-dsa-65.pk"
             .to_string(),
     ]
     .join("\n")

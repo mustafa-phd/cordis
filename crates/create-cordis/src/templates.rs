@@ -9,19 +9,35 @@ pub struct TemplateFile {
     pub contents: &'static str,
 }
 
+/// Canonical `cordis:plugin@0.1.0` WIT contract embedded at compile time from
+/// `crates/cordis-wasm-host/wit/cordis-plugin.wit` so scaffolded templates stay in sync.
+pub const CANONICAL_CORDIS_PLUGIN_WIT: &str =
+    include_str!("../../cordis-wasm-host/wit/cordis-plugin.wit");
+
 /// Built-in offline starter templates bundled into `create-cordis`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BuiltinTemplate {
     RustApp,
     WasmPlugin,
+    WasmPluginC,
+    WasmPluginGo,
+    WasmPluginPython,
+    WasmPluginJs,
 }
 
 /// All built-in offline templates in interactive selection order.
-pub const BUILTIN_TEMPLATES: &[BuiltinTemplate] =
-    &[BuiltinTemplate::RustApp, BuiltinTemplate::WasmPlugin];
+pub const BUILTIN_TEMPLATES: &[BuiltinTemplate] = &[
+    BuiltinTemplate::RustApp,
+    BuiltinTemplate::WasmPlugin,
+    BuiltinTemplate::WasmPluginC,
+    BuiltinTemplate::WasmPluginGo,
+    BuiltinTemplate::WasmPluginPython,
+    BuiltinTemplate::WasmPluginJs,
+];
 
 /// Comma-separated list of supported built-in template names.
-pub const SUPPORTED_TEMPLATE_NAMES: &str = "rust-app, wasm-plugin";
+pub const SUPPORTED_TEMPLATE_NAMES: &str =
+    "rust-app, wasm-plugin, wasm-plugin-c, wasm-plugin-go, wasm-plugin-python, wasm-plugin-js";
 
 impl BuiltinTemplate {
     /// O(1) lookup of a built-in template by its canonical CLI name.
@@ -29,6 +45,10 @@ impl BuiltinTemplate {
         match name {
             "rust-app" => Some(Self::RustApp),
             "wasm-plugin" => Some(Self::WasmPlugin),
+            "wasm-plugin-c" => Some(Self::WasmPluginC),
+            "wasm-plugin-go" => Some(Self::WasmPluginGo),
+            "wasm-plugin-python" => Some(Self::WasmPluginPython),
+            "wasm-plugin-js" => Some(Self::WasmPluginJs),
             _ => None,
         }
     }
@@ -38,6 +58,10 @@ impl BuiltinTemplate {
         match self {
             Self::RustApp => "rust-app",
             Self::WasmPlugin => "wasm-plugin",
+            Self::WasmPluginC => "wasm-plugin-c",
+            Self::WasmPluginGo => "wasm-plugin-go",
+            Self::WasmPluginPython => "wasm-plugin-python",
+            Self::WasmPluginJs => "wasm-plugin-js",
         }
     }
 
@@ -48,7 +72,19 @@ impl BuiltinTemplate {
                 "Cordis Rust app (cordis-core, cordis-server, ntex, tokio, serde, futures-util, postcard)"
             }
             Self::WasmPlugin => {
-                "Cordis WASM Component Model plugin (cordis:plugin@0.1.0, cordis-guest, wasm32-wasip2, postcard)"
+                "Cordis Rust WASM Component Model plugin (cordis:plugin@0.1.0, cordis-guest, wasm32-wasip2, postcard)"
+            }
+            Self::WasmPluginC => {
+                "Cordis C WASM Component Model plugin (cordis:plugin@0.1.0, wit-bindgen, wasi-sdk, postcard)"
+            }
+            Self::WasmPluginGo => {
+                "Cordis Go WASM Component Model plugin (cordis:plugin@0.1.0, TinyGo wasip2, postcard)"
+            }
+            Self::WasmPluginPython => {
+                "Cordis Python WASM Component Model plugin (cordis:plugin@0.1.0, componentize-py, postcard)"
+            }
+            Self::WasmPluginJs => {
+                "Cordis JS/TS WASM Component Model plugin (cordis:plugin@0.1.0, jco componentize, postcard)"
             }
         }
     }
@@ -58,6 +94,10 @@ impl BuiltinTemplate {
         match self {
             Self::RustApp => RUST_APP_FILES,
             Self::WasmPlugin => WASM_PLUGIN_FILES,
+            Self::WasmPluginC => WASM_PLUGIN_C_FILES,
+            Self::WasmPluginGo => WASM_PLUGIN_GO_FILES,
+            Self::WasmPluginPython => WASM_PLUGIN_PYTHON_FILES,
+            Self::WasmPluginJs => WASM_PLUGIN_JS_FILES,
         }
     }
 }
@@ -569,6 +609,10 @@ mod tests {
 "#,
     },
     TemplateFile {
+        path: "wit/cordis-plugin.wit",
+        contents: CANONICAL_CORDIS_PLUGIN_WIT,
+    },
+    TemplateFile {
         path: ".gitignore",
         contents: "/target\n",
     },
@@ -602,12 +646,914 @@ cordis run --trust-key ./cordis.pub
     },
 ];
 
+const WASM_PLUGIN_C_FILES: &[TemplateFile] = &[
+    TemplateFile {
+        path: "wit/cordis-plugin.wit",
+        contents: CANONICAL_CORDIS_PLUGIN_WIT,
+    },
+    TemplateFile {
+        path: "cordis.yml",
+        contents: r#"# Cordis configuration for {{project_name}} (cordis:plugin@0.1.0, C / WASI Preview 2)
+# Build, sign with ML-DSA-65, and run under strict trust verification:
+#   make
+#   cordis keygen
+#   cordis sign-wasm ./build/{{crate_name}}.wasm --key ./cordis.ml-dsa-65.sk
+#   cordis verify-wasm ./build/{{crate_name}}.wasm --trust-key ./cordis.ml-dsa-65.pk
+#   cordis run --trust-key ./cordis.ml-dsa-65.pk
+- id: {{project_name}}
+  name: ./build/{{crate_name}}.wasm
+  config:
+    greeting: Hello
+"#,
+    },
+    TemplateFile {
+        path: "Makefile",
+        contents: r#"WASI_SDK_PATH ?= /opt/wasi-sdk
+CC            := $(WASI_SDK_PATH)/bin/clang
+WIT_BINDGEN   ?= wit-bindgen
+WASM_TOOLS    ?= wasm-tools
+OUT_DIR       := build
+GEN_DIR       := gen
+TARGET_WASM   := $(OUT_DIR)/{{crate_name}}.wasm
+
+.PHONY: all bindings clean
+
+all: $(TARGET_WASM)
+
+bindings:
+	mkdir -p $(GEN_DIR)
+	$(WIT_BINDGEN) c wit --world plugin --out-dir $(GEN_DIR)
+
+$(TARGET_WASM): bindings src/plugin.c
+	mkdir -p $(OUT_DIR)
+	$(CC) --target=wasm32-wasip2 -O2 -mexec-model=reactor \
+		-I$(GEN_DIR) \
+		src/plugin.c $(GEN_DIR)/plugin.c $(GEN_DIR)/plugin_component_type.o \
+		-o $(TARGET_WASM)
+
+clean:
+	rm -rf $(OUT_DIR) $(GEN_DIR)
+"#,
+    },
+    TemplateFile {
+        path: "src/plugin.c",
+        contents: r#"/*
+ * Minimal C WebAssembly Component Model plugin for Cordis (`cordis:plugin@0.1.0`).
+ *
+ * Uses compact binary `postcard` framing (varint length-prefixed UTF-8 strings +
+ * unsigned LEB128 varint u32) across the WIT boundary — never JSON.
+ */
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include "plugin.h"
+
+#define MAX_TEXT_LEN 256
+#define PLUGIN_NAME "{{project_name}}"
+
+static char g_greeting[MAX_TEXT_LEN] = "Hello";
+
+static bool read_varint_u32(const uint8_t *buf, size_t len, size_t *offset, uint32_t *out) {
+    uint32_t result = 0;
+    uint32_t shift = 0;
+    while (*offset < len && shift < 35) {
+        uint8_t byte = buf[(*offset)++];
+        result |= (uint32_t)(byte & 0x7Fu) << shift;
+        if ((byte & 0x80u) == 0) {
+            *out = result;
+            return true;
+        }
+        shift += 7;
+    }
+    return false;
+}
+
+static bool write_varint_u32(uint8_t *buf, size_t cap, size_t *offset, uint32_t value) {
+    do {
+        if (*offset >= cap) {
+            return false;
+        }
+        uint8_t byte = (uint8_t)(value & 0x7Fu);
+        value >>= 7;
+        if (value != 0) {
+            byte |= 0x80u;
+        }
+        buf[(*offset)++] = byte;
+    } while (value != 0);
+    return true;
+}
+
+static bool read_postcard_string(
+    const uint8_t *buf,
+    size_t len,
+    size_t *offset,
+    char *out,
+    size_t out_cap
+) {
+    uint32_t str_len = 0;
+    if (!read_varint_u32(buf, len, offset, &str_len)) {
+        return false;
+    }
+    if ((size_t)str_len > len - *offset || (size_t)str_len >= out_cap) {
+        return false;
+    }
+    memcpy(out, buf + *offset, str_len);
+    out[str_len] = '\0';
+    *offset += str_len;
+    return true;
+}
+
+static bool write_postcard_string(uint8_t *buf, size_t cap, size_t *offset, const char *str) {
+    size_t str_len = strlen(str);
+    if (!write_varint_u32(buf, cap, offset, (uint32_t)str_len)) {
+        return false;
+    }
+    if (str_len > cap - *offset) {
+        return false;
+    }
+    memcpy(buf + *offset, str, str_len);
+    *offset += str_len;
+    return true;
+}
+
+static void trim_ascii_whitespace(const char *src, char *dst, size_t dst_cap, const char *fallback) {
+    while (*src == ' ' || *src == '\t' || *src == '\r' || *src == '\n') {
+        src++;
+    }
+    size_t len = strlen(src);
+    while (len > 0 && (src[len - 1] == ' ' || src[len - 1] == '\t' ||
+                       src[len - 1] == '\r' || src[len - 1] == '\n')) {
+        len--;
+    }
+    if (len == 0) {
+        strncpy(dst, fallback, dst_cap - 1);
+        dst[dst_cap - 1] = '\0';
+        return;
+    }
+    if (len >= dst_cap) {
+        len = dst_cap - 1;
+    }
+    memcpy(dst, src, len);
+    dst[len] = '\0';
+}
+
+bool exports_cordis_plugin_lifecycle_init(
+    plugin_list_u8_t *config,
+    plugin_list_u8_t *ret,
+    plugin_string_t *err
+) {
+    size_t offset = 0;
+    char raw_greeting[MAX_TEXT_LEN];
+    if (config->len > 0 && read_postcard_string(config->ptr, config->len, &offset, raw_greeting, sizeof(raw_greeting))) {
+        trim_ascii_whitespace(raw_greeting, g_greeting, sizeof(g_greeting), "Hello");
+    } else {
+        strncpy(g_greeting, "Hello", sizeof(g_greeting) - 1);
+        g_greeting[sizeof(g_greeting) - 1] = '\0';
+    }
+    ret->ptr = NULL;
+    ret->len = 0;
+    (void)err;
+    return true;
+}
+
+bool exports_cordis_plugin_lifecycle_on_event(
+    plugin_string_t *event_name,
+    plugin_list_u8_t *payload,
+    plugin_list_u8_t *ret,
+    plugin_string_t *err
+) {
+    if (event_name->len == 7 && memcmp(event_name->ptr, "request", 7) == 0) {
+        size_t offset = 0;
+        char raw_name[MAX_TEXT_LEN];
+        uint32_t count = 0;
+        if (!read_postcard_string(payload->ptr, payload->len, &offset, raw_name, sizeof(raw_name)) ||
+            !read_varint_u32(payload->ptr, payload->len, &offset, &count)) {
+            plugin_string_dup(err, "invalid postcard PluginRequest payload");
+            return false;
+        }
+
+        char clean_name[MAX_TEXT_LEN];
+        trim_ascii_whitespace(raw_name, clean_name, sizeof(clean_name), "world");
+
+        char greeting_out[MAX_TEXT_LEN * 2];
+        size_t g_len = strlen(g_greeting);
+        size_t n_len = strlen(clean_name);
+        if (g_len + 2 + n_len + 1 >= sizeof(greeting_out)) {
+            plugin_string_dup(err, "formatted greeting exceeds buffer");
+            return false;
+        }
+        memcpy(greeting_out, g_greeting, g_len);
+        greeting_out[g_len] = ',';
+        greeting_out[g_len + 1] = ' ';
+        memcpy(greeting_out + g_len + 2, clean_name, n_len);
+        greeting_out[g_len + 2 + n_len] = '!';
+        greeting_out[g_len + 2 + n_len + 1] = '\0';
+
+        uint32_t next_count = (count == UINT32_MAX) ? UINT32_MAX : (count + 1u);
+
+        uint8_t out_buf[1024];
+        size_t out_len = 0;
+        if (!write_postcard_string(out_buf, sizeof(out_buf), &out_len, greeting_out) ||
+            !write_varint_u32(out_buf, sizeof(out_buf), &out_len, next_count) ||
+            !write_postcard_string(out_buf, sizeof(out_buf), &out_len, PLUGIN_NAME)) {
+            plugin_string_dup(err, "failed to encode postcard PluginResponse");
+            return false;
+        }
+
+        uint8_t *heap_buf = (uint8_t *)malloc(out_len);
+        if (heap_buf == NULL) {
+            plugin_string_dup(err, "out of memory");
+            return false;
+        }
+        memcpy(heap_buf, out_buf, out_len);
+        ret->ptr = heap_buf;
+        ret->len = out_len;
+        return true;
+    }
+
+    if (event_name->len == 10 && memcmp(event_name->ptr, "host_greet", 10) == 0) {
+        plugin_string_t svc;
+        plugin_string_t method;
+        plugin_string_set(&svc, "greeter");
+        plugin_string_set(&method, "greet");
+        return cordis_plugin_service_call(&svc, &method, payload, ret, err);
+    }
+
+    ret->ptr = NULL;
+    ret->len = 0;
+    return true;
+}
+
+bool exports_cordis_plugin_lifecycle_dispose(plugin_string_t *err) {
+    uint8_t out_buf[256];
+    size_t out_len = 0;
+    if (write_postcard_string(out_buf, sizeof(out_buf), &out_len, PLUGIN_NAME)) {
+        plugin_string_t topic;
+        plugin_list_u8_t data = { .ptr = out_buf, .len = out_len };
+        plugin_string_t emit_err;
+        plugin_string_set(&topic, "lifecycle:disposed");
+        if (!cordis_plugin_events_emit(&topic, &data, &emit_err)) {
+            plugin_string_free(&emit_err);
+        }
+    }
+    (void)err;
+    return true;
+}
+"#,
+    },
+    TemplateFile {
+        path: ".gitignore",
+        contents: "/build\n/gen\n*.wasm.sig\n*.sk\n*.pk\n",
+    },
+    TemplateFile {
+        path: "README.md",
+        contents: r#"# {{project_name}}
+
+Minimal C WebAssembly Component Model plugin (`cordis:plugin@0.1.0`) targeting WASI Preview 2 (`wasm32-wasip2`) with binary `postcard` framing (zero JSON across the WIT boundary).
+
+## Prerequisites
+
+- [`wit-bindgen`](https://github.com/bytecodealliance/wit-bindgen) (`wit-bindgen c`)
+- [`wasi-sdk`](https://github.com/WebAssembly/wasi-sdk) (`WASI_SDK_PATH` pointing to your `wasi-sdk` installation with `wasm32-wasip2` support)
+- `cordis` CLI (`cordis keygen`, `cordis sign-wasm`, `cordis verify-wasm`, `cordis run`)
+
+## Binary `postcard` Contract
+
+All payloads crossing `cordis:plugin@0.1.0` (`lifecycle.init`, `lifecycle.on-event`, `service.call`, `events.emit`) use compact binary `postcard` encoding (never JSON):
+
+- `PluginConfig { greeting: String }` — varint byte length + UTF-8 bytes
+- `PluginRequest { name: String, count: u32 }` — varint string + unsigned LEB128 `u32`
+- `PluginResponse { greeting: String, count: u32, plugin: String }` — varint string + unsigned LEB128 `u32` + varint string
+
+## Build, Sign, and Run
+
+```bash
+# 1. Generate WIT bindings and compile to a WASI Preview 2 component
+make
+
+# 2. Generate an ML-DSA-65 signing keypair and sign the .wasm component
+cordis keygen
+cordis sign-wasm ./build/{{crate_name}}.wasm --key ./cordis.ml-dsa-65.sk
+cordis verify-wasm ./build/{{crate_name}}.wasm --trust-key ./cordis.ml-dsa-65.pk
+
+# 3. Run under strict ML-DSA-65 verification
+cordis run --trust-key ./cordis.ml-dsa-65.pk
+```
+"#,
+    },
+];
+
+const WASM_PLUGIN_GO_FILES: &[TemplateFile] = &[
+    TemplateFile {
+        path: "wit/cordis-plugin.wit",
+        contents: CANONICAL_CORDIS_PLUGIN_WIT,
+    },
+    TemplateFile {
+        path: "cordis.yml",
+        contents: r#"# Cordis configuration for {{project_name}} (cordis:plugin@0.1.0, Go / TinyGo WASI Preview 2)
+# Build, sign with ML-DSA-65, and run under strict trust verification:
+#   tinygo build -target=wasip2 --wit-package ./wit --wit-world plugin -o ./build/{{crate_name}}.wasm .
+#   cordis keygen
+#   cordis sign-wasm ./build/{{crate_name}}.wasm --key ./cordis.ml-dsa-65.sk
+#   cordis verify-wasm ./build/{{crate_name}}.wasm --trust-key ./cordis.ml-dsa-65.pk
+#   cordis run --trust-key ./cordis.ml-dsa-65.pk
+- id: {{project_name}}
+  name: ./build/{{crate_name}}.wasm
+  config:
+    greeting: Hello
+"#,
+    },
+    TemplateFile {
+        path: "go.mod",
+        contents: r#"module {{project_name}}
+
+go 1.23
+
+require go.bytecodealliance.org/cm v0.2.2
+"#,
+    },
+    TemplateFile {
+        path: "main.go",
+        contents: r#"// Minimal Go (TinyGo WASI Preview 2) WebAssembly Component Model plugin for Cordis
+// (`cordis:plugin@0.1.0`) using binary `postcard` framing (zero JSON across the WIT boundary).
+package main
+
+import (
+	"encoding/binary"
+	"errors"
+	"math"
+	"strings"
+
+	"go.bytecodealliance.org/cm"
+
+	"internal/gen/cordis/plugin/events"
+	"internal/gen/cordis/plugin/lifecycle"
+	"internal/gen/cordis/plugin/service"
+)
+
+const pluginName = "{{project_name}}"
+
+var configuredGreeting = "Hello"
+
+// PluginConfig mirrors the host postcard `PluginConfig { greeting: String }`.
+type PluginConfig struct {
+	Greeting string
+}
+
+// PluginRequest mirrors the host postcard `PluginRequest { name: String, count: u32 }`.
+type PluginRequest struct {
+	Name  string
+	Count uint32
+}
+
+// PluginResponse mirrors the host postcard `PluginResponse { greeting: String, count: u32, plugin: String }`.
+type PluginResponse struct {
+	Greeting string
+	Count    uint32
+	Plugin   string
+}
+
+func appendPostcardString(dst []byte, s string) []byte {
+	dst = binary.AppendUvarint(dst, uint64(len(s)))
+	return append(dst, s...)
+}
+
+func readPostcardString(src []byte) (string, []byte, error) {
+	n, read := binary.Uvarint(src)
+	if read <= 0 || n > uint64(len(src)-read) {
+		return "", nil, errors.New("invalid postcard string length")
+	}
+	start := read
+	end := read + int(n)
+	return string(src[start:end]), src[end:], nil
+}
+
+func decodePluginConfig(data []byte) (PluginConfig, error) {
+	greeting, _, err := readPostcardString(data)
+	if err != nil {
+		return PluginConfig{}, err
+	}
+	return PluginConfig{Greeting: greeting}, nil
+}
+
+func decodePluginRequest(data []byte) (PluginRequest, error) {
+	name, rest, err := readPostcardString(data)
+	if err != nil {
+		return PluginRequest{}, err
+	}
+	count, read := binary.Uvarint(rest)
+	if read <= 0 || count > math.MaxUint32 {
+		return PluginRequest{}, errors.New("invalid postcard u32 count")
+	}
+	return PluginRequest{Name: name, Count: uint32(count)}, nil
+}
+
+func encodePluginResponse(resp PluginResponse) []byte {
+	out := make([]byte, 0, len(resp.Greeting)+len(resp.Plugin)+16)
+	out = appendPostcardString(out, resp.Greeting)
+	out = binary.AppendUvarint(out, uint64(resp.Count))
+	out = appendPostcardString(out, resp.Plugin)
+	return out
+}
+
+func init() {
+	lifecycle.Exports.Init = func(config cm.List[uint8]) cm.Result[string, cm.List[uint8], string] {
+		raw := config.Slice()
+		if len(raw) > 0 {
+			cfg, err := decodePluginConfig(raw)
+			if err != nil {
+				return cm.Err[cm.Result[string, cm.List[uint8], string]](err.Error())
+			}
+			if trimmed := strings.TrimSpace(cfg.Greeting); trimmed != "" {
+				configuredGreeting = trimmed
+			}
+		}
+		return cm.OK[cm.Result[string, cm.List[uint8], string]](cm.ToList([]byte(nil)))
+	}
+
+	lifecycle.Exports.OnEvent = func(eventName string, payload cm.List[uint8]) cm.Result[string, cm.List[uint8], string] {
+		switch eventName {
+		case "request":
+			req, err := decodePluginRequest(payload.Slice())
+			if err != nil {
+				return cm.Err[cm.Result[string, cm.List[uint8], string]](err.Error())
+			}
+			name := strings.TrimSpace(req.Name)
+			if name == "" {
+				name = "world"
+			}
+			nextCount := req.Count
+			if nextCount < math.MaxUint32 {
+				nextCount++
+			}
+			resp := PluginResponse{
+				Greeting: configuredGreeting + ", " + name + "!",
+				Count:    nextCount,
+				Plugin:   pluginName,
+			}
+			return cm.OK[cm.Result[string, cm.List[uint8], string]](cm.ToList(encodePluginResponse(resp)))
+		case "host_greet":
+			return service.Call("greeter", "greet", payload)
+		default:
+			return cm.OK[cm.Result[string, cm.List[uint8], string]](cm.ToList([]byte(nil)))
+		}
+	}
+
+	lifecycle.Exports.Dispose = func() cm.Result[string, struct{}, string] {
+		encodedName := appendPostcardString(nil, pluginName)
+		_ = events.Emit("lifecycle:disposed", cm.ToList(encodedName))
+		return cm.OK[cm.Result[string, struct{}, string]](struct{}{})
+	}
+}
+
+func main() {}
+"#,
+    },
+    TemplateFile {
+        path: ".gitignore",
+        contents: "/build\n/internal/gen\n*.wasm.sig\n*.sk\n*.pk\n",
+    },
+    TemplateFile {
+        path: "README.md",
+        contents: r#"# {{project_name}}
+
+Minimal Go WebAssembly Component Model plugin (`cordis:plugin@0.1.0`) targeting WASI Preview 2 (`wasip2`) via TinyGo with binary `postcard` framing (zero JSON across the WIT boundary).
+
+## Prerequisites
+
+- [TinyGo `>=0.34`](https://tinygo.org/) with `-target=wasip2`
+- [`wit-bindgen-go`](https://pkg.go.dev/go.bytecodealliance.org/cmd/wit-bindgen-go)
+- `cordis` CLI (`cordis keygen`, `cordis sign-wasm`, `cordis verify-wasm`, `cordis run`)
+
+## Binary `postcard` Contract
+
+All payloads crossing `cordis:plugin@0.1.0` use compact binary `postcard` encoding (never JSON):
+
+- `PluginConfig { greeting: String }`
+- `PluginRequest { name: String, count: u32 }`
+- `PluginResponse { greeting: String, count: u32, plugin: String }`
+
+## Build, Sign, and Run
+
+```bash
+# 1. Generate Go WIT bindings and compile to a WASI Preview 2 component
+wit-bindgen-go generate --world plugin --out internal/gen ./wit
+mkdir -p build
+tinygo build -target=wasip2 --wit-package ./wit --wit-world plugin -o ./build/{{crate_name}}.wasm .
+
+# 2. Generate an ML-DSA-65 signing keypair and sign the .wasm component
+cordis keygen
+cordis sign-wasm ./build/{{crate_name}}.wasm --key ./cordis.ml-dsa-65.sk
+cordis verify-wasm ./build/{{crate_name}}.wasm --trust-key ./cordis.ml-dsa-65.pk
+
+# 3. Run under strict ML-DSA-65 verification
+cordis run --trust-key ./cordis.ml-dsa-65.pk
+```
+"#,
+    },
+];
+
+const WASM_PLUGIN_PYTHON_FILES: &[TemplateFile] = &[
+    TemplateFile {
+        path: "wit/cordis-plugin.wit",
+        contents: CANONICAL_CORDIS_PLUGIN_WIT,
+    },
+    TemplateFile {
+        path: "cordis.yml",
+        contents: r#"# Cordis configuration for {{project_name}} (cordis:plugin@0.1.0, Python / componentize-py)
+# Build, sign with ML-DSA-65, and run under strict trust verification:
+#   componentize-py -d wit -w plugin componentize app -o ./build/{{crate_name}}.wasm
+#   cordis keygen
+#   cordis sign-wasm ./build/{{crate_name}}.wasm --key ./cordis.ml-dsa-65.sk
+#   cordis verify-wasm ./build/{{crate_name}}.wasm --trust-key ./cordis.ml-dsa-65.pk
+#   cordis run --trust-key ./cordis.ml-dsa-65.pk
+- id: {{project_name}}
+  name: ./build/{{crate_name}}.wasm
+  config:
+    greeting: Hello
+"#,
+    },
+    TemplateFile {
+        path: "pyproject.toml",
+        contents: r#"[project]
+name = "{{project_name}}"
+version = "0.1.0"
+description = "Cordis WebAssembly Component Model plugin (cordis:plugin@0.1.0) built with componentize-py"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["componentize-py>=0.16"]
+"#,
+    },
+    TemplateFile {
+        path: "app.py",
+        contents: r#""""Minimal Python WebAssembly Component Model plugin for Cordis (`cordis:plugin@0.1.0`).
+
+Exchanges compact binary `postcard` payloads (varint length-prefixed UTF-8 strings +
+unsigned LEB128 varint u32) across the WIT boundary — never JSON.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import plugin
+from plugin.imports import events, service
+
+PLUGIN_NAME = "{{project_name}}"
+MAX_U32 = 0xFFFF_FFFF
+
+
+@dataclass
+class PluginConfig:
+    greeting: str
+
+
+@dataclass
+class PluginRequest:
+    name: str
+    count: int
+
+
+@dataclass
+class PluginResponse:
+    greeting: str
+    count: int
+    plugin: str
+
+
+def encode_varint(value: int) -> bytes:
+    if value < 0:
+        raise ValueError("postcard varint must be non-negative")
+    out = bytearray()
+    while True:
+        byte = value & 0x7F
+        value >>= 7
+        if value:
+            out.append(byte | 0x80)
+        else:
+            out.append(byte)
+            break
+    return bytes(out)
+
+
+def decode_varint(data: bytes, offset: int) -> tuple[int, int]:
+    result = 0
+    shift = 0
+    while offset < len(data) and shift < 35:
+        byte = data[offset]
+        offset += 1
+        result |= (byte & 0x7F) << shift
+        if (byte & 0x80) == 0:
+            return result, offset
+        shift += 7
+    raise ValueError("truncated or malformed postcard varint")
+
+
+def encode_postcard_str(text: str) -> bytes:
+    raw = text.encode("utf-8")
+    return encode_varint(len(raw)) + raw
+
+
+def decode_postcard_str(data: bytes, offset: int) -> tuple[str, int]:
+    length, offset = decode_varint(data, offset)
+    end = offset + length
+    if end > len(data):
+        raise ValueError("truncated postcard string")
+    return data[offset:end].decode("utf-8"), end
+
+
+def decode_plugin_config(data: bytes) -> PluginConfig:
+    greeting, _ = decode_postcard_str(data, 0)
+    return PluginConfig(greeting=greeting)
+
+
+def decode_plugin_request(data: bytes) -> PluginRequest:
+    name, offset = decode_postcard_str(data, 0)
+    count, _ = decode_varint(data, offset)
+    if count > MAX_U32:
+        raise ValueError("postcard u32 overflow")
+    return PluginRequest(name=name, count=count)
+
+
+def encode_plugin_response(resp: PluginResponse) -> bytes:
+    return (
+        encode_postcard_str(resp.greeting)
+        + encode_varint(resp.count)
+        + encode_postcard_str(resp.plugin)
+    )
+
+
+class Lifecycle(plugin.exports.Lifecycle):
+    def __init__(self) -> None:
+        self._greeting = "Hello"
+
+    def init(self, config: bytes) -> bytes:
+        if config:
+            parsed = decode_plugin_config(config)
+            trimmed = parsed.greeting.strip()
+            self._greeting = trimmed if trimmed else "Hello"
+        return b""
+
+    def on_event(self, event_name: str, payload: bytes) -> bytes:
+        if event_name == "request":
+            req = decode_plugin_request(payload)
+            name = req.name.strip() or "world"
+            next_count = min(req.count + 1, MAX_U32)
+            resp = PluginResponse(
+                greeting=f"{self._greeting}, {name}!",
+                count=next_count,
+                plugin=PLUGIN_NAME,
+            )
+            return encode_plugin_response(resp)
+        if event_name == "host_greet":
+            return service.call("greeter", "greet", payload)
+        return b""
+
+    def dispose(self) -> None:
+        events.emit("lifecycle:disposed", encode_postcard_str(PLUGIN_NAME))
+"#,
+    },
+    TemplateFile {
+        path: ".gitignore",
+        contents: "/build\n/__pycache__\n/plugin\n*.wasm.sig\n*.sk\n*.pk\n",
+    },
+    TemplateFile {
+        path: "README.md",
+        contents: r#"# {{project_name}}
+
+Minimal Python WebAssembly Component Model plugin (`cordis:plugin@0.1.0`) targeting WASI Preview 2 via [`componentize-py`](https://github.com/bytecodealliance/componentize-py) with binary `postcard` framing (zero JSON across the WIT boundary).
+
+## Prerequisites
+
+- Python `>=3.11` and `componentize-py` (`pip install componentize-py`)
+- `cordis` CLI (`cordis keygen`, `cordis sign-wasm`, `cordis verify-wasm`, `cordis run`)
+
+## Binary `postcard` Contract
+
+All payloads crossing `cordis:plugin@0.1.0` use compact binary `postcard` encoding (never JSON):
+
+- `PluginConfig { greeting: String }`
+- `PluginRequest { name: String, count: u32 }`
+- `PluginResponse { greeting: String, count: u32, plugin: String }`
+
+## Build, Sign, and Run
+
+```bash
+# 1. Generate Python WIT bindings (optional for type checking) and compile to a WASI Preview 2 component
+mkdir -p build
+componentize-py -d wit -w plugin bindings .
+componentize-py -d wit -w plugin componentize app -o ./build/{{crate_name}}.wasm
+
+# 2. Generate an ML-DSA-65 signing keypair and sign the .wasm component
+cordis keygen
+cordis sign-wasm ./build/{{crate_name}}.wasm --key ./cordis.ml-dsa-65.sk
+cordis verify-wasm ./build/{{crate_name}}.wasm --trust-key ./cordis.ml-dsa-65.pk
+
+# 3. Run under strict ML-DSA-65 verification
+cordis run --trust-key ./cordis.ml-dsa-65.pk
+```
+"#,
+    },
+];
+
+const WASM_PLUGIN_JS_FILES: &[TemplateFile] = &[
+    TemplateFile {
+        path: "wit/cordis-plugin.wit",
+        contents: CANONICAL_CORDIS_PLUGIN_WIT,
+    },
+    TemplateFile {
+        path: "cordis.yml",
+        contents: r#"# Cordis configuration for {{project_name}} (cordis:plugin@0.1.0, JS/TS / jco componentize)
+# Build, sign with ML-DSA-65, and run under strict trust verification:
+#   npm run build
+#   cordis keygen
+#   cordis sign-wasm ./build/{{crate_name}}.wasm --key ./cordis.ml-dsa-65.sk
+#   cordis verify-wasm ./build/{{crate_name}}.wasm --trust-key ./cordis.ml-dsa-65.pk
+#   cordis run --trust-key ./cordis.ml-dsa-65.pk
+- id: {{project_name}}
+  name: ./build/{{crate_name}}.wasm
+  config:
+    greeting: Hello
+"#,
+    },
+    TemplateFile {
+        path: "package.json",
+        contents: r#"{
+  "name": "{{project_name}}",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "mkdir -p build && npx jco componentize src/plugin.js --wit wit --world-name plugin -o build/{{crate_name}}.wasm"
+  },
+  "devDependencies": {
+    "@bytecodealliance/componentize-js": "^0.18.0",
+    "@bytecodealliance/jco": "^1.11.0"
+  }
+}
+"#,
+    },
+    TemplateFile {
+        path: "src/plugin.js",
+        contents: r#"// Minimal JavaScript/TypeScript WebAssembly Component Model plugin for Cordis
+// (`cordis:plugin@0.1.0`) built with `jco componentize` and binary `postcard` framing
+// (zero JSON across the WIT boundary).
+
+import { call as callService } from 'cordis:plugin/service@0.1.0';
+import { emit as emitEvent } from 'cordis:plugin/events@0.1.0';
+
+const PLUGIN_NAME = '{{project_name}}';
+const MAX_U32 = 0xffff_ffff;
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+
+let configuredGreeting = 'Hello';
+
+function encodeVarint(value) {
+  let n = value >>> 0;
+  const bytes = [];
+  do {
+    let byte = n & 0x7f;
+    n >>>= 7;
+    if (n !== 0) byte |= 0x80;
+    bytes.push(byte);
+  } while (n !== 0);
+  return bytes;
+}
+
+function decodeVarint(bytes, offset) {
+  let result = 0;
+  let shift = 0;
+  while (offset < bytes.length && shift < 35) {
+    const byte = bytes[offset++];
+    result |= (byte & 0x7f) << shift;
+    if ((byte & 0x80) === 0) {
+      return [result >>> 0, offset];
+    }
+    shift += 7;
+  }
+  throw new Error('truncated or malformed postcard varint');
+}
+
+function encodePostcardString(text) {
+  const utf8 = encoder.encode(text);
+  return [...encodeVarint(utf8.length), ...utf8];
+}
+
+function decodePostcardString(bytes, offset) {
+  const [len, nextOffset] = decodeVarint(bytes, offset);
+  const end = nextOffset + len;
+  if (end > bytes.length) {
+    throw new Error('truncated postcard string');
+  }
+  return [decoder.decode(bytes.subarray(nextOffset, end)), end];
+}
+
+function decodePluginConfig(bytes) {
+  const [greeting] = decodePostcardString(bytes, 0);
+  return { greeting };
+}
+
+function decodePluginRequest(bytes) {
+  const [name, offset] = decodePostcardString(bytes, 0);
+  const [count] = decodeVarint(bytes, offset);
+  return { name, count };
+}
+
+function encodePluginResponse(resp) {
+  return Uint8Array.from([
+    ...encodePostcardString(resp.greeting),
+    ...encodeVarint(resp.count),
+    ...encodePostcardString(resp.plugin),
+  ]);
+}
+
+export const lifecycle = {
+  init(config) {
+    if (config && config.length > 0) {
+      const parsed = decodePluginConfig(config);
+      const trimmed = parsed.greeting.trim();
+      configuredGreeting = trimmed.length > 0 ? trimmed : 'Hello';
+    }
+    return new Uint8Array(0);
+  },
+
+  onEvent(eventName, payload) {
+    if (eventName === 'request') {
+      const req = decodePluginRequest(payload);
+      const name = req.name.trim() || 'world';
+      const nextCount = req.count < MAX_U32 ? req.count + 1 : MAX_U32;
+      return encodePluginResponse({
+        greeting: `${configuredGreeting}, ${name}!`,
+        count: nextCount,
+        plugin: PLUGIN_NAME,
+      });
+    }
+    if (eventName === 'host_greet') {
+      return callService('greeter', 'greet', payload);
+    }
+    return new Uint8Array(0);
+  },
+
+  dispose() {
+    emitEvent('lifecycle:disposed', Uint8Array.from(encodePostcardString(PLUGIN_NAME)));
+  },
+};
+"#,
+    },
+    TemplateFile {
+        path: ".gitignore",
+        contents: "/build\n/node_modules\n*.wasm.sig\n*.sk\n*.pk\n",
+    },
+    TemplateFile {
+        path: "README.md",
+        contents: r#"# {{project_name}}
+
+Minimal JavaScript/TypeScript WebAssembly Component Model plugin (`cordis:plugin@0.1.0`) targeting WASI Preview 2 via [`jco componentize`](https://bytecodealliance.github.io/jco/) with binary `postcard` framing (zero JSON across the WIT boundary).
+
+## Prerequisites
+
+- Node.js `>=22` with `@bytecodealliance/jco` and `@bytecodealliance/componentize-js`
+- `cordis` CLI (`cordis keygen`, `cordis sign-wasm`, `cordis verify-wasm`, `cordis run`)
+
+## Binary `postcard` Contract
+
+All payloads crossing `cordis:plugin@0.1.0` use compact binary `postcard` encoding (never JSON):
+
+- `PluginConfig { greeting: String }`
+- `PluginRequest { name: String, count: u32 }`
+- `PluginResponse { greeting: String, count: u32, plugin: String }`
+
+## Build, Sign, and Run
+
+```bash
+# 1. Install dev dependencies and compile to a WASI Preview 2 component
+npm install
+npm run build
+
+# 2. Generate an ML-DSA-65 signing keypair and sign the .wasm component
+cordis keygen
+cordis sign-wasm ./build/{{crate_name}}.wasm --key ./cordis.ml-dsa-65.sk
+cordis verify-wasm ./build/{{crate_name}}.wasm --trust-key ./cordis.ml-dsa-65.pk
+
+# 3. Run under strict ML-DSA-65 verification
+cordis run --trust-key ./cordis.ml-dsa-65.pk
+```
+"#,
+    },
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn builtin_template_lookup_and_metadata() {
+        assert_eq!(BUILTIN_TEMPLATES.len(), 6);
         assert_eq!(
             BuiltinTemplate::from_name("rust-app"),
             Some(BuiltinTemplate::RustApp)
@@ -616,12 +1562,29 @@ mod tests {
             BuiltinTemplate::from_name("wasm-plugin"),
             Some(BuiltinTemplate::WasmPlugin)
         );
+        assert_eq!(
+            BuiltinTemplate::from_name("wasm-plugin-c"),
+            Some(BuiltinTemplate::WasmPluginC)
+        );
+        assert_eq!(
+            BuiltinTemplate::from_name("wasm-plugin-go"),
+            Some(BuiltinTemplate::WasmPluginGo)
+        );
+        assert_eq!(
+            BuiltinTemplate::from_name("wasm-plugin-python"),
+            Some(BuiltinTemplate::WasmPluginPython)
+        );
+        assert_eq!(
+            BuiltinTemplate::from_name("wasm-plugin-js"),
+            Some(BuiltinTemplate::WasmPluginJs)
+        );
         assert_eq!(BuiltinTemplate::from_name("@cordisjs/boilerplate"), None);
         assert_eq!(BuiltinTemplate::from_name("ts-app"), None);
         assert_eq!(BuiltinTemplate::from_name(""), None);
 
         for &tpl in BUILTIN_TEMPLATES {
             assert_eq!(BuiltinTemplate::from_name(tpl.name()), Some(tpl));
+            assert!(SUPPORTED_TEMPLATE_NAMES.contains(tpl.name()));
             assert!(!tpl.description().is_empty());
             assert!(!tpl.files().is_empty());
             for file in tpl.files() {
@@ -784,19 +1747,64 @@ mod tests {
         assert!(rust_main.contains("cordis_server"));
         assert!(rust_main.contains("POSTCARD_CONTENT_TYPE"));
 
-        for file in BuiltinTemplate::WasmPlugin.files() {
-            for forbidden in [
-                "wasm-bindgen",
-                "wasm_bindgen",
-                "js-sys",
-                "serde-wasm-bindgen",
-            ] {
-                assert!(
-                    !file.contents.contains(forbidden),
-                    "wasm-plugin file {} must not reference {forbidden}",
-                    file.path
-                );
+        for &tpl in &[
+            BuiltinTemplate::WasmPlugin,
+            BuiltinTemplate::WasmPluginC,
+            BuiltinTemplate::WasmPluginGo,
+            BuiltinTemplate::WasmPluginPython,
+            BuiltinTemplate::WasmPluginJs,
+        ] {
+            let wit_file = tpl
+                .files()
+                .iter()
+                .find(|f| f.path == "wit/cordis-plugin.wit")
+                .unwrap_or_else(|| panic!("{} must embed wit/cordis-plugin.wit", tpl.name()));
+            assert_eq!(
+                wit_file.contents,
+                CANONICAL_CORDIS_PLUGIN_WIT,
+                "{} wit/cordis-plugin.wit must match crates/cordis-wasm-host/wit/cordis-plugin.wit",
+                tpl.name()
+            );
+
+            for file in tpl.files() {
+                for forbidden in [
+                    "wasm-bindgen",
+                    "wasm_bindgen",
+                    "js-sys",
+                    "serde-wasm-bindgen",
+                ] {
+                    assert!(
+                        !file.contents.contains(forbidden),
+                        "{} file {} must not reference {forbidden}",
+                        tpl.name(),
+                        file.path
+                    );
+                }
             }
+        }
+
+        for &tpl in &[
+            BuiltinTemplate::WasmPluginC,
+            BuiltinTemplate::WasmPluginGo,
+            BuiltinTemplate::WasmPluginPython,
+            BuiltinTemplate::WasmPluginJs,
+        ] {
+            let readme = tpl
+                .files()
+                .iter()
+                .find(|f| f.path == "README.md")
+                .unwrap_or_else(|| panic!("{} must include README.md", tpl.name()))
+                .contents;
+            assert!(
+                readme.contains("cordis sign-wasm"),
+                "{} README.md must document cordis sign-wasm",
+                tpl.name()
+            );
+            assert!(
+                readme.contains("postcard"),
+                "{} README.md must document postcard binary framing",
+                tpl.name()
+            );
         }
     }
 }
