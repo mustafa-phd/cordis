@@ -33,10 +33,14 @@ Matches `.github/workflows/rust.yml` (applicable whenever a `Cargo.toml` is pres
 ```bash
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo clippy --locked --workspace --all-features --all-targets -- -D warnings
 cargo clippy --locked --workspace --target wasm32-unknown-unknown -- -D warnings
 cargo check --locked --workspace --all-targets
+cargo check --locked --workspace --all-features --all-targets
 cargo test --locked --workspace --all-targets
+cargo test --locked --workspace --all-features --all-targets
 cargo test --locked --workspace --doc
+cargo test --locked --workspace --all-features --doc
 cargo fmt --manifest-path examples/wasm-plugin/Cargo.toml -- --check
 cargo clippy --locked --manifest-path examples/wasm-plugin/Cargo.toml --all-targets -- -D warnings
 cargo clippy --locked --manifest-path examples/wasm-plugin/Cargo.toml --target wasm32-unknown-unknown -- -D warnings

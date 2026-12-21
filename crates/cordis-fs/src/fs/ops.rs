@@ -405,8 +405,11 @@ impl Fs {
         Ok(resolved)
     }
 
-    /// Resolve all symbolic links in `path` (when the mounted provider supports `realpath`) and
+    /// Resolve symbolic links in `path` (when the mounted provider supports `realpath`) and
     /// report metadata for the resolved entry in a single provider call.
+    ///
+    /// Leaf symbolic links are resolved only when `options.follow` is `true` or `path` ends
+    /// with `/`.
     pub async fn resolve_and_stat(
         &self,
         path: impl Into<PathInput>,
@@ -427,10 +430,22 @@ impl Fs {
                 follow_leaf,
             )
             .await?;
-        let result = mount
+        let result = match mount
             .provider
-            .resolve_and_stat(canonical, options.follow)
-            .await?;
+            .resolve_and_stat(canonical, follow_leaf)
+            .await
+        {
+            Ok(result) => result,
+            Err(err) => {
+                if let (Some(policy), Some(err_url)) = (&self.policy, &err.url)
+                    && !policy.permits(err_url, FsPermissionSet::READ)
+                {
+                    let msg = format!("intercept policy denied resolve_and_stat() for {url}");
+                    return Err(FsError::intercept_denied(Some(url), msg));
+                }
+                return Err(err);
+            }
+        };
         self.check_policy(&result.url, FsPermissionSet::READ, "resolve_and_stat")?;
         Ok(result)
     }

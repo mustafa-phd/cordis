@@ -1,0 +1,24 @@
+# {{project_name}}
+
+Minimal Cordis WebAssembly Component Model plugin (`cordis:plugin@0.1.0`) targeting `wasm32-wasip2` with `cordis-guest`, `serde`, and binary `postcard`.
+
+## Development
+
+`cordis dev` compiles, signs with an ephemeral in-memory ML-DSA-65 dev key, and hot-reloads under strict trust verification with zero extra flags:
+
+```bash
+cargo test
+cordis dev
+cordis check
+cordis doctor
+```
+
+## Signed Production Build
+
+Generate a persistent ML-DSA-65 keypair, sign the release build, and run with `--trust-key`:
+
+```bash
+cordis keygen
+cordis build --release --sign-key ./cordis.key
+cordis run --trust-key ./cordis.pub
+```

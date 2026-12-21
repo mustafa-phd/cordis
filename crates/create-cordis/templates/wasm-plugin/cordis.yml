@@ -1,0 +1,12 @@
+# Cordis configuration for {{project_name}} (cordis:plugin@0.1.0)
+# Develop with live reload using `cordis dev` (ephemeral ML-DSA-65 dev signing).
+# For signed production builds:
+#   cordis keygen
+#   cordis build --release --sign-key ./cordis.key
+#   cordis run --trust-key ./cordis.pub
+# Validate with `cordis check`, diagnose with `cordis doctor`, and run tests with `cargo test`.
+- id: {{project_name}}
+  name: ./target/wasm32-wasip2/release/{{crate_name}}.wasm
+  source: .
+  config:
+    greeting: Hello

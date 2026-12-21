@@ -249,3 +249,47 @@ async fn isolated_event_filtering() {
     assert_eq!(outer.load(Ordering::SeqCst), 0);
     assert_eq!(inner.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn isolate_named_batch_enforces_boundaries_and_empty_identity() {
+    let root = Context::new();
+    root.provide(Arc::new(Foo {
+        value: "root".to_owned(),
+    }))
+    .unwrap();
+    root.provide_named("bar", Arc::new("root-bar".to_owned()))
+        .unwrap();
+
+    // Empty batch returns identical ContextNode pointer.
+    let empty = root.isolate_named_batch(std::iter::empty::<(&str, Option<RealmId>)>());
+    assert!(root.ptr_eq(&empty));
+
+    let realm_foo = RealmId::new();
+    let realm_bar = RealmId::new();
+    let batch_ctx = root.isolate_named_batch([("foo", Some(realm_foo)), ("bar", Some(realm_bar))]);
+
+    assert_eq!(batch_ctx.realm_of("foo"), Some(realm_foo));
+    assert_eq!(batch_ctx.realm_of("bar"), Some(realm_bar));
+    assert!(batch_ctx.get_service::<Foo>().is_none());
+    assert!(batch_ctx.get_named::<String>("bar").is_none());
+
+    // Provide inside the batch-isolated context; root remains unaffected.
+    let fiber = batch_ctx
+        .use_component(Component::new(|c| {
+            c.provide(Arc::new(Foo {
+                value: "batch-foo".to_owned(),
+            }))?;
+            c.provide_named("bar", Arc::new("batch-bar".to_owned()))?;
+            assert_eq!(c.service::<Foo>().unwrap().value, "batch-foo");
+            assert_eq!(c.get_named::<String>("bar").unwrap().as_str(), "batch-bar");
+            Ok(EffectOutput::None)
+        }))
+        .unwrap();
+    fiber.await_active().await.unwrap();
+
+    assert_eq!(root.service::<Foo>().unwrap().value, "root");
+    assert_eq!(
+        root.get_named::<String>("bar").unwrap().as_str(),
+        "root-bar"
+    );
+}

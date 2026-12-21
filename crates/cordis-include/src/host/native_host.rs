@@ -330,12 +330,15 @@ impl SpecHostBoundary for NativeSpecHost {
         }
 
         let mut next_isolates = BTreeMap::new();
-        let mut next_ctx = self.base_ctx.clone();
         for (service, plan_realm_id) in &plan.new_own_entries {
             let core_realm = *self.local_realms.entry(*plan_realm_id).or_default();
-            next_ctx = next_ctx.isolate_named(service.clone(), Some(core_realm));
             next_isolates.insert(service.clone(), core_realm);
         }
+        let next_ctx = self.base_ctx.isolate_named_batch(
+            next_isolates
+                .iter()
+                .map(|(service, core_realm)| (service.clone(), Some(*core_realm))),
+        );
 
         self.effective_ctx = next_ctx;
         *self

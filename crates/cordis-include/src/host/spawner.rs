@@ -182,12 +182,17 @@ fn build_spec_spawner_internal(
 }
 
 fn apply_active_isolates(parent_ctx: &Context, active_isolates: &ActiveIsolateMap) -> Context {
-    let guard = active_isolates.lock().unwrap_or_else(|e| e.into_inner());
-    let mut ctx = parent_ctx.clone();
-    for (service, realm) in guard.iter() {
-        ctx = ctx.isolate_named(service.clone(), Some(*realm));
-    }
-    ctx
+    let entries: Vec<_> = {
+        let guard = active_isolates.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_empty() {
+            return parent_ctx.clone();
+        }
+        guard
+            .iter()
+            .map(|(service, realm)| (service.clone(), Some(*realm)))
+            .collect()
+    };
+    parent_ctx.isolate_named_batch(entries)
 }
 
 #[derive(Clone)]

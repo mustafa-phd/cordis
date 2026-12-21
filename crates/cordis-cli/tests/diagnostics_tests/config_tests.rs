@@ -197,6 +197,7 @@ mod native_config_tests {
         REDACTED_VALUE, run_config_with_process_env,
     };
     use cordis_config_core::{ConfigValue, decode_wire};
+    use sonic_rs::{JsonContainerTrait, JsonValueTrait};
 
     fn temp_workspace(tag: &str) -> PathBuf {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -310,19 +311,12 @@ mod native_config_tests {
         let ConfigOutput::Text(json_text) = json_out else {
             panic!("expected text JSON output");
         };
-        use sonic_rs::{JsonContainerTrait, JsonValueTrait};
         let parsed_json: sonic_rs::Value =
             sonic_rs::from_str(&json_text).expect("valid sonic-rs JSON");
-        assert_eq!(parsed_json[0]["config"]["host"].as_str(), Some("0.0.0.0"));
-        assert_eq!(parsed_json[0]["config"]["port"].as_str(), Some("8443"));
-        assert_eq!(
-            parsed_json[0]["config"]["mode_tag"].as_str(),
-            Some("staging-overlay")
-        );
-        assert_eq!(
-            parsed_json[0]["config"]["api_key"].as_str(),
-            Some(REDACTED_VALUE)
-        );
+        assert_eq!(parsed_json[0]["config"]["host"], "0.0.0.0");
+        assert_eq!(parsed_json[0]["config"]["port"], "8443");
+        assert_eq!(parsed_json[0]["config"]["mode_tag"], "staging-overlay");
+        assert_eq!(parsed_json[0]["config"]["api_key"], REDACTED_VALUE);
 
         // 4. --format postcard outputs binary bytes decodable via cordis_config_core::decode_wire
         let postcard_opts = ConfigOptions {
@@ -355,7 +349,7 @@ mod native_config_tests {
             sonic_rs::from_str(&origin_json_text).expect("valid origin JSON");
         let entries = origin_json["entries"].as_array().unwrap();
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0]["value"].as_str(), Some("8443"));
+        assert_eq!(entries[0]["value"], "8443");
         assert!(
             entries[0]["origin"]
                 .as_str()
