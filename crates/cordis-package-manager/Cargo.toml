@@ -16,6 +16,7 @@ serde = { workspace = true }
 flate2 = "1.1"
 futures-util = { workspace = true }
 saphyr-parser = "0.0.6"
+sonic-rs = "0.5"
 tokio = { workspace = true, features = ["fs", "io-util", "process", "rt", "sync", "time"] }
 
 [target.'cfg(unix)'.dependencies]

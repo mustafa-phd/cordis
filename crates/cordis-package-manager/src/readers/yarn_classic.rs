@@ -9,8 +9,8 @@ use serde::Deserialize;
 use tokio::sync::{Mutex, Semaphore};
 
 use crate::files::{CONCURRENCY_LIMIT, Locator, is_missing, posix_join, read_text, resolve_path};
-use crate::readers::ReaderError;
-use crate::state::{InstallState, PackageState, name_of, split_name};
+use crate::readers::{ReaderError, read_root_dependency_names, resolve_hoisted_dep};
+use crate::state::{InstallGraph, InstallState, PackageState, name_of, split_name};
 use crate::yarn_classic::parse_lock_versions;
 
 #[derive(Debug, Deserialize)]
@@ -33,6 +33,12 @@ struct PackageManifest {
     bundle_dependencies: Option<BundledDeps>,
     #[serde(default, rename = "bundledDependencies")]
     bundled_dependencies: Option<BundledDeps>,
+    #[serde(default)]
+    dependencies: BTreeMap<String, String>,
+    #[serde(default, rename = "optionalDependencies")]
+    optional_dependencies: BTreeMap<String, String>,
+    #[serde(default, rename = "peerDependencies")]
+    peer_dependencies: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -90,19 +96,26 @@ struct WalkContext {
     resolved: HashMap<String, HashMap<Option<String>, BTreeSet<String>>>,
     local_names: HashSet<String>,
     state: Mutex<InstallState>,
+    raw_deps: Mutex<Vec<(String, Vec<String>)>>,
     sem: Semaphore,
 }
 
 /// Read the install state of Yarn Classic from `node_modules/.yarn-integrity`, `yarn.lock`,
 /// and the `node_modules` directory tree.
 pub async fn read_yarn_classic_state(root: &Path) -> Result<InstallState, ReaderError> {
+    Ok(read_yarn_classic_graph(root).await?.state)
+}
+
+/// Read the install state and dependency graph of Yarn Classic from `node_modules/.yarn-integrity`,
+/// `yarn.lock`, `package.json`, and the `node_modules` directory tree.
+pub async fn read_yarn_classic_graph(root: &Path) -> Result<InstallGraph, ReaderError> {
     let integrity_path = resolve_path(root, "node_modules/.yarn-integrity");
     let lock_path = resolve_path(root, "yarn.lock");
     let (integrity_text, lock_text) =
         tokio::try_join!(read_text(&integrity_path), read_text(&lock_path),)?;
 
     let Some(integrity_text) = integrity_text else {
-        return Ok(InstallState::new());
+        return Ok(InstallGraph::default());
     };
 
     let integrity: YarnIntegrity = crate::json::from_str(&integrity_text)?;
@@ -132,6 +145,7 @@ pub async fn read_yarn_classic_state(root: &Path) -> Result<InstallState, Reader
         resolved,
         local_names,
         state: Mutex::new(InstallState::new()),
+        raw_deps: Mutex::new(Vec::new()),
         sem: Semaphore::new(CONCURRENCY_LIMIT),
     });
 
@@ -152,7 +166,31 @@ pub async fn read_yarn_classic_state(root: &Path) -> Result<InstallState, Reader
     join_all_tasks(handles).await?;
 
     let state = ctx.state.lock().await.clone();
-    Ok(state)
+    let raw_deps = ctx.raw_deps.lock().await.clone();
+
+    let root_dep_names = read_root_dependency_names(root).await?;
+    let mut root_dependencies = Vec::new();
+    for dep_name in root_dep_names {
+        let candidate = posix_join("node_modules", &dep_name);
+        if state.contains_key(&candidate) {
+            root_dependencies.push(candidate);
+        }
+    }
+
+    let mut edges = Vec::new();
+    for (parent_loc, dep_names) in raw_deps {
+        for dep_name in dep_names {
+            if let Some(child_loc) = resolve_hoisted_dep(&parent_loc, &dep_name, &state) {
+                edges.push((parent_loc.clone(), child_loc));
+            }
+        }
+    }
+
+    Ok(InstallGraph {
+        state,
+        root_dependencies,
+        edges,
+    })
 }
 
 async fn join_all_tasks(
@@ -276,6 +314,20 @@ async fn visit_package(
     };
     let manifest: PackageManifest = crate::json::from_str(&manifest_text)?;
     let key = name_of(&location);
+
+    let dep_names: Vec<String> = {
+        let mut set = BTreeSet::new();
+        set.extend(manifest.dependencies.keys().cloned());
+        set.extend(manifest.optional_dependencies.keys().cloned());
+        set.extend(manifest.peer_dependencies.keys().cloned());
+        set.into_iter().collect()
+    };
+    if !dep_names.is_empty() {
+        ctx.raw_deps
+            .lock()
+            .await
+            .push((location.clone(), dep_names));
+    }
 
     if is_symlink {
         let link_target = {
@@ -485,5 +537,57 @@ mod tests {
 
         let err = res.unwrap_err();
         assert!(matches!(err, ReaderError::Io(_)));
+    }
+
+    #[tokio::test]
+    async fn reads_yarn_classic_dependency_graph() {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "cordis-pm-yarn-classic-graph-{}-{seq}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(dir.join("node_modules/alpha")).unwrap();
+        std::fs::create_dir_all(dir.join("node_modules/beta")).unwrap();
+        std::fs::write(
+            dir.join("package.json"),
+            r#"{"name":"demo","dependencies":{"alpha":"^1.0.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("node_modules/.yarn-integrity"),
+            r#"{
+              "modulesFolders": ["node_modules"],
+              "lockfileEntries": {
+                "alpha@^1.0.0": "https://registry.example/alpha-1.0.0.tgz#sha1-a",
+                "beta@^2.0.0": "https://registry.example/beta-2.0.0.tgz#sha1-b"
+              }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("yarn.lock"),
+            "# yarn lockfile v1\n\nalpha@^1.0.0:\n  version \"1.0.0\"\n\nbeta@^2.0.0:\n  version \"2.0.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("node_modules/alpha/package.json"),
+            r#"{"name":"alpha","version":"1.0.0","dependencies":{"beta":"^2.0.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("node_modules/beta/package.json"),
+            r#"{"name":"beta","version":"2.0.0"}"#,
+        )
+        .unwrap();
+
+        let graph = read_yarn_classic_graph(&dir).await.unwrap();
+        let index = crate::state::PackageIndex::from_graph(graph);
+        let why = index.why("beta");
+        assert_eq!(why.paths.len(), 1);
+        assert!(why.paths[0].reaches_root);
+        let names: Vec<&str> = why.paths[0].nodes.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(names, vec!["beta", "alpha"]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

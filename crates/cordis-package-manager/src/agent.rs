@@ -12,11 +12,13 @@ use crate::files::resolve_path;
 use crate::manifest::ManifestValue;
 use crate::process::{Env, RunError, RunOptions, run, which};
 use crate::readers::{
-    PNPM_ISOLATED_VERSIONS, ReaderError, YARN_PNPM_LINKER_VERSIONS, read_npm_state,
-    read_pnpm_hoisted_state, read_pnpm_isolated_state, read_yarn_berry_hoisted_state,
-    read_yarn_berry_isolated_state, read_yarn_classic_state,
+    PNPM_ISOLATED_VERSIONS, ReaderError, YARN_PNPM_LINKER_VERSIONS, read_npm_graph, read_npm_state,
+    read_pnpm_hoisted_graph, read_pnpm_hoisted_state, read_pnpm_isolated_graph,
+    read_pnpm_isolated_state, read_yarn_berry_hoisted_graph, read_yarn_berry_hoisted_state,
+    read_yarn_berry_isolated_graph, read_yarn_berry_isolated_state, read_yarn_classic_graph,
+    read_yarn_classic_state,
 };
-use crate::state::InstallState;
+use crate::state::{InstallGraph, InstallState};
 use crate::version::is_in_range;
 use crate::wire::{LockfileMode, NetworkMode};
 
@@ -90,6 +92,8 @@ pub struct Adapter {
     pub kind: AgentKind,
     pub install_args: &'static [&'static str],
     pub recover_args: &'static [&'static str],
+    /// Static CLI arguments for JSON/NDJSON outdated inspection, or `None` when unsupported.
+    pub outdated_args: Option<&'static [&'static str]>,
     pub lockfiles: &'static [&'static str],
     pub restored_files: &'static [&'static str],
     install_table: [[&'static [&'static str]; NETWORK_MODE_COUNT]; LOCKFILE_MODE_COUNT],
@@ -138,6 +142,7 @@ pub const NPM_ADAPTER: Adapter = Adapter {
     kind: AgentKind::Npm,
     install_args: &["install", "--no-audit", "--no-fund"],
     recover_args: &["install", "--no-audit", "--no-fund", "--prefer-offline"],
+    outdated_args: Some(&["outdated", "--json"]),
     lockfiles: &["package-lock.json", "npm-shrinkwrap.json"],
     restored_files: &[".npmrc"],
     install_table: [
@@ -174,6 +179,7 @@ pub const PNPM_ADAPTER: Adapter = Adapter {
         "--config.confirmModulesPurge=false",
         "--config.optimisticRepeatInstall=false",
     ],
+    outdated_args: Some(&["outdated", "--format", "json"]),
     lockfiles: &["pnpm-lock.yaml"],
     restored_files: &["pnpm-workspace.yaml", ".npmrc"],
     install_table: [
@@ -251,6 +257,7 @@ pub const YARN_CLASSIC_ADAPTER: Adapter = Adapter {
         "--frozen-lockfile",
         "--prefer-offline",
     ],
+    outdated_args: Some(&["outdated", "--json"]),
     lockfiles: &["yarn.lock"],
     restored_files: &[".yarnrc", ".npmrc"],
     install_table: [
@@ -302,6 +309,7 @@ pub const YARN_BERRY_ADAPTER: Adapter = Adapter {
     kind: AgentKind::YarnBerry,
     install_args: &["install", "--no-immutable"],
     recover_args: &["install", "--immutable"],
+    outdated_args: None,
     lockfiles: &["yarn.lock"],
     restored_files: &[".yarnrc.yml", ".yarn/install-state.gz"],
     install_table: [
@@ -365,6 +373,21 @@ impl Agent {
             StateReaderKind::YarnBerryHoisted => read_yarn_berry_hoisted_state(&self.root).await,
             StateReaderKind::YarnBerryIsolated { install_state_path } => {
                 read_yarn_berry_isolated_state(&self.root, install_state_path).await
+            }
+        }
+    }
+
+    /// Read the current install state and parent-child dependency graph of the project
+    /// using the detected layout reader.
+    pub async fn read_graph(&self) -> Result<InstallGraph, ReaderError> {
+        match &self.reader {
+            StateReaderKind::Npm => read_npm_graph(&self.root).await,
+            StateReaderKind::PnpmHoisted => read_pnpm_hoisted_graph(&self.root).await,
+            StateReaderKind::PnpmIsolated => read_pnpm_isolated_graph(&self.root).await,
+            StateReaderKind::YarnClassic => read_yarn_classic_graph(&self.root).await,
+            StateReaderKind::YarnBerryHoisted => read_yarn_berry_hoisted_graph(&self.root).await,
+            StateReaderKind::YarnBerryIsolated { install_state_path } => {
+                read_yarn_berry_isolated_graph(&self.root, install_state_path).await
             }
         }
     }
@@ -1216,5 +1239,22 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exposes_static_outdated_args_for_each_adapter() {
+        assert_eq!(
+            adapter_for(AgentKind::Npm).outdated_args,
+            Some(&["outdated", "--json"][..])
+        );
+        assert_eq!(
+            adapter_for(AgentKind::Pnpm).outdated_args,
+            Some(&["outdated", "--format", "json"][..])
+        );
+        assert_eq!(
+            adapter_for(AgentKind::YarnClassic).outdated_args,
+            Some(&["outdated", "--json"][..])
+        );
+        assert_eq!(adapter_for(AgentKind::YarnBerry).outdated_args, None);
     }
 }

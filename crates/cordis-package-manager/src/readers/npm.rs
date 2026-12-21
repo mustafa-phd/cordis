@@ -1,15 +1,16 @@
 //! npm hoisted install-state reader (`node_modules/.package-lock.json`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use serde::Deserialize;
 
 use crate::files::{
-    CONCURRENCY_LIMIT, Locator, ManifestReader, read_text, resolve_path, run_bounded_map,
+    CONCURRENCY_LIMIT, Locator, ManifestReader, posix_join, read_text, resolve_path,
+    run_bounded_map,
 };
-use crate::readers::ReaderError;
-use crate::state::{InstallState, PackageState, name_of};
+use crate::readers::{ReaderError, read_root_dependency_names, resolve_hoisted_dep};
+use crate::state::{InstallGraph, InstallState, PackageState, name_of};
 
 #[derive(Debug, Deserialize)]
 struct NpmHiddenLockfile {
@@ -31,6 +32,14 @@ struct NpmLockEntry {
     link: bool,
     #[serde(default, rename = "inBundle")]
     in_bundle: bool,
+    #[serde(default)]
+    dependencies: BTreeMap<String, String>,
+    #[serde(default, rename = "devDependencies")]
+    dev_dependencies: BTreeMap<String, String>,
+    #[serde(default, rename = "optionalDependencies")]
+    optional_dependencies: BTreeMap<String, String>,
+    #[serde(default, rename = "peerDependencies")]
+    peer_dependencies: BTreeMap<String, String>,
 }
 
 fn identify(location: &str, packages: &BTreeMap<String, NpmLockEntry>) -> (String, bool) {
@@ -70,10 +79,16 @@ fn identify(location: &str, packages: &BTreeMap<String, NpmLockEntry>) -> (Strin
 
 /// Read the install state of a hoisted layout from npm's hidden lockfile `node_modules/.package-lock.json`.
 pub async fn read_npm_state(root: &Path) -> Result<InstallState, ReaderError> {
+    Ok(read_npm_graph(root).await?.state)
+}
+
+/// Read the install state and dependency graph from npm's hidden lockfile `node_modules/.package-lock.json`
+/// and root `package.json`.
+pub async fn read_npm_graph(root: &Path) -> Result<InstallGraph, ReaderError> {
     let mut state = InstallState::new();
     let Some(text) = read_text(&resolve_path(root, "node_modules/.package-lock.json")).await?
     else {
-        return Ok(state);
+        return Ok(InstallGraph::default());
     };
 
     let parsed: NpmHiddenLockfile = crate::json::from_str(&text)?;
@@ -182,7 +197,46 @@ pub async fn read_npm_state(root: &Path) -> Result<InstallState, ReaderError> {
         state.insert(location, pkg);
     }
 
-    Ok(state)
+    let mut root_dep_names = read_root_dependency_names(root).await?;
+    if let Some(root_entry) = packages.get("") {
+        root_dep_names.extend(root_entry.dependencies.keys().cloned());
+        root_dep_names.extend(root_entry.dev_dependencies.keys().cloned());
+        root_dep_names.extend(root_entry.optional_dependencies.keys().cloned());
+        root_dep_names.extend(root_entry.peer_dependencies.keys().cloned());
+    }
+
+    let mut root_dependencies = Vec::new();
+    for dep_name in root_dep_names {
+        let candidate = posix_join("node_modules", &dep_name);
+        if state.contains_key(&candidate) {
+            root_dependencies.push(candidate);
+        }
+    }
+
+    let mut edges = Vec::new();
+    for (location, entry) in &packages {
+        if !state.contains_key(location) {
+            continue;
+        }
+        let dep_names: BTreeSet<&str> = entry
+            .dependencies
+            .keys()
+            .chain(entry.optional_dependencies.keys())
+            .chain(entry.peer_dependencies.keys())
+            .map(String::as_str)
+            .collect();
+        for dep_name in dep_names {
+            if let Some(child_loc) = resolve_hoisted_dep(location, dep_name, &state) {
+                edges.push((location.clone(), child_loc));
+            }
+        }
+    }
+
+    Ok(InstallGraph {
+        state,
+        root_dependencies,
+        edges,
+    })
 }
 
 #[cfg(test)]
@@ -239,6 +293,55 @@ mod tests {
         assert_eq!(state["node_modules/linked"].name, "real-local");
         assert_eq!(state["node_modules/linked"].resolution, "link:local-pkg");
         assert!(state["node_modules/linked"].local);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn reads_npm_dependency_graph_including_nested_versions() {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("cordis-pm-npm-graph-{}-{seq}", std::process::id()));
+        std::fs::create_dir_all(dir.join("node_modules")).unwrap();
+        std::fs::write(
+            dir.join("package.json"),
+            r#"{"name":"demo","dependencies":{"alpha":"^1.0.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("node_modules/.package-lock.json"),
+            r#"{
+              "packages": {
+                "node_modules/alpha": {
+                  "version": "1.0.0",
+                  "integrity": "sha512-alpha",
+                  "dependencies": {
+                    "beta": "^2.0.0"
+                  }
+                },
+                "node_modules/beta": {
+                  "version": "2.0.0",
+                  "integrity": "sha512-beta",
+                  "dependencies": {
+                    "leaf": "^1.0.0"
+                  }
+                },
+                "node_modules/beta/node_modules/leaf": {
+                  "version": "1.2.3",
+                  "integrity": "sha512-leaf"
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+
+        let graph = read_npm_graph(&dir).await.unwrap();
+        let index = crate::state::PackageIndex::from_graph(graph);
+        let why = index.why("leaf");
+        assert_eq!(why.paths.len(), 1);
+        assert!(why.paths[0].reaches_root);
+        let names: Vec<&str> = why.paths[0].nodes.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(names, vec!["leaf", "beta", "alpha"]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

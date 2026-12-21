@@ -576,6 +576,7 @@ dependencies = [
  "postcard",
  "saphyr-parser",
  "serde",
+ "sonic-rs",
  "tokio",
 ]
 
