@@ -1,21 +1,26 @@
 //! Transport-agnostic streaming HTTP response decompression (`gzip`, `x-gzip`, `deflate`, `br`).
 //!
 //! Supports reverse-order stacked RFC 9110 `Content-Encoding` pipelines (up to 4 layers),
-//! RFC 1950 zlib + RFC 1951 raw `deflate` fallback, bounded per-poll output chunks for
-//! incremental SSE delivery, and streaming zip-bomb protection (`max_body_bytes` and
-//! `max_decompression_ratio`).
+//! RFC 1950 zlib + RFC 1951 raw `deflate` fallback, zero-copy `BytesMut` output slices,
+//! bounded per-poll output chunks for incremental SSE delivery, streaming zip-bomb
+//! protection (`max_body_bytes` and `max_decompression_ratio`), and automatic offloading
+//! of CPU-bound decompression above a configurable byte threshold to
+//! `tokio::task::spawn_blocking` on native targets.
 
 #[cfg(not(target_arch = "wasm32"))]
-use std::collections::VecDeque;
+mod offload;
 #[cfg(not(target_arch = "wasm32"))]
-use std::io::{self, BufRead, Read};
+mod pipeline;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests;
+
 #[cfg(not(target_arch = "wasm32"))]
 use std::pin::Pin;
 #[cfg(not(target_arch = "wasm32"))]
 use std::task::{Context, Poll};
 
 #[cfg(not(target_arch = "wasm32"))]
-use bytes::{Buf, Bytes};
+use bytes::Bytes;
 #[cfg(not(target_arch = "wasm32"))]
 use futures_util::Stream;
 
@@ -26,6 +31,11 @@ use crate::config::HttpHeaders;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::error::HttpError;
 
+#[cfg(not(target_arch = "wasm32"))]
+use offload::OffloadedDecompressor;
+#[cfg(not(target_arch = "wasm32"))]
+use pipeline::{DecompressPipeline, PipelineStep};
+
 /// Default `Accept-Encoding` header value negotiated when `auto_decompress` is enabled.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) const AUTO_ACCEPT_ENCODING: &str = "gzip, deflate, br";
@@ -34,18 +44,10 @@ pub(crate) const AUTO_ACCEPT_ENCODING: &str = "gzip, deflate, br";
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) const MAX_ENCODING_LAYERS: usize = 4;
 
-/// Fixed per-poll output chunk size (16 KiB) for bounded streaming decompression.
+/// Default byte threshold above which multi-stage decompression is offloaded to
+/// `tokio::task::spawn_blocking` instead of running inline on Tokio async worker threads.
 #[cfg(not(target_arch = "wasm32"))]
-const DECOMPRESS_CHUNK_BYTES: usize = 16 * 1024;
-
-/// Minimum decompressed byte count before applying `max_decompression_ratio` checks,
-/// avoiding false positives on tiny legitimate payloads.
-#[cfg(not(target_arch = "wasm32"))]
-const RATIO_CHECK_MIN_OUTPUT_BYTES: usize = 1024;
-
-/// Maximum initial bytes buffered for `deflate` RFC 1950 -> RFC 1951 fallback probing.
-#[cfg(not(target_arch = "wasm32"))]
-const DEFLATE_PROBE_BUFFER_LIMIT: usize = 64 * 1024;
+pub(crate) const DEFAULT_OFFLOAD_THRESHOLD_BYTES: usize = 32 * 1024;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -143,15 +145,24 @@ pub(crate) fn maybe_decompress_response(
 
     // Skip decompression on known-empty bodies (e.g. Content-Length: 0 or empty buffer).
     let has_transfer_encoding = response.headers.contains("transfer-encoding");
-    if response.body.is_known_empty()
-        || (!has_transfer_encoding && parse_content_length_header(&response.headers) == Some(0))
-    {
+    let known_compressed_len = if has_transfer_encoding {
+        None
+    } else {
+        parse_content_length_header(&response.headers)
+    };
+    if response.body.is_known_empty() || known_compressed_len == Some(0) {
         return Ok(());
     }
 
     let upstream = response.body.into_stream();
-    let decoded_stream =
-        DecompressStream::new(upstream, &layers, max_body_bytes, max_decompression_ratio);
+    let decoded_stream = DecompressStream::with_offload_threshold(
+        upstream,
+        &layers,
+        max_body_bytes,
+        max_decompression_ratio,
+        DEFAULT_OFFLOAD_THRESHOLD_BYTES,
+        known_compressed_len,
+    );
 
     response.headers.remove("content-encoding");
     response.headers.remove("content-length");
@@ -162,344 +173,102 @@ pub(crate) fn maybe_decompress_response(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-struct ChunkReader {
-    chunks: VecDeque<Bytes>,
-    eof: bool,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl ChunkReader {
-    fn new() -> Self {
-        Self {
-            chunks: VecDeque::new(),
-            eof: false,
-        }
-    }
-
-    fn from_bytes(data: Bytes, eof: bool) -> Self {
-        let mut chunks = VecDeque::new();
-        if !data.is_empty() {
-            chunks.push_back(data);
-        }
-        Self { chunks, eof }
-    }
-
-    fn push(&mut self, chunk: Bytes) {
-        if !chunk.is_empty() {
-            self.chunks.push_back(chunk);
-        }
-    }
-
-    fn set_eof(&mut self) {
-        self.eof = true;
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl BufRead for ChunkReader {
-    fn fill_buf(&mut self) -> io::Result<&[u8]> {
-        while self.chunks.front().is_some_and(Bytes::is_empty) {
-            self.chunks.pop_front();
-        }
-        if let Some(front) = self.chunks.front() {
-            Ok(front.as_ref())
-        } else if self.eof {
-            Ok(&[])
-        } else {
-            Err(io::Error::from(io::ErrorKind::WouldBlock))
-        }
-    }
-
-    fn consume(&mut self, amt: usize) {
-        let mut remaining = amt;
-        while remaining > 0 {
-            let Some(front) = self.chunks.front_mut() else {
-                break;
-            };
-            if remaining >= front.len() {
-                remaining -= front.len();
-                self.chunks.pop_front();
-            } else {
-                front.advance(remaining);
-                remaining = 0;
-            }
-        }
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl Read for ChunkReader {
-    fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
-        let buf = self.fill_buf()?;
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        let n = buf.len().min(dst.len());
-        dst[..n].copy_from_slice(&buf[..n]);
-        self.consume(n);
-        Ok(n)
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-enum StageRead {
-    Data(usize),
-    NeedsInput,
-    Eof,
-    Error(io::Error),
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-enum DeflateStage {
-    ZlibWithFallback {
-        decoder: Box<flate2::bufread::ZlibDecoder<ChunkReader>>,
-        saved_input: Vec<u8>,
-        eof: bool,
-        produced_any: bool,
+enum DecompressState {
+    Inline {
+        upstream: Option<BoxByteStream>,
+        pipeline: DecompressPipeline,
+        upstream_eof: bool,
+        offload_threshold: usize,
+        known_compressed_len: Option<u64>,
     },
-    Raw(Box<flate2::bufread::DeflateDecoder<ChunkReader>>),
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl DeflateStage {
-    fn new() -> Self {
-        Self::ZlibWithFallback {
-            decoder: Box::new(flate2::bufread::ZlibDecoder::new(ChunkReader::new())),
-            saved_input: Vec::new(),
-            eof: false,
-            produced_any: false,
-        }
-    }
-
-    fn push_input(&mut self, chunk: Bytes) {
-        match self {
-            Self::ZlibWithFallback {
-                decoder,
-                saved_input,
-                produced_any,
-                ..
-            } => {
-                if !*produced_any
-                    && saved_input.len().saturating_add(chunk.len()) <= DEFLATE_PROBE_BUFFER_LIMIT
-                {
-                    saved_input.extend_from_slice(&chunk);
-                }
-                decoder.get_mut().push(chunk);
-            }
-            Self::Raw(decoder) => decoder.get_mut().push(chunk),
-        }
-    }
-
-    fn set_eof(&mut self) {
-        match self {
-            Self::ZlibWithFallback { decoder, eof, .. } => {
-                *eof = true;
-                decoder.get_mut().set_eof();
-            }
-            Self::Raw(decoder) => decoder.get_mut().set_eof(),
-        }
-    }
-
-    fn read_output(&mut self, out: &mut [u8]) -> StageRead {
-        loop {
-            match self {
-                Self::ZlibWithFallback {
-                    decoder,
-                    saved_input,
-                    eof,
-                    produced_any,
-                } => match read_ignoring_interrupted(decoder.as_mut(), out) {
-                    Ok(n) if n > 0 => {
-                        if !*produced_any {
-                            *produced_any = true;
-                            saved_input.clear();
-                            saved_input.shrink_to_fit();
-                        }
-                        return StageRead::Data(n);
-                    }
-                    Ok(_) => {
-                        if *produced_any || saved_input.is_empty() {
-                            return StageRead::Eof;
-                        }
-                        // Zlib yielded 0 bytes without producing output on non-empty input:
-                        // retry with raw RFC 1951 deflate.
-                        let raw_bytes = Bytes::from(std::mem::take(saved_input));
-                        let was_eof = *eof;
-                        *self = Self::Raw(Box::new(flate2::bufread::DeflateDecoder::new(
-                            ChunkReader::from_bytes(raw_bytes, was_eof),
-                        )));
-                        continue;
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        return StageRead::NeedsInput;
-                    }
-                    Err(e) => {
-                        if !*produced_any && !saved_input.is_empty() {
-                            let raw_bytes = Bytes::from(std::mem::take(saved_input));
-                            let was_eof = *eof;
-                            *self = Self::Raw(Box::new(flate2::bufread::DeflateDecoder::new(
-                                ChunkReader::from_bytes(raw_bytes, was_eof),
-                            )));
-                            continue;
-                        }
-                        return StageRead::Error(e);
-                    }
-                },
-                Self::Raw(decoder) => {
-                    return map_read_result(read_ignoring_interrupted(decoder.as_mut(), out));
-                }
-            }
-        }
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-enum DecoderStage {
-    Gzip(Box<flate2::bufread::MultiGzDecoder<ChunkReader>>),
-    Deflate(DeflateStage),
-    Brotli(Box<brotli::Decompressor<ChunkReader>>),
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl DecoderStage {
-    fn from_encoding(encoding: ContentEncoding) -> Self {
-        match encoding {
-            ContentEncoding::Gzip => Self::Gzip(Box::new(flate2::bufread::MultiGzDecoder::new(
-                ChunkReader::new(),
-            ))),
-            ContentEncoding::Deflate => Self::Deflate(DeflateStage::new()),
-            ContentEncoding::Brotli => Self::Brotli(Box::new(brotli::Decompressor::new(
-                ChunkReader::new(),
-                4096,
-            ))),
-        }
-    }
-
-    fn push_input(&mut self, chunk: Bytes) {
-        match self {
-            Self::Gzip(dec) => dec.get_mut().push(chunk),
-            Self::Deflate(stage) => stage.push_input(chunk),
-            Self::Brotli(dec) => dec.get_mut().push(chunk),
-        }
-    }
-
-    fn set_eof(&mut self) {
-        match self {
-            Self::Gzip(dec) => dec.get_mut().set_eof(),
-            Self::Deflate(stage) => stage.set_eof(),
-            Self::Brotli(dec) => dec.get_mut().set_eof(),
-        }
-    }
-
-    fn read_output(&mut self, out: &mut [u8]) -> StageRead {
-        match self {
-            Self::Gzip(dec) => map_read_result(read_ignoring_interrupted(dec.as_mut(), out)),
-            Self::Deflate(stage) => stage.read_output(out),
-            Self::Brotli(dec) => map_read_result(read_ignoring_interrupted(dec.as_mut(), out)),
-        }
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn read_ignoring_interrupted<R: Read>(reader: &mut R, out: &mut [u8]) -> io::Result<usize> {
-    loop {
-        match reader.read(out) {
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            other => return other,
-        }
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn map_read_result(res: io::Result<usize>) -> StageRead {
-    match res {
-        Ok(0) => StageRead::Eof,
-        Ok(n) => StageRead::Data(n),
-        Err(e) if e.kind() == io::ErrorKind::WouldBlock => StageRead::NeedsInput,
-        Err(e) => StageRead::Error(e),
-    }
+    Offloaded(OffloadedDecompressor),
+    Finished,
 }
 
 /// Streaming multi-layer decompression wrapper enforcing `max_body_bytes` and
-/// `max_decompression_ratio` per output chunk.
+/// `max_decompression_ratio` per output chunk, offloading large streams to
+/// `tokio::task::spawn_blocking` with bounded channel backpressure.
 #[cfg(not(target_arch = "wasm32"))]
 struct DecompressStream {
-    upstream: Option<BoxByteStream>,
-    stages: Vec<DecoderStage>,
-    stage_eof_propagated: Vec<bool>,
-    stage_out_bytes: Vec<usize>,
-    scratch: Vec<u8>,
-    total_in: usize,
-    total_out: usize,
-    max_body_bytes: Option<usize>,
-    max_decompression_ratio: Option<usize>,
-    upstream_eof: bool,
-    finished: bool,
+    state: DecompressState,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl DecompressStream {
+    #[cfg(test)]
     fn new(
         upstream: BoxByteStream,
         layers: &[ContentEncoding],
         max_body_bytes: Option<usize>,
         max_decompression_ratio: Option<usize>,
     ) -> Self {
-        let stages: Vec<DecoderStage> = layers
-            .iter()
-            .copied()
-            .map(DecoderStage::from_encoding)
-            .collect();
-        let count = stages.len();
+        Self::with_offload_threshold(
+            upstream,
+            layers,
+            max_body_bytes,
+            max_decompression_ratio,
+            DEFAULT_OFFLOAD_THRESHOLD_BYTES,
+            None,
+        )
+    }
+
+    fn with_offload_threshold(
+        upstream: BoxByteStream,
+        layers: &[ContentEncoding],
+        max_body_bytes: Option<usize>,
+        max_decompression_ratio: Option<usize>,
+        offload_threshold: usize,
+        known_compressed_len: Option<u64>,
+    ) -> Self {
+        let pipeline = DecompressPipeline::new(layers, max_body_bytes, max_decompression_ratio);
         Self {
-            upstream: Some(upstream),
-            stages,
-            stage_eof_propagated: vec![false; count],
-            stage_out_bytes: vec![0; count],
-            scratch: vec![0u8; DECOMPRESS_CHUNK_BYTES],
-            total_in: 0,
-            total_out: 0,
-            max_body_bytes: max_body_bytes.filter(|&n| n > 0),
-            max_decompression_ratio: max_decompression_ratio.filter(|&n| n > 0),
-            upstream_eof: false,
-            finished: false,
+            state: DecompressState::Inline {
+                upstream: Some(upstream),
+                pipeline,
+                upstream_eof: false,
+                offload_threshold,
+                known_compressed_len,
+            },
         }
     }
 
-    fn fail(&mut self, err: HttpError) -> Poll<Option<Result<Bytes, HttpError>>> {
-        // Drop upstream immediately to cancel the underlying network stream.
-        self.upstream = None;
-        self.finished = true;
-        Poll::Ready(Some(Err(err)))
+    #[cfg(test)]
+    fn is_offloaded(&self) -> bool {
+        matches!(self.state, DecompressState::Offloaded(_))
     }
 
-    fn check_output_limits(&self, out_bytes: usize, is_final_stage: bool) -> Result<(), HttpError> {
-        if let Some(limit) = self.max_body_bytes {
-            // Intermediate stages in stacked encodings (e.g. br -> gzip) may include framing
-            // overhead slightly above small final limits; cap them safely while enforcing exact
-            // `limit` on the final decompressed output.
-            let effective_limit = if is_final_stage {
-                limit
-            } else {
-                limit.saturating_add(4096)
-            };
-            if out_bytes > effective_limit {
-                return Err(HttpError::decode_error(format!(
-                    "decompressed response body exceeds maximum size of {limit} bytes"
-                )));
-            }
+    fn should_promote(
+        pipeline: &DecompressPipeline,
+        offload_threshold: usize,
+        known_compressed_len: Option<u64>,
+    ) -> bool {
+        if offload_threshold == usize::MAX {
+            return false;
         }
-        if let Some(max_ratio) = self.max_decompression_ratio
-            && out_bytes > RATIO_CHECK_MIN_OUTPUT_BYTES
-        {
-            let allowed = self.total_in.max(1).saturating_mul(max_ratio);
-            if out_bytes > allowed {
-                return Err(HttpError::decode_error(format!(
-                    "decompressed response body exceeds maximum expansion ratio of {max_ratio}x"
-                )));
-            }
-        }
-        Ok(())
+        offload_threshold == 0
+            || known_compressed_len.is_some_and(|len| len >= offload_threshold as u64)
+            || pipeline.total_in() >= offload_threshold
+            || pipeline.total_out() >= offload_threshold
+    }
+
+    fn try_promote_to_offloaded(&mut self) -> bool {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return false;
+        };
+        let prev = std::mem::replace(&mut self.state, DecompressState::Finished);
+        let DecompressState::Inline {
+            upstream,
+            pipeline,
+            upstream_eof,
+            ..
+        } = prev
+        else {
+            self.state = prev;
+            return false;
+        };
+        let offloaded = OffloadedDecompressor::spawn(&handle, pipeline, upstream, upstream_eof);
+        self.state = DecompressState::Offloaded(offloaded);
+        true
     }
 }
 
@@ -509,306 +278,96 @@ impl Stream for DecompressStream {
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.as_mut().get_mut();
-        if this.finished {
-            return Poll::Ready(None);
-        }
-
-        let last_idx = this.stages.len() - 1;
         loop {
-            // 1. Drain the final decompression stage first so output chunks are yielded
-            //    incrementally with bounded memory.
-            match this.stages[last_idx].read_output(&mut this.scratch) {
-                StageRead::Data(n) => {
-                    this.total_out = this.total_out.saturating_add(n);
-                    this.stage_out_bytes[last_idx] = this.total_out;
-                    if let Err(err) = this.check_output_limits(this.total_out, true) {
-                        return this.fail(err);
+            match &mut this.state {
+                DecompressState::Finished => return Poll::Ready(None),
+                DecompressState::Offloaded(offloaded) => match offloaded.poll_next(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Some(Ok(chunk))) => return Poll::Ready(Some(Ok(chunk))),
+                    Poll::Ready(Some(Err(err))) => {
+                        this.state = DecompressState::Finished;
+                        return Poll::Ready(Some(Err(err)));
                     }
-                    return Poll::Ready(Some(Ok(Bytes::copy_from_slice(&this.scratch[..n]))));
-                }
-                StageRead::Eof => {
-                    this.upstream = None;
-                    this.finished = true;
-                    return Poll::Ready(None);
-                }
-                StageRead::Error(err) => {
-                    return this.fail(
-                        HttpError::decode_error(format!(
-                            "failed to decompress response body: {err}"
-                        ))
-                        .with_cause(err),
-                    );
-                }
-                StageRead::NeedsInput => {}
-            }
-
-            // 2. Pump intermediate stages from right to left so downstream stages receive data.
-            let mut progressed = false;
-            for idx in (0..last_idx).rev() {
-                if this.stage_eof_propagated[idx] {
-                    continue;
-                }
-                match this.stages[idx].read_output(&mut this.scratch) {
-                    StageRead::Data(n) => {
-                        this.stage_out_bytes[idx] = this.stage_out_bytes[idx].saturating_add(n);
-                        if let Err(err) = this.check_output_limits(this.stage_out_bytes[idx], false)
-                        {
-                            return this.fail(err);
-                        }
-                        let chunk = Bytes::copy_from_slice(&this.scratch[..n]);
-                        this.stages[idx + 1].push_input(chunk);
-                        progressed = true;
-                        break;
-                    }
-                    StageRead::Eof => {
-                        this.stage_eof_propagated[idx] = true;
-                        this.stages[idx + 1].set_eof();
-                        progressed = true;
-                        break;
-                    }
-                    StageRead::Error(err) => {
-                        return this.fail(
-                            HttpError::decode_error(format!(
-                                "failed to decompress response body: {err}"
-                            ))
-                            .with_cause(err),
-                        );
-                    }
-                    StageRead::NeedsInput => {}
-                }
-            }
-            if progressed {
-                continue;
-            }
-
-            // 3. All stages need more input: poll the upstream compressed byte stream.
-            if this.upstream_eof {
-                this.finished = true;
-                return Poll::Ready(None);
-            }
-            let Some(upstream) = this.upstream.as_mut() else {
-                this.finished = true;
-                return Poll::Ready(None);
-            };
-            match upstream.as_mut().poll_next(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Some(Ok(chunk))) => {
-                    if chunk.is_empty() {
-                        continue;
-                    }
-                    this.total_in = this.total_in.saturating_add(chunk.len());
-                    this.stages[0].push_input(chunk);
-                }
-                Poll::Ready(Some(Err(err))) => {
-                    return this.fail(err);
-                }
-                Poll::Ready(None) => {
-                    this.upstream = None;
-                    this.upstream_eof = true;
-                    // Empty wire body: skip decoding without error.
-                    if this.total_in == 0 {
-                        this.finished = true;
+                    Poll::Ready(None) => {
+                        this.state = DecompressState::Finished;
                         return Poll::Ready(None);
                     }
-                    this.stages[0].set_eof();
+                },
+                DecompressState::Inline {
+                    pipeline,
+                    offload_threshold,
+                    known_compressed_len,
+                    ..
+                } => {
+                    if Self::should_promote(pipeline, *offload_threshold, *known_compressed_len)
+                        && this.try_promote_to_offloaded()
+                    {
+                        continue;
+                    }
+                    // Re-borrow after potential promotion check.
+                    let DecompressState::Inline {
+                        upstream,
+                        pipeline,
+                        upstream_eof,
+                        offload_threshold,
+                        ..
+                    } = &mut this.state
+                    else {
+                        continue;
+                    };
+
+                    match pipeline.step() {
+                        PipelineStep::Output(chunk) => return Poll::Ready(Some(Ok(chunk))),
+                        PipelineStep::Eof => {
+                            this.state = DecompressState::Finished;
+                            return Poll::Ready(None);
+                        }
+                        PipelineStep::Error(err) => {
+                            this.state = DecompressState::Finished;
+                            return Poll::Ready(Some(Err(err)));
+                        }
+                        PipelineStep::NeedsInput => {}
+                    }
+
+                    if *upstream_eof {
+                        this.state = DecompressState::Finished;
+                        return Poll::Ready(None);
+                    }
+                    let Some(stream_in) = upstream.as_mut() else {
+                        this.state = DecompressState::Finished;
+                        return Poll::Ready(None);
+                    };
+                    match stream_in.as_mut().poll_next(cx) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Some(Ok(chunk))) => {
+                            if chunk.is_empty() {
+                                continue;
+                            }
+                            pipeline.push_input(chunk);
+                            if *offload_threshold != usize::MAX
+                                && pipeline.total_in() >= *offload_threshold
+                                && this.try_promote_to_offloaded()
+                            {
+                                continue;
+                            }
+                        }
+                        Poll::Ready(Some(Err(err))) => {
+                            this.state = DecompressState::Finished;
+                            return Poll::Ready(Some(Err(err)));
+                        }
+                        Poll::Ready(None) => {
+                            *upstream = None;
+                            *upstream_eof = true;
+                            // Empty wire body: skip decoding without error.
+                            if pipeline.total_in() == 0 {
+                                this.state = DecompressState::Finished;
+                                return Poll::Ready(None);
+                            }
+                            pipeline.set_eof();
+                        }
+                    }
                 }
             }
         }
-    }
-}
-
-#[cfg(all(test, not(target_arch = "wasm32")))]
-mod tests {
-    use super::*;
-    use crate::error::HttpErrorCode;
-    use flate2::Compression;
-    use flate2::write::{DeflateEncoder, GzEncoder, ZlibEncoder};
-    use futures_util::{StreamExt, stream};
-    use std::io::Write;
-
-    fn gzip_bytes(data: &[u8]) -> Vec<u8> {
-        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
-        enc.write_all(data).unwrap();
-        enc.finish().unwrap()
-    }
-
-    fn zlib_bytes(data: &[u8]) -> Vec<u8> {
-        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
-        enc.write_all(data).unwrap();
-        enc.finish().unwrap()
-    }
-
-    fn raw_deflate_bytes(data: &[u8]) -> Vec<u8> {
-        let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
-        enc.write_all(data).unwrap();
-        enc.finish().unwrap()
-    }
-
-    fn brotli_bytes(data: &[u8]) -> Vec<u8> {
-        let mut out = Vec::new();
-        {
-            let mut enc = brotli::CompressorWriter::new(&mut out, 4096, 4, 22);
-            enc.write_all(data).unwrap();
-        }
-        out
-    }
-
-    fn one_byte_chunks(data: Vec<u8>) -> BoxByteStream {
-        Box::pin(stream::iter(
-            data.into_iter().map(|b| Ok(Bytes::copy_from_slice(&[b]))),
-        ))
-    }
-
-    #[test]
-    fn parse_content_encodings_handles_reverse_order_identity_and_limits() {
-        let mut h = HttpHeaders::new();
-        assert_eq!(parse_content_encodings(&h), ParsedEncodings::None);
-
-        h.set("content-encoding", "identity");
-        assert_eq!(parse_content_encodings(&h), ParsedEncodings::None);
-
-        h.set("content-encoding", "GZIP, br");
-        assert_eq!(
-            parse_content_encodings(&h),
-            ParsedEncodings::Layers(vec![ContentEncoding::Brotli, ContentEncoding::Gzip])
-        );
-
-        h.set("content-encoding", "x-gzip");
-        h.append("content-encoding", "deflate");
-        assert_eq!(
-            parse_content_encodings(&h),
-            ParsedEncodings::Layers(vec![ContentEncoding::Deflate, ContentEncoding::Gzip])
-        );
-
-        h.set("content-encoding", "gzip, deflate, br, gzip");
-        assert!(matches!(
-            parse_content_encodings(&h),
-            ParsedEncodings::Layers(ref l) if l.len() == 4
-        ));
-
-        h.set("content-encoding", "gzip, deflate, br, gzip, br");
-        assert_eq!(
-            parse_content_encodings(&h),
-            ParsedEncodings::TooManyLayers(5)
-        );
-
-        h.set("content-encoding", "zstd");
-        assert_eq!(parse_content_encodings(&h), ParsedEncodings::Unsupported);
-    }
-
-    #[tokio::test]
-    async fn streaming_decompress_all_codecs_and_stacked_one_byte_at_a_time() {
-        let payload = b"hello cordis-http streaming decompression across 1-byte chunks! ".repeat(8);
-
-        // gzip
-        let gz = gzip_bytes(&payload);
-        let mut s = DecompressStream::new(
-            one_byte_chunks(gz),
-            &[ContentEncoding::Gzip],
-            Some(1024 * 1024),
-            Some(100),
-        );
-        let mut out = Vec::new();
-        while let Some(c) = s.next().await {
-            out.extend_from_slice(&c.unwrap());
-        }
-        assert_eq!(out, payload);
-
-        // zlib deflate (RFC 1950)
-        let zl = zlib_bytes(&payload);
-        let mut s = DecompressStream::new(
-            one_byte_chunks(zl),
-            &[ContentEncoding::Deflate],
-            Some(1024 * 1024),
-            Some(100),
-        );
-        let mut out = Vec::new();
-        while let Some(c) = s.next().await {
-            out.extend_from_slice(&c.unwrap());
-        }
-        assert_eq!(out, payload);
-
-        // raw deflate (RFC 1951 fallback)
-        let raw = raw_deflate_bytes(&payload);
-        let mut s = DecompressStream::new(
-            one_byte_chunks(raw),
-            &[ContentEncoding::Deflate],
-            Some(1024 * 1024),
-            Some(100),
-        );
-        let mut out = Vec::new();
-        while let Some(c) = s.next().await {
-            out.extend_from_slice(&c.unwrap());
-        }
-        assert_eq!(out, payload);
-
-        // brotli
-        let br = brotli_bytes(&payload);
-        let mut s = DecompressStream::new(
-            one_byte_chunks(br),
-            &[ContentEncoding::Brotli],
-            Some(1024 * 1024),
-            Some(100),
-        );
-        let mut out = Vec::new();
-        while let Some(c) = s.next().await {
-            out.extend_from_slice(&c.unwrap());
-        }
-        assert_eq!(out, payload);
-
-        // stacked: Content-Encoding: gzip, br -> decode br first, then gzip
-        let stacked = brotli_bytes(&gzip_bytes(&payload));
-        let mut s = DecompressStream::new(
-            one_byte_chunks(stacked),
-            &[ContentEncoding::Brotli, ContentEncoding::Gzip],
-            Some(1024 * 1024),
-            Some(100),
-        );
-        let mut out = Vec::new();
-        while let Some(c) = s.next().await {
-            out.extend_from_slice(&c.unwrap());
-        }
-        assert_eq!(out, payload);
-    }
-
-    #[tokio::test]
-    async fn zip_bomb_aborts_on_max_body_bytes_and_ratio_cap() {
-        // 256 KiB of zeros compresses to ~300 bytes in gzip (~850x ratio).
-        let bomb = gzip_bytes(&vec![0u8; 256 * 1024]);
-
-        // 1. Fails fast on max_body_bytes.
-        let bomb_for_size = bomb.clone();
-        let mut s = DecompressStream::new(
-            Box::pin(stream::once(async move { Ok(Bytes::from(bomb_for_size)) })),
-            &[ContentEncoding::Gzip],
-            Some(32 * 1024),
-            None,
-        );
-        let mut err = None;
-        while let Some(item) = s.next().await {
-            if let Err(e) = item {
-                err = Some(e);
-                break;
-            }
-        }
-        let err = err.expect("expected max_body_bytes decode error");
-        assert_eq!(err.code(), Some(HttpErrorCode::DecodeError));
-
-        // 2. Fails fast on max_decompression_ratio.
-        let mut s = DecompressStream::new(
-            Box::pin(stream::once(async move { Ok(Bytes::from(bomb)) })),
-            &[ContentEncoding::Gzip],
-            Some(10 * 1024 * 1024),
-            Some(50),
-        );
-        let mut err = None;
-        while let Some(item) = s.next().await {
-            if let Err(e) = item {
-                err = Some(e);
-                break;
-            }
-        }
-        let err = err.expect("expected ratio cap decode error");
-        assert_eq!(err.code(), Some(HttpErrorCode::DecodeError));
     }
 }
