@@ -171,7 +171,7 @@ pub fn format_http_date(mtime_ms: i64) -> Option<String> {
 
 /// Evaluates `If-None-Match` and `If-Modified-Since` per RFC 9110 Sections 13.1.2-13.1.3.
 pub fn is_fresh(req_headers: &Headers, etag: Option<&str>, mtime_ms: Option<i64>) -> bool {
-    if let Some(if_none_match) = req_headers.get("if-none-match") {
+    if let Some(if_none_match) = req_headers.get_cow("if-none-match") {
         let Some(etag) = etag else {
             return false;
         };
@@ -184,7 +184,7 @@ pub fn is_fresh(req_headers: &Headers, etag: Option<&str>, mtime_ms: Option<i64>
     }
 
     if let (Some(if_modified_since), Some(mtime_ms)) =
-        (req_headers.get("if-modified-since"), mtime_ms)
+        (req_headers.get_cow("if-modified-since"), mtime_ms)
     {
         if mtime_ms >= 0 {
             if let Ok(since_time) = httpdate::parse_http_date(if_modified_since.trim()) {

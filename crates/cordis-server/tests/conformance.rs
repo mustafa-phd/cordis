@@ -5289,3 +5289,253 @@ async fn server_route_introspection_api() {
 
     ctx.fiber().dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn multipart_file_content_type_sanitizes_crlf_and_control_bytes() {
+    // 1. CRLF header injection attempt
+    let mut fd = FormData::new();
+    fd.append_file(
+        "upload",
+        "a.txt",
+        "text/plain\r\nX-Injected: yes",
+        b"hello".to_vec(),
+    );
+    let (_ct, body) = encode_form_data(&fd);
+    let body_str = String::from_utf8_lossy(&body);
+    assert!(!body_str.contains("\r\nX-Injected: yes\r\n"));
+    assert!(body_str.contains("\r\nContent-Type: application/octet-stream\r\n\r\n"));
+
+    // 2. MIME part body spoofing attempt
+    let mut fd2 = FormData::new();
+    fd2.append_file(
+        "upload",
+        "a.txt",
+        "text/plain\r\n\r\nSPOOFED_PREFIX",
+        b"real-body".to_vec(),
+    );
+    let (ct2, body2) = encode_form_data(&fd2);
+    let parsed = parse_form_data(&ct2, &body2).unwrap();
+    assert_eq!(
+        parsed.get("upload"),
+        Some(&FormEntry::File {
+            filename: "a.txt".into(),
+            content_type: "application/octet-stream".into(),
+            bytes: b"real-body".to_vec(),
+        })
+    );
+
+    // 3. Bare CR, bare LF, NUL, DEL, and whitespace-only values
+    for bad in [
+        "text/plain\rX-Bad: 1",
+        "text/plain\nX-Bad: 1",
+        "text/plain\0extra",
+        "text/plain\x7fextra",
+        "   ",
+        "",
+    ] {
+        let mut f = FormData::new();
+        f.append_file("f", "f.bin", bad, b"payload".to_vec());
+        let (ct, encoded) = encode_form_data(&f);
+        let roundtrip = parse_form_data(&ct, &encoded).unwrap();
+        assert_eq!(
+            roundtrip.get("f"),
+            Some(&FormEntry::File {
+                filename: "f.bin".into(),
+                content_type: "application/octet-stream".into(),
+                bytes: b"payload".to_vec(),
+            }),
+            "failed for input {bad:?}"
+        );
+    }
+
+    // 4. Valid MIME types with parameters remain unchanged
+    let mut valid = FormData::new();
+    valid.append_file(
+        "doc",
+        "hello.txt",
+        "text/plain; charset=utf-8",
+        b"hi".to_vec(),
+    );
+    let (vct, vbody) = encode_form_data(&valid);
+    let vparsed = parse_form_data(&vct, &vbody).unwrap();
+    assert_eq!(
+        vparsed.get("doc"),
+        Some(&FormEntry::File {
+            filename: "hello.txt".into(),
+            content_type: "text/plain; charset=utf-8".into(),
+            bytes: b"hi".to_vec(),
+        })
+    );
+}
+
+#[tokio::test]
+async fn compression_offloads_large_bodies_and_coalesces_streams() {
+    use cordis_server::compression::{compress_bytes_async, compress_stream};
+    use cordis_server::CompressionEncoding;
+    use futures_util::StreamExt;
+    use std::io::Read;
+
+    // 1. compress_bytes_async round-trips both small (inline) and large (>= 16 KiB, spawn_blocking) payloads
+    let small = b"hello small payload".repeat(10);
+    let large = b"{\"key\":\"value\",\"payload\":\"0123456789abcdef\"}\n".repeat(4000);
+    assert!(small.len() < 16 * 1024);
+    assert!(large.len() > 16 * 1024);
+
+    for (enc, payload) in [
+        (CompressionEncoding::Gzip, small.as_slice()),
+        (CompressionEncoding::Br, small.as_slice()),
+        (CompressionEncoding::Gzip, large.as_slice()),
+        (CompressionEncoding::Br, large.as_slice()),
+        (CompressionEncoding::Deflate, large.as_slice()),
+    ] {
+        let compressed = compress_bytes_async(enc, payload.to_vec()).await.unwrap();
+        let mut decoded = Vec::new();
+        match enc {
+            CompressionEncoding::Gzip => {
+                flate2::read::GzDecoder::new(compressed.as_slice())
+                    .read_to_end(&mut decoded)
+                    .unwrap();
+            }
+            CompressionEncoding::Deflate => {
+                flate2::read::ZlibDecoder::new(compressed.as_slice())
+                    .read_to_end(&mut decoded)
+                    .unwrap();
+            }
+            CompressionEncoding::Br => {
+                brotli::Decompressor::new(compressed.as_slice(), 4096)
+                    .read_to_end(&mut decoded)
+                    .unwrap();
+            }
+        }
+        assert_eq!(decoded, payload);
+    }
+
+    // 2. Coalescing 1 KiB chunks in compress_stream produces far fewer flushes than input chunks
+    //    and round-trips identically.
+    let chunk_data = vec![b'a'; 1024];
+    let total_chunks = 64usize; // 64 KiB
+    let expected: Vec<u8> = chunk_data.repeat(total_chunks);
+    let input_chunks: Vec<Result<cordis_server::Bytes, ServerError>> = (0..total_chunks)
+        .map(|_| Ok(cordis_server::Bytes::from(chunk_data.clone())))
+        .collect();
+    let mut out_stream = compress_stream(
+        CompressionEncoding::Br,
+        Box::pin(stream::iter(input_chunks)),
+    );
+    let mut emitted_chunks = 0usize;
+    let mut compressed_stream = Vec::new();
+    while let Some(item) = out_stream.next().await {
+        let bytes = item.unwrap();
+        emitted_chunks += 1;
+        compressed_stream.extend_from_slice(&bytes);
+    }
+    assert!(
+        emitted_chunks <= 8,
+        "expected coalesced flushes (<= 8), got {emitted_chunks}"
+    );
+    let mut decoded_stream = Vec::new();
+    brotli::Decompressor::new(compressed_stream.as_slice(), 4096)
+        .read_to_end(&mut decoded_stream)
+        .unwrap();
+    assert_eq!(decoded_stream, expected);
+
+    // 3. Low-rate stream flushes immediately on Poll::Pending (fast TTFB).
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<cordis_server::Bytes, ServerError>>(4);
+    let slow_input: cordis_server::BoxByteStream =
+        Box::pin(stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        }));
+    let mut slow_out = compress_stream(CompressionEncoding::Gzip, slow_input);
+    tx.send(Ok(cordis_server::Bytes::from_static(b"first-event\n")))
+        .await
+        .unwrap();
+    let first_chunk = tokio::time::timeout(Duration::from_secs(2), slow_out.next())
+        .await
+        .expect("first compressed chunk must flush immediately on Poll::Pending")
+        .unwrap()
+        .unwrap();
+    assert!(!first_chunk.is_empty());
+    drop(tx);
+    let mut all_slow = first_chunk.to_vec();
+    while let Some(item) = slow_out.next().await {
+        all_slow.extend_from_slice(&item.unwrap());
+    }
+    let mut decoded_slow = Vec::new();
+    flate2::read::GzDecoder::new(all_slow.as_slice())
+        .read_to_end(&mut decoded_slow)
+        .unwrap();
+    assert_eq!(decoded_slow, b"first-event\n");
+
+    // 4. Single-worker HTTP server stays responsive on /health while compressing 1 MiB bodies
+    let ctx = Context::new();
+    let mut cfg = ServerConfig::new(0);
+    cfg.workers = Some(1);
+    let server = Server::start(&ctx, cfg).await.unwrap();
+    let big_json = Arc::new(
+        format!(
+            "{{\"items\":[{}]}}",
+            (0..20_000)
+                .map(|i| format!("{{\"id\":{i},\"name\":\"item-{i:06}\"}}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        )
+        .into_bytes(),
+    );
+    let big_for_route = Arc::clone(&big_json);
+    server
+        .get(
+            &ctx,
+            "/big",
+            Arc::new(move |_req, res, _next| {
+                let data = (*big_for_route).clone();
+                Box::pin(async move {
+                    res.set_header("content-type", "application/json");
+                    res.bytes(data);
+                    Ok(None)
+                })
+            }),
+            RouteOptions::new(),
+        )
+        .unwrap();
+    server
+        .get(
+            &ctx,
+            "/health",
+            Arc::new(|_req, _res, _next| {
+                Box::pin(async { Ok(Some(HttpResponseData::text(200, "ok"))) })
+            }),
+            RouteOptions::new(),
+        )
+        .unwrap();
+
+    let port = server.port();
+    let big_br = tokio::spawn(async move {
+        http_request(port, "GET", "/big", &[("Accept-Encoding", "br")], None).await
+    });
+    let big_gz = tokio::spawn(async move {
+        http_request(port, "GET", "/big", &[("Accept-Encoding", "gzip")], None).await
+    });
+    let health = http_request(port, "GET", "/health", &[], None).await;
+    assert_eq!(health.status, 200);
+    assert_eq!(health.text(), "ok");
+
+    let br_res = big_br.await.unwrap();
+    assert_eq!(br_res.status, 200);
+    assert_eq!(br_res.header("content-encoding").as_deref(), Some("br"));
+    let mut br_decoded = Vec::new();
+    brotli::Decompressor::new(br_res.body.as_slice(), 4096)
+        .read_to_end(&mut br_decoded)
+        .unwrap();
+    assert_eq!(br_decoded, *big_json);
+
+    let gz_res = big_gz.await.unwrap();
+    assert_eq!(gz_res.status, 200);
+    assert_eq!(gz_res.header("content-encoding").as_deref(), Some("gzip"));
+    let mut gz_decoded = Vec::new();
+    flate2::read::GzDecoder::new(gz_res.body.as_slice())
+        .read_to_end(&mut gz_decoded)
+        .unwrap();
+    assert_eq!(gz_decoded, *big_json);
+
+    ctx.fiber().dispose().await.unwrap();
+}

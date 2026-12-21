@@ -467,3 +467,58 @@ async fn acl_15_vetoed_ws_route_falls_through_to_next_matching_ws_route() {
     assert_eq!(remote, "open");
     ctx.fiber().dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn acl_16_malformed_host_headers_rejected_under_loopback_only() {
+    let (ctx, server) = setup(Some(AclConfig::with_allowed_hosts(
+        AllowedHosts::LoopbackOnly,
+    )))
+    .await;
+    server
+        .get(
+            &ctx,
+            "/admin",
+            text_handler("secret-admin-ok"),
+            RouteOptions::new(),
+        )
+        .unwrap();
+
+    for allowed_host in [
+        "[::1]",
+        "[::1]:8080",
+        "::1",
+        "localhost:3000",
+        "127.0.0.1:80",
+    ] {
+        let reply = raw_get_with_host(server.port(), "/admin", allowed_host).await;
+        assert_eq!(
+            reply.status, 200,
+            "valid loopback Host {allowed_host:?} should be allowed"
+        );
+    }
+
+    for malformed_host in [
+        "[::1]evil.com",
+        "[::1]:notaport",
+        "[::1]:99999",
+        "[::1]:+80",
+        "[::1]:",
+        "[::1]@attacker.example",
+        "[::1",
+        "localhost:notaport",
+        "localhost:",
+    ] {
+        let reply = raw_get_with_host(server.port(), "/admin", malformed_host).await;
+        assert_ne!(
+            reply.status, 200,
+            "malformed Host {malformed_host:?} must not bypass LoopbackOnly (got 200)"
+        );
+        assert!(
+            reply.status == 404 || reply.status == 400,
+            "malformed Host {malformed_host:?} expected 404 or 400, got {}",
+            reply.status
+        );
+    }
+
+    ctx.fiber().dispose().await.unwrap();
+}

@@ -385,8 +385,10 @@ impl StaticState {
         url: &Url,
         req: &Request,
     ) -> Option<(Url, Stats, PrecompressedEncoding)> {
-        let header = req.headers().get("accept-encoding")?;
-        let candidates = parse_accept_encoding(&header);
+        let candidates = req.with_headers(|h| {
+            h.get_cow("accept-encoding")
+                .map(|header| parse_accept_encoding(&header))
+        })?;
         for encoding in candidates {
             let Ok(sibling_url) = Url::parse(&format!("{}{}", url.as_str(), encoding.extension()))
             else {
@@ -422,7 +424,7 @@ impl StaticState {
         };
         let negotiable = self.config.precompressed
             && !is_already_compressed
-            && req.headers().get("range").is_none();
+            && !req.with_headers(|h| h.has("range"));
         let precompressed = if negotiable {
             headers.set("vary", "Accept-Encoding");
             self.probe_precompressed(url, req).await
@@ -460,7 +462,7 @@ impl StaticState {
             } else {
                 None
             };
-            if is_fresh(&req.headers(), etag.as_deref(), mtime_opt) {
+            if req.with_headers(|h| is_fresh(h, etag.as_deref(), mtime_opt)) {
                 apply_headers(res, &headers);
                 res.set_status(304);
                 res.set_status_text("Not Modified");
@@ -472,8 +474,12 @@ impl StaticState {
         let mut byte_range: Option<(u64, u64)> = None;
         if options.range && self.config.accept_ranges {
             headers.set("accept-ranges", "bytes");
-            if let Some(range_header) = req.headers().get("range") {
-                match parse_range(&range_header, serve_stats.size) {
+            let parsed_range = req.with_headers(|h| {
+                h.get_cow("range")
+                    .map(|range_header| parse_range(&range_header, serve_stats.size))
+            });
+            if let Some(parsed) = parsed_range {
+                match parsed {
                     ParsedRange::Unsatisfiable => {
                         headers.set("content-range", format!("bytes */{}", serve_stats.size));
                         apply_headers(res, &headers);

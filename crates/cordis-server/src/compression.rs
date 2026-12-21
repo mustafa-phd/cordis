@@ -4,6 +4,7 @@
 //! streaming compression (flushing per chunk to preserve streaming TTFB).
 
 use std::io::Write;
+use std::task::Poll;
 
 use bytes::Bytes;
 use futures_util::{stream, StreamExt};
@@ -11,6 +12,12 @@ use futures_util::{stream, StreamExt};
 use crate::body::{BoxByteStream, Headers};
 use crate::error::ServerError;
 use crate::protocol::{CompressionConfig, CompressionEncoding};
+
+/// Byte threshold at or above which compression is offloaded to `tokio::task::spawn_blocking`.
+pub const ASYNC_COMPRESSION_THRESHOLD: usize = 16 * 1024;
+
+/// Target batch size for coalescing immediately-available stream chunks before flushing.
+const STREAM_COALESCE_TARGET: usize = 16 * 1024;
 
 /// Negotiates the best encoding from `preferred` against an `Accept-Encoding` header value
 /// following RFC 9110 quality weights (`q=0..=1`), `*` wildcards, and server preference order
@@ -30,15 +37,13 @@ pub fn negotiate_encoding(
 
 /// Returns `true` if `Cache-Control` contains the `no-transform` directive (case-insensitive).
 pub fn has_no_transform(headers: &Headers) -> bool {
-    for (k, v) in headers.iter() {
-        if !k.eq_ignore_ascii_case("cache-control") {
-            continue;
-        }
-        for directive in v.split(',') {
-            let token = directive.split('=').next().unwrap_or("").trim();
-            if token.eq_ignore_ascii_case("no-transform") {
-                return true;
-            }
+    let Some(cc) = headers.get_cow("cache-control") else {
+        return false;
+    };
+    for directive in cc.split(',') {
+        let token = directive.split('=').next().unwrap_or("").trim();
+        if token.eq_ignore_ascii_case("no-transform") {
+            return true;
         }
     }
     false
@@ -133,7 +138,7 @@ pub fn select_compression(
     if !is_compressible_status(status) {
         return None;
     }
-    if let Some(existing_ce) = response_headers.get("content-encoding") {
+    if let Some(existing_ce) = response_headers.get_cow("content-encoding") {
         if !existing_ce.trim().is_empty() {
             return None;
         }
@@ -146,7 +151,7 @@ pub fn select_compression(
             return None;
         }
     }
-    let content_type = response_headers.get("content-type");
+    let content_type = response_headers.get_cow("content-type");
     if !is_compressible_content_type(content_type.as_deref(), config.mime_types.as_deref()) {
         return None;
     }
@@ -156,11 +161,12 @@ pub fn select_compression(
 /// Converts a strong `ETag` (`"..."`) to a weak `ETag` (`W/"..."`).
 /// Weak ETags (`W/"..."`) and missing ETags are left unchanged.
 pub fn weaken_etag(headers: &mut Headers) {
-    if let Some(etag) = headers.get("etag") {
+    let weak = headers.get_cow("etag").and_then(|etag| {
         let trimmed = etag.trim();
-        if trimmed.starts_with('"') {
-            headers.set("etag", format!("W/{trimmed}"));
-        }
+        trimmed.starts_with('"').then(|| format!("W/{trimmed}"))
+    });
+    if let Some(weak) = weak {
+        headers.set("etag", weak);
     }
 }
 
@@ -171,11 +177,8 @@ pub fn append_vary_accept_encoding(headers: &mut Headers) {
     let mut has_accept_encoding = false;
     let mut has_wildcard = false;
 
-    for (k, v) in headers.iter() {
-        if !k.eq_ignore_ascii_case("vary") {
-            continue;
-        }
-        for part in v.split(',') {
+    if let Some(vary) = headers.get_cow("vary") {
+        for part in vary.split(',') {
             let trimmed = part.trim();
             if trimmed.is_empty() {
                 continue;
@@ -232,6 +235,28 @@ pub fn compress_bytes(encoding: CompressionEncoding, input: &[u8]) -> std::io::R
     }
 }
 
+/// Compresses a complete in-memory payload asynchronously, running inline below
+/// [`ASYNC_COMPRESSION_THRESHOLD`] and offloading larger payloads to `tokio::task::spawn_blocking`.
+pub async fn compress_bytes_async(
+    encoding: CompressionEncoding,
+    input: impl Into<Bytes>,
+) -> std::io::Result<Vec<u8>> {
+    let input: Bytes = input.into();
+    if input.len() < ASYNC_COMPRESSION_THRESHOLD {
+        return compress_bytes(encoding, &input);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        tokio::task::spawn_blocking(move || compress_bytes(encoding, &input))
+            .await
+            .map_err(|err| std::io::Error::other(format!("compression task failed: {err}")))?
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        compress_bytes(encoding, &input)
+    }
+}
+
 enum StreamingEncoder {
     Gzip(flate2::write::GzEncoder<Vec<u8>>),
     Deflate(flate2::write::ZlibEncoder<Vec<u8>>),
@@ -242,15 +267,15 @@ impl StreamingEncoder {
     fn new(encoding: CompressionEncoding) -> Self {
         match encoding {
             CompressionEncoding::Gzip => Self::Gzip(flate2::write::GzEncoder::new(
-                Vec::new(),
+                Vec::with_capacity(4096),
                 flate2::Compression::default(),
             )),
             CompressionEncoding::Deflate => Self::Deflate(flate2::write::ZlibEncoder::new(
-                Vec::new(),
+                Vec::with_capacity(4096),
                 flate2::Compression::default(),
             )),
             CompressionEncoding::Br => Self::Brotli(Box::new(brotli::CompressorWriter::new(
-                Vec::new(),
+                Vec::with_capacity(4096),
                 4096,
                 4,
                 22,
@@ -258,49 +283,160 @@ impl StreamingEncoder {
         }
     }
 
-    fn write_and_flush(&mut self, chunk: &[u8]) -> std::io::Result<Vec<u8>> {
+    fn drain_output_buffer(buf: &mut Vec<u8>) -> Bytes {
+        if buf.is_empty() {
+            return Bytes::new();
+        }
+        let out = Bytes::copy_from_slice(buf);
+        buf.clear();
+        out
+    }
+
+    fn write_and_flush(&mut self, chunk: &[u8]) -> std::io::Result<Bytes> {
         match self {
             Self::Gzip(enc) => {
                 enc.write_all(chunk)?;
                 enc.flush()?;
-                Ok(std::mem::take(enc.get_mut()))
+                Ok(Self::drain_output_buffer(enc.get_mut()))
             }
             Self::Deflate(enc) => {
                 enc.write_all(chunk)?;
                 enc.flush()?;
-                Ok(std::mem::take(enc.get_mut()))
+                Ok(Self::drain_output_buffer(enc.get_mut()))
             }
             Self::Brotli(enc) => {
                 enc.write_all(chunk)?;
                 enc.flush()?;
-                Ok(std::mem::take(enc.get_mut()))
+                Ok(Self::drain_output_buffer(enc.get_mut()))
             }
         }
     }
 
-    fn finish(self) -> std::io::Result<Vec<u8>> {
-        match self {
-            Self::Gzip(enc) => enc.finish(),
-            Self::Deflate(enc) => enc.finish(),
-            Self::Brotli(mut enc) => {
-                enc.flush()?;
-                Ok(enc.into_inner())
+    fn write_and_finish(mut self, chunk: &[u8]) -> std::io::Result<Bytes> {
+        if !chunk.is_empty() {
+            match &mut self {
+                Self::Gzip(enc) => enc.write_all(chunk)?,
+                Self::Deflate(enc) => enc.write_all(chunk)?,
+                Self::Brotli(enc) => enc.write_all(chunk)?,
             }
         }
+        self.finish()
+    }
+
+    fn finish(self) -> std::io::Result<Bytes> {
+        let out = match self {
+            Self::Gzip(enc) => enc.finish()?,
+            Self::Deflate(enc) => enc.finish()?,
+            Self::Brotli(mut enc) => {
+                enc.flush()?;
+                enc.into_inner()
+            }
+        };
+        Ok(Bytes::from(out))
     }
 }
 
-/// Wraps a [`BoxByteStream`] in an incremental streaming compressor that flushes after
-/// each input chunk to preserve streaming TTFB.
+enum DrainOutcome {
+    Full,
+    Pending,
+    Eof,
+    Error(ServerError),
+}
+
+async fn drain_ready_chunks(input: &mut BoxByteStream, pending: &mut Vec<u8>) -> DrainOutcome {
+    std::future::poll_fn(|cx| {
+        while pending.len() < STREAM_COALESCE_TARGET {
+            match input.as_mut().poll_next(cx) {
+                Poll::Ready(Some(Ok(chunk))) => {
+                    if !chunk.is_empty() {
+                        pending.extend_from_slice(&chunk);
+                    }
+                }
+                Poll::Ready(Some(Err(err))) => return Poll::Ready(DrainOutcome::Error(err)),
+                Poll::Ready(None) => return Poll::Ready(DrainOutcome::Eof),
+                Poll::Pending => return Poll::Ready(DrainOutcome::Pending),
+            }
+        }
+        Poll::Ready(DrainOutcome::Full)
+    })
+    .await
+}
+
+async fn run_stream_write_and_flush(
+    mut encoder: StreamingEncoder,
+    mut batch: Vec<u8>,
+) -> Result<(StreamingEncoder, Vec<u8>, Bytes), ServerError> {
+    if batch.len() < ASYNC_COMPRESSION_THRESHOLD {
+        let out = encoder
+            .write_and_flush(&batch)
+            .map_err(|err| ServerError::internal(format!("compression error: {err}")))?;
+        batch.clear();
+        return Ok((encoder, batch, out));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let (encoder, mut batch, res) = tokio::task::spawn_blocking(move || {
+            let res = encoder.write_and_flush(&batch);
+            (encoder, batch, res)
+        })
+        .await
+        .map_err(|err| ServerError::internal(format!("compression task failed: {err}")))?;
+        batch.clear();
+        let out = res.map_err(|err| ServerError::internal(format!("compression error: {err}")))?;
+        Ok((encoder, batch, out))
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        let out = encoder
+            .write_and_flush(&batch)
+            .map_err(|err| ServerError::internal(format!("compression error: {err}")))?;
+        batch.clear();
+        Ok((encoder, batch, out))
+    }
+}
+
+async fn run_stream_finish(
+    encoder: StreamingEncoder,
+    batch: Vec<u8>,
+) -> Result<Bytes, ServerError> {
+    if batch.len() < ASYNC_COMPRESSION_THRESHOLD {
+        return encoder
+            .write_and_finish(&batch)
+            .map_err(|err| ServerError::internal(format!("compression finish error: {err}")));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        tokio::task::spawn_blocking(move || encoder.write_and_finish(&batch))
+            .await
+            .map_err(|err| ServerError::internal(format!("compression task failed: {err}")))?
+            .map_err(|err| ServerError::internal(format!("compression finish error: {err}")))
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        encoder
+            .write_and_finish(&batch)
+            .map_err(|err| ServerError::internal(format!("compression finish error: {err}")))
+    }
+}
+
+/// Wraps a [`BoxByteStream`] in an incremental streaming compressor that coalesces
+/// immediately-ready small chunks up to 16 KiB, flushes immediately on `Poll::Pending`
+/// to preserve streaming TTFB, reuses encoder buffers, and offloads large batches.
 pub fn compress_stream(encoding: CompressionEncoding, input: BoxByteStream) -> BoxByteStream {
     struct CompressState {
         input: BoxByteStream,
         encoder: Option<StreamingEncoder>,
+        pending: Vec<u8>,
     }
 
     let state = CompressState {
         input,
         encoder: Some(StreamingEncoder::new(encoding)),
+        pending: Vec::new(),
     };
 
     Box::pin(stream::unfold(state, |mut state| async move {
@@ -311,39 +447,63 @@ pub fn compress_stream(encoding: CompressionEncoding, input: BoxByteStream) -> B
                     if chunk.is_empty() {
                         continue;
                     }
-                    let enc = state.encoder.as_mut().unwrap();
-                    match enc.write_and_flush(&chunk) {
-                        Ok(out) if !out.is_empty() => {
-                            return Some((Ok(Bytes::from(out)), state));
-                        }
-                        Ok(_) => continue,
-                        Err(err) => {
+                    state.pending.clear();
+                    state.pending.extend_from_slice(&chunk);
+
+                    let outcome = if state.pending.len() >= STREAM_COALESCE_TARGET {
+                        DrainOutcome::Full
+                    } else {
+                        drain_ready_chunks(&mut state.input, &mut state.pending).await
+                    };
+
+                    match outcome {
+                        DrainOutcome::Error(err) => {
                             state.encoder = None;
-                            return Some((
-                                Err(ServerError::internal(format!("compression error: {err}"))),
-                                state,
-                            ));
+                            state.pending.clear();
+                            return Some((Err(err), state));
+                        }
+                        DrainOutcome::Eof => {
+                            let enc = state.encoder.take()?;
+                            let batch = std::mem::take(&mut state.pending);
+                            match run_stream_finish(enc, batch).await {
+                                Ok(out) if !out.is_empty() => return Some((Ok(out), state)),
+                                Ok(_) => return None,
+                                Err(err) => return Some((Err(err), state)),
+                            }
+                        }
+                        DrainOutcome::Full | DrainOutcome::Pending => {
+                            let enc = state.encoder.take()?;
+                            let batch = std::mem::take(&mut state.pending);
+                            match run_stream_write_and_flush(enc, batch).await {
+                                Ok((enc, batch, out)) => {
+                                    state.encoder = Some(enc);
+                                    state.pending = batch;
+                                    if !out.is_empty() {
+                                        return Some((Ok(out), state));
+                                    }
+                                }
+                                Err(err) => {
+                                    return Some((Err(err), state));
+                                }
+                            }
                         }
                     }
                 }
                 Some(Err(err)) => {
                     state.encoder = None;
+                    state.pending.clear();
                     return Some((Err(err), state));
                 }
                 None => {
                     let enc = state.encoder.take()?;
-                    match enc.finish() {
+                    let batch = std::mem::take(&mut state.pending);
+                    match run_stream_finish(enc, batch).await {
                         Ok(trailer) if !trailer.is_empty() => {
-                            return Some((Ok(Bytes::from(trailer)), state));
+                            return Some((Ok(trailer), state));
                         }
                         Ok(_) => return None,
                         Err(err) => {
-                            return Some((
-                                Err(ServerError::internal(format!(
-                                    "compression finish error: {err}"
-                                ))),
-                                state,
-                            ));
+                            return Some((Err(err), state));
                         }
                     }
                 }

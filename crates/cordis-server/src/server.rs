@@ -26,7 +26,7 @@ use crate::body::{
     Response, ResponseBody,
 };
 use crate::compression::{
-    apply_compression_headers, compress_bytes, compress_stream, select_compression,
+    apply_compression_headers, compress_bytes_async, compress_stream, select_compression,
 };
 use crate::error::ServerError;
 use crate::events::{
@@ -987,8 +987,8 @@ impl Server {
     }
 
     /// Finds the first registered HTTP route matching `method` (or `"all"`) and `req`,
-    /// returning its merged [`RouteOptions`] if matched.
-    pub fn match_http_route_options(&self, req: &Request, method: &str) -> Option<RouteOptions> {
+    /// returning its [`RouteDescriptor`] without cloning [`RouteOptions`].
+    pub fn match_http_route(&self, req: &Request, method: &str) -> Option<Arc<RouteDescriptor>> {
         let snapshot = self.state.http_snapshot();
         for candidate in snapshot.match_path(req.path()) {
             let route_method = candidate.route.method();
@@ -999,10 +999,17 @@ impl Server {
                 .state
                 .check_route_params(req, &candidate.params, &candidate.route.descriptor)
             {
-                return Some(candidate.route.options().clone());
+                return Some(Arc::clone(&candidate.route.descriptor));
             }
         }
         None
+    }
+
+    /// Finds the first registered HTTP route matching `method` (or `"all"`) and `req`,
+    /// returning its merged [`RouteOptions`] if matched.
+    pub fn match_http_route_options(&self, req: &Request, method: &str) -> Option<RouteOptions> {
+        self.match_http_route(req, method)
+            .map(|descriptor| descriptor.options.clone())
     }
 
     /// Returns snapshots of all active HTTP [`RouteDescriptor`]s in registration order.
@@ -1319,6 +1326,7 @@ fn run_http_routes(
             if let Some(ref comp) = route.options().compression {
                 res.apply_compression_override(comp);
             }
+            res.set_matched_route(Arc::clone(&route.descriptor));
             let next_state = Arc::clone(&state);
             let next_candidates = Arc::clone(&candidates);
             let next_checked = Arc::clone(&checked);
@@ -1698,13 +1706,16 @@ async fn build_ntex_response(
     };
 
     let (final_body, is_compressed) = match (body, chosen_encoding) {
-        (FinalizedBody::Bytes(raw), Some(encoding)) => match compress_bytes(encoding, &raw) {
-            Ok(compressed) => {
-                apply_compression_headers(&mut headers, encoding);
-                (FinalizedBody::Bytes(compressed), true)
+        (FinalizedBody::Bytes(raw), Some(encoding)) => {
+            let raw_bytes = Bytes::from(raw);
+            match compress_bytes_async(encoding, raw_bytes.clone()).await {
+                Ok(compressed) => {
+                    apply_compression_headers(&mut headers, encoding);
+                    (FinalizedBody::Bytes(compressed), true)
+                }
+                Err(_) => (FinalizedBody::Bytes(raw_bytes.to_vec()), false),
             }
-            Err(_) => (FinalizedBody::Bytes(raw), false),
-        },
+        }
         (FinalizedBody::Stream(stream), Some(encoding)) => {
             apply_compression_headers(&mut headers, encoding);
             (
