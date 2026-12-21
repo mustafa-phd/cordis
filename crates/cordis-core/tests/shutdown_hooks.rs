@@ -1,5 +1,5 @@
-use cordis_core::{Component, Context, CoreError, EffectOutput, FiberState, Service};
-use futures_util::future::join;
+use cordis_core::{Component, Context, CoreError, EffectOutput, FiberState, Service, Spawner};
+use futures_util::future::{BoxFuture, join};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -337,4 +337,294 @@ async fn concurrent_and_repeated_shutdown_calls_are_single_flight_and_idempotent
 
     assert_eq!(before_count.load(Ordering::SeqCst), 1);
     assert_eq!(on_count.load(Ordering::SeqCst), 1);
+}
+
+struct TokioSpawner;
+
+impl Spawner for TokioSpawner {
+    fn spawn(&self, fut: BoxFuture<'static, ()>) {
+        tokio::spawn(fut);
+    }
+}
+
+#[tokio::test]
+async fn reentrant_shutdown_in_before_shutdown_returns_immediately_and_runs_siblings_lifo() {
+    let ctx = Context::new();
+    ctx.set_dispose_timeout(None);
+    let log: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let log_first = Arc::clone(&log);
+    ctx.before_shutdown(move |_| async move {
+        log_first.lock().unwrap().push("before:first");
+        Ok(())
+    })
+    .unwrap();
+
+    let log_second = Arc::clone(&log);
+    let ctx_nested = ctx.clone();
+    ctx.before_shutdown(move |_| async move {
+        log_second.lock().unwrap().push("before:second:enter");
+        ctx_nested.shutdown(None).await?;
+        log_second.lock().unwrap().push("before:second:exit");
+        Ok(())
+    })
+    .unwrap();
+
+    let log_on = Arc::clone(&log);
+    ctx.on_shutdown(move |_| async move {
+        log_on.lock().unwrap().push("on:hook");
+        Ok(())
+    })
+    .unwrap();
+
+    let res = tokio::time::timeout(Duration::from_secs(2), ctx.shutdown(Some("SIGTERM")))
+        .await
+        .expect("re-entrant before_shutdown must not deadlock");
+    assert!(res.is_ok(), "unexpected error: {res:?}");
+    assert_eq!(
+        *log.lock().unwrap(),
+        vec![
+            "before:second:enter",
+            "before:second:exit",
+            "before:first",
+            "on:hook",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn reentrant_shutdown_in_phase2_async_effect_disposer_returns_immediately() {
+    for use_external_spawner in [false, true] {
+        let ctx = if use_external_spawner {
+            Context::with_spawner(Arc::new(TokioSpawner))
+        } else {
+            Context::new()
+        };
+        ctx.set_dispose_timeout(None);
+        let log: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let log_comp = Arc::clone(&log);
+        let comp = Component::new(move |c| {
+            let c_dispose = c.clone();
+            let log_d = Arc::clone(&log_comp);
+            Ok(EffectOutput::async_disposer(move || {
+                Box::pin(async move {
+                    log_d.lock().unwrap().push("dispose:enter");
+                    c_dispose.shutdown(None).await?;
+                    log_d.lock().unwrap().push("dispose:exit");
+                    Ok(())
+                })
+            }))
+        })
+        .with_name("reentrant-disposer");
+
+        let fiber = ctx.use_component(comp).unwrap();
+        fiber.settle().await;
+        assert_eq!(fiber.state(), FiberState::Active);
+
+        let log_on = Arc::clone(&log);
+        ctx.on_shutdown(move |_| async move {
+            log_on.lock().unwrap().push("on:hook");
+            Ok(())
+        })
+        .unwrap();
+
+        let res = tokio::time::timeout(Duration::from_secs(2), ctx.shutdown(None))
+            .await
+            .expect("re-entrant Phase 2 async disposer must not deadlock");
+        assert!(res.is_ok(), "unexpected error: {res:?}");
+        assert_eq!(fiber.state(), FiberState::Disposed);
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec!["dispose:enter", "dispose:exit", "on:hook"]
+        );
+    }
+}
+
+#[tokio::test]
+async fn reentrant_shutdown_in_phase2_teardown_closure_returns_immediately() {
+    let ctx = Context::new();
+    ctx.set_dispose_timeout(None);
+    let log: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let log_before = Arc::clone(&log);
+    ctx.before_shutdown(move |_| async move {
+        log_before.lock().unwrap().push("before:hook");
+        Ok(())
+    })
+    .unwrap();
+
+    let log_on = Arc::clone(&log);
+    ctx.on_shutdown(move |_| async move {
+        log_on.lock().unwrap().push("on:hook");
+        Ok(())
+    })
+    .unwrap();
+
+    let ctx_teardown = ctx.clone();
+    let log_teardown = Arc::clone(&log);
+    let root_fiber = ctx.root().fiber().clone();
+    let res = tokio::time::timeout(
+        Duration::from_secs(2),
+        ctx.shutdown_with_teardown(Some("SIGTERM"), move || async move {
+            log_teardown.lock().unwrap().push("teardown:enter");
+            ctx_teardown.shutdown(None).await?;
+            root_fiber.dispose().await?;
+            log_teardown.lock().unwrap().push("teardown:exit");
+            Ok(())
+        }),
+    )
+    .await
+    .expect("re-entrant Phase 2 teardown closure must not deadlock");
+    assert!(res.is_ok(), "unexpected error: {res:?}");
+    assert_eq!(
+        *log.lock().unwrap(),
+        vec!["before:hook", "teardown:enter", "teardown:exit", "on:hook"]
+    );
+}
+
+#[tokio::test]
+async fn reentrant_shutdown_in_on_shutdown_returns_immediately_and_runs_siblings_lifo() {
+    let ctx = Context::new();
+    ctx.set_dispose_timeout(None);
+    let log: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let log_first = Arc::clone(&log);
+    ctx.on_shutdown(move |_| async move {
+        log_first.lock().unwrap().push("on:first");
+        Ok(())
+    })
+    .unwrap();
+
+    let log_second = Arc::clone(&log);
+    let ctx_nested = ctx.clone();
+    ctx.on_shutdown(move |_| async move {
+        log_second.lock().unwrap().push("on:second:enter");
+        ctx_nested.shutdown(None).await?;
+        log_second.lock().unwrap().push("on:second:exit");
+        Ok(())
+    })
+    .unwrap();
+
+    let res = tokio::time::timeout(Duration::from_secs(2), ctx.shutdown(None))
+        .await
+        .expect("re-entrant on_shutdown must not deadlock");
+    assert!(res.is_ok(), "unexpected error: {res:?}");
+    assert_eq!(
+        *log.lock().unwrap(),
+        vec!["on:second:enter", "on:second:exit", "on:first"]
+    );
+}
+
+#[tokio::test]
+async fn stalled_phase2_teardown_times_out_and_still_runs_on_shutdown_hooks() {
+    let ctx = Context::new();
+    ctx.set_dispose_timeout(Some(Duration::from_millis(25)));
+
+    let on_shutdown_ran = Arc::new(AtomicBool::new(false));
+    let on_flag = Arc::clone(&on_shutdown_ran);
+    ctx.on_shutdown(move |_| async move {
+        on_flag.store(true, Ordering::SeqCst);
+        Ok(())
+    })
+    .unwrap();
+
+    let err = tokio::time::timeout(
+        Duration::from_secs(2),
+        ctx.shutdown_with_teardown(Some("SIGTERM"), || async {
+            futures_util::future::pending::<()>().await;
+            Ok(())
+        }),
+    )
+    .await
+    .expect("stalled Phase 2 teardown must time out")
+    .expect_err("expected AggregateError with teardown timeout");
+
+    match err {
+        CoreError::Aggregate(agg) => {
+            assert_eq!(agg.event, "shutdown");
+            assert!(
+                agg.errors
+                    .iter()
+                    .any(|m| m.contains("teardown") && m.contains("timed out")),
+                "unexpected errors: {:?}",
+                agg.errors
+            );
+        }
+        other => panic!("expected CoreError::Aggregate, got {other:?}"),
+    }
+    assert!(
+        on_shutdown_ran.load(Ordering::SeqCst),
+        "on_shutdown must still execute after Phase 2 teardown times out"
+    );
+}
+
+#[tokio::test]
+async fn shutdown_independent_second_context_from_hook_runs_all_three_phases() {
+    let ctx1 = Context::new();
+    let ctx2 = Context::new();
+    ctx1.set_dispose_timeout(None);
+    ctx2.set_dispose_timeout(None);
+    let log: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let log_comp2 = Arc::clone(&log);
+    let comp2 = Component::new(move |_| {
+        let log_d = Arc::clone(&log_comp2);
+        Ok(EffectOutput::sync(move || {
+            log_d.lock().unwrap().push("ctx2:dispose");
+            Ok(())
+        }))
+    })
+    .with_name("ctx2-comp");
+    let fiber2 = ctx2.use_component(comp2).unwrap();
+    fiber2.settle().await;
+    assert_eq!(fiber2.state(), FiberState::Active);
+
+    let log_b2 = Arc::clone(&log);
+    ctx2.before_shutdown(move |_| async move {
+        log_b2.lock().unwrap().push("ctx2:before");
+        Ok(())
+    })
+    .unwrap();
+
+    let log_o2 = Arc::clone(&log);
+    ctx2.on_shutdown(move |_| async move {
+        log_o2.lock().unwrap().push("ctx2:on");
+        Ok(())
+    })
+    .unwrap();
+
+    let log_b1 = Arc::clone(&log);
+    let ctx2_for_hook = ctx2.clone();
+    ctx1.before_shutdown(move |_| async move {
+        log_b1.lock().unwrap().push("ctx1:before:enter");
+        ctx2_for_hook.shutdown(Some("SIGTERM")).await?;
+        log_b1.lock().unwrap().push("ctx1:before:exit");
+        Ok(())
+    })
+    .unwrap();
+
+    let log_o1 = Arc::clone(&log);
+    ctx1.on_shutdown(move |_| async move {
+        log_o1.lock().unwrap().push("ctx1:on");
+        Ok(())
+    })
+    .unwrap();
+
+    let res = tokio::time::timeout(Duration::from_secs(2), ctx1.shutdown(Some("SIGINT")))
+        .await
+        .expect("shutting down independent context must not deadlock");
+    assert!(res.is_ok(), "unexpected error: {res:?}");
+    assert_eq!(fiber2.state(), FiberState::Disposed);
+    assert_eq!(
+        *log.lock().unwrap(),
+        vec![
+            "ctx1:before:enter",
+            "ctx2:before",
+            "ctx2:dispose",
+            "ctx2:on",
+            "ctx1:before:exit",
+            "ctx1:on",
+        ]
+    );
 }
