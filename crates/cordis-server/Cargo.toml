@@ -25,6 +25,7 @@ cordis-http = { path = "../cordis-http", optional = true }
 cordis-ssr = { path = "../cordis-ssr" }
 futures-util = { workspace = true }
 httpdate = { version = "1", optional = true }
+memchr = "2"
 percent-encoding = { version = "2", optional = true }
 postcard = { workspace = true }
 serde = { workspace = true }

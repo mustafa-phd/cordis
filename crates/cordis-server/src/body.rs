@@ -328,9 +328,10 @@ pub fn parse_form_data(content_type: &str, body: &[u8]) -> Result<FormData, Serv
     let boundary = extract_boundary(content_type)
         .ok_or_else(|| HttpError::new(400, Some("Missing multipart boundary")))?;
     let delimiter = format!("--{boundary}").into_bytes();
+    let delim_finder = memchr::memmem::Finder::new(&delimiter);
     let mut form = FormData::new();
 
-    let mut pos = match find_subsequence(body, &delimiter) {
+    let mut pos = match delim_finder.find(body) {
         Some(idx) => idx + delimiter.len(),
         None => return Ok(form),
     };
@@ -352,7 +353,7 @@ pub fn parse_form_data(content_type: &str, body: &[u8]) -> Result<FormData, Serv
         let header_str = String::from_utf8_lossy(&body[pos..header_end]);
         let content_start = header_end + 4;
 
-        let next_delim_rel = match find_subsequence(&body[content_start..], &delimiter) {
+        let next_delim_rel = match delim_finder.find(&body[content_start..]) {
             Some(off) => off,
             None => break,
         };
@@ -427,10 +428,7 @@ fn extract_quoted_param(header_val: &str, key: &str) -> Option<String> {
 }
 
 fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() {
-        return Some(0);
-    }
-    haystack.windows(needle.len()).position(|w| w == needle)
+    memchr::memmem::find(haystack, needle)
 }
 
 /// Boxed async byte stream used for streaming request and response bodies.
@@ -1691,6 +1689,79 @@ mod tests {
                 "h1=a; HttpOnly".to_owned(),
                 "h2=b; Secure".to_owned(),
             ]
+        );
+    }
+
+    #[test]
+    fn find_subsequence_edge_cases() {
+        assert_eq!(find_subsequence(b"hello", b""), Some(0));
+        assert_eq!(find_subsequence(b"", b""), Some(0));
+        assert_eq!(find_subsequence(b"", b"a"), None);
+        assert_eq!(find_subsequence(b"ab", b"abc"), None);
+        assert_eq!(find_subsequence(b"abc", b"a"), Some(0));
+        assert_eq!(find_subsequence(b"abc", b"bc"), Some(1));
+        assert_eq!(find_subsequence(b"abc", b"d"), None);
+    }
+
+    #[test]
+    fn parse_form_data_round_trip_edge_cases_and_adversarial_repeated_prefix() {
+        // Round-trip text + binary file + empty filename.
+        let mut src = FormData::new();
+        src.append_text("greeting", "hello world");
+        src.append_file(
+            "upload",
+            "data.bin",
+            "application/octet-stream",
+            vec![0, 1, 2, 255],
+        );
+        src.append_file("empty_name", "", "text/plain", b"abc".to_vec());
+        let (ct, encoded) = encode_form_data(&src);
+        let parsed = parse_form_data(&ct, &encoded).expect("round-trip multipart parse");
+        assert_eq!(parsed, src);
+
+        // Quoted boundary and LF-only line endings.
+        let lf_body =
+            b"--quoted-b\nContent-Disposition: form-data; name=\"k\"\r\n\r\nv\n--quoted-b--\n";
+        let parsed_lf = parse_form_data("multipart/form-data; boundary=\"quoted-b\"", lf_body)
+            .expect("quoted boundary parse");
+        assert_eq!(parsed_lf.get("k"), Some(&FormEntry::Text("v".to_owned())));
+
+        // Missing boundary returns 400.
+        let err = parse_form_data("multipart/form-data", b"").unwrap_err();
+        assert!(matches!(err, ServerError::Http(ref h) if h.status == 400));
+
+        // Body without delimiter returns empty FormData.
+        let empty = parse_form_data("multipart/form-data; boundary=missing", b"no boundary here")
+            .expect("missing delimiter returns empty");
+        assert!(empty.entries().is_empty());
+
+        // Adversarial repeated-prefix payload: long boundary where the body repeats
+        // almost the entire delimiter prefix thousands of times (quadratic under naive scan,
+        // linear with memchr::memmem).
+        let boundary = format!("{}Z", "A".repeat(256));
+        let false_prefix = format!("--{}", "A".repeat(256));
+        let mut payload_bytes = Vec::with_capacity(false_prefix.len() * 512);
+        for _ in 0..512 {
+            payload_bytes.extend_from_slice(false_prefix.as_bytes());
+        }
+        let mut body = Vec::new();
+        body.extend_from_slice(
+            format!("--{boundary}\r\nContent-Disposition: form-data; name=\"blob\"; filename=\"a.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n")
+                .as_bytes(),
+        );
+        body.extend_from_slice(&payload_bytes);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+        let parsed_adv =
+            parse_form_data(&format!("multipart/form-data; boundary={boundary}"), &body)
+                .expect("adversarial multipart parse");
+        assert_eq!(
+            parsed_adv.get("blob"),
+            Some(&FormEntry::File {
+                filename: "a.bin".to_owned(),
+                content_type: "application/octet-stream".to_owned(),
+                bytes: payload_bytes,
+            })
         );
     }
 }

@@ -1,5 +1,7 @@
-use std::sync::{Arc, Mutex};
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
 
+use cordis_core::lock::{read, write};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -81,10 +83,10 @@ pub type WatchDisposer = Box<dyn FnOnce() + Send + Sync>;
 
 struct WatcherState {
     next_id: u64,
-    change_hooks: Vec<(u64, ChangeListener)>,
-    event_hooks: Vec<(u64, EventListener)>,
-    ready_hooks: Vec<(u64, ReadyListener)>,
-    error_hooks: Vec<(u64, ErrorListener)>,
+    change_hooks: HashMap<u64, ChangeListener>,
+    event_hooks: HashMap<u64, EventListener>,
+    ready_hooks: HashMap<u64, ReadyListener>,
+    error_hooks: HashMap<u64, ErrorListener>,
     ready: bool,
     closed: bool,
     disposer: Option<WatchDisposer>,
@@ -99,7 +101,7 @@ struct WatcherState {
 pub struct Watcher {
     url: Url,
     options: WatchOptions,
-    state: Mutex<WatcherState>,
+    state: RwLock<WatcherState>,
 }
 
 impl Watcher {
@@ -108,12 +110,12 @@ impl Watcher {
         Self {
             url,
             options,
-            state: Mutex::new(WatcherState {
+            state: RwLock::new(WatcherState {
                 next_id: 1,
-                change_hooks: Vec::new(),
-                event_hooks: Vec::new(),
-                ready_hooks: Vec::new(),
-                error_hooks: Vec::new(),
+                change_hooks: HashMap::new(),
+                event_hooks: HashMap::new(),
+                ready_hooks: HashMap::new(),
+                error_hooks: HashMap::new(),
                 ready: false,
                 closed: false,
                 disposer: None,
@@ -133,18 +135,18 @@ impl Watcher {
 
     /// Attach or replace the provider disposer.
     pub(crate) fn set_disposer(&self, disposer: Option<WatchDisposer>) -> Option<WatchDisposer> {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = write(&self.state);
         std::mem::replace(&mut state.disposer, disposer)
     }
 
     /// Whether the watch has received `ready`.
     pub fn is_ready(&self) -> bool {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).ready
+        read(&self.state).ready
     }
 
     /// Whether the watch has been disposed.
     pub fn is_closed(&self) -> bool {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).closed
+        read(&self.state).closed
     }
 
     /// Subscribe to `change` events. Returns an unsubscribe closure.
@@ -152,16 +154,17 @@ impl Watcher {
         self: &Arc<Self>,
         listener: impl Fn(Url) + Send + Sync + 'static,
     ) -> Box<dyn FnOnce() + Send> {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let id = state.next_id;
-        state.next_id += 1;
-        state.change_hooks.push((id, Arc::new(listener)));
-        drop(state);
+        let id = {
+            let mut state = write(&self.state);
+            let id = state.next_id;
+            state.next_id += 1;
+            state.change_hooks.insert(id, Arc::new(listener));
+            id
+        };
         let weak = Arc::downgrade(self);
         Box::new(move || {
             if let Some(watcher) = weak.upgrade() {
-                let mut state = watcher.state.lock().unwrap_or_else(|e| e.into_inner());
-                state.change_hooks.retain(|(hook_id, _)| *hook_id != id);
+                write(&watcher.state).change_hooks.remove(&id);
             }
         })
     }
@@ -171,16 +174,17 @@ impl Watcher {
         self: &Arc<Self>,
         listener: impl Fn(WatchEvent) + Send + Sync + 'static,
     ) -> Box<dyn FnOnce() + Send> {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let id = state.next_id;
-        state.next_id += 1;
-        state.event_hooks.push((id, Arc::new(listener)));
-        drop(state);
+        let id = {
+            let mut state = write(&self.state);
+            let id = state.next_id;
+            state.next_id += 1;
+            state.event_hooks.insert(id, Arc::new(listener));
+            id
+        };
         let weak = Arc::downgrade(self);
         Box::new(move || {
             if let Some(watcher) = weak.upgrade() {
-                let mut state = watcher.state.lock().unwrap_or_else(|e| e.into_inner());
-                state.event_hooks.retain(|(hook_id, _)| *hook_id != id);
+                write(&watcher.state).event_hooks.remove(&id);
             }
         })
     }
@@ -192,22 +196,20 @@ impl Watcher {
         listener: impl Fn() + Send + Sync + 'static,
     ) -> Box<dyn FnOnce() + Send> {
         let cb: ReadyListener = Arc::new(listener);
-        let call_now = {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let (call_now, id) = {
+            let mut state = write(&self.state);
             let id = state.next_id;
             state.next_id += 1;
-            state.ready_hooks.push((id, Arc::clone(&cb)));
+            state.ready_hooks.insert(id, Arc::clone(&cb));
             (state.ready && !state.closed, id)
         };
-        if call_now.0 {
+        if call_now {
             cb();
         }
-        let id = call_now.1;
         let weak = Arc::downgrade(self);
         Box::new(move || {
             if let Some(watcher) = weak.upgrade() {
-                let mut state = watcher.state.lock().unwrap_or_else(|e| e.into_inner());
-                state.ready_hooks.retain(|(hook_id, _)| *hook_id != id);
+                write(&watcher.state).ready_hooks.remove(&id);
             }
         })
     }
@@ -217,16 +219,17 @@ impl Watcher {
         self: &Arc<Self>,
         listener: impl Fn(FsError) + Send + Sync + 'static,
     ) -> Box<dyn FnOnce() + Send> {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let id = state.next_id;
-        state.next_id += 1;
-        state.error_hooks.push((id, Arc::new(listener)));
-        drop(state);
+        let id = {
+            let mut state = write(&self.state);
+            let id = state.next_id;
+            state.next_id += 1;
+            state.error_hooks.insert(id, Arc::new(listener));
+            id
+        };
         let weak = Arc::downgrade(self);
         Box::new(move || {
             if let Some(watcher) = weak.upgrade() {
-                let mut state = watcher.state.lock().unwrap_or_else(|e| e.into_inner());
-                state.error_hooks.retain(|(hook_id, _)| *hook_id != id);
+                write(&watcher.state).error_hooks.remove(&id);
             }
         })
     }
@@ -242,22 +245,14 @@ impl Watcher {
         }
         let notify_change = event.is_file();
         let (event_listeners, change_listeners): (Vec<EventListener>, Vec<ChangeListener>) = {
-            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let state = read(&self.state);
             if state.closed {
                 return;
             }
             (
-                state
-                    .event_hooks
-                    .iter()
-                    .map(|(_, cb)| Arc::clone(cb))
-                    .collect(),
+                state.event_hooks.values().cloned().collect(),
                 if notify_change {
-                    state
-                        .change_hooks
-                        .iter()
-                        .map(|(_, cb)| Arc::clone(cb))
-                        .collect()
+                    state.change_hooks.values().cloned().collect()
                 } else {
                     Vec::new()
                 },
@@ -282,16 +277,12 @@ impl Watcher {
     /// Emit the `ready` event. Only the first `ready` is dispatched.
     pub fn emit_ready(&self) {
         let listeners: Vec<ReadyListener> = {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = write(&self.state);
             if state.closed || state.ready {
                 return;
             }
             state.ready = true;
-            state
-                .ready_hooks
-                .iter()
-                .map(|(_, cb)| Arc::clone(cb))
-                .collect()
+            state.ready_hooks.values().cloned().collect()
         };
         for listener in listeners {
             listener();
@@ -301,15 +292,11 @@ impl Watcher {
     /// Emit an `error` event.
     pub fn emit_error(&self, error: FsError) {
         let listeners: Vec<ErrorListener> = {
-            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let state = read(&self.state);
             if state.closed {
                 return;
             }
-            state
-                .error_hooks
-                .iter()
-                .map(|(_, cb)| Arc::clone(cb))
-                .collect()
+            state.error_hooks.values().cloned().collect()
         };
         for listener in listeners {
             listener(error.clone());
@@ -319,7 +306,7 @@ impl Watcher {
     /// Dispose the watch and disconnect the provider.
     pub fn dispose(&self) {
         let disposer = {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = write(&self.state);
             if state.closed {
                 return;
             }
@@ -354,6 +341,8 @@ impl Drop for Watcher {
 mod tests {
     use super::*;
     use cordis_core::lock::lock;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn watch_options_default_has_no_debounce_or_filter() {
@@ -457,5 +446,57 @@ mod tests {
             &[create_dir, create_file, remove_dir]
         );
         assert_eq!(lock(&changes).as_slice(), std::slice::from_ref(&file_url));
+    }
+
+    #[test]
+    fn unsubscribe_removes_all_four_hook_types_in_o1() {
+        let root = Url::parse("file:///workspace/").unwrap();
+        let watcher = Arc::new(Watcher::new(root, WatchOptions::default()));
+
+        let change_hits = Arc::new(AtomicUsize::new(0));
+        let event_hits = Arc::new(AtomicUsize::new(0));
+        let ready_hits = Arc::new(AtomicUsize::new(0));
+        let error_hits = Arc::new(AtomicUsize::new(0));
+
+        let c = Arc::clone(&change_hits);
+        let unsub_change = watcher.on_change(move |_| {
+            c.fetch_add(1, Ordering::Relaxed);
+        });
+        let e = Arc::clone(&event_hits);
+        let unsub_event = watcher.on_event(move |_| {
+            e.fetch_add(1, Ordering::Relaxed);
+        });
+        let r = Arc::clone(&ready_hits);
+        let unsub_ready = watcher.on_ready(move || {
+            r.fetch_add(1, Ordering::Relaxed);
+        });
+        let err_c = Arc::clone(&error_hits);
+        let unsub_error = watcher.on_error(move |_| {
+            err_c.fetch_add(1, Ordering::Relaxed);
+        });
+
+        unsub_change();
+        unsub_event();
+        unsub_ready();
+        unsub_error();
+
+        watcher.emit_change(Url::parse("file:///workspace/x.txt").unwrap());
+        watcher.emit_ready();
+        watcher.emit_error(FsError::invalid_path(None, "missing"));
+
+        assert_eq!(change_hits.load(Ordering::Relaxed), 0);
+        assert_eq!(event_hits.load(Ordering::Relaxed), 0);
+        assert_eq!(ready_hits.load(Ordering::Relaxed), 0);
+        assert_eq!(error_hits.load(Ordering::Relaxed), 0);
+        assert!(watcher.is_ready());
+
+        // Late on_ready subscriber fires immediately once watcher is already ready.
+        let late_hits = Arc::new(AtomicUsize::new(0));
+        let l = Arc::clone(&late_hits);
+        let unsub_late = watcher.on_ready(move || {
+            l.fetch_add(1, Ordering::Relaxed);
+        });
+        assert_eq!(late_hits.load(Ordering::Relaxed), 1);
+        unsub_late();
     }
 }

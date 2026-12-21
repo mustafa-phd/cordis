@@ -553,6 +553,7 @@ dependencies = [
  "flate2",
  "futures-util",
  "httpdate",
+ "memchr",
  "ntex",
  "percent-encoding",
  "postcard",

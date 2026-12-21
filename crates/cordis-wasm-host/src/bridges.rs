@@ -572,12 +572,60 @@ pub struct RegisteredWasmRoute {
     pub event_name: String,
 }
 
+const STACK_METHOD_LEN: usize = 32;
+
+#[inline]
+fn with_upper_ascii_method<R>(method: &str, f: impl FnOnce(&str) -> R) -> R {
+    if !method.bytes().any(|b| b.is_ascii_lowercase()) {
+        return f(method);
+    }
+    let bytes = method.as_bytes();
+    if bytes.len() <= STACK_METHOD_LEN {
+        let mut buf = [0u8; STACK_METHOD_LEN];
+        for (dst, &src) in buf[..bytes.len()].iter_mut().zip(bytes) {
+            *dst = src.to_ascii_uppercase();
+        }
+        let upper =
+            std::str::from_utf8(&buf[..bytes.len()]).expect("ASCII uppercasing preserves UTF-8");
+        f(upper)
+    } else {
+        let upper = method.to_ascii_uppercase();
+        f(&upper)
+    }
+}
+
 #[derive(Default)]
 struct RouteRegistryInner {
     by_id: HashMap<u64, RegisteredWasmRoute>,
-    by_key: HashMap<(String, String), u64>,
+    by_key: HashMap<String, HashMap<String, u64>>,
     by_owner: HashMap<u64, HashSet<u64>>,
     hooked_owners: HashSet<u64>,
+}
+
+impl RouteRegistryInner {
+    #[inline]
+    fn get_route_id(&self, upper_method: &str, path: &str) -> Option<u64> {
+        self.by_key.get(upper_method)?.get(path).copied()
+    }
+
+    fn insert_key(&mut self, upper_method: String, path: String, route_id: u64) -> Option<u64> {
+        self.by_key
+            .entry(upper_method)
+            .or_default()
+            .insert(path, route_id)
+    }
+
+    fn remove_key(&mut self, upper_method: &str, path: &str) {
+        let empty = if let Some(paths) = self.by_key.get_mut(upper_method) {
+            paths.remove(path);
+            paths.is_empty()
+        } else {
+            false
+        };
+        if empty {
+            self.by_key.remove(upper_method);
+        }
+    }
 }
 
 /// O(1) thread-safe HTTP route registry shared between [`server_rpc_service`] and host dispatchers.
@@ -671,8 +719,7 @@ impl ServerRouteRegistry {
             event_name: event_name.into(),
         };
         let mut guard = self.inner.write().unwrap_or_else(|p| p.into_inner());
-        let key = (route.method.clone(), route.path.clone());
-        if let Some(prev_id) = guard.by_key.insert(key, route_id)
+        if let Some(prev_id) = guard.insert_key(route.method.clone(), route.path.clone(), route_id)
             && let Some(prev) = guard.by_id.remove(&prev_id)
             && let Some(prev_owner) = prev.owner_id
         {
@@ -707,9 +754,8 @@ impl ServerRouteRegistry {
         self.ensure_owner_teardown(caller)?;
 
         let mut guard = self.inner.write().unwrap_or_else(|p| p.into_inner());
-        let key = (method.clone(), path.clone());
 
-        let replacing_id = if let Some(&existing_id) = guard.by_key.get(&key) {
+        let replacing_id = if let Some(existing_id) = guard.get_route_id(&method, &path) {
             if let Some(existing) = guard.by_id.get(&existing_id)
                 && owner_id.is_some()
                 && existing.owner_id != owner_id
@@ -761,6 +807,7 @@ impl ServerRouteRegistry {
             }
         }
 
+        guard.insert_key(method.clone(), path.clone(), route_id);
         let route = RegisteredWasmRoute {
             route_id,
             owner_id,
@@ -768,7 +815,6 @@ impl ServerRouteRegistry {
             path,
             event_name,
         };
-        guard.by_key.insert(key, route_id);
         guard.by_id.insert(route_id, route);
         if let Some(oid) = owner_id {
             guard.by_owner.entry(oid).or_default().insert(route_id);
@@ -799,7 +845,7 @@ impl ServerRouteRegistry {
             ));
         }
         let route = guard.by_id.remove(&route_id).expect("route present");
-        guard.by_key.remove(&(route.method, route.path));
+        guard.remove_key(&route.method, &route.path);
         if let Some(oid) = route.owner_id {
             let empty = if let Some(set) = guard.by_owner.get_mut(&oid) {
                 set.remove(&route_id);
@@ -825,7 +871,7 @@ impl ServerRouteRegistry {
         let mut removed = 0usize;
         for route_id in route_ids {
             if let Some(route) = guard.by_id.remove(&route_id) {
-                guard.by_key.remove(&(route.method, route.path));
+                guard.remove_key(&route.method, &route.path);
                 removed += 1;
             }
         }
@@ -842,13 +888,12 @@ impl ServerRouteRegistry {
             .map_or(0, HashSet::len)
     }
 
-    /// Looks up a registered route by `(method, path)` in O(1) time.
+    /// Looks up a registered route by `(method, path)` in O(1) time without heap allocations
+    /// for standard ASCII HTTP methods.
     pub fn lookup(&self, method: &str, path: &str) -> Option<RegisteredWasmRoute> {
         let guard = self.inner.read().unwrap_or_else(|p| p.into_inner());
-        let route_id = guard
-            .by_key
-            .get(&(method.to_ascii_uppercase(), path.to_owned()))?;
-        guard.by_id.get(route_id).cloned()
+        let route_id = with_upper_ascii_method(method, |upper| guard.get_route_id(upper, path))?;
+        guard.by_id.get(&route_id).cloned()
     }
 
     /// Returns the number of currently registered routes.
@@ -940,4 +985,64 @@ pub fn server_rpc_service(registry: ServerRouteRegistry) -> WasmRpcService {
     );
 
     build_context_routed_service(SERVICE_SERVER, routes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn route_registry_lookup_handles_ascii_case_long_methods_and_bucket_cleanup() {
+        let registry = ServerRouteRegistry::new();
+        let get_id = registry.register("get", "/api/items", "ev.items");
+        let long_method = format!("x-custom-{}", "m".repeat(48));
+        let long_id = registry.register(long_method.as_str(), "/api/custom", "ev.custom");
+
+        // Standard ASCII methods match case-insensitively.
+        assert_eq!(
+            registry.lookup("GET", "/api/items").map(|r| r.route_id),
+            Some(get_id)
+        );
+        assert_eq!(
+            registry.lookup("get", "/api/items").map(|r| r.route_id),
+            Some(get_id)
+        );
+        assert_eq!(
+            registry.lookup("GeT", "/api/items").map(|r| r.route_id),
+            Some(get_id)
+        );
+        assert!(registry.lookup("POST", "/api/items").is_none());
+        assert!(registry.lookup("GET", "/api/other").is_none());
+
+        // Long custom methods (> STACK_METHOD_LEN) fall back cleanly.
+        assert_eq!(
+            registry
+                .lookup(&long_method, "/api/custom")
+                .map(|r| r.route_id),
+            Some(long_id)
+        );
+        assert_eq!(
+            registry
+                .lookup(&long_method.to_ascii_uppercase(), "/api/custom")
+                .map(|r| r.route_id),
+            Some(long_id)
+        );
+
+        // Non-ASCII method bytes do not panic.
+        assert!(registry.lookup("café", "/api/items").is_none());
+
+        // Unregistering cleans up empty method buckets.
+        assert!(registry.unregister(get_id));
+        assert!(registry.lookup("GET", "/api/items").is_none());
+        assert!(registry.unregister(long_id));
+        assert!(registry.is_empty());
+        assert!(
+            registry
+                .inner
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .by_key
+                .is_empty()
+        );
+    }
 }
