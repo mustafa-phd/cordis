@@ -11,7 +11,7 @@ A Meta-Framework of Spatiotemporal Composability.
 
 ## Rust & WASM Workspace Setup
 
-This workspace targets **Rust `1.99.1`** (pinned in [`rust-toolchain.toml`](./rust-toolchain.toml)) with `rustfmt`, `clippy`, and the `wasm32-unknown-unknown` target.
+This workspace targets **Rust `1.100.1`** (pinned in [`rust-toolchain.toml`](./rust-toolchain.toml)) with `rustfmt`, `clippy`, and the `wasm32-unknown-unknown` target.
 
 ```bash
 # Verify Rust toolchain and targets

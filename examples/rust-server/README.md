@@ -1,10 +1,10 @@
 # Native Rust HTTP Server Example (`cordis-server`)
 
-A minimal, standalone Rust `1.99.1` HTTP server built on `cordis-core` and `cordis-server` (`ntex` + `tokio`), demonstrating fiber-scoped routing, binary `postcard` RPC payloads, and graceful shutdown via `ctx.fiber().dispose()`.
+A minimal, standalone Rust `1.100.1` HTTP server built on `cordis-core` and `cordis-server` (`ntex` + `tokio`), demonstrating fiber-scoped routing, binary `postcard` RPC payloads, and graceful shutdown via `ctx.fiber().dispose()`.
 
 ## Prerequisites
 
-- **Rust `1.99.1`** (pinned in the repository root `rust-toolchain.toml`) with `rustfmt` and `clippy`.
+- **Rust `1.100.1`** (pinned in the repository root `rust-toolchain.toml`) with `rustfmt` and `clippy`.
 
 ## Run Locally
 

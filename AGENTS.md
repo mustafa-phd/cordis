@@ -4,7 +4,7 @@ This repository is incrementally migrating components to Rust alongside the exis
 
 ## Prerequisites
 
-- Rust `1.99.1` (pinned in `rust-toolchain.toml`) with `rustfmt`, `clippy`, and the `wasm32-unknown-unknown` and `wasm32-wasip2` targets
+- Rust `1.100.1` (pinned in `rust-toolchain.toml`) with `rustfmt`, `clippy`, and the `wasm32-unknown-unknown` and `wasm32-wasip2` targets
 
 ## Yarn / TypeScript Verification
 
