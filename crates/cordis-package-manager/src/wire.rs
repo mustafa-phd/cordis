@@ -136,7 +136,7 @@ pub struct WirePackageState {
 }
 
 /// A single package node along a reverse dependency chain, compatible with binary `postcard`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct WhyNode {
     pub name: String,
     pub version: Option<String>,
@@ -148,7 +148,7 @@ pub struct WhyNode {
 ///
 /// `nodes` is ordered from the matched target package (`nodes[0]`) back to the outermost
 /// dependent (`nodes[nodes.len() - 1]`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct WhyPath {
     pub nodes: Vec<WhyNode>,
     pub reaches_root: bool,
