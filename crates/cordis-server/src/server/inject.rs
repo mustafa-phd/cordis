@@ -65,10 +65,6 @@ pub(super) async fn handle_inject_request(
     let started = Instant::now();
 
     let (method, url, headers, body) = inject_req.into_parts();
-    let path = url
-        .split_once('?')
-        .map_or(url.as_str(), |(p, _)| p)
-        .to_owned();
     let is_head = method == "HEAD";
     let header_bytes = headers_byte_len(&headers);
     let accept_encoding = headers.get("accept-encoding");
@@ -76,6 +72,7 @@ pub(super) async fn handle_inject_request(
     let body_limit = state.config.body_limit;
 
     if state.config.health.enabled {
+        let path = url.split_once('?').map_or(url.as_str(), |(p, _)| p);
         let liveness_path = state.config.health.liveness_path.trim();
         let readiness_path = state.config.health.readiness_path.trim();
         if !liveness_path.is_empty() && path == liveness_path {
@@ -92,7 +89,7 @@ pub(super) async fn handle_inject_request(
                 build_inject_probe_response(
                     &state,
                     &method,
-                    headers.get("accept").as_deref(),
+                    headers.get_cow("accept").as_deref(),
                     200,
                     &report,
                     false,
@@ -114,7 +111,7 @@ pub(super) async fn handle_inject_request(
                 build_inject_probe_response(
                     &state,
                     &method,
-                    headers.get("accept").as_deref(),
+                    headers.get_cow("accept").as_deref(),
                     503,
                     &report,
                     true,
@@ -132,7 +129,7 @@ pub(super) async fn handle_inject_request(
                 build_inject_probe_response(
                     &state,
                     &method,
-                    headers.get("accept").as_deref(),
+                    headers.get_cow("accept").as_deref(),
                     status,
                     &report,
                     force_close,
@@ -149,23 +146,24 @@ pub(super) async fn handle_inject_request(
             HttpError::new(431, Some("Request Header Fields Too Large"))
                 .with_code("REQUEST_HEADER_FIELDS_TOO_LARGE"),
         );
-        let req =
-            Request::new(method.clone(), url, headers, None, body_limit).with_id(req_id.clone());
+        let req = Request::new(method, url, headers, None, body_limit).with_id(req_id);
         state.handle_error(&req, &err, &res);
         let resp = build_inject_response(
             &state,
             &res,
             is_head,
             accept_encoding.as_deref(),
-            req_id_header.as_deref().map(|h| (h, req_id.as_str())),
+            req_id_header.map(|h| (h, req.id())),
         )
         .await;
-        state.log_request(&RequestLogEntry {
-            req_id,
-            method,
-            path,
-            status: resp.status(),
-            latency: started.elapsed(),
+        let status = resp.status();
+        let latency = started.elapsed();
+        state.log_request_lazy(|| RequestLogEntry {
+            req_id: req.id().to_owned(),
+            method: req.method().to_owned(),
+            path: req.path().to_owned(),
+            status,
+            latency,
         });
         return resp;
     }
@@ -179,20 +177,25 @@ pub(super) async fn handle_inject_request(
             &res,
             is_head,
             accept_encoding.as_deref(),
-            req_id_header.as_deref().map(|h| (h, req_id.as_str())),
+            req_id_header.map(|h| (h, req_id.as_str())),
         )
         .await;
-        state.log_request(&RequestLogEntry {
+        let status = resp.status();
+        let latency = started.elapsed();
+        state.log_request_lazy(|| RequestLogEntry {
             req_id,
             method,
-            path,
-            status: resp.status(),
-            latency: started.elapsed(),
+            path: url
+                .split_once('?')
+                .map_or(url.as_str(), |(p, _)| p)
+                .to_owned(),
+            status,
+            latency,
         });
         return resp;
     }
 
-    let req = Request::new(method.clone(), url, headers, body, body_limit).with_id(req_id.clone());
+    let req = Request::new(method, url, headers, body, body_limit).with_id(req_id);
     let request_timeout_ms = state.config.request_timeout_ms;
     if request_timeout_ms > 0 {
         if tokio::time::timeout(
@@ -217,15 +220,15 @@ pub(super) async fn handle_inject_request(
         &res,
         is_head,
         accept_encoding.as_deref(),
-        req_id_header.as_deref().map(|h| (h, req_id.as_str())),
+        req_id_header.map(|h| (h, req.id())),
     )
     .await;
     let status = resp.status();
     let latency = started.elapsed();
-    state.log_request(&RequestLogEntry {
-        req_id: req_id.clone(),
-        method: method.clone(),
-        path: path.clone(),
+    state.log_request_lazy(|| RequestLogEntry {
+        req_id: req.id().to_owned(),
+        method: req.method().to_owned(),
+        path: req.path().to_owned(),
         status,
         latency,
     });
@@ -233,9 +236,9 @@ pub(super) async fn handle_inject_request(
         && !hooks.on_response.is_empty()
     {
         let info = ResponseHookInfo {
-            req_id,
-            method,
-            path,
+            req_id: req.id().to_owned(),
+            method: req.method().to_owned(),
+            path: req.path().to_owned(),
             status,
             latency,
             route: res.matched_route(),
@@ -285,23 +288,22 @@ async fn build_inject_response(
         ResponseBody::Stream(tee) => tee.into_body().await,
     };
 
-    let known_len = match &body {
-        FinalizedBody::Empty => Some(0),
-        FinalizedBody::Bytes(b) => Some(b.len() as u64),
-        FinalizedBody::Stream(_) => headers
-            .get("content-length")
-            .and_then(|v| v.trim().parse::<u64>().ok()),
-    };
-
-    let comp_cfg = state
-        .config
-        .compression
-        .resolve(compression_override.as_ref());
     let chosen_encoding = if matches!(body, FinalizedBody::Empty) {
         None
     } else {
+        let known_len = match &body {
+            FinalizedBody::Empty => Some(0),
+            FinalizedBody::Bytes(b) => Some(b.len() as u64),
+            FinalizedBody::Stream(_) => headers
+                .get("content-length")
+                .and_then(|v| v.trim().parse::<u64>().ok()),
+        };
+        let comp_cfg = state
+            .config
+            .compression
+            .resolve_cow(compression_override.as_ref());
         select_compression(
-            &comp_cfg,
+            comp_cfg.as_ref(),
             false,
             status,
             accept_encoding,
