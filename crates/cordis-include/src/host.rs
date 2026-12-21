@@ -1,30 +1,50 @@
 use cordis_core::lock::lock;
-use std::collections::{BTreeMap, HashMap};
+use std::any::Any;
+use std::collections::{BTreeMap, HashMap, HashSet};
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use cordis_config_core::{
-    ConfigValue, DiagnosticWarning, GROUP_NAME, GroupAction, HostError, IsolatePlan, ModuleHandle,
-    PathSegment, SourceLocation, SpecHostBoundary,
+    ConfigValue, DiagnosticWarning, GROUP_NAME, GroupAction, HostError, IsolatePlan,
+    IsolateSnapshot, IsolateTarget, ModuleHandle, PathSegment, SourceLocation, SpecHostBoundary,
+    plan_isolate,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use cordis_core::integrity::{Blake3Hash, IntegrityError, IntegrityLedger};
-use cordis_core::{Component, Context, CoreError, EffectOutput, Fiber, FiberOptions, RealmId};
-#[cfg(not(target_arch = "wasm32"))]
-use cordis_core::{FiberSnapshot, Inject};
-use cordis_group::{CommitHook, Group, SpecSpawner};
+use cordis_core::{
+    Component, Context, CoreError, EffectOutput, Fiber, FiberOptions, FiberSnapshot, FiberState,
+    Inject, RealmId, Service,
+};
+use cordis_fs::{Fs, FsIntercept, FsPermissionSet, PathInput, resolve_path};
+use cordis_group::{CommitHook, Group, GroupCommitCallback, SpecSpawner};
 #[cfg(not(target_arch = "wasm32"))]
 use cordis_wasm_host::{
     WasmConfigFieldSchema, WasmConfigFieldType, WasmConfigSchema, WasmManifestLimits,
     WasmManifestSignature, WasmPluginConfig, WasmPluginLoader, WasmPluginManifest,
     WasmPluginObserver, WasmResourceLimits, decode_hex_bytes,
 };
-#[cfg(not(target_arch = "wasm32"))]
 use url::Url;
 
 /// Shared map of active service isolation realms enforced by [`NativeSpecHost`] and [`SpecSpawner`].
 pub type ActiveIsolateMap = Arc<Mutex<BTreeMap<String, RealmId>>>;
+
+/// Shared O(1) registry of named global isolation realms keyed by `(service_name, label)`.
+pub(crate) type GlobalRealmMap = Arc<Mutex<HashMap<(String, String), RealmId>>>;
+
+/// Context metadata key storing the active inner [`Fiber`] slot for a spec controller fiber.
+pub(crate) const SPEC_INNER_FIBER_META_KEY: &str = "cordis.spec.inner_fiber";
+
+/// Shared slot holding the currently active inner [`Fiber`] managed by a spec controller.
+pub(crate) type SpecInnerSlot = Arc<Mutex<Option<Fiber>>>;
+
+/// Resolves the active inner [`Fiber`] managed by a spec controller fiber in O(1) time.
+pub(crate) fn resolve_inner_fiber(fiber: &Fiber) -> Option<Fiber> {
+    let slot = fiber
+        .ctx()
+        .meta::<SpecInnerSlot>(SPEC_INNER_FIBER_META_KEY)?;
+    lock(&slot).clone()
+}
 
 /// Optional pluggable WASM expression evaluator for `!!js` nodes.
 pub type WasmExprEvaluator = Arc<
@@ -686,14 +706,22 @@ impl WasmSpawnerState {
 
 /// Build a [`SpecSpawner`] that resolves declarative entries against `components`,
 /// supports nested `@cordisjs/group` declarations, enforces WASM-only specifiers,
-/// and respects `disabled: true`.
+/// and applies full declarative spec semantics (`isolate`, `intercept`, `inject`,
+/// live `disabled`, and `CommitHook` write-back).
 pub fn build_spec_spawner(components: ComponentMap) -> SpecSpawner {
-    build_spec_spawner_with_isolates(components, Arc::new(Mutex::new(BTreeMap::new())))
+    build_spec_spawner_with_isolates(
+        components,
+        Arc::new(Mutex::new(BTreeMap::new())),
+        Arc::new(Mutex::new(HashMap::new())),
+        None,
+    )
 }
 
 pub(crate) fn build_spec_spawner_with_isolates(
     components: ComponentMap,
     active_isolates: ActiveIsolateMap,
+    global_realms: GlobalRealmMap,
+    on_commit: Option<GroupCommitCallback>,
 ) -> SpecSpawner {
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -703,13 +731,23 @@ pub(crate) fn build_spec_spawner_with_isolates(
             WasmPluginTable::new(),
             None,
             active_isolates,
+            global_realms,
+            on_commit,
         )
     }
     #[cfg(target_arch = "wasm32")]
     {
         Arc::new(
-            move |parent_ctx: &Context, decl: ConfigValue, _commit: CommitHook| {
-                spawn_decl_fiber(parent_ctx, decl, &components, &active_isolates)
+            move |parent_ctx: &Context, decl: ConfigValue, commit: CommitHook| {
+                spawn_decl_fiber(
+                    parent_ctx,
+                    decl,
+                    commit,
+                    &components,
+                    &active_isolates,
+                    &global_realms,
+                    &on_commit,
+                )
             },
         )
     }
@@ -730,6 +768,8 @@ pub fn build_spec_spawner_with_wasm(
         wasm_plugins,
         base_dir,
         Arc::new(Mutex::new(BTreeMap::new())),
+        Arc::new(Mutex::new(HashMap::new())),
+        None,
     )
 }
 
@@ -740,13 +780,15 @@ pub(crate) fn build_spec_spawner_with_wasm_and_isolates(
     wasm_plugins: WasmPluginTable,
     base_dir: Option<PathBuf>,
     active_isolates: ActiveIsolateMap,
+    global_realms: GlobalRealmMap,
+    on_commit: Option<GroupCommitCallback>,
 ) -> SpecSpawner {
     let wasm = WasmSpawnerState {
         loader: Arc::new(Mutex::new(wasm_loader)),
         plugins: wasm_plugins,
         base_dir,
     };
-    build_spec_spawner_internal(components, wasm, active_isolates)
+    build_spec_spawner_internal(components, wasm, active_isolates, global_realms, on_commit)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -754,10 +796,21 @@ fn build_spec_spawner_internal(
     components: ComponentMap,
     wasm: WasmSpawnerState,
     active_isolates: ActiveIsolateMap,
+    global_realms: GlobalRealmMap,
+    on_commit: Option<GroupCommitCallback>,
 ) -> SpecSpawner {
     Arc::new(
-        move |parent_ctx: &Context, decl: ConfigValue, _commit: CommitHook| {
-            spawn_decl_fiber(parent_ctx, decl, &components, &active_isolates, &wasm)
+        move |parent_ctx: &Context, decl: ConfigValue, commit: CommitHook| {
+            spawn_decl_fiber(
+                parent_ctx,
+                decl,
+                commit,
+                &components,
+                &active_isolates,
+                &global_realms,
+                &on_commit,
+                &wasm,
+            )
         },
     )
 }
@@ -771,7 +824,6 @@ fn apply_active_isolates(parent_ctx: &Context, active_isolates: &ActiveIsolateMa
     ctx
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn unwrap_raw(value: &ConfigValue) -> &ConfigValue {
     match value {
         ConfigValue::RawValue(inner) => unwrap_raw(inner),
@@ -1308,15 +1360,11 @@ fn matches_field_type(value: &ConfigValue, expected: WasmConfigFieldType) -> boo
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn parse_decl_inject(decl: &ConfigValue) -> Inject {
     let Some(raw) = decl.get("inject") else {
         return Inject::empty();
     };
-    let value = match raw {
-        ConfigValue::RawValue(inner) => inner.as_ref(),
-        other => other,
-    };
+    let value = unwrap_raw(raw);
     let mut inject = Inject::empty();
     match value {
         ConfigValue::String(name) if !name.is_empty() => {
@@ -1324,7 +1372,7 @@ fn parse_decl_inject(decl: &ConfigValue) -> Inject {
         }
         ConfigValue::Array(items) => {
             for item in items {
-                if let Some(name) = item.as_str()
+                if let Some(name) = unwrap_raw(item).as_str()
                     && !name.is_empty()
                 {
                     inject = inject.with_name(name.to_owned());
@@ -1332,20 +1380,30 @@ fn parse_decl_inject(decl: &ConfigValue) -> Inject {
             }
         }
         ConfigValue::Object(entries) => {
-            for (service, spec) in entries {
+            for (service, raw_spec) in entries {
                 if service.is_empty() {
                     continue;
                 }
+                let spec = unwrap_raw(raw_spec);
                 match spec {
                     ConfigValue::Bool(false) | ConfigValue::Null => {}
                     ConfigValue::Bool(true) => {
                         inject = inject.with_name(service.clone());
                     }
                     ConfigValue::Object(_) => {
-                        if matches!(spec.get("required"), Some(ConfigValue::Bool(false))) {
+                        if matches!(
+                            spec.get("required").map(unwrap_raw),
+                            Some(ConfigValue::Bool(false))
+                        ) {
                             continue;
                         }
-                        inject = inject.with_named_meta(service.clone(), spec.clone());
+                        if service == Fs::NAME
+                            && let Ok(fs_intercept) = parse_fs_intercept(spec)
+                        {
+                            inject = inject.with_named_meta(service.clone(), fs_intercept);
+                        } else {
+                            inject = inject.with_named_meta(service.clone(), spec.clone());
+                        }
                     }
                     other => {
                         inject = inject.with_named_meta(service.clone(), other.clone());
@@ -1356,6 +1414,385 @@ fn parse_decl_inject(decl: &ConfigValue) -> Inject {
         _ => {}
     }
     inject
+}
+
+fn merge_component_inject(component_inject: &Inject, decl_inject: Inject) -> Inject {
+    let decl_names = decl_inject.names();
+    if decl_names.is_empty() {
+        return component_inject.clone();
+    }
+    let mut merged = decl_inject;
+    for name in component_inject.names() {
+        if !merged.contains(&name) {
+            merged = merged.with_name(name);
+        }
+    }
+    merged
+}
+
+fn is_decl_disabled(decl: &ConfigValue) -> bool {
+    matches!(
+        decl.get("disabled").map(unwrap_raw),
+        Some(ConfigValue::Bool(true))
+    )
+}
+
+fn decl_name(decl: &ConfigValue) -> String {
+    decl.get("name")
+        .and_then(|v| unwrap_raw(v).as_str())
+        .unwrap_or_default()
+        .to_owned()
+}
+
+fn parse_decl_isolate(decl: &ConfigValue) -> Result<BTreeMap<String, IsolateTarget>, CoreError> {
+    let mut out = BTreeMap::new();
+    let Some(raw) = decl.get("isolate") else {
+        return Ok(out);
+    };
+    match unwrap_raw(raw) {
+        ConfigValue::Null => Ok(out),
+        ConfigValue::Object(entries) => {
+            for (service, raw_target) in entries {
+                if service.is_empty() {
+                    continue;
+                }
+                match unwrap_raw(raw_target) {
+                    ConfigValue::Null | ConfigValue::Bool(false) => {}
+                    ConfigValue::Bool(true) => {
+                        out.insert(service.clone(), IsolateTarget::Local);
+                    }
+                    ConfigValue::String(label) if !label.trim().is_empty() => {
+                        out.insert(service.clone(), IsolateTarget::Global(label.clone()));
+                    }
+                    ConfigValue::String(_) => {
+                        return Err(CoreError::custom(format!(
+                            "isolate.{service} label must not be empty"
+                        )));
+                    }
+                    other => {
+                        return Err(CoreError::custom(format!(
+                            "isolate.{service} must be a boolean or non-empty string, got {}",
+                            other.kind()
+                        )));
+                    }
+                }
+            }
+            Ok(out)
+        }
+        other => Err(CoreError::custom(format!(
+            "isolate must be an object, got {}",
+            other.kind()
+        ))),
+    }
+}
+
+struct SpecIsolateState {
+    global_realms: GlobalRealmMap,
+    local_plan_ids: BTreeMap<String, cordis_config_core::RealmId>,
+    global_plan_ids: BTreeMap<(String, String), cordis_config_core::RealmId>,
+    plan_to_core: HashMap<cordis_config_core::RealmId, RealmId>,
+    current_own_entries: BTreeMap<String, cordis_config_core::RealmId>,
+    spec_plan_realm_id: cordis_config_core::RealmId,
+    next_plan_realm_id: cordis_config_core::RealmId,
+}
+
+impl SpecIsolateState {
+    fn new(global_realms: GlobalRealmMap) -> Self {
+        let mut plan_to_core = HashMap::new();
+        plan_to_core.insert(1, RealmId::new());
+        Self {
+            global_realms,
+            local_plan_ids: BTreeMap::new(),
+            global_plan_ids: BTreeMap::new(),
+            plan_to_core,
+            current_own_entries: BTreeMap::new(),
+            spec_plan_realm_id: 1,
+            next_plan_realm_id: 2,
+        }
+    }
+
+    fn apply(&mut self, base_ctx: &Context, decl: &ConfigValue) -> Result<Context, CoreError> {
+        let spec_isolate = parse_decl_isolate(decl)?;
+        let snapshot = IsolateSnapshot {
+            parent_map: BTreeMap::new(),
+            old_map: self.current_own_entries.clone(),
+            spec_isolate,
+            existing_local_realms: self.local_plan_ids.clone(),
+            existing_global_realms: self.global_plan_ids.clone(),
+            spec_realm: self.spec_plan_realm_id,
+            next_realm_id: self.next_plan_realm_id,
+            providers: BTreeMap::new(),
+        };
+        let plan = plan_isolate(&snapshot);
+
+        for local in &plan.new_local_realms {
+            self.next_plan_realm_id = self.next_plan_realm_id.max(local.realm_id + 1);
+            self.local_plan_ids
+                .insert(local.name.clone(), local.realm_id);
+            self.plan_to_core.entry(local.realm_id).or_default();
+        }
+        for global in &plan.new_global_realms {
+            self.next_plan_realm_id = self.next_plan_realm_id.max(global.realm_id + 1);
+            let core_realm = *lock(&self.global_realms)
+                .entry((global.name.clone(), global.label.clone()))
+                .or_default();
+            self.global_plan_ids
+                .insert((global.name.clone(), global.label.clone()), global.realm_id);
+            self.plan_to_core.insert(global.realm_id, core_realm);
+        }
+
+        let mut next_ctx = base_ctx.clone();
+        for (service, plan_realm_id) in &plan.new_own_entries {
+            let core_realm = *self.plan_to_core.entry(*plan_realm_id).or_default();
+            next_ctx = next_ctx.isolate_named(service.clone(), Some(core_realm));
+        }
+        self.current_own_entries = plan.new_own_entries;
+        Ok(next_ctx)
+    }
+}
+
+fn parse_fs_permission_token(token: &str) -> Result<FsPermissionSet, CoreError> {
+    match token.trim().to_ascii_lowercase().as_str() {
+        "read" | "r" => Ok(FsPermissionSet::READ),
+        "write" | "w" => Ok(FsPermissionSet::WRITE),
+        "watch" => Ok(FsPermissionSet::WATCH),
+        "read_watch" | "read-watch" => Ok(FsPermissionSet::READ_WATCH),
+        "rw" | "read_write" | "read-write" => Ok(FsPermissionSet::READ | FsPermissionSet::WRITE),
+        "all" | "*" => Ok(FsPermissionSet::ALL),
+        "none" => Ok(FsPermissionSet::NONE),
+        other => Err(CoreError::custom(format!(
+            "intercept.std:fs: unknown permission `{other}`"
+        ))),
+    }
+}
+
+fn parse_fs_permissions(val: &ConfigValue) -> Result<FsPermissionSet, CoreError> {
+    match unwrap_raw(val) {
+        ConfigValue::Null => Ok(FsPermissionSet::ALL),
+        ConfigValue::String(s) => parse_fs_permission_token(s),
+        ConfigValue::Array(items) => {
+            let mut perms = FsPermissionSet::NONE;
+            for item in items {
+                let Some(token) = unwrap_raw(item).as_str() else {
+                    return Err(CoreError::custom(
+                        "intercept.std:fs: `permissions` entries must be strings",
+                    ));
+                };
+                perms |= parse_fs_permission_token(token)?;
+            }
+            Ok(perms)
+        }
+        other => Err(CoreError::custom(format!(
+            "intercept.std:fs: `permissions` must be a string or array, got {}",
+            other.kind()
+        ))),
+    }
+}
+
+fn normalize_fs_dir_url(raw: &str) -> Result<Url, CoreError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::custom(
+            "intercept.std:fs: path/URL cannot be empty",
+        ));
+    }
+    let mut url = resolve_path(PathInput::from(trimmed), None).map_err(|err| {
+        CoreError::custom(format!("intercept.std:fs: invalid path `{trimmed}`: {err}"))
+    })?;
+    url.set_query(None);
+    url.set_fragment(None);
+    if !url.path().ends_with('/') {
+        let mut path = url.path().to_owned();
+        path.push('/');
+        url.set_path(&path);
+    }
+    Ok(url)
+}
+
+fn normalize_fs_rule_prefix(raw: &str) -> Result<String, CoreError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || cordis_core::is_scheme_only(trimmed) || trimmed.contains("://") {
+        return Ok(trimmed.to_owned());
+    }
+    let url = normalize_fs_dir_url(trimmed)?;
+    Ok(url.as_str().to_owned())
+}
+
+fn parse_fs_intercept(spec: &ConfigValue) -> Result<FsIntercept, CoreError> {
+    let spec = unwrap_raw(spec);
+    match spec {
+        ConfigValue::Null => Ok(FsIntercept::unrestricted()),
+        ConfigValue::String(root) => {
+            let url = normalize_fs_dir_url(root)?;
+            Ok(FsIntercept::allow(url.as_str(), FsPermissionSet::ALL).with_base_url(url))
+        }
+        ConfigValue::Object(_) => {
+            if matches!(
+                spec.get("deny_all")
+                    .or_else(|| spec.get("denyAll"))
+                    .map(unwrap_raw),
+                Some(ConfigValue::Bool(true))
+            ) {
+                return Ok(FsIntercept::deny_all());
+            }
+
+            let readonly = matches!(
+                spec.get("readonly")
+                    .or_else(|| spec.get("readOnly"))
+                    .map(unwrap_raw),
+                Some(ConfigValue::Bool(true))
+            );
+            let default_perms = match spec.get("permissions") {
+                Some(val) => parse_fs_permissions(val)?,
+                None if readonly => FsPermissionSet::READ_WATCH,
+                None => FsPermissionSet::ALL,
+            };
+
+            let mut intercept = FsIntercept::unrestricted();
+            let mut explicit_base_url = false;
+
+            if let Some(base_raw) = spec.get("base_url").or_else(|| spec.get("baseUrl")) {
+                match unwrap_raw(base_raw) {
+                    ConfigValue::Null => {}
+                    ConfigValue::String(s) => {
+                        intercept = intercept.with_base_url(normalize_fs_dir_url(s)?);
+                        explicit_base_url = true;
+                    }
+                    other => {
+                        return Err(CoreError::custom(format!(
+                            "intercept.std:fs: `base_url` must be a string, got {}",
+                            other.kind()
+                        )));
+                    }
+                }
+            }
+
+            if let Some(root_raw) = spec.get("root") {
+                match unwrap_raw(root_raw) {
+                    ConfigValue::Null => {}
+                    ConfigValue::String(s) => {
+                        let url = normalize_fs_dir_url(s)?;
+                        intercept = intercept.with_rule(url.as_str(), default_perms);
+                        if !explicit_base_url {
+                            intercept = intercept.with_base_url(url);
+                        }
+                    }
+                    other => {
+                        return Err(CoreError::custom(format!(
+                            "intercept.std:fs: `root` must be a string, got {}",
+                            other.kind()
+                        )));
+                    }
+                }
+            }
+
+            if let Some(prefix_raw) = spec.get("prefix") {
+                match unwrap_raw(prefix_raw) {
+                    ConfigValue::Null => {}
+                    ConfigValue::String(s) => {
+                        let prefix = normalize_fs_rule_prefix(s)?;
+                        intercept = intercept.with_rule(prefix, default_perms);
+                    }
+                    other => {
+                        return Err(CoreError::custom(format!(
+                            "intercept.std:fs: `prefix` must be a string, got {}",
+                            other.kind()
+                        )));
+                    }
+                }
+            }
+
+            if let Some(scheme_raw) = spec.get("scheme") {
+                match unwrap_raw(scheme_raw) {
+                    ConfigValue::Null => {}
+                    ConfigValue::String(s) if !s.trim().is_empty() => {
+                        intercept = intercept.with_scheme(s.trim(), default_perms);
+                    }
+                    other => {
+                        return Err(CoreError::custom(format!(
+                            "intercept.std:fs: `scheme` must be a non-empty string, got {}",
+                            other.kind()
+                        )));
+                    }
+                }
+            }
+
+            if let Some(rules_raw) = spec.get("rules") {
+                match unwrap_raw(rules_raw) {
+                    ConfigValue::Null => {}
+                    ConfigValue::Array(items) => {
+                        for item in items {
+                            let item = unwrap_raw(item);
+                            if item.as_object().is_none() {
+                                return Err(CoreError::custom(
+                                    "intercept.std:fs: each entry in `rules` must be an object",
+                                ));
+                            }
+                            let prefix_str = item
+                                .get("prefix")
+                                .and_then(|v| unwrap_raw(v).as_str())
+                                .ok_or_else(|| {
+                                    CoreError::custom(
+                                        "intercept.std:fs: rule requires a `prefix` string",
+                                    )
+                                })?;
+                            let prefix = normalize_fs_rule_prefix(prefix_str)?;
+                            let perms = match item.get("permissions") {
+                                Some(p) => parse_fs_permissions(p)?,
+                                None => default_perms,
+                            };
+                            intercept = intercept.with_rule(prefix, perms);
+                        }
+                    }
+                    other => {
+                        return Err(CoreError::custom(format!(
+                            "intercept.std:fs: `rules` must be an array, got {}",
+                            other.kind()
+                        )));
+                    }
+                }
+            }
+
+            Ok(intercept)
+        }
+        other => Err(CoreError::custom(format!(
+            "intercept.std:fs must be an object or root path string, got {}",
+            other.kind()
+        ))),
+    }
+}
+
+fn apply_decl_intercepts(ctx: &Context, decl: &ConfigValue) -> Result<Context, CoreError> {
+    let Some(raw) = decl.get("intercept") else {
+        return Ok(ctx.clone());
+    };
+    match unwrap_raw(raw) {
+        ConfigValue::Null => Ok(ctx.clone()),
+        ConfigValue::Object(entries) => {
+            let mut next_ctx = ctx.clone();
+            for (service, raw_meta) in entries {
+                if service.is_empty() {
+                    continue;
+                }
+                let meta = unwrap_raw(raw_meta);
+                if matches!(meta, ConfigValue::Null) {
+                    continue;
+                }
+                if service == Fs::NAME {
+                    let fs_intercept = parse_fs_intercept(meta)?;
+                    next_ctx = next_ctx.intercept_named(Fs::NAME, fs_intercept);
+                } else {
+                    next_ctx = next_ctx.intercept_named(service.clone(), meta.clone());
+                    next_ctx = next_ctx.intercept_named(service.clone(), Some(meta.clone()));
+                }
+            }
+            Ok(next_ctx)
+        }
+        other => Err(CoreError::custom(format!(
+            "intercept must be an object, got {}",
+            other.kind()
+        ))),
+    }
 }
 
 fn extract_group_items(decl: &ConfigValue) -> Vec<ConfigValue> {
@@ -1369,47 +1806,162 @@ fn extract_group_items(decl: &ConfigValue) -> Vec<ConfigValue> {
     }
 }
 
-fn spawn_decl_fiber(
-    parent_ctx: &Context,
-    decl: ConfigValue,
-    components: &ComponentMap,
-    active_isolates: &ActiveIsolateMap,
-    #[cfg(not(target_arch = "wasm32"))] wasm: &WasmSpawnerState,
+#[derive(Clone)]
+struct SpecRuntimeEnv {
+    components: ComponentMap,
+    active_isolates: ActiveIsolateMap,
+    global_realms: GlobalRealmMap,
+    on_commit: Option<GroupCommitCallback>,
+    #[cfg(not(target_arch = "wasm32"))]
+    wasm: WasmSpawnerState,
+}
+
+struct SpecControllerState {
+    current_decl: ConfigValue,
+    isolate_state: SpecIsolateState,
+    effective_isolate_ctx: Context,
+    inner_fiber: Option<Fiber>,
+    detached_fibers: HashSet<u64>,
+    pending_update_ptrs: HashSet<usize>,
+    disposed: bool,
+}
+
+fn build_committed_decl(
+    current_decl: &ConfigValue,
+    committed_raw: &Arc<dyn Any + Send + Sync>,
+) -> Option<ConfigValue> {
+    let val = committed_raw.downcast_ref::<ConfigValue>()?;
+    let val_unwrapped = unwrap_raw(val);
+    if val_unwrapped.as_object().is_some()
+        && val_unwrapped.get("id") == current_decl.get("id")
+        && val_unwrapped.get("name").is_some()
+    {
+        return Some(val_unwrapped.clone());
+    }
+    let mut next_decl = current_decl.clone();
+    next_decl.set_field("config".to_owned(), val.clone());
+    Some(next_decl)
+}
+
+fn make_inner_fiber_options(
+    controller_state: Arc<Mutex<SpecControllerState>>,
+    inner_slot: SpecInnerSlot,
+    outer_fiber: Fiber,
+    commit_hook: CommitHook,
+) -> FiberOptions {
+    let commit_state = Arc::clone(&controller_state);
+    let commit_outer = outer_fiber.clone();
+    let commit_cb = Arc::clone(&commit_hook);
+
+    let dispose_state = controller_state;
+    let dispose_slot = inner_slot;
+    let dispose_outer = outer_fiber;
+    let dispose_cb = commit_hook;
+
+    FiberOptions {
+        commit: Some(Arc::new(
+            move |inner: &Fiber, committed_raw: &Arc<dyn Any + Send + Sync>| {
+                let ptr = Arc::as_ptr(committed_raw) as *const () as usize;
+                let next_decl = {
+                    let mut state = lock(&commit_state);
+                    if state.pending_update_ptrs.remove(&ptr) {
+                        return;
+                    }
+                    if state.disposed
+                        || matches!(
+                            commit_outer.state(),
+                            FiberState::Disposed | FiberState::Unloading
+                        )
+                    {
+                        return;
+                    }
+                    if state.inner_fiber.as_ref().map(Fiber::id) != Some(inner.id()) {
+                        return;
+                    }
+                    let Some(next) = build_committed_decl(&state.current_decl, committed_raw)
+                    else {
+                        return;
+                    };
+                    if next == state.current_decl {
+                        return;
+                    }
+                    state.current_decl = next.clone();
+                    next
+                };
+                commit_cb(&commit_outer, next_decl);
+            },
+        )),
+        dispose: Some(Arc::new(move |inner: &Fiber| {
+            let next_decl = {
+                let mut state = lock(&dispose_state);
+                if state.detached_fibers.remove(&inner.id()) {
+                    return;
+                }
+                if state.disposed
+                    || matches!(
+                        dispose_outer.state(),
+                        FiberState::Disposed | FiberState::Unloading
+                    )
+                {
+                    return;
+                }
+                if state.inner_fiber.as_ref().map(Fiber::id) != Some(inner.id()) {
+                    return;
+                }
+                state.inner_fiber = None;
+                *lock(&dispose_slot) = None;
+                let mut next = state.current_decl.clone();
+                next.set_field("disabled".to_owned(), ConfigValue::Bool(true));
+                if next == state.current_decl {
+                    return;
+                }
+                state.current_decl = next.clone();
+                next
+            };
+            dispose_cb(&dispose_outer, next_decl);
+        })),
+        ..FiberOptions::default()
+    }
+}
+
+fn spawn_inner_fiber(
+    isolated_ctx: &Context,
+    decl: &ConfigValue,
+    env: &SpecRuntimeEnv,
+    options: FiberOptions,
 ) -> Result<Fiber, CoreError> {
-    let effective_parent = apply_active_isolates(parent_ctx, active_isolates);
-
-    let name = decl
-        .get("name")
-        .and_then(ConfigValue::as_str)
-        .unwrap_or_default()
-        .to_owned();
-
+    let name = decl_name(decl);
     if is_native_dynamic_library(&name) {
         return Err(CoreError::custom(format!(
             "NATIVE_MODULE_REJECTED: native dynamic library `{name}` is forbidden"
         )));
     }
 
-    let disabled = matches!(decl.get("disabled"), Some(ConfigValue::Bool(true)));
-
-    if disabled {
-        let noop = Component::with_config::<ConfigValue, _>(|_ctx, _cfg| Ok(EffectOutput::None))
-            .with_name(name);
-        return effective_parent.use_component_with(noop, Arc::new(decl), FiberOptions::default());
-    }
+    let inner_ctx = apply_decl_intercepts(isolated_ctx, decl)?;
+    let decl_inject = parse_decl_inject(decl);
 
     if name == GROUP_NAME {
         #[cfg(not(target_arch = "wasm32"))]
         let spawner = build_spec_spawner_internal(
-            components.clone(),
-            wasm.clone(),
-            Arc::clone(active_isolates),
+            env.components.clone(),
+            env.wasm.clone(),
+            Arc::clone(&env.active_isolates),
+            Arc::clone(&env.global_realms),
+            env.on_commit.clone(),
         );
         #[cfg(target_arch = "wasm32")]
-        let spawner =
-            build_spec_spawner_with_isolates(components.clone(), Arc::clone(active_isolates));
+        let spawner = build_spec_spawner_with_isolates(
+            env.components.clone(),
+            Arc::clone(&env.active_isolates),
+            Arc::clone(&env.global_realms),
+            env.on_commit.clone(),
+        );
+        let on_commit = env.on_commit.clone();
         let group_comp = Component::with_config::<ConfigValue, _>(move |ctx, cfg| {
-            let group = Group::new(ctx.clone(), Arc::clone(&spawner));
+            let mut group = Group::new(ctx.clone(), Arc::clone(&spawner));
+            if let Some(ref cb) = on_commit {
+                group = group.with_on_commit(Arc::clone(cb));
+            }
             group.reconcile(extract_group_items(&cfg))?;
             let update_group = group.clone();
             let _update_sub = ctx.fiber().on_update(move |next_cfg, _next| {
@@ -1430,27 +1982,27 @@ fn spawn_decl_fiber(
                 })
             }))
         })
-        .with_name(GROUP_NAME);
-        return effective_parent.use_component_with(
-            group_comp,
-            Arc::new(decl),
-            FiberOptions::default(),
-        );
+        .with_name(GROUP_NAME)
+        .with_inject(decl_inject);
+
+        return inner_ctx.use_component_with(group_comp, Arc::new(decl.clone()), options);
     }
 
-    if let Some(component) = components.get(&name) {
-        return effective_parent.use_component_with(
-            component,
-            Arc::new(decl),
-            FiberOptions::default(),
-        );
+    if let Some(component) = env.components.get(&name) {
+        let component = if decl_inject.names().is_empty() {
+            component
+        } else {
+            let merged = merge_component_inject(component.inject_deps(), decl_inject);
+            component.with_inject(merged)
+        };
+        return inner_ctx.use_component_with(component, Arc::new(decl.clone()), options);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     if is_wasm_specifier(&name) {
-        let resolved_path = wasm.resolve_wasm_path(&name)?;
-        let loader = wasm.get_or_init_loader()?;
-        let initial_manifest = parse_decl_wasm_manifest(&decl)?;
+        let resolved_path = env.wasm.resolve_wasm_path(&name)?;
+        let loader = env.wasm.get_or_init_loader()?;
+        let initial_manifest = parse_decl_wasm_manifest(decl)?;
         if let Some(ref schema) = initial_manifest.config_schema {
             validate_decl_wasm_config(&name, decl.get("config"), schema)?;
         }
@@ -1462,7 +2014,7 @@ fn spawn_decl_fiber(
             .map_err(|err| CoreError::custom(format!("INVALID_WASM_MANIFEST: {err}")))?;
 
         let inject = initial_manifest.to_inject();
-        let plugins_table = wasm.plugins.clone();
+        let plugins_table = env.wasm.plugins.clone();
         let specifier = name.clone();
 
         let wrapper = Component::from_executor(Arc::new(move |ctx, raw_config| {
@@ -1476,7 +2028,7 @@ fn spawn_decl_fiber(
                     .downcast::<ConfigValue>()
                     .map_err(|_| CoreError::custom("wasm declaration config type mismatch"))?;
 
-                if matches!(current_decl.get("disabled"), Some(ConfigValue::Bool(true))) {
+                if is_decl_disabled(&current_decl) {
                     return Ok(EffectOutput::None);
                 }
 
@@ -1560,14 +2112,262 @@ fn spawn_decl_fiber(
         .with_name(name)
         .with_inject(inject);
 
-        return effective_parent.use_component_with(
-            wrapper,
-            Arc::new(decl),
-            FiberOptions::default(),
-        );
+        return inner_ctx.use_component_with(wrapper, Arc::new(decl.clone()), options);
     }
 
     Err(CoreError::custom(format!(
         "MODULE_NOT_FOUND: component `{name}` not registered"
     )))
+}
+
+async fn settle_inner_fiber(fiber: &Fiber) -> Result<(), CoreError> {
+    match fiber.settle().await {
+        FiberSnapshot::Failed { reason } => Err(CoreError::custom(reason)),
+        _ => Ok(()),
+    }
+}
+
+async fn detach_and_dispose_inner(
+    controller_state: &Arc<Mutex<SpecControllerState>>,
+    inner_slot: &SpecInnerSlot,
+) {
+    let old_fiber = {
+        let mut state = lock(controller_state);
+        let fiber = state.inner_fiber.take();
+        if let Some(ref f) = fiber {
+            state.detached_fibers.insert(f.id());
+        }
+        *lock(inner_slot) = None;
+        fiber
+    };
+    if let Some(fiber) = old_fiber {
+        let _ = fiber.dispose().await;
+        lock(controller_state).detached_fibers.remove(&fiber.id());
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_decl_fiber(
+    parent_ctx: &Context,
+    decl: ConfigValue,
+    commit: CommitHook,
+    components: &ComponentMap,
+    active_isolates: &ActiveIsolateMap,
+    global_realms: &GlobalRealmMap,
+    on_commit: &Option<GroupCommitCallback>,
+    #[cfg(not(target_arch = "wasm32"))] wasm: &WasmSpawnerState,
+) -> Result<Fiber, CoreError> {
+    let name = decl_name(&decl);
+
+    if is_native_dynamic_library(&name) {
+        return Err(CoreError::custom(format!(
+            "NATIVE_MODULE_REJECTED: native dynamic library `{name}` is forbidden"
+        )));
+    }
+
+    let disabled = is_decl_disabled(&decl);
+    if !disabled {
+        let known = name == GROUP_NAME || components.contains(&name) || {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                is_wasm_specifier(&name)
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                false
+            }
+        };
+        if !known {
+            return Err(CoreError::custom(format!(
+                "MODULE_NOT_FOUND: component `{name}` not registered"
+            )));
+        }
+    }
+
+    let effective_parent = apply_active_isolates(parent_ctx, active_isolates);
+    let inner_slot: SpecInnerSlot = Arc::new(Mutex::new(None));
+    let spec_parent =
+        effective_parent.extend_with(SPEC_INNER_FIBER_META_KEY, Arc::clone(&inner_slot));
+
+    let env = SpecRuntimeEnv {
+        components: components.clone(),
+        active_isolates: Arc::clone(active_isolates),
+        global_realms: Arc::clone(global_realms),
+        on_commit: on_commit.clone(),
+        #[cfg(not(target_arch = "wasm32"))]
+        wasm: wasm.clone(),
+    };
+
+    let controller = Component::with_config_async::<ConfigValue, _>(move |ctx, initial_cfg| {
+        let env = env.clone();
+        let commit = Arc::clone(&commit);
+        let inner_slot = Arc::clone(&inner_slot);
+
+        Box::pin(async move {
+            let initial_decl = (*initial_cfg).clone();
+            let base_ctx = ctx.clone();
+            let outer_fiber = ctx.fiber().clone();
+
+            let mut isolate_state = SpecIsolateState::new(Arc::clone(&env.global_realms));
+            let isolated_ctx = isolate_state.apply(&base_ctx, &initial_decl)?;
+
+            let controller_state = Arc::new(Mutex::new(SpecControllerState {
+                current_decl: initial_decl.clone(),
+                isolate_state,
+                effective_isolate_ctx: isolated_ctx.clone(),
+                inner_fiber: None,
+                detached_fibers: HashSet::new(),
+                pending_update_ptrs: HashSet::new(),
+                disposed: false,
+            }));
+
+            if !is_decl_disabled(&initial_decl) {
+                let options = make_inner_fiber_options(
+                    Arc::clone(&controller_state),
+                    Arc::clone(&inner_slot),
+                    outer_fiber.clone(),
+                    Arc::clone(&commit),
+                );
+                let inner = spawn_inner_fiber(&isolated_ctx, &initial_decl, &env, options)?;
+                {
+                    let mut state = lock(&controller_state);
+                    state.inner_fiber = Some(inner.clone());
+                    *lock(&inner_slot) = Some(inner.clone());
+                }
+                settle_inner_fiber(&inner).await?;
+            }
+
+            let update_state = Arc::clone(&controller_state);
+            let update_slot = Arc::clone(&inner_slot);
+            let update_env = env.clone();
+            let update_base_ctx = base_ctx.clone();
+            let update_outer_fiber = outer_fiber.clone();
+            let update_commit = Arc::clone(&commit);
+
+            let _update_sub = ctx.fiber().on_update(move |next_cfg, _restart| {
+                let update_state = Arc::clone(&update_state);
+                let update_slot = Arc::clone(&update_slot);
+                let update_env = update_env.clone();
+                let update_base_ctx = update_base_ctx.clone();
+                let update_outer_fiber = update_outer_fiber.clone();
+                let update_commit = Arc::clone(&update_commit);
+
+                Box::pin(async move {
+                    let next_decl = next_cfg
+                        .downcast::<ConfigValue>()
+                        .map_err(|_| CoreError::custom("spec update config type mismatch"))?;
+                    let next_decl = (*next_decl).clone();
+
+                    let (
+                        prev_decl,
+                        isolate_changed,
+                        intercept_changed,
+                        name_changed,
+                        inject_changed,
+                        has_inner,
+                    ) = {
+                        let state = lock(&update_state);
+                        if state.disposed || state.current_decl == next_decl {
+                            return Ok(());
+                        }
+                        let prev = state.current_decl.clone();
+                        let iso = prev.get("isolate") != next_decl.get("isolate");
+                        let icpt = prev.get("intercept") != next_decl.get("intercept");
+                        let nm = decl_name(&prev) != decl_name(&next_decl);
+                        let inj = prev.get("inject") != next_decl.get("inject");
+                        let has = state.inner_fiber.is_some();
+                        (prev, iso, icpt, nm, inj, has)
+                    };
+
+                    // Step 1: update per-spec isolate boundary first.
+                    let isolated_ctx = if isolate_changed {
+                        let mut state = lock(&update_state);
+                        let next_iso = state.isolate_state.apply(&update_base_ctx, &next_decl)?;
+                        state.effective_isolate_ctx = next_iso.clone();
+                        next_iso
+                    } else {
+                        lock(&update_state).effective_isolate_ctx.clone()
+                    };
+
+                    // Step 2: handle disabled: true -> detach & dispose active inner fiber.
+                    if is_decl_disabled(&next_decl) {
+                        lock(&update_state).current_decl = next_decl;
+                        detach_and_dispose_inner(&update_state, &update_slot).await;
+                        return Ok(());
+                    }
+
+                    // Step 3: if no inner fiber, or isolate/intercept/name changed, respawn inner fiber.
+                    if !has_inner || isolate_changed || intercept_changed || name_changed {
+                        lock(&update_state).current_decl = next_decl.clone();
+                        detach_and_dispose_inner(&update_state, &update_slot).await;
+
+                        let options = make_inner_fiber_options(
+                            Arc::clone(&update_state),
+                            Arc::clone(&update_slot),
+                            update_outer_fiber.clone(),
+                            Arc::clone(&update_commit),
+                        );
+                        let inner =
+                            spawn_inner_fiber(&isolated_ctx, &next_decl, &update_env, options)?;
+                        {
+                            let mut state = lock(&update_state);
+                            state.inner_fiber = Some(inner.clone());
+                            *lock(&update_slot) = Some(inner.clone());
+                        }
+                        return settle_inner_fiber(&inner).await;
+                    }
+
+                    // Step 4: live in-place update of existing inner fiber.
+                    let inner = {
+                        let mut state = lock(&update_state);
+                        state.current_decl = next_decl.clone();
+                        state.inner_fiber.clone()
+                    };
+                    let Some(inner) = inner else {
+                        return Ok(());
+                    };
+
+                    if inject_changed {
+                        let name = decl_name(&next_decl);
+                        let decl_inject = parse_decl_inject(&next_decl);
+                        let effective_inject = if let Some(comp) = update_env.components.get(&name)
+                        {
+                            merge_component_inject(comp.inject_deps(), decl_inject)
+                        } else {
+                            decl_inject
+                        };
+                        let _ = inner.set_inject(effective_inject);
+                    }
+
+                    if next_decl != prev_decl {
+                        let boxed: Arc<dyn Any + Send + Sync> = Arc::new(next_decl);
+                        let ptr = Arc::as_ptr(&boxed) as *const () as usize;
+                        lock(&update_state).pending_update_ptrs.insert(ptr);
+                        let update_res = inner.update(boxed).await;
+                        lock(&update_state).pending_update_ptrs.remove(&ptr);
+                        if let Err(err) = update_res
+                            && !matches!(err, CoreError::UpdateSuperseded(_))
+                        {
+                            return Err(err);
+                        }
+                    }
+
+                    Ok(())
+                })
+            })?;
+
+            let teardown_state = Arc::clone(&controller_state);
+            let teardown_slot = Arc::clone(&inner_slot);
+            Ok(EffectOutput::async_disposer(move || {
+                Box::pin(async move {
+                    lock(&teardown_state).disposed = true;
+                    detach_and_dispose_inner(&teardown_state, &teardown_slot).await;
+                    Ok(())
+                })
+            }))
+        })
+    })
+    .with_name(name);
+
+    spec_parent.use_component_with(controller, Arc::new(decl), FiberOptions::default())
 }

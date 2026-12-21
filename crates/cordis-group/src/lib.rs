@@ -110,6 +110,9 @@ fn ensure_valid_group_config(declarations: &[ConfigValue]) -> Result<(), CoreErr
 /// Write-back callback invoked by a child spec fiber when its configuration mutates at runtime.
 pub type CommitHook = Arc<dyn Fn(&Fiber, ConfigValue) + Send + Sync>;
 
+/// Notification callback invoked by [`Group`] when a child spec commits a runtime mutation.
+pub type GroupCommitCallback = Arc<dyn Fn(&str, &ConfigValue) + Send + Sync>;
+
 /// Factory callback responsible for instantiating a child spec [`Fiber`] for a declaration.
 pub type SpecSpawner = Arc<
     dyn Fn(&Context, ConfigValue, CommitHook) -> Result<Fiber, CoreError> + Send + Sync + 'static,
@@ -189,6 +192,7 @@ struct GroupState {
     update_errors: Vec<String>,
     revision: u64,
     disposed: bool,
+    on_commit: Option<GroupCommitCallback>,
 }
 
 /// Native Rust `Group` managing keyed child spec fibers on a [`Context`].
@@ -224,8 +228,20 @@ impl Group {
                 update_errors: Vec::new(),
                 revision: 0,
                 disposed: false,
+                on_commit: None,
             })),
         }
+    }
+
+    /// Attaches a [`GroupCommitCallback`] invoked whenever a child spec commits a runtime mutation.
+    pub fn with_on_commit(self, callback: GroupCommitCallback) -> Self {
+        lock(&self.state).on_commit = Some(callback);
+        self
+    }
+
+    /// Replaces the [`GroupCommitCallback`] invoked when a child spec commits a runtime mutation.
+    pub fn set_on_commit(&self, callback: Option<GroupCommitCallback>) {
+        lock(&self.state).on_commit = callback;
     }
 
     /// Creates a [`cordis_core::Component`] that instantiates a [`Group`] from a
@@ -493,27 +509,33 @@ impl Group {
     fn make_commit_hook(&self, id: String) -> CommitHook {
         let state = Arc::clone(&self.state);
         Arc::new(move |caller: &Fiber, next: ConfigValue| {
-            let mut guard = lock(&state);
-            // A disposed group or a child that has not yet been committed to
-            // `state.children` (such as a fiber staged in Phase 1), or has been
-            // removed or replaced, must not write back to `state.config`.
-            if guard.disposed {
-                return;
-            }
-            let Some(current) = guard.children.get(&id) else {
-                return;
+            let on_commit = {
+                let mut guard = lock(&state);
+                // A disposed group or a child that has not yet been committed to
+                // `state.children` (such as a fiber staged in Phase 1), or has been
+                // removed or replaced, must not write back to `state.config`.
+                if guard.disposed {
+                    return;
+                }
+                let Some(current) = guard.children.get(&id) else {
+                    return;
+                };
+                if current.id() != caller.id() {
+                    return;
+                }
+                let Some(&index) = guard.config_index.get(&id) else {
+                    return;
+                };
+                if guard.config[index] == next {
+                    return;
+                }
+                guard.config[index] = next.clone();
+                guard.revision += 1;
+                guard.on_commit.clone()
             };
-            if current.id() != caller.id() {
-                return;
+            if let Some(cb) = on_commit {
+                cb(&id, &next);
             }
-            let Some(&index) = guard.config_index.get(&id) else {
-                return;
-            };
-            if guard.config[index] == next {
-                return;
-            }
-            guard.config[index] = next;
-            guard.revision += 1;
         })
     }
 
@@ -1570,5 +1592,47 @@ mod tests {
         ));
 
         assert_eq!(spawn_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn on_commit_callback_fires_for_active_child_and_skips_stale_or_unchanged() {
+        let ctx = Context::new();
+        let hooks: Arc<Mutex<HashMap<String, (Fiber, CommitHook)>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let hooks_ref = Arc::clone(&hooks);
+
+        let spawner: SpecSpawner = Arc::new(move |parent_ctx, decl, commit| {
+            let id = decl_id(&decl).unwrap().to_owned();
+            let comp =
+                Component::with_config::<ConfigValue, _>(|_child_ctx, _cfg| Ok(EffectOutput::None));
+            let fiber =
+                parent_ctx.use_component_with(comp, Arc::new(decl), FiberOptions::default())?;
+            lock(&hooks_ref).insert(id, (fiber.clone(), commit));
+            Ok(fiber)
+        });
+
+        let committed: Arc<Mutex<Vec<(String, ConfigValue)>>> = Arc::new(Mutex::new(Vec::new()));
+        let committed_ref = Arc::clone(&committed);
+
+        let group = Group::new(ctx, spawner).with_on_commit(Arc::new(move |id, next| {
+            lock(&committed_ref).push((id.to_owned(), next.clone()));
+        }));
+
+        group.reconcile(vec![make_decl("a", "comp", 1)]).unwrap();
+        group.settle().await.unwrap();
+
+        let (fiber_a, hook_a) = lock(&hooks).get("a").cloned().unwrap();
+        let mutated = make_decl("a", "comp", 55);
+        hook_a(&fiber_a, mutated.clone());
+        // Calling again with identical value must be a no-op.
+        hook_a(&fiber_a, mutated.clone());
+
+        assert_eq!(*lock(&committed), vec![("a".to_owned(), mutated)]);
+
+        // Removing the child makes subsequent hook calls a no-op.
+        group.reconcile(vec![]).unwrap();
+        group.settle().await.unwrap();
+        hook_a(&fiber_a, make_decl("a", "comp", 99));
+        assert_eq!(lock(&committed).len(), 1);
     }
 }
