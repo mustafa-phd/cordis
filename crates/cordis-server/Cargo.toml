@@ -19,35 +19,35 @@ rate-limit = ["forwarded"]
 
 [dependencies]
 blake3 = { workspace = true }
-bytes = "1"
+bytes = { workspace = true }
 cordis-core = { path = "../cordis-core" }
 cordis-fs = { path = "../cordis-fs", optional = true }
 cordis-http = { path = "../cordis-http", optional = true }
 cordis-ssr = { path = "../cordis-ssr" }
 futures-util = { workspace = true }
-httpdate = { version = "1", optional = true }
+httpdate = { workspace = true, optional = true }
 memchr = "2"
-percent-encoding = { version = "2", optional = true }
+percent-encoding = { workspace = true, optional = true }
 postcard = { workspace = true }
 serde = { workspace = true }
-url = { version = "2", features = ["serde"], optional = true }
+url = { workspace = true, features = ["serde"], optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-serde_json = "1"
+serde_json = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 brotli = { version = "9", default-features = false, features = ["std"] }
-flate2 = "1"
+flate2 = { workspace = true }
 ntex = { workspace = true, features = ["tokio", "rustls"] }
 rustls = { workspace = true }
-sonic-rs = "0.5"
+sonic-rs = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "macros", "rt", "sync", "time"] }
 
 [target.'cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))'.dependencies]
 getrandom = "0.4"
 
 [dev-dependencies]
-serde_json = "1"
+serde_json = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 cordis-fs = { path = "../cordis-fs" }

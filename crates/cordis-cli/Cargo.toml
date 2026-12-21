@@ -93,7 +93,7 @@ cordis-ssr = { path = "../cordis-ssr", optional = true }
 cordis-template = { path = "../cordis-template", optional = true }
 cordis-timer = { path = "../cordis-timer", optional = true }
 cordis-wasm-host = { path = "../cordis-wasm-host", default-features = false, optional = true }
-sonic-rs = { version = "0.5", optional = true }
+sonic-rs = { workspace = true, optional = true }
 tokio = { workspace = true, features = [
   "fs",
   "io-util",
@@ -106,13 +106,13 @@ tokio = { workspace = true, features = [
   "sync",
   "time",
 ], optional = true }
-url = { version = "2.5", optional = true }
+url = { workspace = true, optional = true }
 
 [dev-dependencies]
-serde_json = "1"
+serde_json = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-wat = "1"
+wat = { workspace = true }
 
 [lints]
 workspace = true

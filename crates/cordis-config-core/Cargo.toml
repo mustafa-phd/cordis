@@ -10,8 +10,8 @@ repository.workspace = true
 [dependencies]
 cordis-core = { path = "../cordis-core" }
 postcard = { workspace = true }
-saphyr-parser = "0.0.6"
-serde = { workspace = true }
+saphyr-parser = { workspace = true }
+serde = { workspace = true, features = ["std"] }
 
 [lints]
 workspace = true
