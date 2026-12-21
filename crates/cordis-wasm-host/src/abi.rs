@@ -5,19 +5,31 @@ pub use cordis_core::http_envelope::{
     HttpRequestEnvelope, HttpResponseEnvelope, POSTCARD_CONTENT_TYPE,
 };
 pub use cordis_core::wasm_bridge::format_op_error;
+pub use cordis_guest::fs::{WatchEvent as FsWatchEvent, WatchEventKind as FsWatchEventKind};
 pub use cordis_guest::services::env::{EnvGetRequest, EnvGetResponse, EnvListResponse};
 pub use cordis_guest::services::http::{
     HttpRequest as HttpRpcRequest, HttpResponse as HttpRpcResponse,
 };
 pub use cordis_guest::services::logger::{LogEntry as LogRpcRequest, LogLevel as LogRpcLevel};
+pub use cordis_guest::services::package_manager::{
+    AgentInfoResponse, GetPackageRequest, GetPackageResponse, ListPackagesResponse, PackageInfo,
+    ResolvePackageRequest, ResolvePackageResponse,
+};
 pub use cordis_guest::services::server::{
     RegisterRouteRequest, RegisterRouteResponse, UnregisterRouteRequest, UnregisterRouteResponse,
+};
+pub use cordis_guest::services::ssr::{
+    FragmentBody as SsrFragmentBody, FragmentRequest as SsrFragmentRequest,
+    FragmentResponse as SsrFragmentResponse, HeadElement as SsrHeadElement,
+    RegisterHeadHookRequest, RegisterHeadHookResponse, RenderFragmentRequest,
+    RenderFragmentResponse, UnregisterHeadHookRequest, UnregisterHeadHookResponse,
 };
 pub use cordis_guest::services::timer::{
     CancelTimerRequest, CancelTimerResponse, ScheduleTimerRequest, ScheduleTimerResponse,
 };
 pub use cordis_guest::services::{
-    SERVICE_ENV, SERVICE_HTTP, SERVICE_LOGGER, SERVICE_SERVER, SERVICE_TIMER,
+    SERVICE_ENV, SERVICE_HTTP, SERVICE_LOGGER, SERVICE_PACKAGE_MANAGER, SERVICE_SERVER,
+    SERVICE_SSR, SERVICE_TIMER,
 };
 
 /// Encodes any `Serialize` value into a `postcard` binary frame.

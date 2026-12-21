@@ -45,6 +45,30 @@ mod imp {
     pub(crate) fn fs_read_dir(virtual_path: &str) -> Result<Vec<u8>, String> {
         plugin::fs::read_dir(virtual_path)
     }
+
+    pub(crate) fn fs_mkdir(virtual_path: &str, recursive: bool) -> Result<(), String> {
+        plugin::fs::mkdir(virtual_path, recursive)
+    }
+
+    pub(crate) fn fs_remove(
+        virtual_path: &str,
+        recursive: bool,
+        force: bool,
+    ) -> Result<(), String> {
+        plugin::fs::remove(virtual_path, recursive, force)
+    }
+
+    pub(crate) fn fs_rename(from_path: &str, to_path: &str) -> Result<(), String> {
+        plugin::fs::rename(from_path, to_path)
+    }
+
+    pub(crate) fn fs_watch(virtual_path: &str, event_name: &str) -> Result<u64, String> {
+        plugin::fs::watch(virtual_path, event_name)
+    }
+
+    pub(crate) fn fs_unwatch(watch_id: u64) -> Result<(), String> {
+        plugin::fs::unwatch(watch_id)
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -73,6 +97,8 @@ mod imp {
         emitted: Vec<(String, Vec<u8>)>,
         next_sub_id: u64,
         subscriptions: HashMap<u64, String>,
+        next_watch_id: u64,
+        watches: HashMap<u64, (String, String)>,
         files: HashMap<String, Vec<u8>>,
         stats: HashMap<String, Stats>,
         dirs: HashMap<String, Vec<DirEntry>>,
@@ -87,6 +113,8 @@ mod imp {
                 emitted: Vec::new(),
                 next_sub_id: 1,
                 subscriptions: HashMap::new(),
+                next_watch_id: 1,
+                watches: HashMap::new(),
                 files: HashMap::new(),
                 stats: HashMap::new(),
                 dirs: HashMap::new(),
@@ -224,6 +252,101 @@ mod imp {
                 .cloned()
                 .ok_or_else(|| format!("NotFound: {virtual_path}"))?;
             encode(&entries).map_err(String::from)
+        })
+    }
+
+    pub(crate) fn fs_mkdir(virtual_path: &str, recursive: bool) -> Result<(), String> {
+        MOCK_HOST.with(|cell| {
+            let mut state = cell.borrow_mut();
+            if state.dirs.contains_key(virtual_path) {
+                if recursive {
+                    return Ok(());
+                }
+                return Err(format!("AlreadyExists: {virtual_path}"));
+            }
+            state.dirs.insert(virtual_path.to_string(), Vec::new());
+            state.stats.insert(
+                virtual_path.to_string(),
+                Stats {
+                    entry_type: EntryType::Directory,
+                    size: 0,
+                    mtime_ms: 0,
+                    mode: Some(0o755),
+                    ino: None,
+                    dev: None,
+                    version: None,
+                },
+            );
+            Ok(())
+        })
+    }
+
+    pub(crate) fn fs_remove(
+        virtual_path: &str,
+        recursive: bool,
+        force: bool,
+    ) -> Result<(), String> {
+        MOCK_HOST.with(|cell| {
+            let mut state = cell.borrow_mut();
+            let removed_file = state.files.remove(virtual_path).is_some();
+            let removed_dir = state.dirs.remove(virtual_path).is_some();
+            state.stats.remove(virtual_path);
+            if recursive {
+                let prefix = format!("{}/", virtual_path.trim_end_matches('/'));
+                state.files.retain(|k, _| !k.starts_with(&prefix));
+                state.dirs.retain(|k, _| !k.starts_with(&prefix));
+                state.stats.retain(|k, _| !k.starts_with(&prefix));
+            }
+            if removed_file || removed_dir || force {
+                Ok(())
+            } else {
+                Err(format!("NotFound: {virtual_path}"))
+            }
+        })
+    }
+
+    pub(crate) fn fs_rename(from_path: &str, to_path: &str) -> Result<(), String> {
+        MOCK_HOST.with(|cell| {
+            let mut state = cell.borrow_mut();
+            if let Some(bytes) = state.files.remove(from_path) {
+                let stat = state.stats.remove(from_path);
+                state.files.insert(to_path.to_string(), bytes);
+                if let Some(s) = stat {
+                    state.stats.insert(to_path.to_string(), s);
+                }
+                return Ok(());
+            }
+            if let Some(entries) = state.dirs.remove(from_path) {
+                let stat = state.stats.remove(from_path);
+                state.dirs.insert(to_path.to_string(), entries);
+                if let Some(s) = stat {
+                    state.stats.insert(to_path.to_string(), s);
+                }
+                return Ok(());
+            }
+            Err(format!("NotFound: {from_path}"))
+        })
+    }
+
+    pub(crate) fn fs_watch(virtual_path: &str, event_name: &str) -> Result<u64, String> {
+        MOCK_HOST.with(|cell| {
+            let mut state = cell.borrow_mut();
+            let id = state.next_watch_id;
+            state.next_watch_id += 1;
+            state
+                .watches
+                .insert(id, (virtual_path.to_string(), event_name.to_string()));
+            Ok(id)
+        })
+    }
+
+    pub(crate) fn fs_unwatch(watch_id: u64) -> Result<(), String> {
+        MOCK_HOST.with(|cell| {
+            let removed = cell.borrow_mut().watches.remove(&watch_id);
+            match removed {
+                Some(_) => Ok(()),
+                None => Err(format!("unknown watch id {watch_id}")),
+            }
         })
     }
 
@@ -369,6 +492,17 @@ mod imp {
             })
         }
 
+        /// Returns currently active `(watch_id, virtual_path, event_name)` filesystem watches.
+        pub fn watches(&self) -> Vec<(u64, String, String)> {
+            MOCK_HOST.with(|cell| {
+                cell.borrow()
+                    .watches
+                    .iter()
+                    .map(|(&id, (path, event))| (id, path.clone(), event.clone()))
+                    .collect()
+            })
+        }
+
         /// Dispatches a synthetic raw `postcard` event to registered guest handlers.
         pub fn dispatch_event(&self, event_name: &str, payload: &[u8]) -> Result<Vec<u8>, String> {
             runtime::dispatch_event(event_name, payload)
@@ -408,8 +542,8 @@ mod imp {
 }
 
 pub(crate) use imp::{
-    event_emit, event_subscribe, event_unsubscribe, fs_read_dir, fs_read_file, fs_stat,
-    fs_write_file, has_service, service_call,
+    event_emit, event_subscribe, event_unsubscribe, fs_mkdir, fs_read_dir, fs_read_file, fs_remove,
+    fs_rename, fs_stat, fs_unwatch, fs_watch, fs_write_file, has_service, service_call,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
